@@ -1077,3 +1077,44 @@ fn a_suspend_fails_when_an_encode_hook_fails_and_the_run_goes_on() {
     );
     assert_eq!(done(outcome).result.unwrap(), json!(1));
 }
+
+// A host global's value is made anew for the run that resumes, and the restored state may hold it inside a value.
+#[test]
+fn a_resumed_run_still_refuses_a_cycle_through_a_host_global() {
+    let globals = |gate: Option<Gate>| {
+        Runtime::make().globals(move |_| {
+            [
+                ("step", HostValue::from(step(gate.as_ref()))),
+                ("held", HostValue::from(held(gate.as_ref()))),
+                (
+                    "config",
+                    HostValue::object([("mode", HostValue::Number(1.0))]),
+                ),
+            ]
+        })
+    };
+    let code = format!(
+        r#"const holder = [config]
+        await step(1)
+        {BUSY}
+        try {{ config.back = holder; return "accepted" }} catch (e) {{ return e.message }}"#
+    );
+    let gate = Gate::default();
+    let rt = globals(Some(gate.clone()));
+    let (outcome, _) = background(rt.program(&code, &ProgramOptions::new()), |s| {
+        gate.entered(1);
+        suspend_soon(&s, &gate, None)
+    });
+    let state = suspended(outcome).state;
+    let o = done(
+        globals(None)
+            .resume(&state)
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(
+        o.result.unwrap(),
+        json!("Object assignment result contains a circular value.")
+    );
+}

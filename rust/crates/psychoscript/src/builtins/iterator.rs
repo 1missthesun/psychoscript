@@ -1184,6 +1184,7 @@ impl ForOf for Consume {
                         return Err(vm.range_error("Invalid array length"));
                     }
                     items.push(x);
+                    vm.heap.mark_contained(x);
                 }
                 Ok(Flow::Next)
             }

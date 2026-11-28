@@ -1279,6 +1279,7 @@ impl crate::native::ForOf for Aggregate {
             && let Kind::Array(items) = &mut vm.heap[errors as usize].kind
         {
             items.push(x);
+            vm.heap.mark_contained(x);
         }
         Ok(crate::native::Flow::Next)
     }
@@ -1402,9 +1403,7 @@ pub(crate) fn setup_symbols(vm: &mut Vm) {
     super::accessors(vm, sp, &["description"]);
     // Read-only, configurable: the reference's `readonly`.
     let to_primitive = vm.native_fn("[Symbol.toPrimitive]", 1, symbol_to_primitive, Value::Undef);
-    vm.heap[sp as usize]
-        .props
-        .insert(SYM_TO_PRIMITIVE, to_primitive, 0);
+    vm.define_flags(sp, SYM_TO_PRIMITIVE, to_primitive, 0);
     let tag = vm.static_str("Symbol");
     vm.heap[sp as usize].props.insert(SYM_TO_STRING_TAG, tag, 0);
     // `Object.getOwnPropertySymbols` in its place, before `getOwnPropertyNames`, as the reference orders them.

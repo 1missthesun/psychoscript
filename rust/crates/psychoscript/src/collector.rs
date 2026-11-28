@@ -325,6 +325,49 @@ impl Heap {
         std::mem::forget(std::mem::replace(self.slot_mut(i), o));
     }
 
+    /// Marks `id` as referenced by a data container without triggering the GC write barrier or cloning `base`.
+    #[inline(always)]
+    pub(crate) fn mark_contained_id(&mut self, id: Id) {
+        let base_len = self.base.get().len();
+        if (id as usize) >= base_len {
+            let i = id as usize - base_len;
+            self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK].contained = true;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_contained(&mut self, v: Value) {
+        if let Value::Obj(id) = v {
+            self.mark_contained_id(id);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_contained_slice(&mut self, vals: &[Value]) {
+        for v in vals {
+            if let Value::Obj(id) = *v {
+                self.mark_contained_id(id);
+            }
+        }
+    }
+
+    /// Marks every object of the run as contained, for a restored state: nothing says which of them it holds.
+    pub(crate) fn mark_all_contained(&mut self) {
+        for o in self.chunks.iter_mut().flatten() {
+            o.contained = true;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_contained(&self, id: Id) -> bool {
+        let base_len = self.base.get().len();
+        if (id as usize) < base_len {
+            return true;
+        }
+        let i = id as usize - base_len;
+        self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK].contained
+    }
+
     /// Traces object `i` as it is, before a write, unless it is black already.
     #[cold]
     #[inline(never)]

@@ -1769,6 +1769,7 @@ impl Dec<'_> {
             props: Props::from_items(items),
             kind,
             flags,
+            contained: true,
             visit: 0,
         })
     }
@@ -2261,6 +2262,8 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for (i, o) in rest.iter().enumerate() {
         vm.heap[base.heap + i] = dec.obj(vm, o)?;
     }
+    // The restored state may hold what this runtime made anew for the run, a host global's value.
+    vm.heap.mark_all_contained();
 
     let cells = field_list(st, "cells")?;
     vm.cells.truncate(base.cells);

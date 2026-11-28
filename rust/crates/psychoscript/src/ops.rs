@@ -537,26 +537,106 @@ impl Vm {
 
     // ---------- property writes ----------
 
-    /// Rejects storing `value` into `container` when `container` is reachable from it through data objects, as
-    /// the reference does, so a value never refers to itself. Opaque values (functions, promises, collections) end
-    /// the walk but still match.
+    #[cold]
     #[inline(never)]
-    pub fn reject_circular(
-        &mut self,
+    fn circular_error(&mut self, label: &str) -> Value {
+        let msg = format!("{label} contains a circular value.");
+        let p = self.realm.type_error_proto;
+        self.failure(p, &msg, crate::DiagnosticKind::InvalidDataValue)
+    }
+
+    fn reaches_container(&self, container: Id, start: Id) -> bool {
+        const INLINE: usize = 8;
+        if !matches!(
+            self.heap[start as usize].kind,
+            Kind::Array(_) | Kind::Arguments(_) | Kind::Ordinary | Kind::Error(_)
+        ) {
+            return false;
+        }
+        let mut pending = [0u32; INLINE];
+        let mut p_len = 1usize;
+        pending[0] = start;
+        let mut seen = [0u32; INLINE];
+        let mut s_len = 0usize;
+        while p_len > 0 {
+            p_len -= 1;
+            let id = pending[p_len];
+            if id == container {
+                return true;
+            }
+            if seen[..s_len].contains(&id) {
+                continue;
+            }
+            if s_len == INLINE {
+                return self.reaches_container_slow(container, id, &pending[..p_len], &seen);
+            }
+            seen[s_len] = id;
+            s_len += 1;
+            let o = &self.heap[id as usize];
+            let mut spill = false;
+            if let Kind::Array(items) | Kind::Arguments(items) = &o.kind {
+                for v in items {
+                    if let Value::Obj(child) = *v {
+                        if child == container {
+                            return true;
+                        }
+                        if p_len == INLINE {
+                            spill = true;
+                            break;
+                        }
+                        pending[p_len] = child;
+                        p_len += 1;
+                    }
+                }
+            } else if !matches!(o.kind, Kind::Ordinary | Kind::Error(_)) {
+                continue;
+            }
+            if !spill {
+                for p in &o.props.items {
+                    if p.flags & ACCESSOR == 0
+                        && let Value::Obj(child) = p.value()
+                    {
+                        if child == container {
+                            return true;
+                        }
+                        if p_len == INLINE {
+                            spill = true;
+                            break;
+                        }
+                        pending[p_len] = child;
+                        p_len += 1;
+                    }
+                }
+            }
+            if spill {
+                s_len -= 1;
+                return self.reaches_container_slow(
+                    container,
+                    id,
+                    &pending[..p_len],
+                    &seen[..s_len],
+                );
+            }
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reaches_container_slow(
+        &self,
         container: Id,
-        value: &Value,
-        label: &str,
-    ) -> Result<(), Value> {
-        let Value::Obj(start) = value else {
-            return Ok(());
-        };
-        let mut pending = vec![*start];
-        let mut seen = rustc_hash::FxHashSet::default();
+        current: Id,
+        rest_pending: &[Id],
+        prior_seen: &[Id],
+    ) -> bool {
+        let mut pending = Vec::with_capacity(rest_pending.len() + 16);
+        pending.extend_from_slice(rest_pending);
+        pending.push(current);
+        let mut seen: rustc_hash::FxHashSet<Id> = prior_seen.iter().copied().collect();
         while let Some(id) = pending.pop() {
             if id == container {
-                let msg = format!("{label} contains a circular value.");
-                let p = self.realm.type_error_proto;
-                return Err(self.failure(p, &msg, crate::DiagnosticKind::InvalidDataValue));
+                return true;
             }
             if !seen.insert(id) {
                 continue;
@@ -574,6 +654,38 @@ impl Vm {
                     .filter(|p| p.flags & ACCESSOR == 0)
                     .filter_map(|p| p.value().as_obj()),
             );
+        }
+        false
+    }
+
+    /// Rejects storing `value` into `container` when `container` is reachable from it through data objects, as
+    /// the reference does, so a value never refers to itself. Opaque values (functions, promises, collections) end
+    /// the walk but still match. An object nothing stored in an array or as a data property (`Obj::contained`) is
+    /// reachable only from itself, so the walk is skipped for it: every such store marks what it stores
+    /// (`Heap::mark_contained`).
+    #[inline(never)]
+    pub fn reject_circular(
+        &mut self,
+        container: Id,
+        value: &Value,
+        label: &str,
+    ) -> Result<(), Value> {
+        let Value::Obj(start) = value else {
+            return Ok(());
+        };
+        if *start == container {
+            return Err(self.circular_error(label));
+        }
+        if !self.heap.is_contained(container) {
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                !self.reaches_container(container, *start),
+                "uncontained object {container} reached from {start}"
+            );
+            return Ok(());
+        }
+        if self.reaches_container(container, *start) {
+            return Err(self.circular_error(label));
         }
         Ok(())
     }
@@ -722,6 +834,7 @@ impl Vm {
         if matches!(self.heap[id as usize].kind, Kind::Promise(_)) && !self.has_key(id, key) {
             return Err(self.unawaited());
         }
+        self.heap.mark_contained(val);
         let flags = self.heap[id as usize].flags;
         let length = self.names.length;
         let index = self.atoms.index(key);
@@ -952,10 +1065,12 @@ impl Vm {
                 let i = *n as usize;
                 if i as f64 == *n && i < items.len() {
                     items[i] = val;
+                    self.heap.mark_contained(val);
                     return Ok(());
                 }
                 if i as f64 == *n && i == items.len() {
                     items.push(val);
+                    self.heap.mark_contained(val);
                     return Ok(());
                 }
             }
@@ -990,6 +1105,7 @@ impl Vm {
     /// Defines an own enumerable data property, as object literals do.
     #[inline(never)]
     pub fn define(&mut self, id: Id, key: Atom, val: Value) {
+        self.heap.mark_contained(val);
         let index = self.atoms.index(key);
         let o = &mut self.heap[id as usize];
         if let (Kind::Array(items), Some(i)) = (&mut o.kind, index) {
@@ -1018,6 +1134,7 @@ impl Vm {
     }
 
     pub fn define_hidden(&mut self, id: Id, key: Atom, val: Value) {
+        self.heap.mark_contained(val);
         self.heap[id as usize].props.insert(key, val, HIDDEN);
     }
 

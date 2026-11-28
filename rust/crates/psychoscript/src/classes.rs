@@ -141,6 +141,7 @@ impl Vm {
 
     /// Sets a property's value and attributes, replacing whatever was there (the reference's `define`).
     pub(crate) fn define_flags(&mut self, id: Id, key: Atom, val: Value, flags: u8) {
+        self.heap.mark_contained(val);
         let o = &mut self.heap[id as usize];
         match o.props.find(key) {
             Some(i) => {

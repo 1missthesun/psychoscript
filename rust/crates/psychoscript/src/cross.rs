@@ -891,6 +891,7 @@ fn returned(vm: &mut Vm, c: &mut Cross, v: Value) -> Result<Act, Value> {
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
                 items.resize(at, Value::Null);
                 items.push(v);
+                vm.heap.mark_contained(v);
             }
             *i += 1;
             *i < *len

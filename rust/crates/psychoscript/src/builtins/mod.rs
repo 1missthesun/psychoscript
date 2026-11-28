@@ -335,6 +335,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn constant(&mut self, target: Id, name: &'static str, v: Value) {
         let key = self.atoms.intern_static(name);
+        self.heap.mark_contained(v);
         self.heap[target as usize].props.insert(key, v, FIXED);
     }
 
@@ -381,6 +382,7 @@ impl Vm {
     pub fn iter_result(&mut self, value: Value, done: bool) -> Value {
         let id = self.new_object();
         let (vk, dk) = (self.names.value, self.names.done);
+        self.heap.mark_contained(value);
         let props = &mut self.heap[id as usize].props;
         props.push_new(vk, value, DEFAULT_FLAGS);
         props.push_new(dk, Value::Bool(done), DEFAULT_FLAGS);

@@ -744,6 +744,9 @@ pub struct Obj {
     pub props: Props,
     pub kind: Kind,
     pub flags: u8,
+    /// Set once a reference to this object has been stored in a data container (array, arguments, or object property).
+    /// An uncontained object can only form a cycle with itself.
+    pub contained: bool,
     /// The native `JSON.stringify` walk that last visited it (`Vm::json_walk`); it fits in the padding.
     pub visit: u32,
 }
@@ -755,6 +758,7 @@ impl Obj {
             props: Props::default(),
             kind,
             flags: 0,
+            contained: false,
             visit: 0,
         }
     }
@@ -789,6 +793,7 @@ impl Obj {
             props: self.props.shared(),
             kind,
             flags: self.flags,
+            contained: true,
             visit: 0,
         }
     }

@@ -560,6 +560,7 @@ fn copy_value(vm: &mut Vm, fr: Frame, v: Value) -> Result<Option<Step>, Value> {
             };
             if let Kind::Array(items) = &mut vm.heap[t as usize].kind {
                 items.push(item);
+                vm.heap.mark_contained(item);
             }
         }
         COPY_ASSIGN => {
@@ -1321,6 +1322,7 @@ impl Vm {
                     && let Kind::Arguments(items) = &mut self.heap[id as usize].kind
                 {
                     items[i] = v;
+                    self.heap.mark_contained(v);
                     return Ok(true);
                 }
                 if let Kind::Arguments(items) = &mut self.heap[id as usize].kind {
@@ -1441,6 +1443,9 @@ impl Vm {
                 self.new_pair(g, s)
             }
         };
+        if flags & ACCESSOR == 0 {
+            self.heap.mark_contained(value);
+        }
         let o = &mut self.heap[id as usize];
         match o.props.find(key) {
             Some(i) => {
