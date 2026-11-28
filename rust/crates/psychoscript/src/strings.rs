@@ -249,15 +249,22 @@ impl Strings {
 
     /// A string of text borrowed from elsewhere, a piece of another string as a rule. A short one goes at the end of
     /// the buffer short strings share, so it allocates nothing of its own.
+    #[inline]
     pub fn alloc_str(&mut self, s: &str) -> StrId {
         if s.len() >= GROW_MIN || !s.is_ascii() {
             return self.alloc(s.to_owned());
         }
         let g = self.arena();
-        let mut buf = std::mem::take(&mut self.grow[g]);
-        let start = buf.len();
-        buf.push_str(s);
-        self.push_grown(buf, g, start, true)
+        let start = self.grow[g].len();
+        self.grow[g].push_str(s);
+        self.push_entry(StrBuf {
+            s: Cow::Borrowed(""),
+            ascii: true,
+            builder: false,
+            grow: g as u32,
+            len: s.len() as u32,
+            aux: start as u32,
+        })
     }
 
     /// The strings a compile starts from: the fresh runtime's (`builtins::image`), so they have the same ids in

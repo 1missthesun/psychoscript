@@ -20,64 +20,145 @@ use crate::{Data, Json};
 /// has no UTF-8 form. It keeps such a string's UTF-16 code units, so a host sees and returns exactly what the program
 /// had; [`HostString::to_string_lossy`] gives a Rust `String` when one is wanted, with U+FFFD for each unpaired
 /// surrogate.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
+/// Longest UTF-8 string kept inline inside a 24-byte `HostString` without a heap allocation.
+const INLINE_STR_CAP: usize = 22;
+
+#[derive(Clone, Default)]
 pub struct HostString(Text);
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 enum Text {
-    Utf8(String),
+    /// Short valid UTF-8 stored inline; `len <= INLINE_STR_CAP`.
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_STR_CAP],
+    },
+    Utf8(Box<str>),
     /// Code units holding at least one unpaired surrogate.
     Utf16(Box<[u16]>),
 }
 
+const _: () = assert!(std::mem::size_of::<HostString>() == 24);
+
 impl Default for Text {
+    #[inline]
     fn default() -> Self {
-        Text::Utf8(String::new())
+        Text::Inline {
+            len: 0,
+            bytes: [0; INLINE_STR_CAP],
+        }
+    }
+}
+
+impl PartialEq for HostString {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self.as_str(), other.as_str()) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => match (&self.0, &other.0) {
+                (Text::Utf16(a), Text::Utf16(b)) => a == b,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+impl Eq for HostString {}
+
+impl std::hash::Hash for HostString {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self.as_str() {
+            Some(s) => {
+                0u8.hash(state);
+                s.hash(state);
+            }
+            None => {
+                1u8.hash(state);
+                if let Text::Utf16(u) = &self.0 {
+                    u.hash(state);
+                }
+            }
+        }
     }
 }
 
 impl HostString {
+    #[inline]
+    fn from_utf8_str(s: &str) -> Self {
+        let b = s.as_bytes();
+        if b.len() <= INLINE_STR_CAP {
+            let mut bytes = [0u8; INLINE_STR_CAP];
+            bytes[..b.len()].copy_from_slice(b);
+            return HostString(Text::Inline {
+                len: b.len() as u8,
+                bytes,
+            });
+        }
+        HostString(Text::Utf8(s.into()))
+    }
+
+    #[inline]
+    fn from_utf8_string(s: String) -> Self {
+        if s.len() <= INLINE_STR_CAP {
+            return Self::from_utf8_str(&s);
+        }
+        HostString(Text::Utf8(s.into_boxed_str()))
+    }
+
     /// The string of UTF-16 code units, well formed or not.
     pub fn from_utf16(units: &[u16]) -> Self {
         match String::from_utf16(units) {
-            Ok(s) => HostString(Text::Utf8(s)),
+            Ok(s) => Self::from_utf8_string(s),
             Err(_) => HostString(Text::Utf16(units.into())),
         }
     }
 
     /// The string as UTF-8, when it has no unpaired surrogate.
+    #[inline]
     pub fn as_str(&self) -> Option<&str> {
         match &self.0 {
+            Text::Inline { len, bytes } => std::str::from_utf8(&bytes[..*len as usize]).ok(),
             Text::Utf8(s) => Some(s),
             Text::Utf16(_) => None,
         }
     }
 
     /// Whether it has no unpaired surrogate, so it has a UTF-8 form.
+    #[inline]
     pub fn is_well_formed(&self) -> bool {
-        matches!(self.0, Text::Utf8(_))
+        !matches!(self.0, Text::Utf16(_))
     }
 
     /// The string as UTF-8, with U+FFFD for each unpaired surrogate.
     pub fn to_string_lossy(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(s) = self.as_str() {
+            return std::borrow::Cow::Borrowed(s);
+        }
         match &self.0 {
-            Text::Utf8(s) => std::borrow::Cow::Borrowed(s),
             Text::Utf16(units) => std::borrow::Cow::Owned(String::from_utf16_lossy(units)),
+            _ => std::borrow::Cow::Borrowed(""),
         }
     }
 
     /// The string's UTF-16 code units.
     pub fn to_utf16(&self) -> std::borrow::Cow<'_, [u16]> {
+        if let Some(s) = self.as_str() {
+            return std::borrow::Cow::Owned(s.encode_utf16().collect());
+        }
         match &self.0 {
-            Text::Utf8(s) => std::borrow::Cow::Owned(s.encode_utf16().collect()),
             Text::Utf16(units) => std::borrow::Cow::Borrowed(units),
+            _ => std::borrow::Cow::Borrowed(&[]),
         }
     }
 
     /// The string as UTF-8 when it is well formed, or itself.
     pub fn into_string(self) -> Result<String, Self> {
         match self.0 {
-            Text::Utf8(s) => Ok(s),
+            Text::Inline { len, bytes } => Ok(std::str::from_utf8(&bytes[..len as usize])
+                .unwrap_or_default()
+                .to_owned()),
+            Text::Utf8(s) => Ok(s.into_string()),
             text => Err(HostString(text)),
         }
     }
@@ -85,35 +166,51 @@ impl HostString {
     /// The text a run's string has (its carrier form: see `strings`).
     pub(crate) fn from_run_text(text: &str) -> Self {
         if !crate::strings::has_mark(text) {
-            return HostString(Text::Utf8(text.to_owned()));
+            return Self::from_utf8_str(text);
         }
         Self::from_utf16(&crate::strings::units_of(text))
     }
 
+    /// A VM string as a `HostString`, skipping the carrier scan when the VM already knows it is ASCII.
+    #[inline]
+    pub(crate) fn from_vm_str(vm: &crate::vm::Vm, id: crate::strings::StrId) -> Self {
+        let text = vm.atoms.get(id);
+        if vm.atoms.bufs[id as usize].ascii {
+            return Self::from_utf8_str(text);
+        }
+        Self::from_run_text(text)
+    }
+
     /// The string as a run's text: its carrier form when it has an unpaired surrogate or a `MARK`.
     pub(crate) fn to_run_text(&self) -> String {
-        match &self.0 {
-            Text::Utf8(s) => crate::strings::external_text(s.clone()),
-            Text::Utf16(units) => crate::strings::from_units(units),
+        match self.as_str() {
+            Some(s) => crate::strings::external_text(s.to_owned()),
+            None => match &self.0 {
+                Text::Utf16(units) => crate::strings::from_units(units),
+                _ => String::new(),
+            },
         }
     }
 }
 
 impl From<String> for HostString {
+    #[inline]
     fn from(s: String) -> Self {
-        HostString(Text::Utf8(s))
+        Self::from_utf8_string(s)
     }
 }
 
 impl From<&str> for HostString {
+    #[inline]
     fn from(s: &str) -> Self {
-        HostString(Text::Utf8(s.to_owned()))
+        Self::from_utf8_str(s)
     }
 }
 
 impl From<&String> for HostString {
+    #[inline]
     fn from(s: &String) -> Self {
-        HostString(Text::Utf8(s.clone()))
+        Self::from_utf8_str(s.as_str())
     }
 }
 
@@ -143,9 +240,12 @@ impl fmt::Display for HostString {
 
 impl fmt::Debug for HostString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.0 {
-            Text::Utf8(s) => fmt::Debug::fmt(s, f),
-            Text::Utf16(units) => write!(f, "HostString::from_utf16(&{units:?})"),
+        match self.as_str() {
+            Some(s) => fmt::Debug::fmt(s, f),
+            None => match &self.0 {
+                Text::Utf16(units) => write!(f, "HostString::from_utf16(&{units:?})"),
+                _ => fmt::Debug::fmt("", f),
+            },
         }
     }
 }
@@ -397,7 +497,7 @@ impl HostValue {
                 Json::Array(out)
             }
             HostValue::Object(fields) => {
-                let mut out = serde_json::Map::new();
+                let mut out = serde_json::Map::with_capacity(fields.len());
                 for (k, v) in fields {
                     if let Some(j) = v.to_json() {
                         out.insert(k.to_string_lossy().into_owned(), j);

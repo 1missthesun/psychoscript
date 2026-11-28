@@ -663,12 +663,24 @@ impl Vm {
     }
 
     /// `string_val` of borrowed text (`Strings::alloc_str`).
+    #[inline]
     pub fn string_of_str(&mut self, s: &str) -> Value {
         if self.atoms.bufs.len() >= MAX_STRINGS {
             self.out_of_memory();
         }
         self.charge_heap(2 * s.len() as u64);
         Value::Str(self.atoms.alloc_str(s))
+    }
+
+    /// Copies a `HostString` into the run's string arena, keeping short ASCII strings in the shared buffer.
+    #[inline]
+    pub(crate) fn host_str_val(&mut self, s: &crate::HostString) -> Value {
+        match s.as_str() {
+            Some(text) if text.is_ascii() || !crate::strings::has_mark(text) => {
+                self.string_of_str(text)
+            }
+            _ => self.string_val(s.to_run_text()),
+        }
     }
 
     /// The interned string for a fixed text, without allocating a new one each time.

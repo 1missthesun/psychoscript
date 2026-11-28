@@ -584,7 +584,8 @@ fn define_host_global(vm: &mut Vm, name: &str) -> bool {
                 installed: true,
                 within: None,
             };
-            from_host(vm, value, name, &place, 0).unwrap_or(Value::Undef)
+            from_host(vm, value, &Label::Root(name), &place, 0, vm.value_depth())
+                .unwrap_or(Value::Undef)
         }
     };
     global(vm, name, v);
@@ -708,7 +709,7 @@ fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>)
                 DiagnosticKind::ExecutionFailure,
             );
             if let Value::Obj(id) = e {
-                error_fields(vm, id, he, label, 0);
+                error_fields(vm, id, he, &Label::Root(label), 0, vm.value_depth());
             }
             locate_at(vm, &e, site);
             e
@@ -719,7 +720,15 @@ fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>)
             f.message.clone(),
             f.suggestions.clone(),
         ),
-        thrown => from_host(vm, thrown, label, &Place::default(), 0).unwrap_or_else(|e| e),
+        thrown => from_host(
+            vm,
+            thrown,
+            &Label::Root(label),
+            &Place::default(),
+            0,
+            vm.value_depth(),
+        )
+        .unwrap_or_else(|e| e),
     }
 }
 
@@ -1366,15 +1375,17 @@ fn host_args(
 ) -> Result<Args, Value> {
     let mut waiting = Vec::new();
     let mut out = Vec::with_capacity(args.len());
+    let mut seen = Vec::new();
+    let max = vm.value_depth();
     for (i, a) in args.iter().enumerate() {
-        let mut seen = Vec::new();
+        seen.clear();
         let mut cx = ToHost {
             callee: label,
             arg: i,
             seen: &mut seen,
             waiting: &mut waiting,
             back: back.as_deref_mut(),
-            max: vm.value_depth(),
+            max,
         };
         let v = to_host(vm, a, 0, &mut cx)?;
         out.push(v.unwrap_or(HostValue::Undefined));
@@ -1532,8 +1543,9 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
         Value::Bool(b) => return Ok(Visit::Done(Some(HostValue::Bool(*b)))),
         Value::Num(n) => return Ok(Visit::Done(Some(HostValue::Number(*n)))),
         Value::Str(s) => {
-            let s = HostString::from_run_text(vm.text(*s));
-            return Ok(Visit::Done(Some(HostValue::String(s))));
+            return Ok(Visit::Done(Some(HostValue::String(
+                HostString::from_vm_str(vm, *s),
+            ))));
         }
         Value::Sym(_) => {
             return Err(cannot_cross(
@@ -1551,6 +1563,36 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
         }
         Value::Obj(id) => *id,
     };
+    let o = &vm.heap[id as usize];
+    let copy: Copy = match &o.kind {
+        Kind::Ordinary | Kind::Arguments(_) => {
+            if cx.seen.contains(&id) {
+                return Err(cannot_cross(
+                    vm,
+                    cx,
+                    format_args!("contains a circular value."),
+                ));
+            }
+            fields_to_host
+        }
+        Kind::Array(_) => {
+            if cx.seen.contains(&id) {
+                return Err(cannot_cross(
+                    vm,
+                    cx,
+                    format_args!("contains a circular value."),
+                ));
+            }
+            array_to_host
+        }
+        _ => return visit_other(vm, v, id, cx),
+    };
+    Ok(Visit::Open(id, copy))
+}
+
+#[cold]
+#[inline(never)]
+fn visit_other(vm: &mut Vm, v: &Value, id: Id, cx: &mut ToHost) -> Result<Visit, Value> {
     if let Some(back) = cx.back.as_deref_mut()
         && let Some(f) = hosted(vm, id)
     {
@@ -1579,7 +1621,8 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
         };
         return Ok(Visit::Await(id, result));
     }
-    if vm.heap[id as usize].is_callable() || crate::cross::opaque(&vm.heap[id as usize].kind) {
+    let o = &vm.heap[id as usize];
+    if o.is_callable() || crate::cross::opaque(&o.kind) {
         let what = describe(vm, v);
         return Err(cannot_cross(
             vm,
@@ -1587,8 +1630,7 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
             format_args!("contains {what}, which cannot be passed to the host."),
         ));
     }
-    let copy: Copy = match &vm.heap[id as usize].kind {
-        Kind::Array(_) => array_to_host,
+    let copy: Copy = match &o.kind {
         Kind::Map(_) | Kind::Set(_) => collection_to_host,
         Kind::Error(_) => error_to_host,
         Kind::Date(_)
@@ -1625,25 +1667,123 @@ fn awaited_to_host(
     Ok(out)
 }
 
+/// Pushes a primitive array item into `out`, keeping `HostValue` temporaries off debug recursive frames.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn push_array_prim_to_host(vm: &Vm, v: Value, out: &mut Vec<Option<HostValue>>) -> bool {
+    let hv = match v {
+        Value::Undef | Value::Uninit => HostValue::Undefined,
+        Value::Null => HostValue::Null,
+        Value::Bool(b) => HostValue::Bool(b),
+        Value::Num(n) => HostValue::Number(n),
+        Value::Str(s) => {
+            out.push(Some(HostValue::String(HostString::from_vm_str(vm, s))));
+            return true;
+        }
+        _ => return false,
+    };
+    out.push(Some(hv));
+    true
+}
+
+/// Pushes a primitive object field into `out`, keeping `HostValue` temporaries off debug recursive frames.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn push_field_prim_to_host(
+    vm: &Vm,
+    k: Atom,
+    v: Value,
+    out: &mut Vec<(HostString, HostValue)>,
+) -> bool {
+    let hv = match v {
+        Value::Undef | Value::Uninit => HostValue::Undefined,
+        Value::Null => HostValue::Null,
+        Value::Bool(b) => HostValue::Bool(b),
+        Value::Num(n) => HostValue::Number(n),
+        Value::Str(s) => {
+            out.push((
+                HostString::from_vm_str(vm, vm.atoms.atom_str(k)),
+                HostValue::String(HostString::from_vm_str(vm, s)),
+            ));
+            return true;
+        }
+        _ => return false,
+    };
+    out.push((HostString::from_vm_str(vm, vm.atoms.atom_str(k)), hv));
+    true
+}
+
+/// Returns the property count if `id` is a plain ordinary object with no accessors or integer-index keys.
+#[cfg_attr(debug_assertions, inline(never))]
+fn simple_object_len(vm: &Vm, id: Id) -> Option<usize> {
+    let o = &vm.heap[id as usize];
+    if matches!(o.kind, Kind::Ordinary)
+        && o.flags & ACCESSORS == 0
+        && o.props
+            .items
+            .iter()
+            .all(|p| vm.atoms.index(p.key).is_none() && p.flags & ACCESSOR == 0)
+    {
+        Some(o.props.items.len())
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn array_to_host_len(vm: &mut Vm, id: Id) -> Result<usize, Value> {
+    if vm.heap[id as usize].flags & SPARSE != 0 {
+        vm.densify(id)?;
+    }
+    Ok(match &vm.heap[id as usize].kind {
+        Kind::Array(items) => items.len(),
+        _ => 0,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn array_item_at(vm: &Vm, id: Id, i: usize) -> Value {
+    match &vm.heap[id as usize].kind {
+        Kind::Array(items) => items[i],
+        _ => Value::Uninit,
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn simple_prop_at(vm: &Vm, id: Id, i: usize) -> Option<(Atom, Value)> {
+    let p = &vm.heap[id as usize].props.items[i];
+    if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST || vm.atoms.text(p.key) == "__proto__" {
+        return None;
+    }
+    Some((p.key, p.value()))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn push_host_field(vm: &Vm, k: Atom, item: HostValue, out: &mut Vec<(HostString, HostValue)>) {
+    out.push((HostString::from_vm_str(vm, vm.atoms.atom_str(k)), item));
+}
+
 // Without `?`, whose temporaries each take a slot of a debug build's frame, at every level of a value.
 #[allow(clippy::question_mark)]
 fn array_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<HostValue, Value> {
-    if vm.heap[id as usize].flags & SPARSE != 0
-        && let Err(e) = vm.densify(id)
-    {
-        return Err(e);
-    }
-    let items = match &vm.heap[id as usize].kind {
-        Kind::Array(items) => items.clone(),
-        _ => Vec::new(),
+    let len = match array_to_host_len(vm, id) {
+        Ok(n) => n,
+        Err(e) => return Err(e),
     };
-    let mut out = Vec::with_capacity(items.len());
-    for item in &items {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let item = array_item_at(vm, id, i);
         if matches!(item, Value::Uninit) {
             out.push(None);
             continue;
         }
-        match to_host(vm, item, depth + 1, cx) {
+        if depth < cx.max && push_array_prim_to_host(vm, item, &mut out) {
+            continue;
+        }
+        match to_host(vm, &item, depth + 1, cx) {
             Ok(item) => out.push(Some(item.unwrap_or(HostValue::Null))),
             Err(e) => return Err(e),
         }
@@ -1651,14 +1791,45 @@ fn array_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<H
     Ok(HostValue::Array(out))
 }
 
+#[allow(clippy::question_mark)]
 fn fields_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<HostValue, Value> {
-    let mut out = Vec::new();
-    for (k, val) in vm.own_entries(id) {
-        let key = HostString::from_run_text(vm.atoms.text(k));
-        if key == "__proto__" || vm.setter_only(id, k) {
+    let Some(len) = simple_object_len(vm, id) else {
+        return fields_to_host_slow(vm, id, depth + 1, cx);
+    };
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let Some((k, val)) = simple_prop_at(vm, id, i) else {
+            continue;
+        };
+        if depth < cx.max && push_field_prim_to_host(vm, k, val, &mut out) {
             continue;
         }
         match to_host(vm, &val, depth + 1, cx) {
+            Ok(Some(item)) => push_host_field(vm, k, item, &mut out),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(HostValue::Object(out))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::question_mark)]
+fn fields_to_host_slow(
+    vm: &mut Vm,
+    id: Id,
+    next_depth: usize,
+    cx: &mut ToHost,
+) -> Result<HostValue, Value> {
+    let entries = vm.own_entries(id);
+    let mut out = Vec::with_capacity(entries.len());
+    for (k, val) in entries {
+        if vm.atoms.text(k) == "__proto__" || vm.setter_only(id, k) {
+            continue;
+        }
+        let key = HostString::from_vm_str(vm, vm.atoms.atom_str(k));
+        match to_host(vm, &val, next_depth, cx) {
             Ok(Some(item)) => out.push((key, item)),
             Ok(None) => {}
             Err(e) => return Err(e),
@@ -1773,32 +1944,118 @@ fn leaf_to_host(vm: &mut Vm, id: Id, _: usize, _: &mut ToHost) -> Result<HostVal
     })
 }
 
+/// Path from the root host value, formatted only on cold error paths or when naming a wrapped host function.
+enum Label<'a> {
+    Root(&'a str),
+    Index(&'a Label<'a>, usize),
+    Field(&'a Label<'a>, &'a HostString),
+    Key(&'a Label<'a>, &'a str),
+}
+
+impl Label<'_> {
+    #[cold]
+    #[inline(never)]
+    fn format(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+
+    fn write(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        match self {
+            Label::Root(s) => out.push_str(s),
+            Label::Index(parent, i) => {
+                parent.write(out);
+                let _ = write!(out, "[{i}]");
+            }
+            Label::Field(parent, k) => {
+                parent.write(out);
+                out.push('.');
+                out.push_str(&k.to_string_lossy());
+            }
+            Label::Key(parent, k) => {
+                parent.write(out);
+                out.push('.');
+                out.push_str(k);
+            }
+        }
+    }
+}
+
+/// Interns a `HostString` property key without allocating a temporary `String` when it holds plain UTF-8.
+#[inline]
+fn intern_host_key(atoms: &mut crate::strings::Strings, k: &HostString) -> Atom {
+    match k.as_str() {
+        Some(s) if !crate::strings::has_mark(s) => atoms.intern(s),
+        _ => atoms.intern(&k.to_run_text()),
+    }
+}
+
+#[inline(always)]
+fn prim_from_host(vm: &mut Vm, v: &HostValue) -> Option<Value> {
+    Some(match v {
+        HostValue::Undefined | HostValue::Interrupt => Value::Undef,
+        HostValue::Null => Value::Null,
+        HostValue::Bool(b) => Value::Bool(*b),
+        HostValue::Number(n) => Value::Num(*n),
+        HostValue::String(s) => vm.host_str_val(s),
+        _ => return None,
+    })
+}
+
+/// Pushes a primitive `HostValue` directly into `out`, keeping debug frames small.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn push_prim_from_host(vm: &mut Vm, v: &HostValue, out: &mut Vec<Value>) -> bool {
+    let Some(val) = prim_from_host(vm, v) else {
+        return false;
+    };
+    out.push(val);
+    true
+}
+
+/// Inserts a primitive `HostValue` field directly onto fresh object `id`.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn insert_prim_from_host(vm: &mut Vm, id: Id, k: &HostString, v: &HostValue) -> bool {
+    let Some(val) = prim_from_host(vm, v) else {
+        return false;
+    };
+    let key = intern_host_key(&mut vm.atoms, k);
+    vm.heap[id as usize].props.insert(key, val, DEFAULT_FLAGS);
+    true
+}
+
 /// A host value copied in, from where it is (`place`).
 fn from_host(
     vm: &mut Vm,
     v: &HostValue,
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
 ) -> Result<Value, Value> {
-    if depth > vm.value_depth() {
+    if depth > max {
         return Err(cannot_hold(vm, label, "exceeds the maximum value depth of"));
     }
     // Apart, so that the frame each level of a value takes stays small (see `tests/value_depth.rs`).
     match v {
-        HostValue::Array(items) => array_from_host(vm, items, label, place, depth),
-        HostValue::Object(fields) => object_from_host(vm, fields, label, place, depth),
-        HostValue::Map(_) | HostValue::Set(_) => collection_from_host(vm, v, label, place, depth),
-        HostValue::Error(e) | HostValue::Located(e) => error_from_host(vm, e, label, depth),
-        _ => leaf_from_host(vm, v, label, place, depth),
+        HostValue::Array(items) => array_from_host(vm, items, label, place, depth, max),
+        HostValue::Object(fields) => object_from_host(vm, fields, label, place, depth, max),
+        HostValue::Map(_) | HostValue::Set(_) => {
+            collection_from_host(vm, v, label, place, depth, max)
+        }
+        HostValue::Error(e) | HostValue::Located(e) => error_from_host(vm, e, label, depth, max),
+        _ => leaf_from_host(vm, v, label, place, depth, max),
     }
 }
 
 /// `label exceeds the maximum value depth of N.`
 #[cold]
 #[inline(never)]
-fn cannot_hold(vm: &mut Vm, label: &str, what: &str) -> Value {
-    let msg = format!("{label} {what} {}.", vm.value_depth());
+fn cannot_hold(vm: &mut Vm, label: &Label<'_>, what: &str) -> Value {
+    let msg = format!("{} {what} {}.", label.format(), vm.value_depth());
     vm.type_error(&msg)
 }
 
@@ -1807,16 +2064,21 @@ fn cannot_hold(vm: &mut Vm, label: &str, what: &str) -> Value {
 fn array_from_host(
     vm: &mut Vm,
     items: &[Option<HostValue>],
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
 ) -> Result<Value, Value> {
     if items.len() > 10_000_000 {
         let msg = format!(
-            "{label} produced an array of {} items; at most 10000000 can cross.",
+            "{} produced an array of {} items; at most 10000000 can cross.",
+            label.format(),
             items.len()
         );
         return Err(vm.range_error(&msg));
+    }
+    if place.global.is_some() {
+        return array_from_host_global(vm, items, label, place, depth, max);
     }
     let mut out = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
@@ -1824,16 +2086,42 @@ fn array_from_host(
             out.push(Value::Uninit);
             continue;
         };
-        match from_host(
-            vm,
-            item,
-            &format!("{label}[{i}]"),
-            &place.child(None),
-            depth + 1,
-        ) {
+        if depth < max && push_prim_from_host(vm, item, &mut out) {
+            continue;
+        }
+        match from_host(vm, item, &Label::Index(label, i), place, depth + 1, max) {
             Ok(v) => out.push(v),
             Err(e) => return Err(e),
         }
+    }
+    Ok(vm.new_array(out))
+}
+
+#[cold]
+#[inline(never)]
+fn array_from_host_global(
+    vm: &mut Vm,
+    items: &[Option<HostValue>],
+    label: &Label<'_>,
+    place: &Place,
+    depth: usize,
+    max: usize,
+) -> Result<Value, Value> {
+    let child_place = place.child(None);
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let Some(item) = item else {
+            out.push(Value::Uninit);
+            continue;
+        };
+        out.push(from_host(
+            vm,
+            item,
+            &Label::Index(label, i),
+            &child_place,
+            depth + 1,
+            max,
+        )?);
     }
     Ok(vm.new_array(out))
 }
@@ -1843,16 +2131,25 @@ fn array_from_host(
 fn object_from_host(
     vm: &mut Vm,
     fields: &[(HostString, HostValue)],
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
 ) -> Result<Value, Value> {
+    if place.global.is_some() {
+        return object_from_host_global(vm, fields, label, place, depth, max);
+    }
     let id = vm.new_object();
+    if !fields.is_empty() {
+        vm.heap[id as usize].props.reserve_exact(fields.len());
+    }
     for (k, item) in fields {
-        let path = format!("{label}.{}", k.to_string_lossy());
-        match from_host(vm, item, &path, &place.child(Some(k)), depth + 1) {
+        if depth < max && insert_prim_from_host(vm, id, k, item) {
+            continue;
+        }
+        match from_host(vm, item, &Label::Field(label, k), place, depth + 1, max) {
             Ok(val) => {
-                let key = vm.atoms.intern(&k.to_run_text());
+                let key = intern_host_key(&mut vm.atoms, k);
                 vm.define(id, key, val);
             }
             Err(e) => return Err(e),
@@ -1861,21 +2158,53 @@ fn object_from_host(
     Ok(Value::Obj(id))
 }
 
+#[cold]
+#[inline(never)]
+fn object_from_host_global(
+    vm: &mut Vm,
+    fields: &[(HostString, HostValue)],
+    label: &Label<'_>,
+    place: &Place,
+    depth: usize,
+    max: usize,
+) -> Result<Value, Value> {
+    let id = vm.new_object();
+    if !fields.is_empty() {
+        vm.heap[id as usize].props.reserve_exact(fields.len());
+    }
+    for (k, item) in fields {
+        let val = from_host(
+            vm,
+            item,
+            &Label::Field(label, k),
+            &place.child(Some(k)),
+            depth + 1,
+            max,
+        )?;
+        let key = intern_host_key(&mut vm.atoms, k);
+        vm.define(id, key, val);
+    }
+    Ok(Value::Obj(id))
+}
+
 #[inline(never)]
 fn collection_from_host(
     vm: &mut Vm,
     v: &HostValue,
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
 ) -> Result<Value, Value> {
+    let owned_place = place.global.is_some().then(|| place.child(None));
+    let child_place = owned_place.as_ref().unwrap_or(place);
     Ok(match v {
         HostValue::Map(entries) => {
             let proto = vm.realm.map_proto;
             let id = vm.alloc(Obj::new(Some(proto), Kind::Map(Box::default())));
             for (k, item) in entries {
-                let k = from_host(vm, k, label, &place.child(None), depth + 1)?;
-                let item = from_host(vm, item, label, &place.child(None), depth + 1)?;
+                let k = from_host(vm, k, label, child_place, depth + 1, max)?;
+                let item = from_host(vm, item, label, child_place, depth + 1, max)?;
                 let mk = vm.map_key(&k);
                 let entry_key = vm.map_entry_key(mk, k);
                 if let Kind::Map(m) = &mut vm.heap[id as usize].kind {
@@ -1888,7 +2217,7 @@ fn collection_from_host(
             let proto = vm.realm.set_proto;
             let id = vm.alloc(Obj::new(Some(proto), Kind::Set(Box::default())));
             for item in items {
-                let k = from_host(vm, item, label, &place.child(None), depth + 1)?;
+                let k = from_host(vm, item, label, child_place, depth + 1, max)?;
                 let mk = vm.map_key(&k);
                 let entry_key = vm.map_entry_key(mk, k);
                 if let Kind::Set(m) = &mut vm.heap[id as usize].kind {
@@ -1925,25 +2254,44 @@ fn error_proto(vm: &mut Vm, name: &str) -> Id {
     }
 }
 
-fn error_from_host(vm: &mut Vm, e: &HostError, label: &str, depth: usize) -> Result<Value, Value> {
-    let next = |key: &str| format!("{label}.{key}");
+#[inline(never)]
+fn error_from_host(
+    vm: &mut Vm,
+    e: &HostError,
+    label: &Label<'_>,
+    depth: usize,
+    max: usize,
+) -> Result<Value, Value> {
     let proto = error_proto(vm, e.name.as_str().unwrap_or_default());
     let err = vm.make_error(proto, &e.message.to_run_text());
     if let Value::Obj(id) = err {
         if let Some(cause) = &e.cause
-            && let Ok(c) = from_host(vm, cause, &next("cause"), &Place::default(), depth + 1)
+            && let Ok(c) = from_host(
+                vm,
+                cause,
+                &Label::Key(label, "cause"),
+                &Place::default(),
+                depth + 1,
+                max,
+            )
         {
             let key = vm.names.cause;
             vm.define_hidden(id, key, c);
         }
-        error_fields(vm, id, e, label, depth);
+        error_fields(vm, id, e, label, depth, max);
     }
     Ok(err)
 }
 
 /// Gives the error `id` the host error's own data, as fields.
-fn error_fields(vm: &mut Vm, id: crate::value::Id, e: &HostError, label: &str, depth: usize) {
-    let next = |key: &str| format!("{label}.{key}");
+fn error_fields(
+    vm: &mut Vm,
+    id: crate::value::Id,
+    e: &HostError,
+    label: &Label<'_>,
+    depth: usize,
+    max: usize,
+) {
     for (k, item) in &e.fields {
         if matches!(
             k.as_str(),
@@ -1957,9 +2305,15 @@ fn error_fields(vm: &mut Vm, id: crate::value::Id, e: &HostError, label: &str, d
         ) {
             continue;
         }
-        let shown = k.to_string_lossy();
-        if let Ok(val) = from_host(vm, item, &next(&shown), &Place::default(), depth + 1) {
-            let key = vm.atoms.intern(&k.to_run_text());
+        if let Ok(val) = from_host(
+            vm,
+            item,
+            &Label::Field(label, k),
+            &Place::default(),
+            depth + 1,
+            max,
+        ) {
+            let key = intern_host_key(&mut vm.atoms, k);
             vm.define(id, key, val);
         }
     }
@@ -1970,33 +2324,42 @@ fn error_fields(vm: &mut Vm, id: crate::value::Id, e: &HostError, label: &str, d
 fn leaf_from_host(
     vm: &mut Vm,
     v: &HostValue,
-    label: &str,
+    label: &Label<'_>,
     place: &Place,
     depth: usize,
+    max: usize,
 ) -> Result<Value, Value> {
     Ok(match v {
         HostValue::Undefined | HostValue::Interrupt => Value::Undef,
         HostValue::Null => Value::Null,
         HostValue::Bool(b) => Value::Bool(*b),
         HostValue::Number(n) => Value::Num(*n),
-        HostValue::String(s) => vm.string_val(s.to_run_text()),
+        HostValue::String(s) => vm.host_str_val(s),
         HostValue::Function(f) => {
+            let label = label.format();
             // A global host function with `snapshot` hooks saves what it returns; a function inside such a value
             // saves with the same hooks.
             let owner = match (&place.global, &f.snapshot) {
-                (Some(_), Some(_)) => Some(label.to_owned()),
+                (Some(_), Some(_)) => Some(label.clone()),
                 _ => place.within.clone(),
             };
-            wrap(vm, Callee::Fn(f.clone()), label, place, owner)
+            wrap(vm, Callee::Fn(f.clone()), &label, place, owner)
         }
-        HostValue::Durable(f) => wrap(vm, Callee::Durable(f.clone()), label, place, None),
+        HostValue::Durable(f) => {
+            let label = label.format();
+            wrap(vm, Callee::Durable(f.clone()), &label, place, None)
+        }
         HostValue::FunctionMarker => {
-            let msg = format!("{label} produced a function marker, which the program cannot hold.");
+            let msg = format!(
+                "{} produced a function marker, which the program cannot hold.",
+                label.format()
+            );
             return Err(vm.type_error(&msg));
         }
         HostValue::Namespace(ns) => match &place.global {
             Some(global) => {
-                let name = vm.atoms.intern(label);
+                let label = label.format();
+                let name = vm.atoms.intern(&label);
                 vm.host
                     .host_namespaces
                     .insert(name, (ns.clone(), global.clone()));
@@ -2006,7 +2369,10 @@ fn leaf_from_host(
                 })
             }
             None => {
-                let msg = format!("{label} produced a namespace, which the program cannot hold.");
+                let msg = format!(
+                    "{} produced a namespace, which the program cannot hold.",
+                    label.format()
+                );
                 return Err(vm.type_error(&msg));
             }
         },
@@ -2025,7 +2391,7 @@ fn leaf_from_host(
         HostValue::Url(href) => match url::Url::parse(href) {
             Ok(u) => crate::builtins::web::new_url(vm, u),
             Err(_) => {
-                let msg = format!("{label} produced an invalid URL '{href}'.");
+                let msg = format!("{} produced an invalid URL '{href}'.", label.format());
                 return Err(vm.type_error(&msg));
             }
         },
@@ -2043,8 +2409,10 @@ fn leaf_from_host(
         }
         HostValue::Bytes(data) => crate::builtins::bytes::new_bytes(vm, data.clone(), false),
         HostValue::Buffer(data) => crate::builtins::bytes::new_bytes(vm, data.clone(), true),
-        HostValue::TypedArray(t) => crate::builtins::typed::from_host(vm, t, label)?,
-        HostValue::Response(response) => response_from_host(vm, response, label, place, depth)?,
+        HostValue::TypedArray(t) => crate::builtins::typed::from_host(vm, t, &label.format())?,
+        HostValue::Response(response) => {
+            response_from_host(vm, response, &label.format(), place, depth, max)?
+        }
         HostValue::Array(_)
         | HostValue::Object(_)
         | HostValue::Map(_)
@@ -2062,6 +2430,7 @@ fn response_from_host(
     label: &str,
     place: &Place,
     depth: usize,
+    max: usize,
 ) -> Result<Value, Value> {
     let surface = crate::streaming::surface(response, &vm.host.epoch);
     let proto = vm.realm.object_proto;
@@ -2119,13 +2488,17 @@ fn response_from_host(
         ("ok", HostValue::Bool(response.ok())),
         ("headers", HostValue::Headers(response.headers.clone())),
     ];
+    let root_label = Label::Root(label);
+    let owned_place = place.global.is_some().then(|| place.child(None));
+    let child_place = owned_place.as_ref().unwrap_or(place);
     for (key, v) in fields {
         let v = from_host(
             vm,
             &v,
-            &format!("{label}.{key}"),
-            &place.child(None),
+            &Label::Key(&root_label, key),
+            child_place,
             depth + 1,
+            max,
         )?;
         let key = vm.atoms.intern(key);
         vm.define(result, key, v);
@@ -2175,7 +2548,14 @@ fn get_reader(
         let Some((reader, closed)) = attached else {
             return Err(vm.type_error("ReadableStream is locked."));
         };
-        let made = from_host(vm, &reader, &label, &place, 0)?;
+        let made = from_host(
+            vm,
+            &reader,
+            &Label::Root(&label),
+            &place,
+            0,
+            vm.value_depth(),
+        )?;
         if let Value::Obj(id) = made {
             let watch = wrap(
                 vm,
@@ -2254,7 +2634,7 @@ fn result_from_host(
         installed: false,
         within: owner.map(str::to_owned),
     };
-    let out = from_host(vm, &v, label, &place, 0);
+    let out = from_host(vm, &v, &Label::Root(label), &place, 0, vm.value_depth());
     // The buffers its typed arrays matched are done with.
     vm.lends.clear();
     let end = vm.host.functions.len();
