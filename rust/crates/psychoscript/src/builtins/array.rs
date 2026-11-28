@@ -1797,6 +1797,42 @@ pub(super) fn sort_with(
     Ok(Value::Undef)
 }
 
+/// Fast path for `Op::Return` when a plain comparator returns a number directly to a `SortWith` frame and the
+/// current merge has another pair ready: records the winner, advances the merge, and returns the next `(a, b)` pair
+/// without popping the comparator frame or entering `sort_step`. Returns `None` at merge boundaries, on conversion
+/// frames, or when the step budget is about to refill so the normal return path handles them unchanged.
+#[inline]
+pub(crate) fn sort_next_pair(vm: &mut Vm, sbase: usize, order: f64) -> Option<(Slot, Slot)> {
+    if vm.stack[sbase + SORT_CONV].f() != 0.0 {
+        return None;
+    }
+    let left = vm.stack[sbase + SORT_LEFT].f() as usize;
+    let right = vm.stack[sbase + SORT_RIGHT].f() as usize;
+    let middle = vm.stack[sbase + SORT_MIDDLE].f() as usize;
+    let high = vm.stack[sbase + SORT_HIGH].f() as usize;
+    let take_left = order <= 0.0 || order.is_nan();
+    let (next_left, next_right) = if take_left {
+        (left + 1, right)
+    } else {
+        (left, right + 1)
+    };
+    if next_left >= middle || next_right >= high {
+        return None;
+    }
+    let n = vm.stack[sbase + SORT_N].f() as usize;
+    let work = sbase + SORT_WORK;
+    let at = left + right - middle;
+    let item = if take_left {
+        vm.stack[sbase + SORT_LEFT] = Slot::index(next_left);
+        vm.stack[work + left]
+    } else {
+        vm.stack[sbase + SORT_RIGHT] = Slot::index(next_right);
+        vm.stack[work + right]
+    };
+    vm.stack[work + n + at] = item;
+    Some((vm.stack[work + next_left], vm.stack[work + next_right]))
+}
+
 /// The step of a sort frame: one comparison per call.
 pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     let (mut left, mut right) = (fr.index(vm, SORT_LEFT), fr.index(vm, SORT_RIGHT));

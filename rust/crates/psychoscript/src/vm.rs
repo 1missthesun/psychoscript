@@ -1638,28 +1638,36 @@ impl Vm {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         self.tick()?;
-        let Kind::Closure(c) = &self.heap[id as usize].kind else {
-            return Ok(());
+        let (is_arrow, arrow_this, np, nlocals, needs_extra, is_async, is_generator, is_program) = {
+            let Kind::Closure(c) = &self.heap[id as usize].kind else {
+                return Ok(());
+            };
+            (
+                c.proto.is_arrow,
+                c.this,
+                c.proto.nparams as usize,
+                c.proto.nlocals as usize,
+                c.proto.needs_extra,
+                c.proto.is_async,
+                c.proto.is_generator,
+                c.proto.is_program,
+            )
         };
-        let proto = c.proto.clone();
-        let upvals = c.upvals.clone();
-        if proto.is_arrow {
-            self.stack[fpos + 1] = Slot::pack(c.this);
+        if is_arrow {
+            self.stack[fpos + 1] = Slot::pack(arrow_this);
         }
         let base = fpos + 2;
-        let np = proto.nparams as usize;
         let mut extra: Box<[Value]> = Box::default();
         if argc > np {
-            if proto.needs_extra {
+            if needs_extra {
                 extra = self.stack.drain(base + np..).map(Slot::get).collect();
             } else {
                 self.stack.truncate(base + np);
             }
         }
-        self.stack
-            .resize(base + proto.nlocals as usize, Slot::UNDEF);
-        let kind = if proto.is_async && !proto.is_generator {
-            let promise = if proto.is_program {
+        self.stack.resize(base + nlocals, Slot::UNDEF);
+        let kind = if is_async && !is_generator {
+            let promise = if is_program {
                 None
             } else {
                 Some(self.new_promise())
@@ -1669,36 +1677,49 @@ impl Vm {
             FrameKind::Normal
         };
         let hbase = self.handlers.len() as u32;
-        // Reuse a retired frame and write its fields in place: building a fresh one on the stack and copying it in
-        // stalls on store forwarding.
+        // Reuse a retired frame and write its fields in place; skip Arc refcount traffic when the recycled frame
+        // already holds the same FuncProto or upvals slice.
         match self.spare_frames.pop() {
-            Some(spare) => {
+            Some(mut spare) => {
+                if let Kind::Closure(c) = &self.heap[id as usize].kind {
+                    if !Arc::ptr_eq(&spare.func, &c.proto) {
+                        spare.func = c.proto.clone();
+                    }
+                    if !Arc::ptr_eq(&spare.upvals, &c.upvals) {
+                        spare.upvals = c.upvals.clone();
+                    }
+                }
+                spare.pc = 0;
+                spare.base = base;
+                spare.hbase = hbase;
+                if !spare.extra.is_empty() || !extra.is_empty() {
+                    spare.extra = extra;
+                }
+                spare.argc = argc as u32;
+                spare.kind = kind;
+                spare.is_base = is_base;
+                spare.yield_pc = NO_YIELD;
                 self.push_frame(spare);
-                let f = self.frames.last_mut().expect("frame");
-                f.func = proto;
-                f.pc = 0;
-                f.base = base;
-                f.upvals = upvals;
-                f.hbase = hbase;
-                f.extra = extra;
-                f.argc = argc as u32;
-                f.kind = kind;
-                f.is_base = is_base;
-                f.yield_pc = NO_YIELD;
             }
-            None => self.push_frame(Box::new(Frame {
-                func: proto,
-                pc: 0,
-                base,
-                upvals,
-                hbase,
-                extra,
-                argc: argc as u32,
-                kind,
-                is_base,
-                yield_pc: NO_YIELD,
-                depth: 0,
-            })),
+            None => {
+                let Kind::Closure(c) = &self.heap[id as usize].kind else {
+                    return Ok(());
+                };
+                let (proto, upvals) = (c.proto.clone(), c.upvals.clone());
+                self.push_frame(Box::new(Frame {
+                    func: proto,
+                    pc: 0,
+                    base,
+                    upvals,
+                    hbase,
+                    extra,
+                    argc: argc as u32,
+                    kind,
+                    is_base,
+                    yield_pc: NO_YIELD,
+                    depth: 0,
+                }));
+            }
         }
         Ok(())
     }
@@ -1740,25 +1761,40 @@ impl Vm {
                     }
                     return Ok(true);
                 }
-                let mut args = self.arg_pool.pop().unwrap_or_default();
-                args.extend(self.stack.drain(fpos + 2..).map(Slot::get));
-                let this = self.pop();
-                self.stack.pop();
+                let this = self.stack[fpos + 1].get();
+                let mut small = [Value::Undef; 4];
+                let mut pooled = None;
+                let args: &[Value] = if argc <= 4 {
+                    for (dst, slot) in small[..argc].iter_mut().zip(&self.stack[fpos + 2..]) {
+                        *dst = slot.get();
+                    }
+                    self.stack.truncate(fpos);
+                    &small[..argc]
+                } else {
+                    let mut v = self.arg_pool.pop().unwrap_or_default();
+                    v.extend(self.stack.drain(fpos + 2..).map(Slot::get));
+                    self.stack.truncate(fpos);
+                    pooled.insert(v).as_slice()
+                };
                 self.host.meter.counted = true;
                 self.convert_ok = true;
                 self.reads.fault = None;
-                let r = f(self, this, &args, id);
+                let r = f(self, this, args, id);
                 let r = self.checked_native(r);
                 self.convert_ok = false;
                 if self.convert_req.is_some() {
-                    let c = self.convert_native(id, this, &args, true, false);
-                    args.clear();
-                    self.arg_pool.push(args);
+                    let c = self.convert_native(id, this, args, true, false);
+                    if let Some(mut v) = pooled {
+                        v.clear();
+                        self.arg_pool.push(v);
+                    }
                     c?;
                     return Ok(true);
                 }
-                args.clear();
-                self.arg_pool.push(args);
+                if let Some(mut v) = pooled {
+                    v.clear();
+                    self.arg_pool.push(v);
+                }
                 if self.entered {
                     // The frame says how its call ends when it finishes; nothing set before that counts.
                     self.entered = false;
@@ -3212,6 +3248,7 @@ impl Vm {
 
     /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge, leaving its frames for later.
     fn run_frames(&mut self, resumable: bool) -> Result<Exit, Value> {
+        let mut func = self.native_proto.clone();
         'outer: loop {
             if self.suspend_wanted {
                 self.gc_between(resumable);
@@ -3232,7 +3269,9 @@ impl Vm {
                     }
                 }
             }
-            let func = self.frames[fi].func.clone();
+            if !Arc::ptr_eq(&func, &self.frames[fi].func) {
+                func = self.frames[fi].func.clone();
+            }
             let code: &[Op] = &func.code;
             let base = self.frames[fi].base;
             let mut pc = self.frames[fi].pc;
@@ -3316,6 +3355,9 @@ impl Vm {
             }
             macro_rules! int_op {
                 ($code:expr) => {{
+                    if self.int_op_fast($code) {
+                        continue;
+                    }
                     let b = self.pop();
                     let a = self.pop();
                     let r = slow!($code, a, b, 0, 0);
@@ -3328,6 +3370,15 @@ impl Vm {
                     let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
                     if a.is_num() && b.is_num() {
                         let r = a.f() $op b.f();
+                        self.stack.pop();
+                        self.stack[n - 2] = Slot::pack(Value::Bool(r));
+                        continue;
+                    }
+                    if let (Value::Str(sa), Value::Str(sb)) = (a.get(), b.get())
+                        && self.atoms.bufs[sa as usize].ascii
+                        && self.atoms.bufs[sb as usize].ascii
+                    {
+                        let r = self.atoms.get(sa).as_bytes() $op self.atoms.get(sb).as_bytes();
                         self.stack.pop();
                         self.stack[n - 2] = Slot::pack(Value::Bool(r));
                         continue;
@@ -4312,6 +4363,17 @@ impl Vm {
                         self.stack.truncate(n - 2);
                         let r = if a.is_num() && b.is_num() {
                             compare(cmp, a.f(), b.f())
+                        } else if matches!(cmp, Arith::StrictEq | Arith::StrictNe) {
+                            self.strict_eq(&a.get(), &b.get()) == matches!(cmp, Arith::StrictEq)
+                        } else if let (Value::Str(sa), Value::Str(sb)) = (a.get(), b.get())
+                            && self.atoms.bufs[sa as usize].ascii
+                            && self.atoms.bufs[sb as usize].ascii
+                        {
+                            compare(
+                                cmp,
+                                self.atoms.get(sa).as_bytes(),
+                                self.atoms.get(sb).as_bytes(),
+                            )
                         } else {
                             let ac = crate::conversion::arith_code(cmp);
                             let r = slow!(code::JUMP_UNLESS, a.get(), b.get(), ac, t);
@@ -4451,7 +4513,41 @@ impl Vm {
                         }
                     }
                     Op::Return => {
-                        let v = self.pop();
+                        let r_slot = self.stack.pop().unwrap_or_default();
+                        if r_slot.is_num()
+                            && self.budget > 2
+                            && !self.suspend_wanted
+                            && fi > 0
+                            && matches!(self.frames[fi].kind, FrameKind::Normal)
+                            && !self.frames[fi].is_base
+                            && matches!(
+                                self.frames[fi - 1].kind,
+                                FrameKind::Native(crate::native::NativeOp::SortWith, _)
+                            )
+                            && self.frames[fi - 1].pc == crate::native::RETURNED
+                            && self.frames[fi].argc == 2
+                            && func.nparams >= 2
+                            && !func.needs_extra
+                            && let Some((a, b)) = crate::builtins::array::sort_next_pair(
+                                self,
+                                self.frames[fi - 1].base,
+                                r_slot.f(),
+                            )
+                        {
+                            // Matches `fuel::step(vm)` in `sort_step` plus `self.tick()` in `push_closure_frame`.
+                            self.budget -= 2;
+                            self.stack[base] = a;
+                            self.stack[base + 1] = b;
+                            let end = base + func.nlocals as usize;
+                            if func.nlocals > 2 {
+                                self.stack[base + 2..end].fill(Slot::UNDEF);
+                            }
+                            self.stack.truncate(end);
+                            self.handlers.truncate(self.frames[fi].hbase as usize);
+                            pc = 0;
+                            continue;
+                        }
+                        let v = r_slot.get();
                         let frame = self.frames.pop().expect("frame");
                         // A plain function's return, the common one, needs none of what follows.
                         if let FrameKind::Normal | FrameKind::Native(..) = frame.kind {
@@ -5001,7 +5097,7 @@ impl Vm {
 }
 
 #[inline(always)]
-fn compare(op: Arith, x: f64, y: f64) -> bool {
+fn compare<T: PartialOrd>(op: Arith, x: T, y: T) -> bool {
     match op {
         Arith::Lt => x < y,
         Arith::Le => x <= y,
