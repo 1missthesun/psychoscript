@@ -1674,6 +1674,35 @@ impl Vm {
         self.atoms.text(root).to_owned()
     }
 
+    /// `copy_props` for a plain ordinary `src` of up to 8 string-keyed data properties, none an index: its
+    /// enumerable ones, defined on `target` in order, without the entry vectors.
+    #[inline]
+    fn copy_plain_small(&mut self, target: Id, src: Id) -> bool {
+        const INLINE: usize = 8;
+        let s = &self.heap[src as usize];
+        if !matches!(s.kind, Kind::Ordinary) || s.props.items.len() > INLINE {
+            return false;
+        }
+        let mut buf = [(0u32, Value::Undef); INLINE];
+        let mut count = 0usize;
+        for p in &s.props.items {
+            if p.key <= SYM_LAST || p.flags & ACCESSOR != 0 || self.atoms.index(p.key).is_some() {
+                return false;
+            }
+            if p.flags & ENUMERABLE != 0 {
+                buf[count] = (p.key, p.value());
+                count += 1;
+            }
+        }
+        if count != 0 {
+            self.heap[target as usize].props.reserve_exact(count);
+        }
+        for &(k, v) in &buf[..count] {
+            self.define(target, k, v);
+        }
+        true
+    }
+
     #[inline(never)]
     pub fn copy_props(&mut self, target: Id, src: &Value, excluded: &[Atom]) -> Result<(), Value> {
         match src {
@@ -1686,6 +1715,9 @@ impl Vm {
                 }
                 if self.heap[*id as usize].flags & ACCESSORS != 0 {
                     self.copy_data_calling(target, *id, excluded, false)?;
+                    return Ok(());
+                }
+                if excluded.is_empty() && self.copy_plain_small(target, *id) {
                     return Ok(());
                 }
                 let mut entries = self.own_entries(*id);

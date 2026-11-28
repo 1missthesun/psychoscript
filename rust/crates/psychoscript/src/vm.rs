@@ -3586,6 +3586,25 @@ impl Vm {
                     }
 
                     Op::GetProp(a) => {
+                        let top = self.stack.last_mut().expect("stack");
+                        if let Some(id) = top.obj() {
+                            let obj = &self.heap[id as usize];
+                            if matches!(obj.kind, Kind::Ordinary) {
+                                if let Some(p) = obj.props.prop(a)
+                                    && p.flags & (ACCESSOR | PENDING_STACK) == 0
+                                    && p.slot() != Slot::UNINIT
+                                {
+                                    *top = p.slot();
+                                    continue;
+                                }
+                            } else if let Kind::Array(items) = &obj.kind
+                                && a == self.names.length
+                                && obj.flags & SPARSE == 0
+                            {
+                                *top = Slot::num(items.len() as f64);
+                                continue;
+                            }
+                        }
                         let o = self.pop();
                         match tri!(self.op_read(&o, a)) {
                             Read::Value(v) => self.push(v),
@@ -3678,13 +3697,7 @@ impl Vm {
                     Op::GetElem => {
                         let k = self.pop();
                         let o = self.pop();
-                        // A typed array's element, read in place without the general path's bookkeeping.
-                        if let (Value::Obj(id), Value::Num(n)) = (o, k)
-                            && let Kind::Bytes(b) = &self.heap[id as usize].kind
-                            && b.elem != crate::builtins::bytes::Elem::ArrayBuffer
-                            && n as usize as f64 == n
-                        {
-                            let v = b.num(self, n as usize).map_or(Value::Undef, Value::Num);
+                        if let Some(v) = self.get_elem_fast(o, k) {
                             self.push(v);
                             continue;
                         }
@@ -3731,6 +3744,19 @@ impl Vm {
                         self.push(v);
                     }
                     Op::GetMethod(a) => {
+                        let o_slot = self.stack.last().copied().unwrap_or_default();
+                        if let Some(id) = o_slot.obj() {
+                            let obj = &self.heap[id as usize];
+                            if matches!(obj.kind, Kind::Ordinary)
+                                && let Some(p) = obj.props.prop(a)
+                                && p.flags & (ACCESSOR | PENDING_STACK) == 0
+                                && p.slot() != Slot::UNINIT
+                            {
+                                *self.stack.last_mut().expect("stack") = p.slot();
+                                self.stack.push(o_slot);
+                                continue;
+                            }
+                        }
                         let o = self.pop();
                         match tri!(self.op_read(&o, a)) {
                             Read::Value(f) => {
@@ -4984,6 +5010,30 @@ fn compare(op: Arith, x: f64, y: f64) -> bool {
         Arith::StrictEq => x == y,
         Arith::StrictNe => x != y,
         _ => false,
+    }
+}
+
+impl Vm {
+    /// A dense array or typed array's element, read in place without the general path's bookkeeping.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn get_elem_fast(&self, o: Value, k: Value) -> Option<Value> {
+        let (Value::Obj(id), Value::Num(n)) = (o, k) else {
+            return None;
+        };
+        if n as usize as f64 != n {
+            return None;
+        }
+        match &self.heap[id as usize].kind {
+            Kind::Array(items) => items
+                .get(n as usize)
+                .copied()
+                .filter(|v| !matches!(v, Value::Uninit)),
+            Kind::Bytes(b) if b.elem != crate::builtins::bytes::Elem::ArrayBuffer => {
+                Some(b.num(self, n as usize).map_or(Value::Undef, Value::Num))
+            }
+            _ => None,
+        }
     }
 }
 

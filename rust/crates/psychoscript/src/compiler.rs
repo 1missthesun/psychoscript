@@ -3761,7 +3761,13 @@ impl<'a, 's> Compiler<'a, 's> {
             .iter()
             .filter(|p| matches!(p, ObjectPropertyKind::ObjectProperty(_)))
             .count();
-        self.emit(Op::NewObject(named as u32));
+        let spreads = o.properties.len() - named;
+        let cap = if spreads > 0 {
+            named + spreads * 2
+        } else {
+            named
+        };
+        self.emit(Op::NewObject(cap as u32));
         for p in &o.properties {
             match p {
                 ObjectPropertyKind::SpreadProperty(s) => {

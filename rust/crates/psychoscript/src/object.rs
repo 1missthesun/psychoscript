@@ -49,6 +49,11 @@ impl Prop {
     }
 
     #[inline(always)]
+    pub fn slot(&self) -> Slot {
+        self.value
+    }
+
+    #[inline(always)]
     pub fn set_value(&mut self, value: Value) {
         self.value = Slot::pack(value);
     }
