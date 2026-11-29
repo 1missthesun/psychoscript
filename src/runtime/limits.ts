@@ -1,4 +1,4 @@
-import { rangeError } from "./model.js"
+import { type AstNode, rangeError } from "./model.js"
 
 // The timeout only fires between interpreter steps, so a single built-in must not be able to materialize an
 // unbounded value. These bound what one call may build; programs cannot reach such sizes any other way.
@@ -12,13 +12,25 @@ export const MAX_PENDING_PROMISES = 10_000
 /** Deepest nesting a value may have when it crosses to or from the host. */
 export const MAX_VALUE_DEPTH = 32
 
-/** Most bits a BigInt may have. Past about a million bits, one multiplication, division or decimal conversion can take tens of milliseconds. */
-export const MAX_BIGINT_BITS = 1 << 20
-// Both bounds are made once: negating a million-bit BigInt on every check would copy it each time.
-const bigintBound = 1n << BigInt(MAX_BIGINT_BITS)
-const negativeBigintBound = -bigintBound
+/**
+ * Most bits a BigInt may have besides its sign: it lies in [-2^MAX_BIGINT_BITS, 2^MAX_BIGINT_BITS). Past about a
+ * million bits, one multiplication, division or decimal conversion can take tens of milliseconds. Firefox and Safari
+ * refuse BigInts past 2^20 bits, and Firefox sizes a sum, a negation and parsed hex with one spare 64-bit digit, so
+ * one digit under 2^20 is the most at which they can make and restore every BigInt in range.
+ */
+export const MAX_BIGINT_BITS = (1 << 20) - 64
+const maxBits = BigInt(MAX_BIGINT_BITS)
 
-export const fitsBigIntSize = (value: bigint): boolean => value < bigintBound && value > negativeBigintBound
+// Shifting right by the limit leaves 0 or -1 for a BigInt that fits, without building a 2^20-bit bound (which Firefox
+// and Safari refuse) or copying a negative value to compare its magnitude.
+export const fitsBigIntSize = (value: bigint): boolean => {
+  const high = value >> maxBits
+  return high === 0n || high === -1n
+}
+
+/** What to throw for an error from BigInt work: the program's RangeError for the one Firefox and Safari throw past 2^20 bits. */
+export const bigIntLimitError = (error: unknown, node?: AstNode): unknown =>
+  error instanceof RangeError ? rangeError("Maximum BigInt size exceeded", node) : error
 
 export const checkBigIntSize = (value: bigint): bigint => {
   if (!fitsBigIntSize(value)) throw rangeError("Maximum BigInt size exceeded")

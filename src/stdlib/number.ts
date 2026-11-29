@@ -1,7 +1,7 @@
 import { constructor, constants, type Method, methods } from "../runtime/native.js"
 import { coerceToInteger, coerceToNumber, type Value } from "../runtime/objects.js"
 import { rangeError, syntaxError, typeError } from "../runtime/model.js"
-import { checkBigIntSize, MAX_BIGINT_BITS } from "../runtime/limits.js"
+import { bigIntLimitError, checkBigIntSize, MAX_BIGINT_BITS } from "../runtime/limits.js"
 import { describeValue } from "../runtime/references.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 import { withPrimitives } from "../runtime/callback.js"
@@ -170,7 +170,11 @@ const stringToBigInt = (text: string): bigint => {
   if (trimmed.length > MAX_BIGINT_BITS + 2 || (/^[+-]?\d/.test(trimmed) && trimmed.length > maxDecimalDigits)) {
     throw rangeError("Maximum BigInt size exceeded")
   }
-  return checkBigIntSize(BigInt(trimmed))
+  try {
+    return checkBigIntSize(BigInt(trimmed))
+  } catch (error) {
+    throw bigIntLimitError(error)
+  }
 }
 
 // ToIndex: an integer from 0 to 2^53 - 1.

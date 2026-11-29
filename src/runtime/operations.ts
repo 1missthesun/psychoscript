@@ -1,7 +1,7 @@
 import type { Expression, MemberExpression, NewExpression, Super } from "acorn"
 import { type AstNode, invalidData, rangeError, typeError } from "./model.js"
 import { UnaryOp } from "../opcodes.js"
-import { checkBigIntSize, checkStringLength, MAX_BIGINT_BITS } from "./limits.js"
+import { bigIntLimitError, checkBigIntSize, checkStringLength, MAX_BIGINT_BITS } from "./limits.js"
 import { locate } from "./errors.js"
 import { type Builtins, primitivePrototype } from "./intrinsics.js"
 import {
@@ -145,7 +145,11 @@ export const applyBinaryOperator = (operator: string, lhs: Value, rhs: Value, no
     numericOperators.has(operator) &&
     !(operator === "+" && (typeof lhs === "string" || typeof rhs === "string"))
   )
-    return applyBigIntOperator(operator, lhs, rhs, node)
+    try {
+      return applyBigIntOperator(operator, lhs, rhs, node)
+    } catch (error) {
+      throw bigIntLimitError(error, node)
+    }
   switch (operator) {
     case "+": {
       const sum = (lhs as string) + (rhs as string)
@@ -202,7 +206,11 @@ const longTextAsNumeric = (text: string): number | bigint => {
   const digits = trimmed.slice(radix === "" ? (/^[+-]/.test(trimmed) ? 1 : 0) : 2).replace(/^0+/, "")
   const bitsPerDigit = radix === "" ? Math.log2(10) : { x: 4, o: 3, b: 1 }[radix[1]!.toLowerCase()]!
   if ((digits.length - 1) * bitsPerDigit >= MAX_BIGINT_BITS) return negative ? -Infinity : Infinity
-  return BigInt(`${negative ? "-" : ""}${radix}${digits || "0"}`)
+  try {
+    return BigInt(`${negative ? "-" : ""}${radix}${digits || "0"}`)
+  } catch (error) {
+    throw bigIntLimitError(error)
+  }
 }
 
 const numericOperators = new Set(["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>"])
@@ -268,13 +276,25 @@ export const toNumeric = (value: Value): number | bigint => (typeof value === "b
 export const applyUnaryOperator = (sub: number, value: Value): number | bigint => {
   const n = sub === UnaryOp.PLUS ? coerceToNumber(value) : toNumeric(value)
   // `~` and `-` of a BigInt at the limit can land one past it.
-  if (typeof n === "bigint") return checkBigIntSize(sub === UnaryOp.NEG ? -n : ~n)
+  if (typeof n === "bigint") {
+    try {
+      return checkBigIntSize(sub === UnaryOp.NEG ? -n : ~n)
+    } catch (error) {
+      throw bigIntLimitError(error)
+    }
+  }
   return sub === UnaryOp.NEG ? -n : sub === UnaryOp.PLUS ? n : ~n
 }
 
 /** `++` (flag 0) or `--` on a value already converted by ToNumeric. */
 export const increment = (flag: number, value: number | bigint): number | bigint => {
-  if (typeof value === "bigint") return checkBigIntSize(flag === 0 ? value + 1n : value - 1n)
+  if (typeof value === "bigint") {
+    try {
+      return checkBigIntSize(flag === 0 ? value + 1n : value - 1n)
+    } catch (error) {
+      throw bigIntLimitError(error)
+    }
+  }
   return flag === 0 ? value + 1 : value - 1
 }
 

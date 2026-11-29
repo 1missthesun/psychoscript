@@ -1,4 +1,4 @@
-import { parse, type Program } from "acorn"
+import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
 import { type Call, DurableFn, Interrupted } from "./contract.js"
 import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
@@ -9,6 +9,7 @@ import { Interpreter } from "./interpreter.js"
 import type { Value } from "./objects.js"
 import { type Diagnostic, formatLocation, sourceLocation } from "./model.js"
 import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
+import { fitsBigIntSize } from "./limits.js"
 import { Interruption } from "./signals.js"
 import { Source } from "./source.js"
 import { compileCodes, type Vm } from "../vm.js"
@@ -537,7 +538,7 @@ export const parseProgram = (
   code: string,
 ): { ok: true; program: Program; source: Source } | { ok: false; error: Diagnostic } => {
   try {
-    const program = parse(code, {
+    const program = BigIntLimitParser.parse(code, {
       ecmaVersion: "latest",
       sourceType: "script",
       allowReturnOutsideFunction: true,
@@ -566,6 +567,31 @@ export const parseProgram = (
   }
 }
 
+const BIGINT_TOO_LARGE = "Maximum BigInt size exceeded"
+
+// Acorn makes a BigInt literal's value with the engine's BigInt(), which V8 allows far past the limit and Firefox and
+// Safari refuse with their own RangeError. Either way a literal past the limit fails to parse, at its start.
+type Tokenizer = { pos: number; value: unknown; raise(pos: number, message: string): never }
+type ReadNumber = (this: Tokenizer, arg: number | boolean) => void
+const BigIntLimitParser = Parser.extend((Base) => {
+  const Limited = class extends Base {}
+  const tokenizer = Limited.prototype as unknown as Record<"readNumber" | "readRadixNumber", ReadNumber>
+  for (const name of ["readNumber", "readRadixNumber"] as const) {
+    const read = tokenizer[name]
+    tokenizer[name] = function (arg) {
+      const start = this.pos
+      try {
+        read.call(this, arg)
+      } catch (error) {
+        if (error instanceof RangeError) this.raise(start, BIGINT_TOO_LARGE)
+        throw error
+      }
+      if (typeof this.value === "bigint" && !fitsBigIntSize(this.value)) this.raise(start, BIGINT_TOO_LARGE)
+    }
+  }
+  return Limited
+})
+
 // Acorn appends ` (line:column)` to its messages; its lines are 1-based and its columns 0-based.
 type AcornError = { readonly message: string; readonly loc: { readonly line: number; readonly column: number } }
 
@@ -582,6 +608,7 @@ const isAcornError = (error: SyntaxError): error is SyntaxError & AcornError => 
 const parseDiagnostic = (error: AcornError): Diagnostic => {
   const location = { line: error.loc.line, column: error.loc.column + 1 }
   const reason = error.message.replace(/ \(\d+:\d+\)$/, "")
+  if (reason === BIGINT_TOO_LARGE) return { kind: "ParseError", message: `RangeError: ${reason}${formatLocation(location)}`, location }
   const feature = reason === "Unexpected character '@'"
     ? "Decorators are not supported."
     : /^Private field '#/.test(reason)
