@@ -53,6 +53,13 @@ export type Options<G extends Globals = Globals> = {
    * guess from `Error.stack`'s layout.
    */
   readonly engine?: Engine | undefined
+  /**
+   * Whether a run may start from the built-ins an earlier run of this runtime used, instead of making them again (most
+   * of a short run's cost). Only built-ins no program changed are handed on, and only by a run that returned with no
+   * host work left running; the next run sees nothing of the earlier one. `false` makes them for every run. Default
+   * `true`.
+   */
+  readonly reuse?: boolean | undefined
 }
 
 /** Options for `Runtime.program`. */
@@ -82,6 +89,7 @@ export const makeSetup = <R>(options: Options<Globals>): Setup<R> => {
       functions: options.translate?.functions ?? "error",
       promises: options.translate?.promises ?? "error",
     },
+    idle: options.reuse === false ? undefined : [],
   }
   if (options.engine !== undefined) {
     if (!engines.includes(options.engine)) throw new RangeError(`engine must be one of ${engines.join(", ")}.`)

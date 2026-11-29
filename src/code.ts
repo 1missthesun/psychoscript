@@ -124,10 +124,6 @@ export class Code {
     return index >= 0 ? this.sourceObj?.nodes[index] : undefined
   }
 
-  /** The same code over another parse of its source, so its sites resolve to that tree's nodes. */
-  withSource(sourceObj: Source): Code {
-    return new Code({ ...this, sourceObj })
-  }
 }
 
 // The fields of a `Code` that are packed words.

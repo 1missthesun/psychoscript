@@ -370,11 +370,12 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
       accepts array targets for index keys only; a primitive target is a `TypeError` rather than a boxed object.
 - [x] `Object.keys` over arrays and host namespaces.
 - [x] Object identity is preserved by in-psychoscript Object helpers.
-- [x] Every value has a real prototype chain built fresh for each run: `Object.prototype`, `Array.prototype`,
+- [x] Every value has a real prototype chain, as made, for each run: `Object.prototype`, `Array.prototype`,
       `String.prototype`, `Error.prototype` → `TypeError.prototype`, and so on hold the built-in methods as
       non-enumerable properties, and each constructor's `prototype` points at it (`[].constructor === Array`,
       `Object.getPrototypeOf([]) === Array.prototype`). Programs may read and even overwrite these prototypes; the
-      change is confined to that run. `__proto__` is an ordinary own data key, so `o.__proto__ = x` never changes the
+      change is confined to that run (a run only starts from an earlier run's built-ins when that run changed none of
+      them; see `reuse` in the README). `__proto__` is an ordinary own data key, so `o.__proto__ = x` never changes the
       chain, and `Object.groupBy` results have no prototype at all, as in JS.
 - [x] `Object.getPrototypeOf`: the prototype of an object, or the built-in prototype for a string, number, or boolean
       (`Object.getPrototypeOf("a") === String.prototype`), and `Symbol.prototype` for a symbol; `null` and

@@ -42,7 +42,10 @@ export type RunOptions = {
  */
 export const makeProgram = <R>(start: () => Running<R>) => {
   let claimed = false
-  const started = Promise.withResolvers<Running<R>>()
+  // The run while it runs; once it ended, only its outcome, so a kept handle holds nothing a later run uses.
+  let current: Running<R> | undefined
+  let ended: Promise<Outcome> | undefined
+  const started = Promise.withResolvers<void>()
   started.promise.catch(() => {})
   return {
     run: async (options?: RunOptions): Promise<Outcome> => {
@@ -53,12 +56,20 @@ export const makeProgram = <R>(start: () => Running<R>) => {
         started.reject(new SuspendError({ message: "The program didn't start.", running: [] }))
         throw running.error
       }
-      started.resolve(running.value)
-      return running.value.run(options)
+      current = running.value
+      started.resolve()
+      const outcome = current.run(options)
+      outcome.catch(() => {})
+      try {
+        return await outcome
+      } finally {
+        ended = outcome
+        current = undefined
+      }
     },
     suspend: (maxBytes?: number): Promise<Outcome> => {
       checkMaxBytes(maxBytes)
-      return started.promise.then((running) => running.suspend(maxBytes))
+      return started.promise.then(() => current?.suspend(maxBytes) ?? ended!)
     },
   }
 }
@@ -125,6 +136,11 @@ export type Setup<R> = {
   readonly modules?: Readonly<Record<string, string>> | undefined
   /** Globals made as program values (a test harness), made again the same way for a restored run. */
   readonly programGlobals?: Globals<R> | undefined
+  /**
+   * Runtimes whose built-ins no run changed, waiting for this runtime's next runs (see `Options.reuse`); absent when
+   * every run makes its own.
+   */
+  readonly idle?: Array<Interpreter<unknown>> | undefined
 }
 
 /** Turns a suspended outcome into a failure, for callers that only run programs to their end. */
@@ -162,10 +178,29 @@ export const compileProgram = (
   code: string,
 ): { readonly ok: true; readonly compiled: Compiled } | { readonly ok: false; readonly error: Diagnostic } => {
   if (code.trim().length === 0) return { ok: false, error: { kind: "ParseError", message: "Code cannot be empty." } }
+  const known = compiledTexts.get(code)
+  if (known !== undefined) {
+    compiledTexts.delete(code)
+    compiledTexts.set(code, known)
+    return { ok: true, compiled: known }
+  }
   const parsed = parseProgram(code)
   if (!parsed.ok) return parsed
-  return { ok: true, compiled: new Compiled(code, parsed.source, compileCodes(parsed.source)) }
+  const compiled = new Compiled(code, parsed.source, compileCodes(parsed.source))
+  // A RangeError (a program nested deeper than the host stack allowed this time) is never kept: another try may compile.
+  if (code.length <= MAX_COMPILED_TEXT && !(compiled.codes instanceof RangeError)) {
+    if (compiledTexts.size >= MAX_COMPILED_TEXTS) compiledTexts.delete(compiledTexts.keys().next().value!)
+    compiledTexts.set(code, compiled)
+  }
+  return { ok: true, compiled }
 }
+
+// Programs compiled recently, by text, most recent last: the one cache of program sources, used by runs and restores.
+// A `Compiled` is never changed, so runs of the same text share its parse and bytecode, as runs of one
+// `runtime.compile` result do.
+const compiledTexts = new Map<string, Compiled>()
+const MAX_COMPILED_TEXTS = 64
+const MAX_COMPILED_TEXT = 100_000
 
 /** A program ready to run on the VM: nothing runs until `run`. */
 export const startProgram = <R>(
@@ -178,7 +213,7 @@ export const startProgram = <R>(
     const compiled = typeof code === "string" ? compileProgram(code) : { ok: true as const, compiled: code }
     if (!compiled.ok) return { ok: false, error: compiled.error, metadata: null }
     const run: Run = { id: runId, metadata: null }
-    const runtime = instantiate(setup, run, bindings)
+    const runtime = acquire(setup, run, bindings)
     runtime.vm.hosts.runId = runId
     runtime.vm.start(compiled.compiled.source, compiled.compiled.codes)
     return [runtime, run] as const
@@ -220,41 +255,74 @@ export const resumeProgram = <R>(
   }
 }
 
-// Sources restored recently, by text: the AST is never changed, so runs restored from the same program share it.
-const restoredSources = new Map<string, Source>()
-
+// A saved source comes from the same cache as a program's, so runs restored from the same program share its parse.
 const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
   vm.restore(saved, {
     parse: (code) => {
-      const known = restoredSources.get(code)
-      if (known !== undefined) return known
-      const parsed = parseProgram(code)
-      if (!parsed.ok) throw new SnapshotError(`A saved source no longer parses: ${parsed.error.message}`)
-      if (restoredSources.size >= 16) restoredSources.delete(restoredSources.keys().next().value!)
-      restoredSources.set(code, parsed.source)
-      return parsed.source
+      const compiled = compileProgram(code)
+      if (!compiled.ok) throw new SnapshotError(`A saved source no longer parses: ${compiled.error.message}`)
+      return compiled.compiled.source
     },
     interruption: () => new Interruption(),
   })
 
 // A new runtime for a run: intrinsics, the host globals, the program's bindings, and its VM.
 const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
-  const ctx = new Interpreter<R>({
-    builtins: createBuiltins(),
-    logs: [],
-    modules: setup.modules,
-    globals: (ctx) => [
-      ...(setup.programGlobals?.(ctx) ?? []),
-      ...(setup.globals === undefined ? [] : hostGlobals(ctx, setup.globals(run), setup.translate, setup.adapt)),
-    ],
-    bindings:
-      bindings === undefined
-        ? undefined
-        : (ctx) => Object.entries(bindings).map(([name, value]) => [name, fromJson(ctx, value)] as const),
-  })
+  const ctx = new Interpreter<R>({ builtins: createBuiltins(), ...runOptions(setup, run, bindings) })
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   return ctx
 }
+
+// What binds a runtime to one run: the host globals made for it, its module names and its bindings.
+const runOptions = <R>(setup: Setup<R>, run: Run, bindings: Readonly<Record<string, Json>> | undefined) => ({
+  modules: setup.modules,
+  globals: (ctx: Interpreter<R>) => [
+    ...(setup.programGlobals?.(ctx) ?? []),
+    ...(setup.globals === undefined ? [] : hostGlobals(ctx, setup.globals(run), setup.translate, setup.adapt)),
+  ],
+  bindings:
+    bindings === undefined
+      ? undefined
+      : (ctx: Interpreter<R>) => Object.entries(bindings).map(([name, value]) => [name, fromJson(ctx, value)] as const),
+})
+
+/**
+ * A runtime for a new run: one an earlier run of this runtime left clean (see `release`), bound to this run, or a new
+ * one. Nothing of the earlier run is left in it: `reset` dropped its state, and its built-ins are as made.
+ */
+const acquire = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
+  const ctx = idleOf(setup)?.pop() as Interpreter<R> | undefined
+  if (ctx === undefined) return instantiate(setup, run, bindings)
+  ctx.attach(runOptions(setup, run, bindings))
+  if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
+  return ctx
+}
+
+// Idle runtimes a Runtime keeps; runs in flight past this many make their own and drop them after.
+const MAX_IDLE = 8
+
+/**
+ * Hands a run's runtime to the next run when its built-ins are as made, after dropping the run's own state. The caller
+ * checks that the run may hand it on at all (see `Running.execute`).
+ */
+const release = <R>(setup: Setup<R>, ctx: Interpreter<R>): void => {
+  const idle = idleOf(setup)
+  if (idle === undefined || idle.length >= MAX_IDLE || !ctx.clean) return
+  ctx.reset()
+  reuseRule.released?.(ctx as Interpreter<unknown>)
+  idle.push(ctx as Interpreter<unknown>)
+}
+
+/**
+ * The test suite's reuse mode: with `shared`, every runtime that reuses built-ins takes them from one list, so each
+ * test runs on built-ins earlier tests used; `released` sees each runtime handed on. Internal: only tests set them.
+ */
+export const reuseRule: {
+  shared: Array<Interpreter<unknown>> | undefined
+  released?: ((ctx: Interpreter<unknown>) => void) | undefined
+} = { shared: undefined }
+
+const idleOf = <R>(setup: Setup<R>) => (setup.idle === undefined ? undefined : (reuseRule.shared ?? setup.idle))
 
 /**
  * The round-trip test mode: at every host stop and every slice, which come every few loop back-edges and calls, a run's
@@ -278,6 +346,8 @@ export class Running<R> {
   private finished = false
   private suspended: Suspended | undefined
   private trips = 0
+  // Set once the body returned with no host call in flight: only then may the run hand its runtime on.
+  private settled = false
   // Checkpoints to let pass before the next round trip, so a large state is not saved at every one.
   private skip = 0
   private readonly started = Promise.withResolvers<void>()
@@ -356,12 +426,14 @@ export class Running<R> {
         if (outcome === SUSPENDED) return this.suspended!
         this.finished = true
         if (!outcome.ok) return failed(normalizeError(outcome.error))
+        const settled = driver.idle
         const result = (outcome.value as Json | undefined) ?? null
         const vm = this.ctx.vm
         returned = { value: result, warnings: () => vm.diagnostics() }
         // Host work the program left running is interrupted, not awaited.
         await driver.interrupt()
         const warnings = vm.diagnostics()
+        this.settled = settled
         return {
           ok: true,
           value: result,
@@ -424,7 +496,10 @@ export class Running<R> {
       return this.bound(failed(normalizeError(first.error)))
     }
     // Only a cancelled run gives CANCELLED, and that is the other branch.
-    return this.bound(first.outcome as Outcome)
+    const outcome = first.outcome as Outcome
+    // A run that failed, was stopped, suspended or restored, or left host work running keeps its runtime to itself.
+    if (outcome.ok === true && this.settled && !this.resuming && this.trips === 0) release(this.setup, this.ctx)
+    return this.bound(outcome)
   }
 
   private bound(result: Outcome): Outcome {

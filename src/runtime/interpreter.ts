@@ -19,31 +19,42 @@ export type NamespaceHandler = {
   readonly call: (path: ReadonlyArray<string>, args: Array<Value>, site: AstNode | undefined) => HostResult
 }
 
-/** One program execution: the VM that runs it, captured logs, and the global scope built once. */
+/**
+ * One program execution: the VM that runs it, captured logs, and the global scope built once.
+ *
+ * Its state is in two parts. The built-ins (`builtins`, the prelude, the protector and every intrinsic object) are made
+ * once; a run that leaves them as made (`clean`) hands them to the next run of the same Runtime (see `reset` and
+ * `attach`). Everything else belongs to one run and is made again for each: the VM, the logs, the global scope, the
+ * host globals and what the program loaded. A new field must take a side (see `test/reuse.test.ts`).
+ */
 export class Interpreter<R> {
   readonly builtins: Builtins
-  readonly logs: Array<string>
+  logs!: Array<string>
   /** Runs program code, and keeps the job queue, promises, and host calls the program waits on. */
-  readonly vm: Vm
+  vm!: Vm
   /** Names for this runtime's intrinsics, taken before any program code can change a built-in. */
-  readonly intrinsics: IntrinsicNames
+  intrinsics!: IntrinsicNames
   /** The built-ins written in psychoscript, and the scope they close over. */
   readonly prelude: Prelude
   /** How the program meets its host globals: calls, values crossing, and saving what they return; see `hostGlobals`. */
   hosts: HostBridge | undefined
   /** The host namespaces among the globals, by the global they are under. */
-  readonly hostNamespaces = new Map<string, NamespaceHandler>()
+  hostNamespaces!: Map<string, NamespaceHandler>
   /** The parsed sources this execution runs, by id, so a `NodeId` resolves to its node. */
-  readonly sources = new Map<string, Source>()
+  sources!: Map<string, Source>
   /** The global bindings: the intrinsics, the host's globals, and the program's bindings. */
-  readonly globalScope: Map<string, Binding>
-  private readonly modules = new Map<string, Value>()
-  private readonly moduleGlobals: Readonly<Record<string, string>>
-  private readonly namespaces = new Map<string, Obj>()
+  globalScope!: Map<string, Binding>
+  private modules!: Map<string, Value>
+  private moduleGlobals!: Readonly<Record<string, string>>
+  private namespaces!: Map<string, Obj>
   /** Whether arrays may still be iterated directly; see `Protector`. Saved with the run. */
   readonly protector = new Protector()
   /** What `console.count`, `group` and `time` remember between calls. Saved with the run. */
-  readonly consoleState: ConsoleState = { counts: new Map(), timers: new Map(), indent: "" }
+  consoleState!: ConsoleState
+  /** Every object made with the intrinsics, by id. */
+  private readonly made: ReadonlyArray<Obj>
+  /** The intrinsic globals, by name, as made. */
+  private readonly intrinsicGlobals: ReadonlyArray<readonly [string, Value]>
 
   constructor(options: {
     readonly builtins: Builtins
@@ -56,23 +67,73 @@ export class Interpreter<R> {
     readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
   }) {
     this.builtins = options.builtins
-    this.logs = options.logs ?? []
-    this.moduleGlobals = options.modules ?? {}
-    // Program code has no receiver: top-level `this` is undefined, as in a module.
-    this.globalScope = new Map<string, Binding>([["this", { value: undefined }]])
     // Everything made from here to the host globals is an intrinsic, with a static id (see `IntrinsicNames`).
     const [[intrinsics, prelude], made] = makingIntrinsics(Object.values(this.builtins), this.builtins.Function, () => {
       const intrinsics = globals(this)
       return [intrinsics, new Prelude(this as Interpreter<unknown>, intrinsics)] as const
     })
     this.prelude = prelude
+    this.made = made
+    this.intrinsicGlobals = intrinsics
     this.builtins.Array.guard = { key: IteratorSymbol, protector: this.protector }
     this.builtins.Iterator.guard = { key: "next", protector: this.protector }
+    this.reset()
+    this.attach(options)
+    nativeRule.sealed.add(this.builtins.Function)
+  }
+
+  /**
+   * Whether every built-in is still as made: no intrinsic changed (see `changed`) and the protector is intact. Only
+   * then may the next run use them.
+   */
+  get clean(): boolean {
+    if (!this.protector.intact) return false
+    const made = this.made
+    for (let i = 0; i < made.length; i++) if (made[i]!.intrinsic <= 0) return false
+    return true
+  }
+
+  /**
+   * Drops everything of the run it served and keeps only the built-ins: a new VM, logs, global scope, console state and
+   * module caches, and no host globals. Called on a clean runtime only, before `attach` binds it to another run.
+   */
+  reset(): void {
+    this.logs = []
+    this.hosts = undefined
+    this.hostNamespaces = new Map()
+    this.sources = new Map()
+    this.modules = new Map()
+    this.moduleGlobals = {}
+    this.namespaces = new Map()
+    this.consoleState = { counts: new Map(), timers: new Map(), indent: "" }
+    // Program code has no receiver: top-level `this` is undefined, as in a module.
+    this.globalScope = new Map<string, Binding>([["this", { value: undefined }]])
+    this.intrinsics = this.names([])
+    // The VM never runs host work itself, so it does not need the services that work runs with.
+    this.vm = new Vm(this as Interpreter<unknown>)
+  }
+
+  /** Binds the runtime, fresh or `reset`, to a run: its logs, module names, host globals and bindings. */
+  attach(options: {
+    readonly logs?: Array<string>
+    readonly modules?: Readonly<Record<string, string>> | undefined
+    readonly globals?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+    readonly bindings?: (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
+  }): void {
+    if (options.logs !== undefined) this.logs = options.logs
+    this.moduleGlobals = options.modules ?? {}
     const hosts = options.globals?.(this) ?? []
-    this.intrinsics = new IntrinsicNames(
-      made,
+    if (hosts.length > 0) this.intrinsics = this.names(hosts)
+    for (const [name, value] of [...this.intrinsicGlobals, ...(options.bindings?.(this) ?? []), ...hosts]) {
+      this.globalScope.set(name, { value })
+    }
+  }
+
+  private names(hosts: ReadonlyArray<readonly [string, Value]>): IntrinsicNames {
+    return new IntrinsicNames(
+      this.made,
       {
-        globals: intrinsics,
+        globals: this.intrinsicGlobals,
         builtins: this.builtins,
         internals: [
           ["Prelude", this.prelude.functions],
@@ -81,12 +142,6 @@ export class Interpreter<R> {
       },
       hosts,
     )
-    for (const [name, value] of [...intrinsics, ...(options.bindings?.(this) ?? []), ...hosts]) {
-      this.globalScope.set(name, { value })
-    }
-    nativeRule.sealed.add(this.builtins.Function)
-    // The VM never runs host work itself, so it does not need the services that work runs with.
-    this.vm = new Vm(this as Interpreter<unknown>)
   }
 
   /** A module, as `require` returns it and a default import binds it: a global, by its Node module name. */

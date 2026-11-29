@@ -155,8 +155,9 @@ const idx = (node: AstNode | undefined | null): number => (node ? (nodeId(node)?
 /** Bump when the compiler emits different bytecode for the same source; it is part of the snapshot build id. */
 export const COMPILER_VERSION = 6
 
-const compileCache = new Map<string, ReadonlyArray<Code>>()
-const MAX_CACHE_SIZE = 64
+// Each program source's bytecode, kept as long as the source is: compiling a source again (a restore checks its
+// bytecode) gives the same codes. Which sources are kept is `compileProgram`'s cache's choice, not this one's.
+const compiled = new WeakMap<Source, ReadonlyArray<Code>>()
 
 export type CompileOptions = {
   readonly internal?: boolean
@@ -171,9 +172,8 @@ export const compileSource = (source: Source, options?: CompileOptions): Readonl
   const internal = options?.internal ?? false
   const forceExtra = options?.forceExtra ?? false
   const cacheable = !internal && !forceExtra && !options?.noCache && source.id === "main"
-  const cached = cacheable ? compileCache.get(source.code) : undefined
-  // Sites resolve against this Source's nodes.
-  if (cached !== undefined) return cached.map((code) => code.withSource(source))
+  const cached = cacheable ? compiled.get(source) : undefined
+  if (cached !== undefined) return cached
 
   const analysis = analyzeScopes(source, internal)
   const preliminary = analysis.functions.map((fnInfo) =>
@@ -182,10 +182,7 @@ export const compileSource = (source: Source, options?: CompileOptions): Readonl
   const finalRef = { id: source.id, hash: hashOf(preliminary) }
   const codes = preliminary.map((code) => new Code({ ...code, source: finalRef }))
 
-  if (cacheable) {
-    if (compileCache.size >= MAX_CACHE_SIZE) compileCache.delete(compileCache.keys().next().value!)
-    compileCache.set(source.code, codes)
-  }
+  if (cacheable) compiled.set(source, codes)
   return codes
 }
 

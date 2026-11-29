@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A runtime hands its built-ins from one run to the next when the earlier run changed none of them, returned, and left
+  no host work running, so a short run no longer makes them again (about 0.1 ms of a 0.2 ms run). Everything else is
+  still made for each run. Runs of the same source text share its parse and bytecode. `Runtime.make({ reuse: false })`
+  makes the built-ins for every run.
 - `Runtime.make({ engine })`: `"jsc"`, `"v8"` or `"spidermonkey"`, a speed hint naming the JavaScript engine
   psychoscript runs on. It picks how the VM warms up; without it Bun is taken as JavaScriptCore, Node and Deno as V8,
   and anything else is guessed from `Error.stack`. On Bun, a process that has run many different programs no longer

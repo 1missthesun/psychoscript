@@ -131,6 +131,11 @@ export class Driver {
     return this.vm.calls().some((call) => call.work !== undefined || call.path === undefined || call.holdsFunctions)
   }
 
+  /** Whether no host call is in flight or waiting to start. */
+  get idle(): boolean {
+    return this.pending.size === 0 && this.vm.calls().length === 0
+  }
+
   /**
    * Stops the run to suspend it, once its state is saved: `run` returns `SUSPENDED` at its next step, and calls in
    * flight are detached, so ending them reports nothing.
