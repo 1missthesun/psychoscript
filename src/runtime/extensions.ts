@@ -594,7 +594,13 @@ export const hostGlobals = <R>(
         target,
       )
       // The restored function keeps its own properties; only what calling it does comes from the new one.
-      Object.assign(target, { tag: made.tag, call: made.call, construct: made.construct, callback: made.callback })
+      Object.assign(target, {
+        tag: made.tag,
+        call: made.call,
+        construct: made.construct,
+        callback: made.callback,
+        wantsSite: made.wantsSite,
+      })
       origins.set(target, origin)
       hosted.set(target, host)
     },

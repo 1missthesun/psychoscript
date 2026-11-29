@@ -71,6 +71,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "Frame",
       ctor: Frame,
       fields: ["fn", "code", "pc", "sp", "regs", "thisValue", "args", "mode", "target", "answer", "origin", "counted"],
+      skip: ["cells"],
       view: (frame: Frame) => [
         frame.fn,
         frame.code,

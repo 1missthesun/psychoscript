@@ -132,6 +132,12 @@ const programs: Record<string, string> = {
     read.name = "Late"
     for (let i = 0; i < 3; i++) await null
     return [unread.stack, read.stack]`,
+  "built-in functions the program changed": `
+    delete Object.prototype.valueOf.length
+    String.prototype.split.tag = "changed"
+    let n = 0
+    for (let i = 0; i < 5; i++) n += i
+    return [Object.hasOwn(Object.prototype.valueOf, "length"), "a,b".split(","), String.prototype.split.tag, n]`,
   "the program's result is copied out after a slice in the boundary walk": `
     const rows = []
     for (let i = 0; i < 5; i++) rows.push({ i, toJSON() { return { row: this.i } } })

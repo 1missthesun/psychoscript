@@ -217,7 +217,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
   { name: "ErrorObj", ctor: ErrorObj, fields: ["failure"], obj: true, constants: { tag: "Error" } },
   { name: "Arguments", ctor: Arguments, fields: [], obj: true, constants: { tag: "Arguments" } },
   // Only named natives are saved (by name); an unnamed one is a host function, saved as `LostNative`.
-  { name: "Native", ctor: Native, fields: [], skip: ["length", "call", "construct", "callback"], obj: true },
+  { name: "Native", ctor: Native, fields: [], skip: ["length", "call", "construct", "callback", "wantsSite"], obj: true },
   {
     name: "BoundFn",
     ctor: BoundFn,
@@ -361,6 +361,8 @@ const hostFunction: ClassSpec = {
   name: "LostNative",
   ctor: Native,
   fields: ["length"],
+  // What calling it does comes from the restored runtime: a function that throws, or the host's function again.
+  skip: ["call", "construct", "callback", "wantsSite"],
   obj: true,
   constants: callable,
 }
@@ -521,11 +523,11 @@ class Encoder {
       const origin = this.env.hosts?.origin(object)
       if (origin !== undefined) {
         const root = this.hostValue(origin.owner, origin.root)
-        const fields = this.fields(object, hostFunction, hostFunction.fields)
+        const fields = this.fields(object, hostFunction)
         return { t: "HostFunction", e: origin.owner, h: root, k: [...origin.path], l: origin.label, ...fields }
       }
       this.env.lost.push(`the function ${functionName(object)}`)
-      return { t: "LostNative", ...this.fields(object, hostFunction, hostFunction.fields) }
+      return { t: "LostNative", ...this.fields(object, hostFunction) }
     }
     const proto = Object.getPrototypeOf(object)
     if (proto === Object.prototype || proto === null) {
@@ -582,19 +584,17 @@ class Encoder {
 
   // A class instance's saved fields, positional, with its `Obj` header when it is one. Fields the spec does not know
   // are a codec gap: they would be silently dropped.
-  private fields(object: object, spec: ClassSpec, only?: ReadonlyArray<string>): { [field: string]: Json } {
+  private fields(object: object, spec: ClassSpec): { [field: string]: Json } {
     const record = object as { [field: string]: unknown }
-    const fields = only ?? spec.fields
-    if (only === undefined && spec.view === undefined) {
-      for (const key of Object.keys(object)) {
-        if (fields.includes(key) || spec.skip?.includes(key) || (spec.constants !== undefined && key in spec.constants))
-          continue
-        if (spec.obj && (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard")) continue
-        throw new SnapshotError(`Codec gap: ${spec.name}.${key} is not saved.`)
-      }
+    const fields = spec.fields
+    for (const key of Object.keys(object)) {
+      if (fields.includes(key) || spec.skip?.includes(key) || (spec.constants !== undefined && key in spec.constants))
+        continue
+      if (spec.obj && (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard")) continue
+      throw new SnapshotError(`Codec gap: ${spec.name}.${key} is not saved.`)
     }
     const values =
-      only === undefined && spec.view !== undefined
+      spec.view !== undefined
         ? spec.view(object as never).map((item) => this.value(item))
         : fields.map((field) => (Object.hasOwn(object, field) ? this.value(record[field]) : ["-"]))
     if (!(object instanceof Obj)) return { f: values }
@@ -869,7 +869,13 @@ class Decoder {
         return changed(target as unknown as Obj)
       case "LostNative": {
         this.fillClass(target, record, hostFunction, false)
-        const native = target as unknown as { tag: string; call: unknown; construct: unknown; callback: boolean }
+        const native = target as unknown as {
+          tag: string
+          call: unknown
+          construct: unknown
+          callback: boolean
+          wantsSite: boolean
+        }
         const name = functionName(target as unknown as Obj)
         native.tag = "Function"
         native.call = (_: unknown, __: unknown, site: AstNode | undefined) => {
@@ -877,6 +883,7 @@ class Decoder {
         }
         native.construct = undefined
         native.callback = true
+        native.wantsSite = true
         return
       }
       case "HostFunction":
