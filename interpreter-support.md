@@ -154,6 +154,11 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
 - [x] Expression and block function bodies.
 - [x] User callbacks for the supported Array, Map, Set, URLSearchParams, sort, string-replacement, `Array.from`, and
       `Array.fromAsync` mapper APIs, with one shared acceptance rule everywhere including promise reactions.
+- [x] `map`, `filter`, `forEach`, `reduce`, `reduceRight`, `some`, `every`, the `find` methods, `flatMap`, `sort` with a
+      comparator, `Array.from` of an array with a mapper, and Map and Set `forEach` step through their elements in the
+      interpreter itself rather than in bytecode. Each callback still runs as an ordinary call, metered and stoppable
+      like any other, so a run can time out, wait for the host, or be suspended and resumed in the middle of one of
+      them; a resumed loop's saved position is checked, and a malformed one rejects with a `SnapshotError`.
 - [x] `Boolean`, `Number`, `String`, `parseInt`, `parseFloat`, `isFinite`, `isNaN`, and URI helpers as callbacks.
 - [x] Built-in method references as callbacks, such as `values.map(Math.abs)`, `records.map(JSON.stringify)`,
       `items.forEach(console.log)`, and `Promise.resolve(-1).then(Math.abs)`. Extra callback arguments a built-in

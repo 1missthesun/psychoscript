@@ -420,7 +420,7 @@ export class Running<R> {
       return this.bound(late)
     }
     if ("error" in first) {
-      if (first.error instanceof Interrupted) throw first.error
+      if (first.error instanceof Interrupted || first.error instanceof SnapshotError) throw first.error
       return this.bound(failed(normalizeError(first.error)))
     }
     // Only a cancelled run gives CANCELLED, and that is the other branch.

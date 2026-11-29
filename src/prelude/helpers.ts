@@ -125,6 +125,8 @@ export const helpers = (ctx: Interpreter<unknown>): Array<readonly [string, Valu
         return value
       },
     ],
+    /** Whether `value` is an array whose values for...of reads without its iterator protocol (`Arr.iterator`). */
+    $ArrayValues: [1, ([value]) => value instanceof Arr && value.iterator(builtins) !== undefined],
     /** An array-like's length, as ToLength gives it, capped like arrays. */
     $Length: [
       1,
@@ -188,19 +190,6 @@ export const helpers = (ctx: Interpreter<unknown>): Array<readonly [string, Valu
           ...(values as Arr).items,
           ...Array<Value>(undefs as number).fill(undefined),
         ]),
-    ],
-    /** Ends one merge of `sortWith`: the runs' remaining values after the merged ones, then all of them back in `work`. */
-    $MergeRest: [
-      8,
-      ([work, merged, count, left, middle, right, high, low]) => {
-        const items = (work as Arr).items
-        const out = (merged as Arr).items
-        out.length = count as number
-        for (let at = left as number; at < (middle as number); at++) out.push(items[at])
-        for (let at = right as number; at < (high as number); at++) out.push(items[at])
-        for (let at = 0; at < out.length; at++) items[(low as number) + at] = out[at]
-        return undefined
-      },
     ],
     $SortState: [1, ([primitives]) => sortState(builtins, primitives as Arr)],
     $SortStep: [1, ([state]) => sortStep(state as Arr)],

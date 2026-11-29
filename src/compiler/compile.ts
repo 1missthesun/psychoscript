@@ -49,6 +49,7 @@ import {
   CheckBaseKind,
   CodeFlags,
   CondKind,
+  Each,
   type ErrorSite,
   ImportKind,
   IterContext,
@@ -1515,6 +1516,18 @@ const compileFunctionBody = (
     ) {
       for (const arg of [args[1]!, args[0]!, ...args.slice(2)]) compileExpression(arg as Expression)
       builder.emit(Op.CALL, args.length - 2, 0, idx(node), -(args.length - 1))
+      return
+    }
+    // `$Each("map", ...window)` in internal code: a native loop that calls program code (`Op.EACH`).
+    if (internal && node.callee.type === "Identifier" && node.callee.name === "$Each") {
+      const window = args.slice(1) as Array<Expression>
+      for (const arg of window) compileExpression(arg)
+      const depth = builder.depth
+      const loop = builder.newLabel(depth)
+      builder.mark(loop)
+      builder.emit(Op.EACH, Each[(args[0] as Literal).value as keyof typeof Each], window.length, idx(node), 0)
+      builder.emitJump(Op.LOOP, 0, loop, idx(node), 0, null)
+      builder.setDepth(depth - window.length + 1)
       return
     }
     const shortLabel = chainShortCircuit ?? (node.optional ? builder.newLabel(builder.depth + 1) : undefined)

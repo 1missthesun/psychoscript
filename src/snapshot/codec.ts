@@ -289,7 +289,22 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     obj: true,
     constants: { tag: "AsyncFromSyncIterator" },
   },
-  { name: "Position", ctor: Position, fields: ["index", "done", "source", "kind", "arrays"] },
+  {
+    name: "Position",
+    ctor: Position,
+    fields: ["index", "done", "source", "kind", "arrays"],
+    // A cursor steps by its index natively (for...of, Map and Set forEach), so it must be one it could have reached.
+    reset: (position: { index: unknown; done: unknown; kind: unknown; arrays: unknown }) => {
+      if (
+        typeof position.done !== "boolean" ||
+        !Number.isSafeInteger(position.index) ||
+        (position.index as number) < 0 ||
+        (position.kind !== "keys" && position.kind !== "values" && position.kind !== "entries") ||
+        !(position.arrays instanceof Obj)
+      )
+        invalid("an iteration cursor is malformed.")
+    },
+  },
   {
     name: "OrderedTable",
     ctor: OrderedTable,
