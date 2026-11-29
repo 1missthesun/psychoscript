@@ -583,6 +583,21 @@ pub(crate) fn from_like_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Ste
 }
 
 fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if args.len() == 1
+        && let Value::Obj(id) = this
+        && vm.heap[id as usize].flags == 0
+        && matches!(vm.heap[id as usize].kind, Kind::Array(_))
+    {
+        charge_growth(vm, 1);
+        vm.reject_circular(id, &args[0], "Array.push result")?;
+        if let Kind::Array(items) = &mut vm.heap[id as usize].kind {
+            if items.len() >= MAX_ARRAY_LEN {
+                return Err(vm.range_error("Invalid array length."));
+            }
+            items.push(args[0]);
+            return Ok(Value::Num(items.len() as f64));
+        }
+    }
     let id = arr_id(vm, &this, callee)?;
     check_mutable(vm, id, Some(args.len() as i64))?;
     charge_growth(vm, args.len() as i64);

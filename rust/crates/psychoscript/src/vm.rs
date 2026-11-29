@@ -608,6 +608,16 @@ impl Vm {
         self.alloc(Obj::new(Some(proto), Kind::Ordinary))
     }
 
+    #[inline(never)]
+    pub fn new_object_with_capacity(&mut self, n: usize) -> Id {
+        let proto = self.realm.object_proto;
+        let mut o = Obj::new(Some(proto), Kind::Ordinary);
+        if n != 0 {
+            o.props = Props::with_capacity(n);
+        }
+        self.alloc(o)
+    }
+
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
     pub fn new_array(&mut self, items: Vec<Value>) -> Value {
@@ -3961,10 +3971,7 @@ impl Vm {
                         }
                     }
                     Op::NewObject(n) => {
-                        let id = self.new_object();
-                        if n != 0 {
-                            self.heap[id as usize].props.reserve_exact(n as usize);
-                        }
+                        let id = self.new_object_with_capacity(n as usize);
                         self.push(Value::Obj(id));
                     }
                     Op::NewArray(n) => {
