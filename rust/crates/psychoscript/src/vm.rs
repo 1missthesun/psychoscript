@@ -578,11 +578,27 @@ impl Vm {
         }
     }
 
-    /// Makes the next step check the clock, where a fatal error ends the run.
+    /// Makes the run's next step a safe point (`budget_out`), where the heap is measured when that is due, and asks
+    /// the dispatch loop for one (`gc_between`): code with no call or back-edge in it takes no step. Unlike
+    /// `stop_soon` it leaves the fuel as it is, so the clock is checked when it would have been.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn heap_soon(&mut self) {
+        if self.budget > 1 {
+            self.settle_budget();
+            self.budget = 1;
+            self.host.meter.start = 1;
+        }
+        self.gc_point_soon();
+    }
+
+    /// Makes the next step check the clock, where a fatal error ends the run, and asks the dispatch loop for a safe
+    /// point, which ends it too (`gc_between`).
     pub(crate) fn stop_soon(&mut self) {
         self.settle_budget();
         self.host.meter.fuel = 1;
         self.rebudget();
+        self.gc_point_soon();
     }
 
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
@@ -595,9 +611,7 @@ impl Vm {
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
     pub fn new_array(&mut self, items: Vec<Value>) -> Value {
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += crate::heap::ELEMENT_BYTES * items.len() as u64;
-        }
+        self.charge_heap(crate::heap::ELEMENT_BYTES * items.len() as u64);
         let proto = self.realm.array_proto;
         Value::Obj(self.alloc(Obj::new(Some(proto), Kind::Array(items))))
     }
@@ -644,9 +658,7 @@ impl Vm {
         if self.atoms.bufs.len() >= MAX_STRINGS {
             self.out_of_memory();
         }
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += 2 * s.len() as u64;
-        }
+        self.charge_heap(2 * s.len() as u64);
         Value::Str(self.atoms.alloc(s))
     }
 
@@ -655,9 +667,7 @@ impl Vm {
         if self.atoms.bufs.len() >= MAX_STRINGS {
             self.out_of_memory();
         }
-        if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += 2 * s.len() as u64;
-        }
+        self.charge_heap(2 * s.len() as u64);
         Value::Str(self.atoms.alloc_str(s))
     }
 
@@ -1685,7 +1695,8 @@ impl Vm {
         self.push_closure_frame(id, fpos, argc, false)
     }
 
-    /// The `Call` instruction: returns whether a frame was pushed.
+    /// The `Call` instruction: returns whether the loop is to go on from its top, with the frame that was pushed or,
+    /// after a built-in that returned, because a safe point is wanted (`gc_between`).
     #[inline(never)]
     pub(crate) fn call_op(&mut self, argc: usize) -> Result<bool, Value> {
         let fpos = self.stack.len() - argc - 2;
@@ -1694,7 +1705,7 @@ impl Vm {
             self.stack.truncate(fpos);
             return Err(self.not_a_function());
         };
-        match &self.heap[id as usize].kind {
+        let pushed = match &self.heap[id as usize].kind {
             Kind::Closure(_) => {
                 self.push_closure_frame(id, fpos, argc, false)?;
                 Ok(true)
@@ -1793,7 +1804,9 @@ impl Vm {
                 self.stack.truncate(fpos);
                 Err(self.not_a_function())
             }
-        }
+        };
+        // After a built-in that returned, what it made is on the stack: the safe point is the loop's, at its top.
+        Ok(pushed? || self.suspend_wanted)
     }
 
     /// How the running call or `new` instruction names its callee, as the reference does: `o.f`, or "The called
@@ -1850,8 +1863,15 @@ impl Vm {
         self.at_site(e, crate::bytecode::Site::Object)
     }
 
+    /// The `New` instruction: returns what `call_op` does, a built-in that returned being one here too.
     #[inline(never)]
     pub(crate) fn construct_op(&mut self, argc: usize) -> Result<bool, Value> {
+        Ok(self.construct_callee(argc)? || self.suspend_wanted)
+    }
+
+    /// Whether a frame was pushed.
+    #[inline(always)]
+    fn construct_callee(&mut self, argc: usize) -> Result<bool, Value> {
         let fpos = self.stack.len() - argc - 2;
         let callee = self.stack[fpos].get();
         if let Value::Obj(id) = callee
@@ -3130,9 +3150,58 @@ impl Vm {
         r.map(|_| ())
     }
 
+    /// A safe point between frames, and after an instruction that may have allocated without bound, for the heap
+    /// meter and the collector: after a call, a return, a throw a handler took or a built-in that returned, before
+    /// each step of a native frame, and after a spread, a concatenation or a key list. Every live value is on the
+    /// stack or in a frame there, as at a back-edge (a native frame's state is its slots). A built-in's callbacks, a
+    /// recursion without a loop and a run of statements would otherwise reach no safe point, and hold all they make.
+    /// - The heap is measured if an allocation made that due (`heap_soon`).
+    /// - A fatal error ends the run here: over its heap cap, as at a back-edge. It ends as it does when a built-in
+    ///   fails, by a native frame whose step does (`SUB_ENDED`), so the dispatch loop needs no way out of its own.
+    /// - The collector takes the step it asked for, in the outermost run only: a nested one has callers holding
+    ///   values in Rust. A collection this measurement asks for waits for the next safe point: what the instruction
+    ///   made is still on the stack here, and often garbage by then.
+    ///
+    /// A suspend waits for a back-edge. Out of line, so the dispatch loop tests one flag.
+    #[cold]
+    #[inline(never)]
+    fn gc_between(&mut self, resumable: bool) {
+        let asked = self.gc_pending();
+        if self.heap_meter.is_some() && self.replay_meter.is_none() {
+            let spent = self.host.meter.start - self.budget;
+            self.settle_budget();
+            self.heap_point(spent.max(0) as u64);
+            self.rebudget();
+        }
+        if self.fatal.is_some() {
+            // At the deepest a frame may be pushed, the next call ends the run instead.
+            if self.frames.len() < 3 * MAX_DEPTH {
+                let _ = self.enter_native_with(
+                    crate::native::NativeOp::Callbacks,
+                    crate::builtins::object::SUB_ENDED,
+                    Value::Undef,
+                    Value::Undef,
+                    &[],
+                );
+                self.entered = false;
+            }
+            return;
+        }
+        match resumable {
+            true if asked || !self.gc_pending() => {
+                self.gc_point();
+            }
+            true => {}
+            false => self.gc_measured(),
+        }
+    }
+
     /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge, leaving its frames for later.
     fn run_frames(&mut self, resumable: bool) -> Result<Exit, Value> {
         'outer: loop {
+            if self.suspend_wanted {
+                self.gc_between(resumable);
+            }
             let fi = self.frames.len() - 1;
             if let FrameKind::Native(op, sub) = self.frames[fi].kind {
                 // A native frame runs its step function, not code: where it is to continue is its `pc`.
@@ -3204,6 +3273,16 @@ impl Vm {
                         Err(e) => throw!(e),
                     }
                 }};
+            }
+            // After an instruction that may have allocated without bound (a spread, a concatenation, a key list):
+            // the safe point the heap meter or the collector asked for is at the loop's top (`gc_between`).
+            macro_rules! safe_point {
+                () => {
+                    if self.suspend_wanted {
+                        self.frames[fi].pc = pc;
+                        continue 'outer;
+                    }
+                };
             }
             macro_rules! num_op {
                 ($code:expr, $f:expr) => {{
@@ -3475,6 +3554,7 @@ impl Vm {
                             }
                         }
                         items.extend(f.extra.iter().cloned());
+                        self.charge_elements(items.len());
                         let proto = self.realm.object_proto;
                         let len = Value::Num(items.len() as f64);
                         let id = self.alloc(Obj::new(Some(proto), Kind::Arguments(items)));
@@ -3844,6 +3924,7 @@ impl Vm {
                         {
                             arr.extend(items);
                         }
+                        safe_point!();
                     }
                     Op::ObjectSpread => {
                         self.frames[fi].pc = pc;
@@ -3855,6 +3936,7 @@ impl Vm {
                                 continue 'outer;
                             }
                         }
+                        safe_point!();
                     }
                     Op::ObjRest(n) => {
                         let keys: Vec<Value> = self
@@ -3875,6 +3957,7 @@ impl Vm {
                             continue 'outer;
                         }
                         self.push(Value::Obj(id));
+                        safe_point!();
                     }
                     Op::ToKey => {
                         let k = self.top();
@@ -3924,6 +4007,7 @@ impl Vm {
                             _ => tri!(self.add(a, b)),
                         };
                         self.push(r);
+                        safe_point!();
                     }
                     Op::Sub => num_op!(code::SUB, |x, y| x - y),
                     Op::Mul => num_op!(code::MUL, |x, y| x * y),
@@ -4113,6 +4197,7 @@ impl Vm {
                             throw!(self.range_error("Invalid string length"));
                         };
                         self.push(v);
+                        safe_point!();
                     }
                     Op::Template(i) => {
                         let t = self.template_object(i as usize);
@@ -4139,7 +4224,9 @@ impl Vm {
                                 if let Value::Str(id) = r {
                                     self.atoms.bufs[id as usize].builder = true;
                                 }
-                                r
+                                self.stack[slot] = Slot::pack(r);
+                                safe_point!();
+                                continue;
                             }
                         };
                         self.stack[slot] = Slot::pack(r);
@@ -4760,6 +4847,7 @@ impl Vm {
                         self.stack[base + slot as usize] = Slot::UNDEF;
                         let a = self.new_array(items);
                         self.push(a);
+                        safe_point!();
                     }
                     Op::IterClose(slot) | Op::IterCloseQuiet(slot) => {
                         self.frames[fi].pc = pc;
@@ -4782,6 +4870,8 @@ impl Vm {
                         let v = self.pop();
                         tri!(self.for_in_source(&v));
                         let keys = tri!(self.for_in_list(&v));
+                        // The list is not in the size model, but it is held: its bytes count as allocated.
+                        self.charge_elements(keys.len());
                         let proto = self.realm.iter_proto;
                         let id = self.alloc(Obj::new(
                             Some(proto),
@@ -4791,6 +4881,7 @@ impl Vm {
                             },
                         ));
                         self.stack[base + slot as usize] = Slot::pack(Value::Obj(id));
+                        safe_point!();
                     }
                 }
             }

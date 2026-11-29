@@ -124,6 +124,16 @@ reference, never from hand:
 There is no Rust CI job: run the commands above, and the generators with no diff, before pushing. The cases marked
 `@platform "linux"` depend on the system libm and are recorded only on Linux.
 
+The collector has two stress modes, for a change to the VM, the collector or a built-in that keeps values
+(`bench/GC.md`). Neither is part of a default run:
+
+```sh
+PSYCHOSCRIPT_GC_STRESS=1 cargo test --locked --workspace              # a cycle all the time, in tiny steps: barriers
+PSYCHOSCRIPT_GC_STRESS=1 PSYCHOSCRIPT_ROUNDTRIP=1 cargo test --locked -p psychoscript-bench --test conformance
+PSYCHOSCRIPT_GC_STRESS=whole bash test262/run.sh                      # a whole collection at every safe point: roots
+PSYCHOSCRIPT_GC_STRESS=whole:61 cargo test --release --locked --workspace   # at every 61st, where every one is too slow
+```
+
 Known differences:
 
 - A saved state resumes only in the implementation and build that saved it: the snapshot formats differ.
@@ -158,8 +168,15 @@ Known differences:
   run yields to its executor there instead, and a thread can't wait: a synchronous run waiting on host work that
   isn't ready, or a sync host function's `Returned::Block` work, ends in an `ExecutionFailure` saying so.
 - **Memory:** an incremental, non-moving mark-sweep collector (`collector.rs`) frees what a run can no longer reach,
-  at safe points only (`bench/GC.md`). `Limits::max_heap_bytes` caps what a run can reach, in the size model of
-  `heap.rs`.
+  at safe points only (`bench/GC.md`): a loop's back-edge, between frames (so between the calls a built-in makes
+  of its callback too), after an instruction that may have allocated without bound, and between jobs.
+  `Limits::max_heap_bytes` caps the most a run can reach at one time, in the size model of `heap.rs`: garbage
+  never counts, since a measurement walks what the run can reach, and a value counts with the one made to replace
+  it while both exist. The collector paces itself by slots, and a large array, string or byte array is one slot: so
+  under a heap cap an allocation that makes a measurement due has the heap measured at the safe point after its
+  instruction, where a run over its cap ends, and a measurement that finds half the cap allocated since the
+  collector's last cycle has it collect, whole, there. What a run holds then stays within about twice its cap while
+  it makes large garbage. Without a cap nothing counts bytes.
 - **Time:** `Limits::timeout_ms` counts wall-clock time by default. With `Limits::clock: Clock::ThreadCpu` it counts
   the CPU time of the threads while they run the program (`cpu.rs`), so a loaded machine never times out a program
   that is only waiting for a core. Host work isn't counted. Synchronous host calls are left out by their wall-clock

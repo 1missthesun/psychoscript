@@ -2150,6 +2150,8 @@ pub(crate) const SUB_STRINGIFY: u16 = 5;
 pub(crate) const SUB_CROSS: u16 = 6;
 /// A synchronous host call waiting for promises in its arguments (`cross::wait_step`).
 pub(crate) const SUB_HOST_WAIT: u16 = 7;
+/// A run a fatal error ends at a safe point of the dispatch loop (`Vm::gc_between`): the step fails.
+pub(crate) const SUB_ENDED: u16 = 11;
 
 /// The steps of this family's native frames (`native::NativeOp::Callbacks`), by sub-op; see `native.rs`.
 pub(crate) fn family_step(
@@ -2171,6 +2173,7 @@ pub(crate) fn family_step(
         crate::accessors::SUB_GETTER_METHOD => crate::accessors::getter_method_step(vm, fr, input),
         crate::accessors::SUB_SETTER => crate::accessors::setter_step(vm, fr, input),
         crate::accessors::SUB_COPY => crate::accessors::copy_step(vm, fr, input),
+        SUB_ENDED => Err(Value::Undef),
         _ => Ok(crate::native::Step::Done(Value::Undef)),
     }
 }

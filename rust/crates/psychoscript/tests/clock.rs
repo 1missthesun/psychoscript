@@ -470,10 +470,12 @@ fn a_run_starved_by_a_cpu_hog_is_not_timed_out() {
             })
             .collect();
         thread::sleep(Duration::from_millis(20));
-        // The wall clock runs out on this thread's share of the CPU; its CPU time doesn't.
+        // The wall clock runs out on this thread's share of the CPU; its CPU time doesn't. A run reads its clock
+        // every 20,000 steps, and where a step is slow (the collector's stress mode, on a busy machine) 80 ms are
+        // fewer than that: so the run that is to time out is three readings long at least.
         let wall = Runtime::make()
             .limits(limits(400, Clock::Wall))
-            .execute(&code);
+            .execute(&program(n.max(60_000)));
         let start = Instant::now();
         let cpu_run = Runtime::make()
             .limits(limits(400, Clock::ThreadCpu))

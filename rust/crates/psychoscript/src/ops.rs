@@ -1523,7 +1523,10 @@ impl Vm {
                 )
                 .map(|_| ());
         }
-        self.copy_props(target, v, excluded)
+        let before = self.heap[target as usize].props.len();
+        let copied = self.copy_props(target, v, excluded);
+        self.charge_props(target, before);
+        copied
     }
 
     /// A `for...in` source: a namespace lists its names, and null and undefined iterate nothing.

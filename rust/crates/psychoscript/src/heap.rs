@@ -15,7 +15,8 @@
 //! Measuring walks the reachable heap (`reach.rs`), so it is paced by allocation: the run counts roughly what it
 //! allocated since the last measurement (objects and strings made, what concatenations copy, array contents, elements
 //! and properties added at once, and `FUEL_BYTES` per unit of the reference's fuel for the rest), and measures again at
-//! its next safe point once that could have taken it past the limit, and always as its body returns (its bindings
+//! its next safe point once that could have taken it past the limit (the allocation that makes it so asks for one,
+//! which is after its instruction at the latest: `Vm::heap_soon`), and always as its body returns (its bindings
 //! still live) and when the run ends. Over the limit, the run stops with `MemoryLimitExceeded`. When the
 //! measurements between the first and the last fall differs from the reference's; what each one finds is the same.
 
@@ -48,6 +49,11 @@ pub(crate) struct HeapMeter {
     /// Objects and strings in the arenas as of the last look, whose growth is charged.
     objects: usize,
     strings: usize,
+    /// The debt at which a measurement is due (`due`), kept for the charges to compare with.
+    due_at: u64,
+    /// Roughly what the run allocated since the collector last finished a cycle. A measurement counts what the run
+    /// can reach, not what it holds: this much may be garbage the collector has yet to free.
+    uncollected: u64,
 }
 
 impl HeapMeter {
@@ -56,6 +62,11 @@ impl HeapMeter {
             None => true,
             Some(live) => self.debt >= self.limit.saturating_sub(live).max(self.limit / 16),
         }
+    }
+
+    /// The collector finished a cycle.
+    pub(crate) fn collected(&mut self) {
+        self.uncollected = 0;
     }
 }
 
@@ -70,6 +81,8 @@ impl Vm {
                 live: if restored { None } else { Some(0) },
                 objects: self.heap.len(),
                 strings: self.atoms.bufs.len(),
+                due_at: if restored { 0 } else { limit },
+                uncollected: 0,
             })
         });
     }
@@ -91,7 +104,23 @@ impl Vm {
     #[inline]
     pub(crate) fn charge_heap(&mut self, bytes: u64) {
         if let Some(m) = self.heap_meter.as_deref_mut() {
-            m.debt += bytes;
+            m.debt = m.debt.saturating_add(bytes);
+            if m.debt >= m.due_at {
+                self.heap_soon();
+            }
+        }
+    }
+
+    /// Ahead of a charge of `bytes` (a string's text, an array's elements, a byte array's storage): when it makes a
+    /// measurement due, the run's next step is the safe point for it. A program that allocates much in few steps (a
+    /// large array or string each time round a loop) would otherwise run on to the point its fuel brings, up to
+    /// 10,000 steps and as many allocations away.
+    #[inline]
+    pub(crate) fn heap_ahead(&mut self, bytes: u64) {
+        if let Some(m) = self.heap_meter.as_deref()
+            && m.debt.saturating_add(bytes) >= m.due_at
+        {
+            self.heap_soon();
         }
     }
 
@@ -150,15 +179,23 @@ impl Vm {
         }
     }
 
-    /// Measures the heap; over the limit, the run stops at its next check, which no handler sees.
+    /// Measures the heap; over the limit, the run stops at its next check, which no handler sees. Under it, once the
+    /// run has allocated half the limit since the collector last finished a cycle, it collects, whole, at its next
+    /// safe point (`Vm::gc_whole_soon`): the collector paces itself by slots, and a few large arrays or strings are
+    /// too few slots for it to start, however many bytes they are.
     fn heap_measure(&mut self) {
         let bytes = measure(self);
         let Some(m) = self.heap_meter.as_deref_mut() else {
             return;
         };
+        m.uncollected += m.debt;
         m.live = Some(bytes);
         m.debt = 0;
+        m.due_at = m.limit.saturating_sub(bytes).max(m.limit / 16);
         if bytes <= m.limit || self.fatal.is_some() {
+            if m.uncollected >= m.limit / 2 && self.fatal.is_none() {
+                self.gc_whole_soon();
+            }
             return;
         }
         let message = format!("Execution exceeded its memory limit of {} bytes.", m.limit);

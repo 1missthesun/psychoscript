@@ -1245,6 +1245,7 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
                 Kind::Map(m) | Kind::Set(m) => m.iter().copied().collect(),
                 _ => Vec::new(),
             };
+            vm.charge_heap(entries.len() as u64 * crate::heap::ENTRY_BYTES);
             for (k, val) in entries {
                 let k = clone_value(vm, &k, memo)?;
                 let val = clone_value(vm, &val, memo)?;
@@ -1314,6 +1315,8 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
             Ok(copy)
         }
         Plan::Object => {
+            // The copy's properties, which the arenas' growth doesn't count.
+            vm.charge_heap(vm.heap[id as usize].props.len() as u64 * crate::heap::PROPERTY_BYTES);
             let copy = vm.new_object();
             remember(vm, memo, copy);
             for (k, val) in vm.own_entries(id) {

@@ -156,6 +156,7 @@ pub fn storage_mut(vm: &mut Vm, store: Id) -> &mut [u8] {
 
 /// A new storage object holding `data`.
 pub fn new_storage(vm: &mut Vm, data: Vec<u8>) -> Id {
+    vm.heap_ahead(data.len() as u64);
     if let Some(m) = vm.heap_meter.as_deref_mut() {
         m.debt += data.len() as u64;
     }

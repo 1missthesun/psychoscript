@@ -78,6 +78,8 @@ fn run_here(code: &str, timeout_ms: u64) -> Run {
     vm.setup();
     harness(&mut vm);
     vm.load(program);
+    // As a run starts (`run::start`): what is made so far is the fresh runtime's, which the collector keeps.
+    vm.snapshot_base = crate::snapshot::Base::of(&vm);
     let proto = vm.protos[0].clone();
     let fp = vm.realm.function_proto;
     let main = Value::Obj(vm.alloc(Obj::new(
@@ -90,7 +92,11 @@ fn run_here(code: &str, timeout_ms: u64) -> Run {
             fields: Value::Undef,
         })),
     )));
-    match vm.call(&main, Value::Undef, &[]) {
+    // The body runs as a program's does (`run::call_main`), so it reaches the collector's safe points.
+    vm.resumable_run = true;
+    let called = vm.call(&main, Value::Undef, &[]);
+    vm.resumable_run = false;
+    match called {
         Ok(_) => {
             let _ = vm.drive();
         }

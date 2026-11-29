@@ -2995,10 +2995,17 @@ impl<'a, 's> Compiler<'a, 's> {
         self.stmt(&f.body)?;
         self.emit(Op::Jump(top));
         let breaks = self.pop_loop_continues(top);
-        self.patch(exit);
-        for b in breaks {
-            self.patch(b);
+        // A `break` leaves the key list in the loop's slot, where nothing reads it again: it would be held, and by
+        // no measure of the heap (it is not in the size model), until the function returns. So a `break` clears
+        // the slot, as the loop's own end does.
+        if !breaks.is_empty() {
+            for b in breaks {
+                self.patch(b);
+            }
+            self.emit(Op::Undef);
+            self.emit(Op::SetLocal(slot));
         }
+        self.patch(exit);
         Ok(())
     }
 

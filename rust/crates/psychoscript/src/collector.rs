@@ -5,6 +5,10 @@
 //! where every live value is in the VM's structures. Steps are paid for by allocation: a run that allocates nothing
 //! does no collector work, and a run that never reaches the first threshold never collects at all.
 //!
+//! - Slots are not bytes: a large array, string or byte array is one slot, so a run can hold gigabytes of garbage in
+//!   too few slots for a cycle to start. Under a heap cap the heap meter counts the bytes allocated since the last
+//!   cycle ended, and asks for a whole collection at the next safe point once they reach half the cap
+//!   (`Vm::gc_whole_soon`, from `heap.rs`).
 //! - Allocation stays a compare and a push. Each arena compares its length with a limit, which is the room left
 //!   before the next cycle; at the limit, or whenever a free list holds slots or a cycle runs, the limit is 0 and the
 //!   cold path (`gc_alloc` and friends) reuses slots, colours them and counts the debt that schedules steps.
@@ -72,10 +76,10 @@ const MAX_WORK: usize = 64 * 1024;
 const FREE_WORK: usize = 16;
 /// The short strings' buffer is retired at a cycle's start once it holds this many bytes.
 const ARENA_RETIRE: usize = 64 * 1024;
-/// Slots of one object traced at a time; a few in the stress mode, so objects are often traced in part.
+/// Slots of one object traced at a time; a few in the stress mode of steps, so objects are often traced in part.
 const CHUNK: usize = 4096;
 const STRESS_CHUNK: usize = 3;
-/// The least work units per step in the stress mode, where steps are as small as the debt allows, so cycles
+/// The least work units per step in a stress mode, where steps are as small as the debt allows, so cycles
 /// interleave with the program as much as possible.
 const STRESS_WORK: usize = 64;
 
@@ -87,11 +91,52 @@ pub(crate) enum Phase {
     Sweep,
 }
 
-/// Whether the stress mode is on: a cycle runs all the time, in tiny steps at every safe point the run reaches while
-/// it allocates. Internal; tests turn it on with `PSYCHOSCRIPT_GC_STRESS=1` to find missing roots and barriers.
+/// The stress modes. Internal; tests turn one on with `PSYCHOSCRIPT_GC_STRESS` to find missing roots and barriers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stress {
+    Off,
+    /// `1`: a cycle runs all the time, in tiny steps at every safe point the run reaches while it allocates, so a
+    /// cycle is spread over as much of the program as can be. A short program seldom finishes one.
+    Steps,
+    /// `whole`: a whole collection at every safe point the run reaches once it has allocated, so what a safe point
+    /// fails to root is freed there and then. `whole:N` collects at every Nth, for programs that reach millions.
+    Whole(u32),
+}
+
+fn stress_mode() -> Stress {
+    static MODE: std::sync::OnceLock<Stress> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let v = std::env::var("PSYCHOSCRIPT_GC_STRESS").unwrap_or_default();
+        match v.strip_prefix("whole") {
+            _ if v == "1" => Stress::Steps,
+            Some("") => Stress::Whole(1),
+            Some(every) => match every.strip_prefix(':').and_then(|n| n.parse().ok()) {
+                Some(n) if n > 0 => Stress::Whole(n),
+                _ => Stress::Off,
+            },
+            None => Stress::Off,
+        }
+    })
+}
+
+/// Whether a stress mode is on: a cycle is due all the time.
 fn stress() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1"))
+    stress_mode() != Stress::Off
+}
+
+/// In the `whole` stress mode, whether this safe point is one that collects: every one, or every Nth a thread
+/// reaches.
+fn stress_whole() -> bool {
+    thread_local! {
+        static POINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    match stress_mode() {
+        Stress::Whole(every) => POINTS.with(|p| {
+            p.set((p.get() + 1) % every);
+            p.get() == 0
+        }),
+        _ => false,
+    }
 }
 
 /// Objects to a chunk of the heap: 4,096 of them are 256 KiB.
@@ -349,6 +394,8 @@ pub struct Gc {
     debt: usize,
     /// A step is due at the next safe point.
     requested: bool,
+    /// The step that is due is a whole collection (`Vm::gc_whole_soon`).
+    whole: bool,
     /// The collector set `suspend_wanted` to reach a safe point; nobody else wants the run to stop.
     owns_suspend: bool,
     obj_sweep: (usize, usize),
@@ -368,6 +415,7 @@ impl Gc {
             live: 0,
             debt: 0,
             requested: false,
+            whole: false,
             owns_suspend: false,
             obj_sweep: (0, 0),
             cell_sweep: (0, 0),
@@ -736,7 +784,11 @@ impl Marker<'_> {
                 crate::reach::head(o, &mut |r| self.mark(r));
             }
             let len = crate::reach::bulk_len(o);
-            let to = from + if stress() { STRESS_CHUNK } else { CHUNK };
+            let to = from
+                + match stress_mode() {
+                    Stress::Steps => STRESS_CHUNK,
+                    _ => CHUNK,
+                };
             self.work += to.min(len).saturating_sub(from);
             crate::reach::bulk(o, from, to, &mut |r| self.mark(r));
             if to < len {
@@ -874,9 +926,24 @@ impl Vm {
 
     fn gc_request(&mut self) {
         self.gc.requested = true;
+        self.gc_point_soon();
+    }
+
+    /// Asks the run for its next safe point, without a step to take there: the heap is to be measured (`heap_soon`),
+    /// or a fatal error ends the run (`stop_soon`).
+    pub(crate) fn gc_point_soon(&mut self) {
         if !self.suspend_wanted {
             self.suspend_wanted = true;
             self.gc.owns_suspend = true;
+        }
+    }
+
+    /// A safe point of a run the collector can't work in (a nested one, whose callers hold values in Rust): a stop
+    /// asked for only to have the heap measured there is no longer wanted.
+    pub(crate) fn gc_measured(&mut self) {
+        if self.gc.owns_suspend && !self.gc.requested {
+            self.gc.owns_suspend = false;
+            self.suspend_wanted = false;
         }
     }
 
@@ -897,7 +964,14 @@ impl Vm {
             || self.json_walk != 0;
         if self.gc.requested && !busy {
             self.gc.requested = false;
-            self.gc_step();
+            if std::mem::take(&mut self.gc.whole) || stress_whole() {
+                self.gc_whole();
+            } else if let Stress::Whole(_) = stress_mode() {
+                // Not this safe point's turn: the collection stays due for the next.
+                self.gc.requested = true;
+            } else {
+                self.gc_step();
+            }
         }
         if !self.gc.owns_suspend {
             return false;
@@ -938,6 +1012,29 @@ impl Vm {
         if self.gc.owns_suspend {
             self.gc.owns_suspend = false;
             self.suspend_wanted = false;
+        }
+    }
+
+    /// Asks for a whole collection at the run's next safe point: the heap meter found that the run allocated much
+    /// since the last cycle ended (`Vm::heap_measure`), in bytes, which the slots the collector paces itself by
+    /// don't show.
+    pub(crate) fn gc_whole_soon(&mut self) {
+        self.gc.whole = true;
+        self.gc_request();
+    }
+
+    /// Collects all that is garbage now. A cycle under way keeps what was made since it began, so it is finished
+    /// first and another runs from start to end.
+    fn gc_whole(&mut self) {
+        let cycles = if self.gc.phase == Phase::Idle { 1 } else { 2 };
+        for _ in 0..cycles {
+            loop {
+                self.gc.debt = MAX_WORK;
+                self.gc_step();
+                if self.gc.phase == Phase::Idle {
+                    break;
+                }
+            }
         }
     }
 
@@ -1093,6 +1190,9 @@ impl Vm {
         }
         self.atoms.end_cycle();
         self.gc.phase = Phase::Idle;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.collected();
+        }
         self.gc.trigger = if stress() {
             0
         } else {

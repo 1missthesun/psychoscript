@@ -12,11 +12,19 @@ and gc-arena.
 - **What it frees:** objects, closure cells, strings and atoms. A freed slot goes on a free list for the next
   allocation. Ids never move.
 - **When it starts:** a run that never reaches its first threshold (64k slots in use) does no collection work at all.
-  After a cycle, the next one starts at the live count plus max(live, 64k).
+  After a cycle, the next one starts at the live count plus max(live, 64k). Slots are not bytes: a large array,
+  string or byte array is one. Under `max_heap_bytes` a whole cycle also runs once the heap meter finds half the cap
+  allocated since the last one ended.
 - **Pacing:** work is paid by allocation debt, in steps of bounded size. A run that doesn't allocate does nothing, so
   an idle run costs nothing. There are no threads and no timers.
 - **Where it runs:** only at safe points, where every live value is in the VM's own structures:
   - loop back-edges of the outermost run;
+  - between its frames: a call, a return, a throw a handler took, and each step of a built-in that calls the
+    program back (`forEach`, `map`, a `sort` comparator, a `JSON.parse` reviver), whose state is its native
+    frame's slots;
+  - after an instruction that may have allocated without bound, when the collector or the heap meter asked for a
+    safe point: a built-in that returned, a spread, a rest pattern, a concatenation, a `for in`'s key list. So a
+    run of statements with no loop, call or return between them reaches one too;
   - job boundaries;
   - the stop for the host.
 
@@ -43,7 +51,16 @@ and gc-arena.
   - A freed slot saves as an empty placeholder, which the resumed run frees in its first cycle.
   - A freed atom saves as `null`.
   - Map and Set entries save with their logical positions.
-- **Stress mode:** `PSYCHOSCRIPT_GC_STRESS=1` collects at every safe point, in tiny steps.
+- **Stress modes**, for tests (`PSYCHOSCRIPT_GC_STRESS`):
+  - `1` runs a cycle all the time, in tiny steps at every safe point. A cycle is spread over as much of the program
+    as can be, which is what finds a missing barrier. A short program seldom finishes one, so it finds few missing
+    roots: with one root hidden on purpose (what a native frame is about to receive), 1 of test262's 19,802 files
+    fails that passed.
+  - `whole` collects whole at every safe point, so what a safe point fails to root is freed there: with the same
+    root hidden, 1,730 files fail. It is slow where a program reaches millions of safe points; `whole:N` collects at
+    every Nth (the conformance cases take `whole:61`). test262's slowest files, loops over 65,536 code points,
+    take half of the 5 s a file has under it (2.2 to 2.8 s, where they take 0.2 to 0.4 s): on a busy machine they
+    end in `TimeoutExceeded`, which is no missing root.
 
 Still unbounded:
 - A single macOS `free()` during a sweep step can take about 1 ms; see the large live set below.
@@ -74,7 +91,10 @@ Still unbounded:
 - **Correctness:** these all pass:
   - `cargo test --workspace`, plain and with `PSYCHOSCRIPT_GC_STRESS=1`;
   - the conformance cases in round-trip mode, alone and together with stress;
-  - test262;
+  - test262, plain, with `PSYCHOSCRIPT_GC_STRESS=1` and with `whole` (its harness starts a file as a run starts, so
+    a file's body reaches the safe points);
+  - `cargo test --release --workspace` (18 minutes on 4 cores) and the conformance cases, plain and round-trip,
+    with `whole:61`;
   - `gc_bench` under stress, whose results and rendered output equal a normal run's.
 
 ## Results
