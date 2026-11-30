@@ -65,13 +65,17 @@ export type Program<R = never, E = never> = {
 /** The Effect environment the host functions among `G` need, at any depth. */
 export type Services<G> = ServicesOf<G, []>
 
+type EffectServices<A> = 0 extends 1 & A ? never : A extends Effect.Effect<infer _A, infer _E, infer R> ? R : never
+
 type ServicesOf<T, Depth extends ReadonlyArray<unknown>> = Depth["length"] extends 8
   ? never
   : T extends Fn<infer R> | DurableFn<infer R> | Namespace<infer R>
     ? R
-    : T extends object
-      ? ServicesOf<T[keyof T], [...Depth, unknown]>
-      : never
+    : T extends (...args: never) => infer Out
+      ? EffectServices<Out> | ServicesOf<T[keyof T], [...Depth, unknown]>
+      : T extends object
+        ? ServicesOf<T[keyof T], [...Depth, unknown]>
+        : never
 
 /**
  * Creates a runtime whose programs reach the host globals `options.globals` makes for each run. Throws a `RangeError`

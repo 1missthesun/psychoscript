@@ -732,6 +732,8 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
 `globals` (plain objects of them nest). Nothing is exposed unless a host provides it.
 
 - [x] Each host function is callable, run with `this` undefined, and constructible only when marked `constructible`.
+      Host functions may carry own properties (`properties` on `Host.fn` and `Host.durableFn`, or own enumerable
+      properties on plain host functions) so one global or returned handle can be both callable and expose members.
 - [x] `Host.namespace` is a lazy tree: `keys(path)` answers `Object.keys` and `for...in`, and `resolve(path)` gives
       the function a call reaches or a failure the call throws.
 - [x] A call's `type`: `sync` blocks the program until the function (or the Promise it returns) completes; `async`

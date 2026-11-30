@@ -139,8 +139,10 @@ functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies
   - `"sync-thenable"`: like `sync`, but an object result can also be awaited.
 
   `constructible: true` allows `new`; `takesFunctions: true` lets it receive functions it returned earlier;
-  `snapshot: { encode, decode }` keeps functions inside its results across a resume.
-- **`Host.durableFn({ start, wait, cancel })`**: work that keeps running across a suspend. `start` returns JSON kept in
+  `snapshot: { encode, decode }` keeps functions inside its results across a resume; `properties` attaches own members
+  (methods, nested objects, constants) so one global or returned function can be both callable and have properties
+  (plain functions' own enumerable properties cross the same way).
+- **`Host.durableFn({ start, wait, cancel, properties })`**: work that keeps running across a suspend. `start` returns JSON kept in
   the snapshot; `wait(data)` gets the result (again after a resume); `cancel(data)` runs if the run ends without it.
 - **`Host.namespace({ keys, resolve })`**: a lazy object for large catalogs. `resolve(path)` returns the function for
   `ns.a.b(...)`, or `Host.missing(message, suggestions)`.
