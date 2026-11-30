@@ -13,7 +13,9 @@ use gpu_support::*;
 use psychoscript_mobile::{
     GpuCanvasState, GpuErrorKind, LiveExit, LiveOptions, ProgramLines, gpu_device,
 };
-use serde_json::{Value, json};
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+use serde_json::Value;
+use serde_json::json;
 
 #[test]
 fn the_live_input_tells_the_program_its_gpu() {
