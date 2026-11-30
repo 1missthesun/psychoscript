@@ -4,7 +4,7 @@ import { conversions, isSupportedCallback } from "./runtime/callback.js"
 import { isHostStackOverflow, locate, materialize, stackFrame } from "./runtime/errors.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { type Builtins, isErrorType } from "./runtime/intrinsics.js"
-import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH } from "./runtime/limits.js"
+import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH, MAX_SPARSE_ARRAY_LENGTH } from "./runtime/limits.js"
 import {
   AsyncIteratorSymbol,
   type AstNode,
@@ -1289,13 +1289,14 @@ export class Vm {
     const result = regs[sp - 1] as Value
     let index = regs[b + INDEX] as number
     let acc = regs[b + ACC] as Value
-    // Array.from reads the length live, as the array iterator does.
-    const end = kind === Each.from ? MAX_ARRAY_LENGTH : length
+    // Array.from reads the length live, as the array iterator does. Sparse arrays can be up to 2^32 - 1 long even
+    // though dense built-in allocations stay under MAX_ARRAY_LENGTH.
+    const end = kind === Each.from ? MAX_SPARSE_ARRAY_LENGTH : length
     if (
       !(array instanceof Arr || (array instanceof Bytes && kind !== Each.from)) ||
       !Number.isSafeInteger(length) ||
       length < 0 ||
-      length > MAX_ARRAY_LENGTH ||
+      length > MAX_SPARSE_ARRAY_LENGTH ||
       (step !== 1 && (step !== -1 || (kind !== Each.reduce && kind !== Each.find))) ||
       !Number.isSafeInteger(index) ||
       index < -1 ||
@@ -1349,15 +1350,9 @@ export class Vm {
           }
           // An array result is copied in parts, each a step of its own, its holes skipped and its length read live.
           const at = pending === COPYING ? (regs[b + ITEM] as number) : 0
-          if (
-            !(result instanceof Arr) ||
-            result.items === items ||
-            !Number.isSafeInteger(at) ||
-            at < 0 ||
-            at > MAX_ARRAY_LENGTH
-          )
-            throw corruptEach()
+          if (!(result instanceof Arr) || result.items === items) throw corruptEach()
           const inner = result.items
+          if (!Number.isSafeInteger(at) || at < 0 || at > inner.length) throw corruptEach()
           const stop = Math.min(inner.length, at + EACH_CHUNK)
           for (let from = at; from < stop; from++) if (from in inner) appendItem(items, inner[from]!)
           this.fuel -= (stop - at) >> 3

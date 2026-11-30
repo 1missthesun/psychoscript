@@ -7,6 +7,8 @@ import { type AstNode, rangeError } from "./model.js"
 export const MAX_STRING_LENGTH = 1 << 24
 /** Longest array a built-in may create or grow to. */
 export const MAX_ARRAY_LENGTH = 10_000_000
+/** Longest array JavaScript permits (2^32 - 1); sparse index writes can reach it without dense allocation. */
+export const MAX_SPARSE_ARRAY_LENGTH = 4_294_967_295
 /** Most promises that may be pending at once. */
 export const MAX_PENDING_PROMISES = 10_000
 /** Deepest nesting a value may have when it crosses to or from the host. */

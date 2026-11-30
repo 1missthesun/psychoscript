@@ -122,6 +122,31 @@ describe("the newer loops keep JS semantics", () => {
     expect(await value("const out = []; const m = new Map([['a', 1], ['b', 2]]); m.forEach((v, k, mm) => { out.push(k + v, mm === m); if (k === 'a') { m.set('c', 3); m.delete('b') } }); return out")).toEqual(["a1", true, "c3", true])
     expect(await value("const out = []; const s = new Set([1]); s.forEach(function (v, k) { out.push(v, k, this.t); if (v === 1) s.add(5) }, { t: 'T' }); return out")).toEqual([1, 1, "T", 5, 5, "T"])
   })
+
+  test("sparse arrays longer than MAX_ARRAY_LENGTH run in native loops instead of failing as corrupt snapshots", async () => {
+    expect(
+      await value(`
+        const a = [1, 2]; a[4294967294] = "end"
+        const stop = (f) => { try { return f() } catch (v) { return v } }
+        const s = []; s[10_002_432] = 7
+        return [
+          a.some(() => true),
+          a.every(() => false),
+          a.find(() => true),
+          a.findIndex((x) => x === 2),
+          a.findLast((x) => x === "end"),
+          a.findLastIndex((x) => x === "end"),
+          stop(() => a.forEach((x, i) => { if (i === 1) throw [i, x] })),
+          stop(() => a.filter((x, i) => { if (i === 1) throw [i, x]; return true })),
+          stop(() => a.reduce((acc, x, i) => { if (i === 1) throw acc + x; return acc + x }, 0)),
+          stop(() => a.reduceRight((_, x, i) => { throw [i, x] }, 0)),
+          stop(() => a.flatMap((x, i) => { if (i === 1) throw [i, x]; return [x] })),
+          [s].flatMap((x) => x),
+          stop(() => a.map((x) => x)).name,
+        ]
+      `),
+    ).toEqual([true, false, 1, 1, "end", 4294967294, [1, 2], [1, 2], 3, [4294967294, "end"], [1, 2], [7], "RangeError"])
+  })
 })
 
 describe("host functions as callbacks", () => {
