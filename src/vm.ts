@@ -218,6 +218,9 @@ export class Frame {
   }
 }
 
+// Async, generator, needing `arguments` or a class constructor: a call that can't just push a plain frame.
+const SLOW_CALL = CodeFlags.ASYNC | CodeFlags.GENERATOR | CodeFlags.CLASS_CONSTRUCTOR | CodeFlags.NEEDS_ARGS
+
 const EXEC_DONE = 0
 const EXEC_FUEL = 1
 
@@ -1120,8 +1123,7 @@ export class Vm {
             const callee = ld(regs, base - 1)
             if (callee instanceof FnCtor) {
               const c = callee.code
-              // Not async, generator, needing arguments, or a class constructor.
-              if ((c.flags & 774) === 0) {
+              if ((c.flags & SLOW_CALL) === 0) {
                 const counted = (c.flags & 64) === 0
                 if (counted && this.depth > 10_000) {
                   this.failCallDepth(frame, fcode, pc, sp)
@@ -1510,8 +1512,7 @@ export class Vm {
     pc: number,
   ): number {
     frame.sp = sp - 1
-    // Not async, generator, needing arguments, or a class constructor: the frame CALL would push.
-    if (callee instanceof Fn && (callee.code.flags & 774) === 0) {
+    if (callee instanceof Fn && (callee.code.flags & SLOW_CALL) === 0) {
       const c = callee.code
       const counted = (c.flags & CodeFlags.INTERNAL) === 0
       if (counted && this.depth > MAX_CALL_DEPTH) throw rangeError("Maximum call stack size exceeded", frame.origin)
