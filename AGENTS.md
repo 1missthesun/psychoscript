@@ -2,6 +2,11 @@
 
 - This repo is only the language: compiler, VM, runtime, standard library, snapshots, the Promise API and its optional
   Effect adapter (`src/effect/`, `psychoscript/effect`). No tool-specific code; hosts expose functions through `Host` and run programs with `Runtime.make`.
+- Host APIs meant for long-running scripts must survive `program.suspend()` / `Runtime.resume()`: keep iteration or
+  progress state as plain JSON cursors or handle IDs in VM state (for example `notes({ after: cursor })`) rather than
+  open host async iterators or stateful host closures, which cannot be snapshotted and become `LostNative` after
+  resume. Only add non-durable host streams when callers explicitly accept breaking across suspend (like
+  `StreamingResponse.body`).
 - Use Bun. Run one test command at a time. Run `bun run check` before pushing; `bun run test:roundtrip` when touching
   the VM, snapshots or suspend.
 - After changing `src/prelude/` or opcodes, run `bun run script/prelude.ts` and commit
