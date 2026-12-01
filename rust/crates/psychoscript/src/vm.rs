@@ -5138,6 +5138,28 @@ impl Vm {
             _ => None,
         }
     }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn int_op_fast(&mut self, op: u8) -> bool {
+        let n = self.stack.len();
+        let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
+        if !a.is_num() || !b.is_num() {
+            return false;
+        }
+        let (x, y) = (a.f(), b.f());
+        let r = match op {
+            crate::conversion::code::BIT_AND => (to_i32(x) & to_i32(y)) as f64,
+            crate::conversion::code::BIT_OR => (to_i32(x) | to_i32(y)) as f64,
+            crate::conversion::code::BIT_XOR => (to_i32(x) ^ to_i32(y)) as f64,
+            crate::conversion::code::SHL => to_i32(x).wrapping_shl((to_i32(y) as u32) & 31) as f64,
+            crate::conversion::code::SHR => (to_i32(x) >> ((to_i32(y) as u32) & 31)) as f64,
+            _ => ((to_i32(x) as u32) >> ((to_i32(y) as u32) & 31)) as f64,
+        };
+        self.stack[n - 2] = Slot::num(r);
+        self.stack.pop();
+        true
+    }
 }
 
 #[inline]
