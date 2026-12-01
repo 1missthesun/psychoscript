@@ -545,10 +545,12 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
     if (node.id) addDecl(classScope, fnInfo, node.id.name, "const", false)
     if (node.superClass) visitExpression(node.superClass, classScope, fnInfo)
     const methods = node.body.body.filter((m) => m.type === "MethodDefinition")
-    const ctor = methods.find((m) => m.kind === "constructor")?.value ?? defaultConstructor(node)
+    const explicitCtor = methods.find((m) => m.kind === "constructor")
+    const ctor = explicitCtor?.value ?? defaultConstructor(node)
     classConstructors.set(node, ctor)
     const ctorInfo = visitFunction(ctor, classScope, fnInfo.index, node.id?.name ?? "")
     ctorInfo.flags |= CodeFlags.CLASS_CONSTRUCTOR | CodeFlags.METHOD
+    if (explicitCtor === undefined) ctorInfo.flags |= CodeFlags.DEFAULT_CONSTRUCTOR
     // A class is its constructor, and its source text is the whole class.
     ctorInfo.text = { start: node.start, end: node.end }
     if (node.superClass) {

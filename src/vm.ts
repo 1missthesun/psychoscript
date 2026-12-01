@@ -221,6 +221,11 @@ export class Frame {
 // Async, generator, needing `arguments` or a class constructor: a call that can't just push a plain frame.
 const SLOW_CALL = CodeFlags.ASYNC | CodeFlags.GENERATOR | CodeFlags.CLASS_CONSTRUCTOR | CodeFlags.NEEDS_ARGS
 
+// A field-free default derived constructor only forwards to its parent. Chains stop at another such constructor so
+// one NEW or SUPER_CALL never does an unbounded amount of forwarding.
+const forwardsDefaultConstructor = (fn: Fn): boolean =>
+  (fn.code.flags & CodeFlags.DEFAULT_CONSTRUCTOR) !== 0 && fn.klass!.derived && fn.klass!.fields === undefined
+
 const EXEC_DONE = 0
 const EXEC_FUEL = 1
 
@@ -1773,8 +1778,20 @@ export class Vm {
     }
     // A class field (a bit 1): CreateDataPropertyOrThrow, which fails on a frozen or non-configurable target.
     const k = (computed & 1) !== 0 ? (regs[--sp] as PropertyKey) : (consts[bx] as string)
+    const target = regs[sp - 1] as Obj
+    if (
+      typeof k === "string" &&
+      target.constructor === Obj &&
+      target.extensible &&
+      target.intrinsic === 0 &&
+      target.guard === undefined &&
+      !target.props.has(k)
+    ) {
+      target.props.set(k, { value: v, writable: true, enumerable: true, configurable: true })
+      return sp
+    }
     const desc = { value: v, writable: true, enumerable: true, configurable: true }
-    if (!defineOwnProperty(regs[sp - 1] as Obj, k, desc)) throw typeError(`Cannot define property ${String(k)}.`)
+    if (!defineOwnProperty(target, k, desc)) throw typeError(`Cannot define property ${String(k)}.`)
     return sp
   }
 
@@ -2221,8 +2238,22 @@ export class Vm {
     newTarget: Fn = ctor,
   ): number {
     if (this.depth > MAX_CALL_DEPTH) throw rangeError("Maximum call stack size exceeded", site ?? this.currentSite())
-    const proto = get(newTarget, "prototype")
-    const self = ctor.klass!.derived ? newTarget : new Obj(proto instanceof Obj ? proto : this.ctx.builtins.Object)
+    const klass = ctor.klass!
+    if ((ctor.code.flags & CodeFlags.DEFAULT_CONSTRUCTOR) !== 0 && klass.fields === undefined) {
+      if (klass.derived) {
+        const parent = ctor.proto
+        if (parent instanceof Fn && parent.klass !== undefined && !forwardsDefaultConstructor(parent)) {
+          return this.constructClass(callerFrame, parent, args, site, newTarget)
+        }
+      } else {
+        const proto = get(newTarget, "prototype")
+        callerFrame.regs[callerFrame.sp++] = new Obj(proto instanceof Obj ? proto : this.ctx.builtins.Object)
+        callerFrame.pc++
+        return 0
+      }
+    }
+    const proto = klass.derived ? undefined : get(newTarget, "prototype")
+    const self = klass.derived ? newTarget : new Obj(proto instanceof Obj ? proto : this.ctx.builtins.Object)
     // A derived constructor's frame holds its new target until `super()` binds `this`.
     this.pushFn(
       ctor,
@@ -2230,7 +2261,7 @@ export class Vm {
       args,
       site ?? callerFrame.origin,
       Mode.CONSTRUCT,
-      ctor.klass!.derived ? newTarget : undefined,
+      klass.derived ? newTarget : undefined,
     )
     this.fuel--
     return 1

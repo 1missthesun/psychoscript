@@ -6,6 +6,18 @@ export const targets: Readonly<Record<string, string>> = {
   loop: selfCases.loop,
   closures: selfCases.closures,
   classes: selfCases.classes,
+  classFields: `class Record {
+  id = 0
+  name = ""
+  tags = undefined
+  constructor(id, name) { this.id = id; this.name = name }
+}
+let total = 0
+for (let i = 0; i < 100000; i++) {
+  const row = new Record(i, "row" + (i % 10))
+  total += row.id + row.name.length
+}
+return total`,
   fib: selfCases.fib,
   closureCall: cases.closureCall,
   protoMethod: cases.protoMethod,

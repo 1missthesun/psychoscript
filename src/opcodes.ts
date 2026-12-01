@@ -312,6 +312,8 @@ export const CodeFlags = {
   METHOD: 1 << 11,
   /** A class's hidden field-initializer function. */
   FIELD_INIT: 1 << 12,
+  /** The compiler-made constructor of a class with no explicit constructor. */
+  DEFAULT_CONSTRUCTOR: 1 << 13,
 } as const
 
 /** Constant pool descriptors. */

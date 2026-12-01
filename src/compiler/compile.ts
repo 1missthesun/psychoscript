@@ -153,7 +153,7 @@ type ControlEntry =
 const idx = (node: AstNode | undefined | null): number => (node ? (nodeId(node)?.index ?? -1) : -1)
 
 /** Bump when the compiler emits different bytecode for the same source; it is part of the snapshot build id. */
-export const COMPILER_VERSION = 6
+export const COMPILER_VERSION = 7
 
 // Each program source's bytecode, kept as long as the source is: compiling a source again (a restore checks its
 // bytecode) gives the same codes. Which sources are kept is `compileProgram`'s cache's choice, not this one's.
