@@ -1,6 +1,12 @@
 import { cases, selfCases } from "./history.js"
 import { agents } from "./agents.js"
 
+const snapshotCode = `let at = 0
+while (!snapshotDone()) {
+  at = (at + 1) % rows.length
+}
+return rows.length`
+
 /** Programs the cells time. Sentinels are the targets a polluted history slows down on JSC when `Vm.exec` is stuck in a bad compile. */
 export const targets: Readonly<Record<string, string>> = {
   loop: selfCases.loop,
@@ -190,6 +196,10 @@ const subset = (i, left, picked) => {
   return subset(i + 1, left - nums[i], [...picked, nums[i]]) ?? subset(i + 1, left, picked)
 }
 return [queens(9), subset(0, 301, [])]`,
+  // Capture a realistic object graph, encode it, restore it, and capture it again; or time restores alone.
+  // The worker supplies `rows` as a binding and suspends at the loop's first safe point.
+  snapshot: snapshotCode,
+  snapshotResume: snapshotCode,
   agent: agents[0]!,
   empty: "return 1",
 }

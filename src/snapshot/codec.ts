@@ -984,10 +984,14 @@ class Decoder {
     if (typeof record.x !== "boolean") invalid("an object's extensibility is not a boolean.")
     const entries = list(record.o, "an object's properties")
     const props = new Map<string | symbol, Slot>()
+    let programAccessors = false
+    let rescanAccessors = false
     for (let at = 0; at < entries.length; at += 3) {
       const raw = entries[at]
       const key = typeof raw === "string" ? raw : this.value(raw)
       if (typeof key !== "string" && typeof key !== "symbol") invalid("a property key is not a string or symbol.")
+      // Encoders emit unique keys, but a forged record can overwrite a program accessor with another kind of slot.
+      if (programAccessors && props.has(key as string | symbol)) rescanAccessors = true
       const flags = count(entries[at + 2], "property flags")
       const enumerable = (flags & 2) !== 0
       const configurable = (flags & 4) !== 0
@@ -999,12 +1003,14 @@ class Decoder {
           if (fn !== undefined && !(fn instanceof Callable)) invalid(`the accessor ${String(key)} is not a function.`)
           return accessorHalf(fn as Callable | undefined)
         }
-        props.set(key as string | symbol, {
+        const slot = {
           get: half(halves[0]) as Getter | Callable | undefined,
           set: half(halves[1]) as Setter | Callable | undefined,
           enumerable,
           configurable,
-        })
+        }
+        props.set(key as string | symbol, slot)
+        if (isProgramAccessor(slot)) programAccessors = true
         continue
       }
       if ((flags & 16) !== 0) {
@@ -1034,7 +1040,9 @@ class Decoder {
     }
     writable.intrinsic ??= 0
     writable.props = props
-    writable.hasProgramAccessors = [...props.values()].some(isProgramAccessor)
+    writable.hasProgramAccessors = rescanAccessors
+      ? [...props.values()].some(isProgramAccessor)
+      : programAccessors
     writable.extensible = record.x as boolean
     writable.proto = proto as Obj | null
   }

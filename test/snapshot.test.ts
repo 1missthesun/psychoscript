@@ -3,6 +3,7 @@ import { Effect } from "effect"
 import { Runtime } from "../src/effect/index.js"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
+import { Obj } from "../src/runtime/objects.js"
 import { type Snapshot, SnapshotError } from "../src/snapshot/snapshot.js"
 import { hashOf } from "../src/code.js"
 import { compileSource } from "../src/compiler/compile.js"
@@ -187,7 +188,7 @@ const restoreOptions = {
 type Saved = {
   readonly format: number
   readonly header: Snapshot["header"]
-  readonly records: Array<{ readonly t: string; readonly f: Array<unknown> }>
+  readonly records: Array<{ readonly t: string; readonly f: Array<unknown>; readonly o?: Array<unknown> }>
 }
 
 /** A VM sliced once inside a loop, and its state. */
@@ -236,6 +237,21 @@ describe("snapshots", () => {
     vm.restore(sliced(), restoreOptions)
     const stop = vm.run()
     expect(stop).toEqual({ kind: "done", completion: { ok: true, value: 45 } })
+  })
+
+  test("a duplicate property key keeps the final slot's accessor kind", () => {
+    const snapshot = sliced(`const o = { get x() { return 1 } }
+let n = 0
+for (let i = 0; i < 10; i++) n += i
+return o.x`)
+    const record = snapshot.records.find((record) => record.t === "Obj" && record.o?.[0] === "x")!
+    record.o!.push("x", 2, 7)
+    const host = runtime()
+    host.vm.restore(snapshot, restoreOptions)
+    const restored = host.vm.frames[0]!.regs.find((value) => value instanceof Obj && value.props.has("x"))!
+    expect(restored).toBeInstanceOf(Obj)
+    expect((restored as Obj).hasProgramAccessors).toBe(false)
+    expect(host.vm.run()).toEqual({ kind: "done", completion: { ok: true, value: 2 } })
   })
 
   test("capturing changes nothing the run sees", () => {
