@@ -1,7 +1,7 @@
 import { fn } from "../runtime/native.js"
-import { coerceToNumber, coerceToString, type Native, type Value } from "../runtime/objects.js"
+import { coerceToNumber, coerceToString, type Native, Obj, type Value } from "../runtime/objects.js"
 import type { Interpreter } from "../runtime/interpreter.js"
-import { withPrimitives } from "../runtime/callback.js"
+import { conversions, withPrimitives } from "../runtime/callback.js"
 
 export type Coercion = "Number" | "String" | "Boolean" | "parseInt" | "parseFloat" | "isFinite" | "isNaN"
 
@@ -15,9 +15,22 @@ export const coerce = <R>(ctx: Interpreter<R>, name: Coercion, args: Array<Value
   const raw = args[0]
   if (name === "Boolean") return Boolean(raw)
   if (name === "parseInt") {
-    return withPrimitives(["string", "number"], [raw, args[1]], ([text, radix]) =>
+    const radix = args[1]
+    if (!(raw instanceof Obj) && !(radix instanceof Obj)) {
+      conversions.count++
+      return parseInt(coerceToString(raw), coerceToNumber(radix))
+    }
+    return withPrimitives(["string", "number"], [raw, radix], ([text, radix]) =>
       parseInt(coerceToString(text), coerceToNumber(radix)),
     )
+  }
+  if (!(raw instanceof Obj)) {
+    conversions.count++
+    if (name === "Number") return typeof raw === "bigint" ? Number(raw) : coerceToNumber(raw)
+    if (name === "isFinite") return Number.isFinite(coerceToNumber(raw))
+    if (name === "isNaN") return Number.isNaN(coerceToNumber(raw))
+    if (name === "parseFloat") return parseFloat(coerceToString(raw))
+    return coerceToString(raw)
   }
   return withPrimitives(name === "String" || name === "parseFloat" ? "string" : "number", [raw], ([value]) => {
     if (name === "Number") return typeof value === "bigint" ? Number(value) : coerceToNumber(value)

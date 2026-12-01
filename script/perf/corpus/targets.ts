@@ -124,6 +124,16 @@ let prefix = 0
 const hist = new Array(10).fill(0)
 for (let i = 0; i < n; i++) { prefix = (prefix + xs[i]) % 1000003; hist[Math.floor(xs[i] / 100)]++ }
 return [prefix, hist]`,
+  numConvert: `// Parse and format numbers as agent-style text processing does: parseInt, parseFloat, Number and String
+// on generated fields, then toFixed and radix toString for output.
+let sum = 0
+let len = 0
+for (let i = 0; i < 30000; i++) {
+  const field = String(i * 7)
+  sum += parseInt(field, 10) + parseFloat(field + ".25") + Number(field)
+  len += (i / 7).toFixed(2).length + i.toString(16).length
+}
+return [sum, len]`,
   search: `// Recursive search with backtracking: count the solutions of 9 queens and find a subset of numbers with a given sum.
 const queens = (n) => {
   let count = 0
