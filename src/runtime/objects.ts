@@ -592,9 +592,6 @@ export class GeneratorObj extends Opaque {
   }
 }
 
-/** One pull from an iterator, as `for...of` sees it. */
-export type Step = { readonly done: boolean; readonly value: Value }
-
 /**
  * An iterator the interpreter drives, as data: a built-in cursor over a collection (`Position`), or a program
  * iterator driven by its own `next` method (`CustomIterator`).
@@ -607,8 +604,6 @@ export type CustomIterator = {
   readonly next: Value
   readonly asynchronous: boolean
 }
-
-const finished: Step = { done: true, value: undefined }
 
 /** What a built-in iterator yields for each entry: `keys()`, `values()`, or `entries()`. */
 export type IterationKind = "keys" | "values" | "entries"
@@ -627,7 +622,8 @@ export type PositionSource =
 /**
  * A built-in iterator's place in its source, as data: what it walks, what it yields, and the next index. Iteration is
  * live, as in JS: an array iterator reads the length on every step, and a Map or Set iterator is kept in place by its
- * table. Once done it stays done. There is nothing to close.
+ * table. Once done it stays done. There is nothing to close. `next` returns only the value; `done` distinguishes an
+ * actual `undefined` value from the end without allocating an internal result object for every step.
  */
 export class Position implements TableCursor {
   index = 0
@@ -642,20 +638,20 @@ export class Position implements TableCursor {
     if (source instanceof SetObj) source.set.track(this)
   }
 
-  step(): Step {
-    if (this.done) return finished
+  next(): Value {
+    if (this.done) return undefined
     const source = this.source
     if (typeof source === "string") {
       if (this.index >= source.length) return this.finish()
       const point = source.codePointAt(this.index)!
       const value = source.slice(this.index, this.index + (point > 0xffff ? 2 : 1))
       this.index += value.length
-      return { done: false, value }
+      return value
     }
     if (source instanceof MapObj || source instanceof SetObj) {
       const table = source instanceof MapObj ? source.map : source.set
       const at = table.advance(this)
-      if (at < 0) return finished
+      if (at < 0) return this.finish()
       const key = table.keys[at] as Value
       return this.yield(key, source instanceof MapObj ? table.values[at] : key)
     }
@@ -673,15 +669,15 @@ export class Position implements TableCursor {
     return this.yield(at, items[at])
   }
 
-  private yield(key: Value, value: Value): Step {
-    if (this.kind === "keys") return { done: false, value: key }
-    if (this.kind === "values") return { done: false, value }
-    return { done: false, value: new Arr(this.arrays, [key, value]) }
+  private yield(key: Value, value: Value): Value {
+    if (this.kind === "keys") return key
+    if (this.kind === "values") return value
+    return new Arr(this.arrays, [key, value])
   }
 
-  private finish(): Step {
+  private finish(): undefined {
     this.done = true
-    return finished
+    return undefined
   }
 }
 

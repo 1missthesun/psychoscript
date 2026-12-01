@@ -1198,9 +1198,9 @@ export class Vm {
             // Op.ITER_STEP
             const rec = ld(regs, (w >>> 8) & 0xff)
             if (rec instanceof PositionCtor) {
-              const step = rec.step()
-              if (!step.done) {
-                regs[sp++] = step.value
+              const value = rec.next()
+              if (!rec.done) {
+                regs[sp++] = value
                 pc += 2
               } else {
                 pc = w >>> 16
@@ -2309,9 +2309,11 @@ export class Vm {
     const arr = frame.regs[sp - 1] as Arr
     frame.pc = pc
     frame.sp = sp
-    for (let step = rec.step(); !step.done; step = rec.step()) {
+    while (true) {
+      const value = rec.next()
+      if (rec.done) break
       checkArrayLength(arr.items.length + 1)
-      arr.items.push(step.value)
+      arr.items.push(value)
     }
     return pc + 1
   }
@@ -3588,9 +3590,9 @@ export class Vm {
       case Op.ITER_STEP: {
         const rec = regs[a]
         if (rec instanceof Position) {
-          const step = rec.step()
-          if (!step.done) {
-            regs[sp++] = step.value
+          const value = rec.next()
+          if (!rec.done) {
+            regs[sp++] = value
             frame.sp = sp
             return skipJump(fcode.code, pc)
           }

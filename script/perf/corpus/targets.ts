@@ -72,6 +72,27 @@ async function* doubled(src) { for await (const x of src) yield x * 2 }
 let s = 0
 for await (const x of doubled(ticks(100000))) s = (s + x) % 1000003
 return s`,
+  // Built-in iteration over the collections agent programs transform, including loop-head destructuring and spread.
+  iteration: `const n = 3000
+const xs = Array.from({ length: n }, (_, i) => (i * 37) % 1009)
+const text = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(100)
+const map = new Map(xs.map((x, i) => [i, x]))
+const set = new Set(xs)
+const record = Object.fromEntries(xs.map((x, i) => ["k" + i, x]))
+let sum = 0
+for (let round = 0; round < 6; round++) {
+  for (const x of xs) sum = (sum + x) % 1000003
+  for (const ch of text) sum = (sum + ch.codePointAt(0)) % 1000003
+  for (const [key, value] of map) sum = (sum + key + value) % 1000003
+  for (const value of set) sum = (sum + value) % 1000003
+  for (const [key, value] of Object.entries(record)) sum = (sum + key.length + value) % 1000003
+  for (const key of Object.keys(record)) sum = (sum + key.length) % 1000003
+  for (const value of Object.values(record)) sum = (sum + value) % 1000003
+  for (const [index, value] of xs.entries()) sum = (sum + index + value) % 1000003
+}
+const spread = [...xs, ...set, ...map.keys(), ...text]
+for (const [index, value] of spread.entries()) if (index % 1000 === 0) sum = (sum + String(value).length) % 1000003
+return [sum, spread.length]`,
   // Common shapes of compute in agent-style programs, with generated inputs.
   rewrite: `// Rule rewriting: apply ordered string rules to every word of a generated list, many times, and count the changes.
 const letters = "abcdefghiklmnoprstuvz"
