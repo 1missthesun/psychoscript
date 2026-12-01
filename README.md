@@ -38,9 +38,11 @@ console.log(JSON.stringify(result))
 // {"ok":true,"value":[42,[2,3,4]],"metadata":null}
 ```
 
-A result is `{ ok: true, value }` or `{ ok: false, error: { kind, message, suggestions? } }`, plus `logs` from
-`console`, `warnings`, and the run's `metadata`. The value crosses as `JSON.stringify` would serialize it (details in
-[`interpreter-support.md`](interpreter-support.md)).
+A result is `{ ok: true, value }` or `{ ok: false, error: { kind, message, location?, suggestions? } }`, plus `logs`
+from `console`, `warnings`, and the run's `metadata`. The value crosses as `JSON.stringify` would serialize it (details
+in [`interpreter-support.md`](interpreter-support.md)). A failure's `message` reads as Node prints an uncaught error:
+`name: message` and the program's stack, such as `Error: No file c.txt\n    at <program>:1:1`; `location` is the
+line and column of its innermost frame.
 
 `execute(code, { signal })` and `program.run({ signal })` stop when the signal aborts: every host call's `call.signal`
 aborts, and the run rejects with a `DOMException` named `"AbortError"` (its `cause` is the signal's reason). A host
@@ -188,8 +190,8 @@ await run("while (true) {}")
 ```
 {"ok":true,"value":["hello",["read"],1700000000000],"metadata":null}
 {"ok":true,"value":"{\"p\":1}","metadata":null}
-{"ok":false,"error":{"kind":"NotFound","message":"No file c.txt","suggestions":["a.txt","b.txt"]},"metadata":null}
-{"ok":false,"error":{"kind":"ExecutionFailure","message":"fs.write is not a function","suggestions":["fs.read"]},"metadata":null}
+{"ok":false,"error":{"kind":"NotFound","message":"Error: No file c.txt\n    at <program>:1:1","location":{"line":1,"column":1},"suggestions":["a.txt","b.txt"]},"metadata":null}
+{"ok":false,"error":{"kind":"ExecutionFailure","message":"Error: fs.write is not a function\n    at <program>:1:1","location":{"line":1,"column":1},"suggestions":["fs.read"]},"metadata":null}
 {"ok":false,"error":{"kind":"TimeoutExceeded","message":"Execution timed out after 1000ms."},"metadata":null}
 ```
 
@@ -239,7 +241,7 @@ await Effect.runPromise(
 
 ```
 {"ok":true,"value":["ada","grace"],"metadata":null}
-{"ok":false,"error":{"kind":"NotFound","message":"No user 7"},"metadata":null}
+{"ok":false,"error":{"kind":"NotFound","message":"Error: No user 7\n    at <program>:1:8","location":{"line":1,"column":8}},"metadata":null}
 host call interrupted
 ```
 

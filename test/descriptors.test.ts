@@ -244,18 +244,18 @@ describe("defineProperty edge cases", () => {
       error(
         `Object.defineProperty(new Uint8Array(2), 5, { value: 99, writable: true, enumerable: true, configurable: true })`,
       ),
-    ).toBe("TypeError: Cannot redefine property: 5 (line 1, col 1)")
+    ).toBe("TypeError: Cannot redefine property: 5\n    at <program>:1:1")
   })
 
   test("defineProperties converts its argument with ToObject", () => {
     expect(error(`Object.defineProperties({}, "ab")`)).toBe(
-      "TypeError: Property description must be an object: a string (line 1, col 1)",
+      "TypeError: Property description must be an object: a string\n    at <program>:1:1",
     )
     expect(value(`return [Object.defineProperties({ a: 1 }, 5), Object.defineProperties({ b: 2 }, true)]`)).toEqual([
       { a: 1 },
       { b: 2 },
     ])
-    expect(error(`Object.defineProperties({}, null)`)).toBe("TypeError: Cannot convert null to object (line 1, col 1)")
+    expect(error(`Object.defineProperties({}, null)`)).toBe("TypeError: Cannot convert null to object\n    at <program>:1:1")
   })
 
   test("defining a value refuses a cycle the way an assignment does", () => {

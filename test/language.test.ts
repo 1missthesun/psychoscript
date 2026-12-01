@@ -140,11 +140,16 @@ describe("Host.namespace and Host.fail", () => {
   test("a missing function and a host failure keep their kind and suggestions", async () => {
     expect(await run(runtime, `return store.users.nope()`)).toMatchObject({
       ok: false,
-      error: { kind: "NotFound", message: "No store.users.nope", suggestions: ["Try store.users.get."] },
+      error: {
+        kind: "NotFound",
+        message: "Error: No store.users.nope\n    at <program>:1:8",
+        location: { line: 1, column: 8 },
+        suggestions: ["Try store.users.get."],
+      },
     })
     expect(await run(runtime, `refuse()`)).toMatchObject({
       ok: false,
-      error: { kind: "Refused", message: "Not today", suggestions: ["Ask again."] },
+      error: { kind: "Refused", message: "Error: Not today\n    at <program>:1:1", suggestions: ["Ask again."] },
     })
   })
 })

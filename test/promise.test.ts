@@ -256,7 +256,11 @@ describe("first-class promise values", () => {
     if (!result.ok) return
     expect(result.value).toBe("done")
     expect(result.warnings).toStrictEqual([
-      { kind: "HostFailure", message: "Unhandled rejection from an un-awaited promise: Lookup refused" },
+      {
+        kind: "HostFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: Lookup refused\n    at <program>:2:7",
+        location: { line: 2, column: 7 },
+      },
     ])
   })
 
@@ -270,7 +274,11 @@ describe("first-class promise values", () => {
     if (!result.ok) return
     expect(result.value).toBe("done")
     expect(result.warnings).toStrictEqual([
-      { kind: "ExecutionFailure", message: "Unhandled rejection from an un-awaited promise: Error: boom" },
+      {
+        kind: "ExecutionFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: boom\n    at fail (<program>:2:40)\n    at <program>:3:7",
+        location: { line: 2, column: 40 },
+      },
     ])
   })
 
@@ -296,14 +304,18 @@ describe("first-class promise values", () => {
         Promise.reject(new Error("boom"))
         return "x".repeat(500)
       `,
-      { limits: { maxOutputBytes: 128 } },
+      { limits: { maxOutputBytes: 192 } },
     )
     expect(result.ok).toBe(true)
     if (!result.ok) return
     expect(result.truncated).toBe(true)
     expect(typeof result.value).toBe("string")
     expect(result.warnings).toStrictEqual([
-      { kind: "ExecutionFailure", message: "Unhandled rejection from an un-awaited promise: Error: boom" },
+      {
+        kind: "ExecutionFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: boom\n    at <program>:2:24",
+        location: { line: 2, column: 24 },
+      },
     ])
   })
 
@@ -339,9 +351,21 @@ describe("first-class promise values", () => {
     expect(result.ok).toBe(true)
     if (!result.ok) return
     expect(result.warnings).toStrictEqual([
-      { kind: "ExecutionFailure", message: "Unhandled rejection from an un-awaited promise: Error: first" },
-      { kind: "HostFailure", message: "Unhandled rejection from an un-awaited promise: Lookup refused" },
-      { kind: "ExecutionFailure", message: "Unhandled rejection from an un-awaited promise: Error: third" },
+      {
+        kind: "ExecutionFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: first\n    at <program>:2:22",
+        location: { line: 2, column: 22 },
+      },
+      {
+        kind: "HostFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: Lookup refused\n    at <program>:3:7",
+        location: { line: 3, column: 7 },
+      },
+      {
+        kind: "ExecutionFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: third\n    at <program>:4:22",
+        location: { line: 4, column: 22 },
+      },
     ])
   })
 
@@ -357,8 +381,16 @@ describe("first-class promise values", () => {
     expect(result.ok).toBe(true)
     if (!result.ok) return
     expect(result.warnings).toStrictEqual([
-      { kind: "ExecutionFailure", message: "Unhandled rejection from an un-awaited promise: Error: outer" },
-      { kind: "ExecutionFailure", message: "Unhandled rejection from an un-awaited promise: Error: inner" },
+      {
+        kind: "ExecutionFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: outer\n    at outer (<program>:4:15)\n    at <program>:6:7",
+        location: { line: 4, column: 15 },
+      },
+      {
+        kind: "ExecutionFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: inner\n    at outer (<program>:3:24)\n    at <program>:6:7",
+        location: { line: 3, column: 24 },
+      },
     ])
   })
 
@@ -385,7 +417,7 @@ describe("first-class promise values", () => {
     )
     expect(result.ok).toBe(false)
     if (result.ok) return
-    expect(result.error.message).toBe("Error: boom")
+    expect(result.error.message).toBe("Error: boom\n    at <program>:3:15")
     expect("warnings" in result).toBe(false)
     expect(trace.completed).toBe(0)
     expect(trace.interrupted).toBe(1)
@@ -839,7 +871,11 @@ describe("Promise.resolve / Promise.reject", () => {
     if (!result.ok) return
     expect(result.value).toBe("done")
     expect(result.warnings).toStrictEqual([
-      { kind: "ExecutionFailure", message: "Unhandled rejection from an un-awaited promise: Error: abandoned" },
+      {
+        kind: "ExecutionFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: abandoned\n    at <program>:2:22",
+        location: { line: 2, column: 22 },
+      },
     ])
   })
 })
@@ -933,7 +969,11 @@ describe("timeout interruption of forked calls", () => {
         message:
           "The program returned, but background work was still running at the 100ms timeout and was interrupted. Await all started promises.",
       },
-      { kind: "HostFailure", message: "Unhandled rejection from an un-awaited promise: Lookup refused" },
+      {
+        kind: "HostFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: Lookup refused\n    at <program>:2:9",
+        location: { line: 2, column: 9 },
+      },
     ])
   })
 })
@@ -996,7 +1036,11 @@ describe("promise chaining", () => {
     expect(result.value).toBe("done")
     // The source rejection belongs to the chain (no warning); only the derived tail warns.
     expect(result.warnings).toStrictEqual([
-      { kind: "ExecutionFailure", message: "Unhandled rejection from an un-awaited promise: Error: boom" },
+      {
+        kind: "ExecutionFailure",
+        message: "Unhandled rejection from an un-awaited promise: Error: boom\n    at <program>:2:22",
+        location: { line: 2, column: 22 },
+      },
     ])
   })
 
@@ -1549,7 +1593,7 @@ describe("a program that can never finish", () => {
   ])("fails at once, without a timeout, at the stuck await in %s", async (_, code, line, column) => {
     expect(await error(code)).toEqual({
       kind: "ExecutionFailure",
-      message: `${stalled} (line ${line}, col ${column})`,
+      message: `${stalled}\n    at <program>:${line}:${column}`,
       location: { line, column },
     })
   })
@@ -1565,7 +1609,7 @@ describe("a program that can never finish", () => {
   test("cannot be caught by the program", async () => {
     expect(await error(`try { await new Promise(() => {}) } catch { return "caught" }`)).toEqual({
       kind: "ExecutionFailure",
-      message: `${stalled} (line 1, col 7)`,
+      message: `${stalled}\n    at <program>:1:7`,
       location: { line: 1, column: 7 },
     })
   })

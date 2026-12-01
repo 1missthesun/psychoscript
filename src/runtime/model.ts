@@ -37,7 +37,14 @@ export const wellKnownSymbols: ReadonlySet<symbol> = new Set([
   ToStringTagSymbol,
 ])
 
+/**
+ * A value the program threw, located where the run first saw it thrown. `trace` is the program's stack there, as
+ * `stack` lines, for a value that is not an Error and so has no `stack` of its own.
+ */
 export class Throw {
+  node?: AstNode
+  trace?: string
+
   constructor(readonly value: Value) {}
 }
 
@@ -47,6 +54,8 @@ export class Throw {
  */
 export class PendingThrow {
   node?: AstNode
+  /** The program's stack where the run first saw it thrown, as `stack` lines; its first line is `node`. */
+  trace?: string
   value?: ErrorObj
 
   constructor(
@@ -66,6 +75,10 @@ export class PendingThrow {
  * program as an Error with its message, and a result as a diagnostic of its kind.
  */
 export class HostFailure extends Error {
+  /** Where the program made the call that failed, and its stack there as `stack` lines; set on the run's own copy. */
+  declare node?: AstNode
+  declare trace?: string
+
   constructor(
     readonly kind: DiagnosticKind,
     message: string,
@@ -111,5 +124,6 @@ export const sourceLocation = (node: AstNode): { readonly line: number; readonly
   column: (node.loc?.start.column ?? 0) + 1,
 })
 
+/** A location as the `stack` line a diagnostic's message ends with, `\n    at <program>:line:col`; none without one. */
 export const formatLocation = (location?: { readonly line: number; readonly column: number }): string =>
-  location ? ` (line ${location.line}, col ${location.column})` : ""
+  location ? `\n    at <program>:${location.line}:${location.column}` : ""

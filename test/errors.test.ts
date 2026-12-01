@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
+import { Code } from "../src/code.js"
+import { Host } from "../src/effect/host-function.js"
 import { execute, search } from "./run.js"
 
 // One failure is one program error object, and rethrowing it keeps the diagnostic it started with.
@@ -19,7 +22,7 @@ describe("source syntax", () => {
     expect(await error(`const = 1`)).toEqual({
       kind: "ParseError",
       message:
-        "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body. (line 1, col 7)",
+        "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:7",
       location: { line: 1, column: 7 },
     })
   })
@@ -27,7 +30,7 @@ describe("source syntax", () => {
   test("explains that exports aren't available", async () => {
     expect(await error(`const x = 1\nexport { x }`)).toEqual({
       kind: "ParseError",
-      message: "SyntaxError: Exports aren't available. Return the result instead. (line 2, col 1)",
+      message: "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:2:1",
       location: { line: 2, column: 1 },
     })
   })
@@ -35,14 +38,14 @@ describe("source syntax", () => {
   test("rejects TypeScript-only syntax", async () => {
     const failure = await error(`const value: number = 1; return value`)
     expect(failure.kind).toBe("ParseError")
-    expect(failure.message).toEndWith("Code must be plain JavaScript written as a program body. (line 1, col 12)")
+    expect(failure.message).toEndWith("Code must be plain JavaScript written as a program body.\n    at <program>:1:12")
     expect(failure.location).toEqual({ line: 1, column: 12 })
   })
 
   test("locates a syntax error on a later line", async () => {
     const failure = await error("const a = 1\nconst b = 2\nreturn a +* b")
     expect(failure.message).toBe(
-      "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body. (line 3, col 11)",
+      "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:3:11",
     )
     expect(failure.location).toEqual({ line: 3, column: 11 })
   })
@@ -112,8 +115,8 @@ describe("rethrown interpreter failures", () => {
   test("keep their diagnostic kind and source location", async () => {
     const failure = await error(`try { Symbol + 1 } catch (e) { throw e }`)
     expect(failure.kind).toBe("InvalidDataValue")
-    expect(failure.message).toStartWith("TypeError: Binary operators require data values. (line ")
-    expect(failure.location).toBeDefined()
+    expect(failure.message).toBe("TypeError: Binary operators require data values.\n    at <program>:1:7")
+    expect(failure.location).toEqual({ line: 1, column: 7 })
   })
 
   test("keep their location through a rejection handler", async () => {
@@ -131,19 +134,197 @@ describe("rethrown interpreter failures", () => {
 })
 
 describe("uncaught program throws", () => {
-  test("an Error reports as name: message", async () => {
-    const failure = await error(`throw new TypeError("bad input")`)
-    expect(failure).toEqual({ kind: "ExecutionFailure", message: "TypeError: bad input" })
+  test("an Error reports as its stack, located where it was made", async () => {
+    const failure = await error(`const a = 1\nthrow new TypeError("bad input")`)
+    expect(failure).toEqual({
+      kind: "ExecutionFailure",
+      message: "TypeError: bad input\n    at <program>:2:7",
+      location: { line: 2, column: 7 },
+    })
+  })
+
+  test("names every program frame, innermost first", async () => {
+    const failure = await error(`function inner() {
+  throw new TypeError("bad")
+}
+function outer() { inner() }
+outer()`)
+    expect(failure.message).toBe(
+      "TypeError: bad\n    at inner (<program>:2:9)\n    at outer (<program>:4:20)\n    at <program>:5:1",
+    )
+    expect(failure.location).toEqual({ line: 2, column: 9 })
+  })
+
+  test("a rethrown Error keeps the stack of where it was made", async () => {
+    const failure = await error(`function make() { return new Error("made") }
+const e = make()
+try {
+  throw e
+} catch (err) {
+  throw err
+}`)
+    expect(failure.message).toBe("Error: made\n    at make (<program>:1:26)\n    at <program>:2:11")
+    expect(failure.location).toEqual({ line: 1, column: 26 })
+  })
+
+  test("an async function's failure names the async functions awaiting it", async () => {
+    const failure = await error(`async function a() { await null; throw new Error("deep") }
+async function b() { await a() }
+async function c() {
+  await b()
+}
+await c()`)
+    expect(failure.message).toBe(
+      "Error: deep\n    at a (<program>:1:40)\n    at async b (<program>:2:22)\n    at async c (<program>:4:3)\n    at async <program>:6:1",
+    )
   })
 
   test("a custom name is honored", async () => {
     const failure = await error(`const e = new Error("x"); e.name = "ValidationError"; throw e`)
-    expect(failure.message).toBe("ValidationError: x")
+    expect(failure.message).toBe("ValidationError: x\n    at <program>:1:11")
   })
 
-  test("non-Error values keep the Uncaught prefix", async () => {
-    expect((await error(`throw "boom"`)).message).toBe("Uncaught: boom")
-    expect((await error(`throw { code: 7 }`)).message).toBe('Uncaught: {"code":7}')
+  test("a stack the program replaced is reported as it is, or with the throw when it names no frame", async () => {
+    expect(await error(`const e = new Error("x"); e.stack = "Error: x\\n    at <program>:9:9"; throw e`)).toEqual({
+      kind: "ExecutionFailure",
+      message: "Error: x\n    at <program>:9:9",
+      location: { line: 9, column: 9 },
+    })
+    expect(await error(`const e = new Error("x"); e.stack = 1\nthrow e`)).toEqual({
+      kind: "ExecutionFailure",
+      message: "Error: x\n    at <program>:2:1",
+      location: { line: 2, column: 1 },
+    })
+  })
+
+  test("other values report as Uncaught and the stack of the throw", async () => {
+    expect(await error(`const a = 1\nthrow 42`)).toEqual({
+      kind: "ExecutionFailure",
+      message: "Uncaught 42\n    at <program>:2:1",
+      location: { line: 2, column: 1 },
+    })
+    expect((await error(`throw "boom"`)).message).toBe("Uncaught boom\n    at <program>:1:1")
+    expect((await error(`function f() { throw { code: 7 } }\nf()`)).message).toBe(
+      'Uncaught {"code":7}\n    at f (<program>:1:16)\n    at <program>:2:1',
+    )
+  })
+})
+
+describe("failed host calls", () => {
+  const hosted = async (code: string) => {
+    const result = await execute(code, undefined, {
+      globals: () => ({
+        edit: Host.fn(() => Promise.reject(new Error("edit failed"))),
+        later: Host.fn(() => Promise.reject(new Error("later failed")), { type: "async" }),
+        write: Host.fn(() => {
+          throw new Error("write failed")
+        }),
+        refuse: Host.fn(() => Effect.fail(Host.fail("ToolError", "nope", ["try again"]))),
+      }),
+    })
+    return result.ok ? result.value : result.error
+  }
+
+  test("report as an Error with the stack of the call", async () => {
+    expect(await hosted(`const a = 1\n  await edit({})`)).toEqual({
+      kind: "ExecutionFailure",
+      message: "Error: edit failed\n    at <program>:2:9",
+      location: { line: 2, column: 9 },
+    })
+    expect(await hosted(`function go() {\n  write()\n}\ngo()`)).toEqual({
+      kind: "ExecutionFailure",
+      message: "Error: write failed\n    at go (<program>:2:3)\n    at <program>:4:1",
+      location: { line: 2, column: 3 },
+    })
+  })
+
+  test("keep the stack of the call when it is awaited later, and the async functions awaiting it", async () => {
+    expect(await hosted(`async function go() {
+  await null
+  await edit({})
+}
+async function main() { await go() }
+await main()`)).toMatchObject({
+      message: "Error: edit failed\n    at go (<program>:3:9)\n    at async main (<program>:5:25)\n    at async <program>:6:1",
+      location: { line: 3, column: 9 },
+    })
+    expect(await hosted(`const p = later()\nawait null\nawait p`)).toMatchObject({
+      message: "Error: later failed\n    at <program>:1:11",
+      location: { line: 1, column: 11 },
+    })
+  })
+
+  test("a Host.fail keeps its kind and suggestions", async () => {
+    expect(await hosted(`const a = 1\n  await refuse()`)).toEqual({
+      kind: "ToolError",
+      message: "Error: nope\n    at <program>:2:9",
+      location: { line: 2, column: 9 },
+      suggestions: ["try again"],
+    })
+  })
+
+  test("the program's own error has the same stack", async () => {
+    expect(
+      await hosted(`try { await edit({}) } catch (e) { return e.stack }`),
+    ).toBe("Error: edit failed\n    at <program>:1:13")
+    expect(await hosted(`try { await refuse() } catch (e) { return e.stack }`)).toBe("Error: nope\n    at <program>:1:13")
+  })
+})
+
+describe("failure stacks", () => {
+  test("a promise rejected in one function and awaited in another has only the line that rejected it", async () => {
+    expect(
+      await error(`function maker() { return Promise.reject(42) }
+const p = maker()
+async function unrelated() { await p }
+await unrelated()`),
+    ).toEqual({ kind: "ExecutionFailure", message: "Uncaught 42\n    at <program>:1:27", location: { line: 1, column: 27 } })
+    expect((await error(`let rej
+const p = new Promise((_, r) => { rej = r })
+function later() { rej(42) }
+later()
+async function unrelated() { await p }
+await unrelated()`)).message).toBe("Uncaught 42\n    at <program>:2:11")
+    expect((await error(`const p = Promise.any([Promise.reject(1)])
+async function unrelated() { await p }
+await unrelated()`)).message).toBe("AggregateError: All promises were rejected\n    at <program>:1:11")
+  })
+
+  test("reads only the frames it shows", async () => {
+    const siteAt = Code.prototype.siteAt
+    let reads = 0
+    Code.prototype.siteAt = function (pc) {
+      reads++
+      return siteAt.call(this, pc)
+    }
+    try {
+      expect(await value(`function f(n) { if (n === 0) { try { null.x } catch (e) { return e.stack.split("\\n").length } } return f(n - 1) }
+return f(2000)`)).toBe(11)
+    } finally {
+      Code.prototype.siteAt = siteAt
+    }
+    expect(reads).toBeLessThan(200)
+  })
+
+  test("a function's name is one short line", async () => {
+    const forged = await error(`function f() { throw new Error("x") }
+Object.defineProperty(f, "name", { value: "legit (<program>:1:1)\\n    at fake (/etc/passwd:9:9)" })
+f()`)
+    expect(forged.message).toBe(
+      "Error: x\n    at legit (<program>:1:1)     at fake (/etc/passwd:9:9) (<program>:1:22)\n    at <program>:3:1",
+    )
+    expect(forged.location).toEqual({ line: 1, column: 22 })
+    const long = await error(`function f() { throw new Error("x") }
+Object.defineProperty(f, "name", { value: "a".repeat(100_000) })
+f()`)
+    expect(long.message).toBe(`Error: x\n    at ${"a".repeat(200)} (<program>:1:22)\n    at <program>:3:1`)
+  })
+
+  test("a stack the program wrote naming no real line has no location", async () => {
+    for (const at of ["0:0", `${"9".repeat(400)}:1`]) {
+      const failure = await error(`const e = new Error("x"); e.stack = "Error: x\\n    at <program>:${at}"; throw e`)
+      expect(failure).toEqual({ kind: "ExecutionFailure", message: `Error: x\n    at <program>:${at}` })
+    }
   })
 })
 
@@ -215,7 +396,7 @@ describe("source locations", () => {
   test("uses the submitted line and 1-based column", async () => {
     const failure = await error("const value = 1\nreturn value()")
     expect(failure.location).toEqual({ line: 2, column: 8 })
-    expect(failure.message).toBe("TypeError: value is not a function. (line 2, col 8)")
+    expect(failure.message).toBe("TypeError: value is not a function.\n    at <program>:2:8")
   })
 
   test("names a missing method on a call instead of the previous line", async () => {
@@ -225,7 +406,7 @@ for (const ns of ["github", "a.github", "a", ""]) {
   return s
 }`)
     expect(failure.location).toEqual({ line: 3, column: 19 })
-    expect(failure.message).toBe("TypeError: search(...).filter is not a function. (line 3, col 19)")
+    expect(failure.message).toBe("TypeError: search(...).filter is not a function.\n    at <program>:3:19")
   })
 })
 
@@ -241,34 +422,37 @@ describe("host errors escaping built-ins", () => {
   test("report the location of the call that raised them", async () => {
     const failure = await error(`return [1].map((n) => n.toFixed(200))`)
     expect(failure.kind).toBe("ExecutionFailure")
-    expect(failure.message).toBe("RangeError: toFixed() argument must be between 0 and 100 (line 1, col 23)")
+    // The callback's frame and the program's; map's own is not shown.
+    expect(failure.message).toBe(
+      "RangeError: toFixed() argument must be between 0 and 100\n    at <anonymous> (<program>:1:23)\n    at <program>:1:8",
+    )
   })
 
   test("a built-in that rejects its arguments before doing any work is located at the call", async () => {
-    expect((await error(`new Promise(Symbol)`)).message).toEndWith("(line 1, col 1)")
+    expect((await error(`new Promise(Symbol)`)).message).toEndWith("\n    at <program>:1:1")
   })
 
   test("a rejection born inside a promise the built-in created is located at the creating call", async () => {
-    expect((await error(`return await Promise.all(1)`)).message).toEndWith("(line 1, col 14)")
-    expect((await error(`return await Promise.race([])`)).message).toEndWith("(line 1, col 14)")
+    expect((await error(`return await Promise.all(1)`)).message).toEndWith("\n    at <program>:1:14")
+    expect((await error(`return await Promise.race([])`)).message).toEndWith("\n    at <program>:1:14")
     expect((await error(`return await Promise.all({ [Symbol.iterator]: () => ({ next: 1 }) })`)).message).toEndWith(
-      "(line 1, col 14)",
+      "\n    at <program>:1:14",
     )
     expect((await error(`let p; p = Promise.resolve().then(() => p); return await p`)).message).toEndWith(
-      "(line 1, col 12)",
+      "\n    at <program>:1:12",
     )
   })
 
   test("an un-awaited rejection born inside promise machinery keeps its location in the warning", async () => {
     const result = await run(`Promise.all(1); return 1`)
     expect(result.ok && result.warnings?.[0]?.message).toEndWith(
-      "TypeError: Promise.all expects a synchronous iterable, received a number. (line 1, col 1)",
+      "TypeError: Promise.all expects a synchronous iterable, received a number.\n    at <program>:1:1",
     )
   })
 
   test("a failure inside a built-in called by another built-in is located at the outer call", async () => {
     const failure = await error(`return Array.from({ [Symbol.iterator]: () => ({ next: 1 }) })`)
-    expect(failure.message).toBe("TypeError: Iterator next must be a function. (line 1, col 8)")
+    expect(failure.message).toBe("TypeError: Iterator next must be a function.\n    at <program>:1:8")
   })
 })
 
@@ -288,7 +472,7 @@ describe("call depth", () => {
   test("uncaught overflow reports the call that overflowed", async () => {
     const failure = await error(`const f = (n) => f(n + 1); return f(0)`)
     expect(failure.kind).toBe("ExecutionFailure")
-    expect(failure.message).toBe("RangeError: Maximum call stack size exceeded (line 1, col 18)")
+    expect(failure.message).toBe("RangeError: Maximum call stack size exceeded" + "\n    at f (<program>:1:18)".repeat(10))
   })
 
   // Round-trip mode saves and restores the whole VM every slice, which is slow at 10,000 frames deep.

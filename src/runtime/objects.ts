@@ -326,6 +326,10 @@ export class StackSlot {
   get trace(): string | undefined {
     return this.#trace
   }
+  /** Sets the `    at` lines of an error made with none, while its header is not formatted yet. */
+  locate(trace: string): void {
+    if (this.#trace === "") this.#trace = trace
+  }
 }
 
 /** Interpreter machinery a program can hold but never inspect, serialize, or hand to the host. */

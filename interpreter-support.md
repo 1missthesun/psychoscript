@@ -774,16 +774,20 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       non-enumerable property and `name` is inherited, as in JS, so `Object.keys(err)` is `[]` for a plain error. The
       result boundary still emits `{ name, message, ...own enumerable }`, so a field such as `code` crosses. `cause` is
       non-enumerable: a host Error carries it, and this JSON form does not. An uncaught error's diagnostic
-      carries a 1-based line and column in the submitted source.
+      carries a 1-based line and column in the submitted source, that of its stack's innermost frame.
 - [x] Every Error has an own non-enumerable string `stack` in V8's format: `name: message`, then
       `    at fn (<program>:line:col)` lines. As in V8, the frames are taken when the error is made and the header when
       `stack` is first read, so a subclass constructor that sets `this.name` shows in it; the value is then fixed until
       assigned. The header reads `name` and `message` as data: a program getter there is not run and reads as
       `undefined`, as in Bun (Node runs it). `stack` is a data property, as in Bun (Node's is an accessor).
       `new Error()` lists up to 10 program frames, innermost first (built-in frames are skipped, and top-level code is
-      a bare `at <program>:line:col`); a built-in or host function failure has at most one line at the expression that
-      raised it or the `await` that observed it. A host Error's own `stack` never crosses, so no host path appears.
-- [ ] `Error.captureStackTrace`, `Error.stackTraceLimit`, and `at async` frames across an `await`.
+      a bare `at <program>:line:col`), then, as V8's async stack traces, an `at async name (<program>:line:col)` line
+      for each async function (or the program) awaiting the one it ran in, at its `await`. A built-in's failure has
+      the stack of the expression that raised it. A host function's failure has the stack of the call, also when it
+      is awaited later; Node gives an error from its own async I/O no program frames at all. A host Error's own
+      `stack` never crosses, so no host path appears.
+- [ ] `Error.captureStackTrace`, `Error.stackTraceLimit`, and async frames through `then` handlers and combinators
+      (V8's `at async Promise.all (index 0)`).
 - [x] `instanceof` against any constructor with a `prototype`, including every built-in and `Function`.
 - [x] Derived error constructors extend `Error` itself: `Object.getPrototypeOf(TypeError) === Error`, so
       `TypeError.isError` is inherited, and `TypeError.prototype` inherits from `Error.prototype`.
@@ -805,6 +809,14 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
 - [x] One failure is one error object: every `catch`, rejection handler, and `allSettled` reason for the same
       failure sees the identical value, so `a === b` holds after awaiting the same rejected promise twice.
 - [x] Rethrowing an interpreter failure keeps its diagnostic: `catch (e) { throw e }` still reports the original
-      kind and source location. Uncaught errors report as `name: message` whoever raised them, as
-      `Error.prototype.toString` would (`TypeError: Cannot read properties of null (reading 'foo').`,
-      `TypeError: bad input`); other thrown values report as `Uncaught: <value>`.
+      kind and source location.
+- [x] A failed run's diagnostic message is what Node prints for an uncaught error, without its source excerpt:
+      `name: message` and the stack, whoever raised it, as `err.stack` gives it (`Error: x`, then
+      `    at f (<program>:3:3)` lines). A program Error reports its `stack`, so a rethrown one names where it was
+      made, as in V8; a `stack` the program replaced is reported as it is, with the throw's line added when it names
+      no frame. A syntax error has one `at <program>:line:col` line, as in QuickJS. Another thrown value reports as
+      `Uncaught <value>` and the stack of the `throw`, as a browser console does; Node prints only the value, with no
+      location. A host function's failure, `Host.fail` included, reports as an `Error` with the stack of the call and
+      keeps its `kind`; where Node would show no program frame or the host's own, the call says where the program
+      failed. Unhandled rejection warnings read the same after their `Unhandled rejection from an un-awaited
+      promise: ` prefix. `location` is the stack's innermost frame.

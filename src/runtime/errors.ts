@@ -1,12 +1,4 @@
-import {
-  type AstNode,
-  type Diagnostic,
-  formatLocation,
-  HostFailure,
-  PendingThrow,
-  Throw,
-  sourceLocation,
-} from "./model.js"
+import { type AstNode, type Diagnostic, HostFailure, PendingThrow, Throw, sourceLocation } from "./model.js"
 import { containsRuntimeReference } from "./references.js"
 import { createErrorValue, type ErrorType, isErrorType } from "./intrinsics.js"
 import { constructor, methods, prototypeFrom, receiver } from "./native.js"
@@ -22,6 +14,8 @@ import {
   errorToString,
   Obj,
   coerceToString,
+  peek,
+  StackSlot,
   type Value,
 } from "./objects.js"
 import type { Interpreter } from "./interpreter.js"
@@ -49,29 +43,36 @@ export const errorType = (error: Error): ErrorType => {
   return typeof name === "string" && isErrorType(name) ? name : "Error"
 }
 
+/**
+ * A failure as plain data. Its message is what Node prints for an uncaught error: `name: message` and the program's
+ * stack where it was thrown, or for a value that is not an Error, `Uncaught <value>` and the stack of the throw.
+ * `location` is the stack's innermost frame.
+ */
 export const normalizeError = (error: unknown): Diagnostic => {
   if (error instanceof PendingThrow) {
-    const location = error.node?.loc ? sourceLocation(error.node) : undefined
-    return {
-      kind: error.kind,
-      message: `${error.type}: ${error.message}${formatLocation(location)}`,
-      ...(location ? { location } : {}),
-      ...(error.suggestions ? { suggestions: error.suggestions } : {}),
-    }
+    return traced(error.kind, `${error.type}: ${error.message}`, error, error.suggestions)
   }
 
   if (error instanceof HostFailure) {
-    return {
-      kind: error.kind,
-      message: error.message,
-      ...(error.suggestions.length > 0 ? { suggestions: error.suggestions } : {}),
-    }
+    const message = errorMessage(error)
+    const header = message === "" ? errorType(error) : `${errorType(error)}: ${message}`
+    return traced(error.kind, header, error, error.suggestions)
   }
 
   if (error instanceof Throw) {
     const value = error.value
     if (value instanceof ErrorObj) {
-      return value.failure ? normalizeError(value.failure) : { kind: "ExecutionFailure", message: errorToString(value) }
+      if (value.failure) return normalizeError(value.failure)
+      const stack = peek(value, "stack")
+      const text = typeof stack === "string" && stack !== "" ? stack : errorToString(value)
+      // A `stack` the program replaced with text naming no frame still says where the error was thrown.
+      const frame = /^ {4}at (?:.* \()?<program>:(\d+):(\d+)\)?$/m.exec(text)
+      if (frame === null) return traced("ExecutionFailure", text, error)
+      const line = Number(frame[1])
+      const column = Number(frame[2])
+      // Text the program wrote may name a line no source has.
+      const located = Number.isSafeInteger(line) && line >= 1 && Number.isSafeInteger(column) && column >= 1
+      return { kind: "ExecutionFailure", message: text, ...(located ? { location: { line, column } } : {}) }
     }
     let message: string
     if (containsRuntimeReference(value)) {
@@ -82,7 +83,7 @@ export const normalizeError = (error: unknown): Diagnostic => {
     } else {
       message = formatValue(value)
     }
-    return { kind: "ExecutionFailure", message: `Uncaught: ${message}` }
+    return traced("ExecutionFailure", `Uncaught ${message}`, error)
   }
 
   if (isHostStackOverflow(error)) {
@@ -105,24 +106,67 @@ export const normalizeError = (error: unknown): Diagnostic => {
   }
 }
 
+/** A diagnostic whose message is `header` and the failure's stack, located at the stack's innermost frame. */
+const traced = (
+  kind: string,
+  header: string,
+  failure: { readonly node?: AstNode; readonly trace?: string },
+  suggestions?: ReadonlyArray<string>,
+): Diagnostic => {
+  const node = failure.node?.loc && !inPrelude(failure.node) ? failure.node : undefined
+  return {
+    kind,
+    message: header + (failure.trace ?? (node ? stackFrame(node) : "")),
+    ...(node ? { location: sourceLocation(node) } : {}),
+    ...(suggestions && suggestions.length > 0 ? { suggestions } : {}),
+  }
+}
+
+/**
+ * Gives a located failure the program's stack at its location, from `trace`, the first time the run sees it thrown.
+ * An Error with no stack lines, such as one a host function threw, gets them as its `stack`.
+ */
+export const traceFailure = (error: unknown, trace: (node: AstNode) => string): void => {
+  if (!(error instanceof Throw || error instanceof PendingThrow || error instanceof HostFailure)) return
+  const node = error.node
+  if (!node?.loc || inPrelude(node)) return
+  if (error instanceof Throw && error.value instanceof ErrorObj) {
+    const slot = error.value.props.get("stack")
+    if (slot instanceof StackSlot && slot.trace === "") slot.locate(trace(node))
+    return
+  }
+  error.trace ??= trace(node)
+}
+
 /**
  * Gives a failure the source location of the expression that raised it, keeping the first one attached. Host errors
- * that escape a built-in become the equivalent program error here.
+ * that escape a built-in become the equivalent program error here. A host failure is copied before it is located, as
+ * the host may raise the same one again.
  */
 export const locate = (error: unknown, node?: AstNode): unknown => {
   if (error instanceof PendingThrow) {
     if ((error.node === undefined || inPrelude(error.node)) && node) error.node = node
     return error
   }
-  if (error instanceof Error && !(error instanceof HostFailure)) {
+  if (error instanceof Throw) {
+    if (error.node === undefined && node) error.node = node
+    return error
+  }
+  if (error instanceof HostFailure) {
+    if (error.node !== undefined || !node) return error
+    const located = new HostFailure(error.kind, error.message, error.suggestions)
+    located.node = node
+    return located
+  }
+  if (error instanceof Error) {
     return new PendingThrow(errorType(error), errorMessage(error), node)
   }
   return error
 }
 
 /**
- * The program value a handler receives for a failure; one failure always yields the same value. A host failure has no
- * site of its own, so its `stack` names `site`, where the handler observed it, when there is one.
+ * The program value a handler receives for a failure; one failure always yields the same value. A host failure the run
+ * never located has no stack of its own, so its `stack` names `site`, where the handler observed it, when there is one.
  */
 export const materialize = <R>(ctx: Interpreter<R>, thrown: unknown, site?: AstNode): Value => {
   if (thrown instanceof Throw) return thrown.value
@@ -133,11 +177,18 @@ export const materialize = <R>(ctx: Interpreter<R>, thrown: unknown, site?: AstN
       thrown.value = createErrorValue(
         builtins[thrown.type],
         thrown.message,
-        node?.loc && !inPrelude(node) ? stackFrame(node) : "",
+        thrown.trace ?? (node?.loc && !inPrelude(node) ? stackFrame(node) : ""),
       )
       thrown.value.failure = thrown
     }
     return thrown.value
+  }
+  if (thrown instanceof HostFailure) {
+    return createErrorValue(
+      builtins[errorType(thrown)],
+      errorMessage(thrown),
+      thrown.trace ?? (site?.loc ? stackFrame(site) : ""),
+    )
   }
   return createErrorValue(
     builtins[thrown instanceof Error ? errorType(thrown) : "Error"],
@@ -148,12 +199,15 @@ export const materialize = <R>(ctx: Interpreter<R>, thrown: unknown, site?: AstN
 
 /**
  * One V8-style `stack` line for a program site: `at name (<program>:line:col)`, or `at <program>:line:col` at top
- * level. The location is in the submitted source and never names a host file.
+ * level, with `async` after `at` for a frame awaiting the one above it. The location is in the submitted source and
+ * never names a host file.
  */
-export const stackFrame = (node: AstNode, name?: string): string => {
+export const stackFrame = (node: AstNode, name?: string, async = false): string => {
   const location = sourceLocation(node)
   const at = `<program>:${location.line}:${location.column}`
-  return `\n    at ${name === undefined ? at : `${name} (${at})`}`
+  // A function's name is the program's to set: one line, short, so it cannot make lines of its own.
+  const label = name?.slice(0, 200).replace(/[\r\n\u2028\u2029]/g, " ")
+  return `\n    at ${async ? "async " : ""}${label === undefined ? at : `${label} (${at})`}`
 }
 
 export const createAggregateErrorValue = <R>(

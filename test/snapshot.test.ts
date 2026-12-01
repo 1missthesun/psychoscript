@@ -9,6 +9,7 @@ import { hashOf } from "../src/code.js"
 import { compileSource } from "../src/compiler/compile.js"
 import { moduleUrl, parseVmSource, runProgram } from "./run.js"
 import { buildId } from "../src/snapshot.js"
+import { Mode } from "../src/vm.js"
 
 // The VM's snapshots: a run saved and restored into a fresh runtime anywhere it slices goes on as if it never stopped.
 
@@ -219,6 +220,111 @@ const refusal = (snapshot: unknown) => {
   }
   throw new Error("the snapshot was restored")
 }
+
+/** The state of a VM sliced `slices` times. */
+const savedAfter = (code: string, slices: number) => {
+  const vm = runtime().vm
+  vm.start(parse(code))
+  vm.tripEvery = 3
+  for (let at = 0; at < slices; at++) expect(vm.run().kind).toBe("slice")
+  return JSON.parse(JSON.stringify(vm.capture({ strict: true }).snapshot)) as Saved
+}
+
+describe("snapshots of failure locations", () => {
+  const loop = "let n = 0\nfor (let i = 0; i < 50; i++) n += i\nreturn n"
+  const failures = savedAfter(
+    `async function f() { throw 42 }\nasync function g() { null.x }\nf().catch(() => {})\ng().catch(() => {})\nconst e = new Error("x")\n${loop}`,
+    12,
+  )
+  const record = (saved: Saved, type: string) => saved.records.find((record) => record.t === type)!
+  const forged = (change: (saved: Saved) => void) => {
+    const saved = structuredClone(failures)
+    change(saved)
+    return refusal(saved)
+  }
+  const evil = "\n    at evil (/etc/passwd:1:1)"
+
+  test("refuse a stack that is not stack lines", () => {
+    expect(forged((saved) => (record(saved, "Throw").f[2] = evil))).toContain("not stack lines")
+    expect(forged((saved) => (record(saved, "Throw").f[2] = ["s", "iterator"]))).toContain("not stack lines")
+    expect(forged((saved) => (record(saved, "PendingThrow").f[5] = evil))).toContain("not stack lines")
+    expect(
+      forged((saved) => {
+        const props = saved.records.find((record) => record.t === "ErrorObj" && record.o?.includes("stack"))!.o!
+        props[props.indexOf("stack") + 1] = evil
+      }),
+    ).toContain("stack stack is not an error's")
+    expect(
+      forged((saved) => {
+        const at = saved.records.findIndex((record) => record.t === "Throw")
+        saved.records[at] = { t: "Error", c: "HostFailure", m: "x", e: ["kind", "K", "trace", evil] } as never
+      }),
+    ).toContain("not stack lines")
+  })
+
+  test("refuse stack lines with other line breaks or unbalanced parentheses", () => {
+    for (const trace of [
+      "\n    at a\r    at evil (<program>:1:1)",
+      "\n    at a\u2028b (<program>:1:1)",
+      "\n    at a\u2029b (<program>:1:1)",
+      "\n    at evil (<program>:1:1",
+      "\n    at <program>:1:1)",
+    ]) {
+      expect(forged((saved) => (record(saved, "Throw").f[2] = trace))).toContain("not stack lines")
+    }
+  })
+
+  test("refuse a location that is not a program node", () => {
+    const object = failures.records.findIndex((record) => record.t === "Object")
+    expect(forged((saved) => (record(saved, "Throw").f[1] = ["r", object]))).toContain("not a program node")
+  })
+
+  const chain = `async function inner() { await null; let n = 0; for (let i = 0; i < 50; i++) n += i; throw new Error("x") }
+async function outer() { await inner() }
+await outer()`
+  // The first async frame saved is the one running, inner's.
+  const inner = (saved: Saved) => saved.records.find((record) => record.t === "Frame" && record.f[7] === Mode.ASYNC)!
+
+  test("refuse an async frame that settles no promise", () => {
+    const saved = savedAfter(chain, 9)
+    inner(saved).f[8] = ["u"]
+    expect(refusal(saved)).toContain("does not settle a promise")
+  })
+
+  test("a forged promise or await reaction ends the stack instead of failing the host", () => {
+    const ref = (saved: Saved, value: unknown) => saved.records[(value as [string, number])[1]]!
+    const noPromise = savedAfter(chain, 9)
+    ref(noPromise, inner(noPromise).f[8]).f[2] = ["u"]
+    const notFrame = savedAfter(chain, 9)
+    const promise = ref(notFrame, ref(notFrame, inner(notFrame).f[8]).f[2])
+    const reaction = ref(notFrame, (ref(notFrame, promise.f[2]) as unknown as { v: Array<unknown> }).v[0])
+    const object = notFrame.records.findIndex(
+      (record) => record.t === "Object" && (record as unknown as { e: Array<unknown> }).e[0] === "kind",
+    )
+    ;(ref(notFrame, (reaction as unknown as { e: Array<unknown> }).e[3]) as unknown as { v: Array<unknown> }).v = [
+      ["r", object],
+    ]
+    for (const saved of [noPromise, notFrame]) {
+      const vm = runtime().vm
+      vm.restore(saved, restoreOptions)
+      expect(vm.stackTrace()).toMatch(/^\n {4}at inner \(<program>:1:\d+\)$/)
+    }
+  })
+
+  test("an await cycle in a forged snapshot still ends the stack", () => {
+    const saved = savedAfter(chain, 9)
+    const frame = saved.records.indexOf(inner(saved))
+    const resolving = saved.records[(inner(saved).f[8] as [string, number])[1]]!
+    const promise = saved.records[(resolving.f[2] as [string, number])[1]]!
+    const reactions = saved.records[(promise.f[2] as [string, number])[1]] as unknown as { v: Array<[string, number]> }
+    const reaction = saved.records[reactions.v[0]![1]] as unknown as { e: Array<unknown> }
+    const frames = saved.records[(reaction.e[3] as [string, number])[1]] as unknown as { v: Array<unknown> }
+    frames.v = [["r", frame]]
+    const vm = runtime().vm
+    vm.restore(saved, restoreOptions)
+    expect(vm.stackTrace()).toStartWith("\n    at inner (<program>:1:")
+  })
+})
 
 describe("snapshots", () => {
   test("hold code by source and function index, with the source's bytecode hash, and never bytecode", () => {

@@ -49,6 +49,7 @@ import {
   Protector,
 } from "../runtime/objects.js"
 import { MAX_BIGINT_BITS } from "../runtime/limits.js"
+import { nodeId } from "../runtime/source.js"
 import { Convert, Interruption, Invoke, Prefetch } from "../runtime/signals.js"
 import { deleted, OrderedTable } from "../runtime/table.js"
 import { AsyncFromSyncIterator } from "../generators.js"
@@ -342,8 +343,13 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     },
   },
   { name: "Resolving", ctor: Resolving, fields: ["done", "scheduler", "promise", "site"] },
-  { name: "Throw", ctor: Throw, fields: ["value"] },
-  { name: "PendingThrow", ctor: PendingThrow, fields: ["type", "message", "kind", "suggestions", "node", "value"] },
+  { name: "Throw", ctor: Throw, fields: ["value", "node", "trace"], reset: checkLocated },
+  {
+    name: "PendingThrow",
+    ctor: PendingThrow,
+    fields: ["type", "message", "kind", "suggestions", "node", "trace", "value"],
+    reset: checkLocated,
+  },
   { name: "Convert", ctor: Convert, fields: ["hints", "values", "ordinal", "coerce"] },
   { name: "Prefetch", ctor: Prefetch, fields: ["reads"] },
   { name: "Invoke", ctor: Invoke, fields: ["callable", "thisValue", "args", "site"] },
@@ -701,6 +707,21 @@ const count = (value: unknown, what: string): number =>
 
 const forbidden = new Set(["__proto__", "constructor", "prototype"])
 
+// What `Vm.stackTrace` writes: at most 10 `    at` lines naming program locations, each name at most 200 characters.
+const TRACE =
+  /^(?:\n {4}at (?:async )?(?:[^\r\n\u2028\u2029]{1,200} \(<program>:[1-9]\d{0,8}:[1-9]\d{0,8}\)|<program>:[1-9]\d{0,8}:[1-9]\d{0,8})){1,10}$/
+
+const isTrace = (value: unknown): value is string =>
+  typeof value === "string" && value.length <= 4_000 && TRACE.test(value)
+
+// A failure's location and stack reach its diagnostic's message, so they must be what the run would have made.
+function checkLocated(failure: { readonly node?: unknown; readonly trace?: unknown }): void {
+  if (failure.node !== undefined && nodeId(failure.node as AstNode) === undefined)
+    invalid("a failure is located at something that is not a program node.")
+  if (failure.trace !== undefined && failure.trace !== "" && !isTrace(failure.trace))
+    invalid("a failure's stack is not stack lines.")
+}
+
 class Decoder {
   private readonly shells: Array<object | undefined>
   private readonly filled: Array<boolean>
@@ -864,6 +885,7 @@ class Decoder {
             configurable: true,
           })
         }
+        if (target instanceof HostFailure) this.resets.push(() => checkLocated(target))
         return
       }
       case "Map": {
@@ -1015,7 +1037,7 @@ class Decoder {
       }
       if ((flags & 16) !== 0) {
         const trace = entries[at + 1]
-        if (!(target instanceof ErrorObj) || typeof trace !== "string")
+        if (!(target instanceof ErrorObj) || (trace !== "" && !isTrace(trace)))
           return invalid(`the stack ${String(key)} is not an error's.`)
         const slot = new StackSlot(target, trace)
         slot.writable = (flags & 1) !== 0

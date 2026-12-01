@@ -9,6 +9,7 @@ import { AsyncFromSyncCloseTarget, FinallyTarget, VmScheduler } from "./async.js
 import { Code, hashOf } from "./code.js"
 import { COMPILER_VERSION, compileSource } from "./compiler/compile.js"
 import { HostCalls } from "./host.js"
+import { Resolving } from "./scheduler.js"
 import { getInternalPrelude } from "./prelude/internal.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { Cell, CodeFlags, EMPTY_CELLS, HOLE, Op } from "./opcodes.js"
@@ -336,6 +337,8 @@ function restoreFrame(frame: Frame): void {
   const newTarget =
     frame.mode === Mode.CONSTRUCT && frame.target instanceof Fn && frame.target.klass !== undefined
   if (!settles && frame.target !== undefined && !newTarget) invalid("a frame that settles nothing has a target.")
+  if ((frame.mode === Mode.ASYNC || frame.mode === Mode.REJECT_ONLY) && !(frame.target instanceof Resolving))
+    invalid("an async frame does not settle a promise.")
   if (frame.mode === Mode.REDO) {
     const target = frame.target
     if (!(target instanceof Arr) || !Number.isSafeInteger(target.items[0]) || (target.items[0] as number) < 0)
