@@ -1172,7 +1172,10 @@ export class Vm {
           case 72: {
             // Op.NEW
             const made = this.execNew(frame, (w >>> 8) & 0xff, pc, sp)
-            if (made === 1) continue outer
+            if (made === 1) {
+              if (this.fuel <= 0) return 1
+              continue outer
+            }
             if (made === 2) return 2
             sp = frame.sp
             pc++
@@ -3567,13 +3570,13 @@ export class Vm {
       }
       case Op.NEW: {
         const made = this.execNew(frame, a, pc, sp)
-        if (made === 1) return -1
+        if (made === 1) return this.fuel <= 0 ? -3 : -1
         if (made === 2) return -4
         return pc + 1
       }
       case Op.NEW_SPREAD: {
         const made = this.execNewSpread(frame, pc, sp)
-        if (made === 1) return -1
+        if (made === 1) return this.fuel <= 0 ? -3 : -1
         if (made === 2) return -4
         return pc + 1
       }
@@ -3634,7 +3637,7 @@ export class Vm {
         return pc + 1
       case Op.SUPER_CALL: {
         const made = this.execSuperCall(frame, a, bx, pc)
-        if (made === 1) return -1
+        if (made === 1) return this.fuel <= 0 ? -3 : -1
         if (made === 2) return -4
         return pc + 1
       }

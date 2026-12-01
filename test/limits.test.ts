@@ -107,6 +107,18 @@ describe("the host stays in control", () => {
       "reporting many unhandled rejections",
       `const a = Array(10_000).fill(0); for (let i = 0; i < 20_000; i++) Promise.reject(a); return 1`,
     ],
+    [
+      "constructors that only construct",
+      `class B { constructor(n) { if (n) { new B(n - 1); new B(n - 1) } } }; new B(40)`,
+    ],
+    [
+      "constructors that only construct with spread",
+      `class B { constructor(n) { if (n) { new B(...[n - 1]); new B(...[n - 1]) } } }; new B(40)`,
+    ],
+    [
+      "derived constructors that only construct",
+      `class A { constructor(n) { if (n) { new C(n - 1); new C(n - 1) } } }; class C extends A { constructor(n) { super(n) } }; new C(40)`,
+    ],
   ])("%s still times out", async (_, code) => {
     const result = await Effect.runPromise(Runtime.make({ limits: { timeoutMs: 100 } }).execute(code))
     expect(result).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
