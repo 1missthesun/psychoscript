@@ -258,6 +258,18 @@ describe("RegExp", () => {
     ).toEqual(["1", "22"])
   })
 
+  test("global test advances and resets lastIndex like exec", async () => {
+    expect(
+      await value(`
+        const pattern = /\\d+/g
+        const first = pattern.test("a1b22c")
+        const second = pattern.test("a1b22c")
+        const missed = pattern.test("a1b22c")
+        return [first, second, missed, pattern.lastIndex]
+      `),
+    ).toEqual([true, true, false, 0])
+  })
+
   test("lastIndex is writable and stores a number", async () => {
     expect(
       await value(`

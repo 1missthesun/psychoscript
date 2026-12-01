@@ -13,6 +13,12 @@ export const targets: Readonly<Record<string, string>> = {
   objects: selfCases.objects,
   sort: selfCases.sort,
   strings: selfCases.strings,
+  regex: selfCases.regex,
+  regexTest: `const re = /request (?:ok|failed with code \\d+) path=\\/api\\/v1\\/item\\/\\d+/
+const text = "worker1 123: request failed with code 404 path=/api/v1/item/123"
+let n = 0
+for (let i = 0; i < 200000; i++) if (re.test(text)) n++
+return n`,
   filterCb: selfCases.filterCb,
   propRead: cases.propRead,
   accessors: `const o = { _v: 1, get v() { return this._v }, set v(x) { this._v = x } }
