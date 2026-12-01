@@ -176,11 +176,11 @@ export const compileSource = (source: Source, options?: CompileOptions): Readonl
   if (cached !== undefined) return cached
 
   const analysis = analyzeScopes(source, internal)
-  const preliminary = analysis.functions.map((fnInfo) =>
-    compileFunction(source, { id: source.id, hash: "" }, analysis, fnInfo, forceExtra),
-  )
-  const finalRef = { id: source.id, hash: hashOf(preliminary) }
-  const codes = preliminary.map((code) => new Code({ ...code, source: finalRef }))
+  // Every function shares its final source reference. Fill in its hash after hashing the otherwise final code, rather
+  // than allocating a second Code and copying every constant pool just to replace that reference.
+  const sourceRef = { id: source.id, hash: "" }
+  const codes = analysis.functions.map((fnInfo) => compileFunction(source, sourceRef, analysis, fnInfo, forceExtra))
+  sourceRef.hash = hashOf(codes)
 
   if (cacheable) compiled.set(source, codes)
   return codes
