@@ -18,11 +18,13 @@ exclude = ["tests/"]
 name = "psychoscript_mobile"
 
 [features]
-default = ["gpu"]
+default = ["gpu", "locale"]
 # GPU canvases (`psychoscript-gpu`): live runs replay their GPU batches on wgpu (Metal on iOS and macOS, Vulkan on
 # Android and Linux) and present into the app's surfaces (`gpu::LiveGpu`, `gpu::device`, `gpu::present`). Off, a run
 # has no GPU and surfaces are refused.
 gpu = ["dep:psychoscript-gpu", "dep:wgpu"]
+# Locale-aware `Date/Number/BigInt.prototype.toLocale*String` and `String.prototype.localeCompare` via ICU4X CLDR data.
+locale = ["psychoscript/locale"]
 # The bindings generators (`uniffi-bindgen`, `uniffi-bindgen-swift`), for the build scripts only.
 cli = ["uniffi/cli"]
 # Rust-only hooks for tests, this crate's and a host's (`gpu_lose_device`, `LiveRun::gpu_stats`, `LiveRun::gpu_posted`,
@@ -40,7 +42,7 @@ path = "src/bin/uniffi-bindgen-swift.rs"
 required-features = ["cli"]
 
 [dependencies]
-psychoscript = { version = "0.1.2", path = "../psychoscript" }
+psychoscript = { version = "0.1.2", path = "../psychoscript", default-features = false }
 psychoscript-gpu = { version = "0.1", path = "../psychoscript-gpu", optional = true }
 libc = "0.2"
 serde = "1"

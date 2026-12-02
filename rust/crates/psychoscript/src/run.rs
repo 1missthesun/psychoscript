@@ -110,7 +110,9 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 
 /// Compiles on the caller's thread when the program's syntax is shallow enough to compile within the run's stack
 /// budget, whatever its length; a deeper one compiles on a thread with the stack its nesting needs. Running needs no
-/// more native stack for deep syntax, so only compiling moves.
+/// more native stack for deep syntax, so only compiling moves. On `wasm32`, where spawning a helper thread is
+/// unsupported, programs exceeding `RUN_STACK_BUDGET` return an error instead of attempting to spawn or overflowing
+/// the wasm stack.
 pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError> {
     // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
     let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
@@ -121,20 +123,32 @@ pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError>
     if need <= RUN_STACK_BUDGET {
         return compiler::compile(code, atoms);
     }
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(need.saturating_add(THREAD_STACK_BASE))
-            .spawn_scoped(s, || compiler::compile(code, atoms))
-            .map_err(|_| CompileError {
-                kind: DiagnosticKind::ExecutionFailure,
-                message:
-                    "The program is nested too deeply to compile: no thread with enough stack."
-                        .into(),
-                offset: None,
-            })?
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err(CompileError {
+            kind: DiagnosticKind::ExecutionFailure,
+            message: "The program is nested too deeply to compile: no thread with enough stack."
+                .into(),
+            offset: None,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(need.saturating_add(THREAD_STACK_BASE))
+                .spawn_scoped(s, || compiler::compile(code, atoms))
+                .map_err(|_| CompileError {
+                    kind: DiagnosticKind::ExecutionFailure,
+                    message:
+                        "The program is nested too deeply to compile: no thread with enough stack."
+                            .into(),
+                    offset: None,
+                })?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
 }
 
 /// The outcome of a run, or for an interrupted one, an `ExecutionFailure` that says so.

@@ -6,11 +6,32 @@ mod buffer;
 pub mod bytes;
 pub(crate) mod collections;
 pub mod date;
+#[cfg(feature = "locale")]
 mod date_locale;
 pub mod exotic;
 pub(crate) mod fuel;
 pub mod iterator;
+#[cfg(feature = "locale")]
 mod number_locale;
+#[cfg(not(feature = "locale"))]
+mod number_locale {
+    pub(crate) enum Input {
+        Number(f64),
+        BigInt(String),
+    }
+    pub(crate) fn to_locale_string(
+        vm: &mut crate::vm::Vm,
+        input: Input,
+        _args: &[crate::value::Value],
+        _method: &'static str,
+    ) -> crate::vm::Res {
+        let s = match input {
+            Input::Number(x) => crate::value::num_to_string(x),
+            Input::BigInt(digits) => digits,
+        };
+        Ok(vm.string_val(s))
+    }
+}
 mod numfmt;
 pub(crate) mod object;
 pub mod regexp;
