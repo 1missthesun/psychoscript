@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `limits.maxValueDepth`: how deep a value may nest where it crosses to or from the host and in `JSON.stringify`; 32
+  by default as before, at most 256. A saved run keeps its depth.
 - **Breaking:** `runtime.compile(code)` gives a `Script`, as `{ ok: true, value }` like a run's `Result`, and a
   `Script` has its syntax tree as `script.ast` (the tree `parseProgram` gives), so a host that walks a program before
   running it no longer parses it twice. To migrate: `Compiled` is now `Script`, and `result.compiled` is

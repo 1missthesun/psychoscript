@@ -11,8 +11,15 @@ export const MAX_ARRAY_LENGTH = 10_000_000
 export const MAX_SPARSE_ARRAY_LENGTH = 4_294_967_295
 /** Most promises that may be pending at once. */
 export const MAX_PENDING_PROMISES = 10_000
-/** Deepest nesting a value may have when it crosses to or from the host. */
-export const MAX_VALUE_DEPTH = 32
+/**
+ * Deepest nesting a value may have when it crosses to or from the host, or `JSON.stringify` copies it on its fast path,
+ * unless `limits.maxValueDepth` says otherwise.
+ */
+export const DEFAULT_VALUE_DEPTH = 32
+/** The most `limits.maxValueDepth` may be: those copies recurse once a level. */
+export const MAX_VALUE_DEPTH_LIMIT = 256
+/** The depth the prelude walk (a result holding a promise or a `toJSON`, `JSON.stringify` with a replacer) allows, at the least. */
+export const WALK_DEPTH = 100
 
 /**
  * Most bits a BigInt may have besides its sign: it lies in [-2^MAX_BIGINT_BITS, 2^MAX_BIGINT_BITS). Past about a

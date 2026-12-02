@@ -4,7 +4,13 @@ import { conversions, isSupportedCallback } from "./runtime/callback.js"
 import { isHostStackOverflow, locate, materialize, stackFrame, traceFailure } from "./runtime/errors.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { type Builtins, isErrorType } from "./runtime/intrinsics.js"
-import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH, MAX_SPARSE_ARRAY_LENGTH } from "./runtime/limits.js"
+import {
+  checkArrayLength,
+  checkStringLength,
+  DEFAULT_VALUE_DEPTH,
+  MAX_ARRAY_LENGTH,
+  MAX_SPARSE_ARRAY_LENGTH,
+} from "./runtime/limits.js"
 import {
   AsyncIteratorSymbol,
   type AstNode,
@@ -121,6 +127,7 @@ import {
   internalCode,
   registerVmIntrinsics,
   tryFastBoundaryOrJson,
+  walkDepth,
   VmIntrinsic,
 } from "./prelude/internal.js"
 import {
@@ -298,6 +305,8 @@ export class Vm {
   outcome: Completion | undefined = undefined
   /** Round-trip test mode (task C): slice after this many fuel ticks, so the run is saved and restored all through. */
   tripEvery = 0
+  /** The runtime's `limits.maxValueDepth`: how deep the result and `JSON.stringify` copy. */
+  valueDepth = DEFAULT_VALUE_DEPTH
   /**
    * The reads an iterator op replays while it runs again after a getter (`Mode.REDO`). It never outlives the
    * `exec` turn the getter returned in, so it is never saved.
@@ -2548,7 +2557,7 @@ export class Vm {
     if (!isThenable(value)) {
       let fast: ReturnType<typeof tryFastBoundaryOrJson>
       try {
-        fast = tryFastBoundaryOrJson(this.ctx.builtins, value, true, VISIT_BUDGET)
+        fast = tryFastBoundaryOrJson(this.ctx.builtins, value, true, VISIT_BUDGET, this.valueDepth)
       } catch (error) {
         this.frames.pop()
         this.release(frame)
@@ -2564,7 +2573,7 @@ export class Vm {
     }
     this.frames.pop()
     this.release(frame)
-    this.pushInternal(internalCode("$vmResult"), [value], undefined, Mode.BOUNDARY_OUT)
+    this.pushInternal(internalCode("$vmResult"), [value, walkDepth(this.valueDepth)], undefined, Mode.BOUNDARY_OUT)
     return true
   }
 
@@ -3043,7 +3052,7 @@ export class Vm {
           string | number | undefined,
         ]
         if (replacer === undefined && properties === undefined) {
-          const fast = tryFastBoundaryOrJson(builtins, value, false, VISIT_BUDGET)
+          const fast = tryFastBoundaryOrJson(builtins, value, false, VISIT_BUDGET, this.valueDepth)
           if (fast.ok) {
             const text = JSON.stringify(fast.json, null, indent)
             if (text !== undefined) checkStringLength(text.length)
@@ -3053,7 +3062,13 @@ export class Vm {
         }
         this.pushInternalCall(
           "$vmJsonWalk",
-          [replacer, value, properties !== undefined ? new Arr(builtins.Array, properties) : null, indent],
+          [
+            replacer,
+            value,
+            properties !== undefined ? new Arr(builtins.Array, properties) : null,
+            indent,
+            walkDepth(this.valueDepth),
+          ],
           site ?? callerFrame.origin,
         )
         return 1

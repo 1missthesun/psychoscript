@@ -257,9 +257,14 @@ defects become an `ExecutionFailure`.
 | ---------------- | ------- | -------------------------------------------------------------------------------------------- |
 | `timeoutMs`      | none    | Active time a run may take, summed across resumes; checked between VM steps.                 |
 | `maxOutputBytes` | none    | UTF-8 bytes kept from the result and logs (warnings get an equal budget); the rest is cut.    |
+| `maxValueDepth`  | 32      | How deep a value may nest where it crosses to or from the host, and in `JSON.stringify`; 1 to 256. |
+
+A value nested deeper than `maxValueDepth` fails with a `TypeError` in a host call's arguments or what it returns, and
+a `RangeError` in the result and `JSON.stringify`. The walk a result takes when it holds a promise or a `toJSON` (and
+`JSON.stringify` with a replacer) allows at least 100. A saved run keeps its depth when resumed.
 
 Fixed caps: a string at most 2^24 characters, a BigInt at most 2^20 − 64 bits, an array at most 10,000,000 elements,
-at most 10,000 pending promises, and values nested at most 32 deep when they cross to or from the host. Exceeding one throws a `RangeError` in the
+and at most 10,000 pending promises. Exceeding one throws a `RangeError` in the
 program. There is no separate memory or step-count limit: bound runs with `timeoutMs`.
 
 ### Engine

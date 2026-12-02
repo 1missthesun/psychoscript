@@ -9,7 +9,7 @@ import { Interpreter } from "./interpreter.js"
 import type { Value } from "./objects.js"
 import { type Diagnostic, formatLocation, sourceLocation } from "./model.js"
 import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
-import { fitsBigIntSize } from "./limits.js"
+import { DEFAULT_VALUE_DEPTH, fitsBigIntSize } from "./limits.js"
 import { Interruption } from "./signals.js"
 import { Source } from "./source.js"
 import { compileCodes, type Vm } from "../vm.js"
@@ -120,6 +120,7 @@ export type Run = {
 export type Limits = {
   readonly timeoutMs: number | undefined
   readonly maxOutputBytes: number | undefined
+  readonly maxValueDepth?: number | undefined
 }
 
 type Globals<R> = (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value]>
@@ -244,6 +245,7 @@ export const resumeProgram = <R>(
         limits: {
           timeoutMs: saw.limits.timeoutMs ?? undefined,
           maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
+          maxValueDepth: saw.limits.maxValueDepth,
         },
       }
       const run: Run = { id: saw.runId, metadata: saw.metadata }
@@ -278,6 +280,7 @@ const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
 const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
   const ctx = new Interpreter<R>({ builtins: createBuiltins(), ...runOptions(setup, run, bindings) })
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
+  ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
   return ctx
 }
 
@@ -286,7 +289,9 @@ const runOptions = <R>(setup: Setup<R>, run: Run, bindings: Readonly<Record<stri
   modules: setup.modules,
   globals: (ctx: Interpreter<R>) => [
     ...(setup.programGlobals?.(ctx) ?? []),
-    ...(setup.globals === undefined ? [] : hostGlobals(ctx, setup.globals(run), setup.translate, setup.adapt)),
+    ...(setup.globals === undefined
+      ? []
+      : hostGlobals(ctx, setup.globals(run), setup.translate, setup.adapt, setup.limits.maxValueDepth)),
   ],
   bindings:
     bindings === undefined
@@ -303,6 +308,7 @@ const acquire = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string
   if (ctx === undefined) return instantiate(setup, run, bindings)
   ctx.attach(runOptions(setup, run, bindings))
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
+  ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
   return ctx
 }
 
@@ -544,7 +550,11 @@ export class Running<R> {
     const limits = this.setup.limits
     const saved = attempt(() =>
       vm.capture({
-        limits: { timeoutMs: limits.timeoutMs ?? null, maxOutputBytes: limits.maxOutputBytes ?? null },
+        limits: {
+          timeoutMs: limits.timeoutMs ?? null,
+          maxOutputBytes: limits.maxOutputBytes ?? null,
+          ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
+        },
         activeMs: this.activeBefore + Date.now() - this.startedAt,
         metadata: this.run_.metadata,
         strict: false,
