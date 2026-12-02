@@ -49,6 +49,37 @@ fn timeout_interrupts_busy_loops() {
     );
 }
 
+// Thirty doublings make a text 2^30 times longer than the thirty arrays holding it (the reference's limits.test.ts).
+#[test]
+fn console_text_of_shared_values_is_refused_past_the_string_limit() {
+    let rt = Runtime::make();
+    let shared = "let a = [1]; for (let i = 0; i < 30; i++) a = [a, a];";
+    let refused = |code: &str| {
+        let outcome = run(
+            &rt,
+            &format!("{shared} try {{ {code} }} catch (e) {{ return e.name + ': ' + e.message }}"),
+        );
+        assert_eq!(
+            outcome.result.unwrap().to_json(),
+            json!("RangeError: Invalid string length"),
+            "{code}"
+        );
+    };
+    refused("console.log(a)");
+    refused(
+        "const rows = []; for (let i = 0; i < 5000; i++) rows.push({ ['k' + i]: i }); console.table(rows)",
+    );
+    refused(
+        "const columns = Array.from({ length: 5000 }, (_, i) => 'k' + i); console.table(Array(5000).fill({}), columns)",
+    );
+    let thrown = run(&rt, &format!("{shared} throw a")).result.unwrap_err();
+    assert_eq!(thrown.kind, DiagnosticKind::ExecutionFailure);
+    assert_eq!(
+        thrown.message.to_string_lossy(),
+        "RangeError: Invalid string length"
+    );
+}
+
 #[test]
 fn output_limit_truncates_result_and_logs() {
     let rt = Runtime::make().limits(Limits {

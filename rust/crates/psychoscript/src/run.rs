@@ -454,7 +454,17 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
     let text = if convert::holds_runtime_reference(vm, e) {
         "a non-data value".to_owned()
     } else {
-        convert::format_value(vm, e)
+        let text = convert::format_value(vm, e);
+        // Past the string limit the reference's failure is the RangeError its formatting threw.
+        if convert::text_too_long(&text) {
+            return (
+                DiagnosticKind::ExecutionFailure,
+                "RangeError: Invalid string length".to_owned(),
+                None,
+                Vec::new(),
+            );
+        }
+        text
     };
     (
         DiagnosticKind::ExecutionFailure,
