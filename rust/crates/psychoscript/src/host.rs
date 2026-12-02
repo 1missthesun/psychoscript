@@ -338,6 +338,8 @@ pub struct Restart {
     pub owner: Option<String>,
     pub site: Option<u32>,
     pub start: Start,
+    /// The tag's raw strings (`Call::raw_strings`); not saved.
+    pub raw: Option<Vec<HostString>>,
 }
 
 /// A call that starts at the next handover: an async or durable function's call, or the work a synchronous function
@@ -809,6 +811,32 @@ pub fn call_namespace(vm: &mut Vm, id: Id, args: &[Value], callee: Value) -> Res
     call_host(vm, &f, args, target, callee)
 }
 
+/// The raw strings of a tagged template's strings array in the first argument: one of the template objects the program
+/// made (`Vm::template_object`, one per site), whose fixed `raw` holds them. A plain array with a `raw` is not one.
+fn template_raw(vm: &mut Vm, args: &[Value]) -> Option<Vec<HostString>> {
+    let Some(Value::Obj(id)) = args.first() else {
+        return None;
+    };
+    if !vm.template_objs_ref().contains(&Some(*id)) {
+        return None;
+    }
+    let key = vm.atoms.intern_static("raw");
+    let props = &vm.heap[*id as usize].props;
+    let Value::Obj(raw) = props.items[props.find(key)?].value() else {
+        return None;
+    };
+    let Kind::Array(items) = &vm.heap[raw as usize].kind else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|v| match v {
+            Value::Str(s) => Some(HostString::from_run_text(vm.text(*s))),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Where a host function is, and how its calls are named and saved: the reference's `HostTarget`.
 struct Target {
     label: String,
@@ -822,6 +850,7 @@ struct Target {
 /// runtime awaits promises in arguments and one hasn't fulfilled, the call waits for them first.
 fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Value) -> Res {
     let takes = matches!(f, Callee::Fn(f) if f.takes_functions);
+    let raw = template_raw(vm, args);
     vm.lends.clear();
     let concurrent = match f {
         Callee::Durable(_) => true,
@@ -897,6 +926,7 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
             owner: target.owner,
             site,
             start: Start::Call,
+            raw,
         };
         vm.host
             .queued
@@ -926,7 +956,8 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
     vm.host.enter_sync(call_id, target.label.clone());
     let call = vm
         .host
-        .call(call_id, vm.call_offset().map(|o| (o, vm.code.clone())));
+        .call(call_id, vm.call_offset().map(|o| (o, vm.code.clone())))
+        .with_raw(raw);
     // Host work, which neither the CPU time nor the stretch under `Limits::slice_ms` counts.
     let span = vm.host_span();
     let returned = match home_of(vm) {
@@ -1144,7 +1175,10 @@ fn track(
 
 /// Starts an async or durable call whose promise is `p`, or starts one again on resume.
 fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: bool) {
-    let call = vm.host.call(r.call, r.site.map(|o| (o, vm.code.clone())));
+    let call = vm
+        .host
+        .call(r.call, r.site.map(|o| (o, vm.code.clone())))
+        .with_raw(r.raw.clone());
     let home = home_of(vm);
     let detached = Arc::new(AtomicBool::new(false));
     let (label, owner, site) = (r.label.clone(), r.owner.clone(), r.site);

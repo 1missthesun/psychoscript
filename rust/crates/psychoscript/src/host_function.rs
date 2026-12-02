@@ -673,6 +673,7 @@ pub struct Call {
     suspending: Arc<AtomicBool>,
     /// The call's site, and the source it is in.
     site: Option<(u32, Arc<str>)>,
+    raw: Option<Vec<HostString>>,
 }
 
 impl Call {
@@ -687,7 +688,19 @@ impl Call {
             call,
             suspending,
             site,
+            raw: None,
         }
+    }
+
+    pub(crate) fn with_raw(mut self, raw: Option<Vec<HostString>>) -> Self {
+        self.raw = raw;
+        self
+    }
+
+    /// For a tagged template's tag, the source text of its strings (`strings.raw`), where its first argument has the
+    /// cooked ones: `None` when the first argument is no template strings array. Not kept across a resume.
+    pub fn raw_strings(&self) -> Option<Vec<HostString>> {
+        self.raw.clone()
     }
 
     /// The 1-based line and column of the call in the program, or with

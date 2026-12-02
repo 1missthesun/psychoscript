@@ -2553,6 +2553,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
             owner: opt_string(at(c, 6)?)?,
             site: at(c, 7)?.as_u64().map(|s| s as u32),
             start,
+            raw: None,
         };
         vm.host.restarts.push(restart);
     }

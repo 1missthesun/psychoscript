@@ -179,6 +179,39 @@ fn an_async_function_hands_the_program_a_promise() {
     );
 }
 
+// A host tag gets the cooked strings, then the substitutions, and the raw strings from its call (as dev's #156).
+#[test]
+fn a_host_tag_gets_the_raw_strings() {
+    let tagged = |args: Vec<HostValue>, call: &psychoscript::Call| {
+        let raw = call
+            .raw_strings()
+            .map(|r| HostValue::array(r.into_iter().map(HostValue::String)))
+            .unwrap_or(HostValue::Null);
+        HostValue::array([HostValue::array(args), raw])
+    };
+    let rt = Runtime::make().globals(move |_| {
+        [
+            ("tag", HostFunction::new(tagged)),
+            (
+                "later",
+                HostFunction::new_async(move |args, call| async move { Ok(tagged(args, &call)) }),
+            ),
+        ]
+    });
+    assert_eq!(
+        value(
+            &rt,
+            r#"const n = 1; const fake = Object.assign(["a"], { raw: ["a"] }); return [tag`a\n${n}b\x`, await later`c${n}`, tag("a", n), tag(fake)]"#
+        ),
+        json!([
+            [[["a\n", null], 1], ["a\\n", "b\\x"]],
+            [[["c", ""], 1], ["c", ""]],
+            [["a", 1], null],
+            [[["a"]], null]
+        ])
+    );
+}
+
 #[test]
 fn a_sync_thenable_result_can_be_used_directly_awaited_or_chained() {
     let rt = Runtime::make().globals(|_| {
