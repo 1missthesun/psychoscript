@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { fromBytes, Host, Runtime, toBytes } from "../src/index.js"
+import { fromBytes, Host, Runtime, SnapshotError, toBytes } from "../src/index.js"
 import { runProgram } from "./run.js"
 
 const value = async (code: string, globals: Runtime.Globals = {}) => {
@@ -102,6 +102,89 @@ describe("Uint8Array on ArrayBuffers", () => {
   })
 })
 
+describe("DataView", () => {
+  test("reads and writes every type in both byte orders, as the host does", async () => {
+    const code = `const view = new DataView(new ArrayBuffer(24), 4)
+      const out = []
+      for (const [type, value] of [["Int8", -5], ["Uint8", 300], ["Int16", -1234], ["Uint16", 65000], ["Int32", -7e8],
+        ["Uint32", 4e9], ["Float16", 1.1], ["Float32", Math.PI], ["Float64", -Math.E], ["BigInt64", -(2n ** 60n)],
+        ["BigUint64", 2n ** 63n + 5n]]) {
+        for (const little of [false, true]) {
+          view["set" + type](3, value, little)
+          out.push(String(view["get" + type](3, little)), String(view["get" + type](3, !little)))
+        }
+      }
+      out.push([...new Uint8Array(view.buffer)].join(","), view.getInt16(), view.getUint8(19))
+      return out`
+    expect(await value(code)).toEqual(new Function(code)())
+  })
+
+  test("constructs over part of a buffer and checks its bounds with V8's errors", async () => {
+    expect(
+      await value(`const buffer = new ArrayBuffer(8)
+        const view = new DataView(buffer, 2, 4)
+        return [view.byteOffset, view.byteLength, view.buffer === buffer, new DataView(buffer, 8).byteLength,
+          new DataView(buffer, 3).byteLength, ArrayBuffer.isView(view), Object.prototype.toString.call(view),
+          view instanceof DataView, DataView.prototype.getUint16.length, DataView.prototype.setUint16.length]`),
+    ).toEqual([2, 4, true, 0, 5, true, "[object DataView]", true, 1, 2])
+    const messages = await value(`const view = new DataView(new ArrayBuffer(4))
+      return [() => view.getInt32(1), () => view.setInt8(-1, 0), () => view.getUint8(4), () => new DataView({}),
+        () => new DataView(new Uint8Array(4)), () => DataView(new ArrayBuffer(1)), () => new DataView(new ArrayBuffer(4), 5),
+        () => new DataView(new ArrayBuffer(4), 1, 4), () => view.setBigInt64(0, 1n), () => view.setBigUint64.call({}, 0, 1n)]
+        .map((f) => { try { f() } catch (e) { return e.name + ": " + e.message } })`)
+    expect(messages).toEqual([
+      "RangeError: Offset is outside the bounds of the DataView",
+      "RangeError: Offset is outside the bounds of the DataView",
+      "RangeError: Offset is outside the bounds of the DataView",
+      "TypeError: First argument to DataView constructor must be an ArrayBuffer",
+      "TypeError: First argument to DataView constructor must be an ArrayBuffer",
+      "TypeError: Constructor DataView requires 'new'.",
+      "RangeError: Start offset 5 is outside the bounds of the buffer",
+      "RangeError: Invalid DataView length 4",
+      "RangeError: Offset is outside the bounds of the DataView",
+      expect.stringContaining("TypeError: DataView.prototype.setBigUint64 called on incompatible receiver"),
+    ])
+  })
+
+  test("converts the index, then the value, before checking the bounds", async () => {
+    expect(
+      await value(`const view = new DataView(new ArrayBuffer(2))
+        const seen = []
+        try {
+          view.setInt16({ valueOf: () => (seen.push("index"), 1) }, { valueOf: () => (seen.push("value"), 1) })
+        } catch (e) {
+          seen.push(e.name)
+        }
+        view.setUint8({ valueOf: () => 1 }, { valueOf: () => 7 })
+        return [seen, view.getUint8(1), view.getInt8("1")]`),
+    ).toEqual([["index", "value", "RangeError"], 7, 7])
+  })
+
+  test("shares memory with the buffer's other views, and clones and decodes like one", async () => {
+    expect(
+      await value(`const bytes = new TextEncoder().encode("hello")
+        const view = new DataView(bytes.buffer, 1, 3)
+        view.setUint8(0, 69)
+        bytes[2] = 76
+        const copy = structuredClone(view)
+        copy.setUint8(2, 0)
+        return [new TextDecoder().decode(bytes), view.getUint8(1), new TextDecoder().decode(view), copy.byteOffset,
+          copy.buffer.byteLength, view.getUint8(2)]`),
+    ).toEqual(["hELlo", 76, "ELl", 1, 5, 108])
+    expect((await error(`return new DataView(new ArrayBuffer(1))`)).message).toContain(
+      "A DataView cannot cross to the host",
+    )
+    const seen: Array<unknown> = []
+    await value(`take(new DataView(new Uint8Array([1, 2, 3, 4]).buffer, 1, 2))`, {
+      take: Host.fn(([data]) => {
+        seen.push(data)
+        return null
+      }),
+    })
+    expect(seen).toEqual([new Uint8Array([2, 3])])
+  })
+})
+
 describe("Buffer on ArrayBuffers", () => {
   test("a Buffer's buffer is an ArrayBuffer of its own, shared by its slices", async () => {
     expect(
@@ -123,7 +206,9 @@ describe("Buffer on ArrayBuffers", () => {
         return [b.length, b.buffer === buffer, new Uint8Array(buffer)[1], Buffer.byteLength(buffer), b.readUInt16LE(0),
           Buffer.from(buffer).length, new Buffer(buffer, 3).length]`),
     ).toEqual([2, true, 65, 4, 65, 4, 1])
-    expect((await error(`Buffer.from(new ArrayBuffer(2), 3)`)).message).toContain('"offset" is outside of buffer bounds')
+    expect((await error(`Buffer.from(new ArrayBuffer(2), 3)`)).message).toContain(
+      '"offset" is outside of buffer bounds',
+    )
     expect((await error(`Buffer.from(new ArrayBuffer(2), 1, 2)`)).message).toContain(
       '"length" is outside of buffer bounds',
     )
@@ -171,18 +256,22 @@ describe("snapshots", () => {
     const lazy = new Uint8Array(4)
     const middle = lazy.subarray(1)
     const pieces = Buffer.from("abcd").subarray(1, 3)
+    const view = new DataView(buffer, 4)
+    const other = new DataView(buffer, 6, 2)
     for (let i = 0; i < 3; i++) await null
     part[0] = 1
     middle[0] = 5
+    view.setUint16(2, 0x0102)
     for (let i = 0; i < 3; i++) await null
     return [[...bytes], bytes.buffer === buffer, part.buffer === buffer, [...lazy], middle.buffer === lazy.buffer,
-      Buffer.isBuffer(pieces), pieces.toString(), pieces.buffer.byteLength]`
+      Buffer.isBuffer(pieces), pieces.toString(), pieces.buffer.byteLength, view.buffer === other.buffer,
+      other.getUint16(0, true), view.byteOffset]`
 
   test("keep buffers and the Uint8Arrays and Buffers sharing them", () => {
     const straight = runProgram(code)
     expect(straight).toMatchObject({
       ok: true,
-      value: [[0, 0, 1, 0, 0, 0, 0, 0], true, true, [0, 5, 0, 0], true, true, "bc", 4],
+      value: [[0, 0, 1, 0, 0, 0, 1, 2], true, true, [0, 5, 0, 0], true, true, "bc", 4, true, 0x0201, 4],
     })
     let trips = 0
     expect(runProgram(code, { roundTrip: { every: 1, max: 1000 }, onTrip: () => trips++ })).toEqual(straight)
@@ -215,5 +304,52 @@ describe("snapshots", () => {
       value: [[0, 0, 7, 0], true, true],
     })
     expect(fromBytes(toBytes(suspended.state))).toBeDefined()
+  })
+
+  test("refuse a forged DataView", async () => {
+    const make = (hang: boolean) =>
+      Runtime.make({
+        globals: () => ({
+          wait: Host.fn(() => (hang ? new Promise(() => {}) : null), { type: "async", idempotent: true }),
+        }),
+      })
+    const program = make(true).program(
+      `const view = new DataView(new ArrayBuffer(4), 1)
+       const other = new ArrayBuffer(4)
+       await wait()
+       return [view.getUint8(0), other.byteLength]`,
+      { runId: "r" },
+    )
+    const running = program.run()
+    await Bun.sleep(5)
+    const suspended = await program.suspend()
+    await running
+    if (!("state" in suspended)) throw new Error("expected a suspended run")
+    type Saved = { records: Array<{ t: string; l?: number; f?: Array<unknown> }> }
+    const resume = async (change: (saved: Saved) => void) => {
+      const saved = JSON.parse(new TextDecoder().decode(toBytes(suspended.state))) as Saved
+      change(saved)
+      return make(false)
+        .resume(new TextEncoder().encode(JSON.stringify(saved)))
+        .run()
+        .catch((caught: unknown) => caught)
+    }
+    expect(await resume(() => {})).toMatchObject({ ok: true, value: [0, 4] })
+    const views = (saved: Saved) => saved.records.filter((record) => record.t === "DataViewObj")
+    const buffers = (saved: Saved) => saved.records.filter((record) => record.t === "ArrayBufferObj")
+    expect(
+      await resume((saved) => {
+        saved.records.find((record) => record.t === "DataView")!.l = 4
+      }),
+    ).toBeInstanceOf(SnapshotError)
+    expect(
+      await resume((saved) => {
+        // A DataView's fields are its host view and its buffer; point it at the other buffer.
+        const view = views(saved)[0]!
+        const own = (view.f![1] as [string, number])[1]
+        const other = buffers(saved).find((record) => saved.records.indexOf(record) !== own)!
+        view.f![1] = ["r", saved.records.indexOf(other)]
+      }),
+    ).toBeInstanceOf(SnapshotError)
   })
 })

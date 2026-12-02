@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `DataView`: get and set every integer, float and BigInt type in either byte order, over part of an `ArrayBuffer`
+  whose other views see its writes. It round-trips through a suspend and resume.
 - A failed run's diagnostic message reads as Node prints an uncaught error: `name: message` and the program's stack,
   as `err.stack` gives it (`Error: edit failed\n    at <program>:2:9`), in place of a `(line 2, col 9)` suffix. This
   holds for psychoscript's own errors, syntax errors, uncaught throws (a value that is not an Error reports as

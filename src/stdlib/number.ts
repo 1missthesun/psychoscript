@@ -153,7 +153,7 @@ export const bigintGlobal = <R>(ctx: Interpreter<R>) => {
 }
 
 /** ToBigInt on a primitive: numbers are refused, unlike `BigInt(n)`. */
-const toBigInt = (value: Value): bigint => {
+export const toBigInt = (value: Value): bigint => {
   if (typeof value === "bigint") return value
   if (typeof value === "boolean") return value ? 1n : 0n
   if (typeof value === "string") return stringToBigInt(value)

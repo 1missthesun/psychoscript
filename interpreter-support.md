@@ -25,11 +25,11 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       The table, where a value cannot be JSON but what the program meant is clear: a promise is awaited (a rejection
       fails the program), a Set crosses as an array, a URLSearchParams as its query string, an Error as
       `{ name, message, ...own enumerable }`, and own `__proto__` keys are dropped so merging results cannot replace a
-      prototype. An ArrayBuffer or Uint8Array in the result is rejected with a hint to encode it as text. Host function arguments
+      prototype. An ArrayBuffer, Uint8Array or DataView in the result is rejected with a hint to encode it as text. Host function arguments
       cross as copies (see Host functions); a promise or function inside an argument fails the call unless the runtime's
       `translate` option awaits promises or drops functions. In-program `JSON.stringify` keeps JS behavior except for the Error form and a
       promise, which is a `TypeError` with an await hint rather than a silent `{}`.
-- [x] Live Date, RegExp, Map, Set, URL, URLSearchParams, Headers, ArrayBuffer, and Uint8Array values inside
+- [x] Live Date, RegExp, Map, Set, URL, URLSearchParams, Headers, ArrayBuffer, DataView, and Uint8Array values inside
       psychoscript.
 - [x] Host access only through the globals a host provides with `Runtime.make`.
 - [x] Imports of globals by Node module name: `import x from "m"`, `import { a, b as c } from "m"`,
@@ -645,7 +645,7 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
 - [x] URL values are their href in `JSON.stringify` and at the host boundary. URLSearchParams are `{}` in
       `JSON.stringify` and their query string at the host boundary.
 
-## ArrayBuffer and Uint8Array
+## ArrayBuffer, DataView and Uint8Array
 
 The binary types. Bytes stay inside the program or cross to host functions as copies; the result boundary rejects them
 with a hint to encode as text first (`TextDecoder`, `toBase64`, `toHex`).
@@ -679,7 +679,11 @@ with a hint to encode as text first (`TextDecoder`, `toBase64`, `toHex`).
       `map` and `filter` return new Uint8Arrays with results clamped like index writes (`map((b) => b * 100)` on
       `[1, 2, 3]` is `[100, 200, 44]`); `reduce` on an empty Uint8Array without an initial value is a `TypeError`.
 - [x] `sort` in place, numeric ascending by default (`[10, 9, 1]` sorts to `[1, 9, 10]`) or by comparator.
-- [ ] `DataView` and the other typed arrays.
+- [x] `DataView`: `new DataView(buffer, offset, length)`, the `buffer`, `byteLength` and `byteOffset` accessors, and
+      `get`/`set` for Int8, Uint8, Int16, Uint16, Int32, Uint32, Float16, Float32, Float64, BigInt64 and BigUint64
+      in either byte order. The index and value convert before the bounds are checked, and reading or writing past the
+      end is a `RangeError`. It shares memory with the buffer's other views.
+- [ ] The other typed arrays.
 
 ## Buffer
 
@@ -711,12 +715,12 @@ method works on it, and its text conversions default to UTF-8.
 - [x] `crypto.randomUUID()` and `crypto.getRandomValues(uint8Array)`.
 - [x] `structuredClone(value)` deep-copies primitives, plain objects (own enumerable string keys onto a plain object;
       the prototype is not kept), arrays (holes and extra keys kept), Map, Set, Date, RegExp (`lastIndex` reset to 0),
-      ArrayBuffer, Uint8Array (each buffer copied once, so views keep sharing it), and errors (standard `name`, `message`, `cause`, and `stack`; other names become `Error`, extra
+      ArrayBuffer, Uint8Array, DataView (each buffer copied once, so views keep sharing it), and errors (standard `name`, `message`, `cause`, and `stack`; other names become `Error`, extra
       fields drop). Shared references stay shared in the copy, and the copy is extensible even when the source was
       frozen. Functions, symbols, promises, iterators, URL, Headers, and host references cannot be cloned; without a
       `DOMException`, the failure is a `TypeError` whose message starts with `DataCloneError:`.
 - [x] `TextEncoder` and `TextDecoder` for UTF-8 only: any other label is a `RangeError`. `TextDecoder` accepts the
-      `fatal` and `ignoreBOM` options. `decode` takes an ArrayBuffer or a Uint8Array; `decode(chunk, { stream: true })` accepts incremental input;
+      `fatal` and `ignoreBOM` options. `decode` takes an ArrayBuffer, a Uint8Array or a DataView; `decode(chunk, { stream: true })` accepts incremental input;
       `decode()` flushes the stream. `encodeInto(text, bytes)` returns `{ read, written }`.
 - [x] `new Headers()` from records, synchronous iterables of pairs, and Headers, wrapping the host's `Headers`: names
       fold to lowercase, values are normalized and combined, and invalid names or values throw a `TypeError`.
@@ -744,7 +748,7 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       running across a suspend through `start`, `wait`, and `cancel`.
 - [x] Every value crossing in either direction is converted, never shared: plain objects and arrays are copied,
       `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`, `Map`, `Set`, and `Uint8Array` become fresh copies with
-      their contents converted (a program `ArrayBuffer` or `Uint8Array` reaches a host function as a `Uint8Array` copy
+      their contents converted (a program `ArrayBuffer`, `Uint8Array` or `DataView` reaches a host function as a `Uint8Array` copy
       of exactly the bytes it holds or views, a `Buffer` as a `Buffer`; a host `ArrayBuffer` comes in as a
       `Uint8Array`; other typed arrays cannot come out),
       errors cross as errors with their name, message, `cause`, and own enumerable data, and a `__proto__` key is

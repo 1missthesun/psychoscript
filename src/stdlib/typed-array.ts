@@ -4,6 +4,7 @@ import { rangeError, typeError } from "../runtime/model.js"
 import {
   ArrayBufferObj,
   Bytes,
+  DataViewObj,
   defineAccessor,
   get,
   Native,
@@ -13,6 +14,7 @@ import {
 } from "../runtime/objects.js"
 import { withPrimitives, withReads } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
+import { toBigInt } from "./number.js"
 
 const MAX_INDEX = 2 ** 53 - 1
 
@@ -73,7 +75,7 @@ export const arrayBufferGlobal = <R>(ctx: Interpreter<R>): Native => {
         })
       }),
   })
-  methods(builtins, ctor, [["isView", 1, (_, args) => args[0] instanceof Bytes]])
+  methods(builtins, ctor, [["isView", 1, (_, args) => args[0] instanceof Bytes || args[0] instanceof DataViewObj]])
   const self = (thisValue: Value, name: string) => receiver(ArrayBufferObj, thisValue, `ArrayBuffer.prototype.${name}`)
   defineAccessor(proto, "byteLength", (thisValue) => self(thisValue, "byteLength").data.byteLength)
   defineAccessor(proto, "maxByteLength", (thisValue) => self(thisValue, "maxByteLength").data.byteLength)
@@ -94,5 +96,104 @@ export const arrayBufferGlobal = <R>(ctx: Interpreter<R>): Native => {
       },
     ],
   ])
+  return ctor
+}
+
+// The DataView element types and their sizes in bytes.
+const viewTypes = [
+  ["Int8", 1],
+  ["Uint8", 1],
+  ["Int16", 2],
+  ["Uint16", 2],
+  ["Int32", 4],
+  ["Uint32", 4],
+  ["Float16", 2],
+  ["Float32", 4],
+  ["Float64", 8],
+  ["BigInt64", 8],
+  ["BigUint64", 8],
+] as const
+
+type ViewGet = (this: DataView, offset: number, littleEndian: boolean) => number | bigint
+type ViewSet = (this: DataView, offset: number, value: number | bigint, littleEndian: boolean) => void
+
+export const dataViewGlobal = <R>(ctx: Interpreter<R>): Native => {
+  const builtins = ctx.builtins
+  const proto = builtins.DataView
+  const ctor = constructor(builtins, proto, {
+    name: "DataView",
+    length: 1,
+    call: requiresNew("DataView"),
+    construct: (args, newTarget) => {
+      const buffer = args[0]
+      if (!(buffer instanceof ArrayBufferObj)) {
+        throw typeError("First argument to DataView constructor must be an ArrayBuffer")
+      }
+      return numbers([args[1]], ([rawOffset]) => {
+        const offset = integer(rawOffset!)
+        const available = buffer.data.byteLength
+        if (offset < 0 || offset > available) {
+          throw rangeError(`Start offset ${offset} is outside the bounds of the buffer`)
+        }
+        return numbers([args[2]], ([rawLength]) => {
+          const length = args[2] === undefined ? available - offset : integer(rawLength!)
+          if (length < 0 || offset + length > available) throw rangeError(`Invalid DataView length ${length}`)
+          return new DataViewObj(prototypeFrom(newTarget, proto), new DataView(buffer.data, offset, length), buffer)
+        })
+      })
+    },
+  })
+  const self = (thisValue: Value, name: string) => receiver(DataViewObj, thisValue, `DataView.prototype.${name}`)
+  defineAccessor(proto, "buffer", (thisValue) => self(thisValue, "buffer").buffer)
+  defineAccessor(proto, "byteLength", (thisValue) => self(thisValue, "byteLength").view.byteLength)
+  defineAccessor(proto, "byteOffset", (thisValue) => self(thisValue, "byteOffset").view.byteOffset)
+  const outside = "Offset is outside the bounds of the DataView"
+  // GetViewValue and SetViewValue: the index and value convert before the bounds are checked.
+  const index = (raw: number) => {
+    const at = integer(raw)
+    if (at < 0 || at > MAX_INDEX) throw rangeError(outside)
+    return at
+  }
+  const inBounds = (target: DataViewObj, at: number, size: number) => {
+    if (at + size > target.view.byteLength) throw rangeError(outside)
+    return at
+  }
+  methods(
+    builtins,
+    proto,
+    viewTypes.flatMap(([type, size]) => {
+      const read = DataView.prototype[`get${type}`] as ViewGet
+      const write = DataView.prototype[`set${type}`] as ViewSet
+      const convert = type.startsWith("Big") ? toBigInt : coerceToNumber
+      return [
+        [
+          `get${type}`,
+          1,
+          (thisValue, args) => {
+            const target = self(thisValue, `get${type}`)
+            return numbers([args[0]], ([raw]) => {
+              const at = index(raw!)
+              return read.call(target.view, inBounds(target, at, size), Boolean(args[1]))
+            })
+          },
+        ],
+        [
+          `set${type}`,
+          2,
+          (thisValue, args) => {
+            const target = self(thisValue, `set${type}`)
+            return numbers([args[0]], ([raw]) => {
+              const at = index(raw!)
+              return withPrimitives("number", [args[1]], ([value]) => {
+                const converted = convert(value)
+                write.call(target.view, inBounds(target, at, size), converted, Boolean(args[2]))
+                return undefined
+              })
+            })
+          },
+        ],
+      ] as const
+    }),
+  )
   return ctor
 }

@@ -1477,6 +1477,7 @@ built-ins/Array/prototype/values/returns-iterator-from-object.js  # TypeError: A
 built-ins/Array/prototype/with/length-exceeding-array-length-limit.js  # Expected a RangeError but got a TypeError
 built-ins/Array/prototype/with/length-tolength.js  # TypeError: Array.prototype.with called on incompatible receiver a data object.
 built-ins/Array/prototype/with/this-value-boolean.js  # TypeError: Array.prototype.with called on incompatible receiver a boolean.
+built-ins/ArrayBuffer/isView/arg-is-dataview-subclass-instance.js  # TypeError: Extending the built-in DataView is not supported. Only classes and Error types can be ext
 built-ins/AsyncFunction/AsyncFunction-construct.js  # TypeError: The Function constructor is not supported; write the function inline.
 built-ins/AsyncFunction/instance-construct-throws.js  # TypeError: The Function constructor is not supported; write the function inline.
 built-ins/AsyncGeneratorFunction/has-instance.js  # TypeError: The Function constructor is not supported; write the function inline.
@@ -2547,6 +2548,8 @@ language/statements/class/subclass/builtin-objects/ArrayBuffer/regular-subclassi
 language/statements/class/subclass/builtin-objects/ArrayBuffer/super-must-be-called.js  # TypeError: Extending the built-in ArrayBuffer is not supported. Only classes and Error types can be 
 language/statements/class/subclass/builtin-objects/Boolean/regular-subclassing.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/subclass/builtin-objects/Boolean/super-must-be-called.js  # TypeError: Class extends value a function is not a constructor or null.
+language/statements/class/subclass/builtin-objects/DataView/regular-subclassing.js  # TypeError: Extending the built-in DataView is not supported. Only classes and Error types can be ext
+language/statements/class/subclass/builtin-objects/DataView/super-must-be-called.js  # TypeError: Extending the built-in DataView is not supported. Only classes and Error types can be ext
 language/statements/class/subclass/builtin-objects/Date/regular-subclassing.js  # TypeError: Extending the built-in Date is not supported. Only classes and Error types can be extende
 language/statements/class/subclass/builtin-objects/Date/super-must-be-called.js  # TypeError: Extending the built-in Date is not supported. Only classes and Error types can be extende
 language/statements/class/subclass/builtin-objects/GeneratorFunction/regular-subclassing.js  # TypeError: Extending the built-in Function is not supported. Only classes and Error types can be ext

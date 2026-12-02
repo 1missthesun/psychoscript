@@ -921,6 +921,27 @@ export class ArrayBufferObj extends Wrapper {
   }
 }
 
+/** A `DataView`: numbers of any width and byte order read and written on part of an ArrayBuffer's memory. */
+export class DataViewObj extends Wrapper {
+  override readonly tag = "DataView"
+  constructor(
+    proto: Obj,
+    readonly view: DataView,
+    readonly buffer: ArrayBufferObj,
+  ) {
+    super(proto)
+  }
+  override toString() {
+    return "[object DataView]"
+  }
+  override inspect() {
+    return `DataView { byteLength: ${this.view.byteLength}, byteOffset: ${this.view.byteOffset} }`
+  }
+  override toHost() {
+    return new Uint8Array(this.view.buffer.slice(this.view.byteOffset, this.view.byteOffset + this.view.byteLength))
+  }
+}
+
 /**
  * A `Uint8Array`: the host array does the byte clamping and ignores out-of-range writes, as JS does. It owns its
  * memory, unless it was made as a view over an `ArrayBuffer` the program has, which is then its `buffer`.
@@ -979,10 +1000,13 @@ export class Bytes extends Wrapper {
   }
 }
 
-/** The memory an ArrayBuffer holds or a Uint8Array views, as bytes (not a copy); undefined for others. */
+/** The memory an ArrayBuffer holds or a Uint8Array or DataView views, as bytes (not a copy); undefined for others. */
 export const binaryBytes = (value: Value): Uint8Array | undefined => {
   if (value instanceof ArrayBufferObj) return new Uint8Array(value.data)
   if (value instanceof Bytes) return value.bytes
+  if (value instanceof DataViewObj) {
+    return new Uint8Array(value.view.buffer, value.view.byteOffset, value.view.byteLength)
+  }
   return undefined
 }
 

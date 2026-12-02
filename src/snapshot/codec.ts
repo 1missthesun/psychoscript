@@ -25,6 +25,7 @@ import {
   ArrayBufferObj,
   Bytes,
   changed,
+  DataViewObj,
   DateObj,
   ErrorObj,
   StackSlot,
@@ -276,6 +277,19 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
   { name: "ArrayBufferObj", ctor: ArrayBufferObj, fields: ["data"], obj: true, constants: { tag: "ArrayBuffer" } },
   { name: "Bytes", ctor: Bytes, fields: ["bytes", "buffer"], obj: true, constants: { tag: "Uint8Array" } },
   { name: "BufferObj", ctor: BufferObj, fields: ["bytes", "buffer"], obj: true, constants: { tag: "Uint8Array" } },
+  {
+    name: "DataViewObj",
+    ctor: DataViewObj,
+    fields: ["view", "buffer"],
+    obj: true,
+    constants: { tag: "DataView" },
+    reset: (value: { view: unknown; buffer: unknown }) => {
+      const buffer = value.buffer instanceof ArrayBufferObj ? value.buffer.data : undefined
+      if (!(value.view instanceof DataView) || value.view.buffer !== buffer) {
+        invalid("a DataView is not a view of its buffer.")
+      }
+    },
+  },
   {
     name: "TextDecoderObj",
     ctor: TextDecoderObj,
@@ -572,6 +586,9 @@ class Encoder {
     if (object instanceof Uint8Array) {
       return { t: "Uint8Array", b: this.ref(object.buffer), o: object.byteOffset, l: object.length }
     }
+    if (object instanceof DataView) {
+      return { t: "DataView", b: this.ref(object.buffer), o: object.byteOffset, l: object.byteLength }
+    }
     if (object instanceof ArrayBuffer) return { t: "ArrayBuffer", d: base64(new Uint8Array(object)) }
     if (object instanceof TextDecoder) return { t: "TextDecoder", f: object.fatal, i: object.ignoreBOM }
     const what = typeof object === "function" ? "a host function" : `a host ${object.constructor?.name ?? "object"}`
@@ -817,13 +834,14 @@ class Decoder {
       }
       case "ArrayBuffer":
         return fromBase64(text(record.d, "bytes")).buffer
-      case "Uint8Array": {
+      case "Uint8Array":
+      case "DataView": {
         const buffer = this.value(record.b)
         if (!(buffer instanceof ArrayBuffer)) return invalid(`record ${id} names no buffer.`)
         const offset = count(record.o, "a byte offset")
         const length = count(record.l, "a byte length")
         if (offset + length > buffer.byteLength) return invalid(`record ${id} reaches past its buffer.`)
-        return new Uint8Array(buffer, offset, length)
+        return record.t === "DataView" ? new DataView(buffer, offset, length) : new Uint8Array(buffer, offset, length)
       }
       case "TextDecoder":
         return new TextDecoder("utf-8", { fatal: record.f === true, ignoreBOM: record.i === true })
@@ -936,6 +954,7 @@ class Decoder {
       case "Headers":
       case "ArrayBuffer":
       case "Uint8Array":
+      case "DataView":
       case "TextDecoder":
         return
     }
