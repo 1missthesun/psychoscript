@@ -29,6 +29,12 @@ pub const COMPILE_STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
 pub const RUN_STACK_BUDGET: usize = 512 << 10;
 /// Room on a thread beyond what its work is measured to need.
 pub(crate) const THREAD_STACK_BASE: usize = 256 << 10;
+/// The most levels, by [`nesting::bound`], a program is parsed with: a deeper one is refused unparsed. The parser
+/// has no guard of its own and recurses once a level, so it takes stack, memory and time by a program's depth (1 MiB
+/// of `{` took 961 MiB and 0.6 s in a release build), for a program the compiler then refuses past 2,000 levels.
+/// The bound counts a level for each token of the longest item at each depth, so this is far above what a program
+/// that compiles needs: of 35 minified bundles, up to 1.1 MB, the deepest was bounded at 591.
+pub const MAX_COMPILE_LEVELS: usize = 1 << 16;
 
 /// A program compiled once to run many times: its bytecode and the strings it interned, which every run starts from
 /// a copy of, so a run of it is the same as a run of its source. Cheap to clone, and shared across threads.
@@ -122,6 +128,13 @@ pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError>
     };
     if need <= RUN_STACK_BUDGET {
         return compiler::compile(code, atoms);
+    }
+    if need > MAX_COMPILE_LEVELS.saturating_mul(COMPILE_STACK_PER_LEVEL) {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: "SyntaxError: Program is nested too deeply to compile.".into(),
+            offset: None,
+        });
     }
     #[cfg(target_arch = "wasm32")]
     {
