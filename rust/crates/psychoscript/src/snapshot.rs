@@ -439,13 +439,18 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     let program = crate::run::compile(c.code, &mut crate::strings::Strings::fresh())
         .map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
-    let metadata = vm.host.run.metadata();
+    // Deep metadata is saved flat: as plain JSON, it would pass the nesting limit of the JSON reader in `from_bytes`.
+    let (metadata, metadata_data) = vm.host.run.update_metadata(|m| {
+        let deep = nested_past(m, FLAT_METADATA);
+        let json = if deep { J::Null } else { m.to_json() };
+        (json, (deep || !well_formed(m)).then(|| data_value(m)))
+    });
     let mut header = json!({
         "build": build_id(),
         "hosts": hosts_id(&vm.host.globals),
         "runId": vm.host.run.id.get().cloned(),
-        "metadata": metadata.to_json(),
-        "metadataData": (!well_formed(&metadata)).then(|| host_value(&metadata.to_host())),
+        "metadata": metadata,
+        "metadataData": metadata_data,
         "source": {
             "code": c.code,
             "hash": hex(hash(c.code.as_bytes())),
@@ -577,11 +582,12 @@ impl Enc<'_> {
             let args = J::Array(call.args.iter().map(host_value).collect());
             let start = match &call.kind {
                 CallKind::Idempotent => json!(["again"]),
-                CallKind::Durable(data, ..) => match data.lock().map(|d| d.clone()).unwrap_or(None)
-                {
-                    Some(data) => json!(["wait", host_value(&data.to_host())]),
-                    None => continue,
-                },
+                CallKind::Durable(data, ..) => {
+                    match data.lock().ok().and_then(|d| d.as_ref().map(data_value)) {
+                        Some(data) => json!(["wait", data]),
+                        None => continue,
+                    }
+                }
                 CallKind::Blocking => continue,
             };
             if !call.args.iter().all(plain_arg) {
@@ -1193,6 +1199,120 @@ fn lost_path(v: &HostValue, label: &str) -> Option<String> {
             .find_map(|(k, v)| lost_path(k, label).or_else(|| lost_path(v, label))),
         HostValue::Set(items) => items.iter().find_map(|item| lost_path(item, label)),
         _ => None,
+    }
+}
+
+/// How deep metadata is saved as plain JSON, well within the JSON reader's nesting limit of 128.
+const FLAT_METADATA: usize = 64;
+
+/// Whether data has containers with something in them nested more than `n` levels deep, looking no deeper.
+fn nested_past(d: &crate::Data, n: usize) -> bool {
+    use crate::Data;
+    match d {
+        Data::Array(items) if !items.is_empty() => {
+            n == 0 || items.iter().any(|i| nested_past(i, n - 1))
+        }
+        Data::Object(fields) if !fields.is_empty() => {
+            n == 0 || fields.iter().any(|(_, v)| nested_past(v, n - 1))
+        }
+        _ => false,
+    }
+}
+
+/// Data as saved: the nodes `host_value` writes for `d.to_host()`, made without recursing, so data of any depth (a
+/// run's metadata, a durable call's data, which the host makes) saves on any stack; `data_from` reads it back.
+fn data_value(d: &crate::Data) -> J {
+    use crate::Data;
+    enum Next<'d> {
+        Key(&'d crate::HostString),
+        Data(&'d Data),
+    }
+    let mut nodes = vec![J::from("hv")];
+    let mut next = vec![Next::Data(d)];
+    while let Some(n) = next.pop() {
+        match n {
+            Next::Key(k) => nodes.push(text(k)),
+            Next::Data(Data::Array(items)) => {
+                nodes.push(count_node("a", items.len()));
+                next.extend(items.iter().rev().map(Next::Data));
+            }
+            Next::Data(Data::Object(fields)) => {
+                nodes.push(count_node("o", fields.len()));
+                for (k, v) in fields.iter().rev() {
+                    next.push(Next::Data(v));
+                    next.push(Next::Key(k));
+                }
+            }
+            Next::Data(d) => nodes.push(scalar_node(&d.to_host())),
+        }
+    }
+    J::Array(nodes)
+}
+
+/// Data back from `data_value`, as `Data::from_host` reads the host value, without recursing or a depth limit.
+fn data_from(j: &J) -> R<crate::Data> {
+    use crate::Data;
+    enum Open {
+        Array(Vec<Data>, usize),
+        Object(
+            Vec<(crate::HostString, Data)>,
+            Option<crate::HostString>,
+            usize,
+        ),
+    }
+    let malformed = || invalid("a host value is malformed.");
+    let mut nodes = match j {
+        J::Array(a) if a.first().and_then(J::as_str) == Some("hv") => a[1..].iter(),
+        _ => return Err(malformed()),
+    };
+    let mut open: Vec<Open> = Vec::new();
+    loop {
+        let node = nodes.next().ok_or_else(malformed)?;
+        if let Some(Open::Object(_, key @ None, _)) = open.last_mut() {
+            *key = Some(text_from(node)?);
+            continue;
+        }
+        let tag = node.as_array().and_then(|a| a.first()).and_then(J::as_str);
+        let mut done = match tag {
+            Some("a" | "o") => match uint(at(node, 1)?)? as usize {
+                0 if tag == Some("a") => Data::Array(Vec::new()),
+                0 => Data::Object(Vec::new()),
+                n => {
+                    open.push(match tag {
+                        Some("a") => Open::Array(Vec::new(), n),
+                        _ => Open::Object(Vec::new(), None, n),
+                    });
+                    continue;
+                }
+            },
+            Some("m" | "set" | "e" | "hole") => return Err(malformed()),
+            _ => Data::from_host(&host_scalar(node)?),
+        };
+        // The data is complete: it goes into what holds it, which may be complete in turn.
+        loop {
+            let left = match open.last_mut() {
+                None if nodes.next().is_none() => return Ok(done),
+                None => return Err(malformed()),
+                Some(Open::Array(items, n)) => {
+                    items.push(done);
+                    *n -= 1;
+                    *n
+                }
+                Some(Open::Object(fields, key, n)) => {
+                    fields.push((key.take().ok_or_else(malformed)?, done));
+                    *n -= 1;
+                    *n
+                }
+            };
+            if left > 0 {
+                break;
+            }
+            done = match open.pop() {
+                Some(Open::Array(items, _)) => Data::Array(items),
+                Some(Open::Object(fields, ..)) => Data::Object(fields),
+                None => return Err(malformed()),
+            };
+        }
     }
 }
 
@@ -2216,7 +2336,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         code,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
-            Some(saved) if !saved.is_null() => crate::Data::from_host(&host_value_from(saved)?),
+            Some(saved) if !saved.is_null() => data_from(saved)?,
             _ => crate::Data::from_json(header.get("metadata").unwrap_or(&J::Null)),
         },
         hosts: string(field(header, "hosts")?)?,
@@ -2602,7 +2722,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
                         vm.host.key(call)
                     )));
                 }
-                host::Start::Wait(crate::Data::from_host(&host_value_from(at(start, 1)?)?))
+                host::Start::Wait(data_from(at(start, 1)?)?)
             }
             _ => return Err(invalid("a call in flight is unknown.")),
         };
@@ -2648,5 +2768,37 @@ mod tests {
             (e.name.as_str(), e.message.as_str()),
             (Some("RangeError"), Some("too big"))
         );
+    }
+
+    #[test]
+    fn data_of_any_depth_saves_and_reads_back_without_recursing() {
+        use crate::Data;
+        // How deep the data is, taking it apart without recursing, as dropping it would.
+        fn depth_of(mut d: Data) -> (usize, Data) {
+            let mut n = 0;
+            while let Data::Array(mut items) = d {
+                d = items.pop().unwrap();
+                assert_eq!(items, [Data::Null]);
+                n += 1;
+            }
+            (n, d)
+        }
+        let leaf = || Data::Object(vec![("k".into(), Data::Bool(true))]);
+        let depth = 1_000_000;
+        let read = std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn(move || {
+                let mut d = leaf();
+                for _ in 0..depth {
+                    d = Data::Array(vec![Data::Null, d]);
+                }
+                let saved = data_value(&d);
+                assert_eq!(depth_of(d), (depth, leaf()));
+                depth_of(data_from(&saved).unwrap())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(read, (depth, leaf()));
     }
 }

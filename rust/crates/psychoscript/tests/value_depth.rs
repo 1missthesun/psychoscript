@@ -151,7 +151,7 @@ fn resumed_argument(depth: usize) -> HostValue {
 }
 
 /// Suspends `program` once `ready` says its call has started.
-fn suspend(program: psychoscript::Program<'_>, ready: mpsc::Receiver<()>) -> Snapshot {
+fn suspend<T: Send>(program: psychoscript::Program<'_>, ready: mpsc::Receiver<T>) -> Snapshot {
     let suspender = program.suspender();
     let outcome = std::thread::scope(|s| {
         s.spawn(move || {
@@ -227,58 +227,93 @@ fn a_depth_past_the_bound_is_refused() {
     let _ = Runtime::make().limits(limited(MAX_VALUE_DEPTH_LIMIT + 1));
 }
 
-/// A saved state holding host data nested deeper than any value a run may cross is refused when read back, instead
-/// of recursing that deep: here a durable function's data, which the host makes.
-#[test]
-fn saved_data_nested_past_the_bound_is_refused() {
-    let deep = |n: usize| {
-        let mut d = Data::Number(0.into());
-        for _ in 0..n {
-            d = Data::Array(vec![d]);
-        }
-        d
-    };
-    let suspended = |n: usize| {
-        let (started, ready) = mpsc::channel();
-        let rt = Runtime::make().globals(move |_| {
-            let started = started.clone();
-            [(
+/// Data nested `n` levels deep: arrays around a number.
+fn deep(n: usize) -> Data {
+    let mut d = Data::Number(0.into());
+    for _ in 0..n {
+        d = Data::Array(vec![d]);
+    }
+    d
+}
+
+/// How deep `deep` nested data is, `None` for other data, and takes it apart without recursing.
+fn depth_of(mut d: Data) -> Option<usize> {
+    let mut n = 0;
+    while let Data::Array(mut items) = d {
+        d = items.pop()?;
+        n += 1;
+    }
+    (d == Data::Number(0.into())).then_some(n)
+}
+
+/// A runtime whose `mark` sets the run's metadata `metadata` levels deep and whose `job` is a durable call holding data
+/// `data` levels deep: its wait sends how deep the data it got is, and then holds or returns 1.
+fn holding(
+    metadata: usize,
+    data: usize,
+    hold: bool,
+    waited: mpsc::Sender<Option<usize>>,
+) -> Runtime {
+    Runtime::make().globals(move |run| {
+        let (run, waited) = (run.clone(), waited.clone());
+        [
+            (
+                "mark",
+                HostValue::from(HostFunction::new(move |_, _| {
+                    run.set_metadata(deep(metadata));
+                    HostValue::Undefined
+                })),
+            ),
+            (
                 "job",
                 DurableFunction::new(
-                    move |_, _| {
-                        let data = deep(n);
-                        async move { Ok(data) }
-                    },
-                    move |_, _| {
-                        let _ = started.send(());
-                        std::future::pending()
+                    move |_, _| async move { Ok(deep(data)) },
+                    move |d, _| {
+                        let _ = waited.send(depth_of(d));
+                        async move {
+                            if hold {
+                                std::future::pending::<()>().await;
+                            }
+                            Ok(HostValue::Number(1.0))
+                        }
                     },
                     |_, _| async {},
-                ),
-            )]
-        });
-        let program = rt.program("return await job()", &ProgramOptions::new());
-        to_bytes(&suspend(program, ready))
-    };
-    let rt = Runtime::make().globals(|_| {
-        [(
-            "job",
-            DurableFunction::new(
-                |_, _| async { Ok(Data::Null) },
-                |_, _| async { Ok(HostValue::Number(1.0)) },
-                |_, _| async {},
+                )
+                .into(),
             ),
-        )]
-    });
-    assert!(rt.resume_bytes(&suspended(MAX_VALUE_DEPTH_LIMIT)).is_ok());
-    let refused = rt
-        .resume_bytes(&suspended(MAX_VALUE_DEPTH_LIMIT + 1))
-        .err()
+        ]
+    })
+}
+
+/// Suspends `mark(); return await job()` with `holding` once `job` waits, moves the state through bytes, and resumes it
+/// in a fresh runtime: how deep the data the call waits on again is, and the run's metadata at its end.
+fn moved_through_bytes(metadata: usize, data: usize) -> (Option<usize>, Option<usize>) {
+    let (waiting, started) = mpsc::channel();
+    let rt = holding(metadata, data, true, waiting);
+    let program = rt.program("mark(); return await job()", &ProgramOptions::new());
+    let state = from_bytes(&to_bytes(&suspend(program, started))).unwrap();
+    let (waiting, waited) = mpsc::channel();
+    let outcome = holding(0, 0, false, waiting)
+        .resume(&state)
+        .unwrap()
+        .run()
         .unwrap();
-    assert!(
-        refused
-            .to_string()
-            .contains("a host value is nested too deeply"),
-        "{refused}"
-    );
+    assert_eq!(outcome.result.unwrap(), Data::Number(1.into()));
+    (waited.recv().unwrap(), depth_of(outcome.metadata))
+}
+
+/// A durable call's data and the run's metadata are the host's, never values that cross into the program, so they
+/// may nest past the bound `Limits::max_value_depth` has, and past the JSON reader's nesting limit (128): a suspend
+/// saves them flat, so they move through bytes as deep as a run holds them (`snapshot.rs` saves and reads them at any
+/// depth without recursing).
+#[test]
+fn host_data_nested_past_the_bound_moves_through_bytes() {
+    for n in [126, MAX_VALUE_DEPTH_LIMIT + 1, 2_000] {
+        assert_eq!(moved_through_bytes(0, n), (Some(n), Some(0)), "data {n}");
+        assert_eq!(
+            moved_through_bytes(n, 0),
+            (Some(0), Some(n)),
+            "metadata {n}"
+        );
+    }
 }
