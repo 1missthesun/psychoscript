@@ -21,25 +21,25 @@
     ],
     [
       "TypeError",
-      "Cannot convert a symbol to a number"
+      "Cannot convert a symbol to a number."
     ],
     [
       "TypeError",
-      "Cannot convert a symbol to a number"
+      "Cannot convert a symbol to a number."
     ],
     [
       "TypeError",
-      "Cannot convert a symbol to a number"
+      "Cannot convert a symbol to a number."
     ],
     null,
     null,
     [
       "TypeError",
-      "Cannot convert a symbol to a number"
+      "Cannot convert a symbol to a number."
     ],
     [
       "TypeError",
-      "Cannot convert a symbol to a number"
+      "Cannot convert a symbol to a number."
     ],
     "Symbol(Symbol.iterator)",
     "Symbol(Symbol.iterator)",

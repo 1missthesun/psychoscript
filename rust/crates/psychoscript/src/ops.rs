@@ -1678,6 +1678,15 @@ impl Vm {
         s
     }
 
+    /// ToNumber of a binary operator's primitive operand: the reference's host operator refuses a symbol in its own
+    /// words, without the full stop of its ToNumber.
+    pub(crate) fn operand_number(&mut self, p: &Value) -> Result<f64, Value> {
+        if let Value::Sym(_) = p {
+            return Err(self.type_error("Cannot convert a symbol to a number"));
+        }
+        self.number_of(p)
+    }
+
     #[inline(never)]
     pub fn number_of(&mut self, v: &Value) -> Result<f64, Value> {
         Ok(match v {
@@ -1687,7 +1696,7 @@ impl Vm {
             Value::Null => 0.0,
             Value::Undef | Value::Uninit => f64::NAN,
             Value::Sym(_) => {
-                return Err(self.type_error("Cannot convert a symbol to a number"));
+                return Err(self.type_error("Cannot convert a symbol to a number."));
             }
             Value::Big(_) => {
                 return Err(self.type_error("Cannot convert a BigInt value to a number."));
@@ -1909,7 +1918,9 @@ impl Vm {
         if matches!(pa, Value::Big(_)) || matches!(pb, Value::Big(_)) {
             return self.big_binary(crate::conversion::code::ADD, &pa, &pb);
         }
-        Ok(Value::Num(self.number_of(&pa)? + self.number_of(&pb)?))
+        Ok(Value::Num(
+            self.operand_number(&pa)? + self.operand_number(&pb)?,
+        ))
     }
 
     /// The generic form of an operator fused with an immediate operand.
@@ -1934,7 +1945,7 @@ impl Vm {
                     };
                     return self.big_binary(c, &pa, &pb);
                 }
-                let (x, y) = (self.number_of(&pa)?, self.number_of(&pb)?);
+                let (x, y) = (self.operand_number(&pa)?, self.operand_number(&pb)?);
                 Value::Num(match op {
                     A::Sub => x - y,
                     A::Mul => x * y,
@@ -1972,8 +1983,8 @@ impl Vm {
         if matches!(pa, Value::Big(_)) || matches!(pb, Value::Big(_)) {
             return self.big_less_than(&pa, &pb);
         }
-        let x = self.number_of(&pa)?;
-        let y = self.number_of(&pb)?;
+        let x = self.operand_number(&pa)?;
+        let y = self.operand_number(&pb)?;
         if x.is_nan() || y.is_nan() {
             return Ok(None);
         }

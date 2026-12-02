@@ -333,7 +333,7 @@ impl Vm {
         Ok(match v {
             Value::Big(id) => Numeric::Big(self.big(*id).into_owned()),
             Value::Str(s) => text_numeric(self.atoms.get(*s)),
-            v => Numeric::Num(self.number_of(v)?),
+            v => Numeric::Num(self.operand_number(v)?),
         })
     }
 
