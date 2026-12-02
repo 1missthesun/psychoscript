@@ -57,6 +57,13 @@ impl HeapMeter {
             Some(live) => self.debt >= self.limit.saturating_sub(live).max(self.limit / 16),
         }
     }
+
+    /// Charges any uncharged object growth up to `old_len` and resets the high-water mark after the collector frees
+    /// slots at the heap's end.
+    pub(crate) fn on_heap_truncate(&mut self, old_len: usize, new_len: usize) {
+        self.debt += old_len.saturating_sub(self.objects) as u64 * OBJECT_BYTES;
+        self.objects = new_len;
+    }
 }
 
 impl Vm {
@@ -79,10 +86,11 @@ impl Vm {
         if self.heap_meter.is_none() {
             return setup(self);
         }
-        let (len, free) = (self.heap.len(), self.gc.free_objects().to_vec());
+        let len = self.heap.len();
+        let outer = self.gc.record_made();
         setup(self);
-        let left = self.gc.free_objects().len().min(free.len());
-        self.lazy_builtins.extend_from_slice(&free[left..]);
+        let made = self.gc.made(outer);
+        self.lazy_builtins.extend(made);
         self.lazy_builtins.extend(len as Id..self.heap.len() as Id);
     }
 

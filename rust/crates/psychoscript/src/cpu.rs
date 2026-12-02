@@ -37,13 +37,23 @@ pub(crate) const SLICE_SLACK: u32 = 16;
 /// the thread's clock.
 pub(crate) const WAIT_BACKSTOP: u32 = 10;
 
+/// The stretch in progress: the calling thread's CPU time and the wall clock at its last reading. Every stretch
+/// enters, folds and leaves on the same thread, so it reads the calling thread's clock directly without duplicating or
+/// allocating a cross-thread `ThreadClock` handle.
+struct Mark {
+    cpu: Duration,
+    wall: Instant,
+    #[cfg(debug_assertions)]
+    thread: std::thread::ThreadId,
+}
+
 pub(crate) struct CpuMeter {
     /// CPU time used before the stretch in progress, and before the run was resumed, without host calls.
     used: Duration,
     /// CPU time used since the run started or resumed, with host calls.
     total: Duration,
-    /// The stretch in progress: its thread's clock, and that clock and the wall clock at its last reading.
-    mark: Option<(ThreadClock, Duration, Instant)>,
+    /// The stretch in progress, or `None` between stretches (or if reading the thread clock failed).
+    mark: Option<Mark>,
     /// The wall-clock time of the host calls since the last reading.
     host: Duration,
     /// Wall-clock time spent waiting on host calls.
@@ -79,10 +89,15 @@ impl CpuMeter {
             self.waited += since.elapsed();
         }
         if self.mark.is_none() {
-            let clock = ThreadClock::current();
-            let cpu = clock.now();
-            self.mark = Some((clock, cpu, Instant::now()));
             self.host = Duration::ZERO;
+            if let Some(cpu) = ThreadClock::current_now() {
+                self.mark = Some(Mark {
+                    cpu,
+                    wall: Instant::now(),
+                    #[cfg(debug_assertions)]
+                    thread: std::thread::current().id(),
+                });
+            }
         }
     }
 
@@ -102,14 +117,24 @@ impl CpuMeter {
 
     /// Adds the CPU time the stretch in progress used since its last reading, less its host calls' wall time.
     fn fold(&mut self) {
-        if let Some((clock, cpu, wall)) = &mut self.mark {
-            let now = clock.now();
-            let spent = now.saturating_sub(*cpu);
-            self.used += spent.saturating_sub(self.host);
-            self.total += spent;
-            self.host = Duration::ZERO;
-            (*cpu, *wall) = (now, Instant::now());
-        }
+        let Some(mark) = &mut self.mark else {
+            return;
+        };
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            mark.thread,
+            std::thread::current().id(),
+            "CpuMeter::fold called from a different thread than CpuMeter::enter"
+        );
+        let Some(now) = ThreadClock::current_now() else {
+            return;
+        };
+        let spent = now.saturating_sub(mark.cpu);
+        self.used += spent.saturating_sub(self.host);
+        self.total += spent;
+        self.host = Duration::ZERO;
+        mark.cpu = now;
+        mark.wall = Instant::now();
     }
 
     /// The CPU time the run used, without host calls.
@@ -142,8 +167,8 @@ impl CpuMeter {
             return true;
         }
         let backstop = limit * WAIT_BACKSTOP;
-        if let Some((_, _, wall)) = &self.mark {
-            let passed = wall.elapsed();
+        if let Some(mark) = &self.mark {
+            let passed = mark.wall.elapsed();
             if self.used + passed < limit && self.total + passed < backstop {
                 return false;
             }
