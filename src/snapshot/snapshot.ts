@@ -5,7 +5,66 @@ import { type Encoded, type Json, type Record, SnapshotError } from "./codec.js"
 export { SnapshotError }
 
 /** A snapshot as bytes: UTF-8 JSON. */
-export const toBytes = (snapshot: Snapshot): Uint8Array => new TextEncoder().encode(JSON.stringify(snapshot))
+export const toBytes = (snapshot: Snapshot): Uint8Array =>
+  new TextEncoder().encode(
+    nestedPast(snapshot.header.metadata, DEEP_METADATA) ? stringifyDeep(snapshot) : JSON.stringify(snapshot),
+  )
+
+// The run's metadata is the host's, and may nest deeper than `JSON.stringify` recurses (and it slows down that deep):
+// a state holding such metadata is written without recursing. `JSON.parse` reads any depth.
+const DEEP_METADATA = 1_000
+
+// Whether data nests more than `levels` deep, looking no deeper.
+const nestedPast = (value: unknown, levels: number): boolean =>
+  typeof value === "object" &&
+  value !== null &&
+  (levels === 0 || Object.values(value).some((item) => nestedPast(item, levels - 1)))
+
+// `JSON.stringify`'s text, walking arrays and plain objects with a stack of its own; anything else is written by
+// `JSON.stringify`.
+const stringifyDeep = (root: object): string => {
+  const out: Array<string> = []
+  const open: Array<{ readonly value: object; readonly keys?: ReadonlyArray<string>; at: number; wrote: boolean }> = []
+  const seen = new Set<object>()
+  const enter = (value: object) => {
+    if (seen.has(value)) throw new TypeError("JSON.stringify cannot serialize cyclic structures.")
+    seen.add(value)
+    const keys = Array.isArray(value) ? undefined : Object.keys(value)
+    out.push(keys === undefined ? "[" : "{")
+    open.push({ value, keys, at: 0, wrote: false })
+  }
+  enter(root)
+  while (open.length > 0) {
+    const top = open[open.length - 1]!
+    const { value, keys } = top
+    if (top.at === (keys ?? (value as ReadonlyArray<unknown>)).length) {
+      out.push(keys === undefined ? "]" : "}")
+      open.pop()
+      seen.delete(value)
+      continue
+    }
+    const key = keys?.[top.at]
+    const item = (value as { readonly [key: string | number]: unknown })[key ?? top.at]
+    top.at++
+    const inner = walked(item)
+    const text = inner ? undefined : JSON.stringify(item)
+    // A member with no JSON is left out of an object, and `null` in an array.
+    if (key !== undefined && !inner && text === undefined) continue
+    if (top.wrote) out.push(",")
+    top.wrote = true
+    if (key !== undefined) out.push(JSON.stringify(key), ":")
+    if (inner) enter(item)
+    else out.push(text ?? "null")
+  }
+  return out.join("")
+}
+
+const walked = (value: unknown): value is object => {
+  if (typeof value !== "object" || value === null || typeof (value as { toJSON?: unknown }).toJSON === "function")
+    return false
+  const proto = Object.getPrototypeOf(value)
+  return Array.isArray(value) || proto === Object.prototype || proto === null
+}
 
 /** Reads bytes `toBytes` wrote; `restore` checks what they hold. */
 export const fromBytes = (bytes: Uint8Array): unknown => {

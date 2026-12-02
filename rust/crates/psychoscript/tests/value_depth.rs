@@ -3,7 +3,8 @@
 //! a native stack overflow aborts this test process instead of failing a test. `bench/examples/value_stack_probe.rs`
 //! measures what each needs per level.
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use psychoscript::{
@@ -305,15 +306,99 @@ fn moved_through_bytes(metadata: usize, data: usize) -> (Option<usize>, Option<u
 /// A durable call's data and the run's metadata are the host's, never values that cross into the program, so they
 /// may nest past the bound `Limits::max_value_depth` has, and past the JSON reader's nesting limit (128): a suspend
 /// saves them flat, so they move through bytes as deep as a run holds them (`snapshot.rs` saves and reads them at any
-/// depth without recursing).
+/// depth without recursing, and the run copies and drops a durable call's data without recursing).
 #[test]
 fn host_data_nested_past_the_bound_moves_through_bytes() {
-    for n in [126, MAX_VALUE_DEPTH_LIMIT + 1, 2_000] {
+    for n in [126, MAX_VALUE_DEPTH_LIMIT + 1, 2_000, 100_000] {
         assert_eq!(moved_through_bytes(0, n), (Some(n), Some(0)), "data {n}");
         assert_eq!(
             moved_through_bytes(n, 0),
             (Some(0), Some(n)),
             "metadata {n}"
         );
+    }
+}
+
+/// A durable call's data is the host's: the run copies it, for a suspend, and drops the copy without recursing.
+#[test]
+fn a_durable_call_holds_data_of_any_depth() {
+    let (waited, depth) = mpsc::channel();
+    let result = on_stack(HALF, move || {
+        let rt = holding(0, 1_000_000, false, waited);
+        rt.execute("return await job()").result.unwrap()
+    });
+    assert_eq!(
+        (result, depth.recv().unwrap()),
+        (Data::Number(1.into()), Some(1_000_000))
+    );
+}
+
+/// A runtime whose `give` returns a value `depth` deep, saying so on `given` (a resumed run must not call it again),
+/// and whose `held` is true while `hold` is.
+fn giving(depth: usize, hold: Arc<AtomicBool>, given: Option<mpsc::Sender<()>>) -> Runtime {
+    Runtime::make()
+        .limits(limited(MAX_VALUE_DEPTH_LIMIT))
+        .globals(move |_| {
+            let (hold, given) = (hold.clone(), given.clone());
+            [
+                (
+                    "give",
+                    HostFunction::new_async(move |_, _| {
+                        let given = given.clone().expect("called again on resume");
+                        async move {
+                            let _ = given.send(());
+                            Ok(host(depth))
+                        }
+                    }),
+                ),
+                (
+                    "held",
+                    HostFunction::new(move |_, _| HostValue::Bool(hold.load(Ordering::Relaxed))),
+                ),
+            ]
+        })
+}
+
+/// What a host call returned is the host's until the program takes it, so a suspend before that saves it however
+/// deep it is, and the program meets `Limits::max_value_depth` when it takes it, as it does without a suspend. (A
+/// `HostValue` drops recursively, which bounds how deep a run holds one at all, suspended or not.)
+#[test]
+fn a_result_saved_before_the_program_takes_it_moves_through_bytes() {
+    let code = r#"const p = give(); while (held()) {} try { await p; return "taken" } catch (e) { return String(e) }"#;
+    for n in [
+        MAX_VALUE_DEPTH_LIMIT,
+        MAX_VALUE_DEPTH_LIMIT + 1,
+        2_000,
+        5_000,
+    ] {
+        let unheld = || Arc::new(AtomicBool::new(false));
+        let (given, _) = mpsc::channel();
+        let expected = giving(n, unheld(), Some(given))
+            .execute(code)
+            .result
+            .unwrap();
+        let taken = n <= MAX_VALUE_DEPTH_LIMIT;
+        let refused = format!(" exceeds the maximum value depth of {MAX_VALUE_DEPTH_LIMIT}.");
+        let message = expected.as_string().unwrap().to_string_lossy();
+        assert!(
+            if taken {
+                message == "taken"
+            } else {
+                message.ends_with(&refused)
+            },
+            "{n}: {message}"
+        );
+        let (given, ready) = mpsc::channel();
+        let hold = Arc::new(AtomicBool::new(true));
+        let rt = giving(n, hold.clone(), Some(given));
+        let state = suspend(rt.program(code, &ProgramOptions::new()), ready);
+        hold.store(false, Ordering::Relaxed);
+        let state = from_bytes(&to_bytes(&state)).unwrap();
+        let outcome = giving(n, unheld(), None)
+            .resume(&state)
+            .unwrap()
+            .run()
+            .unwrap();
+        assert_eq!(outcome.result.unwrap(), expected, "{n}");
     }
 }

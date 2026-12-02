@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::data::Kept;
 use crate::host::RunId;
 use crate::{
     Code, Compiled, Data, Diagnostic, HostString, HostValue, Interrupted, Json, Limits, Program,
@@ -10,7 +11,7 @@ use crate::{
 };
 
 /// How a run ended: its value or failure, with what it logged and its metadata.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Outcome {
     /// `Ok(value)`: the program's value as JSON data, `undefined` as `null`. Its strings keep unpaired surrogates;
     /// [`Outcome::json`] gives it as a `serde_json::Value`.
@@ -23,6 +24,19 @@ pub struct Outcome {
     pub truncated: bool,
     /// The run's metadata as its host functions left it (see [`Run::set_metadata`]); `null` when none was set.
     pub metadata: Data,
+}
+
+// The metadata is the host's, and may nest at any depth: copied without recursing.
+impl Clone for Outcome {
+    fn clone(&self) -> Self {
+        Outcome {
+            result: self.result.clone(),
+            warnings: self.warnings.clone(),
+            logs: self.logs.clone(),
+            truncated: self.truncated,
+            metadata: self.metadata.copy(),
+        }
+    }
 }
 
 impl Outcome {
@@ -48,7 +62,7 @@ impl Outcome {
 #[derive(Clone)]
 pub struct Run {
     pub(crate) id: RunId,
-    metadata: Arc<Mutex<Data>>,
+    metadata: Arc<Mutex<Kept>>,
     #[cfg(feature = "gc-stats")]
     stats: Arc<Mutex<crate::HeapStats>>,
 }
@@ -57,7 +71,7 @@ impl Run {
     pub(crate) fn new(id: Option<String>, metadata: Data) -> Self {
         Self {
             id: Arc::new(id.map(std::sync::OnceLock::from).unwrap_or_default()),
-            metadata: Arc::new(Mutex::new(metadata)),
+            metadata: Arc::new(Mutex::new(Kept(metadata))),
             #[cfg(feature = "gc-stats")]
             stats: Arc::default(),
         }
@@ -83,11 +97,11 @@ impl Run {
     /// The run's metadata: JSON data its host functions keep, which a saved run keeps in its state and the outcome
     /// reports. `null` until set.
     pub fn metadata(&self) -> Data {
-        self.lock().clone()
+        self.lock().copy()
     }
 
     pub fn set_metadata(&self, metadata: impl Into<Data>) {
-        *self.lock() = metadata.into();
+        *self.lock() = Kept(metadata.into());
     }
 
     /// Changes the metadata in place.
@@ -95,7 +109,7 @@ impl Run {
         f(&mut self.lock())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Data> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Kept> {
         self.metadata.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -104,7 +118,7 @@ impl std::fmt::Debug for Run {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Run")
             .field("id", &self.id.get())
-            .field("metadata", &*self.lock())
+            .field("metadata", &**self.lock())
             .finish()
     }
 }

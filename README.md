@@ -262,7 +262,9 @@ defects become an `ExecutionFailure`.
 
 A value nested deeper than `maxValueDepth` fails with a `TypeError` in a host call's arguments or what it returns, and
 a `RangeError` in the result and `JSON.stringify`. The walk a result takes when it holds a promise or a `toJSON` (and
-`JSON.stringify` with a replacer) allows at least 100. A saved run keeps its depth when resumed.
+`JSON.stringify` with a replacer) allows at least 100. A saved run keeps its depth when resumed, and the host's data at
+any depth: the run's metadata, a durable call's data, and a call's result the program has yet to take, which meets the
+limit when it does.
 
 Fixed caps: a string at most 2^24 characters, a BigInt at most 2^20 − 64 bits, an array at most 10,000,000 elements,
 and at most 10,000 pending promises. Exceeding one throws a `RangeError` in the

@@ -118,6 +118,18 @@ struct Inner {
     finished: Option<RunOutcome>,
 }
 
+// The outcomes kept here hold the host's metadata, which may nest at any depth: dropped without recursing.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let reply = self.reply.take().and_then(Result::ok);
+        for outcome in [self.finished.take(), reply].into_iter().flatten() {
+            if let RunOutcome::Done(o) = outcome {
+                o.metadata.discard();
+            }
+        }
+    }
+}
+
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())

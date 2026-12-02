@@ -709,7 +709,7 @@ impl Enc<'_> {
             let start = match &call.kind {
                 CallKind::Idempotent => json!(["again"]),
                 CallKind::Durable(data, ..) => {
-                    match data.lock().ok().and_then(|d| d.as_ref().map(data_value)) {
+                    match data.lock().ok().and_then(|d| d.as_deref().map(data_value)) {
                         Some(data) => json!(["wait", data]),
                         None => continue,
                     }
@@ -1015,20 +1015,21 @@ impl Enc<'_> {
                     Err(v) => (false, v),
                 };
                 let hooks = owner.as_deref().and_then(|o| self.vm.host.hooks(o));
-                let (hooked, data) = match (hooks, owner) {
+                let encoded = match (hooks, owner) {
                     (Some(hooks), Some(owner)) if ok && has_functions(v) => {
-                        (true, encode(&hooks, owner, v)?)
+                        Some(encode(&hooks, owner, v)?)
                     }
-                    _ => (false, v.clone()),
+                    _ => None,
                 };
+                let (hooked, data) = (encoded.is_some(), encoded.as_ref().unwrap_or(v));
                 // The reference saves a value with no data form (a live response) as a `Lost`, which can't cross into
                 // the program once the run resumes: the call fails there, at the place that names it.
-                if ok && let Some(at_label) = lost_path(&data, label) {
+                if ok && let Some(at_label) = lost_path(data, label) {
                     let message =
                         format!("{at_label} produced a Lost, which the program cannot hold.");
                     return Ok(json!([p, "lost", message, site]));
                 }
-                json!([p, "host", ok, label, owner, hooked, host_value(&data), site])
+                json!([p, "host", ok, label, owner, hooked, host_value(data), site])
             }
             Settlement::Interrupted => json!([p, "interrupted"]),
         })
@@ -1203,50 +1204,69 @@ fn plain(v: &HostValue) -> bool {
 
 /// A host value as saved: `["hv", node, ...]`, its nodes in preorder, where a container's node says how many children
 /// follow (an object's and an error's fields each as its key, then its value). It is one level of JSON however deep the
-/// value is, so reading it back neither recurses nor meets the JSON reader's nesting limit (see `host_value_from`).
-fn host_value(v: &HostValue) -> J {
-    let mut nodes = vec![J::from("hv")];
-    host_nodes(v, &mut nodes);
-    J::Array(nodes)
-}
-
-fn host_nodes(v: &HostValue, out: &mut Vec<J>) {
-    // Only containers recurse here; every other node is made apart, so each level's frame stays small (see
-    // `tests/value_depth.rs`).
-    match v {
-        HostValue::Array(items) => {
-            out.push(count_node("a", items.len()));
-            for item in items {
-                match item {
-                    Some(item) => host_nodes(item, out),
-                    None => out.push(hole_node()),
-                }
-            }
-        }
-        HostValue::Object(fields) => {
-            out.push(count_node("o", fields.len()));
-            field_nodes(fields, out);
-        }
-        HostValue::Map(entries) => {
-            out.push(count_node("m", entries.len()));
-            for (k, v) in entries {
-                host_nodes(k, out);
-                host_nodes(v, out);
-            }
-        }
-        HostValue::Set(items) => {
-            out.push(count_node("set", items.len()));
-            items.iter().for_each(|i| host_nodes(i, out));
-        }
-        HostValue::Error(e) => {
-            out.push(error_node(e));
-            if let Some(c) = &e.cause {
-                host_nodes(c, out);
-            }
-            field_nodes(&e.fields, out);
-        }
-        _ => out.push(scalar_node(v)),
+/// value is, so reading it back neither recurses nor meets the JSON reader's nesting limit (see `host_value_from`), and
+/// it is made without recursing, as a call's result is the host's and may nest at any depth until the program takes it.
+fn host_value<'v>(v: &'v HostValue) -> J {
+    enum Next<'v> {
+        Value(&'v HostValue),
+        Key(&'v crate::HostString),
+        Hole,
     }
+    let mut nodes = vec![J::from("hv")];
+    let mut next = vec![Next::Value(v)];
+    while let Some(n) = next.pop() {
+        let v = match n {
+            Next::Value(v) => v,
+            Next::Key(k) => {
+                nodes.push(text(k));
+                continue;
+            }
+            Next::Hole => {
+                nodes.push(hole_node());
+                continue;
+            }
+        };
+        let first = next.len();
+        let fields = |fields: &'v [(crate::HostString, HostValue)]| {
+            fields
+                .iter()
+                .flat_map(|(k, v)| [Next::Key(k), Next::Value(v)])
+        };
+        match v {
+            HostValue::Array(items) => {
+                nodes.push(count_node("a", items.len()));
+                next.extend(
+                    items
+                        .iter()
+                        .map(|i| i.as_ref().map_or(Next::Hole, Next::Value)),
+                );
+            }
+            HostValue::Object(f) => {
+                nodes.push(count_node("o", f.len()));
+                next.extend(fields(f));
+            }
+            HostValue::Map(entries) => {
+                nodes.push(count_node("m", entries.len()));
+                next.extend(
+                    entries
+                        .iter()
+                        .flat_map(|(k, v)| [Next::Value(k), Next::Value(v)]),
+                );
+            }
+            HostValue::Set(items) => {
+                nodes.push(count_node("set", items.len()));
+                next.extend(items.iter().map(Next::Value));
+            }
+            HostValue::Error(e) => {
+                nodes.push(error_node(e));
+                next.extend(e.cause.as_deref().map(Next::Value));
+                next.extend(fields(&e.fields));
+            }
+            _ => nodes.push(scalar_node(v)),
+        }
+        next[first..].reverse();
+    }
+    J::Array(nodes)
 }
 
 #[inline(never)]
@@ -1301,31 +1321,57 @@ fn scalar_node(v: &HostValue) -> J {
     }
 }
 
-fn field_nodes(fields: &[(crate::HostString, HostValue)], out: &mut Vec<J>) {
-    for (k, v) in fields {
-        out.push(text(k));
-        host_nodes(v, out);
-    }
-}
-
 /// Where a host value holds a live response, named as the reference names what crosses: `label.key` in an object,
-/// `label[i]` in an array, `label` in a Map or Set.
+/// `label[i]` in an array, `label` in a Map or Set. It looks without recursing, as the host's value may nest at any
+/// depth until the program takes it.
 fn lost_path(v: &HostValue, label: &str) -> Option<String> {
-    match v {
-        HostValue::Response(_) => Some(label.to_owned()),
-        HostValue::Array(items) => items
-            .iter()
-            .enumerate()
-            .find_map(|(i, item)| lost_path(item.as_ref()?, &format!("{label}[{i}]"))),
-        HostValue::Object(fields) => fields
-            .iter()
-            .find_map(|(k, v)| lost_path(v, &format!("{label}.{}", k.to_string_lossy()))),
-        HostValue::Map(entries) => entries
-            .iter()
-            .find_map(|(k, v)| lost_path(k, label).or_else(|| lost_path(v, label))),
-        HostValue::Set(items) => items.iter().find_map(|item| lost_path(item, label)),
-        _ => None,
+    enum Step<'v> {
+        Index(usize),
+        Key(&'v crate::HostString),
+        Within,
     }
+    // What is left to look in, depth first in order: each value with how deep it is and the step to it.
+    let mut next = vec![(v, 0, Step::Within)];
+    let mut path = Vec::new();
+    while let Some((v, depth, step)) = next.pop() {
+        path.truncate(depth);
+        path.push(step);
+        let first = next.len();
+        match v {
+            HostValue::Response(_) => {
+                let mut named = label.to_owned();
+                for step in &path {
+                    match step {
+                        Step::Index(i) => named.push_str(&format!("[{i}]")),
+                        Step::Key(k) => named.push_str(&format!(".{}", k.to_string_lossy())),
+                        Step::Within => {}
+                    }
+                }
+                return Some(named);
+            }
+            HostValue::Array(items) => next.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| Some((item.as_ref()?, depth + 1, Step::Index(i)))),
+            ),
+            HostValue::Object(fields) => {
+                next.extend(fields.iter().map(|(k, v)| (v, depth + 1, Step::Key(k))));
+            }
+            HostValue::Map(entries) => {
+                for (k, v) in entries {
+                    next.push((k, depth + 1, Step::Within));
+                    next.push((v, depth + 1, Step::Within));
+                }
+            }
+            HostValue::Set(items) => {
+                next.extend(items.iter().map(|i| (i, depth + 1, Step::Within)))
+            }
+            _ => {}
+        }
+        next[first..].reverse();
+    }
+    None
 }
 
 /// How deep metadata is saved as plain JSON, well within the JSON reader's nesting limit of 128.
@@ -1581,6 +1627,11 @@ impl Open {
 /// A saved host value back (see `host_value`), without recursing. One nested deeper than any value a run may cross
 /// (`MAX_VALUE_DEPTH_LIMIT`) is refused, as using it would recurse that deep.
 fn host_value_from(j: &J) -> R<HostValue> {
+    host_value_within(j, crate::MAX_VALUE_DEPTH_LIMIT)
+}
+
+/// A saved host value back, refused when nested more than `deepest` levels.
+fn host_value_within(j: &J, deepest: usize) -> R<HostValue> {
     let malformed = || invalid("a host value is malformed.");
     let mut nodes = match j {
         J::Array(a) if a.first().and_then(J::as_str) == Some("hv") => a[1..].iter(),
@@ -1620,7 +1671,7 @@ fn host_value_from(j: &J) -> R<HostValue> {
         };
         let mut done = match opened {
             Some(o) if o.left() > 0 => {
-                if open.len() >= crate::MAX_VALUE_DEPTH_LIMIT {
+                if open.len() >= deepest {
                     return Err(invalid("a host value is nested too deeply."));
                 }
                 open.push(o);
@@ -1647,7 +1698,7 @@ fn host_value_from(j: &J) -> R<HostValue> {
     }
 }
 
-/// A host value that holds no others, as `host_nodes` saved it.
+/// A host value that holds no others, as `host_value` saved it.
 fn host_scalar(j: &J) -> R<HostValue> {
     Ok(match j {
         J::Null => HostValue::Null,
@@ -2721,7 +2772,9 @@ fn restore_settlement(vm: &mut Vm, dec: &Dec, j: &J) -> R<(Id, Settlement)> {
             let hooked = boolean(at(j, 5)?)?;
             let saved = at(j, 6)?;
             let site = j.get(7).and_then(J::as_u64).map(|s| s as u32);
-            let mut v = host_value_from(saved)?;
+            // What a call returned is the host's until the program takes it, and may nest at any depth: the program
+            // meets `max_value_depth` when it takes it, as it would have without a suspend.
+            let mut v = host_value_within(saved, usize::MAX)?;
             if hooked && let Some(owner) = &owner {
                 v = decode(vm, owner, v)?;
             }
