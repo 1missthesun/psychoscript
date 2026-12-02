@@ -38,7 +38,8 @@
 //   "list"])` is an async function giving `["#1"]`, any other path `Host.missing("No api.<path>", ["Try
 //   api.issues.list."], "NotFound")`.
 // - `count()`: sync; sets `run.metadata` to `{ count: 0 }` when it is null, then increments and gives `count`.
-// - `wait()`: async, `idempotent: true`; logs `["wait", call.key]`; never settles until the entry resumed, then gives 7.
+// - `wait()`: async, `idempotent: true`; logs `["wait", call.key]`, and as a tag also `describe(strings.raw)`; never
+//   settles until the entry resumed, then gives 7.
 // - `job()`: `Host.durableFn`. `start(args, call)` logs `["job.start", call.key, args.map(describe)]` and gives
 //   `call.key` as its data; `wait(data, call)` logs `["job.wait", data, call.key, call.args.map(describe)]`, never
 //   settles until the entry resumed, then gives 41; `cancel(data, call)` logs `["job.cancel", data, call.key]`.
@@ -132,9 +133,10 @@ const make = (entry: Entry) => {
           return ++counted.count
         }),
         wait: Host.fn(
-          (_: ReadonlyArray<unknown>, call: { key: string }) =>
+          ([strings]: ReadonlyArray<unknown>, call: { key: string }) =>
             Effect.suspend(() => {
-              log.push(["wait", call.key])
+              const tag = Array.isArray(strings) && Object.hasOwn(strings, "raw")
+              log.push(["wait", call.key, ...(tag ? [describe(Reflect.get(strings, "raw"))] : [])])
               return state.resumed ? Effect.succeed(7) : pending()
             }),
           { type: "async", idempotent: true },
@@ -407,6 +409,8 @@ const suspensions: Array<Entry> = [
   // An idempotent call in progress runs again on resume, under the same key.
   { code: `note(1); const a = await wait(); note(2); return [a, await wait()]`, runId: "i" },
   { code: `const ps = [wait(), load(1), wait()]; return await Promise.all(ps)`, runId: "i" },
+  // A tag's call runs again with its raw strings.
+  { code: "const n = 1; return [await wait`a\\n${n}b`, await wait()]", runId: "i" },
   // A suspend fails while a call that isn't idempotent, or one that holds a host function, runs.
   { code: `await never()`, runId: "s" },
   { code: `const p = never(); await wait(); return 1`, runId: "s" },

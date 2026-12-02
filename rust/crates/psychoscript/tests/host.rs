@@ -212,6 +212,99 @@ fn a_host_tag_gets_the_raw_strings() {
     );
 }
 
+// A host tag's idempotent call that runs again on resume gets the same raw strings; a plain call still has none, and
+// its saved state is as before.
+#[test]
+fn an_idempotent_host_tag_keeps_its_raw_strings_across_a_suspend() {
+    let gate = Latch::default();
+    let seen: Arc<Mutex<Vec<Option<Vec<HostString>>>>> = Arc::default();
+    let (g, s) = (gate.clone(), seen.clone());
+    let rt = Runtime::make().globals(move |_| {
+        let (g, s) = (g.clone(), s.clone());
+        [(
+            "wait",
+            HostFunction::new_async(move |_, call| {
+                s.lock().unwrap().push(call.raw_strings());
+                let wait = g.wait();
+                async move { Ok(wait.await) }
+            })
+            .idempotent(),
+        )]
+    });
+    let (answer, ran) = std::thread::scope(|s| {
+        let program = rt.program(
+            r"const n = 1; return await Promise.all([wait`a\n${n}b\x`, wait(n)])",
+            &ProgramOptions::new(),
+        );
+        let suspender = program.suspender();
+        let running = s.spawn(move || program.run_resumable().unwrap());
+        while gate.0.0.lock().unwrap().reached < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (suspender.suspend(None), running.join().unwrap())
+    });
+    answer.unwrap();
+    let state = suspended(ran).state;
+    let calls = &state.0["state"]["host"]["calls"];
+    assert_eq!(calls[0][8], json!(["a\\n", "b\\x"]));
+    assert_eq!(calls[1].as_array().unwrap().len(), 8);
+    gate.open(HostValue::Number(1.0));
+    let outcome = done(
+        rt.resume_bytes(&to_bytes(&state))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(outcome.result.unwrap(), json!([1, 1]));
+    let raw = Some(vec![HostString::from("a\\n"), HostString::from("b\\x")]);
+    assert_eq!(*seen.lock().unwrap(), vec![raw.clone(), None, raw, None]);
+}
+
+// A host tag's durable call that waits on its data again on resume gets the same raw strings.
+#[test]
+fn a_durable_host_tag_keeps_its_raw_strings_across_a_suspend() {
+    let gate = Latch::default();
+    let seen: Arc<Mutex<Vec<Option<Vec<HostString>>>>> = Arc::default();
+    let (g, s) = (gate.clone(), seen.clone());
+    let rt = Runtime::make().globals(move |_| {
+        let (g, s, started) = (g.clone(), s.clone(), s.clone());
+        [(
+            "job",
+            DurableFunction::new(
+                move |_, call| {
+                    started.lock().unwrap().push(call.raw_strings());
+                    async { Ok(psychoscript::Data::Null) }
+                },
+                move |_, call| {
+                    s.lock().unwrap().push(call.raw_strings());
+                    let wait = g.wait();
+                    async move { Ok(wait.await) }
+                },
+                |_, _| async {},
+            ),
+        )]
+    });
+    let (answer, ran) = suspend_at(
+        &rt,
+        r"return await job`c${1}\x`",
+        &ProgramOptions::new(),
+        &gate,
+        || {},
+    );
+    answer.unwrap();
+    let state = suspended(ran).state;
+    gate.open(HostValue::Number(2.0));
+    let outcome = done(
+        rt.resume_bytes(&to_bytes(&state))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(outcome.result.unwrap(), json!(2));
+    let raw = Some(vec![HostString::from("c"), HostString::from("\\x")]);
+    assert_eq!(*seen.lock().unwrap(), vec![raw; 3]);
+}
+
 #[test]
 fn a_sync_thenable_result_can_be_used_directly_awaited_or_chained() {
     let rt = Runtime::make().globals(|_| {

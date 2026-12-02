@@ -591,7 +591,7 @@ impl Enc<'_> {
                     call.label
                 )));
             }
-            calls.push(json!([
+            let mut entry = json!([
                 start,
                 call.promise,
                 call.call,
@@ -600,7 +600,12 @@ impl Enc<'_> {
                 args,
                 call.owner,
                 call.site
-            ]));
+            ]);
+            // A tag's raw strings, only for a call that has them.
+            if let (Some(raw), J::Array(entry)) = (&call.raw, &mut entry) {
+                entry.push(texts(raw));
+            }
+            calls.push(entry);
         }
         Ok(json!({
             "nextCall": h.next_call,
@@ -2615,7 +2620,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
             owner: opt_string(at(c, 6)?)?,
             site: at(c, 7)?.as_u64().map(|s| s as u32),
             start,
-            raw: None,
+            raw: c.get(8).map(texts_from).transpose()?,
         };
         vm.host.restarts.push(restart);
     }

@@ -316,7 +316,14 @@ fn globals(state: &State, run: &psychoscript::Run) -> Vec<(String, HostValue)> {
         (
             "wait".into(),
             HostFunction::new_async(move |_, call| {
-                wait.push(json!(["wait", call.key()]));
+                wait.push(match call.raw_strings() {
+                    Some(raw) => json!([
+                        "wait",
+                        call.key(),
+                        describe(&HostValue::array(raw.into_iter().map(HostValue::String)))
+                    ]),
+                    None => json!(["wait", call.key()]),
+                });
                 wait.pending(7.0)
             })
             .idempotent()

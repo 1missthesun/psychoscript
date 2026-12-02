@@ -205,6 +205,8 @@ pub struct InFlight {
     pub owner: Option<String>,
     pub site: Option<u32>,
     pub kind: CallKind,
+    /// The tag's raw strings (`Call::raw_strings`), saved with a call that starts again on resume.
+    pub raw: Option<Vec<HostString>>,
     /// Whether host functions crossed back among its arguments: a suspend is refused until it completes.
     pub holds_functions: bool,
     /// Set when a suspend detaches the call, so its durable work is not cancelled.
@@ -345,7 +347,7 @@ pub struct Restart {
     pub owner: Option<String>,
     pub site: Option<u32>,
     pub start: Start,
-    /// The tag's raw strings (`Call::raw_strings`); not saved.
+    /// The tag's raw strings (`Call::raw_strings`).
     pub raw: Option<Vec<HostString>>,
 }
 
@@ -1061,6 +1063,7 @@ fn sync_result(
                 owner: None,
                 site,
                 kind: CallKind::Blocking,
+                raw: None,
                 holds_functions: false,
                 detached: Arc::default(),
             };
@@ -1292,6 +1295,7 @@ fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: b
         owner: r.owner,
         site: r.site,
         kind,
+        raw: r.raw,
         holds_functions,
         detached,
     });
