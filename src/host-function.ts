@@ -99,12 +99,15 @@ export type ObserveHooks = {
   readonly after?: ((call: ObservedCall, result: CallResult) => void | Promise<void>) | undefined
 }
 
+/** An observed host function: observing keeps the function's type. */
+export type Observed<T extends Fn<any>> = T
+
 /**
  * Wraps a host function so `before` runs before each call and `after` sees how it ended, once. Observe-only: the
  * arguments, the result and every option stay the function's own. `Host.observe(fn, {})` is `fn` itself. Only
  * `Host.Fn` is observed for now; durable functions and namespaces come later.
  */
-export const observe = <T extends Fn<any>>(fn: T, hooks: ObserveHooks): T => {
+export const observe = <T extends Fn<any>>(fn: T, hooks: ObserveHooks): Observed<T> => {
   if (!(fn instanceof Fn)) throw new TypeError("Host.observe supports Host.Fn only for now.")
   if (hooks.before === undefined && hooks.after === undefined) return fn
   return new Fn(
@@ -251,8 +254,11 @@ const pending = (
   call: RunCall,
   hooks: ObserveHooks,
   deep = true,
-): HostWork =>
-  new HostWork((context, done) => {
+): HostWork => {
+  // The driver starts this work a step later, and a Promise that rejects in between would be unhandled: this marks it
+  // observed without changing what the watcher sees.
+  if (value instanceof Promise) value.catch(() => {})
+  return new HostWork((context, done) => {
     let stopped = false
     let ended = false
     let waitingOnWork = false
@@ -328,6 +334,7 @@ const pending = (
       finish({ ok: false, error: new Interrupted() })
     }
   })
+}
 
 // A work the program blocks on just long enough to be handed a promise for `value`.
 const announce = (value: HostWork): HostWork => new HostWork((_, done) => void done({ ok: true, value }))

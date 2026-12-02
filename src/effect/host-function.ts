@@ -103,22 +103,35 @@ export const fn = <
   return made
 }
 
-/** Hooks around every call of an observed host function. A failing `before` stops the call. */
-export type ObserveHooks<R = never> = {
-  readonly before?: ((call: ObservedCall) => Effect.Effect<void, unknown, R>) | undefined
-  readonly after?: ((call: ObservedCall, result: CallResult) => Effect.Effect<void, never, R>) | undefined
+/** A hook that runs before a call: `R` is the services it needs. */
+type Before<R> = (call: ObservedCall) => Effect.Effect<void, unknown, R>
+
+/** A hook that runs once a call has ended: `R` is the services it needs. */
+type After<R> = (call: ObservedCall, result: CallResult) => Effect.Effect<void, never, R>
+
+/**
+ * Hooks around every call of an observed host function. A failing `before` stops the call. The two hooks may need
+ * different services; `ObserveHooks<Audit>` gives both the same one.
+ */
+export type ObserveHooks<R1 = never, R2 = R1> = {
+  readonly before?: Before<R1> | undefined
+  readonly after?: After<R2> | undefined
 }
 
-type Observed<T, R> = T extends Fn<infer R1> ? Fn<R1 | R> : never
+/** An observed host function: the services its hooks need join the ones it already had. */
+export type Observed<T, R = never> = T extends Fn<infer R1> ? Fn<R1 | R> : never
 
 /**
  * Wraps a host function so `before` runs before each call and `after` sees how it ended, once. Observe-only: the
  * arguments, the result and every option stay the function's own. `Host.observe(fn, {})` is `fn` itself. Only
  * `Host.Fn` is observed for now; durable functions and namespaces come later.
  */
-export const observe = <T extends Fn<any>, R = never>(fn: T, hooks: ObserveHooks<R>): Observed<T, R> => {
+export const observe = <T extends Fn<any>, R1 = never, R2 = never>(
+  fn: T,
+  hooks: ObserveHooks<R1, R2>,
+): Observed<T, R1 | R2> => {
   if (!(fn instanceof Fn)) throw new TypeError("Host.observe supports Host.Fn only for now.")
-  if (hooks.before === undefined && hooks.after === undefined) return fn as unknown as Observed<T, R>
+  if (hooks.before === undefined && hooks.after === undefined) return fn as unknown as Observed<T, R1 | R2>
   const rawFn = raw.get(fn) ?? ((args: ReadonlyArray<unknown>, call: Call) => fn.run(args, call))
   return new Fn(
     (args, call) => {
@@ -141,24 +154,26 @@ export const observe = <T extends Fn<any>, R = never>(fn: T, hooks: ObserveHooks
     fn.takesFunctions,
     fn.source ?? fn.run,
     fn.properties,
-  ) as Observed<T, R>
+  ) as Observed<T, R1 | R2>
 }
 
 // One call as one Effect: `before`, the function, and `after` when it really ends.
-const observedRun = <R>(
+const observedRun = <R1, R2>(
   type: Type,
   observed: ObservedCall,
   call: Call,
   raw: (args: ReadonlyArray<unknown>, call: Call) => unknown,
-  hooks: ObserveHooks<R>,
-): Effect.Effect<unknown, unknown, R> =>
+  hooks: ObserveHooks<R1, R2>,
+): Effect.Effect<unknown, unknown, R1 | R2> =>
   Effect.gen(function* () {
     if (hooks.before !== undefined) yield* hooks.before(observed)
     let result: unknown
     try {
       result = raw(observed.args, call)
     } catch (error) {
-      yield* ended(observed, call, hooks.after, { status: "failure", error })
+      // Every other `after` runs as a finalizer, which is uninterruptible; this one must be too, so a stop can't
+      // swallow the hook or replace the throw with an interruption.
+      yield* Effect.uninterruptible(ended(observed, call, hooks.after, { status: "failure", error }))
       return yield* Effect.fail(error)
     }
     // A sync call that gave a Promise is still pending: the program gets a promise at once, and `after` waits for it.
@@ -170,12 +185,12 @@ const observedRun = <R>(
 
 // A sync call settles one layer. If that gives another Effect, Promise or HostWork, the program gets a promise for it
 // and `after` waits for the end; otherwise `after` sees the value now.
-const finishOnce = <R>(
+const finishOnce = <R2>(
   value: unknown,
   observed: ObservedCall,
   call: Call,
-  after: ObserveHooks<R>["after"],
-): Effect.Effect<unknown, unknown, R> =>
+  after: After<R2> | undefined,
+): Effect.Effect<unknown, unknown, R2> =>
   Effect.flatMap(
     Effect.onExit(settleOnce(value), (exit) =>
       Exit.isSuccess(exit) && isPending(exit.value) ? Effect.void : ended(observed, call, after, outcome(exit)),
@@ -184,13 +199,17 @@ const finishOnce = <R>(
   )
 
 // What a sync call leaves pending the program's promise: an Effect that waits for the end and fires `after` there.
-const pending = <R>(
+const pending = <R2>(
   value: unknown,
   observed: ObservedCall,
   call: Call,
-  after: ObserveHooks<R>["after"],
-): HostWork =>
-  work(Effect.onExit(settleAll(value), (exit) => ended(observed, call, after, outcome(exit))))
+  after: After<R2> | undefined,
+): HostWork => {
+  // The driver starts this work a step later, and a Promise that rejects in between would be unhandled: this marks it
+  // observed without changing what `settleAll` sees.
+  if (value instanceof Promise) value.catch(() => {})
+  return work(Effect.onExit(settleAll(value), (exit) => ended(observed, call, after, outcome(exit))))
+}
 
 const settleAll = (value: unknown): Effect.Effect<unknown, unknown> =>
   isPending(value) ? Effect.flatMap(settleOnce(value), settleAll) : Effect.succeed(value)
@@ -213,12 +232,12 @@ const outcome = (exit: Exit.Exit<unknown, unknown>): CallResult =>
       : { status: "failure", error: Cause.squash(exit.cause) }
 
 // `after` never runs while the run is suspending: the call is detached, not ended.
-const ended = <R>(
+const ended = <R2>(
   observed: ObservedCall,
   call: Call,
-  after: ObserveHooks<R>["after"],
+  after: After<R2> | undefined,
   result: CallResult,
-): Effect.Effect<void, never, R> => (after === undefined || call.suspending() ? Effect.void : after(observed, result))
+): Effect.Effect<void, never, R2> => (after === undefined || call.suspending() ? Effect.void : after(observed, result))
 
 // A hand-built Fn's HostWork as an Effect: stopping it calls `stop`, then waits for its `done`.
 const fromWork = (work: HostWork): Effect.Effect<unknown, unknown> =>

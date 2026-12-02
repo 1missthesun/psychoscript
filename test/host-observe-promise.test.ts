@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { Host, Runtime } from "../src/index.js"
-import { HostWork } from "../src/runtime/contract.js"
+import { Host, Runtime, toBytes } from "../src/index.js"
+import { HostDefect, HostWork, Interrupted, type Settled } from "../src/runtime/contract.js"
 
 // A hook that records its event, so the order of a call's life is visible.
 const record = (events: Array<string>, event: string) => {
@@ -362,7 +362,7 @@ describe("Host.observe for Fn (Promise API)", () => {
       value: [1, ["start", "stop"], 2, "given", 2, "started", "stopped", true],
     })
     expect(Host.observe(call, {})).toBe(call)
-    const observed = Host.observe(call, { before: () => {} })
+    const observed: Host.Observed<typeof call> = Host.observe(call, { before: () => {} })
     expect(observed).not.toBe(call)
     expect(observed.type).toBe("sync-thenable")
     expect(observed.constructible).toBe(true)
@@ -452,5 +452,306 @@ describe("Host.observe for Fn (Promise API)", () => {
     expect(await runtime.execute('slow(); return "done"')).toMatchObject({ ok: true, value: "done" })
     expect(finished).toBe(true)
     expect(events).toEqual(["before", "call", "after interrupted"])
+  })
+
+  test("a rejected Promise from a sync or async Fn reaches after as a failure", async () => {
+    const events: Array<string> = []
+    const after = (_: Host.ObservedCall, ended: Host.CallResult) =>
+      record(events, ended.status === "failure" ? "failure " + (ended.error as Error).message : ended.status)
+    const runtime = Runtime.make({
+      globals: () => ({
+        syncNope: Host.observe(Host.fn(() => Promise.reject(new Error("sync nope"))), { after }),
+        asyncNope: Host.observe(Host.fn(() => Promise.reject(new Error("async nope")), { type: "async" }), { after }),
+      }),
+    })
+    expect(await runtime.execute('try { await syncNope() } catch (e) { return e.message }')).toMatchObject({
+      ok: true,
+      value: "sync nope",
+    })
+    expect(await runtime.execute('try { await asyncNope() } catch (e) { return e.message }')).toMatchObject({
+      ok: true,
+      value: "async nope",
+    })
+    expect(events).toEqual(["failure sync nope", "failure async nope"])
+  })
+
+  test("a synchronous throw inside an async Fn is a failure with after and a located failure in the program", async () => {
+    const events: Array<string> = []
+    const thrower = Host.fn(() => {
+      throw new Error("thrown async")
+    }, { type: "async" })
+    const runtime = Runtime.make({
+      globals: () => ({
+        thrower: Host.observe(thrower, {
+          after: (_, ended) =>
+            record(events, ended.status === "failure" ? "failure " + (ended.error as Error).message : ended.status),
+        }),
+      }),
+    })
+    expect(await runtime.execute('try { await thrower() } catch (e) { return e.message }')).toMatchObject({
+      ok: true,
+      value: "thrown async",
+    })
+    expect(await runtime.execute("\nthrower()")).toMatchObject({
+      ok: false,
+      error: { kind: "ExecutionFailure", message: "Error: thrown async\n    at <program>:2:1", location: { line: 2, column: 1 } },
+    })
+    expect(events).toEqual(["failure thrown async", "failure thrown async"])
+  })
+
+  test("interrupting an async Fn reports interrupted to after", async () => {
+    const events: Array<string> = []
+    const hang = Host.fn(() => new Promise(() => {}), { type: "async" })
+    const runtime = Runtime.make({
+      globals: () => ({
+        hang: Host.observe(hang, {
+          before: () => record(events, "before"),
+          after: (_, ended) => record(events, "after " + ended.status),
+        }),
+      }),
+    })
+    const controller = new AbortController()
+    const running = runtime.execute("await hang()", { signal: controller.signal })
+    await Bun.sleep(5)
+    controller.abort()
+    await expect(running).rejects.toMatchObject({ name: "AbortError" })
+    expect(events).toEqual(["before", "after interrupted"])
+  })
+
+  test("before-only and after-only hooks cover success, failure and a pending Promise", async () => {
+    const events: Array<string> = []
+    const ok = Host.fn(() => 1)
+    const bad = Host.fn(() => {
+      throw new Error("nope")
+    })
+    const later = Host.fn(() => Promise.resolve(2))
+    const beforeOnly = (name: string) => ({ before: () => record(events, "before " + name) })
+    const afterOnly = (name: string) => ({
+      after: (_: Host.ObservedCall, ended: Host.CallResult) => record(events, "after " + name + " " + ended.status),
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        beforeOk: Host.observe(ok, beforeOnly("ok")),
+        beforeBad: Host.observe(bad, beforeOnly("bad")),
+        afterOk: Host.observe(ok, afterOnly("ok")),
+        afterBad: Host.observe(bad, afterOnly("bad")),
+        afterLater: Host.observe(later, afterOnly("later")),
+        beforeLater: Host.observe(later, beforeOnly("later")),
+      }),
+    })
+    expect(await runtime.execute("return [beforeOk(), afterOk(), await afterLater(), await beforeLater()]")).toMatchObject({
+      ok: true,
+      value: [1, 1, 2, 2],
+    })
+    expect(await runtime.execute('try { beforeBad() } catch (e) { return e.message }')).toMatchObject({
+      ok: true,
+      value: "nope",
+    })
+    expect(await runtime.execute('try { afterBad() } catch (e) { return e.message }')).toMatchObject({
+      ok: true,
+      value: "nope",
+    })
+    expect(events).toEqual([
+      "before ok",
+      "after ok success",
+      "after later success",
+      "before later",
+      "before bad",
+      "after bad failure",
+    ])
+    expect(Host.observe(ok, { before: undefined, after: undefined })).toBe(ok)
+  })
+
+  test("an async before hook holds a call in flight, so a suspend fails until it ends", async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const slow = Host.fn(async () => "value", { type: "async" })
+    const runtime = Runtime.make({
+      globals: () => ({
+        slow: Host.observe(slow, {
+          before: async () => {
+            started.resolve()
+            await release.promise
+          },
+        }),
+      }),
+    })
+    const program = runtime.program("return await slow()", { runId: "r" })
+    const running = program.run()
+    await started.promise
+    await expect(program.suspend()).rejects.toBeInstanceOf(Runtime.SuspendError)
+    release.resolve()
+    expect(await running).toMatchObject({ ok: true, value: "value" })
+  })
+
+  test("nested observations run their hooks inside out", async () => {
+    const events: Array<string> = []
+    const hook = (name: string) => ({
+      before: () => record(events, name + " before"),
+      after: (_: Host.ObservedCall, ended: Host.CallResult) => record(events, name + " after " + ended.status),
+    })
+    const inner = Host.fn(([n]: ReadonlyArray<number>) => n * 2)
+    const runtime = Runtime.make({
+      globals: () => ({ nested: Host.observe(Host.observe(inner, hook("inner")), hook("outer")) }),
+    })
+    expect(await runtime.execute("return nested(21)")).toMatchObject({ ok: true, value: 42 })
+    expect(events).toEqual(["outer before", "inner before", "inner after success", "outer after success"])
+  })
+
+  test("a hand-built Fn's HostWork settles with done, failure, a defect or an interruption", async () => {
+    const made = (type: "sync" | "async", settled: Settled) =>
+      new Host.Fn(() => new HostWork((_, done) => void done(settled)), type, false, undefined)
+    const events: Array<string> = []
+    const hook = {
+      before: () => record(events, "before"),
+      after: (_: Host.ObservedCall, ended: Host.CallResult) =>
+        record(events, ended.status === "failure" ? "after failure " + (ended.error as Error).message : "after " + ended.status),
+    }
+    const runtime = Runtime.make({
+      globals: () => ({
+        done: Host.observe(made("sync", { ok: true, value: 1 }), hook),
+        failed: Host.observe(made("sync", { ok: false, error: new Error("normal fail") }), hook),
+        defective: Host.observe(made("async", { ok: false, error: new HostDefect(new Error("defective")) }), hook),
+        interrupted: Host.observe(made("async", { ok: false, error: new Interrupted() }), hook),
+      }),
+    })
+    expect(await runtime.execute("return done()")).toMatchObject({ ok: true, value: 1 })
+    expect(await runtime.execute("\nfailed()")).toMatchObject({
+      ok: false,
+      error: { kind: "ExecutionFailure", message: "Error: normal fail\n    at <program>:2:1", location: { line: 2, column: 1 } },
+    })
+    expect(await runtime.execute("\ndefective()")).toMatchObject({
+      ok: false,
+      error: { kind: "ExecutionFailure", message: "Error: defective\n    at <program>:2:1", location: { line: 2, column: 1 } },
+    })
+    await expect(runtime.execute("interrupted()")).rejects.toMatchObject({ name: "AbortError" })
+    expect(events).toEqual([
+      "before",
+      "after success",
+      "before",
+      "after failure normal fail",
+      "before",
+      "after failure defective",
+      "before",
+      "after interrupted",
+    ])
+  })
+
+  test("a sync-thenable Fn returning a Promise gives the program a promise that after follows", async () => {
+    const events: Array<string> = []
+    const runtime = Runtime.make({
+      globals: () => ({
+        thenable: Host.observe(Host.fn(([n]: ReadonlyArray<number>) => Promise.resolve(n), { type: "sync-thenable" }), {
+          after: (_, ended) => record(events, "after " + ended.status + " " + result(ended)?.value),
+        }),
+      }),
+    })
+    expect(await runtime.execute("const p = thenable(3); return [p instanceof Promise, await p]")).toMatchObject({
+      ok: true,
+      value: [true, 3],
+    })
+    expect(events).toEqual(["after success 3"])
+  })
+
+  test("snapshot hooks keep an observed function's value through a suspend", async () => {
+    const waiting = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    let encodes = 0
+    let decodes = 0
+    const makeWorker = (id: string) =>
+      Object.assign((msg: string) => id + ":" + msg, { id, close: () => "closed:" + id })
+    const make = (hang: boolean) =>
+      Runtime.make({
+        globals: () => ({
+          spawn: Host.observe(
+            Host.fn(([id]: ReadonlyArray<unknown>) => makeWorker(String(id)), {
+              snapshot: {
+                encode: (value) => {
+                  encodes++
+                  return { id: (value as { id: string }).id }
+                },
+                decode: (data) => {
+                  decodes++
+                  return makeWorker((data as { id: string }).id)
+                },
+              },
+            }),
+            { before: () => {} },
+          ),
+          pause: Host.fn(
+            () =>
+              hang
+                ? new Promise<void>((resolve) => {
+                    waiting.resolve()
+                    void gate.promise.then(() => resolve())
+                  })
+                : Promise.resolve(),
+            { type: "async", idempotent: true },
+          ),
+        }),
+      })
+    const program = make(true).program(
+      ["const w = spawn('w7')", "const before = w('one')", "await pause()", "return [before, w('two'), w.close(), w.id]"].join(
+        "\n",
+      ),
+    )
+    const running = program.run()
+    await waiting.promise
+    const suspended = await program.suspend()
+    expect(await running).toBe(suspended)
+    if (!("state" in suspended)) throw new Error("expected a suspended run")
+    expect(await make(false).resume(toBytes(suspended.state)).run()).toMatchObject({
+      ok: true,
+      value: ["w7:one", "w7:two", "closed:w7", "w7"],
+    })
+    expect(encodes).toBeGreaterThan(0)
+    expect(decodes).toBeGreaterThan(0)
+  })
+
+  test("an async after hook on a synchronous throw completes before the original error reaches the program", async () => {
+    const events: Array<string> = []
+    const throwing = Host.fn(() => {
+      throw new Error("boom")
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        throwing: Host.observe(throwing, {
+          after: async () => {
+            events.push("after start")
+            await Bun.sleep(10)
+            events.push("after end")
+          },
+        }),
+      }),
+    })
+    expect(await runtime.execute('try { throwing() } catch (e) { return e.message }')).toMatchObject({
+      ok: true,
+      value: "boom",
+    })
+    expect(events).toEqual(["after start", "after end"])
+  })
+
+  test("a Promise a sync Fn leaves pending is observed before its work starts", async () => {
+    const rejections: Array<unknown> = []
+    const listener = (reason: unknown) => rejections.push(reason)
+    process.on("unhandledRejection", listener)
+    try {
+      const call = {
+        key: "test:0",
+        suspending: () => false,
+        signal: new AbortController().signal,
+        context: undefined,
+      }
+      const sync = Host.observe(Host.fn(() => Promise.reject(new Error("sync early"))), { after: () => {} })
+      const thenable = Host.observe(Host.fn(() => Promise.reject(new Error("thenable early")), { type: "sync-thenable" }), {
+        after: () => {},
+      })
+      // Never start the work the driver would: the Promise is already rejected, and `pending` is what observes it.
+      for (const fn of [sync, thenable]) fn.run([], call)
+      await Bun.sleep(20)
+      expect(rejections).toEqual([])
+    } finally {
+      process.off("unhandledRejection", listener)
+    }
   })
 })

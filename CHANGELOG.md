@@ -10,8 +10,9 @@
   `interrupted`; a suspend fires it not at all. The observed function keeps its kind and options,
   `Host.observe(fn, {})` is `fn`, and its calls receive `args` and an empty `path` in the hook. In the Promise API
   `Host.ObservedCall` carries no `context`, so hooks cannot see the run's opaque context; the Effect API's
-  `Host.ObservedCall` still has it. In the Promise API a sync function with sync hooks stays synchronous. Durable
-  functions and namespaces come later.
+  `Host.ObservedCall` still has it. `Host.Observed` is the function `observe` returns, and in the Effect API
+  `Host.ObserveHooks<R1, R2>` lets `before` and `after` need different services. In the Promise API a sync function
+  with sync hooks stays synchronous. Durable functions and namespaces come later.
 - `translate: { functions: "mark" }`: a program function inside a host call's argument, or in the run's result,
   crosses as `Host.functionMarker`, which the host can detect but not call, instead of failing the call or being left
   out. A host can't give a marker back to the program.
