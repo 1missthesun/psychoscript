@@ -114,54 +114,147 @@ struct Natives {
     shape: u64,
 }
 
+/// A fresh VM with every lazy group made, and how many objects it had before them.
+fn image() -> (Vm, usize) {
+    let mut vm = Vm::new(
+        host::RunHost::bare(),
+        Limits::default(),
+        crate::strings::Strings::fresh(),
+    );
+    vm.setup();
+    let base = vm.heap.len();
+    for bit in 0..16 {
+        crate::builtins::ensure(&mut vm, 1 << bit);
+    }
+    (vm, base)
+}
+
+/// The natives made outside the image, with their names.
+fn named_natives() -> impl Iterator<Item = (&'static str, NativeFn)> {
+    host::snapshot_natives()
+        .into_iter()
+        .chain(crate::builtins::array::snapshot_natives())
+        .chain(crate::promise::snapshot_natives())
+}
+
 fn natives() -> &'static Natives {
     static TABLE: OnceLock<Natives> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut vm = Vm::new(
-            host::RunHost::bare(),
-            Limits::default(),
-            crate::strings::Strings::fresh(),
-        );
-        vm.setup();
-        let base = vm.heap.len();
-        for bit in 0..16 {
-            crate::builtins::ensure(&mut vm, 1 << bit);
-        }
-        let mut list: Vec<NativeFn> = Vec::new();
-        list.extend(host::snapshot_natives());
-        list.extend(crate::builtins::array::snapshot_natives());
-        list.extend(crate::promise::snapshot_natives());
+        let (mut vm, base) = image();
+        let (names, mut list): (Vec<_>, Vec<NativeFn>) = named_natives().unzip();
         for o in vm.heap.iter() {
             if let Kind::Native { f, .. } = &o.kind {
                 list.push(*f);
             }
         }
+        // Numbered by position, not by address: an optimized build may fold natives with the same code into one
+        // address, which would renumber the ones after them. A native is saved as its address's first position.
         let mut index = FxHashMap::default();
-        let mut unique = Vec::new();
-        for f in list {
-            if let std::collections::hash_map::Entry::Vacant(e) = index.entry(f as usize) {
-                e.insert(unique.len() as u32);
-                unique.push(f);
-            }
+        for (i, f) in list.iter().enumerate() {
+            index.entry(*f as usize).or_insert(i as u32);
         }
-        let shape = hash(
-            format!(
-                "{FORMAT} {} {base} {} {:?}",
-                unique.len(),
-                vm.heap.len(),
-                vm.atoms.counts()
-            )
-            .as_bytes(),
-        );
-        Natives {
-            list: unique,
+        let mut natives = Natives {
+            list,
             index,
-            shape,
-        }
+            shape: 0,
+        };
+        natives.shape = shape(&mut vm, base, &natives, &names);
+        natives
     })
 }
 
-/// The build a snapshot belongs to: the package version and the shape of what the VM makes.
+/// A hash of what a snapshot refers to by position: the natives the heap doesn't hold and the native-frame steps, by
+/// name in order, then every string, atom, object, cell and global of `vm` (from `image`) and the code of the bytecode
+/// built-ins. Natives in the heap are named by their objects. Nothing in it is an address or in hash order, so a build
+/// hashes the same on every platform and profile. The `locale` feature makes the same image, and a state resumes under
+/// any locale provider, so it is not in it.
+fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
+    use std::io::Write;
+    crate::builtins::array::from_async_code(vm, false);
+    let vm = &*vm;
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    let (bufs, atoms) = vm.atoms.counts();
+    for n in [
+        FORMAT,
+        base as u64,
+        natives.list.len() as u64,
+        bufs as u64,
+        atoms as u64,
+    ] {
+        h.n(n);
+    }
+    for name in names {
+        h.text(name);
+    }
+    // Writing to it can't fail.
+    for op in (0..).map_while(crate::native::NativeOp::from_code) {
+        let _ = write!(h, "{op:?},");
+    }
+    for id in 0..bufs {
+        h.text(vm.atoms.get(id as crate::strings::StrId));
+    }
+    for a in 0..atoms {
+        h.n(vm.atoms.atom_str(a as crate::strings::Atom) as u64);
+    }
+    let mut enc = Enc {
+        vm,
+        natives,
+        protos: FxHashMap::default(),
+    };
+    for o in vm.heap.iter() {
+        h.n(o.proto.map_or(u64::MAX, u64::from));
+        h.n(o.flags as u64);
+        h.n(o.props.items.len() as u64);
+        for p in o.props.items.iter() {
+            h.n(p.key as u64);
+            h.val(&p.value());
+            h.n(p.flags as u64);
+        }
+        match &o.kind {
+            Kind::Ordinary => h.n(0),
+            // Its number is its address's first position, which folding changes; its object names it.
+            Kind::Native {
+                data,
+                name,
+                length,
+                ctor,
+                ..
+            } => {
+                h.n(1);
+                h.val(data);
+                h.n(*name as u64);
+                h.n(*length as u64);
+                h.n(*ctor as u64);
+            }
+            k => {
+                h.n(2);
+                let saved = enc.kind(k).unwrap_or_else(|e| J::from(e.message));
+                let _ = serde_json::to_writer(&mut h, &saved);
+            }
+        }
+    }
+    let mut global_map: Vec<_> = vm.global_map.iter().collect();
+    global_map.sort_by_key(|(a, _)| **a);
+    for (a, v) in global_map {
+        h.n(*a as u64);
+        h.val(v);
+    }
+    for v in vm
+        .cells
+        .iter()
+        .map(|s| s.get())
+        .chain(vm.globals.iter().copied())
+        .chain(vm.consts.iter().copied())
+    {
+        h.val(&v);
+    }
+    for p in &vm.protos {
+        let _ = write!(h, "{:?}|{};", p.code, p.nlocals);
+    }
+    h.0
+}
+
+/// The build a snapshot belongs to: the package version and a hash of what its snapshots refer to by position.
 pub fn build_id() -> String {
     format!("{}+{:016x}", env!("CARGO_PKG_VERSION"), natives().shape)
 }
@@ -182,20 +275,53 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
 /// The hash of a state's JSON text, made as it is written: the header keeps it, so a state changed since (truncated,
 /// corrupted, edited) is refused before anything of it is read. It guards against damage, not forgery.
 fn state_hash(state: &J) -> String {
-    struct Fnv(u64);
-    impl std::io::Write for Fnv {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = fnv(self.0, bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let mut h = Fnv(0xcbf2_9ce4_8422_2325);
     // Writing to it can't fail, and a `J` always serializes.
     let _ = serde_json::to_writer(&mut h, state);
     hex(h.0)
+}
+
+/// FNV-1a over what is written to it.
+struct Fnv(u64);
+
+impl std::io::Write for Fnv {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = fnv(self.0, bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Fnv {
+    /// A number at once, as FNV-1a takes a byte.
+    fn n(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x0100_0000_01b3);
+    }
+
+    fn text(&mut self, s: &str) {
+        self.n(s.len() as u64);
+        self.0 = fnv(self.0, s.as_bytes());
+    }
+
+    /// A value as `val` saves it: a NaN as one, whatever its bits.
+    fn val(&mut self, v: &Value) {
+        let (tag, n) = match *v {
+            Value::Undef => (0, 0),
+            Value::Null => (1, 0),
+            Value::Bool(b) => (2, b as u64),
+            Value::Num(x) if x.is_nan() => (3, 0),
+            Value::Num(x) => (4, x.to_bits()),
+            Value::Str(s) => (5, s as u64),
+            Value::Obj(o) => (6, o as u64),
+            Value::Sym(s) => (7, s as u64),
+            Value::Big(b) => (8, b as u64),
+            Value::Uninit => (9, 0),
+        };
+        self.n(tag);
+        self.n(n);
+    }
 }
 
 fn hex(h: u64) -> String {
@@ -393,7 +519,7 @@ pub struct Capture<'c> {
 
 struct Enc<'v> {
     vm: &'v Vm,
-    natives: &'static Natives,
+    natives: &'v Natives,
     protos: FxHashMap<usize, usize>,
 }
 
@@ -436,16 +562,23 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
-    let program = crate::run::compile(c.code, &mut crate::strings::Strings::fresh())
-        .map_err(|e| Refusal::Other(e.message))?;
+    // The run accepted its source when it started: it compiles again whatever its size.
+    let fresh = &mut crate::strings::Strings::fresh();
+    let program =
+        crate::run::compile(c.code, fresh, c.code.len()).map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
-    let metadata = vm.host.run.metadata();
+    // Deep metadata is saved flat: as plain JSON, it would pass the nesting limit of the JSON reader in `from_bytes`.
+    let (metadata, metadata_data) = vm.host.run.update_metadata(|m| {
+        let deep = nested_past(m, FLAT_METADATA);
+        let json = if deep { J::Null } else { m.to_json() };
+        (json, (deep || !well_formed(m)).then(|| data_value(m)))
+    });
     let mut header = json!({
         "build": build_id(),
         "hosts": hosts_id(&vm.host.globals),
         "runId": vm.host.run.id.get().cloned(),
-        "metadata": metadata.to_json(),
-        "metadataData": (!well_formed(&metadata)).then(|| host_value(&metadata.to_host())),
+        "metadata": metadata,
+        "metadataData": metadata_data,
         "source": {
             "code": c.code,
             "hash": hex(hash(c.code.as_bytes())),
@@ -526,7 +659,7 @@ impl Enc<'_> {
             "lazyBuiltins": vm.lazy_builtins,
             "std": [std.regexp, std.date, std.uint8, std.buffer, std.text_encoder, std.text_decoder,
                     std.weak_map, std.weak_set, std.iterator_helper, std.uri_error, std.url, std.params,
-                    std.headers, std.loaded, std.array_buffer, std.typed, std.bigint],
+                    std.headers, std.loaded, std.array_buffer, std.typed, std.bigint, std.data_view],
             "host": host,
         }))
     }
@@ -577,11 +710,12 @@ impl Enc<'_> {
             let args = J::Array(call.args.iter().map(host_value).collect());
             let start = match &call.kind {
                 CallKind::Idempotent => json!(["again"]),
-                CallKind::Durable(data, ..) => match data.lock().map(|d| d.clone()).unwrap_or(None)
-                {
-                    Some(data) => json!(["wait", host_value(&data.to_host())]),
-                    None => continue,
-                },
+                CallKind::Durable(data, ..) => {
+                    match data.lock().ok().and_then(|d| d.as_deref().map(data_value)) {
+                        Some(data) => json!(["wait", data]),
+                        None => continue,
+                    }
+                }
                 CallKind::Blocking => continue,
             };
             if !call.args.iter().all(plain_arg) {
@@ -591,7 +725,7 @@ impl Enc<'_> {
                     call.label
                 )));
             }
-            calls.push(json!([
+            let mut entry = json!([
                 start,
                 call.promise,
                 call.call,
@@ -600,7 +734,12 @@ impl Enc<'_> {
                 args,
                 call.owner,
                 call.site
-            ]));
+            ]);
+            // A tag's raw strings, only for a call that has them.
+            if let (Some(raw), J::Array(entry)) = (&call.raw, &mut entry) {
+                entry.push(texts(raw));
+            }
+            calls.push(entry);
         }
         Ok(json!({
             "nextCall": h.next_call,
@@ -878,20 +1017,21 @@ impl Enc<'_> {
                     Err(v) => (false, v),
                 };
                 let hooks = owner.as_deref().and_then(|o| self.vm.host.hooks(o));
-                let (hooked, data) = match (hooks, owner) {
+                let encoded = match (hooks, owner) {
                     (Some(hooks), Some(owner)) if ok && has_functions(v) => {
-                        (true, encode(&hooks, owner, v)?)
+                        Some(encode(&hooks, owner, v)?)
                     }
-                    _ => (false, v.clone()),
+                    _ => None,
                 };
+                let (hooked, data) = (encoded.is_some(), encoded.as_ref().unwrap_or(v));
                 // The reference saves a value with no data form (a live response) as a `Lost`, which can't cross into
                 // the program once the run resumes: the call fails there, at the place that names it.
-                if ok && let Some(at_label) = lost_path(&data, label) {
+                if ok && let Some(at_label) = lost_path(data, label) {
                     let message =
                         format!("{at_label} produced a Lost, which the program cannot hold.");
                     return Ok(json!([p, "lost", message, site]));
                 }
-                json!([p, "host", ok, label, owner, hooked, host_value(&data), site])
+                json!([p, "host", ok, label, owner, hooked, host_value(data), site])
             }
             Settlement::Interrupted => json!([p, "interrupted"]),
         })
@@ -992,8 +1132,8 @@ fn hex_bytes(s: &str) -> R<Vec<u8>> {
 /// Each object of a fresh run's base, encoded, to see which ones the run changed.
 fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
     let mut atoms = crate::strings::Strings::fresh();
-    let program =
-        crate::run::compile(code, &mut atoms).map_err(|e| SnapshotError::new(e.message))?;
+    let program = crate::run::compile(code, &mut atoms, code.len())
+        .map_err(|e| SnapshotError::new(e.message))?;
     let h = &vm.host;
     let host = host::RunHost::new(
         h.globals.clone(),
@@ -1066,50 +1206,69 @@ fn plain(v: &HostValue) -> bool {
 
 /// A host value as saved: `["hv", node, ...]`, its nodes in preorder, where a container's node says how many children
 /// follow (an object's and an error's fields each as its key, then its value). It is one level of JSON however deep the
-/// value is, so reading it back neither recurses nor meets the JSON reader's nesting limit (see `host_value_from`).
-fn host_value(v: &HostValue) -> J {
-    let mut nodes = vec![J::from("hv")];
-    host_nodes(v, &mut nodes);
-    J::Array(nodes)
-}
-
-fn host_nodes(v: &HostValue, out: &mut Vec<J>) {
-    // Only containers recurse here; every other node is made apart, so each level's frame stays small (see
-    // `tests/value_depth.rs`).
-    match v {
-        HostValue::Array(items) => {
-            out.push(count_node("a", items.len()));
-            for item in items {
-                match item {
-                    Some(item) => host_nodes(item, out),
-                    None => out.push(hole_node()),
-                }
-            }
-        }
-        HostValue::Object(fields) => {
-            out.push(count_node("o", fields.len()));
-            field_nodes(fields, out);
-        }
-        HostValue::Map(entries) => {
-            out.push(count_node("m", entries.len()));
-            for (k, v) in entries {
-                host_nodes(k, out);
-                host_nodes(v, out);
-            }
-        }
-        HostValue::Set(items) => {
-            out.push(count_node("set", items.len()));
-            items.iter().for_each(|i| host_nodes(i, out));
-        }
-        HostValue::Error(e) => {
-            out.push(error_node(e));
-            if let Some(c) = &e.cause {
-                host_nodes(c, out);
-            }
-            field_nodes(&e.fields, out);
-        }
-        _ => out.push(scalar_node(v)),
+/// value is, so reading it back neither recurses nor meets the JSON reader's nesting limit (see `host_value_from`), and
+/// it is made without recursing, as a call's result is the host's and may nest at any depth until the program takes it.
+fn host_value<'v>(v: &'v HostValue) -> J {
+    enum Next<'v> {
+        Value(&'v HostValue),
+        Key(&'v crate::HostString),
+        Hole,
     }
+    let mut nodes = vec![J::from("hv")];
+    let mut next = vec![Next::Value(v)];
+    while let Some(n) = next.pop() {
+        let v = match n {
+            Next::Value(v) => v,
+            Next::Key(k) => {
+                nodes.push(text(k));
+                continue;
+            }
+            Next::Hole => {
+                nodes.push(hole_node());
+                continue;
+            }
+        };
+        let first = next.len();
+        let fields = |fields: &'v [(crate::HostString, HostValue)]| {
+            fields
+                .iter()
+                .flat_map(|(k, v)| [Next::Key(k), Next::Value(v)])
+        };
+        match v {
+            HostValue::Array(items) => {
+                nodes.push(count_node("a", items.len()));
+                next.extend(
+                    items
+                        .iter()
+                        .map(|i| i.as_ref().map_or(Next::Hole, Next::Value)),
+                );
+            }
+            HostValue::Object(f) => {
+                nodes.push(count_node("o", f.len()));
+                next.extend(fields(f));
+            }
+            HostValue::Map(entries) => {
+                nodes.push(count_node("m", entries.len()));
+                next.extend(
+                    entries
+                        .iter()
+                        .flat_map(|(k, v)| [Next::Value(k), Next::Value(v)]),
+                );
+            }
+            HostValue::Set(items) => {
+                nodes.push(count_node("set", items.len()));
+                next.extend(items.iter().map(Next::Value));
+            }
+            HostValue::Error(e) => {
+                nodes.push(error_node(e));
+                next.extend(e.cause.as_deref().map(Next::Value));
+                next.extend(fields(&e.fields));
+            }
+            _ => nodes.push(scalar_node(v)),
+        }
+        next[first..].reverse();
+    }
+    J::Array(nodes)
 }
 
 #[inline(never)]
@@ -1164,30 +1323,170 @@ fn scalar_node(v: &HostValue) -> J {
     }
 }
 
-fn field_nodes(fields: &[(crate::HostString, HostValue)], out: &mut Vec<J>) {
-    for (k, v) in fields {
-        out.push(text(k));
-        host_nodes(v, out);
+/// Where a host value holds a live response, named as the reference names what crosses: `label.key` in an object,
+/// `label[i]` in an array, `label` in a Map or Set. It looks without recursing, as the host's value may nest at any
+/// depth until the program takes it.
+fn lost_path(v: &HostValue, label: &str) -> Option<String> {
+    enum Step<'v> {
+        Index(usize),
+        Key(&'v crate::HostString),
+        Within,
+    }
+    // What is left to look in, depth first in order: each value with how deep it is and the step to it.
+    let mut next = vec![(v, 0, Step::Within)];
+    let mut path = Vec::new();
+    while let Some((v, depth, step)) = next.pop() {
+        path.truncate(depth);
+        path.push(step);
+        let first = next.len();
+        match v {
+            HostValue::Response(_) => {
+                let mut named = label.to_owned();
+                for step in &path {
+                    match step {
+                        Step::Index(i) => named.push_str(&format!("[{i}]")),
+                        Step::Key(k) => named.push_str(&format!(".{}", k.to_string_lossy())),
+                        Step::Within => {}
+                    }
+                }
+                return Some(named);
+            }
+            HostValue::Array(items) => next.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| Some((item.as_ref()?, depth + 1, Step::Index(i)))),
+            ),
+            HostValue::Object(fields) => {
+                next.extend(fields.iter().map(|(k, v)| (v, depth + 1, Step::Key(k))));
+            }
+            HostValue::Map(entries) => {
+                for (k, v) in entries {
+                    next.push((k, depth + 1, Step::Within));
+                    next.push((v, depth + 1, Step::Within));
+                }
+            }
+            HostValue::Set(items) => {
+                next.extend(items.iter().map(|i| (i, depth + 1, Step::Within)))
+            }
+            _ => {}
+        }
+        next[first..].reverse();
+    }
+    None
+}
+
+/// How deep metadata is saved as plain JSON, well within the JSON reader's nesting limit of 128.
+const FLAT_METADATA: usize = 64;
+
+/// Whether data has containers with something in them nested more than `n` levels deep, looking no deeper.
+fn nested_past(d: &crate::Data, n: usize) -> bool {
+    use crate::Data;
+    match d {
+        Data::Array(items) if !items.is_empty() => {
+            n == 0 || items.iter().any(|i| nested_past(i, n - 1))
+        }
+        Data::Object(fields) if !fields.is_empty() => {
+            n == 0 || fields.iter().any(|(_, v)| nested_past(v, n - 1))
+        }
+        _ => false,
     }
 }
 
-/// Where a host value holds a live response, named as the reference names what crosses: `label.key` in an object,
-/// `label[i]` in an array, `label` in a Map or Set.
-fn lost_path(v: &HostValue, label: &str) -> Option<String> {
-    match v {
-        HostValue::Response(_) => Some(label.to_owned()),
-        HostValue::Array(items) => items
-            .iter()
-            .enumerate()
-            .find_map(|(i, item)| lost_path(item.as_ref()?, &format!("{label}[{i}]"))),
-        HostValue::Object(fields) => fields
-            .iter()
-            .find_map(|(k, v)| lost_path(v, &format!("{label}.{}", k.to_string_lossy()))),
-        HostValue::Map(entries) => entries
-            .iter()
-            .find_map(|(k, v)| lost_path(k, label).or_else(|| lost_path(v, label))),
-        HostValue::Set(items) => items.iter().find_map(|item| lost_path(item, label)),
-        _ => None,
+/// Data as saved: the nodes `host_value` writes for `d.to_host()`, made without recursing, so data of any depth (a
+/// run's metadata, a durable call's data, which the host makes) saves on any stack; `data_from` reads it back.
+fn data_value(d: &crate::Data) -> J {
+    use crate::Data;
+    enum Next<'d> {
+        Key(&'d crate::HostString),
+        Data(&'d Data),
+    }
+    let mut nodes = vec![J::from("hv")];
+    let mut next = vec![Next::Data(d)];
+    while let Some(n) = next.pop() {
+        match n {
+            Next::Key(k) => nodes.push(text(k)),
+            Next::Data(Data::Array(items)) => {
+                nodes.push(count_node("a", items.len()));
+                next.extend(items.iter().rev().map(Next::Data));
+            }
+            Next::Data(Data::Object(fields)) => {
+                nodes.push(count_node("o", fields.len()));
+                for (k, v) in fields.iter().rev() {
+                    next.push(Next::Data(v));
+                    next.push(Next::Key(k));
+                }
+            }
+            Next::Data(d) => nodes.push(scalar_node(&d.to_host())),
+        }
+    }
+    J::Array(nodes)
+}
+
+/// Data back from `data_value`, as `Data::from_host` reads the host value, without recursing or a depth limit.
+fn data_from(j: &J) -> R<crate::Data> {
+    use crate::Data;
+    enum Open {
+        Array(Vec<Data>, usize),
+        Object(
+            Vec<(crate::HostString, Data)>,
+            Option<crate::HostString>,
+            usize,
+        ),
+    }
+    let malformed = || invalid("a host value is malformed.");
+    let mut nodes = match j {
+        J::Array(a) if a.first().and_then(J::as_str) == Some("hv") => a[1..].iter(),
+        _ => return Err(malformed()),
+    };
+    let mut open: Vec<Open> = Vec::new();
+    loop {
+        let node = nodes.next().ok_or_else(malformed)?;
+        if let Some(Open::Object(_, key @ None, _)) = open.last_mut() {
+            *key = Some(text_from(node)?);
+            continue;
+        }
+        let tag = node.as_array().and_then(|a| a.first()).and_then(J::as_str);
+        let mut done = match tag {
+            Some("a" | "o") => match uint(at(node, 1)?)? as usize {
+                0 if tag == Some("a") => Data::Array(Vec::new()),
+                0 => Data::Object(Vec::new()),
+                n => {
+                    open.push(match tag {
+                        Some("a") => Open::Array(Vec::new(), n),
+                        _ => Open::Object(Vec::new(), None, n),
+                    });
+                    continue;
+                }
+            },
+            Some("m" | "set" | "e" | "hole") => return Err(malformed()),
+            _ => Data::from_host(&host_scalar(node)?),
+        };
+        // The data is complete: it goes into what holds it, which may be complete in turn.
+        loop {
+            let left = match open.last_mut() {
+                None if nodes.next().is_none() => return Ok(done),
+                None => return Err(malformed()),
+                Some(Open::Array(items, n)) => {
+                    items.push(done);
+                    *n -= 1;
+                    *n
+                }
+                Some(Open::Object(fields, key, n)) => {
+                    fields.push((key.take().ok_or_else(malformed)?, done));
+                    *n -= 1;
+                    *n
+                }
+            };
+            if left > 0 {
+                break;
+            }
+            done = match open.pop() {
+                Some(Open::Array(items, _)) => Data::Array(items),
+                Some(Open::Object(fields, ..)) => Data::Object(fields),
+                None => return Err(malformed()),
+            };
+        }
     }
 }
 
@@ -1330,6 +1629,11 @@ impl Open {
 /// A saved host value back (see `host_value`), without recursing. One nested deeper than any value a run may cross
 /// (`MAX_VALUE_DEPTH_LIMIT`) is refused, as using it would recurse that deep.
 fn host_value_from(j: &J) -> R<HostValue> {
+    host_value_within(j, crate::MAX_VALUE_DEPTH_LIMIT)
+}
+
+/// A saved host value back, refused when nested more than `deepest` levels.
+fn host_value_within(j: &J, deepest: usize) -> R<HostValue> {
     let malformed = || invalid("a host value is malformed.");
     let mut nodes = match j {
         J::Array(a) if a.first().and_then(J::as_str) == Some("hv") => a[1..].iter(),
@@ -1369,7 +1673,7 @@ fn host_value_from(j: &J) -> R<HostValue> {
         };
         let mut done = match opened {
             Some(o) if o.left() > 0 => {
-                if open.len() >= crate::MAX_VALUE_DEPTH_LIMIT {
+                if open.len() >= deepest {
                     return Err(invalid("a host value is nested too deeply."));
                 }
                 open.push(o);
@@ -1396,7 +1700,7 @@ fn host_value_from(j: &J) -> R<HostValue> {
     }
 }
 
-/// A host value that holds no others, as `host_nodes` saved it.
+/// A host value that holds no others, as `host_value` saved it.
 fn host_scalar(j: &J) -> R<HostValue> {
     Ok(match j {
         J::Null => HostValue::Null,
@@ -2212,7 +2516,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         code,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
-            Some(saved) if !saved.is_null() => crate::Data::from_host(&host_value_from(saved)?),
+            Some(saved) if !saved.is_null() => data_from(saved)?,
             _ => crate::Data::from_json(header.get("metadata").unwrap_or(&J::Null)),
         },
         hosts: string(field(header, "hosts")?)?,
@@ -2235,6 +2539,8 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
                         .ok_or_else(|| invalid("the value depth is out of range."))?,
                 ),
             },
+            // Not saved: it bounds the source a run starts from, and a state brings its own.
+            max_source_bytes: None,
         },
         active_ms: field(budget, "activeMs")?.as_u64().unwrap_or(0),
     })
@@ -2439,10 +2745,11 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .get(15)
         .and_then(J::as_array)
         .ok_or_else(|| invalid("built-in prototypes are missing."))?;
-    for (i, t) in typed.iter().enumerate().take(5) {
+    for (i, t) in typed.iter().enumerate().take(realm.typed.len()) {
         realm.typed[i] = u32_(t)?;
     }
     realm.bigint = id(16)?;
+    realm.data_view = id(17)?;
     if !vm.intern_restored(base.heap) {
         return Err(invalid("a BigInt is saved twice."));
     }
@@ -2472,7 +2779,9 @@ fn restore_settlement(vm: &mut Vm, dec: &Dec, j: &J) -> R<(Id, Settlement)> {
             let hooked = boolean(at(j, 5)?)?;
             let saved = at(j, 6)?;
             let site = j.get(7).and_then(J::as_u64).map(|s| s as u32);
-            let mut v = host_value_from(saved)?;
+            // What a call returned is the host's until the program takes it, and may nest at any depth: the program
+            // meets `max_value_depth` when it takes it, as it would have without a suspend.
+            let mut v = host_value_within(saved, usize::MAX)?;
             if hooked && let Some(owner) = &owner {
                 v = decode(vm, owner, v)?;
             }
@@ -2599,7 +2908,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
                         vm.host.key(call)
                     )));
                 }
-                host::Start::Wait(crate::Data::from_host(&host_value_from(at(start, 1)?)?))
+                host::Start::Wait(data_from(at(start, 1)?)?)
             }
             _ => return Err(invalid("a call in flight is unknown.")),
         };
@@ -2617,7 +2926,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
             owner: opt_string(at(c, 6)?)?,
             site: at(c, 7)?.as_u64().map(|s| s as u32),
             start,
-            raw: None,
+            raw: c.get(8).map(texts_from).transpose()?,
         };
         vm.host.restarts.push(restart);
     }
@@ -2645,5 +2954,103 @@ mod tests {
             (e.name.as_str(), e.message.as_str()),
             (Some("RangeError"), Some("too big"))
         );
+    }
+
+    #[test]
+    fn data_of_any_depth_saves_and_reads_back_without_recursing() {
+        use crate::Data;
+        // How deep the data is, taking it apart without recursing, as dropping it would.
+        fn depth_of(mut d: Data) -> (usize, Data) {
+            let mut n = 0;
+            while let Data::Array(mut items) = d {
+                d = items.pop().unwrap();
+                assert_eq!(items, [Data::Null]);
+                n += 1;
+            }
+            (n, d)
+        }
+        let leaf = || Data::Object(vec![("k".into(), Data::Bool(true))]);
+        let depth = 1_000_000;
+        let read = std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn(move || {
+                let mut d = leaf();
+                for _ in 0..depth {
+                    d = Data::Array(vec![Data::Null, d]);
+                }
+                let saved = data_value(&d);
+                assert_eq!(depth_of(d), (depth, leaf()));
+                depth_of(data_from(&saved).unwrap())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(read, (depth, leaf()));
+    }
+
+    /// The shape `natives` keeps, of a fresh image `change` was applied to.
+    fn shape_of(change: impl FnOnce(&mut Vm)) -> u64 {
+        shape_with(change, natives())
+    }
+
+    fn shape_with(change: impl FnOnce(&mut Vm), natives: &Natives) -> u64 {
+        let (mut vm, base) = image();
+        change(&mut vm);
+        let names: Vec<_> = named_natives().map(|(name, _)| name).collect();
+        shape(&mut vm, base, natives, &names)
+    }
+
+    fn id_of(shape: u64) -> String {
+        format!("{}+{shape:016x}", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// `Boolean.prototype.toString` and `valueOf` made the other way around: each at the other's id.
+    fn swap_boolean_methods(vm: &mut Vm) {
+        let proto = vm.realm.boolean_proto as usize;
+        let keys = [vm.atoms.lookup("toString"), vm.atoms.lookup("valueOf")].map(Option::unwrap);
+        let at = keys.map(|k| vm.heap[proto].props.find(k).unwrap());
+        let ids = at.map(|i| match vm.heap[proto].props.items[i].value() {
+            Value::Obj(id) => id,
+            _ => unreachable!(),
+        });
+        vm.heap[proto].props.items[at[0]].set_value(Value::Obj(ids[1]));
+        vm.heap[proto].props.items[at[1]].set_value(Value::Obj(ids[0]));
+        let first = std::mem::replace(
+            &mut vm.heap[ids[0] as usize],
+            Obj::new(None, Kind::Ordinary),
+        );
+        let second = std::mem::replace(&mut vm.heap[ids[1] as usize], first);
+        vm.heap[ids[0] as usize] = second;
+    }
+
+    #[test]
+    fn a_state_from_a_build_that_made_its_built_ins_in_another_order_is_refused() {
+        assert_eq!(id_of(shape_of(|_| {})), build_id());
+        let swapped = id_of(shape_of(swap_boolean_methods));
+        assert_ne!(swapped, build_id());
+        let state = Snapshot(json!({ "format": FORMAT, "header": { "build": swapped } }));
+        let message = header(&state).err().unwrap().message;
+        assert_eq!(
+            message,
+            format!(
+                "This state was saved by another psychoscript build ({swapped}); this runtime is {}, so it can't resume it.",
+                build_id()
+            )
+        );
+    }
+
+    #[test]
+    fn the_build_id_holds_no_addresses() {
+        // Addresses change with the platform and the build profile, and an optimized build may fold natives with the
+        // same code into one: two images, at other addresses, hash the same, and so does one whose natives' addresses
+        // are all unknown.
+        let shape = shape_of(|_| {});
+        assert_eq!(shape, shape_of(|_| {}));
+        let unknown = Natives {
+            list: natives().list.clone(),
+            index: FxHashMap::default(),
+            shape: 0,
+        };
+        assert_eq!(shape, shape_with(|_| {}, &unknown));
     }
 }

@@ -331,6 +331,45 @@ fn later<T: Send + 'static>(ms: u64, value: T) -> impl Future<Output = T> {
     })
 }
 
+#[test]
+fn runtime_clones_and_program_is_static() {
+    let rt = Runtime::make().globals(|_| {
+        [(
+            "bump",
+            HostFunction::new(|args, _| HostValue::from(args[0].as_f64().unwrap_or(0.0) + 1.0)),
+        )]
+    });
+    let program = rt
+        .clone()
+        .offload(false)
+        .program("return bump(41)", &ProgramOptions::new());
+    drop(rt);
+    let future: Pin<Box<dyn Future<Output = _> + Send + 'static>> =
+        Box::pin(program.run_resumable_async());
+    let RunOutcome::Done(outcome) = drive(future).unwrap() else {
+        panic!("expected a completed run");
+    };
+    assert_eq!(outcome.json().unwrap(), json!(42));
+}
+
+#[test]
+fn offload_false_keeps_compute_on_the_calling_thread() {
+    use psychoscript::thread_clock::ThreadClock;
+
+    // Without offloading, a fixed compute loop finishes in the single poll on this thread's CPU clock.
+    let rt = Runtime::make().offload(false);
+    let work = "let n = 0; for (let i = 0; i < 6e5; i++) n += i % 3; return n";
+    let mut run = Box::pin(rt.program(work, &ProgramOptions::new()).run_async());
+    let clock = ThreadClock::current();
+    let before = clock.now();
+    let Poll::Ready(Ok(outcome)) = run.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("expected single-poll completion without offloading");
+    };
+    assert_eq!(outcome.json().unwrap(), json!(600_000));
+    assert!(clock.now() > before);
+}
+
 /// Polls a future to its end on this thread, parking until it is woken.
 fn drive<F: Future>(future: F) -> F::Output {
     struct Unpark(thread::Thread);

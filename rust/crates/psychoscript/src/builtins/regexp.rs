@@ -349,14 +349,33 @@ pub fn new_regexp(vm: &mut Vm, pattern: &str, flags: &str) -> Res {
     }
 }
 
-/// Checks a regular expression literal at compile time.
+/// Checks a regular expression literal at compile time: its flags and its syntax, which take time by its length.
+/// It is not compiled: that takes time by what a pattern holds (0.7 s for 240 KB of `[\S\W]` under `iv`), and a
+/// program compiles outside any run, with no limit to end it. The program compiles it where it evaluates it.
 pub fn validate_literal(pattern: &str, flags: &str) -> Result<(), String> {
-    match compile(pattern, flags) {
+    match literal_syntax(pattern, flags) {
         Ok(_) => Ok(()),
         Err(CompileError::Flags) => Err(format!("Invalid regular expression flags '{flags}'")),
         Err(CompileError::Pattern(reason)) => Err(format!(
             "Invalid regular expression: /{pattern}/{flags}: {reason}"
         )),
+    }
+}
+
+/// The first error in a literal's flags or in its syntax.
+fn literal_syntax(pattern: &str, flags: &str) -> Result<(), CompileError> {
+    // The flags are checked by a compile of nothing.
+    compile("", flags)?;
+    let mode = if flags.contains('v') {
+        Mode::UnicodeSets
+    } else if flags.contains('u') {
+        Mode::Unicode
+    } else {
+        Mode::Legacy
+    };
+    match regexp_syntax::check(&crate::strings::units_of(pattern), mode, &EngineUnicode) {
+        Some(code) => Err(CompileError::Pattern(code.message().into())),
+        None => Ok(()),
     }
 }
 

@@ -20,6 +20,9 @@ pub enum Data {
     FunctionMarker,
 }
 
+/// How deep `Data::copy` and `Data::discard` recurse at a time: little stack, and as deep as data usually is.
+const LEVELS: usize = 64;
+
 /// How the result's JSON carries a [`Data::FunctionMarker`] out of the run: a string no run text can be, as a lone
 /// `MARK` starts no carrier escape (see `strings`).
 pub(crate) const FUNCTION_MARKER: &str = "\u{10FFFF}";
@@ -210,6 +213,107 @@ impl Data {
         }
     }
 
+    /// A copy made recursing at most `LEVELS` deep at a time, so data of any depth (a durable call's, which the host
+    /// makes) copies on any stack.
+    pub(crate) fn copy(&self) -> Data {
+        self.copy_within(LEVELS)
+    }
+
+    fn copy_within(&self, levels: usize) -> Data {
+        match self {
+            Data::Array(_) | Data::Object(_) if levels == 0 => self.copy_deep(),
+            Data::Array(items) => {
+                Data::Array(items.iter().map(|i| i.copy_within(levels - 1)).collect())
+            }
+            Data::Object(fields) => Data::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.copy_within(levels - 1)))
+                    .collect(),
+            ),
+            scalar => scalar.clone(),
+        }
+    }
+
+    /// A copy made with a stack of its own.
+    fn copy_deep(&self) -> Data {
+        enum Open<'d> {
+            Array(std::slice::Iter<'d, Data>, Vec<Data>),
+            Object(
+                std::slice::Iter<'d, (HostString, Data)>,
+                Vec<(HostString, Data)>,
+                Option<HostString>,
+            ),
+        }
+        let mut open = Vec::new();
+        let mut next = self;
+        loop {
+            let mut done = match next {
+                Data::Array(items) => {
+                    open.push(Open::Array(items.iter(), Vec::with_capacity(items.len())));
+                    None
+                }
+                Data::Object(fields) => {
+                    let copied = Vec::with_capacity(fields.len());
+                    open.push(Open::Object(fields.iter(), copied, None));
+                    None
+                }
+                scalar => Some(scalar.clone()),
+            };
+            // The copy goes into what holds it, which may be complete in turn.
+            loop {
+                match open.last_mut() {
+                    None => return done.unwrap_or(Data::Null),
+                    Some(Open::Array(rest, copied)) => {
+                        copied.extend(done.take());
+                        if let Some(item) = rest.next() {
+                            next = item;
+                            break;
+                        }
+                    }
+                    Some(Open::Object(rest, copied, key)) => {
+                        if let (Some(k), Some(v)) = (key.take(), done.take()) {
+                            copied.push((k, v));
+                        }
+                        if let Some((k, v)) = rest.next() {
+                            *key = Some(k.clone());
+                            next = v;
+                            break;
+                        }
+                    }
+                }
+                done = match open.pop() {
+                    Some(Open::Array(_, copied)) => Some(Data::Array(copied)),
+                    Some(Open::Object(_, copied, _)) => Some(Data::Object(copied)),
+                    None => None,
+                };
+            }
+        }
+    }
+
+    /// Drops the data recursing at most `LEVELS` deep at a time, as `copy` makes it.
+    pub(crate) fn discard(self) {
+        let mut deeper = Vec::new();
+        self.drop_within(LEVELS, &mut deeper);
+        while let Some(d) = deeper.pop() {
+            d.drop_within(LEVELS, &mut deeper);
+        }
+    }
+
+    /// Drops `levels` levels of the data, leaving what is deeper in `deeper`.
+    fn drop_within(self, levels: usize, deeper: &mut Vec<Data>) {
+        match self {
+            Data::Array(_) | Data::Object(_) if levels == 0 => deeper.push(self),
+            Data::Array(items) => items
+                .into_iter()
+                .for_each(|i| i.drop_within(levels - 1, deeper)),
+            Data::Object(fields) => fields
+                .into_iter()
+                .for_each(|(_, v)| v.drop_within(levels - 1, deeper)),
+            _ => {}
+        }
+    }
+
     /// The data as a host value, for what saves it.
     pub(crate) fn to_host(&self) -> crate::HostValue {
         use crate::HostValue;
@@ -253,6 +357,36 @@ impl Data {
             ),
             _ => Data::Null,
         }
+    }
+}
+
+/// Data a run holds for its host (its metadata, a durable call's data), which the host makes and may nest at any depth:
+/// dropped without recursing.
+pub struct Kept(pub Data);
+
+impl Kept {
+    pub fn into_inner(mut self) -> Data {
+        std::mem::replace(&mut self.0, Data::Null)
+    }
+}
+
+impl std::ops::Deref for Kept {
+    type Target = Data;
+
+    fn deref(&self) -> &Data {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Kept {
+    fn deref_mut(&mut self) -> &mut Data {
+        &mut self.0
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        std::mem::replace(&mut self.0, Data::Null).discard();
     }
 }
 

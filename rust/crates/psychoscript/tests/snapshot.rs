@@ -165,8 +165,8 @@ fn options(run_id: &str) -> ProgramOptions {
 }
 
 /// Runs `program` on this thread while `during` runs on another with its suspender.
-fn background<'a, T: Send>(
-    program: Program<'a>,
+fn background<T: Send>(
+    program: Program,
     during: impl FnOnce(Suspender) -> T + Send,
 ) -> (RunOutcome, T) {
     let suspender = program.suspender();
@@ -1116,5 +1116,86 @@ fn a_resumed_run_still_refuses_a_cycle_through_a_host_global() {
     assert_eq!(
         o.result.unwrap(),
         json!("Object assignment result contains a circular value.")
+    );
+}
+
+/// A runtime with `step`, `held` and `heap()`, the run's [`Run::heap_bytes`](psychoscript::Run::heap_bytes), measuring
+/// it at its waits.
+fn measuring(gate: Option<&Gate>) -> Runtime {
+    let gate = gate.cloned();
+    Runtime::make().measure_heap(true).globals(move |run| {
+        let run = run.clone();
+        let heap = HostFunction::new(move |_, _| {
+            run.heap_bytes()
+                .map_or(HostValue::Null, |b| HostValue::Number(b as f64))
+        });
+        [
+            ("step", step(gate.as_ref())),
+            ("held", held(gate.as_ref())),
+            ("heap", heap),
+        ]
+    })
+}
+
+#[test]
+fn a_run_measuring_its_heap_measures_again_at_its_first_wait_once_resumed() {
+    let code = format!(
+        r#"const kept = new Array(1000).fill(0)
+        await step(1)
+        const before = heap()
+        await step(1)
+        {BUSY}
+        const mid = heap()
+        await step(1)
+        return [before > 0, mid, heap() > 0, kept.length]"#
+    );
+    let gate = Gate::default();
+    let rt = measuring(Some(&gate));
+    let (outcome, _) = background(rt.program(&code, &ProgramOptions::new()), |s| {
+        gate.entered(2);
+        suspend_soon(&s, &gate, None)
+    });
+    let state = suspended(outcome).state;
+    let o = done(
+        measuring(None)
+            .resume(&state)
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(o.result.unwrap(), json!([true, null, true, 1000]));
+}
+
+#[test]
+fn a_state_saved_without_measuring_measures_as_a_run_that_measured_throughout() {
+    // The regular expression literal sets up its lazy group as the run goes; `pad` makes the last wait measure.
+    let code = format!(
+        r#"await step(1)
+        const m = /a+/.exec("caaab")[0]
+        await step(1)
+        {BUSY}
+        const pad = new Array(100000).fill(0)
+        await step(1)
+        return [heap(), m, pad.length]"#
+    );
+    let throughout = measuring(None).execute(&code).json().unwrap();
+    let gate = Gate::default();
+    let rt = measuring(Some(&gate)).measure_heap(false);
+    let (outcome, _) = background(rt.program(&code, &ProgramOptions::new()), |s| {
+        gate.entered(2);
+        suspend_soon(&s, &gate, None)
+    });
+    let state = suspended(outcome).state;
+    let resumed = done(
+        measuring(None)
+            .resume(&state)
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(resumed.json().unwrap(), throughout);
+    assert!(
+        throughout[0].as_u64().is_some_and(|b| b > 0),
+        "{throughout}"
     );
 }

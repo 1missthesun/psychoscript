@@ -1,6 +1,6 @@
 [package]
 name = "psychoscript"
-version = "0.1.3"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -21,7 +21,6 @@ locale = [
     "dep:icu_collator",
     "dep:icu_datetime",
     "dep:icu_decimal",
-    "dep:icu_locale_core",
     "dep:icu_time",
     "dep:fixed_decimal",
     "dep:writeable",
@@ -41,8 +40,8 @@ icu_decimal = { version = "2.4", default-features = false, features = ["compiled
 fixed_decimal = { version = "0.7", default-features = false, optional = true }
 # Substring search for `includes`, `indexOf`, `split` and `replace`; already a dependency of regress and oxc.
 memchr = "2"
-# Parses the locale tags `localeCompare` takes; already a dependency of icu_collator.
-icu_locale_core = { version = "2.4", default-features = false, optional = true }
+# Validates the locale tags the locale-sensitive methods take, with or without `locale`; already a dependency of oxc.
+icu_locale_core = { version = "2.4", default-features = false }
 # Time zone inputs (`ZonedDateTime`, `ZoneNameTimestamp`) for `icu_datetime`.
 icu_time = { version = "2.4", default-features = false, optional = true }
 writeable = { version = "0.6", optional = true }

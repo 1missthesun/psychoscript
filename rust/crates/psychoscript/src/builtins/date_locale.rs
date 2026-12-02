@@ -1,34 +1,40 @@
-//! `Date.prototype.toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` through ICU4X, keeping step with
-//! the reference, whose host `Intl.DateTimeFormat` is ICU4C under Bun.
+//! `Date.prototype.toLocaleString`, `toLocaleDateString` and `toLocaleTimeString`, keeping step with the reference,
+//! whose host `Intl.DateTimeFormat` is ICU4C under Bun.
 //!
 //! The reference reads the locale list and the 20 `Intl.DateTimeFormat` options through their getters, converts each
 //! to a primitive (a string, `hour12` to a boolean, `fractionalSecondDigits` to a number), and hands them to the host.
 //! This module is handed those already-converted values (see `date::locale_read`) together with the instant, resolves
-//! the same way `Intl.DateTimeFormat` does, and formats with ICU4X's CLDR data.
+//! them the same way `Intl.DateTimeFormat` does, for the run's locale provider; with the `locale` feature, it formats
+//! them with ICU4X's CLDR data for `IcuLocale`.
 //!
 //! ICU4X expresses the ECMA-402 option model more coarsely than ICU4C does, so a few combinations render their
 //! closest output rather than an exact one; the differences are recorded by `conformance/date-locale.ts` and replayed
 //! by `bench/tests/date_locale.rs`.
 
+#[cfg(feature = "locale")]
 use std::sync::OnceLock;
 
+#[cfg(feature = "locale")]
 use icu_datetime::fieldsets::builder::{DateFields, FieldSetBuilder, ZoneStyle};
+#[cfg(feature = "locale")]
 use icu_datetime::fieldsets::enums::CompositeFieldSet;
+#[cfg(feature = "locale")]
 use icu_datetime::input::{TimeZone, UtcOffset, ZonedDateTime};
+#[cfg(feature = "locale")]
 use icu_datetime::options::{Alignment, Length, SubsecondDigits, TimePrecision, YearStyle};
-use icu_datetime::preferences::{CalendarAlgorithm, HijriCalendarAlgorithm, HourCycle};
+#[cfg(feature = "locale")]
+use icu_datetime::preferences::{CalendarAlgorithm, HijriCalendarAlgorithm};
+#[cfg(feature = "locale")]
 use icu_datetime::{DateTimeFormatter, DateTimeFormatterPreferences};
 use icu_locale_core::Locale;
+#[cfg(feature = "locale")]
 use icu_time::zone::ZoneNameTimestamp;
+#[cfg(feature = "locale")]
 use writeable::TryWriteable;
 
-/// The three `toLocale*String` methods: they pick the defaults and which style conflicts are errors.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Kind {
-    DateTime,
-    Date,
-    Time,
-}
+use crate::locale::{
+    DateKind as Kind, DateOptions, Digits, HourCycle, Month, Style, TimeZoneName, Width,
+};
 
 /// A failure at option or locale resolution, named for the error the reference throws.
 pub(crate) enum DateError {
@@ -76,44 +82,42 @@ pub(crate) struct Request {
     pub options: Options,
 }
 
-/// Formats `t` (milliseconds since the epoch) for the resolved locale and options.
+/// Resolves the locale tags and options of a call formatting `t` (milliseconds since the epoch), in
+/// `Intl.DateTimeFormat`'s order and with its errors; `None` for an invalid Date, which reads "Invalid Date".
 ///
-/// The locale and options are validated before the date's validity is consulted, as `Intl` resolves them before it
-/// formats: a bad time zone or field value throws even for an invalid Date, which otherwise reads "Invalid Date".
-pub(crate) fn format(t: f64, request: &Request) -> Result<String, DateError> {
-    let prefs = preferences(request)?;
-    let zone = zone_at(request, t)?;
-    // The instant as ICU4X sees it, projected into the requested (or host) zone. The displayed year picks the year
-    // style below; the zone fields only matter when a time zone name is in the pattern.
-    let secs = (t / 1000.0).floor().clamp(-8.64e12, 8.64e12) as i64;
-    let base = ZonedDateTime::from_epoch_milliseconds_and_utc_offset(time_clip_ms(t), zone.offset);
+/// The locale, hour cycle and time zone are validated before the date's validity is consulted, as `Intl` resolves them
+/// before it formats: a bad one throws even for an invalid Date. The time zone is checked against the zone data only
+/// for the default providers (`zone_data`); a host's provider checks it itself.
+pub(crate) fn resolve(
+    t: f64,
+    request: &Request,
+    zone_data: bool,
+) -> Result<Option<DateOptions>, DateError> {
+    locale_of(&request.tags)?;
+    let o = &request.options;
+    let hour_cycle = hour_cycle(o)?;
+    if zone_data
+        && let Some(name) = &o.time_zone
+        && tz::TimeZone::from_posix_tz(name).is_err()
+    {
+        // `timeZone` names a time zone; an unknown name is a range error, as the host throws.
+        return Err(DateError::range(format!("invalid time zone: {name}")));
+    }
     if !t.is_finite() {
-        return Ok("Invalid Date".into());
+        return Ok(None);
     }
-    if let Some(year) = two_digit_year_alone(request, &prefs, time_clip_ms(t), zone.offset) {
-        return Ok(year);
+    let mut resolved = DateOptions {
+        kind: request.kind,
+        calendar: o.calendar.clone(),
+        hour12: o.hour12,
+        hour_cycle,
+        time_zone: o.time_zone.clone(),
+        ..DateOptions::default()
+    };
+    if !resolve_styles(request, &mut resolved)? {
+        resolve_fields(request, &mut resolved)?;
     }
-    let builder = resolve(request, base.date.year().extended_year())?;
-    let Ok(fset) = builder.build_composite() else {
-        // Every resolved request builds; Y/M/YM are promoted to a date field set below.
-        return Ok("Invalid Date".into());
-    };
-    let Some(formatter) = formatter(prefs, fset) else {
-        return Ok("Invalid Date".into());
-    };
-    let info = zone
-        .time_zone
-        .with_offset(Some(zone.offset))
-        .with_zone_name_timestamp(ZoneNameTimestamp::from_epoch_seconds(secs));
-    let input = ZonedDateTime {
-        date: base.date,
-        time: base.time,
-        zone: info,
-    };
-    Ok(formatter
-        .format(&input)
-        .to_string()
-        .replace('\u{202f}', " "))
+    Ok(Some(resolved))
 }
 
 // ---------- locale ----------
@@ -131,34 +135,18 @@ pub(crate) fn locale_of(tags: &[String]) -> Result<Locale, DateError> {
     Ok(locale.unwrap_or_else(|| Locale::try_from_str("en-US").expect("en-US is a valid locale")))
 }
 
-fn preferences(request: &Request) -> Result<DateTimeFormatterPreferences, DateError> {
-    let mut prefs = DateTimeFormatterPreferences::from(locale_of(&request.tags)?);
-    if let Some(algorithm) = request
-        .options
-        .calendar
-        .as_deref()
-        .and_then(calendar_algorithm)
-    {
-        prefs.calendar_algorithm = Some(algorithm);
-    }
-    if let Some(cycle) = hour_cycle(&request.options)? {
-        prefs.hour_cycle = Some(cycle);
-    }
-    Ok(prefs)
-}
-
-/// `hour12` (a boolean) wins over `hourCycle`; both resolve to the locale's own cycle when they only bound it.
+/// `hourCycle`, when `hour12` (a boolean, which wins) isn't given.
 fn hour_cycle(options: &Options) -> Result<Option<HourCycle>, DateError> {
-    Ok(match (options.hour12, options.hour_cycle.as_deref()) {
-        (Some(true), _) => Some(HourCycle::Clock12),
-        (Some(false), _) => Some(HourCycle::Clock24),
-        (None, None) => None,
-        (None, Some("h11")) => Some(HourCycle::H11),
-        (None, Some("h12")) => Some(HourCycle::H12),
-        (None, Some("h23")) => Some(HourCycle::H23),
-        // ICU4X has no h24; its closest 24-hour cycle is h23.
-        (None, Some("h24")) => Some(HourCycle::H23),
-        (None, Some(_)) => {
+    if options.hour12.is_some() {
+        return Ok(None);
+    }
+    Ok(match options.hour_cycle.as_deref() {
+        None => None,
+        Some("h11") => Some(HourCycle::H11),
+        Some("h12") => Some(HourCycle::H12),
+        Some("h23") => Some(HourCycle::H23),
+        Some("h24") => Some(HourCycle::H24),
+        Some(_) => {
             return Err(DateError::range(
                 "hourCycle must be \"h11\", \"h12\", \"h23\", or \"h24\"",
             ));
@@ -166,61 +154,14 @@ fn hour_cycle(options: &Options) -> Result<Option<HourCycle>, DateError> {
     })
 }
 
-/// The ECMA-402 `calendar` values ICU4X knows, including its aliases; an unknown value is ignored, as the host does.
-fn calendar_algorithm(value: &str) -> Option<CalendarAlgorithm> {
-    use HijriCalendarAlgorithm::{Civil, Rgsa, Tbla, Umalqura};
-    Some(match value {
-        "buddhist" => CalendarAlgorithm::Buddhist,
-        "chinese" => CalendarAlgorithm::Chinese,
-        "coptic" => CalendarAlgorithm::Coptic,
-        "dangi" => CalendarAlgorithm::Dangi,
-        "ethioaa" | "ethiopic-amete-alem" => CalendarAlgorithm::Ethioaa,
-        "ethiopic" => CalendarAlgorithm::Ethiopic,
-        "gregory" | "gregorian" => CalendarAlgorithm::Gregory,
-        "hebrew" => CalendarAlgorithm::Hebrew,
-        "indian" => CalendarAlgorithm::Indian,
-        "islamic" => CalendarAlgorithm::Hijri(None),
-        "islamic-umalqura" => CalendarAlgorithm::Hijri(Some(Umalqura)),
-        "islamic-tbla" => CalendarAlgorithm::Hijri(Some(Tbla)),
-        "islamic-civil" | "islamicc" => CalendarAlgorithm::Hijri(Some(Civil)),
-        "islamic-rgsa" => CalendarAlgorithm::Hijri(Some(Rgsa)),
-        "iso8601" => CalendarAlgorithm::Iso8601,
-        "japanese" => CalendarAlgorithm::Japanese,
-        "persian" => CalendarAlgorithm::Persian,
-        "roc" => CalendarAlgorithm::Roc,
-        _ => return None,
-    })
-}
-
 // ---------- field resolution ----------
 
-/// The widths the per-field options take.
-#[derive(Clone, Copy, PartialEq)]
-enum Font {
-    Narrow,
-    Short,
-    Long,
-}
-#[derive(Clone, Copy, PartialEq)]
-enum Digits {
-    Numeric,
-    TwoDigit,
-}
-#[derive(Clone, Copy, PartialEq)]
-enum Month {
-    Numeric,
-    TwoDigit,
-    Narrow,
-    Short,
-    Long,
-}
-
-fn three(value: Option<&str>, key: &str) -> Result<Option<Font>, DateError> {
+fn three(value: Option<&str>, key: &str) -> Result<Option<Width>, DateError> {
     match value {
         None => Ok(None),
-        Some("narrow") => Ok(Some(Font::Narrow)),
-        Some("short") => Ok(Some(Font::Short)),
-        Some("long") => Ok(Some(Font::Long)),
+        Some("narrow") => Ok(Some(Width::Narrow)),
+        Some("short") => Ok(Some(Width::Short)),
+        Some("long") => Ok(Some(Width::Long)),
         Some(_) => Err(DateError::range(format!(
             "{key} must be \"narrow\", \"short\", or \"long\""
         ))),
@@ -252,61 +193,38 @@ fn month(value: Option<&str>) -> Result<Option<Month>, DateError> {
     }
 }
 
-fn zone_style(value: Option<&str>) -> Result<Option<ZoneStyle>, DateError> {
+fn zone_name(value: Option<&str>) -> Result<Option<TimeZoneName>, DateError> {
     match value {
         None => Ok(None),
-        Some("short") => Ok(Some(ZoneStyle::SpecificShort)),
-        Some("long") => Ok(Some(ZoneStyle::SpecificLong)),
-        Some("shortOffset") => Ok(Some(ZoneStyle::LocalizedOffsetShort)),
-        Some("longOffset") => Ok(Some(ZoneStyle::LocalizedOffsetLong)),
-        Some("shortGeneric") => Ok(Some(ZoneStyle::GenericShort)),
-        Some("longGeneric") => Ok(Some(ZoneStyle::GenericLong)),
+        Some("short") => Ok(Some(TimeZoneName::Short)),
+        Some("long") => Ok(Some(TimeZoneName::Long)),
+        Some("shortOffset") => Ok(Some(TimeZoneName::ShortOffset)),
+        Some("longOffset") => Ok(Some(TimeZoneName::LongOffset)),
+        Some("shortGeneric") => Ok(Some(TimeZoneName::ShortGeneric)),
+        Some("longGeneric") => Ok(Some(TimeZoneName::LongGeneric)),
         Some(_) => Err(DateError::range(
             "timeZoneName must be \"short\", \"long\", \"shortOffset\", \"longOffset\", \"shortGeneric\", or \"longGeneric\"",
         )),
     }
 }
 
-fn fractional(value: Option<f64>) -> Result<Option<SubsecondDigits>, DateError> {
+fn fractional(value: Option<f64>) -> Result<Option<u8>, DateError> {
     let Some(value) = value else { return Ok(None) };
     let value = value.floor();
     // `GetNumberOption` floors and requires 1..=3.
     if !(1.0..=3.0).contains(&value) {
         return Err(DateError::range("fractionalSecondDigits is out of range"));
     }
-    Ok(Some(match value as u8 {
-        1 => SubsecondDigits::S1,
-        2 => SubsecondDigits::S2,
-        _ => SubsecondDigits::S3,
-    }))
+    Ok(Some(value as u8))
 }
 
-/// Resolves the options against the method (requirements and defaults) into an ICU4X field-set builder. The displayed
-/// ISO year picks the numeric-year style, which differs from the reference only for years under 1000.
-fn resolve(request: &Request, iso_year: i32) -> Result<FieldSetBuilder, DateError> {
-    if let Some(styles) = resolve_styles(request)? {
-        return Ok(styles);
-    }
-    resolve_fields(request, iso_year)
-}
-
-/// `{ year: "numeric" }` never shows an era in the reference; ICU4X's `Full` shows one for years under 1000, and its
-/// `NoEra` shortens the present century, so pick per year: full for a four-digit year, no era otherwise.
-fn numeric_year_style(iso_year: i32) -> YearStyle {
-    if iso_year >= 1000 {
-        YearStyle::Full
-    } else {
-        YearStyle::NoEra
-    }
-}
-
-/// The `dateStyle`/`timeStyle` path; `None` when neither is present.
-fn resolve_styles(request: &Request) -> Result<Option<FieldSetBuilder>, DateError> {
+/// The `dateStyle`/`timeStyle` path; `false` when neither is present.
+fn resolve_styles(request: &Request, resolved: &mut DateOptions) -> Result<bool, DateError> {
     let o = &request.options;
     let date_style = style(o.date_style.as_deref(), "dateStyle")?;
     let time_style = style(o.time_style.as_deref(), "timeStyle")?;
     if date_style.is_none() && time_style.is_none() {
-        return Ok(None);
+        return Ok(false);
     }
     let explicit = o.weekday.is_some()
         || o.era.is_some()
@@ -334,56 +252,26 @@ fn resolve_styles(request: &Request) -> Result<Option<FieldSetBuilder>, DateErro
             "timeStyle is specified while formatting date is requested",
         ));
     }
-    let mut builder = FieldSetBuilder::default();
-    match date_style {
-        Some("full") => {
-            builder.length = Some(Length::Long);
-            builder.date_fields = Some(DateFields::YMDE);
-            builder.year_style = Some(YearStyle::Full);
-        }
-        Some("long") => {
-            builder.length = Some(Length::Long);
-            builder.date_fields = Some(DateFields::YMD);
-            builder.year_style = Some(YearStyle::Full);
-        }
-        Some("medium") => {
-            builder.length = Some(Length::Medium);
-            builder.date_fields = Some(DateFields::YMD);
-            builder.year_style = Some(YearStyle::Full);
-        }
-        Some("short") => {
-            builder.length = Some(Length::Short);
-            builder.date_fields = Some(DateFields::YMD);
-            builder.year_style = Some(YearStyle::Auto);
-        }
-        _ => {}
-    }
-    match time_style {
-        Some("full") => {
-            builder.time_precision = Some(TimePrecision::Second);
-            builder.zone_style = Some(ZoneStyle::SpecificLong);
-        }
-        Some("long") => {
-            builder.time_precision = Some(TimePrecision::Second);
-            builder.zone_style = Some(ZoneStyle::SpecificShort);
-        }
-        Some("medium") => builder.time_precision = Some(TimePrecision::Second),
-        Some("short") => builder.time_precision = Some(TimePrecision::Minute),
-        _ => {}
-    }
-    Ok(Some(builder))
+    resolved.date_style = date_style;
+    resolved.time_style = time_style;
+    Ok(true)
 }
 
-fn style<'a>(value: Option<&'a str>, key: &str) -> Result<Option<&'a str>, DateError> {
+fn style(value: Option<&str>, key: &str) -> Result<Option<Style>, DateError> {
     match value {
-        None | Some("full") | Some("long") | Some("medium") | Some("short") => Ok(value),
+        None => Ok(None),
+        Some("full") => Ok(Some(Style::Full)),
+        Some("long") => Ok(Some(Style::Long)),
+        Some("medium") => Ok(Some(Style::Medium)),
+        Some("short") => Ok(Some(Style::Short)),
         Some(_) => Err(DateError::range(format!(
             "{key} must be \"full\", \"long\", \"medium\", or \"short\""
         ))),
     }
 }
 
-fn resolve_fields(request: &Request, iso_year: i32) -> Result<FieldSetBuilder, DateError> {
+/// The fields, with the method's defaults.
+fn resolve_fields(request: &Request, resolved: &mut DateOptions) -> Result<(), DateError> {
     let o = &request.options;
     let weekday = three(o.weekday.as_deref(), "weekday")?;
     let era = three(o.era.as_deref(), "era")?;
@@ -395,7 +283,7 @@ fn resolve_fields(request: &Request, iso_year: i32) -> Result<FieldSetBuilder, D
     let mut minute = two(o.minute.as_deref(), "minute")?;
     let mut second = two(o.second.as_deref(), "second")?;
     let fractional = fractional(o.fractional_second_digits)?;
-    let zone_style = zone_style(o.time_zone_name.as_deref())?;
+    let zone_name = zone_name(o.time_zone_name.as_deref())?;
 
     // The method's `required` picks which fields can stop the defaults, and its `defaults` picks which the defaults
     // fill. `era` (and `timeZoneName` for the date side) never stop them.
@@ -428,22 +316,138 @@ fn resolve_fields(request: &Request, iso_year: i32) -> Result<FieldSetBuilder, D
             second = Some(Digits::Numeric);
         }
     }
+    resolved.weekday = weekday;
+    resolved.era = era;
+    resolved.year = year;
+    resolved.month = month;
+    resolved.day = day;
+    resolved.day_period = day_period;
+    resolved.hour = hour;
+    resolved.minute = minute;
+    resolved.second = second;
+    resolved.fractional_second_digits = fractional;
+    resolved.time_zone_name = zone_name;
+    Ok(())
+}
 
+// ---------- formatting (`IcuLocale`) ----------
+
+/// Formats `t` (milliseconds since the epoch, finite) for the locale tags and options `resolve` gave; fails only for a
+/// time zone `resolve` didn't check (with a host's `IcuLocale`).
+#[cfg(feature = "locale")]
+pub(crate) fn format(t: f64, tags: &[String], options: &DateOptions) -> Result<String, String> {
+    let prefs = preferences(tags, options);
+    let zone = zone_at(options.time_zone.as_deref(), t)?;
+    // The instant as ICU4X sees it, projected into the requested (or host) zone. The displayed year picks the year
+    // style below; the zone fields only matter when a time zone name is in the pattern.
+    let secs = (t / 1000.0).floor().clamp(-8.64e12, 8.64e12) as i64;
+    let base = ZonedDateTime::from_epoch_milliseconds_and_utc_offset(time_clip_ms(t), zone.offset);
+    if !t.is_finite() {
+        return Ok("Invalid Date".into());
+    }
+    if let Some(year) = two_digit_year_alone(options, &prefs, time_clip_ms(t), zone.offset) {
+        return Ok(year);
+    }
+    let builder = field_set(options, base.date.year().extended_year());
+    let Ok(fset) = builder.build_composite() else {
+        // Every resolved request builds; Y/M/YM are promoted to a date field set below.
+        return Ok("Invalid Date".into());
+    };
+    let Some(formatter) = formatter(prefs, fset) else {
+        return Ok("Invalid Date".into());
+    };
+    let info = zone
+        .time_zone
+        .with_offset(Some(zone.offset))
+        .with_zone_name_timestamp(ZoneNameTimestamp::from_epoch_seconds(secs));
+    let input = ZonedDateTime {
+        date: base.date,
+        time: base.time,
+        zone: info,
+    };
+    Ok(formatter
+        .format(&input)
+        .to_string()
+        .replace('\u{202f}', " "))
+}
+
+#[cfg(feature = "locale")]
+fn preferences(tags: &[String], options: &DateOptions) -> DateTimeFormatterPreferences {
+    let locale = locale_of(tags).unwrap_or(icu_locale_core::locale!("en-US"));
+    let mut prefs = DateTimeFormatterPreferences::from(locale);
+    if let Some(algorithm) = options.calendar.as_deref().and_then(calendar_algorithm) {
+        prefs.calendar_algorithm = Some(algorithm);
+    }
+    if let Some(cycle) = icu_hour_cycle(options) {
+        prefs.hour_cycle = Some(cycle);
+    }
+    prefs
+}
+
+/// `hour12` wins over `hourCycle`; both resolve to the locale's own cycle when they only bound it.
+#[cfg(feature = "locale")]
+fn icu_hour_cycle(options: &DateOptions) -> Option<icu_datetime::preferences::HourCycle> {
+    use icu_datetime::preferences::HourCycle as Icu;
+    Some(match (options.hour12, options.hour_cycle) {
+        (Some(true), _) => Icu::Clock12,
+        (Some(false), _) => Icu::Clock24,
+        (None, None) => return None,
+        (None, Some(HourCycle::H11)) => Icu::H11,
+        (None, Some(HourCycle::H12)) => Icu::H12,
+        // ICU4X has no h24; its closest 24-hour cycle is h23.
+        (None, Some(HourCycle::H23 | HourCycle::H24)) => Icu::H23,
+    })
+}
+
+/// The ECMA-402 `calendar` values ICU4X knows, including its aliases; an unknown value is ignored, as the host does.
+#[cfg(feature = "locale")]
+fn calendar_algorithm(value: &str) -> Option<CalendarAlgorithm> {
+    use HijriCalendarAlgorithm::{Civil, Rgsa, Tbla, Umalqura};
+    Some(match value {
+        "buddhist" => CalendarAlgorithm::Buddhist,
+        "chinese" => CalendarAlgorithm::Chinese,
+        "coptic" => CalendarAlgorithm::Coptic,
+        "dangi" => CalendarAlgorithm::Dangi,
+        "ethioaa" | "ethiopic-amete-alem" => CalendarAlgorithm::Ethioaa,
+        "ethiopic" => CalendarAlgorithm::Ethiopic,
+        "gregory" | "gregorian" => CalendarAlgorithm::Gregory,
+        "hebrew" => CalendarAlgorithm::Hebrew,
+        "indian" => CalendarAlgorithm::Indian,
+        "islamic" => CalendarAlgorithm::Hijri(None),
+        "islamic-umalqura" => CalendarAlgorithm::Hijri(Some(Umalqura)),
+        "islamic-tbla" => CalendarAlgorithm::Hijri(Some(Tbla)),
+        "islamic-civil" | "islamicc" => CalendarAlgorithm::Hijri(Some(Civil)),
+        "islamic-rgsa" => CalendarAlgorithm::Hijri(Some(Rgsa)),
+        "iso8601" => CalendarAlgorithm::Iso8601,
+        "japanese" => CalendarAlgorithm::Japanese,
+        "persian" => CalendarAlgorithm::Persian,
+        "roc" => CalendarAlgorithm::Roc,
+        _ => return None,
+    })
+}
+
+/// The ICU4X field set for the resolved options. The displayed ISO year picks the numeric-year style, which differs
+/// from the reference only for years under 1000.
+#[cfg(feature = "locale")]
+fn field_set(o: &DateOptions, iso_year: i32) -> FieldSetBuilder {
+    if o.date_style.is_some() || o.time_style.is_some() {
+        return style_field_set(o);
+    }
     let mut date_fields = date_fields(
-        era.is_some(),
-        year.is_some(),
-        month.is_some(),
-        day.is_some(),
-        weekday.is_some(),
+        o.era.is_some(),
+        o.year.is_some(),
+        o.month.is_some(),
+        o.day.is_some(),
+        o.weekday.is_some(),
     );
     let length = {
-        let long = month == Some(Month::Long)
-            || weekday == Some(Font::Long)
-            || day_period == Some(Font::Long);
-        let medium = matches!(month, Some(Month::Short | Month::Narrow))
-            || matches!(weekday, Some(Font::Short | Font::Narrow))
-            || matches!(day_period, Some(Font::Short | Font::Narrow));
-        let short = matches!(month, Some(Month::Numeric | Month::TwoDigit));
+        let long = o.month == Some(Month::Long)
+            || o.weekday == Some(Width::Long)
+            || o.day_period == Some(Width::Long);
+        let medium = matches!(o.month, Some(Month::Short | Month::Narrow))
+            || matches!(o.weekday, Some(Width::Short | Width::Narrow))
+            || matches!(o.day_period, Some(Width::Short | Width::Narrow));
+        let short = matches!(o.month, Some(Month::Numeric | Month::TwoDigit));
         if long {
             Some(Length::Long)
         } else if medium {
@@ -454,34 +458,46 @@ fn resolve_fields(request: &Request, iso_year: i32) -> Result<FieldSetBuilder, D
             None
         }
     };
-    let alignment = if month == Some(Month::TwoDigit)
-        || day == Some(Digits::TwoDigit)
-        || hour == Some(Digits::TwoDigit)
+    let alignment = if o.month == Some(Month::TwoDigit)
+        || o.day == Some(Digits::TwoDigit)
+        || o.hour == Some(Digits::TwoDigit)
     {
         Some(Alignment::Column)
     } else {
         None
     };
-    let year_style = if era.is_some() {
+    let year_style = if o.era.is_some() {
         Some(YearStyle::WithEra)
     } else {
-        match year {
+        match o.year {
             Some(Digits::Numeric) => Some(numeric_year_style(iso_year)),
             Some(Digits::TwoDigit) => Some(YearStyle::Auto),
             None => None,
         }
     };
-    let time_precision = if let Some(digits) = fractional {
-        Some(TimePrecision::Subsecond(digits))
-    } else if second.is_some() {
+    let time_precision = if let Some(digits) = o.fractional_second_digits {
+        Some(TimePrecision::Subsecond(match digits {
+            1 => SubsecondDigits::S1,
+            2 => SubsecondDigits::S2,
+            _ => SubsecondDigits::S3,
+        }))
+    } else if o.second.is_some() {
         Some(TimePrecision::Second)
-    } else if minute.is_some() {
+    } else if o.minute.is_some() {
         Some(TimePrecision::Minute)
-    } else if hour.is_some() || day_period.is_some() {
+    } else if o.hour.is_some() || o.day_period.is_some() {
         Some(TimePrecision::Hour)
     } else {
         None
     };
+    let zone_style = o.time_zone_name.map(|name| match name {
+        TimeZoneName::Short => ZoneStyle::SpecificShort,
+        TimeZoneName::Long => ZoneStyle::SpecificLong,
+        TimeZoneName::ShortOffset => ZoneStyle::LocalizedOffsetShort,
+        TimeZoneName::LongOffset => ZoneStyle::LocalizedOffsetLong,
+        TimeZoneName::ShortGeneric => ZoneStyle::GenericShort,
+        TimeZoneName::LongGeneric => ZoneStyle::GenericLong,
+    });
 
     // A year, month or year-month field set cannot be combined with a time or zone in ICU4X; widen it to year, month
     // and day (as the reference's field bag does), which the differences list notes when it shows extra fields.
@@ -499,11 +515,66 @@ fn resolve_fields(request: &Request, iso_year: i32) -> Result<FieldSetBuilder, D
     builder.zone_style = zone_style;
     builder.alignment = alignment;
     builder.year_style = year_style;
-    Ok(builder)
+    builder
+}
+
+/// `{ year: "numeric" }` never shows an era in the reference; ICU4X's `Full` shows one for years under 1000, and its
+/// `NoEra` shortens the present century, so pick per year: full for a four-digit year, no era otherwise.
+#[cfg(feature = "locale")]
+fn numeric_year_style(iso_year: i32) -> YearStyle {
+    if iso_year >= 1000 {
+        YearStyle::Full
+    } else {
+        YearStyle::NoEra
+    }
+}
+
+/// The field set of `dateStyle` and `timeStyle`.
+#[cfg(feature = "locale")]
+fn style_field_set(o: &DateOptions) -> FieldSetBuilder {
+    let mut builder = FieldSetBuilder::default();
+    match o.date_style {
+        Some(Style::Full) => {
+            builder.length = Some(Length::Long);
+            builder.date_fields = Some(DateFields::YMDE);
+            builder.year_style = Some(YearStyle::Full);
+        }
+        Some(Style::Long) => {
+            builder.length = Some(Length::Long);
+            builder.date_fields = Some(DateFields::YMD);
+            builder.year_style = Some(YearStyle::Full);
+        }
+        Some(Style::Medium) => {
+            builder.length = Some(Length::Medium);
+            builder.date_fields = Some(DateFields::YMD);
+            builder.year_style = Some(YearStyle::Full);
+        }
+        Some(Style::Short) => {
+            builder.length = Some(Length::Short);
+            builder.date_fields = Some(DateFields::YMD);
+            builder.year_style = Some(YearStyle::Auto);
+        }
+        None => {}
+    }
+    match o.time_style {
+        Some(Style::Full) => {
+            builder.time_precision = Some(TimePrecision::Second);
+            builder.zone_style = Some(ZoneStyle::SpecificLong);
+        }
+        Some(Style::Long) => {
+            builder.time_precision = Some(TimePrecision::Second);
+            builder.zone_style = Some(ZoneStyle::SpecificShort);
+        }
+        Some(Style::Medium) => builder.time_precision = Some(TimePrecision::Second),
+        Some(Style::Short) => builder.time_precision = Some(TimePrecision::Minute),
+        None => {}
+    }
+    builder
 }
 
 /// The date field set from which date-side fields are shown, as ICU4X's field bag maps them; `era` only appears
 /// alongside a year, so it implies the year field here.
+#[cfg(feature = "locale")]
 fn date_fields(era: bool, year: bool, month: bool, day: bool, weekday: bool) -> Option<DateFields> {
     let (e, y, m, d, w) = (era, year, month, day, weekday);
     if !e && !y && !m && !d && !w {
@@ -534,12 +605,14 @@ fn date_fields(era: bool, year: bool, month: bool, day: bool, weekday: bool) -> 
 // ---------- time zone ----------
 
 /// The instant's offset and IANA identity in the requested zone (or the host's local zone).
+#[cfg(feature = "locale")]
 struct Zone {
     time_zone: TimeZone,
     offset: UtcOffset,
 }
 
 /// The host time zone, resolved once: `TZ` if it names a time zone, else `/etc/localtime`.
+#[cfg(feature = "locale")]
 fn local_zone() -> &'static tz::TimeZone {
     static ZONE: OnceLock<Option<tz::TimeZone>> = OnceLock::new();
     ZONE.get_or_init(|| {
@@ -553,14 +626,14 @@ fn local_zone() -> &'static tz::TimeZone {
     .expect("a host time zone is resolvable")
 }
 
-fn zone_at(request: &Request, t: f64) -> Result<Zone, DateError> {
-    let name = request.options.time_zone.as_deref();
+#[cfg(feature = "locale")]
+fn zone_at(name: Option<&str>, t: f64) -> Result<Zone, String> {
     let secs = (t / 1000.0).floor().clamp(-8.64e12, 8.64e12) as i64;
     match name {
         Some(name) => {
             // `timeZone` names a time zone; an unknown name is a range error, as the host throws.
             let Some(zone) = tz::TimeZone::from_posix_tz(name).ok() else {
-                return Err(DateError::range(format!("invalid time zone: {name}")));
+                return Err(format!("invalid time zone: {name}"));
             };
             Ok(Zone {
                 time_zone: TimeZone::from_iana_id(name),
@@ -580,6 +653,7 @@ fn zone_at(request: &Request, t: f64) -> Result<Zone, DateError> {
     }
 }
 
+#[cfg(feature = "locale")]
 fn offset_of(zone: &tz::TimeZone, secs: i64) -> UtcOffset {
     let seconds = zone
         .find_local_time_type(secs)
@@ -588,6 +662,7 @@ fn offset_of(zone: &tz::TimeZone, secs: i64) -> UtcOffset {
     UtcOffset::try_from_seconds(seconds).unwrap_or_else(|_| UtcOffset::zero())
 }
 
+#[cfg(feature = "locale")]
 fn time_clip_ms(t: f64) -> i64 {
     if !t.is_finite() || t.abs() > 8.64e15 {
         return 0;
@@ -595,8 +670,7 @@ fn time_clip_ms(t: f64) -> i64 {
     t.trunc() as i64
 }
 
-// ---------- formatting ----------
-
+#[cfg(feature = "locale")]
 fn formatter(
     prefs: DateTimeFormatterPreferences,
     fset: CompositeFieldSet,
@@ -610,18 +684,18 @@ fn formatter(
 
 /// `{ year: "2-digit" }` on its own: the reference always prints two digits, but ICU4X's field sets render the year
 /// alone in full, so format the invariant `yy` pattern directly, with the Gregorian calendar and the locale's digits.
+#[cfg(feature = "locale")]
 #[allow(deprecated)] // `CalendarPreferences::resolved_algorithm` has no replacement yet.
 fn two_digit_year_alone(
-    request: &Request,
+    o: &DateOptions,
     prefs: &DateTimeFormatterPreferences,
     ms: i64,
     offset: UtcOffset,
 ) -> Option<String> {
     use icu_calendar::Gregorian;
     use icu_datetime::pattern::{DateTimePattern, FixedCalendarDateTimeNames};
-    let o = &request.options;
-    if request.kind == Kind::Time
-        || o.year.as_deref() != Some("2-digit")
+    if o.kind == Kind::Time
+        || o.year != Some(Digits::TwoDigit)
         || o.era.is_some()
         || o.month.is_some()
         || o.day.is_some()

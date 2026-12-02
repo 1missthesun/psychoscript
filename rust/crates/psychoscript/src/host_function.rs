@@ -271,8 +271,8 @@ impl SharedBytes {
 
 /// An `ArrayBuffer` or typed array on the host's side.
 ///
-/// A host function gets one for each `ArrayBuffer`, Uint16Array, Uint32Array, Int32Array, Float32Array and
-/// Float64Array among its arguments (a Uint8Array still arrives as [`HostValue::Bytes`], a copy). A synchronous host
+/// A host function gets one for each `ArrayBuffer`, `DataView` and typed array other than Uint8Array among its
+/// arguments (a Uint8Array still arrives as [`HostValue::Bytes`], a copy). A synchronous host
 /// function borrows the program's own bytes for the duration of the call, with no copy: read them with
 /// [`TypedArray::with_bytes`], for instance to upload them to a GPU, or write them with [`TypedArray::with_bytes_mut`].
 /// After the call returns the handle is empty: the bytes are the program's again. An async or durable host function
@@ -548,7 +548,7 @@ impl HostValue {
             ),
             HostValue::Buffer(data) => serde_json::json!({ "type": "Buffer", "data": data }),
             HostValue::TypedArray(t) => match t.kind() {
-                TypedKind::ArrayBuffer => Json::Object(Default::default()),
+                TypedKind::ArrayBuffer | TypedKind::DataView => Json::Object(Default::default()),
                 _ => Json::Object(
                     t.values()
                         .into_iter()

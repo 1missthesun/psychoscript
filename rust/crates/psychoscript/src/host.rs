@@ -7,6 +7,7 @@ use std::task::Poll;
 
 use rustc_hash::FxHashMap;
 
+use crate::data::Kept;
 use crate::exec::{BoxFuture, Tasks, block_on};
 use crate::host_function::{
     Body, DurableCall, DurableFunction, HostError, HostFunction, HostResult, HostString, HostValue,
@@ -54,11 +55,18 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Buffer",
     // Rust only: the typed arrays besides Uint8Array.
     "ArrayBuffer",
+    "DataView",
     "Uint16Array",
     "Uint32Array",
     "Int32Array",
     "Float32Array",
     "Float64Array",
+    "Int8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Float16Array",
+    "BigInt64Array",
+    "BigUint64Array",
     "TextEncoder",
     "TextDecoder",
     "encodeURI",
@@ -198,6 +206,8 @@ pub struct InFlight {
     pub owner: Option<String>,
     pub site: Option<u32>,
     pub kind: CallKind,
+    /// The tag's raw strings (`Call::raw_strings`), saved with a call that starts again on resume.
+    pub raw: Option<Vec<HostString>>,
     /// Whether host functions crossed back among its arguments: a suspend is refused until it completes.
     pub holds_functions: bool,
     /// Set when a suspend detaches the call, so its durable work is not cancelled.
@@ -210,7 +220,7 @@ pub enum CallKind {
     /// Interrupted on suspend and run again on resume.
     Idempotent,
     /// A durable call: its data once `start` returned it (a suspend is refused before that), and what cancels it.
-    Durable(Arc<Mutex<Option<Data>>>, DurableFunction, DurableCall),
+    Durable(Arc<Mutex<Option<Kept>>>, DurableFunction, DurableCall),
 }
 
 /// A host result whose functions its owner's `snapshot` hooks can bring back: the value as the host returned it,
@@ -338,7 +348,7 @@ pub struct Restart {
     pub owner: Option<String>,
     pub site: Option<u32>,
     pub start: Start,
-    /// The tag's raw strings (`Call::raw_strings`); not saved.
+    /// The tag's raw strings (`Call::raw_strings`).
     pub raw: Option<Vec<HostString>>,
 }
 
@@ -487,10 +497,10 @@ impl RunHost {
             if call.detached.load(Ordering::Relaxed) {
                 continue;
             }
-            let data = data.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let data = data.lock().unwrap_or_else(|e| e.into_inner()).take();
             // On wasm32, a cancel that can't finish on this thread is dropped: the thread can't wait for it.
             if let Some(data) = data {
-                let _ = block_on((f.cancel)(data, durable.clone()));
+                let _ = block_on((f.cancel)(data.into_inner(), durable.clone()));
             }
         }
     }
@@ -1063,6 +1073,7 @@ fn sync_result(
                 owner: None,
                 site,
                 kind: CallKind::Blocking,
+                raw: None,
                 holds_functions: false,
                 detached: Arc::default(),
             };
@@ -1246,21 +1257,19 @@ fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: b
             )
         }
         Callee::Durable(d) => {
-            let data = Arc::new(Mutex::new(match &r.start {
-                Start::Wait(data) => Some(data.clone()),
+            let again = match std::mem::replace(&mut r.start, Start::Call) {
+                Start::Wait(data) => Some(data),
                 _ => None,
-            }));
+            };
+            let data = Arc::new(Mutex::new(again.as_ref().map(|d| Kept(d.copy()))));
             let durable = DurableCall {
                 call: call.clone(),
                 args: r.args.clone(),
             };
             let (d2, phase, waiting) = (d.clone(), data.clone(), durable.clone());
-            let started: BoxFuture<'static, Result<Data, HostValue>> = match &r.start {
-                Start::Wait(data) => {
-                    let data = data.clone();
-                    Box::pin(async move { Ok(data) })
-                }
-                _ => match &home {
+            let started: BoxFuture<'static, Result<Data, HostValue>> = match again {
+                Some(data) => Box::pin(async move { Ok(data) }),
+                None => match &home {
                     None => (d.start)(r.args.clone(), call),
                     Some(home) => {
                         let (d, args) = (d.clone(), r.args.clone());
@@ -1272,7 +1281,7 @@ fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: b
             let future: BoxFuture<'static, Settlement> = Box::pin(async move {
                 let result = match started.await {
                     Ok(data) => {
-                        *phase.lock().unwrap_or_else(|e| e.into_inner()) = Some(data.clone());
+                        *phase.lock().unwrap_or_else(|e| e.into_inner()) = Some(Kept(data.copy()));
                         let r = (d2.wait)(data, waiting).await;
                         // Finished: there is nothing left to cancel.
                         *phase.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1294,6 +1303,7 @@ fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: b
         owner: r.owner,
         site: r.site,
         kind,
+        raw: r.raw,
         holds_functions,
         detached,
     });
@@ -2718,14 +2728,14 @@ fn result_from_host(
 }
 
 /// Natives the host makes, which a snapshot names like the built-ins'.
-pub fn snapshot_natives() -> [NativeFn; 6] {
+pub fn snapshot_natives() -> [(&'static str, NativeFn); 6] {
     [
-        require_native,
-        import_native,
-        host_native,
-        promise_like_method,
-        crate::cross::park,
-        reader_closed,
+        ("require_native", require_native),
+        ("import_native", import_native),
+        ("host_native", host_native),
+        ("promise_like_method", promise_like_method),
+        ("park", crate::cross::park),
+        ("reader_closed", reader_closed),
     ]
 }
 

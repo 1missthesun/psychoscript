@@ -1147,22 +1147,25 @@ fn crypto_random_uuid(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res 
 }
 
 fn crypto_get_random_values(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    use super::bytes::Elem;
     let target = arg(args, 0);
-    let len = match super::bytes::as_bytes(vm, &target) {
-        Some(b) => b.len,
-        None => {
+    // Any integer typed array, as #152 takes; what isn't a typed array is refused as the reference's `dev` refuses it.
+    let view = match super::bytes::as_typed(vm, &target) {
+        Some(b) if !matches!(b.elem, Elem::F16 | Elem::F32 | Elem::F64) => b,
+        found => {
             let d = super::describe_value(vm, &target);
+            let expected = if found.is_some() {
+                "an integer typed array"
+            } else {
+                "a Uint8Array"
+            };
             return Err(vm.type_error(&format!(
-                "crypto.getRandomValues expects a Uint8Array, received {d}."
+                "crypto.getRandomValues expects {expected}, received {d}."
             )));
         }
     };
-    let data = random_bytes(vm, len);
-    if let Some(b) = super::bytes::as_bytes(vm, &target) {
-        for (i, v) in data.into_iter().enumerate() {
-            b.put(vm, i, v);
-        }
-    }
+    let data = random_bytes(vm, view.byte_len());
+    view.data_mut(vm).copy_from_slice(&data);
     Ok(target)
 }
 
@@ -1200,6 +1203,7 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
         Date(f64),
         RegExp,
         Bytes(Vec<u8>, super::bytes::Elem),
+        View(super::bytes::Bytes),
         Error,
         Array(usize),
         Object,
@@ -1210,6 +1214,7 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
         Kind::Set(_) => Plan::Map(true),
         Kind::Date(t) => Plan::Date(*t),
         Kind::RegExp(_) => Plan::RegExp,
+        Kind::Bytes(b) if b.elem == super::bytes::Elem::DataView => Plan::View(**b),
         Kind::Bytes(b) => Plan::Bytes(b.to_vec(vm), b.elem),
         Kind::Error(_) => Plan::Error,
         Kind::Array(items) => Plan::Array(items.len()),
@@ -1230,6 +1235,21 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
         }
         Plan::Bytes(data, elem) => {
             let b = super::bytes::new_typed(vm, data, elem);
+            remember(vm, memo, b.as_obj().unwrap_or(0));
+            Ok(b)
+        }
+        // A DataView over a clone of its whole buffer, at the same place, as the reference clones it.
+        Plan::View(view) => {
+            let buffer = super::bytes::array_buffer_of(vm, id);
+            let copy = clone_value(vm, &Value::Obj(buffer), memo)?;
+            let store = copy
+                .as_obj()
+                .map_or(view.store, |c| super::bytes::bytes_ref(vm, c).store);
+            let proto = vm.realm.std.data_view;
+            let b = Value::Obj(vm.alloc(Obj::new(
+                Some(proto),
+                Kind::Bytes(Box::new(super::bytes::Bytes { store, ..view })),
+            )));
             remember(vm, memo, b.as_obj().unwrap_or(0));
             Ok(b)
         }

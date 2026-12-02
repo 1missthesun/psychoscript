@@ -29,10 +29,14 @@ export const reference = async (override?: string) => {
   const effect = await import(Bun.resolveSync("effect", join(pkg, "src")))
   const effectApi = join(pkg, "src/effect/index.ts")
   const language = await import(existsSync(effectApi) ? effectApi : join(pkg, "src/index.ts"))
+  functionMarker = language.Host.functionMarker
   return { pkg, Effect: effect.Effect, Fiber: effect.Fiber, Language: language }
 }
 
 type Reference = Awaited<ReturnType<typeof reference>>
+
+// The reference's `Host.functionMarker`, which `describe` writes as `{ functionMarker: true }`.
+let functionMarker: unknown
 
 export const toolsGlobal = (ref: Reference) => {
   const Effect = ref.Effect
@@ -94,9 +98,11 @@ export const toolsGlobal = (ref: Reference) => {
  * `{ headers: [[k, v], ...] }`, `{ buffer: [bytes] }`, `{ bytes: [bytes] }`, `{ arrayBuffer: [bytes] }`,
  * `{ map: [[k, v], ...] }`, `{ set: [v, ...] }`, `{ array: [v | { hole: true }, ...] }`, and a string, an object key
  * or an error message with an unpaired surrogate as `{ string: [code units] }`,
- * `{ error: { name, message, cause?, fields: [[k, v], ...] } }`, `{ object: [[k, v], ...] }`.
+ * `{ error: { name, message, cause?, fields: [[k, v], ...] } }`, `{ object: [[k, v], ...] }`, and the reference's
+ * `Host.functionMarker` as `{ functionMarker: true }`.
  */
 export const describe = (v: unknown): unknown => {
+  if (typeof v === "symbol" && v === functionMarker) return { functionMarker: true }
   if (v === undefined) return { undefined: true }
   if (typeof v === "number" && !Number.isFinite(v)) return { number: String(v) }
   if (typeof v === "string") return text(v)

@@ -4,9 +4,9 @@
 use std::sync::OnceLock;
 
 use super::arg;
-#[cfg(feature = "locale")]
 use super::date_locale;
 use super::fuel::Conversions;
+use crate::locale::DateKind;
 use crate::object::*;
 use crate::ops::Hint;
 use crate::value::{Id, Value};
@@ -853,89 +853,57 @@ fn to_utc_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     format_with(vm, &this, "toUTCString", utc_string)
 }
 
-// The locale forms match the reference's `Intl.DateTimeFormat`, through ICU4X (see `date_locale`). The locale list and
-// options are read through their getters and converted (strings, `hour12` to a boolean, `fractionalSecondDigits` to a
-// number), as the reference hands them to the host; `null` fails as it does there.
-#[cfg(feature = "locale")]
-fn to_locale(vm: &mut Vm, this: Value, args: &[Value], kind: date_locale::Kind, name: &str) -> Res {
+// The locale forms match the reference's `Intl.DateTimeFormat` through the run's locale provider (see `date_locale`).
+// The locale list and options are read through their getters and converted (strings, `hour12` to a boolean,
+// `fractionalSecondDigits` to a number), as the reference hands them to the host; `null` fails as it does there.
+fn to_locale(vm: &mut Vm, this: Value, args: &[Value], kind: DateKind, name: &str) -> Res {
     let (_, t) = this_date(vm, &this, name)?;
+    let Some(provider) = crate::locale::provider(&vm.locale) else {
+        return Ok(vm.string_val(locale_fallback(t, kind)));
+    };
     let locales = arg(args, 0);
     let options = arg(args, 1);
     if matches!(locales, Value::Null) || matches!(options, Value::Null) {
         return Err(vm.type_error("Cannot convert undefined or null to object."));
     }
     let mut c = Conversions::default();
-    let r = locale_read(vm, &mut c, kind, t, locales, options);
+    let r = locale_read(vm, &mut c, &*provider, kind, t, locales, options);
     c.finish(vm, r)
 }
 
-#[cfg(feature = "locale")]
 fn to_locale_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
-    to_locale(
-        vm,
-        this,
-        args,
-        date_locale::Kind::DateTime,
-        "toLocaleString",
-    )
+    to_locale(vm, this, args, DateKind::DateTime, "toLocaleString")
 }
 
-#[cfg(not(feature = "locale"))]
-fn to_locale_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
-    let (_, t) = this_date(vm, &this, "toLocaleString")?;
-    Ok(vm.string_val(display(t)))
-}
-
-#[cfg(feature = "locale")]
 fn to_locale_date_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
-    to_locale(
-        vm,
-        this,
-        args,
-        date_locale::Kind::Date,
-        "toLocaleDateString",
-    )
+    to_locale(vm, this, args, DateKind::Date, "toLocaleDateString")
 }
 
-#[cfg(not(feature = "locale"))]
-fn to_locale_date_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
-    let (_, t) = this_date(vm, &this, "toLocaleDateString")?;
-    if !t.is_finite() {
-        return Ok(vm.string_val("Invalid Date".into()));
-    }
-    let mut iso = iso_string(t);
-    if let Some((date, _)) = iso.split_once('T') {
-        let len = date.len();
-        iso.truncate(len);
-    }
-    Ok(vm.string_val(iso))
-}
-
-#[cfg(feature = "locale")]
 fn to_locale_time_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
-    to_locale(
-        vm,
-        this,
-        args,
-        date_locale::Kind::Time,
-        "toLocaleTimeString",
-    )
+    to_locale(vm, this, args, DateKind::Time, "toLocaleTimeString")
 }
 
-#[cfg(not(feature = "locale"))]
-fn to_locale_time_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
-    let (_, t) = this_date(vm, &this, "toLocaleTimeString")?;
+/// The locale forms without locale data (`FallbackLocale`): UTC ISO-8601, or its date or time.
+pub(crate) fn locale_fallback(t: f64, kind: DateKind) -> String {
     if !t.is_finite() {
-        return Ok(vm.string_val("Invalid Date".into()));
+        return "Invalid Date".into();
     }
     let iso = iso_string(t);
-    let time = iso.split_once('T').map_or(iso.as_str(), |(_, s)| s);
-    Ok(vm.string_val(time.to_owned()))
+    match kind {
+        DateKind::DateTime => iso,
+        DateKind::Date => iso
+            .split_once('T')
+            .map_or(iso.as_str(), |(d, _)| d)
+            .to_owned(),
+        DateKind::Time => iso
+            .split_once('T')
+            .map_or(iso.as_str(), |(_, t)| t)
+            .to_owned(),
+    }
 }
 
 /// The options `Intl.DateTimeFormat` reads, in the reference's order; `hour12` reads `Boolean` (truthiness), the
 /// others are handed over for their ToString, and `fractionalSecondDigits` for ToNumber.
-#[cfg(feature = "locale")]
 const DATE_TIME_OPTIONS: [&str; 20] = [
     "localeMatcher",
     "calendar",
@@ -960,7 +928,6 @@ const DATE_TIME_OPTIONS: [&str; 20] = [
 ];
 
 /// The locale tags as text, and the options present as primitives with their position in the option names.
-#[cfg(feature = "locale")]
 pub(crate) type LocaleArgs = (Vec<String>, Vec<(usize, Value)>);
 
 /// The reference's `formatLocale` read of a `toLocale*String` call's arguments: the locale tags (a real array's items,
@@ -968,7 +935,6 @@ pub(crate) type LocaleArgs = (Vec<String>, Vec<(usize, Value)>);
 /// through its getters; `boolean` names the option read as `Boolean(value)`. The tags and options are then one list of
 /// conversions (strings, and the number hint where `numeric` says), as the reference hands them to the host: the tags
 /// come back as text, the options as primitives, with their position in `names`.
-#[cfg(feature = "locale")]
 pub(crate) fn read_locale_args(
     vm: &mut Vm,
     c: &mut Conversions,
@@ -1057,11 +1023,11 @@ pub(crate) fn read_locale_args(
     Ok((texts, opted))
 }
 
-#[cfg(feature = "locale")]
 fn locale_read(
     vm: &mut Vm,
     c: &mut Conversions,
-    kind: date_locale::Kind,
+    provider: &dyn crate::locale::LocaleProvider,
+    kind: DateKind,
     t: f64,
     locales: Value,
     options: Value,
@@ -1108,8 +1074,13 @@ fn locale_read(
         tags,
         options: resolved,
     };
-    match date_locale::format(t, &request) {
-        Ok(s) => Ok(vm.string_val(s)),
+    // The default providers check a time zone against their data before the call; a host's checks it itself.
+    match date_locale::resolve(t, &request, vm.locale.is_none()) {
+        Ok(Some(options)) => match provider.format_date(t, &request.tags, &options) {
+            Ok(s) => Ok(vm.string_val(s)),
+            Err(message) => Err(vm.range_error(&message)),
+        },
+        Ok(None) => Ok(vm.string_val("Invalid Date".into())),
         Err(date_locale::DateError::Range(message)) => Err(vm.range_error(&message)),
         Err(date_locale::DateError::Type(message)) => Err(vm.type_error(&message)),
     }

@@ -1,4 +1,4 @@
-import type { DurableFn, Fn } from "../runtime/contract.js"
+import { type DurableFn, type Fn, functionMarker } from "../runtime/contract.js"
 import { Interpreter } from "../runtime/interpreter.js"
 import {
   type AstNode,
@@ -185,6 +185,7 @@ const symbols = new Map<string, symbol>([
   ["toPrimitive", ToPrimitiveSymbol],
   ["toStringTag", ToStringTagSymbol],
   ["deleted", deleted],
+  ["functionMarker", functionMarker],
 ])
 const symbolNames = new Map([...symbols].map(([name, symbol]) => [symbol, name]))
 
@@ -525,18 +526,22 @@ class Encoder {
       }
     }
     if (Array.isArray(object)) {
+      // A host tag's strings keep their `raw` (see `toHost`), for a call that starts again on resume.
+      const raw = Object.hasOwn(object, "raw") ? this.value((object as { raw?: unknown }).raw) : undefined
       // A sparse array (`length` can be ten million with nothing in it) saves only the indexes it has.
       if (object.length > 1024) {
         const present = Object.keys(object)
         if (present.length * 2 < object.length) {
           const entries: Array<Encoded> = []
           for (const key of present) entries.push(Number(key), this.value(object[Number(key)]))
-          return { t: "Array", l: object.length, s: entries }
+          return raw === undefined
+            ? { t: "Array", l: object.length, s: entries }
+            : { t: "Array", l: object.length, s: entries, r: raw }
         }
       }
       const items: Array<Encoded> = []
       for (let at = 0; at < object.length; at++) items.push(at in object ? this.value(object[at]) : ["h"])
-      return { t: "Array", v: items }
+      return raw === undefined ? { t: "Array", v: items } : { t: "Array", v: items, r: raw }
     }
     if (object instanceof Map) {
       const entries: Array<Encoded> = []
@@ -870,6 +875,11 @@ class Decoder {
     switch (record.t) {
       case "Array": {
         const array = target as unknown as Array<unknown>
+        if (record.r !== undefined) {
+          const raw = this.value(record.r)
+          if (!Array.isArray(raw)) invalid("a template's raw strings are not a list.")
+          Object.defineProperty(array, "raw", { value: raw })
+        }
         if (record.v === undefined) {
           const length = count(record.l, "an array length")
           if (length > 4_294_967_295) invalid("an array is too long.")

@@ -7,7 +7,8 @@ use crate::ops::{MAX_ARRAY_LEN, MAX_STRING_LEN};
 use crate::value::{Id, Slot, Value};
 use crate::vm::{Res, Vm};
 
-/// What a typed array holds, or `Buffer` for an `ArrayBuffer`, which has no elements of its own.
+/// What a typed array holds, or `ArrayBuffer` for an `ArrayBuffer` and `DataView` for a `DataView`, which have no
+/// elements of their own: their length is in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Elem {
     U8,
@@ -17,25 +18,49 @@ pub enum Elem {
     F32,
     F64,
     ArrayBuffer,
+    DataView,
+    I8,
+    /// A Uint8ClampedArray.
+    U8C,
+    I16,
+    F16,
+    BigI64,
+    BigU64,
 }
 
 impl Elem {
     /// The typed arrays, in the order their globals are set up.
-    pub const TYPED: [Elem; 6] = [
+    pub const TYPED: [Elem; 12] = [
         Elem::U8,
         Elem::U16,
         Elem::U32,
         Elem::I32,
         Elem::F32,
         Elem::F64,
+        Elem::I8,
+        Elem::U8C,
+        Elem::I16,
+        Elem::F16,
+        Elem::BigI64,
+        Elem::BigU64,
     ];
+
+    /// Whether its elements are BigInts.
+    pub fn is_big(self) -> bool {
+        matches!(self, Elem::BigI64 | Elem::BigU64)
+    }
+
+    /// Whether it is a typed array, with elements: not an `ArrayBuffer` or a `DataView`.
+    pub fn has_elements(self) -> bool {
+        !matches!(self, Elem::ArrayBuffer | Elem::DataView)
+    }
 
     pub fn size(self) -> usize {
         match self {
-            Elem::U8 | Elem::ArrayBuffer => 1,
-            Elem::U16 => 2,
+            Elem::U8 | Elem::ArrayBuffer | Elem::DataView | Elem::I8 | Elem::U8C => 1,
+            Elem::U16 | Elem::I16 | Elem::F16 => 2,
             Elem::U32 | Elem::I32 | Elem::F32 => 4,
-            Elem::F64 => 8,
+            Elem::F64 | Elem::BigI64 | Elem::BigU64 => 8,
         }
     }
 
@@ -49,6 +74,13 @@ impl Elem {
             Elem::F32 => "Float32Array",
             Elem::F64 => "Float64Array",
             Elem::ArrayBuffer => "ArrayBuffer",
+            Elem::DataView => "DataView",
+            Elem::I8 => "Int8Array",
+            Elem::U8C => "Uint8ClampedArray",
+            Elem::I16 => "Int16Array",
+            Elem::F16 => "Float16Array",
+            Elem::BigI64 => "BigInt64Array",
+            Elem::BigU64 => "BigUint64Array",
         }
     }
 
@@ -65,6 +97,13 @@ impl Elem {
             Elem::F32,
             Elem::F64,
             Elem::ArrayBuffer,
+            Elem::DataView,
+            Elem::I8,
+            Elem::U8C,
+            Elem::I16,
+            Elem::F16,
+            Elem::BigI64,
+            Elem::BigU64,
         ]
         .get(c as usize)
         .copied()
@@ -74,12 +113,28 @@ impl Elem {
     #[inline]
     pub fn read(self, b: &[u8]) -> f64 {
         match self {
-            Elem::U8 | Elem::ArrayBuffer => b[0] as f64,
+            Elem::U8 | Elem::ArrayBuffer | Elem::DataView => b[0] as f64,
             Elem::U16 => u16::from_le_bytes([b[0], b[1]]) as f64,
             Elem::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
             Elem::I32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
             Elem::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
             Elem::F64 => f64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])),
+            Elem::I8 => b[0] as i8 as f64,
+            Elem::U8C => b[0] as f64,
+            Elem::I16 => i16::from_le_bytes([b[0], b[1]]) as f64,
+            Elem::F16 => f16_to_f64(u16::from_le_bytes([b[0], b[1]])),
+            // A BigInt's value as the nearest number: `big` reads it exactly.
+            Elem::BigI64 => i64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])) as f64,
+            Elem::BigU64 => u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])) as f64,
+        }
+    }
+
+    /// A BigInt element little-endian at the start of `b`, exactly.
+    pub fn read_big(self, b: &[u8]) -> i128 {
+        let raw = b[..8].try_into().unwrap_or([0; 8]);
+        match self {
+            Elem::BigU64 => u64::from_le_bytes(raw) as i128,
+            _ => i64::from_le_bytes(raw) as i128,
         }
     }
 
@@ -88,7 +143,7 @@ impl Elem {
     #[inline]
     pub fn write(self, n: f64, out: &mut [u8]) {
         match self {
-            Elem::U8 | Elem::ArrayBuffer => out[0] = to_u8(n),
+            Elem::U8 | Elem::ArrayBuffer | Elem::DataView => out[0] = to_u8(n),
             Elem::U16 => out[..2].copy_from_slice(&(to_u32(n) as u16).to_le_bytes()),
             Elem::U32 => out[..4].copy_from_slice(&to_u32(n).to_le_bytes()),
             Elem::I32 => out[..4].copy_from_slice(&(to_u32(n) as i32).to_le_bytes()),
@@ -99,6 +154,22 @@ impl Elem {
             Elem::F64 => {
                 let f = if n.is_nan() { f64::NAN } else { n };
                 out[..8].copy_from_slice(&f.to_le_bytes())
+            }
+            Elem::I8 => out[0] = to_u32(n) as u8,
+            // ToUint8Clamp: NaN is 0, then clamped, rounding half to even.
+            Elem::U8C => {
+                out[0] = if n.is_nan() {
+                    0
+                } else {
+                    n.clamp(0.0, 255.0).round_ties_even() as u8
+                }
+            }
+            Elem::I16 => out[..2].copy_from_slice(&(to_u32(n) as u16).to_le_bytes()),
+            Elem::F16 => out[..2].copy_from_slice(&f64_to_f16(n).to_le_bytes()),
+            // A number into a BigInt element only from the host's side; the program's writes take BigInts.
+            Elem::BigI64 | Elem::BigU64 => {
+                let i = if n.is_finite() { n.trunc() as i64 } else { 0 };
+                out[..8].copy_from_slice(&i.to_le_bytes())
             }
         }
     }
@@ -112,6 +183,80 @@ impl Elem {
         }
         out
     }
+}
+
+/// A half-precision float's value.
+pub fn f16_to_f64(h: u16) -> f64 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = (h >> 10) & 0x1f;
+    let frac = (h & 0x3ff) as f64;
+    sign * match exp {
+        0 => frac * 2f64.powi(-24),
+        0x1f if frac == 0.0 => f64::INFINITY,
+        0x1f => f64::NAN,
+        e => (1.0 + frac / 1024.0) * 2f64.powi(e as i32 - 15),
+    }
+}
+
+/// `n` rounded to the nearest half-precision float, ties to even, as its bits.
+pub fn f64_to_f16(n: f64) -> u16 {
+    if n.is_nan() {
+        return 0x7e00;
+    }
+    let sign = if n.is_sign_negative() { 0x8000 } else { 0 };
+    let a = n.abs();
+    if a < 2f64.powi(-14) {
+        // Subnormal: a multiple of 2^-24, which may round up to the smallest normal.
+        return sign | (a * 2f64.powi(24)).round_ties_even() as u16;
+    }
+    let e = ((a.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    if e > 15 {
+        return sign | 0x7c00;
+    }
+    let mut m = (a * 2f64.powi(10 - e)).round_ties_even();
+    let mut e = e;
+    if m == 2048.0 {
+        m = 1024.0;
+        e += 1;
+    }
+    if e > 15 {
+        return sign | 0x7c00;
+    }
+    sign | (((e + 15) as u16) << 10) | (m as u16 - 1024)
+}
+
+/// `v` as an element of `elem`, its bytes little-endian: ToNumber then the kind's conversion, or ToBigInt for a BigInt
+/// kind, without the program's own methods.
+pub fn element_bytes(vm: &mut Vm, elem: Elem, v: &Value) -> Result<[u8; 8], Value> {
+    let mut raw = [0u8; 8];
+    if elem.is_big() {
+        let p = match v {
+            Value::Obj(_) => {
+                let s = super::builtin_string(vm, v)?;
+                vm.string_val(s)
+            }
+            v => *v,
+        };
+        let big = vm.bigint_of(&p)?;
+        return Ok(big_bytes(vm, &big));
+    }
+    let n = super::builtin_number(vm, v)?;
+    elem.write(n, &mut raw);
+    Ok(raw)
+}
+
+/// The low 64 bits of BigInt `v`, in two's complement (ToBigInt64 and ToBigUint64 as bytes).
+pub fn big_bytes(vm: &Vm, v: &Value) -> [u8; 8] {
+    let Value::Big(id) = v else { return [0; 8] };
+    let n = vm.big(*id);
+    let mut le = n.to_signed_bytes_le();
+    let fill = if n.sign() == num_bigint::Sign::Minus {
+        0xff
+    } else {
+        0
+    };
+    le.resize(8, fill);
+    le[..8].try_into().unwrap_or([0; 8])
 }
 
 /// ToUint32: modulo 2^32, with NaN and infinities as 0. ToUint16 and ToInt32 are its low bits.
@@ -241,6 +386,40 @@ impl Bytes {
         }
     }
 
+    /// The element at `i` as the program reads it: a number, or a BigInt for a BigInt kind.
+    pub fn value(&self, vm: &mut Vm, i: usize) -> Option<Value> {
+        if !self.elem.is_big() {
+            return self.num(vm, i).map(Value::Num);
+        }
+        let n = self.big(vm, i)?;
+        Some(vm.big_small(n))
+    }
+
+    /// A BigInt kind's element at `i`.
+    pub fn big(&self, vm: &Vm, i: usize) -> Option<i128> {
+        if i >= self.len {
+            return None;
+        }
+        let at = self.start + i * 8;
+        storage(vm, self.store)
+            .get(at..at + 8)
+            .map(|b| self.elem.read_big(b))
+    }
+
+    /// Writes the element at `i`, `v` converted as an index write converts it, without the program's own methods;
+    /// an index out of range writes nothing.
+    pub fn set_value(&self, vm: &mut Vm, i: usize, v: &Value) -> Result<(), Value> {
+        let raw = element_bytes(vm, self.elem, v)?;
+        let size = self.elem.size();
+        if i < self.len {
+            let at = self.start + i * size;
+            if let Some(b) = storage_mut(vm, self.store).get_mut(at..at + size) {
+                b.copy_from_slice(&raw[..size]);
+            }
+        }
+        Ok(())
+    }
+
     /// Every element, as numbers.
     pub fn nums(&self, vm: &Vm) -> Vec<f64> {
         let size = self.elem.size();
@@ -323,7 +502,7 @@ pub fn as_bytes(vm: &Vm, v: &Value) -> Option<Bytes> {
 pub fn as_typed(vm: &Vm, v: &Value) -> Option<Bytes> {
     match v {
         Value::Obj(id) => match &vm.heap[*id as usize].kind {
-            Kind::Bytes(b) if b.elem != Elem::ArrayBuffer => Some(**b),
+            Kind::Bytes(b) if b.elem.has_elements() => Some(**b),
             _ => None,
         },
         _ => None,
@@ -366,11 +545,19 @@ pub fn get_prop(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> {
     if b.elem == Elem::ArrayBuffer {
         return (key == vm.names.byte_length).then_some(Value::Num(b.len as f64));
     }
+    if b.elem == Elem::DataView {
+        return if key == vm.names.byte_length {
+            Some(Value::Num(b.len as f64))
+        } else if key == vm.names.byte_offset {
+            Some(Value::Num(b.start as f64))
+        } else if key == vm.names.buffer {
+            Some(Value::Obj(array_buffer_of(vm, id)))
+        } else {
+            None
+        };
+    }
     if let Some(i) = vm.atoms.index(key) {
-        return Some(match b.num(vm, i as usize) {
-            Some(v) => Value::Num(v),
-            None => Value::Undef,
-        });
+        return Some(b.value(vm, i as usize).unwrap_or(Value::Undef));
     }
     if key == vm.names.length {
         return Some(Value::Num(b.len as f64));
@@ -415,10 +602,14 @@ pub fn set_prop(vm: &mut Vm, id: Id, key: Atom, val: Value) -> Option<Result<(),
     if elem == Elem::ArrayBuffer {
         return (key == vm.names.byte_length).then(|| Err(vm.only_getter(&Value::Obj(id), key)));
     }
+    if elem == Elem::DataView {
+        let names = &vm.names;
+        return [names.byte_length, names.byte_offset, names.buffer]
+            .contains(&key)
+            .then(|| Err(vm.only_getter(&Value::Obj(id), key)));
+    }
     if let Some(i) = vm.atoms.index(key) {
-        return Some(
-            super::builtin_number(vm, &val).map(|n| bytes_ref(vm, id).set_num(vm, i as usize, n)),
-        );
+        return Some(bytes_ref(vm, id).set_value(vm, i as usize, &val));
     }
     let names = &vm.names;
     if [names.length, names.byte_length, names.byte_offset].contains(&key) {
@@ -441,22 +632,25 @@ pub fn set_prop(vm: &mut Vm, id: Id, key: Atom, val: Value) -> Option<Result<(),
 
 pub fn has_own(vm: &Vm, id: Id, key: Atom) -> bool {
     let b = bytes_ref(vm, id);
-    b.elem != Elem::ArrayBuffer && vm.atoms.index(key).is_some_and(|i| (i as usize) < b.len)
+    b.elem.has_elements() && vm.atoms.index(key).is_some_and(|i| (i as usize) < b.len)
 }
 
 pub fn index_len(vm: &Vm, id: Id) -> usize {
     let b = bytes_ref(vm, id);
-    if b.elem == Elem::ArrayBuffer {
-        0
-    } else {
-        b.len
-    }
+    if b.elem.has_elements() { b.len } else { 0 }
 }
 
 /// A typed array's elements as JS prints them, joined by `sep`.
 pub fn join_nums(vm: &Vm, b: &Bytes, sep: &str) -> String {
     if b.elem == Elem::U8 {
         return join_bytes(b.data(vm), sep);
+    }
+    if b.elem.is_big() {
+        let parts: Vec<String> = (0..b.len)
+            .filter_map(|i| b.big(vm, i))
+            .map(|n| n.to_string())
+            .collect();
+        return parts.join(sep);
     }
     let parts: Vec<String> = b
         .nums(vm)
@@ -470,8 +664,12 @@ pub fn join_nums(vm: &Vm, b: &Bytes, sep: &str) -> String {
 pub fn boundary_message(elem: Elem) -> String {
     match elem {
         Elem::U8 => "A Uint8Array cannot cross to the host; pass text instead, e.g. `new TextDecoder().decode(bytes)` or `bytes.toBase64()`.".to_owned(),
+        Elem::DataView => "A DataView cannot cross to the host; pass text instead, e.g. `new TextDecoder().decode(bytes)` or `bytes.toBase64()`.".to_owned(),
         Elem::ArrayBuffer => "An ArrayBuffer cannot cross to the host as data; pass a typed array of it to a host function, or its values, e.g. `Array.from(new Uint8Array(buffer))`.".to_owned(),
-        e => format!("A {} cannot cross to the host as data; pass it to a host function, or its values, e.g. `Array.from(values)`.", e.name()),
+        e => {
+            let article = if e.name().starts_with('I') { "An" } else { "A" };
+            format!("{article} {} cannot cross to the host as data; pass it to a host function, or its values, e.g. `Array.from(values)`.", e.name())
+        }
     }
 }
 
@@ -479,6 +677,19 @@ pub fn inspect(vm: &Vm, id: Id) -> String {
     let b = bytes_ref(vm, id);
     if b.elem == Elem::ArrayBuffer {
         return format!("ArrayBuffer {{ byteLength: {} }}", b.len);
+    }
+    if b.elem == Elem::DataView {
+        return format!(
+            "DataView {{ byteLength: {}, byteOffset: {} }}",
+            b.len, b.start
+        );
+    }
+    if b.elem.is_big() {
+        let parts: Vec<String> = (0..b.len)
+            .filter_map(|i| b.big(vm, i))
+            .map(|n| format!("{n}n"))
+            .collect();
+        return format!("{}({}) [{}]", b.elem.name(), b.len, parts.join(","));
     }
     if b.elem != Elem::U8 {
         return format!("{}({}) [{}]", b.elem.name(), b.len, join_nums(vm, &b, ","));
@@ -513,15 +724,12 @@ pub fn json_value(vm: &mut Vm, id: Id, boundary: bool) -> Res {
         return Err(vm.failure(p, &message, crate::DiagnosticKind::InvalidDataValue));
     }
     let b = bytes_ref(vm, id);
-    let data = if b.elem == Elem::ArrayBuffer {
-        Vec::new()
-    } else {
-        b.nums(vm)
-    };
+    let len = if b.elem.has_elements() { b.len } else { 0 };
     let o = vm.new_object();
-    for (i, b) in data.iter().enumerate() {
+    for i in 0..len {
+        let v = b.value(vm, i).unwrap_or(Value::Undef);
         let k = vm.atoms.intern(&i.to_string());
-        vm.define(o, k, Value::Num(*b));
+        vm.define(o, k, v);
     }
     Ok(Value::Obj(o))
 }
@@ -766,6 +974,15 @@ pub(super) fn collect(
     callee: Id,
 ) -> Res {
     if let (Some(b), None) = (as_typed(vm, source), &mapper) {
+        let elem = sink_elem(vm, into);
+        if b.elem.is_big() != elem.is_big() {
+            return Err(
+                vm.type_error("Cannot mix BigInt and other types, use explicit conversions")
+            );
+        }
+        if elem.is_big() {
+            return collected_bytes(vm, b.to_vec(vm), b.len, into);
+        }
         let values = b.nums(vm);
         return collected(vm, &values, into);
     }
@@ -856,10 +1073,26 @@ fn steps_natively(vm: &Vm, v: &Value) -> bool {
     }
 }
 
+/// The kind of typed array collected values go into.
+fn sink_elem(vm: &Vm, into: Sink) -> Elem {
+    match into {
+        Sink::New(elem) => elem,
+        Sink::Set { target, .. } => bytes_ref(vm, target).elem,
+    }
+}
+
 /// The end of the reference's `collectBytes`: each collected value converted to a number.
 fn convert(vm: &mut Vm, values: &[Value], into: Sink) -> Res {
     fuel::native(vm);
     vm.bytecode_builtin();
+    let elem = sink_elem(vm, into);
+    if elem.is_big() {
+        let mut bytes = Vec::with_capacity(values.len() * 8);
+        for v in values {
+            bytes.extend_from_slice(&element_bytes(vm, elem, v)?);
+        }
+        return collected_bytes(vm, bytes, values.len(), into);
+    }
     let mut data = Vec::with_capacity(values.len());
     for v in values {
         data.push(super::builtin_number(vm, v)?);
@@ -893,6 +1126,28 @@ fn collected(vm: &mut Vm, data: &[f64], into: Sink) -> Res {
     for (i, v) in data.iter().enumerate() {
         elem.write(*v, &mut bytes[start + i * size..]);
     }
+    Ok(Value::Undef)
+}
+
+/// `collected` for elements already converted to the typed array's bytes: `count` of them.
+fn collected_bytes(vm: &mut Vm, bytes: Vec<u8>, count: usize, into: Sink) -> Res {
+    let (target, offset) = match into {
+        Sink::New(elem) => return Ok(new_typed(vm, bytes, elem)),
+        Sink::Set { target, offset } => (target, offset),
+    };
+    let offset = match offset {
+        Value::Undef => 0.0,
+        v => super::builtin_integer(vm, &v)?,
+    };
+    let b = bytes_ref(vm, target);
+    if offset < 0.0 || count as f64 + offset > b.len as f64 {
+        let name = b.elem.name();
+        return Err(vm.range_error(&format!(
+            "{name}.set: the source does not fit at that offset."
+        )));
+    }
+    let start = b.start + offset as usize * b.elem.size();
+    storage_mut(vm, b.store)[start..start + bytes.len()].copy_from_slice(&bytes);
     Ok(Value::Undef)
 }
 
@@ -1366,11 +1621,16 @@ fn u_copy_within(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     Ok(this)
 }
 
-/// Writes a sort's result into the bytes `id`.
+/// Writes a sort's result, the typed array's own elements, back into the typed array `id`.
 pub(super) fn put_sorted(vm: &mut Vm, id: Id, sorted: &[Value]) {
     let b = bytes_ref(vm, id);
     for (i, v) in sorted.iter().enumerate() {
-        b.put(vm, i, to_u8(v.as_num()));
+        match v {
+            Value::Num(n) => b.set_num(vm, i, *n),
+            v => {
+                let _ = b.set_value(vm, i, v);
+            }
+        }
     }
 }
 
@@ -1692,53 +1952,89 @@ fn u_entries(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
 
 /// One step of a live iterator over bytes.
 pub fn iter_step(vm: &mut Vm, target: Id, pos: usize, kind: IterKind) -> Option<Value> {
-    let b = bytes_ref(vm, target).num(vm, pos)?;
+    let b = bytes_ref(vm, target).value(vm, pos)?;
     Some(match kind {
         IterKind::Keys => Value::Num(pos as f64),
-        IterKind::Values => Value::Num(b),
-        IterKind::Entries => vm.new_array(vec![Value::Num(pos as f64), Value::Num(b)]),
+        IterKind::Values => b,
+        IterKind::Entries => vm.new_array(vec![Value::Num(pos as f64), b]),
     })
 }
 
-fn byte_at(vm: &Vm, id: Id, i: usize) -> Value {
-    match bytes_ref(vm, id).get(vm, i) {
-        Some(b) => Value::Num(b as f64),
-        None => Value::Undef,
+/// The element at `i` of a typed array of any kind, as the program reads it.
+fn element_at(vm: &mut Vm, id: Id, i: usize) -> Value {
+    bytes_ref(vm, id).value(vm, i).unwrap_or(Value::Undef)
+}
+
+/// The typed array of any kind a method shared by every kind but Uint8Array was called on, as #152's
+/// `%TypedArray%.prototype` checks it.
+pub(super) fn this_elements(vm: &mut Vm, this: &Value, name: &str) -> Result<Id, Value> {
+    if let Value::Obj(id) = this
+        && let Kind::Bytes(b) = &vm.heap[*id as usize].kind
+        && b.elem.has_elements()
+    {
+        return Ok(*id);
+    }
+    Err(incompatible(
+        vm,
+        &format!("%TypedArray%.prototype.{name}"),
+        this,
+    ))
+}
+
+/// The receiver of a callback method and the label its errors name: Uint8Array's own (`Uint8Array.map`), or, with
+/// `typed`, the one every other kind shares (`TypedArray.map`), which takes a typed array of any kind.
+fn callback_receiver(
+    vm: &mut Vm,
+    this: &Value,
+    name: &str,
+    typed: bool,
+) -> Result<(Id, &'static str), Value> {
+    if typed {
+        Ok((this_elements(vm, this, name)?, "TypedArray"))
+    } else {
+        Ok((this_bytes(vm, this, name)?, "Uint8Array"))
     }
 }
 
 // The callback methods run as native frames (see `native.rs`): each checks its receiver and callback as the reference's
-// `Uint8Array$prototype$...` and its shared item loop do (see `fuel.rs`), then its frame calls the callback once per
-// index of the length fixed at the start, reading each byte live. The slots of a `walk` frame:
+// `Uint8Array$prototype$...` (or #152's `TypedArray$prototype$...`) and its shared item loop do (see `fuel.rs`), then
+// its frame calls the callback once per index of the length fixed at the start, reading each element live. The slots
+// of a `walk` frame:
 const WALK_F: usize = 0;
 const WALK_THIS: usize = 1;
 const WALK_N: usize = 2;
 const WALK_K: usize = 3;
 const WALK_MODE: usize = 4;
-/// `map`'s and `filter`'s bytes, as an array of numbers.
+/// `map`'s results and `filter`'s elements, as an array, converted to the receiver's kind once the walk ends.
 const WALK_OUT: usize = 5;
-/// The byte and index of the call that is running.
+/// The element and index of the call that is running.
 const WALK_V: usize = 6;
 const WALK_I: usize = 7;
-/// What converting one of `map`'s results last threw, thrown once the walk ends; uninitialized while none did.
-const WALK_ERR: usize = 8;
 
-const FOR_EACH: usize = 0;
-const MAP: usize = 1;
-const FILTER: usize = 2;
-const SOME: usize = 3;
-const EVERY: usize = 4;
-const FIND: usize = 5;
-const FIND_INDEX: usize = 6;
+pub(super) const FOR_EACH: usize = 0;
+pub(super) const MAP: usize = 1;
+pub(super) const FILTER: usize = 2;
+pub(super) const SOME: usize = 3;
+pub(super) const EVERY: usize = 4;
+pub(super) const FIND: usize = 5;
+pub(super) const FIND_INDEX: usize = 6;
 /// The methods from here on walk from the end.
-const FIND_LAST: usize = 7;
-const FIND_LAST_INDEX: usize = 8;
+pub(super) const FIND_LAST: usize = 7;
+pub(super) const FIND_LAST_INDEX: usize = 8;
 
-fn walk(vm: &mut Vm, this: Value, args: &[Value], callee: Id, mode: usize, name: &str) -> Res {
+pub(super) fn walk(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+    callee: Id,
+    mode: usize,
+    name: &str,
+    typed: bool,
+) -> Res {
     fuel::method(vm);
-    let id = this_bytes(vm, &this, name)?;
+    let (id, label) = callback_receiver(vm, &this, name, typed)?;
     fuel::receiver_then_loop(vm);
-    let f = super::require_callback(vm, &arg(args, 0), &format!("Uint8Array.{name}"))?;
+    let f = super::require_callback(vm, &arg(args, 0), &format!("{label}.{name}"))?;
     fuel::native(vm);
     let out = match mode {
         MAP | FILTER => vm.new_array(Vec::new()),
@@ -1759,7 +2055,6 @@ fn walk(vm: &mut Vm, this: Value, args: &[Value], callee: Id, mode: usize, name:
             out,
             Value::Undef,
             Value::Num(0.0),
-            Value::Uninit,
         ],
     )
 }
@@ -1788,7 +2083,7 @@ fn walk_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         return walk_end(vm, fr, mode);
     }
     let i = if mode >= FIND_LAST { n - 1 - k } else { k };
-    let v = Slot::pack(byte_at(vm, id, i));
+    let v = Slot::pack(element_at(vm, id, i));
     fr.set_index(vm, WALK_K, k);
     fr.set_slot(vm, WALK_V, v);
     fr.set_index(vm, WALK_I, i);
@@ -1800,18 +2095,13 @@ fn walk_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
 fn walk_visit(vm: &mut Vm, fr: Frame, mode: usize, r: Value) -> Option<Value> {
     match mode {
         MAP => {
-            match super::builtin_number(vm, &r) {
-                Ok(n) => push_out(vm, fr, Value::Num(to_u8(n) as f64)),
-                Err(e) => fr.set(vm, WALK_ERR, e),
-            }
+            push_out(vm, fr, r);
             None
         }
         FILTER => {
-            let item = fr.get(vm, WALK_V);
-            if vm.truthy(&r)
-                && let Value::Num(n) = item
-            {
-                push_out(vm, fr, Value::Num(n as u8 as f64));
+            if vm.truthy(&r) {
+                let item = fr.get(vm, WALK_V);
+                push_out(vm, fr, item);
             }
             None
         }
@@ -1837,27 +2127,33 @@ fn push_out(vm: &mut Vm, fr: Frame, v: Value) {
 
 /// The result of a `walk` frame that visited every index.
 fn walk_end(vm: &mut Vm, fr: Frame, mode: usize) -> Result<Step, Value> {
-    let e = fr.get(vm, WALK_ERR);
-    if mode == MAP && !matches!(e, Value::Uninit) {
-        return Err(e);
-    }
-    if let MAP | FILTER = mode {
-        fuel::native(vm);
-    }
+    // The values, converted in order as the reference's `$DerivedBytes` converts them, into the receiver's kind: a
+    // Buffer's map makes a Buffer.
+    let made = match mode {
+        MAP | FILTER => {
+            let Some(source) = fr.this_slot(vm).obj().map(|id| bytes_ref(vm, id)) else {
+                return Ok(Step::Done(Value::Undef));
+            };
+            let values = values_of(vm, fr.slot(vm, WALK_OUT)).to_vec();
+            let size = source.elem.size();
+            if values.len() * size > MAX_ARRAY_LEN {
+                return Err(vm.range_error("Invalid array length"));
+            }
+            let mut data = Vec::with_capacity(values.len() * size);
+            for v in &values {
+                data.extend_from_slice(&element_bytes(vm, source.elem, v)?[..size]);
+            }
+            fuel::native(vm);
+            Some(match source.elem {
+                Elem::U8 => new_bytes(vm, data, source.buffer),
+                elem => new_typed(vm, data, elem),
+            })
+        }
+        _ => None,
+    };
     vm.bytecode_builtin();
     Ok(Step::Done(match mode {
-        MAP | FILTER => {
-            let data = values_of(vm, fr.slot(vm, WALK_OUT))
-                .iter()
-                .map(|v| v.as_num() as u8)
-                .collect();
-            // Of the receiver's kind: a Buffer's map makes a Buffer.
-            let buffer = fr
-                .this_slot(vm)
-                .obj()
-                .is_some_and(|id| bytes_ref(vm, id).buffer);
-            new_bytes(vm, data, buffer)
-        }
+        MAP | FILTER => made.unwrap_or(Value::Undef),
         SOME => Value::Bool(false),
         EVERY => Value::Bool(true),
         FIND_INDEX | FIND_LAST_INDEX => Value::Num(-1.0),
@@ -1866,39 +2162,47 @@ fn walk_end(vm: &mut Vm, fr: Frame, mode: usize) -> Result<Step, Value> {
 }
 
 fn u_for_each(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FOR_EACH, "forEach")
+    walk(vm, this, args, callee, FOR_EACH, "forEach", false)
 }
 
 fn u_map(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, MAP, "map")
+    walk(vm, this, args, callee, MAP, "map", false)
 }
 
 fn u_filter(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FILTER, "filter")
+    walk(vm, this, args, callee, FILTER, "filter", false)
 }
 
 fn u_find(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FIND, "find")
+    walk(vm, this, args, callee, FIND, "find", false)
 }
 
 fn u_find_index(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FIND_INDEX, "findIndex")
+    walk(vm, this, args, callee, FIND_INDEX, "findIndex", false)
 }
 
 fn u_find_last(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FIND_LAST, "findLast")
+    walk(vm, this, args, callee, FIND_LAST, "findLast", false)
 }
 
 fn u_find_last_index(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FIND_LAST_INDEX, "findLastIndex")
+    walk(
+        vm,
+        this,
+        args,
+        callee,
+        FIND_LAST_INDEX,
+        "findLastIndex",
+        false,
+    )
 }
 
 fn u_some(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, SOME, "some")
+    walk(vm, this, args, callee, SOME, "some", false)
 }
 
 fn u_every(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, EVERY, "every")
+    walk(vm, this, args, callee, EVERY, "every", false)
 }
 
 // The slots of a `reduce` frame: the callback, the length fixed at the start, the next position, whether it walks
@@ -1909,22 +2213,29 @@ const RED_K: usize = 2;
 const RED_REVERSE: usize = 3;
 const RED_ACC: usize = 4;
 
-fn reduce(vm: &mut Vm, this: Value, args: &[Value], callee: Id, right: bool) -> Res {
+pub(super) fn reduce(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+    callee: Id,
+    right: bool,
+    typed: bool,
+) -> Res {
     let name = if right { "reduceRight" } else { "reduce" };
     fuel::method(vm);
-    let id = this_bytes(vm, &this, name)?;
+    let (id, label) = callback_receiver(vm, &this, name, typed)?;
     fuel::receiver_then_loop(vm);
-    let f = super::require_callback(vm, &arg(args, 0), &format!("Uint8Array.{name}"))?;
+    let f = super::require_callback(vm, &arg(args, 0), &format!("{label}.{name}"))?;
     fuel::native(vm);
     let len = len_of(vm, id);
     let (acc, k) = match args.get(1) {
         Some(acc) => (*acc, 0),
         None if len == 0 => {
             return Err(vm.type_error(&format!(
-                "Uint8Array.{name} of an empty array with no initial value."
+                "{label}.{name} of an empty array with no initial value."
             )));
         }
-        None => (byte_at(vm, id, if right { len - 1 } else { 0 }), 1),
+        None => (element_at(vm, id, if right { len - 1 } else { 0 }), 1),
     };
     vm.enter_native_sub(
         crate::native::NativeOp::Arrays,
@@ -1966,16 +2277,16 @@ fn reduce_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     };
     fr.set_index(vm, RED_K, k + 1);
     let (f, acc) = (fr.slot(vm, RED_F), fr.slot(vm, RED_ACC));
-    let v = Slot::pack(byte_at(vm, id, i));
+    let v = Slot::pack(element_at(vm, id, i));
     fr.call_slots(vm, f, Slot::UNDEF, [acc, v, Slot::index(i), this])
 }
 
 fn u_reduce(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    reduce(vm, this, args, callee, false)
+    reduce(vm, this, args, callee, false, false)
 }
 
 fn u_reduce_right(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    reduce(vm, this, args, callee, true)
+    reduce(vm, this, args, callee, true, false)
 }
 
 // ---------- TextEncoder and TextDecoder ----------
@@ -2156,10 +2467,10 @@ fn decoder_decode(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         _ => return Err(incompatible(vm, "TextDecoder.prototype.decode", &this)),
     };
     let input = arg(args, 0);
-    // A Uint8Array or an ArrayBuffer, as the reference decodes.
+    // An ArrayBuffer, a typed array of any kind or a DataView: the bytes it holds or views, as #152 decodes them.
     let bytes = match input {
         Value::Obj(o) => match &vm.heap[o as usize].kind {
-            Kind::Bytes(b) if matches!(b.elem, Elem::U8 | Elem::ArrayBuffer) => Some(**b),
+            Kind::Bytes(b) => Some(**b),
             _ => None,
         },
         _ => None,

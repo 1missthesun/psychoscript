@@ -323,6 +323,8 @@ pub struct Vm {
     pub(crate) code: std::sync::Arc<str>,
     /// The byte offsets `[start, end)` of the program's own lines (`Runtime::program_lines`), the rest being the host's.
     pub(crate) program: Option<(u32, u32)>,
+    /// The host's locale provider (`Runtime::locale`), not saved with the run.
+    pub(crate) locale: Option<std::sync::Arc<dyn crate::locale::LocaleProvider>>,
     /// Set while a built-in called from bytecode or a convert frame's rerun runs: a conversion that calls the
     /// program is then restarted instead of made inline (see `conversion.rs`).
     pub(crate) convert_ok: bool,
@@ -490,6 +492,7 @@ impl Vm {
             arrays_walked: true,
             code: std::sync::Arc::from(""),
             program: None,
+            locale: None,
             convert_ok: false,
             convert_req: None,
             replay: VecDeque::new(),
@@ -1656,7 +1659,11 @@ impl Vm {
             self.stack.truncate(fpos);
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
-        self.tick()?;
+        // `tick`, whose slow path may also stop the frame at its entry for a suspend.
+        self.budget -= 1;
+        if self.budget <= 0 {
+            return self.push_closure_frame_out(id, fpos, argc, is_base);
+        }
         let (is_arrow, arrow_this, np, nlocals, needs_extra, is_async, is_generator, is_program) = {
             let Kind::Closure(c) = &self.heap[id as usize].kind else {
                 return Ok(());
@@ -1741,6 +1748,55 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    /// `push_closure_frame` past its step budget: the budget's slow path, then the push again with the step spent. A
+    /// suspend someone wants (not the collector) puts an `EntryPause` frame above the new one, so loop-free recursion
+    /// stops too, and the dispatch loop takes no step of its own for it.
+    #[cold]
+    #[inline(never)]
+    fn push_closure_frame_out(
+        &mut self,
+        id: Id,
+        fpos: usize,
+        argc: usize,
+        is_base: bool,
+    ) -> Result<(), Value> {
+        self.budget_out(true)?;
+        self.budget += 1;
+        // The check before took a class constructor's `new`.
+        if let Kind::Closure(c) = &self.heap[id as usize].kind
+            && c.proto.class != 0
+        {
+            self.constructing = true;
+        }
+        self.push_closure_frame(id, fpos, argc, is_base)?;
+        if self.suspend_wanted && !self.gc.owns_suspend() {
+            self.push_entry_pause();
+        }
+        Ok(())
+    }
+
+    /// Pushes an `EntryPause` frame, a new one: taking a retired frame would change which frame the next call
+    /// reuses, which the call-stack limit counts by its old kind until it is written (see `push_frame`).
+    #[cold]
+    #[inline(never)]
+    fn push_entry_pause(&mut self) {
+        let base = self.stack.len() + 2;
+        self.stack.extend_from_slice(&[Slot::UNDEF, Slot::UNDEF]);
+        self.frames.push(Box::new(Frame {
+            func: self.native_proto.clone(),
+            pc: crate::native::START,
+            base,
+            upvals: self.no_upvals.clone(),
+            hbase: self.handlers.len() as u32,
+            extra: Box::default(),
+            argc: 0,
+            kind: FrameKind::Native(crate::native::NativeOp::EntryPause, 0),
+            is_base: false,
+            yield_pc: NO_YIELD,
+            depth: 0,
+        }));
     }
 
     /// Pushes a closure's frame for a call whose callee, receiver and arguments are on the stack from `fpos`.
@@ -2201,6 +2257,17 @@ impl Vm {
                 Ok(None)
             }
             crate::native::Step::Pushed => Ok(None),
+            crate::native::Step::Pause => {
+                let frame = self.frames.pop().expect("frame");
+                self.stack.truncate(frame.base - 2);
+                // The frame below stops at its entry, as at a back-edge, if the run is resumable and someone other
+                // than the collector still wants the stop. `handle_throw` ends the dispatch loop for it.
+                if self.run_depth != 1 || !self.suspend_wanted || self.gc_point() {
+                    return Ok(None);
+                }
+                self.suspended = true;
+                Err(Value::Uninit)
+            }
             crate::native::Step::DoneEmpty => {
                 let frame = self.frames.pop().expect("frame");
                 self.stack.truncate(frame.base - 2);
@@ -2359,6 +2426,10 @@ impl Vm {
     /// Unwinds to the nearest handler. `Err` carries what `run` must return when the base frame is left.
     #[inline(never)]
     fn handle_throw(&mut self, e: Value) -> Result<(), Result<Exit, Value>> {
+        // Not a throw: an `EntryPause` frame stopping the run (`Step::Pause`).
+        if let Value::Uninit = e {
+            return Err(Ok(Exit::Suspend));
+        }
         // The reference unwinds a throw in its driver loop, which starts the host calls queued so far.
         self.handover();
         let fatal = self.fatal.is_some();
@@ -3194,9 +3265,11 @@ impl Vm {
 
     pub fn run(&mut self) -> Result<Exit, Value> {
         let resumable = std::mem::take(&mut self.resumable_run) && self.run_depth == 0;
-        self.run_depth += 1;
+        // Only a resumable run runs at depth 1, where an `EntryPause` frame stops it (`Step::Pause`).
+        let depth = 2 - resumable as u32;
+        self.run_depth += depth;
         let r = self.run_frames(resumable);
-        self.run_depth -= 1;
+        self.run_depth -= depth;
         r
     }
 
@@ -3796,7 +3869,8 @@ impl Vm {
                         // A number into a typed array's element, written in place.
                         if let (Value::Obj(id), Value::Num(n), Value::Num(x)) = (o, k, v)
                             && let Kind::Bytes(b) = &self.heap[id as usize].kind
-                            && b.elem != crate::builtins::bytes::Elem::ArrayBuffer
+                            && b.elem.has_elements()
+                            && !b.elem.is_big()
                             && n as usize as f64 == n
                         {
                             let b = **b;
@@ -5103,6 +5177,9 @@ impl Vm {
             }
             // Nothing left to run: the reference's driver stops, starting the host calls queued so far.
             if !self.host.queued.is_empty() {
+                if self.heap_meter.is_some() {
+                    self.heap_wait();
+                }
                 self.handover();
                 continue;
             }
@@ -5148,7 +5225,8 @@ impl Vm {
                 .get(n as usize)
                 .copied()
                 .filter(|v| !matches!(v, Value::Uninit)),
-            Kind::Bytes(b) if b.elem != crate::builtins::bytes::Elem::ArrayBuffer => {
+            // A typed array's element, read in place; a BigInt array's go the general way.
+            Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
                 Some(b.num(self, n as usize).map_or(Value::Undef, Value::Num))
             }
             _ => None,

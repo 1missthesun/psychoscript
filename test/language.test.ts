@@ -299,6 +299,49 @@ describe("translate", () => {
     if (!result.ok) expect(result.error.message).toContain("un-awaited Promise")
   })
 
+  test("functions: mark puts Host.functionMarker where each function was, and the program keeps its functions", async () => {
+    const { runtime, calls } = translating({ functions: "mark" })
+    const m = Host.functionMarker
+    expect(
+      await value(
+        runtime,
+        `const f = () => 3
+        keep({ q: "x", format(v) { return v }, nested: { f: Math.max } }, [1, () => 2, keep], f, new Map([["k", () => 1]]))
+        return f()`,
+      ),
+    ).toBe(3)
+    expect(calls).toEqual([[{ q: "x", format: m, nested: { f: m } }, [1, m, m], m, new Map([["k", m]])]])
+    const result = await run(runtime, `keep({ p: Promise.resolve(1) })`)
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error.message).toContain("un-awaited Promise")
+  })
+
+  test("functions: mark puts Host.functionMarker in the result; a marker can't come back", async () => {
+    const { runtime } = translating({ functions: "mark" })
+    const m = Host.functionMarker
+    // The result's type stays `Json`; under "mark" it may also hold the marker.
+    const marked = async (code: string): Promise<unknown> => value(runtime, code)
+    expect(
+      await marked(`return { a: 1, f() {}, list: [() => 1, 2, keep], s: new Set([() => 1]), n: { g: class {} } }`),
+    ).toEqual({ a: 1, f: m, list: [m, 2, m], s: [m], n: { g: m } })
+    // Through the walk: a promise, a toJSON.
+    expect(await marked(`return [Promise.resolve({ f() {} }), { t: { toJSON() { return () => 1 } } }]`)).toEqual([
+      { f: m },
+      { t: m },
+    ])
+    expect(await marked(`return () => 1`)).toBe(m)
+    const back = await run(runtime, `await later({ f() {} })`)
+    expect(back.ok).toBe(false)
+    if (!back.ok) expect(back.error.message).toContain("later.f produced a function marker, which the program cannot hold.")
+    // drop and the default leave the result's functions out.
+    for (const translate of [{ functions: "drop" } as const, undefined]) {
+      expect(await value(translating(translate).runtime, `return { a: 1, f() {}, list: [() => 1] }`)).toEqual({
+        a: 1,
+        list: [null],
+      })
+    }
+  })
+
   test("promises: await waits for every promise inside the arguments and uses its value", async () => {
     const { runtime, calls } = translating({ promises: "await" })
     expect(

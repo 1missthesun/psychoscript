@@ -29,6 +29,12 @@ pub const COMPILE_STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
 pub const RUN_STACK_BUDGET: usize = 512 << 10;
 /// Room on a thread beyond what its work is measured to need.
 pub(crate) const THREAD_STACK_BASE: usize = 256 << 10;
+/// The most levels, by [`nesting::bound`], a program is parsed with: a deeper one is refused unparsed. The parser
+/// has no guard of its own and recurses once a level, so it takes stack, memory and time by a program's depth (1 MiB
+/// of `{` took 961 MiB and 0.6 s in a release build), for a program the compiler then refuses past 2,000 levels.
+/// The bound counts a level for each token of the longest item at each depth, so this is far above what a program
+/// that compiles needs: of 35 minified bundles, up to 1.1 MB, the deepest was bounded at 591.
+pub const MAX_COMPILE_LEVELS: usize = 1 << 16;
 
 /// A program compiled once to run many times: its bytecode and the strings it interned, which every run starts from
 /// a copy of, so a run of it is the same as a run of its source. Cheap to clone, and shared across threads.
@@ -82,9 +88,10 @@ impl<'a> From<&'a Compiled> for Code<'a> {
 }
 
 /// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
-pub fn compile_program(code: &str) -> Result<Compiled, Diagnostic> {
+pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, Diagnostic> {
     let mut atoms = Strings::fresh();
-    let program = compile(code, &mut atoms).map_err(|e| compile_diagnostic(code, e))?;
+    let program =
+        compile(code, &mut atoms, max_source_bytes).map_err(|e| compile_diagnostic(code, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
         code: Arc::from(code),
         program,
@@ -113,7 +120,18 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 /// more native stack for deep syntax, so only compiling moves. On `wasm32`, where spawning a helper thread is
 /// unsupported, programs exceeding `RUN_STACK_BUDGET` return an error instead of attempting to spawn or overflowing
 /// the wasm stack.
-pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError> {
+pub fn compile(
+    code: &str,
+    atoms: &mut Strings,
+    max_source_bytes: usize,
+) -> Result<Program, CompileError> {
+    if code.len() > max_source_bytes {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: format!("Program is larger than {max_source_bytes} bytes."),
+            offset: None,
+        });
+    }
     // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
     let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
     let need = match fits(code.len()) {
@@ -122,6 +140,13 @@ pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError>
     };
     if need <= RUN_STACK_BUDGET {
         return compiler::compile(code, atoms);
+    }
+    if need > MAX_COMPILE_LEVELS.saturating_mul(COMPILE_STACK_PER_LEVEL) {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: "SyntaxError: Program is nested too deeply to compile.".into(),
+            offset: None,
+        });
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -186,7 +211,7 @@ pub fn start(
         Code::Compiled(c) => (c.0.code.clone(), c.0.program.clone(), c.0.atoms.clone()),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
-            match compile(code, &mut atoms) {
+            match compile(code, &mut atoms, rt.setup().limits.source_limit()) {
                 Ok(p) => (Arc::from(code), p, atoms),
                 Err(e) => return Err(Box::new(failed(compile_diagnostic(code, e)))),
             }
@@ -203,7 +228,7 @@ pub fn start(
     host::install(&mut vm, &program.globals);
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
-    vm.start_heap_meter(false);
+    vm.start_heap_meter(false, setup.measure_heap);
     for (k, v) in &options.bindings {
         // Host globals of the same name win, as in the reference.
         if k.as_str().is_some_and(|k| host::has_host_global(&vm, k)) {
@@ -215,6 +240,7 @@ pub fn start(
     }
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+    vm.locale = setup.locale.clone();
     vm.load(program);
     Ok(Box::new(Running::new(vm, code)))
 }
@@ -231,7 +257,8 @@ pub fn start_for_resume(
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
     let code = restored.code;
     let mut atoms = Strings::fresh();
-    let mut program = compile(&code, &mut atoms).map_err(|_| {
+    // The run that saved the state accepted its source: it compiles again whatever its size.
+    let mut program = compile(&code, &mut atoms, code.len()).map_err(|_| {
         crate::snapshot::SnapshotError::new(
             "Source main does not compile in this build, so it can't resume.",
         )
@@ -253,10 +280,11 @@ pub fn start_for_resume(
     host::install(&mut vm, &program.globals);
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
-    vm.start_heap_meter(true);
+    vm.start_heap_meter(true, setup.measure_heap);
     let code: Arc<str> = Arc::from(code);
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+    vm.locale = setup.locale.clone();
     vm.load(program);
     Ok(Resumed {
         running: Box::new(Running::new(vm, code)),

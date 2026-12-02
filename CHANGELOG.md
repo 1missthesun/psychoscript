@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `Host.fn(..., { source })`: the `name` and `length` the program sees come from another function, so a wrapper
+  keeps the name and length of the function it stands for.
+- `Host.observe(fn, { before, after })` (Promise and Effect APIs): hooks around every call of a `Host.Fn`.
+  `before` runs first, and a throwing or failing `before` stops the call. `after` runs once, when the value the
+  function gave (or the Promise, Effect or `HostWork` it returned) has ended, with `success`, `failure` or
+  `interrupted`; a suspend fires it not at all. The observed function keeps its kind and options,
+  `Host.observe(fn, {})` is `fn`, and its calls receive `args` and an empty `path` in the hook. In the Promise API
+  `Host.ObservedCall` carries no `context`, so hooks cannot see the run's opaque context; the Effect API's
+  `Host.ObservedCall` still has it. `Host.Observed` is the function `observe` returns, and in the Effect API
+  `Host.ObserveHooks<R1, R2>` lets `before` and `after` need different services. In the Promise API a sync function
+  with sync hooks stays synchronous. Durable functions and namespaces come later.
+- `translate: { functions: "mark" }`: a program function inside a host call's argument, or in the run's result,
+  crosses as `Host.functionMarker`, which the host can detect but not call, instead of failing the call or being left
+  out. A host can't give a marker back to the program.
+- `limits.maxValueDepth`: how deep a value may nest where it crosses to or from the host and in `JSON.stringify`; 32
+  by default as before, at most 256. A saved run keeps its depth.
 - **Breaking:** `runtime.compile(code)` gives a `Script`, as `{ ok: true, value }` like a run's `Result`, and a
   `Script` has its syntax tree as `script.ast` (the tree `parseProgram` gives), so a host that walks a program before
   running it no longer parses it twice. To migrate: `Compiled` is now `Script`, and `result.compiled` is

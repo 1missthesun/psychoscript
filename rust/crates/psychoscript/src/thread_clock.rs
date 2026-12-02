@@ -4,19 +4,25 @@
 //! machine stretches wall-clock time; a thread's CPU time only grows while the thread runs.
 //!
 //! [`ThreadClock::current`] takes the calling thread's clock; [`ThreadClock::now`] reads it from any thread, for
-//! instance a host timing another thread's slice.
+//! instance a host timing another thread's slice. [`ThreadClock::current_now`] reads the calling thread's own CPU time
+//! directly without duplicating or allocating a cross-thread handle.
 //!
-//! - Linux and Android: `clock_gettime` on the thread's CPU clock (`pthread_getcpuclockid`). Once the kernel has
-//!   released an ended thread the clock is gone and reads as zero. On Linux that is a moment after `join` returns
-//!   (longer on a busy machine); until then the clock reads the thread's own final time. The clock names the thread
-//!   by its id, which the kernel only resolves among the threads of this process: a new thread of this process given
-//!   the same id (after the ids wrap around at `pid_max`) would be read instead.
-//! - Apple platforms: `thread_info(THREAD_BASIC_INFO)`, user and system time, to the microsecond. Each clock holds its
-//!   own send right to the thread's port (`mach_thread_self`, released on drop), so once the thread has ended its name
-//!   is a dead name that reads as zero, and can't be reused for another port while a clock holds it.
-//! - Windows: `GetThreadTimes`, kernel and user time in 100 ns units, on a duplicated handle to the thread, closed when
-//!   the last clone is dropped; the handle keeps the thread's identity. Once the thread has ended it reads as zero.
-//! - Elsewhere (wasm, ...): wall-clock time since the first reading, which is what there is.
+//! - Linux and Android: `clock_gettime` on the thread's CPU clock (`pthread_getcpuclockid` for cross-thread clocks;
+//!   `CLOCK_THREAD_CPUTIME_ID` directly for `current_now`). Once the kernel has released an ended thread the clock is
+//!   gone and reads as zero. On Linux that is a moment after `join` returns (longer on a busy machine); until then the
+//!   clock reads the thread's own final time. The clock names the thread by its id, which the kernel only resolves
+//!   among the threads of this process: a new thread of this process given the same id (after the ids wrap around at
+//!   `pid_max`) would be read instead.
+//! - Apple platforms: `thread_info(THREAD_BASIC_INFO)`, user and system time, to the microsecond. Cross-thread clocks
+//!   hold their own send right to the thread's port (`mach_thread_self`, released on drop), so once the thread has
+//!   ended its name is a dead name that reads as zero, and can't be reused for another port while a clock holds it.
+//!   `current_now` reads through `pthread_mach_thread_np(pthread_self())` with no send-right acquisition or release,
+//!   and is safe across `fork()`.
+//! - Windows: `GetThreadTimes`, kernel and user time in 100 ns units. Cross-thread clocks duplicate a real handle to
+//!   the thread (closed when the last clone is dropped, keeping the thread's identity; reads as zero once ended).
+//!   `current_now` passes `GetCurrentThread()`'s pseudo-handle directly with no handle duplication, wait, close, or
+//!   heap allocation.
+//! - Elsewhere (wasm, ...): monotonic wall-clock time since the first reading (`Some(...)`), which is what there is.
 //!
 //! Every `unsafe` block is one OS call, with out pointers to locals of the size the call expects, or handles this
 //! module owns.
@@ -41,6 +47,13 @@ impl ThreadClock {
     pub fn now(&self) -> Duration {
         sys::now(&self.0)
     }
+
+    /// CPU time (user + system) the calling thread has used, without allocating or duplicating a cross-thread handle.
+    /// Returns `None` if the OS clock call fails. On platforms without a thread CPU clock (such as wasm32), returns
+    /// `Some` with monotonic wall-clock time since the first reading.
+    pub fn current_now() -> Option<Duration> {
+        sys::current_now()
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -58,16 +71,26 @@ mod sys {
         id
     }
 
-    pub fn now(clock: &Handle) -> Duration {
+    fn read(clock: libc::clockid_t) -> Option<Duration> {
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: `ts` is a valid out pointer; the clock of a thread that ended fails (`EINVAL`), and reads as zero.
-        if unsafe { libc::clock_gettime(*clock, &mut ts) } != 0 {
-            return Duration::ZERO;
+        // SAFETY: `ts` is a valid out pointer; the clock of a thread that ended fails (`EINVAL`), and reads as `None`.
+        if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+            return None;
         }
-        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+        let secs = u64::try_from(ts.tv_sec).ok()?;
+        let nanos = u32::try_from(ts.tv_nsec).ok()?;
+        Some(Duration::new(secs, nanos))
+    }
+
+    pub fn now(clock: &Handle) -> Duration {
+        read(*clock).unwrap_or(Duration::ZERO)
+    }
+
+    pub fn current_now() -> Option<Duration> {
+        read(libc::CLOCK_THREAD_CPUTIME_ID)
     }
 }
 
@@ -133,25 +156,41 @@ mod sys {
         Handle(unsafe { libc::mach_thread_self() })
     }
 
-    pub fn now(thread: &Handle) -> Duration {
+    fn read(port: libc::mach_port_t) -> Option<Duration> {
         // SAFETY: a plain C struct of integers, for which all zeroes is a valid value.
         let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
         let mut count = libc::THREAD_BASIC_INFO_COUNT;
         // SAFETY: `info` and `count` are valid out pointers, `count` the size of `info` in words. A dead name (the
-        // thread ended) or the null name fails, and reads as zero.
+        // thread ended) or the null name fails, and reads as `None`.
         let kr = unsafe {
             libc::thread_info(
-                thread.0,
+                port,
                 libc::THREAD_BASIC_INFO as libc::thread_flavor_t,
                 &mut info as *mut libc::thread_basic_info as libc::thread_info_t,
                 &mut count,
             )
         };
         if kr != libc::KERN_SUCCESS {
-            return Duration::ZERO;
+            return None;
         }
-        let micros = |t: libc::time_value_t| t.seconds as u64 * 1_000_000 + t.microseconds as u64;
-        Duration::from_micros(micros(info.user_time) + micros(info.system_time))
+        let micros = |t: libc::time_value_t| {
+            u64::try_from(t.seconds)
+                .ok()?
+                .checked_mul(1_000_000)?
+                .checked_add(u64::try_from(t.microseconds).ok()?)
+        };
+        let total_us = micros(info.user_time)?.checked_add(micros(info.system_time)?)?;
+        Some(Duration::from_micros(total_us))
+    }
+
+    pub fn now(thread: &Handle) -> Duration {
+        read(thread.0).unwrap_or(Duration::ZERO)
+    }
+
+    pub fn current_now() -> Option<Duration> {
+        // SAFETY: the calling thread's own Mach port, which needs no send-right release and caches nothing across `fork()`.
+        let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+        read(port)
     }
 }
 
@@ -239,6 +278,14 @@ mod sys {
         Arc::new(Owned(handle))
     }
 
+    fn filetime_duration(kernel: FileTime, user: FileTime) -> Option<Duration> {
+        let ticks = |t: FileTime| (u64::from(t.high) << 32) | u64::from(t.low);
+        let total = ticks(kernel).checked_add(ticks(user))?;
+        let secs = total / 10_000_000;
+        let nanos = ((total % 10_000_000) * 100) as u32;
+        Some(Duration::new(secs, nanos))
+    }
+
     pub fn now(thread: &Handle) -> Duration {
         let handle = thread.0;
         // SAFETY: `handle` is a thread handle this clock owns; a thread's handle is signalled once it has ended.
@@ -251,8 +298,26 @@ mod sys {
         {
             return Duration::ZERO;
         }
-        let ticks = |t: FileTime| (u64::from(t.high) << 32) | u64::from(t.low);
-        Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+        filetime_duration(kernel, user).unwrap_or(Duration::ZERO)
+    }
+
+    pub fn current_now() -> Option<Duration> {
+        let (mut creation, mut exit, mut kernel, mut user) = Default::default();
+        // SAFETY: `GetCurrentThread()` returns the calling thread's pseudo-handle, always valid on the calling thread,
+        // and the four `FileTime` pointers are valid out pointers.
+        if unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } == 0
+        {
+            return None;
+        }
+        filetime_duration(kernel, user)
     }
 }
 
@@ -277,6 +342,10 @@ mod sys {
 
     pub fn now(_: &Handle) -> Duration {
         ORIGIN.get_or_init(Instant::now).elapsed()
+    }
+
+    pub fn current_now() -> Option<Duration> {
+        Some(now(&Handle))
     }
 }
 
@@ -422,6 +491,37 @@ mod tests {
             others.into_iter().for_each(|t| t.join().unwrap());
             drop(clock);
             assert_eq!(copy.now(), Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn current_thread_now_is_monotonic_and_tracks_cpu_work() {
+        let mut prev = ThreadClock::current_now().expect("current thread clock available");
+        let start = prev;
+        let wall = Instant::now();
+        while prev.saturating_sub(start) < Duration::from_millis(20)
+            && wall.elapsed() < Duration::from_secs(5)
+        {
+            spin(Duration::from_micros(100));
+            let cur = ThreadClock::current_now().expect("current thread clock available");
+            assert!(cur >= prev, "clock moved backwards: {prev:?} -> {cur:?}");
+            prev = cur;
+        }
+        assert!(
+            prev.saturating_sub(start) >= Duration::from_millis(20),
+            "expected >= 20ms CPU time, got {:?}",
+            prev.saturating_sub(start)
+        );
+        if MEASURES_CPU {
+            let before_sleep = ThreadClock::current_now().unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            let after_sleep = ThreadClock::current_now().unwrap();
+            assert!(after_sleep >= before_sleep);
+            assert!(
+                after_sleep - before_sleep < Duration::from_millis(20),
+                "sleep advanced CPU time by {:?}",
+                after_sleep - before_sleep
+            );
         }
     }
 }

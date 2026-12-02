@@ -6,32 +6,11 @@ mod buffer;
 pub mod bytes;
 pub(crate) mod collections;
 pub mod date;
-#[cfg(feature = "locale")]
-mod date_locale;
+pub(crate) mod date_locale;
 pub mod exotic;
 pub(crate) mod fuel;
 pub mod iterator;
-#[cfg(feature = "locale")]
-mod number_locale;
-#[cfg(not(feature = "locale"))]
-mod number_locale {
-    pub(crate) enum Input {
-        Number(f64),
-        BigInt(String),
-    }
-    pub(crate) fn to_locale_string(
-        vm: &mut crate::vm::Vm,
-        input: Input,
-        _args: &[crate::value::Value],
-        _method: &'static str,
-    ) -> crate::vm::Res {
-        let s = match input {
-            Input::Number(x) => crate::value::num_to_string(x),
-            Input::BigInt(digits) => digits,
-        };
-        Ok(vm.string_val(s))
-    }
-}
+pub(crate) mod number_locale;
 mod numfmt;
 pub(crate) mod object;
 pub mod regexp;
@@ -108,6 +87,8 @@ pub struct StdProtos {
     pub params: Id,
     pub headers: Id,
     pub array_buffer: Id,
+    /// `DataView.prototype`, made with the typed arrays (`LAZY_TYPED`).
+    pub data_view: Id,
     /// `Math`, `JSON` and `crypto` (with its lazy group), whose `Symbol.toStringTag` objects inheriting from them
     /// report (see `object::class_tag`).
     pub math: Id,
@@ -116,7 +97,7 @@ pub struct StdProtos {
     /// `BigInt.prototype`, made with its lazy group (`LAZY_BIGINT`).
     pub bigint: Id,
     /// The prototypes of the typed arrays other than Uint8Array, in `Elem::TYPED` order.
-    pub typed: [Id; 5],
+    pub typed: [Id; 11],
     /// The lazily installed groups already set up (see `LAZY`).
     pub loaded: u16,
 }
@@ -127,7 +108,11 @@ impl StdProtos {
         match elem {
             bytes::Elem::U8 => self.uint8,
             bytes::Elem::ArrayBuffer => self.array_buffer,
-            e => self.typed[e as usize - 1],
+            bytes::Elem::DataView => self.data_view,
+            e => {
+                let i = bytes::Elem::TYPED.iter().position(|t| *t == e).unwrap_or(1);
+                self.typed[i.saturating_sub(1)]
+            }
         }
     }
 }
@@ -158,11 +143,18 @@ const LAZY: &[LazyGroup] = &[
         LAZY_TYPED,
         &[
             "ArrayBuffer",
+            "DataView",
             "Uint16Array",
             "Uint32Array",
             "Int32Array",
             "Float32Array",
             "Float64Array",
+            "Int8Array",
+            "Uint8ClampedArray",
+            "Int16Array",
+            "Float16Array",
+            "BigInt64Array",
+            "BigUint64Array",
         ],
         typed::setup,
     ),
@@ -282,11 +274,18 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Uint8Array",
     "Buffer",
     "ArrayBuffer",
+    "DataView",
     "Uint16Array",
     "Uint32Array",
     "Int32Array",
     "Float32Array",
     "Float64Array",
+    "Int8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Float16Array",
+    "BigInt64Array",
+    "BigUint64Array",
     "WeakMap",
     "WeakSet",
     "Iterator",
@@ -544,6 +543,7 @@ pub fn builtin_string(vm: &mut Vm, v: &Value) -> Result<String, Value> {
         Kind::Date(t) => date::display(*t),
         Kind::RegExp(_) => regexp::inspect(vm, id),
         Kind::Bytes(b) if b.elem == bytes::Elem::ArrayBuffer => "[object ArrayBuffer]".to_owned(),
+        Kind::Bytes(b) if b.elem == bytes::Elem::DataView => "[object DataView]".to_owned(),
         Kind::Bytes(b) if b.elem != bytes::Elem::U8 => bytes::join_nums(vm, b, ","),
         Kind::Bytes(b) if b.buffer => {
             crate::strings::external_text(String::from_utf8_lossy(&b.to_vec(vm)).into_owned())

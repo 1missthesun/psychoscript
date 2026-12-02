@@ -1,5 +1,5 @@
 // What fails, and how: bad lengths and offsets, a missing new, a set past the end, the wrong receiver, read-only
-// properties, and the Array methods typed arrays here leave out.
+// properties, a callback that isn't one, and random values for a float kind.
 const buf = new ArrayBuffer(16)
 const fa = new Float32Array(buf)
 const errs = []
@@ -24,9 +24,9 @@ for (const fn of [
   () => Uint8Array.prototype.toHex.call(fa),
   () => { fa.length = 3 },
   () => { fa.buffer = null },
-  () => fa.map((x) => x),
-  () => fa.forEach((x) => x),
-  () => new TextDecoder().decode(fa),
+  () => fa.map(5),
+  () => Float32Array.prototype.forEach.call(buf, (x) => x),
+  () => crypto.getRandomValues(fa),
   () => Float32Array.from([1], 5),
   () => Float32Array.from(5),
   () => delete fa[0],

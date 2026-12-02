@@ -593,8 +593,11 @@ impl Vm {
 }
 
 /// Natives promises make at run time, which a snapshot names like the built-ins'.
-pub fn snapshot_natives() -> [crate::vm::NativeFn; 2] {
-    [resolver_resolve, resolver_reject]
+pub fn snapshot_natives() -> [(&'static str, crate::vm::NativeFn); 2] {
+    [
+        ("resolver_resolve", resolver_resolve),
+        ("resolver_reject", resolver_reject),
+    ]
 }
 
 fn resolver_resolve(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Result<Value, Value> {

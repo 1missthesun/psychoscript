@@ -239,3 +239,78 @@ fn finished_async_functions_dont_pile_up() {
         assert_eq!(result, Ok(json!(100000)), "{code}");
     }
 }
+
+#[test]
+fn run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats() {
+    use std::sync::{Mutex, OnceLock};
+
+    let sample_at_tick = |rt: Runtime, code: &str| {
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let seen = samples.clone();
+        let rt = rt.globals(move |run| {
+            let (run, seen) = (run.clone(), seen.clone());
+            [(
+                "tick",
+                HostFunction::new_async(move |_, _| {
+                    seen.lock().unwrap().push(run.heap_bytes());
+                    async { Ok(HostValue::Undefined) }
+                }),
+            )]
+        });
+        assert!(rt.execute(code).result.is_ok());
+        samples.lock().unwrap().clone()
+    };
+
+    assert_eq!(
+        sample_at_tick(Runtime::make(), "await tick(); return 1"),
+        [None]
+    );
+
+    // `measure_heap` measures at the waits, without a limit or under one too large to be due.
+    for rt in [Runtime::make(), capped(1 << 40)] {
+        let samples = sample_at_tick(
+            rt.measure_heap(true),
+            "const small = [1, 2, 3]; await tick();
+             const big = new Array(200_000).fill(0);
+             for (let i = 0; i < 4; i++) new Array(40_000).fill(i);
+             await tick(); return small.length + big.length",
+        );
+        assert!(
+            matches!(samples[0], Some(b) if b > 0 && b < 100_000),
+            "{samples:?}"
+        );
+        assert!(
+            matches!((samples[0], samples[1]), (Some(a), Some(b)) if b > a),
+            "{samples:?}"
+        );
+    }
+
+    // A limit alone reports what it measures, both under and over it.
+    for (cap, ok) in [(1 << 20, true), (4096, false)] {
+        let handle = Arc::new(OnceLock::new());
+        let keep = handle.clone();
+        let rt = capped(cap).globals(move |run| {
+            let _ = keep.set(run.clone());
+            Vec::<(&str, HostValue)>::new()
+        });
+        let outcome = rt.execute("Math.kept = new Array(1000); return 1");
+        let bytes = handle.get().unwrap().heap_bytes();
+        if ok {
+            assert_eq!(outcome.json().unwrap(), json!(1));
+            assert!(matches!(bytes, Some(b) if b > 0 && b <= cap), "{bytes:?}");
+        } else {
+            assert_eq!(
+                outcome.result.unwrap_err().kind,
+                DiagnosticKind::MemoryLimitExceeded
+            );
+            assert!(matches!(bytes, Some(b) if b > cap), "{bytes:?}");
+        }
+    }
+}
+
+#[test]
+fn run_heap_bytes_in_the_round_trip_mode() {
+    support::in_round_trip_mode(
+        "run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats",
+    );
+}

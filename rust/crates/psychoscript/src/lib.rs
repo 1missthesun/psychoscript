@@ -29,6 +29,7 @@ mod heap;
 mod host;
 mod host_function;
 mod iteration;
+pub mod locale;
 mod native;
 mod nesting;
 mod object;
@@ -52,6 +53,7 @@ mod time;
 mod value;
 mod vm;
 
+pub use compiler::DEFAULT_MAX_SOURCE_BYTES;
 pub use convert::MAX_VALUE_DEPTH_LIMIT;
 pub use data::Data;
 pub use diagnostic::{Clock, Diagnostic, DiagnosticKind, Interrupted, Limits};

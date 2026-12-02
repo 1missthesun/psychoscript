@@ -1,11 +1,11 @@
-//! `Number.prototype.toLocaleString` and `BigInt.prototype.toLocaleString` through ICU4X, keeping step with the
-//! reference, whose host `Intl.NumberFormat` is ICU4C under Bun.
+//! `Number.prototype.toLocaleString` and `BigInt.prototype.toLocaleString`, keeping step with the reference, whose host
+//! `Intl.NumberFormat` is ICU4C under Bun.
 //!
 //! The reference reads the locale list and the `Intl.NumberFormat` options through their getters, converts each object
 //! among them to a primitive, and hands them to the host. This module is handed those primitives (see
 //! `number_locale_string`), resolves the options as `Intl.NumberFormat` does — in its order, with the host's error kinds
-//! and messages — and formats with ICU4X's CLDR data. The locale is the first valid tag, as for Date
-//! (`date_locale::locale_of`).
+//! and messages — for the run's locale provider; with the `locale` feature, it formats with ICU4X's CLDR data for
+//! `IcuLocale`. The locale is the first valid tag, as for Date (`date_locale::locale_of`).
 //!
 //! Only the decimal style in standard notation is formatted: a `style` of `percent`, `currency` or `unit`, or a
 //! `notation` other than `standard`, is validated as the reference validates it and then refused with a RangeError
@@ -13,16 +13,23 @@
 //! locale. The differences from the host are recorded by `conformance/number-locale.ts` and replayed by
 //! `bench/tests/date_locale.rs`.
 
-use fixed_decimal::{
-    Decimal, RoundingIncrement, Sign, SignDisplay, SignedRoundingMode, UnsignedRoundingMode,
-};
+#[cfg(feature = "locale")]
+use fixed_decimal::{Decimal, RoundingIncrement, Sign, SignedRoundingMode, UnsignedRoundingMode};
+#[cfg(feature = "locale")]
 use icu_decimal::options::{DecimalFormatterOptions, GroupingStrategy};
+#[cfg(feature = "locale")]
 use icu_decimal::{DecimalFormatter, DecimalFormatterPreferences};
+#[cfg(feature = "locale")]
 use icu_locale_core::extensions::unicode::Value as KeywordValue;
+#[cfg(feature = "locale")]
 use icu_locale_core::preferences::extensions::unicode::keywords::NumberingSystem;
+#[cfg(feature = "locale")]
 use writeable::Writeable;
 
 use super::date_locale::{DateError, locale_of};
+use crate::locale::{
+    Grouping, NumberOptions, Numeric as Input, RoundingMode, RoundingType, SignDisplay,
+};
 
 /// An option's value as the reference hands it to the host: a primitive, or an object it could not convert (an
 /// opaque value), which the host's ToString reads as `text`.
@@ -116,12 +123,6 @@ pub(crate) fn numeric(at: usize) -> bool {
     (9..=14).contains(&at)
 }
 
-/// The number being formatted: a Number, or a BigInt's decimal digits.
-pub(crate) enum Input {
-    Number(f64),
-    BigInt(String),
-}
-
 /// The locale tags and the options a `toLocaleString` call read: `options[i]` is `NUMBER_OPTIONS[i]`'s value.
 pub(crate) struct Request {
     /// `Number.prototype.toLocaleString` or `BigInt.prototype.toLocaleString`, for the refusal's message.
@@ -166,31 +167,6 @@ impl Request {
     }
 }
 
-/// How the digits are rounded (the spec's `[[RoundingType]]`).
-#[derive(Clone, Copy, PartialEq)]
-enum RoundingType {
-    Fraction,
-    Significant,
-    MorePrecision,
-    LessPrecision,
-}
-
-/// The resolved digit, rounding, grouping and sign options.
-struct Resolved {
-    min_integer: i16,
-    min_fraction: i16,
-    max_fraction: i16,
-    min_significant: i16,
-    max_significant: i16,
-    rounding: RoundingType,
-    increment: u16,
-    mode: SignedRoundingMode,
-    strip_if_integer: bool,
-    grouping: GroupingStrategy,
-    sign: SignDisplay,
-    numbering_system: Option<String>,
-}
-
 const STYLES: [&str; 4] = ["decimal", "percent", "currency", "unit"];
 const ROUNDING_MODES: [&str; 9] = [
     "ceil",
@@ -207,10 +183,22 @@ const INCREMENTS: [u16; 15] = [
     1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000,
 ];
 
-/// Formats `input` for the resolved locale and options.
-pub(crate) fn format(input: &Input, request: &Request) -> Result<String, DateError> {
-    let locale = locale_of(&request.tags)?;
-    let resolved = resolve(request)?;
+/// The number without locale data (`FallbackLocale`): its `toString`.
+pub(crate) fn fallback(input: &Input) -> String {
+    match input {
+        Input::Number(x) => crate::value::num_to_string(*x),
+        Input::BigInt(digits) => digits.clone(),
+    }
+}
+
+/// Formats `input` for the locale tags and options `resolve` gave.
+#[cfg(feature = "locale")]
+pub(crate) fn format(
+    input: &Input,
+    tags: &[String],
+    resolved: &NumberOptions,
+) -> Result<String, String> {
+    let locale = locale_of(tags).unwrap_or(icu_locale_core::locale!("en-US"));
     let mut prefs = DecimalFormatterPreferences::from(&locale);
     // The option wins over the locale's `-u-nu-`; one with no data falls back to the locale's own.
     if let Some(nu) = resolved
@@ -221,20 +209,26 @@ pub(crate) fn format(input: &Input, request: &Request) -> Result<String, DateErr
     {
         prefs.numbering_system = Some(nu);
     }
-    let formatter =
-        DecimalFormatter::try_new(prefs, DecimalFormatterOptions::from(resolved.grouping))
-            .or_else(|_| DecimalFormatter::try_new(Default::default(), Default::default()))
-            .map_err(|_| DateError::Range("Internal error: no number formatting data".into()))?;
+    let grouping = match resolved.use_grouping {
+        Grouping::Auto => GroupingStrategy::Auto,
+        Grouping::Always => GroupingStrategy::Always,
+        Grouping::Min2 => GroupingStrategy::Min2,
+        Grouping::Never => GroupingStrategy::Never,
+    };
+    let formatter = DecimalFormatter::try_new(prefs, DecimalFormatterOptions::from(grouping))
+        .or_else(|_| DecimalFormatter::try_new(Default::default(), Default::default()))
+        .map_err(|_| "Internal error: no number formatting data".to_owned())?;
+    let sign = sign_display(resolved.sign_display);
     let number = match input {
         Input::Number(x) if x.is_nan() => {
-            return Ok(symbol(&formatter, "NaN", nan_sign(&resolved)));
+            return Ok(symbol(&formatter, "NaN", nan_sign(resolved)));
         }
         Input::Number(x) if x.is_infinite() => {
             let mut one = Decimal::from(1);
             if *x < 0.0 {
                 one.set_sign(Sign::Negative);
             }
-            one.apply_sign_display(resolved.sign);
+            one.apply_sign_display(sign);
             return Ok(symbol(&formatter, "∞", one.sign));
         }
         // Rust writes a finite double as its shortest round-trip decimal, without an exponent.
@@ -244,24 +238,40 @@ pub(crate) fn format(input: &Input, request: &Request) -> Result<String, DateErr
     let Ok(mut decimal) = Decimal::try_from_str(&number) else {
         return Ok(number);
     };
-    round(&mut decimal, &resolved);
+    round(&mut decimal, resolved);
     if resolved.strip_if_integer {
         decimal.absolute.trim_end_if_integer();
     }
-    decimal.absolute.pad_start(resolved.min_integer);
-    decimal.apply_sign_display(resolved.sign);
+    decimal
+        .absolute
+        .pad_start(resolved.minimum_integer_digits as i16);
+    decimal.apply_sign_display(sign);
     Ok(formatter.format(&decimal).write_to_string().into_owned())
 }
 
+#[cfg(feature = "locale")]
+fn sign_display(sign: SignDisplay) -> fixed_decimal::SignDisplay {
+    use fixed_decimal::SignDisplay as Icu;
+    match sign {
+        SignDisplay::Auto => Icu::Auto,
+        SignDisplay::Never => Icu::Never,
+        SignDisplay::Always => Icu::Always,
+        SignDisplay::ExceptZero => Icu::ExceptZero,
+        SignDisplay::Negative => Icu::Negative,
+    }
+}
+
 /// The sign a NaN shows: only `always` gives it one, a plus.
-fn nan_sign(resolved: &Resolved) -> Sign {
-    match resolved.sign {
+#[cfg(feature = "locale")]
+fn nan_sign(resolved: &NumberOptions) -> Sign {
+    match resolved.sign_display {
         SignDisplay::Always => Sign::Positive,
         _ => Sign::None,
     }
 }
 
 /// `text` (NaN or infinity) in the locale's sign pattern: its signed `1` with the digit replaced.
+#[cfg(feature = "locale")]
 fn symbol(formatter: &DecimalFormatter, text: &str, sign: Sign) -> String {
     let one = formatter
         .format(&Decimal::from(1))
@@ -279,31 +289,34 @@ fn symbol(formatter: &DecimalFormatter, text: &str, sign: Sign) -> String {
 
 /// Rounds `decimal` as `FormatNumericToString` does: to fraction digits, significant digits, or whichever of the two
 /// is more or less precise.
-fn round(decimal: &mut Decimal, resolved: &Resolved) {
-    match resolved.rounding {
-        RoundingType::Fraction => {
+#[cfg(feature = "locale")]
+fn round(decimal: &mut Decimal, resolved: &NumberOptions) {
+    match resolved.rounding_type {
+        RoundingType::FractionDigits => {
             *decimal = round_fraction(decimal.clone(), resolved);
         }
-        RoundingType::Significant => {
+        RoundingType::SignificantDigits => {
             *decimal = round_significant(decimal.clone(), resolved).0;
         }
         RoundingType::MorePrecision | RoundingType::LessPrecision => {
             let (significant, magnitude) = round_significant(decimal.clone(), resolved);
             let fraction = round_fraction(decimal.clone(), resolved);
-            let significant_first = magnitude <= -resolved.max_fraction;
-            *decimal = if significant_first == (resolved.rounding == RoundingType::MorePrecision) {
-                significant
-            } else {
-                fraction
-            };
+            let significant_first = magnitude <= -(resolved.maximum_fraction_digits as i16);
+            *decimal =
+                if significant_first == (resolved.rounding_type == RoundingType::MorePrecision) {
+                    significant
+                } else {
+                    fraction
+                };
         }
     }
 }
 
 /// ToRawFixed: rounded to `max_fraction` digits by the increment, then at least `min_fraction`.
-fn round_fraction(mut decimal: Decimal, resolved: &Resolved) -> Decimal {
+#[cfg(feature = "locale")]
+fn round_fraction(mut decimal: Decimal, resolved: &NumberOptions) -> Decimal {
     // An increment is 1, 2, 5 or 25 at a power of ten.
-    let n = resolved.increment;
+    let n = resolved.rounding_increment;
     let (base, shift) = match n.is_multiple_of(25) && matches!(n / 25, 1 | 10 | 100) {
         true => (25, (n / 25).ilog10() as i16),
         false => (n / 10u16.pow(n.ilog10()), n.ilog10() as i16),
@@ -314,28 +327,37 @@ fn round_fraction(mut decimal: Decimal, resolved: &Resolved) -> Decimal {
         25 => RoundingIncrement::MultiplesOf25,
         _ => RoundingIncrement::MultiplesOf1,
     };
-    decimal.round_with_mode_and_increment(-resolved.max_fraction + shift, resolved.mode, step);
+    decimal.round_with_mode_and_increment(
+        -(resolved.maximum_fraction_digits as i16) + shift,
+        rounding_mode(resolved.rounding_mode),
+        step,
+    );
     decimal.absolute.trim_end();
-    decimal.absolute.pad_end(-resolved.min_fraction);
+    decimal
+        .absolute
+        .pad_end(-(resolved.minimum_fraction_digits as i16));
     decimal
 }
 
 /// ToRawPrecision: rounded to `max_significant` digits, then at least `min_significant`; with the rounding's
 /// magnitude, the position of its last digit.
-fn round_significant(mut decimal: Decimal, resolved: &Resolved) -> (Decimal, i16) {
+#[cfg(feature = "locale")]
+fn round_significant(mut decimal: Decimal, resolved: &NumberOptions) -> (Decimal, i16) {
+    let (min, max) = (
+        resolved.minimum_significant_digits as i16,
+        resolved.maximum_significant_digits as i16,
+    );
     let start = decimal.absolute.nonzero_magnitude_start();
-    decimal.round_with_mode(start - resolved.max_significant + 1, resolved.mode);
+    decimal.round_with_mode(start - max + 1, rounding_mode(resolved.rounding_mode));
     let start = decimal.absolute.nonzero_magnitude_start();
     decimal.absolute.trim_end();
-    decimal
-        .absolute
-        .pad_end(start - resolved.min_significant + 1);
-    (decimal, start - resolved.max_significant + 1)
+    decimal.absolute.pad_end(start - min + 1);
+    (decimal, start - max + 1)
 }
 
 /// Resolves the options in `Intl.NumberFormat`'s order, failing as the host does, then refuses what is not
 /// formatted here.
-fn resolve(request: &Request) -> Result<Resolved, DateError> {
+fn resolve(request: &Request) -> Result<NumberOptions, DateError> {
     request.string(
         "localeMatcher",
         &["lookup", "best fit"],
@@ -468,11 +490,11 @@ fn resolve(request: &Request) -> Result<Resolved, DateError> {
     let rounding = match priority.as_str() {
         "morePrecision" => RoundingType::MorePrecision,
         "lessPrecision" => RoundingType::LessPrecision,
-        _ if has_significant => RoundingType::Significant,
-        _ => RoundingType::Fraction,
+        _ if has_significant => RoundingType::SignificantDigits,
+        _ => RoundingType::FractionDigits,
     };
     if increment != 1 {
-        if rounding != RoundingType::Fraction {
+        if rounding != RoundingType::FractionDigits {
             return Err(DateError::Type(
                 "rounding type is not fraction-digits while roundingIncrement is specified".into(),
             ));
@@ -490,13 +512,13 @@ fn resolve(request: &Request) -> Result<Resolved, DateError> {
         "compactDisplay must be either \"short\" or \"long\"",
     )?;
     let grouping = match request.get("useGrouping") {
-        None => GroupingStrategy::Auto,
-        Some(Prim::Bool(true)) => GroupingStrategy::Always,
-        Some(value) if !value.truthy() => GroupingStrategy::Never,
+        None => Grouping::Auto,
+        Some(Prim::Bool(true)) => Grouping::Always,
+        Some(value) if !value.truthy() => Grouping::Never,
         Some(value) => match value.text()?.as_str() {
-            "true" | "false" | "auto" => GroupingStrategy::Auto,
-            "always" => GroupingStrategy::Always,
-            "min2" => GroupingStrategy::Min2,
+            "true" | "false" | "auto" => Grouping::Auto,
+            "always" => Grouping::Always,
+            "min2" => Grouping::Min2,
             _ => {
                 return Err(DateError::Range(
                     "useGrouping must be either true, false, \"min2\", \"auto\", or \"always\""
@@ -533,34 +555,45 @@ fn resolve(request: &Request) -> Result<Resolved, DateError> {
             request.method
         )));
     }
-    Ok(Resolved {
-        min_integer,
-        min_fraction,
-        max_fraction,
-        min_significant,
-        max_significant,
-        rounding,
-        increment,
-        mode: rounding_mode(&mode),
-        strip_if_integer: trailing.as_deref() == Some("stripIfInteger"),
-        grouping,
-        sign,
+    Ok(NumberOptions {
         numbering_system,
+        minimum_integer_digits: min_integer as u8,
+        minimum_fraction_digits: min_fraction as u8,
+        maximum_fraction_digits: max_fraction as u8,
+        minimum_significant_digits: min_significant as u8,
+        maximum_significant_digits: max_significant as u8,
+        rounding_type: rounding,
+        rounding_increment: increment,
+        rounding_mode: match mode.as_str() {
+            "ceil" => RoundingMode::Ceil,
+            "floor" => RoundingMode::Floor,
+            "expand" => RoundingMode::Expand,
+            "trunc" => RoundingMode::Trunc,
+            "halfCeil" => RoundingMode::HalfCeil,
+            "halfFloor" => RoundingMode::HalfFloor,
+            "halfTrunc" => RoundingMode::HalfTrunc,
+            "halfEven" => RoundingMode::HalfEven,
+            _ => RoundingMode::HalfExpand,
+        },
+        strip_if_integer: trailing.as_deref() == Some("stripIfInteger"),
+        use_grouping: grouping,
+        sign_display: sign,
     })
 }
 
-fn rounding_mode(name: &str) -> SignedRoundingMode {
+#[cfg(feature = "locale")]
+fn rounding_mode(mode: RoundingMode) -> SignedRoundingMode {
     use UnsignedRoundingMode as U;
-    match name {
-        "ceil" => SignedRoundingMode::Ceil,
-        "floor" => SignedRoundingMode::Floor,
-        "expand" => SignedRoundingMode::Unsigned(U::Expand),
-        "trunc" => SignedRoundingMode::Unsigned(U::Trunc),
-        "halfCeil" => SignedRoundingMode::HalfCeil,
-        "halfFloor" => SignedRoundingMode::HalfFloor,
-        "halfTrunc" => SignedRoundingMode::Unsigned(U::HalfTrunc),
-        "halfEven" => SignedRoundingMode::Unsigned(U::HalfEven),
-        _ => SignedRoundingMode::Unsigned(U::HalfExpand),
+    match mode {
+        RoundingMode::Ceil => SignedRoundingMode::Ceil,
+        RoundingMode::Floor => SignedRoundingMode::Floor,
+        RoundingMode::Expand => SignedRoundingMode::Unsigned(U::Expand),
+        RoundingMode::Trunc => SignedRoundingMode::Unsigned(U::Trunc),
+        RoundingMode::HalfCeil => SignedRoundingMode::HalfCeil,
+        RoundingMode::HalfFloor => SignedRoundingMode::HalfFloor,
+        RoundingMode::HalfExpand => SignedRoundingMode::Unsigned(U::HalfExpand),
+        RoundingMode::HalfTrunc => SignedRoundingMode::Unsigned(U::HalfTrunc),
+        RoundingMode::HalfEven => SignedRoundingMode::Unsigned(U::HalfEven),
     }
 }
 
@@ -631,7 +664,8 @@ fn well_formed_unit(unit: &str) -> bool {
 
 /// `Number.prototype.toLocaleString` and `BigInt.prototype.toLocaleString` once their receiver is checked: `null`
 /// locales or options fail as the reference's `formatLocale` does, then the arguments are read (see
-/// `date::read_locale_args`) and the number formatted.
+/// `date::read_locale_args`) and resolved, and the run's locale provider formats the number. Without one (no `locale`
+/// feature, none of the host's), the arguments are ignored.
 pub(crate) fn to_locale_string(
     vm: &mut crate::vm::Vm,
     input: Input,
@@ -639,6 +673,9 @@ pub(crate) fn to_locale_string(
     method: &'static str,
 ) -> crate::vm::Res {
     use crate::value::Value;
+    let Some(provider) = crate::locale::provider(&vm.locale) else {
+        return Ok(vm.string_val(fallback(&input)));
+    };
     let locales = args.first().copied().unwrap_or(Value::Undef);
     let options = args.get(1).copied().unwrap_or(Value::Undef);
     if matches!(locales, Value::Null) || matches!(options, Value::Null) {
@@ -677,7 +714,14 @@ pub(crate) fn to_locale_string(
             tags,
             options,
         };
-        match format(&input, &request) {
+        let formatted = locale_of(&request.tags)
+            .and_then(|_| resolve(&request))
+            .and_then(|resolved| {
+                provider
+                    .format_number(&input, &request.tags, &resolved)
+                    .map_err(DateError::Range)
+            });
+        match formatted {
             Ok(s) => Ok(vm.string_val(s)),
             Err(DateError::Range(message)) => Err(vm.range_error(&message)),
             Err(DateError::Type(message)) => Err(vm.type_error(&message)),

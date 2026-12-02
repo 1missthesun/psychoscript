@@ -74,6 +74,10 @@ const MUL: usize = 128;
 const MAX_WORK: usize = 64 * 1024;
 /// What freeing a slot's contents, or giving a string text of its own, costs on top: a call to the allocator.
 const FREE_WORK: usize = 16;
+/// The most heap chunks a step frees after a spike (`Trim`), each a call to the allocator for 256 KiB.
+const TRIM_CHUNKS: usize = 2;
+/// What moving a slot to the rebuilt free list costs (`Trim`): the list is new memory, which the system has to map.
+const MOVE_WORK: usize = 4;
 /// The short strings' buffer is retired at a cycle's start once it holds this many bytes.
 const ARENA_RETIRE: usize = 64 * 1024;
 /// Slots of one object traced at a time; a few in the stress mode of steps, so objects are often traced in part.
@@ -368,6 +372,36 @@ impl Heap {
         self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK].contained
     }
 
+    /// Number of backing chunks currently allocated by this heap (each chunk past the first is 256 KiB).
+    #[cfg(test)]
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Drops free slots from `to` (at least `base.len()`) to the end, a chunk at most: the last chunk whole if it
+    /// starts at `to` or later, else its part from `to` on. Each slot there must be free, an empty object that owns no
+    /// memory, so it is forgotten rather than dropped (as in `put`). Returns how many slots went.
+    fn drop_free_tail(&mut self, to: usize) -> usize {
+        let base = self.base.get().len();
+        let to = to.max(base);
+        let len = self.len;
+        if to >= len {
+            return 0;
+        }
+        let start = base + (self.chunks.len() - 1) * HEAP_CHUNK;
+        if self.chunks.len() > 1 && start >= to {
+            let chunk = self.chunks.pop().expect("more than one chunk");
+            chunk.into_iter().for_each(std::mem::forget);
+            self.len = start;
+        } else {
+            let chunk = self.chunks.last_mut().expect("chunk 0");
+            chunk.drain(to - start..).for_each(std::mem::forget);
+            self.len = to;
+        }
+        self.marks.color.truncate(self.len);
+        len - self.len
+    }
+
     /// Traces object `i` as it is, before a write, unless it is black already.
     #[cold]
     #[inline(never)]
@@ -443,6 +477,56 @@ pub struct Gc {
     owns_suspend: bool,
     obj_sweep: (usize, usize),
     cell_sweep: (usize, usize),
+    /// The cycle's last stage after a spike, while it runs (`Vm::gc_trim`).
+    trim: Option<Box<Trim>>,
+    /// The freed slots allocations reuse while `Vm::making_builtins` records them.
+    made: Option<Vec<Id>>,
+}
+
+/// The cycle's last stage when the sweep left the heap much larger than the run needs (`Vm::gc_sparse`): it frees
+/// the empty run of slots at the heap's end, a few chunks a step, and rebuilds the free list lowest slot last, so
+/// allocations reuse the lowest slots first and the slots at the end empty out for a later cycle. Ids never move.
+/// The program allocates meanwhile, and every free slot is in exactly one of three places: the sweep's list
+/// (`old[front..back]`, which it takes from the front, the lowest first as the sweep freed them), the rebuilt list
+/// (`Gc::free`) or the run at the end (`lo..hi`).
+struct Trim {
+    old: Vec<Id>,
+    front: usize,
+    back: usize,
+    /// Slots `lo..hi` are free and on neither list; `hi` is the heap's end, unless the program pushed past it, which
+    /// it does only once the run is empty.
+    lo: usize,
+    hi: usize,
+    /// The run may still grow down: its lowest slot isn't known yet.
+    scanning: bool,
+    /// Free slots, wherever they are.
+    free: usize,
+}
+
+impl Trim {
+    /// A free slot for an allocation: from the sweep's list, then the rebuilt one, then the bottom of the run, which
+    /// then stops growing. `old`'s entries below the run that are still free are the ones nobody took.
+    fn take(&mut self, free: &mut Vec<Id>, color: &[u8]) -> Option<Id> {
+        while self.front < self.back {
+            let id = self.old[self.front];
+            self.front += 1;
+            if (id as usize) < self.lo && color[id as usize] == FREE {
+                self.free -= 1;
+                return Some(id);
+            }
+        }
+        let id = match free.pop() {
+            Some(id) => id,
+            None if self.lo < self.hi => {
+                self.scanning = false;
+                self.lo += 1;
+                (self.lo - 1) as Id
+            }
+            None => return None,
+        };
+        self.free -= 1;
+        Some(id)
+    }
 }
 
 impl Gc {
@@ -462,22 +546,38 @@ impl Gc {
             owns_suspend: false,
             obj_sweep: (0, 0),
             cell_sweep: (0, 0),
+            trim: None,
+            made: None,
         }
+    }
+
+    /// Free object slots, wherever they are.
+    fn free_len(&self) -> usize {
+        self.trim.as_ref().map_or(self.free.len(), |t| t.free)
     }
 
     #[cfg(feature = "gc-stats")]
     pub(crate) fn free_counts(&self) -> (usize, usize) {
-        (self.free.len(), self.cell_free.len())
+        (self.free_len(), self.cell_free.len())
     }
 
-    /// The freed object slots the next allocations reuse, the last first.
-    pub(crate) fn free_objects(&self) -> &[Id] {
-        &self.free
+    /// Records the freed slots allocations reuse from now on, until `made` returns them; the record in progress, if
+    /// any, waits meanwhile.
+    pub(crate) fn record_made(&mut self) -> Option<Vec<Id>> {
+        self.made.replace(Vec::new())
+    }
+
+    pub(crate) fn made(&mut self, outer: Option<Vec<Id>>) -> Vec<Id> {
+        std::mem::replace(&mut self.made, outer).unwrap_or_default()
     }
 
     /// Someone other than the collector asks the run to stop.
     pub(crate) fn disown_suspend(&mut self) {
         self.owns_suspend = false;
+    }
+
+    pub(crate) fn owns_suspend(&self) -> bool {
+        self.owns_suspend
     }
 }
 
@@ -857,11 +957,17 @@ impl Vm {
     pub(crate) fn gc_alloc(&mut self) -> Option<Id> {
         self.gc.debt += 1;
         let phase = self.gc.phase;
-        let id = self.gc.free.pop();
+        let id = match self.gc.trim.as_deref_mut() {
+            None => self.gc.free.pop(),
+            Some(t) => t.take(&mut self.gc.free, &self.heap.marks.color),
+        };
         match id {
             Some(id) => {
                 self.heap.marks.color[id as usize] =
                     reused_color(phase, id as usize, self.gc.obj_sweep.0, BLACK);
+                if let Some(made) = &mut self.gc.made {
+                    made.push(id);
+                }
                 if let Some(m) = self.heap_meter.as_deref_mut() {
                     m.debt += crate::heap::OBJECT_BYTES;
                 }
@@ -992,9 +1098,88 @@ impl Vm {
 
     /// Slots in use: every object, cell and string not on a free list.
     fn gc_used(&self) -> usize {
-        self.heap.len() - self.gc.free.len() + self.cells.len() - self.gc.cell_free.len()
+        self.heap.len() - self.gc.free_len() + self.cells.len() - self.gc.cell_free.len()
             + self.atoms.bufs.len()
             - self.atoms.gc.free.len()
+    }
+
+    /// A step of the cycle's last stage after a spike (`Trim`), within `budget`; whether the stage is done. It looks
+    /// for the run of free slots at the heap's end first, then rebuilds the free list from the sweep's, and frees
+    /// the run's chunks as it goes, `TRIM_CHUNKS` at most a step.
+    fn gc_trim(&mut self, budget: usize) -> bool {
+        let floor = self.snapshot_base.heap.max(self.heap.base.get().len());
+        let Gc { trim, free, .. } = &mut self.gc;
+        let t = trim.as_deref_mut().expect("a trim in progress");
+        let color = &self.heap.marks.color;
+        let mut work = 0;
+        if t.hi != self.heap.len() {
+            t.scanning = false;
+        }
+        while t.scanning && work < budget {
+            if t.lo > floor && color[t.lo - 1] == FREE {
+                t.lo -= 1;
+                work += 1;
+            } else {
+                t.scanning = false;
+            }
+        }
+        if !t.scanning {
+            // Room for what this step can move at once, rather than growing the list a little at a time.
+            free.reserve((budget / (1 + MOVE_WORK)).min(t.back - t.front));
+            while t.back > t.front && work < budget {
+                t.back -= 1;
+                let id = t.old[t.back];
+                if (id as usize) < t.lo && color[id as usize] == FREE {
+                    free.push(id);
+                    work += MOVE_WORK;
+                }
+                work += 1;
+            }
+            // What was moved goes back to the system as it goes, not all at once at the end.
+            t.old.truncate(t.back);
+            t.old.shrink_to(t.back);
+        }
+        let mut chunks = 0;
+        while t.hi == self.heap.len() && chunks < TRIM_CHUNKS {
+            // A chunk at a time, and the part of the last one left only once the run is whole.
+            let whole = self.heap.chunks.len() > 1
+                && self.heap.base.get().len() + (self.heap.chunks.len() - 1) * HEAP_CHUNK >= t.lo;
+            if !whole && (t.scanning || t.back > t.front) {
+                break;
+            }
+            let gone = self.heap.drop_free_tail(t.lo);
+            if gone == 0 {
+                break;
+            }
+            if let Some(m) = self.heap_meter.as_deref_mut() {
+                m.on_heap_truncate(t.hi, self.heap.len());
+            }
+            t.hi = self.heap.len();
+            t.free -= gone;
+            chunks += 1;
+        }
+        if t.scanning || t.back > t.front || (t.hi == self.heap.len() && t.lo < t.hi) {
+            return false;
+        }
+        *trim = None;
+        let color = &mut self.heap.marks.color;
+        if color.capacity() > HEAP_CHUNK && color.len() * 4 <= color.capacity() {
+            color.shrink_to(color.len().max(HEAP_CHUNK));
+        }
+        if free.capacity() > HEAP_CHUNK && free.len() * 4 <= free.capacity() {
+            free.shrink_to(free.len().max(HEAP_CHUNK));
+        }
+        true
+    }
+
+    /// Whether the objects in use and twice the room the next cycle leaves (`gc.trigger`) fit below the heap's last
+    /// chunk: the heap is that much larger than the run needs, after a spike, which a normal cycle never leaves, so
+    /// the trailing chunks can be freed rather than filled again.
+    fn gc_sparse(&self) -> bool {
+        let chunks = self.heap.chunks.len();
+        chunks > 1
+            && self.heap.len() - self.gc.free_len() + 2 * self.gc.live.max(FLOOR)
+                <= self.heap.base.get().len() + (chunks - 1) * HEAP_CHUNK
     }
 
     /// A safe point the run reached with `suspend_wanted` set: takes a collection step if one is due. Returns whether
@@ -1178,7 +1363,7 @@ impl Vm {
         #[cfg(feature = "gc-stats")]
         self.publish_stats();
         let mut work = 0;
-        let free = self.gc.free.len() + self.gc.cell_free.len() + self.atoms.gc.free.len();
+        let free = self.gc.free_len() + self.gc.cell_free.len() + self.atoms.gc.free.len();
         // Atoms go first, while their strings' texts are still there to find them by.
         let (mut at, end) = self.atoms.gc.atom_sweep;
         while at < end && work < budget {
@@ -1227,8 +1412,23 @@ impl Vm {
             self.atoms.gc.sweep.0 = at;
         }
         self.gc.live -=
-            self.gc.free.len() + self.gc.cell_free.len() + self.atoms.gc.free.len() - free;
+            self.gc.free_len() + self.gc.cell_free.len() + self.atoms.gc.free.len() - free;
         if work >= budget {
+            return;
+        }
+        if self.gc.trim.is_none() && self.gc_sparse() {
+            let old = std::mem::take(&mut self.gc.free);
+            self.gc.trim = Some(Box::new(Trim {
+                front: 0,
+                back: old.len(),
+                lo: self.heap.len(),
+                hi: self.heap.len(),
+                scanning: true,
+                free: old.len(),
+                old,
+            }));
+        }
+        if self.gc.trim.is_some() && !self.gc_trim(budget - work) {
             return;
         }
         self.atoms.end_cycle();
@@ -1242,5 +1442,361 @@ impl Vm {
             self.gc.live + self.gc.live.max(FLOOR)
         };
         self.gc_poll();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Limits;
+    use crate::host::RunHost;
+    use crate::snapshot::Base;
+    use crate::strings::Strings;
+
+    /// Objects enough that, once they die, the heap is larger than the next cycles need (`Vm::gc_sparse`).
+    const SPIKE: usize = HEAP_CHUNK * 40;
+
+    /// Steps until the collector is idle again.
+    fn finish_cycle(vm: &mut Vm) {
+        loop {
+            vm.gc.debt = MAX_WORK;
+            vm.gc_step();
+            if vm.gc.phase == Phase::Idle {
+                break;
+            }
+        }
+        vm.gc.requested = false;
+    }
+
+    /// Finishes the cycle in progress, if any, then runs a whole one.
+    fn collect_full(vm: &mut Vm) {
+        if vm.gc.phase != Phase::Idle {
+            finish_cycle(vm);
+        }
+        finish_cycle(vm);
+    }
+
+    /// One step, as `gc_point` takes it, if a cycle runs or is due.
+    fn step_once(vm: &mut Vm) -> bool {
+        if vm.gc.phase == Phase::Idle && !vm.gc.requested && vm.gc_used() < vm.gc.trigger {
+            return false;
+        }
+        vm.gc.requested = false;
+        vm.gc.debt = vm.gc.debt.max(STEP);
+        vm.gc_step();
+        true
+    }
+
+    #[test]
+    fn free_tail_goes_a_chunk_at_a_time_and_keeps_chunk_0() {
+        let mut heap = Heap::with_capacity(16);
+        let len = HEAP_CHUNK * 3 + 500;
+        for _ in 0..len {
+            heap.push(Obj::new(None, Kind::Ordinary));
+        }
+        heap.marks.color.resize(len, FREE);
+        assert_eq!(heap.chunk_count(), 4);
+        assert_eq!(heap.drop_free_tail(100), 500);
+        assert_eq!(heap.drop_free_tail(100), HEAP_CHUNK);
+        assert_eq!(heap.drop_free_tail(100), HEAP_CHUNK);
+        assert_eq!((heap.len(), heap.chunk_count()), (HEAP_CHUNK, 1));
+        assert_eq!(heap.drop_free_tail(100), HEAP_CHUNK - 100);
+        assert_eq!(heap.drop_free_tail(100), 0);
+        assert_eq!(heap.drop_free_tail(0), 100);
+        assert_eq!(
+            (heap.len(), heap.chunk_count(), heap.marks.color.len()),
+            (0, 1, 0)
+        );
+        // It grows again past a chunk's end.
+        for _ in 0..HEAP_CHUNK + 10 {
+            heap.push(Obj::new(None, Kind::Ordinary));
+        }
+        assert_eq!((heap.len(), heap.chunk_count()), (HEAP_CHUNK + 10, 2));
+        let _ = &heap[heap.len() - 1];
+    }
+
+    #[test]
+    fn gc_full_and_incremental_cycles_reclaim_transient_spike_chunks() {
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+        let base_len = vm.heap.len();
+        assert_eq!(vm.heap.chunk_count(), 1);
+
+        // Quiet heap below trigger: stepping does nothing when not in stress mode.
+        if !stress() {
+            assert!(!step_once(&mut vm));
+        }
+
+        // Transient spike spanning multiple 256 KiB chunks, with nothing rooted.
+        for _ in 0..(SPIKE + 128) {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        assert!(vm.heap.chunk_count() > 40);
+
+        collect_full(&mut vm);
+        assert!(vm.gc.phase == Phase::Idle);
+        assert_eq!(vm.heap.len(), base_len);
+        assert_eq!(vm.heap.chunk_count(), 1);
+        assert!(vm.gc.free.is_empty());
+
+        // Trigger a cycle via allocation past FIRST, then step incrementally until Idle.
+        for _ in 0..SPIKE {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        assert!(vm.heap.chunk_count() > 2);
+
+        let mut steps = 0usize;
+        assert!(step_once(&mut vm));
+        steps += 1;
+        while vm.gc.phase != Phase::Idle {
+            assert!(step_once(&mut vm));
+            steps += 1;
+        }
+        assert!(
+            steps >= 3,
+            "expected multi-step incremental cycle, got {steps}"
+        );
+        assert_eq!(vm.heap.len(), base_len);
+        assert_eq!(vm.heap.chunk_count(), 1);
+    }
+
+    #[test]
+    fn trim_keeps_lower_holes_and_shrinks_buffers() {
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+
+        // Allocate a low-index unrooted object (becomes a hole), a low-index rooted object, then a trailing spike.
+        let hole_id = vm.alloc(Obj::new(None, Kind::Ordinary));
+        let live_id = vm.alloc(Obj::new(None, Kind::Ordinary));
+        vm.push(Value::Obj(live_id));
+        for _ in 0..(SPIKE + 256) {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        assert!(vm.heap.chunk_count() >= 5);
+
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.len(), live_id as usize + 1);
+        assert_eq!(vm.heap.chunk_count(), 1);
+        assert_eq!(vm.gc.free, [hole_id]);
+        // Peak capacities from the spike are shrunk even though one lower hole was retained.
+        assert!(
+            vm.gc.free.capacity() <= HEAP_CHUNK,
+            "gc.free capacity not shrunk: {}",
+            vm.gc.free.capacity()
+        );
+        assert!(
+            vm.heap.marks.color.capacity() <= HEAP_CHUNK,
+            "marks.color capacity not shrunk: {}",
+            vm.heap.marks.color.capacity()
+        );
+
+        // Next allocation reuses the retained lower hole, then subsequent allocations cross chunk boundaries cleanly.
+        let reused = vm.alloc(Obj::new(None, Kind::Ordinary));
+        assert_eq!(reused, hole_id);
+        for _ in 0..(HEAP_CHUNK + 16) {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        assert_eq!(vm.heap.chunk_count(), 2);
+        let _ = &vm.heap[live_id as usize];
+        vm.pop();
+    }
+
+    #[test]
+    fn free_list_is_rebuilt_lowest_first_only_when_trailing_chunks_can_empty() {
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+
+        // A normal cycle, half of a few chunks surviving, leaves the free list in sweep order.
+        let mut keep = Vec::new();
+        for i in 0..HEAP_CHUNK * 3 {
+            let id = vm.alloc(Obj::new(None, Kind::Ordinary));
+            if i % 2 == 0 {
+                keep.push(Value::Obj(id));
+            }
+        }
+        let holder = vm.alloc(Obj::new(None, Kind::Array(keep)));
+        vm.push(Value::Obj(holder));
+        collect_full(&mut vm);
+        assert!(vm.gc.free.is_sorted());
+        vm.pop();
+
+        // A spike, then an object made after it, which pins the last chunk.
+        for _ in 0..SPIKE {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        let tail = vm.alloc(Obj::new(None, Kind::Ordinary));
+        vm.push(Value::Obj(tail));
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.len(), tail as usize + 1);
+        assert!(vm.gc.free.is_sorted_by(|a, b| a > b));
+
+        // Once it dies, what the run made meanwhile is in the lowest slots, so the next cycle frees the chunks.
+        vm.pop();
+        let low = vm.alloc(Obj::new(None, Kind::Ordinary));
+        assert!((low as usize) < HEAP_CHUNK);
+        vm.push(Value::Obj(low));
+        collect_full(&mut vm);
+        assert_eq!(vm.heap.len(), low as usize + 1);
+        assert_eq!(vm.heap.chunk_count(), 1);
+        vm.pop();
+    }
+
+    const CODE: &str = "return 1";
+
+    /// A VM as a run of `CODE` starts, which a snapshot of it restores into.
+    fn program_vm() -> (Vm, String) {
+        let mut atoms = Strings::fresh();
+        let Ok(program) = crate::run::compile(CODE, &mut atoms, CODE.len()) else {
+            panic!("compiles");
+        };
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), atoms);
+        vm.setup();
+        crate::builtins::ensure_program(&mut vm, &program);
+        crate::host::install(&mut vm, &program.globals);
+        vm.snapshot_base = Base::of(&vm);
+        (vm, crate::snapshot::bytecode_hash(&program))
+    }
+
+    /// 100 small arrays `[i]` in an array on the stack, then a spike that dies; steps until the trim has freed some
+    /// chunks and has more to free.
+    fn trimming() -> (Vm, String) {
+        let (mut vm, hash) = program_vm();
+        let items = (0..100)
+            .map(|i| Value::Obj(vm.alloc(Obj::new(None, Kind::Array(vec![Value::Num(i as f64)])))))
+            .collect();
+        let holder = vm.alloc(Obj::new(None, Kind::Array(items)));
+        vm.push(Value::Obj(holder));
+        for _ in 0..SPIKE {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        let chunks = vm.heap.chunk_count();
+        while vm.gc.trim.is_none() || vm.heap.chunk_count() == chunks {
+            vm.gc.debt = MAX_WORK;
+            vm.gc_step();
+        }
+        assert!(vm.gc.trim.is_some() && vm.heap.chunk_count() > 1);
+        (vm, hash)
+    }
+
+    /// The 100 arrays `trimming` keeps are there, each with its number.
+    fn kept(vm: &Vm) -> bool {
+        let Some(Value::Obj(holder)) = vm.stack.last().map(|s| s.get()) else {
+            return false;
+        };
+        let Kind::Array(items) = &vm.heap[holder as usize].kind else {
+            return false;
+        };
+        items.len() == 100
+            && items.iter().enumerate().all(|(i, v)| match v {
+                Value::Obj(id) => matches!(
+                    &vm.heap[*id as usize].kind,
+                    Kind::Array(n) if matches!(n[..], [Value::Num(x)] if x == i as f64)
+                ),
+                _ => false,
+            })
+    }
+
+    #[test]
+    fn a_trim_step_frees_a_few_chunks_while_the_program_allocates() {
+        let (mut vm, _) = trimming();
+        let mut made = std::collections::HashSet::new();
+        while vm.gc.trim.is_some() {
+            for _ in 0..STEP {
+                let id = vm.alloc(Obj::new(None, Kind::Array(vec![Value::Num(-1.0)])));
+                assert!(made.insert(id), "slot {id} given out twice");
+                vm.push(Value::Obj(id));
+            }
+            let chunks = vm.heap.chunk_count();
+            vm.gc.debt = MAX_WORK;
+            vm.gc_step();
+            assert!(chunks - vm.heap.chunk_count() <= TRIM_CHUNKS);
+        }
+        assert!(vm.gc.phase == Phase::Idle);
+        assert!(made.iter().all(|&id| (id as usize) < vm.heap.len()));
+        let mut stack = vm.stack.len();
+        while stack > 0 && matches!(vm.stack[stack - 1].get(), Value::Obj(id) if made.contains(&id))
+        {
+            stack -= 1;
+        }
+        assert_eq!(vm.stack.len() - stack, made.len());
+        vm.stack.truncate(stack);
+        assert!(kept(&vm));
+        // What it made took the lowest slots, below the holder's array and the run at the end it freed.
+        assert!(vm.heap.len() <= vm.snapshot_base.heap + 101 + made.len());
+    }
+
+    #[test]
+    fn a_run_saved_while_it_trims_resumes() {
+        let (mut vm, hash) = trimming();
+        let saved = crate::snapshot::capture(
+            &vm,
+            &crate::snapshot::Capture {
+                code: CODE,
+                active_ms: 0,
+            },
+        );
+        let Ok(saved) = saved else {
+            panic!("the run could not be saved");
+        };
+        let state = crate::snapshot::from_bytes(&crate::snapshot::to_bytes(&saved)).expect("reads");
+        let (mut resumed, _) = program_vm();
+        crate::snapshot::restore(&mut resumed, &state, &hash).expect("restores");
+        assert_eq!(resumed.heap.len(), vm.heap.len());
+        assert!(kept(&resumed));
+        // The resumed run collects the freed slots it was saved with, and frees their chunks.
+        collect_full(&mut resumed);
+        assert_eq!(resumed.heap.chunk_count(), 1);
+        assert!(kept(&resumed));
+        // And the run it was saved from finishes its trim.
+        finish_cycle(&mut vm);
+        assert_eq!(vm.heap.chunk_count(), 1);
+        assert!(kept(&vm));
+    }
+
+    #[test]
+    fn heap_meter_stays_accurate_across_spike_and_truncate_cycles() {
+        let limits = Limits {
+            max_heap_bytes: Some(512 * 1024),
+            ..Limits::default()
+        };
+        let mut vm = Vm::new(RunHost::bare(), limits, Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+        vm.start_heap_meter(false, false);
+        let base_len = vm.heap.len();
+
+        // Repeated transient spikes followed by full GC + truncation stay under the heap cap.
+        for _ in 0..3 {
+            for _ in 0..(SPIKE + 128) {
+                vm.alloc(Obj::new(None, Kind::Ordinary));
+            }
+            assert!(vm.heap.chunk_count() >= 3);
+            collect_full(&mut vm);
+            assert_eq!(vm.heap.len(), base_len);
+            assert_eq!(vm.heap.chunk_count(), 1);
+            vm.heap_point(0);
+            assert!(vm.fatal.is_none(), "unexpected fatal: {:?}", vm.fatal);
+        }
+
+        // After truncation resets `HeapMeter::objects`, live allocations past the cap are charged and caught.
+        let mut items = Vec::with_capacity(10_000);
+        for _ in 0..10_000 {
+            items.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+        }
+        let holder = vm.alloc(Obj::new(None, Kind::Array(items)));
+        vm.push(Value::Obj(holder));
+        vm.heap_point(0);
+        assert!(
+            matches!(
+                vm.fatal,
+                Some((crate::DiagnosticKind::MemoryLimitExceeded, _))
+            ),
+            "expected MemoryLimitExceeded after live growth post-truncation, got {:?}",
+            vm.fatal
+        );
+        vm.pop();
     }
 }
