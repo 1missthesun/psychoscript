@@ -2351,14 +2351,14 @@ fn result_from_host(
 }
 
 /// Natives the host makes, which a snapshot names like the built-ins'.
-pub fn snapshot_natives() -> [NativeFn; 6] {
+pub fn snapshot_natives() -> [(&'static str, NativeFn); 6] {
     [
-        require_native,
-        import_native,
-        host_native,
-        promise_like_method,
-        crate::cross::park,
-        reader_closed,
+        ("require_native", require_native),
+        ("import_native", import_native),
+        ("host_native", host_native),
+        ("promise_like_method", promise_like_method),
+        ("park", crate::cross::park),
+        ("reader_closed", reader_closed),
     ]
 }
 

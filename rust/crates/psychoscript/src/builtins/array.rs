@@ -541,8 +541,11 @@ fn helper_throw(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 }
 
 /// The natives `from_async_code` binds, which a snapshot saves by position.
-pub(crate) fn snapshot_natives() -> [crate::vm::NativeFn; 2] {
-    [helper_callback, helper_throw]
+pub(crate) fn snapshot_natives() -> [(&'static str, crate::vm::NativeFn); 2] {
+    [
+        ("helper_callback", helper_callback),
+        ("helper_throw", helper_throw),
+    ]
 }
 
 /// The step of `Array.from` over an array-like value with a mapper: the slots are the mapper, its receiver, the

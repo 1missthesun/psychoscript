@@ -446,3 +446,91 @@ fn a_resumed_run_uses_the_resuming_runtimes_provider() {
     let outcome = resuming.resume(&suspended.state).unwrap().run().unwrap();
     assert_eq!(outcome.json().unwrap(), json!("1"));
 }
+
+/// `rt` with `wait`: when `started` is given it never settles and says it was entered; otherwise it settles at once.
+fn with_wait(rt: Runtime, started: Option<mpsc::Sender<()>>) -> Runtime {
+    rt.globals(move |_| {
+        let started = started.clone();
+        [(
+            "wait",
+            HostFunction::new_async(move |_, _| {
+                let started = started.clone();
+                async move {
+                    match started {
+                        Some(s) => {
+                            let _ = s.send(());
+                            std::future::pending().await
+                        }
+                        None => Ok(HostValue::Undefined),
+                    }
+                }
+            })
+            .idempotent(),
+        )]
+    })
+}
+
+/// Runs `code` on `rt` with a `wait` that never settles, and suspends it there.
+fn suspend_at_wait(rt: impl FnOnce() -> Runtime, code: &str) -> psychoscript::Snapshot {
+    let (started, ready) = mpsc::channel();
+    let saving = with_wait(rt(), Some(started));
+    let program = saving.program(code, &ProgramOptions::new());
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|s| {
+        s.spawn(move || {
+            ready.recv().unwrap();
+            for _ in 0..1000 {
+                match suspender.suspend(None) {
+                    Err(e) if !e.running.is_empty() => std::thread::sleep(Duration::from_millis(1)),
+                    _ => break,
+                }
+            }
+        });
+        program.run_resumable().unwrap()
+    });
+    let RunOutcome::Suspended(suspended) = outcome else {
+        panic!("the run ended")
+    };
+    suspended.state
+}
+
+#[test]
+fn a_state_resumes_under_any_provider_and_keeps_what_it_formatted() {
+    // The default (ICU with `locale`, else none), the build without `locale`'s, and a host's own.
+    let providers: [fn() -> Runtime; 3] = [
+        Runtime::make,
+        || Runtime::make().locale(FallbackLocale),
+        || Runtime::make().locale(Recorder::default()),
+    ];
+    const BEFORE: &str = "(1234.5).toLocaleString('en-US')";
+    const AFTER: &str = "new Date(0).toLocaleString('en-US', { timeZone: 'UTC' })";
+    let code = format!(
+        "const o = {{ n: 41, list: [1, 'two'] }}; const d = new Date(0); const before = {BEFORE}; \
+         await wait(); o.n++; return [o, d.getTime(), before, {AFTER}]"
+    );
+    let formatted = |rt: fn() -> Runtime, expr: &str| {
+        rt().execute(format!("return {expr}").as_str())
+            .result
+            .unwrap()
+            .to_json()
+    };
+    for saving in providers {
+        let state = suspend_at_wait(saving, &code);
+        for resuming in providers {
+            let outcome = with_wait(resuming(), None)
+                .resume(&state)
+                .unwrap()
+                .run()
+                .unwrap();
+            assert_eq!(
+                outcome.json().unwrap(),
+                json!([
+                    { "n": 42, "list": [1, "two"] },
+                    0,
+                    formatted(saving, BEFORE),
+                    formatted(resuming, AFTER)
+                ])
+            );
+        }
+    }
+}

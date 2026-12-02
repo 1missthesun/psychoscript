@@ -114,54 +114,147 @@ struct Natives {
     shape: u64,
 }
 
+/// A fresh VM with every lazy group made, and how many objects it had before them.
+fn image() -> (Vm, usize) {
+    let mut vm = Vm::new(
+        host::RunHost::bare(),
+        Limits::default(),
+        crate::strings::Strings::fresh(),
+    );
+    vm.setup();
+    let base = vm.heap.len();
+    for bit in 0..16 {
+        crate::builtins::ensure(&mut vm, 1 << bit);
+    }
+    (vm, base)
+}
+
+/// The natives made outside the image, with their names.
+fn named_natives() -> impl Iterator<Item = (&'static str, NativeFn)> {
+    host::snapshot_natives()
+        .into_iter()
+        .chain(crate::builtins::array::snapshot_natives())
+        .chain(crate::promise::snapshot_natives())
+}
+
 fn natives() -> &'static Natives {
     static TABLE: OnceLock<Natives> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut vm = Vm::new(
-            host::RunHost::bare(),
-            Limits::default(),
-            crate::strings::Strings::fresh(),
-        );
-        vm.setup();
-        let base = vm.heap.len();
-        for bit in 0..16 {
-            crate::builtins::ensure(&mut vm, 1 << bit);
-        }
-        let mut list: Vec<NativeFn> = Vec::new();
-        list.extend(host::snapshot_natives());
-        list.extend(crate::builtins::array::snapshot_natives());
-        list.extend(crate::promise::snapshot_natives());
+        let (mut vm, base) = image();
+        let (names, mut list): (Vec<_>, Vec<NativeFn>) = named_natives().unzip();
         for o in vm.heap.iter() {
             if let Kind::Native { f, .. } = &o.kind {
                 list.push(*f);
             }
         }
+        // Numbered by position, not by address: an optimized build may fold natives with the same code into one
+        // address, which would renumber the ones after them. A native is saved as its address's first position.
         let mut index = FxHashMap::default();
-        let mut unique = Vec::new();
-        for f in list {
-            if let std::collections::hash_map::Entry::Vacant(e) = index.entry(f as usize) {
-                e.insert(unique.len() as u32);
-                unique.push(f);
-            }
+        for (i, f) in list.iter().enumerate() {
+            index.entry(*f as usize).or_insert(i as u32);
         }
-        let shape = hash(
-            format!(
-                "{FORMAT} {} {base} {} {:?}",
-                unique.len(),
-                vm.heap.len(),
-                vm.atoms.counts()
-            )
-            .as_bytes(),
-        );
-        Natives {
-            list: unique,
+        let mut natives = Natives {
+            list,
             index,
-            shape,
-        }
+            shape: 0,
+        };
+        natives.shape = shape(&mut vm, base, &natives, &names);
+        natives
     })
 }
 
-/// The build a snapshot belongs to: the package version and the shape of what the VM makes.
+/// A hash of what a snapshot refers to by position: the natives the heap doesn't hold and the native-frame steps, by
+/// name in order, then every string, atom, object, cell and global of `vm` (from `image`) and the code of the bytecode
+/// built-ins. Natives in the heap are named by their objects. Nothing in it is an address or in hash order, so a build
+/// hashes the same on every platform and profile. The `locale` feature makes the same image, and a state resumes under
+/// any locale provider, so it is not in it.
+fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
+    use std::io::Write;
+    crate::builtins::array::from_async_code(vm, false);
+    let vm = &*vm;
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    let (bufs, atoms) = vm.atoms.counts();
+    for n in [
+        FORMAT,
+        base as u64,
+        natives.list.len() as u64,
+        bufs as u64,
+        atoms as u64,
+    ] {
+        h.n(n);
+    }
+    for name in names {
+        h.text(name);
+    }
+    // Writing to it can't fail.
+    for op in (0..).map_while(crate::native::NativeOp::from_code) {
+        let _ = write!(h, "{op:?},");
+    }
+    for id in 0..bufs {
+        h.text(vm.atoms.get(id as crate::strings::StrId));
+    }
+    for a in 0..atoms {
+        h.n(vm.atoms.atom_str(a as crate::strings::Atom) as u64);
+    }
+    let mut enc = Enc {
+        vm,
+        natives,
+        protos: FxHashMap::default(),
+    };
+    for o in vm.heap.iter() {
+        h.n(o.proto.map_or(u64::MAX, u64::from));
+        h.n(o.flags as u64);
+        h.n(o.props.items.len() as u64);
+        for p in o.props.items.iter() {
+            h.n(p.key as u64);
+            h.val(&p.value());
+            h.n(p.flags as u64);
+        }
+        match &o.kind {
+            Kind::Ordinary => h.n(0),
+            // Its number is its address's first position, which folding changes; its object names it.
+            Kind::Native {
+                data,
+                name,
+                length,
+                ctor,
+                ..
+            } => {
+                h.n(1);
+                h.val(data);
+                h.n(*name as u64);
+                h.n(*length as u64);
+                h.n(*ctor as u64);
+            }
+            k => {
+                h.n(2);
+                let saved = enc.kind(k).unwrap_or_else(|e| J::from(e.message));
+                let _ = serde_json::to_writer(&mut h, &saved);
+            }
+        }
+    }
+    let mut global_map: Vec<_> = vm.global_map.iter().collect();
+    global_map.sort_by_key(|(a, _)| **a);
+    for (a, v) in global_map {
+        h.n(*a as u64);
+        h.val(v);
+    }
+    for v in vm
+        .cells
+        .iter()
+        .map(|s| s.get())
+        .chain(vm.globals.iter().copied())
+        .chain(vm.consts.iter().copied())
+    {
+        h.val(&v);
+    }
+    for p in &vm.protos {
+        let _ = write!(h, "{:?}|{};", p.code, p.nlocals);
+    }
+    h.0
+}
+
+/// The build a snapshot belongs to: the package version and a hash of what its snapshots refer to by position.
 pub fn build_id() -> String {
     format!("{}+{:016x}", env!("CARGO_PKG_VERSION"), natives().shape)
 }
@@ -182,20 +275,53 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
 /// The hash of a state's JSON text, made as it is written: the header keeps it, so a state changed since (truncated,
 /// corrupted, edited) is refused before anything of it is read. It guards against damage, not forgery.
 fn state_hash(state: &J) -> String {
-    struct Fnv(u64);
-    impl std::io::Write for Fnv {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = fnv(self.0, bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let mut h = Fnv(0xcbf2_9ce4_8422_2325);
     // Writing to it can't fail, and a `J` always serializes.
     let _ = serde_json::to_writer(&mut h, state);
     hex(h.0)
+}
+
+/// FNV-1a over what is written to it.
+struct Fnv(u64);
+
+impl std::io::Write for Fnv {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = fnv(self.0, bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Fnv {
+    /// A number at once, as FNV-1a takes a byte.
+    fn n(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x0100_0000_01b3);
+    }
+
+    fn text(&mut self, s: &str) {
+        self.n(s.len() as u64);
+        self.0 = fnv(self.0, s.as_bytes());
+    }
+
+    /// A value as `val` saves it: a NaN as one, whatever its bits.
+    fn val(&mut self, v: &Value) {
+        let (tag, n) = match *v {
+            Value::Undef => (0, 0),
+            Value::Null => (1, 0),
+            Value::Bool(b) => (2, b as u64),
+            Value::Num(x) if x.is_nan() => (3, 0),
+            Value::Num(x) => (4, x.to_bits()),
+            Value::Str(s) => (5, s as u64),
+            Value::Obj(o) => (6, o as u64),
+            Value::Sym(s) => (7, s as u64),
+            Value::Big(b) => (8, b as u64),
+            Value::Uninit => (9, 0),
+        };
+        self.n(tag);
+        self.n(n);
+    }
 }
 
 fn hex(h: u64) -> String {
@@ -393,7 +519,7 @@ pub struct Capture<'c> {
 
 struct Enc<'v> {
     vm: &'v Vm,
-    natives: &'static Natives,
+    natives: &'v Natives,
     protos: FxHashMap<usize, usize>,
 }
 
@@ -2800,5 +2926,71 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(read, (depth, leaf()));
+    }
+
+    /// The shape `natives` keeps, of a fresh image `change` was applied to.
+    fn shape_of(change: impl FnOnce(&mut Vm)) -> u64 {
+        shape_with(change, natives())
+    }
+
+    fn shape_with(change: impl FnOnce(&mut Vm), natives: &Natives) -> u64 {
+        let (mut vm, base) = image();
+        change(&mut vm);
+        let names: Vec<_> = named_natives().map(|(name, _)| name).collect();
+        shape(&mut vm, base, natives, &names)
+    }
+
+    fn id_of(shape: u64) -> String {
+        format!("{}+{shape:016x}", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// `Boolean.prototype.toString` and `valueOf` made the other way around: each at the other's id.
+    fn swap_boolean_methods(vm: &mut Vm) {
+        let proto = vm.realm.boolean_proto as usize;
+        let keys = [vm.atoms.lookup("toString"), vm.atoms.lookup("valueOf")].map(Option::unwrap);
+        let at = keys.map(|k| vm.heap[proto].props.find(k).unwrap());
+        let ids = at.map(|i| match vm.heap[proto].props.items[i].value() {
+            Value::Obj(id) => id,
+            _ => unreachable!(),
+        });
+        vm.heap[proto].props.items[at[0]].set_value(Value::Obj(ids[1]));
+        vm.heap[proto].props.items[at[1]].set_value(Value::Obj(ids[0]));
+        let first = std::mem::replace(
+            &mut vm.heap[ids[0] as usize],
+            Obj::new(None, Kind::Ordinary),
+        );
+        let second = std::mem::replace(&mut vm.heap[ids[1] as usize], first);
+        vm.heap[ids[0] as usize] = second;
+    }
+
+    #[test]
+    fn a_state_from_a_build_that_made_its_built_ins_in_another_order_is_refused() {
+        assert_eq!(id_of(shape_of(|_| {})), build_id());
+        let swapped = id_of(shape_of(swap_boolean_methods));
+        assert_ne!(swapped, build_id());
+        let state = Snapshot(json!({ "format": FORMAT, "header": { "build": swapped } }));
+        let message = header(&state).err().unwrap().message;
+        assert_eq!(
+            message,
+            format!(
+                "This state was saved by another psychoscript build ({swapped}); this runtime is {}, so it can't resume it.",
+                build_id()
+            )
+        );
+    }
+
+    #[test]
+    fn the_build_id_holds_no_addresses() {
+        // Addresses change with the platform and the build profile, and an optimized build may fold natives with the
+        // same code into one: two images, at other addresses, hash the same, and so does one whose natives' addresses
+        // are all unknown.
+        let shape = shape_of(|_| {});
+        assert_eq!(shape, shape_of(|_| {}));
+        let unknown = Natives {
+            list: natives().list.clone(),
+            index: FxHashMap::default(),
+            shape: 0,
+        };
+        assert_eq!(shape, shape_with(|_| {}, &unknown));
     }
 }
