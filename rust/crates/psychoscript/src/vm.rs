@@ -4940,6 +4940,9 @@ impl Vm {
             }
             // Nothing left to run: the reference's driver stops, starting the host calls queued so far.
             if !self.host.queued.is_empty() {
+                if self.heap_meter.is_some() {
+                    self.heap_wait();
+                }
                 self.handover();
                 continue;
             }

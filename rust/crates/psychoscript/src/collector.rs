@@ -1622,7 +1622,7 @@ mod tests {
         let mut vm = Vm::new(RunHost::bare(), limits, Strings::fresh());
         vm.setup();
         vm.snapshot_base = Base::of(&vm);
-        vm.start_heap_meter(false);
+        vm.start_heap_meter(false, false);
         let base_len = vm.heap.len();
 
         // Repeated transient spikes followed by full GC + truncation stay under the heap cap.

@@ -439,6 +439,9 @@ impl<'a> Program<'a> {
                 }
                 if r.vm.heap_meter.is_some() && r.vm.fatal.is_none() && r.vm.outcome.is_none() {
                     r.vm.heap_point(0);
+                    if !r.vm.suspended {
+                        r.vm.heap_wait();
+                    }
                 }
                 #[cfg(feature = "gc-stats")]
                 r.vm.publish_stats();

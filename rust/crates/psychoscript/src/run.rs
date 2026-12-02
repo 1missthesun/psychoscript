@@ -216,7 +216,7 @@ pub fn start(
     host::install(&mut vm, &program.globals);
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
-    vm.start_heap_meter(false);
+    vm.start_heap_meter(false, setup.measure_heap);
     for (k, v) in &options.bindings {
         // Host globals of the same name win, as in the reference.
         if k.as_str().is_some_and(|k| host::has_host_global(&vm, k)) {
@@ -267,7 +267,7 @@ pub fn start_for_resume(
     host::install(&mut vm, &program.globals);
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
-    vm.start_heap_meter(true);
+    vm.start_heap_meter(true, setup.measure_heap);
     let code: Arc<str> = Arc::from(code);
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
