@@ -484,6 +484,10 @@ impl Gc {
     pub(crate) fn disown_suspend(&mut self) {
         self.owns_suspend = false;
     }
+
+    pub(crate) fn owns_suspend(&self) -> bool {
+        self.owns_suspend
+    }
 }
 
 /// The collector's state for strings, made on the first write to it, which comes once a run passes its first

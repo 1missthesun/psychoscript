@@ -74,6 +74,9 @@ pub enum NativeOp {
     Iteration,
     /// A conversion that calls the program, by sub-op (see `conversion.rs`).
     Convert,
+    /// Stops the frame below at its entry for a suspend (see `Vm::push_closure_frame_out`). It never outlives its
+    /// first step, so no snapshot holds it and it has no code in `OPS`.
+    EntryPause,
 }
 
 const OPS: [NativeOp; 22] = [
@@ -129,6 +132,8 @@ pub enum Step {
     Call(usize),
     /// The frame of the call was pushed already.
     Pushed,
+    /// Pop the frame, and stop a resumable run there (`NativeOp::EntryPause`).
+    Pause,
     /// Finished without a result for the caller, whose frame the step has updated (see `iteration.rs`).
     DoneEmpty,
     /// `Call`, as native code calls: a native costs no fifty.
@@ -195,6 +200,7 @@ pub fn step(vm: &mut Vm, op: NativeOp, sub: u16, base: usize, input: Input) -> R
         NativeOp::Callbacks => crate::builtins::object::family_step(vm, sub, frame, input),
         NativeOp::Iteration => crate::iteration::step(vm, sub, frame, input),
         NativeOp::Convert => crate::conversion::step(vm, sub, frame, input),
+        NativeOp::EntryPause => Ok(Step::Pause),
     }
 }
 

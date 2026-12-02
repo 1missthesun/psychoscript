@@ -117,7 +117,7 @@ Apart from the differences above, Rust matches `dev`'s TypeScript. The expectati
 reference, never from hand:
 
 - `conformance/cases/*.js` → `.json` (`generate.ts`), replayed by `bench/tests/conformance.rs`, also in round-trip mode,
-  which saves and restores every run at each host stop and loop slice.
+  which saves and restores every run at each host stop and loop or call slice.
 - `conformance/host.json` (`host.ts`), `boundary.json` (`boundary.ts`) and `streaming.json` (`streaming.ts`), replayed
   by `crates/psychoscript/tests/`.
 - Rust-only features have no reference: their expected results are written in Rust's own tests
