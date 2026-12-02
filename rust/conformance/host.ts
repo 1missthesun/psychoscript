@@ -416,6 +416,8 @@ const suspensions: Array<Entry> = [
   { code: `return (await job()) + 1`, runId: "d" },
   { code: `return (await job()) + 1`, runId: "d", compiled: true },
   { code: `const a = job(1, { b: [2] }); const b = job(); return [await a, await b, count()]`, runId: "d" },
+  // functions: "mark" keeps a call's function markers across a suspend.
+  { code: `return (await job({ on() {} }, [() => 1, 2])) + 1`, runId: "d", translate: { functions: "mark" } },
   // promises: "await" keeps waiting across a suspend.
   { code: `return [note({ n: wait() }), await wait()]`, runId: "t", translate: wait },
   // Accessors and their halves are saved with the run.

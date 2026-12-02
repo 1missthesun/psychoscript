@@ -154,7 +154,8 @@ template's host tag receives both the cooked strings and their original `raw` st
   body streams (`text()`, `json()`, `bytes()`, `clone()`, `body` readers, `for await`).
 - **`translate`** (runtime option): what happens to a program function or promise inside an argument. By default both
   fail the call; `{ functions: "drop", promises: "await" }` drops functions (as `JSON.stringify` does) and awaits
-  promises.
+  promises. `functions: "mark"` puts `Host.functionMarker` where each function was, in arguments and in the run's
+  result, so the host sees where they were; it can't call them, and can't pass a marker back.
 
 ```ts
 import { Host, Runtime } from "psychoscript"

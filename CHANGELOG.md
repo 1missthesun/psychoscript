@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `translate: { functions: "mark" }`: a program function inside a host call's argument, or in the run's result,
+  crosses as `Host.functionMarker`, which the host can detect but not call, instead of failing the call or being left
+  out. A host can't give a marker back to the program.
 - `limits.maxValueDepth`: how deep a value may nest where it crosses to or from the host and in `JSON.stringify`; 32
   by default as before, at most 256. A saved run keeps its depth.
 - **Breaking:** `runtime.compile(code)` gives a `Script`, as `{ ok: true, value }` like a run's `Result`, and a

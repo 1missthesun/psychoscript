@@ -1,6 +1,7 @@
 import { fromJson, type Json } from "../data.js"
 import { conversions } from "../runtime/callback.js"
 import type { Builtins } from "../runtime/intrinsics.js"
+import { functionMarker } from "../runtime/contract.js"
 import { checkStringLength, DEFAULT_VALUE_DEPTH, WALK_DEPTH } from "../runtime/limits.js"
 import { invalidData, rangeError, typeError } from "../runtime/model.js"
 import {
@@ -427,7 +428,9 @@ export const registerVmIntrinsics = (map: Map<string, unknown>, vm: Vm): void =>
 
   // JSON walk helpers
   add("$JsonClassify", ([val, boundary, ancestors]) => {
-    if (val === undefined || typeofValue(val) === "function") return 0
+    if (val === undefined) return 0
+    // A function the result marks is kept, and `toPlainJson` makes it the marker.
+    if (typeofValue(val) === "function") return boundary && vm.markFunctions ? 1 : 0
     if (typeof val === "number") return Number.isFinite(val) ? 1 : 2
     if (val === null || typeof val === "string" || typeof val === "boolean") return 1
     if (typeof val === "bigint") throw bigintJson(boundary as boolean)
@@ -471,15 +474,20 @@ export const registerVmIntrinsics = (map: Map<string, unknown>, vm: Vm): void =>
   })
 }
 
+// The marker where the result had a function, under `translate: { functions: "mark" }`: not JSON, but where JSON goes.
+const marker = functionMarker as unknown as Json
+
 const bigintJson = (boundary: boolean) =>
   boundary
     ? invalidData("A BigInt cannot cross to the host; pass text instead, e.g. `String(n)`.")
     : typeError("Do not know how to serialize a BigInt; convert it first, e.g. `String(n)`.")
 
+// A function here is one the result marks: the walk leaves out every other.
 const toPlainJson = (val: Value): Json | undefined => {
   if (val === undefined) return undefined
   if (val === null || typeof val === "string" || typeof val === "number" || typeof val === "boolean") return val
   if (val instanceof Arr) return val.items.map((item) => toPlainJson(item) ?? null)
+  if (typeofValue(val) === "function") return marker
   if (val instanceof Obj) {
     const out: Record<string, Json> = {}
     for (const [k, slot] of val.props) {
@@ -507,7 +515,8 @@ const toPlainJson = (val: Value): Json | undefined => {
  * become null, and everything else is copied. Two departures from JS so a mistake is not a silent `{}`: an Error
  * serializes as `{ name, message, ...own }`, and a promise throws. At the host boundary a promise is awaited, a Set
  * crosses as an array, a URLSearchParams as its query string, a Uint8Array asks to be encoded as text first, and a
- * `__proto__` key is dropped so host code can never receive one.
+ * `__proto__` key is dropped so host code can never receive one. With `mark` (the boundary under
+ * `translate: { functions: "mark" }`), a function is `Host.functionMarker` instead of vanishing.
  */
 export const tryFastBoundaryOrJson = (
   builtins: Builtins,
@@ -515,6 +524,7 @@ export const tryFastBoundaryOrJson = (
   boundary: boolean,
   revisitBudget = 2048,
   maxDepth = DEFAULT_VALUE_DEPTH,
+  mark = false,
 ): { readonly ok: true; readonly json: Json | undefined } | { readonly ok: false } => {
   if (value === undefined) return { ok: true, json: undefined }
   if (value === null || typeof value === "string" || typeof value === "boolean") return { ok: true, json: value }
@@ -564,7 +574,8 @@ export const tryFastBoundaryOrJson = (
     depth: number,
   ): { readonly ok: true; readonly json: Json | undefined } | { readonly ok: false } => {
     if (depth > maxDepth) throw rangeError(`Value exceeds the maximum depth of ${maxDepth}.`)
-    if (cur === undefined || typeofValue(cur) === "function") return { ok: true, json: undefined }
+    if (cur === undefined) return { ok: true, json: undefined }
+    if (typeofValue(cur) === "function") return { ok: true, json: mark ? marker : undefined }
     if (typeof cur === "number") return { ok: true, json: Number.isFinite(cur) ? cur : null }
     if (cur === null || typeof cur === "string" || typeof cur === "boolean") return { ok: true, json: cur }
     // A BigInt serializes only through a program's `BigInt.prototype.toJSON`, which the prelude walk calls.

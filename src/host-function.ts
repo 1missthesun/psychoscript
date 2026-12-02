@@ -16,6 +16,7 @@ export type DurableCall = Call & { readonly args: ReadonlyArray<unknown> }
 
 export type { Snapshot, Type }
 export { DurableFn, Fn, Namespace }
+export { functionMarker } from "./runtime/contract.js"
 
 export type Options =
   | {

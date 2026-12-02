@@ -22,6 +22,7 @@ import { adapt, work } from "./work.js"
 
 export type { Call, DurableCall, Snapshot, Type }
 export { DurableFn, Fn, Namespace }
+export { functionMarker } from "../runtime/contract.js"
 
 export type Properties = Readonly<Record<string, unknown>>
 

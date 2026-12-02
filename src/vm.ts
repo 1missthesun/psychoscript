@@ -307,6 +307,8 @@ export class Vm {
   tripEvery = 0
   /** The runtime's `limits.maxValueDepth`: how deep the result and `JSON.stringify` copy. */
   valueDepth = DEFAULT_VALUE_DEPTH
+  /** The runtime's `translate: { functions: "mark" }`: a function in the result is `Host.functionMarker`. */
+  markFunctions = false
   /**
    * The reads an iterator op replays while it runs again after a getter (`Mode.REDO`). It never outlives the
    * `exec` turn the getter returned in, so it is never saved.
@@ -2557,7 +2559,14 @@ export class Vm {
     if (!isThenable(value)) {
       let fast: ReturnType<typeof tryFastBoundaryOrJson>
       try {
-        fast = tryFastBoundaryOrJson(this.ctx.builtins, value, true, VISIT_BUDGET, this.valueDepth)
+        fast = tryFastBoundaryOrJson(
+          this.ctx.builtins,
+          value,
+          true,
+          VISIT_BUDGET,
+          this.valueDepth,
+          this.markFunctions,
+        )
       } catch (error) {
         this.frames.pop()
         this.release(frame)

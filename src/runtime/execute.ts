@@ -84,6 +84,7 @@ export const checkMaxBytes = (maxBytes: number | undefined): void => {
 export type Result =
   | {
       readonly ok: true
+      /** Under `translate: { functions: "mark" }`, it also holds `Host.functionMarker` where each function was. */
       readonly value: Json
       readonly warnings?: ReadonlyArray<Diagnostic>
       readonly logs?: ReadonlyArray<string>
@@ -281,6 +282,7 @@ const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<st
   const ctx = new Interpreter<R>({ builtins: createBuiltins(), ...runOptions(setup, run, bindings) })
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
+  ctx.vm.markFunctions = setup.translate?.functions === "mark"
   return ctx
 }
 
@@ -309,6 +311,7 @@ const acquire = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string
   ctx.attach(runOptions(setup, run, bindings))
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
+  ctx.vm.markFunctions = setup.translate?.functions === "mark"
   return ctx
 }
 
