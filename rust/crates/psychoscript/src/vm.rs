@@ -1827,7 +1827,7 @@ impl Vm {
     }
 
     /// Whether `offset` is in the program's own lines (`Runtime::program_lines`; every offset without them).
-    fn in_program(&self, offset: u32) -> bool {
+    pub(crate) fn in_program(&self, offset: u32) -> bool {
         self.program
             .is_none_or(|(start, end)| (start..end).contains(&offset))
     }

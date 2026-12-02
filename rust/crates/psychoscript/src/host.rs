@@ -680,7 +680,7 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
         }
         Settlement::Lost(message, site) => {
             let e = vm.type_error(&message);
-            locate_at(vm, &e, site);
+            locate_settled(vm, &e, site, Some(p));
             vm.reject(p, e);
         }
         Settlement::Host(settled) => {
@@ -697,14 +697,14 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
                         Ok(v) => vm.fulfill(p, v),
                         Err(e) => {
                             // The reference converts the value at the call, so its errors point there.
-                            locate_at(vm, &e, site);
+                            locate_settled(vm, &e, site, Some(p));
                             vm.reject(p, e)
                         }
                     }
                 }
                 Err(HostValue::Interrupt) => interrupt(vm),
                 Err(thrown) => {
-                    let e = thrown_value(vm, &thrown, &label, site);
+                    let e = thrown_value(vm, &thrown, &label, site, Some(p));
                     vm.reject(p, e);
                 }
             }
@@ -714,7 +714,13 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
 
 /// What a host function threw, as the program sees it: a failure keeps its kind and suggestions, and a
 /// [`HostValue::Located`] is an error of its class located at `site`, the call's, with its own fields.
-fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>) -> Value {
+fn thrown_value(
+    vm: &mut Vm,
+    thrown: &HostValue,
+    label: &str,
+    site: Option<u32>,
+    settled: Option<Id>,
+) -> Value {
     match thrown {
         HostValue::Located(he) => {
             let proto = error_proto(vm, he.name.as_str().unwrap_or_default());
@@ -726,21 +732,33 @@ fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>)
             if let Value::Obj(id) = e {
                 error_fields(vm, id, he, label, 0);
             }
-            locate_at(vm, &e, site);
+            locate_settled(vm, &e, site, settled);
             e
         }
-        HostValue::Failure(f) => failure_value(
-            vm,
-            DiagnosticKind::named(&f.kind),
-            f.message.clone(),
-            f.suggestions.clone(),
-        ),
+        HostValue::Failure(f) => {
+            let e = failure_value(
+                vm,
+                DiagnosticKind::named(&f.kind),
+                f.message.clone(),
+                f.suggestions.clone(),
+            );
+            // Made at the call: its `stack` is the program's there.
+            if let (Value::Obj(id), Some(o)) = (e, site) {
+                vm.host_failure_stack(id, o, settled);
+            }
+            e
+        }
         thrown => from_host(vm, thrown, label, &Place::default(), 0).unwrap_or_else(|e| e),
     }
 }
 
 /// Points an error the VM made, not yet located, at a host call's source offset.
 pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<u32>) {
+    locate_settled(vm, e, site, None);
+}
+
+/// `locate_at` for a call that settles `settled` while the program is elsewhere (see `Vm::stack_trace_at`).
+fn locate_settled(vm: &mut Vm, e: &Value, site: Option<u32>, settled: Option<Id>) {
     if let Value::Obj(id) = e
         && let Kind::Error(Some(f)) = &mut vm.heap[*id as usize].kind
         && f.offset.is_none()
@@ -748,7 +766,7 @@ pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<u32>) {
         f.offset = site;
         if let Some(o) = site {
             let id = *id;
-            vm.locate_stack(id, o);
+            vm.locate_stack_settled(id, o, settled);
         }
     }
 }
@@ -798,12 +816,11 @@ pub fn call_namespace(vm: &mut Vm, id: Id, args: &[Value], callee: Value) -> Res
     };
     let f = match resolved {
         Resolved::Missing(f) => {
-            return Err(failure_value(
-                vm,
-                DiagnosticKind::named(&f.kind),
-                f.message,
-                f.suggestions,
-            ));
+            let e = failure_value(vm, DiagnosticKind::named(&f.kind), f.message, f.suggestions);
+            if let (Value::Obj(id), Some(o)) = (e, vm.call_offset()) {
+                vm.host_failure_stack(id, o, None);
+            }
+            return Err(e);
         }
         Resolved::Function(f) => Callee::Fn(f),
         Resolved::Durable(f) => Callee::Durable(f),
@@ -1020,7 +1037,7 @@ fn sync_result(
         }
         Returned::Now(Err(thrown)) => {
             let site = vm.call_offset();
-            Err(thrown_value(vm, &thrown, &target.label, site))
+            Err(thrown_value(vm, &thrown, &target.label, site, None))
         }
         Returned::Pending(work) => {
             let site = vm.call_offset();
@@ -2675,6 +2692,6 @@ pub(crate) fn namespace_keys(vm: &mut Vm, id: Id) -> Result<Vec<HostString>, Val
     listed.map_err(|thrown| {
         let label = vm.ns_label(&ns);
         let site = vm.call_offset();
-        thrown_value(vm, &thrown, &label, site)
+        thrown_value(vm, &thrown, &label, site, None)
     })
 }

@@ -40,7 +40,7 @@
     ],
     "Array.fromAsync expects an iterable or array-like value.",
     "TypeError: Array.fromAsync expects an iterable or array-like value.\n    at <program>:9:13",
-    "Error: x\n    at <anonymous> (<program>:11:47)",
+    "Error: x\n    at <anonymous> (<program>:11:47)\n    at async <program>:11:1",
     "Invalid array length.",
     "RangeError: Invalid array length.\n    at <program>:13:13",
     [
@@ -77,15 +77,15 @@
     "sret",
     [
       "Iterator next() result must be an object.",
-      "TypeError: Iterator next() result must be an object.\n    at <program>:26:24"
+      "TypeError: Iterator next() result must be an object.\n    at async <program>:27:9"
     ],
     [
       "Iterator next() result must be an object.",
-      "TypeError: Iterator next() result must be an object.\n    at <program>:25:26"
+      "TypeError: Iterator next() result must be an object.\n    at async <program>:27:9"
     ],
     [
       "Iterator next must be a function.",
-      "TypeError: Iterator next must be a function.\n    at <program>:26:58"
+      "TypeError: Iterator next must be a function.\n    at <anonymous> (<program>:26:58)\n    at <program>:27:15"
     ],
     5
   ],

@@ -12,53 +12,193 @@ const STACK_LIMIT: usize = 10;
 
 impl Vm {
     /// The program frames on the stack as `stack` lines, innermost first: a function's by its `name` (or
-    /// `<anonymous>`), the program's own without one, each at the site it is at. Native frames are left out.
+    /// `<anonymous>`), the program's own without one, each at the site it is at. Native frames are left out, and with
+    /// `Runtime::program_lines` those in the host's lines. Then, as V8's async stack traces, `at async` lines for the
+    /// async functions (and the program) awaiting the one the stack started in, each at its `await`.
     pub(crate) fn stack_trace(&mut self) -> String {
+        self.stack_trace_at(None, None)
+    }
+
+    /// `stack_trace` for a failure at `top`, the reference's `Vm.stackTrace(top, settled)`: `top` stands for the
+    /// innermost frame's site, or is the only line when that frame isn't where it happened (a failure from elsewhere).
+    /// With `settled`, the promise a host call at `top` settles while the program is elsewhere, the stack starts at the
+    /// frame awaiting it instead, when that frame awaits the call at `top`.
+    pub(crate) fn stack_trace_at(&mut self, top: Option<u32>, settled: Option<Id>) -> String {
         let mut trace = String::new();
         let mut shown = 0;
-        for i in (0..self.frames.len()).rev() {
-            if shown == STACK_LIMIT {
-                break;
-            }
-            let f = &self.frames[i];
-            if matches!(f.kind, FrameKind::Native(..)) {
-                continue;
-            }
-            let Some(offset) = f.func.pos.get(f.pc.saturating_sub(1)).copied() else {
-                continue;
-            };
-            let name = if f.func.is_program {
-                None
-            } else {
-                let callee = self.stack.get(f.base.wrapping_sub(2)).map(|s| s.get());
-                let name = match callee {
-                    Some(Value::Obj(c)) if self.heap[c as usize].is_callable() => {
-                        let nk = self.names.name;
-                        match self.peek(c, nk) {
-                            Value::Str(s) => self.text(s).to_owned(),
-                            _ => String::new(),
-                        }
+        // The coroutine whose promise the async walk follows.
+        let mut root = None;
+        match settled {
+            None => {
+                for i in (0..self.frames.len()).rev() {
+                    if shown == STACK_LIMIT {
+                        break;
                     }
-                    _ => self.atoms.text(f.func.name).to_owned(),
+                    let f = &self.frames[i];
+                    let site = self.frame_site(f);
+                    let Some(site) = site else { continue };
+                    if shown == 0
+                        && let Some(top) = top
+                        && !self.frame_encloses(i, top)
+                    {
+                        return self.stack_line(top, None);
+                    }
+                    let at = if shown == 0 {
+                        top.unwrap_or(site)
+                    } else {
+                        site
+                    };
+                    let name = self.frame_name(i);
+                    trace.push_str(&self.stack_line_as(at, name.as_deref(), false));
+                    shown += 1;
+                }
+                root = match self.frames.first().map(|f| &f.kind) {
+                    Some(FrameKind::Async(c)) => Some(*c),
+                    _ => None,
                 };
-                Some(if name.is_empty() {
-                    "<anonymous>".to_owned()
-                } else {
-                    name
-                })
-            };
-            trace.push_str(&self.stack_line(offset, name.as_deref()));
-            shown += 1;
+            }
+            Some(p) => {
+                if let (Some(top), Some(c)) = (top, self.awaiter(p))
+                    && let Some((func, pc, callee)) = self.parked_frame(c)
+                    && func.pos.get(pc.wrapping_sub(2)) == Some(&top)
+                {
+                    if self.in_program(top) {
+                        let name = self.name_of(&func, callee);
+                        trace.push_str(&self.stack_line_as(top, name.as_deref(), false));
+                        shown += 1;
+                    }
+                    root = Some(c);
+                }
+            }
         }
-        trace
+        // Bounded, as a forged saved state could make the awaiting coroutines a cycle.
+        let mut hops = 0;
+        while shown < STACK_LIMIT && hops < 100 {
+            hops += 1;
+            let Some(p) = root.and_then(|c| self.coroutines.get(c as usize)?.promise) else {
+                break;
+            };
+            root = self.awaiter(p);
+            let Some((func, pc, callee)) = root.and_then(|c| self.parked_frame(c)) else {
+                break;
+            };
+            if let Some(&site) = func.pos.get(pc.wrapping_sub(1))
+                && self.in_program(site)
+            {
+                let name = self.name_of(&func, callee);
+                trace.push_str(&self.stack_line_as(site, name.as_deref(), true));
+                shown += 1;
+            }
+        }
+        match top {
+            Some(top) if shown == 0 => self.stack_line(top, None),
+            _ => trace,
+        }
+    }
+
+    /// A frame's site for `stack`: none for a native frame, built-in code, or the host's lines.
+    fn frame_site(&self, f: &crate::vm::Frame) -> Option<u32> {
+        if matches!(f.kind, FrameKind::Native(..)) {
+            return None;
+        }
+        let site = f.func.pos.get(f.pc.saturating_sub(1)).copied()?;
+        self.in_program(site).then_some(site)
+    }
+
+    /// Whether a failure at `top` happened in frame `i`: at the instruction it is at, or a part of it.
+    fn frame_encloses(&self, i: usize, top: u32) -> bool {
+        let f = &self.frames[i];
+        let at = f.pc.saturating_sub(1);
+        f.func.pos.get(at) == Some(&top)
+            || [crate::bytecode::Site::Object, crate::bytecode::Site::Key]
+                .into_iter()
+                .any(|s| f.func.site(at, s) == Some(top))
+    }
+
+    /// The name frame `i` shows: none for the program's own.
+    fn frame_name(&mut self, i: usize) -> Option<String> {
+        let f = &self.frames[i];
+        let func = f.func.clone();
+        let callee = self.stack.get(f.base.wrapping_sub(2)).map(|s| s.get());
+        self.name_of(&func, callee)
+    }
+
+    fn name_of(
+        &mut self,
+        func: &crate::bytecode::FuncProto,
+        callee: Option<Value>,
+    ) -> Option<String> {
+        if func.is_program {
+            return None;
+        }
+        let name = match callee {
+            Some(Value::Obj(c)) if self.heap[c as usize].is_callable() => {
+                let nk = self.names.name;
+                match self.peek(c, nk) {
+                    Value::Str(s) => self.text(s).to_owned(),
+                    _ => String::new(),
+                }
+            }
+            _ => self.atoms.text(func.name).to_owned(),
+        };
+        Some(if name.is_empty() {
+            "<anonymous>".to_owned()
+        } else {
+            name
+        })
+    }
+
+    /// The coroutine awaiting promise `p`, by its first `await` reaction.
+    fn awaiter(&self, p: Id) -> Option<u32> {
+        if p as usize >= self.heap.len() {
+            return None;
+        }
+        let Kind::Promise(d) = &self.heap[p as usize].kind else {
+            return None;
+        };
+        d.reactions.iter().find_map(|r| match r {
+            crate::vm::Reaction::Await(c) => Some(*c),
+            _ => None,
+        })
+    }
+
+    /// The frame coroutine `c` waits in, its pc and its callee.
+    fn parked_frame(
+        &self,
+        c: u32,
+    ) -> Option<(
+        std::sync::Arc<crate::bytecode::FuncProto>,
+        usize,
+        Option<Value>,
+    )> {
+        let saved = self.coroutines.get(c as usize)?.saved.as_ref()?;
+        let f = saved.frame.as_ref()?;
+        Some((f.func.clone(), f.pc, saved.stack.first().map(|s| s.get())))
     }
 
     /// One `stack` line for a site of the program: `at name (<program>:line:col)`, or `at <program>:line:col`.
     pub(crate) fn stack_line(&self, offset: u32, name: Option<&str>) -> String {
+        self.stack_line_as(offset, name, false)
+    }
+
+    /// `stack_line`, with `async` after `at` for a frame awaiting the one above it. A name is the program's to set:
+    /// one line of at most 200 characters, so it cannot make lines of its own.
+    fn stack_line_as(&self, offset: u32, name: Option<&str>, awaiting: bool) -> String {
         let (line, column) = crate::run::line_col(&self.code, offset);
+        let at = if awaiting { "async " } else { "" };
         match name {
-            Some(n) => format!("\n    at {n} (<program>:{line}:{column})"),
-            None => format!("\n    at <program>:{line}:{column}"),
+            Some(n) => {
+                let n: String =
+                    crate::strings::from_units(&n.encode_utf16().take(200).collect::<Vec<u16>>())
+                        .chars()
+                        .map(|c| match c {
+                            '\r' | '\n' | '\u{2028}' | '\u{2029}' => ' ',
+                            c => c,
+                        })
+                        .collect();
+                format!("\n    at {at}{n} (<program>:{line}:{column})")
+            }
+            None => format!("\n    at {at}<program>:{line}:{column}"),
         }
     }
 
@@ -69,6 +209,16 @@ impl Vm {
         self.heap[id as usize]
             .props
             .push_new(sk, text, HIDDEN | PENDING_STACK);
+    }
+
+    /// Gives a host failure made at a call, at `offset`, the program's stack there (see `stack_trace_at`).
+    pub(crate) fn host_failure_stack(&mut self, id: Id, offset: u32, settled: Option<Id>) {
+        let sk = self.names.stack;
+        if let Some(i) = self.heap[id as usize].props.find(sk) {
+            let line = self.stack_trace_at(Some(offset), settled);
+            let text = self.string_val(line);
+            self.heap[id as usize].props.items[i].set_value(text);
+        }
     }
 
     /// Leaves the lines of a host failure's `stack` to the handler that catches it (see `stack_caught`): until then
@@ -107,6 +257,11 @@ impl Vm {
 
     /// Points the lines of a failure's `stack` not read yet at the site `offset` it failed at, once it has one.
     pub(crate) fn locate_stack(&mut self, id: Id, offset: u32) {
+        self.locate_stack_settled(id, offset, None);
+    }
+
+    /// `locate_stack` for a host call at `offset` that settles `settled` (see `stack_trace_at`).
+    pub(crate) fn locate_stack_settled(&mut self, id: Id, offset: u32, settled: Option<Id>) {
         let sk = self.names.stack;
         let Some(i) = self.heap[id as usize].props.find(sk) else {
             return;
@@ -117,7 +272,7 @@ impl Vm {
         {
             return;
         }
-        let line = self.stack_line(offset, None);
+        let line = self.stack_trace_at(Some(offset), settled);
         let text = self.string_val(line);
         self.heap[id as usize].props.items[i].set_value(text);
     }

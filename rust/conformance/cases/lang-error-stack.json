@@ -48,10 +48,10 @@
       "stack",
       "cause"
     ],
-    "TypeError: Cannot read properties of null (reading 'x').\n    at <program>:26:17",
-    "TypeError: Cannot read properties of undefined (reading 'y').\n    at <program>:26:57",
-    "TypeError: Cannot read properties of null (reading 'z').\n    at <program>:26:107",
-    "SyntaxError: JSON.parse received invalid JSON: JSON Parse error: Expected '}'\n    at <program>:27:17",
+    "TypeError: Cannot read properties of null (reading 'x').\n    at <anonymous> (<program>:26:17)\n    at attempt (<program>:3:39)\n    at <program>:26:3",
+    "TypeError: Cannot read properties of undefined (reading 'y').\n    at f (<program>:26:57)\n    at <anonymous> (<program>:26:71)\n    at attempt (<program>:3:39)\n    at <program>:26:26",
+    "TypeError: Cannot read properties of null (reading 'z').\n    at <anonymous> (<program>:26:107)\n    at <anonymous> (<program>:26:93)\n    at attempt (<program>:3:39)\n    at <program>:26:79",
+    "SyntaxError: JSON.parse received invalid JSON: JSON Parse error: Expected '}'\n    at <anonymous> (<program>:27:17)\n    at attempt (<program>:3:39)\n    at <program>:27:3",
     "SyntaxError: s\n    at <anonymous> (<program>:27:57)\n    at attempt (<program>:3:39)\n    at <program>:27:35",
     "RangeError\n    at <program>:27:82",
     "AggregateError: agg\n    at <program>:28:3",
@@ -63,7 +63,7 @@
     ],
     "Error: str",
     false,
-    "TypeError: x is not a function.\n    at <program>:30:32",
+    "TypeError: x is not a function.\n    at <anonymous> (<program>:30:32)\n    at attempt (<program>:3:39)\n    at <program>:30:3",
     "Error: ctor\n    at <anonymous> (<program>:30:89)\n    at <anonymous> (<program>:30:54)\n    at attempt (<program>:3:39)\n    at <program>:30:40"
   ],
   "logs": [],

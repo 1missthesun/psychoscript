@@ -118,6 +118,21 @@ fn a_located_host_error_keeps_its_fields() {
 }
 
 #[test]
+fn a_stack_shows_only_the_programs_frames() {
+    let rt = runtime();
+    let v = rt
+        .execute(program("try { pre.read(null) } catch (e) { return e.stack }").as_str())
+        .result
+        .unwrap();
+    assert_eq!(
+        v.to_json(),
+        json!(
+            "TypeError: Cannot read properties of null (reading 'x').\n    at main (<program>:6:9)"
+        )
+    );
+}
+
+#[test]
 fn without_program_lines_the_hosts_code_is_located_as_before() {
     let rt = Runtime::make();
     // The VM's error where it is raised, in the prelude; a throw of the program's own error, at no line.
