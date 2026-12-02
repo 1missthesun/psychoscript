@@ -210,10 +210,16 @@ pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
             HostValue::Function(f) => {
                 text.push_str(label);
                 text.push_str(if f.snapshot.is_some() { "+;" } else { ";" });
+                for (k, item) in f.properties.iter() {
+                    shape(item, &format!("{label}.{k}"), text);
+                }
             }
-            HostValue::Durable(_) => {
+            HostValue::Durable(f) => {
                 text.push_str(label);
                 text.push_str("~;");
+                for (k, item) in f.properties.iter() {
+                    shape(item, &format!("{label}.{k}"), text);
+                }
             }
             HostValue::Namespace(_) => {
                 text.push_str(label);
@@ -980,7 +986,12 @@ fn has_functions(v: &HostValue) -> bool {
 /// The functions of a host value, in the order the VM wraps them when it copies the value in.
 fn collect_functions(v: &HostValue, out: &mut Vec<HostFunction>) {
     match v {
-        HostValue::Function(f) => out.push(f.clone()),
+        HostValue::Function(f) => {
+            out.push(f.clone());
+            f.properties
+                .iter()
+                .for_each(|(_, i)| collect_functions(i, out));
+        }
         HostValue::Array(items) => items
             .iter()
             .flatten()

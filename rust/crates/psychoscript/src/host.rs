@@ -523,6 +523,10 @@ impl RunHost {
                     };
                 }
                 HostValue::Object(fields) => at = &fields.iter().find(|(k, _)| k == key)?.1,
+                HostValue::Function(HostFunction { properties, .. })
+                | HostValue::Durable(DurableFunction { properties, .. }) => {
+                    at = &properties.iter().find(|(k, _)| k == key)?.1
+                }
                 _ => return None,
             }
         }
@@ -548,7 +552,17 @@ pub(crate) fn labeled_functions(
     f: &mut dyn FnMut(&str, &HostFunction),
 ) {
     match v {
-        HostValue::Function(hf) => f(label, hf),
+        HostValue::Function(hf) => {
+            f(label, hf);
+            for (k, item) in hf.properties.iter() {
+                labeled_functions(item, &format!("{label}.{k}"), f);
+            }
+        }
+        HostValue::Durable(d) => {
+            for (k, item) in d.properties.iter() {
+                labeled_functions(item, &format!("{label}.{k}"), f);
+            }
+        }
         HostValue::Object(fields) => {
             for (k, item) in fields {
                 labeled_functions(item, &format!("{label}.{k}"), f);
@@ -2021,9 +2035,13 @@ fn leaf_from_host(
                 (Some(_), Some(_)) => Some(label.to_owned()),
                 _ => place.within.clone(),
             };
-            wrap(vm, Callee::Fn(f.clone()), label, place, owner)
+            let made = wrap(vm, Callee::Fn(f.clone()), label, place, owner);
+            own_properties(vm, made, &f.properties, label, place, depth)?
         }
-        HostValue::Durable(f) => wrap(vm, Callee::Durable(f.clone()), label, place, None),
+        HostValue::Durable(f) => {
+            let made = wrap(vm, Callee::Durable(f.clone()), label, place, None);
+            own_properties(vm, made, &f.properties, label, place, depth)?
+        }
         HostValue::FunctionMarker => {
             let msg = format!("{label} produced a function marker, which the program cannot hold.");
             return Err(vm.type_error(&msg));
@@ -2323,6 +2341,27 @@ pub fn lost_function(name: &str) -> HostFunction {
         "The function {shown} came from the host and was lost when the run was suspended; get it again after resuming."
     );
     HostFunction::lost(name, message)
+}
+
+/// Gives the program function `made` a host function's own properties, crossed as a result's values are.
+fn own_properties(
+    vm: &mut Vm,
+    made: Value,
+    properties: &[(HostString, HostValue)],
+    label: &str,
+    place: &Place,
+    depth: usize,
+) -> Result<Value, Value> {
+    let Value::Obj(id) = made else {
+        return Ok(made);
+    };
+    for (k, item) in properties {
+        let path = format!("{label}.{}", k.to_string_lossy());
+        let val = from_host(vm, item, &path, &place.child(Some(k)), depth + 1)?;
+        let key = vm.atoms.intern(&k.to_run_text());
+        vm.define(id, key, val);
+    }
+    Ok(made)
 }
 
 /// A host function as a program function, at `label`. A host function made with no name is named by where it is.

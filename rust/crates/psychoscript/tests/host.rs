@@ -460,6 +460,103 @@ fn a_missing_function_and_a_host_failure_keep_their_kind_and_suggestions() {
     );
 }
 
+// Own properties on callable host functions (as dev's #147): one value both called and with members.
+#[test]
+fn host_functions_have_their_own_properties() {
+    let rt = Runtime::make().globals(|_| {
+        let made = HostFunction::new(|args, _| args.into_iter().next().unwrap_or_default())
+            .properties([("id", HostValue::from(7.0))]);
+        [
+            (
+                "agent",
+                HostValue::from(
+                    HostFunction::new(|args, _| HostValue::from(num(&args[0]) + 1.0)).properties([
+                        (
+                            "start",
+                            HostValue::from(HostFunction::new_async(|_, _| async {
+                                Ok(HostValue::from("started"))
+                            })),
+                        ),
+                        ("version", HostValue::from(2.0)),
+                        (
+                            "nested",
+                            HostValue::object([("make", HostValue::from(made))]),
+                        ),
+                    ]),
+                ),
+            ),
+            (
+                "job",
+                HostValue::from(
+                    DurableFunction::new(
+                        |_, _| async { Ok("k".into()) },
+                        |_, _| async { Ok(HostValue::from("done")) },
+                        |_, _| async {},
+                    )
+                    .properties([("kind", HostValue::from("durable"))]),
+                ),
+            ),
+        ]
+    });
+    assert_eq!(
+        value(
+            &rt,
+            "const m = agent.nested.make; return [agent(1), await agent.start(), agent.version, agent.start.name, \
+             m(3), m.id, typeof agent, Object.keys(agent), await job(), job.kind]"
+        ),
+        json!([
+            2,
+            "started",
+            2,
+            "start",
+            3,
+            7,
+            "function",
+            ["start", "version", "nested"],
+            "done",
+            "durable"
+        ])
+    );
+}
+
+#[test]
+fn a_host_function_property_is_found_again_on_resume() {
+    let gate = Latch::default();
+    let g = gate.clone();
+    let rt = Runtime::make().globals(move |_| {
+        let g = g.clone();
+        [(
+            "agent",
+            HostFunction::new(|_, _| HostValue::from("called")).properties([(
+                "wait",
+                HostValue::from(
+                    HostFunction::new_async(move |_, _| {
+                        let wait = g.wait();
+                        async move { Ok(wait.await) }
+                    })
+                    .idempotent(),
+                ),
+            )]),
+        )]
+    });
+    let (_, ran) = suspend_at(
+        &rt,
+        "const w = await agent.wait(); return [w, agent()]",
+        &ProgramOptions::new().run_id("p"),
+        &gate,
+        || {},
+    );
+    let suspended = suspended(ran);
+    gate.open(HostValue::from("waited"));
+    let outcome = done(
+        rt.resume_bytes(&to_bytes(&suspended.state))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(outcome.result.unwrap(), json!(["waited", "called"]));
+}
+
 // ---------- per-run state ----------
 
 #[test]

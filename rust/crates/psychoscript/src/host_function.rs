@@ -789,6 +789,14 @@ pub struct HostFunction {
     pub(crate) snapshot: Option<SnapshotHooks>,
     /// Whether its name is its own, even when empty; otherwise an unnamed function is named by where it is.
     pub(crate) own_name: bool,
+    pub(crate) properties: Properties,
+}
+
+/// A host function's own properties in the program (see [`HostFunction::properties`]).
+pub(crate) type Properties = Arc<[(HostString, HostValue)]>;
+
+fn properties<K: Into<HostString>>(items: impl IntoIterator<Item = (K, HostValue)>) -> Properties {
+    items.into_iter().map(|(k, v)| (k.into(), v)).collect()
 }
 
 impl HostFunction {
@@ -851,6 +859,7 @@ impl HostFunction {
             takes_functions: false,
             snapshot: None,
             own_name: false,
+            properties: Arc::new([]),
         }
     }
 
@@ -941,6 +950,17 @@ impl HostFunction {
         self
     }
 
+    /// Own properties the function has in the program (methods, nested objects, constants), so one global or returned
+    /// value is both callable and has members: `agent(prompt)` and `agent.start(options)`. They cross into the program
+    /// as a result's values do.
+    pub fn properties<K: Into<HostString>>(
+        mut self,
+        properties: impl IntoIterator<Item = (K, HostValue)>,
+    ) -> Self {
+        self.properties = self::properties(properties);
+        self
+    }
+
     /// Lets a saved run keep the functions inside values this function returned: `encode` gets such a value and gives
     /// plain data (JSON values and bytes); `decode` gets that data back on resume and gives a value of the same shape,
     /// whose functions the program's copies call from then on. Without it, those functions are lost on resume.
@@ -1022,6 +1042,7 @@ pub struct DurableFunction {
     pub(crate) start: Arc<StartFn>,
     pub(crate) wait: Arc<WaitFn>,
     pub(crate) cancel: Arc<CancelFn>,
+    pub(crate) properties: Properties,
 }
 
 impl DurableFunction {
@@ -1039,7 +1060,17 @@ impl DurableFunction {
             start: Arc::new(move |args, call| Box::pin(start(args, call))),
             wait: Arc::new(move |data, call| Box::pin(wait(data, call))),
             cancel: Arc::new(move |data, call| Box::pin(cancel(data, call))),
+            properties: Arc::new([]),
         }
+    }
+
+    /// Own properties the function has in the program, as [`HostFunction::properties`].
+    pub fn properties<K: Into<HostString>>(
+        mut self,
+        properties: impl IntoIterator<Item = (K, HostValue)>,
+    ) -> Self {
+        self.properties = self::properties(properties);
+        self
     }
 }
 
