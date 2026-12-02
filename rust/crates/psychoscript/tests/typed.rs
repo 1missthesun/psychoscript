@@ -481,6 +481,24 @@ fn views_of_one_buffer_in_one_call_borrow_it_together() {
 }
 
 #[test]
+fn a_dataview_is_lent_like_the_other_views() {
+    let (rt, kept) = gpu();
+    // Its bytes in place, part of its buffer; what the host returns of it is a DataView of the same buffer.
+    let v = value(
+        &rt,
+        "const b = new ArrayBuffer(8); const d = new DataView(b, 2, 4); d.setUint8(0, 3); d.setUint8(3, 4); \
+         const r = echo(d); r.setUint8(1, 9); \
+         return [upload(d), r instanceof DataView, r.buffer === b, r.byteOffset, Array.from(new Uint8Array(b))]",
+    );
+    assert_eq!(v, json!([16, true, true, 2, [0, 0, 3, 9, 0, 4, 0, 0]]));
+    let kept = kept.lock().unwrap();
+    assert_eq!(
+        (kept[0].kind(), kept[0].len(), kept[0].byte_len()),
+        (TypedKind::DataView, 4, 4)
+    );
+}
+
+#[test]
 fn an_async_host_function_gets_a_copy() {
     let (rt, kept) = gpu();
     let v = value(

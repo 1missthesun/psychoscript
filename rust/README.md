@@ -132,6 +132,8 @@ workflow. The cases marked `@platform "linux"` depend on the system libm and are
 Known differences:
 
 - A saved state resumes only in the implementation and build that saved it: the snapshot formats differ.
+- A `DataView` reaches a host function as the typed arrays do, a `HostValue::TypedArray` (`TypedKind::DataView`) lent
+  without a copy to a sync one; the reference passes a `Uint8Array` copy of its bytes.
 - Date's `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` format any locale and `Intl.DateTimeFormat`
   options through ICU4X rather than the host ICU4C: the common cases — and every error kind and message — match, and
   the rest render ICU4X's closest output. The differences are recorded by `conformance/date-locale.ts` in

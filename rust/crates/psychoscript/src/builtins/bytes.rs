@@ -7,7 +7,8 @@ use crate::ops::{MAX_ARRAY_LEN, MAX_STRING_LEN};
 use crate::value::{Id, Slot, Value};
 use crate::vm::{Res, Vm};
 
-/// What a typed array holds, or `Buffer` for an `ArrayBuffer`, which has no elements of its own.
+/// What a typed array holds, or `ArrayBuffer` for an `ArrayBuffer` and `DataView` for a `DataView`, which have no
+/// elements of their own: their length is in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Elem {
     U8,
@@ -17,6 +18,7 @@ pub enum Elem {
     F32,
     F64,
     ArrayBuffer,
+    DataView,
 }
 
 impl Elem {
@@ -30,9 +32,14 @@ impl Elem {
         Elem::F64,
     ];
 
+    /// Whether it is a typed array, with elements: not an `ArrayBuffer` or a `DataView`.
+    pub fn has_elements(self) -> bool {
+        !matches!(self, Elem::ArrayBuffer | Elem::DataView)
+    }
+
     pub fn size(self) -> usize {
         match self {
-            Elem::U8 | Elem::ArrayBuffer => 1,
+            Elem::U8 | Elem::ArrayBuffer | Elem::DataView => 1,
             Elem::U16 => 2,
             Elem::U32 | Elem::I32 | Elem::F32 => 4,
             Elem::F64 => 8,
@@ -49,6 +56,7 @@ impl Elem {
             Elem::F32 => "Float32Array",
             Elem::F64 => "Float64Array",
             Elem::ArrayBuffer => "ArrayBuffer",
+            Elem::DataView => "DataView",
         }
     }
 
@@ -65,6 +73,7 @@ impl Elem {
             Elem::F32,
             Elem::F64,
             Elem::ArrayBuffer,
+            Elem::DataView,
         ]
         .get(c as usize)
         .copied()
@@ -74,7 +83,7 @@ impl Elem {
     #[inline]
     pub fn read(self, b: &[u8]) -> f64 {
         match self {
-            Elem::U8 | Elem::ArrayBuffer => b[0] as f64,
+            Elem::U8 | Elem::ArrayBuffer | Elem::DataView => b[0] as f64,
             Elem::U16 => u16::from_le_bytes([b[0], b[1]]) as f64,
             Elem::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
             Elem::I32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
@@ -88,7 +97,7 @@ impl Elem {
     #[inline]
     pub fn write(self, n: f64, out: &mut [u8]) {
         match self {
-            Elem::U8 | Elem::ArrayBuffer => out[0] = to_u8(n),
+            Elem::U8 | Elem::ArrayBuffer | Elem::DataView => out[0] = to_u8(n),
             Elem::U16 => out[..2].copy_from_slice(&(to_u32(n) as u16).to_le_bytes()),
             Elem::U32 => out[..4].copy_from_slice(&to_u32(n).to_le_bytes()),
             Elem::I32 => out[..4].copy_from_slice(&(to_u32(n) as i32).to_le_bytes()),
@@ -322,7 +331,7 @@ pub fn as_bytes(vm: &Vm, v: &Value) -> Option<Bytes> {
 pub fn as_typed(vm: &Vm, v: &Value) -> Option<Bytes> {
     match v {
         Value::Obj(id) => match &vm.heap[*id as usize].kind {
-            Kind::Bytes(b) if b.elem != Elem::ArrayBuffer => Some(**b),
+            Kind::Bytes(b) if b.elem.has_elements() => Some(**b),
             _ => None,
         },
         _ => None,
@@ -364,6 +373,17 @@ pub fn get_prop(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> {
     let b = bytes_ref(vm, id);
     if b.elem == Elem::ArrayBuffer {
         return (key == vm.names.byte_length).then_some(Value::Num(b.len as f64));
+    }
+    if b.elem == Elem::DataView {
+        return if key == vm.names.byte_length {
+            Some(Value::Num(b.len as f64))
+        } else if key == vm.names.byte_offset {
+            Some(Value::Num(b.start as f64))
+        } else if key == vm.names.buffer {
+            Some(Value::Obj(array_buffer_of(vm, id)))
+        } else {
+            None
+        };
     }
     if let Some(i) = vm.atoms.index(key) {
         return Some(match b.num(vm, i as usize) {
@@ -414,6 +434,12 @@ pub fn set_prop(vm: &mut Vm, id: Id, key: Atom, val: Value) -> Option<Result<(),
     if elem == Elem::ArrayBuffer {
         return (key == vm.names.byte_length).then(|| Err(vm.only_getter(&Value::Obj(id), key)));
     }
+    if elem == Elem::DataView {
+        let names = &vm.names;
+        return [names.byte_length, names.byte_offset, names.buffer]
+            .contains(&key)
+            .then(|| Err(vm.only_getter(&Value::Obj(id), key)));
+    }
     if let Some(i) = vm.atoms.index(key) {
         return Some(
             super::builtin_number(vm, &val).map(|n| bytes_ref(vm, id).set_num(vm, i as usize, n)),
@@ -440,16 +466,12 @@ pub fn set_prop(vm: &mut Vm, id: Id, key: Atom, val: Value) -> Option<Result<(),
 
 pub fn has_own(vm: &Vm, id: Id, key: Atom) -> bool {
     let b = bytes_ref(vm, id);
-    b.elem != Elem::ArrayBuffer && vm.atoms.index(key).is_some_and(|i| (i as usize) < b.len)
+    b.elem.has_elements() && vm.atoms.index(key).is_some_and(|i| (i as usize) < b.len)
 }
 
 pub fn index_len(vm: &Vm, id: Id) -> usize {
     let b = bytes_ref(vm, id);
-    if b.elem == Elem::ArrayBuffer {
-        0
-    } else {
-        b.len
-    }
+    if b.elem.has_elements() { b.len } else { 0 }
 }
 
 /// A typed array's elements as JS prints them, joined by `sep`.
@@ -469,6 +491,7 @@ pub fn join_nums(vm: &Vm, b: &Bytes, sep: &str) -> String {
 pub fn boundary_message(elem: Elem) -> String {
     match elem {
         Elem::U8 => "A Uint8Array cannot cross to the host; pass text instead, e.g. `new TextDecoder().decode(bytes)` or `bytes.toBase64()`.".to_owned(),
+        Elem::DataView => "A DataView cannot cross to the host; pass text instead, e.g. `new TextDecoder().decode(bytes)` or `bytes.toBase64()`.".to_owned(),
         Elem::ArrayBuffer => "An ArrayBuffer cannot cross to the host as data; pass a typed array of it to a host function, or its values, e.g. `Array.from(new Uint8Array(buffer))`.".to_owned(),
         e => format!("A {} cannot cross to the host as data; pass it to a host function, or its values, e.g. `Array.from(values)`.", e.name()),
     }
@@ -478,6 +501,12 @@ pub fn inspect(vm: &Vm, id: Id) -> String {
     let b = bytes_ref(vm, id);
     if b.elem == Elem::ArrayBuffer {
         return format!("ArrayBuffer {{ byteLength: {} }}", b.len);
+    }
+    if b.elem == Elem::DataView {
+        return format!(
+            "DataView {{ byteLength: {}, byteOffset: {} }}",
+            b.len, b.start
+        );
     }
     if b.elem != Elem::U8 {
         return format!("{}({}) [{}]", b.elem.name(), b.len, join_nums(vm, &b, ","));
@@ -512,10 +541,10 @@ pub fn json_value(vm: &mut Vm, id: Id, boundary: bool) -> Res {
         return Err(vm.failure(p, &message, crate::DiagnosticKind::InvalidDataValue));
     }
     let b = bytes_ref(vm, id);
-    let data = if b.elem == Elem::ArrayBuffer {
-        Vec::new()
-    } else {
+    let data = if b.elem.has_elements() {
         b.nums(vm)
+    } else {
+        Vec::new()
     };
     let o = vm.new_object();
     for (i, b) in data.iter().enumerate() {
@@ -2158,7 +2187,9 @@ fn decoder_decode(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     // A Uint8Array or an ArrayBuffer, as the reference decodes.
     let bytes = match input {
         Value::Obj(o) => match &vm.heap[o as usize].kind {
-            Kind::Bytes(b) if matches!(b.elem, Elem::U8 | Elem::ArrayBuffer) => Some(**b),
+            Kind::Bytes(b) if matches!(b.elem, Elem::U8 | Elem::ArrayBuffer | Elem::DataView) => {
+                Some(**b)
+            }
             _ => None,
         },
         _ => None,

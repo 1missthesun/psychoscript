@@ -352,7 +352,7 @@ impl Vm {
     }
 
     /// ToBigInt of a primitive: numbers are refused, unlike `BigInt(n)`.
-    fn bigint_of(&mut self, v: &Value) -> Res {
+    pub(crate) fn bigint_of(&mut self, v: &Value) -> Res {
         match v {
             Value::Big(_) => Ok(*v),
             Value::Bool(b) => Ok(self.big_small(*b as i128)),

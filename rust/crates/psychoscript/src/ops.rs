@@ -388,7 +388,7 @@ impl Vm {
                         }
                     }
                     // A typed array's element, read in place; out of range is undefined.
-                    Kind::Bytes(b) if b.elem != crate::builtins::bytes::Elem::ArrayBuffer => {
+                    Kind::Bytes(b) if b.elem.has_elements() => {
                         let i = *n as usize;
                         if i as f64 == *n {
                             return Ok(b.num(self, i).map_or(Value::Undef, Value::Num));
@@ -934,7 +934,7 @@ impl Vm {
         }
         if let (Value::Obj(id), Value::Num(n), Value::Num(x)) = (v, k, &val)
             && let Kind::Bytes(b) = &self.heap[*id as usize].kind
-            && b.elem != crate::builtins::bytes::Elem::ArrayBuffer
+            && b.elem.has_elements()
         {
             let b = **b;
             // A typed array's element, written in place; out of range writes nothing.

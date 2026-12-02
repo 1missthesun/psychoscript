@@ -448,7 +448,7 @@ impl HostValue {
             ),
             HostValue::Buffer(data) => serde_json::json!({ "type": "Buffer", "data": data }),
             HostValue::TypedArray(t) => match t.kind() {
-                TypedKind::ArrayBuffer => Json::Object(Default::default()),
+                TypedKind::ArrayBuffer | TypedKind::DataView => Json::Object(Default::default()),
                 _ => Json::Object(
                     t.values()
                         .into_iter()

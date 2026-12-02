@@ -3600,7 +3600,7 @@ impl Vm {
                         // A typed array's element, read in place without the general path's bookkeeping.
                         if let (Value::Obj(id), Value::Num(n)) = (o, k)
                             && let Kind::Bytes(b) = &self.heap[id as usize].kind
-                            && b.elem != crate::builtins::bytes::Elem::ArrayBuffer
+                            && b.elem.has_elements()
                             && n as usize as f64 == n
                         {
                             let v = b.num(self, n as usize).map_or(Value::Undef, Value::Num);
@@ -3627,7 +3627,7 @@ impl Vm {
                         // A number into a typed array's element, written in place.
                         if let (Value::Obj(id), Value::Num(n), Value::Num(x)) = (o, k, v)
                             && let Kind::Bytes(b) = &self.heap[id as usize].kind
-                            && b.elem != crate::builtins::bytes::Elem::ArrayBuffer
+                            && b.elem.has_elements()
                             && n as usize as f64 == n
                         {
                             let b = **b;

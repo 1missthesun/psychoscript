@@ -108,6 +108,8 @@ pub struct StdProtos {
     pub params: Id,
     pub headers: Id,
     pub array_buffer: Id,
+    /// `DataView.prototype`, made with the typed arrays (`LAZY_TYPED`).
+    pub data_view: Id,
     /// `Math`, `JSON` and `crypto` (with its lazy group), whose `Symbol.toStringTag` objects inheriting from them
     /// report (see `object::class_tag`).
     pub math: Id,
@@ -127,6 +129,7 @@ impl StdProtos {
         match elem {
             bytes::Elem::U8 => self.uint8,
             bytes::Elem::ArrayBuffer => self.array_buffer,
+            bytes::Elem::DataView => self.data_view,
             e => self.typed[e as usize - 1],
         }
     }
@@ -158,6 +161,7 @@ const LAZY: &[LazyGroup] = &[
         LAZY_TYPED,
         &[
             "ArrayBuffer",
+            "DataView",
             "Uint16Array",
             "Uint32Array",
             "Int32Array",
@@ -282,6 +286,7 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Uint8Array",
     "Buffer",
     "ArrayBuffer",
+    "DataView",
     "Uint16Array",
     "Uint32Array",
     "Int32Array",
@@ -542,6 +547,7 @@ pub fn builtin_string(vm: &mut Vm, v: &Value) -> Result<String, Value> {
         Kind::Date(t) => date::display(*t),
         Kind::RegExp(_) => regexp::inspect(vm, id),
         Kind::Bytes(b) if b.elem == bytes::Elem::ArrayBuffer => "[object ArrayBuffer]".to_owned(),
+        Kind::Bytes(b) if b.elem == bytes::Elem::DataView => "[object DataView]".to_owned(),
         Kind::Bytes(b) if b.elem != bytes::Elem::U8 => bytes::join_nums(vm, b, ","),
         Kind::Bytes(b) if b.buffer => {
             crate::strings::external_text(String::from_utf8_lossy(&b.to_vec(vm)).into_owned())

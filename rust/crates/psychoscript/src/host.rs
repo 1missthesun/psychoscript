@@ -54,6 +54,7 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Buffer",
     // Rust only: the typed arrays besides Uint8Array.
     "ArrayBuffer",
+    "DataView",
     "Uint16Array",
     "Uint32Array",
     "Int32Array",

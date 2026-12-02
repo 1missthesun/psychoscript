@@ -22,6 +22,21 @@ pub fn setup(vm: &mut Vm) {
     super::accessors(vm, ab, &["byteLength"]);
     vm.method(ab, "slice", 2, buffer_slice);
 
+    let dv = vm.plain(op);
+    vm.realm.std.data_view = dv;
+    vm.ctor("DataView", 1, view_ctor, dv, Value::Undef);
+    super::accessors(vm, dv, &["buffer", "byteLength", "byteOffset"]);
+    for (i, (name, _)) in VIEW_TYPES.iter().enumerate() {
+        let data = Value::Num(i as f64);
+        let get = vm.native_fn(VIEW_GETS[i], 1, view_get, data);
+        let k = vm.atoms.intern_static(VIEW_GETS[i]);
+        vm.define_hidden(dv, k, get);
+        let set = vm.native_fn(VIEW_SETS[i], 2, view_set, data);
+        let k = vm.atoms.intern_static(VIEW_SETS[i]);
+        vm.define_hidden(dv, k, set);
+        debug_assert!(VIEW_GETS[i].ends_with(name));
+    }
+
     for (i, elem) in Elem::TYPED[1..].iter().enumerate() {
         let proto = vm.plain(op);
         vm.realm.std.typed[i] = proto;
@@ -106,7 +121,258 @@ fn buffer_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 }
 
 fn buffer_is_view(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    Ok(Value::Bool(as_typed(vm, &arg(args, 0)).is_some()))
+    let view = as_typed(vm, &arg(args, 0)).is_some() || as_view(vm, &arg(args, 0)).is_some();
+    Ok(Value::Bool(view))
+}
+
+// ---------- DataView ----------
+
+/// The DataView element types and their sizes in bytes, as the reference lists them.
+const VIEW_TYPES: [(&str, usize); 11] = [
+    ("Int8", 1),
+    ("Uint8", 1),
+    ("Int16", 2),
+    ("Uint16", 2),
+    ("Int32", 4),
+    ("Uint32", 4),
+    ("Float16", 2),
+    ("Float32", 4),
+    ("Float64", 8),
+    ("BigInt64", 8),
+    ("BigUint64", 8),
+];
+const VIEW_GETS: [&str; 11] = [
+    "getInt8",
+    "getUint8",
+    "getInt16",
+    "getUint16",
+    "getInt32",
+    "getUint32",
+    "getFloat16",
+    "getFloat32",
+    "getFloat64",
+    "getBigInt64",
+    "getBigUint64",
+];
+const VIEW_SETS: [&str; 11] = [
+    "setInt8",
+    "setUint8",
+    "setInt16",
+    "setUint16",
+    "setInt32",
+    "setUint32",
+    "setFloat16",
+    "setFloat32",
+    "setFloat64",
+    "setBigInt64",
+    "setBigUint64",
+];
+const OUTSIDE: &str = "Offset is outside the bounds of the DataView";
+
+/// The `DataView` `v` is, if it is one.
+pub fn as_view(vm: &Vm, v: &Value) -> Option<Bytes> {
+    match v {
+        Value::Obj(id) => match &vm.heap[*id as usize].kind {
+            Kind::Bytes(b) if b.elem == Elem::DataView => Some(**b),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// ToIntegerOrInfinity on a number.
+fn integer(n: f64) -> f64 {
+    if n.is_nan() { 0.0 } else { n.trunc() + 0.0 }
+}
+
+/// ToNumber of `v` after ToPrimitive, which may call the program (see `fuel::Conversions`).
+fn view_number(vm: &mut Vm, c: &mut super::fuel::Conversions, v: Value) -> Result<f64, Value> {
+    let mut list = [v];
+    c.convert(vm, &[crate::ops::Hint::Number], &mut list, true)?;
+    vm.number_of(&list[0])
+}
+
+fn view_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
+    requires_new(vm, &this, "DataView")?;
+    let Some(buf) = as_array_buffer(vm, &arg(args, 0)) else {
+        return Err(vm.type_error("First argument to DataView constructor must be an ArrayBuffer"));
+    };
+    let mut c = super::fuel::Conversions::default();
+    let offset = integer(view_number(vm, &mut c, arg(args, 1))?);
+    let available = bytes_ref(vm, buf).len as f64;
+    if offset < 0.0 || offset > available {
+        let msg = format!(
+            "Start offset {} is outside the bounds of the buffer",
+            number_text(offset)
+        );
+        return Err(vm.range_error(&msg));
+    }
+    let raw = view_number(vm, &mut c, arg(args, 2))?;
+    let length = match arg(args, 2) {
+        Value::Undef => available - offset,
+        _ => integer(raw),
+    };
+    if length < 0.0 || offset + length > available {
+        let msg = format!("Invalid DataView length {}", number_text(length));
+        return Err(vm.range_error(&msg));
+    }
+    let view = Bytes {
+        store: bytes_ref(vm, buf).store,
+        start: offset as usize,
+        len: length as usize,
+        buffer: false,
+        elem: Elem::DataView,
+    };
+    let proto = vm.realm.std.data_view;
+    let made = Value::Obj(vm.alloc(Obj::new(Some(proto), Kind::Bytes(Box::new(view)))));
+    c.finish(vm, Ok(made))
+}
+
+/// The DataView a method was called on, and the method's type.
+fn this_view(
+    vm: &mut Vm,
+    this: &Value,
+    callee: Id,
+    names: &[&str; 11],
+) -> Result<(Bytes, usize), Value> {
+    let ty = vm.native_data(callee).as_num() as usize % VIEW_TYPES.len();
+    match as_view(vm, this) {
+        Some(b) => Ok((b, ty)),
+        None => Err(incompatible(
+            vm,
+            &format!("DataView.prototype.{}", names[ty]),
+            this,
+        )),
+    }
+}
+
+/// GetViewValue's index: converted, then a RangeError past the safe integers.
+fn view_index(vm: &mut Vm, c: &mut super::fuel::Conversions, v: Value) -> Result<f64, Value> {
+    let at = integer(view_number(vm, c, v)?);
+    if !(0.0..=9007199254740991.0).contains(&at) {
+        return Err(vm.range_error(OUTSIDE));
+    }
+    Ok(at)
+}
+
+/// Where element `size` bytes long at `at` starts in the view's storage, if it fits in the view.
+fn view_at(vm: &mut Vm, b: &Bytes, at: f64, size: usize) -> Result<usize, Value> {
+    if at + size as f64 > b.len as f64 {
+        return Err(vm.range_error(OUTSIDE));
+    }
+    Ok(b.start + at as usize)
+}
+
+fn view_get(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    let (b, ty) = this_view(vm, &this, callee, &VIEW_GETS)?;
+    let mut c = super::fuel::Conversions::default();
+    let at = view_index(vm, &mut c, arg(args, 0))?;
+    let little = vm.truthy(&arg(args, 1));
+    let size = VIEW_TYPES[ty].1;
+    let start = view_at(vm, &b, at, size)?;
+    let mut raw = [0u8; 8];
+    raw[..size].copy_from_slice(&super::bytes::storage(vm, b.store)[start..start + size]);
+    if !little {
+        raw[..size].reverse();
+    }
+    let v = match ty {
+        0 => Value::Num(raw[0] as i8 as f64),
+        1 => Value::Num(raw[0] as f64),
+        2 => Value::Num(i16::from_le_bytes([raw[0], raw[1]]) as f64),
+        3 => Value::Num(u16::from_le_bytes([raw[0], raw[1]]) as f64),
+        4 => Value::Num(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64),
+        5 => Value::Num(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64),
+        6 => Value::Num(f16_to_f64(u16::from_le_bytes([raw[0], raw[1]]))),
+        7 => Value::Num(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64),
+        8 => Value::Num(f64::from_le_bytes(raw)),
+        9 => vm.big_small(i64::from_le_bytes(raw) as i128),
+        _ => vm.big_small(u64::from_le_bytes(raw) as i128),
+    };
+    c.finish(vm, Ok(v))
+}
+
+fn view_set(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    let (b, ty) = this_view(vm, &this, callee, &VIEW_SETS)?;
+    let mut c = super::fuel::Conversions::default();
+    let at = view_index(vm, &mut c, arg(args, 0))?;
+    let mut list = [arg(args, 1)];
+    c.convert(vm, &[crate::ops::Hint::Number], &mut list, false)?;
+    let size = VIEW_TYPES[ty].1;
+    let raw: [u8; 8] = if ty >= 9 {
+        let big = vm.bigint_of(&list[0])?;
+        let Value::Big(id) = big else {
+            return Err(vm.type_error("Cannot convert a value to a BigInt."));
+        };
+        // The low 64 bits, in two's complement, as BigInt.asUintN(64, n).
+        let n = vm.big(id);
+        let mut le = n.to_signed_bytes_le();
+        let fill = if n.sign() == num_bigint::Sign::Minus {
+            0xff
+        } else {
+            0
+        };
+        le.resize(8, fill);
+        le[..8].try_into().unwrap_or([0; 8])
+    } else {
+        let n = vm.number_of(&list[0])?;
+        let mut out = [0u8; 8];
+        match ty {
+            0 | 1 => out[0] = super::bytes::to_u32(n) as u8,
+            2 | 3 => out[..2].copy_from_slice(&(super::bytes::to_u32(n) as u16).to_le_bytes()),
+            4 | 5 => out[..4].copy_from_slice(&super::bytes::to_u32(n).to_le_bytes()),
+            6 => out[..2].copy_from_slice(&f64_to_f16(n).to_le_bytes()),
+            7 => out[..4].copy_from_slice(&(n as f32).to_le_bytes()),
+            _ => out.copy_from_slice(&n.to_le_bytes()),
+        }
+        out
+    };
+    let start = view_at(vm, &b, at, size)?;
+    let mut raw = raw;
+    if !vm.truthy(&arg(args, 2)) {
+        raw[..size].reverse();
+    }
+    super::bytes::storage_mut(vm, b.store)[start..start + size].copy_from_slice(&raw[..size]);
+    c.finish(vm, Ok(Value::Undef))
+}
+
+/// A half-precision float's value.
+fn f16_to_f64(h: u16) -> f64 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = (h >> 10) & 0x1f;
+    let frac = (h & 0x3ff) as f64;
+    sign * match exp {
+        0 => frac * 2f64.powi(-24),
+        0x1f if frac == 0.0 => f64::INFINITY,
+        0x1f => f64::NAN,
+        e => (1.0 + frac / 1024.0) * 2f64.powi(e as i32 - 15),
+    }
+}
+
+/// `n` rounded to the nearest half-precision float, ties to even, as its bits.
+fn f64_to_f16(n: f64) -> u16 {
+    if n.is_nan() {
+        return 0x7e00;
+    }
+    let sign = if n.is_sign_negative() { 0x8000 } else { 0 };
+    let a = n.abs();
+    if a < 2f64.powi(-14) {
+        // Subnormal: a multiple of 2^-24, which may round up to the smallest normal.
+        return sign | (a * 2f64.powi(24)).round_ties_even() as u16;
+    }
+    let e = ((a.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    if e > 15 {
+        return sign | 0x7c00;
+    }
+    let mut m = (a * 2f64.powi(10 - e)).round_ties_even();
+    let mut e = e;
+    if m == 2048.0 {
+        m = 1024.0;
+        e += 1;
+    }
+    if e > 15 {
+        return sign | 0x7c00;
+    }
+    sign | (((e + 15) as u16) << 10) | (m as u16 - 1024)
 }
 
 fn this_buffer(vm: &mut Vm, this: &Value, name: &str) -> Result<Id, Value> {
