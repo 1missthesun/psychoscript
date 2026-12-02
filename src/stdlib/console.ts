@@ -12,6 +12,7 @@ import {
   type Value,
 } from "../runtime/objects.js"
 import { isOpaque } from "../runtime/references.js"
+import { checkStringLength } from "../runtime/limits.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 
 const consoleMethods = ["log", "info", "debug", "warn", "error", "dir", "table"]
@@ -105,7 +106,7 @@ export const consoleGlobal = <R>(ctx: Interpreter<R>) => {
         const name = label(args[0])
         const time = elapsed(name, "timeLog")
         if (time === undefined) return undefined
-        return push("", [`${name}: ${time}`, ...args.slice(1).map((arg) => formatValue(arg))].join(" "))
+        return push("", formatArgs([`${name}: ${time}`, ...args.slice(1)]))
       },
     ],
     [
@@ -128,7 +129,19 @@ const MAX_CONSOLE_DEPTH = 32
 const prefixOf = (name: string) =>
   name === "warn" ? "[warn] " : name === "error" ? "[error] " : name === "debug" ? "[debug] " : ""
 
-const formatArgs = (args: Array<Value>) => args.map((arg) => formatValue(arg)).join(" ")
+const formatArgs = (args: Array<Value>) => args.map(limited(formatValue)).join(" ")
+
+// Shared objects show in full wherever they recur, so a message can be exponentially longer than its values: the parts
+// of one text count toward the string limit as they are made, refusing it before the rest is made.
+const limited = (format: (value: Value) => string) => {
+  let length = 0
+  return (value: Value) => {
+    const text = format(value)
+    length += text.length
+    checkStringLength(length)
+    return text
+  }
+}
 
 // As Node shows a `console.time` duration.
 const formatDuration = (ms: number) => (ms < 1000 ? `${ms.toFixed(3)}ms` : `${(ms / 1000).toFixed(3)}s`)
@@ -156,7 +169,12 @@ const formatConsoleValue = (value: Value, seen: Set<object>, depth: number): str
   if (seen.has(value)) return "[Circular]"
   seen.add(value)
   try {
-    return value.inspect((item) => formatConsoleValue(item, seen, depth + 1))
+    let length = 0
+    return value.inspect((item) => {
+      const text = formatConsoleValue(item, seen, depth + 1)
+      checkStringLength((length += text.length))
+      return text
+    })
   } finally {
     seen.delete(value)
   }
@@ -166,26 +184,21 @@ const formatConsoleTable = (value: Value, columnsArgument: Value): string => {
   if (value === undefined) return "undefined"
   if (isOpaque(value)) return formatValue(value)
   const columns = columnsArgument instanceof Arr ? columnsArgument.items.map(String) : undefined
-  const rows = consoleTableRows(value, columns)
+  const entries = consoleTableEntries(value)
+  // A table has a cell per row and column, each at least a tab: refused before that many are made.
+  if (columns !== undefined) checkStringLength(entries.length * columns.length)
+  const rows = entries.map(([index, item]) => ({ index, values: consoleTableValues(item, columns) }))
   const keys = columns ?? Array.from(new Set(rows.flatMap((row) => Object.keys(row.values))))
+  checkStringLength(rows.length * keys.length)
+  const cell = limited(formatConsoleTableCell)
   const header = ["(index)", ...keys].join("\t")
-  return [
-    header,
-    ...rows.map((row) => [row.index, ...keys.map((key) => formatConsoleTableCell(row.values[key]))].join("\t")),
-  ].join("\n")
+  return [header, ...rows.map((row) => [row.index, ...keys.map((key) => cell(row.values[key]))].join("\t"))].join("\n")
 }
 
-const consoleTableRows = (
-  data: Value,
-  columns: ReadonlyArray<string> | undefined,
-): Array<{ readonly index: string; readonly values: Record<string, Value> }> => {
-  if (data instanceof Arr) {
-    return data.items.map((item, index) => ({ index: String(index), values: consoleTableValues(item, columns) }))
-  }
-  if (data instanceof Obj) {
-    return shownEntries(data).map(([index, item]) => ({ index, values: consoleTableValues(item, columns) }))
-  }
-  return [{ index: "0", values: { Value: data } }]
+const consoleTableEntries = (data: Value): Array<readonly [string, Value]> => {
+  if (data instanceof Arr) return data.items.map((item, index) => [String(index), item] as const)
+  if (data instanceof Obj) return shownEntries(data)
+  return [["0", data]]
 }
 
 const consoleTableValues = (value: Value, columns: ReadonlyArray<string> | undefined): Record<string, Value> => {

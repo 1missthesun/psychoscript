@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Breaking:** `runtime.compile(code)` gives a `Script`, as `{ ok: true, value }` like a run's `Result`, and a
+  `Script` has its syntax tree as `script.ast` (the tree `parseProgram` gives), so a host that walks a program before
+  running it no longer parses it twice. To migrate: `Compiled` is now `Script`, and `result.compiled` is
+  `result.value`. `execute` and `program` take `string | Script`.
+- `DataView`: get and set every integer, float and BigInt type in either byte order, over part of an `ArrayBuffer`
+  whose other views see its writes. It round-trips through a suspend and resume.
+- A failed run's diagnostic message reads as Node prints an uncaught error: `name: message` and the program's stack,
+  as `err.stack` gives it (`Error: edit failed\n    at <program>:2:9`), in place of a `(line 2, col 9)` suffix. This
+  holds for psychoscript's own errors, syntax errors, uncaught throws (a value that is not an Error reports as
+  `Uncaught 42` and the stack of the throw, in place of `Uncaught: 42`) and failed host calls, which report as
+  `Error: <message>` and keep their `kind`; and for unhandled rejection warnings. `location` is the stack's innermost
+  frame, now also for uncaught throws and failed host calls. `formatLocation` gives the `    at <program>:line:col`
+  line.
+- `stack` lists `at async` frames for the async functions awaiting the one an error was made in, as V8 does, and a
+  built-in's or host function's failure has the program's whole stack, not one line.
 - A runtime hands its built-ins from one run to the next when the earlier run changed none of them, returned, and left
   no host work running, so a short run no longer makes them again (about 0.1 ms of a 0.2 ms run). Everything else is
   still made for each run. Runs of the same source text share its parse and bytecode. `Runtime.make({ reuse: false })`

@@ -356,7 +356,7 @@
       ],
       [
         "TypeError",
-        "Cannot convert a symbol to a number"
+        "Cannot convert a symbol to a number."
       ],
       [
         "TypeError",

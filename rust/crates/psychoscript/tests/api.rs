@@ -49,6 +49,37 @@ fn timeout_interrupts_busy_loops() {
     );
 }
 
+// Thirty doublings make a text 2^30 times longer than the thirty arrays holding it (the reference's limits.test.ts).
+#[test]
+fn console_text_of_shared_values_is_refused_past_the_string_limit() {
+    let rt = Runtime::make();
+    let shared = "let a = [1]; for (let i = 0; i < 30; i++) a = [a, a];";
+    let refused = |code: &str| {
+        let outcome = run(
+            &rt,
+            &format!("{shared} try {{ {code} }} catch (e) {{ return e.name + ': ' + e.message }}"),
+        );
+        assert_eq!(
+            outcome.result.unwrap().to_json(),
+            json!("RangeError: Invalid string length"),
+            "{code}"
+        );
+    };
+    refused("console.log(a)");
+    refused(
+        "const rows = []; for (let i = 0; i < 5000; i++) rows.push({ ['k' + i]: i }); console.table(rows)",
+    );
+    refused(
+        "const columns = Array.from({ length: 5000 }, (_, i) => 'k' + i); console.table(Array(5000).fill({}), columns)",
+    );
+    let thrown = run(&rt, &format!("{shared} throw a")).result.unwrap_err();
+    assert_eq!(thrown.kind, DiagnosticKind::ExecutionFailure);
+    assert_eq!(
+        thrown.message.to_string_lossy(),
+        "RangeError: Invalid string length"
+    );
+}
+
 #[test]
 fn output_limit_truncates_result_and_logs() {
     let rt = Runtime::make().limits(Limits {
@@ -182,7 +213,7 @@ fn unsupported_syntax_has_a_location() {
     assert_eq!(d.suggestions.len(), 1);
     assert_eq!(
         d.message,
-        "SyntaxError: Class static blocks are not supported. Assign static fields instead. (line 2, col 19)"
+        "SyntaxError: Class static blocks are not supported. Assign static fields instead.\n    at <program>:2:19"
     );
     // Rethrown, it keeps them.
     let again = run(
@@ -368,9 +399,16 @@ fn host_text_keeps_the_last_code_point() {
 fn uncaught_lone_surrogates_are_kept_in_diagnostics() {
     let outcome = run(&Runtime::make(), r#"throw new TypeError("bad \udc00")"#);
     let d = outcome.result.unwrap_err();
-    let expected: Vec<u16> = "TypeError: bad ".encode_utf16().chain([0xdc00]).collect();
+    let expected: Vec<u16> = "TypeError: bad "
+        .encode_utf16()
+        .chain([0xdc00])
+        .chain("\n    at <program>:1:7".encode_utf16())
+        .collect();
     assert_eq!(d.message, HostString::from_utf16(&expected));
-    assert_eq!(d.message_lossy(), "TypeError: bad \u{fffd}");
+    assert_eq!(
+        d.message_lossy(),
+        "TypeError: bad \u{fffd}\n    at <program>:1:7"
+    );
 }
 
 #[test]
@@ -465,4 +503,22 @@ fn host_strings_compare_and_hash_by_their_text() {
     assert_ne!(lone, HostString::from(""));
     assert_eq!(lone.to_string_lossy(), "\u{fffd}");
     assert!(lone.into_string().is_err());
+}
+
+// A BigInt lies in [-2^N, 2^N) for N = 2^20 - 64; a literal past that fails to parse, at its start (as dev's #118).
+#[test]
+fn bigint_literal_past_the_range_fails_to_parse() {
+    let rt = Runtime::make();
+    let zeros = "0".repeat(((1 << 20) - 64) / 4);
+    let e = run(&rt, &format!("0x1{zeros}n")).result.unwrap_err();
+    assert_eq!(e.kind, DiagnosticKind::ParseError);
+    assert_eq!(e.location, Some((1, 1)));
+    assert!(
+        e.message
+            .to_string_lossy()
+            .starts_with("RangeError: Maximum BigInt size exceeded")
+    );
+    // 2^N - 1 is in range.
+    let fs = "f".repeat(((1 << 20) - 64) / 4);
+    assert!(run(&rt, &format!("void 0x{fs}n")).result.is_ok());
 }

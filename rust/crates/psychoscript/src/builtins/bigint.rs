@@ -31,14 +31,20 @@ use crate::ops::Hint;
 use crate::value::{Id, Value, is_js_whitespace, to_integer};
 use crate::vm::{Res, Vm};
 
-/// Most bits a BigInt may have: past about a million, one multiplication, division or decimal conversion takes long.
-pub const MAX_BIGINT_BITS: u64 = 1 << 20;
+/// Most bits a BigInt may have besides its sign: it lies in [-2^MAX_BIGINT_BITS, 2^MAX_BIGINT_BITS), the reference's
+/// range (one 64-bit digit under 2^20, which every engine it runs in can hold). Past about a million bits, one
+/// multiplication, division or decimal conversion takes long.
+pub const MAX_BIGINT_BITS: u64 = (1 << 20) - 64;
 pub const TOO_BIG: &str = "Maximum BigInt size exceeded";
 const MIX: &str = "Cannot mix BigInt and other types, use explicit conversions.";
 
-/// Whether `n` is under the size cap.
+/// Whether `n` is in range: `n >> MAX_BIGINT_BITS` is 0 or -1.
 pub fn fits(n: &BigInt) -> bool {
-    n.bits() <= MAX_BIGINT_BITS
+    let bits = n.bits();
+    bits <= MAX_BIGINT_BITS
+        || (n.is_negative()
+            && bits == MAX_BIGINT_BITS + 1
+            && n.magnitude().trailing_zeros() == Some(MAX_BIGINT_BITS))
 }
 
 /// The interner: each live BigInt's object by the value's hash.
@@ -308,7 +314,7 @@ impl Vm {
 
     /// How primitives one of which is a BigInt order, by their mathematical values; `None` for NaN or a string that
     /// is no integer.
-    fn big_compare(&mut self, a: &Value, b: &Value) -> Result<Option<Ordering>, Value> {
+    pub(crate) fn big_compare(&mut self, a: &Value, b: &Value) -> Result<Option<Ordering>, Value> {
         if let (Value::Big(x), Value::Big(y)) = (*a, *b)
             && let (Some(x), Some(y)) = (self.small_of(x), self.small_of(y))
         {
@@ -333,7 +339,7 @@ impl Vm {
         Ok(match v {
             Value::Big(id) => Numeric::Big(self.big(*id).into_owned()),
             Value::Str(s) => text_numeric(self.atoms.get(*s)),
-            v => Numeric::Num(self.number_of(v)?),
+            v => Numeric::Num(self.operand_number(v)?),
         })
     }
 

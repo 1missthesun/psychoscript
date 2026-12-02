@@ -4,7 +4,7 @@ import { rangeError, syntaxError, typeError } from "../runtime/model.js"
 import { bigIntLimitError, checkBigIntSize, MAX_BIGINT_BITS } from "../runtime/limits.js"
 import { describeValue } from "../runtime/references.js"
 import type { Interpreter } from "../runtime/interpreter.js"
-import { withPrimitives } from "../runtime/callback.js"
+import { conversions, withPrimitives } from "../runtime/callback.js"
 import { coerce } from "./value.js"
 import { formatLocale, numberFormatOptions } from "./locale.js"
 
@@ -44,7 +44,12 @@ export const numberGlobal = <R>(ctx: Interpreter<R>) => {
     1,
     (thisValue, args) => {
       const value = self(thisValue, name)
-      return withPrimitives("number", [args[0]], ([digits]) =>
+      const digits = args[0]
+      if (digits === undefined || typeof digits === "number") {
+        conversions.count++
+        return op(value, digits)
+      }
+      return withPrimitives("number", [digits], ([digits]) =>
         op(value, digits === undefined ? undefined : coerceToNumber(digits)),
       )
     },
@@ -148,7 +153,7 @@ export const bigintGlobal = <R>(ctx: Interpreter<R>) => {
 }
 
 /** ToBigInt on a primitive: numbers are refused, unlike `BigInt(n)`. */
-const toBigInt = (value: Value): bigint => {
+export const toBigInt = (value: Value): bigint => {
   if (typeof value === "bigint") return value
   if (typeof value === "boolean") return value ? 1n : 0n
   if (typeof value === "string") return stringToBigInt(value)

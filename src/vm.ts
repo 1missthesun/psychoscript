@@ -1,10 +1,10 @@
-import { parse, type Expression, type MemberExpression, type NewExpression } from "acorn"
+import { parse, type AwaitExpression, type Expression, type MemberExpression, type NewExpression } from "acorn"
 import type { Diagnostic } from "./runtime/model.js"
 import { conversions, isSupportedCallback } from "./runtime/callback.js"
-import { isHostStackOverflow, locate, materialize, stackFrame } from "./runtime/errors.js"
+import { isHostStackOverflow, locate, materialize, stackFrame, traceFailure } from "./runtime/errors.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { type Builtins, isErrorType } from "./runtime/intrinsics.js"
-import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH } from "./runtime/limits.js"
+import { checkArrayLength, checkStringLength, MAX_ARRAY_LENGTH, MAX_SPARSE_ARRAY_LENGTH } from "./runtime/limits.js"
 import {
   AsyncIteratorSymbol,
   type AstNode,
@@ -90,9 +90,9 @@ import {
   Push,
   Resume,
 } from "./runtime/signals.js"
-import { Source } from "./runtime/source.js"
+import { Source, sourceOf } from "./runtime/source.js"
 import { currentEngine } from "./engine.js"
-import type { HostCall, Stop } from "./scheduler.js"
+import type { HostCall, Reaction, Resolving, Stop } from "./scheduler.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { constructRegExp } from "./stdlib/regexp.js"
 import { enumerableSource } from "./stdlib/object.js"
@@ -220,6 +220,15 @@ export class Frame {
 
 // Async, generator, needing `arguments` or a class constructor: a call that can't just push a plain frame.
 const SLOW_CALL = CodeFlags.ASYNC | CodeFlags.GENERATOR | CodeFlags.CLASS_CONSTRUCTOR | CodeFlags.NEEDS_ARGS
+
+// A field-free default derived constructor only forwards to its parent. Chains stop at another such constructor so
+// one NEW or SUPER_CALL never does an unbounded amount of forwarding.
+const forwardsDefaultConstructor = (fn: Fn): boolean =>
+  (fn.code.flags & CodeFlags.DEFAULT_CONSTRUCTOR) !== 0 && fn.klass!.derived && fn.klass!.fields === undefined
+
+/** Whether `node` overlaps the expression `frame` is at, `site`: a failure located there happened in that frame. */
+const encloses = (frame: Frame, site: AstNode | undefined, node: AstNode): boolean =>
+  site !== undefined && sourceOf(node) === frame.code.sourceObj && node.start < site.end && site.start < node.end
 
 const EXEC_DONE = 0
 const EXEC_FUEL = 1
@@ -538,24 +547,64 @@ export class Vm {
     return undefined
   }
 
-  /** The program frames on the stack as `stack` lines, innermost first, at most 10 as V8's `Error.stackTraceLimit`. */
-  stackTrace(): string {
+  /**
+   * The program frames on the stack as `stack` lines, innermost first, at most 10 as V8's `Error.stackTraceLimit`.
+   * `top`, where a failure is located, stands for the innermost frame's site, or is the only line with no frame.
+   * After them, as V8's async stack traces, `at async` lines for the async functions (and the program) awaiting the
+   * one the stack started in, each at its `await`. With `settled`, the promise a failure at `top` settles while the
+   * program is elsewhere, the stack starts at the frame awaiting it instead, when that frame awaits the call at `top`.
+   */
+  stackTrace(top?: AstNode, settled?: PromiseObj): string {
     let trace = ""
     let shown = 0
-    for (let i = this.frames.length - 1; i >= 0 && shown < 10; i--) {
-      const frame = this.frames[i]!
+    const add = (frame: Frame, site: AstNode | undefined, async: boolean) => {
       const code = frame.code
-      if ((code.flags & CodeFlags.INTERNAL) !== 0) continue
-      const site = code.siteAt(frame.pc)
-      if (!site?.loc) continue
+      if (shown >= 10 || (code.flags & CodeFlags.INTERNAL) !== 0 || !site?.loc) return
       const name = frame.fn ? peek(frame.fn, "name") : undefined
       trace += stackFrame(
         site,
         (code.flags & CodeFlags.PROGRAM) !== 0 ? undefined : (typeof name === "string" && name) || "<anonymous>",
+        async,
       )
       shown++
     }
-    return trace
+    // The frame awaiting `promise`; none, ending the walk, for state a forged snapshot left malformed.
+    const awaiter = (promise: unknown) => {
+      if (!(promise instanceof PromiseObj) || !Array.isArray(promise.reactions)) return undefined
+      for (const reaction of promise.reactions as Array<Reaction | undefined>) {
+        if (reaction?.kind !== "await") continue
+        const frame: unknown = Array.isArray(reaction.frames) ? reaction.frames[0] : undefined
+        return frame instanceof Frame ? frame : undefined
+      }
+      return undefined
+    }
+    let root: Frame | undefined
+    if (settled === undefined) {
+      for (let i = this.frames.length - 1; i >= 0 && shown < 10; i--) {
+        const frame = this.frames[i]!
+        const site = frame.code.siteAt(frame.pc)
+        // A failure from elsewhere, such as a promise rejected in another function and awaited here, has only its
+        // own line: the frames on the stack are not where it happened.
+        if (shown === 0 && top?.loc && (frame.code.flags & CodeFlags.INTERNAL) === 0 && !encloses(frame, site, top))
+          return stackFrame(top)
+        add(frame, shown === 0 && top?.loc ? top : site, false)
+      }
+      root = this.frames[0]
+    } else {
+      const frame = awaiter(settled)
+      const node = frame && this.scheduler.parked.get(frame)?.node
+      if (frame !== undefined && node?.type === "AwaitExpression" && (node as AwaitExpression).argument === top) {
+        add(frame, top, false)
+        root = frame
+      }
+    }
+    // Bounded, as a forged snapshot could make the awaiting frames a cycle.
+    const settles = (frame: Frame) => frame.mode === Mode.ASYNC || frame.mode === Mode.REJECT_ONLY
+    for (let hops = 0; shown < 10 && hops < 100 && root !== undefined && settles(root); hops++) {
+      root = awaiter((root.target as Resolving).promise)
+      if (root !== undefined) add(root, this.scheduler.parked.get(root)?.node, true)
+    }
+    return shown === 0 && top?.loc ? stackFrame(top) : trace
   }
 
   private exec(): number {
@@ -1172,7 +1221,10 @@ export class Vm {
           case 72: {
             // Op.NEW
             const made = this.execNew(frame, (w >>> 8) & 0xff, pc, sp)
-            if (made === 1) continue outer
+            if (made === 1) {
+              if (this.fuel <= 0) return 1
+              continue outer
+            }
             if (made === 2) return 2
             sp = frame.sp
             pc++
@@ -1195,9 +1247,9 @@ export class Vm {
             // Op.ITER_STEP
             const rec = ld(regs, (w >>> 8) & 0xff)
             if (rec instanceof PositionCtor) {
-              const step = rec.step()
-              if (!step.done) {
-                regs[sp++] = step.value
+              const value = rec.next()
+              if (!rec.done) {
+                regs[sp++] = value
                 pc += 2
               } else {
                 pc = w >>> 16
@@ -1289,13 +1341,14 @@ export class Vm {
     const result = regs[sp - 1] as Value
     let index = regs[b + INDEX] as number
     let acc = regs[b + ACC] as Value
-    // Array.from reads the length live, as the array iterator does.
-    const end = kind === Each.from ? MAX_ARRAY_LENGTH : length
+    // Array.from reads the length live, as the array iterator does. Sparse arrays can be up to 2^32 - 1 long even
+    // though dense built-in allocations stay under MAX_ARRAY_LENGTH.
+    const end = kind === Each.from ? MAX_SPARSE_ARRAY_LENGTH : length
     if (
       !(array instanceof Arr || (array instanceof Bytes && kind !== Each.from)) ||
       !Number.isSafeInteger(length) ||
       length < 0 ||
-      length > MAX_ARRAY_LENGTH ||
+      length > MAX_SPARSE_ARRAY_LENGTH ||
       (step !== 1 && (step !== -1 || (kind !== Each.reduce && kind !== Each.find))) ||
       !Number.isSafeInteger(index) ||
       index < -1 ||
@@ -1349,15 +1402,9 @@ export class Vm {
           }
           // An array result is copied in parts, each a step of its own, its holes skipped and its length read live.
           const at = pending === COPYING ? (regs[b + ITEM] as number) : 0
-          if (
-            !(result instanceof Arr) ||
-            result.items === items ||
-            !Number.isSafeInteger(at) ||
-            at < 0 ||
-            at > MAX_ARRAY_LENGTH
-          )
-            throw corruptEach()
+          if (!(result instanceof Arr) || result.items === items) throw corruptEach()
           const inner = result.items
+          if (!Number.isSafeInteger(at) || at < 0 || at > inner.length) throw corruptEach()
           const stop = Math.min(inner.length, at + EACH_CHUNK)
           for (let from = at; from < stop; from++) if (from in inner) appendItem(items, inner[from]!)
           this.fuel -= (stop - at) >> 3
@@ -1775,8 +1822,20 @@ export class Vm {
     }
     // A class field (a bit 1): CreateDataPropertyOrThrow, which fails on a frozen or non-configurable target.
     const k = (computed & 1) !== 0 ? (regs[--sp] as PropertyKey) : (consts[bx] as string)
+    const target = regs[sp - 1] as Obj
+    if (
+      typeof k === "string" &&
+      target.constructor === Obj &&
+      target.extensible &&
+      target.intrinsic === 0 &&
+      target.guard === undefined &&
+      !target.props.has(k)
+    ) {
+      target.props.set(k, { value: v, writable: true, enumerable: true, configurable: true })
+      return sp
+    }
     const desc = { value: v, writable: true, enumerable: true, configurable: true }
-    if (!defineOwnProperty(regs[sp - 1] as Obj, k, desc)) throw typeError(`Cannot define property ${String(k)}.`)
+    if (!defineOwnProperty(target, k, desc)) throw typeError(`Cannot define property ${String(k)}.`)
     return sp
   }
 
@@ -2223,8 +2282,22 @@ export class Vm {
     newTarget: Fn = ctor,
   ): number {
     if (this.depth > MAX_CALL_DEPTH) throw rangeError("Maximum call stack size exceeded", site ?? this.currentSite())
-    const proto = get(newTarget, "prototype")
-    const self = ctor.klass!.derived ? newTarget : new Obj(proto instanceof Obj ? proto : this.ctx.builtins.Object)
+    const klass = ctor.klass!
+    if ((ctor.code.flags & CodeFlags.DEFAULT_CONSTRUCTOR) !== 0 && klass.fields === undefined) {
+      if (klass.derived) {
+        const parent = ctor.proto
+        if (parent instanceof Fn && parent.klass !== undefined && !forwardsDefaultConstructor(parent)) {
+          return this.constructClass(callerFrame, parent, args, site, newTarget)
+        }
+      } else {
+        const proto = get(newTarget, "prototype")
+        callerFrame.regs[callerFrame.sp++] = new Obj(proto instanceof Obj ? proto : this.ctx.builtins.Object)
+        callerFrame.pc++
+        return 0
+      }
+    }
+    const proto = klass.derived ? undefined : get(newTarget, "prototype")
+    const self = klass.derived ? newTarget : new Obj(proto instanceof Obj ? proto : this.ctx.builtins.Object)
     // A derived constructor's frame holds its new target until `super()` binds `this`.
     this.pushFn(
       ctor,
@@ -2232,7 +2305,7 @@ export class Vm {
       args,
       site ?? callerFrame.origin,
       Mode.CONSTRUCT,
-      ctor.klass!.derived ? newTarget : undefined,
+      klass.derived ? newTarget : undefined,
     )
     this.fuel--
     return 1
@@ -2311,9 +2384,11 @@ export class Vm {
     const arr = frame.regs[sp - 1] as Arr
     frame.pc = pc
     frame.sp = sp
-    for (let step = rec.step(); !step.done; step = rec.step()) {
+    while (true) {
+      const value = rec.next()
+      if (rec.done) break
       checkArrayLength(arr.items.length + 1)
-      arr.items.push(step.value)
+      arr.items.push(value)
     }
     return pc + 1
   }
@@ -2410,6 +2485,7 @@ export class Vm {
     // promise rejects it, so whatever awaits that promise is interrupted in turn.
     const interrupted = rawError instanceof Interruption
     const error = interrupted ? rawError : locate(rawError, this.currentSite())
+    if (!interrupted) traceFailure(error, (node) => this.stackTrace(node))
     this.redo = undefined
 
     if (this.frames.length === 0) {
@@ -3572,13 +3648,13 @@ export class Vm {
       }
       case Op.NEW: {
         const made = this.execNew(frame, a, pc, sp)
-        if (made === 1) return -1
+        if (made === 1) return this.fuel <= 0 ? -3 : -1
         if (made === 2) return -4
         return pc + 1
       }
       case Op.NEW_SPREAD: {
         const made = this.execNewSpread(frame, pc, sp)
-        if (made === 1) return -1
+        if (made === 1) return this.fuel <= 0 ? -3 : -1
         if (made === 2) return -4
         return pc + 1
       }
@@ -3590,9 +3666,9 @@ export class Vm {
       case Op.ITER_STEP: {
         const rec = regs[a]
         if (rec instanceof Position) {
-          const step = rec.step()
-          if (!step.done) {
-            regs[sp++] = step.value
+          const value = rec.next()
+          if (!rec.done) {
+            regs[sp++] = value
             frame.sp = sp
             return skipJump(fcode.code, pc)
           }
@@ -3639,7 +3715,7 @@ export class Vm {
         return pc + 1
       case Op.SUPER_CALL: {
         const made = this.execSuperCall(frame, a, bx, pc)
-        if (made === 1) return -1
+        if (made === 1) return this.fuel <= 0 ? -3 : -1
         if (made === 2) return -4
         return pc + 1
       }

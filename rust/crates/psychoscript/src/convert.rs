@@ -1732,7 +1732,24 @@ impl<'s> Parser<'s> {
 
 // ---------- console ----------
 
-/// One value as `console.log` shows it.
+/// One value as `console.log` shows it, refused with the reference's RangeError past the string limit: shared parts
+/// show in full wherever they recur, so the text can be exponentially longer than the value.
+pub fn format_value_bounded(vm: &mut Vm, v: &Value) -> Result<String, Value> {
+    let text = format_value(vm, v);
+    if text_too_long(&text) {
+        return Err(vm.range_error("Invalid string length"));
+    }
+    Ok(text)
+}
+
+/// Whether `text` is longer than the string limit, in UTF-16 units.
+pub fn text_too_long(text: &str) -> bool {
+    text.len() > crate::ops::MAX_STRING_LEN
+        && text.encode_utf16().count() > crate::ops::MAX_STRING_LEN
+}
+
+/// One value as `console.log` shows it. Past the string limit (three bytes per UTF-16 unit) the rest is left out,
+/// for `format_value_bounded` to refuse.
 pub fn format_value(vm: &mut Vm, v: &Value) -> String {
     match v {
         Value::Undef | Value::Uninit => "undefined".into(),
@@ -1747,6 +1764,9 @@ pub fn format_value(vm: &mut Vm, v: &Value) -> String {
 }
 
 fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
+    if out.len() > 3 * crate::ops::MAX_STRING_LEN {
+        return;
+    }
     match v {
         Value::Undef => out.push_str("undefined"),
         Value::Uninit | Value::Null => out.push_str("null"),

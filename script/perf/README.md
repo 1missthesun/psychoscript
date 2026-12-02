@@ -27,6 +27,10 @@ generators read with for await.
 input: ordered regex rules applied to a word list, 3D vector helpers built on map/reduce, a hash-mixing loop over
 plain arrays, and recursive backtracking (9 queens, a subset sum).
 
+`snapshot` and `snapshotResume` time snapshots of a 2,000-row object graph (about 8k records, 737 KB): `snapshot` is a
+full suspend, `toBytes`, resume and suspend again cycle; `snapshotResume` resumes the same bytes to completion, so it
+times `fromBytes` and graph restore alone. They also report the snapshot's size in bytes and records.
+
 ## Running
 
 ```sh

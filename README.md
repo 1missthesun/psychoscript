@@ -38,9 +38,11 @@ console.log(JSON.stringify(result))
 // {"ok":true,"value":[42,[2,3,4]],"metadata":null}
 ```
 
-A result is `{ ok: true, value }` or `{ ok: false, error: { kind, message, suggestions? } }`, plus `logs` from
-`console`, `warnings`, and the run's `metadata`. The value crosses as `JSON.stringify` would serialize it (details in
-[`interpreter-support.md`](interpreter-support.md)).
+A result is `{ ok: true, value }` or `{ ok: false, error: { kind, message, location?, suggestions? } }`, plus `logs`
+from `console`, `warnings`, and the run's `metadata`. The value crosses as `JSON.stringify` would serialize it (details
+in [`interpreter-support.md`](interpreter-support.md)). A failure's `message` reads as Node prints an uncaught error:
+`name: message` and the program's stack, such as `Error: No file c.txt\n    at <program>:1:1`; `location` is the
+line and column of its innermost frame.
 
 `execute(code, { signal })` and `program.run({ signal })` stop when the signal aborts: every host call's `call.signal`
 aborts, and the run rejects with a `DOMException` named `"AbortError"` (its `cause` is the signal's reason). A host
@@ -129,7 +131,8 @@ built-ins); resuming it in another build, or from malformed bytes, rejects with 
 
 `globals` is called for each run (and again on resume) with the `Run`: its `id`, and `metadata`, JSON the host keeps
 with the run. It returns the program's globals; they shadow built-ins of the same name, and plain objects of host
-functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies, and results are copied back.
+functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies, and results are copied back. A tagged
+template's host tag receives both the cooked strings and their original `raw` strings, followed by the substitutions.
 
 - **`Host.fn(f, options)`**: `f(args, call)` returns a value or a Promise, or throws. `call` has the call's `key`, a
   `signal`, and `suspending()`. `options.type`:
@@ -139,8 +142,10 @@ functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies
   - `"sync-thenable"`: like `sync`, but an object result can also be awaited.
 
   `constructible: true` allows `new`; `takesFunctions: true` lets it receive functions it returned earlier;
-  `snapshot: { encode, decode }` keeps functions inside its results across a resume.
-- **`Host.durableFn({ start, wait, cancel })`**: work that keeps running across a suspend. `start` returns JSON kept in
+  `snapshot: { encode, decode }` keeps functions inside its results across a resume; `properties` attaches own members
+  (methods, nested objects, constants) so one global or returned function can be both callable and have properties
+  (plain functions' own enumerable properties cross the same way).
+- **`Host.durableFn({ start, wait, cancel, properties })`**: work that keeps running across a suspend. `start` returns JSON kept in
   the snapshot; `wait(data)` gets the result (again after a resume); `cancel(data)` runs if the run ends without it.
 - **`Host.namespace({ keys, resolve })`**: a lazy object for large catalogs. `resolve(path)` returns the function for
   `ns.a.b(...)`, or `Host.missing(message, suggestions)`.
@@ -186,8 +191,8 @@ await run("while (true) {}")
 ```
 {"ok":true,"value":["hello",["read"],1700000000000],"metadata":null}
 {"ok":true,"value":"{\"p\":1}","metadata":null}
-{"ok":false,"error":{"kind":"NotFound","message":"No file c.txt","suggestions":["a.txt","b.txt"]},"metadata":null}
-{"ok":false,"error":{"kind":"ExecutionFailure","message":"fs.write is not a function","suggestions":["fs.read"]},"metadata":null}
+{"ok":false,"error":{"kind":"NotFound","message":"Error: No file c.txt\n    at <program>:1:1","location":{"line":1,"column":1},"suggestions":["a.txt","b.txt"]},"metadata":null}
+{"ok":false,"error":{"kind":"ExecutionFailure","message":"Error: fs.write is not a function\n    at <program>:1:1","location":{"line":1,"column":1},"suggestions":["fs.read"]},"metadata":null}
 {"ok":false,"error":{"kind":"TimeoutExceeded","message":"Execution timed out after 1000ms."},"metadata":null}
 ```
 
@@ -237,7 +242,7 @@ await Effect.runPromise(
 
 ```
 {"ok":true,"value":["ada","grace"],"metadata":null}
-{"ok":false,"error":{"kind":"NotFound","message":"No user 7"},"metadata":null}
+{"ok":false,"error":{"kind":"NotFound","message":"Error: No user 7\n    at <program>:1:8","location":{"line":1,"column":8}},"metadata":null}
 host call interrupted
 ```
 
@@ -277,7 +282,9 @@ keeps at most 8 idle sets, about 0.5 MB each. `Runtime.make({ reuse: false })` m
 
 Runs of the same source text, and runs restored from it, share its parse and bytecode, as runs of one
 `runtime.compile` result do. One cache holds them for the whole process: the last 64 texts of up to 100,000 characters
-that compiled. A text that failed to compile is compiled again next time.
+that compiled. A text that failed to compile is compiled again next time. `runtime.compile(code)` gives a
+`Script` as its `value`, with its syntax tree as `script.ast`, so a host that checks a program's tree before running it
+parses it only once. Every run of the script and the cache share that tree: read it and don't change it.
 
 ## Security model
 
@@ -298,7 +305,7 @@ async generators and `for await`), classes (fields, static members, getters and 
 literal getters and setters, labels, `try`/`finally`, top-level `await` and `return`, and `import`/`require` of host
 globals by module name. Built-ins: `Object`, `Array`, `String`, `Number`, `BigInt`, `Math`, `JSON`, `Date`, `RegExp`, `Map`,
 `Set`, `Promise`, `Iterator` helpers, errors, `URL`, `URLSearchParams`, `Headers`, `TextEncoder`/`TextDecoder`,
-`atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `Uint8Array`, Node's `Buffer`, and
+`atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `DataView`, `Uint8Array`, Node's `Buffer`, and
 `console`.
 
 [`interpreter-support.md`](interpreter-support.md) is the detailed support matrix.
@@ -334,7 +341,7 @@ Unsupported syntax fails before the program runs, with a hint.
   and host functions marked `constructible` can be constructed).
 - **Symbols:** `Symbol()` (only `Symbol.iterator`, `Symbol.asyncIterator`, `Symbol.toPrimitive`, and
   `Symbol.toStringTag` exist).
-- **Binary and weak-reference built-ins:** typed arrays other than `Uint8Array`, `DataView`, resizable or shared
+- **Binary and weak-reference built-ins:** typed arrays other than `Uint8Array`, resizable or shared
   buffers, `WeakRef`, and `FinalizationRegistry`.
 - **TypeScript syntax:** programs must be plain JavaScript.
 

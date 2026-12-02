@@ -179,6 +179,39 @@ fn an_async_function_hands_the_program_a_promise() {
     );
 }
 
+// A host tag gets the cooked strings, then the substitutions, and the raw strings from its call (as dev's #156).
+#[test]
+fn a_host_tag_gets_the_raw_strings() {
+    let tagged = |args: Vec<HostValue>, call: &psychoscript::Call| {
+        let raw = call
+            .raw_strings()
+            .map(|r| HostValue::array(r.into_iter().map(HostValue::String)))
+            .unwrap_or(HostValue::Null);
+        HostValue::array([HostValue::array(args), raw])
+    };
+    let rt = Runtime::make().globals(move |_| {
+        [
+            ("tag", HostFunction::new(tagged)),
+            (
+                "later",
+                HostFunction::new_async(move |args, call| async move { Ok(tagged(args, &call)) }),
+            ),
+        ]
+    });
+    assert_eq!(
+        value(
+            &rt,
+            r#"const n = 1; const fake = Object.assign(["a"], { raw: ["a"] }); return [tag`a\n${n}b\x`, await later`c${n}`, tag("a", n), tag(fake)]"#
+        ),
+        json!([
+            [[["a\n", null], 1], ["a\\n", "b\\x"]],
+            [[["c", ""], 1], ["c", ""]],
+            [["a", 1], null],
+            [[["a"]], null]
+        ])
+    );
+}
+
 #[test]
 fn a_sync_thenable_result_can_be_used_directly_awaited_or_chained() {
     let rt = Runtime::make().globals(|_| {
@@ -412,7 +445,7 @@ fn a_missing_function_and_a_host_failure_keep_their_kind_and_suggestions() {
         (e.kind.name(), e.message_lossy(), e.suggestions_lossy()),
         (
             "NotFound",
-            "No api.issues.nope".to_owned(),
+            "Error: No api.issues.nope\n    at <program>:1:8".to_owned(),
             vec!["Try api.issues.list.".to_owned()]
         )
     );
@@ -421,10 +454,107 @@ fn a_missing_function_and_a_host_failure_keep_their_kind_and_suggestions() {
         (e.kind.name(), e.message_lossy(), e.suggestions_lossy()),
         (
             "Refused",
-            "Not today".to_owned(),
+            "Error: Not today\n    at <program>:1:1".to_owned(),
             vec!["Ask again.".to_owned()]
         )
     );
+}
+
+// Own properties on callable host functions (as dev's #147): one value both called and with members.
+#[test]
+fn host_functions_have_their_own_properties() {
+    let rt = Runtime::make().globals(|_| {
+        let made = HostFunction::new(|args, _| args.into_iter().next().unwrap_or_default())
+            .properties([("id", HostValue::from(7.0))]);
+        [
+            (
+                "agent",
+                HostValue::from(
+                    HostFunction::new(|args, _| HostValue::from(num(&args[0]) + 1.0)).properties([
+                        (
+                            "start",
+                            HostValue::from(HostFunction::new_async(|_, _| async {
+                                Ok(HostValue::from("started"))
+                            })),
+                        ),
+                        ("version", HostValue::from(2.0)),
+                        (
+                            "nested",
+                            HostValue::object([("make", HostValue::from(made))]),
+                        ),
+                    ]),
+                ),
+            ),
+            (
+                "job",
+                HostValue::from(
+                    DurableFunction::new(
+                        |_, _| async { Ok("k".into()) },
+                        |_, _| async { Ok(HostValue::from("done")) },
+                        |_, _| async {},
+                    )
+                    .properties([("kind", HostValue::from("durable"))]),
+                ),
+            ),
+        ]
+    });
+    assert_eq!(
+        value(
+            &rt,
+            "const m = agent.nested.make; return [agent(1), await agent.start(), agent.version, agent.start.name, \
+             m(3), m.id, typeof agent, Object.keys(agent), await job(), job.kind]"
+        ),
+        json!([
+            2,
+            "started",
+            2,
+            "start",
+            3,
+            7,
+            "function",
+            ["start", "version", "nested"],
+            "done",
+            "durable"
+        ])
+    );
+}
+
+#[test]
+fn a_host_function_property_is_found_again_on_resume() {
+    let gate = Latch::default();
+    let g = gate.clone();
+    let rt = Runtime::make().globals(move |_| {
+        let g = g.clone();
+        [(
+            "agent",
+            HostFunction::new(|_, _| HostValue::from("called")).properties([(
+                "wait",
+                HostValue::from(
+                    HostFunction::new_async(move |_, _| {
+                        let wait = g.wait();
+                        async move { Ok(wait.await) }
+                    })
+                    .idempotent(),
+                ),
+            )]),
+        )]
+    });
+    let (_, ran) = suspend_at(
+        &rt,
+        "const w = await agent.wait(); return [w, agent()]",
+        &ProgramOptions::new().run_id("p"),
+        &gate,
+        || {},
+    );
+    let suspended = suspended(ran);
+    gate.open(HostValue::from("waited"));
+    let outcome = done(
+        rt.resume_bytes(&to_bytes(&suspended.state))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(outcome.result.unwrap(), json!(["waited", "called"]));
 }
 
 // ---------- per-run state ----------
@@ -1042,7 +1172,7 @@ fn a_located_host_error_is_caught_as_its_class_and_located_at_the_call() {
             (e.kind.name(), e.message_lossy(), e.location),
             (
                 "ExecutionFailure",
-                "TypeError: bad arg (line 2, col 7)".into(),
+                "TypeError: bad arg\n    at <program>:2:7".into(),
                 Some((2, 7))
             )
         );

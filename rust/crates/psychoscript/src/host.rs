@@ -338,6 +338,8 @@ pub struct Restart {
     pub owner: Option<String>,
     pub site: Option<u32>,
     pub start: Start,
+    /// The tag's raw strings (`Call::raw_strings`); not saved.
+    pub raw: Option<Vec<HostString>>,
 }
 
 /// A call that starts at the next handover: an async or durable function's call, or the work a synchronous function
@@ -521,6 +523,10 @@ impl RunHost {
                     };
                 }
                 HostValue::Object(fields) => at = &fields.iter().find(|(k, _)| k == key)?.1,
+                HostValue::Function(HostFunction { properties, .. })
+                | HostValue::Durable(DurableFunction { properties, .. }) => {
+                    at = &properties.iter().find(|(k, _)| k == key)?.1
+                }
                 _ => return None,
             }
         }
@@ -546,7 +552,17 @@ pub(crate) fn labeled_functions(
     f: &mut dyn FnMut(&str, &HostFunction),
 ) {
     match v {
-        HostValue::Function(hf) => f(label, hf),
+        HostValue::Function(hf) => {
+            f(label, hf);
+            for (k, item) in hf.properties.iter() {
+                labeled_functions(item, &format!("{label}.{k}"), f);
+            }
+        }
+        HostValue::Durable(d) => {
+            for (k, item) in d.properties.iter() {
+                labeled_functions(item, &format!("{label}.{k}"), f);
+            }
+        }
         HostValue::Object(fields) => {
             for (k, item) in fields {
                 labeled_functions(item, &format!("{label}.{k}"), f);
@@ -665,7 +681,7 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
         }
         Settlement::Lost(message, site) => {
             let e = vm.type_error(&message);
-            locate_at(vm, &e, site);
+            locate_settled(vm, &e, site, Some(p));
             vm.reject(p, e);
         }
         Settlement::Host(settled) => {
@@ -682,14 +698,14 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
                         Ok(v) => vm.fulfill(p, v),
                         Err(e) => {
                             // The reference converts the value at the call, so its errors point there.
-                            locate_at(vm, &e, site);
+                            locate_settled(vm, &e, site, Some(p));
                             vm.reject(p, e)
                         }
                     }
                 }
                 Err(HostValue::Interrupt) => interrupt(vm),
                 Err(thrown) => {
-                    let e = thrown_value(vm, &thrown, &label, site);
+                    let e = thrown_value(vm, &thrown, &label, site, Some(p));
                     vm.reject(p, e);
                 }
             }
@@ -699,7 +715,13 @@ pub fn settle(vm: &mut Vm, p: Id, s: Settlement) {
 
 /// What a host function threw, as the program sees it: a failure keeps its kind and suggestions, and a
 /// [`HostValue::Located`] is an error of its class located at `site`, the call's, with its own fields.
-fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>) -> Value {
+fn thrown_value(
+    vm: &mut Vm,
+    thrown: &HostValue,
+    label: &str,
+    site: Option<u32>,
+    settled: Option<Id>,
+) -> Value {
     match thrown {
         HostValue::Located(he) => {
             let proto = error_proto(vm, he.name.as_str().unwrap_or_default());
@@ -711,15 +733,22 @@ fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>)
             if let Value::Obj(id) = e {
                 error_fields(vm, id, he, &Label::Root(label), 0, vm.value_depth());
             }
-            locate_at(vm, &e, site);
+            locate_settled(vm, &e, site, settled);
             e
         }
-        HostValue::Failure(f) => failure_value(
-            vm,
-            DiagnosticKind::named(&f.kind),
-            f.message.clone(),
-            f.suggestions.clone(),
-        ),
+        HostValue::Failure(f) => {
+            let e = failure_value(
+                vm,
+                DiagnosticKind::named(&f.kind),
+                f.message.clone(),
+                f.suggestions.clone(),
+            );
+            // Made at the call: its `stack` is the program's there.
+            if let (Value::Obj(id), Some(o)) = (e, site) {
+                vm.host_failure_stack(id, o, settled);
+            }
+            e
+        }
         thrown => from_host(
             vm,
             thrown,
@@ -734,6 +763,11 @@ fn thrown_value(vm: &mut Vm, thrown: &HostValue, label: &str, site: Option<u32>)
 
 /// Points an error the VM made, not yet located, at a host call's source offset.
 pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<u32>) {
+    locate_settled(vm, e, site, None);
+}
+
+/// `locate_at` for a call that settles `settled` while the program is elsewhere (see `Vm::stack_trace_at`).
+fn locate_settled(vm: &mut Vm, e: &Value, site: Option<u32>, settled: Option<Id>) {
     if let Value::Obj(id) = e
         && let Kind::Error(Some(f)) = &mut vm.heap[*id as usize].kind
         && f.offset.is_none()
@@ -741,7 +775,7 @@ pub(crate) fn locate_at(vm: &mut Vm, e: &Value, site: Option<u32>) {
         f.offset = site;
         if let Some(o) = site {
             let id = *id;
-            vm.locate_stack(id, o);
+            vm.locate_stack_settled(id, o, settled);
         }
     }
 }
@@ -791,12 +825,11 @@ pub fn call_namespace(vm: &mut Vm, id: Id, args: &[Value], callee: Value) -> Res
     };
     let f = match resolved {
         Resolved::Missing(f) => {
-            return Err(failure_value(
-                vm,
-                DiagnosticKind::named(&f.kind),
-                f.message,
-                f.suggestions,
-            ));
+            let e = failure_value(vm, DiagnosticKind::named(&f.kind), f.message, f.suggestions);
+            if let (Value::Obj(id), Some(o)) = (e, vm.call_offset()) {
+                vm.host_failure_stack(id, o, None);
+            }
+            return Err(e);
         }
         Resolved::Function(f) => Callee::Fn(f),
         Resolved::Durable(f) => Callee::Durable(f),
@@ -818,6 +851,32 @@ pub fn call_namespace(vm: &mut Vm, id: Id, args: &[Value], callee: Value) -> Res
     call_host(vm, &f, args, target, callee)
 }
 
+/// The raw strings of a tagged template's strings array in the first argument: one of the template objects the program
+/// made (`Vm::template_object`, one per site), whose fixed `raw` holds them. A plain array with a `raw` is not one.
+fn template_raw(vm: &mut Vm, args: &[Value]) -> Option<Vec<HostString>> {
+    let Some(Value::Obj(id)) = args.first() else {
+        return None;
+    };
+    if !vm.template_objs_ref().contains(&Some(*id)) {
+        return None;
+    }
+    let key = vm.atoms.intern_static("raw");
+    let props = &vm.heap[*id as usize].props;
+    let Value::Obj(raw) = props.items[props.find(key)?].value() else {
+        return None;
+    };
+    let Kind::Array(items) = &vm.heap[raw as usize].kind else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|v| match v {
+            Value::Str(s) => Some(HostString::from_run_text(vm.text(*s))),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Where a host function is, and how its calls are named and saved: the reference's `HostTarget`.
 struct Target {
     label: String,
@@ -831,6 +890,7 @@ struct Target {
 /// runtime awaits promises in arguments and one hasn't fulfilled, the call waits for them first.
 fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Value) -> Res {
     let takes = matches!(f, Callee::Fn(f) if f.takes_functions);
+    let raw = template_raw(vm, args);
     vm.lends.clear();
     let concurrent = match f {
         Callee::Durable(_) => true,
@@ -906,6 +966,7 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
             owner: target.owner,
             site,
             start: Start::Call,
+            raw,
         };
         vm.host
             .queued
@@ -935,7 +996,8 @@ fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Va
     vm.host.enter_sync(call_id, target.label.clone());
     let call = vm
         .host
-        .call(call_id, vm.call_offset().map(|o| (o, vm.code.clone())));
+        .call(call_id, vm.call_offset().map(|o| (o, vm.code.clone())))
+        .with_raw(raw);
     // Host work, which neither the CPU time nor the stretch under `Limits::slice_ms` counts.
     let span = vm.host_span();
     let returned = match home_of(vm) {
@@ -984,7 +1046,7 @@ fn sync_result(
         }
         Returned::Now(Err(thrown)) => {
             let site = vm.call_offset();
-            Err(thrown_value(vm, &thrown, &target.label, site))
+            Err(thrown_value(vm, &thrown, &target.label, site, None))
         }
         Returned::Pending(work) => {
             let site = vm.call_offset();
@@ -1153,7 +1215,10 @@ fn track(
 
 /// Starts an async or durable call whose promise is `p`, or starts one again on resume.
 fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: bool) {
-    let call = vm.host.call(r.call, r.site.map(|o| (o, vm.code.clone())));
+    let call = vm
+        .host
+        .call(r.call, r.site.map(|o| (o, vm.code.clone())))
+        .with_raw(r.raw.clone());
     let home = home_of(vm);
     let detached = Arc::new(AtomicBool::new(false));
     let (label, owner, site) = (r.label.clone(), r.owner.clone(), r.site);
@@ -2336,6 +2401,7 @@ fn leaf_from_host(
         HostValue::Number(n) => Value::Num(*n),
         HostValue::String(s) => vm.host_str_val(s),
         HostValue::Function(f) => {
+            let at = label;
             let label = label.format();
             // A global host function with `snapshot` hooks saves what it returns; a function inside such a value
             // saves with the same hooks.
@@ -2343,11 +2409,12 @@ fn leaf_from_host(
                 (Some(_), Some(_)) => Some(label.clone()),
                 _ => place.within.clone(),
             };
-            wrap(vm, Callee::Fn(f.clone()), &label, place, owner)
+            let made = wrap(vm, Callee::Fn(f.clone()), &label, place, owner);
+            own_properties(vm, made, &f.properties, at, place, depth, max)?
         }
         HostValue::Durable(f) => {
-            let label = label.format();
-            wrap(vm, Callee::Durable(f.clone()), &label, place, None)
+            let made = wrap(vm, Callee::Durable(f.clone()), &label.format(), place, None);
+            own_properties(vm, made, &f.properties, label, place, depth, max)?
         }
         HostValue::FunctionMarker => {
             let msg = format!(
@@ -2671,6 +2738,27 @@ pub fn lost_function(name: &str) -> HostFunction {
     HostFunction::lost(name, message)
 }
 
+/// Gives the program function `made` a host function's own properties, crossed as a result's values are.
+fn own_properties(
+    vm: &mut Vm,
+    made: Value,
+    properties: &[(HostString, HostValue)],
+    label: &Label<'_>,
+    place: &Place,
+    depth: usize,
+    max: usize,
+) -> Result<Value, Value> {
+    let Value::Obj(id) = made else {
+        return Ok(made);
+    };
+    for (k, item) in properties {
+        let val = from_host(vm, item, &Label::Field(label, k), &place.child(Some(k)), depth + 1, max)?;
+        let key = vm.atoms.intern(&k.to_run_text());
+        vm.define(id, key, val);
+    }
+    Ok(made)
+}
+
 /// A host function as a program function, at `label`. A host function made with no name is named by where it is.
 /// A constructible one is called the same way by `new`.
 fn wrap(vm: &mut Vm, f: Callee, label: &str, place: &Place, owner: Option<String>) -> Value {
@@ -2982,6 +3070,6 @@ pub(crate) fn namespace_keys(vm: &mut Vm, id: Id) -> Result<Vec<HostString>, Val
     listed.map_err(|thrown| {
         let label = vm.ns_label(&ns);
         let site = vm.call_offset();
-        thrown_value(vm, &thrown, &label, site)
+        thrown_value(vm, &thrown, &label, site, None)
     })
 }

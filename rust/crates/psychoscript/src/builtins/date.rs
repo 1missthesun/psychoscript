@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 
 use super::arg;
+#[cfg(feature = "locale")]
 use super::date_locale;
 use super::fuel::Conversions;
 use crate::object::*;
@@ -855,6 +856,7 @@ fn to_utc_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
 // The locale forms match the reference's `Intl.DateTimeFormat`, through ICU4X (see `date_locale`). The locale list and
 // options are read through their getters and converted (strings, `hour12` to a boolean, `fractionalSecondDigits` to a
 // number), as the reference hands them to the host; `null` fails as it does there.
+#[cfg(feature = "locale")]
 fn to_locale(vm: &mut Vm, this: Value, args: &[Value], kind: date_locale::Kind, name: &str) -> Res {
     let (_, t) = this_date(vm, &this, name)?;
     let locales = arg(args, 0);
@@ -867,6 +869,7 @@ fn to_locale(vm: &mut Vm, this: Value, args: &[Value], kind: date_locale::Kind, 
     c.finish(vm, r)
 }
 
+#[cfg(feature = "locale")]
 fn to_locale_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     to_locale(
         vm,
@@ -877,6 +880,13 @@ fn to_locale_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     )
 }
 
+#[cfg(not(feature = "locale"))]
+fn to_locale_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
+    let (_, t) = this_date(vm, &this, "toLocaleString")?;
+    Ok(vm.string_val(display(t)))
+}
+
+#[cfg(feature = "locale")]
 fn to_locale_date_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     to_locale(
         vm,
@@ -887,6 +897,21 @@ fn to_locale_date_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res
     )
 }
 
+#[cfg(not(feature = "locale"))]
+fn to_locale_date_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
+    let (_, t) = this_date(vm, &this, "toLocaleDateString")?;
+    if !t.is_finite() {
+        return Ok(vm.string_val("Invalid Date".into()));
+    }
+    let mut iso = iso_string(t);
+    if let Some((date, _)) = iso.split_once('T') {
+        let len = date.len();
+        iso.truncate(len);
+    }
+    Ok(vm.string_val(iso))
+}
+
+#[cfg(feature = "locale")]
 fn to_locale_time_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     to_locale(
         vm,
@@ -897,8 +922,20 @@ fn to_locale_time_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res
     )
 }
 
+#[cfg(not(feature = "locale"))]
+fn to_locale_time_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
+    let (_, t) = this_date(vm, &this, "toLocaleTimeString")?;
+    if !t.is_finite() {
+        return Ok(vm.string_val("Invalid Date".into()));
+    }
+    let iso = iso_string(t);
+    let time = iso.split_once('T').map_or(iso.as_str(), |(_, s)| s);
+    Ok(vm.string_val(time.to_owned()))
+}
+
 /// The options `Intl.DateTimeFormat` reads, in the reference's order; `hour12` reads `Boolean` (truthiness), the
 /// others are handed over for their ToString, and `fractionalSecondDigits` for ToNumber.
+#[cfg(feature = "locale")]
 const DATE_TIME_OPTIONS: [&str; 20] = [
     "localeMatcher",
     "calendar",
@@ -923,6 +960,7 @@ const DATE_TIME_OPTIONS: [&str; 20] = [
 ];
 
 /// The locale tags as text, and the options present as primitives with their position in the option names.
+#[cfg(feature = "locale")]
 pub(crate) type LocaleArgs = (Vec<String>, Vec<(usize, Value)>);
 
 /// The reference's `formatLocale` read of a `toLocale*String` call's arguments: the locale tags (a real array's items,
@@ -930,6 +968,7 @@ pub(crate) type LocaleArgs = (Vec<String>, Vec<(usize, Value)>);
 /// through its getters; `boolean` names the option read as `Boolean(value)`. The tags and options are then one list of
 /// conversions (strings, and the number hint where `numeric` says), as the reference hands them to the host: the tags
 /// come back as text, the options as primitives, with their position in `names`.
+#[cfg(feature = "locale")]
 pub(crate) fn read_locale_args(
     vm: &mut Vm,
     c: &mut Conversions,
@@ -1018,6 +1057,7 @@ pub(crate) fn read_locale_args(
     Ok((texts, opted))
 }
 
+#[cfg(feature = "locale")]
 fn locale_read(
     vm: &mut Vm,
     c: &mut Conversions,

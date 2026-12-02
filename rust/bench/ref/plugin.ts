@@ -38,7 +38,7 @@ for (const source of sources) {
   const compiled = runtime.compile(code)
   if (!compiled.ok) throw new Error(`${source}: ${compiled.error.message}`)
   const fromSource = await timed(source, () => Effect.runPromise(runtime.execute(code, { bindings })))
-  const fromCompiled = await timed(source, () => Effect.runPromise(runtime.execute(compiled.compiled, { bindings })))
+  const fromCompiled = await timed(source, () => Effect.runPromise(runtime.execute(compiled.value, { bindings })))
   console.log(
     JSON.stringify({
       source,

@@ -143,7 +143,7 @@ describe("base classes", () => {
 const failure = (code: string) => {
   const result = run(code)
   if (result.ok) throw new Error(`expected a failure, got ${JSON.stringify(result.value)}`)
-  const [kind, message] = result.error.message.replace(/ \(line \d+, col \d+\)$/, "").split(/: (.*)/s)
+  const [kind, message] = result.error.message.replace(/\n {4}at [^]*$/, "").split(/: (.*)/s)
   return [kind, message]
 }
 
@@ -401,7 +401,7 @@ describe("classes extending Error", () => {
     expect(uncaught.ok).toBe(false)
     if (uncaught.ok || plain.ok) return
     expect(uncaught.error.kind).toBe(plain.error.kind)
-    expect(uncaught.error.message).toBe("NotFound: gone")
+    expect(uncaught.error.message).toBe("NotFound: gone\n    at <program>:1:56")
     expect(value(`class E extends Error { name = "E" }; return new E("x")`)).toEqual({ name: "E", message: "x" })
     expect(value(`return new Error("x")`)).toEqual({ name: "Error", message: "x" })
     expect(

@@ -23,8 +23,8 @@ const bucket = (reason: string) => {
   if (syntax) return `unsupported syntax ${syntax[1]}`
   if (reason.startsWith("expected ")) return reason.replace(/ but got .*/, " but the program ran")
   return reason
-    .replace(/^(\$DONE: |ExecutionFailure: |InvalidDataValue: |ParseError: |Uncaught: |Test262Error: |Error: )+/, "")
-    .replace(/ \(line \d+, col \d+\)/, "")
+    .replace(/^(\$DONE: |ExecutionFailure: |InvalidDataValue: |ParseError: |Uncaught |Test262Error: |Error: )+/, "")
+    .replace(/\n {4}at [^]*$/, "")
     .replace(/^[\w$]+\.(\w+) is not a function/, ".$1 is not a function")
     .replace(/^[\w$]+ cannot be constructed/, "… cannot be constructed")
     .replace(/'[^']*'/g, "'…'")

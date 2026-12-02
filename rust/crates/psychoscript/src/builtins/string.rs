@@ -1174,6 +1174,7 @@ fn s_to_string(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     simple(vm, callee, this, args, &[], |_, _, s, _| Ok(Value::Str(s)))
 }
 
+#[cfg(feature = "locale")]
 fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     use icu_collator::options::{CollatorOptions, Strength};
     use icu_collator::{Collator, CollatorBorrowed};
@@ -1209,10 +1210,38 @@ fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
     })
 }
 
+#[cfg(not(feature = "locale"))]
+fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    use unicode_normalization::UnicodeNormalization;
+    simple(vm, callee, this, args, &[Hint::String], |vm, _, s, args| {
+        let o = arg_str(vm, "localeCompare", args, 0)?;
+        let (a, b) = (vm.atoms.sref(s), vm.atoms.sref(o));
+        let order = if a.ascii && b.ascii {
+            a.cmp16(b)
+        } else if a.units.is_none() && b.units.is_none() {
+            let na: String = a.s.nfc().collect();
+            let nb: String = b.s.nfc().collect();
+            na.encode_utf16().cmp(nb.encode_utf16())
+        } else {
+            // Carrier escapes for lone surrogates use starter code points that NFC leaves intact;
+            // decode them back to UTF-16 code units after normalization.
+            let na: String = a.s.nfc().collect();
+            let nb: String = b.s.nfc().collect();
+            crate::strings::units_of(&na).cmp(&crate::strings::units_of(&nb))
+        };
+        Ok(Value::Num(match order {
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+            std::cmp::Ordering::Greater => 1.0,
+        }))
+    })
+}
+
 /// Collates strings with lone surrogates as the reference's ICU does, where each weighs like an unassigned code
 /// point of its own value: above every assigned character, below private use and U+FFFD. ICU4X weighs them as
 /// U+FFFD, so they stand in as U+D7FF, the unassigned code point just below them, and strings equal at the primary
 /// level then order by their lone surrogates, which ICU tells apart at that level.
+#[cfg(feature = "locale")]
 fn compare_lone(
     full: &icu_collator::CollatorBorrowed,
     primary: &icu_collator::CollatorBorrowed,
@@ -1745,6 +1774,7 @@ fn m_random(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
 }
 
 // The options the host's Intl.Collator reads, in its order; the boolean ones take an object as true.
+#[cfg(feature = "locale")]
 const COLLATOR_OPTIONS: [&str; 7] = [
     "usage",
     "localeMatcher",
@@ -1758,6 +1788,7 @@ const COLLATOR_OPTIONS: [&str; 7] = [
 /// `localeCompare` with locales or options, as the reference hands them to the host's Intl.Collator: the locale list
 /// and the options are read through their getters, objects among them converted to strings, then the collator is
 /// made from them; what it refuses fails as the host's message, named for `String.localeCompare`.
+#[cfg(feature = "locale")]
 fn locale_compare_with(
     vm: &mut Vm,
     c: &mut Conversions,
@@ -1829,6 +1860,7 @@ fn locale_compare_with(
 }
 
 /// Makes the host's collator from its locale tags and options, and compares.
+#[cfg(feature = "locale")]
 fn collate(
     vm: &mut Vm,
     tags: &[Value],

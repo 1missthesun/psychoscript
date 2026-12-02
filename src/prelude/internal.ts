@@ -47,7 +47,7 @@ import { type Vm, VmInternalFn } from "../vm.js"
 /** The failure for bytes reaching the result boundary, which takes text. */
 const binaryAtBoundary = (value: Obj) =>
   invalidData(
-    `${value instanceof ArrayBufferObj ? "An ArrayBuffer" : "A Uint8Array"} cannot cross to the host; pass text instead, e.g. \`new TextDecoder().decode(bytes)\` or \`bytes.toBase64()\`.`,
+    `${value instanceof ArrayBufferObj ? "An ArrayBuffer" : `A ${value.tag}`} cannot cross to the host; pass text instead, e.g. \`new TextDecoder().decode(bytes)\` or \`bytes.toBase64()\`.`,
   )
 
 /**

@@ -427,8 +427,8 @@ export const handleAdapterPush = (vm: Vm, callerFrame: Frame, slots: Array<unkno
   const sync = adapter.sync
   if (sync instanceof Position) {
     if (kind === "next") {
-      const step = sync.step()
-      settleAdapterStep(vm, adapter, step.value, step.done, true, made)
+      const value = sync.next()
+      settleAdapterStep(vm, adapter, value, sync.done, true, made)
     } else if (kind === "return") made.resolve(result(vm, args[0], true))
     else made.reject(typeError(NO_THROW_METHOD, site))
     callerFrame.regs[callerFrame.sp++] = made.promise

@@ -1,5 +1,5 @@
 import type { Builtins } from "./intrinsics.js"
-import { checkArrayLength } from "./limits.js"
+import { checkArrayLength, checkStringLength } from "./limits.js"
 import {
   type AstNode,
   IteratorSymbol,
@@ -232,8 +232,25 @@ export class Arr extends Obj {
   override get describe() {
     return "an array"
   }
+  // Arrays can share sub-arrays, so the text can be exponentially longer than the arrays it is made of: it is written
+  // in one pass that counts toward the string limit as it goes, a nested array as one character so that chains of
+  // one-item arrays count too.
   override toString() {
-    return this.items.map((item) => (item === null || item === undefined ? "" : coerceToString(item))).join(",")
+    const parts: Array<string> = []
+    let length = 0
+    const write = (items: Array<Value>) => {
+      for (let at = 0; at < items.length; at++) {
+        const item = items[at]
+        if (at > 0) parts.push(",")
+        const text = item instanceof Arr || item === null || item === undefined ? "" : coerceToString(item)
+        length += (at > 0 ? 1 : 0) + (item instanceof Arr ? 1 : text.length)
+        checkStringLength(length)
+        if (item instanceof Arr) write(item.items)
+        else parts.push(text)
+      }
+    }
+    write(this.items)
+    return parts.join("")
   }
   override inspect(item: (value: Value) => string) {
     return `[${this.items.map(item).join(",")}]`
@@ -325,6 +342,10 @@ export class StackSlot {
   /** The `    at` lines while the header is not formatted yet; `undefined` once `value` is fixed. */
   get trace(): string | undefined {
     return this.#trace
+  }
+  /** Sets the `    at` lines of an error made with none, while its header is not formatted yet. */
+  locate(trace: string): void {
+    if (this.#trace === "") this.#trace = trace
   }
 }
 
@@ -592,9 +613,6 @@ export class GeneratorObj extends Opaque {
   }
 }
 
-/** One pull from an iterator, as `for...of` sees it. */
-export type Step = { readonly done: boolean; readonly value: Value }
-
 /**
  * An iterator the interpreter drives, as data: a built-in cursor over a collection (`Position`), or a program
  * iterator driven by its own `next` method (`CustomIterator`).
@@ -607,8 +625,6 @@ export type CustomIterator = {
   readonly next: Value
   readonly asynchronous: boolean
 }
-
-const finished: Step = { done: true, value: undefined }
 
 /** What a built-in iterator yields for each entry: `keys()`, `values()`, or `entries()`. */
 export type IterationKind = "keys" | "values" | "entries"
@@ -627,7 +643,8 @@ export type PositionSource =
 /**
  * A built-in iterator's place in its source, as data: what it walks, what it yields, and the next index. Iteration is
  * live, as in JS: an array iterator reads the length on every step, and a Map or Set iterator is kept in place by its
- * table. Once done it stays done. There is nothing to close.
+ * table. Once done it stays done. There is nothing to close. `next` returns only the value; `done` distinguishes an
+ * actual `undefined` value from the end without allocating an internal result object for every step.
  */
 export class Position implements TableCursor {
   index = 0
@@ -642,20 +659,20 @@ export class Position implements TableCursor {
     if (source instanceof SetObj) source.set.track(this)
   }
 
-  step(): Step {
-    if (this.done) return finished
+  next(): Value {
+    if (this.done) return undefined
     const source = this.source
     if (typeof source === "string") {
       if (this.index >= source.length) return this.finish()
       const point = source.codePointAt(this.index)!
       const value = source.slice(this.index, this.index + (point > 0xffff ? 2 : 1))
       this.index += value.length
-      return { done: false, value }
+      return value
     }
     if (source instanceof MapObj || source instanceof SetObj) {
       const table = source instanceof MapObj ? source.map : source.set
       const at = table.advance(this)
-      if (at < 0) return finished
+      if (at < 0) return this.finish()
       const key = table.keys[at] as Value
       return this.yield(key, source instanceof MapObj ? table.values[at] : key)
     }
@@ -673,15 +690,15 @@ export class Position implements TableCursor {
     return this.yield(at, items[at])
   }
 
-  private yield(key: Value, value: Value): Step {
-    if (this.kind === "keys") return { done: false, value: key }
-    if (this.kind === "values") return { done: false, value }
-    return { done: false, value: new Arr(this.arrays, [key, value]) }
+  private yield(key: Value, value: Value): Value {
+    if (this.kind === "keys") return key
+    if (this.kind === "values") return value
+    return new Arr(this.arrays, [key, value])
   }
 
-  private finish(): Step {
+  private finish(): undefined {
     this.done = true
-    return finished
+    return undefined
   }
 }
 
@@ -904,6 +921,27 @@ export class ArrayBufferObj extends Wrapper {
   }
 }
 
+/** A `DataView`: numbers of any width and byte order read and written on part of an ArrayBuffer's memory. */
+export class DataViewObj extends Wrapper {
+  override readonly tag = "DataView"
+  constructor(
+    proto: Obj,
+    readonly view: DataView,
+    readonly buffer: ArrayBufferObj,
+  ) {
+    super(proto)
+  }
+  override toString() {
+    return "[object DataView]"
+  }
+  override inspect() {
+    return `DataView { byteLength: ${this.view.byteLength}, byteOffset: ${this.view.byteOffset} }`
+  }
+  override toHost() {
+    return new Uint8Array(this.view.buffer.slice(this.view.byteOffset, this.view.byteOffset + this.view.byteLength))
+  }
+}
+
 /**
  * A `Uint8Array`: the host array does the byte clamping and ignores out-of-range writes, as JS does. It owns its
  * memory, unless it was made as a view over an `ArrayBuffer` the program has, which is then its `buffer`.
@@ -962,10 +1000,13 @@ export class Bytes extends Wrapper {
   }
 }
 
-/** The memory an ArrayBuffer holds or a Uint8Array views, as bytes (not a copy); undefined for others. */
+/** The memory an ArrayBuffer holds or a Uint8Array or DataView views, as bytes (not a copy); undefined for others. */
 export const binaryBytes = (value: Value): Uint8Array | undefined => {
   if (value instanceof ArrayBufferObj) return new Uint8Array(value.data)
   if (value instanceof Bytes) return value.bytes
+  if (value instanceof DataViewObj) {
+    return new Uint8Array(value.view.buffer, value.view.byteOffset, value.view.byteLength)
+  }
   return undefined
 }
 

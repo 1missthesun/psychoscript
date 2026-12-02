@@ -12,6 +12,7 @@ import {
   type Type,
 } from "../runtime/contract.js"
 import { HostFailure } from "../runtime/model.js"
+import type { Services } from "./runtime.js"
 import { adapt, work } from "./work.js"
 
 // Host functions a program calls as globals. Arguments cross into the host as copies (`Date`, `Map`, `Set`,
@@ -22,7 +23,9 @@ import { adapt, work } from "./work.js"
 export type { Call, DurableCall, Snapshot, Type }
 export { DurableFn, Fn, Namespace }
 
-export type Options =
+export type Properties = Readonly<Record<string, unknown>>
+
+export type Options<P extends Properties = Properties> =
   | {
       readonly type?: "sync" | "sync-thenable"
       readonly idempotent?: false
@@ -38,6 +41,11 @@ export type Options =
        * function is treated like any other function in an argument (see `Runtime.Translate`).
        */
       readonly takesFunctions?: boolean
+      /**
+       * Own properties attached to the function in the program (methods, nested objects, constants), so one global or
+       * returned value can be both callable and carry members (`agent(prompt)` and `agent.start(options)`).
+       */
+      readonly properties?: P | undefined
     }
   | {
       readonly type: "async"
@@ -49,17 +57,21 @@ export type Options =
       readonly snapshot?: Snapshot | undefined
       readonly constructible?: boolean
       readonly takesFunctions?: boolean
+      readonly properties?: P | undefined
     }
 
 export { HostFailure as Failure }
 
-type Requirements<A> = A extends Effect.Effect<infer _A, infer _E, infer R> ? R : never
+type Requirements<A> = 0 extends 1 & A ? never : A extends Effect.Effect<infer _A, infer _E, infer R> ? R : never
 
 /** A host function: `f` gets the program's arguments, as they crossed, and the call. */
-export const fn = <F extends (args: ReadonlyArray<any>, call: Call) => unknown>(
+export const fn = <
+  F extends (args: ReadonlyArray<any>, call: Call) => unknown,
+  const P extends Properties = {},
+>(
   f: F,
-  options: Options = {},
-): Fn<Requirements<ReturnType<F>>> =>
+  options: Options<P> = {} as Options<P>,
+): Fn<Requirements<ReturnType<F>> | Services<P>> =>
   new Fn(
     (args, call) => {
       return adapt(f(args, call))
@@ -70,6 +82,7 @@ export const fn = <F extends (args: ReadonlyArray<any>, call: Call) => unknown>(
     options.constructible === true,
     options.takesFunctions === true,
     f,
+    options.properties,
   )
 
 /**
@@ -77,15 +90,17 @@ export const fn = <F extends (args: ReadonlyArray<any>, call: Call) => unknown>(
  * run; `wait(data)` runs right after, and again after a resume, for the result. `cancel(data)` runs only when the run
  * is interrupted, or ends with the work still running. The program always gets a promise.
  */
-export const durableFn = <Data extends Json, R = never>(options: {
+export const durableFn = <Data extends Json, R = never, const P extends Properties = {}>(options: {
   readonly start: (args: ReadonlyArray<any>, call: Call) => Effect.Effect<Data, unknown, R>
   readonly wait: (data: Data, call: DurableCall) => Effect.Effect<unknown, unknown, R>
   readonly cancel: (data: Data, call: DurableCall) => Effect.Effect<void, unknown, R>
-}): DurableFn<R> =>
-  new DurableFn<R>(
+  readonly properties?: P | undefined
+}): DurableFn<R | Services<P>> =>
+  new DurableFn<R | Services<P>>(
     (args, call) => work(Effect.suspend(() => options.start(args, call))),
     (data, call) => work(Effect.suspend(() => options.wait(data as Data, call))),
     (data, call) => work(Effect.suspend(() => options.cancel(data as Data, call))),
+    options.properties,
   )
 
 /**

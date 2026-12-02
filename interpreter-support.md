@@ -25,11 +25,11 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       The table, where a value cannot be JSON but what the program meant is clear: a promise is awaited (a rejection
       fails the program), a Set crosses as an array, a URLSearchParams as its query string, an Error as
       `{ name, message, ...own enumerable }`, and own `__proto__` keys are dropped so merging results cannot replace a
-      prototype. An ArrayBuffer or Uint8Array in the result is rejected with a hint to encode it as text. Host function arguments
+      prototype. An ArrayBuffer, Uint8Array or DataView in the result is rejected with a hint to encode it as text. Host function arguments
       cross as copies (see Host functions); a promise or function inside an argument fails the call unless the runtime's
       `translate` option awaits promises or drops functions. In-program `JSON.stringify` keeps JS behavior except for the Error form and a
       promise, which is a `TypeError` with an await hint rather than a silent `{}`.
-- [x] Live Date, RegExp, Map, Set, URL, URLSearchParams, Headers, ArrayBuffer, and Uint8Array values inside
+- [x] Live Date, RegExp, Map, Set, URL, URLSearchParams, Headers, ArrayBuffer, DataView, and Uint8Array values inside
       psychoscript.
 - [x] Host access only through the globals a host provides with `Runtime.make`.
 - [x] Imports of globals by Node module name: `import x from "m"`, `import { a, b as c } from "m"`,
@@ -40,7 +40,8 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       and an import below the top level throws.
 - [x] Cooperative timeout, output bounding, and unrestricted host-call concurrency.
 - [x] The timeout fires between interpreter steps, so one built-in is bounded in what it may build: strings up to
-      2^24 characters (`repeat`, `pad*`, `concat`, `join`, `+`, template literals, `JSON.stringify`), arrays up to
+      2^24 characters (`repeat`, `pad*`, `concat`, `join`, `+`, template literals, `JSON.stringify`, an array's text,
+      `console` messages), arrays up to
       10,000,000 elements (`Array(n)`, `length =`, `Array.from`, `split`, `matchAll`, `concat`, `flat`; below the JS
       maximum of 2^32 - 1), and 10,000 pending promises at once. Exceeding one throws a `RangeError`. A single regular
       expression match can still run long on a pathological pattern; the host regex engine has no interrupt hook.
@@ -60,8 +61,8 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
 - [x] Template literals with interpolation.
 - [x] Tagged templates: a tag applied to a template literal is called as `tag(strings, ...values)`, with the tag read
       like a callee so a member tag keeps its receiver. `strings` is an array of the cooked text with a read-only `raw`
-      array of the source text; an invalid escape such as `\unicode` cooks to `undefined`. One template object per
-      site, as in JS, but it is not frozen: `strings[0] = "x"` succeeds here where JS throws.
+      array of the source text; an invalid escape such as `\unicode` cooks to `undefined`. Host tags receive both
+      arrays too. One template object per site, as in JS, but it is not frozen: `strings[0] = "x"` succeeds here where JS throws.
 - [x] Regular-expression literals.
 - [x] `NaN` and `Infinity` globals.
 - [x] BigInt literals (`1n`, `0xffn`, `1_000n`, and as property names in object literals, classes and patterns),
@@ -644,7 +645,7 @@ reject }` object. The resolvers are anonymous (`name` is `""`) with `length` 1, 
 - [x] URL values are their href in `JSON.stringify` and at the host boundary. URLSearchParams are `{}` in
       `JSON.stringify` and their query string at the host boundary.
 
-## ArrayBuffer and Uint8Array
+## ArrayBuffer, DataView and Uint8Array
 
 The binary types. Bytes stay inside the program or cross to host functions as copies; the result boundary rejects them
 with a hint to encode as text first (`TextDecoder`, `toBase64`, `toHex`).
@@ -678,7 +679,11 @@ with a hint to encode as text first (`TextDecoder`, `toBase64`, `toHex`).
       `map` and `filter` return new Uint8Arrays with results clamped like index writes (`map((b) => b * 100)` on
       `[1, 2, 3]` is `[100, 200, 44]`); `reduce` on an empty Uint8Array without an initial value is a `TypeError`.
 - [x] `sort` in place, numeric ascending by default (`[10, 9, 1]` sorts to `[1, 9, 10]`) or by comparator.
-- [ ] `DataView` and the other typed arrays.
+- [x] `DataView`: `new DataView(buffer, offset, length)`, the `buffer`, `byteLength` and `byteOffset` accessors, and
+      `get`/`set` for Int8, Uint8, Int16, Uint16, Int32, Uint32, Float16, Float32, Float64, BigInt64 and BigUint64
+      in either byte order. The index and value convert before the bounds are checked, and reading or writing past the
+      end is a `RangeError`. It shares memory with the buffer's other views.
+- [ ] The other typed arrays.
 
 ## Buffer
 
@@ -710,12 +715,12 @@ method works on it, and its text conversions default to UTF-8.
 - [x] `crypto.randomUUID()` and `crypto.getRandomValues(uint8Array)`.
 - [x] `structuredClone(value)` deep-copies primitives, plain objects (own enumerable string keys onto a plain object;
       the prototype is not kept), arrays (holes and extra keys kept), Map, Set, Date, RegExp (`lastIndex` reset to 0),
-      ArrayBuffer, Uint8Array (each buffer copied once, so views keep sharing it), and errors (standard `name`, `message`, `cause`, and `stack`; other names become `Error`, extra
+      ArrayBuffer, Uint8Array, DataView (each buffer copied once, so views keep sharing it), and errors (standard `name`, `message`, `cause`, and `stack`; other names become `Error`, extra
       fields drop). Shared references stay shared in the copy, and the copy is extensible even when the source was
       frozen. Functions, symbols, promises, iterators, URL, Headers, and host references cannot be cloned; without a
       `DOMException`, the failure is a `TypeError` whose message starts with `DataCloneError:`.
 - [x] `TextEncoder` and `TextDecoder` for UTF-8 only: any other label is a `RangeError`. `TextDecoder` accepts the
-      `fatal` and `ignoreBOM` options. `decode` takes an ArrayBuffer or a Uint8Array; `decode(chunk, { stream: true })` accepts incremental input;
+      `fatal` and `ignoreBOM` options. `decode` takes an ArrayBuffer, a Uint8Array or a DataView; `decode(chunk, { stream: true })` accepts incremental input;
       `decode()` flushes the stream. `encodeInto(text, bytes)` returns `{ read, written }`.
 - [x] `new Headers()` from records, synchronous iterables of pairs, and Headers, wrapping the host's `Headers`: names
       fold to lowercase, values are normalized and combined, and invalid names or values throw a `TypeError`.
@@ -732,6 +737,8 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
 `globals` (plain objects of them nest). Nothing is exposed unless a host provides it.
 
 - [x] Each host function is callable, run with `this` undefined, and constructible only when marked `constructible`.
+      Host functions may carry own properties (`properties` on `Host.fn` and `Host.durableFn`, or own enumerable
+      properties on plain host functions) so one global or returned handle can be both callable and expose members.
 - [x] `Host.namespace` is a lazy tree: `keys(path)` answers `Object.keys` and `for...in`, and `resolve(path)` gives
       the function a call reaches or a failure the call throws.
 - [x] A call's `type`: `sync` blocks the program until the function (or the Promise it returns) completes; `async`
@@ -741,7 +748,7 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       running across a suspend through `start`, `wait`, and `cancel`.
 - [x] Every value crossing in either direction is converted, never shared: plain objects and arrays are copied,
       `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`, `Map`, `Set`, and `Uint8Array` become fresh copies with
-      their contents converted (a program `ArrayBuffer` or `Uint8Array` reaches a host function as a `Uint8Array` copy
+      their contents converted (a program `ArrayBuffer`, `Uint8Array` or `DataView` reaches a host function as a `Uint8Array` copy
       of exactly the bytes it holds or views, a `Buffer` as a `Buffer`; a host `ArrayBuffer` comes in as a
       `Uint8Array`; other typed arrays cannot come out),
       errors cross as errors with their name, message, `cause`, and own enumerable data, and a `__proto__` key is
@@ -772,16 +779,20 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       non-enumerable property and `name` is inherited, as in JS, so `Object.keys(err)` is `[]` for a plain error. The
       result boundary still emits `{ name, message, ...own enumerable }`, so a field such as `code` crosses. `cause` is
       non-enumerable: a host Error carries it, and this JSON form does not. An uncaught error's diagnostic
-      carries a 1-based line and column in the submitted source.
+      carries a 1-based line and column in the submitted source, that of its stack's innermost frame.
 - [x] Every Error has an own non-enumerable string `stack` in V8's format: `name: message`, then
       `    at fn (<program>:line:col)` lines. As in V8, the frames are taken when the error is made and the header when
       `stack` is first read, so a subclass constructor that sets `this.name` shows in it; the value is then fixed until
       assigned. The header reads `name` and `message` as data: a program getter there is not run and reads as
       `undefined`, as in Bun (Node runs it). `stack` is a data property, as in Bun (Node's is an accessor).
       `new Error()` lists up to 10 program frames, innermost first (built-in frames are skipped, and top-level code is
-      a bare `at <program>:line:col`); a built-in or host function failure has at most one line at the expression that
-      raised it or the `await` that observed it. A host Error's own `stack` never crosses, so no host path appears.
-- [ ] `Error.captureStackTrace`, `Error.stackTraceLimit`, and `at async` frames across an `await`.
+      a bare `at <program>:line:col`), then, as V8's async stack traces, an `at async name (<program>:line:col)` line
+      for each async function (or the program) awaiting the one it ran in, at its `await`. A built-in's failure has
+      the stack of the expression that raised it. A host function's failure has the stack of the call, also when it
+      is awaited later; Node gives an error from its own async I/O no program frames at all. A host Error's own
+      `stack` never crosses, so no host path appears.
+- [ ] `Error.captureStackTrace`, `Error.stackTraceLimit`, and async frames through `then` handlers and combinators
+      (V8's `at async Promise.all (index 0)`).
 - [x] `instanceof` against any constructor with a `prototype`, including every built-in and `Function`.
 - [x] Derived error constructors extend `Error` itself: `Object.getPrototypeOf(TypeError) === Error`, so
       `TypeError.isError` is inherited, and `TypeError.prototype` inherits from `Error.prototype`.
@@ -803,6 +814,14 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
 - [x] One failure is one error object: every `catch`, rejection handler, and `allSettled` reason for the same
       failure sees the identical value, so `a === b` holds after awaiting the same rejected promise twice.
 - [x] Rethrowing an interpreter failure keeps its diagnostic: `catch (e) { throw e }` still reports the original
-      kind and source location. Uncaught errors report as `name: message` whoever raised them, as
-      `Error.prototype.toString` would (`TypeError: Cannot read properties of null (reading 'foo').`,
-      `TypeError: bad input`); other thrown values report as `Uncaught: <value>`.
+      kind and source location.
+- [x] A failed run's diagnostic message is what Node prints for an uncaught error, without its source excerpt:
+      `name: message` and the stack, whoever raised it, as `err.stack` gives it (`Error: x`, then
+      `    at f (<program>:3:3)` lines). A program Error reports its `stack`, so a rethrown one names where it was
+      made, as in V8; a `stack` the program replaced is reported as it is, with the throw's line added when it names
+      no frame. A syntax error has one `at <program>:line:col` line, as in QuickJS. Another thrown value reports as
+      `Uncaught <value>` and the stack of the `throw`, as a browser console does; Node prints only the value, with no
+      location. A host function's failure, `Host.fail` included, reports as an `Error` with the stack of the call and
+      keeps its `kind`; where Node would show no program frame or the host's own, the call says where the program
+      failed. Unhandled rejection warnings read the same after their `Unhandled rejection from an un-awaited
+      promise: ` prefix. `location` is the stack's innermost frame.

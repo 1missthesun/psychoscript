@@ -2,7 +2,6 @@ import { constructor, methods, receiver } from "../runtime/native.js"
 import { type AstNode, invalidData, ToStringTagSymbol, typeError, wellKnownSymbols } from "../runtime/model.js"
 import {
   changed,
-  entries,
   enumerableKeys,
   getOwn,
   hasOwn,
@@ -307,7 +306,7 @@ export const objectGlobal = <R>(ctx: Interpreter<R>) => {
           return new Invoke(ctx.prelude.fn("objectEntries"), undefined, [source, true], undefined)
         return new Arr(
           builtins.Array,
-          entries(source).map((entry) => entry[1]),
+          keys(source).map((key) => getOwn(source, key)),
         )
       },
     ],
@@ -320,7 +319,7 @@ export const objectGlobal = <R>(ctx: Interpreter<R>) => {
           return new Invoke(ctx.prelude.fn("objectEntries"), undefined, [source, false], undefined)
         return new Arr(
           builtins.Array,
-          entries(source).map((entry) => new Arr(builtins.Array, entry)),
+          keys(source).map((key) => new Arr(builtins.Array, [key, getOwn(source, key)])),
         )
       },
     ],

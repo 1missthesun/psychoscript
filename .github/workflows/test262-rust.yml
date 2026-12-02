@@ -1,0 +1,43 @@
+name: test262-rust
+
+# test262 for rust/, on demand: fails on a failure not in rust/test262/rust-skipped.txt, or on a listed reference gap
+# that the reference now passes. It restores the cache check-rust saves on dev.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test262:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: rust
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      # The runner syncs test262 with the reference's script and checks the reference gaps against it.
+      - run: bun install --frozen-lockfile
+        working-directory: .
+      # rustup reads rust/rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: rust -> target
+          shared-key: rust
+          save-if: false
+      - run: bash test262/run.sh

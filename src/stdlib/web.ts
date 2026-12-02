@@ -12,6 +12,7 @@ import {
   Arr,
   ArrayBufferObj,
   Bytes,
+  DataViewObj,
   DateObj,
   ErrorObj,
   HostNamespace,
@@ -86,6 +87,16 @@ export const structuredCloneGlobal = <R>(ctx: Interpreter<R>) =>
         const copy = new Uint8Array(memory(value.memory), bytes.byteOffset, bytes.length)
         const buffer = value.buffer === undefined ? undefined : (clone(value.buffer) as ArrayBufferObj)
         return remember(new Bytes(builtins.Uint8Array, copy, buffer))
+      }
+      if (value instanceof DataViewObj) {
+        const buffer = clone(value.buffer) as ArrayBufferObj
+        return remember(
+          new DataViewObj(
+            builtins.DataView,
+            new DataView(buffer.data, value.view.byteOffset, value.view.byteLength),
+            buffer,
+          ),
+        )
       }
       if (value instanceof ErrorObj) {
         const name = get(value, "name")

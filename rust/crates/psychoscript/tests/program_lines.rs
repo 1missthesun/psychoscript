@@ -65,14 +65,14 @@ fn an_error_raised_in_the_hosts_code_is_at_the_programs_call() {
         // The VM's own error, in a prelude function.
         (
             "pre.read(null)",
-            "TypeError: Cannot read properties of null (reading 'x'). (line 6, col 3)",
+            "TypeError: Cannot read properties of null (reading 'x').\n    at main (<program>:6:3)",
         ),
         // A throw in the prelude.
-        ("pre.fail()", "TypeError: bad (line 6, col 3)"),
+        ("pre.fail()", "TypeError: bad\n    at main (<program>:6:3)"),
         // A located error from a synchronous host function the prelude calls.
-        ("pre.call()", "Error: denied (line 6, col 3)"),
+        ("pre.call()", "Error: denied\n    at main (<program>:6:3)"),
         // From an asynchronous one: where the call was made.
-        ("await pre.later()", "Error: denied (line 6, col 9)"),
+        ("await pre.later()", "Error: denied\n    at <program>:6:9"),
     ] {
         let e = error(&rt, &program(body));
         assert_eq!(
@@ -118,14 +118,33 @@ fn a_located_host_error_keeps_its_fields() {
 }
 
 #[test]
+fn a_stack_shows_only_the_programs_frames() {
+    let rt = runtime();
+    let v = rt
+        .execute(program("try { pre.read(null) } catch (e) { return e.stack }").as_str())
+        .result
+        .unwrap();
+    assert_eq!(
+        v.to_json(),
+        json!(
+            "TypeError: Cannot read properties of null (reading 'x').\n    at main (<program>:6:9)"
+        )
+    );
+}
+
+#[test]
 fn without_program_lines_the_hosts_code_is_located_as_before() {
     let rt = Runtime::make();
-    // The VM's error where it is raised, in the prelude; a throw of the program's own error, at no line.
+    // The VM's error where it is raised, in the prelude; a throw of the program's own error, as its stack says.
     let e = error(&rt, &program("pre.read(null)"));
     assert_eq!(e.location, Some((1, 28)), "{}", e.message_lossy());
     let e = error(&rt, &program("pre.fail()"));
     assert_eq!(
         (e.message_lossy(), e.location),
-        ("TypeError: bad".into(), None)
+        (
+            "TypeError: bad\n    at fail (<program>:1:53)\n    at main (<program>:6:3)\n    at async <program>:8:8"
+                .into(),
+            Some((1, 53))
+        )
     );
 }

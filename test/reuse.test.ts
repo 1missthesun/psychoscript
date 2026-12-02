@@ -361,9 +361,9 @@ describe("the same text compiles once", () => {
     const first = compileProgram(text(0))
     expect(compileProgram(text(0))).toEqual(first)
     if (!first.ok) throw new Error("expected a program")
-    expect((compileProgram(text(0)) as typeof first).compiled).toBe(first.compiled)
+    expect((compileProgram(text(0)) as typeof first).value).toBe(first.value)
     for (let n = 1; n <= 64; n++) compileProgram(text(n))
-    expect((compileProgram(text(0)) as typeof first).compiled).not.toBe(first.compiled)
+    expect((compileProgram(text(0)) as typeof first).value).not.toBe(first.value)
     expect(compileProgram("return (")).toMatchObject({ ok: false })
   })
 
@@ -372,7 +372,7 @@ describe("the same text compiles once", () => {
     const compile = (text: string) => {
       const compiled = compileProgram(text)
       if (!compiled.ok) throw new Error("expected a program")
-      sources.push(new WeakRef(compiled.compiled.source))
+      sources.push(new WeakRef(compiled.value.source))
     }
     for (let n = 0; n < 64; n++) compile(`return ${n} // one cache`)
     compile(`return 1 // ${"x".repeat(100_001)}`)
@@ -390,8 +390,8 @@ describe("the same text compiles once", () => {
     const text = `const f = () => f; f${"()".repeat(45_000)}; return 1`
     const first = compileProgram(text)
     if (!first.ok) throw new Error("expected a program")
-    expect(first.compiled.codes).toBeInstanceOf(RangeError)
+    expect(first.value.codes).toBeInstanceOf(RangeError)
     const again = compileProgram(text)
-    expect(again.ok && again.compiled).not.toBe(first.compiled)
+    expect(again.ok && again.value).not.toBe(first.value)
   })
 })

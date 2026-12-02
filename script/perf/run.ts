@@ -186,6 +186,8 @@ for (const engine of engines) {
               add(`${e}|${variant}|${t}|ms`, side.name, rep.median)
               add(`${e}|${variant}|${t}|dfg`, side.name, rep.dfg)
               add(`${e}|${variant}|${t}|retries`, side.name, rep.retries)
+              add(`${e}|${variant}|${t}|snapshot bytes`, side.name, rep.bytes)
+              add(`${e}|${variant}|${t}|snapshot records`, side.name, rep.records)
               checkResult(t, side.name, rep.result)
             }
           })

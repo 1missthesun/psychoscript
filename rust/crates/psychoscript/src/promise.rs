@@ -150,11 +150,14 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
 impl Vm {
     pub fn new_promise(&mut self) -> Id {
         let proto = self.realm.promise_proto;
+        let site = self.call_offset();
         self.alloc(Obj::new(
             Some(proto),
             Kind::Promise(Box::new(PromiseData {
                 state: PromiseState::Pending,
                 reactions: Vec::new(),
+                site,
+                thrown: None,
             })),
         ))
     }
@@ -182,13 +185,22 @@ impl Vm {
             Err(e) => PromiseState::Rejected(*e),
         };
         let reactions = std::mem::take(&mut d.reactions);
+        let site = d.site;
+        let thrown = match &outcome {
+            Ok(_) => None,
+            Err(e) => Some(Box::new(self.rejected_at(p, e, site))),
+        };
+        if let Kind::Promise(d) = &mut self.heap[p as usize].kind {
+            d.thrown = thrown.clone();
+        }
         if let Err(e) = outcome
             && reactions.is_empty()
         {
             crate::host::unhandled(self, p, e);
         }
         for r in reactions {
-            self.jobs.push_back(Job::Reaction(r, outcome));
+            self.jobs
+                .push_back(Job::Reaction(r, outcome, thrown.clone()));
         }
     }
 
@@ -212,10 +224,12 @@ impl Vm {
             PromiseState::Fulfilled(v) => Ok(*v),
             PromiseState::Rejected(e) => Err(*e),
         };
+        let thrown = d.thrown.clone();
         if outcome.is_err() {
             crate::host::handled(self, p);
         }
-        self.jobs.push_back(Job::Reaction(reaction, outcome));
+        self.jobs
+            .push_back(Job::Reaction(reaction, outcome, thrown));
     }
 
     /// A promise's resolve function: adopts thenables through a job, fulfills with anything else.
@@ -362,7 +376,13 @@ impl Vm {
                 )?;
                 self.run_job_frame()
             }
-            Job::Reaction(reaction, outcome) => self.run_reaction(reaction, outcome),
+            Job::Reaction(reaction, outcome, thrown) => {
+                // A rejection goes on as thrown where it was first thrown.
+                if let (Err(e), Some(t)) = (&outcome, thrown) {
+                    self.thrown = Some(Box::new((*e, *t)));
+                }
+                self.run_reaction(reaction, outcome)
+            }
         }
     }
 
@@ -586,6 +606,8 @@ fn resolver_resolve(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Re
 
 fn resolver_reject(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Result<Value, Value> {
     if let Some(p) = vm.take_resolver(callee) {
+        // A new throw, where the promise was made.
+        vm.thrown = None;
         vm.reject(p, args.first().cloned().unwrap_or_default());
     }
     Ok(Value::Undef)

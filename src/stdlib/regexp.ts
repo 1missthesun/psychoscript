@@ -52,10 +52,8 @@ const compilePattern = (source: string, method: string, extraFlags: string): Reg
 }
 
 export const matchToValue = (builtins: Builtins, match: RegExpMatchArray): Arr => {
-  const result = new Arr(
-    builtins.Array,
-    Array.from(match, (group) => group),
-  )
+  // Copy the indexed captures without the host result's extra own properties (index, input, groups, indices).
+  const result = new Arr(builtins.Array, match.slice())
   if (match.index !== undefined) define(result, "index", match.index)
   if (match.input !== undefined) define(result, "input", match.input)
   // Like JS, `groups` is always present: undefined without named groups, otherwise a null-prototype object.
@@ -138,8 +136,8 @@ export const regexpGlobal = <R>(ctx: Interpreter<R>) => {
     (thisValue, args) => {
       const value = self(thisValue, name)
       const input = coerceToString(args[0])
+      if (name === "test") return value.use((regex) => regex.test(input))
       const matched = value.use((regex) => regex.exec(input))
-      if (name === "test") return matched !== null
       return matched === null ? null : matchToValue(builtins, matched)
     },
   ]

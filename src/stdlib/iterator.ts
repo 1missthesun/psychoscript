@@ -15,8 +15,8 @@ export const iteratorGlobals = <R>(ctx: Interpreter<R>) => {
       (thisValue) => {
         const cursor = receiver(IteratorObj, thisValue, "Iterator.prototype.next").cursor
         if (!(cursor instanceof Position)) throw typeError("Iterator.prototype.next called on an internal iterator.")
-        const step = cursor.step()
-        return iteratorResult(builtins.Object, step.value, step.done)
+        const value = cursor.next()
+        return iteratorResult(builtins.Object, value, cursor.done)
       },
     ],
   ])

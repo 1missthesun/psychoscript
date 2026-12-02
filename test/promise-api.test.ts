@@ -21,7 +21,10 @@ describe("Promise API", () => {
     })
     expect(await execute(runtime, "return [double(21), await later(1)]")).toMatchObject({ ok: true, value: [42, 2] })
     expect(await execute(runtime, "try { boom() } catch (e) { return e.message }")).toMatchObject({ value: "boom" })
-    expect(await execute(runtime, "await refuse()")).toMatchObject({ ok: false, error: { kind: "Refused", message: "no" } })
+    expect(await execute(runtime, "await refuse()")).toMatchObject({
+      ok: false,
+      error: { kind: "Refused", message: "Error: no\n    at <program>:1:7", location: { line: 1, column: 7 } },
+    })
   })
 
   test("an idempotent async call is suspended to bytes and resumed in a fresh runtime", async () => {

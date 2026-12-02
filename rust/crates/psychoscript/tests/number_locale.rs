@@ -3,6 +3,8 @@
 //! valid (an invalid value fails as the reference fails, which `conformance/number-locale.json` pins). The options
 //! that only shape those styles are accepted with the decimal style, as the reference ignores them there.
 
+#![cfg(feature = "locale")]
+
 use psychoscript::{Json, Runtime};
 use serde_json::json;
 
@@ -119,5 +121,5 @@ return price.toLocaleString("en-US", { style: "currency", currency: "USD" })"#);
         message.starts_with("RangeError: Number.prototype.toLocaleString: style \"currency\""),
         "{message}"
     );
-    assert!(message.ends_with("(line 2, col 8)"), "{message}");
+    assert!(message.ends_with("\n    at <program>:2:8"), "{message}");
 }

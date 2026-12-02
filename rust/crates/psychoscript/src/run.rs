@@ -94,7 +94,7 @@ pub fn compile_program(code: &str) -> Result<Compiled, Diagnostic> {
 
 fn compile_diagnostic(code: &str, e: CompileError) -> Diagnostic {
     let location = e.offset.map(|o| line_col(code, o));
-    let message = format!("{}{}", e.message, suffix(location));
+    let message = format!("{}{}", e.message, frame_line(location));
     Diagnostic {
         kind: e.kind,
         message: message.into(),
@@ -110,7 +110,9 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 
 /// Compiles on the caller's thread when the program's syntax is shallow enough to compile within the run's stack
 /// budget, whatever its length; a deeper one compiles on a thread with the stack its nesting needs. Running needs no
-/// more native stack for deep syntax, so only compiling moves.
+/// more native stack for deep syntax, so only compiling moves. On `wasm32`, where spawning a helper thread is
+/// unsupported, programs exceeding `RUN_STACK_BUDGET` return an error instead of attempting to spawn or overflowing
+/// the wasm stack.
 pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError> {
     // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
     let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
@@ -121,20 +123,32 @@ pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError>
     if need <= RUN_STACK_BUDGET {
         return compiler::compile(code, atoms);
     }
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(need.saturating_add(THREAD_STACK_BASE))
-            .spawn_scoped(s, || compiler::compile(code, atoms))
-            .map_err(|_| CompileError {
-                kind: DiagnosticKind::ExecutionFailure,
-                message:
-                    "The program is nested too deeply to compile: no thread with enough stack."
-                        .into(),
-                offset: None,
-            })?
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err(CompileError {
+            kind: DiagnosticKind::ExecutionFailure,
+            message: "The program is nested too deeply to compile: no thread with enough stack."
+                .into(),
+            offset: None,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(need.saturating_add(THREAD_STACK_BASE))
+                .spawn_scoped(s, || compiler::compile(code, atoms))
+                .map_err(|_| CompileError {
+                    kind: DiagnosticKind::ExecutionFailure,
+                    message:
+                        "The program is nested too deeply to compile: no thread with enough stack."
+                            .into(),
+                    offset: None,
+                })?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
 }
 
 /// The outcome of a run, or for an interrupted one, an `ExecutionFailure` that says so.
@@ -352,7 +366,12 @@ fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
     unhandled.sort_by_key(|(p, _)| *p);
     unhandled
         .into_iter()
-        .map(|(_, reason)| {
+        .map(|(p, reason)| {
+            // Where its reason was thrown, as the promise keeps it.
+            vm.thrown = match &vm.heap[p as usize].kind {
+                Kind::Promise(d) => d.thrown.as_ref().map(|t| Box::new((reason, (**t).clone()))),
+                _ => None,
+            };
             diagnose_with(
                 vm,
                 &reason,
@@ -413,48 +432,122 @@ fn diagnose_with(vm: &mut Vm, e: &Value, code: &str, prefix: &str) -> Diagnostic
 /// An uncaught value's kind, message as a run's text, location and suggestions.
 type Diagnosed = (DiagnosticKind, String, Option<(u32, u32)>, Vec<HostString>);
 
+/// The reference's `normalizeError`: the message is what Node prints for an uncaught error, `name: message` and the
+/// program's stack where it was thrown, or for a value that is not an Error, `Uncaught <value>` and the stack of the
+/// throw. The location is the stack's innermost frame.
 fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
+    // Where the run first saw it thrown, when it is the value the run last threw.
+    let thrown = match vm.thrown.as_deref() {
+        Some((v, t)) if crate::stack::same_value(v, e) => t.clone(),
+        _ => crate::object::Thrown::default(),
+    };
     if let Value::Obj(id) = e
         && let Kind::Error(failure) = &vm.heap[*id as usize].kind
     {
         let id = *id;
         if let Some(f) = failure.clone() {
             let location = f.offset.map(|o| line_col(code, o));
+            let trace = f.trace.clone().unwrap_or_else(|| frame_line(location));
             let message = match f.kind {
-                _ if f.host => f.message.clone(),
+                // A host's failure reads as an Error of its message, whatever its kind.
+                _ if f.host && f.message.is_empty() => format!("Error{trace}"),
+                _ if f.host => format!("Error: {}{trace}", f.message),
                 DiagnosticKind::ExecutionFailure
                 | DiagnosticKind::InvalidDataValue
                 | DiagnosticKind::UnsupportedSyntax => {
                     let (name, _) = convert::error_parts(vm, id);
-                    format!("{name}: {}{}", f.message, suffix(location))
+                    format!("{name}: {}{trace}", f.message)
                 }
                 _ => f.message.clone(),
             };
             let suggestions = vm.host.suggestions.get(&id).cloned().unwrap_or_default();
             return (f.kind, message, location, suggestions);
         }
-        let message = convert::error_to_string(vm, id);
-        return (DiagnosticKind::ExecutionFailure, message, None, Vec::new());
+        let sk = vm.names.stack;
+        // Read as display reads it: its header formatted if not yet, a program getter not run.
+        let pending = vm.heap[id as usize]
+            .props
+            .prop(sk)
+            .is_some_and(|p| p.flags & crate::object::PENDING_STACK != 0);
+        let stack = match pending {
+            true => vm.fix_stack(id, sk),
+            false => vm.peek(id, sk),
+        };
+        let text = match stack {
+            Value::Str(s) if !vm.text(s).is_empty() => vm.text(s).to_owned(),
+            _ => convert::error_to_string(vm, id),
+        };
+        // A `stack` the program replaced with text naming no frame still says where the error was thrown.
+        return match first_frame(&text) {
+            Some(location) => (DiagnosticKind::ExecutionFailure, text, location, Vec::new()),
+            None => {
+                let location = thrown.offset.map(|o| line_col(code, o));
+                let message = format!("{text}{}", frame_line(location));
+                (
+                    DiagnosticKind::ExecutionFailure,
+                    message,
+                    location,
+                    Vec::new(),
+                )
+            }
+        };
     }
     // As the reference does, a thrown value's internals never show through a failure.
     let text = if convert::holds_runtime_reference(vm, e) {
         "a non-data value".to_owned()
     } else {
-        convert::format_value(vm, e)
+        let text = convert::format_value(vm, e);
+        // Past the string limit the reference's failure is the RangeError its formatting threw.
+        if convert::text_too_long(&text) {
+            return (
+                DiagnosticKind::ExecutionFailure,
+                "RangeError: Invalid string length".to_owned(),
+                None,
+                Vec::new(),
+            );
+        }
+        text
     };
+    let location = thrown.offset.map(|o| line_col(code, o));
+    let trace = thrown.trace.unwrap_or_else(|| frame_line(location));
     (
         DiagnosticKind::ExecutionFailure,
-        format!("Uncaught: {text}"),
-        None,
+        format!("Uncaught {text}{trace}"),
+        location,
         Vec::new(),
     )
 }
 
-fn suffix(location: Option<(u32, u32)>) -> String {
+/// The `    at <program>:line:col` line a location stands for; none without one.
+fn frame_line(location: Option<(u32, u32)>) -> String {
     match location {
-        Some((line, col)) => format!(" (line {line}, col {col})"),
+        Some((line, col)) => format!("\n    at <program>:{line}:{col}"),
         None => String::new(),
     }
+}
+
+/// The first `stack` line of `text` naming a program place, `    at [name (]<program>:line:col[)]`: `Some` with its
+/// line and column when it names a real one, `Some(None)` when its numbers name none, `None` when there is no such
+/// line.
+fn first_frame(text: &str) -> Option<Option<(u32, u32)>> {
+    text.split(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .find_map(|line| {
+            let rest = line.strip_prefix("    at ")?;
+            let rest = rest.strip_suffix(')').unwrap_or(rest);
+            let at = rest.rfind("<program>:")?;
+            if at != 0 && !rest[..at].ends_with(" (") {
+                return None;
+            }
+            let (l, c) = rest[at + "<program>:".len()..].split_once(':')?;
+            let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+            if !digits(l) || !digits(c) {
+                return None;
+            }
+            Some(match (l.parse::<u32>(), c.parse::<u32>()) {
+                (Ok(l), Ok(c)) if l >= 1 && c >= 1 => Some((l, c)),
+                _ => None,
+            })
+        })
 }
 
 /// The byte offsets `[start, end)` of 1-based lines `first` to `last` (inclusive) of `code`.

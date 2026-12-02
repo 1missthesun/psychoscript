@@ -34,6 +34,7 @@ const builtins = [
   "URLSearchParams",
   "Headers",
   "ArrayBuffer",
+  "DataView",
   "Uint8Array",
   "Buffer",
   "TextEncoder",
@@ -121,6 +122,7 @@ export const createBuiltins = (): Builtins => {
     URLSearchParams: plain(),
     Headers: plain(),
     ArrayBuffer: plain(),
+    DataView: plain(),
     Uint8Array: uint8Array,
     /** Node's Buffer: a Uint8Array whose text conversions default to UTF-8. */
     Buffer: new Obj(uint8Array),

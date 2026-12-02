@@ -25,6 +25,7 @@ import {
   ArrayBufferObj,
   Bytes,
   changed,
+  DataViewObj,
   DateObj,
   ErrorObj,
   StackSlot,
@@ -49,6 +50,7 @@ import {
   Protector,
 } from "../runtime/objects.js"
 import { MAX_BIGINT_BITS } from "../runtime/limits.js"
+import { nodeId } from "../runtime/source.js"
 import { Convert, Interruption, Invoke, Prefetch } from "../runtime/signals.js"
 import { deleted, OrderedTable } from "../runtime/table.js"
 import { AsyncFromSyncIterator } from "../generators.js"
@@ -276,6 +278,19 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
   { name: "Bytes", ctor: Bytes, fields: ["bytes", "buffer"], obj: true, constants: { tag: "Uint8Array" } },
   { name: "BufferObj", ctor: BufferObj, fields: ["bytes", "buffer"], obj: true, constants: { tag: "Uint8Array" } },
   {
+    name: "DataViewObj",
+    ctor: DataViewObj,
+    fields: ["view", "buffer"],
+    obj: true,
+    constants: { tag: "DataView" },
+    reset: (value: { view: unknown; buffer: unknown }) => {
+      const buffer = value.buffer instanceof ArrayBufferObj ? value.buffer.data : undefined
+      if (!(value.view instanceof DataView) || value.view.buffer !== buffer) {
+        invalid("a DataView is not a view of its buffer.")
+      }
+    },
+  },
+  {
     name: "TextDecoderObj",
     ctor: TextDecoderObj,
     fields: ["decoder", "ignoreBOM", "queued", "seen"],
@@ -342,8 +357,13 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     },
   },
   { name: "Resolving", ctor: Resolving, fields: ["done", "scheduler", "promise", "site"] },
-  { name: "Throw", ctor: Throw, fields: ["value"] },
-  { name: "PendingThrow", ctor: PendingThrow, fields: ["type", "message", "kind", "suggestions", "node", "value"] },
+  { name: "Throw", ctor: Throw, fields: ["value", "node", "trace"], reset: checkLocated },
+  {
+    name: "PendingThrow",
+    ctor: PendingThrow,
+    fields: ["type", "message", "kind", "suggestions", "node", "trace", "value"],
+    reset: checkLocated,
+  },
   { name: "Convert", ctor: Convert, fields: ["hints", "values", "ordinal", "coerce"] },
   { name: "Prefetch", ctor: Prefetch, fields: ["reads"] },
   { name: "Invoke", ctor: Invoke, fields: ["callable", "thisValue", "args", "site"] },
@@ -566,6 +586,9 @@ class Encoder {
     if (object instanceof Uint8Array) {
       return { t: "Uint8Array", b: this.ref(object.buffer), o: object.byteOffset, l: object.length }
     }
+    if (object instanceof DataView) {
+      return { t: "DataView", b: this.ref(object.buffer), o: object.byteOffset, l: object.byteLength }
+    }
     if (object instanceof ArrayBuffer) return { t: "ArrayBuffer", d: base64(new Uint8Array(object)) }
     if (object instanceof TextDecoder) return { t: "TextDecoder", f: object.fatal, i: object.ignoreBOM }
     const what = typeof object === "function" ? "a host function" : `a host ${object.constructor?.name ?? "object"}`
@@ -701,6 +724,21 @@ const count = (value: unknown, what: string): number =>
 
 const forbidden = new Set(["__proto__", "constructor", "prototype"])
 
+// What `Vm.stackTrace` writes: at most 10 `    at` lines naming program locations, each name at most 200 characters.
+const TRACE =
+  /^(?:\n {4}at (?:async )?(?:[^\r\n\u2028\u2029]{1,200} \(<program>:[1-9]\d{0,8}:[1-9]\d{0,8}\)|<program>:[1-9]\d{0,8}:[1-9]\d{0,8})){1,10}$/
+
+const isTrace = (value: unknown): value is string =>
+  typeof value === "string" && value.length <= 4_000 && TRACE.test(value)
+
+// A failure's location and stack reach its diagnostic's message, so they must be what the run would have made.
+function checkLocated(failure: { readonly node?: unknown; readonly trace?: unknown }): void {
+  if (failure.node !== undefined && nodeId(failure.node as AstNode) === undefined)
+    invalid("a failure is located at something that is not a program node.")
+  if (failure.trace !== undefined && failure.trace !== "" && !isTrace(failure.trace))
+    invalid("a failure's stack is not stack lines.")
+}
+
 class Decoder {
   private readonly shells: Array<object | undefined>
   private readonly filled: Array<boolean>
@@ -796,13 +834,14 @@ class Decoder {
       }
       case "ArrayBuffer":
         return fromBase64(text(record.d, "bytes")).buffer
-      case "Uint8Array": {
+      case "Uint8Array":
+      case "DataView": {
         const buffer = this.value(record.b)
         if (!(buffer instanceof ArrayBuffer)) return invalid(`record ${id} names no buffer.`)
         const offset = count(record.o, "a byte offset")
         const length = count(record.l, "a byte length")
         if (offset + length > buffer.byteLength) return invalid(`record ${id} reaches past its buffer.`)
-        return new Uint8Array(buffer, offset, length)
+        return record.t === "DataView" ? new DataView(buffer, offset, length) : new Uint8Array(buffer, offset, length)
       }
       case "TextDecoder":
         return new TextDecoder("utf-8", { fatal: record.f === true, ignoreBOM: record.i === true })
@@ -864,6 +903,7 @@ class Decoder {
             configurable: true,
           })
         }
+        if (target instanceof HostFailure) this.resets.push(() => checkLocated(target))
         return
       }
       case "Map": {
@@ -914,6 +954,7 @@ class Decoder {
       case "Headers":
       case "ArrayBuffer":
       case "Uint8Array":
+      case "DataView":
       case "TextDecoder":
         return
     }
@@ -984,10 +1025,14 @@ class Decoder {
     if (typeof record.x !== "boolean") invalid("an object's extensibility is not a boolean.")
     const entries = list(record.o, "an object's properties")
     const props = new Map<string | symbol, Slot>()
+    let programAccessors = false
+    let rescanAccessors = false
     for (let at = 0; at < entries.length; at += 3) {
       const raw = entries[at]
       const key = typeof raw === "string" ? raw : this.value(raw)
       if (typeof key !== "string" && typeof key !== "symbol") invalid("a property key is not a string or symbol.")
+      // Encoders emit unique keys, but a forged record can overwrite a program accessor with another kind of slot.
+      if (programAccessors && props.has(key as string | symbol)) rescanAccessors = true
       const flags = count(entries[at + 2], "property flags")
       const enumerable = (flags & 2) !== 0
       const configurable = (flags & 4) !== 0
@@ -999,17 +1044,19 @@ class Decoder {
           if (fn !== undefined && !(fn instanceof Callable)) invalid(`the accessor ${String(key)} is not a function.`)
           return accessorHalf(fn as Callable | undefined)
         }
-        props.set(key as string | symbol, {
+        const slot = {
           get: half(halves[0]) as Getter | Callable | undefined,
           set: half(halves[1]) as Setter | Callable | undefined,
           enumerable,
           configurable,
-        })
+        }
+        props.set(key as string | symbol, slot)
+        if (isProgramAccessor(slot)) programAccessors = true
         continue
       }
       if ((flags & 16) !== 0) {
         const trace = entries[at + 1]
-        if (!(target instanceof ErrorObj) || typeof trace !== "string")
+        if (!(target instanceof ErrorObj) || (trace !== "" && !isTrace(trace)))
           return invalid(`the stack ${String(key)} is not an error's.`)
         const slot = new StackSlot(target, trace)
         slot.writable = (flags & 1) !== 0
@@ -1034,7 +1081,9 @@ class Decoder {
     }
     writable.intrinsic ??= 0
     writable.props = props
-    writable.hasProgramAccessors = [...props.values()].some(isProgramAccessor)
+    writable.hasProgramAccessors = rescanAccessors
+      ? [...props.values()].some(isProgramAccessor)
+      : programAccessors
     writable.extensible = record.x as boolean
     writable.proto = proto as Obj | null
   }

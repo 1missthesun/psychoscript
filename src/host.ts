@@ -3,6 +3,7 @@ import { DurableFn, Fn } from "./runtime/contract.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import type { AstNode, Diagnostic } from "./runtime/model.js"
 import { internalCode } from "./prelude/internal.js"
+import { locate, traceFailure } from "./runtime/errors.js"
 import { Arr, type PromiseObj, reads, type Value } from "./runtime/objects.js"
 import { promiseLike } from "./runtime/promises.js"
 import { type Completion, Prefetch } from "./runtime/signals.js"
@@ -240,7 +241,7 @@ export class HostCalls {
     const call = input.call
     const completion = input.completion
     const hosts = this.ctx.hosts!
-    if (!completion.ok) throw hosts.failure(completion.error, call.label)
+    if (!completion.ok) throw locate(hosts.failure(completion.error, call.label), call.site)
     if (hosts.isPending(completion.value)) return this.pending(call, completion.value, call.site)
     const value = hosts.fromHost(completion.value, call.label, call.owner)
     return call.policy === "sync-thenable" ? promiseLike(this.ctx, value) : value
@@ -283,7 +284,9 @@ export class HostCalls {
     const resolving = call.resolving!
     const hosts = this.ctx.hosts!
     if (!completion.ok) {
-      resolving.reject(hosts.failure(completion.error, call.label))
+      const failure = locate(hosts.failure(completion.error, call.label), call.site)
+      traceFailure(failure, (node) => this.ctx.vm.stackTrace(node, resolving.promise))
+      resolving.reject(failure)
       return true
     }
     let value: Value

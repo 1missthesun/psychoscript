@@ -211,7 +211,7 @@ describe("vm", () => {
 
   test("runaway recursion stops with the location of the call that overflowed", async () => {
     expect((await error(`const f = (n) => f(n + 1); return f(0)`)).message).toBe(
-      "RangeError: Maximum call stack size exceeded (line 1, col 18)",
+      "RangeError: Maximum call stack size exceeded" + "\n    at f (<program>:1:18)".repeat(10),
     )
   })
 

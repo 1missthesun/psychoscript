@@ -62,8 +62,9 @@ const numberNodes = (root: AstNode, source: Source): Array<AstNode> => {
     for (const key in node) {
       if (key === "loc") continue
       const child: unknown = (node as unknown as Record<string, unknown>)[key]
-      if (Array.isArray(child)) children.push(...child.filter(isNode))
-      else if (isNode(child)) children.push(child)
+      if (Array.isArray(child)) {
+        for (let index = 0; index < child.length; index++) if (isNode(child[index])) children.push(child[index])
+      } else if (isNode(child)) children.push(child)
     }
     for (let index = children.length - 1; index >= 0; index--) pending.push(children[index]!)
   }

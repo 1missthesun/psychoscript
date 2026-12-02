@@ -158,7 +158,7 @@ fn a_global_is_callable_awaitable_and_named() {
     );
     assert_eq!(
         failure(&rt, "new later()"),
-        "TypeError: new later(...) is not supported; call later(...) without new instead. (line 1, col 1)"
+        "TypeError: new later(...) is not supported; call later(...) without new instead.\n    at <program>:1:1"
     );
 }
 
@@ -179,7 +179,7 @@ fn a_function_inside_a_result_is_callable_and_crosses_the_same_way() {
             &rt,
             r#"const res = await fetch("https://a.test/"); res.handlers[0]([1].keys())"#
         ),
-        "TypeError: Argument 1 to fetch.handlers[0] contains an iterator, which cannot be passed to the host. (line 1, col 45)"
+        "TypeError: Argument 1 to fetch.handlers[0] contains an iterator, which cannot be passed to the host.\n    at <program>:1:45"
     );
     for rt in [rt, web(&held, Translate::default(), Limits::default())] {
         assert_eq!(
@@ -271,11 +271,11 @@ fn functions_are_left_out_and_promises_awaited_iterators_and_symbols_cannot_be_p
     );
     assert_eq!(
         failure(&rt, "keep([1].keys())"),
-        "TypeError: Argument 1 to keep contains an iterator, which cannot be passed to the host. (line 1, col 1)"
+        "TypeError: Argument 1 to keep contains an iterator, which cannot be passed to the host.\n    at <program>:1:1"
     );
     assert_eq!(
         failure(&rt, "keep(Symbol.iterator)"),
-        "TypeError: Argument 1 to keep contains a symbol, which cannot be passed to the host. (line 1, col 1)"
+        "TypeError: Argument 1 to keep contains a symbol, which cannot be passed to the host.\n    at <program>:1:1"
     );
 }
 
@@ -337,7 +337,7 @@ fn host_errors_become_program_errors() {
         ),
         // As in the reference, a host error and its cause have a `stack`, with no program frames.
         json!(["open failed", [], true, "ENOENT", -2, "x", { "retried": true }, ["code", "errno", "path", "detail"], true,
-            "Error: ENOENT: no such file or directory, open 'x'", "Error: open failed"])
+            "Error: ENOENT: no such file or directory, open 'x'", "Error: open failed\n    at <program>:1:7"])
     );
     assert_eq!(
         value(
@@ -359,7 +359,7 @@ fn host_errors_become_program_errors() {
     );
     assert_eq!(
         failure(&rt, "boom()"),
-        r#"Uncaught: {"status":404,"nested":{"a":1}}"#
+        "Uncaught {\"status\":404,\"nested\":{\"a\":1}}\n    at <program>:1:1"
     );
 }
 
@@ -554,7 +554,7 @@ fn a_module_that_is_not_provided_or_a_missing_export_fails_at_the_import() {
     let rt = files();
     assert_eq!(
         failure(&rt, r#"import yaml from "yaml""#),
-        r#"Error: Cannot import "yaml": packages can't be installed here. (line 1, col 8)"#
+        "Error: Cannot import \"yaml\": packages can't be installed here.\n    at <program>:1:8"
     );
     assert_eq!(
         value(
@@ -565,11 +565,11 @@ fn a_module_that_is_not_provided_or_a_missing_export_fails_at_the_import() {
     );
     assert_eq!(
         failure(&rt, r#"import { writeFile } from "fs""#),
-        r#"SyntaxError: "fs" has no export named "writeFile". (line 1, col 10)"#
+        "SyntaxError: \"fs\" has no export named \"writeFile\".\n    at <program>:1:10"
     );
     assert_eq!(
         failure(&Runtime::make(), r#"require("fs")"#),
-        r#"Error: Cannot import "fs": this runtime doesn't provide it. (line 1, col 1)"#
+        "Error: Cannot import \"fs\": this runtime doesn't provide it.\n    at <program>:1:1"
     );
 }
 

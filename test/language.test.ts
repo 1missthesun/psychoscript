@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Fiber } from "effect"
-import { Host, Runtime, toBytes } from "../src/effect/index.js"
+import { Host, parseProgram, Runtime, toBytes } from "../src/effect/index.js"
 
 // The language layer on its own: host functions, namespaces, failures, and per-run state, with nothing else.
 
@@ -140,11 +140,16 @@ describe("Host.namespace and Host.fail", () => {
   test("a missing function and a host failure keep their kind and suggestions", async () => {
     expect(await run(runtime, `return store.users.nope()`)).toMatchObject({
       ok: false,
-      error: { kind: "NotFound", message: "No store.users.nope", suggestions: ["Try store.users.get."] },
+      error: {
+        kind: "NotFound",
+        message: "Error: No store.users.nope\n    at <program>:1:8",
+        location: { line: 1, column: 8 },
+        suggestions: ["Try store.users.get."],
+      },
     })
     expect(await run(runtime, `refuse()`)).toMatchObject({
       ok: false,
-      error: { kind: "Refused", message: "Not today", suggestions: ["Ask again."] },
+      error: { kind: "Refused", message: "Error: Not today\n    at <program>:1:1", suggestions: ["Ask again."] },
     })
   })
 })
@@ -369,22 +374,25 @@ describe("runtime.compile", () => {
   const compiled = (code: string) => {
     const result = runtime.compile(code)
     if (!result.ok) throw new Error(`expected a compiled program, got ${result.error.message}`)
-    return result.compiled
+    return result.value
   }
 
   test("a compiled program runs as its source does, again and at once, with each run's bindings", async () => {
     const code = `let n = 0; for (const x of xs) n += twice(x); return [n, typeof seen]`
-    const program = compiled(code)
-    const runs = [[1], [2, 3], [4, 5, 6]].map((xs) => runtime.execute(program, { bindings: { xs } }))
+    const script = compiled(code)
+    const runs = [[1], [2, 3], [4, 5, 6]].map((xs) => runtime.execute(script, { bindings: { xs } }))
     const results = await Promise.all(runs.map((run) => Effect.runPromise(run)))
     expect(results.map((result) => (result.ok ? result.value : result.error))).toEqual([
       [2, "undefined"],
       [10, "undefined"],
       [30, "undefined"],
     ])
-    expect(await Effect.runPromise(runtime.execute(program, { bindings: { xs: [7] } }))).toEqual(
+    expect(await Effect.runPromise(runtime.execute(script, { bindings: { xs: [7] } }))).toEqual(
       await Effect.runPromise(runtime.execute(code, { bindings: { xs: [7] } })),
     )
+    const parsed = parseProgram(code)
+    if (!parsed.ok) throw new Error(parsed.error.message)
+    expect(script.ast).toEqual(parsed.program)
   })
 
   test("compiling gives the diagnostic a run would fail with first; unsupported syntax still fails where it runs", async () => {
@@ -411,7 +419,7 @@ describe("runtime.compile", () => {
     const code = `const a = 20; await wait(); return a + 22`
     const result = durable.compile(code)
     if (!result.ok) throw new Error(result.error.message)
-    const program = durable.program(result.compiled, { runId: "c" })
+    const program = durable.program(result.value, { runId: "c" })
     const fiber = Effect.runFork(program.run())
     await waiting.promise
     const suspended = await Effect.runPromise(program.suspend())

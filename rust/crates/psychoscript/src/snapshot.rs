@@ -210,10 +210,16 @@ pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
             HostValue::Function(f) => {
                 text.push_str(label);
                 text.push_str(if f.snapshot.is_some() { "+;" } else { ";" });
+                for (k, item) in f.properties.iter() {
+                    shape(item, &format!("{label}.{k}"), text);
+                }
             }
-            HostValue::Durable(_) => {
+            HostValue::Durable(f) => {
                 text.push_str(label);
                 text.push_str("~;");
+                for (k, item) in f.properties.iter() {
+                    shape(item, &format!("{label}.{k}"), text);
+                }
             }
             HostValue::Namespace(_) => {
                 text.push_str(label);
@@ -282,6 +288,45 @@ fn slot(s: &Slot) -> J {
 
 fn vals(items: &[Value]) -> J {
     J::Array(items.iter().map(val).collect())
+}
+
+/// Where a rejection's reason was thrown, as `[offset, trace]`.
+fn thrown(t: &Option<Box<crate::object::Thrown>>) -> J {
+    match t {
+        Some(t) => json!([t.offset, t.trace]),
+        None => J::Null,
+    }
+}
+
+fn thrown_from(j: Option<&J>) -> R<Option<Box<crate::object::Thrown>>> {
+    match j {
+        None | Some(J::Null) => Ok(None),
+        Some(j) => Ok(Some(Box::new(crate::object::Thrown {
+            offset: opt_u32(at(j, 0)?)?,
+            trace: trace_from(j.get(1))?,
+        }))),
+    }
+}
+
+/// A failure's stack lines, as the run writes them: at most 10 `    at` lines naming program places, each name at most
+/// 200 characters. They reach a diagnostic's message, so a saved state can't make them anything else.
+fn trace_from(j: Option<&J>) -> R<Option<String>> {
+    let text = match j {
+        None | Some(J::Null) => return Ok(None),
+        Some(j) => string(j)?,
+    };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let valid = text.len() <= 4_000
+        && lines.first() == Some(&"")
+        && lines.len() <= 11
+        && lines[1..].iter().all(|l| {
+            l.strip_prefix("    at ")
+                .is_some_and(|l| l.contains("<program>:") && l.chars().count() <= 240)
+        });
+    if !valid {
+        return Err(invalid("a failure's stack is not stack lines."));
+    }
+    Ok(Some(text))
 }
 
 fn outcome(o: &Result<Value, Value>) -> J {
@@ -619,8 +664,7 @@ impl Enc<'_> {
             Kind::Error(f) => match f {
                 None => json!(["e", J::Null]),
                 // A host's failure keeps that it is one: its kind may be named like the language's.
-                Some(f) if f.host => json!(["e", [f.kind.name(), f.message, f.offset, true]]),
-                Some(f) => json!(["e", [f.kind.name(), f.message, f.offset]]),
+                Some(f) => json!(["e", [f.kind.name(), f.message, f.offset, f.host, f.trace]]),
             },
             Kind::Promise(d) => {
                 let state = match &d.state {
@@ -629,7 +673,7 @@ impl Enc<'_> {
                     PromiseState::Rejected(e) => json!(["err", val(e)]),
                 };
                 let reactions: Vec<J> = d.reactions.iter().map(reaction).collect();
-                json!(["p", state, reactions])
+                json!(["p", state, reactions, d.site, thrown(&d.thrown)])
             }
             Kind::Map(m) => json!(["m", map(m)]),
             Kind::Set(m) => json!(["s", map(m)]),
@@ -805,7 +849,7 @@ impl Enc<'_> {
 
     fn job(&self, j: &Job) -> J {
         match j {
-            Job::Reaction(r, o) => json!(["r", reaction(r), outcome(o)]),
+            Job::Reaction(r, o, t) => json!(["r", reaction(r), outcome(o), thrown(t)]),
             Job::Thenable {
                 promise,
                 thenable,
@@ -980,7 +1024,12 @@ fn has_functions(v: &HostValue) -> bool {
 /// The functions of a host value, in the order the VM wraps them when it copies the value in.
 fn collect_functions(v: &HostValue, out: &mut Vec<HostFunction>) {
     match v {
-        HostValue::Function(f) => out.push(f.clone()),
+        HostValue::Function(f) => {
+            out.push(f.clone());
+            f.properties
+                .iter()
+                .for_each(|(_, i)| collect_functions(i, out));
+        }
         HostValue::Array(items) => items
             .iter()
             .flatten()
@@ -1884,6 +1933,7 @@ impl Dec<'_> {
                     offset: opt_u32(at(e, 2)?)?,
                     site: Default::default(),
                     host: e.get(3).is_some_and(|h| h == &J::Bool(true)),
+                    trace: trace_from(e.get(4))?,
                 })),
             }),
             "p" => {
@@ -1900,7 +1950,14 @@ impl Dec<'_> {
                     .iter()
                     .map(|r| self.reaction(r))
                     .collect::<R<_>>()?;
-                Kind::Promise(Box::new(PromiseData { state, reactions }))
+                let site = opt_u32(f(3)?)?;
+                let thrown = thrown_from(f(4).ok())?;
+                Kind::Promise(Box::new(PromiseData {
+                    state,
+                    reactions,
+                    site,
+                    thrown,
+                }))
             }
             "m" => Kind::Map(self.map(vm, f(1)?)?),
             "s" => Kind::Set(self.map(vm, f(1)?)?),
@@ -2091,7 +2148,11 @@ impl Dec<'_> {
 
     fn job(&self, j: &J) -> R<Job> {
         Ok(match at(j, 0)?.as_str() {
-            Some("r") => Job::Reaction(self.reaction(at(j, 1)?)?, self.outcome(at(j, 2)?)?),
+            Some("r") => Job::Reaction(
+                self.reaction(at(j, 1)?)?,
+                self.outcome(at(j, 2)?)?,
+                thrown_from(j.get(3))?,
+            ),
             Some("t") => Job::Thenable {
                 promise: self.id(at(j, 1)?)?,
                 thenable: self.val(at(j, 2)?)?,
@@ -2556,6 +2617,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
             owner: opt_string(at(c, 6)?)?,
             site: at(c, 7)?.as_u64().map(|s| s as u32),
             start,
+            raw: None,
         };
         vm.host.restarts.push(restart);
     }

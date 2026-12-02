@@ -258,6 +258,18 @@ describe("RegExp", () => {
     ).toEqual(["1", "22"])
   })
 
+  test("global test advances and resets lastIndex like exec", async () => {
+    expect(
+      await value(`
+        const pattern = /\\d+/g
+        const first = pattern.test("a1b22c")
+        const second = pattern.test("a1b22c")
+        const missed = pattern.test("a1b22c")
+        return [first, second, missed, pattern.lastIndex]
+      `),
+    ).toEqual([true, true, false, 0])
+  })
+
   test("lastIndex is writable and stores a number", async () => {
     expect(
       await value(`
@@ -1832,7 +1844,7 @@ describe("default sort", () => {
     const message = "without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age"
     expect(await run(`const people = [{ age: 2 }, { age: 1 }]\npeople.sort()`)).toMatchObject({
       ok: false,
-      error: { message: `TypeError: sort ${message} (line 2, col 1)`, location: { line: 2, column: 1 } },
+      error: { message: `TypeError: sort ${message}\n    at <program>:2:1`, location: { line: 2, column: 1 } },
     })
     for (const items of ["[1, new Map()]", "[() => 1, 2]", "[[1], { a: 1 }]", "class C {}; return [new C(), new C()]"]) {
       const code = items.startsWith("class") ? `${items}.toSorted()` : `return ${items}.toSorted()`

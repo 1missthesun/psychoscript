@@ -407,7 +407,7 @@ impl Vm {
                 if matches!(pa, Value::Big(_)) || matches!(pb, Value::Big(_)) {
                     return self.big_binary(code, &pa, &pb);
                 }
-                let (x, y) = (self.number_of(&pa)?, self.number_of(&pb)?);
+                let (x, y) = (self.operand_number(&pa)?, self.operand_number(&pb)?);
                 Value::Num(match code {
                     SUB => x - y,
                     MUL => x * y,

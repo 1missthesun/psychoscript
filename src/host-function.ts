@@ -33,6 +33,11 @@ export type Options =
        * function is treated like any other function in an argument (see `Runtime.Translate`).
        */
       readonly takesFunctions?: boolean
+      /**
+       * Own properties attached to the function in the program (methods, nested objects, constants), so one global or
+       * returned value can be both callable and carry members (`agent(prompt)` and `agent.start(options)`).
+       */
+      readonly properties?: Readonly<Record<string, unknown>> | undefined
     }
   | {
       readonly type: "async"
@@ -44,6 +49,7 @@ export type Options =
       readonly snapshot?: Snapshot | undefined
       readonly constructible?: boolean
       readonly takesFunctions?: boolean
+      readonly properties?: Readonly<Record<string, unknown>> | undefined
     }
 
 export { HostFailure as Failure }
@@ -57,6 +63,8 @@ export const fn = (f: (args: ReadonlyArray<any>, call: Call) => unknown, options
     options.snapshot,
     options.constructible === true,
     options.takesFunctions === true,
+    undefined,
+    options.properties,
   )
 
 /**
@@ -68,11 +76,13 @@ export const durableFn = <Data extends Json>(options: {
   readonly start: (args: ReadonlyArray<any>, call: Call) => Data | Promise<Data>
   readonly wait: (data: Data, call: DurableCall) => unknown
   readonly cancel: (data: Data, call: DurableCall) => void | Promise<void>
+  readonly properties?: Readonly<Record<string, unknown>> | undefined
 }): DurableFn =>
   new DurableFn(
     (args, call) => options.start(args, call),
     (data, call) => options.wait(data as Data, call),
     (data, call) => options.cancel(data as Data, call),
+    options.properties,
   )
 
 /**

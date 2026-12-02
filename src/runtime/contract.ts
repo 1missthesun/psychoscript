@@ -81,6 +81,8 @@ export class Fn<R = never> {
     readonly takesFunctions = false,
     /** The function the program sees the name and length of, when `run` wraps it. */
     readonly source?: Function,
+    /** Own properties attached to the function in the program (methods, nested objects, constants). */
+    readonly properties?: Readonly<Record<string, unknown>>,
   ) {}
 }
 
@@ -91,6 +93,8 @@ export class DurableFn<R = never> {
     readonly start: (args: ReadonlyArray<unknown>, call: Call) => unknown,
     readonly wait: (data: unknown, call: DurableCall) => unknown,
     readonly cancel: (data: unknown, call: DurableCall) => unknown,
+    /** Own properties attached to the function in the program (methods, nested objects, constants). */
+    readonly properties?: Readonly<Record<string, unknown>>,
   ) {}
 }
 

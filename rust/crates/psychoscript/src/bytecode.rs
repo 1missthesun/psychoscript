@@ -311,6 +311,9 @@ pub struct FuncProto {
     pub home: bool,
     /// Keeps arguments beyond `nparams` for rest parameters and `arguments`.
     pub needs_extra: bool,
+    /// A class's implicit constructor, which the program didn't write: its frame never shows in a stack, as in the
+    /// reference.
+    pub implicit: bool,
     /// How each call or `new` names its callee in errors (`o.f`, `f(...)`), by the instruction's index, ascending.
     /// A callee that cannot be named is not listed.
     pub callees: Vec<(u32, Box<str>)>,

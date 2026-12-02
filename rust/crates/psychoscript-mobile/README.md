@@ -453,9 +453,9 @@ ANDROID_NDK_HOME=… rust/crates/psychoscript-mobile/scripts/build-android.sh <o
 
 Both need the toolchain in `rust/rust-toolchain.toml` with the targets they name (`rustup target add …`), and
 `cargo install cargo-ndk` for Android. They write `<out>/REVISION` (the repository and commit) and copy this README.
-`FEATURES=--no-default-features` builds the language alone, without GPU canvases (no wgpu). The ICU data the language
-crate compiles in for `Intl`-style date formatting and collation (most of the ~5 MB of read-only data) can't be left
-out from this crate: that would need a feature in `psychoscript` itself.
+`FEATURES=--no-default-features` builds the language alone, without GPU canvases (no wgpu) or the ICU4X CLDR tables
+for `Intl`-style locale formatting and collation (~5 MB of read-only data); pass `--features gpu` or
+`--features locale` to re-enable either independently.
 
 **A host's own library.** A crate that links this one and adds UniFFI exports of its own (it calls
 `uniffi::setup_scaffolding!`, has a `cli` feature and the `uniffi-bindgen` and `uniffi-bindgen-swift` binaries, as

@@ -1717,13 +1717,43 @@ fn push_log(vm: &mut Vm, prefix: &str, message: &str) -> Res {
     Ok(Value::Undef)
 }
 
-fn format_args(vm: &mut Vm, args: &[Value]) -> String {
-    let parts: Vec<String> = args.iter().map(|a| convert::format_value(vm, a)).collect();
-    parts.join(" ")
+/// The values as `console.log` shows them, refused past the string limit: the parts of one message count toward it as
+/// they are made, as the reference's `limited`.
+fn format_args(vm: &mut Vm, args: &[Value]) -> Result<String, Value> {
+    let mut limit = Limited::default();
+    let mut parts = Vec::with_capacity(args.len());
+    for a in args {
+        parts.push(limit.format(vm, a)?);
+    }
+    Ok(parts.join(" "))
+}
+
+/// Texts made for one message, counted toward the string limit as they are made.
+#[derive(Default)]
+struct Limited(usize);
+
+impl Limited {
+    fn format(&mut self, vm: &mut Vm, v: &Value) -> Result<String, Value> {
+        let text = convert::format_value_bounded(vm, v)?;
+        self.add(vm, text.encode_utf16().count())?;
+        Ok(text)
+    }
+
+    fn add(&mut self, vm: &mut Vm, n: usize) -> Result<(), Value> {
+        self.0 = self.0.saturating_add(n);
+        check_length(vm, self.0)
+    }
+}
+
+fn check_length(vm: &mut Vm, n: usize) -> Result<(), Value> {
+    if n > crate::ops::MAX_STRING_LEN {
+        return Err(vm.range_error("Invalid string length"));
+    }
+    Ok(())
 }
 
 fn log_line(vm: &mut Vm, prefix: &str, args: &[Value]) -> Res {
-    let message = format_args(vm, args);
+    let message = format_args(vm, args)?;
     push_log(vm, prefix, &message)
 }
 
@@ -1748,7 +1778,7 @@ fn console_assert(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     } else {
         " "
     };
-    let message = format!("Assertion failed{separator}{}", format_args(vm, rest));
+    let message = format!("Assertion failed{separator}{}", format_args(vm, rest)?);
     push_log(vm, "[error] ", &message)
 }
 
@@ -1803,7 +1833,7 @@ fn console_trace(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     if args.is_empty() {
         return push_log(vm, "[error] ", "Trace");
     }
-    let message = format!("Trace: {}", format_args(vm, args));
+    let message = format!("Trace: {}", format_args(vm, args)?);
     push_log(vm, "[error] ", &message)
 }
 
@@ -1847,10 +1877,12 @@ fn console_time_log(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let Some(time) = console_elapsed(vm, &name, "timeLog")? else {
         return Ok(Value::Undef);
     };
+    let mut limit = Limited::default();
     let mut message = format!("{name}: {time}");
+    limit.add(vm, message.encode_utf16().count())?;
     for a in args.iter().skip(1) {
         message.push(' ');
-        message.push_str(&convert::format_value(vm, a));
+        message.push_str(&limit.format(vm, a)?);
     }
     push_log(vm, "", &message)
 }
@@ -1957,6 +1989,14 @@ fn record_keys(keys: Vec<String>) -> Vec<String> {
     ints.into_iter().map(|(_, k)| k).chain(rest).collect()
 }
 
+/// A table has a cell per row and column, each at least a tab: refused before that many are made.
+fn table_size(vm: &mut Vm, rows: usize, columns: &Option<Vec<String>>) -> Result<(), Value> {
+    match columns {
+        Some(c) => check_length(vm, rows.saturating_mul(c.len())),
+        None => Ok(()),
+    }
+}
+
 fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let data = arg(args, 0);
     if let Value::Undef = data {
@@ -1991,6 +2031,7 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         Value::Obj(id) => match &vm.heap[id as usize].kind {
             Kind::Array(items) => {
                 let items = items.clone();
+                table_size(vm, items.len(), &columns)?;
                 items
                     .iter()
                     .enumerate()
@@ -2006,6 +2047,7 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
                         Err(label) => (k, vm.str_val(label)),
                     })
                     .collect();
+                table_size(vm, entries.len(), &columns)?;
                 entries
                     .into_iter()
                     .map(|(k, item)| {
@@ -2015,7 +2057,10 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
                     .collect()
             }
         },
-        v => vec![("0".to_owned(), vec![("Value".to_owned(), v)])],
+        v => {
+            table_size(vm, 1, &columns)?;
+            vec![("0".to_owned(), vec![("Value".to_owned(), v)])]
+        }
     };
     // Each row's cells read like an object record: later duplicates win, indexes sort first.
     let rows: Vec<(String, Vec<(String, Value)>)> = rows
@@ -2046,6 +2091,8 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             keys
         }
     };
+    check_length(vm, rows.len().saturating_mul(keys.len()))?;
+    let mut limit = Limited::default();
     let mut lines = vec![
         std::iter::once("(index)".to_owned())
             .chain(keys.iter().cloned())
@@ -2058,8 +2105,9 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             let cell = match cells.iter().find(|(c, _)| c == k) {
                 None | Some((_, Value::Undef)) => String::new(),
                 Some((_, Value::Str(s))) => vm.text(*s).to_owned(),
-                Some((_, v)) => convert::format_value(vm, v),
+                Some((_, v)) => convert::format_value_bounded(vm, v)?,
             };
+            limit.add(vm, cell.encode_utf16().count())?;
             line.push(cell);
         }
         lines.push(line.join("\t"));

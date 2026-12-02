@@ -68,6 +68,34 @@ describe("one built-in cannot build an unbounded value", () => {
       "Too many pending promises",
     )
   }, 10_000)
+
+  // Thirty doublings make a text 2^30 times longer than the thirty arrays holding it, built in one native step.
+  describe("values that share parts", () => {
+    const shared = `let a = [1]; for (let i = 0; i < 30; i++) a = [a, a];`
+    const refused = async (code: string) =>
+      expect(await failure(`${shared} try { ${code} } catch (e) { throw Error(e.name + ": " + e.message) }`)).toContain(
+        "RangeError: Invalid string length",
+      )
+
+    test("an array's text", async () => {
+      await refused("encodeURIComponent(a)")
+      expect(await value(`return encodeURIComponent([[1, [2, 3]], null, undefined, [], [[]], "x"])`)).toBe(
+        "1%2C2%2C3%2C%2C%2C%2C%2Cx",
+      )
+    })
+
+    test("console.log and an uncaught value", async () => {
+      await refused("console.log(a)")
+      expect(await failure(`${shared} throw a`)).toContain("RangeError: Invalid string length")
+    }, 10_000)
+
+    test("console.table with a cell per row and column", async () => {
+      await refused(`const rows = []; for (let i = 0; i < 5000; i++) rows.push({ ["k" + i]: i }); console.table(rows)`)
+      await refused(
+        `const columns = Array.from({ length: 5000 }, (_, i) => "k" + i); console.table(Array(5000).fill({}), columns)`,
+      )
+    })
+  })
 })
 
 describe("the host stays in control", () => {
@@ -106,6 +134,18 @@ describe("the host stays in control", () => {
     [
       "reporting many unhandled rejections",
       `const a = Array(10_000).fill(0); for (let i = 0; i < 20_000; i++) Promise.reject(a); return 1`,
+    ],
+    [
+      "constructors that only construct",
+      `class B { constructor(n) { if (n) { new B(n - 1); new B(n - 1) } } }; new B(40)`,
+    ],
+    [
+      "constructors that only construct with spread",
+      `class B { constructor(n) { if (n) { new B(...[n - 1]); new B(...[n - 1]) } } }; new B(40)`,
+    ],
+    [
+      "derived constructors that only construct",
+      `class A { constructor(n) { if (n) { new C(n - 1); new C(n - 1) } } }; class C extends A { constructor(n) { super(n) } }; new C(40)`,
     ],
   ])("%s still times out", async (_, code) => {
     const result = await Effect.runPromise(Runtime.make({ limits: { timeoutMs: 100 } }).execute(code))
