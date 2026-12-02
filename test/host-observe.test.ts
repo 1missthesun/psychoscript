@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Context, Effect, Exit, Fiber } from "effect"
 import { Host, Runtime, toBytes } from "../src/effect/index.js"
 import { HostDefect, HostWork, Interrupted, type Settled } from "../src/runtime/contract.js"
+import { observerEntries } from "../src/runtime/driver.js"
 
 const run = <A, E>(effect: Effect.Effect<A, E, never>) => Effect.runPromise(effect)
 
@@ -19,7 +20,7 @@ describe("Host.observe for Fn", () => {
     expect(Host.observe(fn, {})).toBe(fn)
   })
 
-  test("the observed function requires its hooks' services, and only Fn is observed", () => {
+  test("the observed function requires its hooks' services, and every kind keeps its kind", () => {
     class Audit extends Context.Service<Audit, { readonly log: (event: string) => void }>()("Audit") {}
     const observed = Host.observe(Host.fn(() => 1), {
       before: () => Effect.map(Audit, (audit) => audit.log("before")),
@@ -31,18 +32,25 @@ describe("Host.observe for Fn", () => {
     void Effect.runPromise(Effect.provideService(effect, Audit, { log: () => {} }))
     const durable = Host.durableFn({ start: () => Effect.succeed("d"), wait: () => Effect.succeed(1), cancel: () => Effect.void })
     const namespace = Host.namespace({ keys: () => [], resolve: () => Host.missing("none") })
-    // @ts-expect-error only Host.Fn is observed for now
-    void (() => Host.observe(durable, {}))
-    // @ts-expect-error only Host.Fn is observed for now
-    void (() => Host.observe(namespace, {}))
-    for (const other of [durable, namespace]) {
-      expect(() => Host.observe(other as unknown as Host.Fn, {})).toThrow(TypeError)
-    }
+    const observedDurable: Host.DurableFn = Host.observe(durable, {})
+    const observedNamespace: Host.Namespace = Host.observe(namespace, {})
+    const observedPlain: Host.Fn = Host.observe(([n]: ReadonlyArray<number>) => n, {})
+    void observedDurable
+    void observedNamespace
+    void observedPlain
+    // A union argument is observed as the union of what each kind observes.
+    const either: Host.Fn | Host.DurableFn = Math.random() > 0.5 ? Host.fn(() => 1) : durable
+    const observedEither: Host.Observed<Host.Fn | Host.DurableFn, never> = Host.observe(either, {})
+    void observedEither
+    // With no hooks it is the value itself.
+    expect(Host.observe(durable, {})).toBe(durable)
+    expect(Host.observe(namespace, {})).toBe(namespace)
   })
 
   test("before runs before a sync call, which blocks through it, and after sees its value", async () => {
     const events: Array<string> = []
     const keys: Array<string> = []
+    const calls: Array<Host.ObservedCall> = []
     const double = Host.fn(([n]: ReadonlyArray<number>) => n * 2)
     const runtime = Runtime.make({
       globals: () => ({
@@ -50,11 +58,13 @@ describe("Host.observe for Fn", () => {
           before: (call) =>
             Effect.sync(() => {
               keys.push(call.key)
+              calls.push(call)
               events.push(`before ${call.args[0]} path:${call.path.length}`)
             }),
           after: (call, ended) =>
             Effect.sync(() => {
               keys.push(call.key)
+              calls.push(call)
               events.push(`after ${ended.status} ${result(ended)?.value}`)
             }),
         }),
@@ -64,6 +74,7 @@ describe("Host.observe for Fn", () => {
     expect(events).toEqual(["before 21 path:0", "after success 42"])
     expect(keys).toHaveLength(2)
     expect(keys[0]).toBe(keys[1])
+    expect(calls[1]).toBe(calls[0])
   })
 
   test("before and after surround an async call", async () => {
@@ -341,7 +352,10 @@ describe("Host.observe for Fn", () => {
     expect(observed.constructible).toBe(true)
     expect(observed.takesFunctions).toBe(false)
     expect(observed.source).toBe(given)
-    expect(observed.properties).toBe(call.properties)
+    // Its members are observed too, in the same order.
+    expect(Object.keys(observed.properties!)).toEqual(["start", "stop"])
+    expect(observed.properties!.start).toBeInstanceOf(Host.Fn)
+    expect(observed.properties!.start).not.toBe(call.properties!.start)
   })
 
   test("a hand-built Fn's HostWork whose stop throws interrupts the run, and after reports it once", async () => {
@@ -370,7 +384,12 @@ describe("Host.observe for Fn", () => {
 
   test("observing does not change the snapshot's host identity", async () => {
     const snapshot = { encode: (value: unknown) => value, decode: (data: unknown) => data }
-    const hold = Host.fn(() => new Promise(() => {}), { type: "async", idempotent: true, snapshot })
+    const hold = Host.fn(() => new Promise(() => {}), {
+      type: "async",
+      idempotent: true,
+      snapshot,
+      properties: { start: Host.fn(() => 1) },
+    })
     const suspendWith = async (fn: Host.Fn) => {
       const runtime = Runtime.make({ globals: () => ({ hold: fn }) })
       const program = runtime.program("return await hold()", { runId: "r" })
@@ -791,5 +810,607 @@ describe("Host.observe for Fn", () => {
     } finally {
       process.off("unhandledRejection", listener)
     }
+  })
+})
+
+
+describe("Host.observe for DurableFn", () => {
+  // Waits for an event to show up, so a test does not race the run.
+  const until = (check: () => boolean) =>
+    Effect.gen(function* () {
+      for (let at = 0; at < 250 && !check(); at++) yield* Effect.sleep(2)
+      return check()
+    })
+
+  const shown = (ended: Host.CallResult) =>
+    ended.status === "success" ? String(ended.value) : ended.status === "failure" ? (ended.error as Error).message : ""
+
+  test("before runs once before start, never on a resume, and after runs once when the resumed wait ends", async () => {
+    const events: Array<string> = []
+    const keys: Array<string> = []
+    let beforeCall: Host.ObservedCall | undefined
+    let afterCall: Host.ObservedCall | undefined
+    let release: (value: string) => void = () => {}
+    const make = () =>
+      Runtime.make({
+        globals: () => ({
+          job: Host.observe(
+            Host.durableFn<{ id: number }>({
+              start: ([n], call) =>
+                Effect.sync(() => {
+                  events.push(`start ${n} ${call.key}`)
+                  return { id: Number(n) }
+                }),
+              wait: (data, call) =>
+                Effect.sync(() => {
+                  events.push(`wait ${data.id} ${call.args[0]} ${call.key}`)
+                  return new Promise<string>((resolve) => (release = resolve))
+                }),
+              cancel: () => Effect.sync(() => void events.push("cancel")),
+            }),
+            {
+              before: (call) =>
+                Effect.sync(() => {
+                  keys.push(call.key)
+                  beforeCall = call
+                  events.push(`before ${call.args[0]} path:${call.path.length}`)
+                }),
+              after: (call, ended) =>
+                Effect.sync(() => {
+                  keys.push(call.key)
+                  afterCall = call
+                  events.push(`after ${ended.status} ${shown(ended)}`)
+                }),
+            },
+          ),
+        }),
+      })
+    const program = make().program("return await job(7)", { runId: "r" })
+    const fiber = Effect.runFork(program.run())
+    expect(await run(until(() => events.some((event) => event.startsWith("wait"))))).toBe(true)
+    const suspended = await run(program.suspend())
+    expect(await run(Fiber.join(fiber))).toBe(suspended)
+    expect(events.filter((event) => event.startsWith("before"))).toEqual(["before 7 path:0"])
+    expect(events).not.toContain("cancel")
+    expect(events.some((event) => event.startsWith("after"))).toBe(false)
+    if (!("state" in suspended)) throw new Error("expected a suspended run")
+    const resumed = Effect.runFork(make().resume(toBytes(suspended.state)).run())
+    expect(await run(until(() => events.filter((event) => event.startsWith("wait")).length === 2))).toBe(true)
+    release("done")
+    expect(await run(Fiber.join(resumed))).toMatchObject({ ok: true, value: "done" })
+    expect(events.filter((event) => event.startsWith("before"))).toEqual(["before 7 path:0"])
+    expect(events.filter((event) => event.startsWith("after"))).toEqual(["after success done"])
+    expect(new Set(keys).size).toBe(1)
+    expect(events[0]).toBe("before 7 path:0")
+    // No start ran in the resumed runtime, so after builds a fresh object: identity cannot hold across a resume.
+    expect(beforeCall).toBeDefined()
+    expect(afterCall).toBeDefined()
+    expect(afterCall).not.toBe(beforeCall)
+    expect(afterCall?.key).toBe(beforeCall?.key)
+    expect(afterCall?.args).toEqual(beforeCall?.args)
+  })
+
+  test("a failing before stops the call: no start, no data, no cancel, no after", async () => {
+    const events: Array<string> = []
+    const job = Host.durableFn({
+      start: () => Effect.sync(() => void events.push("start")).pipe(Effect.as("d")),
+      wait: () => Effect.sync(() => void events.push("wait")),
+      cancel: () => Effect.sync(() => void events.push("cancel")),
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, {
+          before: () => Effect.sync(() => void events.push("before")).pipe(Effect.andThen(Effect.fail(new Error("denied")))),
+          after: () => Effect.sync(() => void events.push("after")),
+        }),
+      }),
+    })
+    expect(await run(runtime.execute("try { await job() } catch (e) { return e.message }"))).toMatchObject({
+      ok: true,
+      value: "denied",
+    })
+    expect(events).toEqual(["before"])
+  })
+
+  test("a failing start reports after(failure), and wait and cancel never run", async () => {
+    const events: Array<string> = []
+    const job = Host.durableFn({
+      start: () => Effect.sync(() => void events.push("start")).pipe(Effect.andThen(Effect.fail(new Error("start nope")))),
+      wait: () => Effect.sync(() => void events.push("wait")),
+      cancel: () => Effect.sync(() => void events.push("cancel")),
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, {
+          before: () => Effect.sync(() => void events.push("before")),
+          after: (_, ended) => Effect.sync(() => void events.push(`after ${ended.status} ${shown(ended)}`)),
+        }),
+      }),
+    })
+    expect(await run(runtime.execute("try { await job() } catch (e) { return e.message }"))).toMatchObject({
+      ok: true,
+      value: "start nope",
+    })
+    expect(events).toEqual(["before", "start", "after failure start nope"])
+  })
+
+  test("after sees a wait's success and failure", async () => {
+    const events: Array<string> = []
+    const done = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.succeed("fine"),
+      cancel: () => Effect.void,
+    })
+    const bad = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.fail(new Error("wait nope")),
+      cancel: () => Effect.void,
+    })
+    const hooks = {
+      after: (_: Host.ObservedCall, ended: Host.CallResult) =>
+        Effect.sync(() => void events.push(`after ${ended.status} ${shown(ended)}`)),
+    }
+    const runtime = Runtime.make({
+      globals: () => ({ done: Host.observe(done, hooks), bad: Host.observe(bad, hooks) }),
+    })
+    expect(await run(runtime.execute("return await done()"))).toMatchObject({ ok: true, value: "fine" })
+    expect(await run(runtime.execute("try { await bad() } catch (e) { return e.message }"))).toMatchObject({
+      ok: true,
+      value: "wait nope",
+    })
+    expect(events).toEqual(["after success fine", "after failure wait nope"])
+  })
+
+  test("a durable call's before and after get the same call object", async () => {
+    let before: Host.ObservedCall | undefined
+    let after: Host.ObservedCall | undefined
+    let status: string | undefined
+    const hooks: Host.ObserveHooks = {
+      before: (call) => Effect.sync(() => void (before = call)),
+      after: (call, ended) =>
+        Effect.sync(() => {
+          after = call
+          status = ended.status
+        }),
+    }
+    const done = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.succeed("fine"),
+      cancel: () => Effect.void,
+    })
+    const bad = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.fail(new Error("wait nope")),
+      cancel: () => Effect.void,
+    })
+    const runtime = Runtime.make({
+      globals: () => ({ done: Host.observe(done, hooks), bad: Host.observe(bad, hooks) }),
+    })
+    expect(await run(runtime.execute("return await done()"))).toMatchObject({ ok: true, value: "fine" })
+    expect(status).toBe("success")
+    expect(after).toBe(before)
+    before = after = undefined
+    expect(await run(runtime.execute("try { await bad() } catch (e) { return e.message }"))).toMatchObject({
+      ok: true,
+      value: "wait nope",
+    })
+    expect(status).toBe("failure")
+    expect(after).toBe(before)
+  })
+
+  test("a durable call aborted in wait gives after the start's call object", async () => {
+    let before: Host.ObservedCall | undefined
+    let after: Host.ObservedCall | undefined
+    let status: string | undefined
+    const waiting = Promise.withResolvers<void>()
+    const job = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.andThen(Effect.sync(() => waiting.resolve()), Effect.never),
+      cancel: () => Effect.void,
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, {
+          before: (call) => Effect.sync(() => void (before = call)),
+          after: (call, ended) =>
+            Effect.sync(() => {
+              after = call
+              status = ended.status
+            }),
+        }),
+      }),
+    })
+    await run(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(runtime.execute("return await job()"))
+        yield* Effect.promise(() => waiting.promise)
+        yield* Fiber.interrupt(fiber)
+      }),
+    )
+    expect(status).toBe("interrupted")
+    expect(after).toBe(before)
+  })
+
+  test("a suspend that stops a pending start fires no after and no cancel", async () => {
+    const events: Array<string> = []
+    const started = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<string>()
+    const job = Host.durableFn({
+      start: () => Effect.promise(() => gate.promise),
+      wait: () => Effect.succeed("done"),
+      cancel: () => Effect.sync(() => void events.push("cancel")),
+    })
+    const observed = Host.observe(job, {
+      before: () =>
+        Effect.sync(() => {
+          events.push("before")
+          started.resolve()
+        }),
+      after: (_, ended) => Effect.sync(() => void events.push(`after ${ended.status}`)),
+    })
+    let suspending = false
+    const call: Host.Call = {
+      key: "test:0",
+      suspending: () => suspending,
+      signal: new AbortController().signal,
+      context: undefined,
+    }
+    const work = observed.start([], call) as HostWork
+    const stopper: { stop?: () => void } = {}
+    const settled = new Promise<Settled>((resolve) => {
+      stopper.stop = work.start(undefined, resolve) ?? undefined
+    })
+    await started.promise
+    // A suspend detaches a start still pending: the driver stops it while suspending() is true.
+    suspending = true
+    stopper.stop?.()
+    const final = await settled
+    expect(final.ok).toBe(false)
+    if (!final.ok) expect(final.error).toBeInstanceOf(Interrupted)
+    expect(events).toEqual(["before"])
+  })
+
+  test("a durable call without after records nothing as reported", async () => {
+    let reported = false
+    let records = 0
+    const call: Host.DurableCall = {
+      key: "test:0",
+      args: [],
+      suspending: () => false,
+      signal: new AbortController().signal,
+      context: undefined,
+      reported: {
+        get: () => reported,
+        set: () => {
+          reported = true
+          records++
+        },
+      },
+    }
+    const job = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.succeed(1),
+      cancel: () => Effect.void,
+    })
+    const observed = Host.observe(job, { before: () => Effect.void })
+    for (const work of [
+      observed.start([], call) as HostWork,
+      observed.wait("d", call) as HostWork,
+      observed.cancel("d", call) as HostWork,
+    ]) {
+      await new Promise<void>((resolve) => void work.start(undefined, () => resolve()))
+    }
+    expect(records).toBe(0)
+  })
+
+  test("an interruption while before is pending runs no start, after or cancel", async () => {
+    const events: Array<string> = []
+    const started = Promise.withResolvers<void>()
+    const job = Host.durableFn({
+      start: () =>
+        Effect.sync(() => {
+          events.push("start")
+          return "d"
+        }),
+      wait: () =>
+        Effect.sync(() => {
+          events.push("wait")
+          return "done"
+        }),
+      cancel: () => Effect.sync(() => void events.push("cancel")),
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, {
+          before: () =>
+            Effect.andThen(
+              Effect.sync(() => {
+                events.push("before")
+                started.resolve()
+              }),
+              Effect.never,
+            ),
+          after: (_, ended) => Effect.sync(() => void events.push(`after ${ended.status}`)),
+        }),
+      }),
+    })
+    await run(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(runtime.execute("return await job()"))
+        yield* Effect.promise(() => started.promise)
+        yield* Fiber.interrupt(fiber)
+      }),
+    )
+    expect(events).toEqual(["before"])
+  })
+
+  test("a real abort during wait reports interrupted once, and cancel does not report again", async () => {
+    const events: Array<string> = []
+    const waiting = Promise.withResolvers<void>()
+    const job = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () =>
+        Effect.andThen(
+          Effect.sync(() => {
+            events.push("wait")
+            waiting.resolve()
+          }),
+          Effect.never,
+        ),
+      cancel: () => Effect.sync(() => void events.push("cancel")),
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, {
+          before: () => Effect.sync(() => void events.push("before")),
+          after: (_, ended) => Effect.sync(() => void events.push(`after ${ended.status}`)),
+        }),
+      }),
+    })
+    await run(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(runtime.execute("return await job()"))
+        yield* Effect.promise(() => waiting.promise)
+        yield* Fiber.interrupt(fiber)
+      }),
+    )
+    expect(events).toEqual(["before", "wait", "after interrupted", "cancel"])
+    expect(events.filter((event) => event === "after interrupted")).toHaveLength(1)
+    // Wait reported, cancel stayed quiet, and the call's entries are gone once cancel ran.
+    expect(observerEntries.last?.()).toBe(0)
+  })
+
+  test("a suspend during wait fires no after and no cancel", async () => {
+    const events: Array<string> = []
+    const waiting = Promise.withResolvers<void>()
+    const job = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () =>
+        Effect.andThen(
+          Effect.sync(() => {
+            events.push("wait")
+            waiting.resolve()
+          }),
+          Effect.never,
+        ),
+      cancel: () => Effect.sync(() => void events.push("cancel")),
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, {
+          before: () => Effect.sync(() => void events.push("before")),
+          after: (_, ended) => Effect.sync(() => void events.push(`after ${ended.status}`)),
+        }),
+      }),
+    })
+    const program = runtime.program("return await job()", { runId: "r" })
+    const fiber = Effect.runFork(program.run())
+    await waiting.promise
+    const suspended = await run(program.suspend())
+    expect(await run(Fiber.join(fiber))).toBe(suspended)
+    expect(events).toEqual(["before", "wait"])
+  })
+
+  test("a hand-built DurableFn's phases are settled through HostWork, like the Fn fallback", async () => {
+    const events: Array<string> = []
+    const settled = (value: unknown) => new HostWork((_, done) => done({ ok: true, value }))
+    const job = new Host.DurableFn(
+      ([n]: ReadonlyArray<unknown>) => settled({ id: Number(n) }),
+      (data: unknown) => settled(`job ${(data as { id: number }).id}`),
+      () => settled(undefined),
+    )
+    const bad = new Host.DurableFn(
+      () => settled("d"),
+      () => new HostWork((_, done) => done({ ok: false, error: new Error("hand nope") })),
+      () => settled(undefined),
+    )
+    const hooks = {
+      before: () => Effect.sync(() => void events.push("before")),
+      after: (_: Host.ObservedCall, ended: Host.CallResult) => Effect.sync(() => void events.push(`after ${ended.status} ${shown(ended)}`)),
+    }
+    const runtime = Runtime.make({ globals: () => ({ job: Host.observe(job, hooks), bad: Host.observe(bad, hooks) }) })
+    expect(await run(runtime.execute("return await job(3)"))).toMatchObject({ ok: true, value: "job 3" })
+    expect(await run(runtime.execute("try { await bad() } catch (e) { return e.message }"))).toMatchObject({
+      ok: true,
+      value: "hand nope",
+    })
+    expect(events).toEqual(["before", "after success job 3", "before", "after failure hand nope"])
+  })
+
+  test("many finished durable calls leave no per-call driver entries", async () => {
+    const sizes: Array<number> = []
+    const job = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.succeed(1),
+      cancel: () => Effect.void,
+    })
+    const runtime = Runtime.make({
+      globals: () => ({
+        job: Host.observe(job, { after: () => Effect.void }),
+        plain: job,
+        probe: Host.fn(() => {
+          sizes.push(observerEntries.last?.() ?? -1)
+        }),
+      }),
+    })
+    expect(
+      await run(
+        runtime.execute(
+          [
+            "let total = 0",
+            "for (let i = 0; i < 20; i++) { total += await job(); probe() }",
+            "for (let i = 0; i < 20; i++) { total += await plain(); probe() }",
+            "return total",
+          ].join("\n"),
+        ),
+      ),
+    ).toMatchObject({ ok: true, value: 40 })
+    expect(sizes).toHaveLength(40)
+    expect(sizes.every((size) => size === 0)).toBe(true)
+    expect(observerEntries.last?.()).toBe(0)
+  })
+
+  test("durable hooks and phases run with the run's services", async () => {
+    class Counter extends Context.Service<Counter, { readonly next: () => number }>()("Counter") {}
+    const counter = () => {
+      let n = 0
+      return { next: () => ++n }
+    }
+    const events: Array<string> = []
+    const job = Host.durableFn({
+      start: () =>
+        Effect.map(Counter, (c) => {
+          events.push(`start${c.next()}`)
+          return "d"
+        }),
+      wait: () =>
+        Effect.map(Counter, (c) => {
+          events.push(`wait${c.next()}`)
+          return "done"
+        }),
+      cancel: () => Effect.void,
+    })
+    const observed = Host.observe(job, {
+      before: () => Effect.map(Counter, (c) => void events.push(`before${c.next()}`)),
+      after: () => Effect.map(Counter, (c) => void events.push(`after${c.next()}`)),
+    })
+    const runtime = Runtime.make({ globals: () => ({ job: observed }) })
+    const effect = runtime.execute("return await job()")
+    // @ts-expect-error Counter is the hooks' service, so the runtime needs it
+    void (() => Effect.runPromise(effect))
+    expect(await run(Effect.provideService(effect, Counter, counter()))).toMatchObject({ ok: true, value: "done" })
+    expect(events).toEqual(["before1", "start2", "wait3", "after4"])
+  })
+
+  test("observing a durable function does not change the snapshot's host identity", async () => {
+    const hold = Host.durableFn({
+      start: () => Effect.succeed("d"),
+      wait: () => Effect.never,
+      cancel: () => Effect.void,
+      properties: { start: Host.fn(() => 1) },
+    })
+    const suspendWith = async (fn: Host.DurableFn) => {
+      const runtime = Runtime.make({ globals: () => ({ hold: fn }) })
+      const program = runtime.program("return await hold()", { runId: "r" })
+      const outcome = await run(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkChild(program.run())
+          yield* Effect.sleep(5)
+          const suspended = yield* program.suspend()
+          yield* Fiber.join(fiber)
+          return suspended
+        }),
+      )
+      if (!("state" in outcome)) throw new Error("expected a suspended run")
+      return outcome.state.header.hosts
+    }
+    expect(await suspendWith(Host.observe(hold, { before: () => Effect.void }))).toBe(await suspendWith(hold))
+  })
+})
+
+describe("Host.observe for namespaces, properties and plain functions", () => {
+  test("namespace calls carry their resolved path, keys stay, and a HostFailure passes through", async () => {
+    const events: Array<string> = []
+    const ns = Host.namespace({
+      keys: () => ["read", "nested"],
+      resolve: (path) => {
+        const name = path.join(".")
+        if (name === "read") return Host.fn(() => "read")
+        if (name === "nested.work") return Host.fn(() => "worked")
+        return Host.missing(`no ${name}`)
+      },
+    })
+    const hooks = {
+      before: (call: Host.ObservedCall) => Effect.sync(() => void events.push(`before ${call.path.join(".")}`)),
+      after: (call: Host.ObservedCall, ended: Host.CallResult) =>
+        Effect.sync(() => void events.push(`after ${call.path.join(".")} ${ended.status}`)),
+    }
+    const runtime = Runtime.make({ globals: () => ({ ns: Host.observe(ns, hooks) }) })
+    expect(await run(runtime.execute("return [Object.keys(ns), ns.read(), ns.nested.work()]"))).toMatchObject({
+      ok: true,
+      value: [["read", "nested"], "read", "worked"],
+    })
+    expect(events).toEqual(["before read", "after read success", "before nested.work", "after nested.work success"])
+    expect(await run(runtime.execute("try { ns.nope() } catch (e) { return e.message }"))).toMatchObject({
+      ok: true,
+      value: "no nope",
+    })
+    expect(events).toHaveLength(4)
+  })
+
+  test("function members of properties are observed, with their keys appended to the path", async () => {
+    const events: Array<string> = []
+    const agent = Host.fn(([task]: ReadonlyArray<unknown>) => `ran ${task}`, {
+      properties: {
+        start: Host.fn(() => "started"),
+        nested: { work: Host.fn(() => "worked"), version: 2 },
+        job: Host.durableFn({ start: () => Effect.succeed("d"), wait: () => Effect.succeed("done"), cancel: () => Effect.void }),
+        version: "1",
+      },
+    })
+    const hooks = {
+      before: (call: Host.ObservedCall) => Effect.sync(() => void events.push(`before ${call.path.join(".")}`)),
+      after: (call: Host.ObservedCall, ended: Host.CallResult) =>
+        Effect.sync(() => void events.push(`after ${call.path.join(".")} ${ended.status}`)),
+    }
+    const runtime = Runtime.make({ globals: () => ({ agent: Host.observe(agent, hooks) }) })
+    expect(
+      await run(
+        runtime.execute(`return [agent("t"), agent.start(), agent.nested.work(), await agent.job(), agent.version, agent.nested.version, Object.keys(agent), Object.keys(agent.nested)]`),
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: ["ran t", "started", "worked", "done", "1", 2, ["start", "nested", "job", "version"], ["work", "version"]],
+    })
+    expect(events).toEqual([
+      "before ",
+      "after  success",
+      "before start",
+      "after start success",
+      "before nested.work",
+      "after nested.work success",
+      "before job",
+      "after job success",
+    ])
+  })
+
+  test("a plain function is lowered as a plain global is, keeping its name, length, type and members", async () => {
+    const events: Array<string> = []
+    function greet(name: string, greeting: string) {
+      return `${greeting} ${name}`
+    }
+    const plain = Object.assign(greet, { twice: (n: number) => n * 2 })
+    const observed = Host.observe(plain as unknown as (...args: Array<unknown>) => unknown, {
+      before: (call: Host.ObservedCall) => Effect.sync(() => void events.push(`before ${call.path.join(".")}`)),
+    })
+    expect(observed.type).toBe("sync")
+    expect(observed.takesFunctions).toBe(true)
+    expect(observed.source).toBe(plain)
+    const runtime = Runtime.make({ globals: () => ({ greet: observed }) })
+    expect(await run(runtime.execute("return [greet.name, greet.length, greet('x', 'hi'), greet.twice(4)]"))).toMatchObject({
+      ok: true,
+      value: ["greet", 2, "hi x", 8],
+    })
+    expect(events).toEqual(["before ", "before twice"])
   })
 })

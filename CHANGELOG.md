@@ -4,15 +4,22 @@
 
 - `Host.fn(..., { source })`: the `name` and `length` the program sees come from another function, so a wrapper
   keeps the name and length of the function it stands for.
-- `Host.observe(fn, { before, after })` (Promise and Effect APIs): hooks around every call of a `Host.Fn`.
-  `before` runs first, and a throwing or failing `before` stops the call. `after` runs once, when the value the
-  function gave (or the Promise, Effect or `HostWork` it returned) has ended, with `success`, `failure` or
-  `interrupted`; a suspend fires it not at all. The observed function keeps its kind and options,
-  `Host.observe(fn, {})` is `fn`, and its calls receive `args` and an empty `path` in the hook. In the Promise API
-  `Host.ObservedCall` carries no `context`, so hooks cannot see the run's opaque context; the Effect API's
-  `Host.ObservedCall` still has it. `Host.Observed` is the function `observe` returns, and in the Effect API
-  `Host.ObserveHooks<R1, R2>` lets `before` and `after` need different services. In the Promise API a sync function
-  with sync hooks stays synchronous. Durable functions and namespaces come later.
+- `Host.observe(value, { before, after })` (Promise and Effect APIs): hooks around every call of a `Host.Fn`,
+  `Host.DurableFn`, `Host.Namespace` or plain JS function. `before` runs first, and a throwing or failing `before`
+  stops the call. `after` runs once, when the value the function gave (or the Promise, Effect or `HostWork` it
+  returned) has ended, with `success`, `failure` or `interrupted`; a suspend fires it not at all. A durable
+  function's `before` runs once, before `start`, and never on a resume; `after` runs when `wait` ends, or when
+  `cancel` ends a real abort that `wait` did not report, and a `start` stopped by a suspend reports neither; a phase
+  stopped before its `before` finished reports nothing either. Within
+  a run the durable call's `before` and `after` get the same `Host.ObservedCall`; a run resumed in a fresh runtime
+  has no `start`, so its `after` gets a new object with the same `key` and `args`. A namespace observes whatever
+  `resolve(path)` gives (a `HostFailure` passes through), and function members of properties are observed too, with
+  their key appended to the path. A plain JS function is lowered as a plain host global is (sync, taking functions,
+  keeping its name and length). The observed value keeps its kind and options, `Host.observe(fn, {})` is `fn`, and its calls receive
+  `args` and a `path`. In the Promise API `Host.ObservedCall` carries no `context`, so hooks cannot see the run's
+  opaque context; the Effect API's `Host.ObservedCall` still has it. `Host.Observed` is the value `observe` returns
+  (a union argument is observed as a union), and in the Effect API `Host.ObserveHooks<R1, R2>` lets `before` and
+  `after` need different services. In the Promise API a sync function with sync hooks stays synchronous.
 - `translate: { functions: "mark" }`: a program function inside a host call's argument, or in the run's result,
   crosses as `Host.functionMarker`, which the host can detect but not call, instead of failing the call or being left
   out. A host can't give a marker back to the program.
