@@ -24,6 +24,11 @@ export type Options =
       readonly idempotent?: false
       readonly snapshot?: Snapshot | undefined
       /**
+       * The function whose `name` and `length` the program sees. By default the one given to `fn`, so a wrapper can
+       * keep the name and length of the function it stands for.
+       */
+      readonly source?: Function
+      /**
        * Lets a program call the function with `new`, as it would a class. `new` calls it the same way a plain call
        * does, and the program gets what it returns.
        */
@@ -50,6 +55,7 @@ export type Options =
       readonly snapshot?: Snapshot | undefined
       readonly constructible?: boolean
       readonly takesFunctions?: boolean
+      readonly source?: Function
       readonly properties?: Readonly<Record<string, unknown>> | undefined
     }
 
@@ -64,7 +70,7 @@ export const fn = (f: (args: ReadonlyArray<any>, call: Call) => unknown, options
     options.snapshot,
     options.constructible === true,
     options.takesFunctions === true,
-    undefined,
+    options.source,
     options.properties,
   )
 

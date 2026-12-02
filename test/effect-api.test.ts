@@ -250,4 +250,23 @@ describe("Effect API", () => {
     expect(await run(effect.execute(code))).toMatchObject({ value: ["original", 2, "named", 1] })
     expect(await promise.execute(code)).toMatchObject({ value: ["original", 2, "named", 1] })
   })
+
+  test("source gives the program another function's name and length", async () => {
+    function given(_a: unknown, _b: unknown, _c: unknown) {
+      return 0
+    }
+    const effect = Runtime.make({
+      globals: () => ({
+        f: Host.fn((args: ReadonlyArray<unknown>) => Effect.succeed(args.length), { source: given }),
+      }),
+    })
+    const promise = PromiseRuntime.make({
+      globals: () => ({
+        f: PromiseHost.fn((args: ReadonlyArray<unknown>) => args.length, { source: given }),
+      }),
+    })
+    const code = "return [f.name, f.length]"
+    expect(await run(effect.execute(code))).toMatchObject({ value: ["given", 3] })
+    expect(await promise.execute(code)).toMatchObject({ value: ["given", 3] })
+  })
 })

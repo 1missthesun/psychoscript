@@ -142,7 +142,8 @@ template's host tag receives both the cooked strings and their original `raw` st
   - `"sync-thenable"`: like `sync`, but an object result can also be awaited.
 
   `constructible: true` allows `new`; `takesFunctions: true` lets it receive functions it returned earlier;
-  `snapshot: { encode, decode }` keeps functions inside its results across a resume; `properties` attaches own members
+  `source` gives the function the program sees the `name` and `length` of; `snapshot: { encode, decode }` keeps
+  functions inside its results across a resume; `properties` attaches own members
   (methods, nested objects, constants) so one global or returned function can be both callable and have properties
   (plain functions' own enumerable properties cross the same way).
 - **`Host.durableFn({ start, wait, cancel, properties })`**: work that keeps running across a suspend. `start` returns JSON kept in

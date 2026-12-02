@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `Host.fn(..., { source })`: the `name` and `length` the program sees come from another function, so a wrapper
+  keeps the name and length of the function it stands for.
 - `translate: { functions: "mark" }`: a program function inside a host call's argument, or in the run's result,
   crosses as `Host.functionMarker`, which the host can detect but not call, instead of failing the call or being left
   out. A host can't give a marker back to the program.
