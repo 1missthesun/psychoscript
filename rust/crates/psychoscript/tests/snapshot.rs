@@ -165,8 +165,8 @@ fn options(run_id: &str) -> ProgramOptions {
 }
 
 /// Runs `program` on this thread while `during` runs on another with its suspender.
-fn background<'a, T: Send>(
-    program: Program<'a>,
+fn background<T: Send>(
+    program: Program,
     during: impl FnOnce(Suspender) -> T + Send,
 ) -> (RunOutcome, T) {
     let suspender = program.suspender();

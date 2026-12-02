@@ -152,7 +152,7 @@ fn resumed_argument(depth: usize) -> HostValue {
 }
 
 /// Suspends `program` once `ready` says its call has started.
-fn suspend<T: Send>(program: psychoscript::Program<'_>, ready: mpsc::Receiver<T>) -> Snapshot {
+fn suspend<T: Send>(program: psychoscript::Program, ready: mpsc::Receiver<T>) -> Snapshot {
     let suspender = program.suspender();
     let outcome = std::thread::scope(|s| {
         s.spawn(move || {

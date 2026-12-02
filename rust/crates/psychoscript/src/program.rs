@@ -236,30 +236,32 @@ impl Suspender {
     }
 }
 
-/// A program ready to run once. Dropping it interrupts the run and cancels every host call in flight.
-pub struct Program<'a> {
-    rt: &'a Runtime,
+/// A program ready to run once. Holds a clone of its [`Runtime`], so it is `'static`. Dropping it interrupts the run
+/// and cancels every host call in flight.
+pub struct Program {
+    rt: Runtime,
     state: State,
     shared: Arc<Shared>,
-    /// Driven as a future, so a long stretch of compute moves to a worker thread instead of holding the executor's.
+    /// Driven as a future with offloading enabled, so a long stretch of compute moves to a worker thread instead of
+    /// holding the executor's.
     offload: bool,
     worker: Option<offload::Worker>,
     /// The stretch of compute in progress continues on the worker.
     move_away: bool,
 }
 
-impl<'a> Program<'a> {
+impl Program {
     /// Compiles the program and sets up its globals; nothing runs yet.
-    pub(crate) fn new(rt: &'a Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
+    pub(crate) fn new(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
         let started = run::start(rt, code, options);
         let state = match started {
             Ok(r) => State::Running(r),
             Err(outcome) => State::Failed(outcome),
         };
-        Self::with(rt, state)
+        Self::with(rt.clone(), state)
     }
 
-    fn with(rt: &'a Runtime, mut state: State) -> Self {
+    fn with(rt: Runtime, mut state: State) -> Self {
         let shared = Arc::<Shared>::default();
         if let State::Running(r) = &mut state {
             r.vm.host.shared = shared.clone();
@@ -275,12 +277,9 @@ impl<'a> Program<'a> {
     }
 
     /// A program continuing a suspended run's state, checked against this runtime.
-    pub(crate) fn resume(
-        rt: &'a Runtime,
-        state: &Snapshot,
-    ) -> Result<Self, snapshot::SnapshotError> {
+    pub(crate) fn resume(rt: &Runtime, state: &Snapshot) -> Result<Self, snapshot::SnapshotError> {
         let running = restore(rt, state)?;
-        Ok(Self::with(rt, State::Running(running)))
+        Ok(Self::with(rt.clone(), State::Running(running)))
     }
 
     /// What suspends this run from another thread.
@@ -298,8 +297,9 @@ impl<'a> Program<'a> {
 
     /// Runs the program as a future on any executor. Asynchronous host calls run on that executor; a timeout wakes
     /// the run from a shared timer thread. Dropping the future interrupts the run and every host call in flight. A
-    /// stretch of compute longer than a millisecond continues on a worker thread, so the executor's thread is free
-    /// meanwhile; every host function, namespace and accessor still runs on the executor.
+    /// stretch of compute longer than a millisecond continues on a worker thread, unless [`Runtime::offload`] is
+    /// `false`, so the executor's thread is free meanwhile; every host function, namespace and accessor still runs on
+    /// the executor.
     pub async fn run_async(self) -> Result<Outcome, Interrupted> {
         self.run_resumable_async().await.map(done_or_suspended)
     }
@@ -326,9 +326,10 @@ impl<'a> Program<'a> {
         Ok(outcome)
     }
 
-    /// [`Program::run_resumable`] as a future, which moves long stretches of compute as [`Program::run_async`] does.
+    /// [`Program::run_resumable`] as a future, which moves long stretches of compute as [`Program::run_async`] does
+    /// unless [`Runtime::offload`] was set to `false`.
     pub async fn run_resumable_async(mut self) -> Result<RunOutcome, Interrupted> {
-        self.offload = true;
+        self.offload = cfg!(target_arch = "wasm32") || self.rt.setup().offload;
         std::future::poll_fn(|cx| self.advance(cx)).await
     }
 
@@ -649,7 +650,7 @@ impl<'a> Program<'a> {
                 let saved = r.vm.heap.len().saturating_sub(r.vm.snapshot_base.heap);
                 let skip = (saved / 800 + bytes.len() / 400_000) as u32;
                 let state = snapshot::from_bytes(&bytes).ok()?;
-                match restore(self.rt, &state) {
+                match restore(&self.rt, &state) {
                     Ok(mut fresh) => {
                         fresh.vm.host.shared = self.shared.clone();
                         // A round trip is not a pause: the run's clock keeps its start, which the header would
@@ -693,7 +694,7 @@ impl<'a> Program<'a> {
     }
 }
 
-impl Drop for Program<'_> {
+impl Drop for Program {
     /// A run away on its worker is asked to stop at its next safe point and comes back, so it ends here, where its
     /// host calls are cancelled.
     fn drop(&mut self) {
@@ -765,8 +766,10 @@ fn roundtrip() -> bool {
 const ROUNDTRIP_TICKS: u32 = 64;
 const ROUNDTRIP_MAX: u32 = 1 << 16;
 
-// A run's state may move to another thread between steps.
+// A run and its state are owned and may move to another thread between steps.
 const _: () = {
     const fn send<T: Send>() {}
-    send::<Running>()
+    const fn owned<T: Send + 'static>() {}
+    send::<Running>();
+    owned::<Program>();
 };

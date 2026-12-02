@@ -1183,7 +1183,7 @@ fn malformed_states_are_refused_or_resume_without_panicking() {
 fn resumes<'r>(
     rt: &'r Runtime,
     label: &str,
-    resume: impl FnOnce(&'r Runtime) -> Result<psychoscript::Program<'r>, psychoscript::SnapshotError>,
+    resume: impl FnOnce(&'r Runtime) -> Result<psychoscript::Program, psychoscript::SnapshotError>,
 ) -> Vec<(String, String)> {
     guarded(label, || {
         if let Ok(program) = resume(rt) {
