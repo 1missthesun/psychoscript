@@ -3,7 +3,9 @@
 //! a `Kind::Storage` heap object which its `ArrayBuffer` and its other views reference by id; elements are read and
 //! written little-endian, with float32 rounding and integer wrapping as in JS.
 
-use super::bytes::{Bytes, Elem, Sink, as_typed, bytes_ref, collect, join_nums, rel_index};
+use super::bytes::{
+    self as b, Bytes, Elem, Sink, as_typed, bytes_ref, collect, join_nums, rel_index, this_elements,
+};
 use super::{arg, incompatible};
 use crate::object::*;
 use crate::ops::{MAX_ARRAY_LEN, MAX_STRING_LEN};
@@ -51,13 +53,18 @@ pub fn setup(vm: &mut Vm) {
         vm.constant(ctor, "BYTES_PER_ELEMENT", size);
         vm.constant(proto, "BYTES_PER_ELEMENT", size);
         super::accessors(vm, proto, &["length", "byteLength", "byteOffset", "buffer"]);
-        let methods: [(&'static str, u8, NativeFn); 14] = [
+        let methods: [(&'static str, u8, NativeFn); 30] = [
             ("at", 1, t_at),
             ("slice", 2, t_slice),
             ("subarray", 2, t_subarray),
             ("set", 1, t_set),
             ("fill", 1, t_fill),
             ("reverse", 0, t_reverse),
+            ("sort", 1, t_sort),
+            ("toSorted", 1, t_to_sorted),
+            ("toReversed", 0, t_to_reversed),
+            ("with", 2, t_with),
+            ("copyWithin", 2, t_copy_within),
             ("indexOf", 1, t_index_of),
             ("lastIndexOf", 1, t_last_index_of),
             ("includes", 1, t_includes),
@@ -66,6 +73,17 @@ pub fn setup(vm: &mut Vm) {
             ("keys", 0, t_keys),
             ("values", 0, t_values),
             ("entries", 0, t_entries),
+            ("map", 1, t_map),
+            ("filter", 1, t_filter),
+            ("forEach", 1, t_for_each),
+            ("some", 1, t_some),
+            ("every", 1, t_every),
+            ("find", 1, t_find),
+            ("findIndex", 1, t_find_index),
+            ("findLast", 1, t_find_last),
+            ("findLastIndex", 1, t_find_last_index),
+            ("reduce", 1, t_reduce),
+            ("reduceRight", 1, t_reduce_right),
         ];
         for (name, len, f) in methods {
             let v = vm.native_fn(name, len, f, data);
@@ -665,6 +683,212 @@ fn t_values(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 
 fn t_entries(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     t_iter(vm, &this, callee, "entries", IterKind::Entries)
+}
+
+// The methods below are #152's `%TypedArray%.prototype` ones, which every kind but Uint8Array (`bytes.rs`, as the
+// reference's `dev` has it) gets: they take a typed array of any kind, name `%TypedArray%` and `TypedArray` in their
+// errors, and convert their index arguments through a program `valueOf`.
+
+/// How a default sort orders two elements of `elem`: numerically, -0 before +0 and NaN last.
+fn element_order(elem: Elem, x: &[u8], y: &[u8]) -> std::cmp::Ordering {
+    if elem.is_big() {
+        return elem.read_big(x).cmp(&elem.read_big(y));
+    }
+    let (x, y) = (elem.read(x), elem.read(y));
+    match (x.is_nan(), y.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        _ => x.total_cmp(&y),
+    }
+}
+
+/// Sorts the typed array `id` in place without a comparator.
+fn sort_elements(vm: &mut Vm, id: Id) {
+    let view = bytes_ref(vm, id);
+    let (elem, size) = (view.elem, view.elem.size());
+    let data = view.data(vm);
+    let mut order: Vec<&[u8]> = data.chunks_exact(size).collect();
+    order.sort_by(|x, y| element_order(elem, x, y));
+    let sorted = order.concat();
+    view.data_mut(vm).copy_from_slice(&sorted);
+}
+
+/// The elements of the typed array `id`, as the program reads them.
+fn element_values(vm: &mut Vm, id: Id) -> Vec<Value> {
+    let view = bytes_ref(vm, id);
+    (0..view.len)
+        .map(|i| view.value(vm, i).unwrap_or(Value::Undef))
+        .collect()
+}
+
+fn t_sort(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    let id = this_elements(vm, &this, "sort")?;
+    let cmp = arg(args, 0);
+    if let Value::Undef = cmp {
+        sort_elements(vm, id);
+        return Ok(this);
+    }
+    super::array::sort_comparator(vm, &cmp, "TypedArray.sort")?;
+    let list = element_values(vm, id);
+    super::array::sort_with(vm, callee, this, list, cmp, 0, super::array::SORT_BYTES)
+}
+
+/// A copy of the typed array `id`'s elements, of its kind (TypedArrayCreateSameType: a Buffer's are a Uint8Array).
+fn same_kind(vm: &mut Vm, id: Id, data: Vec<u8>) -> Value {
+    let elem = bytes_ref(vm, id).elem;
+    b::new_typed(vm, data, elem)
+}
+
+fn t_to_sorted(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    let id = this_elements(vm, &this, "toSorted")?;
+    let data = bytes_ref(vm, id).to_vec(vm);
+    let copy = same_kind(vm, id, data);
+    let Some(copy_id) = copy.as_obj() else {
+        return Ok(copy);
+    };
+    let cmp = arg(args, 0);
+    if let Value::Undef = cmp {
+        sort_elements(vm, copy_id);
+        return Ok(copy);
+    }
+    super::array::sort_comparator(vm, &cmp, "TypedArray.toSorted")?;
+    let list = element_values(vm, copy_id);
+    super::array::sort_with(vm, callee, copy, list, cmp, 0, super::array::SORT_BYTES)
+}
+
+fn t_to_reversed(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
+    let id = this_elements(vm, &this, "toReversed")?;
+    let view = bytes_ref(vm, id);
+    let data: Vec<u8> = view
+        .data(vm)
+        .chunks_exact(view.elem.size())
+        .rev()
+        .flatten()
+        .copied()
+        .collect();
+    Ok(same_kind(vm, id, data))
+}
+
+/// Converts `list` through the program's `valueOf` when one is an object, as #152's `integers` and `element` do; a
+/// list of primitives is left as it is.
+fn primitives(
+    vm: &mut Vm,
+    c: &mut super::fuel::Conversions,
+    list: &mut [Value],
+    coerce: bool,
+) -> Result<(), Value> {
+    if list.iter().any(|v| matches!(v, Value::Obj(_))) {
+        c.convert(vm, &[crate::ops::Hint::Number], list, coerce)?;
+    }
+    Ok(())
+}
+
+fn t_with(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
+    let id = this_elements(vm, &this, "with")?;
+    let mut c = super::fuel::Conversions::default();
+    let mut index = [arg(args, 0)];
+    primitives(vm, &mut c, &mut index, true)?;
+    let index = match index[0] {
+        Value::Undef => 0.0,
+        v => super::builtin_integer(vm, &v)?,
+    };
+    // The value is converted before the index is checked, as in JS.
+    let mut value = [arg(args, 1)];
+    primitives(vm, &mut c, &mut value, false)?;
+    let view = bytes_ref(vm, id);
+    let raw = b::element_bytes(vm, view.elem, &value[0])?;
+    let len = view.len as f64;
+    let at = if index < 0.0 { len + index } else { index };
+    if at < 0.0 || at >= len {
+        return Err(vm.range_error("Invalid typed array index"));
+    }
+    let size = view.elem.size();
+    let mut data = view.to_vec(vm);
+    let at = at as usize * size;
+    data[at..at + size].copy_from_slice(&raw[..size]);
+    let made = same_kind(vm, id, data);
+    c.finish(vm, Ok(made))
+}
+
+fn t_copy_within(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
+    let id = this_elements(vm, &this, "copyWithin")?;
+    let mut c = super::fuel::Conversions::default();
+    let mut list = [arg(args, 0), arg(args, 1), arg(args, 2)];
+    primitives(vm, &mut c, &mut list, true)?;
+    // An undefined argument stays undefined, its default, once converted.
+    for (i, v) in list.iter_mut().enumerate() {
+        if let Value::Undef = arg(args, i) {
+            *v = Value::Undef;
+        }
+    }
+    let view = bytes_ref(vm, id);
+    let len = view.len;
+    let to = rel_index(vm, &list[0], len, 0)?;
+    let from = rel_index(vm, &list[1], len, 0)?;
+    let end = rel_index(vm, &list[2], len, len)?;
+    let count = end.saturating_sub(from).min(len - to);
+    if count > 0 {
+        let size = view.elem.size();
+        let start = view.start;
+        b::storage_mut(vm, view.store).copy_within(
+            start + from * size..start + (from + count) * size,
+            start + to * size,
+        );
+    }
+    c.finish(vm, Ok(this))
+}
+
+fn t_map(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::walk(vm, this, args, callee, b::MAP, "map", true)
+}
+
+fn t_filter(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::walk(vm, this, args, callee, b::FILTER, "filter", true)
+}
+
+fn t_for_each(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::walk(vm, this, args, callee, b::FOR_EACH, "forEach", true)
+}
+
+fn t_some(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::walk(vm, this, args, callee, b::SOME, "some", true)
+}
+
+fn t_every(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::walk(vm, this, args, callee, b::EVERY, "every", true)
+}
+
+fn t_find(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::walk(vm, this, args, callee, b::FIND, "find", true)
+}
+
+fn t_find_index(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::walk(vm, this, args, callee, b::FIND_INDEX, "findIndex", true)
+}
+
+fn t_find_last(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::walk(vm, this, args, callee, b::FIND_LAST, "findLast", true)
+}
+
+fn t_find_last_index(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::walk(
+        vm,
+        this,
+        args,
+        callee,
+        b::FIND_LAST_INDEX,
+        "findLastIndex",
+        true,
+    )
+}
+
+fn t_reduce(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::reduce(vm, this, args, callee, false, true)
+}
+
+fn t_reduce_right(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    b::reduce(vm, this, args, callee, true, true)
 }
 
 /// A typed array (or `ArrayBuffer`) over the bytes a host function returned, without copying them: the program's own

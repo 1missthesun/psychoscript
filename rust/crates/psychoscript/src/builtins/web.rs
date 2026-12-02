@@ -1147,22 +1147,25 @@ fn crypto_random_uuid(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res 
 }
 
 fn crypto_get_random_values(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
+    use super::bytes::Elem;
     let target = arg(args, 0);
-    let len = match super::bytes::as_bytes(vm, &target) {
-        Some(b) => b.len,
-        None => {
+    // Any integer typed array, as #152 takes; what isn't a typed array is refused as the reference's `dev` refuses it.
+    let view = match super::bytes::as_typed(vm, &target) {
+        Some(b) if !matches!(b.elem, Elem::F16 | Elem::F32 | Elem::F64) => b,
+        found => {
             let d = super::describe_value(vm, &target);
+            let expected = if found.is_some() {
+                "an integer typed array"
+            } else {
+                "a Uint8Array"
+            };
             return Err(vm.type_error(&format!(
-                "crypto.getRandomValues expects a Uint8Array, received {d}."
+                "crypto.getRandomValues expects {expected}, received {d}."
             )));
         }
     };
-    let data = random_bytes(vm, len);
-    if let Some(b) = super::bytes::as_bytes(vm, &target) {
-        for (i, v) in data.into_iter().enumerate() {
-            b.put(vm, i, v);
-        }
-    }
+    let data = random_bytes(vm, view.byte_len());
+    view.data_mut(vm).copy_from_slice(&data);
     Ok(target)
 }
 

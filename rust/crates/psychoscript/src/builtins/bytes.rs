@@ -1620,11 +1620,16 @@ fn u_copy_within(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     Ok(this)
 }
 
-/// Writes a sort's result into the bytes `id`.
+/// Writes a sort's result, the typed array's own elements, back into the typed array `id`.
 pub(super) fn put_sorted(vm: &mut Vm, id: Id, sorted: &[Value]) {
     let b = bytes_ref(vm, id);
     for (i, v) in sorted.iter().enumerate() {
-        b.put(vm, i, to_u8(v.as_num()));
+        match v {
+            Value::Num(n) => b.set_num(vm, i, *n),
+            v => {
+                let _ = b.set_value(vm, i, v);
+            }
+        }
     }
 }
 
@@ -1954,45 +1959,81 @@ pub fn iter_step(vm: &mut Vm, target: Id, pos: usize, kind: IterKind) -> Option<
     })
 }
 
-fn byte_at(vm: &Vm, id: Id, i: usize) -> Value {
-    match bytes_ref(vm, id).get(vm, i) {
-        Some(b) => Value::Num(b as f64),
-        None => Value::Undef,
+/// The element at `i` of a typed array of any kind, as the program reads it.
+fn element_at(vm: &mut Vm, id: Id, i: usize) -> Value {
+    bytes_ref(vm, id).value(vm, i).unwrap_or(Value::Undef)
+}
+
+/// The typed array of any kind a method shared by every kind but Uint8Array was called on, as #152's
+/// `%TypedArray%.prototype` checks it.
+pub(super) fn this_elements(vm: &mut Vm, this: &Value, name: &str) -> Result<Id, Value> {
+    if let Value::Obj(id) = this
+        && let Kind::Bytes(b) = &vm.heap[*id as usize].kind
+        && b.elem.has_elements()
+    {
+        return Ok(*id);
+    }
+    Err(incompatible(
+        vm,
+        &format!("%TypedArray%.prototype.{name}"),
+        this,
+    ))
+}
+
+/// The receiver of a callback method and the label its errors name: Uint8Array's own (`Uint8Array.map`), or, with
+/// `typed`, the one every other kind shares (`TypedArray.map`), which takes a typed array of any kind.
+fn callback_receiver(
+    vm: &mut Vm,
+    this: &Value,
+    name: &str,
+    typed: bool,
+) -> Result<(Id, &'static str), Value> {
+    if typed {
+        Ok((this_elements(vm, this, name)?, "TypedArray"))
+    } else {
+        Ok((this_bytes(vm, this, name)?, "Uint8Array"))
     }
 }
 
 // The callback methods run as native frames (see `native.rs`): each checks its receiver and callback as the reference's
-// `Uint8Array$prototype$...` and its shared item loop do (see `fuel.rs`), then its frame calls the callback once per
-// index of the length fixed at the start, reading each byte live. The slots of a `walk` frame:
+// `Uint8Array$prototype$...` (or #152's `TypedArray$prototype$...`) and its shared item loop do (see `fuel.rs`), then
+// its frame calls the callback once per index of the length fixed at the start, reading each element live. The slots
+// of a `walk` frame:
 const WALK_F: usize = 0;
 const WALK_THIS: usize = 1;
 const WALK_N: usize = 2;
 const WALK_K: usize = 3;
 const WALK_MODE: usize = 4;
-/// `map`'s and `filter`'s bytes, as an array of numbers.
+/// `map`'s results and `filter`'s elements, as an array, converted to the receiver's kind once the walk ends.
 const WALK_OUT: usize = 5;
-/// The byte and index of the call that is running.
+/// The element and index of the call that is running.
 const WALK_V: usize = 6;
 const WALK_I: usize = 7;
-/// What converting one of `map`'s results last threw, thrown once the walk ends; uninitialized while none did.
-const WALK_ERR: usize = 8;
 
-const FOR_EACH: usize = 0;
-const MAP: usize = 1;
-const FILTER: usize = 2;
-const SOME: usize = 3;
-const EVERY: usize = 4;
-const FIND: usize = 5;
-const FIND_INDEX: usize = 6;
+pub(super) const FOR_EACH: usize = 0;
+pub(super) const MAP: usize = 1;
+pub(super) const FILTER: usize = 2;
+pub(super) const SOME: usize = 3;
+pub(super) const EVERY: usize = 4;
+pub(super) const FIND: usize = 5;
+pub(super) const FIND_INDEX: usize = 6;
 /// The methods from here on walk from the end.
-const FIND_LAST: usize = 7;
-const FIND_LAST_INDEX: usize = 8;
+pub(super) const FIND_LAST: usize = 7;
+pub(super) const FIND_LAST_INDEX: usize = 8;
 
-fn walk(vm: &mut Vm, this: Value, args: &[Value], callee: Id, mode: usize, name: &str) -> Res {
+pub(super) fn walk(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+    callee: Id,
+    mode: usize,
+    name: &str,
+    typed: bool,
+) -> Res {
     fuel::method(vm);
-    let id = this_bytes(vm, &this, name)?;
+    let (id, label) = callback_receiver(vm, &this, name, typed)?;
     fuel::receiver_then_loop(vm);
-    let f = super::require_callback(vm, &arg(args, 0), &format!("Uint8Array.{name}"))?;
+    let f = super::require_callback(vm, &arg(args, 0), &format!("{label}.{name}"))?;
     fuel::native(vm);
     let out = match mode {
         MAP | FILTER => vm.new_array(Vec::new()),
@@ -2013,7 +2054,6 @@ fn walk(vm: &mut Vm, this: Value, args: &[Value], callee: Id, mode: usize, name:
             out,
             Value::Undef,
             Value::Num(0.0),
-            Value::Uninit,
         ],
     )
 }
@@ -2042,7 +2082,7 @@ fn walk_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         return walk_end(vm, fr, mode);
     }
     let i = if mode >= FIND_LAST { n - 1 - k } else { k };
-    let v = Slot::pack(byte_at(vm, id, i));
+    let v = Slot::pack(element_at(vm, id, i));
     fr.set_index(vm, WALK_K, k);
     fr.set_slot(vm, WALK_V, v);
     fr.set_index(vm, WALK_I, i);
@@ -2054,18 +2094,13 @@ fn walk_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
 fn walk_visit(vm: &mut Vm, fr: Frame, mode: usize, r: Value) -> Option<Value> {
     match mode {
         MAP => {
-            match super::builtin_number(vm, &r) {
-                Ok(n) => push_out(vm, fr, Value::Num(to_u8(n) as f64)),
-                Err(e) => fr.set(vm, WALK_ERR, e),
-            }
+            push_out(vm, fr, r);
             None
         }
         FILTER => {
-            let item = fr.get(vm, WALK_V);
-            if vm.truthy(&r)
-                && let Value::Num(n) = item
-            {
-                push_out(vm, fr, Value::Num(n as u8 as f64));
+            if vm.truthy(&r) {
+                let item = fr.get(vm, WALK_V);
+                push_out(vm, fr, item);
             }
             None
         }
@@ -2091,27 +2126,33 @@ fn push_out(vm: &mut Vm, fr: Frame, v: Value) {
 
 /// The result of a `walk` frame that visited every index.
 fn walk_end(vm: &mut Vm, fr: Frame, mode: usize) -> Result<Step, Value> {
-    let e = fr.get(vm, WALK_ERR);
-    if mode == MAP && !matches!(e, Value::Uninit) {
-        return Err(e);
-    }
-    if let MAP | FILTER = mode {
-        fuel::native(vm);
-    }
+    // The values, converted in order as the reference's `$DerivedBytes` converts them, into the receiver's kind: a
+    // Buffer's map makes a Buffer.
+    let made = match mode {
+        MAP | FILTER => {
+            let Some(source) = fr.this_slot(vm).obj().map(|id| bytes_ref(vm, id)) else {
+                return Ok(Step::Done(Value::Undef));
+            };
+            let values = values_of(vm, fr.slot(vm, WALK_OUT)).to_vec();
+            let size = source.elem.size();
+            if values.len() * size > MAX_ARRAY_LEN {
+                return Err(vm.range_error("Invalid array length"));
+            }
+            let mut data = Vec::with_capacity(values.len() * size);
+            for v in &values {
+                data.extend_from_slice(&element_bytes(vm, source.elem, v)?[..size]);
+            }
+            fuel::native(vm);
+            Some(match source.elem {
+                Elem::U8 => new_bytes(vm, data, source.buffer),
+                elem => new_typed(vm, data, elem),
+            })
+        }
+        _ => None,
+    };
     vm.bytecode_builtin();
     Ok(Step::Done(match mode {
-        MAP | FILTER => {
-            let data = values_of(vm, fr.slot(vm, WALK_OUT))
-                .iter()
-                .map(|v| v.as_num() as u8)
-                .collect();
-            // Of the receiver's kind: a Buffer's map makes a Buffer.
-            let buffer = fr
-                .this_slot(vm)
-                .obj()
-                .is_some_and(|id| bytes_ref(vm, id).buffer);
-            new_bytes(vm, data, buffer)
-        }
+        MAP | FILTER => made.unwrap_or(Value::Undef),
         SOME => Value::Bool(false),
         EVERY => Value::Bool(true),
         FIND_INDEX | FIND_LAST_INDEX => Value::Num(-1.0),
@@ -2120,39 +2161,47 @@ fn walk_end(vm: &mut Vm, fr: Frame, mode: usize) -> Result<Step, Value> {
 }
 
 fn u_for_each(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FOR_EACH, "forEach")
+    walk(vm, this, args, callee, FOR_EACH, "forEach", false)
 }
 
 fn u_map(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, MAP, "map")
+    walk(vm, this, args, callee, MAP, "map", false)
 }
 
 fn u_filter(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FILTER, "filter")
+    walk(vm, this, args, callee, FILTER, "filter", false)
 }
 
 fn u_find(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FIND, "find")
+    walk(vm, this, args, callee, FIND, "find", false)
 }
 
 fn u_find_index(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FIND_INDEX, "findIndex")
+    walk(vm, this, args, callee, FIND_INDEX, "findIndex", false)
 }
 
 fn u_find_last(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FIND_LAST, "findLast")
+    walk(vm, this, args, callee, FIND_LAST, "findLast", false)
 }
 
 fn u_find_last_index(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, FIND_LAST_INDEX, "findLastIndex")
+    walk(
+        vm,
+        this,
+        args,
+        callee,
+        FIND_LAST_INDEX,
+        "findLastIndex",
+        false,
+    )
 }
 
 fn u_some(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, SOME, "some")
+    walk(vm, this, args, callee, SOME, "some", false)
 }
 
 fn u_every(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    walk(vm, this, args, callee, EVERY, "every")
+    walk(vm, this, args, callee, EVERY, "every", false)
 }
 
 // The slots of a `reduce` frame: the callback, the length fixed at the start, the next position, whether it walks
@@ -2163,22 +2212,29 @@ const RED_K: usize = 2;
 const RED_REVERSE: usize = 3;
 const RED_ACC: usize = 4;
 
-fn reduce(vm: &mut Vm, this: Value, args: &[Value], callee: Id, right: bool) -> Res {
+pub(super) fn reduce(
+    vm: &mut Vm,
+    this: Value,
+    args: &[Value],
+    callee: Id,
+    right: bool,
+    typed: bool,
+) -> Res {
     let name = if right { "reduceRight" } else { "reduce" };
     fuel::method(vm);
-    let id = this_bytes(vm, &this, name)?;
+    let (id, label) = callback_receiver(vm, &this, name, typed)?;
     fuel::receiver_then_loop(vm);
-    let f = super::require_callback(vm, &arg(args, 0), &format!("Uint8Array.{name}"))?;
+    let f = super::require_callback(vm, &arg(args, 0), &format!("{label}.{name}"))?;
     fuel::native(vm);
     let len = len_of(vm, id);
     let (acc, k) = match args.get(1) {
         Some(acc) => (*acc, 0),
         None if len == 0 => {
             return Err(vm.type_error(&format!(
-                "Uint8Array.{name} of an empty array with no initial value."
+                "{label}.{name} of an empty array with no initial value."
             )));
         }
-        None => (byte_at(vm, id, if right { len - 1 } else { 0 }), 1),
+        None => (element_at(vm, id, if right { len - 1 } else { 0 }), 1),
     };
     vm.enter_native_sub(
         crate::native::NativeOp::Arrays,
@@ -2220,16 +2276,16 @@ fn reduce_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     };
     fr.set_index(vm, RED_K, k + 1);
     let (f, acc) = (fr.slot(vm, RED_F), fr.slot(vm, RED_ACC));
-    let v = Slot::pack(byte_at(vm, id, i));
+    let v = Slot::pack(element_at(vm, id, i));
     fr.call_slots(vm, f, Slot::UNDEF, [acc, v, Slot::index(i), this])
 }
 
 fn u_reduce(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    reduce(vm, this, args, callee, false)
+    reduce(vm, this, args, callee, false, false)
 }
 
 fn u_reduce_right(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    reduce(vm, this, args, callee, true)
+    reduce(vm, this, args, callee, true, false)
 }
 
 // ---------- TextEncoder and TextDecoder ----------
@@ -2410,12 +2466,10 @@ fn decoder_decode(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         _ => return Err(incompatible(vm, "TextDecoder.prototype.decode", &this)),
     };
     let input = arg(args, 0);
-    // A Uint8Array or an ArrayBuffer, as the reference decodes.
+    // An ArrayBuffer, a typed array of any kind or a DataView: the bytes it holds or views, as #152 decodes them.
     let bytes = match input {
         Value::Obj(o) => match &vm.heap[o as usize].kind {
-            Kind::Bytes(b) if matches!(b.elem, Elem::U8 | Elem::ArrayBuffer | Elem::DataView) => {
-                Some(**b)
-            }
+            Kind::Bytes(b) => Some(**b),
             _ => None,
         },
         _ => None,

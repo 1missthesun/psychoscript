@@ -109,9 +109,9 @@ fn programs() {
                 "TypeError: Uint8Array.prototype.toHex called on incompatible receiver a Float32Array.",
                 "TypeError: Cannot set property 'length' of a Float32Array which has only a getter.",
                 "TypeError: Cannot set property 'buffer' of a Float32Array which has only a getter.",
-                "TypeError: fa.map is not a function.",
-                "TypeError: fa.forEach is not a function.",
-                "TypeError: TextDecoder.decode expects an ArrayBuffer or a Uint8Array, received a Float32Array.",
+                "TypeError: TypedArray.map expects a function callback.",
+                "TypeError: %TypedArray%.prototype.forEach called on incompatible receiver an ArrayBuffer.",
+                "TypeError: crypto.getRandomValues expects an integer typed array, received a Float32Array.",
                 "TypeError: Float32Array.from expects a function callback.",
                 "ok",
                 "TypeError: Cannot delete property '0'.",
@@ -165,7 +165,11 @@ fn programs() {
         ])),
         &[]
     );
-    let shared = "constructor,BYTES_PER_ELEMENT,length,byteLength,byteOffset,buffer,at,slice,subarray,set,fill,reverse,indexOf,lastIndexOf,includes,join,toString,keys,values,entries";
+    let shared = concat!(
+        "constructor,BYTES_PER_ELEMENT,length,byteLength,byteOffset,buffer,at,slice,subarray,set,fill,reverse,sort,",
+        "toSorted,toReversed,with,copyWithin,indexOf,lastIndexOf,includes,join,toString,keys,values,entries,map,filter,",
+        "forEach,some,every,find,findIndex,findLast,findLastIndex,reduce,reduceRight"
+    );
     let statics = "length,name,prototype,from,of,BYTES_PER_ELEMENT";
     case!(
         "cases/typed-array-keys.js",
@@ -318,6 +322,51 @@ fn programs() {
             ["bigint"],
             "1,18446744073709551615",
             "255,0"
+        ])),
+        &[]
+    );
+    case!(
+        "cases/typed-array-callbacks.js",
+        None,
+        Ok(json!([
+            [
+                "-15532,-19995,24470,10007",
+                "15,255,45",
+                "6,-14,4",
+                "3,2",
+                true,
+                2,
+                1,
+                -1,
+                true,
+                true,
+                "-2",
+                "r,1,9,-2,5",
+                ":5:7:9:1",
+                "-1,0,0,0.5,3,NaN",
+                true,
+                "0,0,0.5,NaN,-1,3",
+                "3,-1,NaN,0.5,0,0",
+                "9,7,5,1",
+                "-7,2,3",
+                "10,200,255",
+                "1,2,3",
+                "4,5,3,4,5",
+                "1,9,3",
+                "0,3,5,1,9",
+                10,
+                999500,
+                999.5,
+                true,
+                "h\u{e9}llo"
+            ],
+            [
+                "TypeError: TypedArray.reduce of an empty array with no initial value.",
+                "TypeError: Cannot convert a number to a BigInt.",
+                "RangeError: Invalid typed array index",
+                "TypeError: TypedArray.sort expects a function callback.",
+                "TypeError: %TypedArray%.prototype.toSorted called on incompatible receiver an array."
+            ]
         ])),
         &[]
     );
