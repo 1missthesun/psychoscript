@@ -1,5 +1,5 @@
 import type { Builtins } from "./intrinsics.js"
-import { checkArrayLength } from "./limits.js"
+import { checkArrayLength, checkStringLength } from "./limits.js"
 import {
   type AstNode,
   IteratorSymbol,
@@ -232,8 +232,25 @@ export class Arr extends Obj {
   override get describe() {
     return "an array"
   }
+  // Arrays can share sub-arrays, so the text can be exponentially longer than the arrays it is made of: it is written
+  // in one pass that counts toward the string limit as it goes, a nested array as one character so that chains of
+  // one-item arrays count too.
   override toString() {
-    return this.items.map((item) => (item === null || item === undefined ? "" : coerceToString(item))).join(",")
+    const parts: Array<string> = []
+    let length = 0
+    const write = (items: Array<Value>) => {
+      for (let at = 0; at < items.length; at++) {
+        const item = items[at]
+        if (at > 0) parts.push(",")
+        const text = item instanceof Arr || item === null || item === undefined ? "" : coerceToString(item)
+        length += (at > 0 ? 1 : 0) + (item instanceof Arr ? 1 : text.length)
+        checkStringLength(length)
+        if (item instanceof Arr) write(item.items)
+        else parts.push(text)
+      }
+    }
+    write(this.items)
+    return parts.join("")
   }
   override inspect(item: (value: Value) => string) {
     return `[${this.items.map(item).join(",")}]`
