@@ -19,6 +19,19 @@ export type Call = {
 /** What every call of a durable function gets: also the arguments it was called with, as they crossed. */
 export type DurableCall = Call & { readonly args: ReadonlyArray<unknown> }
 
+/** A call an observed host function makes, with its arguments and where it was called from. */
+export type ObservedCall = Call & {
+  readonly args: ReadonlyArray<unknown>
+  /** `[]` for a direct call; a namespace's path and a property's key come later. */
+  readonly path: ReadonlyArray<string>
+}
+
+/** How an observed call ended. */
+export type CallResult =
+  | { readonly status: "success"; readonly value: unknown }
+  | { readonly status: "failure"; readonly error: unknown }
+  | { readonly status: "interrupted" }
+
 /**
  * Lets a saved run keep the functions inside values a host function returned: `encode` gets such a value and gives
  * plain data (JSON values and `Uint8Array`s); `decode` gets that data back on resume and gives a value of the same

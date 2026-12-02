@@ -4,6 +4,7 @@ import { Cause, Effect, Exit } from "effect"
 import type { Json } from "../data.js"
 import {
   type Call,
+  type CallResult,
   DurableFn,
   type DurableCall,
   Fn,
@@ -11,6 +12,7 @@ import {
   HostWork,
   Interrupted,
   Namespace,
+  type ObservedCall,
   type Snapshot,
   type Type,
 } from "../runtime/contract.js"
@@ -23,7 +25,7 @@ import { adapt, work } from "./work.js"
 // result is callable too. A host function may return a value, a Promise, or an Effect, and an Effect's requirements
 // join the runtime's environment. An Effect runs as `HostWork` with the services the run was started with.
 
-export type { Call, DurableCall, Snapshot, Type }
+export type { Call, CallResult, DurableCall, ObservedCall, Snapshot, Type }
 export { DurableFn, Fn, Namespace }
 export { functionMarker } from "../runtime/contract.js"
 
@@ -100,19 +102,6 @@ export const fn = <
   raw.set(made, f)
   return made
 }
-
-/** A call an observed host function makes, with its arguments and where it was called from. */
-export type ObservedCall = Call & {
-  readonly args: ReadonlyArray<unknown>
-  /** `[]` for a direct call; a namespace's path and a property's key come later. */
-  readonly path: ReadonlyArray<string>
-}
-
-/** How an observed call ended. */
-export type CallResult =
-  | { readonly status: "success"; readonly value: unknown }
-  | { readonly status: "failure"; readonly error: unknown }
-  | { readonly status: "interrupted" }
 
 /** Hooks around every call of an observed host function. A failing `before` stops the call. */
 export type ObserveHooks<R = never> = {

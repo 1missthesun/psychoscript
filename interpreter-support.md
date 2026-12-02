@@ -754,10 +754,11 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       can also be awaited or chained. An `idempotent` async call is interrupted by a suspend and called again, with
       the same key, on resume; otherwise a suspend fails while a call is running. `Host.durableFn` keeps its work
       running across a suspend through `start`, `wait`, and `cancel`.
-- [x] `Host.observe(fn, { before, after })` (Effect API) hooks a `Host.Fn`: `before` runs before each attempt and its
-      failure stops the call, and `after` runs once when the value, Promise or Effect the function gave has ended
-      (`success`, `failure`, `interrupted`), but not while a suspend detaches the call. Observing keeps the
-      function's kind and options; a durable function or namespace is not observed yet.
+- [x] `Host.observe(fn, { before, after })` (Promise and Effect APIs) hooks a `Host.Fn`: `before` runs before each
+      attempt and its failure stops the call, and `after` runs once when the value, Promise, Effect or `HostWork` the
+      function gave has ended (`success`, `failure`, `interrupted`), but not while a suspend detaches the call.
+      Observing keeps the function's kind and options; a sync function with sync hooks stays synchronous in the
+      Promise API. A durable function or namespace is not observed yet.
 - [x] Every value crossing in either direction is converted, never shared: plain objects and arrays are copied,
       `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`, `Map`, `Set`, and `Uint8Array` become fresh copies with
       their contents converted (a program `ArrayBuffer`, `Uint8Array` or `DataView` reaches a host function as a `Uint8Array` copy
