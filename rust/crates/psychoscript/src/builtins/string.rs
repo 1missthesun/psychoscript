@@ -2,6 +2,7 @@
 
 use super::fuel::{self, Conversions};
 use super::{arg, regexp, to_index};
+use crate::HostString;
 use crate::object::*;
 use crate::ops::{Hint, MAX_STRING_LEN};
 use crate::strings::{StrId, StrRef};
@@ -1174,67 +1175,70 @@ fn s_to_string(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     simple(vm, callee, this, args, &[], |_, _, s, _| Ok(Value::Str(s)))
 }
 
-#[cfg(feature = "locale")]
+// Through the run's locale provider, as the reference's host `Intl.Collator`; without one (no `locale` feature, none of
+// the host's), the locales and options are ignored.
 fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    use icu_collator::options::{CollatorOptions, Strength};
-    use icu_collator::{Collator, CollatorBorrowed};
-    // The root collation the reference's host uses for its default locale (en-US), built once per process.
-    static COLLATOR: std::sync::LazyLock<Option<CollatorBorrowed<'static>>> =
-        std::sync::LazyLock::new(|| {
-            Collator::try_new(Default::default(), CollatorOptions::default()).ok()
-        });
-    static PRIMARY: std::sync::LazyLock<Option<CollatorBorrowed<'static>>> =
-        std::sync::LazyLock::new(|| {
-            let mut options = CollatorOptions::default();
-            options.strength = Some(Strength::Primary);
-            Collator::try_new(Default::default(), options).ok()
-        });
     simple(vm, callee, this, args, &[Hint::String], |vm, c, s, args| {
         let o = arg_str(vm, "localeCompare", args, 0)?;
-        if !matches!(arg(args, 1), Value::Undef) || !matches!(arg(args, 2), Value::Undef) {
-            return locale_compare_with(vm, c, s, o, arg(args, 1), arg(args, 2));
-        }
-        let (a, b) = (vm.atoms.sref(s), vm.atoms.sref(o));
-        let order = match (COLLATOR.as_ref(), PRIMARY.as_ref()) {
-            (Some(c), Some(p)) if a.units.is_some() || b.units.is_some() => {
-                compare_lone(c, p, &a.utf16(), &b.utf16())
-            }
-            (Some(c), _) => c.compare(a.s, b.s),
-            _ => a.cmp16(b),
+        // The default compares the run's own text, uncopied; a host's provider gets copies.
+        let Some(provider) = vm.locale.clone() else {
+            #[cfg(feature = "locale")]
+            let order = {
+                let (tags, options) = collator_args(vm, c, args)?;
+                collate(vm.atoms.sref(s), vm.atoms.sref(o), &tags, options.as_ref())
+            };
+            #[cfg(not(feature = "locale"))]
+            let order = nfc_order(vm.text(s), vm.text(o));
+            return Ok(order_value(order));
         };
-        Ok(Value::Num(match order {
-            std::cmp::Ordering::Less => -1.0,
-            std::cmp::Ordering::Equal => 0.0,
-            std::cmp::Ordering::Greater => 1.0,
-        }))
+        let (tags, options) = collator_args(vm, c, args)?;
+        let a = HostString::from_run_text(vm.text(s));
+        let b = HostString::from_run_text(vm.text(o));
+        match provider.compare(&a, &b, &tags, options.as_ref()) {
+            Ok(order) => Ok(order_value(order)),
+            Err(message) => Err(vm.range_error(&message)),
+        }
     })
 }
 
-#[cfg(not(feature = "locale"))]
-fn s_locale_compare(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
-    use unicode_normalization::UnicodeNormalization;
-    simple(vm, callee, this, args, &[Hint::String], |vm, _, s, args| {
-        let o = arg_str(vm, "localeCompare", args, 0)?;
-        let (a, b) = (vm.atoms.sref(s), vm.atoms.sref(o));
-        let order = if a.ascii && b.ascii {
-            a.cmp16(b)
-        } else if a.units.is_none() && b.units.is_none() {
-            let na: String = a.s.nfc().collect();
-            let nb: String = b.s.nfc().collect();
-            na.encode_utf16().cmp(nb.encode_utf16())
-        } else {
-            // Carrier escapes for lone surrogates use starter code points that NFC leaves intact;
-            // decode them back to UTF-16 code units after normalization.
-            let na: String = a.s.nfc().collect();
-            let nb: String = b.s.nfc().collect();
-            crate::strings::units_of(&na).cmp(&crate::strings::units_of(&nb))
-        };
-        Ok(Value::Num(match order {
-            std::cmp::Ordering::Less => -1.0,
-            std::cmp::Ordering::Equal => 0.0,
-            std::cmp::Ordering::Greater => 1.0,
-        }))
+/// The locale tags and resolved collator options of a `localeCompare` call; `None` without locales and options.
+fn collator_args(
+    vm: &mut Vm,
+    c: &mut Conversions,
+    args: &[Value],
+) -> Result<(Vec<String>, Option<crate::locale::CollatorOptions>), Value> {
+    let (locales, options) = (arg(args, 1), arg(args, 2));
+    if matches!(locales, Value::Undef) && matches!(options, Value::Undef) {
+        return Ok((Vec::new(), None));
+    }
+    let (tags, options) = collator_options(vm, c, locales, options)?;
+    Ok((tags, Some(options)))
+}
+
+fn order_value(order: std::cmp::Ordering) -> Value {
+    Value::Num(match order {
+        std::cmp::Ordering::Less => -1.0,
+        std::cmp::Ordering::Equal => 0.0,
+        std::cmp::Ordering::Greater => 1.0,
     })
+}
+
+/// `localeCompare` without locale data (`FallbackLocale`): the NFC forms' UTF-16 code units, of two run texts.
+pub(crate) fn nfc_order(a: &str, b: &str) -> std::cmp::Ordering {
+    use unicode_normalization::UnicodeNormalization;
+    if a.is_ascii() && b.is_ascii() {
+        a.cmp(b)
+    } else if !crate::strings::has_mark(a) && !crate::strings::has_mark(b) {
+        let na: String = a.nfc().collect();
+        let nb: String = b.nfc().collect();
+        na.encode_utf16().cmp(nb.encode_utf16())
+    } else {
+        // Carrier escapes for lone surrogates use starter code points that NFC leaves intact;
+        // decode them back to UTF-16 code units after normalization.
+        let na: String = a.nfc().collect();
+        let nb: String = b.nfc().collect();
+        crate::strings::units_of(&na).cmp(&crate::strings::units_of(&nb))
+    }
 }
 
 /// Collates strings with lone surrogates as the reference's ICU does, where each weighs like an unassigned code
@@ -1505,12 +1509,12 @@ fn n_value_of(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     Ok(Value::Num(this_num(vm, &this, "valueOf")?))
 }
 
-// Through ICU4X, as the reference's host `Intl.NumberFormat` (see `number_locale`).
+// Through the run's locale provider, as the reference's host `Intl.NumberFormat` (see `number_locale`).
 fn n_to_locale_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let x = this_num(vm, &this, "toLocaleString")?;
     super::number_locale::to_locale_string(
         vm,
-        super::number_locale::Input::Number(x),
+        crate::locale::Numeric::Number(x),
         args,
         "Number.prototype.toLocaleString",
     )
@@ -1774,7 +1778,6 @@ fn m_random(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
 }
 
 // The options the host's Intl.Collator reads, in its order; the boolean ones take an object as true.
-#[cfg(feature = "locale")]
 const COLLATOR_OPTIONS: [&str; 7] = [
     "usage",
     "localeMatcher",
@@ -1785,18 +1788,16 @@ const COLLATOR_OPTIONS: [&str; 7] = [
     "ignorePunctuation",
 ];
 
-/// `localeCompare` with locales or options, as the reference hands them to the host's Intl.Collator: the locale list
-/// and the options are read through their getters, objects among them converted to strings, then the collator is
-/// made from them; what it refuses fails as the host's message, named for `String.localeCompare`.
-#[cfg(feature = "locale")]
-fn locale_compare_with(
+/// The locale tags and collator options of `localeCompare` with locales or options, as the reference hands them to
+/// the host's Intl.Collator: the locale list and the options are read through their getters, objects among them
+/// converted to strings, then resolved; what the collator refuses fails as the host's message, named for
+/// `String.localeCompare`.
+fn collator_options(
     vm: &mut Vm,
     c: &mut Conversions,
-    s: StrId,
-    o: StrId,
     locales: Value,
     options: Value,
-) -> Res {
+) -> Result<(Vec<String>, crate::locale::CollatorOptions), Value> {
     if matches!(locales, Value::Null) || matches!(options, Value::Null) {
         return Err(vm.type_error(
             "String.localeCompare cannot take null locales or options; pass undefined for the defaults.",
@@ -1851,28 +1852,18 @@ fn locale_compare_with(
         Some(_) => values[n..].to_vec(),
         None => vec![Value::Undef; 7],
     };
-    let order = collate(vm, &tags, &opts, s, o)?;
-    Ok(Value::Num(match order {
-        std::cmp::Ordering::Less => -1.0,
-        std::cmp::Ordering::Equal => 0.0,
-        std::cmp::Ordering::Greater => 1.0,
-    }))
+    resolve_collator(vm, &tags, &opts)
 }
 
-/// Makes the host's collator from its locale tags and options, and compares.
-#[cfg(feature = "locale")]
-fn collate(
+/// Validates the host collator's locale tags and resolves its options.
+fn resolve_collator(
     vm: &mut Vm,
     tags: &[Value],
     opts: &[Value],
-    s: StrId,
-    o: StrId,
-) -> Result<std::cmp::Ordering, Value> {
-    use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
-    use icu_collator::preferences::{CollationCaseFirst, CollationNumericOrdering, CollationType};
-    use icu_collator::{Collator, CollatorPreferences};
+) -> Result<(Vec<String>, crate::locale::CollatorOptions), Value> {
+    use crate::locale::{CaseFirst, CollatorOptions, Sensitivity, Usage};
     let range = |vm: &mut Vm, m: String| vm.range_error(&format!("String.localeCompare: {m}"));
-    let mut locale = None;
+    let mut texts = Vec::with_capacity(tags.len());
     for t in tags {
         let Value::Str(t) = t else {
             return Err(
@@ -1880,15 +1871,10 @@ fn collate(
             );
         };
         let text = vm.text(*t).to_owned();
-        let parsed = (!text.contains('_'))
-            .then(|| icu_locale_core::Locale::try_from_str(&text).ok())
-            .flatten();
-        match parsed {
-            Some(l) => {
-                locale.get_or_insert(l);
-            }
-            None => return Err(range(vm, format!("invalid language tag: {text}"))),
+        if text.contains('_') || icu_locale_core::Locale::try_from_str(&text).is_err() {
+            return Err(range(vm, format!("invalid language tag: {text}")));
         }
+        texts.push(text);
     }
     // An option's string, by ToString; `None` when it is undefined.
     let text = |vm: &mut Vm, v: &Value| -> Result<Option<String>, Value> {
@@ -1962,22 +1948,81 @@ fn collate(
         Value::Undef => false,
         v => vm.truthy(v),
     };
-    // The host's default locale is en-US.
-    let locale = locale.unwrap_or(icu_locale_core::locale!("en-US"));
+    let options = CollatorOptions {
+        usage: match usage.as_deref() {
+            Some("search") => Usage::Search,
+            _ => Usage::Sort,
+        },
+        collation,
+        numeric,
+        case_first: case_first.map(|cf| match cf.as_str() {
+            "upper" => CaseFirst::Upper,
+            "lower" => CaseFirst::Lower,
+            _ => CaseFirst::False,
+        }),
+        sensitivity: sensitivity.map(|s| match s.as_str() {
+            "base" => Sensitivity::Base,
+            "accent" => Sensitivity::Accent,
+            "case" => Sensitivity::Case,
+            _ => Sensitivity::Variant,
+        }),
+        ignore_punctuation,
+    };
+    Ok((texts, options))
+}
+
+/// Compares with ICU4X (`IcuLocale`): with the reference host's default collation when the call passed neither locales
+/// nor options, else with the collator its locale tags and resolved options make.
+#[cfg(feature = "locale")]
+pub(crate) fn collate(
+    a: StrRef,
+    b: StrRef,
+    tags: &[String],
+    options: Option<&crate::locale::CollatorOptions>,
+) -> std::cmp::Ordering {
+    use crate::locale::{CaseFirst, Sensitivity, Usage};
+    use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, Strength};
+    use icu_collator::preferences::{CollationCaseFirst, CollationNumericOrdering, CollationType};
+    use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences};
+    let Some(resolved) = options else {
+        // The root collation the reference's host uses for its default locale (en-US), built once per process.
+        static COLLATOR: std::sync::LazyLock<Option<CollatorBorrowed<'static>>> =
+            std::sync::LazyLock::new(|| {
+                Collator::try_new(Default::default(), CollatorOptions::default()).ok()
+            });
+        static PRIMARY: std::sync::LazyLock<Option<CollatorBorrowed<'static>>> =
+            std::sync::LazyLock::new(|| {
+                let mut options = CollatorOptions::default();
+                options.strength = Some(Strength::Primary);
+                Collator::try_new(Default::default(), options).ok()
+            });
+        return match (COLLATOR.as_ref(), PRIMARY.as_ref()) {
+            (Some(c), Some(p)) if a.units.is_some() || b.units.is_some() => {
+                compare_lone(c, p, &a.utf16(), &b.utf16())
+            }
+            (Some(c), _) => c.compare(a.s, b.s),
+            _ => a.cmp16(b),
+        };
+    };
+    // The first tag, else the host's default locale, en-US.
+    let locale = tags
+        .first()
+        .and_then(|t| icu_locale_core::Locale::try_from_str(t).ok())
+        .unwrap_or(icu_locale_core::locale!("en-US"));
     let mut prefs = CollatorPreferences::from(&locale);
     // An option overrides the locale's own extension keyword.
-    if let Some(n) = numeric {
+    if let Some(n) = resolved.numeric {
         prefs.numeric_ordering = Some(if n {
             CollationNumericOrdering::True
         } else {
             CollationNumericOrdering::False
         });
     }
-    if let Some(cf) = case_first {
-        prefs.case_first = Some(match cf.as_str() {
-            "upper" => CollationCaseFirst::Upper,
-            "lower" => CollationCaseFirst::Lower,
-            _ => CollationCaseFirst::False,
+    if let Some(cf) = resolved.case_first {
+        prefs.case_first = Some(match cf {
+            CaseFirst::Upper => CollationCaseFirst::Upper,
+            CaseFirst::Lower => CollationCaseFirst::Lower,
+            CaseFirst::False => CollationCaseFirst::False,
         });
     }
     let named = |co: &str| {
@@ -1998,28 +2043,27 @@ fn collate(
             _ => return None,
         })
     };
-    if let Some(t) = collation.as_deref().and_then(named) {
+    if let Some(t) = resolved.collation.as_deref().and_then(named) {
         prefs.collation_type = Some(t);
     }
-    if usage.as_deref() == Some("search") {
+    if resolved.usage == Usage::Search {
         prefs.collation_type = Some(CollationType::Search);
     }
     let mut options = CollatorOptions::default();
-    match sensitivity.as_deref() {
-        Some("base") => options.strength = Some(Strength::Primary),
-        Some("accent") => options.strength = Some(Strength::Secondary),
-        Some("case") => {
+    match resolved.sensitivity {
+        Some(Sensitivity::Base) => options.strength = Some(Strength::Primary),
+        Some(Sensitivity::Accent) => options.strength = Some(Strength::Secondary),
+        Some(Sensitivity::Case) => {
             options.strength = Some(Strength::Primary);
             options.case_level = Some(CaseLevel::On);
         }
         _ => options.strength = Some(Strength::Tertiary),
     }
-    if ignore_punctuation {
+    if resolved.ignore_punctuation {
         options.alternate_handling = Some(AlternateHandling::Shifted);
     }
     let Ok(collator) = Collator::try_new(prefs, options) else {
-        return Ok(vm.atoms.sref(s).cmp16(vm.atoms.sref(o)));
+        return a.cmp16(b);
     };
-    let (a, b) = (vm.atoms.sref(s).utf16(), vm.atoms.sref(o).utf16());
-    Ok(collator.compare_utf16(&a, &b))
+    collator.compare_utf16(&a.utf16(), &b.utf16())
 }

@@ -215,6 +215,7 @@ pub fn start(
     }
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+    vm.locale = setup.locale.clone();
     vm.load(program);
     Ok(Box::new(Running::new(vm, code)))
 }
@@ -257,6 +258,7 @@ pub fn start_for_resume(
     let code: Arc<str> = Arc::from(code);
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+    vm.locale = setup.locale.clone();
     vm.load(program);
     Ok(Resumed {
         running: Box::new(Running::new(vm, code)),

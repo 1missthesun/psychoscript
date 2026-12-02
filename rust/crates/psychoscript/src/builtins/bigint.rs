@@ -714,13 +714,13 @@ fn this_big(vm: &mut Vm, this: &Value, name: &str) -> Result<Id, Value> {
     }
 }
 
-// Through ICU4X, as the reference's host `Intl.NumberFormat` (see `number_locale`).
+// Through the run's locale provider, as the reference's host `Intl.NumberFormat` (see `number_locale`).
 fn to_locale_string(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = this_big(vm, &this, "toLocaleString")?;
     let digits = vm.big_text(id);
     super::number_locale::to_locale_string(
         vm,
-        super::number_locale::Input::BigInt(digits),
+        crate::locale::Numeric::BigInt(digits),
         args,
         "BigInt.prototype.toLocaleString",
     )

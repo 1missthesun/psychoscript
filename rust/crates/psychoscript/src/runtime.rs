@@ -184,6 +184,7 @@ pub(crate) struct Setup {
     pub limits: Limits,
     pub translate: Translate,
     pub program_lines: Option<(u32, u32)>,
+    pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
 }
 
 impl Setup {
@@ -280,6 +281,14 @@ impl Runtime {
     /// line is the program's.
     pub fn program_lines(mut self, first: u32, last: u32) -> Self {
         self.setup.program_lines = Some((first, last));
+        self
+    }
+
+    /// What formats dates and numbers and compares strings for the locale-sensitive built-ins, instead of the default
+    /// ([`IcuLocale`](crate::locale::IcuLocale) with the `locale` feature, else
+    /// [`FallbackLocale`](crate::locale::FallbackLocale)); see [`LocaleProvider`](crate::locale::LocaleProvider).
+    pub fn locale(mut self, provider: impl crate::locale::LocaleProvider + 'static) -> Self {
+        self.setup.locale = Some(Arc::new(provider));
         self
     }
 

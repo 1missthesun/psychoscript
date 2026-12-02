@@ -323,6 +323,8 @@ pub struct Vm {
     pub(crate) code: std::sync::Arc<str>,
     /// The byte offsets `[start, end)` of the program's own lines (`Runtime::program_lines`), the rest being the host's.
     pub(crate) program: Option<(u32, u32)>,
+    /// The host's locale provider (`Runtime::locale`), not saved with the run.
+    pub(crate) locale: Option<std::sync::Arc<dyn crate::locale::LocaleProvider>>,
     /// Set while a built-in called from bytecode or a convert frame's rerun runs: a conversion that calls the
     /// program is then restarted instead of made inline (see `conversion.rs`).
     pub(crate) convert_ok: bool,
@@ -490,6 +492,7 @@ impl Vm {
             arrays_walked: true,
             code: std::sync::Arc::from(""),
             program: None,
+            locale: None,
             convert_ok: false,
             convert_req: None,
             replay: VecDeque::new(),

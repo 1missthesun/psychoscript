@@ -29,6 +29,7 @@ mod heap;
 mod host;
 mod host_function;
 mod iteration;
+pub mod locale;
 mod native;
 mod nesting;
 mod object;
