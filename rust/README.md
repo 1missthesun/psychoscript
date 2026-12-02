@@ -125,8 +125,9 @@ reference, never from hand:
 - test262, both ways: `test262/rust-skipped.txt` (fails here, passes in the reference) and `test262/reference-gaps.txt`
   (passes here, fails in the reference) are empty and may only stay so.
 
-There is no Rust CI job: run the commands above, and the generators with no diff, before pushing. The cases marked
-`@platform "linux"` depend on the system libm and are recorded only on Linux.
+CI (`check-rust`) runs fmt, clippy and the tests without the GPU tests; `ci.yml` fails when the four TypeScript-only
+generators leave a diff. The GPU tests run locally, not in CI. test262 runs on demand, through the `test262-rust`
+workflow. The cases marked `@platform "linux"` depend on the system libm and are recorded only on Linux.
 
 Known differences:
 

@@ -1,0 +1,52 @@
+name: check-rust
+
+# Checks rust/, the Rust implementation, against its recordings from the TypeScript reference (rust/conformance/).
+# ci.yml regenerates those recordings on every pull request and fails when they drift.
+on:
+  pull_request:
+    paths:
+      - rust/**
+      - .github/workflows/check-rust.yml
+  push:
+    branches: [dev]
+    paths:
+      - rust/**
+      - .github/workflows/check-rust.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: rust
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # rustup reads rust/rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: rust -> target
+          shared-key: rust
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # GPU tests run locally, not in CI: psychoscript-gpu's need a device, psychoscript-mobile's its `gpu` feature.
+      - run: cargo test --locked --workspace --no-fail-fast --exclude psychoscript-gpu --exclude psychoscript-mobile
+      - run: cargo test --locked --no-fail-fast -p psychoscript-gpu --lib
+      - run: cargo test --locked --no-fail-fast -p psychoscript-mobile --no-default-features --features locale

@@ -31,3 +31,10 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       - run: bun run check
+      # A change to the reference fails here until rust/ follows it and its recordings are regenerated.
+      - name: Check the Rust recordings match the reference
+        working-directory: rust
+        run: |
+          bun conformance/generate.ts && bun conformance/host.ts && bun conformance/boundary.ts && bun conformance/streaming.ts
+          git diff --exit-code -- conformance
+          test -z "$(git status --porcelain -- conformance)"
