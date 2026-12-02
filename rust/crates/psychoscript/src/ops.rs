@@ -1722,7 +1722,7 @@ impl Vm {
                     return Ok(self.char_strs[b'0' as usize + *n as usize]);
                 }
                 if self.atoms.bufs.len() >= crate::vm::MAX_STRINGS {
-                    self.out_of_memory();
+                    self.strings_full();
                 }
                 self.atoms.alloc_num(*n)
             }
@@ -1856,10 +1856,17 @@ impl Vm {
         self.primitive_of(v, hint)
     }
 
+    /// Whether freed string slots leave no room under `MAX_STRINGS`; out of line, as strings past it are rare.
+    #[cold]
+    #[inline(never)]
+    fn strings_at_limit(&self) -> bool {
+        self.atoms.at_limit(crate::vm::MAX_STRINGS)
+    }
+
     /// `Strings::concat_num`, counted against the strings a run may make.
     #[inline]
     fn concat_num(&mut self, s: StrId, n: f64, num_first: bool) -> Option<Value> {
-        if self.atoms.bufs.len() >= crate::vm::MAX_STRINGS {
+        if self.atoms.bufs.len() >= crate::vm::MAX_STRINGS && self.strings_at_limit() {
             return None;
         }
         self.atoms.concat_num(s, n, num_first).map(Value::Str)

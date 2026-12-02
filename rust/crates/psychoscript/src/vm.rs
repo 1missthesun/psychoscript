@@ -576,6 +576,15 @@ impl Vm {
         self.gc.disown_suspend();
     }
 
+    /// A string past `MAX_STRINGS` slots: out of memory, unless freed slots leave room for it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn strings_full(&mut self) {
+        if self.atoms.at_limit(MAX_STRINGS) {
+            self.out_of_memory();
+        }
+    }
+
     /// A run whose objects or strings, freed slots reused first, reach their cap is stopped here: it ends at its next
     /// fuel check.
     #[cold]
@@ -625,7 +634,7 @@ impl Vm {
     #[inline(never)]
     pub fn concat_strs(&mut self, parts: &[StrId]) -> Value {
         if self.atoms.bufs.len() >= MAX_STRINGS {
-            self.out_of_memory();
+            self.strings_full();
         }
         if self.heap_meter.is_some() {
             self.charge_concat(parts);
@@ -653,7 +662,7 @@ impl Vm {
     #[inline]
     pub fn string_val(&mut self, s: String) -> Value {
         if self.atoms.bufs.len() >= MAX_STRINGS {
-            self.out_of_memory();
+            self.strings_full();
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {
             m.debt += 2 * s.len() as u64;
@@ -664,7 +673,7 @@ impl Vm {
     /// `string_val` of borrowed text (`Strings::alloc_str`).
     pub fn string_of_str(&mut self, s: &str) -> Value {
         if self.atoms.bufs.len() >= MAX_STRINGS {
-            self.out_of_memory();
+            self.strings_full();
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {
             m.debt += 2 * s.len() as u64;

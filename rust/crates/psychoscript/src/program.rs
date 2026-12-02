@@ -716,6 +716,34 @@ fn done_or_suspended(o: RunOutcome) -> Outcome {
 }
 
 /// Rebuilds a suspended run in a fresh VM of this runtime.
+#[cfg(test)]
+impl Program {
+    /// Polls the run once on this thread; whether it is waiting rather than finished.
+    pub(crate) fn poll_once(&mut self) -> bool {
+        self.advance(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    }
+
+    pub(crate) fn vm(&mut self) -> &mut Vm {
+        match &mut self.state {
+            State::Running(r) => &mut r.vm,
+            _ => panic!("not running"),
+        }
+    }
+
+    /// The run's state as a suspend would save it now.
+    pub(crate) fn capture(&self) -> Snapshot {
+        let State::Running(r) = &self.state else {
+            panic!("not running");
+        };
+        let c = snapshot::Capture {
+            code: &r.code,
+            active_ms: 0,
+        };
+        snapshot::capture(&r.vm, &c).unwrap_or_else(|_| panic!("the state can't be saved"))
+    }
+}
+
 fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::SnapshotError> {
     let restored = snapshot::header(state)?;
     let active_ms = restored.active_ms;

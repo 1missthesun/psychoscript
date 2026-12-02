@@ -30,7 +30,7 @@ use crate::vm::{
 use crate::{DiagnosticKind, Json, Limits};
 
 /// Bumped whenever the shape of saved state changes.
-pub const FORMAT: u64 = 3;
+pub const FORMAT: u64 = 4;
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your
@@ -633,7 +633,16 @@ impl Enc<'_> {
         let host = self.host(c)?;
         let std = &vm.realm.std;
         Ok(json!({
-            "strings": texts.iter().map(|(t, b)| json!([t, b])).collect::<Vec<_>>(),
+            "strings": texts
+                .iter()
+                .map(|s| {
+                    if s.builtin {
+                        json!([s.text, s.builder, true])
+                    } else {
+                        json!([s.text, s.builder])
+                    }
+                })
+                .collect::<Vec<_>>(),
             "atoms": atoms,
             "cells": vm.cells[base.cells.min(vm.cells.len())..].iter().map(slot).collect::<Vec<_>>(),
             "changed": changed,
@@ -2075,16 +2084,28 @@ impl Dec<'_> {
         })
     }
 
-    fn map(&self, vm: &mut Vm, j: &J) -> R<Box<OrderedMap>> {
+    fn map(&self, vm: &mut Vm, j: &J, weak: bool, unit_val: bool) -> R<Box<OrderedMap>> {
         let mut entries = Vec::new();
         let mut keys = Vec::new();
+        let mut seen = weak.then(rustc_hash::FxHashSet::default);
         for e in at(j, 1)?
             .as_array()
             .ok_or_else(|| invalid("a map is not a list."))?
         {
             let k = self.val(at(e, 1)?)?;
+            if weak && !matches!(k, Value::Obj(_)) {
+                return Err(invalid("a weak collection key is not an object."));
+            }
             let v = self.val(at(e, 2)?)?;
+            if unit_val && !matches!(v, Value::Undef) {
+                return Err(invalid("a weak set entry value is not undefined."));
+            }
             let key = vm.map_key(&k);
+            if let Some(seen) = &mut seen
+                && !seen.insert(key)
+            {
+                return Err(invalid("a weak collection contains a duplicate key."));
+            }
             keys.push(key);
             entries.push((uint(at(e, 0)?)?, vm.map_entry_key(key, k), v));
         }
@@ -2262,10 +2283,16 @@ impl Dec<'_> {
                     thrown,
                 }))
             }
-            "m" => Kind::Map(self.map(vm, f(1)?)?),
-            "s" => Kind::Set(self.map(vm, f(1)?)?),
-            "wm" => Kind::WeakMap(self.map(vm, f(1)?)?),
-            "ws" => Kind::WeakSet(self.map(vm, f(1)?)?),
+            "m" => Kind::Map(self.map(vm, f(1)?, false, false)?),
+            "s" => Kind::Set(self.map(vm, f(1)?, false, false)?),
+            "wm" => {
+                vm.heap.weak = true;
+                Kind::WeakMap(self.map(vm, f(1)?, true, false)?)
+            }
+            "ws" => {
+                vm.heap.weak = true;
+                Kind::WeakSet(self.map(vm, f(1)?, true, true)?)
+            }
             "gen" => Kind::Generator(self.gen_state(vm, f(1)?)?),
             "ai" | "mi" | "xi" => {
                 let target = self.id(f(1)?)?;
@@ -2573,7 +2600,15 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     // Strings first: values refer to them.
     let mut texts = Vec::new();
     for t in field_list(st, "strings")? {
-        texts.push((string(at(t, 0)?)?, boolean(at(t, 1)?)?));
+        let builtin = match t.as_array().and_then(|a| a.get(2)) {
+            Some(v) => boolean(v)?,
+            None => false,
+        };
+        texts.push(crate::strings::SavedStr {
+            text: string(at(t, 0)?)?,
+            builder: boolean(at(t, 1)?)?,
+            builtin,
+        });
     }
     // A freed atom is saved as null and restored as a free id.
     let atoms: Vec<Option<u32>> = field_list(st, "atoms")?
@@ -2627,6 +2662,18 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     }
     for (i, o) in rest.iter().enumerate() {
         vm.heap[base.heap + i] = dec.obj(vm, o)?;
+    }
+    // Every heap object is decoded; verify weak collection keys are not host namespaces (matching `weak_key`).
+    for o in vm.heap.iter() {
+        if let Kind::WeakMap(m) | Kind::WeakSet(m) = &o.kind {
+            for &(k, _) in m.iter() {
+                if let Value::Obj(kid) = k
+                    && matches!(vm.heap[kid as usize].kind, Kind::Namespace(_))
+                {
+                    return Err(invalid("a weak collection key cannot be a namespace."));
+                }
+            }
+        }
     }
 
     let cells = field_list(st, "cells")?;
@@ -2983,6 +3030,89 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(read, (depth, leaf()));
+    }
+
+    #[test]
+    fn weak_collection_with_namespace_key_is_refused_on_restore() {
+        use std::sync::mpsc;
+
+        use crate::{Namespace, ProgramOptions, RunOutcome, Runtime};
+
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let rt = Runtime::make().globals(move |_| {
+            let tx = tx.clone();
+            [
+                (
+                    "ns",
+                    HostValue::Namespace(Namespace::new(
+                        |_| Ok(Vec::new()),
+                        |_| -> crate::Resolved { crate::Failure::missing("none").into() },
+                    )),
+                ),
+                (
+                    "pause",
+                    HostValue::Function(
+                        HostFunction::new_async(move |_, _| {
+                            let tx = tx.clone();
+                            async move {
+                                let _ = tx.send(());
+                                std::future::pending::<()>().await;
+                                Ok(HostValue::Undefined)
+                            }
+                        })
+                        .idempotent(),
+                    ),
+                ),
+            ]
+        });
+        let code = r#"
+            const wm = new WeakMap([[{}, 1]])
+            const ws = new WeakSet([{}])
+            const sub = ns.child
+            await pause()
+            return [wm.has(sub), ws.has(sub)]
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let outcome = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                suspender.suspend(None).unwrap();
+            });
+            let out = program.run_resumable().unwrap();
+            h.join().unwrap();
+            out
+        });
+        let RunOutcome::Suspended(saved) = outcome else {
+            panic!("expected suspend");
+        };
+        let base_heap = saved.state.0["header"]["base"][0].as_u64().unwrap();
+        let heap = saved.state.0["state"]["heap"].as_array().unwrap();
+        let ns_id = heap
+            .iter()
+            .enumerate()
+            .find_map(|(i, o)| (o[3][0].as_str() == Some("t")).then_some(base_heap + i as u64))
+            .expect("namespace object in snapshot");
+        for tag in ["wm", "ws"] {
+            let mut tampered = saved.state.clone();
+            let rest = tampered.0["state"]["heap"].as_array_mut().unwrap();
+            let obj = rest
+                .iter_mut()
+                .find(|o| o[3][0].as_str() == Some(tag))
+                .expect("weak collection in snapshot");
+            // Replace the key of entry 0 with the namespace object id.
+            obj[3][1][1][0][1] = val(&Value::Obj(ns_id as Id));
+            tampered.0["header"]["state"] = json!(state_hash(&tampered.0["state"]));
+            let err = rt
+                .resume(&tampered)
+                .err()
+                .expect("namespace key must be rejected");
+            assert!(
+                err.message.contains("cannot be a namespace"),
+                "{tag}: unexpected error: {}",
+                err.message
+            );
+        }
     }
 
     /// The shape `natives` keeps, of a fresh image `change` was applied to.
