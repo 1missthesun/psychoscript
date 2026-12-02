@@ -678,7 +678,7 @@ impl Enc<'_> {
             "lazyBuiltins": vm.lazy_builtins,
             "std": [std.regexp, std.date, std.uint8, std.buffer, std.text_encoder, std.text_decoder,
                     std.weak_map, std.weak_set, std.iterator_helper, std.uri_error, std.url, std.params,
-                    std.headers, std.loaded, std.array_buffer, std.typed, std.bigint, std.data_view],
+                    std.headers, std.loaded, std.array_buffer, std.typed, std.bigint, std.data_view, std.crypto],
             "host": host,
         }))
     }
@@ -2815,6 +2815,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     }
     realm.bigint = id(16)?;
     realm.data_view = id(17)?;
+    realm.crypto = id(18)?;
     if !vm.intern_restored(base.heap) {
         return Err(invalid("a BigInt is saved twice."));
     }

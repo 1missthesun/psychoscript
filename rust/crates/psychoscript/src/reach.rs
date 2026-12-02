@@ -67,6 +67,8 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         std.headers,
         std.array_buffer,
         std.data_view,
+        std.bigint,
+        std.crypto,
     ]
     .into_iter()
     .chain(std.typed)
