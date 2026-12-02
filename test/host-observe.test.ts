@@ -337,6 +337,30 @@ describe("Host.observe for Fn", () => {
     expect(observed.properties).toBe(call.properties)
   })
 
+  test("a hand-built Fn's HostWork whose stop throws interrupts the run, and after reports it once", async () => {
+    const events: Array<string> = []
+    const work = new HostWork(() => () => {
+      throw new Error("stop failed")
+    })
+    const slow = new Host.Fn(() => work, "async", false, undefined)
+    const runtime = Runtime.make({
+      globals: () => ({
+        slow: Host.observe(slow, {
+          before: () => record(events, "before"),
+          after: (_, ended) => record(events, `after ${ended.status}`),
+        }),
+      }),
+    })
+    await run(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(runtime.execute("slow()"))
+        yield* Effect.sleep(5)
+        yield* Fiber.interrupt(fiber)
+      }),
+    )
+    expect(events).toEqual(["before", "after interrupted"])
+  })
+
   test("observing does not change the snapshot's host identity", async () => {
     const snapshot = { encode: (value: unknown) => value, decode: (data: unknown) => data }
     const hold = Host.fn(() => new Promise(() => {}), { type: "async", idempotent: true, snapshot })

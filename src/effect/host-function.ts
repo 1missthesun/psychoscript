@@ -249,7 +249,14 @@ const fromWork = (work: HostWork): Effect.Effect<unknown, unknown> =>
       }
       if (ended) return
       return Effect.promise(async () => {
-        if (typeof stop === "function") stop()
+        if (typeof stop === "function") {
+          try {
+            stop()
+          } catch {
+            // A hand-built work's stop that throws never calls `done`: the interruption completes here.
+            return
+          }
+        }
         await done
       })
     }),

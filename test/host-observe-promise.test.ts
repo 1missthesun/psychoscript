@@ -371,6 +371,42 @@ describe("Host.observe for Fn (Promise API)", () => {
     expect(observed.properties).toBe(call.properties)
   })
 
+  test("an observed call carries no context, in its type or its object", async () => {
+    let seen: Host.ObservedCall | undefined
+    const runtime = Runtime.make({
+      globals: () => ({
+        read: Host.observe(Host.fn(() => 1), {
+          before: (call) => {
+            seen = call
+            // @ts-expect-error the Promise API's observed call has no run context
+            void call.context
+          },
+        }),
+      }),
+    })
+    expect(await runtime.execute("return read()")).toMatchObject({ ok: true, value: 1 })
+    if (seen === undefined) throw new Error("expected an observed call")
+    expect("context" in seen).toBe(false)
+  })
+
+  test("a hand-built Fn's HostWork whose stop throws interrupts the run, and after reports it once", async () => {
+    const events: Array<string> = []
+    const work = new HostWork(() => () => {
+      throw new Error("stop failed")
+    })
+    const slow = new Host.Fn(() => work, "async", false, undefined)
+    const runtime = Runtime.make({
+      globals: () => ({
+        slow: Host.observe(slow, {
+          before: () => record(events, "before"),
+          after: (_, ended) => record(events, `after ${ended.status}`),
+        }),
+      }),
+    })
+    expect(await runtime.execute('slow(); return "done"')).toMatchObject({ ok: true, value: "done" })
+    expect(events).toEqual(["before", "after interrupted"])
+  })
+
   test("observing does not change the snapshot's host identity", async () => {
     const snapshot = { encode: (value: unknown) => value, decode: (data: unknown) => data }
     const hold = Host.fn(() => new Promise(() => {}), { type: "async", idempotent: true, snapshot })

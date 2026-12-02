@@ -10,7 +10,6 @@ import {
   HostWork,
   Interrupted,
   Namespace,
-  type ObservedCall,
   type Settled,
   type Snapshot,
   type Type,
@@ -27,8 +26,14 @@ export type Call = Omit<RunCall, "context">
 /** What every call of a durable function gets: also the arguments it was called with, as they crossed. */
 export type DurableCall = Call & { readonly args: ReadonlyArray<unknown> }
 
+/** A call an observed host function makes, with its arguments and where it was called from. */
+export type ObservedCall = Call & {
+  readonly args: ReadonlyArray<unknown>
+  /** `[]` for a direct call; a namespace's path and a property's key come later. */
+  readonly path: ReadonlyArray<string>
+}
+
 export type { CallResult, Snapshot, Type }
-export type { ObservedCall } from "./runtime/contract.js"
 export { DurableFn, Fn, Namespace }
 export { functionMarker } from "./runtime/contract.js"
 
@@ -122,7 +127,6 @@ const observedCall = (call: RunCall, args: ReadonlyArray<unknown>): ObservedCall
   get signal() {
     return call.signal
   },
-  context: call.context,
 })
 
 // One call: `before`, the function, and `after` when it really ends. A sync function with sync hooks stays synchronous;
@@ -311,7 +315,14 @@ const pending = (
     return () => {
       if (ended) return stopAfter?.()
       stopped = true
-      if (typeof stopInner === "function") stopInner()
+      if (typeof stopInner === "function") {
+        try {
+          stopInner()
+        } catch {
+          // A hand-built work's stop that throws never calls `done`: settle now, once, as the stop would have.
+          return finish({ ok: false, error: new Interrupted() })
+        }
+      }
       // A HostWork's cleanup is waited for, like the Effect API's: its `done` reports the interruption.
       if (waitingOnWork) return
       finish({ ok: false, error: new Interrupted() })

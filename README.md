@@ -149,8 +149,9 @@ template's host tag receives both the cooked strings and their original `raw` st
 - **`Host.observe(fn, { before, after })`** (Promise and Effect APIs): wraps a `Host.fn` with hooks around every
   call: `before` runs before the work (returning a Promise or Effect in the respective API), and `after` runs once,
   when the value (or the Promise, Effect or `HostWork`) it gave has ended, with `success`, `failure` or
-  `interrupted` (a suspend fires it not at all). The hook's call also has the `args` and `path` (`[]` for now).
-  Every option stays the function's own, and `Host.observe(fn, {})` is `fn`. A sync function with sync hooks stays
+  `interrupted` (a suspend fires it not at all). The hook's call also has the `args` and `path` (`[]` for now);
+  in the Promise API it has no `context`, and in the Effect API it has the run's context. Every option stays the
+  function's own, and `Host.observe(fn, {})` is `fn`. A sync function with sync hooks stays
   synchronous in the Promise API. Only `Host.Fn` can be observed for now.
 - **`Host.durableFn({ start, wait, cancel, properties })`**: work that keeps running across a suspend. `start` returns JSON kept in
   the snapshot; `wait(data)` gets the result (again after a resume); `cancel(data)` runs if the run ends without it.

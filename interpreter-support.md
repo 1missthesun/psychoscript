@@ -758,7 +758,8 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       attempt and its failure stops the call, and `after` runs once when the value, Promise, Effect or `HostWork` the
       function gave has ended (`success`, `failure`, `interrupted`), but not while a suspend detaches the call.
       Observing keeps the function's kind and options; a sync function with sync hooks stays synchronous in the
-      Promise API. A durable function or namespace is not observed yet.
+      Promise API. The Promise API's observed call has no `context`; the Effect API's has the run's context. A
+      durable function or namespace is not observed yet.
 - [x] Every value crossing in either direction is converted, never shared: plain objects and arrays are copied,
       `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`, `Map`, `Set`, and `Uint8Array` become fresh copies with
       their contents converted (a program `ArrayBuffer`, `Uint8Array` or `DataView` reaches a host function as a `Uint8Array` copy
