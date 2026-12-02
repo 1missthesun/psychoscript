@@ -23,12 +23,12 @@ pub struct Limits {
     pub max_source_bytes: Option<usize>,
     /// What `timeout_ms` and `slice_ms` count; [`Clock::Wall`] by default.
     pub clock: Clock,
-    /// The longest a run may compute without awaiting the host: from its start or resume, or from when a host call it
-    /// awaited delivers its outcome, to the next. Promise jobs don't end it, and synchronous host calls in between don't
-    /// count. A run past it stops with [`DiagnosticKind::SliceExceeded`]. Under [`Clock::ThreadCpu`] a stretch's CPU
-    /// time is measured once it has run a sixteenth of the slice, so it may run up to that much past it, and its host
-    /// calls are left out as for the timeout: with them, it may use ten times the slice. `None` (the default) is no
-    /// limit.
+    /// The longest a run may compute without awaiting the host: from its start, or from when a host call it awaited
+    /// delivers its outcome, to the next. Promise jobs don't end it, nor does a suspend and resume, and synchronous host
+    /// calls in between don't count. A run past it stops with [`DiagnosticKind::SliceExceeded`]. Under
+    /// [`Clock::ThreadCpu`] a stretch's CPU time is measured once it has run a sixteenth of the slice, so it may run up
+    /// to that much past it, and its host calls are left out as for the timeout: with them, it may use ten times the
+    /// slice. `None` (the default) is no limit.
     pub slice_ms: Option<u64>,
 }
 

@@ -29,6 +29,18 @@ pub(crate) struct Slice {
     pub(crate) wall: Instant,
 }
 
+/// What a run spent besides its active time, saved with its state so that a resume goes on from it rather than from
+/// nothing: under `Limits::slice_ms`, how far the stretch in progress is, on the run's clock and, under
+/// `Clock::ThreadCpu`, with host calls (none while it hasn't been measured); and under `Clock::ThreadCpu`, the run's
+/// CPU time with host calls and its waits, which the backstops bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Carried {
+    pub(crate) stretch: Duration,
+    pub(crate) stretch_total: Duration,
+    pub(crate) total: Duration,
+    pub(crate) waited: Duration,
+}
+
 /// The part of the slice a stretch runs before its CPU time is measured (so that the many short ones never read the
 /// thread's clock); what it used meanwhile isn't counted, so a stretch may run up to that much past the slice.
 pub(crate) const SLICE_SLACK: u32 = 16;
@@ -50,13 +62,13 @@ struct Mark {
 pub(crate) struct CpuMeter {
     /// CPU time used before the stretch in progress, and before the run was resumed, without host calls.
     used: Duration,
-    /// CPU time used since the run started or resumed, with host calls.
+    /// CPU time used, before the run was resumed too, with host calls.
     total: Duration,
     /// The stretch in progress, or `None` between stretches (or if reading the thread clock failed).
     mark: Option<Mark>,
     /// The wall-clock time of the host calls since the last reading.
     host: Duration,
-    /// Wall-clock time spent waiting on host calls.
+    /// Wall-clock time spent waiting on host calls, before the run was resumed too.
     waited: Duration,
     /// When the wait in progress began.
     wait_since: Option<Instant>,
@@ -78,9 +90,11 @@ impl CpuMeter {
         }
     }
 
-    /// The run starts, having used `used` before it was resumed.
-    pub(crate) fn start(&mut self, used: Duration) {
+    /// The run starts, having used `used`, and spent what `carried` says, before it was resumed.
+    pub(crate) fn start(&mut self, used: Duration, carried: &Carried) {
         self.used = used;
+        self.total = carried.total;
+        self.waited = carried.waited;
     }
 
     /// A stretch of the run starts on the calling thread; a wait in progress ends.
@@ -143,10 +157,16 @@ impl CpuMeter {
         self.used
     }
 
-    /// The CPU time the run used without host calls, and since it started or resumed with them.
+    /// The CPU time the run used, without host calls and with them.
     pub(crate) fn read(&mut self) -> (Duration, Duration) {
         self.fold();
         (self.used, self.total)
+    }
+
+    /// The CPU time the run used with host calls, and the wall-clock time it spent waiting on them.
+    pub(crate) fn spent(&mut self) -> (Duration, Duration) {
+        self.fold();
+        (self.total, self.waited)
     }
 
     /// Wall-clock time spent in a wait on the calling thread, which used no CPU time meanwhile.

@@ -1895,6 +1895,7 @@ mod tests {
             &crate::snapshot::Capture {
                 code: CODE,
                 active_ms: 0,
+                carried: Default::default(),
             },
         );
         let Ok(saved) = saved else {

@@ -32,6 +32,8 @@ pub(crate) struct Running {
     timer_armed: bool,
     /// Active time earlier runs of the same execution used, before a resume.
     pub active_before: Duration,
+    /// What they spent besides, before a resume (see `cpu::Carried`).
+    pub carried: crate::cpu::Carried,
     /// Back-edges until the next round trip, in the round-trip test mode.
     round_trip_every: u32,
     /// Round trips still to skip after one that saved a large state.
@@ -395,9 +397,11 @@ impl Program {
                         .checked_sub(r.active_before)
                         .unwrap_or_else(Instant::now);
                     if let Some(c) = &mut r.vm.cpu {
-                        c.start(r.active_before);
+                        c.start(r.active_before, &r.carried);
+                        // A run a round trip swapped in mid-poll starts its stretch here.
+                        c.enter();
                     }
-                    r.vm.slice_restart();
+                    r.vm.slice_start(&r.carried);
                     if round_trips(&self.shared) {
                         r.vm.start_roundtrip(r.round_trip_every);
                     }
@@ -586,11 +590,13 @@ impl Program {
         }
         let used = r.vm.time_used();
         let active_ms = used.max(r.active_before).as_millis() as u64;
+        let carried = r.vm.carried();
         let captured = snapshot::capture(
             &r.vm,
             &snapshot::Capture {
                 code: &r.code,
                 active_ms,
+                carried,
             },
         );
         match request {
@@ -739,6 +745,7 @@ impl Program {
         let c = snapshot::Capture {
             code: &r.code,
             active_ms: 0,
+            carried: Default::default(),
         };
         snapshot::capture(&r.vm, &c).unwrap_or_else(|_| panic!("the state can't be saved"))
     }
@@ -746,11 +753,12 @@ impl Program {
 
 fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::SnapshotError> {
     let restored = snapshot::header(state)?;
-    let active_ms = restored.active_ms;
+    let (active_ms, carried) = (restored.active_ms, restored.carried);
     let mut started = run::start_for_resume(rt, restored)?;
     snapshot::restore(&mut started.running.vm, state, &started.bytecode)?;
     let mut r = started.running;
     r.active_before = Duration::from_millis(active_ms);
+    r.carried = carried;
     // The program's body already started: what runs next comes from the saved frames and jobs.
     r.mark_resumed();
     Ok(r)
@@ -764,6 +772,7 @@ impl Running {
             started: false,
             timer_armed: false,
             active_before: Duration::ZERO,
+            carried: Default::default(),
             round_trip_every: ROUNDTRIP_TICKS,
             skip: 0,
         }

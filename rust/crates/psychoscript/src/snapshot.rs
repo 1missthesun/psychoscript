@@ -515,6 +515,7 @@ fn cross(c: &crate::cross::Cross) -> J {
 pub struct Capture<'c> {
     pub code: &'c str,
     pub active_ms: u64,
+    pub carried: crate::cpu::Carried,
 }
 
 struct Enc<'v> {
@@ -595,12 +596,21 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
+    // What the run spent besides its active time, in microseconds, so that a resume goes on from it (`cpu::Carried`):
+    // a round trip makes one, which would lose a stretch rounded to milliseconds.
+    let us = |d: std::time::Duration| json!(d.as_micros() as u64);
     // The run's time is its CPU time (`activeMs` too); a wall-clock run's header is as it always was.
     if limits.clock == crate::Clock::ThreadCpu {
         header["limits"]["clock"] = json!("threadCpu");
+        header["budget"]["totalUs"] = us(c.carried.total);
+        header["budget"]["waitedUs"] = us(c.carried.waited);
     }
     if let Some(ms) = limits.slice_ms {
         header["limits"]["sliceMs"] = json!(ms);
+        header["budget"]["stretchUs"] = us(c.carried.stretch);
+        if limits.clock == crate::Clock::ThreadCpu {
+            header["budget"]["stretchTotalUs"] = us(c.carried.stretch_total);
+        }
     }
     if let Some(n) = limits.max_value_depth {
         header["limits"]["maxValueDepth"] = json!(n);
@@ -2510,6 +2520,7 @@ pub struct Restored {
     pub hosts: String,
     pub limits: Limits,
     pub active_ms: u64,
+    pub carried: crate::cpu::Carried,
 }
 
 /// Reads a state's header, checking it belongs to this build and its source matches its hash; the run's setup then
@@ -2538,6 +2549,10 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     let limits = field(header, "limits")?;
     let opt = |name: &str| field(limits, name).map(J::as_u64);
     let budget = field(header, "budget")?;
+    // Saved only where they apply, and not before this build: none is nothing spent.
+    let us = |name: &str| {
+        std::time::Duration::from_micros(budget.get(name).and_then(J::as_u64).unwrap_or(0))
+    };
     Ok(Restored {
         code,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
@@ -2569,6 +2584,12 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             max_source_bytes: None,
         },
         active_ms: field(budget, "activeMs")?.as_u64().unwrap_or(0),
+        carried: crate::cpu::Carried {
+            stretch: us("stretchUs"),
+            stretch_total: us("stretchTotalUs"),
+            total: us("totalUs"),
+            waited: us("waitedUs"),
+        },
     })
 }
 

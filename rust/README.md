@@ -179,7 +179,8 @@ Known differences:
   on host calls count on the wall clock, up to ten times the timeout. The check reads the thread's clock only when the
   wall time since its last reading could have used up the budget. `Limits::slice_ms` bounds each stretch between
   awaits of the host the same way, also leaving out host calls, and stops the run with `SliceExceeded`, so a host
-  needn't watch the run from outside. Under `ThreadCpu` a stretch's CPU time is measured from when it has run a
+  needn't watch the run from outside. A suspend saves how far the stretch in progress had gone, and under `ThreadCpu`
+  the CPU time with host calls and the waits, so a resume goes on from there instead of starting them again. Under `ThreadCpu` a stretch's CPU time is measured from when it has run a
   sixteenth of the slice, so it may run up to that much past it. On wasm32 the clocks are `performance.now()` and
   `Date.now()` (`web-time`), and `ThreadCpu` counts wall-clock time.
 - **Compiling:** the parser recurses once a level of syntax and has no guard of its own, so a program is parsed on a

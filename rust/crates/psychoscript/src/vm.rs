@@ -1305,6 +1305,52 @@ impl Vm {
         }
     }
 
+    /// With `Limits::slice_ms`, the run starts: a stretch starts, or, for a resumed run, the one in progress when it was
+    /// suspended goes on from where it was (`carried`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn slice_start(&mut self, carried: &crate::cpu::Carried) {
+        self.slice_restart();
+        let resumed = self.resumed;
+        let (Some(s), cpu) = (self.slice.as_deref_mut(), self.cpu.as_deref_mut()) else {
+            return;
+        };
+        match cpu {
+            None => s.wall = s.wall.checked_sub(carried.stretch).unwrap_or(s.wall),
+            // Measured from the resume on, against where it was: a run resumed again before each stretch had run the
+            // part of the slice that isn't would never be.
+            Some(c) if resumed => {
+                let (used, total) = c.read();
+                s.from = Some((
+                    used.saturating_sub(carried.stretch),
+                    total.saturating_sub(carried.stretch_total),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// What the run spent besides its active time, for its saved state (see `cpu::Carried`).
+    pub(crate) fn carried(&mut self) -> crate::cpu::Carried {
+        let mut carried = crate::cpu::Carried::default();
+        if let Some(c) = self.cpu.as_deref_mut() {
+            (carried.total, carried.waited) = c.spent();
+        }
+        if let Some(s) = self.slice.as_deref() {
+            match (s.from, self.cpu.as_deref_mut()) {
+                (_, None) => carried.stretch = s.wall.elapsed(),
+                (Some((used0, total0)), Some(c)) => {
+                    let (used, total) = c.read();
+                    carried.stretch = used.saturating_sub(used0);
+                    carried.stretch_total = total.saturating_sub(total0);
+                }
+                // Not measured yet: within the part of the slice every stretch runs before it is.
+                (None, Some(_)) => {}
+            }
+        }
+        carried
+    }
+
     /// A synchronous host call starts, which neither the CPU time (`Clock::ThreadCpu`) nor a stretch under
     /// `Limits::slice_ms` counts: when it started on the wall clock, as each leaves out its wall-clock duration.
     pub(crate) fn host_span(&mut self) -> Option<Instant> {

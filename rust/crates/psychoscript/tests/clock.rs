@@ -80,10 +80,21 @@ fn a_busy_loop_is_stopped_at_its_cpu_budget() {
         o.result.unwrap_err().message_lossy(),
         "Execution timed out after 300ms."
     );
+    // In the round-trip test mode the thread also saves and restores the run every few milliseconds, which isn't
+    // the run's time, as a resume isn't.
+    let most = match roundtrip() {
+        true => Duration::from_secs(3),
+        false => Duration::from_millis(600),
+    };
     assert!(
-        used >= Duration::from_millis(300) && used < Duration::from_millis(600),
+        used >= Duration::from_millis(300) && used < most,
         "{used:?}"
     );
+}
+
+/// Whether the round-trip test mode is on (`PSYCHOSCRIPT_ROUNDTRIP=1`).
+fn roundtrip() -> bool {
+    std::env::var_os("PSYCHOSCRIPT_ROUNDTRIP").is_some_and(|v| v == "1")
 }
 
 #[test]
@@ -384,6 +395,125 @@ fn a_suspended_run_keeps_its_clock() {
         state.0["header"]["limits"],
         json!({ "timeoutMs": 50, "maxOutputBytes": null })
     );
+}
+
+/// Runs `code`, suspending it about every 40 ms and resuming it from its state's bytes until it ends: its outcome, how
+/// many times it resumed, and the wall-clock time it was running.
+fn resumed_every_40ms(rt: &Runtime, code: &str) -> (psychoscript::Outcome, u32, Duration) {
+    let mut program = rt.program(code, &ProgramOptions::new());
+    let mut running_for = Duration::ZERO;
+    for resumes in 0.. {
+        let suspender = program.suspender();
+        let start = Instant::now();
+        let outcome = thread::scope(|s| {
+            let running = s.spawn(move || program.run_resumable().unwrap());
+            thread::sleep(Duration::from_millis(40));
+            while !running.is_finished() && suspender.suspend(None).is_err() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            running.join().unwrap()
+        });
+        running_for += start.elapsed();
+        match outcome {
+            RunOutcome::Done(o) => return (o, resumes, running_for),
+            RunOutcome::Suspended(s) => {
+                let bytes = psychoscript::to_bytes(&s.state);
+                program = rt.resume_bytes(&bytes).unwrap();
+            }
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_run_resumed_again_and_again_keeps_its_slice_its_timeout_and_its_waits() {
+    let _quiet = quiet();
+    // Resumed every 40 ms, a run ends once it has run `ms` in all.
+    let ends =
+        |rt: Runtime, code: &str, ms: u64, over: fn(&psychoscript::Outcome) -> bool, what: &str| {
+            let budget = Duration::from_millis(ms);
+            let (o, resumes, running_for) = resumed_every_40ms(&rt, code);
+            assert!(over(&o), "{what}: {:?} after {resumes} resumes", o.result);
+            assert!(
+                resumes >= 1
+                    && running_for >= budget
+                    && running_for < budget + Duration::from_secs(3),
+                "{what}: {resumes} resumes, {running_for:?}"
+            );
+        };
+    let busy = "await tick(); while (true) {}";
+    for clock in [Clock::Wall, Clock::ThreadCpu] {
+        let slice = format!("{clock:?} slice");
+        ends(ticking(sliced(300, clock)), busy, 300, sliced_out, &slice);
+        let timeout = format!("{clock:?} timeout");
+        ends(ticking(limits(300, clock)), busy, 300, timed_out, &timeout);
+    }
+    // A stretch's CPU time isn't measured before it has run a sixteenth of the slice, here 200 ms, longer than the run
+    // goes between resumes: each resume measures it from there on.
+    let slow = ticking(sliced(3200, Clock::ThreadCpu));
+    ends(
+        slow,
+        busy,
+        3200,
+        sliced_out,
+        "ThreadCpu slice past its slack",
+    );
+    // Waits under a 30 ms CPU timeout end the run at the backstop, ten times it.
+    ends(
+        waiting(limits(30, Clock::ThreadCpu)),
+        "await wait()",
+        300,
+        timed_out,
+        "waits",
+    );
+}
+
+#[test]
+fn a_resumed_run_keeps_its_cpu_time_with_host_calls() {
+    let _quiet = quiet();
+    // `spend(ms)` uses that much CPU time in a host call; `wait()` never settles the first time, and at once after.
+    let ms = |args: &[HostValue]| args.first().and_then(HostValue::as_f64).unwrap_or(0.0) as u64;
+    let waited = Arc::new(AtomicBool::new(false));
+    let rt = Runtime::make()
+        .limits(limits(30, Clock::ThreadCpu))
+        .globals(move |_| {
+            let waited = waited.clone();
+            [
+                (
+                    "spend",
+                    HostValue::from(HostFunction::new(move |args, _| {
+                        let clock = psychoscript::thread_clock::ThreadClock::current();
+                        let until = clock.now() + Duration::from_millis(ms(&args));
+                        while clock.now() < until {
+                            std::hint::spin_loop();
+                        }
+                        HostValue::Undefined
+                    })),
+                ),
+                (
+                    "wait",
+                    HostValue::from(
+                        HostFunction::new_async(move |_, _| {
+                            let again = waited.swap(true, Ordering::Relaxed);
+                            async move {
+                                if !again {
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok(HostValue::Undefined)
+                            }
+                        })
+                        .idempotent(),
+                    ),
+                ),
+            ]
+        });
+    // 200 ms of CPU time in host calls before the suspend and 200 ms after, under a 30 ms timeout: past the backstop,
+    // ten times it, in all.
+    let code = "spend(200); await wait(); spend(200); await wait(); return 1";
+    let state = suspend_waiting(&rt, code);
+    assert!(state.0["header"]["budget"]["totalUs"].as_u64().unwrap() >= 200_000);
+    let o = rt.resume(&state).unwrap().run().unwrap();
+    assert!(timed_out(&o), "{:?}", o.result);
 }
 
 /// The thread's CPU, and pinning to it, on Linux.
