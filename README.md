@@ -131,7 +131,8 @@ built-ins); resuming it in another build, or from malformed bytes, rejects with 
 
 `globals` is called for each run (and again on resume) with the `Run`: its `id`, and `metadata`, JSON the host keeps
 with the run. It returns the program's globals; they shadow built-ins of the same name, and plain objects of host
-functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies, and results are copied back.
+functions act as namespaces (`fs.read(...)`). Arguments reach the host as copies, and results are copied back. A tagged
+template's host tag receives both the cooked strings and their original `raw` strings, followed by the substitutions.
 
 - **`Host.fn(f, options)`**: `f(args, call)` returns a value or a Promise, or throws. `call` has the call's `key`, a
   `signal`, and `suspending()`. `options.type`:

@@ -159,6 +159,10 @@ export const hostGlobals = <R>(
       return copied
     }
     const copied = value.toHost(next)
+    if (value instanceof Arr && Array.isArray(copied)) {
+      const raw = get(value, "raw")
+      if (raw instanceof Arr) Object.defineProperty(copied, "raw", { value: raw.toHost(next) })
+    }
     seen.delete(value)
     return copied
   }
