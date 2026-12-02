@@ -17,7 +17,7 @@
     "1,2,3",
     "1,2",
     "1::2",
-    "RangeError: Invalid string length",
+    "RangeError: Maximum BigInt size exceeded",
     "RangeError: Invalid string length"
   ],
   "logs": [],

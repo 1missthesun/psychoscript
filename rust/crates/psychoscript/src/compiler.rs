@@ -137,6 +137,28 @@ fn compile_in(
             offset: None,
         });
     }
+    // A BigInt literal past the size cap fails to parse, at its start, as the reference's parser refuses it.
+    struct BigLiterals(Option<u32>);
+    impl<'a> Visit<'a> for BigLiterals {
+        fn visit_big_int_literal(&mut self, it: &BigIntLiteral<'a>) {
+            if self.0.is_none_or(|at| it.span.start < at)
+                && !crate::builtins::bigint::fits(
+                    &num_bigint::BigInt::parse_bytes(it.value.as_bytes(), 10).unwrap_or_default(),
+                )
+            {
+                self.0 = Some(it.span.start);
+            }
+        }
+    }
+    let mut big = BigLiterals(None);
+    big.visit_program(&parsed.program);
+    if let Some(at) = big.0 {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: format!("RangeError: {}", crate::builtins::bigint::TOO_BIG),
+            offset: Some(at),
+        });
+    }
     // Parsed as a module for top-level `await`, but bound as a script, like the reference: top-level functions and
     // `var`s share one scope, so redeclaring one as the other is allowed.
     parsed.program.source_type = SourceType::script();

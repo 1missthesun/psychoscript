@@ -31,14 +31,20 @@ use crate::ops::Hint;
 use crate::value::{Id, Value, is_js_whitespace, to_integer};
 use crate::vm::{Res, Vm};
 
-/// Most bits a BigInt may have: past about a million, one multiplication, division or decimal conversion takes long.
-pub const MAX_BIGINT_BITS: u64 = 1 << 20;
+/// Most bits a BigInt may have besides its sign: it lies in [-2^MAX_BIGINT_BITS, 2^MAX_BIGINT_BITS), the reference's
+/// range (one 64-bit digit under 2^20, which every engine it runs in can hold). Past about a million bits, one
+/// multiplication, division or decimal conversion takes long.
+pub const MAX_BIGINT_BITS: u64 = (1 << 20) - 64;
 pub const TOO_BIG: &str = "Maximum BigInt size exceeded";
 const MIX: &str = "Cannot mix BigInt and other types, use explicit conversions.";
 
-/// Whether `n` is under the size cap.
+/// Whether `n` is in range: `n >> MAX_BIGINT_BITS` is 0 or -1.
 pub fn fits(n: &BigInt) -> bool {
-    n.bits() <= MAX_BIGINT_BITS
+    let bits = n.bits();
+    bits <= MAX_BIGINT_BITS
+        || (n.is_negative()
+            && bits == MAX_BIGINT_BITS + 1
+            && n.magnitude().trailing_zeros() == Some(MAX_BIGINT_BITS))
 }
 
 /// The interner: each live BigInt's object by the value's hash.

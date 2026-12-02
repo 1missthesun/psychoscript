@@ -428,3 +428,21 @@ fn built_ins_that_recurse_on_deep_values_throw_a_range_error_instead_of_overflow
     );
     assert_eq!(outcome.result.unwrap(), json!([200000, 7, true, true]));
 }
+
+// A BigInt lies in [-2^N, 2^N) for N = 2^20 - 64; a literal past that fails to parse, at its start (as dev's #118).
+#[test]
+fn bigint_literal_past_the_range_fails_to_parse() {
+    let rt = Runtime::make();
+    let zeros = "0".repeat(((1 << 20) - 64) / 4);
+    let e = run(&rt, &format!("0x1{zeros}n")).result.unwrap_err();
+    assert_eq!(e.kind, DiagnosticKind::ParseError);
+    assert_eq!(e.location, Some((1, 1)));
+    assert!(
+        e.message
+            .to_string_lossy()
+            .starts_with("RangeError: Maximum BigInt size exceeded")
+    );
+    // 2^N - 1 is in range.
+    let fs = "f".repeat(((1 << 20) - 64) / 4);
+    assert!(run(&rt, &format!("void 0x{fs}n")).result.is_ok());
+}
