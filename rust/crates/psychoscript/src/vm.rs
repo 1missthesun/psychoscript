@@ -3601,6 +3601,7 @@ impl Vm {
                         if let (Value::Obj(id), Value::Num(n)) = (o, k)
                             && let Kind::Bytes(b) = &self.heap[id as usize].kind
                             && b.elem.has_elements()
+                            && !b.elem.is_big()
                             && n as usize as f64 == n
                         {
                             let v = b.num(self, n as usize).map_or(Value::Undef, Value::Num);
@@ -3628,6 +3629,7 @@ impl Vm {
                         if let (Value::Obj(id), Value::Num(n), Value::Num(x)) = (o, k, v)
                             && let Kind::Bytes(b) = &self.heap[id as usize].kind
                             && b.elem.has_elements()
+                            && !b.elem.is_big()
                             && n as usize as f64 == n
                         {
                             let b = **b;

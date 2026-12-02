@@ -1,5 +1,5 @@
-//! `ArrayBuffer` and the typed arrays besides Uint8Array (`bytes.rs`): Uint16Array, Uint32Array, Int32Array,
-//! Float32Array and Float64Array. Every typed array is a `Kind::Bytes` view of elements on one contiguous byte buffer,
+//! `ArrayBuffer`, `DataView` and the typed arrays besides Uint8Array (`bytes.rs`), from Int8Array to BigUint64Array.
+//! Every typed array is a `Kind::Bytes` view of elements on one contiguous byte buffer,
 //! a `Kind::Storage` heap object which its `ArrayBuffer` and its other views reference by id; elements are read and
 //! written little-endian, with float32 rounding and integer wrapping as in JS.
 
@@ -282,7 +282,9 @@ fn view_get(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         3 => Value::Num(u16::from_le_bytes([raw[0], raw[1]]) as f64),
         4 => Value::Num(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64),
         5 => Value::Num(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64),
-        6 => Value::Num(f16_to_f64(u16::from_le_bytes([raw[0], raw[1]]))),
+        6 => Value::Num(super::bytes::f16_to_f64(u16::from_le_bytes([
+            raw[0], raw[1],
+        ]))),
         7 => Value::Num(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64),
         8 => Value::Num(f64::from_le_bytes(raw)),
         9 => vm.big_small(i64::from_le_bytes(raw) as i128),
@@ -300,19 +302,7 @@ fn view_set(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let size = VIEW_TYPES[ty].1;
     let raw: [u8; 8] = if ty >= 9 {
         let big = vm.bigint_of(&list[0])?;
-        let Value::Big(id) = big else {
-            return Err(vm.type_error("Cannot convert a value to a BigInt."));
-        };
-        // The low 64 bits, in two's complement, as BigInt.asUintN(64, n).
-        let n = vm.big(id);
-        let mut le = n.to_signed_bytes_le();
-        let fill = if n.sign() == num_bigint::Sign::Minus {
-            0xff
-        } else {
-            0
-        };
-        le.resize(8, fill);
-        le[..8].try_into().unwrap_or([0; 8])
+        super::bytes::big_bytes(vm, &big)
     } else {
         let n = vm.number_of(&list[0])?;
         let mut out = [0u8; 8];
@@ -320,7 +310,7 @@ fn view_set(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             0 | 1 => out[0] = super::bytes::to_u32(n) as u8,
             2 | 3 => out[..2].copy_from_slice(&(super::bytes::to_u32(n) as u16).to_le_bytes()),
             4 | 5 => out[..4].copy_from_slice(&super::bytes::to_u32(n).to_le_bytes()),
-            6 => out[..2].copy_from_slice(&f64_to_f16(n).to_le_bytes()),
+            6 => out[..2].copy_from_slice(&super::bytes::f64_to_f16(n).to_le_bytes()),
             7 => out[..4].copy_from_slice(&(n as f32).to_le_bytes()),
             _ => out.copy_from_slice(&n.to_le_bytes()),
         }
@@ -333,46 +323,6 @@ fn view_set(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     }
     super::bytes::storage_mut(vm, b.store)[start..start + size].copy_from_slice(&raw[..size]);
     c.finish(vm, Ok(Value::Undef))
-}
-
-/// A half-precision float's value.
-fn f16_to_f64(h: u16) -> f64 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = (h >> 10) & 0x1f;
-    let frac = (h & 0x3ff) as f64;
-    sign * match exp {
-        0 => frac * 2f64.powi(-24),
-        0x1f if frac == 0.0 => f64::INFINITY,
-        0x1f => f64::NAN,
-        e => (1.0 + frac / 1024.0) * 2f64.powi(e as i32 - 15),
-    }
-}
-
-/// `n` rounded to the nearest half-precision float, ties to even, as its bits.
-fn f64_to_f16(n: f64) -> u16 {
-    if n.is_nan() {
-        return 0x7e00;
-    }
-    let sign = if n.is_sign_negative() { 0x8000 } else { 0 };
-    let a = n.abs();
-    if a < 2f64.powi(-14) {
-        // Subnormal: a multiple of 2^-24, which may round up to the smallest normal.
-        return sign | (a * 2f64.powi(24)).round_ties_even() as u16;
-    }
-    let e = ((a.to_bits() >> 52) & 0x7ff) as i32 - 1023;
-    if e > 15 {
-        return sign | 0x7c00;
-    }
-    let mut m = (a * 2f64.powi(10 - e)).round_ties_even();
-    let mut e = e;
-    if m == 2048.0 {
-        m = 1024.0;
-        e += 1;
-    }
-    if e > 15 {
-        return sign | 0x7c00;
-    }
-    sign | (((e + 15) as u16) << 10) | (m as u16 - 1024)
 }
 
 fn this_buffer(vm: &mut Vm, this: &Value, name: &str) -> Result<Id, Value> {
@@ -499,11 +449,12 @@ fn typed_from(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
 
 fn typed_of(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     let elem = elem_of(vm, callee);
-    let mut data = Vec::with_capacity(args.len());
+    let mut data = Vec::with_capacity(args.len() * elem.size());
     for a in args {
-        data.push(super::builtin_number(vm, a)?);
+        let raw = super::bytes::element_bytes(vm, elem, a)?;
+        data.extend_from_slice(&raw[..elem.size()]);
     }
-    Ok(super::bytes::new_typed(vm, elem.encode(&data), elem))
+    Ok(super::bytes::new_typed(vm, data, elem))
 }
 
 /// The typed array a method was called on, any kind but an `ArrayBuffer`.
@@ -536,8 +487,8 @@ fn t_at(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         return Ok(Value::Undef);
     }
     Ok(bytes_ref(vm, id)
-        .num(vm, i as usize)
-        .map_or(Value::Undef, Value::Num))
+        .value(vm, i as usize)
+        .unwrap_or(Value::Undef))
 }
 
 fn t_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -574,14 +525,12 @@ fn t_set(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 fn t_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let id = this_typed(vm, &this, callee, "fill")?;
-    let v = super::builtin_number(vm, &arg(args, 0))?;
+    let one = super::bytes::element_bytes(vm, bytes_ref(vm, id).elem, &arg(args, 0))?;
     let len = bytes_ref(vm, id).len;
     let s = rel_index(vm, &arg(args, 1), len, 0)?;
     let e = rel_index(vm, &arg(args, 2), len, len)?;
     let b = bytes_ref(vm, id);
     let size = b.elem.size();
-    let mut one = [0u8; 8];
-    b.elem.write(v, &mut one);
     let bytes = b.data_mut(vm);
     for i in s..e.max(s) {
         bytes[i * size..(i + 1) * size].copy_from_slice(&one[..size]);
@@ -607,14 +556,34 @@ fn search(v: &Value) -> Option<f64> {
     }
 }
 
+/// The elements as a search compares them, with the search value; `None` when it can't equal any. A BigInt kind's
+/// compare exactly: each is 1 when it equals the BigInt searched for, else 0, and the search is for 1.
+fn searched(vm: &Vm, id: Id, v: &Value) -> Option<(Vec<f64>, f64)> {
+    let b = bytes_ref(vm, id);
+    if !b.elem.is_big() {
+        return search(v).map(|x| (b.nums(vm), x));
+    }
+    let Value::Big(x) = v else { return None };
+    let x = vm.big(*x).to_string().parse::<i128>().ok();
+    let hits = (0..b.len)
+        .map(|i| {
+            if x.is_some() && b.big(vm, i) == x {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    Some((hits, 1.0))
+}
+
 fn t_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let id = this_typed(vm, &this, callee, "indexOf")?;
     let len = bytes_ref(vm, id).len;
     let from = rel_index(vm, &arg(args, 1), len, 0)?;
-    let Some(x) = search(&arg(args, 0)) else {
+    let Some((data, x)) = searched(vm, id, &arg(args, 0)) else {
         return Ok(Value::Num(-1.0));
     };
-    let data = bytes_ref(vm, id).nums(vm);
     Ok(Value::Num(
         (from..len)
             .find(|i| data[*i] == x)
@@ -631,13 +600,12 @@ fn t_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res 
         let n = super::builtin_integer(vm, &args[1])?;
         if n < 0.0 { len + n } else { n.min(len - 1.0) }
     };
-    let Some(x) = search(&arg(args, 0)) else {
+    let Some((data, x)) = searched(vm, id, &arg(args, 0)) else {
         return Ok(Value::Num(-1.0));
     };
     if from < 0.0 {
         return Ok(Value::Num(-1.0));
     }
-    let data = bytes_ref(vm, id).nums(vm);
     Ok(Value::Num(
         (0..=from as usize)
             .rev()
@@ -650,10 +618,9 @@ fn t_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let id = this_typed(vm, &this, callee, "includes")?;
     let len = bytes_ref(vm, id).len;
     let from = rel_index(vm, &arg(args, 1), len, 0)?;
-    let Some(x) = search(&arg(args, 0)) else {
+    let Some((data, x)) = searched(vm, id, &arg(args, 0)) else {
         return Ok(Value::Bool(false));
     };
-    let data = bytes_ref(vm, id).nums(vm);
     Ok(Value::Bool(
         data[from.min(len)..]
             .iter()

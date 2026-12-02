@@ -2436,7 +2436,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .get(15)
         .and_then(J::as_array)
         .ok_or_else(|| invalid("built-in prototypes are missing."))?;
-    for (i, t) in typed.iter().enumerate().take(5) {
+    for (i, t) in typed.iter().enumerate().take(realm.typed.len()) {
         realm.typed[i] = u32_(t)?;
     }
     realm.bigint = id(16)?;

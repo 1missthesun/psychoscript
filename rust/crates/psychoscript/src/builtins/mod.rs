@@ -118,7 +118,7 @@ pub struct StdProtos {
     /// `BigInt.prototype`, made with its lazy group (`LAZY_BIGINT`).
     pub bigint: Id,
     /// The prototypes of the typed arrays other than Uint8Array, in `Elem::TYPED` order.
-    pub typed: [Id; 5],
+    pub typed: [Id; 11],
     /// The lazily installed groups already set up (see `LAZY`).
     pub loaded: u16,
 }
@@ -130,7 +130,10 @@ impl StdProtos {
             bytes::Elem::U8 => self.uint8,
             bytes::Elem::ArrayBuffer => self.array_buffer,
             bytes::Elem::DataView => self.data_view,
-            e => self.typed[e as usize - 1],
+            e => {
+                let i = bytes::Elem::TYPED.iter().position(|t| *t == e).unwrap_or(1);
+                self.typed[i.saturating_sub(1)]
+            }
         }
     }
 }
@@ -167,6 +170,12 @@ const LAZY: &[LazyGroup] = &[
             "Int32Array",
             "Float32Array",
             "Float64Array",
+            "Int8Array",
+            "Uint8ClampedArray",
+            "Int16Array",
+            "Float16Array",
+            "BigInt64Array",
+            "BigUint64Array",
         ],
         typed::setup,
     ),
@@ -292,6 +301,12 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Int32Array",
     "Float32Array",
     "Float64Array",
+    "Int8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Float16Array",
+    "BigInt64Array",
+    "BigUint64Array",
     "WeakMap",
     "WeakSet",
     "Iterator",

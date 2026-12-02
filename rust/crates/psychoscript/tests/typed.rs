@@ -301,6 +301,27 @@ fn programs() {
         &[]
     );
     case!(
+        "cases/typed-array-kinds.js",
+        None,
+        Ok(json!([
+            [
+                "127,127",
+                "0,255",
+                "-25536,-1",
+                "0.0999755859375,0.0999755859375",
+                "778448486",
+                "18446634401702903679,778448486"
+            ],
+            "NaN,NaN",
+            "18446634401702903679,18446744073709551615",
+            true,
+            ["bigint"],
+            "1,18446744073709551615",
+            "255,0"
+        ])),
+        &[]
+    );
+    case!(
         "../../../bench/typed/bench-vertex-transform.js",
         None,
         Ok(json!(81.15693980455399)),
@@ -495,6 +516,76 @@ fn a_dataview_is_lent_like_the_other_views() {
     assert_eq!(
         (kept[0].kind(), kept[0].len(), kept[0].byte_len()),
         (TypedKind::DataView, 4, 4)
+    );
+}
+
+/// Int8Array, Uint8ClampedArray, Int16Array, Float16Array, BigInt64Array and BigUint64Array, as the reference's
+/// typed arrays (#152) convert, share and refuse their elements: the expected result is what it gives.
+#[test]
+fn the_other_standard_kinds_convert_as_the_reference_does() {
+    let rt = Runtime::make();
+    let v = value(
+        &rt,
+        r#"const out = []
+const nums = [1.5, 2.5, -1, 300, -300, NaN, 65520, 1e-8]
+for (const K of [Int8Array, Uint8ClampedArray, Int16Array, Float16Array]) {
+  out.push([K.name, K.BYTES_PER_ELEMENT, Array.from(K.from(nums)), String(new K(new ArrayBuffer(8), 2, 2).byteOffset)])
+}
+const big = (K) => { const a = new K(3); a[0] = -1n; a[1] = 2n ** 64n + 5n; a[2] = "7"; return [K.name, [...a].map(String), a.indexOf(5n), a.includes(7n)] }
+out.push(big(BigInt64Array), big(BigUint64Array))
+const errors = [() => { new BigInt64Array(1)[0] = 1 }, () => new BigInt64Array(new Int8Array(1)), () => new Int16Array(new BigUint64Array(1))]
+out.push(errors.map((f) => { try { f() } catch (e) { return e.name + ": " + e.message } }))
+const buf = new ArrayBuffer(8)
+new Int8Array(buf)[0] = -1
+new Uint8ClampedArray(buf)[1] = 999
+new Float16Array(buf)[1] = 1.5
+out.push(Array.from(new Uint8Array(buf)), String(new BigInt64Array(buf)), ArrayBuffer.isView(new Float16Array(1)), Object.prototype.toString.call(new BigUint64Array(1)))
+return out"#,
+    );
+    assert_eq!(
+        v,
+        json!([
+            ["Int8Array", 1, [1, 2, -1, 44, -44, 0, -16, 0], "2"],
+            ["Uint8ClampedArray", 1, [2, 2, 0, 255, 0, 0, 255, 0], "2"],
+            ["Int16Array", 2, [1, 2, -1, 300, -300, 0, -16, 0], "2"],
+            [
+                "Float16Array",
+                2,
+                [1.5, 2.5, -1, 300, -300, null, null, 0],
+                "2"
+            ],
+            ["BigInt64Array", ["-1", "5", "7"], 1, true],
+            [
+                "BigUint64Array",
+                ["18446744073709551615", "5", "7"],
+                1,
+                true
+            ],
+            [
+                "TypeError: Cannot convert a number to a BigInt.",
+                "TypeError: Cannot mix BigInt and other types, use explicit conversions",
+                "TypeError: Cannot mix BigInt and other types, use explicit conversions"
+            ],
+            [255, 255, 0, 62, 0, 0, 0, 0],
+            "1040252927",
+            true,
+            "[object BigUint64Array]"
+        ])
+    );
+}
+
+#[test]
+fn the_other_kinds_are_lent_with_their_kind() {
+    let (rt, kept) = gpu();
+    let v = value(
+        &rt,
+        "return upload(new BigInt64Array([-1n]), new Float16Array([1]), new Uint8ClampedArray([300]))",
+    );
+    assert_eq!(v, json!(255 * 8 + 60 + 255));
+    let kinds: Vec<TypedKind> = kept.lock().unwrap().iter().map(TypedArray::kind).collect();
+    assert_eq!(
+        kinds,
+        vec![TypedKind::BigI64, TypedKind::F16, TypedKind::U8C]
     );
 }
 
