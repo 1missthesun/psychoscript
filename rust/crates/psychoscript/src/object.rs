@@ -304,9 +304,19 @@ pub struct Failure {
     pub offset: Option<u32>,
     /// The part of the raising member expression the offset is taken from when it is filled in.
     pub site: crate::bytecode::Site,
-    /// A host's failure (`Failure`, the reference's `HostFailure`): whatever its kind's name, it is not located, and
-    /// uncaught it fails with its message as it is.
+    /// A host's failure (`Failure`, the reference's `HostFailure`): whatever its kind's name, uncaught it fails as an
+    /// `Error` with its message, its kind kept.
     pub host: bool,
+    /// The program's stack where it was first thrown, as `stack` lines; its first line is `offset`.
+    pub trace: Option<String>,
+}
+
+/// Where the run first saw a value thrown, and the program's stack there as `stack` lines (the reference's `Throw`
+/// node and trace): a value that is not an Error has no `stack` of its own to say it.
+#[derive(Clone, Debug, Default)]
+pub struct Thrown {
+    pub offset: Option<u32>,
+    pub trace: Option<String>,
 }
 
 pub struct Closure {
@@ -329,6 +339,11 @@ pub enum PromiseState {
 pub struct PromiseData {
     pub state: PromiseState,
     pub reactions: Vec<crate::vm::Reaction>,
+    /// Where the program made it (the call of the built-in, the `new Promise`): a reason it rejects with, not located
+    /// yet, is thrown there (the reference's `Resolving.site`).
+    pub site: Option<u32>,
+    /// Where its rejection reason was thrown, once it is rejected.
+    pub thrown: Option<Box<Thrown>>,
 }
 
 /// Key for Map and Set under SameValueZero; strings compare by their interned atom.

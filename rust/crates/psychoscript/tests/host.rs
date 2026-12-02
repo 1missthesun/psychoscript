@@ -445,7 +445,7 @@ fn a_missing_function_and_a_host_failure_keep_their_kind_and_suggestions() {
         (e.kind.name(), e.message_lossy(), e.suggestions_lossy()),
         (
             "NotFound",
-            "No api.issues.nope".to_owned(),
+            "Error: No api.issues.nope\n    at <program>:1:8".to_owned(),
             vec!["Try api.issues.list.".to_owned()]
         )
     );
@@ -454,7 +454,7 @@ fn a_missing_function_and_a_host_failure_keep_their_kind_and_suggestions() {
         (e.kind.name(), e.message_lossy(), e.suggestions_lossy()),
         (
             "Refused",
-            "Not today".to_owned(),
+            "Error: Not today\n    at <program>:1:1".to_owned(),
             vec!["Ask again.".to_owned()]
         )
     );
@@ -1172,7 +1172,7 @@ fn a_located_host_error_is_caught_as_its_class_and_located_at_the_call() {
             (e.kind.name(), e.message_lossy(), e.location),
             (
                 "ExecutionFailure",
-                "TypeError: bad arg (line 2, col 7)".into(),
+                "TypeError: bad arg\n    at <program>:2:7".into(),
                 Some((2, 7))
             )
         );

@@ -1,0 +1,17 @@
+{
+  "bindings": {},
+  "ok": true,
+  "value": [
+    "Error: a\n    at <program>:16:3",
+    "Error: b\n    at make (<program>:14:26)\n    at <program>:16:21",
+    "Error: f\n    at <program>:16:29",
+    "Error: w\n    at W (<program>:7:42)\n    at <program>:16:47",
+    "Error: p\n    at P (<program>:8:36)\n    at <program>:16:65",
+    "Error: p\n    at P (<program>:8:36)\n    at <program>:16:76",
+    "Error: i\n    at <instance_members_initializer> (<program>:11:15)\n    at <program>:16:87",
+    "Error: i\n    at <instance_members_initializer> (<program>:11:15)\n    at <program>:16:98",
+    "TypeError: Cannot read properties of null (reading 'y').\n    at <instance_members_initializer> (<program>:13:15)\n    at <anonymous> (<program>:17:17)\n    at attempt (<program>:3:39)\n    at <program>:17:3"
+  ],
+  "logs": [],
+  "metadata": null
+}

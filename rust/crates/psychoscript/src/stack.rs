@@ -10,6 +10,21 @@ use crate::vm::{FrameKind, Vm};
 /// How many frames a `stack` shows, as V8's `Error.stackTraceLimit`.
 const STACK_LIMIT: usize = 10;
 
+/// The same value, as a throw goes on with it.
+pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => x.to_bits() == y.to_bits(),
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Obj(x), Value::Obj(y)) | (Value::Big(x), Value::Big(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Sym(x), Value::Sym(y)) => x == y,
+        (Value::Undef, Value::Undef)
+        | (Value::Null, Value::Null)
+        | (Value::Uninit, Value::Uninit) => true,
+        _ => false,
+    }
+}
+
 impl Vm {
     /// The program frames on the stack as `stack` lines, innermost first: a function's by its `name` (or
     /// `<anonymous>`), the program's own without one, each at the site it is at. Native frames are left out, and with
@@ -96,16 +111,18 @@ impl Vm {
         }
     }
 
-    /// A frame's site for `stack`: none for a native frame, built-in code, or the host's lines.
+    /// A frame's site for `stack`: none for a native frame, built-in code, an implicit constructor, or the host's
+    /// lines.
     fn frame_site(&self, f: &crate::vm::Frame) -> Option<u32> {
-        if matches!(f.kind, FrameKind::Native(..)) {
+        if matches!(f.kind, FrameKind::Native(..)) || f.func.implicit {
             return None;
         }
         let site = f.func.pos.get(f.pc.saturating_sub(1)).copied()?;
         self.in_program(site).then_some(site)
     }
 
-    /// Whether a failure at `top` happened in frame `i`: at the instruction it is at, or a part of it.
+    /// Whether a failure at `top` happened in frame `i`: at the instruction it is at, or a part of it, or the call an
+    /// `await` there awaits.
     fn frame_encloses(&self, i: usize, top: u32) -> bool {
         let f = &self.frames[i];
         let at = f.pc.saturating_sub(1);
@@ -113,6 +130,9 @@ impl Vm {
             || [crate::bytecode::Site::Object, crate::bytecode::Site::Key]
                 .into_iter()
                 .any(|s| f.func.site(at, s) == Some(top))
+            || (matches!(f.func.code.get(at), Some(crate::bytecode::Op::Await))
+                && at > 0
+                && f.func.pos.get(at - 1) == Some(&top))
     }
 
     /// The name frame `i` shows: none for the program's own.
@@ -211,14 +231,91 @@ impl Vm {
             .push_new(sk, text, HIDDEN | PENDING_STACK);
     }
 
-    /// Gives a host failure made at a call, at `offset`, the program's stack there (see `stack_trace_at`).
+    /// Locates a host failure made at a call, at `offset`, and gives it the program's stack there (see
+    /// `stack_trace_at`).
     pub(crate) fn host_failure_stack(&mut self, id: Id, offset: u32, settled: Option<Id>) {
+        let line = self.stack_trace_at(Some(offset), settled);
+        if let Kind::Error(Some(f)) = &mut self.heap[id as usize].kind {
+            f.offset = Some(offset);
+            f.trace = Some(line.clone());
+        }
         let sk = self.names.stack;
         if let Some(i) = self.heap[id as usize].props.find(sk) {
-            let line = self.stack_trace_at(Some(offset), settled);
             let text = self.string_val(line);
             self.heap[id as usize].props.items[i].set_value(text);
         }
+    }
+
+    /// The run sees `e` thrown: where it was first thrown, unless that is known already (a rejection that goes on).
+    /// A value that is not an Error gets the program's stack there; an Error made with no `stack` lines (a host's)
+    /// gets them as its `stack`.
+    pub(crate) fn see_thrown(&mut self, e: Value) {
+        if !matches!(self.thrown.as_deref(), Some((v, _)) if same_value(v, &e)) {
+            let offset = self.call_offset();
+            self.thrown = Some(Box::new((
+                e,
+                crate::object::Thrown {
+                    offset,
+                    trace: None,
+                },
+            )));
+        }
+        let Some((_, t)) = self.thrown.as_deref() else {
+            return;
+        };
+        let Some(offset) = t.offset else { return };
+        match e {
+            Value::Obj(id) if matches!(self.heap[id as usize].kind, Kind::Error(_)) => {
+                if matches!(self.heap[id as usize].kind, Kind::Error(None)) {
+                    self.locate_stack(id, offset);
+                }
+            }
+            _ if t.trace.is_none() => {
+                let trace = self.stack_trace_at(Some(offset), None);
+                if let Some((_, t)) = self.thrown.as_deref_mut() {
+                    t.trace = Some(trace);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Where `e` was thrown, taken for a promise it rejects.
+    pub(crate) fn take_thrown(&mut self, e: &Value) -> Option<crate::object::Thrown> {
+        match self.thrown.take() {
+            Some(b) if same_value(&b.0, e) => Some(b.1),
+            other => {
+                self.thrown = other;
+                None
+            }
+        }
+    }
+
+    /// Promise `p`, made at `site`, is rejected with `e`: a failure not located yet is located there, as the
+    /// reference's `Resolving` locates it, and so is a value not seen thrown. Gives where `e` was thrown.
+    pub(crate) fn rejected_at(
+        &mut self,
+        p: Id,
+        e: &Value,
+        site: Option<u32>,
+    ) -> crate::object::Thrown {
+        if let (Value::Obj(id), Some(o)) = (*e, site)
+            && let Kind::Error(Some(f)) = &self.heap[id as usize].kind
+            && f.offset.is_none()
+        {
+            if f.host {
+                self.host_failure_stack(id, o, Some(p));
+            } else {
+                if let Kind::Error(Some(f)) = &mut self.heap[id as usize].kind {
+                    f.offset = Some(o);
+                }
+                self.locate_stack_settled(id, o, Some(p));
+            }
+        }
+        self.take_thrown(e).unwrap_or(crate::object::Thrown {
+            offset: site,
+            trace: None,
+        })
     }
 
     /// Leaves the lines of a host failure's `stack` to the handler that catches it (see `stack_caught`): until then
@@ -263,18 +360,24 @@ impl Vm {
     /// `locate_stack` for a host call at `offset` that settles `settled` (see `stack_trace_at`).
     pub(crate) fn locate_stack_settled(&mut self, id: Id, offset: u32, settled: Option<Id>) {
         let sk = self.names.stack;
-        let Some(i) = self.heap[id as usize].props.find(sk) else {
-            return;
-        };
-        let p = &self.heap[id as usize].props.items[i];
-        if p.flags & PENDING_STACK == 0
-            || !matches!(p.value(), Value::Str(s) if self.text(s).is_empty())
-        {
+        let slot = self.heap[id as usize].props.find(sk).filter(|&i| {
+            let p = &self.heap[id as usize].props.items[i];
+            p.flags & PENDING_STACK != 0
+                && matches!(p.value(), Value::Str(s) if self.text(s).is_empty())
+        });
+        let traced =
+            matches!(&self.heap[id as usize].kind, Kind::Error(Some(f)) if f.trace.is_none());
+        if slot.is_none() && !traced {
             return;
         }
         let line = self.stack_trace_at(Some(offset), settled);
-        let text = self.string_val(line);
-        self.heap[id as usize].props.items[i].set_value(text);
+        if traced && let Kind::Error(Some(f)) = &mut self.heap[id as usize].kind {
+            f.trace = Some(line.clone());
+        }
+        if let Some(i) = slot {
+            let text = self.string_val(line);
+            self.heap[id as usize].props.items[i].set_value(text);
+        }
     }
 
     /// The `stack` of `id` at its first read: its header, the error's name and message read as display reads them

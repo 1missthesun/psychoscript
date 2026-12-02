@@ -587,7 +587,7 @@ fn every_runtime_has_them_and_host_functions_return_them_as_views() {
     let e = rt.execute("Float32Array = 1").result.unwrap_err();
     assert_eq!(
         e.message_lossy(),
-        "TypeError: Cannot assign to constant 'Float32Array'. (line 1, col 1)"
+        "TypeError: Cannot assign to constant 'Float32Array'.\n    at <program>:1:1"
     );
     assert_eq!(
         value(

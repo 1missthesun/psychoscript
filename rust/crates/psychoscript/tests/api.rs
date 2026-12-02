@@ -213,7 +213,7 @@ fn unsupported_syntax_has_a_location() {
     assert_eq!(d.suggestions.len(), 1);
     assert_eq!(
         d.message,
-        "SyntaxError: Class static blocks are not supported. Assign static fields instead. (line 2, col 19)"
+        "SyntaxError: Class static blocks are not supported. Assign static fields instead.\n    at <program>:2:19"
     );
     // Rethrown, it keeps them.
     let again = run(
@@ -399,9 +399,16 @@ fn host_text_keeps_the_last_code_point() {
 fn uncaught_lone_surrogates_are_kept_in_diagnostics() {
     let outcome = run(&Runtime::make(), r#"throw new TypeError("bad \udc00")"#);
     let d = outcome.result.unwrap_err();
-    let expected: Vec<u16> = "TypeError: bad ".encode_utf16().chain([0xdc00]).collect();
+    let expected: Vec<u16> = "TypeError: bad "
+        .encode_utf16()
+        .chain([0xdc00])
+        .chain("\n    at <program>:1:7".encode_utf16())
+        .collect();
     assert_eq!(d.message, HostString::from_utf16(&expected));
-    assert_eq!(d.message_lossy(), "TypeError: bad \u{fffd}");
+    assert_eq!(
+        d.message_lossy(),
+        "TypeError: bad \u{fffd}\n    at <program>:1:7"
+    );
 }
 
 #[test]

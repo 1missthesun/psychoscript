@@ -164,7 +164,12 @@ pub enum Reaction {
 }
 
 pub enum Job {
-    Reaction(Reaction, Result<Value, Value>),
+    /// A reaction to a settled promise, with where a rejection's reason was thrown.
+    Reaction(
+        Reaction,
+        Result<Value, Value>,
+        Option<Box<crate::object::Thrown>>,
+    ),
     Thenable {
         promise: Id,
         thenable: Value,
@@ -288,6 +293,8 @@ pub struct Vm {
     pub rng: u64,
     /// A suspend (or a round trip) asks the run to stop at its next safe point.
     pub suspend_wanted: bool,
+    /// The value being thrown, and where the run first saw it thrown (see `Thrown`).
+    pub thrown: Option<Box<(Value, crate::object::Thrown)>>,
     /// The run stopped for a suspend: at a job boundary, or with frames on the job stack.
     pub suspended: bool,
     /// For the round-trip test mode: back-edges between checkpoints, 0 when off.
@@ -470,6 +477,7 @@ impl Vm {
             char_strs,
             rng: seed | 1,
             suspend_wanted: false,
+            thrown: None,
             suspended: false,
             roundtrip_every: 0,
             run_depth: 0,
@@ -728,6 +736,7 @@ impl Vm {
                 offset: None,
                 site: Default::default(),
                 host: false,
+                trace: None,
             })));
         }
         e
@@ -1995,12 +2004,14 @@ impl Vm {
             && let Some(p) = self.program_site()
         {
             let (_, message) = crate::convert::error_parts(self, id);
+            let trace = Some(self.stack_trace_at(Some(p), None));
             self.heap[id as usize].kind = Kind::Error(Some(Box::new(Failure {
                 kind: DiagnosticKind::ExecutionFailure,
                 message,
                 offset: Some(p),
                 site: Default::default(),
                 host: false,
+                trace,
             })));
             return;
         }
@@ -2272,6 +2283,9 @@ impl Vm {
         // The reference unwinds a throw in its driver loop, which starts the host calls queued so far.
         self.handover();
         let fatal = self.fatal.is_some();
+        if !fatal {
+            self.see_thrown(e);
+        }
         loop {
             let Some(f) = self.frames.last() else {
                 return Err(Err(e));
@@ -4541,6 +4555,8 @@ impl Vm {
 
                     Op::Throw => {
                         let v = self.pop();
+                        // Every `throw` is a new throw, located here.
+                        self.thrown = None;
                         throw!(v);
                     }
                     Op::PushCatch(t) | Op::PushFinally(t) => {

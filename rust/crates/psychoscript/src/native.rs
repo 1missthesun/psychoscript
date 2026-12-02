@@ -157,6 +157,7 @@ pub fn proto() -> FuncProto {
         class: 0,
         home: false,
         needs_extra: false,
+        implicit: false,
         callees: Vec::new(),
         sites: Vec::new(),
         text: None,

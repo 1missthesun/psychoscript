@@ -2121,6 +2121,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 class: 0,
                 home: false,
                 needs_extra: false,
+                implicit: false,
                 callees: f.callees,
                 sites: f.sites,
                 text: None,
@@ -2201,6 +2202,7 @@ impl<'a, 's> Compiler<'a, 's> {
     fn compile_function(&mut self, spec: FnSpec<'a, '_>) -> R<u32> {
         let saved_pos = self.pos;
         let saved_chains = std::mem::take(&mut self.chains);
+        let implicit = matches!(spec.body, FnBody::DefaultCtor(_));
         self.fns.push(FnState::new(spec.is_arrow));
         self.f().is_async = spec.is_async;
         self.f().is_generator = spec.is_generator;
@@ -2373,6 +2375,7 @@ impl<'a, 's> Compiler<'a, 's> {
             class: spec.class,
             home: spec.is_arrow && f.home,
             needs_extra: f.needs_extra,
+            implicit,
             callees: f.callees,
             sites: f.sites,
             // A prelude built-in's offsets are in its own source, not the program's.

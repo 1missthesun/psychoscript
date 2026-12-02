@@ -121,5 +121,5 @@ return price.toLocaleString("en-US", { style: "currency", currency: "USD" })"#);
         message.starts_with("RangeError: Number.prototype.toLocaleString: style \"currency\""),
         "{message}"
     );
-    assert!(message.ends_with("(line 2, col 8)"), "{message}");
+    assert!(message.ends_with("\n    at <program>:2:8"), "{message}");
 }

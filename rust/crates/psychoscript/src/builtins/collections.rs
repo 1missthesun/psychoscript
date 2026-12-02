@@ -453,6 +453,8 @@ fn promise_resolve(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 
 fn promise_reject(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let p = vm.new_promise();
+    // A new throw, at this call.
+    vm.thrown = None;
     vm.reject(p, arg(args, 0));
     Ok(Value::Obj(p))
 }
