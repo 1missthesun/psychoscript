@@ -562,8 +562,10 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
-    let program = crate::run::compile(c.code, &mut crate::strings::Strings::fresh())
-        .map_err(|e| Refusal::Other(e.message))?;
+    // The run accepted its source when it started: it compiles again whatever its size.
+    let fresh = &mut crate::strings::Strings::fresh();
+    let program =
+        crate::run::compile(c.code, fresh, c.code.len()).map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
     // Deep metadata is saved flat: as plain JSON, it would pass the nesting limit of the JSON reader in `from_bytes`.
     let (metadata, metadata_data) = vm.host.run.update_metadata(|m| {
@@ -1130,8 +1132,8 @@ fn hex_bytes(s: &str) -> R<Vec<u8>> {
 /// Each object of a fresh run's base, encoded, to see which ones the run changed.
 fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
     let mut atoms = crate::strings::Strings::fresh();
-    let program =
-        crate::run::compile(code, &mut atoms).map_err(|e| SnapshotError::new(e.message))?;
+    let program = crate::run::compile(code, &mut atoms, code.len())
+        .map_err(|e| SnapshotError::new(e.message))?;
     let h = &vm.host;
     let host = host::RunHost::new(
         h.globals.clone(),
@@ -2536,6 +2538,8 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
                         .ok_or_else(|| invalid("the value depth is out of range."))?,
                 ),
             },
+            // Not saved: it bounds the source a run starts from, and a state brings its own.
+            max_source_bytes: None,
         },
         active_ms: field(budget, "activeMs")?.as_u64().unwrap_or(0),
     })

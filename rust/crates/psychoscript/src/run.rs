@@ -88,9 +88,10 @@ impl<'a> From<&'a Compiled> for Code<'a> {
 }
 
 /// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
-pub fn compile_program(code: &str) -> Result<Compiled, Diagnostic> {
+pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, Diagnostic> {
     let mut atoms = Strings::fresh();
-    let program = compile(code, &mut atoms).map_err(|e| compile_diagnostic(code, e))?;
+    let program =
+        compile(code, &mut atoms, max_source_bytes).map_err(|e| compile_diagnostic(code, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
         code: Arc::from(code),
         program,
@@ -119,7 +120,18 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 /// more native stack for deep syntax, so only compiling moves. On `wasm32`, where spawning a helper thread is
 /// unsupported, programs exceeding `RUN_STACK_BUDGET` return an error instead of attempting to spawn or overflowing
 /// the wasm stack.
-pub fn compile(code: &str, atoms: &mut Strings) -> Result<Program, CompileError> {
+pub fn compile(
+    code: &str,
+    atoms: &mut Strings,
+    max_source_bytes: usize,
+) -> Result<Program, CompileError> {
+    if code.len() > max_source_bytes {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: format!("Program is larger than {max_source_bytes} bytes."),
+            offset: None,
+        });
+    }
     // A program nests no deeper than it has bytes, so a short one needs no scan to know it fits.
     let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= RUN_STACK_BUDGET;
     let need = match fits(code.len()) {
@@ -199,7 +211,7 @@ pub fn start(
         Code::Compiled(c) => (c.0.code.clone(), c.0.program.clone(), c.0.atoms.clone()),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
-            match compile(code, &mut atoms) {
+            match compile(code, &mut atoms, rt.setup().limits.source_limit()) {
                 Ok(p) => (Arc::from(code), p, atoms),
                 Err(e) => return Err(Box::new(failed(compile_diagnostic(code, e)))),
             }
@@ -245,7 +257,8 @@ pub fn start_for_resume(
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
     let code = restored.code;
     let mut atoms = Strings::fresh();
-    let mut program = compile(&code, &mut atoms).map_err(|_| {
+    // The run that saved the state accepted its source: it compiles again whatever its size.
+    let mut program = compile(&code, &mut atoms, code.len()).map_err(|_| {
         crate::snapshot::SnapshotError::new(
             "Source main does not compile in this build, so it can't resume.",
         )

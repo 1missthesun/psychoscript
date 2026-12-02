@@ -283,8 +283,9 @@ impl Runtime {
     ///
     /// # Panics
     ///
-    /// When `timeout_ms` or `max_heap_bytes` is `Some(0)`, or `max_value_depth` is `Some(0)` or more than
-    /// [`MAX_VALUE_DEPTH_LIMIT`](crate::MAX_VALUE_DEPTH_LIMIT), which the reference refuses with a `RangeError`.
+    /// When `timeout_ms`, `max_heap_bytes` or `max_source_bytes` is `Some(0)`, or `max_value_depth` is `Some(0)` or
+    /// more than [`MAX_VALUE_DEPTH_LIMIT`](crate::MAX_VALUE_DEPTH_LIMIT), which the reference refuses with a
+    /// `RangeError`.
     pub fn limits(mut self, limits: Limits) -> Self {
         assert!(
             limits.timeout_ms != Some(0),
@@ -300,6 +301,10 @@ impl Runtime {
                 .is_none_or(|d| (1..=crate::MAX_VALUE_DEPTH_LIMIT).contains(&d)),
             "maxValueDepth must be an integer from 1 to {}.",
             crate::MAX_VALUE_DEPTH_LIMIT
+        );
+        assert!(
+            limits.max_source_bytes != Some(0),
+            "max_source_bytes must be at least 1."
         );
         self.setup.limits = limits;
         self
@@ -369,7 +374,7 @@ impl Runtime {
     /// without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
     /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
     pub fn compile(&self, code: &str) -> Result<Compiled, Diagnostic> {
-        crate::run::compile_program(code)
+        crate::run::compile_program(code, self.setup.limits.source_limit())
     }
 
     /// A program continuing a suspended run, from its state. It keeps the limits it was saved with, and its globals
