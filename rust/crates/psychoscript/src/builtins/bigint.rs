@@ -308,7 +308,7 @@ impl Vm {
 
     /// How primitives one of which is a BigInt order, by their mathematical values; `None` for NaN or a string that
     /// is no integer.
-    fn big_compare(&mut self, a: &Value, b: &Value) -> Result<Option<Ordering>, Value> {
+    pub(crate) fn big_compare(&mut self, a: &Value, b: &Value) -> Result<Option<Ordering>, Value> {
         if let (Value::Big(x), Value::Big(y)) = (*a, *b)
             && let (Some(x), Some(y)) = (self.small_of(x), self.small_of(y))
         {

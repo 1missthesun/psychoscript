@@ -103,8 +103,8 @@
         "sort without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age"
       ],
       [
-        "TypeError",
-        "sort without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age"
+        "1970-01-01T00:00:00.000Z",
+        "1970-01-01T00:00:00.001Z"
       ],
       [
         "TypeError",
@@ -112,8 +112,8 @@
       ],
       [
         "1",
-        "10",
-        "9"
+        "9",
+        "10"
       ]
     ]
   },

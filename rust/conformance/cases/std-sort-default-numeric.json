@@ -59,8 +59,8 @@
       ],
       [
         "1",
-        "10",
-        "9"
+        "9",
+        "10"
       ],
       [
         1,
@@ -81,7 +81,10 @@
     "single": [
       2,
       3,
-      []
+      [
+        3,
+        20
+      ]
     ],
     "emptyish": [
       [],
@@ -95,12 +98,20 @@
       ]
     ],
     "objects": "TypeError: sort without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age",
-    "objectsToSorted": "TypeError: toSorted without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age",
+    "objectsToSorted": [
+      1,
+      [
+        2
+      ]
+    ],
     "functions": "TypeError: sort without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age",
-    "dates": "TypeError: toSorted without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age",
+    "dates": [
+      "1970-01-01T00:00:00.000Z",
+      "1970-01-01T00:00:00.001Z"
+    ],
     "noConversion": [
       "TypeError: sort without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age",
-      0
+      2
     ],
     "unchanged": [
       "TypeError: sort without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age",

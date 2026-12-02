@@ -1600,32 +1600,54 @@ fn number_key(n: f64) -> u64 {
     }
 }
 
-/// The default sort of `list`: `undefined` last, the rest in numeric order when they are all numbers (a deliberate
-/// difference from JavaScript), otherwise by their strings. One that would compare an object asks for a comparator
-/// (`name` is `sort` or `toSorted`).
+/// An object a default sort has no order for (the reference's `unsortable`): any but an array, a Date, a RegExp, a
+/// URL, URLSearchParams, a Uint8Array or Buffer, and an Error, which sort by their strings.
+fn unsortable(vm: &Vm, v: &Value) -> bool {
+    if !vm.is_convertible_obj(v) {
+        return false;
+    }
+    let Value::Obj(id) = v else { return false };
+    !match &vm.heap[*id as usize].kind {
+        Kind::Array(_)
+        | Kind::Date(_)
+        | Kind::RegExp(_)
+        | Kind::Url(_)
+        | Kind::SearchParams(_)
+        | Kind::Error(_) => true,
+        Kind::Bytes(b) => b.elem == super::bytes::Elem::U8,
+        _ => false,
+    }
+}
+
+/// The default sort of `list`: `undefined` last, the rest in numeric order when they are all numbers and BigInts (a
+/// deliberate difference from JavaScript), otherwise by their strings. One that would compare an object with no text
+/// of its own asks for a comparator (`name` is `sort` or `toSorted`).
 fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>, Value> {
     let (defined, undefs): (Vec<Value>, Vec<Value>) =
         list.into_iter().partition(|v| !matches!(v, Value::Undef));
-    if defined.len() > 1 && defined.iter().any(|v| vm.is_convertible_obj(v)) {
+    if defined.len() > 1 && defined.iter().any(|v| unsortable(vm, v)) {
         return Err(vm.type_error(&format!(
             "{name} without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age"
         )));
     }
-    // The keys never call the program: a lone object's is its text without consulting its own methods (the
-    // reference's `coerceToString`). Over `SORT_RUN` the reference sorts in bounded native steps in its prelude
-    // (`sortDefault`).
+    // Objects convert as `String` would, in program code where that calls the program (the reference's
+    // `withPrimitives`). Over `SORT_RUN` the reference sorts in bounded native steps in its prelude (`sortDefault`).
     let stepped = defined.len() > SORT_RUN;
-    let c = fuel::Conversions::default();
-    let mut primitives = Vec::with_capacity(defined.len());
-    for v in &defined {
-        primitives.push(match v {
-            Value::Obj(_) => {
-                let text = super::builtin_string(vm, v)?;
-                vm.string_val(text)
-            }
+    let mut c = fuel::Conversions::default();
+    let mut objects: Vec<Value> = defined
+        .iter()
+        .filter(|v| matches!(v, Value::Obj(_)))
+        .copied()
+        .collect();
+    c.convert(vm, &[Hint::String], &mut objects, true)?;
+    let mut texts = objects.into_iter();
+    let primitives: Vec<Value> = defined
+        .iter()
+        .map(|v| match v {
+            Value::Obj(_) => texts.next().unwrap_or_default(),
             v => *v,
-        });
-    }
+        })
+        .collect();
     if !primitives.is_empty() && primitives.iter().all(|p| matches!(p, Value::Num(_))) {
         let keys: Vec<u64> = primitives.iter().map(|p| number_key(p.as_num())).collect();
         drop(primitives);
@@ -1636,6 +1658,39 @@ fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>,
         c.finish(vm, Ok(()))?;
         // Stable, as the reference's sort.
         keyed.sort_by_key(|k| k.0);
+        let mut out: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
+        out.extend(undefs);
+        return Ok(out);
+    }
+    if !primitives.is_empty()
+        && primitives
+            .iter()
+            .all(|p| matches!(p, Value::Num(_) | Value::Big(_)))
+    {
+        let mut keyed: Vec<(Value, Value)> = primitives.into_iter().zip(defined).collect();
+        if stepped {
+            sort_default_fuel(vm, &c, keyed.len());
+        }
+        c.finish(vm, Ok(()))?;
+        // By value, -0, 0 and 0n equal and NaN last; stable, as the reference's sort.
+        keyed.sort_by(|(a, _), (x, _)| {
+            let nan = |v: &Value| matches!(v, Value::Num(n) if n.is_nan());
+            match (nan(a), nan(x)) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                _ => match (a, x) {
+                    (Value::Num(p), Value::Num(q)) => {
+                        p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal)
+                    }
+                    _ => vm
+                        .big_compare(a, x)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                },
+            }
+        });
         let mut out: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
         out.extend(undefs);
         return Ok(out);
