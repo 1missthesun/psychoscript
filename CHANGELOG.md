@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Breaking:** `runtime.compile(code)` gives a `Script`, as `{ ok: true, value }` like a run's `Result`, and a
+  `Script` has its syntax tree as `script.ast` (the tree `parseProgram` gives), so a host that walks a program before
+  running it no longer parses it twice. To migrate: `Compiled` is now `Script`, and `result.compiled` is
+  `result.value`. `execute` and `program` take `string | Script`.
 - `DataView`: get and set every integer, float and BigInt type in either byte order, over part of an `ArrayBuffer`
   whose other views see its writes. It round-trips through a suspend and resume.
 - A failed run's diagnostic message reads as Node prints an uncaught error: `name: message` and the program's stack,

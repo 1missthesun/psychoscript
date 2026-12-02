@@ -173,17 +173,17 @@ const execute = async (entry: Entry) => {
     const result = await Effect.runPromise(made.runtime.execute(entry.code, options))
     return { ...named(entry), compile: compiled, outcome: result, log: made.log }
   }
-  const outcome = await Effect.runPromise(made.runtime.execute(compiled.compiled, options))
-  const again = await Effect.runPromise(made.runtime.execute(compiled.compiled, options))
+  const outcome = await Effect.runPromise(made.runtime.execute(compiled.value, options))
+  const again = await Effect.runPromise(made.runtime.execute(compiled.value, options))
   return { ...named(entry), compile: { ok: true }, outcome, again, log: made.log }
 }
 
 // The program an entry runs: its source, or with `compiled`, what `runtime.compile` made of it.
-const code = (runtime: { compile: (code: string) => { ok: boolean; compiled?: unknown } }, entry: Entry) => {
+const code = (runtime: { compile: (code: string) => { ok: boolean; value?: unknown } }, entry: Entry) => {
   if (entry.compiled !== true) return entry.code
   const compiled = runtime.compile(entry.code)
   if (!compiled.ok) throw new Error(`${entry.code} doesn't compile`)
-  return compiled.compiled
+  return compiled.value
 }
 
 const suspend = async (entry: Entry) => {

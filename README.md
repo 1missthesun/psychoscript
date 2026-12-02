@@ -282,7 +282,9 @@ keeps at most 8 idle sets, about 0.5 MB each. `Runtime.make({ reuse: false })` m
 
 Runs of the same source text, and runs restored from it, share its parse and bytecode, as runs of one
 `runtime.compile` result do. One cache holds them for the whole process: the last 64 texts of up to 100,000 characters
-that compiled. A text that failed to compile is compiled again next time.
+that compiled. A text that failed to compile is compiled again next time. `runtime.compile(code)` gives a
+`Script` as its `value`, with its syntax tree as `script.ast`, so a host that checks a program's tree before running it
+parses it only once. Every run of the script and the cache share that tree: read it and don't change it.
 
 ## Security model
 
