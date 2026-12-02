@@ -146,6 +146,11 @@ template's host tag receives both the cooked strings and their original `raw` st
   functions inside its results across a resume; `properties` attaches own members
   (methods, nested objects, constants) so one global or returned function can be both callable and have properties
   (plain functions' own enumerable properties cross the same way).
+- **`Host.observe(fn, { before, after })`** (Effect API): wraps a `Host.fn` with hooks around every call: `before`
+  runs before the work, and `after` runs once, when the value (or the Promise or Effect) it gave has ended, with
+  `success`, `failure` or `interrupted` (a suspend fires it not at all). The hook's call also has the `args` and
+  `path` (`[]` for now). Every option stays the function's own, and `Host.observe(fn, {})` is `fn`. Only
+  `Host.Fn` can be observed for now.
 - **`Host.durableFn({ start, wait, cancel, properties })`**: work that keeps running across a suspend. `start` returns JSON kept in
   the snapshot; `wait(data)` gets the result (again after a resume); `cancel(data)` runs if the run ends without it.
 - **`Host.namespace({ keys, resolve })`**: a lazy object for large catalogs. `resolve(path)` returns the function for

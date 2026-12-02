@@ -1,12 +1,15 @@
 export * as Host from "./host-function.js"
 
-import { Effect } from "effect"
+import { Cause, Effect, Exit } from "effect"
 import type { Json } from "../data.js"
 import {
   type Call,
   DurableFn,
   type DurableCall,
   Fn,
+  HostDefect,
+  HostWork,
+  Interrupted,
   Namespace,
   type Snapshot,
   type Type,
@@ -71,6 +74,9 @@ export { HostFailure as Failure }
 
 type Requirements<A> = 0 extends 1 & A ? never : A extends Effect.Effect<infer _A, infer _E, infer R> ? R : never
 
+// The function a `fn` was given, before `adapt` wrapped what it returns: `observe` builds its one Effect from it.
+const raw = new WeakMap<Fn<any>, (args: ReadonlyArray<unknown>, call: Call) => unknown>()
+
 /** A host function: `f` gets the program's arguments, as they crossed, and the call. */
 export const fn = <
   F extends (args: ReadonlyArray<any>, call: Call) => unknown,
@@ -78,8 +84,8 @@ export const fn = <
 >(
   f: F,
   options: Options<P> = {} as Options<P>,
-): Fn<Requirements<ReturnType<F>> | Services<P>> =>
-  new Fn(
+): Fn<Requirements<ReturnType<F>> | Services<P>> => {
+  const made = new Fn(
     (args, call) => {
       return adapt(f(args, call))
     },
@@ -90,6 +96,174 @@ export const fn = <
     options.takesFunctions === true,
     options.source ?? f,
     options.properties,
+  )
+  raw.set(made, f)
+  return made
+}
+
+/** A call an observed host function makes, with its arguments and where it was called from. */
+export type ObservedCall = Call & {
+  readonly args: ReadonlyArray<unknown>
+  /** `[]` for a direct call; a namespace's path and a property's key come later. */
+  readonly path: ReadonlyArray<string>
+}
+
+/** How an observed call ended. */
+export type CallResult =
+  | { readonly status: "success"; readonly value: unknown }
+  | { readonly status: "failure"; readonly error: unknown }
+  | { readonly status: "interrupted" }
+
+/** Hooks around every call of an observed host function. A failing `before` stops the call. */
+export type ObserveHooks<R = never> = {
+  readonly before?: ((call: ObservedCall) => Effect.Effect<void, unknown, R>) | undefined
+  readonly after?: ((call: ObservedCall, result: CallResult) => Effect.Effect<void, never, R>) | undefined
+}
+
+type Observed<T, R> = T extends Fn<infer R1> ? Fn<R1 | R> : never
+
+/**
+ * Wraps a host function so `before` runs before each call and `after` sees how it ended, once. Observe-only: the
+ * arguments, the result and every option stay the function's own. `Host.observe(fn, {})` is `fn` itself. Only
+ * `Host.Fn` is observed for now; durable functions and namespaces come later.
+ */
+export const observe = <T extends Fn<any>, R = never>(fn: T, hooks: ObserveHooks<R>): Observed<T, R> => {
+  if (!(fn instanceof Fn)) throw new TypeError("Host.observe supports Host.Fn only for now.")
+  if (hooks.before === undefined && hooks.after === undefined) return fn as unknown as Observed<T, R>
+  const rawFn = raw.get(fn) ?? ((args: ReadonlyArray<unknown>, call: Call) => fn.run(args, call))
+  return new Fn(
+    (args, call) => {
+      const observed: ObservedCall = {
+        key: call.key,
+        args,
+        path: [],
+        suspending: call.suspending,
+        get signal() {
+          return call.signal
+        },
+        context: call.context,
+      }
+      return adapt(observedRun(fn.type, observed, call, rawFn, hooks))
+    },
+    fn.type,
+    fn.idempotent,
+    fn.snapshot,
+    fn.constructible,
+    fn.takesFunctions,
+    fn.source ?? fn.run,
+    fn.properties,
+  ) as Observed<T, R>
+}
+
+// One call as one Effect: `before`, the function, and `after` when it really ends.
+const observedRun = <R>(
+  type: Type,
+  observed: ObservedCall,
+  call: Call,
+  raw: (args: ReadonlyArray<unknown>, call: Call) => unknown,
+  hooks: ObserveHooks<R>,
+): Effect.Effect<unknown, unknown, R> =>
+  Effect.gen(function* () {
+    if (hooks.before !== undefined) yield* hooks.before(observed)
+    let result: unknown
+    try {
+      result = raw(observed.args, call)
+    } catch (error) {
+      yield* ended(observed, call, hooks.after, { status: "failure", error })
+      return yield* Effect.fail(error)
+    }
+    // A sync call that gave a Promise is still pending: the program gets a promise at once, and `after` waits for it.
+    if (type !== "async" && result instanceof Promise) return pending(result, observed, call, hooks.after)
+    if (type === "async")
+      return yield* Effect.onExit(settleAll(result), (exit) => ended(observed, call, hooks.after, outcome(exit)))
+    return yield* finishOnce(result, observed, call, hooks.after)
+  })
+
+// A sync call settles one layer. If that gives another Effect, Promise or HostWork, the program gets a promise for it
+// and `after` waits for the end; otherwise `after` sees the value now.
+const finishOnce = <R>(
+  value: unknown,
+  observed: ObservedCall,
+  call: Call,
+  after: ObserveHooks<R>["after"],
+): Effect.Effect<unknown, unknown, R> =>
+  Effect.flatMap(
+    Effect.onExit(settleOnce(value), (exit) =>
+      Exit.isSuccess(exit) && isPending(exit.value) ? Effect.void : ended(observed, call, after, outcome(exit)),
+    ),
+    (next) => Effect.succeed(isPending(next) ? pending(next, observed, call, after) : next),
+  )
+
+// What a sync call leaves pending the program's promise: an Effect that waits for the end and fires `after` there.
+const pending = <R>(
+  value: unknown,
+  observed: ObservedCall,
+  call: Call,
+  after: ObserveHooks<R>["after"],
+): HostWork =>
+  work(Effect.onExit(settleAll(value), (exit) => ended(observed, call, after, outcome(exit))))
+
+const settleAll = (value: unknown): Effect.Effect<unknown, unknown> =>
+  isPending(value) ? Effect.flatMap(settleOnce(value), settleAll) : Effect.succeed(value)
+
+const settleOnce = (value: unknown): Effect.Effect<unknown, unknown> => {
+  if (Effect.isEffect(value)) return value as Effect.Effect<unknown, unknown>
+  if (value instanceof HostWork) return fromWork(value)
+  if (value instanceof Promise) return Effect.tryPromise({ try: () => value, catch: (error) => error })
+  return Effect.succeed(value)
+}
+
+const isPending = (value: unknown): boolean =>
+  Effect.isEffect(value) || value instanceof HostWork || value instanceof Promise
+
+const outcome = (exit: Exit.Exit<unknown, unknown>): CallResult =>
+  Exit.isSuccess(exit)
+    ? { status: "success", value: exit.value }
+    : Cause.hasInterruptsOnly(exit.cause)
+      ? { status: "interrupted" }
+      : { status: "failure", error: Cause.squash(exit.cause) }
+
+// `after` never runs while the run is suspending: the call is detached, not ended.
+const ended = <R>(
+  observed: ObservedCall,
+  call: Call,
+  after: ObserveHooks<R>["after"],
+  result: CallResult,
+): Effect.Effect<void, never, R> => (after === undefined || call.suspending() ? Effect.void : after(observed, result))
+
+// A hand-built Fn's HostWork as an Effect: stopping it calls `stop`, then waits for its `done`.
+const fromWork = (work: HostWork): Effect.Effect<unknown, unknown> =>
+  Effect.flatMap(Effect.context(), (context) =>
+    Effect.callback<unknown, unknown>((resume) => {
+      let ended = false
+      let resolve: (() => void) | undefined
+      const done = new Promise<void>((complete) => (resolve = complete))
+      let stop: (() => void) | void
+      try {
+        stop = work.start(context, (settled) => {
+          ended = true
+          resolve?.()
+          resume(
+            settled.ok
+              ? Effect.succeed(settled.value)
+              : settled.error instanceof Interrupted
+                ? Effect.interrupt
+                : settled.error instanceof HostDefect
+                  ? Effect.die(settled.error.error)
+                  : Effect.fail(settled.error),
+          )
+        })
+      } catch (error) {
+        ended = true
+        resume(Effect.die(error))
+        return
+      }
+      if (ended) return
+      return Effect.promise(async () => {
+        if (typeof stop === "function") stop()
+        await done
+      })
+    }),
   )
 
 /**
