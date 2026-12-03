@@ -1,0 +1,1192 @@
+//! Integration tests for `LiveSession`, `Root`, `HostCtx::local_fn`, typed thread-local data,
+//! and zero-copy `HostCtx` inspection/mutation primitives.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::time::Duration;
+
+use psychoscript::{
+    Clock, DiagnosticKind, HostFunction, HostValue, Limits, ProgramOptions, Root, Runtime, Val,
+};
+
+struct DropGuard(Rc<Cell<usize>>);
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+#[test]
+fn enter_borrows_local_stack_and_drains_microtasks() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .expect("live session should start");
+
+    let mut local_vec: Vec<String> = Vec::new();
+    let out = session
+        .enter(|ctx| {
+            let f = ctx
+                .eval_module(
+                    r#"
+                    let seen = [];
+                    return {
+                        trigger(x) {
+                            seen.push("sync:" + x);
+                            Promise.resolve(x)
+                                .then(v => { seen.push("m1:" + v); return v * 10; })
+                                .then(v => { seen.push("m2:" + v); });
+                            return x + 1;
+                        },
+                        drain() { return seen.join(","); }
+                    };
+                    "#,
+                    "driver.js",
+                )
+                .unwrap();
+            let trigger = ctx.get(f, "trigger").unwrap();
+            let drain = ctx.get(f, "drain").unwrap();
+            let r = ctx.call(trigger, f, &[Val::num(7.0)]).unwrap();
+            local_vec.push(format!("returned={}", r.as_f64().unwrap()));
+            ctx.set_global("__drain", drain).unwrap();
+            ctx.set_global("__holder", f).unwrap();
+            r.as_f64().unwrap()
+        })
+        .expect("enter should succeed");
+
+    assert_eq!(out, 8.0);
+    assert_eq!(local_vec, vec!["returned=8"]);
+
+    // Microtasks queued during the first `enter` must have been drained before `enter` returned!
+    let drained = session
+        .enter(|ctx| {
+            let drain = ctx.get_global("__drain").unwrap();
+            let holder = ctx.get_global("__holder").unwrap();
+            let res = ctx.call(drain, holder, &[]).unwrap();
+            ctx.text(res).unwrap().into_owned()
+        })
+        .expect("second enter should succeed");
+    assert_eq!(drained, "sync:7,m1:7,m2:70");
+}
+
+#[test]
+fn timeout_and_thread_cpu_clock_and_fatal_stickiness() {
+    // 1. Per-entry timeout resets across sleeps between entries (Wall clock).
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: Some(150),
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let spin_mod = rt
+        .compile_module(
+            r#"
+            return {
+                work() { let s = 0; for (let i = 0; i < 5000; i++) s += i; return s; },
+                spin() { let n = 0; while (true) n++; }
+            };
+            "#,
+            "spin.js",
+        )
+        .unwrap();
+
+    let api_root = session
+        .enter(|ctx| {
+            let api = ctx.eval_compiled(&spin_mod).unwrap();
+            ctx.root(api).unwrap()
+        })
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(180));
+    let sum = session
+        .enter(|ctx| {
+            let api = ctx.get_root(api_root).unwrap();
+            let work = ctx.get(api, "work").unwrap();
+            ctx.call(work, api, &[]).unwrap().as_f64().unwrap()
+        })
+        .expect("per-entry timeout should reset between enter() calls");
+    assert_eq!(sum, (4999.0 * 5000.0) / 2.0);
+    assert!(!session.is_fatal());
+
+    // 2. Infinite loop triggers TimeoutExceeded and leaves session permanently fatal.
+    let mut saw_fatal_in_ctx = false;
+    let err = session
+        .enter(|ctx| {
+            let api = ctx.get_root(api_root).unwrap();
+            let spin = ctx.get(api, "spin").unwrap();
+            let res = ctx.call(spin, api, &[]);
+            assert!(res.is_err());
+            saw_fatal_in_ctx = ctx.is_fatal();
+        })
+        .unwrap_err();
+    assert!(saw_fatal_in_ctx);
+    assert_eq!(err.kind, DiagnosticKind::TimeoutExceeded);
+    assert!(session.is_fatal());
+
+    // Subsequent enter() fails immediately without running closure.
+    let mut ran_after_fatal = false;
+    let err2 = session
+        .enter(|_| {
+            ran_after_fatal = true;
+        })
+        .unwrap_err();
+    assert!(!ran_after_fatal);
+    assert_eq!(err2.kind, DiagnosticKind::TimeoutExceeded);
+    assert_eq!(err2.message, err.message);
+
+    // 3. Clock::ThreadCpu also enforces timeout cleanly inside LiveSession::enter.
+    let rt_cpu = Runtime::make().limits(Limits {
+        timeout_ms: Some(120),
+        clock: Clock::ThreadCpu,
+        ..Default::default()
+    });
+    let mut cpu_session = rt_cpu
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let cpu_err = cpu_session
+        .enter(|ctx| {
+            let m = ctx
+                .eval_module("return () => { let x = 0; while (true) x++; };", "cpu.js")
+                .unwrap();
+            let _ = ctx.call(m, Val::undefined(), &[]);
+        })
+        .unwrap_err();
+    assert_eq!(cpu_err.kind, DiagnosticKind::TimeoutExceeded);
+    assert!(cpu_session.is_fatal());
+}
+
+#[test]
+fn root_lifecycle_gc_survival_cross_session_and_stale_rejection() {
+    let rt = Runtime::make();
+    let mut s1 = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let mut s2 = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // Pin an object, a string, and an array; drop all JS references and churn allocations.
+    let (obj_root, str_root, arr_root) = s1
+        .enter(|ctx| {
+            let obj = ctx.object();
+            let hello = ctx.string("hello-pinned-string");
+            ctx.set(obj, "msg", hello).unwrap();
+            ctx.set(obj, "num", Val::num(42.0)).unwrap();
+
+            let arr = ctx.array(&[Val::num(10.0), Val::num(20.0), hello]);
+            (
+                ctx.root(obj).unwrap(),
+                ctx.root(hello).unwrap(),
+                ctx.root(arr).unwrap(),
+            )
+        })
+        .unwrap();
+
+    // Allocate lots of transient garbage and force full collections.
+    s1.enter(|ctx| {
+        let _ = ctx
+            .eval_module(
+                "let tmp = []; for (let i = 0; i < 4000; i++) tmp.push({ k: 'trash_' + i, i }); tmp = null;",
+                "churn.js",
+            )
+            .unwrap();
+    })
+    .unwrap();
+    s1.collect_garbage();
+    s1.gc_step();
+    s1.collect_garbage();
+
+    // Pinned roots survived GC completely intact!
+    s1.enter(|ctx| {
+        let obj = ctx.get_root(obj_root).expect("obj root alive");
+        assert_eq!(ctx.get(obj, "num").unwrap().as_f64(), Some(42.0));
+        let msg = ctx.get(obj, "msg").unwrap();
+        assert_eq!(ctx.text(msg).as_deref(), Some("hello-pinned-string"));
+
+        let s = ctx.get_root(str_root).expect("str root alive");
+        assert_eq!(ctx.text(s).as_deref(), Some("hello-pinned-string"));
+
+        let arr = ctx.get_root(arr_root).expect("arr root alive");
+        assert_eq!(ctx.get_index(arr, 1).unwrap().as_f64(), Some(20.0));
+        let item2 = ctx.get_index(arr, 2).unwrap();
+        assert_eq!(ctx.text(item2).as_deref(), Some("hello-pinned-string"));
+    })
+    .unwrap();
+
+    // Cross-session root rejection: s2 rejects s1's roots and cannot unroot them.
+    let s2_root = s2
+        .enter(|ctx| {
+            assert!(ctx.get_root(obj_root).is_none());
+            ctx.unroot(obj_root);
+            let o = ctx.object();
+            ctx.set(o, "session", Val::num(2.0)).unwrap();
+            ctx.root(o).unwrap()
+        })
+        .unwrap();
+    s2.unroot(&[obj_root, str_root]);
+
+    // s1's roots are still intact, and s1 rejects s2's root.
+    s1.enter(|ctx| {
+        assert!(ctx.get_root(obj_root).is_some());
+        assert!(ctx.get_root(s2_root).is_none());
+    })
+    .unwrap();
+
+    // Unroot via LiveSession::unroot (O(1), no JS call), then reuse the slot and verify stale Root fails.
+    s1.unroot(&[obj_root]);
+    let reused_root = s1
+        .enter(|ctx| {
+            assert!(ctx.get_root(obj_root).is_none());
+            let fresh = ctx.object();
+            ctx.set(fresh, "fresh", Val::bool(true)).unwrap();
+            let r2 = ctx.root(fresh).unwrap();
+            // Stale handle STILL returns None even after its slot was reused!
+            assert!(ctx.get_root(obj_root).is_none());
+            assert_ne!(obj_root, r2);
+            assert_eq!(
+                ctx.get(ctx.get_root(r2).unwrap(), "fresh")
+                    .unwrap()
+                    .as_bool(),
+                Some(true)
+            );
+            r2
+        })
+        .unwrap();
+
+    // Unroot via HostCtx::unroot and double-unroot safety.
+    s1.enter(|ctx| {
+        ctx.unroot(reused_root);
+        ctx.unroot(reused_root);
+        assert!(ctx.get_root(reused_root).is_none());
+    })
+    .unwrap();
+    s1.unroot(&[str_root, arr_root, obj_root]);
+}
+
+#[test]
+fn root_satb_write_barrier_keeps_object_pinned_mid_gc_cycle() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // Allocate enough objects to push GC past threshold, then interleave gc_step with pinning.
+    let mut pinned: Vec<Root> = Vec::new();
+    for round in 0..8 {
+        let r = session
+            .enter(|ctx| {
+                let _ = ctx
+                    .eval_module(
+                        "let g = []; for (let i = 0; i < 2000; i++) g.push({ v: i }); g = null;",
+                        "alloc.js",
+                    )
+                    .unwrap();
+                let o = ctx.object();
+                let tag = ctx.string(&format!("round-{round}"));
+                ctx.set(o, "tag", tag).unwrap();
+                ctx.root(o).unwrap()
+            })
+            .unwrap();
+        pinned.push(r);
+        session.gc_step();
+    }
+    session.collect_garbage();
+
+    session
+        .enter(|ctx| {
+            for (round, &r) in pinned.iter().enumerate() {
+                let o = ctx.get_root(r).expect("pinned root must survive SATB");
+                let tag = ctx.get(o, "tag").unwrap();
+                assert_eq!(
+                    ctx.text(tag).as_deref(),
+                    Some(format!("round-{round}").as_str())
+                );
+            }
+        })
+        .unwrap();
+    session.unroot(&pinned);
+}
+
+#[test]
+fn local_fn_non_send_reentrant_and_gc_reclaimed() {
+    let rt = Runtime::make().globals(|_| {
+        // A regular host function that takes functions to prove local_fn is excluded from hosted().
+        let check_hosted =
+            HostFunction::new(|args, _| Ok(HostValue::from(args.len() as f64))).takes_functions();
+        vec![("checkHosted", HostValue::Function(check_hosted))]
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // 1. Non-Send Rc<Cell<usize>> captured in local_fn + re-entrant Rust -> JS -> local_fn -> JS!
+    let calls = Rc::new(Cell::new(0usize));
+    let drops = Rc::new(Cell::new(0usize));
+
+    let result = session
+        .enter(|ctx| {
+            let calls_clone = calls.clone();
+            let guard = DropGuard(drops.clone());
+            let js_helper = ctx
+                .eval_module("return (n) => n * 3;", "helper.js")
+                .unwrap();
+            let helper_root = ctx.root(js_helper).unwrap();
+
+            let cb = ctx
+                .local_fn("reentrantCb", move |ctx, args| {
+                    let _keep = &guard;
+                    calls_clone.set(calls_clone.get() + 1);
+                    let n = args.get(0).as_f64().unwrap_or(0.0);
+                    let helper = ctx.get_root(helper_root).unwrap();
+                    let tripled = ctx.call(helper, Val::undefined(), &[Val::num(n)])?;
+                    Ok(Val::num(tripled.as_f64().unwrap() + 1.0))
+                })
+                .unwrap();
+
+            ctx.set_global("myCb", cb).unwrap();
+
+            // Passing local_fn to a takes_functions host fn must NOT expose it via hosted().
+            let crossed = ctx.eval_module("return checkHosted(myCb);", "cross.js");
+            assert!(
+                crossed.is_err(),
+                "local_fn must not cross via hosted() cloning"
+            );
+
+            // Invoke re-entrantly: Rust -> JS -> local_fn -> JS -> Rust.
+            let runner = ctx
+                .eval_module("return () => myCb(10) + myCb(5);", "run.js")
+                .unwrap();
+            let r = ctx.call(runner, Val::undefined(), &[]).unwrap();
+            ctx.unroot(helper_root);
+            r.as_f64().unwrap()
+        })
+        .unwrap();
+
+    assert_eq!(result, (10.0 * 3.0 + 1.0) + (5.0 * 3.0 + 1.0));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(drops.get(), 0, "cb is still referenced by global myCb");
+
+    // Still alive across GC while referenced!
+    session.collect_garbage();
+    assert_eq!(drops.get(), 0);
+
+    // Drop JS reference and collect garbage -> closure MUST be automatically reclaimed!
+    session
+        .enter(|ctx| {
+            ctx.set_global("myCb", Val::undefined()).unwrap();
+        })
+        .unwrap();
+    session.collect_garbage();
+    assert_eq!(
+        drops.get(),
+        1,
+        "local_fn closure must be dropped automatically when GC sweeps its JS function"
+    );
+
+    // 2. Churn 500 ephemeral local_fns to verify slot reuse and full GC reclamation.
+    let churn_drops = Rc::new(Cell::new(0usize));
+    for i in 0..500usize {
+        let g = DropGuard(churn_drops.clone());
+        session
+            .enter(|ctx| {
+                let f = ctx
+                    .local_fn("ephemeral", move |_, args| {
+                        let _keep = &g;
+                        Ok(Val::num(args.get(0).as_f64().unwrap_or(0.0) + i as f64))
+                    })
+                    .unwrap();
+                let out = ctx.call(f, Val::undefined(), &[Val::num(1.0)]).unwrap();
+                assert_eq!(out.as_f64(), Some(i as f64 + 1.0));
+            })
+            .unwrap();
+        if i % 100 == 99 {
+            session.collect_garbage();
+        }
+    }
+    session.collect_garbage();
+    assert_eq!(churn_drops.get(), 500);
+
+    // 3. Dropping LiveSession drops any still-live local_fns cleanly.
+    let drop_on_session_drop = Rc::new(Cell::new(0usize));
+    {
+        let mut s_drop = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+        let g = DropGuard(drop_on_session_drop.clone());
+        s_drop
+            .enter(|ctx| {
+                let f = ctx
+                    .local_fn("kept", move |_, _| {
+                        let _keep = &g;
+                        Ok(Val::undefined())
+                    })
+                    .unwrap();
+                ctx.set_global("kept", f).unwrap();
+            })
+            .unwrap();
+        assert_eq!(drop_on_session_drop.get(), 0);
+    }
+    assert_eq!(drop_on_session_drop.get(), 1);
+}
+
+#[test]
+fn typed_data_shared_between_session_and_host_ctx() {
+    struct UiState {
+        nodes: Rc<RefCell<Vec<String>>>,
+        frame: u64,
+    }
+
+    let rt = Runtime::make();
+    let mut s1 = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let mut s2 = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    assert!(s1.with_data::<UiState, _>(|s| s.frame).is_none());
+
+    let shared_nodes = Rc::new(RefCell::new(Vec::new()));
+    s1.set_data(UiState {
+        nodes: shared_nodes.clone(),
+        frame: 1,
+    });
+    s2.set_data(42u32);
+
+    // Independent LiveSessions on the same thread do not conflict on RefCell borrows.
+    let nested = s1.with_data_mut::<UiState, _>(|st1| {
+        st1.frame += 1;
+        s2.with_data_mut::<u32, _>(|v2| {
+            *v2 += 8;
+            (st1.frame, *v2)
+        })
+    });
+    assert_eq!(nested, Some(Some((2, 50))));
+
+    // Access via HostCtx inside enter() AND inside a local_fn called from JS!
+    s1.enter(|ctx| {
+        ctx.set_data("label-text".to_owned());
+        let push_node = ctx
+            .local_fn("pushNode", |ctx, args| {
+                let text = ctx.text(args.get(0)).unwrap().into_owned();
+                let prefix = ctx
+                    .with_data::<String, _>(|s| s.clone())
+                    .unwrap_or_default();
+                ctx.with_data_mut::<UiState, _>(|st| {
+                    st.nodes
+                        .borrow_mut()
+                        .push(format!("{prefix}:{text}:f{}", st.frame));
+                });
+                Ok(Val::undefined())
+            })
+            .unwrap();
+        ctx.set_global("pushNode", push_node).unwrap();
+        let _ = ctx
+            .eval_module("pushNode('div'); pushNode('span');", "render.js")
+            .unwrap();
+    })
+    .unwrap();
+
+    assert_eq!(
+        *shared_nodes.borrow(),
+        vec!["label-text:div:f2", "label-text:span:f2"]
+    );
+
+    // Replacing data drops the old value cleanly outside any RefCell borrow.
+    let data_drops = Rc::new(Cell::new(0usize));
+    s1.set_data(DropGuard(data_drops.clone()));
+    assert_eq!(data_drops.get(), 0);
+    s1.set_data(DropGuard(data_drops.clone()));
+    assert_eq!(data_drops.get(), 1);
+    drop(s1);
+    assert_eq!(data_drops.get(), 2);
+}
+
+#[test]
+fn is_frozen_and_aba_safe_object_id() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // 1. is_frozen & basic object_id behavior.
+    let (kept_root, kept_id, dead_ids) = session
+        .enter(|ctx| {
+            assert!(!ctx.is_frozen(Val::undefined()));
+            assert!(!ctx.is_frozen(Val::num(1.0)));
+            assert!(ctx.object_id(Val::undefined()).is_none());
+            assert!(ctx.object_id(Val::num(1.0)).is_none());
+            let hi = ctx.string("hi");
+            assert!(ctx.object_id(hi).is_none());
+
+            let plain = ctx.object();
+            assert!(!ctx.is_frozen(plain));
+
+            let frozen = ctx
+                .eval_module("return Object.freeze({ tag: 'button', x: 1 });", "f.js")
+                .unwrap();
+            assert!(ctx.is_frozen(frozen));
+
+            let id1 = ctx.object_id(frozen).expect("object has id");
+            let id1_again = ctx.object_id(frozen).expect("object id is stable");
+            assert_eq!(id1, id1_again);
+            assert_ne!(id1, ctx.object_id(plain).unwrap());
+
+            // Allocate 200 short-lived objects and record all their object_ids.
+            let mut dead = HashSet::new();
+            for _ in 0..200 {
+                let tmp = ctx.object();
+                assert!(dead.insert(ctx.object_id(tmp).unwrap()));
+            }
+            (ctx.root(frozen).unwrap(), id1, dead)
+        })
+        .unwrap();
+
+    // Sweep all 200 dead objects so their heap slots enter the free list.
+    session.collect_garbage();
+
+    // Allocate 400 new objects (reusing those exact freed heap slots!) and verify:
+    // - kept object STILL has the exact same object_id
+    // - NONE of the newly allocated objects collide with any dead object_id (ABA-safe!)
+    session
+        .enter(|ctx| {
+            let kept = ctx.get_root(kept_root).unwrap();
+            assert!(ctx.is_frozen(kept));
+            assert_eq!(ctx.object_id(kept), Some(kept_id));
+
+            let mut new_ids = HashSet::new();
+            for _ in 0..400 {
+                let fresh = ctx.object();
+                let id = ctx.object_id(fresh).unwrap();
+                assert!(
+                    !dead_ids.contains(&id),
+                    "ABA collision: reused heap slot returned old object_id {id}"
+                );
+                assert!(new_ids.insert(id));
+            }
+        })
+        .unwrap();
+    session.unroot(&[kept_root]);
+}
+
+#[test]
+fn new_bytes_get_set_global_for_each_own_format_val_and_is_fatal() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            // 1. new_bytes creates a real Uint8Array directly with zero JS call.
+            let bytes_val = ctx.new_bytes(&[10, 20, 30, 40]);
+            assert_eq!(ctx.bytes(bytes_val), Some(&[10u8, 20, 30, 40][..]));
+            ctx.bytes_mut(bytes_val).unwrap()[2] = 99;
+            ctx.set_global("myBytes", bytes_val).unwrap();
+            let check = ctx
+                .eval_module(
+                    "return (myBytes instanceof Uint8Array) && myBytes.byteLength === 4 && myBytes[2] === 99;",
+                    "bytes.js",
+                )
+                .unwrap();
+            assert_eq!(check.as_bool(), Some(true));
+
+            // 2. get_global lazily resolves built-ins & reads custom globals.
+            let u8_ctor = ctx.get_global("Uint8Array").unwrap();
+            assert_eq!(ctx.type_of(u8_ctor), "function");
+            let missing = ctx.get_global("definitelyNotDefined").unwrap();
+            assert!(missing.is_undefined());
+            let my_bytes = ctx.get_global("myBytes").unwrap();
+            assert_eq!(ctx.bytes(my_bytes), Some(&[10u8, 20, 99, 40][..]));
+
+            // 3. for_each_own: plain object (fast path) skipping Symbol.toStringTag & non-enumerable.
+            let plain = ctx
+                .eval_module(
+                    r#"
+                    const o = { a: 1, b: "two", [Symbol.toStringTag]: "HiddenSym" };
+                    Object.defineProperty(o, "secret", { value: 999, enumerable: false });
+                    return o;
+                    "#,
+                    "own1.js",
+                )
+                .unwrap();
+            let mut visited = Vec::new();
+            ctx.for_each_own(plain, |k, v| {
+                visited.push((k.to_owned(), v.as_f64()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(visited, vec![("a".to_owned(), Some(1.0)), ("b".to_owned(), None)]);
+
+            // for_each_own: integer key order + getters + throwing getter + early abort.
+            let getter_obj = ctx
+                .eval_module(
+                    r#"
+                    return {
+                        z: 1,
+                        "2": 20,
+                        "0": 0,
+                        get computed() { return 77; },
+                        [Symbol.toStringTag]: "SkipMe",
+                    };
+                    "#,
+                    "own2.js",
+                )
+                .unwrap();
+            let mut entries = Vec::new();
+            ctx.for_each_own(getter_obj, |k, v| {
+                entries.push((k.to_owned(), v.as_f64().unwrap()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                entries,
+                vec![
+                    ("0".to_owned(), 0.0),
+                    ("2".to_owned(), 20.0),
+                    ("z".to_owned(), 1.0),
+                    ("computed".to_owned(), 77.0),
+                ]
+            );
+
+            // Early abort stops iteration.
+            let mut count = 0;
+            let stop_err = ctx.for_each_own(plain, |_, _| {
+                count += 1;
+                Err(Val::num(123.0))
+            });
+            assert_eq!(count, 1);
+            assert_eq!(stop_err.unwrap_err().as_f64(), Some(123.0));
+
+            // Non-objects are safe no-ops.
+            ctx.for_each_own(Val::null(), |_, _| panic!("should not visit"))
+                .unwrap();
+
+            // 4. is_fatal distinguishes `throw undefined` from fatal VM termination.
+            let throw_undef = ctx
+                .eval_module("return () => { throw undefined; };", "throw_undef.js")
+                .unwrap();
+            let err = ctx.call(throw_undef, Val::undefined(), &[]).unwrap_err();
+            assert!(err.is_undefined());
+            assert!(!ctx.is_fatal(), "throw undefined must NOT set is_fatal()");
+
+            // 5. format_val formats values safely without invoking JS getters or toString().
+            let tricky = ctx
+                .eval_module(
+                    r#"
+                    let sideEffects = 0;
+                    const err = new TypeError("bad input");
+                    const nested = { a: { b: [1, 2] }, re: /abc/gi, map: new Map([["k", 1]]) };
+                    const guarded = {
+                        ok: 1,
+                        get trap() { sideEffects++; return "boom"; },
+                        toString() { sideEffects++; return "trap"; },
+                    };
+                    return { err, nested, guarded, arr: [1, "hi", true], getSideEffects: () => sideEffects };
+                    "#,
+                    "fmt.js",
+                )
+                .unwrap_or_else(|e| panic!("fmt.js failed: {}", ctx.format_val(e)));
+            let err_val = ctx.get(tricky, "err").unwrap();
+            assert_eq!(ctx.format_val(err_val), "TypeError: bad input");
+            let nested_val = ctx.get(tricky, "nested").unwrap();
+            let nested_str = ctx.format_val(nested_val);
+            assert!(nested_str.contains("/abc/gi"), "got: {nested_str}");
+            assert!(nested_str.contains("Map(1)"), "got: {nested_str}");
+            let guarded_val = ctx.get(tricky, "guarded").unwrap();
+            let guarded_str = ctx.format_val(guarded_val);
+            assert!(guarded_str.contains("[Getter]"), "got: {guarded_str}");
+            let arr_val = ctx.get(tricky, "arr").unwrap();
+            assert_eq!(ctx.format_val(arr_val), "[1, \"hi\", true]");
+            assert_eq!(ctx.format_val(bytes_val), "Uint8Array(4)");
+            assert_eq!(ctx.format_val(Val::undefined()), "undefined");
+            let plain_str = ctx.string("plain");
+            assert_eq!(ctx.format_val(plain_str), "plain");
+
+            // Confirm format_val invoked ZERO JS code!
+            let get_se = ctx.get(tricky, "getSideEffects").unwrap();
+            assert_eq!(ctx.call(get_se, tricky, &[]).unwrap().as_f64(), Some(0.0));
+        })
+        .unwrap();
+}
+
+#[test]
+fn primitives_work_in_durable_session_and_live_only_apis_fail_cleanly() {
+    let rt = Runtime::make().globals(|_| {
+        let inspect = HostFunction::direct(|ctx, args| {
+            // Live-only APIs behave cleanly outside LiveSession:
+            assert!(ctx.root(args.get(0)).is_none());
+            assert!(ctx.local_fn("nope", |_, _| Ok(Val::undefined())).is_err());
+            assert!(ctx.with_data::<u32, _>(|v| *v).is_none());
+
+            // Shared primitives work identically in durable Session!
+            let obj = args.get(0);
+            assert!(ctx.is_frozen(obj));
+            let oid = ctx.object_id(obj).expect("object_id works in Session");
+            assert_eq!(ctx.object_id(obj), Some(oid));
+
+            let mut sum = 0.0;
+            ctx.for_each_own(obj, |_, v| {
+                if let Some(n) = v.as_f64() {
+                    sum += n;
+                }
+                Ok(())
+            })?;
+            let bytes = ctx.new_bytes(&[1, 2, 3]);
+            assert_eq!(ctx.bytes(bytes), Some(&[1u8, 2, 3][..]));
+            assert!(!ctx.is_fatal());
+            assert_eq!(ctx.format_val(Val::num(sum)), "6");
+            Ok(Val::num(sum))
+        });
+        vec![("inspect", HostValue::Function(inspect))]
+    });
+
+    let (mut durable, started) = rt.session(
+        "return { run() { return inspect(Object.freeze({ a: 1, b: 2, c: 3 })); } };",
+        &ProgramOptions::new(),
+    );
+    assert!(started.result.is_ok());
+    let out = durable.call("run", &[]);
+    assert_eq!(out.json().unwrap(), serde_json::json!(6));
+}
+
+#[test]
+fn heap_bytes_shrinks_after_collect_garbage() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // Allocate a large graph pinned via a Root.
+    let big_root = session
+        .enter(|ctx| {
+            let big = ctx
+                .eval_module(
+                    "const arr = []; for (let i = 0; i < 2000; i++) arr.push({ i, text: 'payload_' + i + '_' + 'x'.repeat(32) }); return arr;",
+                    "big.js",
+                )
+                .unwrap();
+            ctx.root(big).unwrap()
+        })
+        .unwrap();
+
+    let before = session.heap_bytes();
+    assert!(before > 100_000, "expected large live heap, got {before}");
+
+    // Unroot and collect garbage -> live heap bytes must shrink substantially.
+    session.unroot(&[big_root]);
+    session.collect_garbage();
+
+    let after = session.heap_bytes();
+    assert!(
+        after < before / 2,
+        "expected heap_bytes to shrink after collect_garbage: before={before}, after={after}"
+    );
+}
+
+#[test]
+fn eval_compiled_multi_module_stacks_in_live_session() {
+    let rt = Runtime::make();
+    let mod_b = rt
+        .compile_module(
+            r#"
+            function explode() {
+                throw new Error("boom in b");
+            }
+            return { explode };
+            "#,
+            "mod_b.js",
+        )
+        .unwrap();
+    let mod_a = rt
+        .compile_module(
+            r#"
+            function invoke() {
+                return __modB.explode();
+            }
+            return { invoke };
+            "#,
+            "mod_a.js",
+        )
+        .unwrap();
+
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // Install mod_b via LiveSession::enter + set_global, then load mod_a via eval_compiled.
+    session
+        .enter(|ctx| {
+            let b = ctx.eval_compiled(&mod_b).unwrap();
+            ctx.set_global("__modB", b).unwrap();
+        })
+        .unwrap();
+
+    let mod_a_runner = rt
+        .compile_module("return __modA.invoke();", "entry.js")
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            let a = ctx.eval_compiled(&mod_a).unwrap();
+            ctx.set_global("__modA", a).unwrap();
+        })
+        .unwrap();
+
+    let outcome = session.eval_compiled(&mod_a_runner);
+    let diag = outcome.result.expect_err("expected thrown error");
+    let msg = diag.message.to_string_lossy();
+    assert!(msg.contains("boom in b"), "msg: {msg}");
+    assert!(
+        msg.contains("mod_b.js"),
+        "expected mod_b.js frame in: {msg}"
+    );
+    assert!(
+        msg.contains("mod_a.js"),
+        "expected mod_a.js frame in: {msg}"
+    );
+    assert!(
+        msg.contains("entry.js"),
+        "expected entry.js frame in: {msg}"
+    );
+    // Normal thrown JS error must NOT leave LiveSession fatal!
+    assert!(!session.is_fatal());
+
+    // LiveSession::eval_module also works cleanly after a caught/reported module throw.
+    let ok = session.eval_module("return 21 * 2;", "calc.js");
+    assert_eq!(ok.json().unwrap(), serde_json::json!(42));
+}
+
+#[test]
+fn live_session_startup_errors_return_err() {
+    let rt = Runtime::make();
+    let parse_err = rt
+        .live_session("return {", &ProgramOptions::new())
+        .err()
+        .expect("parse error should return Err");
+    assert_eq!(parse_err.kind, DiagnosticKind::ParseError);
+
+    let throw_err = rt
+        .live_session("throw new Error('startup fail');", &ProgramOptions::new())
+        .err()
+        .expect("top-level throw should return Err");
+    assert_eq!(throw_err.kind, DiagnosticKind::ExecutionFailure);
+    assert!(throw_err.message.to_string_lossy().contains("startup fail"));
+}
+
+#[test]
+fn format_val_handles_cyclic_error_long_strings_and_empty_sparse_arrays() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            // Cyclic Error: E.prototype.name = e must NOT stack-overflow format_val!
+            let cyc_err = ctx
+                .eval_module(
+                    r#"
+                    class E extends Error {}
+                    const e = new E("boom");
+                    E.prototype.name = e;
+                    return e;
+                    "#,
+                    "cyclic_err.js",
+                )
+                .unwrap();
+            let formatted = ctx.format_val(cyc_err);
+            assert!(
+                formatted.contains("[Circular]") && formatted.contains("boom"),
+                "unexpected cyclic error formatting: {formatted}"
+            );
+
+            // Cyclic Error via message property as well.
+            let cyc_msg = ctx
+                .eval_module(
+                    r#"
+                    class E2 extends Error {}
+                    const e = new E2();
+                    E2.prototype.message = e;
+                    return e;
+                    "#,
+                    "cyclic_msg.js",
+                )
+                .unwrap();
+            let formatted_msg = ctx.format_val(cyc_msg);
+            assert!(
+                formatted_msg.contains("[Circular]"),
+                "unexpected cyclic message formatting: {formatted_msg}"
+            );
+
+            // Truncated long string closes quotes cleanly when nested, and bounds top-level strings.
+            let huge = ctx
+                .eval_module(
+                    r#"
+                    const s = "a".repeat(10000);
+                    return { s, nested: [s] };
+                    "#,
+                    "huge_str.js",
+                )
+                .unwrap();
+            let s_val = ctx.get(huge, "s").unwrap();
+            let top = ctx.format_val(s_val);
+            assert!(
+                top.len() <= 4100 && top.ends_with("..."),
+                "top len={}",
+                top.len()
+            );
+
+            let nested_val = ctx.get(huge, "nested").unwrap();
+            let nested = ctx.format_val(nested_val);
+            assert!(nested.len() <= 4120, "nested len={}", nested.len());
+            assert!(
+                nested.contains("...\""),
+                "nested should close truncated string: {nested}"
+            );
+
+            // Sparse array with empty dense prefix should format as `[...]` rather than `[, ...]`.
+            let sparse = ctx
+                .eval_module("const a = []; a[20_000_000] = 1; return a;", "sparse.js")
+                .unwrap();
+            let sparse_fmt = ctx.format_val(sparse);
+            assert_eq!(sparse_fmt, "[...]");
+        })
+        .unwrap();
+}
+
+#[test]
+fn globals_preserve_custom_entries_across_lazy_builtins_host_overrides_and_compiled_slots() {
+    let rt = Runtime::make().globals(|_| {
+        let custom_console =
+            HostValue::Object(vec![("tag".into(), HostValue::from("from-runtime-host"))]);
+        let host_val = HostValue::from("runtime-override");
+        vec![("console", custom_console), ("hostThing", host_val)]
+    });
+    let mut s_compiled = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let reader_mod = rt
+        .compile_module(
+            "return () => typeof preboundGlobal === 'undefined' ? 'missing' : preboundGlobal;",
+            "reader.js",
+        )
+        .unwrap();
+
+    s_compiled
+        .enter(|ctx| {
+            // 1. set_global("Buffer", 1) + new_bytes + get_global("Buffer") === 1
+            ctx.set_global("Buffer", Val::num(1.0)).unwrap();
+            let b = ctx.new_bytes(&[7, 8, 9]);
+            assert_eq!(ctx.bytes(b), Some(&[7u8, 8, 9][..]));
+            let buf = ctx.get_global("Buffer").unwrap();
+            assert_eq!(buf.as_f64(), Some(1.0));
+
+            // 2. set_global("Map", custom) + get_global("Set") preserves custom Map!
+            let custom_map = ctx.object();
+            ctx.set(custom_map, "custom", Val::bool(true)).unwrap();
+            ctx.set_global("Map", custom_map).unwrap();
+            let set_ctor = ctx.get_global("Set").unwrap();
+            assert_eq!(ctx.type_of(set_ctor), "function");
+            let map_after = ctx.get_global("Map").unwrap();
+            assert_eq!(ctx.get(map_after, "custom").unwrap().as_bool(), Some(true));
+
+            // 3. get_global("console") resolves runtime host override of base built-in!
+            let host_console = ctx.get_global("console").unwrap();
+            let tag = ctx.get(host_console, "tag").unwrap();
+            assert_eq!(ctx.text(tag).as_deref(), Some("from-runtime-host"));
+
+            // 4. set_global("hostThing", ...) is NOT clobbered by a subsequent eval_module!
+            let custom_host = ctx.string("from-set-global");
+            ctx.set_global("hostThing", custom_host).unwrap();
+            let seen_in_mod = ctx
+                .eval_module("return hostThing;", "check_host.js")
+                .unwrap();
+            assert_eq!(ctx.text(seen_in_mod).as_deref(), Some("from-set-global"));
+
+            // 5. set_global updates an ALREADY-COMPILED global slot!
+            let reader = ctx.eval_compiled(&reader_mod).unwrap();
+            let before = ctx.call(reader, Val::undefined(), &[]).unwrap();
+            assert_eq!(ctx.text(before).as_deref(), Some("missing"));
+            let updated = ctx.string("live-updated");
+            ctx.set_global("preboundGlobal", updated).unwrap();
+            let after = ctx.call(reader, Val::undefined(), &[]).unwrap();
+            assert_eq!(ctx.text(after).as_deref(), Some("live-updated"));
+        })
+        .unwrap();
+}
+
+#[test]
+fn for_each_own_rechecks_own_enumerability_after_getter_mutation() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            let obj = ctx
+                .eval_module(
+                    r#"
+                    const proto = { deletedKey: "FROM_PROTO", hiddenKey: "FROM_PROTO" };
+                    const o = Object.create(proto);
+                    Object.defineProperty(o, "first", {
+                        enumerable: true,
+                        get() {
+                            delete this.deletedKey;
+                            Object.defineProperty(this, "hiddenKey", { enumerable: false });
+                            return "firstVal";
+                        },
+                    });
+                    o.deletedKey = "ownDeleted";
+                    o.hiddenKey = "ownHidden";
+                    o.kept = "ownKept";
+                    return o;
+                    "#,
+                    "getter_mut.js",
+                )
+                .unwrap();
+
+            let mut raw = Vec::new();
+            ctx.for_each_own(obj, |k, v| {
+                raw.push((k.to_owned(), v));
+                Ok(())
+            })
+            .unwrap();
+            let visited: Vec<(String, String)> = raw
+                .into_iter()
+                .map(|(k, v)| (k, ctx.format_val(v)))
+                .collect();
+            assert_eq!(
+                visited,
+                vec![
+                    ("first".to_owned(), "firstVal".to_owned()),
+                    ("kept".to_owned(), "ownKept".to_owned()),
+                ]
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn take_logs_and_take_unhandled_rejections_drain_and_release_gc_roots() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            let _ = ctx
+                .eval_module(
+                    r#"
+                    console.log("frame", 1);
+                    console.warn("careful");
+                    const big = [];
+                    for (let i = 0; i < 1500; i++) {
+                        big.push({ i, pad: "payload_" + i + "_" + "z".repeat(32) });
+                    }
+                    Promise.reject({ label: "unhandled-big", big });
+                    "#,
+                    "logs_rej.js",
+                )
+                .unwrap();
+        })
+        .unwrap();
+
+    // Logs drain cleanly and do not repeat.
+    let logs = session.take_logs();
+    assert_eq!(logs, vec!["frame 1", "[warn] careful"]);
+    assert!(session.take_logs().is_empty());
+
+    // While queued in vm.host.unhandled, the rejected payload stays pinned across GC.
+    session.collect_garbage();
+    let before = session.heap_bytes();
+    assert!(
+        before > 80_000,
+        "expected rejected payload pinned, got {before}"
+    );
+
+    // Draining unhandled rejections returns formatted reasons and frees the GC root!
+    let rejections = session.take_unhandled_rejections();
+    assert_eq!(rejections.len(), 1);
+    assert!(
+        rejections[0].contains("unhandled-big"),
+        "unexpected rejection format: {}",
+        rejections[0]
+    );
+    assert!(session.take_unhandled_rejections().is_empty());
+
+    session.collect_garbage();
+    let after = session.heap_bytes();
+    assert!(
+        after < before / 2,
+        "expected heap_bytes to drop after draining unhandled rejections: before={before}, after={after}"
+    );
+}
+
+#[test]
+fn host_panic_inside_enter_poisons_session_cleanly() {
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: Some(500),
+        clock: Clock::ThreadCpu,
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = session.enter(|_ctx| {
+            panic!("intentional host panic");
+        });
+    }));
+    assert!(panic_res.is_err());
+    assert!(
+        session.is_fatal(),
+        "panic inside enter must poison LiveSession"
+    );
+
+    let mut ran = false;
+    let err = session
+        .enter(|_| {
+            ran = true;
+        })
+        .unwrap_err();
+    assert!(!ran);
+    assert_eq!(err.kind, DiagnosticKind::ExecutionFailure);
+    assert!(
+        err.message.to_string_lossy().contains("panicked"),
+        "unexpected fatal msg: {}",
+        err.message
+    );
+}
+
+#[test]
+fn max_heap_bytes_enforced_on_rust_ctx_set_loops() {
+    let rt = Runtime::make().limits(Limits {
+        max_heap_bytes: Some(256 * 1024),
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    let err = session
+        .enter(|ctx| {
+            let obj = ctx.object();
+            ctx.set_global("grower", obj).unwrap();
+            for i in 0..15_000 {
+                let key = format!("prop_{i}");
+                if ctx.set(obj, &key, Val::num(i as f64)).is_err() {
+                    break;
+                }
+            }
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::MemoryLimitExceeded);
+    assert!(session.is_fatal());
+}

@@ -547,7 +547,7 @@ fn diagnostic_json(d: &Diagnostic) -> String {
 }
 
 /// A diagnostic whose message is a run's text (see `strings`), which keeps unpaired surrogates.
-fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
+pub(crate) fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
     Diagnostic {
         kind,
         message: HostString::from_run_text(&message),

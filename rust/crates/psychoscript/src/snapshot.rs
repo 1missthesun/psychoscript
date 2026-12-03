@@ -741,7 +741,7 @@ impl Enc<'_> {
             .map(|f| {
                 let (name, length, own) = match &f.f {
                     Callee::Fn(hf) => (hf.name(), hf.length, hf.own_name),
-                    Callee::Durable(_) => ("", 0, false),
+                    Callee::Durable(_) | Callee::Local { .. } | Callee::Reclaimed => ("", 0, false),
                 };
                 json!([
                     f.label,
@@ -3105,6 +3105,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
             path,
             owner,
             installed,
+            reclaimable: false,
         });
     }
     vm.host.suggestions.clear();

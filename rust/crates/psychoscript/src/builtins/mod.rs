@@ -208,6 +208,12 @@ pub fn ensure(vm: &mut Vm, bit: u16) {
     }
 }
 
+/// Whether `name` triggers any lazy built-in group not yet loaded in `vm`.
+pub(crate) fn has_unloaded_global(vm: &Vm, name: &str) -> bool {
+    LAZY.iter()
+        .any(|(bit, names, _)| vm.realm.std.loaded & *bit == 0 && names.contains(&name))
+}
+
 /// Installs the lazy groups `name` brings (one defines it, others add to it); false when no group does.
 pub fn ensure_global(vm: &mut Vm, name: &str) -> bool {
     let mut found = false;

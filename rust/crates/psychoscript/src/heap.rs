@@ -241,6 +241,28 @@ impl Vm {
         }
     }
 
+    /// End of a `LiveSession::enter` call: charges arena growth, measures whenever the limit
+    /// could have been exceeded (including Rust-side `HostCtx::set` mutations), and updates
+    /// `measure_heap` waits when enabled.
+    pub(crate) fn heap_enter_end(&mut self) {
+        if self.fatal.is_some() || self.heap_meter.is_none() {
+            return;
+        }
+        self.heap_charge(0);
+        let over_estimate = self.heap_meter.as_deref().is_some_and(|m| {
+            m.due()
+                || m.limit.is_some_and(|limit| {
+                    m.live
+                        .is_none_or(|live| live.saturating_add(m.debt) > limit)
+                })
+        });
+        if over_estimate {
+            self.heap_measure();
+        } else {
+            self.heap_wait();
+        }
+    }
+
     fn heap_limited(&self) -> bool {
         self.heap_meter
             .as_deref()
