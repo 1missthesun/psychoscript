@@ -366,6 +366,8 @@ pub struct Vm {
     pub(crate) slice: Option<Box<crate::cpu::Slice>>,
     /// What `console.count`, `group` and `time` remember, once one is called. Saved with the run.
     pub(crate) console: Option<Box<crate::builtins::object::ConsoleState>>,
+    /// A session's state (`session.rs`): what its top level returned, which its calls call. Saved with the run.
+    pub(crate) session: Option<Box<crate::session::SessionState>>,
 }
 
 impl Vm {
@@ -513,6 +515,7 @@ impl Vm {
             cpu: None,
             slice: None,
             console: None,
+            session: None,
         }
     }
 
@@ -3255,9 +3258,9 @@ impl Vm {
         if self.resumable_run {
             return self.run();
         }
-        self.run_depth += 1;
+        self.run_depth += 2;
         let r = self.run_frames(false);
-        self.run_depth -= 1;
+        self.run_depth -= 2;
         r
     }
 

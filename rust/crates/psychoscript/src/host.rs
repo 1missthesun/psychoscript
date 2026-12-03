@@ -849,7 +849,7 @@ pub fn call_namespace(vm: &mut Vm, id: Id, args: &[Value], callee: Value) -> Res
         path,
         owner: None,
     };
-    call_host(vm, &f, args, target, callee)
+    call_host(vm, &f, Value::Undef, args, target, callee)
 }
 
 /// The raw strings of a tagged template's strings array in the first argument: one of the template objects the program
@@ -889,7 +889,19 @@ struct Target {
 /// async or durable function's call starts at once and the program gets its promise; a failure crossing rejects it.
 /// A synchronous one is called now: its value crosses back at once, and work it left pending is a promise. When the
 /// runtime awaits promises in arguments and one hasn't fulfilled, the call waits for them first.
-fn call_host(vm: &mut Vm, f: &Callee, args: &[Value], target: Target, callee: Value) -> Res {
+fn call_host(
+    vm: &mut Vm,
+    f: &Callee,
+    this: Value,
+    args: &[Value],
+    target: Target,
+    callee: Value,
+) -> Res {
+    if let Callee::Fn(f) = f
+        && let Body::Direct(body) = &f.body
+    {
+        return crate::session::call_direct(vm, body.clone(), this, args, &target.label);
+    }
     let takes = matches!(f, Callee::Fn(f) if f.takes_functions);
     let raw = template_raw(vm, args);
     vm.lends.clear();
@@ -2418,7 +2430,7 @@ fn wrap(vm: &mut Vm, f: Callee, label: &str, place: &Place, owner: Option<String
     made
 }
 
-fn host_native(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+fn host_native(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let Value::Num(index) = vm.native_data(callee) else {
         return Ok(Value::Undef);
     };
@@ -2451,7 +2463,7 @@ fn host_native(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
         path: entry.path.clone(),
         owner: entry.owner.clone(),
     };
-    call_host(vm, &f, args, target, Value::Obj(callee))
+    call_host(vm, &f, this, args, target, Value::Obj(callee))
 }
 
 // ---------- modules ----------

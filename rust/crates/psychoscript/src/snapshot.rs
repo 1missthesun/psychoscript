@@ -642,7 +642,7 @@ impl Enc<'_> {
         global_map.sort_by_key(|(a, _)| **a);
         let host = self.host(c)?;
         let std = &vm.realm.std;
-        Ok(json!({
+        let mut state = json!({
             "strings": texts
                 .iter()
                 .map(|s| {
@@ -680,7 +680,12 @@ impl Enc<'_> {
                     std.weak_map, std.weak_set, std.iterator_helper, std.uri_error, std.url, std.params,
                     std.headers, std.loaded, std.array_buffer, std.typed, std.bigint, std.data_view, std.crypto],
             "host": host,
-        }))
+        });
+        // Only a session's state has one (`session.rs`).
+        if let Some(s) = &vm.session {
+            state["session"] = json!({ "exports": s.exports.as_ref().map(val) });
+        }
+        Ok(state)
     }
 
     fn host(&mut self, _c: &Capture) -> R<J> {
@@ -2766,6 +2771,15 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 indent: string(field(c, "indent")?)?,
             }))
         }
+    };
+    vm.session = match st.get("session") {
+        None => None,
+        Some(s) => Some(Box::new(crate::session::SessionState {
+            exports: match field(s, "exports")? {
+                J::Null => None,
+                j => Some(dec.val(j)?),
+            },
+        })),
     };
     vm.rng = field(st, "rng")?
         .as_str()

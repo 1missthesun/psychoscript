@@ -250,6 +250,8 @@ pub struct Program {
     worker: Option<offload::Worker>,
     /// The stretch of compute in progress continues on the worker.
     move_away: bool,
+    /// A session's run, which stays when it stops, for the session's next call (`session.rs`).
+    session: bool,
 }
 
 impl Program {
@@ -275,13 +277,116 @@ impl Program {
             offload: false,
             worker: None,
             move_away: false,
+            session: false,
         }
     }
 
     /// A program continuing a suspended run's state, checked against this runtime.
     pub(crate) fn resume(rt: &Runtime, state: &Snapshot) -> Result<Self, snapshot::SnapshotError> {
         let running = restore(rt, state)?;
+        if running.vm.session.is_some() {
+            return Err(snapshot::SnapshotError::new(
+                "This state is a session's: restore it with Runtime::restore_session.",
+            ));
+        }
         Ok(Self::with(rt.clone(), State::Running(running)))
+    }
+
+    /// A session's run of `code`, whose top level runs on the first [`Program::drive_session`].
+    pub(crate) fn session(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Self {
+        let mut program = Self::new(rt, code, options);
+        program.session = true;
+        if let State::Running(r) = &mut program.state {
+            r.vm.session = Some(Box::default());
+        }
+        program
+    }
+
+    /// A session's run continuing from its saved state, checked against this runtime.
+    pub(crate) fn restore_session(
+        rt: &Runtime,
+        state: &Snapshot,
+    ) -> Result<Self, snapshot::SnapshotError> {
+        let running = restore(rt, state)?;
+        if running.vm.session.is_none() {
+            return Err(snapshot::SnapshotError::new(
+                "This state is a run's, not a session's: resume it with Runtime::resume.",
+            ));
+        }
+        let mut program = Self::with(rt.clone(), State::Running(running));
+        program.session = true;
+        Ok(program)
+    }
+
+    /// A session's run, unless it failed to compile.
+    pub(crate) fn session_vm(&mut self) -> Option<&mut Vm> {
+        match &mut self.state {
+            State::Running(r) => Some(&mut r.vm),
+            _ => None,
+        }
+    }
+
+    /// Drives a session's run, as [`Program::run`] does, through its top level or a call `start` sets up, with the
+    /// run's limits counting from now; it stays for the next call. Returns how the top level or the call ended.
+    pub(crate) fn drive_session(&mut self, start: impl FnOnce(&mut Vm)) -> Outcome {
+        let probe = 0u8;
+        match &mut self.state {
+            State::Failed(outcome) => return (**outcome).clone(),
+            State::Running(r) => {
+                r.started = false;
+                r.timer_armed = false;
+                r.active_before = Duration::ZERO;
+                r.carried = Default::default();
+                r.vm.start = Instant::now();
+                r.vm.start_cpu_meter();
+                r.vm.slice = None;
+                r.vm.stack_base = &probe as *const u8 as usize;
+                r.vm.stack_budget = run::RUN_STACK_BUDGET;
+                if r.vm.fatal.is_none() {
+                    start(&mut r.vm);
+                }
+            }
+            State::Away | State::Done => unreachable!("a session's run stays"),
+        }
+        let ended = exec::block_on(std::future::poll_fn(|cx| self.advance(cx)));
+        let State::Running(r) = &mut self.state else {
+            unreachable!("a session's run stays")
+        };
+        // The top level ran: what runs next comes from the calls.
+        r.mark_resumed();
+        let outcome = match ended {
+            Some(Ok(RunOutcome::Done(outcome))) => outcome,
+            Some(_) => unreachable!("a session's run is neither suspended nor dropped"),
+            None => {
+                r.vm.fatal = Some((crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into()));
+                run::outcome(&mut r.vm, &r.code)
+            }
+        };
+        // The run now waits for its next call: where a run that waits collects.
+        if r.vm.fatal.is_none() {
+            r.vm.gc_idle();
+        }
+        outcome
+    }
+
+    /// A session's state between its calls, which [`Program::restore_session`] continues.
+    pub(crate) fn save_session(&self) -> Result<Snapshot, SuspendError> {
+        let State::Running(r) = &self.state else {
+            return Err(SuspendError::other(
+                "The session failed to compile, so it can't be saved.".into(),
+            ));
+        };
+        if let Some((_, message)) = &r.vm.fatal {
+            return Err(SuspendError::other(format!(
+                "The session failed, so it can't be saved: {message}"
+            )));
+        }
+        let capture = snapshot::Capture {
+            code: &r.code,
+            active_ms: 0,
+            carried: Default::default(),
+        };
+        snapshot::capture(&r.vm, &capture).map_err(|refusal| refused(&r.vm, refusal))
     }
 
     /// What suspends this run from another thread.
@@ -317,12 +422,7 @@ impl Program {
         let State::Running(mut r) = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!("only a running program waits")
         };
-        r.vm.fatal = Some((
-            crate::DiagnosticKind::ExecutionFailure,
-            "The run waits for asynchronous host work, which a synchronous run can't wait for on wasm32: drive it as a \
-             future, with `execute_async` or `run_async`."
-                .into(),
-        ));
+        r.vm.fatal = Some((crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into()));
         let outcome = RunOutcome::Done(run::finish(*r));
         self.shared.finish(&outcome);
         Ok(outcome)
@@ -559,6 +659,13 @@ impl Program {
             }
             return Poll::Pending;
         }
+        // A session's run stays for its next call; an interruption leaves it failed.
+        if self.session {
+            let State::Running(r) = &mut self.state else {
+                unreachable!()
+            };
+            return Poll::Ready(Ok(RunOutcome::Done(run::outcome(&mut r.vm, &r.code))));
+        }
         let State::Running(r) = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!()
         };
@@ -602,20 +709,7 @@ impl Program {
         match request {
             Some(max_bytes) => {
                 let result = captured
-                    .map_err(|refusal| match refusal {
-                        Refusal::Running(calls) => SuspendError::running(
-                            calls
-                                .into_iter()
-                                .map(|(call, path)| RunningCall {
-                                    key: r.vm.host.key(call),
-                                    path,
-                                })
-                                .collect(),
-                        ),
-                        Refusal::Other(message) => SuspendError::other(format!(
-                            "The run's state couldn't be saved: {message}"
-                        )),
-                    })
+                    .map_err(|refusal| refused(&r.vm, refusal))
                     .and_then(|state| {
                         let size = snapshot::to_bytes(&state).len();
                         match max_bytes {
@@ -710,6 +804,27 @@ impl Drop for Program {
         if let State::Away = self.state {
             self.shared.requested.store(true, Ordering::Relaxed);
             drop(worker.reclaim());
+        }
+    }
+}
+
+const CANNOT_WAIT: &str = "The run waits for asynchronous host work, which a synchronous run can't wait for on \
+                           wasm32: drive it as a future, with `execute_async` or `run_async`.";
+
+/// Why the run's state couldn't be saved.
+fn refused(vm: &Vm, refusal: Refusal) -> SuspendError {
+    match refusal {
+        Refusal::Running(calls) => SuspendError::running(
+            calls
+                .into_iter()
+                .map(|(call, path)| RunningCall {
+                    key: vm.host.key(call),
+                    path,
+                })
+                .collect(),
+        ),
+        Refusal::Other(message) => {
+            SuspendError::other(format!("The run's state couldn't be saved: {message}"))
         }
     }
 }

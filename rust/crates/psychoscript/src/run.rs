@@ -336,9 +336,12 @@ pub fn call_main(vm: &mut Vm) {
 /// The outcome of a run that ended: host work it left running is interrupted, then the result is copied out.
 pub fn finish(r: Running) -> Outcome {
     let Running { mut vm, code, .. } = r;
-    let code: &str = &code;
     vm.host.tasks.clear();
-    let vm = &mut vm;
+    outcome(&mut vm, &code)
+}
+
+/// The outcome of the run's program, or of a session's call, copied out of the VM: its result, warnings and logs.
+pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
     if vm.outcome.is_some() {
         vm.heap_final();
     }
