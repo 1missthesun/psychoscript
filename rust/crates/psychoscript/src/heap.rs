@@ -11,8 +11,8 @@
 //! - What the fresh runtime made (built-ins, host globals, and the lazy groups of built-ins it sets up later) counts
 //!   nothing, though the objects the program stored on it do.
 //! - A string value or dynamically interned property key: `STRING_BYTES` plus two per UTF-16 code unit, once per
-//!   distinct text. Compile-time/built-in property keys count as part of their property, an error's `stack` text as
-//!   part of the error, and a built-in's own texts nothing.
+//!   live string allocation (`StrId`). Compile-time/built-in property keys count as part of their property, an error's
+//!   `stack` text as part of the error, and a built-in's own texts nothing.
 //!
 //! Measuring walks the reachable heap (`reach.rs`), so it is paced by allocation: the run counts roughly what it
 //! allocated since the last measurement (objects and strings made, what concatenations copy, array contents, elements
@@ -21,7 +21,7 @@
 //! still live) and when the run ends. Over the limit, the run stops with `MemoryLimitExceeded`. When the
 //! measurements between the first and the last fall differs from the reference's; what each one finds is the same.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::DiagnosticKind;
 use std::sync::Arc;
@@ -265,7 +265,6 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
         cells: vec![false; vm.cells.len()],
         strings: vec![false; vm.atoms.bufs.len()],
         atoms: vec![false; vm.atoms.atom_str.len()],
-        texts: FxHashSet::default(),
         work: Vec::new(),
         weak: Vec::new(),
         bytes: 0,
@@ -404,7 +403,6 @@ struct Walk<'v> {
     cells: Vec<bool>,
     strings: Vec<bool>,
     atoms: Vec<bool>,
-    texts: FxHashSet<(&'v str, Option<&'v [u16]>)>,
     work: Vec<Id>,
     weak: Vec<Id>,
     bytes: u64,
@@ -469,8 +467,6 @@ impl Walk<'_> {
         }
         self.strings[i] = true;
         let r = self.vm.atoms.sref(s);
-        if self.texts.insert((r.s, r.units)) {
-            self.bytes += STRING_BYTES + 2 * r.len16() as u64;
-        }
+        self.bytes += STRING_BYTES + 2 * r.len16() as u64;
     }
 }

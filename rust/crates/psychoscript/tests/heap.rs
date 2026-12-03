@@ -476,3 +476,124 @@ fn run_heap_bytes_in_the_round_trip_mode() {
         "run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats",
     );
 }
+
+#[test]
+fn duplicate_fresh_strings_trip_memory_limit() {
+    let rt = capped(2 * 1024 * 1024);
+    for code in [
+        "const a = []; for (let i = 0; i < 500; i++) a.push('x'.repeat(10_000)); return a.length",
+        "const p = 'x'.repeat(5_000); const a = []; for (let i = 0; i < 500; i++) a.push(p + p); return a.length",
+    ] {
+        assert_eq!(
+            kind(&rt, code),
+            DiagnosticKind::MemoryLimitExceeded,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn shared_string_counts_once_and_preserves_heap_bytes_across_snapshot_round_trip() {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    use psychoscript::{ProgramOptions, RunOutcome, from_bytes, to_bytes};
+
+    const CAP: u64 = 2 * 1024 * 1024;
+    let code = r#"
+        const s = 'x'.repeat(10_000)
+        const a = []
+        for (let i = 0; i < 10_000; i++) a.push(s)
+        Math.kept = a
+        await pause()
+        return a.length
+    "#;
+
+    // Direct run: the shared string is counted once (~180 KiB total, well under 2 MiB).
+    let direct_run = Arc::new(Mutex::new(None));
+    let keep = direct_run.clone();
+    let rt_direct = capped(CAP).globals(move |run| {
+        *keep.lock().unwrap() = Some(run.clone());
+        [(
+            "pause",
+            HostFunction::new_async(|_, _| async { Ok(HostValue::Undefined) }).idempotent(),
+        )]
+    });
+    assert_eq!(rt_direct.execute(code).json().unwrap(), json!(10_000));
+    let direct_bytes = direct_run
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .heap_bytes()
+        .unwrap();
+    assert!(
+        direct_bytes > 160_000 && direct_bytes < 256 * 1024,
+        "expected shared string + 10k-element array (~180 KiB), got {direct_bytes}"
+    );
+
+    // Snapshot round-trip: suspending and resuming from bytes preserves sharing and identical heap_bytes().
+    let should_block = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    let make_rt = || {
+        let (flag, tx) = (should_block.clone(), tx.clone());
+        let handle = Arc::new(Mutex::new(None));
+        let keep = handle.clone();
+        let rt = capped(CAP).measure_heap(true).globals(move |run| {
+            *keep.lock().unwrap() = Some(run.clone());
+            let (flag, tx) = (flag.clone(), tx.clone());
+            [(
+                "pause",
+                HostFunction::new_async(move |_, _| {
+                    let block = flag.swap(false, Ordering::SeqCst);
+                    let tx = tx.clone();
+                    async move {
+                        if block {
+                            let _ = tx.send(());
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(HostValue::Undefined)
+                    }
+                })
+                .idempotent(),
+            )]
+        });
+        (rt, handle)
+    };
+    let (rt_save, _save_run) = make_rt();
+    let (rt_resume, resume_run) = make_rt();
+    let program = rt_save.program(code, &ProgramOptions::new());
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            rx.recv().unwrap();
+            suspender.suspend(None).unwrap();
+        });
+        let out = program.run_resumable().unwrap();
+        h.join().unwrap();
+        out
+    });
+    let RunOutcome::Suspended(saved) = outcome else {
+        panic!("expected deterministic suspend");
+    };
+    let state = from_bytes(&to_bytes(&saved.state)).unwrap();
+    assert_eq!(
+        rt_resume
+            .resume(&state)
+            .unwrap()
+            .run()
+            .unwrap()
+            .json()
+            .unwrap(),
+        json!(10_000)
+    );
+    let resumed_bytes = resume_run
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .heap_bytes()
+        .unwrap();
+    assert_eq!(resumed_bytes, direct_bytes);
+}
