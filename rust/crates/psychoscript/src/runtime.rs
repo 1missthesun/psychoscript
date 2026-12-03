@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use crate::data::Kept;
 use crate::host::RunId;
 use crate::{
-    Code, Compiled, Data, Diagnostic, HostString, HostValue, Interrupted, Json, Limits, Program,
-    Snapshot, SnapshotError, from_bytes,
+    Code, Compiled, CompiledModule, Data, Diagnostic, HostString, HostValue, Interrupted, Json,
+    Limits, Program, Snapshot, SnapshotError, from_bytes,
 };
 
 /// How a run ended: its value or failure, with what it logged and its metadata.
@@ -420,6 +420,15 @@ impl Runtime {
     /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
     pub fn compile(&self, code: &str) -> Result<Compiled, Diagnostic> {
         crate::run::compile_program(code, self.setup.limits.source_limit())
+    }
+
+    /// Parses and compiles a synchronous named module once into an immutable, `Send + Sync`
+    /// [`CompiledModule`] ready to be executed in any [`Session`](crate::Session) via
+    /// [`Session::eval_compiled`](crate::Session::eval_compiled) or
+    /// [`HostCtx::eval_compiled`](crate::HostCtx::eval_compiled). Respects
+    /// [`Limits::max_source_bytes`](crate::Limits::max_source_bytes).
+    pub fn compile_module(&self, source: &str, name: &str) -> Result<CompiledModule, Diagnostic> {
+        crate::run::compile_module(source, name, self.setup.limits.source_limit())
     }
 
     /// A program continuing a suspended run, from its state. It keeps the limits it was saved with, and its globals

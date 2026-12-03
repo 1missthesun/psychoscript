@@ -302,6 +302,8 @@ pub struct Failure {
     pub message: String,
     /// Source offset of the instruction that raised it, filled in when first thrown.
     pub offset: Option<u32>,
+    /// Loaded module source index `offset` belongs to (`0` = `Vm::code`).
+    pub source: u32,
     /// The part of the raising member expression the offset is taken from when it is filled in.
     pub site: crate::bytecode::Site,
     /// A host's failure (`Failure`, the reference's `HostFailure`): whatever its kind's name, uncaught it fails as an
@@ -316,6 +318,7 @@ pub struct Failure {
 #[derive(Clone, Debug, Default)]
 pub struct Thrown {
     pub offset: Option<u32>,
+    pub source: u32,
     pub trace: Option<String>,
 }
 
@@ -341,7 +344,7 @@ pub struct PromiseData {
     pub reactions: Vec<crate::vm::Reaction>,
     /// Where the program made it (the call of the built-in, the `new Promise`): a reason it rejects with, not located
     /// yet, is thrown there (the reference's `Resolving.site`).
-    pub site: Option<u32>,
+    pub site: Option<crate::bytecode::CallSite>,
     /// Where its rejection reason was thrown, once it is rejected.
     pub thrown: Option<Box<Thrown>>,
 }

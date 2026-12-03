@@ -416,38 +416,53 @@ fn vals(items: &[Value]) -> J {
     J::Array(items.iter().map(val).collect())
 }
 
-/// Where a rejection's reason was thrown, as `[offset, trace]`.
+/// Encodes a call site: plain `offset` when in `Vm::code` (preserving the existing format),
+/// or `[offset, source]` when in a loaded named module.
+fn call_site(s: &Option<crate::bytecode::CallSite>) -> J {
+    match s {
+        None => J::Null,
+        Some(s) if s.is_program() => json!(s.offset()),
+        Some(s) => json!([s.offset(), s.source()]),
+    }
+}
+
+/// Where a rejection's reason was thrown, as `[offset, trace]` (or `[offset, trace, source]` for a module).
 fn thrown(t: &Option<Box<crate::object::Thrown>>) -> J {
     match t {
-        Some(t) => json!([t.offset, t.trace]),
+        Some(t) if t.source == 0 => json!([t.offset, t.trace]),
+        Some(t) => json!([t.offset, t.trace, t.source]),
         None => J::Null,
     }
 }
 
-fn thrown_from(j: Option<&J>) -> R<Option<Box<crate::object::Thrown>>> {
-    match j {
-        None | Some(J::Null) => Ok(None),
-        Some(j) => Ok(Some(Box::new(crate::object::Thrown {
-            offset: opt_u32(at(j, 0)?)?,
-            trace: trace_from(j.get(1))?,
-        }))),
-    }
-}
-
-/// A failure's stack lines, as the run writes them: at most 10 `    at` lines naming program places, each name at most
-/// 200 characters. They reach a diagnostic's message, so a saved state can't make them anything else.
-fn trace_from(j: Option<&J>) -> R<Option<String>> {
+/// A failure's stack lines, as the run writes them: at most 10 `    at` lines naming program or loaded module places,
+/// each name at most 200 characters. They reach a diagnostic's message, so a saved state can't make them anything else.
+fn trace_from(j: Option<&J>, modules: &[Arc<crate::bytecode::ModuleSource>]) -> R<Option<String>> {
     let text = match j {
         None | Some(J::Null) => return Ok(None),
         Some(j) => string(j)?,
     };
+    let max_name = modules
+        .iter()
+        .map(|m| m.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let max_line = 240usize.saturating_add(max_name);
+    let max_total = 4_000usize.saturating_add(max_name.saturating_mul(10));
+    let has_known_file = |line: &str| {
+        line.contains("<program>:")
+            || modules.iter().any(|m| {
+                line.match_indices(&*m.name)
+                    .any(|(i, _)| line[i + m.name.len()..].starts_with(':'))
+            })
+    };
     let lines: Vec<&str> = text.split('\n').collect();
-    let valid = text.len() <= 4_000
+    let valid = text.len() <= max_total
         && lines.first() == Some(&"")
         && lines.len() <= 11
         && lines[1..].iter().all(|l| {
             l.strip_prefix("    at ")
-                .is_some_and(|l| l.contains("<program>:") && l.chars().count() <= 240)
+                .is_some_and(|l| has_known_file(l) && l.chars().count() <= max_line)
         });
     if !valid {
         return Err(invalid("a failure's stack is not stack lines."));
@@ -688,6 +703,19 @@ impl Enc<'_> {
         if let Some(s) = &vm.session {
             state["session"] = json!({ "exports": s.exports.as_ref().map(val) });
         }
+        // Only runs that loaded named modules emit `modules`, keeping single-file snapshots unchanged.
+        if let Some(loaded) = vm.loaded_code.as_deref()
+            && !loaded.sources.is_empty()
+        {
+            state["modules"] = json!({
+                "sources": loaded
+                    .sources
+                    .iter()
+                    .map(|s| json!([&*s.name, &*s.code]))
+                    .collect::<Vec<_>>(),
+                "loads": loaded.loads,
+            });
+        }
         Ok(state)
     }
 
@@ -760,7 +788,7 @@ impl Enc<'_> {
                 call.path.as_deref().map(texts),
                 args,
                 call.owner,
-                call.site
+                call_site(&call.site)
             ]);
             // A tag's raw strings, only for a call that has them.
             if let (Some(raw), J::Array(entry)) = (&call.raw, &mut entry) {
@@ -830,7 +858,20 @@ impl Enc<'_> {
             Kind::Error(f) => match f {
                 None => json!(["e", J::Null]),
                 // A host's failure keeps that it is one: its kind may be named like the language's.
-                Some(f) => json!(["e", [f.kind.name(), f.message, f.offset, f.host, f.trace]]),
+                Some(f) if f.source == 0 => {
+                    json!(["e", [f.kind.name(), f.message, f.offset, f.host, f.trace]])
+                }
+                Some(f) => json!([
+                    "e",
+                    [
+                        f.kind.name(),
+                        f.message,
+                        f.offset,
+                        f.host,
+                        f.trace,
+                        f.source
+                    ]
+                ]),
             },
             Kind::Promise(d) => {
                 let state = match &d.state {
@@ -839,7 +880,7 @@ impl Enc<'_> {
                     PromiseState::Rejected(e) => json!(["err", val(e)]),
                 };
                 let reactions: Vec<J> = d.reactions.iter().map(reaction).collect();
-                json!(["p", state, reactions, d.site, thrown(&d.thrown)])
+                json!(["p", state, reactions, call_site(&d.site), thrown(&d.thrown)])
             }
             Kind::Map(m) => json!(["m", map(m)]),
             Kind::Set(m) => json!(["s", map(m)]),
@@ -1031,7 +1072,7 @@ impl Enc<'_> {
                 let (kind, message, suggestions) = f.parts();
                 json!([p, "fail", kind.name(), text(message), texts(suggestions)])
             }
-            Settlement::Lost(message, site) => json!([p, "lost", message, site]),
+            Settlement::Lost(message, site) => json!([p, "lost", message, call_site(site)]),
             Settlement::Host(h) => {
                 let Settled {
                     result,
@@ -1056,9 +1097,18 @@ impl Enc<'_> {
                 if ok && let Some(at_label) = lost_path(data, label) {
                     let message =
                         format!("{at_label} produced a Lost, which the program cannot hold.");
-                    return Ok(json!([p, "lost", message, site]));
+                    return Ok(json!([p, "lost", message, call_site(site)]));
                 }
-                json!([p, "host", ok, label, owner, hooked, host_value(data), site])
+                json!([
+                    p,
+                    "host",
+                    ok,
+                    label,
+                    owner,
+                    hooked,
+                    host_value(data),
+                    call_site(site)
+                ])
             }
             Settlement::Interrupted => json!([p, "interrupted"]),
         })
@@ -1853,7 +1903,50 @@ struct Dec<'p> {
     heap_len: usize,
     bufs_len: usize,
     protos: usize,
+    sources: Vec<Arc<crate::bytecode::ModuleSource>>,
     _p: std::marker::PhantomData<&'p ()>,
+}
+
+impl Dec<'_> {
+    fn source_id(&self, j: Option<&J>) -> R<u32> {
+        let Some(j) = j else {
+            return Ok(0);
+        };
+        if j.is_null() {
+            return Ok(0);
+        }
+        let id = u32_(j)?;
+        if id as usize > self.sources.len() {
+            return Err(invalid("a module source index is out of range."));
+        }
+        Ok(id)
+    }
+
+    fn call_site(&self, j: Option<&J>) -> R<Option<crate::bytecode::CallSite>> {
+        match j {
+            None | Some(J::Null) => Ok(None),
+            Some(J::Number(_)) => Ok(Some(crate::bytecode::CallSite::new(u32_(j.unwrap())?, 0))),
+            Some(J::Array(_)) => {
+                let j = j.unwrap();
+                Ok(Some(crate::bytecode::CallSite::new(
+                    u32_(at(j, 0)?)?,
+                    self.source_id(Some(at(j, 1)?))?,
+                )))
+            }
+            _ => Err(invalid("a call site is malformed.")),
+        }
+    }
+
+    fn thrown_from(&self, j: Option<&J>) -> R<Option<Box<crate::object::Thrown>>> {
+        match j {
+            None | Some(J::Null) => Ok(None),
+            Some(j) => Ok(Some(Box::new(crate::object::Thrown {
+                offset: opt_u32(at(j, 0)?)?,
+                source: self.source_id(j.get(2))?,
+                trace: trace_from(j.get(1), &self.sources)?,
+            }))),
+        }
+    }
 }
 
 impl Dec<'_> {
@@ -2273,9 +2366,10 @@ impl Dec<'_> {
                     kind: kind_named(&string(at(e, 0)?)?)?,
                     message: string(at(e, 1)?)?,
                     offset: opt_u32(at(e, 2)?)?,
+                    source: self.source_id(e.get(5))?,
                     site: Default::default(),
                     host: e.get(3).is_some_and(|h| h == &J::Bool(true)),
-                    trace: trace_from(e.get(4))?,
+                    trace: trace_from(e.get(4), &self.sources)?,
                 })),
             }),
             "p" => {
@@ -2292,8 +2386,8 @@ impl Dec<'_> {
                     .iter()
                     .map(|r| self.reaction(r))
                     .collect::<R<_>>()?;
-                let site = opt_u32(f(3)?)?;
-                let thrown = thrown_from(f(4).ok())?;
+                let site = self.call_site(f(3).ok())?;
+                let thrown = self.thrown_from(f(4).ok())?;
                 Kind::Promise(Box::new(PromiseData {
                     state,
                     reactions,
@@ -2499,7 +2593,7 @@ impl Dec<'_> {
             Some("r") => Job::Reaction(
                 self.reaction(at(j, 1)?)?,
                 self.outcome(at(j, 2)?)?,
-                thrown_from(j.get(3))?,
+                self.thrown_from(j.get(3))?,
             ),
             Some("t") => Job::Thenable {
                 promise: self.id(at(j, 1)?)?,
@@ -2658,13 +2752,67 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .collect::<R<_>>()?;
     vm.atoms.restore(texts, atoms).map_err(invalid)?;
 
-    // Built-in code the run compiled (`Array.fromAsync`'s), after the program's, compiled again.
+    // Dynamically compiled code (`Array.fromAsync` and named modules), replayed in exact load order.
     let code = st
         .get("code")
         .map(usize_)
         .transpose()?
         .unwrap_or(vm.protos.len());
-    if code > vm.protos.len() {
+    let mut restored_sources: Vec<Arc<crate::bytecode::ModuleSource>> = Vec::new();
+    let mut pending_bigints: Vec<(usize, num_bigint::BigInt)> = Vec::new();
+    if let Some(mods) = st.get("modules") {
+        for pair in field_list(mods, "sources")? {
+            restored_sources.push(Arc::new(crate::bytecode::ModuleSource {
+                name: Arc::from(string(at(pair, 0)?)?),
+                code: Arc::from(string(at(pair, 1)?)?),
+            }));
+        }
+        let loads: Vec<Option<u32>> = field_list(mods, "loads")?
+            .iter()
+            .map(|entry| {
+                if entry.is_null() {
+                    Ok(None)
+                } else {
+                    let idx = u32_(entry)?;
+                    if idx as usize >= restored_sources.len() {
+                        return Err(invalid("a loaded module index is out of range."));
+                    }
+                    Ok(Some(idx))
+                }
+            })
+            .collect::<R<_>>()?;
+        vm.loaded_code = Some(Box::new(crate::vm::LoadedCodeState {
+            sources: restored_sources.clone(),
+            loads: Vec::with_capacity(loads.len()),
+        }));
+        for entry in loads {
+            match entry {
+                None => {
+                    if crate::builtins::array::from_async_code(vm, false).is_none() {
+                        return Err(invalid("built-in code failed to compile."));
+                    }
+                }
+                Some(idx) => {
+                    let src = &restored_sources[idx as usize];
+                    let mut mod_atoms = crate::strings::Strings::fresh();
+                    let program = crate::run::compile_module_program(
+                        &src.code,
+                        &mut mod_atoms,
+                        src.code.len(),
+                    )
+                    .map_err(|_| {
+                        SnapshotError::new(format!(
+                            "Module {} does not compile in this build, so it can't resume.",
+                            src.name
+                        ))
+                    })?;
+                    vm.restore_module(idx + 1, &program, &mod_atoms, &mut pending_bigints)
+                        .map_err(invalid)?;
+                    vm.loaded_code.get_or_insert_default().loads.push(Some(idx));
+                }
+            }
+        }
+    } else if code > vm.protos.len() {
         crate::builtins::array::from_async_code(vm, false);
     }
     if code != vm.protos.len() {
@@ -2677,6 +2825,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         heap_len: base.heap + rest.len(),
         bufs_len: vm.atoms.counts().0,
         protos: vm.protos.len(),
+        sources: restored_sources,
         _p: std::marker::PhantomData,
     };
     if vm.heap.len() != base.heap {
@@ -2842,6 +2991,9 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     if !vm.intern_restored(base.heap) {
         return Err(invalid("a BigInt is saved twice."));
     }
+    for (const_idx, n) in pending_bigints {
+        vm.consts[const_idx] = vm.big_val(n);
+    }
 
     restore_host(vm, &dec, field(st, "host")?, base)?;
     let inbox = field_list(st, "inbox")?;
@@ -2867,7 +3019,7 @@ fn restore_settlement(vm: &mut Vm, dec: &Dec, j: &J) -> R<(Id, Settlement)> {
             let owner = opt_string(at(j, 4)?)?;
             let hooked = boolean(at(j, 5)?)?;
             let saved = at(j, 6)?;
-            let site = j.get(7).and_then(J::as_u64).map(|s| s as u32);
+            let site = dec.call_site(j.get(7))?;
             // What a call returned is the host's until the program takes it, and may nest at any depth: the program
             // meets `max_value_depth` when it takes it, as it would have without a suspend.
             let mut v = host_value_within(saved, usize::MAX)?;
@@ -2876,10 +3028,7 @@ fn restore_settlement(vm: &mut Vm, dec: &Dec, j: &J) -> R<(Id, Settlement)> {
             }
             Settlement::host(if ok { Ok(v) } else { Err(v) }, label, owner, site)
         }
-        Some("lost") => Settlement::Lost(
-            string(at(j, 2)?)?,
-            j.get(3).and_then(J::as_u64).map(|s| s as u32),
-        ),
+        Some("lost") => Settlement::Lost(string(at(j, 2)?)?, dec.call_site(j.get(3))?),
         Some("interrupted") => Settlement::Interrupted,
         _ => return Err(invalid("a settlement is unknown.")),
     };
@@ -3013,7 +3162,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
                 .map(host_value_from)
                 .collect::<R<_>>()?,
             owner: opt_string(at(c, 6)?)?,
-            site: at(c, 7)?.as_u64().map(|s| s as u32),
+            site: dec.call_site(c.get(7))?,
             start,
             raw: c.get(8).map(texts_from).transpose()?,
         };

@@ -178,7 +178,7 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
 impl Vm {
     pub fn new_promise(&mut self) -> Id {
         let proto = self.realm.promise_proto;
-        let site = self.call_offset();
+        let site = self.call_location();
         self.alloc(Obj::new(
             Some(proto),
             Kind::Promise(Box::new(PromiseData {

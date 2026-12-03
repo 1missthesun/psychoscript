@@ -1157,6 +1157,14 @@ impl Vm {
         }
     }
 
+    /// Shades an atom stored into VM root tables during an active GC cycle.
+    #[inline]
+    pub(crate) fn gc_shade_atom(&mut self, a: Atom) {
+        if self.gc.phase != Phase::Idle {
+            self.atoms.shade_atom(a);
+        }
+    }
+
     /// A new closure cell at its limit, as `gc_alloc` does for objects.
     #[cold]
     #[inline(never)]
