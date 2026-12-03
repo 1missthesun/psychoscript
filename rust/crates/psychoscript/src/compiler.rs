@@ -3687,6 +3687,11 @@ impl<'a, 's> Compiler<'a, 's> {
     /// `tag\`...\``: calls the tag, read like a callee, with the site's strings array and the substitutions.
     fn tagged_template(&mut self, t: &'a TaggedTemplateExpression<'a>) -> R<()> {
         match &t.tag {
+            tag if Self::super_member(tag.as_member_expression()).is_some() => {
+                if let Some(m) = tag.as_member_expression() {
+                    self.super_get(m, true)?;
+                }
+            }
             Expression::StaticMemberExpression(m) => {
                 self.expr(&m.object)?;
                 let a = self.atom(m.property.name.as_str());
