@@ -1080,7 +1080,7 @@ impl Enc<'_> {
                     owner,
                     site,
                 } = h.as_ref();
-                let (ok, v) = match result {
+                let (ok, v) = match &**result {
                     Ok(v) => (true, v),
                     Err(v) => (false, v),
                 };
@@ -3146,7 +3146,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
                         vm.host.key(call)
                     )));
                 }
-                host::Start::Wait(data_from(at(start, 1)?)?)
+                host::Start::Wait(crate::data::Kept(data_from(at(start, 1)?)?))
             }
             _ => return Err(invalid("a call in flight is unknown.")),
         };
