@@ -182,11 +182,20 @@ impl Failed {
     }
 }
 
-/// What a program function made from the host calls: a host function, or a durable one.
+/// What a program function made from the host calls: a host function, a durable one, or a
+/// single-thread live-session closure.
 #[derive(Clone)]
 pub enum Callee {
     Fn(HostFunction),
     Durable(DurableFunction),
+    /// A single-thread closure registered in a `LiveSession`'s thread-local store.
+    Local {
+        live_id: u64,
+        slot: u32,
+        generation: u32,
+    },
+    /// A reclaimed `FnEntry` slot awaiting reuse via `LiveRoots::fn_free`.
+    Reclaimed,
 }
 
 impl Callee {
@@ -201,7 +210,7 @@ impl Callee {
     fn length(&self) -> u8 {
         match self {
             Callee::Fn(f) => f.length,
-            Callee::Durable(_) => 0,
+            Callee::Durable(_) | Callee::Local { .. } | Callee::Reclaimed => 0,
         }
     }
 }
@@ -218,6 +227,8 @@ pub struct FnEntry {
     /// Whether it is among the globals, even where no path leads (inside an array): such a function never crosses
     /// back to the host as itself.
     pub(crate) installed: bool,
+    /// Whether GC may reclaim this slot when its JS function object is swept (`HostCtx::local_fn`).
+    pub(crate) reclaimable: bool,
 }
 
 /// A host call in flight, as a suspend sees it.
@@ -974,6 +985,7 @@ fn call_host(
     let concurrent = match f {
         Callee::Durable(_) => true,
         Callee::Fn(f) => f.is_async(),
+        Callee::Local { .. } | Callee::Reclaimed => false,
     };
     let mut back = false;
     // Program getters in the arguments run first, as program code, before anything else happens for the call: no
@@ -1330,6 +1342,9 @@ fn spawn_call(vm: &mut Vm, p: Id, f: &Callee, mut r: Restart, holds_functions: b
                 kind,
                 Box::pin(async move { Settlement::host(work.await, label, owner, site) }),
             )
+        }
+        Callee::Local { .. } | Callee::Reclaimed => {
+            unreachable!("local/reclaimed functions are never spawned asynchronously")
         }
         Callee::Durable(d) => {
             let again = match std::mem::replace(&mut r.start, Start::Call) {
@@ -2492,6 +2507,7 @@ fn shed_properties(vm: &mut Vm, id: Id) {
         match &mut vm.host.functions[index as usize].f {
             Callee::Fn(f) => f.properties = Arc::new([]),
             Callee::Durable(f) => f.properties = Arc::new([]),
+            Callee::Local { .. } | Callee::Reclaimed => {}
         }
     }
 }
@@ -2512,6 +2528,7 @@ fn wrap(vm: &mut Vm, f: Callee, label: &str, place: &Place, owner: Option<String
         path: place.global.clone(),
         owner,
         installed: place.installed,
+        reclaimable: false,
     });
     let made = native(vm, &name, length, host_native, Value::Num(index as f64));
     if constructible
@@ -2523,11 +2540,23 @@ fn wrap(vm: &mut Vm, f: Callee, label: &str, place: &Place, owner: Option<String
     made
 }
 
-fn host_native(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+pub(crate) fn host_native(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let Value::Num(index) = vm.native_data(callee) else {
         return Ok(Value::Undef);
     };
     let entry = &vm.host.functions[index as usize];
+    if let Callee::Local {
+        live_id,
+        slot,
+        generation,
+    } = entry.f
+    {
+        let label = vm.host.shared.watched().then(|| entry.label.clone());
+        return crate::live_session::call_local(vm, live_id, slot, generation, this, args, label);
+    }
+    if matches!(entry.f, Callee::Reclaimed) {
+        return Err(vm.type_error("Local host function has been reclaimed."));
+    }
     if let Callee::Fn(f) = &entry.f
         && let Body::Lost(message) = &f.body
     {

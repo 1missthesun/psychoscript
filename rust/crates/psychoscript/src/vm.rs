@@ -370,6 +370,14 @@ pub struct Vm {
     pub(crate) session: Option<Box<crate::session::SessionState>>,
     /// Dynamically loaded code chunks (`Array.fromAsync` and named modules), in load order. Saved with the run.
     pub(crate) loaded_code: Option<Box<LoadedCodeState>>,
+    /// Single-thread live-session state (`live_session.rs`): pinned roots, live session id, and
+    /// reclaimed host-function slots. `None` for normal runs and durable `Session`s.
+    pub(crate) live: Option<Box<crate::live_session::LiveRoots>>,
+    /// ABA-safe monotonic object identities (`HostCtx::object_id`), allocated lazily on first use.
+    pub(crate) object_ids: std::cell::RefCell<Option<Box<crate::live_session::ObjIds>>>,
+    /// Globals explicitly resolved or written via `HostCtx::get_global` / `set_global`, so a
+    /// later `load_module` does not clobber them with a runtime host global.
+    pub(crate) resolved_globals: Option<Box<rustc_hash::FxHashSet<Atom>>>,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -528,6 +536,9 @@ impl Vm {
             console: None,
             session: None,
             loaded_code: None,
+            live: None,
+            object_ids: std::cell::RefCell::new(None),
+            resolved_globals: None,
         }
     }
 
@@ -674,7 +685,13 @@ impl Vm {
             let existing = self.atoms.lookup(name);
             let unmapped = existing.is_none_or(|k| !saved_keys.contains(&k));
             let first_host_override = crate::host::has_host_global(self, name)
-                && existing.is_none_or(|k| !referenced_globals.contains(&k));
+                && existing.is_none_or(|k| {
+                    !referenced_globals.contains(&k)
+                        && !self
+                            .resolved_globals
+                            .as_deref()
+                            .is_some_and(|s| s.contains(&k))
+                });
             if unmapped || first_host_override {
                 crate::host::define_host_global_by_name(self, name);
             }
@@ -5413,6 +5430,103 @@ impl Vm {
             return self.this_before_super();
         }
         self.reference_error(&format!("Cannot access '{n}' before initialization."))
+    }
+
+    /// Runs `f` (typically lazy built-in initialization) while preserving every pre-existing
+    /// `global_map` entry with GC barriers, so sibling built-ins never overwrite custom globals.
+    pub(crate) fn preserving_global_map(&mut self, f: impl FnOnce(&mut Vm)) {
+        let saved: Vec<(Atom, Value)> = self.global_map.iter().map(|(&k, &v)| (k, v)).collect();
+        f(self);
+        for (k, v) in saved {
+            self.gc_shade_atom(k);
+            if self.heap.marking {
+                self.gc_shade_value(v);
+            }
+            self.global_map.insert(k, v);
+        }
+    }
+
+    pub(crate) fn is_global_resolved(&self, key: Atom) -> bool {
+        self.global_names.contains(&key)
+            || self
+                .resolved_globals
+                .as_deref()
+                .is_some_and(|s| s.contains(&key))
+    }
+
+    pub(crate) fn mark_global_resolved(&mut self, key: Atom) {
+        self.gc_shade_atom(key);
+        self.resolved_globals.get_or_insert_default().insert(key);
+    }
+
+    /// Returns a unique, ABA-safe numeric identity for live object `id`, or `None` if `id` is
+    /// already freed or doomed in the current GC cycle.
+    pub(crate) fn object_id(&self, id: Id) -> Option<u64> {
+        if self.gc_is_doomed(Value::Obj(id)) {
+            return None;
+        }
+        let mut slot = self.object_ids.borrow_mut();
+        let ids = slot.get_or_insert_with(|| Box::new(crate::live_session::ObjIds::default()));
+        Some(ids.get_or_assign(id))
+    }
+
+    /// Drains ready microtask jobs and already-settled host inbox results (and launches any queued
+    /// async host calls) without requiring `self.outcome` to be set. Used by `LiveSession::enter`.
+    pub(crate) fn drain_jobs(&mut self) {
+        loop {
+            if self.fatal.is_some() {
+                return;
+            }
+            if self.suspend_wanted && !self.gc_point() {
+                return;
+            }
+            if self.host.tasks.has_ready() {
+                let span = self.host_span();
+                let ready = self.host.tasks.poll_ready();
+                self.end_host_span(span);
+                for (p, s) in ready {
+                    self.host.settled(p);
+                    if let crate::host::Settlement::Interrupted = s {
+                        crate::host::interrupt(self);
+                    }
+                    self.inbox.push_back((p, s));
+                }
+            }
+            if let Some(job) = self.jobs.pop_front() {
+                if self.tick().is_err() {
+                    return;
+                }
+                self.handover();
+                if self.fatal.is_some() {
+                    return;
+                }
+                let _ = self.run_job(job);
+                continue;
+            }
+            if let Some((p, outcome)) = self.inbox.pop_front() {
+                if self.check_time().is_err() {
+                    return;
+                }
+                if self.slice.is_some() {
+                    self.slice_restart();
+                }
+                crate::host::settle(self, p, outcome);
+                continue;
+            }
+            if !self.host.queued.is_empty() {
+                if self.heap_meter.is_some() {
+                    self.heap_point(0);
+                    if self.fatal.is_some() {
+                        return;
+                    }
+                }
+                crate::host::launch(self);
+                if self.host.tasks.has_ready() || !self.jobs.is_empty() || !self.inbox.is_empty() {
+                    continue;
+                }
+            }
+            return;
+        }
     }
 
     // ---------- driver ----------

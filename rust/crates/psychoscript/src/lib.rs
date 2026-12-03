@@ -29,6 +29,7 @@ mod heap;
 mod host;
 mod host_function;
 mod iteration;
+mod live_session;
 pub mod locale;
 mod native;
 mod nesting;
@@ -66,6 +67,7 @@ pub use host_function::{
     Call, CallType, DurableCall, DurableFunction, Failure, HostError, HostFunction, HostResult,
     HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, TypedArray, TypedKind,
 };
+pub use live_session::{LiveSession, Root};
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
 pub use run::{Code, Compiled, CompiledModule};
 pub use runtime::{

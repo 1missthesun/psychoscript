@@ -409,6 +409,17 @@ impl Runtime {
         crate::Session::start(self, code.into(), options)
     }
 
+    /// Runs `code`'s top level synchronously on the calling thread and keeps the VM alive as a
+    /// single-thread, non-snapshotable [`LiveSession`](crate::LiveSession). Returns `Err` if
+    /// compilation or top-level execution fails.
+    pub fn live_session<'c>(
+        &self,
+        code: impl Into<Code<'c>>,
+        options: &ProgramOptions,
+    ) -> Result<crate::LiveSession, Diagnostic> {
+        crate::LiveSession::start(self, code.into(), options)
+    }
+
     /// A session continuing from the state [`Session::save`](crate::Session::save) gave, here or in another process
     /// built from the same version; checked as [`Runtime::resume`] checks a suspended run's.
     pub fn restore_session(&self, state: &Snapshot) -> Result<crate::Session, SnapshotError> {

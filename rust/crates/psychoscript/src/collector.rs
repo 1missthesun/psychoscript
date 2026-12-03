@@ -1347,15 +1347,19 @@ impl Vm {
                 <= self.heap.base.get().len() + (chunks - 1) * HEAP_CHUNK
     }
 
+    /// Whether a conversion replay or native JSON walk currently holds unrooted values in Rust locals.
+    #[inline]
+    fn gc_busy(&self) -> bool {
+        self.replay_meter.is_some()
+            || !self.replay.is_empty()
+            || self.convert_req.is_some()
+            || self.json_walk != 0
+    }
+
     /// A safe point the run reached with `suspend_wanted` set: takes a collection step if one is due. Returns whether
     /// the collector alone wanted the stop, so the run goes on.
     pub(crate) fn gc_point(&mut self) -> bool {
-        // A conversion's replay or a native JSON walk holds values in Rust locals.
-        let busy = self.replay_meter.is_some()
-            || !self.replay.is_empty()
-            || self.convert_req.is_some()
-            || self.json_walk != 0;
-        if self.gc.requested && !busy {
+        if self.gc.requested && !self.gc_busy() {
             self.gc.requested = false;
             self.gc_step();
         }
@@ -1372,11 +1376,7 @@ impl Vm {
     /// The run stopped to wait for the host: collects now, a whole cycle, if it has made enough since its last one
     /// (`IDLE_ROOM`) and is small enough for that to be quick (`IDLE_MAX`).
     pub(crate) fn gc_idle(&mut self) {
-        let busy = self.replay_meter.is_some()
-            || !self.replay.is_empty()
-            || self.convert_req.is_some()
-            || self.json_walk != 0;
-        if busy || stress() {
+        if self.gc_busy() || stress() {
             return;
         }
         let used = self.gc_used();
@@ -1394,6 +1394,121 @@ impl Vm {
             }
         }
         // A step the cycle had asked for is done with it.
+        self.gc.requested = false;
+        if self.gc.owns_suspend {
+            self.gc.owns_suspend = false;
+            self.suspend_wanted = false;
+        }
+    }
+
+    /// Whether `v` refers to a heap object or string that is already freed or doomed to be swept
+    /// by the current GC cycle (white in `SweepWeak`, or white ahead of the sweep cursor in
+    /// `Sweep`). Live slots behind the sweep cursor (already reset to `WHITE`) or allocated past
+    /// the sweep end are NOT doomed.
+    pub(crate) fn gc_is_doomed(&self, v: Value) -> bool {
+        match v {
+            Value::Big(id) if !crate::builtins::bigint::on_heap(id) => false,
+            Value::Obj(id) | Value::Big(id) => {
+                let i = id as usize;
+                if i >= self.heap.len() {
+                    return true;
+                }
+                let Some(&c) = self.heap.marks.color.get(i) else {
+                    return false;
+                };
+                if c == FREE {
+                    return true;
+                }
+                if c != WHITE {
+                    return false;
+                }
+                match self.gc.phase {
+                    Phase::Idle => false,
+                    Phase::Mark => !self.heap.marking && i >= self.snapshot_base.heap,
+                    Phase::Sweep => i >= self.gc.obj_sweep.0 && i < self.gc.obj_sweep.1,
+                }
+            }
+            Value::Str(s) => {
+                let i = s as usize;
+                if i >= self.atoms.bufs.len() {
+                    return true;
+                }
+                let Some(&c) = self.atoms.gc.color.get(i) else {
+                    return false;
+                };
+                if c == FREE {
+                    return true;
+                }
+                if c != WHITE {
+                    return false;
+                }
+                match self.atoms.gc.phase {
+                    Phase::Idle => false,
+                    Phase::Mark => !self.heap.marking && i >= self.snapshot_base.bufs,
+                    Phase::Sweep => i >= self.atoms.gc.sweep.0 && i < self.atoms.gc.sweep.1,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Runs one bounded incremental GC step when a cycle is running or due and the VM is not busy.
+    pub(crate) fn gc_step_bounded(&mut self) {
+        if self.gc_busy() {
+            return;
+        }
+        if self.gc.phase == Phase::Idle && !self.gc.requested && self.gc_used() < self.gc.trigger {
+            return;
+        }
+        self.gc.requested = false;
+        self.gc.debt = self.gc.debt.max(STEP);
+        self.gc_step();
+        if !self.gc.requested && self.gc.owns_suspend {
+            self.gc.owns_suspend = false;
+            self.suspend_wanted = false;
+        }
+    }
+
+    /// Finishes any in-progress GC cycle and runs one complete
+    /// `Idle -> Mark -> SweepWeak -> Sweep -> Trim -> Idle` cycle, when the VM is not busy.
+    pub(crate) fn gc_collect_full(&mut self) {
+        if self.gc_busy() {
+            return;
+        }
+        if self.gc.phase != Phase::Idle {
+            self.gc_finish_cycle();
+        }
+        self.gc_finish_cycle();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gc_start_for_test(&mut self) {
+        if self.gc.phase != Phase::Idle {
+            self.gc_finish_cycle();
+        }
+        self.gc_start();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gc_step_one_for_test(&mut self) -> bool {
+        self.gc.debt = 1;
+        self.gc_step();
+        self.gc.phase == Phase::Idle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gc_in_sweep_past(&self, id: Id) -> bool {
+        self.gc.phase == Phase::Sweep && (id as usize) < self.gc.obj_sweep.0
+    }
+
+    fn gc_finish_cycle(&mut self) {
+        loop {
+            self.gc.debt = MAX_WORK;
+            self.gc_step();
+            if self.gc.phase == Phase::Idle {
+                break;
+            }
+        }
         self.gc.requested = false;
         if self.gc.owns_suspend {
             self.gc.owns_suspend = false;
@@ -1523,7 +1638,16 @@ impl Vm {
     }
 
     /// Frees white slots from where the sweep stopped, objects first, then cells, then strings.
+    /// Drops reclaimed `LiveSession` local closures only after all GC bookkeeping finishes so a
+    /// panicking user `Drop` impl cannot leave collector invariants half-updated.
     fn gc_sweep(&mut self, budget: usize) {
+        let reclaimed_locals = self.gc_sweep_inner(budget);
+        if !reclaimed_locals.is_empty() {
+            crate::live_session::reclaim_local_fns(&reclaimed_locals);
+        }
+    }
+
+    fn gc_sweep_inner(&mut self, budget: usize) -> Vec<(u64, u32, u32)> {
         #[cfg(feature = "gc-stats")]
         self.publish_stats();
         let mut work = 0;
@@ -1537,13 +1661,51 @@ impl Vm {
         self.atoms.gc.atom_sweep.0 = at;
         let (mut at, end) = self.gc.obj_sweep;
         let freed_objs = self.gc.free.len();
+        let mut reclaimed_locals: Vec<(u64, u32, u32)> = Vec::new();
         while at < end && work < budget {
             work += 1;
             match self.heap.marks.color[at] {
                 WHITE => {
                     self.heap.marks.color[at] = FREE;
-                    if let Kind::BigInt(n) = &self.heap[at].kind {
-                        self.bigints.forget(at as Id, n);
+                    if let Some(ids) = self.object_ids.get_mut().as_deref_mut() {
+                        ids.forget(at as Id);
+                    }
+                    match &self.heap[at].kind {
+                        Kind::BigInt(n) => {
+                            self.bigints.forget(at as Id, n);
+                        }
+                        Kind::Native {
+                            f,
+                            data: Value::Num(index),
+                            ..
+                        } if std::ptr::fn_addr_eq(
+                            *f,
+                            crate::host::host_native as crate::vm::NativeFn,
+                        ) =>
+                        {
+                            let idx = *index as usize;
+                            if *index >= 0.0
+                                && let Some(entry) = self.host.functions.get_mut(idx)
+                                && entry.reclaimable
+                            {
+                                entry.reclaimable = false;
+                                entry.label = String::new();
+                                let old =
+                                    std::mem::replace(&mut entry.f, crate::host::Callee::Reclaimed);
+                                if let crate::host::Callee::Local {
+                                    live_id,
+                                    slot,
+                                    generation,
+                                } = old
+                                {
+                                    if let Some(live) = self.live.as_deref_mut() {
+                                        live.fn_free.push(idx);
+                                    }
+                                    reclaimed_locals.push((live_id, slot, generation));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                     *self.heap.slot_mut(at) = Obj::new(None, Kind::Ordinary);
                     self.gc.free.push(at as Id);
@@ -1584,7 +1746,7 @@ impl Vm {
         self.gc.live -=
             self.gc.free_len() + self.gc.cell_free.len() + self.atoms.gc.free.len() - free;
         if work >= budget {
-            return;
+            return reclaimed_locals;
         }
         if self.gc.trim.is_none() && self.gc_sparse() {
             let old = std::mem::take(&mut self.gc.free);
@@ -1599,7 +1761,7 @@ impl Vm {
             }));
         }
         if self.gc.trim.is_some() && !self.gc_trim(budget - work) {
-            return;
+            return reclaimed_locals;
         }
         self.atoms.end_cycle();
         self.gc.phase = Phase::Idle;
@@ -1609,6 +1771,7 @@ impl Vm {
             self.gc.live + self.gc.live.max(FLOOR)
         };
         self.gc_poll();
+        reclaimed_locals
     }
 }
 
