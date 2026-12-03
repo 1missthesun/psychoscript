@@ -45,6 +45,8 @@ pub struct StrBuf {
     pub builder: bool,
     /// When not `NO_GROW`, the text is the `len` bytes at `aux` in `Strings::grow[grow]` rather than `s`.
     pub(crate) grow: u32,
+    /// For a string in a `grow` buffer, its length. Otherwise `BUILTIN` for one built-in setup made, which the heap
+    /// limit doesn't count as a property key (`Strings::is_builtin`), and 0 for the rest.
     len: u32,
     /// For a string in a `grow` buffer, its offset there. Otherwise, when not `NO_WTF`, the text is a carrier and
     /// `Strings::wtf[aux]` holds the code units.
@@ -55,6 +57,8 @@ pub(crate) const NO_GROW: u32 = u32::MAX;
 /// The string of a freed atom.
 pub(crate) const NO_ATOM: StrId = StrId::MAX;
 const NO_WTF: u32 = u32::MAX;
+/// `StrBuf::len` of a string with text of its own that built-in setup made.
+const BUILTIN: u32 = u32::MAX;
 
 impl StrBuf {
     /// The entry of a freed string, or of one whose entry moved to another id.
@@ -211,6 +215,13 @@ pub struct Strings {
     pub(crate) gc: crate::collector::LazyStrGc,
 }
 
+/// One string entry serialized in a snapshot.
+pub(crate) struct SavedStr {
+    pub(crate) text: String,
+    pub(crate) builder: bool,
+    pub(crate) builtin: bool,
+}
+
 /// A borrowed string with its ASCII flag and, for a carrier, its code units, for code-unit arithmetic.
 #[derive(Clone, Copy)]
 pub struct StrRef<'a> {
@@ -337,7 +348,7 @@ impl Strings {
             ascii: s.is_ascii(),
             builder: false,
             grow: NO_GROW,
-            len: 0,
+            len: BUILTIN,
             aux: NO_WTF,
         });
         (self.bufs.len() - 1) as StrId
@@ -622,20 +633,53 @@ impl Strings {
         self.insert_atom(text, id)
     }
 
+    /// Live string slots, excluding freed slots waiting on the collector's free list.
+    #[inline(always)]
+    pub fn live_len(&self) -> usize {
+        self.bufs.len().saturating_sub(self.gc.free.len())
+    }
+
+    /// Whether live strings have reached `max`; checks `bufs.len()` first so the hot path avoids touching `gc`.
+    #[inline(always)]
+    pub(crate) fn at_limit(&self, max: usize) -> bool {
+        self.bufs.len() >= max && self.live_len() >= max
+    }
+
+    /// Whether built-in setup made string `id` (`StrBuf::len`).
+    pub(crate) fn is_builtin(&self, id: StrId) -> bool {
+        let b = &self.bufs[id as usize];
+        b.grow == NO_GROW && b.len == BUILTIN
+    }
+
+    /// Notes that built-in setup made string `id`, giving it text of its own first if it is in a shared buffer.
+    pub(crate) fn set_builtin(&mut self, id: StrId) {
+        if self.bufs[id as usize].grow != NO_GROW {
+            let text = self.get(id).to_owned();
+            let b = &mut self.bufs[id as usize];
+            b.s = Cow::Owned(text);
+            b.set_own();
+        }
+        self.bufs[id as usize].len = BUILTIN;
+    }
+
     /// How many strings and atoms there are, for a snapshot's base.
     pub(crate) fn counts(&self) -> (usize, usize) {
         (self.bufs.len(), self.atom_str.len())
     }
 
-    /// The strings and atoms made after the given counts: each string's text and builder flag, and each atom's
-    /// string, `None` for a freed atom.
+    /// The strings and atoms made after the given counts: each string's text, builder flag, and built-in provenance,
+    /// and each atom's string (`None` for a freed atom).
     pub(crate) fn save_from(
         &self,
         bufs: usize,
         atoms: usize,
-    ) -> (Vec<(String, bool)>, Vec<Option<StrId>>) {
+    ) -> (Vec<SavedStr>, Vec<Option<StrId>>) {
         let texts = (bufs..self.bufs.len())
-            .map(|i| (self.get(i as StrId).to_owned(), self.bufs[i].builder))
+            .map(|i| SavedStr {
+                text: self.get(i as StrId).to_owned(),
+                builder: self.bufs[i].builder,
+                builtin: self.is_builtin(i as StrId),
+            })
             .collect();
         let atoms = self.atom_str[atoms..]
             .iter()
@@ -647,12 +691,20 @@ impl Strings {
     /// Appends saved strings and atoms after the base this table has, each atom at its saved id.
     pub(crate) fn restore(
         &mut self,
-        texts: Vec<(String, bool)>,
+        texts: Vec<SavedStr>,
         atoms: Vec<Option<StrId>>,
     ) -> Result<(), String> {
-        for (text, builder) in texts {
+        for SavedStr {
+            text,
+            builder,
+            builtin,
+        } in texts
+        {
             let id = self.alloc(text);
             self.bufs[id as usize].builder = builder;
+            if builtin {
+                self.set_builtin(id);
+            }
         }
         for id in atoms {
             let Some(id) = id else {

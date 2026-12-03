@@ -409,6 +409,14 @@ fn plain_scalar(vm: &Vm, v: &Value) -> Option<Json> {
 /// The program returned `v`: its result once it has crossed.
 pub fn program_result(vm: &mut Vm, v: Value) -> Result<(), Value> {
     if !thenable(vm, &v) {
+        // A session's top level returns what its calls call, which stays in the run uncrossed (`session.rs`).
+        if let Some(s) = vm.session.as_deref_mut()
+            && s.exports.is_none()
+        {
+            s.exports = Some(v);
+            vm.outcome = Some(Ok(Value::Undef));
+            return Ok(());
+        }
         match fast(vm, &v) {
             Ok(Fast::Json(j)) => {
                 vm.result_json = Some(j.unwrap_or(Json::Null));
@@ -711,6 +719,13 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 if !root_awaited && thenable(vm, &root) {
                     c.waiting = Waiting::Root;
                     return Ok(Pause::Await(root));
+                }
+                if let Some(s) = vm.session.as_deref_mut()
+                    && s.exports.is_none()
+                {
+                    s.exports = Some(root);
+                    c.crossed.push(Value::Undef);
+                    return Ok(Pause::Done);
                 }
                 root_awaited = false;
                 // `$vmJsonVisitor(...)`, the root `visit` generator, and the first `next`.

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use crate::data::Kept;
 use crate::host::RunId;
 use crate::{
-    Code, Compiled, Data, Diagnostic, HostString, HostValue, Interrupted, Json, Limits, Program,
-    Snapshot, SnapshotError, from_bytes,
+    Code, Compiled, CompiledModule, Data, Diagnostic, HostString, HostValue, Interrupted, Json,
+    Limits, Program, Snapshot, SnapshotError, from_bytes,
 };
 
 /// How a run ended: its value or failure, with what it logged and its metadata.
@@ -397,11 +397,38 @@ impl Runtime {
         Program::new(self, code.into(), options)
     }
 
+    /// Runs `code`'s top level, as a run of it would, and keeps the run as a [`Session`](crate::Session) to call the
+    /// functions in what the top level returns (an object of them), which stays in the run instead of crossing back:
+    /// the session, and how its top level ended (its logs; `null` for its value). A session whose top level failed
+    /// fails every call the same way.
+    pub fn session<'c>(
+        &self,
+        code: impl Into<Code<'c>>,
+        options: &ProgramOptions,
+    ) -> (crate::Session, Outcome) {
+        crate::Session::start(self, code.into(), options)
+    }
+
+    /// A session continuing from the state [`Session::save`](crate::Session::save) gave, here or in another process
+    /// built from the same version; checked as [`Runtime::resume`] checks a suspended run's.
+    pub fn restore_session(&self, state: &Snapshot) -> Result<crate::Session, SnapshotError> {
+        crate::Session::restore(self, state)
+    }
+
     /// Parses and compiles a program once, for [`Runtime::program`] and the `execute` methods to run many times
     /// without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
     /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
     pub fn compile(&self, code: &str) -> Result<Compiled, Diagnostic> {
         crate::run::compile_program(code, self.setup.limits.source_limit())
+    }
+
+    /// Parses and compiles a synchronous named module once into an immutable, `Send + Sync`
+    /// [`CompiledModule`] ready to be executed in any [`Session`](crate::Session) via
+    /// [`Session::eval_compiled`](crate::Session::eval_compiled) or
+    /// [`HostCtx::eval_compiled`](crate::HostCtx::eval_compiled). Respects
+    /// [`Limits::max_source_bytes`](crate::Limits::max_source_bytes).
+    pub fn compile_module(&self, source: &str, name: &str) -> Result<CompiledModule, Diagnostic> {
+        crate::run::compile_module(source, name, self.setup.limits.source_limit())
     }
 
     /// A program continuing a suspended run, from its state. It keeps the limits it was saved with, and its globals

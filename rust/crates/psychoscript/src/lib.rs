@@ -40,6 +40,7 @@ mod promise;
 mod reach;
 mod run;
 mod runtime;
+mod session;
 mod snapshot;
 mod stack;
 mod streaming;
@@ -66,11 +67,12 @@ pub use host_function::{
     HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, TypedArray, TypedKind,
 };
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
-pub use run::{Code, Compiled};
+pub use run::{Code, Compiled, CompiledModule};
 pub use runtime::{
     Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions, TranslatePromises,
 };
 pub use serde_json::Value as Json;
+pub use session::{Args, HostCtx, Session, Val};
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};
 pub use streaming::{HttpBody, StreamingResponse};
 

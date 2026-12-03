@@ -348,6 +348,8 @@ pub struct Failure {
     pub message: String,
     /// Source offset of the instruction that raised it, filled in when first thrown.
     pub offset: Option<u32>,
+    /// Loaded module source index `offset` belongs to (`0` = `Vm::code`).
+    pub source: u32,
     /// The part of the raising member expression the offset is taken from when it is filled in.
     pub site: crate::bytecode::Site,
     /// A host's failure (`Failure`, the reference's `HostFailure`): whatever its kind's name, uncaught it fails as an
@@ -362,6 +364,7 @@ pub struct Failure {
 #[derive(Clone, Debug, Default)]
 pub struct Thrown {
     pub offset: Option<u32>,
+    pub source: u32,
     pub trace: Option<String>,
 }
 
@@ -387,7 +390,7 @@ pub struct PromiseData {
     pub reactions: Vec<crate::vm::Reaction>,
     /// Where the program made it (the call of the built-in, the `new Promise`): a reason it rejects with, not located
     /// yet, is thrown there (the reference's `Resolving.site`).
-    pub site: Option<u32>,
+    pub site: Option<crate::bytecode::CallSite>,
     /// Where its rejection reason was thrown, once it is rejected.
     pub thrown: Option<Box<Thrown>>,
 }
@@ -577,6 +580,72 @@ impl OrderedMap {
             self.compact();
         }
         true
+    }
+
+    /// The index in the storage of the first slot at logical position `at` or after.
+    fn slot_at(&self, at: u64) -> usize {
+        match &self.sparse {
+            Some(s) => s.positions.partition_point(|&q| q < at),
+            None => usize::try_from(at.saturating_sub(self.base)).unwrap_or(usize::MAX),
+        }
+        .min(self.entries.len())
+    }
+
+    /// Up to `max` storage slots from logical position `*at` on, each live entry passed to `f`; moves `*at` past
+    /// them. Returns how many slots it looked at, 0 at the end. Logical positions survive deletes and compaction, so
+    /// the collector scans a `WeakMap` a part at a time while the program changes it.
+    pub fn scan(&self, at: &mut u64, max: usize, mut f: impl FnMut(Value, Value)) -> usize {
+        let from = self.slot_at(*at);
+        let to = from.saturating_add(max).min(self.entries.len());
+        for (k, v) in self.entries[from..to].iter().flatten() {
+            f(*k, *v);
+        }
+        if to > from {
+            *at = self.position(to - 1) + 1;
+        }
+        to - from
+    }
+
+    /// `scan` for the collector's weak sweep: deletes each entry whose object key is not `live`, and leaves the
+    /// tombstones to `compact_within`, or to a later insert (`compact_before_growing`) or delete. Returns how many
+    /// slots it looked at, 0 at the end.
+    pub fn sweep_weak(&mut self, at: &mut u64, max: usize, live: impl Fn(Id) -> bool) -> usize {
+        let from = self.slot_at(*at);
+        let to = from.saturating_add(max).min(self.entries.len());
+        for e in &mut self.entries[from..to] {
+            if let Some((Value::Obj(id), _)) = *e
+                && !live(id)
+            {
+                self.index.remove(&MapKey::Obj(id));
+                *e = None;
+                self.live -= 1;
+            }
+        }
+        if to > from {
+            *at = self.position(to - 1) + 1;
+        }
+        to - from
+    }
+
+    /// Before an insert into a weak table: if the storage is full and tombstones the collector left are most of it,
+    /// compacts it rather than let it grow.
+    pub fn compact_before_growing(&mut self) {
+        if self.entries.len() == self.entries.capacity()
+            && self.entries.len() - self.live > self.live.max(32)
+        {
+            self.compact();
+        }
+    }
+
+    /// Compacts the storage if tombstones are most of it, as a delete would, when that touches at most `max` slots;
+    /// returns how many it touched.
+    pub fn compact_within(&mut self, max: usize) -> usize {
+        let len = self.entries.len();
+        if len - self.live <= self.live.max(32) || len > max {
+            return 0;
+        }
+        self.compact();
+        len
     }
 
     /// Entries added after a `clear()` follow every position handed out before it, so iterators continue with them.
@@ -960,6 +1029,82 @@ mod tests {
         let mut at = 0;
         assert_eq!(m.next_entry(&mut at).map(|e| num(e.0)), Some(num(v)));
         assert_eq!(m.get(key(399_999).0).map(num), Some(399_999.0));
+    }
+
+    /// The collector's weak scan and sweep go a few slots at a time while deletes compact the map and inserts follow:
+    /// the scan sees each entry there throughout exactly once, and the sweep leaves exactly the live keys.
+    #[test]
+    fn weak_scan_and_sweep_resume_through_compaction() {
+        fn obj(n: u32) -> (MapKey, Value) {
+            (MapKey::Obj(n), Value::Obj(n))
+        }
+        fn id(v: &Value) -> u32 {
+            match v {
+                Value::Obj(n) => *n,
+                _ => unreachable!(),
+            }
+        }
+        /// A few deletes and inserts, as the program makes between two steps.
+        fn churn(m: &mut OrderedMap, present: &mut Vec<u32>, next: &mut u32, rng: &mut u64) {
+            for _ in 0..lcg(rng) % 8 {
+                if !lcg(rng).is_multiple_of(4) && !present.is_empty() {
+                    // The sweep may have deleted it first.
+                    let gone = present.swap_remove(lcg(rng) as usize % present.len());
+                    m.delete(obj(gone).0);
+                } else {
+                    let (k, v) = obj(*next);
+                    m.set(k, v, v);
+                    present.push(*next);
+                    *next += 1;
+                }
+            }
+        }
+        let mut rng = 5;
+        for _ in 0..50 {
+            let mut m = OrderedMap::default();
+            let mut present: Vec<u32> = (0..500).collect();
+            for &n in &present {
+                let (k, v) = obj(n);
+                m.set(k, v, v);
+            }
+            let mut next = 500;
+            let start = present.clone();
+            let (mut seen, mut at) = (Vec::new(), 0);
+            let mut compactions = 0;
+            while m.scan(&mut at, 3, |k, _| seen.push(id(&k))) > 0 {
+                let slots = m.entries.len();
+                churn(&mut m, &mut present, &mut next, &mut rng);
+                compactions += usize::from(m.entries.len() < slots);
+            }
+            assert!(compactions > 0);
+            let mut counts = std::collections::HashMap::new();
+            for n in seen {
+                *counts.entry(n).or_insert(0) += 1;
+            }
+            assert!(counts.values().all(|&c| c == 1));
+            for n in start.iter().filter(|n| present.contains(n)) {
+                assert_eq!(counts.get(n), Some(&1), "{n} stayed but was not scanned");
+            }
+            // Keys made during the sweep are black, as the program's are.
+            let born = next;
+            let mut at = 0;
+            while m.sweep_weak(&mut at, 3, |n| n % 2 == 0 || n >= born) > 0 {
+                churn(&mut m, &mut present, &mut next, &mut rng);
+            }
+            let mut left: Vec<u32> = m.iter().map(|(k, _)| id(k)).collect();
+            left.sort_unstable();
+            let mut want: Vec<u32> = present
+                .iter()
+                .copied()
+                .filter(|&n| n % 2 == 0 || n >= born)
+                .collect();
+            want.sort_unstable();
+            assert_eq!(left, want);
+            assert_eq!(m.live, left.len());
+            for &n in &left {
+                assert!(m.get(obj(n).0).is_some_and(|v| id(&v) == n));
+            }
+        }
     }
 
     /// Cursors over a compacting map step exactly as over a list that only ever gains tombstones.

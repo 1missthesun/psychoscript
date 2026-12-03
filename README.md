@@ -146,14 +146,22 @@ template's host tag receives both the cooked strings and their original `raw` st
   functions inside its results across a resume; `properties` attaches own members
   (methods, nested objects, constants) so one global or returned function can be both callable and have properties
   (plain functions' own enumerable properties cross the same way).
-- **`Host.observe(fn, { before, after })`** (Promise and Effect APIs): wraps a `Host.fn` with hooks around every
-  call: `before` runs before the work (returning a Promise or Effect in the respective API), and `after` runs once,
-  when the value (or the Promise, Effect or `HostWork`) it gave has ended, with `success`, `failure` or
-  `interrupted` (a suspend fires it not at all). The hook's call also has the `args` and `path` (`[]` for now);
-  in the Promise API it has no `context`, and in the Effect API it has the run's context. Every option stays the
-  function's own, and `Host.observe(fn, {})` is `fn`. `Host.Observed` is the type it returns, and in the Effect API
-  the hooks may need services of their own, separately (`Host.ObserveHooks<R1, R2>`). A sync function with sync
-  hooks stays synchronous in the Promise API. Only `Host.Fn` can be observed for now.
+- **`Host.observe(value, { before, after })`** (Promise and Effect APIs): wraps a `Host.fn`, a
+  `Host.durableFn`, a `Host.namespace` or a plain JS function with hooks around every call: `before` runs before the
+  work (returning a Promise or Effect in the respective API), and `after` runs once when the call really ends, with
+  `success`, `failure` or `interrupted` (a suspend fires it not at all). For a durable function `before` runs once,
+  before `start` and never on a resume, and `after` runs when `wait` ends, or when `cancel` ends a real abort that
+  `wait` did not report; a `start` stopped by a suspend reports nothing, and a phase stopped before its `before`
+  finished reports nothing either. Within a run, `before` and `after` get the
+  same call object; a run resumed in a fresh runtime has no `start`, so its `after` gets a new object with the same
+  `key` and `args`. A namespace observes whatever `resolve(path)` gives (a `HostFailure` still throws), and the
+  function members of properties are observed too. The hook's call has the `args`, the call's `key`, and the `path`
+  (`[]` for a direct call, the namespace's resolved path, or a property's key and those below it); in the Promise API
+  it has no `context`, and in the Effect API it has the run's context. Every option and property key stays the
+  function's own, a plain JS function is lowered as a plain host global is (sync, taking functions, keeping its name
+  and length), and `Host.observe(fn, {})` is `fn`. `Host.Observed` is the type it returns, and in the Effect API the
+  hooks may need services of their own, separately (`Host.ObserveHooks<R1, R2>`). A sync function with sync hooks
+  stays synchronous in the Promise API.
 - **`Host.durableFn({ start, wait, cancel, properties })`**: work that keeps running across a suspend. `start` returns JSON kept in
   the snapshot; `wait(data)` gets the result (again after a resume); `cancel(data)` runs if the run ends without it.
 - **`Host.namespace({ keys, resolve })`**: a lazy object for large catalogs. `resolve(path)` returns the function for

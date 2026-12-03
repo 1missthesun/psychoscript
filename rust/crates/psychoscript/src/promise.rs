@@ -14,6 +14,8 @@ pub(crate) const TRY: usize = 4;
 /// A thenable whose `then` is a program getter: the getter runs in this job, then `then` as a `THENABLE` would,
 /// as the reference's `$vmThenableGet`.
 pub(crate) const THENABLE_GET: usize = 5;
+/// A session call whose export is a getter: the getter runs first in this frame, then what it returns as a `TRY` would.
+pub(crate) const SESSION_GET: usize = 6;
 
 // The slots of a `Settle` frame: its kind; the promise it settles (for a thenable job, the resolve function); for a
 // thenable job or an executor the reject function, for a `finally` the outcome it restores (its kind, then its value),
@@ -73,8 +75,32 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
                 fr.index(vm, SETTLE_ARGC),
             );
             let at = fr.base() + SETTLE_ARGS;
-            let args: Vec<_> = vm.stack[at..at + argc].to_vec();
+            let args: Vec<_> = if kind == SESSION_GET {
+                Vec::new()
+            } else {
+                vm.stack[at..at + argc].to_vec()
+            };
             return Ok(fr.catching_list(vm, f, this, &args, Step::CallSettling));
+        }
+        Input::Returned(r) if kind == SESSION_GET => {
+            let f = r.get();
+            if vm.is_callable(&f) {
+                fr.set_index(vm, SETTLE_KIND, TRY);
+                let (this, argc) = (fr.slot(vm, SETTLE_THIS), fr.index(vm, SETTLE_ARGC));
+                let at = fr.base() + SETTLE_ARGS;
+                let args: Vec<_> = vm.stack[at..at + argc].to_vec();
+                return Ok(fr.catching_list(vm, Slot::pack(f), this, &args, Step::CallSettling));
+            }
+            let name = match fr.get(vm, SETTLE_A) {
+                Value::Str(s) => vm.text(s).to_owned(),
+                _ => String::new(),
+            };
+            let message = format!("The session has no function {name}.");
+            let e = vm.type_error(&message);
+            if let Some(p) = target.as_obj() {
+                vm.reject(p, e);
+            }
+            return Ok(Step::Done(Value::Undef));
         }
         Input::Returned(r) if kind == THENABLE_GET => {
             let then = r.get();
@@ -104,7 +130,9 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
     let p = target.as_obj().unwrap_or(0);
     match (kind, outcome) {
         (THEN, Ok(r)) | (TRY, Ok(r)) => vm.resolve_promise(p, r),
-        (THEN, Err(e)) | (TRY, Err(e)) | (FINALLY, Err(e)) => vm.reject(p, e),
+        (THEN, Err(e)) | (TRY, Err(e)) | (FINALLY, Err(e)) | (SESSION_GET, Err(e)) => {
+            vm.reject(p, e)
+        }
         (FINALLY, Ok(r)) => {
             // As the spec chains `then(valueThunk)` onto the cleanup's promise, the reference passes its outcome
             // through one more promise, a job later.
@@ -150,7 +178,7 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
 impl Vm {
     pub fn new_promise(&mut self) -> Id {
         let proto = self.realm.promise_proto;
-        let site = self.call_offset();
+        let site = self.call_location();
         self.alloc(Obj::new(
             Some(proto),
             Kind::Promise(Box::new(PromiseData {

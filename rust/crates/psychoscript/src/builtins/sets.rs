@@ -65,6 +65,20 @@ fn table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
     }
 }
 
+/// A `WeakMap`'s or `WeakSet`'s table, to insert into.
+fn weak_table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
+    let m = table(vm, id);
+    m.compact_before_growing();
+    m
+}
+
+fn table_ref(vm: &Vm, id: Id) -> &OrderedMap {
+    match &vm.heap[id as usize].kind {
+        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => m,
+        _ => unreachable!("checked by the receiver test"),
+    }
+}
+
 fn receiver(vm: &mut Vm, this: &Value, method: &str, ok: fn(&Kind) -> bool) -> Result<Id, Value> {
     if let Value::Obj(id) = this
         && ok(&vm.heap[*id as usize].kind)
@@ -96,11 +110,21 @@ pub(crate) fn map_get_or_insert(vm: &mut Vm, this: Value, args: &[Value], _: Id)
     Ok(arg(args, 1))
 }
 
-fn get_or_insert_computed(vm: &mut Vm, id: Id, args: &[Value], name: &str, callee: Id) -> Res {
+fn get_or_insert_computed(
+    vm: &mut Vm,
+    id: Id,
+    args: &[Value],
+    name: &str,
+    callee: Id,
+    weak: bool,
+) -> Res {
     let f = require_callback(vm, &arg(args, 1), name)?;
     let k = normalize(arg(args, 0));
     let key = vm.map_key(&k);
-    if let Some(v) = table(vm, id).get(key) {
+    if let Some(v) = table_ref(vm, id).get(key) {
+        if weak && vm.heap.marking {
+            vm.gc_shade_value(v);
+        }
         return Ok(v);
     }
     // A missing key is the reference's `insertComputed`: the callback, then `$Table("add")`.
@@ -127,7 +151,11 @@ fn get_or_insert_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Valu
             let key = vm.map_key(&k);
             let v = r.get();
             let entry_key = vm.map_entry_key(key, k);
-            table(vm, id).set(key, entry_key, v);
+            if matches!(vm.heap[id as usize].kind, Kind::WeakMap(_)) {
+                weak_table(vm, id).set(key, entry_key, v);
+            } else {
+                table(vm, id).set(key, entry_key, v);
+            }
             fuel::native(vm);
             vm.bytecode_builtin();
             Ok(Step::Done(v))
@@ -146,7 +174,7 @@ pub(crate) fn map_get_or_insert_computed(
     let id = receiver(vm, &this, "Map.prototype.getOrInsertComputed", |k| {
         matches!(k, Kind::Map(_))
     })?;
-    get_or_insert_computed(vm, id, args, "Map.getOrInsertComputed", callee)
+    get_or_insert_computed(vm, id, args, "Map.getOrInsertComputed", callee, false)
 }
 
 // The slots of a `groupBy` frame, after the loop's: the callback, the next index, the item being grouped, the
@@ -815,12 +843,12 @@ impl ForOf for WeakFill {
             weak_key(vm, &k, "as weak map key")?;
             let key = vm.map_key(&k);
             let entry_key = vm.map_entry_key(key, k);
-            table(vm, id).set(key, entry_key, v);
+            weak_table(vm, id).set(key, entry_key, v);
         } else {
             weak_key(vm, &item, "in weak set")?;
             let key = vm.map_key(&item);
             let entry_key = vm.map_entry_key(key, item);
-            table(vm, id).set(key, entry_key, Value::Undef);
+            weak_table(vm, id).set(key, entry_key, Value::Undef);
         }
         fuel::native(vm);
         Ok(Flow::Next)
@@ -847,6 +875,7 @@ fn weak_ctor(vm: &mut Vm, this: Value, args: &[Value], pairs: bool, callee: Id) 
         Kind::WeakSet(Box::default())
     };
     let id = vm.alloc(Obj::new(Some(proto), kind));
+    vm.gc_new_weak(id);
     let src = arg(args, 0);
     if src.is_nullish() {
         return Ok(Value::Obj(id));
@@ -885,7 +914,13 @@ fn weak_get(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         return Ok(Value::Undef);
     }
     let key = vm.map_key(&k);
-    Ok(table(vm, id).get(key).unwrap_or_default())
+    let Some(v) = table_ref(vm, id).get(key) else {
+        return Ok(Value::Undef);
+    };
+    if vm.heap.marking {
+        vm.gc_shade_value(v);
+    }
+    Ok(v)
 }
 
 fn weak_set(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
@@ -894,7 +929,7 @@ fn weak_set(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     weak_key(vm, &k, "as weak map key")?;
     let key = vm.map_key(&k);
     let entry_key = vm.map_entry_key(key, k);
-    table(vm, id).set(key, entry_key, arg(args, 1));
+    weak_table(vm, id).set(key, entry_key, arg(args, 1));
     Ok(this)
 }
 
@@ -914,7 +949,7 @@ fn weak_has(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         return Ok(Value::Bool(false));
     }
     let key = vm.map_key(&k);
-    Ok(Value::Bool(table(vm, id).has(key)))
+    Ok(Value::Bool(table_ref(vm, id).has(key)))
 }
 
 fn weak_delete(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
@@ -935,7 +970,7 @@ fn weak_add(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     weak_key(vm, &k, "in weak set")?;
     let key = vm.map_key(&k);
     let entry_key = vm.map_entry_key(key, k);
-    table(vm, id).set(key, entry_key, Value::Undef);
+    weak_table(vm, id).set(key, entry_key, Value::Undef);
     Ok(this)
 }
 
@@ -944,18 +979,21 @@ fn weak_get_or_insert(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let k = arg(args, 0);
     weak_key(vm, &k, "as weak map key")?;
     let key = vm.map_key(&k);
-    if let Some(v) = table(vm, id).get(key) {
+    if let Some(v) = table_ref(vm, id).get(key) {
+        if vm.heap.marking {
+            vm.gc_shade_value(v);
+        }
         return Ok(v);
     }
     let entry_key = vm.map_entry_key(key, k);
-    table(vm, id).set(key, entry_key, arg(args, 1));
+    weak_table(vm, id).set(key, entry_key, arg(args, 1));
     Ok(arg(args, 1))
 }
 
 fn weak_get_or_insert_computed(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let id = weak_map_of(vm, &this, "getOrInsertComputed")?;
     weak_key(vm, &arg(args, 0), "as weak map key")?;
-    get_or_insert_computed(vm, id, args, "WeakMap.getOrInsertComputed", callee)
+    get_or_insert_computed(vm, id, args, "WeakMap.getOrInsertComputed", callee, true)
 }
 
 // The sub-ops of this family's frames. A number keeps its meaning once a snapshot may hold it.

@@ -5,6 +5,8 @@ import {
   type Call as RunCall,
   type CallResult,
   DurableFn,
+  type DurableCall as RunDurableCall,
+  type ObservedCall as RunObservedCall,
   Fn,
   HostDefect,
   HostWork,
@@ -24,12 +26,12 @@ import { HostFailure } from "./runtime/model.js"
 export type Call = Omit<RunCall, "context">
 
 /** What every call of a durable function gets: also the arguments it was called with, as they crossed. */
-export type DurableCall = Call & { readonly args: ReadonlyArray<unknown> }
+export type DurableCall = Omit<RunDurableCall, "context">
 
 /** A call an observed host function makes, with its arguments and where it was called from. */
 export type ObservedCall = Call & {
   readonly args: ReadonlyArray<unknown>
-  /** `[]` for a direct call; a namespace's path and a property's key come later. */
+  /** `[]` for a direct call, a namespace's resolved path, or a property's key and those below it. */
   readonly path: ReadonlyArray<string>
 }
 
@@ -99,38 +101,162 @@ export type ObserveHooks = {
   readonly after?: ((call: ObservedCall, result: CallResult) => void | Promise<void>) | undefined
 }
 
-/** An observed host function: observing keeps the function's type. */
-export type Observed<T extends Fn<any>> = T
+/** What `observe` accepts: a host function, a durable function, a namespace, or a plain JS function. */
+export type Observable = Fn | DurableFn | Namespace | ((...args: Array<any>) => unknown)
+
+/**
+ * An observed host function: observing keeps the function's kind. A union is observed as a union of what each kind
+ * observes, and a plain JS function, lowered to a `Fn` (see `observe`), is observed as one.
+ */
+export type Observed<T> =
+  T extends Fn<any>
+    ? Fn
+    : T extends DurableFn<any>
+      ? DurableFn
+      : T extends Namespace<any>
+        ? Namespace
+        : T extends (...args: any) => any
+          ? Fn
+          : never
 
 /**
  * Wraps a host function so `before` runs before each call and `after` sees how it ended, once. Observe-only: the
- * arguments, the result and every option stay the function's own. `Host.observe(fn, {})` is `fn` itself. Only
- * `Host.Fn` is observed for now; durable functions and namespaces come later.
+ * arguments, the result and every option stay the function's own. `Host.observe(fn, {})` is `fn` itself.
+ *
+ * A durable function's `before` runs once, before `start`, and never on a resume; `after` runs when `wait` ends, or
+ * when `cancel` ends a call `wait` did not report. A namespace's calls carry their resolved path, and function
+ * members of properties are observed too, each key appended to the path. A plain JS function is lowered as a plain
+ * host global is: `sync`, taking functions, with its own name and length.
  */
-export const observe = <T extends Fn<any>>(fn: T, hooks: ObserveHooks): Observed<T> => {
-  if (!(fn instanceof Fn)) throw new TypeError("Host.observe supports Host.Fn only for now.")
-  if (hooks.before === undefined && hooks.after === undefined) return fn
-  return new Fn(
-    (args, call) => observedRun(fn.type, observedCall(call, args), call, fn.run, hooks),
+export const observe = <T extends Observable>(value: T, hooks: ObserveHooks): Observed<T> => {
+  if (hooks.before === undefined && hooks.after === undefined) return value as unknown as Observed<T>
+  return observeValue(value, hooks, [], new Set()) as Observed<T>
+}
+
+type RawPhase = (args: ReadonlyArray<unknown>, call: Call) => unknown
+type RawDurablePhase = (data: unknown, call: DurableCall) => unknown
+
+const observeValue = (value: unknown, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): unknown => {
+  if (value instanceof Fn) return observeFn(value, hooks, path, seen)
+  if (value instanceof DurableFn) return observeDurable(value, hooks, path, seen)
+  if (value instanceof Namespace) return observeNamespace(value, hooks, path, seen)
+  if (typeof value === "function") return observeFn(lower(value), hooks, path, seen)
+  return value
+}
+
+const observeFn = (fn: Fn<any>, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): Fn =>
+  new Fn(
+    (args, call) => observedRun(fn.type, observedCall(call, args, path), call, fn.run, hooks),
     fn.type,
     fn.idempotent,
     fn.snapshot,
     fn.constructible,
     fn.takesFunctions,
     fn.source ?? fn.run,
-    fn.properties,
-  ) as T
+    observeProperties(fn.properties, hooks, path, seen),
+  ) as Fn
+
+const observeDurable = (
+  fn: DurableFn<any>,
+  hooks: ObserveHooks,
+  path: ReadonlyArray<string>,
+  seen: Set<object>,
+): DurableFn =>
+  new DurableFn(
+    (args, call) => startRun(args, call as Call, fn.start as RawPhase, hooks, path),
+    (data, call) => waitRun(data, call as DurableCall, fn.wait as RawDurablePhase, hooks, path),
+    (data, call) => cancelRun(data, call as DurableCall, fn.cancel as RawDurablePhase, hooks, path),
+    observeProperties(fn.properties, hooks, path, seen),
+  )
+
+const observeNamespace = (
+  ns: Namespace<any>,
+  hooks: ObserveHooks,
+  path: ReadonlyArray<string>,
+  seen: Set<object>,
+): Namespace =>
+  new Namespace(
+    (at) => ns.keys(at),
+    (at) => {
+      const found = ns.resolve(at)
+      if (found instanceof HostFailure) return found
+      return observeValue(found, hooks, [...path, ...at], seen) as Fn | DurableFn
+    },
+  )
+
+// Observes the function-valued members of a properties object, keeping every key in its order. A value with nothing
+// to observe is kept as it is.
+const observeProperties = (
+  properties: Readonly<Record<string, unknown>> | undefined,
+  hooks: ObserveHooks,
+  path: ReadonlyArray<string>,
+  seen: Set<object>,
+): Readonly<Record<string, unknown>> | undefined =>
+  properties === undefined ? undefined : (observeMembers(properties, hooks, path, seen) as Readonly<Record<string, unknown>>)
+
+const observeMembers = (members: object, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): object => {
+  if (seen.has(members)) return members
+  seen.add(members)
+  let changed = false
+  const out: Record<string, unknown> = {}
+  for (const [key, member] of Object.entries(members)) {
+    const next = observeMember(member, hooks, [...path, key], seen)
+    if (next !== member) changed = true
+    out[key] = next
+  }
+  seen.delete(members)
+  return changed ? out : members
 }
 
-const observedCall = (call: RunCall, args: ReadonlyArray<unknown>): ObservedCall => ({
+const observeMember = (value: unknown, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): unknown => {
+  if (value instanceof Fn || value instanceof DurableFn || value instanceof Namespace || typeof value === "function") {
+    return observeValue(value, hooks, path, seen)
+  }
+  if (isPlainObject(value)) return observeMembers(value, hooks, path, seen)
+  return value
+}
+
+const isPlainObject = (value: unknown): value is object => {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false
+  const prototype = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+// A plain JS function as psychoscript lowers a plain function global (see `runtime/extensions.ts`): `sync`, taking
+// functions, with its own name and length, and its own enumerable properties.
+const lower = (value: Function): Fn => {
+  const entries = Object.entries(value)
+  return fn(
+    (args) => value(...args),
+    {
+      takesFunctions: true,
+      source: value,
+      ...(entries.length > 0 ? { properties: Object.fromEntries(entries) } : {}),
+    },
+  ) as Fn
+}
+
+const observedCall = (call: Call, args: ReadonlyArray<unknown>, path: ReadonlyArray<string>): ObservedCall => ({
   key: call.key,
   args,
-  path: [],
+  path,
   suspending: call.suspending,
   get signal() {
     return call.signal
   },
 })
+
+// The object a durable call's `before` saw in `start`, kept on the driver by call id so a rebuilt wrapper (a round
+// trip, a namespace lookup) still gives `after` the same one. A run resumed into a fresh runtime has no `start`, so
+// `wait` or `cancel` builds a fresh object there: identity cannot hold across a resume.
+const durableObserved = (call: DurableCall, path: ReadonlyArray<string>): ObservedCall => {
+  const seen = call.observed?.get()
+  if (seen !== undefined) return seen
+  const observed = observedCall(call, call.args, path)
+  // The Promise API's call has no `context`; the driver keeps whatever shape this API's hooks are given.
+  call.observed?.set(observed as unknown as RunObservedCall)
+  return observed
+}
 
 // One call: `before`, the function, and `after` when it really ends. A sync function with sync hooks stays synchronous;
 // anything else leaves the program a value, a pending promise, or work to block on.
@@ -251,7 +377,7 @@ const gated = (
 const pending = (
   value: unknown,
   observed: ObservedCall,
-  call: RunCall,
+  call: Call,
   hooks: ObserveHooks,
   deep = true,
 ): HostWork => {
@@ -361,7 +487,7 @@ const waited = (wait: Promise<void>, settled: Settled): HostWork =>
 
 const runAfter = (
   observed: ObservedCall,
-  call: RunCall,
+  call: Call,
   hooks: ObserveHooks,
   result: CallResult,
 ): void | Promise<void> => {
@@ -373,14 +499,15 @@ const runAfter = (
 // Runs `after` and gives `done` its result, unless the run stops first: a hook still running is given up on.
 const completeAfter = (
   observed: ObservedCall,
-  call: RunCall,
+  call: Call,
   hooks: ObserveHooks,
   final: Settled,
   done: (settled: Settled) => void,
+  result: CallResult = outcome(final),
 ): (() => void) | undefined => {
   let endedHook: void | Promise<void>
   try {
-    endedHook = runAfter(observed, call, hooks, outcome(final))
+    endedHook = runAfter(observed, call, hooks, result)
   } catch (error) {
     done({ ok: false, error })
     return
@@ -400,6 +527,179 @@ const completeAfter = (
     (error) => settle({ ok: false, error }),
   )
   return () => settle({ ok: false, error: new Interrupted() })
+}
+
+// One durable phase as work: wait for `before` if there is one, run the phase, settle what it gave through its
+// pending layers, then give how it ended to `report` (`undefined` means this end is not reported) before settling
+// with it. A failing or unfinished `before` ends the call as it is, with no `after` and without running the phase.
+const phase = (
+  observed: ObservedCall,
+  call: Call,
+  hooks: ObserveHooks,
+  before: void | Promise<void>,
+  run: () => unknown,
+  report: (settled: Settled) => CallResult | undefined,
+  mark?: () => void,
+): HostWork =>
+  new HostWork((context, done) => {
+    let stopped = false
+    let ended = false
+    // Whether `before` finished and the phase started: a stop before then is not the phase's end, so it reports
+    // nothing. `wait` and `cancel` have no `before` and begin at once.
+    let began = false
+    let waitingOnWork = false
+    let stopInner: (() => void) | void
+    let stopAfter: (() => void) | undefined
+
+    const close = (settled: Settled): void => {
+      if (ended) return
+      ended = true
+      const final: Settled = stopped ? { ok: false, error: new Interrupted() } : settled
+      const shown = began ? report(final) : undefined
+      if (shown === undefined) return done(final)
+      mark?.()
+      stopAfter = completeAfter(observed, call, hooks, final, done, shown)
+    }
+
+    const settle = (next: unknown): void => {
+      if (ended) return
+      waitingOnWork = next instanceof HostWork
+      if (next instanceof HostWork) {
+        let localDone = false
+        try {
+          const stop = next.start(context, (settled) => {
+            localDone = true
+            stopInner = undefined
+            if (ended) return
+            if (settled.ok && isPending(settled.value)) return settle(settled.value)
+            close(settled)
+          })
+          if (!localDone && !ended) stopInner = stop
+        } catch (error) {
+          close({ ok: false, error })
+        }
+        return
+      }
+      if (next instanceof Promise) {
+        next.then(
+          (settled) => {
+            if (ended) return
+            if (isPending(settled)) return settle(settled)
+            close({ ok: true, value: settled })
+          },
+          (error) => {
+            if (!ended) close({ ok: false, error })
+          },
+        )
+        return
+      }
+      close({ ok: true, value: next })
+    }
+
+    const begin = (): void => {
+      began = true
+      let value: unknown
+      try {
+        value = run()
+      } catch (error) {
+        return close({ ok: false, error })
+      }
+      settle(value)
+    }
+
+    if (before instanceof Promise) {
+      before.then(
+        () => {
+          if (!ended) begin()
+        },
+        // A failing `before` stops the call: no phase, no data, no after.
+        (error) => {
+          if (ended) return
+          ended = true
+          done({ ok: false, error })
+        },
+      )
+    } else begin()
+
+    return () => {
+      if (ended) return stopAfter?.()
+      stopped = true
+      if (typeof stopInner === "function") {
+        try {
+          stopInner()
+        } catch {
+          // A hand-built work's stop that throws never calls `done`: settle now, once, as the stop would have.
+          return close({ ok: false, error: new Interrupted() })
+        }
+      }
+      // A HostWork's cleanup is waited for: its `done` reports the interruption.
+      if (waitingOnWork) return
+      close({ ok: false, error: new Interrupted() })
+    }
+  })
+
+// A durable `start`: `before` once, then the raw start. A failing start reports `after(failure)`.
+const startRun = (
+  args: ReadonlyArray<unknown>,
+  call: Call,
+  run: RawPhase,
+  hooks: ObserveHooks,
+  path: ReadonlyArray<string>,
+): unknown => {
+  const observed = observedCall(call, args, path)
+  call.observed?.set(observed as unknown as RunObservedCall)
+  return phase(
+    observed,
+    call,
+    hooks,
+    hooks.before?.(observed),
+    () => run(args, call),
+    // A success ends the call in `wait`, which reports it; a suspend detaches the start, so it reports nothing.
+    (settled) => (settled.ok || call.suspending() ? undefined : outcome(settled)),
+  )
+}
+
+// A durable `wait`: its end is the call's end, unless the run is suspending, which detaches it. The driver's call
+// records the report, so a wrapper rebuilt by a round trip or a namespace lookup still knows.
+const waitRun = (
+  data: unknown,
+  call: DurableCall,
+  run: RawDurablePhase,
+  hooks: ObserveHooks,
+  path: ReadonlyArray<string>,
+): unknown => {
+  const observed = durableObserved(call, path)
+  return phase(
+    observed,
+    call,
+    hooks,
+    undefined,
+    () => run(data, call),
+    (settled) => (call.suspending() ? undefined : outcome(settled)),
+    // Only an `after` needs to know `wait` reported, so a call without one records nothing.
+    hooks.after === undefined ? undefined : () => call.reported.set(),
+  )
+}
+
+// A durable `cancel`: it always runs on a real abort, and reports `interrupted` only for a call `wait` did not
+// report.
+const cancelRun = (
+  data: unknown,
+  call: DurableCall,
+  run: RawDurablePhase,
+  hooks: ObserveHooks,
+  path: ReadonlyArray<string>,
+): unknown => {
+  const observed = durableObserved(call, path)
+  return phase(
+    observed,
+    call,
+    hooks,
+    undefined,
+    () => run(data, call),
+    () => (hooks.after === undefined || call.reported.get() ? undefined : { status: "interrupted" }),
+    hooks.after === undefined ? undefined : () => call.reported.set(),
+  )
 }
 
 const isPending = (value: unknown): boolean => value instanceof Promise || value instanceof HostWork

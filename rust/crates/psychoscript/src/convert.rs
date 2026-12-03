@@ -39,6 +39,68 @@ pub(crate) fn host_string(vm: &Vm, s: crate::strings::StrId) -> String {
     vm.text(s).to_owned()
 }
 
+/// Host data as a fresh program value, bounded by `vm.value_depth()`, failing with a `TypeError` past it.
+pub fn from_data_bounded(vm: &mut Vm, d: &crate::Data) -> Res {
+    from_data_at(vm, d, 0)
+}
+
+#[allow(clippy::question_mark)]
+fn from_data_at(vm: &mut Vm, d: &crate::Data, depth: usize) -> Res {
+    use crate::Data;
+    if depth > vm.value_depth() {
+        let msg = format!(
+            "Value exceeds the maximum value depth of {}.",
+            vm.value_depth()
+        );
+        return Err(vm.type_error(&msg));
+    }
+    match d {
+        Data::Array(items) => array_from_data(vm, items, depth),
+        Data::Object(fields) => object_from_data(vm, fields, depth),
+        _ => Ok(leaf_from_data(vm, d)),
+    }
+}
+
+#[allow(clippy::question_mark)]
+fn array_from_data(vm: &mut Vm, items: &[crate::Data], depth: usize) -> Res {
+    let mut vals = Vec::with_capacity(items.len());
+    for item in items {
+        match from_data_at(vm, item, depth + 1) {
+            Ok(v) => vals.push(v),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(vm.new_array(vals))
+}
+
+#[allow(clippy::question_mark)]
+fn object_from_data(vm: &mut Vm, fields: &[(crate::HostString, crate::Data)], depth: usize) -> Res {
+    let id = vm.new_object();
+    for (k, v) in fields {
+        match from_data_at(vm, v, depth + 1) {
+            Ok(val) => {
+                let a = vm.atoms.intern(&k.to_run_text());
+                vm.define(id, a, val);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Value::Obj(id))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn leaf_from_data(vm: &mut Vm, d: &crate::Data) -> Value {
+    use crate::Data;
+    match d {
+        Data::Null => Value::Null,
+        Data::FunctionMarker => Value::Undef,
+        Data::Bool(b) => Value::Bool(*b),
+        Data::Number(n) => Value::Num(n.as_f64().unwrap_or(f64::NAN)),
+        Data::String(s) => vm.string_val(s.to_run_text()),
+        Data::Array(_) | Data::Object(_) => Value::Undef,
+    }
+}
+
 /// Host data as a fresh program value, its strings exactly as the host gave them.
 pub fn from_data(vm: &mut Vm, d: &crate::Data) -> Value {
     use crate::Data;

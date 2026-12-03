@@ -419,6 +419,81 @@ pub enum HostValue {
     Interrupt,
 }
 
+/// How deep `HostValue::discard` recurses at a time, as `Data::discard`.
+const LEVELS: usize = 64;
+
+impl HostValue {
+    /// Drops the value recursing at most `LEVELS` deep at a time: a value the host makes may nest deeper than a
+    /// recursive drop gets on any stack, so what the run drops of the host's, it drops with this.
+    #[inline(never)]
+    pub(crate) fn discard(self) {
+        let mut deeper = Vec::new();
+        self.drop_within(LEVELS, &mut deeper);
+        while let Some(v) = deeper.pop() {
+            v.drop_within(LEVELS, &mut deeper);
+        }
+    }
+
+    /// Drops `levels` levels of the value, leaving what is deeper in `deeper`.
+    fn drop_within(self, levels: usize, deeper: &mut Vec<HostValue>) {
+        match self {
+            v if levels == 0 && v.holds_values() => deeper.push(v),
+            HostValue::Array(items) => items
+                .into_iter()
+                .flatten()
+                .for_each(|i| i.drop_within(levels - 1, deeper)),
+            HostValue::Object(fields) => fields
+                .into_iter()
+                .for_each(|(_, v)| v.drop_within(levels - 1, deeper)),
+            HostValue::Map(entries) => entries.into_iter().for_each(|(k, v)| {
+                k.drop_within(levels - 1, deeper);
+                v.drop_within(levels - 1, deeper);
+            }),
+            HostValue::Set(items) => items
+                .into_iter()
+                .for_each(|i| i.drop_within(levels - 1, deeper)),
+            HostValue::Error(e) | HostValue::Located(e) => {
+                let HostError { cause, fields, .. } = *e;
+                if let Some(c) = cause {
+                    (*c).drop_within(levels - 1, deeper);
+                }
+                fields
+                    .into_iter()
+                    .for_each(|(_, v)| v.drop_within(levels - 1, deeper));
+            }
+            HostValue::Function(mut f) => drop_properties(&mut f.properties, levels, deeper),
+            HostValue::Durable(mut f) => drop_properties(&mut f.properties, levels, deeper),
+            _ => {}
+        }
+    }
+
+    /// Whether it holds other values.
+    #[inline]
+    fn holds_values(&self) -> bool {
+        matches!(
+            self,
+            HostValue::Array(_)
+                | HostValue::Object(_)
+                | HostValue::Map(_)
+                | HostValue::Set(_)
+                | HostValue::Error(_)
+                | HostValue::Located(_)
+                | HostValue::Function(_)
+                | HostValue::Durable(_)
+        )
+    }
+}
+
+/// Drops `levels` levels of a function's own properties, leaving what is deeper in `deeper`, when it is their only
+/// holder; others drop them when they're done.
+fn drop_properties(properties: &mut Properties, levels: usize, deeper: &mut Vec<HostValue>) {
+    if let Some(items) = Arc::get_mut(properties) {
+        items
+            .iter_mut()
+            .for_each(|(_, v)| std::mem::take(v).drop_within(levels - 1, deeper));
+    }
+}
+
 impl HostValue {
     pub fn object<K: Into<HostString>>(fields: impl IntoIterator<Item = (K, HostValue)>) -> Self {
         HostValue::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
@@ -848,6 +923,8 @@ type AsyncFn = dyn Fn(Vec<HostValue>, Call) -> BoxFuture<'static, HostResult> + 
 pub(crate) enum Body {
     Sync(Arc<SyncFn>),
     Async(Arc<AsyncFn>),
+    /// A synchronous function working on the program's values in place (`session.rs`).
+    Direct(Arc<crate::session::DirectFn>),
     /// A function a resumed run lost: calling it throws this message at the call.
     Lost(Arc<str>),
     /// A live response's state, read with no call of the host (the reference's `hostGetter`).
@@ -906,6 +983,23 @@ impl HostFunction {
         f: impl Fn(Vec<HostValue>, &Call) -> R + Send + Sync + 'static,
     ) -> Self {
         Self::with_body(Body::Sync(Arc::new(move |args, call| f(args, call).into())))
+    }
+
+    /// A synchronous function that works on the program's own values, with no copy: it reads its receiver and
+    /// arguments ([`Args`](crate::Args)) and makes its value through the [`HostCtx`](crate::HostCtx) of the call, and
+    /// its `Err` is what the call throws. The values are the call's only (nothing collects them meanwhile). It runs
+    /// where the run computes, which for a run driven as a future may be the run's worker thread.
+    pub fn direct<F>(f: F) -> Self
+    where
+        F: for<'a> Fn(
+                &mut crate::HostCtx<'a>,
+                crate::Args<'a>,
+            ) -> Result<crate::Val<'a>, crate::Val<'a>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::with_body(Body::Direct(Arc::new(f)))
     }
 
     /// An asynchronous function: the program gets a promise at once.

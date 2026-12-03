@@ -40,14 +40,20 @@ const MAX_NESTING: u32 = 2_000;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 256 * 1024;
 
 pub fn compile(source: &str, atoms: &mut Strings) -> R<Program> {
-    compile_as(source, atoms, false)
+    compile_as(source, atoms, false, false)
+}
+
+/// Compiles a synchronous named module: top-level `return` yields the module value directly and
+/// top-level `await` / `for await` are rejected.
+pub(crate) fn compile_module(source: &str, atoms: &mut Strings) -> R<Program> {
+    compile_as(source, atoms, false, true)
 }
 
 /// Compiles a built-in the reference writes in its bytecode prelude, from the reference's source: its `$Call(f,
 /// thisArg, ...args)` is a call of `f` with that receiver and `$ArraySet(array, index, value)` an element write, as
 /// the reference lowers them; any other `$` helper is a global the caller binds.
 pub(crate) fn compile_internal(source: &str, atoms: &mut Strings) -> R<Program> {
-    compile_as(source, atoms, true)
+    compile_as(source, atoms, true, false)
 }
 
 /// The offset of the first token after a class element's leading `static`.
@@ -59,7 +65,7 @@ fn skip_static(source: &str, start: u32) -> u32 {
 /// The most a thread's parse arena keeps between compiles: a larger one, grown by a large program, is let go.
 const ARENA_KEEP_BYTES: usize = 256 * 1024;
 
-fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
+fn compile_as(source: &str, atoms: &mut Strings, internal: bool, sync_module: bool) -> R<Program> {
     thread_local! {
         /// The arena the parser and the analysis allocate in, kept from one compile to the next on the thread:
         /// a short program's compile then allocates no arena of its own.
@@ -67,7 +73,7 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
     }
     ARENA.with(|arena| match arena.try_borrow_mut() {
         Ok(mut arena) => {
-            let r = compile_in(&arena, source, atoms, internal);
+            let r = compile_in(&arena, source, atoms, internal, sync_module);
             match arena.capacity() > ARENA_KEEP_BYTES {
                 true => *arena = Allocator::default(),
                 false => arena.reset(),
@@ -75,7 +81,7 @@ fn compile_as(source: &str, atoms: &mut Strings, internal: bool) -> R<Program> {
             r
         }
         // A compile within a compile on one thread: none is, but it would only cost an arena.
-        Err(_) => compile_in(&Allocator::default(), source, atoms, internal),
+        Err(_) => compile_in(&Allocator::default(), source, atoms, internal, sync_module),
     })
 }
 
@@ -84,6 +90,7 @@ fn compile_in(
     source: &str,
     atoms: &mut Strings,
     internal: bool,
+    sync_module: bool,
 ) -> R<Program> {
     if source.trim().is_empty() {
         return Err(CompileError {
@@ -209,6 +216,7 @@ fn compile_in(
     let mut c = Compiler::new(scoping, semantic.semantic.nodes(), atoms);
     c.await_alias = await_alias;
     c.internal = internal;
+    c.sync_module = sync_module;
     c.source = program.source_text;
     c.find_unbound(program);
     c.find_field_values(program);
@@ -1276,6 +1284,8 @@ struct Compiler<'a, 's> {
     last_home: bool,
     /// Compiling a prelude built-in (see `compile_internal`).
     internal: bool,
+    /// Compiling a synchronous named module (`is_async = false; is_program = false`).
+    sync_module: bool,
     /// The text the program was parsed from, which spans index.
     source: &'a str,
 }
@@ -1321,6 +1331,7 @@ impl<'a, 's> Compiler<'a, 's> {
             pseudo: 0,
             last_home: false,
             internal: false,
+            sync_module: false,
             source: "",
         }
     }
@@ -2067,7 +2078,7 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn compile_program(&mut self, program: &'a oxc_ast::ast::Program<'a>) -> R<()> {
         self.fns.push(FnState::new(false));
-        self.f().is_async = true;
+        self.f().is_async = !self.sync_module;
         let name = self.atom("");
         let syms = match program.scope_id.get() {
             Some(scope) => self.declare_scope(scope),
@@ -2108,10 +2119,11 @@ impl<'a, 's> Compiler<'a, 's> {
                 length: 0,
                 nlocals: f.nlocals,
                 captures: Vec::new(),
-                is_async: true,
+                is_async: !self.sync_module,
                 is_generator: false,
                 is_arrow: false,
-                is_program: true,
+                is_program: !self.sync_module,
+                is_module_entry: self.sync_module,
                 class: 0,
                 home: false,
                 needs_extra: false,
@@ -2119,6 +2131,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 callees: f.callees,
                 sites: f.sites,
                 text: None,
+                source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
             },
         );
         // Closure instructions index `protos` assuming the program is not in the list; shift them.
@@ -2366,6 +2379,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_generator: spec.is_generator,
             is_arrow: spec.is_arrow,
             is_program: false,
+            is_module_entry: false,
             class: spec.class,
             home: spec.is_arrow && f.home,
             needs_extra: f.needs_extra,
@@ -2374,6 +2388,7 @@ impl<'a, 's> Compiler<'a, 's> {
             sites: f.sites,
             // A prelude built-in's offsets are in its own source, not the program's.
             text: spec.text.filter(|_| !self.internal),
+            source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
         });
         Ok(self.protos.len() as u32 - 1)
     }
@@ -2893,6 +2908,15 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn for_of(&mut self, f: &'a ForOfStatement<'a>, labels: Vec<&'a str>) -> R<()> {
         if f.r#await {
+            if !self.f().is_async {
+                return Err(CompileError {
+                    kind: DiagnosticKind::ParseError,
+                    message:
+                        "SyntaxError: Top-level `for await` is not supported in synchronous modules."
+                            .into(),
+                    offset: Some(f.span.start),
+                });
+            }
             return self.for_await(f, labels);
         }
         let syms = match f.scope_id.get() {
@@ -3588,6 +3612,15 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
             }
             Expression::AwaitExpression(a) => {
+                if !self.f().is_async {
+                    return Err(CompileError {
+                        kind: DiagnosticKind::ParseError,
+                        message:
+                            "SyntaxError: Top-level `await` is not supported in synchronous modules."
+                                .into(),
+                        offset: Some(a.span.start),
+                    });
+                }
                 self.expr(&a.argument)?;
                 self.emit(Op::Await);
             }
@@ -3694,6 +3727,11 @@ impl<'a, 's> Compiler<'a, 's> {
     /// `tag\`...\``: calls the tag, read like a callee, with the site's strings array and the substitutions.
     fn tagged_template(&mut self, t: &'a TaggedTemplateExpression<'a>) -> R<()> {
         match &t.tag {
+            tag if Self::super_member(tag.as_member_expression()).is_some() => {
+                if let Some(m) = tag.as_member_expression() {
+                    self.super_get(m, true)?;
+                }
+            }
             Expression::StaticMemberExpression(m) => {
                 self.expr(&m.object)?;
                 let a = self.atom(m.property.name.as_str());

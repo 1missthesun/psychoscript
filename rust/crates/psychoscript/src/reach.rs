@@ -1,6 +1,7 @@
 //! Which heap objects a run can still reach. [`roots`] lists every reference the VM holds outside its heap, and
 //! [`children`] every reference one object holds: a walk over the two (the collector's marking) sees everything a run
-//! can reach.
+//! can reach. `WeakMap` and `WeakSet` entries are ephemerons, so [`bulk`] omits them and the collector and heap meter
+//! trace them separately.
 
 use crate::object::*;
 use crate::strings::{Atom, StrId};
@@ -32,6 +33,9 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         t.frame(f);
     }
     t.vals(vm.globals.iter());
+    if let Some(s) = &vm.session {
+        t.vals(s.exports.iter());
+    }
     for (k, v) in &vm.global_map {
         t.atom(*k);
         t.val(v);
@@ -39,15 +43,24 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     for a in &vm.global_names {
         t.atom(*a);
     }
-    // Built-in code compiled during the run (`Array.fromAsync`'s, which has no positions): its atoms were made after
-    // the permanent ones, so they live by its code.
-    for p in vm.protos.iter().filter(|p| p.pos.is_empty()) {
-        for a in p.atoms() {
-            t.atom(a);
-        }
-    }
     if !measuring {
+        // Built-in code (`Array.fromAsync`, no positions) and dynamically loaded named modules
+        // (`p.source != 0`): their atoms were made after the permanent ones, so they live by their
+        // code, without billing the run's heap limit.
+        for p in vm
+            .protos
+            .iter()
+            .filter(|p| p.pos.is_empty() || p.source() != 0)
+        {
+            for a in p.atoms() {
+                t.atom(a);
+            }
+        }
         t.vals(vm.consts.iter());
+        for site in vm.templates_ref() {
+            t.vals(site.cooked.iter().flatten());
+            t.vals(site.raw.iter());
+        }
     }
     let std = &vm.realm.std;
     for id in [
@@ -66,6 +79,8 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         std.headers,
         std.array_buffer,
         std.data_view,
+        std.bigint,
+        std.crypto,
     ]
     .into_iter()
     .chain(std.typed)
@@ -179,9 +194,20 @@ pub fn head(o: &Obj, visit: &mut impl FnMut(Ref)) {
     Tracer(visit).head(o);
 }
 
-/// The slots of `o` from `from` to `to`, of the [`bulk_len`] there are: its properties (key and value), then its
+/// The slots of `o` from `from` to `to`, of the [`bulk_len_of::<true>`] there are: its properties (key and value), then its
 /// elements or entries. These are what may be long, which the collector traces a range at a time.
 pub fn bulk(o: &Obj, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
+    bulk_of::<true>(o, from, to, visit)
+}
+
+/// [`bulk`], with `WeakMap` and `WeakSet` entries traced as a Map's unless `EPHEMERONS`: the collector's marking
+/// traces so in a run that has made no weak table, where it is the same thing, at what tracing cost before weak tables.
+pub fn bulk_of<const EPHEMERONS: bool>(
+    o: &Obj,
+    from: usize,
+    to: usize,
+    visit: &mut impl FnMut(Ref),
+) {
     let mut t = Tracer(visit);
     let props = &o.props.items;
     for p in range(props, from, to) {
@@ -195,23 +221,31 @@ pub fn bulk(o: &Obj, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
     match &o.kind {
         Kind::Array(items) | Kind::Arguments(items) => t.vals(range(items, from, to)),
         Kind::ListIter { items, .. } => t.vals(range(items, from, to)),
-        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => {
+        Kind::Map(m) | Kind::Set(m) => {
             for (k, v) in range(m.slots(), from, to).iter().flatten() {
                 t.val(k);
                 t.val(v);
             }
         }
+        Kind::WeakMap(m) | Kind::WeakSet(m) if !EPHEMERONS => {
+            for (k, v) in range(m.slots(), from, to).iter().flatten() {
+                t.val(k);
+                t.val(v);
+            }
+        }
+        // WeakMap and WeakSet entries are ephemerons, traced by the collector and heap meter.
         _ => {}
     }
 }
 
-/// How many slots [`bulk`] has for `o`.
-pub fn bulk_len(o: &Obj) -> usize {
+/// How many slots [`bulk_of`] has for `o`.
+pub fn bulk_len_of<const EPHEMERONS: bool>(o: &Obj) -> usize {
     o.props.items.len()
         + match &o.kind {
             Kind::Array(items) | Kind::Arguments(items) => items.len(),
             Kind::ListIter { items, .. } => items.len(),
-            Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => m.slots().len(),
+            Kind::Map(m) | Kind::Set(m) => m.slots().len(),
+            Kind::WeakMap(m) | Kind::WeakSet(m) if !EPHEMERONS => m.slots().len(),
             _ => 0,
         }
 }

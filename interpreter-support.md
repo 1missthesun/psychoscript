@@ -754,12 +754,21 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       can also be awaited or chained. An `idempotent` async call is interrupted by a suspend and called again, with
       the same key, on resume; otherwise a suspend fails while a call is running. `Host.durableFn` keeps its work
       running across a suspend through `start`, `wait`, and `cancel`.
-- [x] `Host.observe(fn, { before, after })` (Promise and Effect APIs) hooks a `Host.Fn`: `before` runs before each
-      attempt and its failure stops the call, and `after` runs once when the value, Promise, Effect or `HostWork` the
-      function gave has ended (`success`, `failure`, `interrupted`), but not while a suspend detaches the call.
-      Observing keeps the function's kind and options; a sync function with sync hooks stays synchronous in the
-      Promise API. The Promise API's observed call has no `context`; the Effect API's has the run's context. A
-      durable function or namespace is not observed yet.
+- [x] `Host.observe(value, { before, after })` (Promise and Effect APIs) hooks a `Host.Fn`, `Host.DurableFn`,
+      `Host.Namespace` or plain JS function: `before` runs before each attempt and its failure stops the call, and
+      `after` runs once when the value, Promise, Effect or `HostWork` the function gave has ended (`success`,
+      `failure`, `interrupted`), but not while a suspend detaches the call. A durable function's `before` runs once,
+      before `start`, and never on a resume; `after` runs when `wait` ends, or when `cancel` ends a real abort that
+      `wait` did not report, and a `start` stopped by a suspend reports nothing; a phase stopped before its `before`
+      finished reports nothing either. Within a run, a durable call's
+      `before` and `after` get the same call object; a run resumed in a fresh runtime has no `start`, so its
+      `after` gets a new object with the same `key` and `args`. A namespace observes what `resolve(path)` gives (a
+      `HostFailure` passes through), and function members of properties are observed with their key appended to
+      `path`; the hook's call also has the
+      arguments and the call's `key`. A plain JS function is lowered as a plain host global (sync, taking functions,
+      its own name and length) before it is observed. Observing keeps the kind and options; a sync function with sync
+      hooks stays synchronous in the Promise API. The Promise API's observed call has no `context`; the Effect API's
+      has the run's context.
 - [x] Every value crossing in either direction is converted, never shared: plain objects and arrays are copied,
       `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`, `Map`, `Set`, and `Uint8Array` become fresh copies with
       their contents converted (a program `ArrayBuffer`, `Uint8Array` or `DataView` reaches a host function as a `Uint8Array` copy

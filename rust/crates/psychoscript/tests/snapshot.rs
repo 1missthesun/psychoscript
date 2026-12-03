@@ -500,6 +500,30 @@ fn a_suspended_run_keeps_its_typed_arrays_and_the_buffers_their_views_share() {
 }
 
 #[test]
+fn a_suspended_run_keeps_the_crypto_group_it_loaded() {
+    // `require` loads the group during the run: its `crypto` tags only what inherits from it after the resume too.
+    let code = format!(
+        r#"const c = require('crypto')
+        await step(1)
+        {BUSY}
+        return [Object.prototype.toString.call({{}}), Object.prototype.toString.call(c), c.randomUUID().length]"#
+    );
+    let gate = Gate::default();
+    let state = suspend_mid_loop(&stepping(&gate), &gate, &code);
+    let o = done(
+        fresh()
+            .resume_bytes(&psychoscript::to_bytes(&state))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(
+        o.result.unwrap(),
+        json!(["[object Object]", "[object Crypto]", 36])
+    );
+}
+
+#[test]
 fn a_resumed_run_keeps_its_heap_limit() {
     // Mid-loop, with 1000 small objects kept: under the limit. After the resume, a run that keeps growing goes over it.
     let code = format!(

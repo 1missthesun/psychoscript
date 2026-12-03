@@ -159,6 +159,7 @@ pub fn proto() -> FuncProto {
         is_generator: false,
         is_arrow: false,
         is_program: false,
+        is_module_entry: false,
         class: 0,
         home: false,
         needs_extra: false,
@@ -166,6 +167,7 @@ pub fn proto() -> FuncProto {
         callees: Vec::new(),
         sites: Vec::new(),
         text: None,
+        source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
     }
 }
 
