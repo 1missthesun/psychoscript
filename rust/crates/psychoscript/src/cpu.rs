@@ -17,16 +17,17 @@ use std::time::Duration;
 use crate::thread_clock::ThreadClock;
 use crate::time::Instant;
 
-/// `Limits::slice_ms`: the stretch in progress.
+/// `Limits::slice_ms`: the stretch in progress, or `wall: None` while the run waits on the host.
 ///
-/// On the wall clock, `wall` is where it began, moved on by the host calls since, so its elapsed time is the
-/// stretch's own. Under `Clock::ThreadCpu`, `wall` is where it began until `from` is read, once the stretch has run
-/// `SLICE_SLACK` of the slice: the run's CPU time without host calls and with them (`CpuMeter::read`). The stretch is
-/// measured from there, against the slice and, with host calls, `WAIT_BACKSTOP` times it; `wall` is then the
-/// earliest it could be over either, as a thread uses no more CPU time than passes, and the clock isn't read before.
+/// On the wall clock, `wall` is `Some(at)` where the stretch began, moved on by the host calls since, so its elapsed
+/// time is the stretch's own. Under `Clock::ThreadCpu`, `wall` is `Some(at)` where it began until `from` is read, once
+/// the stretch has run `SLICE_SLACK` of the slice: the run's CPU time without host calls and with them
+/// (`CpuMeter::read`). The stretch is measured from there, against the slice and, with host calls, `WAIT_BACKSTOP`
+/// times it; `wall` is then `Some(at)` for the earliest it could be over either, as a thread uses no more CPU time
+/// than passes, and the clock isn't read before. While waiting on the host (`wall: None`), no stretch is in progress.
 pub(crate) struct Slice {
     pub(crate) from: Option<(Duration, Duration)>,
-    pub(crate) wall: Instant,
+    pub(crate) wall: Option<Instant>,
 }
 
 /// What a run spent besides its active time, saved with its state so that a resume goes on from it rather than from
@@ -151,22 +152,16 @@ impl CpuMeter {
         mark.wall = Instant::now();
     }
 
-    /// The CPU time the run used, without host calls.
-    pub(crate) fn used(&mut self) -> Duration {
-        self.fold();
-        self.used
-    }
-
     /// The CPU time the run used, without host calls and with them.
     pub(crate) fn read(&mut self) -> (Duration, Duration) {
         self.fold();
         (self.used, self.total)
     }
 
-    /// The CPU time the run used with host calls, and the wall-clock time it spent waiting on them.
-    pub(crate) fn spent(&mut self) -> (Duration, Duration) {
+    /// The CPU time the run used without host calls, with them, and the wall-clock time it spent waiting on them.
+    pub(crate) fn totals(&mut self) -> (Duration, Duration, Duration) {
         self.fold();
-        (self.total, self.waited)
+        (self.used, self.total, self.waited)
     }
 
     /// Wall-clock time spent in a wait on the calling thread, which used no CPU time meanwhile.

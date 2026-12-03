@@ -514,7 +514,7 @@ fn cross(c: &crate::cross::Cross) -> J {
 /// What a capture needs to know beyond the VM.
 pub struct Capture<'c> {
     pub code: &'c str,
-    pub active_ms: u64,
+    pub active: std::time::Duration,
     pub carried: crate::cpu::Carried,
 }
 
@@ -589,7 +589,10 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
             "timeoutMs": limits.timeout_ms,
             "maxOutputBytes": limits.max_output_bytes,
         },
-        "budget": { "activeMs": c.active_ms },
+        "budget": {
+            "activeMs": c.active.as_millis() as u64,
+            "activeUs": c.active.as_micros() as u64,
+        },
         "base": base.json(),
         "state": state_hash(&state),
     });
@@ -2524,7 +2527,7 @@ pub struct Restored {
     /// The shape of the host globals it was saved with (`hosts_id`).
     pub hosts: String,
     pub limits: Limits,
-    pub active_ms: u64,
+    pub active: std::time::Duration,
     pub carried: crate::cpu::Carried,
 }
 
@@ -2588,7 +2591,13 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             // Not saved: it bounds the source a run starts from, and a state brings its own.
             max_source_bytes: None,
         },
-        active_ms: field(budget, "activeMs")?.as_u64().unwrap_or(0),
+        active: {
+            let active_ms = field(budget, "activeMs")?.as_u64().unwrap_or(0);
+            match budget.get("activeUs").and_then(J::as_u64) {
+                Some(us) => std::time::Duration::from_micros(us),
+                None => std::time::Duration::from_millis(active_ms).max(us("stretchUs")),
+            }
+        },
         carried: crate::cpu::Carried {
             stretch: us("stretchUs"),
             stretch_total: us("stretchTotalUs"),
@@ -3015,9 +3024,14 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
 
 /// The calls a resumed run restarts, in the order they were in flight, so their futures start on the run's executor.
 pub fn restart_calls(vm: &mut Vm) {
+    if vm.host.restarts.is_empty() {
+        return;
+    }
+    let span = vm.host_span();
     for r in std::mem::take(&mut vm.host.restarts) {
         host::restart(vm, r);
     }
+    vm.end_host_span(span);
 }
 
 #[cfg(test)]

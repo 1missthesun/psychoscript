@@ -383,7 +383,7 @@ impl Program {
         }
         let capture = snapshot::Capture {
             code: &r.code,
-            active_ms: 0,
+            active: Duration::ZERO,
             carried: Default::default(),
         };
         snapshot::capture(&r.vm, &capture).map_err(|refusal| refused(&r.vm, refusal))
@@ -510,7 +510,10 @@ impl Program {
                         run::call_main(&mut r.vm);
                     }
                 }
-                for (p, s) in r.vm.host.tasks.poll_ready() {
+                let span = r.vm.host_span();
+                let ready = r.vm.host.tasks.poll_ready();
+                r.vm.end_host_span(span);
+                for (p, s) in ready {
                     r.vm.host.settled(p);
                     if let crate::host::Settlement::Interrupted = s {
                         crate::host::interrupt(&mut r.vm);
@@ -695,14 +698,13 @@ impl Program {
             r.skip -= 1;
             return None;
         }
-        let used = r.vm.time_used();
-        let active_ms = used.max(r.active_before).as_millis() as u64;
-        let carried = r.vm.carried();
+        let (used, carried) = r.vm.budget_used();
+        let active = used.max(r.active_before);
         let captured = snapshot::capture(
             &r.vm,
             &snapshot::Capture {
                 code: &r.code,
-                active_ms,
+                active,
                 carried,
             },
         );
@@ -859,7 +861,7 @@ impl Program {
         };
         let c = snapshot::Capture {
             code: &r.code,
-            active_ms: 0,
+            active: Duration::ZERO,
             carried: Default::default(),
         };
         snapshot::capture(&r.vm, &c).unwrap_or_else(|_| panic!("the state can't be saved"))
@@ -868,11 +870,11 @@ impl Program {
 
 fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::SnapshotError> {
     let restored = snapshot::header(state)?;
-    let (active_ms, carried) = (restored.active_ms, restored.carried);
+    let (active, carried) = (restored.active, restored.carried);
     let mut started = run::start_for_resume(rt, restored)?;
     snapshot::restore(&mut started.running.vm, state, &started.bytecode)?;
     let mut r = started.running;
-    r.active_before = Duration::from_millis(active_ms);
+    r.active_before = active;
     r.carried = carried;
     // The program's body already started: what runs next comes from the saved frames and jobs.
     r.mark_resumed();

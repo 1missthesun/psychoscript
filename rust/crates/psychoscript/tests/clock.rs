@@ -516,6 +516,192 @@ fn a_resumed_run_keeps_its_cpu_time_with_host_calls() {
     assert!(timed_out(&o), "{:?}", o.result);
 }
 
+/// A future that stays pending for `duration` and wakes its task from another thread.
+fn after(duration: Duration) -> impl Future<Output = ()> + Send + 'static {
+    struct Timer {
+        state: Arc<std::sync::Mutex<(bool, Option<Waker>)>>,
+    }
+    impl Future for Timer {
+        type Output = ();
+        fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0 {
+                Poll::Ready(())
+            } else {
+                g.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+    let state = Arc::new(std::sync::Mutex::new((false, None::<Waker>)));
+    let wakeup = state.clone();
+    thread::spawn(move || {
+        thread::sleep(duration);
+        let waker = {
+            let mut g = wakeup.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 = true;
+            g.1.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    });
+    Timer { state }
+}
+
+#[test]
+fn wall_slice_excludes_async_host_waits() {
+    let _quiet = quiet();
+    let rt = Runtime::make()
+        .limits(sliced(50, Clock::Wall))
+        .globals(|_| {
+            [
+                (
+                    "slow",
+                    HostFunction::new_async(|_, _| async {
+                        after(Duration::from_millis(120)).await;
+                        Ok(HostValue::Number(42.0))
+                    }),
+                ),
+                (
+                    "slow_poll",
+                    HostFunction::new_async(|_, _| async {
+                        thread::sleep(Duration::from_millis(120));
+                        Ok(HostValue::Number(7.0))
+                    }),
+                ),
+            ]
+        });
+    for code in ["return await slow()", "return await slow_poll()"] {
+        let expected = if code.contains("slow_poll") { 7 } else { 42 };
+        let o = rt.program(code, &ProgramOptions::new()).run().unwrap();
+        assert_eq!(o.result.unwrap(), json!(expected), "run: {code}");
+        let o = drive(rt.program(code, &ProgramOptions::new()).run_async()).unwrap();
+        assert_eq!(o.result.unwrap(), json!(expected), "run_async: {code}");
+    }
+}
+
+#[test]
+fn wall_slice_excludes_async_host_waits_across_suspend_and_resume() {
+    let _quiet = quiet();
+    // 30 ms async wait -> suspend -> bytes -> resume -> 30 ms async wait, under a 50 ms wall slice.
+    let attempt = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let rt = Runtime::make()
+        .limits(sliced(50, Clock::Wall))
+        .globals(move |_| {
+            let attempt = attempt.clone();
+            [(
+                "slow",
+                HostValue::from(
+                    HostFunction::new_async(move |_, _| {
+                        let n = attempt.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            let ms = if n == 0 { 100 } else { 30 };
+                            after(Duration::from_millis(ms)).await;
+                            Ok(HostValue::Number(1.0))
+                        }
+                    })
+                    .idempotent(),
+                ),
+            )]
+        });
+    let program = rt.program("return await slow()", &ProgramOptions::new());
+    let suspender = program.suspender();
+    let outcome = thread::scope(|s| {
+        let running = s.spawn(move || program.run_resumable().unwrap());
+        thread::sleep(Duration::from_millis(30));
+        let _ = suspender.suspend(None);
+        running.join().unwrap()
+    });
+    let RunOutcome::Suspended(suspended) = outcome else {
+        panic!("expected Suspended, got {outcome:?}");
+    };
+    assert_eq!(suspended.state.0["header"]["budget"]["stretchUs"], json!(0));
+    let bytes = psychoscript::to_bytes(&suspended.state);
+    let resumed = rt.resume_bytes(&bytes).unwrap();
+    let _keep = resumed.suspender();
+    let resumed = resumed.run().unwrap();
+    assert_eq!(resumed.result.unwrap(), json!(1));
+
+    // 80 ms async wait (> 50 ms wall slice) -> suspend() must suspend cleanly instead of SliceExceeded.
+    let wait_rt = waiting(sliced(50, Clock::Wall));
+    let program = wait_rt.program("return await wait()", &ProgramOptions::new());
+    let suspender = program.suspender();
+    let outcome = thread::scope(|s| {
+        let running = s.spawn(move || program.run_resumable().unwrap());
+        thread::sleep(Duration::from_millis(80));
+        let reply = suspender.suspend(None).unwrap();
+        let joined = running.join().unwrap();
+        assert!(matches!(reply, RunOutcome::Suspended(_)), "{reply:?}");
+        joined
+    });
+    let RunOutcome::Suspended(suspended) = outcome else {
+        panic!("expected Suspended after 80ms wait, got {outcome:?}");
+    };
+    assert_eq!(suspended.state.0["header"]["budget"]["stretchUs"], json!(0));
+}
+
+#[test]
+fn thread_cpu_slice_accumulates_across_sub_ms_resumes() {
+    let _quiet = quiet();
+    let rt = Runtime::make().limits(sliced(50, Clock::ThreadCpu));
+    let mut program = rt.program("while (true) {}", &ProgramOptions::new());
+    let mut sub_ms_steps = 0u32;
+    let mut prev_active_us = 0u64;
+    let mut prev_stretch_us = 0u64;
+    let mut last_stretch_total_us = 0u64;
+    let mut done = None;
+    for resumes in 0..300u32 {
+        let suspender = program.suspender();
+        let outcome = thread::scope(|s| {
+            let running = s.spawn(move || program.run_resumable().unwrap());
+            let until = Instant::now() + Duration::from_micros(400);
+            while !running.is_finished() && Instant::now() < until {
+                std::hint::spin_loop();
+            }
+            while !running.is_finished() && suspender.suspend(None).is_err() {
+                std::hint::spin_loop();
+            }
+            running.join().unwrap()
+        });
+        match outcome {
+            RunOutcome::Done(o) => {
+                done = Some((o, resumes));
+                break;
+            }
+            RunOutcome::Suspended(s) => {
+                let budget = &s.state.0["header"]["budget"];
+                let active_ms = budget["activeMs"].as_u64().unwrap();
+                let active_us = budget["activeUs"].as_u64().unwrap();
+                let stretch_us = budget["stretchUs"].as_u64().unwrap();
+                last_stretch_total_us = budget["stretchTotalUs"].as_u64().unwrap();
+                assert_eq!(active_ms, active_us / 1000);
+                assert!(
+                    active_us >= stretch_us,
+                    "activeUs ({active_us}) < stretchUs ({stretch_us}) at resume {resumes}"
+                );
+                if stretch_us > prev_stretch_us && active_us.saturating_sub(prev_active_us) < 1000 {
+                    sub_ms_steps += 1;
+                }
+                prev_active_us = active_us;
+                prev_stretch_us = stretch_us;
+                let bytes = psychoscript::to_bytes(&s.state);
+                program = rt.resume_bytes(&bytes).unwrap();
+            }
+        }
+    }
+    let (o, resumes) = done.expect("loop ran 300 resumes without hitting SliceExceeded");
+    assert!(sliced_out(&o), "{:?} after {resumes} resumes", o.result);
+    assert!(
+        sub_ms_steps >= 10,
+        "expected sub-1ms resumes advancing stretchUs (got {sub_ms_steps} in {resumes} resumes)"
+    );
+    assert!(
+        last_stretch_total_us < 100_000,
+        "stretchTotalUs grew too far before SliceExceeded: {last_stretch_total_us}us ({resumes} resumes)"
+    );
+}
+
 /// The thread's CPU, and pinning to it, on Linux.
 #[cfg(target_os = "linux")]
 mod pin {

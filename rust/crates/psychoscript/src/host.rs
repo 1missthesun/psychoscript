@@ -362,6 +362,15 @@ pub(crate) enum Queued {
 /// Starts the calls made since the last handover, in the order they were made: the reference hands its queued calls
 /// to the driver at every stop.
 pub fn launch(vm: &mut Vm) {
+    if vm.host.queued.is_empty() {
+        return;
+    }
+    let span = vm.host_span();
+    launch_inner(vm);
+    vm.end_host_span(span);
+}
+
+fn launch_inner(vm: &mut Vm) {
     for queued in std::mem::take(&mut vm.host.queued) {
         match queued {
             Queued::Call(p, f, r, holds) => spawn_call(vm, p, &f, *r, holds),
@@ -1025,7 +1034,7 @@ fn call_host(
         // The run waits for the work: the reference's driver takes over, starting the calls queued so far.
         Returned::Block(work) => {
             vm.host.next_epoch();
-            launch(vm);
+            launch_inner(vm);
             Returned::Now(block(vm, work))
         }
         returned => returned,

@@ -1894,7 +1894,7 @@ mod tests {
             &vm,
             &crate::snapshot::Capture {
                 code: CODE,
-                active_ms: 0,
+                active: std::time::Duration::ZERO,
                 carried: Default::default(),
             },
         );

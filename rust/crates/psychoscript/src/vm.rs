@@ -1220,14 +1220,6 @@ impl Vm {
         }
     }
 
-    /// The time the run used, of the clock its timeout counts.
-    pub(crate) fn time_used(&mut self) -> Duration {
-        match &mut self.cpu {
-            Some(c) => c.used(),
-            None => self.start.elapsed(),
-        }
-    }
-
     pub fn check_time(&mut self) -> Result<(), Value> {
         if self.fatal.is_some() {
             return Err(Value::Undef);
@@ -1266,21 +1258,24 @@ impl Vm {
         let (Some(s), cpu) = (self.slice.as_deref_mut(), self.cpu.as_deref_mut()) else {
             return false;
         };
+        let Some(wall) = s.wall else {
+            return false;
+        };
         let Some(c) = cpu else {
-            return s.wall.elapsed() >= limit;
+            return wall.elapsed() >= limit;
         };
         let backstop = limit * crate::cpu::WAIT_BACKSTOP;
         match s.from {
             None => {
-                if s.wall.elapsed() >= limit / crate::cpu::SLICE_SLACK {
+                if wall.elapsed() >= limit / crate::cpu::SLICE_SLACK {
                     s.from = Some(c.read());
-                    s.wall = Instant::now() + limit;
+                    s.wall = Some(Instant::now() + limit);
                 }
                 false
             }
             Some((used0, total0)) => {
                 let now = Instant::now();
-                if now < s.wall {
+                if now < wall {
                     return false;
                 }
                 let (used, total) = c.read();
@@ -1288,7 +1283,7 @@ impl Vm {
                 if used >= limit || total >= backstop {
                     return true;
                 }
-                s.wall = now + (limit - used).min(backstop - total);
+                s.wall = Some(now + (limit - used).min(backstop - total));
                 false
             }
         }
@@ -1301,10 +1296,20 @@ impl Vm {
         if self.limits.slice_ms.is_none() {
             return;
         }
-        let wall = Instant::now();
+        let wall = Some(Instant::now());
         match self.slice.as_deref_mut() {
             Some(s) => (s.from, s.wall) = (None, wall),
             None => self.slice = Some(Box::new(crate::cpu::Slice { from: None, wall })),
+        }
+    }
+
+    /// With `Limits::slice_ms`, the stretch in progress ends as the run stops to wait on the host.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn slice_pause(&mut self) {
+        if let Some(s) = self.slice.as_deref_mut() {
+            s.from = None;
+            s.wall = None;
         }
     }
 
@@ -1313,13 +1318,29 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn slice_start(&mut self, carried: &crate::cpu::Carried) {
+        if self.limits.slice_ms.is_none() {
+            return;
+        }
+        // A resumed run with no frames or jobs left is waiting on the host: no stretch is in progress until an outcome
+        // arrives.
+        if self.resumed && self.frames.is_empty() && self.jobs.is_empty() {
+            self.slice = Some(Box::new(crate::cpu::Slice {
+                from: None,
+                wall: None,
+            }));
+            return;
+        }
         self.slice_restart();
         let resumed = self.resumed;
         let (Some(s), cpu) = (self.slice.as_deref_mut(), self.cpu.as_deref_mut()) else {
             return;
         };
         match cpu {
-            None => s.wall = s.wall.checked_sub(carried.stretch).unwrap_or(s.wall),
+            None => {
+                if let Some(wall) = s.wall {
+                    s.wall = Some(wall.checked_sub(carried.stretch).unwrap_or(wall));
+                }
+            }
             // Measured from the resume on, against where it was: a run resumed again before each stretch had run the
             // part of the slice that isn't would never be.
             Some(c) if resumed => {
@@ -1333,42 +1354,61 @@ impl Vm {
         }
     }
 
-    /// What the run spent besides its active time, for its saved state (see `cpu::Carried`).
-    pub(crate) fn carried(&mut self) -> crate::cpu::Carried {
+    /// The run's active time and what it spent besides, from one reading of its clock, for its saved state.
+    pub(crate) fn budget_used(&mut self) -> (Duration, crate::cpu::Carried) {
         let mut carried = crate::cpu::Carried::default();
-        if let Some(c) = self.cpu.as_deref_mut() {
-            (carried.total, carried.waited) = c.spent();
-        }
-        if let Some(s) = self.slice.as_deref() {
-            match (s.from, self.cpu.as_deref_mut()) {
-                (_, None) => carried.stretch = s.wall.elapsed(),
-                (Some((used0, total0)), Some(c)) => {
-                    let (used, total) = c.read();
+        let used = match self.cpu.as_deref_mut() {
+            Some(c) => {
+                let (used, total, waited) = c.totals();
+                carried.total = total;
+                carried.waited = waited;
+                if let Some(s) = self.slice.as_deref()
+                    && let Some((used0, total0)) = s.from
+                {
                     carried.stretch = used.saturating_sub(used0);
                     carried.stretch_total = total.saturating_sub(total0);
                 }
-                // Not measured yet: within the part of the slice every stretch runs before it is.
-                (None, Some(_)) => {}
+                used
             }
-        }
-        carried
+            None => {
+                if let Some(s) = self.slice.as_deref()
+                    && let Some(wall) = s.wall
+                {
+                    carried.stretch = wall.elapsed();
+                }
+                self.start.elapsed()
+            }
+        };
+        (used, carried)
     }
 
-    /// A synchronous host call starts, which neither the CPU time (`Clock::ThreadCpu`) nor a stretch under
-    /// `Limits::slice_ms` counts: when it started on the wall clock, as each leaves out its wall-clock duration.
+    /// Host work starts, which neither the CPU time (`Clock::ThreadCpu`) nor a stretch under `Limits::slice_ms` counts:
+    /// when it started on the wall clock, as each leaves out its wall-clock duration.
+    #[inline]
     pub(crate) fn host_span(&mut self) -> Option<Instant> {
         (self.cpu.is_some() || self.slice.is_some()).then(Instant::now)
     }
 
-    /// The host call that began at `span` ends.
+    /// The host work that began at `span` ends.
+    #[inline]
     pub(crate) fn end_host_span(&mut self, span: Option<Instant>) {
         let Some(at) = span else {
             return;
         };
+        self.record_host_span(at);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_host_span(&mut self, at: Instant) {
         let wall = at.elapsed();
         match (self.cpu.as_deref_mut(), self.slice.as_deref_mut()) {
             (Some(c), _) => c.host(wall),
-            (None, Some(s)) => s.wall += wall,
+            (None, Some(s)) => {
+                if let Some(w) = &mut s.wall {
+                    *w += wall;
+                }
+            }
             (None, None) => {}
         }
     }
@@ -5005,6 +5045,9 @@ impl Vm {
                 continue;
             }
             if self.host.waiting() {
+                if self.slice.is_some() {
+                    self.slice_pause();
+                }
                 return Ok(());
             }
             let e = self.make_error(
