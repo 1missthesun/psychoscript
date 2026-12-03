@@ -8,7 +8,6 @@ import {
   Interrupted,
   type Settled,
 } from "../src/runtime/contract.js"
-import { observerEntries } from "../src/runtime/driver.js"
 
 // A hook that records its event, so the order of a call's life is visible.
 const record = (events: Array<string>, event: string) => {
@@ -19,6 +18,17 @@ const result = (value: unknown) =>
   value !== null && typeof value === "object" && "status" in value
     ? (value as { readonly status: string; readonly value?: unknown })
     : undefined
+
+// Forces full collections over a few turns until `gone` holds (Bun's collector scans the stack conservatively, so a
+// stale slot or a timer the run left can keep an object a few more rounds). Returns whether it held.
+const collect = async (gone: () => boolean) => {
+  for (let i = 0; i < 50; i++) {
+    await Bun.sleep(5)
+    Bun.gc(true)
+    if (gone()) return true
+  }
+  return gone()
+}
 
 describe("Host.observe for Fn (Promise API)", () => {
   test("with no hooks it is the function itself", () => {
@@ -1187,8 +1197,6 @@ describe("Host.observe for DurableFn (Promise API)", () => {
     await expect(aborted).rejects.toMatchObject({ name: "AbortError" })
     expect(events).toEqual(["before", "wait", "after interrupted", "cancel"])
     expect(events.filter((event) => event === "after interrupted")).toHaveLength(1)
-    // Wait reported, cancel stayed quiet, and the call's entries are gone once cancel ran.
-    expect(observerEntries.last?.()).toBe(0)
   })
 
   test("a suspend during wait fires no after and no cancel", async () => {
@@ -1255,8 +1263,10 @@ describe("Host.observe for DurableFn (Promise API)", () => {
     expect(events).toEqual(["before", "after success job 3", "before", "after failure hand nope"])
   })
 
-  test("many finished durable calls leave no per-call driver entries", async () => {
-    const sizes: Array<number> = []
+  test("the driver drops each finished durable call's observed state while the run goes on", async () => {
+    const refs: Array<WeakRef<Host.ObservedCall>> = []
+    const parked = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<number>()
     const job = Host.durableFn({
       start: () => "d",
       wait: () => 1,
@@ -1264,28 +1274,47 @@ describe("Host.observe for DurableFn (Promise API)", () => {
     })
     const runtime = Runtime.make({
       globals: () => ({
-        job: Host.observe(job, { after: () => {} }),
+        job: Host.observe(job, {
+          before: (call) => void refs.push(new WeakRef(call)),
+          after: () => {},
+        }),
         plain: job,
-        probe: Host.fn(() => {
-          sizes.push(observerEntries.last?.() ?? -1)
+        gate: Host.fn(() => {
+          parked.resolve()
+          return release.promise
         }),
       }),
     })
-    expect(
-      await runtime.execute(
-        [
-          "let total = 0",
-          "for (let i = 0; i < 20; i++) { total += await job(); probe() }",
-          "for (let i = 0; i < 20; i++) { total += await plain(); probe() }",
-          "return total",
-        ].join("\n"),
-      ),
-    ).toMatchObject({ ok: true, value: 40 })
-    expect(sizes).toHaveLength(40)
-    expect(sizes.every((size) => size === 0)).toBe(true)
-    expect(observerEntries.last?.()).toBe(0)
+    const execution = runtime.execute(
+      [
+        "let total = 0",
+        "for (let i = 0; i < 20; i++) total += await job()",
+        "for (let i = 0; i < 20; i++) total += await plain()",
+        "return total + (await gate())",
+      ].join("\n"),
+    )
+    await parked.promise
+    expect(refs).toHaveLength(20)
+    // The run is still alive, waiting on gate: only the driver could still hold the finished calls.
+    await collect(() => refs.every((ref) => ref.deref() === undefined))
+    expect(refs.filter((ref) => ref.deref() !== undefined)).toHaveLength(0)
+    release.resolve(2)
+    expect(await execution).toMatchObject({ ok: true, value: 42 })
   })
 
+  test("a finished run is not retained after execute returns", async () => {
+    let ref: WeakRef<object> | undefined
+    await (async () => {
+      const marker = { buf: new Uint8Array(1024 * 1024) }
+      ref = new WeakRef(marker)
+      const runtime = Runtime.make({
+        globals: () => ({ ping: Host.fn(() => marker.buf.byteLength) }),
+      })
+      expect(await runtime.execute("return ping()")).toMatchObject({ ok: true, value: 1024 * 1024 })
+    })()
+    await collect(() => ref?.deref() === undefined)
+    expect(ref?.deref()).toBeUndefined()
+  })
   test("observing a durable function does not change the snapshot's host identity", async () => {
     const hold = Host.durableFn({
       start: () => "d",
