@@ -200,6 +200,10 @@ pub struct Heap {
     /// one, which copies them all (`own_base`). Most runs never do. Object `i` past them is at `i - base.len()` in
     /// the chunks. Empty in a heap made from scratch, as the image's is.
     base: Base,
+    base_len: usize,
+    /// Incremented whenever any built-in base object (`i < base_len`) is mutably accessed,
+    /// invalidating prototype/singleton method inline caches.
+    pub(crate) base_epoch: u32,
     len: usize,
     pub(crate) marking: bool,
     /// The run has made a `WeakMap` or `WeakSet`: marking looks for the tables it reaches and the keys values wait for,
@@ -272,6 +276,8 @@ impl Heap {
         Heap {
             chunks: vec![Vec::with_capacity(n.min(HEAP_CHUNK))],
             base: Base::Own(Vec::new()),
+            base_len: 0,
+            base_epoch: 1,
             len: 0,
             marking: false,
             weak: false,
@@ -285,6 +291,7 @@ impl Heap {
         // The image's heap is made from scratch, so all of it is in its first chunk.
         let objs = &self.chunks[0][..];
         heap.base = Base::Shared(objs);
+        heap.base_len = objs.len();
         heap.len = objs.len();
         heap
     }
@@ -320,6 +327,11 @@ impl Heap {
         self.len
     }
 
+    #[inline(always)]
+    pub(crate) fn base_len(&self) -> usize {
+        self.base_len
+    }
+
     /// The objects in id order.
     pub fn iter(&self) -> impl Iterator<Item = &Obj> {
         self.base.get().iter().chain(self.chunks.iter().flatten())
@@ -327,24 +339,21 @@ impl Heap {
 
     #[inline(always)]
     fn slot(&self, i: usize) -> &Obj {
-        let base = self.base.get();
-        match base.get(i) {
-            Some(o) => o,
-            None => {
-                let i = i - base.len();
-                &self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK]
-            }
+        if i >= self.base_len {
+            let j = i - self.base_len;
+            return &self.chunks[j >> HEAP_CHUNK_BITS][j & HEAP_CHUNK_MASK];
         }
+        &self.base.get()[i]
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn slot_mut(&mut self, i: usize) -> &mut Obj {
-        let base = self.base.get().len();
-        if i < base {
-            return &mut self.own_base()[i];
+        if i >= self.base_len {
+            let j = i - self.base_len;
+            return &mut self.chunks[j >> HEAP_CHUNK_BITS][j & HEAP_CHUNK_MASK];
         }
-        let i = i - base;
-        &mut self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK]
+        self.base_epoch = self.base_epoch.wrapping_add(1);
+        &mut self.own_base()[i]
     }
 
     #[inline(always)]
@@ -386,9 +395,8 @@ impl Heap {
     /// Marks `id` as referenced by a data container without triggering the GC write barrier or cloning `base`.
     #[inline(always)]
     pub(crate) fn mark_contained_id(&mut self, id: Id) {
-        let base_len = self.base.get().len();
-        if (id as usize) >= base_len {
-            let i = id as usize - base_len;
+        if (id as usize) >= self.base_len {
+            let i = id as usize - self.base_len;
             self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK].contained = true;
         }
     }
@@ -418,12 +426,11 @@ impl Heap {
 
     #[inline(always)]
     pub(crate) fn is_contained(&self, id: Id) -> bool {
-        let base_len = self.base.get().len();
-        if (id as usize) < base_len {
-            return true;
+        if (id as usize) >= self.base_len {
+            let i = id as usize - self.base_len;
+            return self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK].contained;
         }
-        let i = id as usize - base_len;
-        self.chunks[i >> HEAP_CHUNK_BITS][i & HEAP_CHUNK_MASK].contained
+        true
     }
 
     /// Number of backing chunks currently allocated by this heap (each chunk past the first is 256 KiB).
@@ -836,6 +843,7 @@ impl Strings {
         let mut map = std::mem::take(&mut self.map);
         map.remove(self.get(s as StrId));
         self.map = map;
+        self.bufs[s].atom = NO_ATOM;
         self.atom_str[a] = NO_ATOM;
         self.atom_index[a] = u32::MAX;
         self.gc.atom_free.push(a as Atom);
@@ -859,6 +867,7 @@ impl Strings {
                 (self.atom_str.len() - 1) as Atom
             }
         };
+        self.bufs[id as usize].atom = a;
         self.map.insert(s, a);
         self.shade_atom(a)
     }
@@ -1847,7 +1856,26 @@ impl Vm {
                         }
                         _ => {}
                     }
-                    *self.heap.slot_mut(at) = Obj::new(None, Kind::Ordinary);
+                    let old = std::mem::replace(
+                        self.heap.slot_mut(at),
+                        Obj::new(None, Kind::Ordinary),
+                    );
+                    if let crate::object::Items::Own(mut v) = old.props.items
+                        && v.capacity() > 0
+                        && v.capacity() <= 16
+                        && self.prop_pool.len() < 256
+                    {
+                        v.clear();
+                        self.prop_pool.push(v);
+                    }
+                    if let Kind::Array(mut v) = old.kind
+                        && v.capacity() > 0
+                        && v.capacity() <= 32
+                        && self.elem_pool.len() < 128
+                    {
+                        v.clear();
+                        self.elem_pool.push(v);
+                    }
                     self.gc.free.push(at as Id);
                     work += FREE_WORK;
                 }

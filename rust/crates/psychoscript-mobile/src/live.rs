@@ -164,8 +164,15 @@ pub struct LiveRun {
 }
 
 impl LiveRun {
+    /// Rust-only direct delivery from a `serde_json::Value`, avoiding an intermediate JSON stringify + re-parse.
+    pub fn deliver_json(&self, value: &serde_json::Value) -> Result<(), PsychoScriptError> {
+        let converted = json::from_serde_value(value).map_err(|()| PsychoScriptError::InvalidInput {
+            reason: "Message exceeds maximum JSON nesting depth".into(),
+        })?;
+        self.deliver_value(converted)
+    }
+
     /// [`LiveRun::deliver`] of a message made already (Android's frames without JSON, `frames.rs`).
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn deliver_value(&self, message: HostValue) -> Result<(), PsychoScriptError> {
         if matches!(*self.control.state(), State::Ended) {
             return Err(ended());
@@ -195,11 +202,11 @@ impl LiveRun {
         transport: Option<Arc<dyn FetchTransport>>,
         encoder: Option<Arc<ValueEncoder>>,
     ) -> Result<Arc<LiveRun>, PsychoScriptError> {
-        Input::parse(&input_json).map_err(|e| PsychoScriptError::InvalidInput {
+        let parsed = Input::parse(&input_json).map_err(|e| PsychoScriptError::InvalidInput {
             reason: format!("the input isn't JSON: {e}"),
         })?;
         let control = Control::new(handler, options, input_name, transport, encoder);
-        control.spawn(Start::Fresh(compiled, input_json.into()))?;
+        control.spawn(Start::Fresh(compiled, input_json.into(), Some(parsed)))?;
         Ok(Arc::new(LiveRun { control }))
     }
 }
@@ -365,7 +372,7 @@ fn wall_ms() -> f64 {
 }
 
 enum Start {
-    Fresh(Compiled, Arc<str>),
+    Fresh(Compiled, Arc<str>, Option<HostValue>),
     /// A state this run suspended.
     Resume(Snapshot),
     /// A state from bytes: its metadata says how long it has been paused.
@@ -647,16 +654,16 @@ impl Control {
 
     fn thread(
         self: Arc<Self>,
-        start: Start,
+        mut start: Start,
         ready: mpsc::Sender<Result<Suspender, PsychoScriptError>>,
     ) {
-        let input = match &start {
-            Start::Fresh(_, input) => Some(input.clone()),
-            Start::Resume(_) | Start::Restore(_) => None,
+        let (input, first_input) = match &mut start {
+            Start::Fresh(_, input, parsed) => (Some(input.clone()), parsed.take()),
+            Start::Resume(_) | Start::Restore(_) => (None, None),
         };
-        let runtime = self.runtime(input, matches!(start, Start::Restore(_)));
+        let runtime = self.runtime(input, first_input, matches!(start, Start::Restore(_)));
         let program = match &start {
-            Start::Fresh(compiled, _) => runtime.program(compiled, &ProgramOptions::new()),
+            Start::Fresh(compiled, _, _) => runtime.program(compiled, &ProgramOptions::new()),
             Start::Resume(state) | Start::Restore(state) => match runtime.resume(state) {
                 Ok(p) => p,
                 Err(e) => {
@@ -733,9 +740,15 @@ impl Control {
     }
 
     /// The runtime for one thread's run: the input function and `__host`.
-    fn runtime(self: &Arc<Self>, input: Option<Arc<str>>, restored: bool) -> Runtime {
+    fn runtime(
+        self: &Arc<Self>,
+        input: Option<Arc<str>>,
+        first_input: Option<HostValue>,
+        restored: bool,
+    ) -> Runtime {
         let control = self.clone();
         let name = self.input_name.clone();
+        let first_input = Arc::new(Mutex::new(first_input));
         let translate = Translate {
             functions: match self.encoded {
                 Some(_) => TranslateFunctions::Mark,
@@ -766,19 +779,22 @@ impl Control {
                 *lock(&control.run) = Some(run.clone());
                 let c = control.clone();
                 let label = name.clone();
+                let first_input = first_input.clone();
                 let input = HostFunction::new(move |args: Vec<HostValue>, _call| -> HostResult {
                     c.interrupted()?;
                     c.computing();
                     let _host = HostSection::enter(&c);
                     c.unmarked(&args, 0, &label)?;
-                    let input = Input::parse(&text).unwrap_or_default();
+                    let input = lock(&first_input)
+                        .take()
+                        .unwrap_or_else(|| Input::parse(&text).unwrap_or_default());
                     Ok(match c.encoder() {
                         Some(mut encoder) => encoder.input(input),
                         None => input,
                     })
                 });
                 let c = control.clone();
-                let post = HostFunction::new(move |args: Vec<HostValue>, call| -> HostResult {
+                let mut post = HostFunction::new(move |args: Vec<HostValue>, call| -> HostResult {
                     c.interrupted()?;
                     c.computing();
                     let _host = HostSection::enter(&c);
@@ -786,6 +802,22 @@ impl Control {
                     *lock(&c.post_at) = call.location();
                     c.post(args.first().unwrap_or(&HostValue::Undefined))
                 });
+                if control.encoded.is_none() {
+                    let c = control.clone();
+                    post = post.with_plain_json(
+                        move |encode: &mut dyn FnMut() -> Option<String>, call| -> Option<HostResult> {
+                            if let Err(e) = c.interrupted() {
+                                return Some(Err(e));
+                            }
+                            c.computing();
+                            let _host = HostSection::enter(&c);
+                            let text = encode()?;
+                            *lock(&c.post_at) = call.location();
+                            c.post_json_text(text);
+                            Some(Ok(HostValue::Undefined))
+                        },
+                    );
+                }
                 let c = control.clone();
                 let now = HostFunction::new(move |args: Vec<HostValue>, _call| -> HostResult {
                     c.interrupted()?;
@@ -1192,6 +1224,18 @@ impl Control {
         match args.iter().skip(from).position(marked) {
             Some(i) => Err(self.thrown.function(label, from + i + 1)),
             None => Ok(()),
+        }
+    }
+
+    /// Direct-JSON fast path for `__host.post` when no native encoder is installed.
+    fn post_json_text(&self, text: String) {
+        let first = {
+            let mut outbox = lock(&self.outbox);
+            outbox.json.push(text);
+            outbox.json.len() == 1
+        };
+        if first {
+            self.wake_all();
         }
     }
 

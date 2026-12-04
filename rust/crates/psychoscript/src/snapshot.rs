@@ -199,7 +199,6 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
     let mut enc = Enc {
         vm,
         natives,
-        protos: FxHashMap::default(),
     };
     for o in vm.heap.iter() {
         h.n(o.proto.map_or(u64::MAX, u64::from));
@@ -536,7 +535,6 @@ pub struct Capture<'c> {
 struct Enc<'v> {
     vm: &'v Vm,
     natives: &'v Natives,
-    protos: FxHashMap<usize, usize>,
 }
 
 /// Why a suspend was refused: the calls that block it, or a state that can't be saved.
@@ -569,12 +567,6 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     let mut enc = Enc {
         vm,
         natives: natives(),
-        protos: vm
-            .protos
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (Arc::as_ptr(p) as usize, i))
-            .collect(),
     };
     let state = enc.state(c).map_err(|e| Refusal::Other(e.message))?;
     let base = vm.snapshot_base;
@@ -830,7 +822,7 @@ impl Enc<'_> {
             Kind::Array(items) => json!(["a", vals(items)]),
             Kind::Arguments(items) => json!(["g", vals(items)]),
             Kind::Closure(c) => {
-                let proto = self.proto(&c.proto)?;
+                let proto = c.proto_id as usize;
                 json!([
                     "c",
                     proto,
@@ -967,15 +959,6 @@ impl Enc<'_> {
         })
     }
 
-    fn proto(&self, p: &Arc<crate::bytecode::FuncProto>) -> R<usize> {
-        self.protos
-            .get(&(Arc::as_ptr(p) as usize))
-            .copied()
-            .ok_or_else(|| {
-                SnapshotError::new("The run can't be suspended: a function is not this run's code.")
-            })
-    }
-
     fn gen_state(&self, g: &GenState) -> R<J> {
         Ok(match g {
             GenState::Done => json!(["done"]),
@@ -1030,13 +1013,13 @@ impl Enc<'_> {
         // A native frame's code is not the program's: its step function is in its mode.
         let proto = match f.kind {
             FrameKind::Native(..) => 0,
-            _ => self.proto(&f.func)?,
+            _ => f.proto_id as usize,
         };
         Ok(json!([
             proto,
             f.pc,
             f.base,
-            f.upvals.to_vec(),
+            self.vm.frame_upvals(f).to_vec(),
             f.hbase,
             vals(&f.extra),
             f.argc,
@@ -1225,7 +1208,6 @@ fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
     let mut enc = Enc {
         vm: &fresh,
         natives: natives(),
-        protos: FxHashMap::default(),
     };
     fresh.heap.iter().map(|o| enc.obj(o)).collect()
 }
@@ -2097,12 +2079,12 @@ impl Dec<'_> {
         if !native && proto >= self.protos {
             return Err(invalid("a frame's function is not in the program."));
         }
-        let func = match native {
-            true => vm.native_proto.clone(),
-            false => vm.protos[proto].clone(),
+        let proto_id = match native {
+            true => crate::vm::NATIVE_PROTO,
+            false => proto as u32,
         };
         let pc = usize_(at(j, 1)?)?;
-        if pc >= func.code.len() {
+        if pc >= vm.proto_ref(proto_id).code.len() {
             return Err(invalid(format!("a frame's pc {pc} is out of range.")));
         }
         let kind = match at(kind, 0)?.as_str() {
@@ -2136,17 +2118,22 @@ impl Dec<'_> {
             }
             _ => return Err(invalid("a frame's mode is unknown.")),
         };
+        let upvals_vec: Vec<u32> = at(j, 3)?
+            .as_array()
+            .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
+            .iter()
+            .map(u32_)
+            .collect::<R<Vec<u32>>>()?;
+        let upvals = if upvals_vec.is_empty() {
+            crate::vm::FrameUpvals::Empty
+        } else {
+            crate::vm::FrameUpvals::Owned(upvals_vec.into_boxed_slice())
+        };
         Ok(Box::new(Frame {
-            func,
+            proto_id,
             pc,
             base: usize_(at(j, 2)?)?,
-            upvals: at(j, 3)?
-                .as_array()
-                .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
-                .iter()
-                .map(u32_)
-                .collect::<R<Vec<u32>>>()?
-                .into(),
+            upvals,
             hbase: u32_(at(j, 4)?)?,
             extra: self.vals(at(j, 5)?)?.into(),
             argc: u32_(at(j, 6)?)?,
@@ -2331,13 +2318,13 @@ impl Dec<'_> {
                     .iter()
                     .map(u32_)
                     .collect::<R<_>>()?;
-                let p = vm.protos[proto].clone();
+                let p = &vm.protos[proto];
                 if upvals.len() != p.captures.len() {
                     return Err(invalid("a closure's cells do not match its captures."));
                 }
                 Kind::Closure(Box::new(Closure {
-                    proto: p,
-                    upvals: upvals.into(),
+                    proto_id: proto as u32,
+                    upvals: Upvals::from_vec(upvals),
                     this: self.val(f(3)?)?,
                     home: self.val(f(4)?)?,
                     fields: self.val(f(5)?)?,

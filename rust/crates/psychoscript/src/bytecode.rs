@@ -533,28 +533,8 @@ pub(crate) fn rebase_op(
     true
 }
 
-/// One inline-cache word per instruction: where a member instruction last found its key in the holder's
-/// properties. A hint only, checked on every use, so a stale or shared one is never wrong.
-#[derive(Debug, Default)]
-pub(crate) struct Ic(pub(crate) Box<[std::sync::atomic::AtomicU32]>);
-
-impl Ic {
-    pub(crate) fn new(n: usize) -> Ic {
-        Ic((0..n)
-            .map(|_| std::sync::atomic::AtomicU32::new(0))
-            .collect())
-    }
-}
-
-impl Clone for Ic {
-    fn clone(&self) -> Ic {
-        Ic::new(self.0.len())
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct FuncProto {
-    pub(crate) ic: Ic,
     pub name: Atom,
     pub code: Vec<Op>,
     /// Source offset of each instruction, for diagnostics.

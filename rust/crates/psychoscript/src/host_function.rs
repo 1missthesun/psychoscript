@@ -967,6 +967,12 @@ pub struct HostFunction {
     /// Whether its name is its own, even when empty; otherwise an unnamed function is named by where it is.
     pub(crate) own_name: bool,
     pub(crate) properties: Properties,
+    /// Optional zero-copy fast path for a sync function that only consumes its first argument as JSON text.
+    /// Runs only for `Body::Sync` when `args.len() <= 1`; the callback invokes the supplied encoder inside
+    /// its own host-accounting scope and returns `None` when the encoder rejects an exotic value so `call_host`
+    /// falls back to the ordinary `Body::Sync` path with identical semantics.
+    pub(crate) plain_json:
+        Option<Arc<dyn Fn(&mut dyn FnMut() -> Option<String>, &Call) -> Option<HostResult> + Send + Sync>>,
 }
 
 /// A host function's own properties in the program (see [`HostFunction::properties`]).
@@ -1054,7 +1060,21 @@ impl HostFunction {
             snapshot: None,
             own_name: false,
             properties: Arc::new([]),
+            plain_json: None,
         }
+    }
+
+    /// Attaches a direct-JSON fast path for a synchronous host function that only needs its first argument
+    /// serialized as JSON text (bypassing intermediate `HostValue` allocation when the argument is plain).
+    /// Ignored for non-synchronous host functions.
+    pub fn with_plain_json(
+        mut self,
+        f: impl Fn(&mut dyn FnMut() -> Option<String>, &Call) -> Option<HostResult> + Send + Sync + 'static,
+    ) -> Self {
+        if matches!(self.body, Body::Sync(_)) {
+            self.plain_json = Some(Arc::new(f));
+        }
+        self
     }
 
     /// A function a resumed run lost: calling it throws `message`.

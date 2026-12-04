@@ -78,10 +78,76 @@ impl<'de> Visitor<'de> for Json {
     }
 }
 
+/// Maximum nesting accepted when converting a pre-parsed `serde_json::Value` directly, matching
+/// `serde_json`'s default JSON parser recursion limit (128).
+const MAX_SERDE_DEPTH: usize = 128;
+
+/// Converts a parsed `serde_json::Value` directly into a `HostValue` with no intermediate JSON string,
+/// bounding recursion depth so programmatically nested inputs cannot overflow the caller's stack.
+pub(crate) fn from_serde_value(v: &serde_json::Value) -> Result<HostValue, ()> {
+    from_serde_value_depth(v, 0)
+}
+
+fn from_serde_value_depth(v: &serde_json::Value, depth: usize) -> Result<HostValue, ()> {
+    if depth > MAX_SERDE_DEPTH {
+        return Err(());
+    }
+    Ok(match v {
+        serde_json::Value::Null => HostValue::Null,
+        serde_json::Value::Bool(b) => HostValue::Bool(*b),
+        serde_json::Value::Number(n) => HostValue::Number(n.as_f64().unwrap_or(f64::NAN)),
+        serde_json::Value::String(s) => HostValue::String(s.as_str().into()),
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(Some(from_serde_value_depth(item, depth + 1)?));
+            }
+            HostValue::Array(out)
+        }
+        serde_json::Value::Object(map) => {
+            let mut fields = Vec::with_capacity(map.len());
+            for (k, val) in map {
+                fields.push((k.as_str().into(), from_serde_value_depth(val, depth + 1)?));
+            }
+            HostValue::Object(fields)
+        }
+    })
+}
+
+/// Fast shallow capacity hint so `write` avoids repeated `String` reallocations.
+fn estimate_len(value: &HostValue, depth: u8) -> usize {
+    if depth >= 4 {
+        return 32;
+    }
+    match value {
+        HostValue::Null | HostValue::Bool(_) => 5,
+        HostValue::Number(_) => 10,
+        HostValue::String(s) => s.as_str().map_or(16, |t| t.len() + 2),
+        HostValue::Array(items) => {
+            let mut n = 2 + items.len();
+            for item in items.iter().take(128).flatten() {
+                n += estimate_len(item, depth + 1);
+            }
+            if items.len() > 128 {
+                n += (items.len() - 128) * 16;
+            }
+            n
+        }
+        HostValue::Object(fields) => {
+            let mut n = 2 + fields.len() * 4;
+            for (k, v) in fields.iter().take(64) {
+                n += k.as_str().map_or(8, |t| t.len() + 3) + estimate_len(v, depth + 1);
+            }
+            n
+        }
+        _ => 16,
+    }
+}
+
 /// A host value as `JSON.stringify` writes it: `undefined` and functions are left out of objects, `null` in arrays and
 /// at the top; non-finite numbers are `null`.
 pub(crate) fn write(value: &HostValue) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(estimate_len(value, 0).clamp(64, 1 << 20));
     write_into(value, &mut out);
     out
 }
@@ -91,7 +157,10 @@ fn write_into(value: &HostValue, out: &mut String) {
         HostValue::Null => out.push_str("null"),
         HostValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         HostValue::Number(n) => number(*n, out),
-        HostValue::String(s) => string(&s.to_string_lossy(), out),
+        HostValue::String(s) => match s.as_str() {
+            Some(t) => string(t, out),
+            None => string(&s.to_string_lossy(), out),
+        },
         HostValue::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -113,7 +182,10 @@ fn write_into(value: &HostValue, out: &mut String) {
                     out.push(',');
                 }
                 first = false;
-                string(&k.to_string_lossy(), out);
+                match k.as_str() {
+                    Some(t) => string(t, out),
+                    None => string(&k.to_string_lossy(), out),
+                }
                 out.push(':');
                 write_into(v, out);
             }
@@ -139,19 +211,109 @@ fn skipped(v: &HostValue) -> bool {
     )
 }
 
-fn number(n: f64, out: &mut String) {
-    use std::fmt::Write as _;
-    if !n.is_finite() {
-        out.push_str("null");
-    } else if n.fract() == 0.0 && n.abs() < 9.0e15 {
-        let _ = write!(out, "{}", n as i64);
-    } else {
-        out.push_str(
-            &serde_json::Number::from_f64(n).map_or_else(|| "null".to_owned(), |n| n.to_string()),
-        );
+struct StackBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl std::io::Write for StackBuf {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let avail = self.buf.len() - self.len;
+        let take = data.len().min(avail);
+        self.buf[self.len..self.len + take].copy_from_slice(&data[..take]);
+        self.len += take;
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
+#[inline]
+fn write_i64(n: i64, out: &mut String) {
+    let mut buf = [0u8; 20];
+    let mut at = buf.len();
+    let mut m = n.unsigned_abs();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (m % 10) as u8;
+        m /= 10;
+        if m == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        out.push('-');
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[at..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn number(n: f64, out: &mut String) {
+    if !n.is_finite() {
+        out.push_str("null");
+    } else if n.fract() == 0.0 && n.abs() < 9.0e15 {
+        write_i64(n as i64, out);
+    } else if let Some(num) = serde_json::Number::from_f64(n) {
+        let mut sb = StackBuf {
+            buf: [0u8; 32],
+            len: 0,
+        };
+        if serde_json::to_writer(&mut sb, &num).is_ok()
+            && let Ok(s) = std::str::from_utf8(&sb.buf[..sb.len])
+        {
+            out.push_str(s);
+        } else {
+            out.push_str(&num.to_string());
+        }
+    } else {
+        out.push_str("null");
+    }
+}
+
+#[inline]
 fn string(s: &str, out: &mut String) {
-    out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned()));
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            c => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(c >> 4) as usize],
+                    HEX[(c & 0xf) as usize],
+                ];
+                if let Ok(t) = std::str::from_utf8(&esc) {
+                    out.push_str(t);
+                }
+            }
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
 }

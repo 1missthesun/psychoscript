@@ -8,7 +8,7 @@ use crate::compiler::{self, CompileError};
 use crate::convert;
 use crate::host::{self, RunHost};
 use crate::nesting;
-use crate::object::{Closure, Kind, Obj};
+use crate::object::{Closure, Kind, Obj, Upvals};
 use crate::program::Running;
 use crate::runtime::{ProgramOptions, Run};
 use crate::strings::Strings;
@@ -247,7 +247,21 @@ fn compile_with_budget(
     let fits = |levels: usize| levels.saturating_mul(COMPILE_STACK_PER_LEVEL) <= inline_budget;
     let need = match fits(code.len()) {
         true => 0,
-        false => nesting::bound(code).saturating_mul(COMPILE_STACK_PER_LEVEL),
+        false => {
+            let levels = if !sync_module
+                && let Some((prefix_len, prefix_levels)) = compiler::cached_prefix_nesting(code)
+            {
+                let fast = prefix_levels.saturating_add(nesting::bound(&code[prefix_len..]));
+                if fits(fast) {
+                    fast
+                } else {
+                    nesting::bound(code)
+                }
+            } else {
+                nesting::bound(code)
+            };
+            levels.saturating_mul(COMPILE_STACK_PER_LEVEL)
+        }
     };
     if budget >= headroom && need <= inline_budget {
         return run_compile(code, atoms);
@@ -422,13 +436,12 @@ pub fn failed_suspended() -> Outcome {
 
 /// Runs the program's body to its first suspension.
 pub fn call_main(vm: &mut Vm) {
-    let proto = vm.protos[0].clone();
     let fp = vm.realm.function_proto;
     let main = Value::Obj(vm.alloc(Obj::new(
         Some(fp),
         Kind::Closure(Box::new(Closure {
-            proto,
-            upvals: Arc::from(Vec::new()),
+            proto_id: 0,
+            upvals: Upvals::EMPTY,
             this: Value::Undef,
             home: Value::Undef,
             fields: Value::Undef,

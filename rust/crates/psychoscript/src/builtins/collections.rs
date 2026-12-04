@@ -575,12 +575,17 @@ fn locate_call(vm: &mut Vm, e: &Value) {
             .iter()
             .rev()
             .find(|f| !matches!(f.kind, crate::vm::FrameKind::Native(..)))
+        && let Some(offset) = vm
+            .proto_ref(caller.proto_id)
+            .pos
+            .get(caller.pc.saturating_sub(1))
+            .copied()
+        && let source = vm.proto_ref(caller.proto_id).source()
         && let Kind::Error(Some(f)) = &mut vm.heap[id as usize].kind
         && f.offset.is_none()
-        && let Some(offset) = caller.func.pos.get(caller.pc.saturating_sub(1)).copied()
     {
         f.offset = Some(offset);
-        f.source = caller.func.source();
+        f.source = source;
     }
 }
 
