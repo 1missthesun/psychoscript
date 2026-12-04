@@ -535,8 +535,18 @@ fn has_flags(vm: &mut Vm, args: &[Value], flags: u8, primitive: bool) -> Res {
     }))
 }
 
+/// Freezes object `id` in place with exact `Object.freeze` semantics.
+#[inline]
+pub(crate) fn freeze_object(vm: &mut Vm, id: Id) {
+    vm.heap[id as usize].flags |= FROZEN | SEALED | NON_EXTENSIBLE;
+}
+
 fn object_freeze(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    set_flags(vm, args, FROZEN | SEALED | NON_EXTENSIBLE)
+    let v = arg(args, 0);
+    if let Value::Obj(id) = v {
+        freeze_object(vm, id);
+    }
+    Ok(v)
 }
 fn object_is_frozen(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     has_flags(vm, args, FROZEN, true)

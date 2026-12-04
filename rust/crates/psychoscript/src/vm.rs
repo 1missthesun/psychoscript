@@ -696,42 +696,63 @@ impl Vm {
         // Step 1: Install any missing lazy built-ins and host globals using borrowed `&str` names
         // BEFORE populating any local unrooted atom cache, while preserving pre-existing
         // `self.global_map` entries (e.g. custom `console`, `Map`, `require`).
-        let saved_globals: Vec<(Atom, Value)> =
-            self.global_map.iter().map(|(&k, &v)| (k, v)).collect();
-        let saved_keys: rustc_hash::FxHashSet<Atom> =
-            saved_globals.iter().map(|&(k, _)| k).collect();
-        let referenced_globals: rustc_hash::FxHashSet<Atom> =
-            self.global_names.iter().copied().collect();
+        let ctor_bits = crate::builtins::LAZY_COLLECTIONS
+            | crate::builtins::LAZY_SYMBOLS
+            | crate::builtins::LAZY_FROM_ASYNC;
+        let need_lazy = (program.names_constructor
+            && self.realm.std.loaded & ctor_bits != ctor_bits)
+            || program
+                .globals
+                .iter()
+                .any(|&a| crate::builtins::has_unloaded_global(self, module_atoms.text(a)));
+        let has_host_globals = !self.host.globals.is_empty();
 
-        for &a in &program.globals {
-            crate::builtins::ensure_global(self, module_atoms.text(a));
-        }
-        if program.names_constructor {
-            crate::builtins::ensure(self, crate::builtins::LAZY_COLLECTIONS);
-            crate::builtins::ensure(self, crate::builtins::LAZY_SYMBOLS);
-            crate::builtins::ensure(self, crate::builtins::LAZY_FROM_ASYNC);
-        }
-        for &(k, v) in &saved_globals {
-            self.gc_shade_atom(k);
-            if self.heap.marking {
-                self.gc_shade_value(v);
+        if need_lazy {
+            let saved_globals: Vec<(Atom, Value)> =
+                self.global_map.iter().map(|(&k, &v)| (k, v)).collect();
+            let saved_keys: rustc_hash::FxHashSet<Atom> =
+                saved_globals.iter().map(|&(k, _)| k).collect();
+
+            for &a in &program.globals {
+                crate::builtins::ensure_global(self, module_atoms.text(a));
             }
-            self.global_map.insert(k, v);
-        }
-        for &a in &program.globals {
-            let name = module_atoms.text(a);
-            let existing = self.atoms.lookup(name);
-            let unmapped = existing.is_none_or(|k| !saved_keys.contains(&k));
-            let first_host_override = crate::host::has_host_global(self, name)
-                && existing.is_none_or(|k| {
-                    !referenced_globals.contains(&k)
-                        && !self
-                            .resolved_globals
-                            .as_deref()
-                            .is_some_and(|s| s.contains(&k))
-                });
-            if unmapped || first_host_override {
-                crate::host::define_host_global_by_name(self, name);
+            if program.names_constructor {
+                crate::builtins::ensure(self, crate::builtins::LAZY_COLLECTIONS);
+                crate::builtins::ensure(self, crate::builtins::LAZY_SYMBOLS);
+                crate::builtins::ensure(self, crate::builtins::LAZY_FROM_ASYNC);
+            }
+            for &(k, v) in &saved_globals {
+                self.gc_shade_atom(k);
+                if self.heap.marking {
+                    self.gc_shade_value(v);
+                }
+                self.global_map.insert(k, v);
+            }
+            for &a in &program.globals {
+                let name = module_atoms.text(a);
+                let existing = self.atoms.lookup(name);
+                let unmapped = existing.is_none_or(|k| !saved_keys.contains(&k));
+                let first_host_override = has_host_globals
+                    && crate::host::has_host_global(self, name)
+                    && existing.is_none_or(|k| !self.is_global_resolved(k));
+                if unmapped || first_host_override {
+                    crate::host::define_host_global_by_name(self, name);
+                }
+            }
+        } else {
+            // Fast path: every lazy built-in needed by this module is already loaded, so
+            // `self.global_map` needs no snapshot/restore and we avoid cloning `global_map` /
+            // `global_names`.
+            for &a in &program.globals {
+                let name = module_atoms.text(a);
+                let existing = self.atoms.lookup(name);
+                let unmapped = existing.is_none_or(|k| !self.global_map.contains_key(&k));
+                let first_host_override = has_host_globals
+                    && crate::host::has_host_global(self, name)
+                    && existing.is_none_or(|k| !self.is_global_resolved(k));
+                if unmapped || first_host_override {
+                    crate::host::define_host_global_by_name(self, name);
+                }
             }
         }
         if self.fatal.is_some() {
@@ -1671,7 +1692,10 @@ impl Vm {
     /// Under `Clock::ThreadCpu`, the run's clock, idle until its first stretch.
     pub(crate) fn start_cpu_meter(&mut self) {
         if self.limits.clock == crate::Clock::ThreadCpu {
-            self.cpu = Some(Box::new(crate::cpu::CpuMeter::new()));
+            match self.cpu.as_deref_mut() {
+                Some(c) => c.reset(),
+                None => self.cpu = Some(Box::new(crate::cpu::CpuMeter::new())),
+            }
         }
     }
 
@@ -1753,7 +1777,7 @@ impl Vm {
         }
         let wall = Some(Instant::now());
         match self.slice.as_deref_mut() {
-            Some(s) => (s.from, s.wall) = (None, wall),
+            Some(s) => s.reset(wall),
             None => self.slice = Some(Box::new(crate::cpu::Slice { from: None, wall })),
         }
     }
@@ -1779,10 +1803,15 @@ impl Vm {
         // A resumed run with no frames or jobs left is waiting on the host: no stretch is in progress until an outcome
         // arrives.
         if self.resumed && self.frames.is_empty() && self.jobs.is_empty() {
-            self.slice = Some(Box::new(crate::cpu::Slice {
-                from: None,
-                wall: None,
-            }));
+            match self.slice.as_deref_mut() {
+                Some(s) => s.reset(None),
+                None => {
+                    self.slice = Some(Box::new(crate::cpu::Slice {
+                        from: None,
+                        wall: None,
+                    }));
+                }
+            }
             return;
         }
         self.slice_restart();

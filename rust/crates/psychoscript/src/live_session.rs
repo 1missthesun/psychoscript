@@ -480,8 +480,9 @@ impl LiveSession {
         if let Some(c) = &mut vm.cpu {
             c.enter();
         }
-        vm.slice = None;
-        vm.slice_restart();
+        if vm.limits.slice_ms.is_some() {
+            vm.slice_restart();
+        }
         vm.stack_base = &probe as *const u8 as usize;
         vm.stack_budget = crate::run::RUN_STACK_BUDGET;
         vm.start_handover_fuel();

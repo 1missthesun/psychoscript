@@ -550,6 +550,30 @@ impl Vm {
         let Value::Obj(start) = value else {
             return Ok(());
         };
+        if *start == container {
+            let msg = format!("{label} contains a circular value.");
+            let p = self.realm.type_error_proto;
+            return Err(self.failure(p, &msg, crate::DiagnosticKind::InvalidDataValue));
+        }
+        let o = &self.heap[*start as usize];
+        let has_nested_obj = match &o.kind {
+            Kind::Array(items) | Kind::Arguments(items) => {
+                items.iter().any(|v| v.as_obj().is_some())
+                    || o.props
+                        .items
+                        .iter()
+                        .any(|p| p.flags & ACCESSOR == 0 && p.value().as_obj().is_some())
+            }
+            Kind::Ordinary | Kind::Error(_) => o
+                .props
+                .items
+                .iter()
+                .any(|p| p.flags & ACCESSOR == 0 && p.value().as_obj().is_some()),
+            _ => false,
+        };
+        if !has_nested_obj {
+            return Ok(());
+        }
         let mut pending = vec![*start];
         let mut seen = rustc_hash::FxHashSet::default();
         while let Some(id) = pending.pop() {

@@ -1454,3 +1454,79 @@ return v;",
     );
     assert_eq!(err_out, json!([99, true, true, 55, true]));
 }
+
+#[test]
+fn direct_host_ctx_primitives_array_push_with_str_freeze_and_call() {
+    let rt = Runtime::make().globals(|_| {
+        [(
+            "exercise",
+            HostFunction::direct(|ctx, args| {
+                let arr = args.get(0);
+                let label = args.get(1);
+                let cb = args.get(2);
+
+                let text = ctx
+                    .with_str(label, |s| format!("{s}:ok"))
+                    .ok_or_else(|| ctx.type_error("expected string"))?;
+                let text_val = ctx.string(&text);
+                let pushed = ctx.array_push(arr, text_val)?;
+                if !pushed {
+                    return Err(ctx.type_error("expected array"));
+                }
+
+                // Invoke callback with 0, 1, 8, and 12 args.
+                let r0 = ctx.call(cb, psychoscript::Val::undefined(), &[])?;
+                let r1 = ctx.call(
+                    cb,
+                    psychoscript::Val::undefined(),
+                    &[psychoscript::Val::num(1.0)],
+                )?;
+                let args8: Vec<_> = (1..=8).map(|i| psychoscript::Val::num(i as f64)).collect();
+                let r8 = ctx.call(cb, psychoscript::Val::undefined(), &args8)?;
+                let args12: Vec<_> = (1..=12).map(|i| psychoscript::Val::num(i as f64)).collect();
+                let r12 = ctx.call(cb, psychoscript::Val::undefined(), &args12)?;
+
+                let out = ctx.object();
+                ctx.set(out, "r0", r0)?;
+                ctx.set(out, "r1", r1)?;
+                ctx.set(out, "r8", r8)?;
+                ctx.set(out, "r12", r12)?;
+                ctx.freeze(out);
+                Ok(out)
+            }),
+        )]
+    });
+
+    let out = value(
+        &rt,
+        r#"
+        "use strict";
+        const a = ["first"];
+        const sum = (...xs) => xs.reduce((p, c) => p + c, 0);
+        const res = exercise(a, "héllo", sum);
+        let frozenThrew = false;
+        try { res.r0 = 999; } catch (e) { frozenThrew = e instanceof TypeError; }
+        return {
+            a,
+            r0: res.r0,
+            r1: res.r1,
+            r8: res.r8,
+            r12: res.r12,
+            isFrozen: Object.isFrozen(res),
+            frozenThrew,
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        json!({
+            "a": ["first", "héllo:ok"],
+            "r0": 0,
+            "r1": 1,
+            "r8": 36,
+            "r12": 78,
+            "isFrozen": true,
+            "frozenThrew": true,
+        })
+    );
+}

@@ -1280,3 +1280,481 @@ fn local_and_direct_calls_across_arities_and_interleaved_sessions() {
     drop(s1);
     assert_eq!(reentrant_seen.get(), 42);
 }
+
+#[test]
+fn host_ctx_array_push_fast_and_fallback_and_gc_stress() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // 1. Dense writable array fast path + non-array returns Ok(false).
+    session
+        .enter(|ctx| {
+            let arr = ctx.array(&[]);
+            assert!(ctx.array_push(arr, Val::num(10.0)).unwrap());
+            let s = ctx.string("hello");
+            assert!(ctx.array_push(arr, s).unwrap());
+            let obj = ctx.object();
+            ctx.set(obj, "k", Val::num(42.0)).unwrap();
+            assert!(ctx.array_push(arr, obj).unwrap());
+
+            assert_eq!(ctx.get(arr, "length").unwrap().as_f64(), Some(3.0));
+            assert_eq!(ctx.get_index(arr, 0).unwrap().as_f64(), Some(10.0));
+            let item1 = ctx.get_index(arr, 1).unwrap();
+            assert_eq!(
+                ctx.with_str(item1, |s| s.to_owned()),
+                Some("hello".to_owned())
+            );
+            let item2 = ctx.get_index(arr, 2).unwrap();
+            assert_eq!(ctx.get(item2, "k").unwrap().as_f64(), Some(42.0));
+
+            // Non-arrays return Ok(false).
+            assert!(!ctx.array_push(Val::undefined(), Val::num(1.0)).unwrap());
+            assert!(!ctx.array_push(Val::num(1.0), Val::num(1.0)).unwrap());
+            assert!(!ctx.array_push(s, Val::num(1.0)).unwrap());
+            assert!(!ctx.array_push(obj, Val::num(1.0)).unwrap());
+
+            // Circular reference rejected.
+            assert!(ctx.array_push(arr, arr).is_err());
+            let wrapper = ctx.object();
+            ctx.set(wrapper, "inner", arr).unwrap();
+            assert!(ctx.array_push(arr, wrapper).is_err());
+            assert_eq!(ctx.get(arr, "length").unwrap().as_f64(), Some(3.0));
+        })
+        .unwrap();
+
+    // 2. Frozen / sealed / non-extensible / sparse fallback.
+    session
+        .enter(|ctx| {
+            let frozen = ctx
+                .eval_module("return Object.freeze([1, 2]);", "f.js")
+                .unwrap();
+            let sealed = ctx
+                .eval_module("return Object.seal([1, 2]);", "s.js")
+                .unwrap();
+            let non_ext = ctx
+                .eval_module("return Object.preventExtensions([1, 2]);", "ne.js")
+                .unwrap();
+            let sparse = ctx
+                .eval_module("const a = []; a[20000000] = 9; return a;", "sp.js")
+                .unwrap();
+
+            for locked in [frozen, sealed, non_ext] {
+                let err = ctx.array_push(locked, Val::num(3.0)).unwrap_err();
+                let msg = ctx.format_val(err);
+                assert!(msg.contains("TypeError"), "expected TypeError, got {msg}");
+                assert_eq!(ctx.get(locked, "length").unwrap().as_f64(), Some(2.0));
+            }
+
+            // Sparse array falls back cleanly and pushes at index 20000001.
+            assert!(ctx.array_push(sparse, Val::num(77.0)).unwrap());
+            assert_eq!(
+                ctx.get(sparse, "length").unwrap().as_f64(),
+                Some(20_000_002.0)
+            );
+            assert_eq!(
+                ctx.get_index(sparse, 20_000_001).unwrap().as_f64(),
+                Some(77.0)
+            );
+        })
+        .unwrap();
+
+    // 3. GC stress: push objects and strings across incremental GC cycles.
+    let arr_root = session
+        .enter(|ctx| {
+            let arr = ctx.array(&[]);
+            ctx.root(arr).unwrap()
+        })
+        .unwrap();
+    for round in 0..20 {
+        session
+            .enter(|ctx| {
+                let arr = ctx.get_root(arr_root).unwrap();
+                for j in 0..100 {
+                    let idx = round * 100 + j;
+                    let item = ctx.object();
+                    let label = ctx.string(&format!("item-{idx}"));
+                    ctx.set(item, "id", Val::num(idx as f64)).unwrap();
+                    ctx.set(item, "label", label).unwrap();
+                    assert!(ctx.array_push(arr, item).unwrap());
+                }
+            })
+            .unwrap();
+        session.gc_step();
+    }
+    session.collect_garbage();
+    session
+        .enter(|ctx| {
+            let arr = ctx.get_root(arr_root).unwrap();
+            assert_eq!(ctx.get(arr, "length").unwrap().as_f64(), Some(2000.0));
+            for check in [0u32, 999, 1999] {
+                let item = ctx.get_index(arr, check).unwrap();
+                assert_eq!(ctx.get(item, "id").unwrap().as_f64(), Some(check as f64));
+                let label = ctx.get(item, "label").unwrap();
+                assert_eq!(
+                    ctx.with_str(label, |s| s.to_owned()),
+                    Some(format!("item-{check}"))
+                );
+            }
+        })
+        .unwrap();
+}
+
+#[test]
+fn host_ctx_with_str_variants() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            // ASCII
+            let ascii = ctx.string("hello-world");
+            assert_eq!(ctx.with_str(ascii, |s| s.len()), Some(11));
+            assert_eq!(
+                ctx.with_str(ascii, |s| s.to_owned()),
+                Some("hello-world".to_owned())
+            );
+
+            // Multi-byte UTF-8
+            let utf8 = ctx.string("héllo 🌍 日本語");
+            assert_eq!(
+                ctx.with_str(utf8, |s| s.to_owned()),
+                Some("héllo 🌍 日本語".to_owned())
+            );
+
+            // Builder / concatenated string
+            let built = ctx
+                .eval_module(r#"return "a".repeat(80) + "b".repeat(80);"#, "b.js")
+                .unwrap();
+            let expected = format!("{}{}", "a".repeat(80), "b".repeat(80));
+            assert_eq!(ctx.with_str(built, |s| s.to_owned()), Some(expected));
+
+            // Lone surrogate converts lossily to U+FFFD (matching HostCtx::text)
+            let lone = ctx
+                .eval_module(r#"return "x" + "\uD800" + "y";"#, "lone.js")
+                .unwrap();
+            assert_eq!(
+                ctx.with_str(lone, |s| s.to_owned()),
+                Some("x\u{FFFD}y".to_owned())
+            );
+
+            // Non-character U+10FFFF (carrier MARK) round-trips intact
+            let mark = ctx.string("a\u{10FFFF}b");
+            assert_eq!(
+                ctx.with_str(mark, |s| s.to_owned()),
+                Some("a\u{10FFFF}b".to_owned())
+            );
+
+            // Non-strings return None
+            let obj = ctx.object();
+            assert_eq!(ctx.with_str(Val::undefined(), |s| s.len()), None);
+            assert_eq!(ctx.with_str(Val::null(), |s| s.len()), None);
+            assert_eq!(ctx.with_str(Val::num(42.0), |s| s.len()), None);
+            assert_eq!(ctx.with_str(Val::bool(true), |s| s.len()), None);
+            assert_eq!(ctx.with_str(obj, |s| s.len()), None);
+        })
+        .unwrap();
+}
+
+#[test]
+fn host_ctx_freeze_parity_with_js_object_freeze() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            // Primitives return false
+            assert!(!ctx.freeze(Val::undefined()));
+            assert!(!ctx.freeze(Val::null()));
+            assert!(!ctx.freeze(Val::bool(true)));
+            assert!(!ctx.freeze(Val::num(7.0)));
+            let s = ctx.string("hi");
+            assert!(!ctx.freeze(s));
+
+            // Plain object
+            let obj = ctx.object();
+            ctx.set(obj, "x", Val::num(1.0)).unwrap();
+            assert!(!ctx.is_frozen(obj));
+            assert!(ctx.freeze(obj));
+            assert!(ctx.is_frozen(obj));
+
+            // Array
+            let arr = ctx.array(&[Val::num(1.0), Val::num(2.0)]);
+            assert!(ctx.freeze(arr));
+            assert!(ctx.is_frozen(arr));
+
+            ctx.set_global("frozenObj", obj).unwrap();
+            ctx.set_global("frozenArr", arr).unwrap();
+
+            let ok = ctx
+                .eval_module(
+                    r#"
+                    "use strict";
+                    if (!Object.isFrozen(frozenObj)) return "not frozen";
+                    if (!Object.isSealed(frozenObj)) return "not sealed";
+                    if (Object.isExtensible(frozenObj)) return "still extensible";
+                    const desc = Object.getOwnPropertyDescriptor(frozenObj, "x");
+                    if (desc.writable !== false || desc.configurable !== false) return "bad desc";
+                    let threwWrite = false;
+                    try { frozenObj.x = 2; } catch (e) { threwWrite = e instanceof TypeError; }
+                    let threwAdd = false;
+                    try { frozenObj.y = 3; } catch (e) { threwAdd = e instanceof TypeError; }
+                    let threwDel = false;
+                    try { delete frozenObj.x; } catch (e) { threwDel = e instanceof TypeError; }
+                    let threwPush = false;
+                    try { frozenArr.push(3); } catch (e) { threwPush = e instanceof TypeError; }
+                    if (!threwWrite || !threwAdd || !threwDel || !threwPush) return "did not throw";
+                    return frozenObj.x === 1 && frozenArr.length === 2 ? "ok" : "mutated";
+                    "#,
+                    "freeze_check.js",
+                )
+                .unwrap();
+            assert_eq!(ctx.with_str(ok, |s| s.to_owned()), Some("ok".to_owned()));
+        })
+        .unwrap();
+}
+
+#[test]
+fn host_ctx_call_arity_stack_and_heap_args() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            let sum_fn = ctx
+                .eval_module(
+                    r#"
+                    return function(...xs) {
+                        let s = typeof this === "number" ? this : 0;
+                        for (const x of xs) s += x;
+                        return s;
+                    };
+                    "#,
+                    "sum.js",
+                )
+                .unwrap();
+
+            // 0 args
+            assert_eq!(
+                ctx.call(sum_fn, Val::undefined(), &[]).unwrap().as_f64(),
+                Some(0.0)
+            );
+            // 1 arg + this
+            assert_eq!(
+                ctx.call(sum_fn, Val::num(100.0), &[Val::num(5.0)])
+                    .unwrap()
+                    .as_f64(),
+                Some(105.0)
+            );
+            // 8 args (max stack fast path)
+            let args8: Vec<Val<'_>> = (1..=8).map(|i| Val::num(i as f64)).collect();
+            assert_eq!(
+                ctx.call(sum_fn, Val::undefined(), &args8).unwrap().as_f64(),
+                Some(36.0)
+            );
+            // 12 args (heap fallback)
+            let args12: Vec<Val<'_>> = (1..=12).map(|i| Val::num(i as f64)).collect();
+            assert_eq!(
+                ctx.call(sum_fn, Val::num(10.0), &args12).unwrap().as_f64(),
+                Some(88.0)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn live_session_enter_repeated_10k_with_cpu_and_slice() {
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: Some(1000),
+        slice_ms: Some(200),
+        clock: Clock::ThreadCpu,
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let inc_root = session
+        .enter(|ctx| {
+            let f = ctx
+                .eval_module("let n = 0; return (d) => { n += d; return n; };", "inc.js")
+                .unwrap();
+            ctx.root(f).unwrap()
+        })
+        .unwrap();
+
+    let mut last = 0.0;
+    for _ in 0..10_000 {
+        last = session
+            .enter(|ctx| {
+                let f = ctx.get_root(inc_root).unwrap();
+                ctx.call(f, Val::undefined(), &[Val::num(1.0)])
+                    .unwrap()
+                    .as_f64()
+                    .unwrap()
+            })
+            .unwrap();
+    }
+    assert_eq!(last, 10_000.0);
+    assert!(!session.is_fatal());
+}
+
+#[test]
+fn load_module_fast_path_preserves_custom_and_host_globals() {
+    let rt = Runtime::make().globals(|_| {
+        [
+            ("hostVal", HostValue::Number(123.0)),
+            ("Map", HostValue::String("host-map".into())),
+        ]
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    let mod_custom = rt
+        .compile_module("return [typeof customGlobal, hostVal, Map];", "m1.js")
+        .unwrap();
+    let mod_lazy = rt
+        .compile_module(
+            "const r = new RegExp('a'); return [r.test('a'), customGlobal, hostVal, Map];",
+            "m2.js",
+        )
+        .unwrap();
+
+    session
+        .enter(|ctx| {
+            let custom = ctx.string("kept");
+            ctx.set_global("customGlobal", custom).unwrap();
+
+            // First eval loads LAZY_COLLECTIONS (for Map); subsequent evals hit the fast path.
+            let r1 = ctx.eval_compiled(&mod_custom).unwrap();
+            let v = ctx.get_index(r1, 0).unwrap();
+            assert_eq!(ctx.with_str(v, |s| s.to_owned()), Some("string".to_owned()));
+            assert_eq!(ctx.get_index(r1, 1).unwrap().as_f64(), Some(123.0));
+            let v = ctx.get_index(r1, 2).unwrap();
+            assert_eq!(
+                ctx.with_str(v, |s| s.to_owned()),
+                Some("host-map".to_owned())
+            );
+
+            // Second load of mod_custom takes the fast path (all lazy groups loaded)
+            let r1b = ctx.eval_compiled(&mod_custom).unwrap();
+            assert_eq!(ctx.get_index(r1b, 1).unwrap().as_f64(), Some(123.0));
+            let v = ctx.get_index(r1b, 2).unwrap();
+            assert_eq!(
+                ctx.with_str(v, |s| s.to_owned()),
+                Some("host-map".to_owned())
+            );
+
+            // Slow path (RegExp triggers LAZY_REGEXP) still preserves customGlobal and host Map
+            let r2 = ctx.eval_compiled(&mod_lazy).unwrap();
+            assert_eq!(ctx.get_index(r2, 0).unwrap().as_bool(), Some(true));
+            let v = ctx.get_index(r2, 1).unwrap();
+            assert_eq!(ctx.with_str(v, |s| s.to_owned()), Some("kept".to_owned()));
+            assert_eq!(ctx.get_index(r2, 2).unwrap().as_f64(), Some(123.0));
+            let v = ctx.get_index(r2, 3).unwrap();
+            assert_eq!(
+                ctx.with_str(v, |s| s.to_owned()),
+                Some("host-map".to_owned())
+            );
+
+            // Second load of mod_lazy takes the fast path
+            let r2b = ctx.eval_compiled(&mod_lazy).unwrap();
+            assert_eq!(ctx.get_index(r2b, 0).unwrap().as_bool(), Some(true));
+            let v = ctx.get_index(r2b, 1).unwrap();
+            assert_eq!(ctx.with_str(v, |s| s.to_owned()), Some("kept".to_owned()));
+        })
+        .unwrap();
+}
+
+#[test]
+fn host_ctx_freeze_rejects_typed_array_and_namespace_and_sparse_push_checks_fault() {
+    let rt = Runtime::make().globals(|_| {
+        [(
+            "ns",
+            HostValue::from(psychoscript::Namespace::new(
+                |_| Ok(vec!["ping".into()]),
+                |path| -> psychoscript::Resolved {
+                    if path.len() == 1 && path[0] == "ping" {
+                        HostFunction::new(|_, _| Ok(HostValue::from("pong"))).into()
+                    } else {
+                        psychoscript::Failure::missing("not found").into()
+                    }
+                },
+            )),
+        )]
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // 1. Non-empty typed array and namespace return false from ctx.freeze without mutating flags.
+    session
+        .enter(|ctx| {
+            let u8arr = ctx.new_bytes(&[1, 2, 3]);
+            assert!(!ctx.freeze(u8arr));
+            assert!(!ctx.is_frozen(u8arr));
+            ctx.set_global("u8arr", u8arr).unwrap();
+            let js_frozen = ctx
+                .eval_module("return Object.isFrozen(u8arr);", "check_u8.js")
+                .unwrap();
+            assert_eq!(js_frozen.as_bool(), Some(false));
+
+            // Empty typed array and ArrayBuffer remain freezable.
+            let empty_u8 = ctx.new_bytes(&[]);
+            assert!(ctx.freeze(empty_u8));
+            assert!(ctx.is_frozen(empty_u8));
+
+            let ns = ctx.get_global("ns").unwrap();
+            assert!(!ctx.freeze(ns));
+        })
+        .unwrap();
+
+    // 2. Sparse array_push hitting an inherited prototype setter returns Err and does not
+    // leak `vm.reads.fault` into subsequent native calls.
+    session
+        .enter(|ctx| {
+            let sparse = ctx
+                .eval_module(
+                    r#"
+                    Object.defineProperty(Object.prototype, "20000001", {
+                        configurable: true,
+                        set(_v) {},
+                    });
+                    const a = [];
+                    a[20000000] = 9;
+                    return a;
+                    "#,
+                    "sparse_setter.js",
+                )
+                .unwrap();
+
+            let err = ctx.array_push(sparse, Val::num(77.0)).unwrap_err();
+            let msg = ctx.format_val(err);
+            assert!(
+                msg.contains("TypeError") && msg.contains("20000001"),
+                "expected TypeError for inherited setter on sparse push, got {msg}"
+            );
+
+            // Verify reads.fault was cleared and subsequent native calls work cleanly.
+            let after = ctx
+                .eval_module(
+                    r#"
+                    delete Object.prototype["20000001"];
+                    const b = [1, 2];
+                    b.push(3);
+                    return b.length + Object.keys({ a: 1, b: 2 }).length;
+                    "#,
+                    "after_sparse_fault.js",
+                )
+                .unwrap();
+            assert_eq!(after.as_f64(), Some(5.0));
+        })
+        .unwrap();
+}
