@@ -2288,6 +2288,72 @@ impl Vm {
         self.push_closure_frame(id, fpos, argc, false)
     }
 
+    #[inline]
+    fn call_native_op(
+        &mut self,
+        f: NativeFn,
+        id: Id,
+        this: Value,
+        args: &[Value],
+    ) -> Result<bool, Value> {
+        self.host.meter.counted = true;
+        self.convert_ok = true;
+        self.reads.fault = None;
+        let r = f(self, this, args, id);
+        let r = self.checked_native(r);
+        self.convert_ok = false;
+        if self.convert_req.is_some() {
+            self.convert_native(id, this, args, true, false)?;
+            return Ok(true);
+        }
+        if self.entered {
+            // The frame says how its call ends when it finishes; nothing set before that counts.
+            self.entered = false;
+            self.host.meter.bytecode = false;
+            if let Some(f) = self.frames.last_mut() {
+                f.argc = 1;
+            }
+            return Ok(true);
+        }
+        self.push(r?);
+        self.native_spent();
+        Ok(false)
+    }
+
+    /// Outlined from `call_op` so the `[Value; 8]` stack buffer and native-call bookkeeping do not
+    /// grow `call_op`'s frame or spill registers on the `Kind::Closure` fast path.
+    #[inline(never)]
+    fn call_native_dispatch(
+        &mut self,
+        f: NativeFn,
+        id: Id,
+        fpos: usize,
+        argc: usize,
+    ) -> Result<bool, Value> {
+        if argc == 0 {
+            let this = self.stack[fpos + 1].get();
+            self.stack.truncate(fpos);
+            return self.call_native_op(f, id, this, &[]);
+        }
+        if argc <= 8 {
+            let mut buf = [Value::Undef; 8];
+            for (dst, slot) in buf[..argc].iter_mut().zip(&self.stack[fpos + 2..]) {
+                *dst = slot.get();
+            }
+            let this = self.stack[fpos + 1].get();
+            self.stack.truncate(fpos);
+            return self.call_native_op(f, id, this, &buf[..argc]);
+        }
+        let mut args = self.arg_pool.pop().unwrap_or_default();
+        args.extend(self.stack.drain(fpos + 2..).map(Slot::get));
+        let this = self.pop();
+        self.stack.pop();
+        let res = self.call_native_op(f, id, this, &args);
+        args.clear();
+        self.arg_pool.push(args);
+        res
+    }
+
     /// The `Call` instruction: returns whether a frame was pushed.
     #[inline(never)]
     pub(crate) fn call_op(&mut self, argc: usize) -> Result<bool, Value> {
@@ -2319,37 +2385,7 @@ impl Vm {
                     }
                     return Ok(true);
                 }
-                let mut args = self.arg_pool.pop().unwrap_or_default();
-                args.extend(self.stack.drain(fpos + 2..).map(Slot::get));
-                let this = self.pop();
-                self.stack.pop();
-                self.host.meter.counted = true;
-                self.convert_ok = true;
-                self.reads.fault = None;
-                let r = f(self, this, &args, id);
-                let r = self.checked_native(r);
-                self.convert_ok = false;
-                if self.convert_req.is_some() {
-                    let c = self.convert_native(id, this, &args, true, false);
-                    args.clear();
-                    self.arg_pool.push(args);
-                    c?;
-                    return Ok(true);
-                }
-                args.clear();
-                self.arg_pool.push(args);
-                if self.entered {
-                    // The frame says how its call ends when it finishes; nothing set before that counts.
-                    self.entered = false;
-                    self.host.meter.bytecode = false;
-                    if let Some(f) = self.frames.last_mut() {
-                        f.argc = 1;
-                    }
-                    return Ok(true);
-                }
-                self.push(r?);
-                self.native_spent();
-                Ok(false)
+                self.call_native_dispatch(f, id, fpos, argc)
             }
             Kind::Bound(b) => {
                 let (target, bthis, bargs) = (b.0, b.1, b.2.clone());

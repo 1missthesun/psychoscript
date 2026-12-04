@@ -988,7 +988,8 @@ fn call_host(
     if let Callee::Fn(f) = f
         && let Body::Direct(body) = &f.body
     {
-        return crate::session::call_direct(vm, body.clone(), this, args, &target.label);
+        let label = vm.host.shared.watched().then_some(target.label);
+        return crate::session::call_direct(vm, body.clone(), this, args, label);
     }
     let takes = matches!(f, Callee::Fn(f) if f.takes_functions);
     let raw = template_raw(vm, args);
@@ -2695,39 +2696,47 @@ pub(crate) fn host_native(vm: &mut Vm, this: Value, args: &[Value], callee: Id) 
         return Ok(Value::Undef);
     };
     let entry = &vm.host.functions[index as usize];
-    if let Callee::Local {
-        live_id,
-        slot,
-        generation,
-    } = entry.f
-    {
-        let label = vm.host.shared.watched().then(|| entry.label.clone());
-        return crate::live_session::call_local(vm, live_id, slot, generation, this, args, label);
-    }
-    if matches!(entry.f, Callee::Reclaimed) {
-        return Err(vm.type_error("Local host function has been reclaimed."));
-    }
-    if let Callee::Fn(f) = &entry.f
-        && let Body::Lost(message) = &f.body
-    {
-        let message = message.clone();
-        return Err(vm.type_error(&message));
-    }
-    if let Callee::Fn(f) = &entry.f
-        && let Body::Native(n) = &f.body
-    {
-        let n = n.clone();
-        return n(vm, args);
-    }
-    // A live response's state is read where the run is driven, with no host call.
-    if let Callee::Fn(f) = &entry.f
-        && let Body::Getter(g) = &f.body
-    {
-        let g = g.clone();
-        return Ok(match crate::offload::home(&vm.host.offload) {
-            Some(home) => home.run(move || g()).unwrap_or(Value::Undef),
-            None => g(),
-        });
+    match &entry.f {
+        Callee::Local {
+            live_id,
+            slot,
+            generation,
+        } => {
+            let (live_id, slot, generation) = (*live_id, *slot, *generation);
+            let label = vm.host.shared.watched().then(|| entry.label.clone());
+            return crate::live_session::call_local(
+                vm, live_id, slot, generation, this, args, label,
+            );
+        }
+        Callee::Reclaimed => {
+            return Err(vm.type_error("Local host function has been reclaimed."));
+        }
+        Callee::Fn(f) => match &f.body {
+            // A direct function is called in place: nothing about its call is recorded unless someone watches the run.
+            Body::Direct(body) => {
+                let body = body.clone();
+                let label = vm.host.shared.watched().then(|| entry.label.clone());
+                return crate::session::call_direct(vm, body, this, args, label);
+            }
+            Body::Lost(message) => {
+                let message = message.clone();
+                return Err(vm.type_error(&message));
+            }
+            Body::Native(n) => {
+                let n = n.clone();
+                return n(vm, args);
+            }
+            // A live response's state is read where the run is driven, with no host call.
+            Body::Getter(g) => {
+                let g = g.clone();
+                return Ok(match crate::offload::home(&vm.host.offload) {
+                    Some(home) => home.run(move || g()).unwrap_or(Value::Undef),
+                    None => g(),
+                });
+            }
+            Body::Sync(_) | Body::Async(_) => {}
+        },
+        Callee::Durable(_) => {}
     }
     let f = entry.f.clone();
     let target = Target {

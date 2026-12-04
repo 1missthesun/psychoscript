@@ -344,16 +344,21 @@ pub(crate) fn call_direct(
     f: Arc<DirectFn>,
     this: Value,
     args: &[Value],
-    label: &str,
+    label: Option<String>,
 ) -> crate::vm::Res {
     let call = vm.host.next_call();
-    vm.host.enter_sync(call, label.to_owned());
+    let watched = label.is_some();
+    if let Some(label) = label {
+        vm.host.enter_sync(call, label);
+    }
     let span = vm.host_span();
     let mut ctx = HostCtx { vm, span };
     let r = f(&mut ctx, Args { this, args });
     let HostCtx { vm, span } = ctx;
     vm.end_host_span(span);
-    vm.host.leave_sync();
+    if watched {
+        vm.host.leave_sync();
+    }
     r.map(|v| v.v).map_err(|e| e.v)
 }
 
