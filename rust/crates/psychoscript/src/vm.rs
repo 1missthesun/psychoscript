@@ -2381,12 +2381,113 @@ impl Vm {
         res
     }
 
+    /// Fast native dispatch for `Generator.prototype.next` and pure-numeric 1-arg/2-arg `Math.*`
+    /// directly on stack `Slot`s, falling back to `call_native_dispatch` otherwise. Outlined with the
+    /// same 4-arg register signature as `call_native_dispatch` so `call_op` stays small and tail-calls
+    /// both paths without spilling `argc`.
+    #[inline(never)]
+    fn call_fast_native(
+        &mut self,
+        fast: FastMath,
+        id: Id,
+        fpos: usize,
+        argc: usize,
+    ) -> Result<bool, Value> {
+        use crate::builtins::string::{imul, math_max2, math_min2, math_round};
+        if fast == FastMath::GeneratorNext {
+            if let Some(g) = self.suspended_generator(self.stack[fpos + 1]) {
+                let sent = if argc > 0 {
+                    self.stack[fpos + 2]
+                } else {
+                    Slot::UNDEF
+                };
+                self.stack.truncate(fpos);
+                self.spend(NATIVE_FUEL);
+                if self.enter_generator(g, Resume::Result, false) {
+                    self.stack.push(sent);
+                }
+                return Ok(true);
+            }
+        } else {
+            let res = if argc == 1 {
+                let a = self.stack[fpos + 2];
+                if a.is_num() {
+                    let x = a.f();
+                    match fast {
+                        FastMath::Floor => Some(x.floor()),
+                        FastMath::Ceil => Some(x.ceil()),
+                        FastMath::Trunc => Some(x.trunc()),
+                        FastMath::Round => Some(math_round(x)),
+                        FastMath::Abs => Some(x.abs()),
+                        FastMath::Sqrt => Some(x.sqrt()),
+                        FastMath::Sin => Some(x.sin()),
+                        FastMath::Cos => Some(x.cos()),
+                        FastMath::Log => Some(x.ln()),
+                        FastMath::Fround => Some(x as f32 as f64),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else if argc == 2 {
+                let a = self.stack[fpos + 2];
+                let b = self.stack[fpos + 3];
+                if a.is_num() && b.is_num() {
+                    let (x, y) = (a.f(), b.f());
+                    match fast {
+                        FastMath::Min => Some(math_min2(x, y)),
+                        FastMath::Max => Some(math_max2(x, y)),
+                        FastMath::Imul => Some(imul(x, y)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(res) = res {
+                self.stack[fpos] = Slot::num(res);
+                self.stack.truncate(fpos + 1);
+                self.spend(NATIVE_FUEL);
+                return Ok(false);
+            }
+        }
+        let Kind::Native { f, .. } = self.heap[id as usize].kind else {
+            unreachable!();
+        };
+        self.call_native_dispatch(f, id, fpos, argc)
+    }
+
+    /// Outlined from `call_op` so bound-function argument splicing and its loop do not cause LLVM
+    /// to hoist loop-invariant constants into `call_op`'s prologue.
+    #[cold]
+    #[inline(never)]
+    fn call_bound(&mut self, mut id: Id, fpos: usize, mut argc: usize) -> Result<bool, Value> {
+        loop {
+            let Kind::Bound(b) = &self.heap[id as usize].kind else {
+                return self.call_op(argc);
+            };
+            let (target, bthis, bargs) = (b.0, b.1, b.2.clone());
+            let n = bargs.len();
+            self.stack[fpos] = Slot::pack(target);
+            self.stack[fpos + 1] = Slot::pack(bthis);
+            let tail = self.stack.split_off(fpos + 2);
+            self.stack.extend(bargs.into_iter().map(Slot::pack));
+            self.stack.extend(tail);
+            argc += n;
+            let Some(next) = self.stack[fpos].obj() else {
+                return self.call_op(argc);
+            };
+            id = next;
+        }
+    }
+
     /// The `Call` instruction: returns whether a frame was pushed.
     #[inline(never)]
     pub(crate) fn call_op(&mut self, argc: usize) -> Result<bool, Value> {
         let fpos = self.stack.len() - argc - 2;
-        let callee = self.stack[fpos].get();
-        let Value::Obj(id) = callee else {
+        let Some(id) = self.stack[fpos].obj() else {
             self.stack.truncate(fpos);
             return Err(self.not_a_function());
         };
@@ -2395,35 +2496,14 @@ impl Vm {
                 self.push_closure_frame(id, fpos, argc, false)?;
                 Ok(true)
             }
-            Kind::Native { f, .. } => {
-                let f = *f;
-                if id == self.realm.generator_next
-                    && let Some(g) = self.suspended_generator(self.stack[fpos + 1])
-                {
-                    let sent = if argc > 0 {
-                        self.stack[fpos + 2]
-                    } else {
-                        Slot::UNDEF
-                    };
-                    self.stack.truncate(fpos);
-                    self.spend(NATIVE_FUEL);
-                    if self.enter_generator(g, Resume::Result, false) {
-                        self.stack.push(sent);
-                    }
-                    return Ok(true);
+            Kind::Native { f, fast, .. } => {
+                let (f, fast) = (*f, *fast);
+                if fast != FastMath::None {
+                    return self.call_fast_native(fast, id, fpos, argc);
                 }
                 self.call_native_dispatch(f, id, fpos, argc)
             }
-            Kind::Bound(b) => {
-                let (target, bthis, bargs) = (b.0, b.1, b.2.clone());
-                let n = bargs.len();
-                self.stack[fpos] = Slot::pack(target);
-                self.stack[fpos + 1] = Slot::pack(bthis);
-                let tail = self.stack.split_off(fpos + 2);
-                self.stack.extend(bargs.into_iter().map(Slot::pack));
-                self.stack.extend(tail);
-                self.call_op(argc + n)
-            }
+            Kind::Bound(_) => self.call_bound(id, fpos, argc),
             // The namespace itself is not a function.
             Kind::Namespace(ns) if ns.is_root() => {
                 self.stack.truncate(fpos);
@@ -4056,12 +4136,12 @@ impl Vm {
                 }};
             }
             macro_rules! num_op {
-                ($code:expr, $f:expr) => {{
-                    let f: fn(f64, f64) -> f64 = $f;
+                ($code:expr, $x:ident, $y:ident => $body:expr) => {{
                     let n = self.stack.len();
                     let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
                     if a.is_num() && b.is_num() {
-                        self.stack[n - 2] = Slot::num(f(a.f(), b.f()));
+                        let ($x, $y) = (a.f(), b.f());
+                        self.stack[n - 2] = Slot::num($body);
                         self.stack.pop();
                     } else {
                         let b = self.pop();
@@ -5081,11 +5161,11 @@ impl Vm {
                         };
                         self.push(r);
                     }
-                    Op::Sub => num_op!(code::SUB, |x, y| x - y),
-                    Op::Mul => num_op!(code::MUL, |x, y| x * y),
-                    Op::Div => num_op!(code::DIV, |x, y| x / y),
-                    Op::Mod => num_op!(code::MOD, js_rem),
-                    Op::Pow => num_op!(code::POW, js_pow),
+                    Op::Sub => num_op!(code::SUB, x, y => x - y),
+                    Op::Mul => num_op!(code::MUL, x, y => x * y),
+                    Op::Div => num_op!(code::DIV, x, y => x / y),
+                    Op::Mod => num_op!(code::MOD, x, y => js_rem(x, y)),
+                    Op::Pow => num_op!(code::POW, x, y => js_pow(x, y)),
                     Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
                         let n = self.stack.len();
                         let (a, b) = (self.stack[n - 2], self.stack[n - 1]);

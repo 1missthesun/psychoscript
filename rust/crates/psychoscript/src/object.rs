@@ -722,6 +722,29 @@ pub struct AsyncRequest {
     pub promise: Id,
 }
 
+/// Pure-numeric `Math.*` built-ins that `Op::Call` can evaluate directly on `Slot`s without leaving `run_frames`.
+/// Fits in the padding byte of `Kind::Native`, keeping `size_of::<Kind>() == 32`.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum FastMath {
+    #[default]
+    None = 0,
+    GeneratorNext,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    Abs,
+    Sqrt,
+    Sin,
+    Cos,
+    Log,
+    Fround,
+    Min,
+    Max,
+    Imul,
+}
+
 pub enum Kind {
     Ordinary,
     Array(Vec<Value>),
@@ -733,6 +756,7 @@ pub enum Kind {
         name: Atom,
         length: u8,
         ctor: bool,
+        fast: FastMath,
     },
     Bound(Box<(Value, Value, Vec<Value>)>),
     Error(Option<Box<Failure>>),
@@ -865,12 +889,14 @@ impl Obj {
                 name,
                 length,
                 ctor,
+                fast,
             } => Kind::Native {
                 f: *f,
                 data: *data,
                 name: *name,
                 length: *length,
                 ctor: *ctor,
+                fast: *fast,
             },
             Kind::Accessor(a) => Kind::Accessor(a.clone()),
             Kind::Namespace(n) => Kind::Namespace(*n),

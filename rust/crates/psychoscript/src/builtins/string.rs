@@ -118,48 +118,47 @@ pub fn setup(vm: &mut Vm) {
     ] {
         vm.constant(math, name, Value::Num(v));
     }
-    vm.methods(
-        math,
-        &[
-            ("random", 0, m_random),
-            ("max", 2, m_max),
-            ("min", 2, m_min),
-            ("hypot", 2, m_hypot),
-            ("abs", 1, m_abs),
-            ("acos", 1, m_acos),
-            ("acosh", 1, m_acosh),
-            ("asin", 1, m_asin),
-            ("asinh", 1, m_asinh),
-            ("atan", 1, m_atan),
-            ("atan2", 2, m_atan2),
-            ("atanh", 1, m_atanh),
-            ("floor", 1, m_floor),
-            ("ceil", 1, m_ceil),
-            ("round", 1, m_round),
-            ("trunc", 1, m_trunc),
-            ("sign", 1, m_sign),
-            ("sqrt", 1, m_sqrt),
-            ("cbrt", 1, m_cbrt),
-            ("pow", 2, m_pow),
-            ("cos", 1, m_cos),
-            ("cosh", 1, m_cosh),
-            ("sin", 1, m_sin),
-            ("sinh", 1, m_sinh),
-            ("tan", 1, m_tan),
-            ("tanh", 1, m_tanh),
-            ("log", 1, m_log),
-            ("log2", 1, m_log2),
-            ("log10", 1, m_log10),
-            ("log1p", 1, m_log1p),
-            ("exp", 1, m_exp),
-            ("expm1", 1, m_expm1),
-            ("f16round", 1, m_f16round),
-            ("fround", 1, m_fround),
-            ("clz32", 1, m_clz32),
-            ("imul", 2, m_imul),
-            ("sumPrecise", 1, m_sum_precise),
-        ],
-    );
+    for &(name, len, f) in &[
+        ("random", 0, m_random as crate::vm::NativeFn),
+        ("max", 2, m_max),
+        ("min", 2, m_min),
+        ("hypot", 2, m_hypot),
+        ("abs", 1, m_abs),
+        ("acos", 1, m_acos),
+        ("acosh", 1, m_acosh),
+        ("asin", 1, m_asin),
+        ("asinh", 1, m_asinh),
+        ("atan", 1, m_atan),
+        ("atan2", 2, m_atan2),
+        ("atanh", 1, m_atanh),
+        ("floor", 1, m_floor),
+        ("ceil", 1, m_ceil),
+        ("round", 1, m_round),
+        ("trunc", 1, m_trunc),
+        ("sign", 1, m_sign),
+        ("sqrt", 1, m_sqrt),
+        ("cbrt", 1, m_cbrt),
+        ("pow", 2, m_pow),
+        ("cos", 1, m_cos),
+        ("cosh", 1, m_cosh),
+        ("sin", 1, m_sin),
+        ("sinh", 1, m_sinh),
+        ("tan", 1, m_tan),
+        ("tanh", 1, m_tanh),
+        ("log", 1, m_log),
+        ("log2", 1, m_log2),
+        ("log10", 1, m_log10),
+        ("log1p", 1, m_log1p),
+        ("exp", 1, m_exp),
+        ("expm1", 1, m_expm1),
+        ("f16round", 1, m_f16round),
+        ("fround", 1, m_fround),
+        ("clz32", 1, m_clz32),
+        ("imul", 2, m_imul),
+        ("sumPrecise", 1, m_sum_precise),
+    ] {
+        vm.fast_method(math, name, len, f, fast_math_of(f));
+    }
     vm.global("Math", Value::Obj(math));
 }
 
@@ -1541,7 +1540,7 @@ fn n1(vm: &mut Vm, args: &[Value]) -> Result<f64, Value> {
 macro_rules! math1 {
     ($name:ident, $f:expr) => {
         fn $name(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-            let f: fn(f64) -> f64 = $f;
+            let f = $f;
             if let Some(Value::Obj(_)) = args.first() {
                 return math(vm, &args[..1], |xs| f(xs[0]));
             }
@@ -1592,22 +1591,90 @@ math1!(m_tanh, f64::tanh);
 math1!(m_asinh, f64::asinh);
 math1!(m_acosh, f64::acosh);
 math1!(m_atanh, f64::atanh);
-math1!(m_fround, |x| x as f32 as f64);
+math1!(m_fround, |x: f64| x as f32 as f64);
 math1!(m_f16round, super::numfmt::f16_round);
-math1!(m_clz32, |x| to_uint32(x).leading_zeros() as f64);
-math1!(m_sign, |x| if x.is_nan() || x == 0.0 {
+math1!(m_clz32, |x: f64| to_uint32(x).leading_zeros() as f64);
+math1!(m_sign, |x: f64| if x.is_nan() || x == 0.0 {
     x
 } else {
     x.signum()
 });
-math1!(m_round, |x| {
+/// ECMA-262 `Math.round(x)`: rounds ties toward `+Infinity`, preserving `-0.0` for `[-0.5, -0.0]`.
+#[inline(always)]
+pub(crate) fn math_round(x: f64) -> f64 {
     if !x.is_finite() || x == 0.0 {
         return x;
     }
     let r = x.floor();
     let v = if x - r >= 0.5 { r + 1.0 } else { r };
     if v == 0.0 && x < 0.0 { -0.0 } else { v }
-});
+}
+
+/// ECMA-262 2-argument `Math.min(x, y)`: propagates `NaN` and prefers `-0.0` over `+0.0`.
+#[inline(always)]
+pub(crate) fn math_min2(x: f64, y: f64) -> f64 {
+    if x < y {
+        x
+    } else if y < x {
+        y
+    } else if x == y {
+        if x.is_sign_negative() { x } else { y }
+    } else {
+        f64::NAN
+    }
+}
+
+/// ECMA-262 2-argument `Math.max(x, y)`: propagates `NaN` and prefers `+0.0` over `-0.0`.
+#[inline(always)]
+pub(crate) fn math_max2(x: f64, y: f64) -> f64 {
+    if x > y {
+        x
+    } else if y > x {
+        y
+    } else if x == y {
+        if x.is_sign_positive() { x } else { y }
+    } else {
+        f64::NAN
+    }
+}
+
+/// Maps a built-in `Math.*` function pointer to its inline fast-path tag (called at built-in setup and snapshot restore).
+pub(crate) fn fast_math_of(f: crate::vm::NativeFn) -> FastMath {
+    use crate::vm::NativeFn;
+    if std::ptr::fn_addr_eq(f, super::collections::gen_next as NativeFn) {
+        FastMath::GeneratorNext
+    } else if std::ptr::fn_addr_eq(f, m_floor as NativeFn) {
+        FastMath::Floor
+    } else if std::ptr::fn_addr_eq(f, m_ceil as NativeFn) {
+        FastMath::Ceil
+    } else if std::ptr::fn_addr_eq(f, m_trunc as NativeFn) {
+        FastMath::Trunc
+    } else if std::ptr::fn_addr_eq(f, m_round as NativeFn) {
+        FastMath::Round
+    } else if std::ptr::fn_addr_eq(f, m_abs as NativeFn) {
+        FastMath::Abs
+    } else if std::ptr::fn_addr_eq(f, m_sqrt as NativeFn) {
+        FastMath::Sqrt
+    } else if std::ptr::fn_addr_eq(f, m_sin as NativeFn) {
+        FastMath::Sin
+    } else if std::ptr::fn_addr_eq(f, m_cos as NativeFn) {
+        FastMath::Cos
+    } else if std::ptr::fn_addr_eq(f, m_log as NativeFn) {
+        FastMath::Log
+    } else if std::ptr::fn_addr_eq(f, m_fround as NativeFn) {
+        FastMath::Fround
+    } else if std::ptr::fn_addr_eq(f, m_min as NativeFn) {
+        FastMath::Min
+    } else if std::ptr::fn_addr_eq(f, m_max as NativeFn) {
+        FastMath::Max
+    } else if std::ptr::fn_addr_eq(f, m_imul as NativeFn) {
+        FastMath::Imul
+    } else {
+        FastMath::None
+    }
+}
+
+math1!(m_round, math_round);
 
 fn m_sum_precise(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     // The reference's prelude `Math$sumPrecise`: a back-edge per value, then `$SumPrecise`.
@@ -1681,7 +1748,8 @@ fn m_pow(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     Ok(Value::Num(crate::vm::js_pow(x, y)))
 }
 
-fn imul(x: f64, y: f64) -> f64 {
+#[inline(always)]
+pub(crate) fn imul(x: f64, y: f64) -> f64 {
     (to_uint32(x) as i32).wrapping_mul(to_uint32(y) as i32) as f64
 }
 

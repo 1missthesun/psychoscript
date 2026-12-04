@@ -578,6 +578,96 @@ fn property_hint_ic_preserves_semantics_across_shapes_accessors_and_threads() {
         assert_eq!(h.join().unwrap(), json!(12000));
     }
 }
+
+#[test]
+fn inline_math_and_numeric_ops_match_ecma262() {
+    let rt = Runtime::make();
+    let code = r#"
+        const checks = [];
+        const ok = (name, cond) => { if (!cond) checks.push(name); };
+
+        // 1-arg Math.* fast path: normal, -0/+0, NaN, +/-Infinity
+        ok("floor normal", Math.floor(3.7) === 3 && Math.floor(-3.2) === -4);
+        ok("floor zeros", Object.is(Math.floor(-0), -0) && Object.is(Math.floor(0), 0));
+        ok("floor special", Number.isNaN(Math.floor(NaN)) && Math.floor(Infinity) === Infinity && Math.floor(-Infinity) === -Infinity);
+
+        ok("ceil normal", Math.ceil(3.2) === 4 && Math.ceil(-3.7) === -3);
+        ok("ceil zeros", Object.is(Math.ceil(-0.5), -0) && Object.is(Math.ceil(-0), -0) && Object.is(Math.ceil(0), 0));
+        ok("ceil special", Number.isNaN(Math.ceil(NaN)) && Math.ceil(Infinity) === Infinity && Math.ceil(-Infinity) === -Infinity);
+
+        ok("trunc normal", Math.trunc(3.7) === 3 && Math.trunc(-3.7) === -3);
+        ok("trunc zeros", Object.is(Math.trunc(-0.5), -0) && Object.is(Math.trunc(-0), -0) && Object.is(Math.trunc(0), 0));
+        ok("trunc special", Number.isNaN(Math.trunc(NaN)) && Math.trunc(Infinity) === Infinity && Math.trunc(-Infinity) === -Infinity);
+
+        ok("round ties", Math.round(0.5) === 1 && Math.round(2.5) === 3 && Math.round(-1.5) === -1 && Math.round(-0.5000000000000001) === -1);
+        ok("round 0.5 next_down", Object.is(Math.round(0.49999999999999994), 0));
+        ok("round -0.5", Object.is(Math.round(-0.5), -0) && Object.is(Math.round(-0.1), -0) && Object.is(Math.round(-0), -0) && Object.is(Math.round(0), 0));
+        ok("round large", Math.round(4503599627370495.5) === 4503599627370496 && Math.round(4503599627370496) === 4503599627370496);
+        ok("round special", Number.isNaN(Math.round(NaN)) && Math.round(Infinity) === Infinity && Math.round(-Infinity) === -Infinity);
+
+        ok("abs", Math.abs(-5.5) === 5.5 && Object.is(Math.abs(-0), 0) && Math.abs(-Infinity) === Infinity && Number.isNaN(Math.abs(NaN)));
+        ok("sqrt", Math.sqrt(9) === 3 && Object.is(Math.sqrt(-0), -0) && Object.is(Math.sqrt(0), 0) && Number.isNaN(Math.sqrt(-1)) && Math.sqrt(Infinity) === Infinity);
+        ok("sin", Object.is(Math.sin(-0), -0) && Object.is(Math.sin(0), 0) && Math.abs(Math.sin(Math.PI / 2) - 1) < 1e-15 && Number.isNaN(Math.sin(Infinity)));
+        ok("cos", Math.cos(-0) === 1 && Math.cos(0) === 1 && Math.abs(Math.cos(Math.PI) + 1) < 1e-15 && Number.isNaN(Math.cos(-Infinity)));
+        ok("log", Math.log(1) === 0 && Math.log(0) === -Infinity && Math.log(-0) === -Infinity && Number.isNaN(Math.log(-1)) && Math.log(Infinity) === Infinity);
+        ok("fround", Object.is(Math.fround(-0), -0) && Object.is(Math.fround(0), 0) && Math.fround(1.337) === 1.3370000123977661 && Math.fround(Infinity) === Infinity && Number.isNaN(Math.fround(NaN)));
+
+        // 2-arg Math.* fast path: min, max, imul
+        ok("min order", Math.min(2, 5) === 2 && Math.min(5, 2) === 2 && Math.min(-Infinity, 0) === -Infinity && Math.min(Infinity, 5) === 5);
+        ok("min signed zero", Object.is(Math.min(0, -0), -0) && Object.is(Math.min(-0, 0), -0) && Object.is(Math.min(0, 0), 0) && Object.is(Math.min(-0, -0), -0));
+        ok("min NaN", Number.isNaN(Math.min(1, NaN)) && Number.isNaN(Math.min(NaN, 1)) && Number.isNaN(Math.min(NaN, NaN)));
+
+        ok("max order", Math.max(2, 5) === 5 && Math.max(5, 2) === 5 && Math.max(Infinity, 0) === Infinity && Math.max(-Infinity, -5) === -5);
+        ok("max signed zero", Object.is(Math.max(-0, 0), 0) && Object.is(Math.max(0, -0), 0) && Object.is(Math.max(-0, -0), -0) && Object.is(Math.max(0, 0), 0));
+        ok("max NaN", Number.isNaN(Math.max(1, NaN)) && Number.isNaN(Math.max(NaN, 1)) && Number.isNaN(Math.max(NaN, NaN)));
+
+        ok("imul", Math.imul(0xffffffff, 5) === -5 && Math.imul(0xfffffffe, 5) === -10 && Object.is(Math.imul(-0, 1), 0) && Math.imul(NaN, 5) === 0 && Math.imul(Infinity, 5) === 0);
+
+        // Hoisted aliases (direct function calls without property lookup)
+        const FLOOR = Math.floor, MIN = Math.min, MAX = Math.max, SQRT = Math.sqrt;
+        ok("hoisted", FLOOR(9.9) === 9 && Object.is(MIN(0, -0), -0) && Object.is(MAX(-0, 0), 0) && SQRT(16) === 4);
+
+        // Fallbacks: non-numeric args, valueOf side effects, arity != 1/2, overridden property
+        let side = 0;
+        const box = { valueOf() { side++; return 3.7; } };
+        ok("non-num str", Math.floor("3.7") === 3 && Math.min("2", "1") === 1 && Math.max(null, -1) === 0);
+        ok("non-num obj", Math.floor(box) === 3 && side === 1);
+        ok("arity fallback", Math.min(1, 2, 3) === 1 && Math.min(4) === 4 && Math.min() === Infinity && Math.max(1, 5, 3) === 5 && Math.max() === -Infinity && Math.floor(3.7, 99) === 3 && Number.isNaN(Math.floor()));
+
+        const origFloor = Math.floor;
+        Math.floor = (x) => x + 100;
+        ok("override", Math.floor(3.7) === 103.7 && origFloor(3.7) === 3);
+        Math.floor = origFloor;
+
+        // BigInt rejection, bound Math / chained bind, and Generator.prototype.next fast path + fallback
+        let bigintThrew = false;
+        try { Math.floor(1n); } catch (e) { bigintThrew = e instanceof TypeError; }
+        ok("bigint throws", bigintThrew);
+        const boundMin = Math.min.bind(null, 5);
+        const chained = ((a, b, c) => a + b + c).bind(null, 1).bind(null, 2);
+        ok("bound", boundMin(2) === 2 && boundMin(9) === 5 && chained(3) === 6);
+        function* gen() { const x = yield 10; return x + 1; }
+        const g = gen();
+        const r1 = g.next();
+        const r2 = g.next(41);
+        let badGenThrew = false;
+        try { g.next.call({}); } catch (e) { badGenThrew = e instanceof TypeError; }
+        ok("gen next", r1.value === 10 && !r1.done && r2.value === 42 && r2.done && badGenThrew);
+
+        // Inline num_op! arithmetic and GetLocal2 with numbers & strings
+        let a = 15, b = 4;
+        ok("num_op", (a - b) === 11 && (a * b) === 60 && (a / b) === 3.75 && (a % b) === 3 && (2 ** 10) === 1024);
+        ok("num_op fallback", ("6" * "7") === 42 && ("10" - "3") === 7);
+        let s1 = "hel", s2 = "lo";
+        s1 += "p";
+        let joined = s1 + s2;
+        ok("getlocal2 str", joined === "helplo" && s1 === "help");
+
+        return checks;
+    "#;
+    assert_eq!(run(&rt, code).result.unwrap(), json!([]));
+}
+
 #[test]
 fn set_prop_ic_and_length_fast_path_soundness() {
     let rt = Runtime::make();

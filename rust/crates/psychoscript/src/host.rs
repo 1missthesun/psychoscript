@@ -704,6 +704,7 @@ pub(crate) fn native(vm: &mut Vm, name: &str, length: u8, f: NativeFn, data: Val
             name,
             length,
             ctor: false,
+            fast: FastMath::None,
         },
     )))
 }
