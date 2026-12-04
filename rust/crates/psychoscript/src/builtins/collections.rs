@@ -137,8 +137,17 @@ fn map_of<const SET: bool>(vm: &mut Vm, this: &Value, what: &str) -> Result<Id, 
     ))
 }
 
+#[inline(always)]
 fn table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
     match &mut vm.heap[id as usize].kind {
+        Kind::Map(m) | Kind::Set(m) => m,
+        _ => unreachable!("checked by map_of"),
+    }
+}
+
+#[inline(always)]
+fn table_ref(vm: &Vm, id: Id) -> &OrderedMap {
+    match &vm.heap[id as usize].kind {
         Kind::Map(m) | Kind::Set(m) => m,
         _ => unreachable!("checked by map_of"),
     }
@@ -224,8 +233,10 @@ fn set_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 fn map_get(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<false>(vm, &this, "get")?;
-    let key = vm.map_key(&arg(args, 0));
-    Ok(table(vm, id).get(key).unwrap_or_default())
+    let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
+        return Ok(Value::Undef);
+    };
+    Ok(table_ref(vm, id).get(key).unwrap_or_default())
 }
 
 fn map_set(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
@@ -250,13 +261,17 @@ pub(crate) const MAP_HAS: crate::vm::NativeFn = map_has::<false>;
 
 fn map_has<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<SET>(vm, &this, "has")?;
-    let key = vm.map_key(&arg(args, 0));
-    Ok(Value::Bool(table(vm, id).has(key)))
+    let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(Value::Bool(table_ref(vm, id).has(key)))
 }
 
 fn map_delete<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<SET>(vm, &this, "delete")?;
-    let key = vm.map_key(&arg(args, 0));
+    let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
+        return Ok(Value::Bool(false));
+    };
     Ok(Value::Bool(table(vm, id).delete(key)))
 }
 

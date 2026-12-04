@@ -152,6 +152,34 @@ impl Props {
         self.items.own().reserve_exact(n);
     }
 
+    /// Fast path for defining a default-flags property on small pre-sized objects.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn define_field(&mut self, key: Atom, value: Value) {
+        if self.index.is_none()
+            && let Items::Own(items) = &mut self.items
+            && items.len() < INDEX_THRESHOLD
+            && items.len() < items.capacity()
+        {
+            for p in items.iter_mut() {
+                if p.key == key {
+                    p.set_value(value);
+                    p.flags = DEFAULT_FLAGS;
+                    return;
+                }
+            }
+            items.push(Prop::new(key, value, DEFAULT_FLAGS));
+            return;
+        }
+        match self.find(key) {
+            Some(i) => {
+                self.items[i].set_value(value);
+                self.items[i].flags = DEFAULT_FLAGS;
+            }
+            None => self.push_new(key, value, DEFAULT_FLAGS),
+        }
+    }
+
     /// These properties, read in place from the image's object they are of.
     pub(crate) fn shared(&'static self) -> Props {
         Props {
@@ -498,11 +526,13 @@ impl OrderedMap {
         }
     }
 
+    #[inline]
     pub fn get(&self, key: MapKey) -> Option<Value> {
         let i = self.index.get(&key)?.wrapping_sub(self.shift);
         self.entries[i as usize].as_ref().map(|e| e.1)
     }
 
+    #[inline]
     pub fn has(&self, key: MapKey) -> bool {
         self.index.contains_key(&key)
     }
