@@ -125,9 +125,7 @@ fn match_cached_prefix(source: &str) -> Option<Arc<CachedPrefix>> {
         if best.as_ref().is_some_and(|b| b.prefix.len() >= plen) {
             continue;
         }
-        if bytes[plen - 16..plen] == entry.tail_hint
-            && bytes[..plen] == *entry.prefix.as_bytes()
-        {
+        if bytes[plen - 16..plen] == entry.tail_hint && bytes[..plen] == *entry.prefix.as_bytes() {
             best = Some(Arc::clone(entry));
         }
     }
@@ -756,6 +754,7 @@ fn compile_tail(
 
     let mut final_protos = Vec::with_capacity(1 + prefix.protos.len() + tail_protos.len());
     final_protos.push(Arc::new(FuncProto {
+        ic: crate::bytecode::Ic::new(f.code.len()),
         name,
         code: f.code,
         pos: f.pos,
@@ -2008,7 +2007,30 @@ impl<'a, 's> Compiler<'a, 's> {
     fn emit(&mut self, op: Op) -> usize {
         let pos = self.pos;
         let f = self.f();
-        // Peephole fusion with the previous instruction, unless a jump lands between the two.
+        // Peephole fusion with the previous instructions, unless a jump lands between them.
+        if let Op::JumpIfFalse(t) = op {
+            let n = f.code.len();
+            if n >= 2
+                && f.barrier + 2 <= n
+                && let Op::GetLocal2(a, b) = f.code[n - 2]
+                && let (Ok(a), Ok(b)) = (u16::try_from(a), u16::try_from(b))
+            {
+                let ab = (a as u32) | ((b as u32) << 16);
+                let fused = match f.code[n - 1] {
+                    Op::Lt => Some(Op::JumpIfFalseLtLocal(ab, t)),
+                    Op::Le => Some(Op::JumpIfFalseLeLocal(ab, t)),
+                    _ => None,
+                };
+                if let Some(fused) = fused {
+                    let cmp_pos = f.pos[n - 1];
+                    f.code.truncate(n - 1);
+                    f.pos.truncate(n - 1);
+                    f.code[n - 2] = fused;
+                    f.pos[n - 2] = cmp_pos;
+                    return n - 2;
+                }
+            }
+        }
         if f.barrier != f.code.len()
             && let Some(prev) = f.code.last_mut()
         {
@@ -2018,11 +2040,38 @@ impl<'a, 's> Compiler<'a, 's> {
                     if let Some(p) = f.pos.last_mut() {
                         *p = pos;
                     }
-                    Op::ArithI(a, k)
+                    match a {
+                        Arith::Add => Op::AddI(k),
+                        Arith::Sub => Op::SubI(k),
+                        Arith::Mul => Op::MulI(k),
+                        Arith::Div => Op::DivI(k),
+                        _ => Op::ArithI(a, k),
+                    }
                 }),
                 (Op::GetLocal(a), Op::GetLocal(b)) => Some(Op::GetLocal2(a, b)),
+                // The member read raises any error, so the fused instruction is at the member expression.
+                (Op::GetLocal(i), Op::GetProp(a)) => {
+                    if let Some(p) = f.pos.last_mut() {
+                        *p = pos;
+                    }
+                    Some(Op::GetPropLocal(i, a))
+                }
                 (Op::ArithI(a, k), Op::JumpIfFalse(t)) if a.is_comparison() => {
                     Some(Op::JumpUnlessI(a, k, t))
+                }
+                (Op::ArithLocals(Arith::Lt, a, b), Op::JumpIfFalse(t)) => {
+                    if let (Ok(a), Ok(b)) = (u16::try_from(a), u16::try_from(b)) {
+                        Some(Op::JumpIfFalseLtLocal((a as u32) | ((b as u32) << 16), t))
+                    } else {
+                        None
+                    }
+                }
+                (Op::ArithLocals(Arith::Le, a, b), Op::JumpIfFalse(t)) => {
+                    if let (Ok(a), Ok(b)) = (u16::try_from(a), u16::try_from(b)) {
+                        Some(Op::JumpIfFalseLeLocal((a as u32) | ((b as u32) << 16), t))
+                    } else {
+                        None
+                    }
                 }
                 (prev, Op::JumpIfFalse(t)) => Arith::of(prev)
                     .filter(|a| a.is_comparison())
@@ -2031,6 +2080,14 @@ impl<'a, 's> Compiler<'a, 's> {
             };
             if let Some(fused) = fused {
                 *prev = fused;
+                return f.code.len() - 1;
+            }
+            // Split `GetLocal2(a, b) + GetProp(k)` into `GetLocal(a) + GetPropLocal(b, k)` so
+            // `i < arr.length`, `sum += o.x`, `f(a, b.c)`, and `x * o.y` skip pushing `b`.
+            if let (Op::GetLocal2(a, b), Op::GetProp(k)) = (*prev, op) {
+                *prev = Op::GetLocal(a);
+                f.code.push(Op::GetPropLocal(b, k));
+                f.pos.push(pos);
                 return f.code.len() - 1;
             }
             // A binding's TDZ marker that its initialization overwrites at once is dead.
@@ -2085,6 +2142,8 @@ impl<'a, 's> Compiler<'a, 's> {
             Op::JumpIfTrue(_) => Op::JumpIfTrue(target),
             Op::JumpUnless(a, _) => Op::JumpUnless(a, target),
             Op::JumpUnlessI(a, k, _) => Op::JumpUnlessI(a, k, target),
+            Op::JumpIfFalseLtLocal(ab, _) => Op::JumpIfFalseLtLocal(ab, target),
+            Op::JumpIfFalseLeLocal(ab, _) => Op::JumpIfFalseLeLocal(ab, target),
             Op::JumpIfFalseKeep(_) => Op::JumpIfFalseKeep(target),
             Op::JumpIfTrueKeep(_) => Op::JumpIfTrueKeep(target),
             Op::JumpIfNotNullishKeep(_) => Op::JumpIfNotNullishKeep(target),
@@ -2649,17 +2708,423 @@ impl<'a, 's> Compiler<'a, 's> {
         }
     }
 
-    /// A plain, initialized-for-sure local of the current function, for fused instructions.
+    /// A plain, mutable, initialized-for-sure local of the current function, for fused write instructions.
     fn plain_local(&self, id: &IdentifierReference) -> Option<u32> {
         let s = self.ident_symbol(id)?;
+        let s = self.class_inner.get(&s).copied().unwrap_or(s);
         let info = self.syms.get(&s)?;
-        if info.depth != self.depth() || info.is_const || self.needs_check(info, id.span.start) {
+        if info.depth != self.depth()
+            || info.is_const
+            || self.readonly.contains(&s)
+            || self.needs_check(info, id.span.start)
+        {
             return None;
         }
         match info.store {
             Store::Local(l) => Some(l),
             Store::Cell(_) => None,
         }
+    }
+
+    /// A plain, initialized-for-sure local of the current function (including `const`), for fused reads.
+    fn plain_local_read(&self, id: &IdentifierReference) -> Option<u32> {
+        let s = self.ident_symbol(id)?;
+        let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        let info = self.syms.get(&s)?;
+        if info.depth != self.depth() || self.needs_check(info, id.span.start) {
+            return None;
+        }
+        match info.store {
+            Store::Local(l) => Some(l),
+            Store::Cell(_) => None,
+        }
+    }
+
+    /// A plain local of the current function (`< 256`) being initialized by a declaration (`var`/`let`/`const`).
+    fn plain_local_init(&self, p: &BindingPattern) -> Option<u8> {
+        let BindingPattern::BindingIdentifier(id) = p else {
+            return None;
+        };
+        let s = id.symbol_id.get()?;
+        let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        let info = self.syms.get(&s)?;
+        if info.depth != self.depth() {
+            return None;
+        }
+        match info.store {
+            Store::Local(l) => u8::try_from(l).ok(),
+            Store::Cell(_) => None,
+        }
+    }
+
+    /// A plain, initialized-for-sure local of the current function (`< 256`) for reading (including `const`).
+    fn plain_local_read_u8(&self, e: &Expression) -> Option<u8> {
+        let Expression::Identifier(id) = e.without_parentheses() else {
+            return None;
+        };
+        u8::try_from(self.plain_local_read(id)?).ok()
+    }
+
+    /// A plain, writable, initialized-for-sure local of the current function (`< 256`).
+    fn plain_local_write(&self, id: &IdentifierReference) -> Option<u8> {
+        let s = self.ident_symbol(id)?;
+        let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        let info = self.syms.get(&s)?;
+        if info.depth != self.depth()
+            || info.is_const
+            || self.readonly.contains(&s)
+            || self.needs_check(info, id.span.start)
+        {
+            return None;
+        }
+        match info.store {
+            Store::Local(l) => u8::try_from(l).ok(),
+            Store::Cell(_) => None,
+        }
+    }
+
+    /// Emits a register-destination superinstruction (`Op::LocalStore`) writing directly into plain
+    /// local `dst` for 3-register binary `+`/`-`/`*`/`/` or `arr[idx]` / `arr[idx + off]`.
+    fn try_emit_local_store(&mut self, dst: u8, rhs: &'a Expression<'a>) -> bool {
+        let rhs = rhs.without_parentheses();
+        match rhs {
+            Expression::BinaryExpression(b) => {
+                let Some(a) = self.plain_local_read_u8(&b.left) else {
+                    return false;
+                };
+                let Some(c) = self.plain_local_read_u8(&b.right) else {
+                    return false;
+                };
+                let kind = match b.operator {
+                    BinaryOperator::Addition => crate::bytecode::LOCAL_OP_ADD,
+                    BinaryOperator::Subtraction => crate::bytecode::LOCAL_OP_SUB,
+                    BinaryOperator::Multiplication => crate::bytecode::LOCAL_OP_MUL,
+                    BinaryOperator::Division => crate::bytecode::LOCAL_OP_DIV,
+                    _ => return false,
+                };
+                let dst_a = (dst as u32) | ((a as u32) << 16);
+                self.emit_at(b.span.start, Op::LocalStore(kind, dst_a, c as u32));
+                true
+            }
+            Expression::ComputedMemberExpression(m) if !m.optional => {
+                let Some(arr) = self.plain_local_read_u8(&m.object) else {
+                    return false;
+                };
+                let key = m.expression.without_parentheses();
+                let (idx, off) = if let Some(idx) = self.plain_local_read_u8(key) {
+                    (idx, 0u8)
+                } else if let Expression::BinaryExpression(b) = key
+                    && b.operator == BinaryOperator::Addition
+                    && let Some(idx) = self.plain_local_read_u8(&b.left)
+                    && let Expression::NumericLiteral(n) = b.right.without_parentheses()
+                    && n.value >= 1.0
+                    && n.value <= 255.0
+                    && n.value.fract() == 0.0
+                {
+                    (idx, n.value as u8)
+                } else {
+                    return false;
+                };
+                let saved = std::mem::replace(&mut self.pos, m.span.start);
+                let dst_arr = (dst as u32) | ((arr as u32) << 16);
+                let idx_off = (idx as u32) | ((off as u32) << 16);
+                self.emit_member(
+                    Op::LocalStore(crate::bytecode::LOCAL_OP_GET_ELEM, dst_arr, idx_off),
+                    &m.object,
+                    Some(&m.expression),
+                );
+                self.pos = saved;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A plain, initialized-for-sure local (including `const`) of the current function,
+    /// for fused local-operand arithmetic instructions. Returns the original `oxc_semantic`
+    /// `SymbolId` (valid for `scoping.get_resolved_reference_ids`) and slot index.
+    fn plain_local_expr(&self, expr: &Expression<'a>) -> Option<(SymbolId, u32)> {
+        let Expression::Identifier(id) = expr.without_parentheses() else {
+            return None;
+        };
+        let orig = self.ident_symbol(id)?;
+        let slot = self.plain_local_read(id)?;
+        Some((orig, slot))
+    }
+
+    /// Whether `expr` contains any write reference to `target` (assignment, update, or
+    /// destructuring target). Because `target` is a non-captured `Store::Local` of the current
+    /// function, nested functions and calls/getters/`valueOf` cannot mutate it; scanning
+    /// `scoping`'s precomputed references is O(1)-stack and avoids walking `expr`.
+    fn expr_writes_symbol(&self, expr: &Expression<'a>, target: SymbolId) -> bool {
+        let rhs = expr.span();
+        self.scoping
+            .get_resolved_reference_ids(target)
+            .iter()
+            .any(|rid| {
+                let reference = self.scoping.get_reference(*rid);
+                if !reference.is_write() {
+                    return false;
+                }
+                let span = self.nodes.kind(reference.node_id()).span();
+                span.start >= rhs.start && span.end <= rhs.end
+            })
+    }
+
+    /// Emits a `LocalStore` local-immediate arithmetic op writing directly into `dst`, when `rhs` is a binary
+    /// `+ / - / * / /` between a plain readable local (< 256) and an exact `i32` literal (excluding `-0.0`).
+    fn try_emit_local_imm_to(&mut self, dst: u8, rhs: &'a Expression<'a>) -> bool {
+        let Expression::BinaryExpression(b) = rhs.without_parentheses() else {
+            return false;
+        };
+        let lhs = b.left.without_parentheses();
+        let rhs = b.right.without_parentheses();
+        let (kind, src, k) = match b.operator {
+            BinaryOperator::Addition => {
+                let Expression::Identifier(id) = lhs else {
+                    return false;
+                };
+                let (Some(src), Some(k)) = (
+                    self.plain_local_read(id).and_then(|l| u8::try_from(l).ok()),
+                    Self::i32_literal(rhs),
+                ) else {
+                    return false;
+                };
+                (crate::bytecode::LOCAL_OP_ADD_I, src, k)
+            }
+            BinaryOperator::Subtraction => {
+                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i32_literal(rhs)) {
+                    let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
+                    else {
+                        return false;
+                    };
+                    (crate::bytecode::LOCAL_OP_SUB_I, src, k)
+                } else if let (Some(k), Expression::Identifier(id)) = (Self::i32_literal(lhs), rhs)
+                {
+                    let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
+                    else {
+                        return false;
+                    };
+                    (crate::bytecode::LOCAL_OP_SUB_IMM, src, k)
+                } else {
+                    return false;
+                }
+            }
+            BinaryOperator::Multiplication => {
+                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i32_literal(rhs)) {
+                    let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
+                    else {
+                        return false;
+                    };
+                    (crate::bytecode::LOCAL_OP_MUL_I, src, k)
+                } else if let (Some(k), Expression::Identifier(id)) = (Self::i32_literal(lhs), rhs)
+                {
+                    let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
+                    else {
+                        return false;
+                    };
+                    (crate::bytecode::LOCAL_OP_MUL_I, src, k)
+                } else {
+                    return false;
+                }
+            }
+            BinaryOperator::Division => {
+                let Expression::Identifier(id) = lhs else {
+                    return false;
+                };
+                let (Some(src), Some(k)) = (
+                    self.plain_local_read(id).and_then(|l| u8::try_from(l).ok()),
+                    Self::i32_literal(rhs),
+                ) else {
+                    return false;
+                };
+                (crate::bytecode::LOCAL_OP_DIV_I, src, k)
+            }
+            _ => return false,
+        };
+        let dst_src = (dst as u32) | ((src as u32) << 16);
+        self.emit_at(b.span.start, Op::LocalStore(kind, dst_src, k as u32));
+        true
+    }
+
+    /// Exact integer literal fitting in `i32` (excluding `-0.0`), for `AddLocalI`/`SubLocalI`.
+    fn i32_literal(e: &Expression) -> Option<i32> {
+        let v = match e.without_parentheses() {
+            Expression::NumericLiteral(n) => n.value,
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+                let Expression::NumericLiteral(n) = u.argument.without_parentheses() else {
+                    return None;
+                };
+                -n.value
+            }
+            _ => return None,
+        };
+        if v.fract() == 0.0
+            && v >= i32::MIN as f64
+            && v <= i32::MAX as f64
+            && !(v == 0.0 && v.is_sign_negative())
+        {
+            Some(v as i32)
+        } else {
+            None
+        }
+    }
+
+    /// Recognizes `local_arr[local_idx]` (`off = 0`) or `local_arr[local_idx + off]` (`off` in `1..=255`).
+    fn local_elem_target(&self, object: &Expression, key: &Expression) -> Option<(u8, u32, u32)> {
+        let Expression::Identifier(arr_id) = object.without_parentheses() else {
+            return None;
+        };
+        let arr_l = self.plain_local_read(arr_id)?;
+        match key.without_parentheses() {
+            Expression::Identifier(idx_id) => {
+                let idx_l = self.plain_local_read(idx_id)?;
+                Some((0, arr_l, idx_l))
+            }
+            Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
+                let Expression::Identifier(idx_id) = bin.left.without_parentheses() else {
+                    return None;
+                };
+                let Expression::NumericLiteral(n) = bin.right.without_parentheses() else {
+                    return None;
+                };
+                let v = n.value;
+                // Require off >= 1 so off == 0 unambiguously means plain `arr[idx]` with no `+`.
+                if v.fract() == 0.0 && v >= 1.0 && v <= u8::MAX as f64 {
+                    let idx_l = self.plain_local_read(idx_id)?;
+                    Some((v as u8, arr_l, idx_l))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `e` is mathematically guaranteed never to invoke user code (`valueOf`/`toString`/getters)
+    /// and never to throw, so evaluating `e` before reading `arr`/`idx` in `SetElemLocalOff` is
+    /// completely unobservable.
+    fn is_pure_set_elem_rhs(&self, e: &Expression) -> bool {
+        match e.without_parentheses() {
+            Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BigIntLiteral(_) => true,
+            Expression::Identifier(id) => {
+                self.plain_local_read(id).is_some()
+                    || (self.ident_symbol(id).is_none() && id.name == "undefined")
+            }
+            Expression::UnaryExpression(u) => {
+                matches!(
+                    u.operator,
+                    UnaryOperator::LogicalNot | UnaryOperator::Typeof | UnaryOperator::Void
+                ) && self.is_pure_set_elem_rhs(&u.argument)
+            }
+            Expression::BinaryExpression(b) => {
+                matches!(
+                    b.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::StrictInequality
+                ) && self.is_pure_set_elem_rhs(&b.left)
+                    && self.is_pure_set_elem_rhs(&b.right)
+            }
+            Expression::LogicalExpression(l) => {
+                self.is_pure_set_elem_rhs(&l.left) && self.is_pure_set_elem_rhs(&l.right)
+            }
+            Expression::ConditionalExpression(c) => {
+                self.is_pure_set_elem_rhs(&c.test)
+                    && self.is_pure_set_elem_rhs(&c.consequent)
+                    && self.is_pure_set_elem_rhs(&c.alternate)
+            }
+            _ => false,
+        }
+    }
+
+    /// Two plain, initialized-for-sure local reads multiplied together (`a * b`).
+    fn plain_local_mul(&self, e: &Expression) -> Option<(u8, u8)> {
+        let Expression::BinaryExpression(b) = e.without_parentheses() else {
+            return None;
+        };
+        if b.operator != BinaryOperator::Multiplication {
+            return None;
+        }
+        Some((
+            self.plain_local_read_u8(&b.left)?,
+            self.plain_local_read_u8(&b.right)?,
+        ))
+    }
+
+    /// Emits a fused 3- or 4-local linear-algebra op when `b` matches a plain-local multiply-add,
+    /// multiply-sub, or 2-term dot-product pattern, recording inner-multiply source positions in
+    /// `sites` so runtime errors report the exact same column as unfused bytecode.
+    fn try_emit_linear_op(&mut self, b: &BinaryExpression<'a>) -> bool {
+        let pos = self.pos;
+        let (op, site0, site1) = match b.operator {
+            BinaryOperator::Addition => {
+                if let (Some((a, bl)), Some((c, d))) = (
+                    self.plain_local_mul(&b.left),
+                    self.plain_local_mul(&b.right),
+                ) {
+                    (
+                        Op::Dot2Locals(
+                            (a as u32) | ((bl as u32) << 16),
+                            (c as u32) | ((d as u32) << 16),
+                        ),
+                        b.left.without_parentheses().span().start,
+                        b.right.without_parentheses().span().start,
+                    )
+                } else if let (Some(a), Some((bl, c))) = (
+                    self.plain_local_read_u8(&b.left),
+                    self.plain_local_mul(&b.right),
+                ) {
+                    (
+                        Op::AddMulLocals(a, bl as u32, c as u32),
+                        b.right.without_parentheses().span().start,
+                        pos,
+                    )
+                } else if let (Some((a, bl)), Some(c)) = (
+                    self.plain_local_mul(&b.left),
+                    self.plain_local_read_u8(&b.right),
+                ) {
+                    (
+                        Op::MulAddLocals(a, bl as u32, c as u32),
+                        b.left.without_parentheses().span().start,
+                        pos,
+                    )
+                } else {
+                    return false;
+                }
+            }
+            BinaryOperator::Subtraction => {
+                if let (Some(a), Some((bl, c))) = (
+                    self.plain_local_read_u8(&b.left),
+                    self.plain_local_mul(&b.right),
+                ) {
+                    (
+                        Op::SubMulLocals(a, bl as u32, c as u32),
+                        b.right.without_parentheses().span().start,
+                        pos,
+                    )
+                } else if let (Some((a, bl)), Some(c)) = (
+                    self.plain_local_mul(&b.left),
+                    self.plain_local_read_u8(&b.right),
+                ) {
+                    (
+                        Op::MulSubLocals(a, bl as u32, c as u32),
+                        b.left.without_parentheses().span().start,
+                        pos,
+                    )
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        };
+        let at = self.emit(op);
+        if site0 != pos || site1 != pos {
+            self.f().sites.push((at as u32, [site0, site1]));
+        }
+        true
     }
 
     // ---------- functions ----------
@@ -2700,6 +3165,7 @@ impl<'a, 's> Compiler<'a, 's> {
         self.protos.insert(
             0,
             FuncProto {
+                ic: crate::bytecode::Ic::new(f.code.len()),
                 name,
                 code: f.code,
                 pos: f.pos,
@@ -2956,6 +3422,7 @@ impl<'a, 's> Compiler<'a, 's> {
         self.pos = saved_pos;
         let name = self.atom(spec.name);
         self.protos.push(FuncProto {
+            ic: crate::bytecode::Ic::new(f.code.len()),
             name,
             code: f.code,
             pos: f.pos,
@@ -3088,21 +3555,58 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn expr_stmt(&mut self, e: &'a Expression<'a>) -> R<()> {
         if let Expression::UpdateExpression(u) = e
-            && u.operator == UpdateOperator::Increment
             && let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument
             && let Some(l) = self.plain_local(id)
         {
             self.pos = u.span.start;
-            self.emit(Op::IncLocal(l));
+            self.emit(if u.operator == UpdateOperator::Increment {
+                Op::IncLocal(l)
+            } else {
+                Op::DecLocal(l)
+            });
             return Ok(());
         }
         if let Expression::AssignmentExpression(a) = e
             && a.operator == AssignmentOperator::Assign
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
         {
+            if let Some(dst) = self.plain_local_write(id)
+                && (self.try_emit_local_store(dst, &a.right)
+                    || self.try_emit_local_imm_to(dst, &a.right))
+            {
+                return Ok(());
+            }
             self.pos = a.span.start;
             self.expr_named(&a.right, Some(id.name.as_str()))?;
             return self.store_ident(id);
+        }
+        if let Expression::AssignmentExpression(a) = e
+            && a.operator == AssignmentOperator::Assign
+            && let AssignmentTarget::ComputedMemberExpression(m) = &a.left
+            && !m.optional
+            && !matches!(m.object, Expression::Super(_))
+            && let Some((off, arr_l, idx_l)) = self.local_elem_target(&m.object, &m.expression)
+        {
+            if self.is_pure_set_elem_rhs(&a.right) {
+                self.expr(&a.right)?;
+                self.pos = a.span.start;
+                self.emit_member(
+                    Op::SetElemLocalOff(off, arr_l, idx_l),
+                    &m.object,
+                    Some(&m.expression),
+                );
+            } else {
+                self.pos = a.span.start;
+                self.emit_member(
+                    Op::PrepElemLocalOff(off, arr_l, idx_l),
+                    &m.object,
+                    Some(&m.expression),
+                );
+                self.expr(&a.right)?;
+                self.pos = a.span.start;
+                self.emit_member(Op::SetElemDrop, &m.object, Some(&m.expression));
+            }
+            return Ok(());
         }
         if let Expression::AssignmentExpression(a) = e
             && a.operator == AssignmentOperator::Addition
@@ -3110,8 +3614,40 @@ impl<'a, 's> Compiler<'a, 's> {
             && let Some(l) = self.plain_local(id)
         {
             self.pos = a.span.start;
-            self.expr(&a.right)?;
-            self.emit(Op::AddLocal(l));
+            if let Some(k) = Self::i32_literal(&a.right) {
+                self.emit(Op::AddLocalI(l, k));
+            } else {
+                self.expr(&a.right)?;
+                self.emit(Op::AddLocal(l));
+            }
+            return Ok(());
+        }
+        if let Expression::AssignmentExpression(a) = e
+            && a.operator == AssignmentOperator::Subtraction
+            && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+            && let Some(l) = self.plain_local(id)
+            && let Some(k) = Self::i32_literal(&a.right)
+        {
+            self.pos = a.span.start;
+            self.emit(Op::SubLocalI(l, k));
+            return Ok(());
+        }
+        if let Expression::AssignmentExpression(a) = e
+            && matches!(
+                a.operator,
+                AssignmentOperator::Multiplication | AssignmentOperator::Division
+            )
+            && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+            && let Some(dst) = self.plain_local(id).and_then(|l| u8::try_from(l).ok())
+            && let Some(k) = Self::i32_literal(&a.right)
+        {
+            let kind = if a.operator == AssignmentOperator::Multiplication {
+                crate::bytecode::LOCAL_OP_MUL_I
+            } else {
+                crate::bytecode::LOCAL_OP_DIV_I
+            };
+            let dst_src = (dst as u32) | ((dst as u32) << 16);
+            self.emit_at(a.span.start, Op::LocalStore(kind, dst_src, k as u32));
             return Ok(());
         }
         if let Expression::YieldExpression(y) = e
@@ -3235,6 +3771,12 @@ impl<'a, 's> Compiler<'a, 's> {
             self.pos = decl.span.start;
             match &decl.init {
                 Some(init) => {
+                    if let Some(dst) = self.plain_local_init(&decl.id)
+                        && (self.try_emit_local_store(dst, init)
+                            || self.try_emit_local_imm_to(dst, init))
+                    {
+                        continue;
+                    }
                     self.expr_named(init, pattern_name(&decl.id))?;
                     self.bind_pattern(&decl.id, BindMode::Init)?;
                 }
@@ -3441,6 +3983,54 @@ impl<'a, 's> Compiler<'a, 's> {
                 _ => None,
             })
             .collect();
+        if per_iteration.is_empty()
+            && let Some(t) = &f.test
+            && let Expression::BinaryExpression(b) = t.without_parentheses()
+            && let Some(is_le) = match b.operator {
+                BinaryOperator::LessThan => Some(false),
+                BinaryOperator::LessEqualThan => Some(true),
+                _ => None,
+            }
+            && let Expression::Identifier(lhs_id) = b.left.without_parentheses()
+            && let Expression::Identifier(rhs_id) = b.right.without_parentheses()
+            && let Some(u) = &f.update
+            && let Expression::UpdateExpression(upd) = u.without_parentheses()
+            && upd.operator == UpdateOperator::Increment
+            && let SimpleAssignmentTarget::AssignmentTargetIdentifier(upd_id) = &upd.argument
+            && let Some(idx_u32) = self.plain_local(upd_id)
+            && let Ok(idx) = u8::try_from(idx_u32)
+            && self.plain_local_read(lhs_id) == Some(idx_u32)
+            && let Some(lim) = self
+                .plain_local_read(rhs_id)
+                .and_then(|l| u8::try_from(l).ok())
+            && idx != lim
+        {
+            self.pos = t.span().start;
+            self.expr(t)?;
+            let exit = self.emit(Op::JumpIfFalse(0));
+            let body_start = self.here();
+            self.push_loop(labels, None);
+            self.stmt(&f.body)?;
+            let cont = self.here();
+            let breaks = self.pop_loop_continues(cont);
+            let upd_pos = u.span().start;
+            let test_pos = t.span().start;
+            self.pos = upd_pos;
+            let ab = (idx as u32) | ((lim as u32) << 16);
+            let at = self.emit(if is_le {
+                Op::ForLoopLe(ab, body_start)
+            } else {
+                Op::ForLoopLt(ab, body_start)
+            });
+            if test_pos != upd_pos {
+                self.f().sites.push((at as u32, [upd_pos, test_pos]));
+            }
+            self.patch(exit);
+            for b in breaks {
+                self.patch(b);
+            }
+            return Ok(());
+        }
         // The first iteration gets its own copy too, so closures made by the initializer keep the initial binding.
         for c in &per_iteration {
             self.emit(Op::GetCell(*c));
@@ -4113,9 +4703,37 @@ impl<'a, 's> Compiler<'a, 's> {
             Expression::FunctionExpression(f) => self.closure_for_function(f, None)?,
             Expression::UnaryExpression(u) => self.unary(u)?,
             Expression::BinaryExpression(b) => {
+                if self.try_emit_linear_op(b) {
+                    return Ok(());
+                }
+                let op = binary_op(b.operator);
+                if let Some(arith) = Arith::of(op) {
+                    let lhs = self.plain_local_expr(&b.left);
+                    let rhs = self.plain_local_expr(&b.right);
+                    match (lhs, rhs) {
+                        (Some((_, a)), Some((_, bi))) => {
+                            self.emit(Op::ArithLocals(arith, a, bi));
+                            return Ok(());
+                        }
+                        (None, Some((_, bi))) => {
+                            self.expr(&b.left)?;
+                            self.emit(Op::ArithLocalR(arith, bi));
+                            return Ok(());
+                        }
+                        (Some((sym, ai)), None)
+                            if !is_int_literal(&b.right)
+                                && !self.expr_writes_symbol(&b.right, sym) =>
+                        {
+                            self.expr(&b.right)?;
+                            self.emit(Op::ArithLocalL(arith, ai));
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
                 self.expr(&b.left)?;
                 self.expr(&b.right)?;
-                self.emit(binary_op(b.operator));
+                self.emit(op);
             }
             Expression::LogicalExpression(l) => {
                 self.expr(&l.left)?;
@@ -4179,11 +4797,22 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit_member(Op::GetProp(a), &m.object, None);
             }
             Expression::ComputedMemberExpression(m) => {
-                self.expr(&m.object)?;
-                if m.optional {
-                    self.opt_chain();
+                if !m.optional
+                    && let Some((off, arr_l, idx_l)) =
+                        self.local_elem_target(&m.object, &m.expression)
+                {
+                    self.emit_member(
+                        Op::GetElemLocalOff(off, arr_l, idx_l),
+                        &m.object,
+                        Some(&m.expression),
+                    );
+                } else {
+                    self.expr(&m.object)?;
+                    if m.optional {
+                        self.opt_chain();
+                    }
+                    self.elem_key(&m.object, &m.expression)?;
                 }
-                self.elem_key(&m.object, &m.expression)?;
             }
             Expression::ChainExpression(c) => {
                 self.chains.push(Vec::new());
@@ -4999,6 +5628,21 @@ fn pattern_name<'x>(p: &'x BindingPattern) -> Option<&'x str> {
 
 fn is_builtin_global(name: &str) -> bool {
     crate::builtins::GLOBAL_NAMES.contains(&name)
+}
+
+fn is_int_literal(expr: &Expression<'_>) -> bool {
+    let n = match expr.without_parentheses() {
+        Expression::NumericLiteral(n) => n.value,
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+            if let Expression::NumericLiteral(n) = &u.argument {
+                -n.value
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+    n.fract() == 0.0 && n.abs() <= i32::MAX as f64 && !(n == 0.0 && n.is_sign_negative())
 }
 
 fn binary_op(op: BinaryOperator) -> Op {

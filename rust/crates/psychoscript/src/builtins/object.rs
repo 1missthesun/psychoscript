@@ -535,8 +535,18 @@ fn has_flags(vm: &mut Vm, args: &[Value], flags: u8, primitive: bool) -> Res {
     }))
 }
 
+/// Freezes object `id` in place with exact `Object.freeze` semantics.
+#[inline]
+pub(crate) fn freeze_object(vm: &mut Vm, id: Id) {
+    vm.heap[id as usize].flags |= FROZEN | SEALED | NON_EXTENSIBLE;
+}
+
 fn object_freeze(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
-    set_flags(vm, args, FROZEN | SEALED | NON_EXTENSIBLE)
+    let v = arg(args, 0);
+    if let Value::Obj(id) = v {
+        freeze_object(vm, id);
+    }
+    Ok(v)
 }
 fn object_is_frozen(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     has_flags(vm, args, FROZEN, true)
@@ -2199,8 +2209,9 @@ pub(crate) const SUB_STRINGIFY: u16 = 5;
 pub(crate) const SUB_CROSS: u16 = 6;
 /// A synchronous host call waiting for promises in its arguments (`cross::wait_step`).
 pub(crate) const SUB_HOST_WAIT: u16 = 7;
-/// A run a fatal error ends at a safe point of the dispatch loop (`Vm::gc_between`): the step fails.
-pub(crate) const SUB_ENDED: u16 = 11;
+/// A run a fatal error ends at a safe point of the dispatch loop (`Vm::gc_between`): the step fails. Stella's
+/// fork only, numbered far from upstream's sub-ops (`accessors::SUB_SETTER_DROP` took 11).
+pub(crate) const SUB_ENDED: u16 = 0xF000;
 
 /// The steps of this family's native frames (`native::NativeOp::Callbacks`), by sub-op; see `native.rs`.
 pub(crate) fn family_step(
@@ -2221,6 +2232,7 @@ pub(crate) fn family_step(
         SUB_HOST_WAIT => crate::cross::wait_step(vm, fr, input),
         crate::accessors::SUB_GETTER_METHOD => crate::accessors::getter_method_step(vm, fr, input),
         crate::accessors::SUB_SETTER => crate::accessors::setter_step(vm, fr, input),
+        crate::accessors::SUB_SETTER_DROP => crate::accessors::setter_drop_step(vm, fr, input),
         crate::accessors::SUB_COPY => crate::accessors::copy_step(vm, fr, input),
         SUB_ENDED => Err(Value::Undef),
         _ => Ok(crate::native::Step::Done(Value::Undef)),

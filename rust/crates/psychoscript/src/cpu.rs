@@ -30,6 +30,15 @@ pub(crate) struct Slice {
     pub(crate) wall: Option<Instant>,
 }
 
+impl Slice {
+    /// Resets the stretch state in place, reusing its allocation.
+    #[inline]
+    pub(crate) fn reset(&mut self, wall: Option<Instant>) {
+        self.from = None;
+        self.wall = wall;
+    }
+}
+
 /// What a run spent besides its active time, saved with its state so that a resume goes on from it rather than from
 /// nothing: under `Limits::slice_ms`, how far the stretch in progress is, on the run's clock and, under
 /// `Clock::ThreadCpu`, with host calls (none while it hasn't been measured); and under `Clock::ThreadCpu`, the run's
@@ -89,6 +98,12 @@ impl CpuMeter {
             wait_since: None,
             armed: None,
         }
+    }
+
+    /// Resets the meter to a fresh unstarted state in place, reusing its allocation.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new();
     }
 
     /// The run starts, having used `used`, and spent what `carried` says, before it was resumed.

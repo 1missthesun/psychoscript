@@ -971,8 +971,9 @@ pub struct HostFunction {
     /// Runs only for `Body::Sync` when `args.len() <= 1`; the callback invokes the supplied encoder inside
     /// its own host-accounting scope and returns `None` when the encoder rejects an exotic value so `call_host`
     /// falls back to the ordinary `Body::Sync` path with identical semantics.
-    pub(crate) plain_json:
-        Option<Arc<dyn Fn(&mut dyn FnMut() -> Option<String>, &Call) -> Option<HostResult> + Send + Sync>>,
+    pub(crate) plain_json: Option<
+        Arc<dyn Fn(&mut dyn FnMut() -> Option<String>, &Call) -> Option<HostResult> + Send + Sync>,
+    >,
 }
 
 /// A host function's own properties in the program (see [`HostFunction::properties`]).
@@ -1069,7 +1070,10 @@ impl HostFunction {
     /// Ignored for non-synchronous host functions.
     pub fn with_plain_json(
         mut self,
-        f: impl Fn(&mut dyn FnMut() -> Option<String>, &Call) -> Option<HostResult> + Send + Sync + 'static,
+        f: impl Fn(&mut dyn FnMut() -> Option<String>, &Call) -> Option<HostResult>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         if matches!(self.body, Body::Sync(_)) {
             self.plain_json = Some(Arc::new(f));

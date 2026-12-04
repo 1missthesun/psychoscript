@@ -1147,3 +1147,87 @@ fn session_eval_compiled_respects_limits_and_roundtrip() {
         .expect_err("expected memory limit");
     assert_eq!(mem_err.kind, DiagnosticKind::MemoryLimitExceeded);
 }
+
+#[test]
+fn compiled_module_rebases_get_prop_local_atoms_and_roundtrips() {
+    // Compile in a fresh runtime so the module's atom IDs for custom keys are low.
+    let module = Runtime::make()
+        .compile_module(
+            r#"
+            function readAll(a, b, c) {
+                return a.alphaProp + b.betaProp + c.gammaProp + c.computedGetter;
+            }
+            const proto = {
+                get computedGetter() {
+                    return this.gammaProp * 2;
+                },
+            };
+            function runBatch(scale) {
+                const a = Object.freeze({ alphaProp: 3 * scale, pad: 1 });
+                const b = { pad: 9, betaProp: 5 * scale };
+                delete b.pad;
+                const c = Object.create(proto);
+                c.gammaProp = 7 * scale;
+                let total = 0;
+                for (let i = 0; i < 4; i++) {
+                    total += readAll(a, b, c);
+                }
+                return total;
+            }
+            return { runBatch };
+            "#,
+            "get_prop_local_mod.js",
+        )
+        .expect("compile_module");
+
+    // Load into a separate session whose atom table has many unrelated atoms interned first,
+    // forcing `rebase_op` to remap every `Op::GetPropLocal` atom to a different ID.
+    let make_rt = || {
+        let m = module.clone();
+        Runtime::make().globals(move |_| {
+            let m = m.clone();
+            vec![(
+                "loadMod",
+                HostValue::Function(HostFunction::direct(move |ctx, _| ctx.eval_compiled(&m))),
+            )]
+        })
+    };
+    let rt1 = make_rt();
+    let (mut sess, init) = rt1.session(
+        r#"
+        const noise = {
+            k0: 0, k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7,
+            k8: 8, k9: 9, k10: 10, k11: 11, k12: 12, k13: 13, k14: 14, k15: 15,
+            zAlpha: 1, zBeta: 2, zGamma: 3,
+        };
+        const api = loadMod();
+        return {
+            run: (s) => api.runBatch(s) + noise.k0,
+        };
+        "#,
+        &ProgramOptions::new(),
+    );
+    init.json().expect("init");
+    // (3 + 5 + 7 + 14) * 4 = 116
+    assert_eq!(
+        sess.call("run", &[Data::from(serde_json::json!(1))])
+            .json()
+            .expect("call 1"),
+        serde_json::json!(116)
+    );
+
+    // Snapshot to bytes, restore into a brand new Runtime, and invoke again.
+    let snap = sess.save().expect("save");
+    let bytes = to_bytes(&snap);
+    let decoded = from_bytes(&bytes).expect("from_bytes");
+    let mut restored = make_rt()
+        .restore_session(&decoded)
+        .expect("restore_session");
+    assert_eq!(
+        restored
+            .call("run", &[Data::from(serde_json::json!(2))])
+            .json()
+            .expect("call after restore"),
+        serde_json::json!(232)
+    );
+}

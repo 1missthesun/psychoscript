@@ -327,6 +327,18 @@ impl Vm {
     // Inlined into `method`; see there.
     #[inline(always)]
     pub fn native_fn(&mut self, name: &'static str, length: u8, f: NativeFn, data: Value) -> Value {
+        self.native_fn_fast(name, length, f, data, FastMath::None)
+    }
+
+    #[inline(always)]
+    pub(crate) fn native_fn_fast(
+        &mut self,
+        name: &'static str,
+        length: u8,
+        f: NativeFn,
+        data: Value,
+        fast: FastMath,
+    ) -> Value {
         let name = self.atoms.intern_static(name);
         let proto = self.realm.function_proto;
         Value::Obj(self.alloc(Obj::new(
@@ -337,8 +349,24 @@ impl Vm {
                 name,
                 length,
                 ctor: false,
+                fast,
             },
         )))
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_method(
+        &mut self,
+        target: Id,
+        name: &'static str,
+        length: u8,
+        f: NativeFn,
+        fast: FastMath,
+    ) -> Value {
+        let v = self.native_fn_fast(name, length, f, Value::Undef, fast);
+        let key = self.atoms.intern(name);
+        self.define_hidden(target, key, v);
+        v
     }
 
     // Inlined into the setup of built-ins, which runs for every run: with the collector's hooks in `alloc`, `heap[_]`
@@ -377,6 +405,7 @@ impl Vm {
                 name: name_atom,
                 length,
                 ctor: true,
+                fast: FastMath::None,
             },
         ));
         let (pk, ck) = (self.names.prototype, self.names.constructor);
@@ -432,6 +461,7 @@ impl Vm {
                 name,
                 length: 0,
                 ctor: false,
+                fast: FastMath::None,
             },
         ));
         self.realm.function_proto = function_proto;

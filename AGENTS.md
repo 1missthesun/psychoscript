@@ -15,5 +15,20 @@
   `bun test test/test262.test.ts`. Update `skipped.txt` with `bun run script/test262-report.ts --write`.
 - Keep `interpreter-support.md` and `README.md` in step with behavior changes.
 - VM code works on `Value`, not `unknown`. Only `src/effect/` imports `effect` (an optional peer dependency).
-- `rust/` is a Rust implementation held to parity with `src/` by recordings made from it; see `rust/README.md`.
+- `rust/` is a Rust implementation held to parity with `src/` by recordings made from it; see `rust/README.md` and `rust/AGENTS.md` (Rust rules and gates).
 - PRs go into `dev` and are squash-merged. Changes to `.github/` need Dax.
+
+## Pre-PR verification matrix
+
+Every PR must include an empirically verified checklist/matrix in the PR body proving each invariant below is
+working, unchanged, or improved (cite the actual commands and observed results, not assumptions):
+
+- [ ] **Durability:** suspend/resume, durable host calls, and `Session::save` / `Runtime::restore_session` remain
+  intact (e.g. `bun run test:roundtrip`, `cargo test -p psychoscript --test snapshot`, and
+  `PSYCHOSCRIPT_ROUNDTRIP=1` on affected Rust suites).
+- [ ] **Portable snapshots:** snapshot wire format, bytecode/build hashes, and cross-process / cross-architecture
+  portability remain intact (no host pointers, non-portable runtime state, or unversioned layout assumptions;
+  verified via snapshot round-trips and `to_bytes` / `from_bytes` checks).
+- [ ] **TypeScript reference alignment:** language features, ECMA-262 behavior, error messages, and host semantics
+  stay aligned between `rust/` and the TypeScript reference in `src/` (e.g. `bun run check`, `check-rust`,
+  conformance recordings, and `wasm32` / `GC_STRESS` where relevant).

@@ -166,9 +166,10 @@ pub struct LiveRun {
 impl LiveRun {
     /// Rust-only direct delivery from a `serde_json::Value`, avoiding an intermediate JSON stringify + re-parse.
     pub fn deliver_json(&self, value: &serde_json::Value) -> Result<(), PsychoScriptError> {
-        let converted = json::from_serde_value(value).map_err(|()| PsychoScriptError::InvalidInput {
-            reason: "Message exceeds maximum JSON nesting depth".into(),
-        })?;
+        let converted =
+            json::from_serde_value(value).map_err(|()| PsychoScriptError::InvalidInput {
+                reason: "Message exceeds maximum JSON nesting depth".into(),
+            })?;
         self.deliver_value(converted)
     }
 
@@ -805,7 +806,9 @@ impl Control {
                 if control.encoded.is_none() {
                     let c = control.clone();
                     post = post.with_plain_json(
-                        move |encode: &mut dyn FnMut() -> Option<String>, call| -> Option<HostResult> {
+                        move |encode: &mut dyn FnMut() -> Option<String>,
+                              call|
+                              -> Option<HostResult> {
                             if let Err(e) = c.interrupted() {
                                 return Some(Err(e));
                             }

@@ -60,32 +60,67 @@ struct LiveStore {
     data: FxHashMap<TypeId, Box<dyn Any>>,
 }
 
+#[derive(Default)]
+struct LiveStores {
+    /// 1-entry cache for the most recently accessed `LiveSession` on this thread.
+    last: Option<(u64, Rc<RefCell<LiveStore>>)>,
+    map: FxHashMap<u64, Rc<RefCell<LiveStore>>>,
+}
+
 thread_local! {
-    static LIVE_STORES: RefCell<FxHashMap<u64, Rc<RefCell<LiveStore>>>> =
-        RefCell::new(FxHashMap::default());
+    static LIVE_STORES: RefCell<LiveStores> = RefCell::new(LiveStores::default());
 }
 
 fn register_live_store(live_id: u64) {
     let store = Rc::new(RefCell::new(LiveStore::default()));
-    let _ = LIVE_STORES.try_with(|stores| {
-        stores.borrow_mut().insert(live_id, store);
-    });
+    let prev = LIVE_STORES
+        .try_with(|cell| {
+            let mut stores = cell.borrow_mut();
+            stores.map.insert(live_id, store.clone());
+            stores.last.replace((live_id, store))
+        })
+        .ok()
+        .flatten();
+    drop(prev);
 }
 
 fn unregister_live_store(live_id: u64) {
     let removed = LIVE_STORES
-        .try_with(|stores| stores.borrow_mut().remove(&live_id))
-        .ok()
-        .flatten();
+        .try_with(|cell| {
+            let mut stores = cell.borrow_mut();
+            let cached = stores
+                .last
+                .take_if(|(id, _)| *id == live_id)
+                .map(|(_, s)| s);
+            let from_map = stores.map.remove(&live_id);
+            (cached, from_map)
+        })
+        .ok();
     // Drop the store (and all captured closures / typed host data) OUTSIDE the TLS RefCell borrow.
     drop(removed);
 }
 
 fn get_live_store(live_id: u64) -> Option<Rc<RefCell<LiveStore>>> {
-    LIVE_STORES
-        .try_with(|stores| stores.borrow().get(&live_id).cloned())
-        .ok()
-        .flatten()
+    let (found, prev) = LIVE_STORES
+        .try_with(|cell| {
+            {
+                let stores = cell.borrow();
+                if let Some((cached_id, store)) = &stores.last
+                    && *cached_id == live_id
+                {
+                    return (Some(store.clone()), None);
+                }
+            }
+            let mut stores = cell.borrow_mut();
+            let store = stores.map.get(&live_id).cloned();
+            let prev = store
+                .as_ref()
+                .and_then(|s| stores.last.replace((live_id, s.clone())));
+            (store, prev)
+        })
+        .ok()?;
+    drop(prev);
+    found
 }
 
 fn insert_local_fn(live_id: u64, func: Rc<LocalFn>) -> Option<(u32, u32)> {
@@ -108,13 +143,40 @@ fn lookup_local_fn(live_id: u64, slot: u32, generation: u32) -> Option<Rc<LocalF
     if generation == 0 {
         return None;
     }
-    let store = get_live_store(live_id)?;
-    let s = store.borrow();
-    let entry = s.fns.get(slot as usize)?;
-    if entry.generation != generation {
-        return None;
-    }
-    entry.func.clone()
+    let (found, prev) = LIVE_STORES
+        .try_with(|cell| {
+            // Fast path: 1-entry cache hit without hashing or cloning the store Rc.
+            {
+                let stores = cell.borrow();
+                if let Some((cached_id, store)) = &stores.last
+                    && *cached_id == live_id
+                {
+                    let s = store.borrow();
+                    let func = s
+                        .fns
+                        .get(slot as usize)
+                        .filter(|e| e.generation == generation)
+                        .and_then(|e| e.func.clone());
+                    return (func, None);
+                }
+            }
+            let mut stores = cell.borrow_mut();
+            let Some(store) = stores.map.get(&live_id).cloned() else {
+                return (None, None);
+            };
+            let func = {
+                let s = store.borrow();
+                s.fns
+                    .get(slot as usize)
+                    .filter(|e| e.generation == generation)
+                    .and_then(|e| e.func.clone())
+            };
+            let prev = stores.last.replace((live_id, store));
+            (func, prev)
+        })
+        .ok()?;
+    drop(prev);
+    found
 }
 
 /// Releases reclaimed local closures from `LIVE_STORES` after GC sweeps their JS function objects.
@@ -418,8 +480,9 @@ impl LiveSession {
         if let Some(c) = &mut vm.cpu {
             c.enter();
         }
-        vm.slice = None;
-        vm.slice_restart();
+        if vm.limits.slice_ms.is_some() {
+            vm.slice_restart();
+        }
         vm.stack_base = &probe as *const u8 as usize;
         vm.stack_budget = crate::run::RUN_STACK_BUDGET;
         vm.start_handover_fuel();

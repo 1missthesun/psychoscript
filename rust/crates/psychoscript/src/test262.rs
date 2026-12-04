@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use crate::builtins::arg;
-use crate::object::{Closure, Kind, Obj};
+use crate::object::{Closure, FastMath, Kind, Obj};
 use crate::strings::Strings;
 use crate::value::{Id, Value};
 use crate::vm::{NativeFn, Res, Vm};
@@ -162,6 +162,7 @@ fn harness(vm: &mut Vm) {
             name: name_atom,
             length: 1,
             ctor: true,
+            fast: FastMath::None,
         },
     ));
     vm.heap[ctor as usize]

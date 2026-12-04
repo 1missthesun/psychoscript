@@ -421,10 +421,17 @@ pub fn parse_float_prefix(s: &str) -> f64 {
     t[..end].parse::<f64>().unwrap_or(f64::NAN)
 }
 
+#[inline]
 pub fn to_int32(x: f64) -> i32 {
-    if x.is_finite() && x.abs() < 2147483648.0 {
+    if (-2147483648.0..2147483648.0).contains(&x) {
         return x as i32;
     }
+    to_int32_slow(x)
+}
+
+#[cold]
+#[inline(never)]
+fn to_int32_slow(x: f64) -> i32 {
     if !x.is_finite() {
         return 0;
     }
@@ -516,6 +523,13 @@ impl Default for Slot {
 impl Slot {
     pub const UNDEF: Slot = Slot(T_UNDEF << 48);
     pub const UNINIT: Slot = Slot(T_UNINIT << 48);
+    pub const FALSE: Slot = Slot::bool(false);
+    pub const TRUE: Slot = Slot::bool(true);
+
+    #[inline(always)]
+    pub const fn bool(b: bool) -> Slot {
+        Slot((T_BOOL << 48) | b as u64)
+    }
 
     #[inline(always)]
     pub fn num(f: f64) -> Slot {
@@ -524,6 +538,13 @@ impl Slot {
         } else {
             Slot(f.to_bits())
         }
+    }
+
+    /// A number guaranteed not to be NaN (e.g. converted from an integer), skipping the NaN canonicalization check.
+    #[inline(always)]
+    pub fn finite(f: f64) -> Slot {
+        debug_assert!(!f.is_nan());
+        Slot(f.to_bits())
     }
 
     #[inline(always)]
@@ -564,7 +585,7 @@ impl Slot {
             Value::Num(f) => Slot::num(f),
             Value::Undef => Slot::UNDEF,
             Value::Null => Slot(T_NULL << 48),
-            Value::Bool(b) => Slot(T_BOOL << 48 | b as u64),
+            Value::Bool(b) => Slot::bool(b),
             Value::Str(s) => Slot(T_STR << 48 | s as u64),
             Value::Obj(o) => Slot(T_OBJ << 48 | o as u64),
             Value::Sym(s) => Slot(T_SYM << 48 | s as u64),

@@ -59,9 +59,20 @@ pub enum Op {
     Rest(u32),
 
     GetProp(Atom),
+    /// `GetLocal(i)` followed by `GetProp(a)`: reads property `a` of local `i` without pushing the receiver.
+    GetPropLocal(u32, Atom),
     SetProp(Atom),
     GetElem,
+    /// `local_arr[local_idx]` (`off == 0`) or `local_arr[local_idx + off]` (`off >= 1`): `(off, arr, idx)`.
+    GetElemLocalOff(u8, u32, u32),
     SetElem,
+    /// Statement-position `SetElem` that discards the assigned value.
+    SetElemDrop,
+    /// Pre-RHS target preparation for statement-position `local_arr[local_idx + off] = rhs`:
+    /// pushes `[arr, key]` after `write_key` so `rhs` runs after base/key evaluation and validation.
+    PrepElemLocalOff(u8, u32, u32),
+    /// Statement-position `local_arr[local_idx + off] = pop()` when RHS is proven pure: `(off, arr, idx)`.
+    SetElemLocalOff(u8, u32, u32),
     /// A destructuring pattern's read of `key`: a member read that lets a promise's missing key read as undefined.
     DestructProp(Atom),
     /// `obj key` -> `value`: [`Op::DestructProp`] with a key that `ToKey` made.
@@ -151,8 +162,33 @@ pub enum Op {
     Le,
     Gt,
     Ge,
-    /// A binary operator whose right operand is an integer immediate.
+    /// Direct binary arithmetic with an integer immediate right operand (1-stage dispatch).
+    AddI(i32),
+    SubI(i32),
+    MulI(i32),
+    DivI(i32),
+    /// A binary operator whose right operand is an integer immediate (mod and comparisons).
     ArithI(Arith, i32),
+    /// `local[a] op local[b]` -> pushes result.
+    ArithLocals(Arith, u32, u32),
+    /// `<tos> op local[b]` -> replaces top of stack in place.
+    ArithLocalR(Arith, u32),
+    /// `local[a] op <tos>` -> replaces top of stack in place (when RHS does not write `local[a]`).
+    ArithLocalL(Arith, u32),
+    /// Fused 3-local linear-algebra ops (plain local slots < 256).
+    /// Uses `Op`'s existing `(u8, u32, u32)` / `(u32, u32)` payload shapes (leaving bytes 2..4
+    /// dead padding) so the dispatch header stays at 4 loads.
+    /// `local[a] + (local[b] * local[c])`
+    AddMulLocals(u8, u32, u32),
+    /// `(local[a] * local[b]) + local[c]`
+    MulAddLocals(u8, u32, u32),
+    /// `local[a] - (local[b] * local[c])`
+    SubMulLocals(u8, u32, u32),
+    /// `(local[a] * local[b]) - local[c]`
+    MulSubLocals(u8, u32, u32),
+    /// Fused 4-local dot-product op: `(local[a] * local[b]) + (local[c] * local[d])`,
+    /// packed as `((a as u32) | ((b as u32) << 16), (c as u32) | ((d as u32) << 16))`.
+    Dot2Locals(u32, u32),
     Neg,
     ToNumber,
     ToNumeric,
@@ -169,8 +205,20 @@ pub enum Op {
     Template(u32),
     /// `local += pop()` in statement position, appending in place to a string only this local holds.
     AddLocal(u32),
+    /// `local += k` on a plain local in statement position for an integer immediate.
+    AddLocalI(u32, i32),
+    /// `local -= k` on a plain local in statement position for an integer immediate.
+    SubLocalI(u32, i32),
     /// `local++` on a plain local in statement position.
     IncLocal(u32),
+    /// `local--` on a plain local in statement position.
+    DecLocal(u32),
+    /// Counted `for` loop footer (`((idx as u32) | ((lim as u32) << 16), body_target)`):
+    /// back-edge tick, `idx++`, branch to `body_target` while `idx < lim`.
+    ForLoopLt(u32, u32),
+    /// Counted `for` loop footer (`((idx as u32) | ((lim as u32) << 16), body_target)`):
+    /// back-edge tick, `idx++`, branch to `body_target` while `idx <= lim`.
+    ForLoopLe(u32, u32),
 
     Jump(u32),
     JumpIfFalse(u32),
@@ -179,6 +227,10 @@ pub enum Op {
     JumpUnless(Arith, u32),
     /// `JumpUnless` with an integer immediate as the right operand: `a` -> ``.
     JumpUnlessI(Arith, i32, u32),
+    /// Fused `GetLocal2(a, b) + Lt + JumpIfFalse(t)`: `((a as u32) | ((b as u32) << 16), t)`.
+    JumpIfFalseLtLocal(u32, u32),
+    /// Fused `GetLocal2(a, b) + Le + JumpIfFalse(t)`: `((a as u32) | ((b as u32) << 16), t)`.
+    JumpIfFalseLeLocal(u32, u32),
     JumpIfFalseKeep(u32),
     JumpIfTrueKeep(u32),
     JumpIfNotNullishKeep(u32),
@@ -231,8 +283,28 @@ pub enum Op {
     IterClose(u32),
     IterCloseQuiet(u32),
     ForIn(u32),
+    /// Direct destination-register local superinstruction (`LOCAL_OP_*`):
+    /// - `LOCAL_OP_ADD/SUB/MUL/DIV`: `local[dst] = local[a] op local[b]` with `x = dst | (a << 16)`, `y = b`.
+    /// - `LOCAL_OP_GET_ELEM`: `local[dst] = local[arr][local[idx] + off]` with `x = dst | (arr << 16)`, `y = idx | (off << 16)`.
+    /// - `LOCAL_OP_ADD_I/SUB_I/SUB_IMM/MUL_I/DIV_I`: `local[dst] = local[src] op k` (or `k - local[src]`) with `x = dst | (src << 16)`, `y = k as u32`.
+    ///
+    /// Uses `Op`'s existing `(u8, u32, u32)` payload shape so the dispatch header stays at 4 loads.
+    LocalStore(u8, u32, u32),
 }
 
+// Keep bytecode dense: new superinstructions must fit within the existing 12-byte Op layout.
+const _: () = assert!(std::mem::size_of::<Op>() == 12);
+
+pub const LOCAL_OP_ADD: u8 = 0;
+pub const LOCAL_OP_SUB: u8 = 1;
+pub const LOCAL_OP_MUL: u8 = 2;
+pub const LOCAL_OP_DIV: u8 = 3;
+pub const LOCAL_OP_GET_ELEM: u8 = 4;
+pub const LOCAL_OP_ADD_I: u8 = 5;
+pub const LOCAL_OP_SUB_I: u8 = 6;
+pub const LOCAL_OP_SUB_IMM: u8 = 7;
+pub const LOCAL_OP_MUL_I: u8 = 8;
+pub const LOCAL_OP_DIV_I: u8 = 9;
 pub const ITER_FOR_OF: u8 = 0;
 pub const ITER_DESTRUCTURE: u8 = 1;
 pub const ITER_DELEGATE: u8 = 2;
@@ -394,6 +466,7 @@ pub(crate) fn rebase_op(
         | Op::ThrowConst(a)
         | Op::ThrowRef(a)
         | Op::GetProp(a)
+        | Op::GetPropLocal(_, a)
         | Op::SetProp(a)
         | Op::DestructProp(a)
         | Op::GetPropW(a)
@@ -432,7 +505,11 @@ pub(crate) fn rebase_op(
         | Op::Arguments
         | Op::Rest(_)
         | Op::GetElem
+        | Op::GetElemLocalOff(_, _, _)
         | Op::SetElem
+        | Op::SetElemDrop
+        | Op::PrepElemLocalOff(_, _, _)
+        | Op::SetElemLocalOff(_, _, _)
         | Op::DestructElem
         | Op::WriteKey
         | Op::DelElem
@@ -478,7 +555,19 @@ pub(crate) fn rebase_op(
         | Op::Le
         | Op::Gt
         | Op::Ge
+        | Op::AddI(_)
+        | Op::SubI(_)
+        | Op::MulI(_)
+        | Op::DivI(_)
         | Op::ArithI(_, _)
+        | Op::ArithLocals(_, _, _)
+        | Op::ArithLocalR(_, _)
+        | Op::ArithLocalL(_, _)
+        | Op::AddMulLocals(_, _, _)
+        | Op::MulAddLocals(_, _, _)
+        | Op::SubMulLocals(_, _, _)
+        | Op::MulSubLocals(_, _, _)
+        | Op::Dot2Locals(_, _)
         | Op::Neg
         | Op::ToNumber
         | Op::ToNumeric
@@ -491,12 +580,20 @@ pub(crate) fn rebase_op(
         | Op::ToStr
         | Op::Concat(_)
         | Op::AddLocal(_)
+        | Op::AddLocalI(_, _)
+        | Op::SubLocalI(_, _)
+        | Op::LocalStore(_, _, _)
         | Op::IncLocal(_)
+        | Op::DecLocal(_)
+        | Op::ForLoopLt(_, _)
+        | Op::ForLoopLe(_, _)
         | Op::Jump(_)
         | Op::JumpIfFalse(_)
         | Op::JumpIfTrue(_)
         | Op::JumpUnless(_, _)
         | Op::JumpUnlessI(_, _, _)
+        | Op::JumpIfFalseLtLocal(_, _)
+        | Op::JumpIfFalseLeLocal(_, _)
         | Op::JumpIfFalseKeep(_)
         | Op::JumpIfTrueKeep(_)
         | Op::JumpIfNotNullishKeep(_)
@@ -533,8 +630,30 @@ pub(crate) fn rebase_op(
     true
 }
 
+const _: () = assert!(std::mem::size_of::<Op>() == 12);
+
+/// One inline-cache word per instruction: where a member instruction last found its key in the holder's
+/// properties. A hint only, checked on every use, so a stale or shared one is never wrong.
+#[derive(Debug, Default)]
+pub(crate) struct Ic(pub(crate) Box<[std::sync::atomic::AtomicU32]>);
+
+impl Ic {
+    pub(crate) fn new(n: usize) -> Ic {
+        Ic((0..n)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect())
+    }
+}
+
+impl Clone for Ic {
+    fn clone(&self) -> Ic {
+        Ic::new(self.0.len())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FuncProto {
+    pub(crate) ic: Ic,
     pub name: Atom,
     pub code: Vec<Op>,
     /// Source offset of each instruction, for diagnostics.
@@ -586,6 +705,7 @@ impl FuncProto {
             | Op::ThrowConst(a)
             | Op::ThrowRef(a)
             | Op::GetProp(a)
+            | Op::GetPropLocal(_, a)
             | Op::SetProp(a)
             | Op::DestructProp(a)
             | Op::GetPropW(a)

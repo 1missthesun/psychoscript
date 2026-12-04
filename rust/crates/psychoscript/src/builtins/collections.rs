@@ -108,14 +108,14 @@ pub fn setup(vm: &mut Vm) {
     vm.define_hidden(ip, SYM_ITERATOR, self_iter);
 
     let gp = vm.realm.generator_proto;
-    vm.methods(
+    vm.fast_method(
         gp,
-        &[
-            ("next", 1, gen_next),
-            ("return", 1, gen_return),
-            ("throw", 1, gen_throw),
-        ],
+        "next",
+        1,
+        gen_next,
+        crate::object::FastMath::GeneratorNext,
     );
+    vm.methods(gp, &[("return", 1, gen_return), ("throw", 1, gen_throw)]);
 }
 
 // ---------- Map and Set ----------
@@ -417,7 +417,7 @@ pub(crate) fn gen_resume_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<St
     }
 }
 
-fn gen_next(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+pub(crate) fn gen_next(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     gen_resume(vm, &this, 0, arg(args, 0), callee)
 }
 

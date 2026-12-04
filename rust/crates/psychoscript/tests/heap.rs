@@ -476,3 +476,309 @@ fn run_heap_bytes_in_the_round_trip_mode() {
         "run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats",
     );
 }
+
+#[test]
+fn duplicate_fresh_strings_trip_memory_limit() {
+    let rt = capped(2 * 1024 * 1024);
+    for code in [
+        "const a = []; for (let i = 0; i < 500; i++) a.push('x'.repeat(10_000)); return a.length",
+        "const p = 'x'.repeat(5_000); const a = []; for (let i = 0; i < 500; i++) a.push(p + p); return a.length",
+    ] {
+        assert_eq!(
+            kind(&rt, code),
+            DiagnosticKind::MemoryLimitExceeded,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn shared_string_counts_once_and_preserves_heap_bytes_across_snapshot_round_trip() {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    use psychoscript::{ProgramOptions, RunOutcome, from_bytes, to_bytes};
+
+    const CAP: u64 = 2 * 1024 * 1024;
+    let code = r#"
+        const s = 'x'.repeat(10_000)
+        const a = []
+        for (let i = 0; i < 10_000; i++) a.push(s)
+        Math.kept = a
+        await pause()
+        return a.length
+    "#;
+
+    // Direct run: the shared string is counted once (~180 KiB total, well under 2 MiB).
+    let direct_run = Arc::new(Mutex::new(None));
+    let keep = direct_run.clone();
+    let rt_direct = capped(CAP).globals(move |run| {
+        *keep.lock().unwrap() = Some(run.clone());
+        [(
+            "pause",
+            HostFunction::new_async(|_, _| async { Ok(HostValue::Undefined) }).idempotent(),
+        )]
+    });
+    assert_eq!(rt_direct.execute(code).json().unwrap(), json!(10_000));
+    let direct_bytes = direct_run
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .heap_bytes()
+        .unwrap();
+    assert!(
+        direct_bytes > 160_000 && direct_bytes < 256 * 1024,
+        "expected shared string + 10k-element array (~180 KiB), got {direct_bytes}"
+    );
+
+    // Snapshot round-trip: suspending and resuming from bytes preserves sharing and identical heap_bytes().
+    let should_block = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    let make_rt = || {
+        let (flag, tx) = (should_block.clone(), tx.clone());
+        let handle = Arc::new(Mutex::new(None));
+        let keep = handle.clone();
+        let rt = capped(CAP).measure_heap(true).globals(move |run| {
+            *keep.lock().unwrap() = Some(run.clone());
+            let (flag, tx) = (flag.clone(), tx.clone());
+            [(
+                "pause",
+                HostFunction::new_async(move |_, _| {
+                    let block = flag.swap(false, Ordering::SeqCst);
+                    let tx = tx.clone();
+                    async move {
+                        if block {
+                            let _ = tx.send(());
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(HostValue::Undefined)
+                    }
+                })
+                .idempotent(),
+            )]
+        });
+        (rt, handle)
+    };
+    let (rt_save, _save_run) = make_rt();
+    let (rt_resume, resume_run) = make_rt();
+    let program = rt_save.program(code, &ProgramOptions::new());
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            rx.recv().unwrap();
+            suspender.suspend(None).unwrap();
+        });
+        let out = program.run_resumable().unwrap();
+        h.join().unwrap();
+        out
+    });
+    let RunOutcome::Suspended(saved) = outcome else {
+        panic!("expected deterministic suspend");
+    };
+    let state = from_bytes(&to_bytes(&saved.state)).unwrap();
+    assert_eq!(
+        rt_resume
+            .resume(&state)
+            .unwrap()
+            .run()
+            .unwrap()
+            .json()
+            .unwrap(),
+        json!(10_000)
+    );
+    let resumed_bytes = resume_run
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .heap_bytes()
+        .unwrap();
+    assert_eq!(resumed_bytes, direct_bytes);
+}
+
+#[test]
+fn large_bigints_trip_memory_limit_across_reachability_paths() {
+    let rt = capped(1_000_000);
+    for code in [
+        // 100 distinct ~125 KB BigInts (~12.5 MB) in an array, dropped before return so mid-run charging must stop it.
+        "let a = []; const base = 1n << 1_000_000n; for (let i = 0; i < 100; i++) a.push(base + BigInt(i)); a = null; return 1",
+        // Closure-captured BigInts held through closure cells.
+        "const a = []; const base = 1n << 1_000_000n; for (let i = 0; i < 20; i++) { const x = base + BigInt(i); a.push(() => x) } return a.length",
+        // Error own-property BigInts.
+        r#"const e = new Error("e"); const base = 1n << 1_000_000n; for (let i = 0; i < 20; i++) e["k" + i] = base + BigInt(i); return 1"#,
+        // Function own-property BigInts.
+        r#"function f() {} const base = 1n << 1_000_000n; for (let i = 0; i < 20; i++) f["k" + i] = base + BigInt(i); return 1"#,
+        // WeakMap values with live keys.
+        "const wm = new WeakMap(); const keys = []; const base = 1n << 1_000_000n; for (let i = 0; i < 20; i++) { const k = {}; keys.push(k); wm.set(k, base + BigInt(i)) } return keys.length",
+    ] {
+        assert_eq!(
+            kind(&rt, code),
+            DiagnosticKind::MemoryLimitExceeded,
+            "{code}"
+        );
+    }
+
+    // WeakMap values whose keys are unreachable stay under the cap.
+    assert_eq!(
+        rt.execute("const wm = new WeakMap(); const base = 1n << 1_000_000n; for (let i = 0; i < 20; i++) wm.set({}, base + BigInt(i)); return 1")
+            .result
+            .unwrap(),
+        json!(1)
+    );
+
+    // A large BigInt literal (> 16 KB bits => 2065 bytes) loaded before snapshot_base counts when live,
+    // and stays uncounted when only present in vm.consts.
+    let zeros = "0".repeat(4096);
+    let live_lit = format!("const x = 0x1{zeros}n; return x === 0n");
+    assert_eq!(
+        kind(&capped(1_024), &live_lit),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+    let dead_lit = format!("if (false) {{ const x = 0x1{zeros}n; return x === 0n }} return 1");
+    assert_eq!(capped(1_024).execute(&dead_lit).result.unwrap(), json!(1));
+}
+
+#[test]
+fn small_bigints_and_large_bigint_heap_bytes_across_snapshot_round_trip() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    use psychoscript::{ProgramOptions, RunOutcome, from_bytes, to_bytes};
+
+    // Small inline BigInts and <= 128-bit BigInts stay unbilled under a small cap.
+    let small = capped(4_096).execute(
+        "let s = 0n; for (let i = 0; i < 10_000; i++) s += 1n + BigInt(i); const a = 1n << 127n; const b = -(1n << 127n); return [Number(s), a + b === 0n]",
+    );
+    assert_eq!(small.result.unwrap(), json!([50_005_000, true]));
+
+    // Exact boundary: 128-bit positive (BigNum::Large with bits() == 128) counts 0; 129-bit counts 16 + 17 = 33.
+    assert_eq!(
+        capped(16)
+            .execute("const x = (1n << 128n) - 1n; return x > 0n")
+            .result
+            .unwrap(),
+        json!(true)
+    );
+    assert_eq!(
+        kind(&capped(32), "const x = 1n << 128n; return x > 0n"),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+    assert_eq!(
+        capped(33)
+            .execute("const x = 1n << 128n; return x > 0n")
+            .result
+            .unwrap(),
+        json!(true)
+    );
+
+    // Run::heap_bytes() reflects live large BigInts (allocated and literal) accurately across snapshot round-trip.
+    let zeros = "0".repeat(4096);
+    let code = format!(
+        r#"
+        const big = 1n << 1_000_000n
+        const lit = 0x1{zeros}n
+        await pause()
+        await pause()
+        const h1 = heap()
+        const big2 = big + 1n
+        await pause()
+        const h2 = heap()
+        return [h1, h2, big2 - big === 1n, lit > 0n]
+    "#
+    );
+
+    let suspend_and_resume = |save: Runtime, resume: Runtime, code: &str| {
+        let should_block = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let host = |rt: Runtime| {
+            let (flag, tx) = (should_block.clone(), tx.clone());
+            rt.globals(move |run| {
+                let (flag, tx, run) = (flag.clone(), tx.clone(), run.clone());
+                [
+                    (
+                        "pause",
+                        HostFunction::new_async(move |_, _| {
+                            let block = flag.swap(false, Ordering::SeqCst);
+                            let tx = tx.clone();
+                            async move {
+                                if block {
+                                    let _ = tx.send(());
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok(HostValue::Undefined)
+                            }
+                        })
+                        .idempotent(),
+                    ),
+                    (
+                        "heap",
+                        HostFunction::new(move |_, _| {
+                            run.heap_bytes()
+                                .map_or(HostValue::Null, |b| HostValue::Number(b as f64))
+                        }),
+                    ),
+                ]
+            })
+        };
+        let (rt, resume) = (host(save), host(resume));
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let outcome = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                suspender.suspend(None).unwrap();
+            });
+            let out = program.run_resumable().unwrap();
+            h.join().unwrap();
+            out
+        });
+        let RunOutcome::Suspended(saved) = outcome else {
+            panic!("expected deterministic suspend");
+        };
+        let state = from_bytes(&to_bytes(&saved.state)).unwrap();
+        resume.resume(&state).unwrap().run().unwrap()
+    };
+
+    let measuring = || Runtime::make().measure_heap(true);
+    let throughout = suspend_and_resume(measuring(), measuring(), &code)
+        .json()
+        .unwrap();
+    let resumed = suspend_and_resume(Runtime::make(), measuring(), &code)
+        .json()
+        .unwrap();
+
+    // 1n << 1_000_000n is 16 + ceil(1_000_001 / 8) = 125_017 bytes; lit is 16 + ceil(16_385 / 8) = 2_065 bytes.
+    let one_big = 16 + 1_000_001u64.div_ceil(8);
+    let lit_bytes = 16 + (4096 * 4 + 1u64).div_ceil(8);
+    let h1 = throughout[0].as_u64().unwrap();
+    let h2 = throughout[1].as_u64().unwrap();
+    assert_eq!(throughout[2], json!(true));
+    assert_eq!(throughout[3], json!(true));
+    assert!(h1 >= one_big + lit_bytes, "h1={h1}");
+    assert_eq!(h2 - h1, one_big, "h1={h1} h2={h2}");
+    // Direct execution (no suspend) and resuming a state saved without a meter produce identical measurements.
+    let direct = measuring()
+        .globals(|run| {
+            let run = run.clone();
+            [
+                (
+                    "pause",
+                    HostFunction::new_async(|_, _| async { Ok(HostValue::Undefined) }).idempotent(),
+                ),
+                (
+                    "heap",
+                    HostFunction::new(move |_, _| {
+                        run.heap_bytes()
+                            .map_or(HostValue::Null, |b| HostValue::Number(b as f64))
+                    }),
+                ),
+            ]
+        })
+        .execute(&code)
+        .json()
+        .unwrap();
+    assert_eq!(resumed, throughout);
+    assert_eq!(direct, throughout);
+}

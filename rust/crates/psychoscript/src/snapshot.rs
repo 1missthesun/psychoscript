@@ -846,6 +846,7 @@ impl Enc<'_> {
                 name,
                 length,
                 ctor,
+                ..
             } => {
                 let Some(i) = self.natives.index.get(&(*f as usize)).map(|&i| i as usize) else {
                     return Err(SnapshotError::new(
@@ -2354,6 +2355,7 @@ impl Dec<'_> {
                     name: u32_(f(3)?)?,
                     length: u32_(f(4)?)? as u8,
                     ctor: boolean(f(5)?)?,
+                    fast: crate::builtins::string::fast_math_of(*native),
                 }
             }
             "b" => Kind::Bound(Box::new((

@@ -344,16 +344,21 @@ pub(crate) fn call_direct(
     f: Arc<DirectFn>,
     this: Value,
     args: &[Value],
-    label: &str,
+    label: Option<String>,
 ) -> crate::vm::Res {
     let call = vm.host.next_call();
-    vm.host.enter_sync(call, label.to_owned());
+    let watched = label.is_some();
+    if let Some(label) = label {
+        vm.host.enter_sync(call, label);
+    }
     let span = vm.host_span();
     let mut ctx = HostCtx { vm, span };
     let r = f(&mut ctx, Args { this, args });
     let HostCtx { vm, span } = ctx;
     vm.end_host_span(span);
-    vm.host.leave_sync();
+    if watched {
+        vm.host.leave_sync();
+    }
     r.map(|v| v.v).map_err(|e| e.v)
 }
 
@@ -398,8 +403,32 @@ impl<'a> HostCtx<'a> {
     /// A string's text, borrowed from the run; an unpaired surrogate reads as U+FFFD.
     pub fn text(&self, v: Val<'a>) -> Option<Cow<'_, str>> {
         match v.v {
-            Value::Str(s) => Some(crate::strings::host_text(self.vm.text(s))),
+            Value::Str(s) => {
+                let raw = self.vm.text(s);
+                if self.vm.atoms.bufs[s as usize].ascii {
+                    Some(Cow::Borrowed(raw))
+                } else {
+                    Some(crate::strings::host_text(raw))
+                }
+            }
             _ => None,
+        }
+    }
+
+    /// Borrows a string's UTF-8 text without allocation when possible and passes it to `f`;
+    /// returns `None` for non-strings. Unpaired surrogates read as U+FFFD (as [`HostCtx::text`]).
+    #[inline]
+    pub fn with_str<R>(&self, v: Val<'a>, f: impl FnOnce(&str) -> R) -> Option<R> {
+        let Value::Str(s) = v.v else {
+            return None;
+        };
+        let raw = self.vm.text(s);
+        if self.vm.atoms.bufs[s as usize].ascii {
+            return Some(f(raw));
+        }
+        match crate::strings::host_text(raw) {
+            Cow::Borrowed(text) => Some(f(text)),
+            Cow::Owned(text) => Some(f(&text)),
         }
     }
 
@@ -488,6 +517,72 @@ impl<'a> HostCtx<'a> {
         self.write(o, setter, v)
     }
 
+    /// Appends `val` to JS array `arr` in O(1) without interning `"length"` or invoking JS.
+    ///
+    /// - Fast path for writable, extensible, dense arrays: pushes directly onto the backing vector
+    ///   with GC write barriers and circularity / heap-meter accounting, returning `Ok(true)`.
+    /// - Sparse arrays fall back to `Array.prototype.push` sparse semantics (`Ok(true)`).
+    /// - Frozen, sealed, non-extensible, circular, or max-length violations return the matching
+    ///   JS `Error` as `Err(Val)`.
+    /// - Non-arrays or doomed slots return `Ok(false)`.
+    pub fn array_push(&mut self, arr: Val<'a>, val: Val<'a>) -> Result<bool, Val<'a>> {
+        if self.vm.fatal.is_some() {
+            return Err(Val::undefined());
+        }
+        let Value::Obj(id) = arr.v else {
+            return Ok(false);
+        };
+        if (id as usize) >= self.vm.heap.len()
+            || self.vm.gc_is_doomed(arr.v)
+            || self.vm.gc_is_doomed(val.v)
+        {
+            return Ok(false);
+        }
+        let (is_array, flags) = {
+            let o = &self.vm.heap[id as usize];
+            (matches!(o.kind, Kind::Array(_)), o.flags)
+        };
+        if !is_array {
+            return Ok(false);
+        }
+        if flags
+            & (crate::object::FROZEN
+                | crate::object::SEALED
+                | crate::object::NON_EXTENSIBLE
+                | crate::object::SPARSE)
+            != 0
+        {
+            let prev_fault = self.vm.reads.fault.take();
+            let res = crate::builtins::array::push_slow(self.vm, id, val.v);
+            let res = self.vm.checked_native(res);
+            self.vm.reads.fault = prev_fault;
+            res.map_err(Val::of)?;
+            return Ok(true);
+        }
+        if matches!(val.v, Value::Obj(_)) {
+            self.vm
+                .reject_circular(id, &val.v, "Array.push result")
+                .map_err(Val::of)?;
+        }
+        if let Kind::Array(items) = &self.vm.heap[id as usize].kind
+            && items.len() >= crate::ops::MAX_ARRAY_LEN
+        {
+            return Err(Val::of(self.vm.range_error("Invalid array length.")));
+        }
+        if self.vm.heap_meter.is_some() {
+            self.vm.charge_elements(1);
+        }
+        if self.vm.heap.marking {
+            self.vm.gc_shade_value(val.v);
+        }
+        // Indexing `&mut self.vm.heap[id as usize]` runs the SATB write barrier while marking.
+        if let Kind::Array(items) = &mut self.vm.heap[id as usize].kind {
+            items.push(val.v);
+        }
+        self.vm.heap.mark_contained(val.v);
+        Ok(true)
+    }
+
     fn read(&mut self, o: Val<'a>, read: Read) -> Result<Val<'a>, Val<'a>> {
         match read {
             Read::Value(v) => Ok(Val::of(v)),
@@ -523,9 +618,18 @@ impl<'a> HostCtx<'a> {
         if self.vm.fatal.is_some() {
             return Err(Val::undefined());
         }
-        let args: Vec<Value> = args.iter().map(|v| v.v).collect();
-        self.vm.end_host_span(self.span.take());
-        let r = self.vm.call(&f.v, this.v, &args);
+        let r = if args.len() <= 8 {
+            let mut stack_args = [Value::Undef; 8];
+            for (dst, src) in stack_args.iter_mut().zip(args.iter()) {
+                *dst = src.v;
+            }
+            self.vm.end_host_span(self.span.take());
+            self.vm.call(&f.v, this.v, &stack_args[..args.len()])
+        } else {
+            let heap_args: Vec<Value> = args.iter().map(|v| v.v).collect();
+            self.vm.end_host_span(self.span.take());
+            self.vm.call(&f.v, this.v, &heap_args)
+        };
         self.span = self.vm.host_span();
         r.map(Val::of).map_err(Val::of)
     }
@@ -586,6 +690,32 @@ impl<'a> HostCtx<'a> {
                     && !self.vm.gc_is_doomed(v.v)
                     && self.vm.heap[id as usize].flags & crate::object::FROZEN != 0
         )
+    }
+
+    /// Freezes a plain object, array, or other freezable heap object in place (`FROZEN | SEALED |
+    /// NON_EXTENSIBLE`). Returns `false` for primitives, doomed/freed slots, namespaces, non-empty
+    /// typed arrays, or fatal VMs without mutating flags.
+    pub fn freeze(&mut self, v: Val<'a>) -> bool {
+        if self.vm.fatal.is_some() {
+            return false;
+        }
+        let Value::Obj(id) = v.v else {
+            return false;
+        };
+        if (id as usize) >= self.vm.heap.len() || self.vm.gc_is_doomed(v.v) {
+            return false;
+        }
+        if self.vm.is_namespace(id) {
+            return false;
+        }
+        if let Kind::Bytes(b) = &self.vm.heap[id as usize].kind
+            && b.elem.has_elements()
+            && b.len > 0
+        {
+            return false;
+        }
+        crate::builtins::object::freeze_object(self.vm, id);
+        true
     }
 
     /// A unique, ABA-safe numeric identity for a live heap object within this VM instance (valid

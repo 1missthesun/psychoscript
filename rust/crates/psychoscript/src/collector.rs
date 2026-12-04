@@ -324,11 +324,6 @@ impl Heap {
         self.len
     }
 
-    #[inline(always)]
-    pub(crate) fn base_len(&self) -> usize {
-        self.base_len
-    }
-
     /// The objects in id order.
     pub fn iter(&self) -> impl Iterator<Item = &Obj> {
         self.base.get().iter().chain(self.chunks.iter().flatten())
@@ -1852,10 +1847,8 @@ impl Vm {
                         }
                         _ => {}
                     }
-                    let old = std::mem::replace(
-                        self.heap.slot_mut(at),
-                        Obj::new(None, Kind::Ordinary),
-                    );
+                    let old =
+                        std::mem::replace(self.heap.slot_mut(at), Obj::new(None, Kind::Ordinary));
                     if let crate::object::Items::Own(mut v) = old.props.items
                         && v.capacity() > 0
                         && v.capacity() <= 16

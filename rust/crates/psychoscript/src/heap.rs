@@ -11,8 +11,10 @@
 //! - What the fresh runtime made (built-ins, host globals, and the lazy groups of built-ins it sets up later) counts
 //!   nothing, though the objects the program stored on it do.
 //! - A string value or dynamically interned property key: `STRING_BYTES` plus two per UTF-16 code unit, once per
-//!   distinct text. Compile-time/built-in property keys count as part of their property, an error's `stack` text as
-//!   part of the error, and a built-in's own texts nothing.
+//!   live string allocation (`StrId`). Compile-time/built-in property keys count as part of their property, an error's
+//!   `stack` text as part of the error, and a built-in's own texts nothing.
+//! - A BigInt wider than 128 bits: `BIGINT_BYTES` plus one per magnitude byte (`bits.div_ceil(8)`), once per
+//!   distinct value (BigInts are interned). Smaller BigInts count nothing.
 //!
 //! Measuring walks the reachable heap (`reach.rs`), so it is paced by allocation: the run counts roughly what it
 //! allocated since the last measurement (objects and strings made, what concatenations copy, array contents, elements
@@ -22,7 +24,7 @@
 //! still live) and when the run ends. Over the limit, the run stops with `MemoryLimitExceeded`. When the
 //! measurements between the first and the last fall differs from the reference's; what each one finds is the same.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::DiagnosticKind;
 use std::sync::Arc;
@@ -38,6 +40,7 @@ pub(crate) const PROPERTY_BYTES: u64 = 32;
 pub(crate) const ELEMENT_BYTES: u64 = 16;
 pub(crate) const ENTRY_BYTES: u64 = 32;
 pub(crate) const STRING_BYTES: u64 = 16;
+pub(crate) const BIGINT_BYTES: u64 = 16;
 /// What a unit of fuel is assumed to allocate, for growth nothing else counts (`push`, a property added).
 pub(crate) const FUEL_BYTES: u64 = 2;
 
@@ -298,6 +301,17 @@ impl Vm {
     }
 }
 
+/// Size of a heap BigInt in the shared model, independent of internal storage: `BIGINT_BYTES` plus its
+/// magnitude in bytes once wider than 128 bits, else `0`.
+pub(crate) fn bigint_bytes(n: &crate::builtins::bigint::BigNum) -> u64 {
+    match n {
+        crate::builtins::bigint::BigNum::Large(b) if b.bits() > 128 => {
+            BIGINT_BYTES + b.bits().div_ceil(8)
+        }
+        _ => 0,
+    }
+}
+
 /// What the run can still reach, in the size model above.
 pub(crate) fn measure(vm: &Vm) -> u64 {
     let mut w = Walk {
@@ -306,7 +320,6 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
         cells: vec![false; vm.cells.len()],
         strings: vec![false; vm.atoms.bufs.len()],
         atoms: vec![false; vm.atoms.atom_str.len()],
-        texts: FxHashSet::default(),
         work: Vec::new(),
         weak: Vec::new(),
         bytes: 0,
@@ -338,6 +351,10 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                 }
             }
             let o = &vm.heap[id as usize];
+            if let Kind::BigInt(n) = &o.kind {
+                w.bytes += bigint_bytes(n);
+                continue;
+            }
             if (id as usize) < base || own[id as usize - base] {
                 // A built-in: what the program stored on it counts, its own names and texts do not.
                 crate::reach::children(o, &mut |r| {
@@ -427,7 +444,7 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
     let own = OBJECT_BYTES + PROPERTY_BYTES * props as u64;
     match &o.kind {
         // An accessor's own object is part of its property; a buffer's storage counts as its bytes.
-        // A BigInt counts nothing, as the reference counts its primitives.
+        // A BigInt is counted in `measure` before the built-in skip.
         Kind::Accessor(_) | Kind::Storage(_) | Kind::BigInt(_) => 0,
         // The program's body, which the reference runs with no function object.
         Kind::Closure(c) if vm.protos.first().is_some_and(|p| Arc::ptr_eq(p, &c.proto)) => 0,
@@ -445,7 +462,6 @@ struct Walk<'v> {
     cells: Vec<bool>,
     strings: Vec<bool>,
     atoms: Vec<bool>,
-    texts: FxHashSet<(&'v str, Option<&'v [u16]>)>,
     work: Vec<Id>,
     weak: Vec<Id>,
     bytes: u64,
@@ -498,6 +514,7 @@ impl Walk<'_> {
     fn value(&mut self, v: Value) {
         match v {
             Value::Obj(id) => self.see(Ref::Obj(id)),
+            Value::Big(id) if crate::builtins::bigint::on_heap(id) => self.see(Ref::Obj(id)),
             Value::Str(s) => self.string(s),
             _ => {}
         }
@@ -510,8 +527,6 @@ impl Walk<'_> {
         }
         self.strings[i] = true;
         let r = self.vm.atoms.sref(s);
-        if self.texts.insert((r.s, r.units)) {
-            self.bytes += STRING_BYTES + 2 * r.len16() as u64;
-        }
+        self.bytes += STRING_BYTES + 2 * r.len16() as u64;
     }
 }

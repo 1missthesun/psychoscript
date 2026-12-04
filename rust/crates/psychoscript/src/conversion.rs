@@ -63,6 +63,13 @@ const READS: usize = 17;
 const READ_PAIRS: usize = 18;
 const READ_I: usize = 19;
 const ARGS: usize = 20;
+/// Extra slots used only by `OP` convert frames (disjoint from `NATIVE`-only `LIST..=READ_I`,
+/// preserving `LISTING == 11` and `ARGS == 20` for `snapshot::FORMAT == 4`): fourth operand (`DOT2`)
+/// and staged multi-op checkpoint state (`ADD_MUL..=DOT2`).
+const D: usize = 12;
+const CHAIN_STAGE: usize = 13;
+const CHAIN_P1: usize = 14;
+const CHAIN_P2: usize = 15;
 
 /// Waiting for a conversion method's result; waiting for the frame a rerun built-in pushed.
 const CONVERTING: usize = 0;
@@ -119,6 +126,32 @@ pub(crate) mod code {
     pub const INC_LOCAL: u8 = 33;
     /// `Vm::write_key` of key `a` on base `b`.
     pub const WRITE_KEY: u8 = 34;
+    /// Subtracts `b` from local `extra`.
+    pub const SUB_LOCAL: u8 = 35;
+    /// `GetElemLocalOff` slow path: `a[b + extra]` (`extra == 0` means `a[b]`).
+    pub const GET_ELEM_OFF: u8 = 36;
+    /// `SetElemLocalOff` slow path: `a[b + extra] = c` in statement position.
+    pub const SET_ELEM_OFF: u8 = 37;
+    /// `PrepElemLocalOff` slow path: evaluates `b + extra` (when `extra > 0`) and `write_key(a, k)`.
+    pub const PREP_ELEM_OFF: u8 = 38;
+    /// Direct 3-register binary arithmetic into local `extra` (`extra2` is `arith_code`).
+    pub const ARITH_LOCAL: u8 = 39;
+    /// Direct destination-register element load into local `extra`: `a[b]` (`extra2 == 0`) or `a[b + extra2]`.
+    pub const GET_ELEM_LOCAL: u8 = 40;
+    /// `a + (b * c)`
+    pub const ADD_MUL: u8 = 41;
+    /// `(a * b) + c`
+    pub const MUL_ADD: u8 = 42;
+    /// `a - (b * c)`
+    pub const SUB_MUL: u8 = 43;
+    /// `(a * b) - c`
+    pub const MUL_SUB: u8 = 44;
+    /// `(a * b) + (c * d)`
+    pub const DOT2: u8 = 45;
+    /// `extra` is `arith_code(Lt/Le)`, `extra2` is the loop body target taken when the comparison is truthy.
+    pub const FOR_LOOP_CMP: u8 = 46;
+    /// `extra` packs `idx | (lim << 8) | (is_le << 16)`, `extra2` is the loop body target.
+    pub const FOR_LOOP_INC: u8 = 47;
 }
 
 const ARITHS: [Arith; 11] = [
@@ -315,6 +348,23 @@ impl Vm {
         extra: u32,
         extra2: u32,
     ) -> Res {
+        self.convert_op4(code, a, b, c, Value::Undef, extra, extra2)
+    }
+
+    /// Pushes a convert frame for the instruction operation `code` on up to four operands `a..d`.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn convert_op4(
+        &mut self,
+        code: u8,
+        a: Value,
+        b: Value,
+        c: Value,
+        d: Value,
+        extra: u32,
+        extra2: u32,
+    ) -> Res {
         let mut slots = [Value::Undef; ARGS];
         slots[STAGE] = Value::Num(0.0);
         slots[PHASE] = Value::Num(CONVERTING as f64);
@@ -324,6 +374,26 @@ impl Vm {
         slots[C] = c;
         slots[EXTRA] = Value::Num(extra as f64);
         slots[EXTRA2] = Value::Num(extra2 as f64);
+        slots[LISTING] = Value::Bool(false);
+        slots[D] = d;
+        slots[CHAIN_STAGE] = Value::Num(0.0);
+        let r = self.enter_native_with(NativeOp::Convert, OP, Value::Undef, Value::Undef, &slots);
+        self.entered = false;
+        r
+    }
+
+    /// Pushes a convert frame that invokes program getter `g` on `receiver` and stores its result
+    /// directly into caller local `dst` (for `Op::GetElemLocalTo`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn convert_getter_local(&mut self, g: Value, receiver: Value, dst: u8) -> Res {
+        let mut slots = [Value::Undef; ARGS];
+        slots[STAGE] = Value::Num(0.0);
+        slots[PHASE] = Value::Num(WAITING as f64);
+        slots[CODE] = Value::Num(code::GET_ELEM_LOCAL as f64);
+        slots[A] = receiver;
+        slots[B] = g;
+        slots[EXTRA] = Value::Num(dst as f64);
         slots[LISTING] = Value::Bool(false);
         let r = self.enter_native_with(NativeOp::Convert, OP, Value::Undef, Value::Undef, &slots);
         self.entered = false;
@@ -383,18 +453,20 @@ impl Vm {
             self.convert_op(code, a, b, Value::Undef, extra, extra2)?;
             return Ok(None);
         }
-        self.op_slow(code, a, b, Value::Undef, extra, extra2)
+        self.op_slow(code, a, b, Value::Undef, Value::Undef, extra, extra2)
             .map(Some)
     }
 
     /// The slow path of the instruction operation `code`, after its operands were popped: what the instruction
     /// pushes. A local or a jump it writes itself is written by the convert frame (`finish_op`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn op_slow(
         &mut self,
         code: u8,
         a: Value,
         b: Value,
         c: Value,
+        d: Value,
         extra: u32,
         extra2: u32,
     ) -> Res {
@@ -422,6 +494,16 @@ impl Vm {
                     _ => (to_u32(x) >> (to_u32(y) & 31)) as f64,
                 })
             }
+            SUB_LOCAL => {
+                self.data_operands(&a, &b)?;
+                let pa = self.op_primitive(&a, &b, Hint::Number)?;
+                let pb = self.op_primitive(&b, &a, Hint::Number)?;
+                if matches!(pa, Value::Big(_)) || matches!(pb, Value::Big(_)) {
+                    return self.big_binary(SUB, &pa, &pb);
+                }
+                let (x, y) = (self.operand_number(&pa)?, self.operand_number(&pb)?);
+                Value::Num(x - y)
+            }
             ADD | ADD_LOCAL => self.add(a, b)?,
             LT..=GE => {
                 self.data_operands(&a, &b)?;
@@ -438,6 +520,10 @@ impl Vm {
                 })
             }
             ARITH | JUMP_UNLESS => self.arith(ARITHS[extra as usize % ARITHS.len()], a, b)?,
+            ARITH_LOCAL => self.arith(ARITHS[extra2 as usize % ARITHS.len()], a, b)?,
+            FOR_LOOP_CMP => self
+                .arith(ARITHS[extra as usize % ARITHS.len()], a, b)
+                .map_err(|e| self.at_site(e, crate::bytecode::Site::Key))?,
             EQ | NE => {
                 self.loose_eq_operands(&a, &b)?;
                 Value::Bool(self.loose_eq(&a, &b)? == (code == EQ))
@@ -504,6 +590,15 @@ impl Vm {
                 let x = self.number_of(&p)?;
                 Value::Num(if extra2 == 0 { x + 1.0 } else { x - 1.0 })
             }
+            FOR_LOOP_INC => {
+                self.data_operand(&a, "'++' requires a data value.")?;
+                let p = self.primitive_of(&a, Hint::Number)?;
+                if let Value::Big(id) = p {
+                    return self.big_unary(INC, id);
+                }
+                let x = self.number_of(&p)?;
+                Value::Num(x + 1.0)
+            }
             TO_STR => Value::Str(self.string_of(&a)?),
             // A program getter or setter the access meets is handed back for the convert frame to call (`run_op`).
             // A nullish base fails before its key converts.
@@ -519,6 +614,18 @@ impl Vm {
                 self.op_access = false;
                 v?
             }
+            GET_ELEM_LOCAL => {
+                let k = if extra2 == 0 {
+                    b
+                } else {
+                    self.add(b, Value::Num(extra2 as f64))
+                        .map_err(|e| self.at_site(e, crate::bytecode::Site::Key))?
+                };
+                self.op_access = true;
+                let v = self.get_elem(&a, &k);
+                self.op_access = false;
+                v?
+            }
             SET_ELEM => {
                 let k = self.key_of(&b)?;
                 self.check_assignment_at(&a, k, &c)?;
@@ -527,6 +634,47 @@ impl Vm {
                 self.op_access = false;
                 r?;
                 c
+            }
+            GET_ELEM_OFF => {
+                let k = if extra == 0 {
+                    b
+                } else {
+                    self.add(b, Value::Num(extra as f64))
+                        .map_err(|e| self.at_site(e, crate::bytecode::Site::Key))?
+                };
+                self.op_access = true;
+                let v = self.get_elem(&a, &k);
+                self.op_access = false;
+                v?
+            }
+            SET_ELEM_OFF => {
+                let k = if extra == 0 {
+                    b
+                } else {
+                    self.add(b, Value::Num(extra as f64))?
+                };
+                let k = self.write_key(&a, &k)?;
+                // `write_key` checks primitive writability via `set` with `op_access = false`, which
+                // records `reads.fault` when a primitive prototype setter exists; clear it before
+                // running the actual setter below so `native_op` does not reject the write.
+                self.reads.fault = None;
+                let key = self.key_of(&k)?;
+                self.check_assignment_at(&a, key, &c)?;
+                self.op_access = true;
+                let r = self.set(&a, key, c);
+                self.op_access = false;
+                r?;
+                c
+            }
+            PREP_ELEM_OFF => {
+                let k = if extra == 0 {
+                    b
+                } else {
+                    self.add(b, Value::Num(extra as f64))?
+                };
+                let key = self.write_key(&a, &k)?;
+                self.reads.fault = None;
+                key
             }
             DEL_ELEM => {
                 let k = self.key_of(&b)?;
@@ -546,6 +694,39 @@ impl Vm {
                 }
             }
             IN => Value::Bool(self.has_property(&a, &b)?),
+            ADD_MUL => {
+                let prod = self
+                    .op_slow(MUL, b, c, Value::Undef, Value::Undef, 0, 0)
+                    .map_err(|e| self.at_site(e, crate::bytecode::Site::Object))?;
+                self.add(a, prod)?
+            }
+            MUL_ADD => {
+                let prod = self
+                    .op_slow(MUL, a, b, Value::Undef, Value::Undef, 0, 0)
+                    .map_err(|e| self.at_site(e, crate::bytecode::Site::Object))?;
+                self.add(prod, c)?
+            }
+            SUB_MUL => {
+                let prod = self
+                    .op_slow(MUL, b, c, Value::Undef, Value::Undef, 0, 0)
+                    .map_err(|e| self.at_site(e, crate::bytecode::Site::Object))?;
+                self.op_slow(SUB, a, prod, Value::Undef, Value::Undef, 0, 0)?
+            }
+            MUL_SUB => {
+                let prod = self
+                    .op_slow(MUL, a, b, Value::Undef, Value::Undef, 0, 0)
+                    .map_err(|e| self.at_site(e, crate::bytecode::Site::Object))?;
+                self.op_slow(SUB, prod, c, Value::Undef, Value::Undef, 0, 0)?
+            }
+            DOT2 => {
+                let p1 = self
+                    .op_slow(MUL, a, b, Value::Undef, Value::Undef, 0, 0)
+                    .map_err(|e| self.at_site(e, crate::bytecode::Site::Object))?;
+                let p2 = self
+                    .op_slow(MUL, c, d, Value::Undef, Value::Undef, 0, 0)
+                    .map_err(|e| self.at_site(e, crate::bytecode::Site::Key))?;
+                self.add(p1, p2)?
+            }
             _ => Value::Undef,
         })
     }
@@ -598,15 +779,58 @@ impl Frame {
     }
 }
 
+/// Tags an error raised during a staged multi-operator `OP` convert frame (`ADD_MUL..=DOT2`,
+/// `FOR_LOOP_INC`, `FOR_LOOP_CMP`) with the active sub-operation's source site, covering both
+/// direct `step` failures and synchronous `Step::Call` failures in `Vm::native_op`.
+pub(crate) fn tag_op_error(vm: &mut Vm, sub: u16, base: usize, e: Value) -> Value {
+    if sub == OP && base + CHAIN_STAGE < vm.stack.len() {
+        let code = vm.stack[base + CODE].f() as u8;
+        if is_chain_code(code) {
+            let stage = vm.stack[base + CHAIN_STAGE].f() as usize;
+            return vm.at_site(e, chain_stage_site(code, stage));
+        }
+        if code == code::FOR_LOOP_INC {
+            return vm.at_site(e, crate::bytecode::Site::Instruction);
+        }
+        if code == code::FOR_LOOP_CMP {
+            return vm.at_site(e, crate::bytecode::Site::Key);
+        }
+    }
+    e
+}
+
 /// The step of a convert frame.
 pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Value> {
+    step_inner(vm, sub, fr, input).map_err(|e| tag_op_error(vm, sub, fr.base(), e))
+}
+
+fn step_inner(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Value> {
     match input {
         Input::Start => match sub {
             OP => run_op(vm, fr),
             NATIVE => convert_next(vm, fr),
             _ => begin(vm, fr),
         },
-        Input::Returned(r) if fr.index(vm, PHASE) == WAITING => Ok(Step::Done(r.get())),
+        Input::Returned(r) if fr.index(vm, PHASE) == WAITING => {
+            if sub == OP {
+                let c = fr.index(vm, CODE) as u8;
+                if c == code::GET_ELEM_LOCAL {
+                    let caller = vm.frames.len().saturating_sub(2);
+                    if let Some(s) = vm.frames[caller]
+                        .base
+                        .checked_add(fr.index(vm, EXTRA))
+                        .and_then(|at| vm.stack.get_mut(at))
+                    {
+                        *s = r;
+                    }
+                    return Ok(Step::DoneEmpty);
+                }
+                if c == code::SET_ELEM_OFF {
+                    return Ok(Step::DoneEmpty);
+                }
+            }
+            Ok(Step::Done(r.get()))
+        }
         Input::Returned(r) if fr.index(vm, PHASE) == GETTING => {
             fr.set_index(vm, PHASE, CONVERTING);
             let f = r.get();
@@ -952,17 +1176,98 @@ fn listed(vm: &mut Vm, fr: Frame, r: Value) -> Result<Step, Value> {
     next_listed(vm, fr)
 }
 
+fn is_chain_code(code: u8) -> bool {
+    matches!(
+        code,
+        code::ADD_MUL | code::MUL_ADD | code::SUB_MUL | code::MUL_SUB | code::DOT2
+    )
+}
+
+fn chain_stage_site(code: u8, stage: usize) -> crate::bytecode::Site {
+    use crate::bytecode::Site;
+    match (code, stage) {
+        (code::ADD_MUL | code::MUL_ADD | code::SUB_MUL | code::MUL_SUB, 0) => Site::Object,
+        (code::DOT2, 0) => Site::Object,
+        (code::DOT2, 1) => Site::Key,
+        _ => Site::Instruction,
+    }
+}
+
+/// Runs a staged multi-operator instruction (`ADD_MUL..=DOT2`) one sub-operation at a time,
+/// checkpointing each completed multiplication into `CHAIN_P1`/`CHAIN_P2` and clearing `ANSWERS`
+/// so a later `valueOf()` replay never re-executes an earlier completed multiplication.
+fn run_chain_op(vm: &mut Vm, fr: Frame, code: u8) -> Result<Step, Value> {
+    let (a, b, c, d) = (fr.get(vm, A), fr.get(vm, B), fr.get(vm, C), fr.get(vm, D));
+    loop {
+        let stage = fr.index(vm, CHAIN_STAGE);
+        let answers = answers_of(vm, fr);
+        if !answers.is_empty() {
+            vm.start_replay(answers);
+        }
+        vm.convert_ok = true;
+        let r = match (code, stage) {
+            (code::ADD_MUL | code::SUB_MUL, 0) => {
+                vm.op_slow(code::MUL, b, c, Value::Undef, Value::Undef, 0, 0)
+            }
+            (code::MUL_ADD | code::MUL_SUB | code::DOT2, 0) => {
+                vm.op_slow(code::MUL, a, b, Value::Undef, Value::Undef, 0, 0)
+            }
+            (code::ADD_MUL, 1) => vm.add(a, fr.get(vm, CHAIN_P1)),
+            (code::MUL_ADD, 1) => vm.add(fr.get(vm, CHAIN_P1), c),
+            (code::SUB_MUL, 1) => {
+                let p1 = fr.get(vm, CHAIN_P1);
+                vm.op_slow(code::SUB, a, p1, Value::Undef, Value::Undef, 0, 0)
+            }
+            (code::MUL_SUB, 1) => {
+                let p1 = fr.get(vm, CHAIN_P1);
+                vm.op_slow(code::SUB, p1, c, Value::Undef, Value::Undef, 0, 0)
+            }
+            (code::DOT2, 1) => vm.op_slow(code::MUL, c, d, Value::Undef, Value::Undef, 0, 0),
+            (code::DOT2, _) => vm.add(fr.get(vm, CHAIN_P1), fr.get(vm, CHAIN_P2)),
+            _ => Ok(Value::Undef),
+        };
+        vm.convert_ok = false;
+        if vm.convert_req.is_some() {
+            vm.getter_hit = None;
+            vm.setter_hit = None;
+            return convert_next(vm, fr);
+        }
+        vm.end_replay(false);
+        let v = r?;
+        match (code, stage) {
+            (code::ADD_MUL | code::MUL_ADD | code::SUB_MUL | code::MUL_SUB | code::DOT2, 0) => {
+                fr.set(vm, CHAIN_P1, v);
+                fr.set(vm, ANSWERS, Value::Undef);
+                fr.set_index(vm, CHAIN_STAGE, 1);
+            }
+            (code::DOT2, 1) => {
+                fr.set(vm, CHAIN_P2, v);
+                fr.set(vm, ANSWERS, Value::Undef);
+                fr.set_index(vm, CHAIN_STAGE, 2);
+            }
+            _ => return Ok(Step::Done(v)),
+        }
+    }
+}
+
 /// Runs the operation with the answers so far.
 fn run_op(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
+    let code = fr.index(vm, CODE) as u8;
+    if fr.index(vm, PHASE) == WAITING && code == code::GET_ELEM_LOCAL {
+        let (a, g) = (fr.get(vm, A), fr.get(vm, B));
+        return fr.call_slots(vm, Slot::pack(g), Slot::pack(a), []);
+    }
+    if is_chain_code(code) {
+        return run_chain_op(vm, fr, code);
+    }
     let answers = answers_of(vm, fr);
     if !answers.is_empty() {
         vm.start_replay(answers);
     }
-    let code = fr.index(vm, CODE) as u8;
-    let (a, b, c) = (fr.get(vm, A), fr.get(vm, B), fr.get(vm, C));
+    let (a, b, c, d) = (fr.get(vm, A), fr.get(vm, B), fr.get(vm, C), fr.get(vm, D));
     let (extra, extra2) = (fr.index(vm, EXTRA) as u32, fr.index(vm, EXTRA2) as u32);
     vm.convert_ok = true;
-    let r = vm.op_slow(code, a, b, c, extra, extra2);
+    let r = vm.op_slow(code, a, b, c, d, extra, extra2);
     vm.convert_ok = false;
     if vm.convert_req.is_some() {
         vm.getter_hit = None;
@@ -1001,9 +1306,68 @@ fn finish_op(
             }
             Ok(Step::DoneEmpty)
         }
-        code::ADD_LOCAL | code::INC_LOCAL => {
-            let at = vm.frames[caller].base + extra as usize;
-            if let Some(s) = vm.stack.get_mut(at) {
+        code::FOR_LOOP_CMP => {
+            let Some(caller) = vm.frames.len().checked_sub(2) else {
+                return Ok(Step::DoneEmpty);
+            };
+            if vm.truthy(&v) && (extra2 as usize) < vm.frames[caller].func.code.len() {
+                vm.frames[caller].pc = extra2 as usize;
+            }
+            Ok(Step::DoneEmpty)
+        }
+        code::FOR_LOOP_INC => {
+            let Some(caller) = vm.frames.len().checked_sub(2) else {
+                return Ok(Step::DoneEmpty);
+            };
+            let idx = (extra & 0xff) as usize;
+            let lim = ((extra >> 8) & 0xff) as usize;
+            let is_le = ((extra >> 16) & 1) != 0;
+            let caller_base = vm.frames[caller].base;
+            if let Some(at) = caller_base.checked_add(idx)
+                && let Some(s) = vm.stack.get_mut(at)
+            {
+                *s = Slot::pack(v);
+            }
+            let lv = caller_base
+                .checked_add(lim)
+                .and_then(|at| vm.stack.get(at))
+                .copied()
+                .unwrap_or_default()
+                .get();
+            let cmp = if is_le { Arith::Le } else { Arith::Lt };
+            let ac = arith_code(cmp);
+            fr.set_index(vm, CODE, code::FOR_LOOP_CMP as usize);
+            if vm.operand_calls(&lv) {
+                fr.set_index(vm, STAGE, 0);
+                fr.set(vm, ANSWERS, Value::Undef);
+                fr.set_index(vm, PHASE, CONVERTING);
+                fr.set(vm, A, v);
+                fr.set(vm, B, lv);
+                fr.set(vm, C, Value::Undef);
+                fr.set_index(vm, EXTRA, ac as usize);
+                fr.set_index(vm, EXTRA2, extra2 as usize);
+                fr.set(vm, LISTING, Value::Bool(false));
+                return run_op(vm, fr);
+            }
+            let r = vm
+                .arith(cmp, v, lv)
+                .map_err(|e| vm.at_site(e, crate::bytecode::Site::Key))?;
+            if vm.truthy(&r) && (extra2 as usize) < vm.frames[caller].func.code.len() {
+                vm.frames[caller].pc = extra2 as usize;
+            }
+            Ok(Step::DoneEmpty)
+        }
+        code::SET_ELEM_OFF => Ok(Step::DoneEmpty),
+        code::ADD_LOCAL
+        | code::SUB_LOCAL
+        | code::INC_LOCAL
+        | code::ARITH_LOCAL
+        | code::GET_ELEM_LOCAL => {
+            if let Some(s) = vm.frames[caller]
+                .base
+                .checked_add(extra as usize)
+                .and_then(|at| vm.stack.get_mut(at))
+            {
                 *s = Slot::pack(v);
             }
             Ok(Step::DoneEmpty)
