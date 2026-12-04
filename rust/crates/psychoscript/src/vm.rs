@@ -2973,7 +2973,13 @@ impl Vm {
         };
         match stepped? {
             crate::native::Step::Call(argc) => {
-                self.call_op(argc)?;
+                self.call_op(argc).map_err(|e| {
+                    if matches!(op, crate::native::NativeOp::Convert) {
+                        crate::conversion::tag_op_error(self, sub, base, e)
+                    } else {
+                        e
+                    }
+                })?;
                 if self.park
                     && let Some(result) = self.parked()
                 {
@@ -4323,6 +4329,62 @@ impl Vm {
                             self.stack.push(v);
                         }
                     }
+                    Op::AddI(k) => {
+                        let n = self.stack.len();
+                        let a = self.stack[n - 1];
+                        if a.is_num() {
+                            self.stack[n - 1] = Slot::num(a.f() + k as f64);
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.arith_imm_slow(Arith::Add, k) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::SubI(k) => {
+                        let n = self.stack.len();
+                        let a = self.stack[n - 1];
+                        if a.is_num() {
+                            self.stack[n - 1] = Slot::num(a.f() - k as f64);
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.arith_imm_slow(Arith::Sub, k) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::MulI(k) => {
+                        let n = self.stack.len();
+                        let a = self.stack[n - 1];
+                        if a.is_num() {
+                            self.stack[n - 1] = Slot::num(a.f() * k as f64);
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.arith_imm_slow(Arith::Mul, k) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::DivI(k) => {
+                        let n = self.stack.len();
+                        let a = self.stack[n - 1];
+                        if a.is_num() {
+                            self.stack[n - 1] = Slot::num(a.f() / k as f64);
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.arith_imm_slow(Arith::Div, k) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
                     Op::ArithI(op, k) => {
                         let n = self.stack.len();
                         let a = self.stack[n - 1];
@@ -4330,14 +4392,12 @@ impl Vm {
                         if a.is_num() {
                             self.stack[n - 1] = arith_num(op, a.f(), y);
                         } else {
-                            self.stack.pop();
                             self.frames[fi].pc = pc;
-                            let r = match self.arith_slow(op, a, Slot(y.to_bits())) {
-                                Ok(Some(v)) => v,
-                                Ok(None) => continue 'outer,
+                            match self.arith_imm_slow(op, k) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
                                 Err(e) => throw!(e),
-                            };
-                            self.push(r);
+                            }
                         }
                     }
                     Op::ArithLocals(op, a, b) => {
@@ -4387,6 +4447,83 @@ impl Vm {
                                 Err(e) => throw!(e),
                             };
                             self.push(r);
+                        }
+                    }
+                    Op::AddMulLocals(a, b, c) => {
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[base + b as usize];
+                        let vc = self.stack[base + c as usize];
+                        if va.is_num() && vb.is_num() && vc.is_num() {
+                            self.stack.push(Slot::num(va.f() + (vb.f() * vc.f())));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.linear3_slow(code::ADD_MUL, va, vb, vc) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::MulAddLocals(a, b, c) => {
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[base + b as usize];
+                        let vc = self.stack[base + c as usize];
+                        if va.is_num() && vb.is_num() && vc.is_num() {
+                            self.stack.push(Slot::num((va.f() * vb.f()) + vc.f()));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.linear3_slow(code::MUL_ADD, va, vb, vc) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::SubMulLocals(a, b, c) => {
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[base + b as usize];
+                        let vc = self.stack[base + c as usize];
+                        if va.is_num() && vb.is_num() && vc.is_num() {
+                            self.stack.push(Slot::num(va.f() - (vb.f() * vc.f())));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.linear3_slow(code::SUB_MUL, va, vb, vc) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::MulSubLocals(a, b, c) => {
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[base + b as usize];
+                        let vc = self.stack[base + c as usize];
+                        if va.is_num() && vb.is_num() && vc.is_num() {
+                            self.stack.push(Slot::num((va.f() * vb.f()) - vc.f()));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.linear3_slow(code::MUL_SUB, va, vb, vc) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
+                        }
+                    }
+                    Op::Dot2Locals(ab, cd) => {
+                        let va = self.stack[base + (ab & 0xffff) as usize];
+                        let vb = self.stack[base + (ab >> 16) as usize];
+                        let vc = self.stack[base + (cd & 0xffff) as usize];
+                        let vd = self.stack[base + (cd >> 16) as usize];
+                        if va.is_num() && vb.is_num() && vc.is_num() && vd.is_num() {
+                            self.stack
+                                .push(Slot::num((va.f() * vb.f()) + (vc.f() * vd.f())));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            match self.dot2_slow(va, vb, vc, vd) {
+                                Ok(true) => {}
+                                Ok(false) => continue 'outer,
+                                Err(e) => throw!(e),
+                            }
                         }
                     }
                     Op::SetLocal(i) => {
@@ -6418,6 +6555,59 @@ impl Vm {
             return self.this_before_super();
         }
         self.reference_error(&format!("Cannot access '{n}' before initialization."))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arith_imm_slow(&mut self, op: Arith, k: i32) -> Result<bool, Value> {
+        let a = self.stack.pop().unwrap_or_default();
+        match self.arith_slow(op, a, Slot((k as f64).to_bits()))? {
+            Some(v) => {
+                self.push(v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn linear3_slow(&mut self, op_code: u8, va: Slot, vb: Slot, vc: Slot) -> Result<bool, Value> {
+        for s in [va, vb, vc] {
+            if s.is_str() {
+                self.atoms.bufs[s.payload() as usize].builder = false;
+            }
+        }
+        let (a, b, c) = (va.get(), vb.get(), vc.get());
+        if self.operand_calls(&a) || self.operand_calls(&b) || self.operand_calls(&c) {
+            self.convert_op(op_code, a, b, c, 0, 0)?;
+            return Ok(false);
+        }
+        let r = self.op_slow(op_code, a, b, c, Value::Undef, 0, 0)?;
+        self.push(r);
+        Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dot2_slow(&mut self, va: Slot, vb: Slot, vc: Slot, vd: Slot) -> Result<bool, Value> {
+        for s in [va, vb, vc, vd] {
+            if s.is_str() {
+                self.atoms.bufs[s.payload() as usize].builder = false;
+            }
+        }
+        let (a, b, c, d) = (va.get(), vb.get(), vc.get(), vd.get());
+        if self.operand_calls(&a)
+            || self.operand_calls(&b)
+            || self.operand_calls(&c)
+            || self.operand_calls(&d)
+        {
+            self.convert_op4(crate::conversion::code::DOT2, a, b, c, d, 0, 0)?;
+            return Ok(false);
+        }
+        let r = self.op_slow(crate::conversion::code::DOT2, a, b, c, d, 0, 0)?;
+        self.push(r);
+        Ok(true)
     }
 
     /// Runs `f` (typically lazy built-in initialization) while preserving every pre-existing

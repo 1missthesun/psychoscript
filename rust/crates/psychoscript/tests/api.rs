@@ -1996,3 +1996,500 @@ fn register_arith_and_u8_fast_load_semantics() {
         assert_eq!(fused.location, Some((2, 13)));
     }
 }
+
+#[test]
+fn fused_linear_algebra_and_direct_arith_imm_semantics() {
+    let rt = Runtime::make();
+
+    // 1. Direct immediate arithmetic fast path (AddI/SubI/MulI/DivI) + slow path
+    //    (string concat, BigInt, NaN, -0.0, valueOf) + comparison/mod ArithI & JumpUnlessI.
+    let imm = run(
+        &rt,
+        r#"
+        function immOps(x) {
+            return [x + 1, x - 2, x * 3, x / 4, x % 5, x < 10 ? 1 : 0, x === 8 ? 1 : 0];
+        }
+        const negZero = -0;
+        const a = immOps(8);
+        const b = immOps("8");
+        const c = [
+            Object.is(negZero + 0, 0),
+            Object.is(negZero - 0, -0),
+            Object.is(negZero * 3, -0),
+            Object.is(negZero / 4, -0),
+            Number.isNaN(NaN + 1),
+            Number.isNaN(NaN - 2),
+            Number.isNaN(NaN * 3),
+            Number.isNaN(NaN / 4),
+        ];
+        const log = [];
+        const obj = { valueOf() { log.push("v"); return 12; } };
+        const d = [obj + 3, obj - 3, obj * 3, obj / 3, log.length];
+        let bigAddThrew = false;
+        try { const x = 2n; void (x + 1); } catch (e) { bigAddThrew = e instanceof TypeError; }
+        let bigMulThrew = false;
+        try { const x = 2n; void (x * 3); } catch (e) { bigMulThrew = e instanceof TypeError; }
+        return { a, b, c, d, bigAddThrew, bigMulThrew };
+        "#,
+    );
+    assert_eq!(
+        imm.result.unwrap().to_json(),
+        json!({
+            "a": [9, 6, 24, 2, 3, 1, 1],
+            "b": ["81", 6, 24, 2, 3, 1, 0],
+            "c": [true, true, true, true, true, true, true, true],
+            "d": [15, 9, 36, 4, 4],
+            "bigAddThrew": true,
+            "bigMulThrew": true,
+        })
+    );
+
+    // 2. Fused 3- and 4-local linear-algebra ops:
+    //    AddMulLocals (a + b * c), MulAddLocals (a * b + c),
+    //    SubMulLocals (a - b * c), MulSubLocals (a * b - c),
+    //    Dot2Locals (a * b + c * d).
+    //    Includes IEEE-754 non-FMA precision test, -0.0, NaN, +/-Inf, string concat,
+    //    string builder aliasing, BigInt, exact JS valueOf() evaluation order, and error order.
+    let linear = run(
+        &rt,
+        r#"
+        function addMul(a, b, c) { return a + b * c; }
+        function mulAdd(a, b, c) { return a * b + c; }
+        function subMul(a, b, c) { return a - b * c; }
+        function mulSub(a, b, c) { return a * b - c; }
+        function dot2(a, b, c, d) { return a * b + c * d; }
+
+        // Basic numeric fast path
+        const basic = [
+            addMul(10, 3, 4),
+            mulAdd(3, 4, 10),
+            subMul(10, 3, 4),
+            mulSub(3, 4, 10),
+            dot2(2, 3, 4, 5),
+        ];
+
+        // IEEE-754 non-FMA precision test:
+        // b = 1 + 2^-27, c = 1 + 2^-27 => exact b*c = 1 + 2^-26 + 2^-54,
+        // IEEE-754 double-rounded b*c = 1 + 2^-26, so -(1 + 2^-26) + (b * c) MUST be 0.0
+        // (whereas FMA mul_add(b, c, a) would produce 2^-54 != 0.0).
+        const p = 1 + 2 ** -27;
+        const negS = -(1 + 2 ** -26);
+        const one = 1;
+        const nonFma = [
+            Object.is(addMul(negS, p, p), 0),
+            Object.is(mulAdd(p, p, negS), 0),
+            Object.is(subMul(1 + 2 ** -26, p, p), 0),
+            Object.is(mulSub(p, p, 1 + 2 ** -26), 0),
+            Object.is(dot2(p, p, negS, one), 0),
+        ];
+
+        // Signed zeros, NaN, Inf
+        const nz = -0;
+        const pz = 0;
+        const m1 = -1;
+        const p1 = 1;
+        const inf = Infinity;
+        const special = [
+            Object.is(addMul(nz, nz, p1), -0),
+            Object.is(addMul(nz, pz, p1), 0),
+            Object.is(mulAdd(pz, m1, nz), -0),
+            Object.is(mulAdd(pz, m1, pz), 0),
+            Object.is(subMul(nz, nz, p1), 0),
+            Object.is(subMul(nz, pz, p1), -0),
+            Object.is(mulSub(pz, m1, nz), 0),
+            Object.is(mulSub(pz, m1, pz), -0),
+            Object.is(dot2(nz, p1, nz, p1), -0),
+            Object.is(dot2(nz, p1, pz, p1), 0),
+            Number.isNaN(addMul(1, NaN, 2)),
+            Number.isNaN(dot2(inf, 0, 1, 2)),
+            addMul(inf, 2, 3) === inf,
+        ];
+
+        // Slow-path string concat order & string builder aliasing
+        const strings = [
+            addMul("x", 2, 3),
+            mulAdd(2, 3, "x"),
+            addMul("x", "2", "3"),
+            mulAdd("2", "3", "x"),
+        ];
+        function builderAlias() {
+            let s = "ab";
+            s += "cd";
+            const x = 2;
+            const y = 3;
+            const t = s + x * y;
+            s += "ef";
+            return [t, s];
+        }
+
+        // BigInt slow path + mixed BigInt TypeError
+        const bigs = [
+            String(addMul(1n, 2n, 3n)),
+            String(mulAdd(2n, 3n, 1n)),
+            String(subMul(10n, 2n, 3n)),
+            String(mulSub(2n, 3n, 10n)),
+            String(dot2(2n, 3n, 4n, 5n)),
+        ];
+        let mixedThrew = 0;
+        for (const fn of [
+            () => addMul(1n, 2, 3),
+            () => mulAdd(2n, 3n, 1),
+            () => subMul(1, 2n, 3n),
+            () => mulSub(2n, 3n, 1),
+            () => dot2(2n, 3n, 4, 5),
+        ]) {
+            try { fn(); } catch (e) { if (e instanceof TypeError) mixedThrew++; }
+        }
+
+        // Exact ECMA-262 valueOf() evaluation order for all 5 ops!
+        function mk(log, tag, val) {
+            return { valueOf() { log.push(tag); return val; } };
+        }
+        const logAddMul = [];
+        const rAddMul = addMul(mk(logAddMul, "a", 10), mk(logAddMul, "b", 2), mk(logAddMul, "c", 3));
+        const logMulAdd = [];
+        const rMulAdd = mulAdd(mk(logMulAdd, "a", 2), mk(logMulAdd, "b", 3), mk(logMulAdd, "c", 10));
+        const logSubMul = [];
+        const rSubMul = subMul(mk(logSubMul, "a", 10), mk(logSubMul, "b", 2), mk(logSubMul, "c", 3));
+        const logMulSub = [];
+        const rMulSub = mulSub(mk(logMulSub, "a", 2), mk(logMulSub, "b", 3), mk(logMulSub, "c", 10));
+        const logDot2 = [];
+        const rDot2 = dot2(
+            mk(logDot2, "a", 2),
+            mk(logDot2, "b", 3),
+            mk(logDot2, "c", 4),
+            mk(logDot2, "d", 5),
+        );
+
+        // String-returning valueOf on AddMul vs MulAdd
+        const strObj = { valueOf() { return "S"; } };
+        const objStrOrder = [addMul(strObj, 2, 3), mulAdd(2, 3, strObj)];
+
+        // Error short-circuit order: in a + (b * c), b * c throws before a.valueOf() runs.
+        const errLog = [];
+        let errOrderOk = false;
+        try {
+            addMul(mk(errLog, "a", 1), 2n, 3);
+        } catch (e) {
+            errOrderOk = e instanceof TypeError && errLog.length === 0;
+        }
+
+        // Staged replay checkpointing: a later valueOf() mutating an earlier operand MUST NOT
+        // re-execute an already-completed multiplication.
+        // Repro 1: MulAdd with native Array.prototype.toString operand mutated by c.valueOf().
+        const repro1 = (() => {
+            const a = 2;
+            const b = [3];
+            const c = { valueOf() { b.push(9); return 10; } };
+            return a * b + c;
+        })();
+
+        // Repro 2: Dot2 where c.valueOf() installs a.valueOf = () => 999 on earlier operand a.
+        let repro2Calls = 0;
+        const repro2 = (() => {
+            const a = [2];
+            const b = 3;
+            const c = { valueOf() { repro2Calls++; a.valueOf = () => 999; return 4; } };
+            const d = 5;
+            return a * b + c * d;
+        })();
+
+        // Repro 3: Dot2 where c.valueOf() deletes a.valueOf after a * b already completed.
+        const repro3 = (() => {
+            const a = { valueOf() { return 2; } };
+            const b = 3;
+            const c = { valueOf() { delete a.valueOf; return 4; } };
+            const d = 5;
+            return a * b + c * d;
+        })();
+
+        // Repro 4: AddMul where a.valueOf() mutates earlier operand b after b * c completed.
+        const repro4 = (() => {
+            const b = [2];
+            const c = 3;
+            const a = { valueOf() { b.push(9); return 10; } };
+            return a + b * c;
+        })();
+
+        return {
+            basic,
+            nonFma,
+            special,
+            strings,
+            builder: builderAlias(),
+            bigs,
+            mixedThrew,
+            order: {
+                addMul: [rAddMul, logAddMul],
+                mulAdd: [rMulAdd, logMulAdd],
+                subMul: [rSubMul, logSubMul],
+                mulSub: [rMulSub, logMulSub],
+                dot2: [rDot2, logDot2],
+            },
+            objStrOrder,
+            errOrderOk,
+            repro1,
+            repro2: [repro2, repro2Calls],
+            repro3,
+            repro4,
+        };
+        "#,
+    );
+    assert_eq!(
+        linear.result.unwrap().to_json(),
+        json!({
+            "basic": [22, 22, -2, 2, 26],
+            "nonFma": [true, true, true, true, true],
+            "special": [true, true, true, true, true, true, true, true, true, true, true, true, true],
+            "strings": ["x6", "6x", "x6", "6x"],
+            "builder": ["abcd6", "abcdef"],
+            "bigs": ["7", "7", "4", "-4", "26"],
+            "mixedThrew": 5,
+            "order": {
+                "addMul": [16, ["b", "c", "a"]],
+                "mulAdd": [16, ["a", "b", "c"]],
+                "subMul": [4, ["b", "c", "a"]],
+                "mulSub": [-4, ["a", "b", "c"]],
+                "dot2": [26, ["a", "b", "c", "d"]],
+            },
+            "objStrOrder": ["S6", "6S"],
+            "errOrderOk": true,
+            "repro1": 16,
+            "repro2": [26, 1],
+            "repro3": 26,
+            "repro4": 16,
+        })
+    );
+
+    // 3. Inner multiply error source location parity (fused vs unfused):
+    //    Capturing `a` in a dummy arrow forces unfused bytecode on the identical line 2 expression.
+    let loc_of = |code: &str| {
+        let err = run(&rt, code).result.unwrap_err();
+        err.location.expect("error location")
+    };
+    // Direct slow path: inner multiply BigInt TypeError in AddMulLocals
+    assert_eq!(
+        loc_of("let a = 1, b = 1n, c = 1;\nreturn a + b * c;"),
+        loc_of("let a = 1, b = 1n, c = 1; (() => a);\nreturn a + b * c;"),
+    );
+    assert_eq!(
+        loc_of("let a = 1, b = 1n, c = 1;\nreturn a + b * c;"),
+        (2, 12),
+    );
+    // Convert-frame slow path: inner multiply BigInt TypeError with valueOf operand on `a`
+    assert_eq!(
+        loc_of("let a = { valueOf() { return 1; } }, b = 1n, c = 1;\nreturn a + b * c;"),
+        loc_of("let a = { valueOf() { return 1; } }, b = 1n, c = 1; (() => a);\nreturn a + b * c;"),
+    );
+    // Convert-frame slow path: unconvertible outer `a` still reports outer `+` column (2, 8)
+    assert_eq!(
+        loc_of(
+            "let a = Object.create(null), b = { valueOf() { return 2; } }, c = 3;\nreturn a + b * c;"
+        ),
+        loc_of(
+            "let a = Object.create(null), b = { valueOf() { return 2; } }, c = 3; (() => a);\nreturn a + b * c;"
+        ),
+    );
+    // Dot2Locals: right multiply BigInt TypeError reports column of `c * d` (2, 16)
+    assert_eq!(
+        loc_of("let a = 1, b = 2, c = 1n, d = 1;\nreturn a * b + c * d;"),
+        loc_of("let a = 1, b = 2, c = 1n, d = 1; (() => a);\nreturn a * b + c * d;"),
+    );
+    assert_eq!(
+        loc_of("let a = 1, b = 2, c = 1n, d = 1;\nreturn a * b + c * d;"),
+        (2, 16),
+    );
+    // Outer `+` BigInt TypeError reports column of `a` (2, 8)
+    assert_eq!(
+        loc_of("let a = 1n, b = 2, c = 3;\nreturn a + b * c;"),
+        loc_of("let a = 1n, b = 2, c = 3; (() => a);\nreturn a + b * c;"),
+    );
+    assert_eq!(
+        loc_of("let a = 1n, b = 2, c = 3;\nreturn a + b * c;"),
+        (2, 8),
+    );
+    // Synchronous Step::Call failure inside staged Convert frame (e.g. native Date.prototype.valueOf
+    // throwing TypeError on a non-Date receiver) must also report the inner multiply column:
+    assert_eq!(
+        loc_of("let a = 1, b = { valueOf: Date.prototype.valueOf }, c = 2;\nreturn a + b * c;"),
+        loc_of(
+            "let a = 1, b = { valueOf: Date.prototype.valueOf }, c = 2; (() => a);\nreturn a + b * c;"
+        ),
+    );
+    assert_eq!(
+        loc_of("let a = 1, b = { valueOf: Date.prototype.valueOf }, c = 2;\nreturn a + b * c;"),
+        (2, 12),
+    );
+    assert_eq!(
+        loc_of(
+            "let a = 1, b = 2, c = { valueOf: Date.prototype.valueOf }, d = 3;\nreturn a * b + c * d;"
+        ),
+        loc_of(
+            "let a = 1, b = 2, c = { valueOf: Date.prototype.valueOf }, d = 3; (() => a);\nreturn a * b + c * d;"
+        ),
+    );
+    assert_eq!(
+        loc_of(
+            "let a = 1, b = 2, c = { valueOf: Date.prototype.valueOf }, d = 3;\nreturn a * b + c * d;"
+        ),
+        (2, 16),
+    );
+}
+
+#[test]
+fn fused_linear_algebra_and_direct_arith_imm_suspend_and_resume() {
+    use psychoscript::{RunOutcome, from_bytes, to_bytes};
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(Mutex<(usize, usize)>, Condvar)>);
+    impl Gate {
+        fn mark(&self) {
+            let (m, c) = &*self.0;
+            m.lock().unwrap().0 += 1;
+            c.notify_all();
+        }
+        fn wait_entered(&self, n: usize) {
+            let (m, c) = &*self.0;
+            let mut s = m.lock().unwrap();
+            while s.0 < n {
+                s = c.wait_timeout(s, Duration::from_millis(10)).unwrap().0;
+            }
+        }
+        fn release(&self) {
+            let (m, c) = &*self.0;
+            m.lock().unwrap().1 += 1;
+            c.notify_all();
+        }
+        fn held(&self) -> bool {
+            let s = self.0.0.lock().unwrap();
+            s.0 > s.1
+        }
+    }
+
+    let make_rt = |gate: Option<Gate>| {
+        Runtime::make().globals(move |_| {
+            let g1 = gate.clone();
+            let g2 = gate.clone();
+            [
+                (
+                    "pause_here",
+                    HostFunction::new(move |_, _| {
+                        if let Some(g) = &g1 {
+                            g.mark();
+                        }
+                        HostValue::Null
+                    }),
+                ),
+                (
+                    "held",
+                    HostFunction::new(move |_, _| {
+                        HostValue::Bool(g2.as_ref().is_some_and(Gate::held))
+                    }),
+                ),
+            ]
+        })
+    };
+
+    let code = r#"
+        const log = [];
+        function mk(tag, val, shouldPause) {
+            return {
+                valueOf() {
+                    log.push(tag);
+                    if (shouldPause) {
+                        pause_here();
+                        while (held()) {}
+                    }
+                    return val;
+                }
+            };
+        }
+        function addMul(a, b, c) { return a + b * c; }
+        function mulAdd(a, b, c) { return a * b + c; }
+        function subMul(a, b, c) { return a - b * c; }
+        function mulSub(a, b, c) { return a * b - c; }
+        function dot2(a, b, c, d) { return a * b + c * d; }
+        function imm(x) { return (x + 5) * 2; }
+
+        const r1 = addMul(mk("a1", 10, false), mk("b1", 2, true), mk("c1", 3, false));
+        const r2 = mulAdd(mk("a2", 2, false), mk("b2", 3, false), mk("c2", 10, true));
+        const r3 = subMul(mk("a3", 10, true), mk("b3", 2, false), mk("c3", 3, false));
+        const r4 = mulSub(mk("a4", 2, true), mk("b4", 3, false), mk("c4", 10, false));
+        const r5 = dot2(mk("a5", 2, false), mk("b5", 3, true), mk("c5", 4, false), mk("d5", 5, true));
+        const r6 = imm(mk("x6", 7, true));
+        return { r1, r2, r3, r4, r5, r6, log };
+    "#;
+
+    let opts = ProgramOptions::new().run_id("linear-suspend");
+
+    // Step through all 7 pause points, serializing via to_bytes/from_bytes into a brand-new Runtime each time.
+    let mut bytes: Option<Vec<u8>> = None;
+    for _ in 0..7 {
+        let gate = Gate::default();
+        let rt = make_rt(Some(gate.clone()));
+        let program = match &bytes {
+            None => rt.program(code, &opts),
+            Some(b) => rt.resume(&from_bytes(b).unwrap()).unwrap(),
+        };
+        let suspender = program.suspender();
+        let g = gate.clone();
+        let outcome = std::thread::scope(|s| {
+            let handle = s.spawn(move || {
+                g.wait_entered(1);
+                let mut res = suspender.suspend(None);
+                for _ in 0..1000 {
+                    match res {
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(Duration::from_millis(1));
+                            res = suspender.suspend(None);
+                        }
+                        _ => break,
+                    }
+                }
+                g.release();
+                res
+            });
+            let out = program.run_resumable().unwrap();
+            let _ = handle.join();
+            out
+        });
+        match outcome {
+            RunOutcome::Suspended(s) => {
+                bytes = Some(to_bytes(&s.state));
+            }
+            RunOutcome::Done(_) => panic!("expected suspend at pause point"),
+        }
+    }
+
+    // Final resume in a fresh Runtime finishes the program cleanly.
+    let rt = make_rt(None);
+    let final_program = rt
+        .resume(&from_bytes(bytes.as_ref().unwrap()).unwrap())
+        .unwrap();
+    let final_outcome = match final_program.run_resumable().unwrap() {
+        RunOutcome::Done(done) => done,
+        RunOutcome::Suspended(_) => panic!("expected completion on final resume"),
+    };
+
+    assert_eq!(
+        final_outcome.result.unwrap().to_json(),
+        json!({
+            "r1": 16,
+            "r2": 16,
+            "r3": 4,
+            "r4": -4,
+            "r5": 26,
+            "r6": 24,
+            "log": [
+                "b1", "c1", "a1",
+                "a2", "b2", "c2",
+                "b3", "c3", "a3",
+                "a4", "b4", "c4",
+                "a5", "b5", "c5", "d5",
+                "x6"
+            ]
+        })
+    );
+}
