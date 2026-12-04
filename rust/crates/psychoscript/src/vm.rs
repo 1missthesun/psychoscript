@@ -1154,9 +1154,7 @@ impl Vm {
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
     pub fn new_array(&mut self, items: Vec<Value>) -> Value {
-        if !items.is_empty() {
-            self.heap.mark_contained_slice(&items);
-        }
+        // `new_array_inner` marks the object elements contained.
         self.new_array_inner(items, false)
     }
 
@@ -5591,12 +5589,10 @@ impl Vm {
                             Vec::with_capacity(count)
                         };
                         for slot in &self.stack[start..] {
-                            if let Some(id) = slot.obj() {
-                                self.heap.mark_contained_id(id);
-                            }
                             items.push(slot.get());
                         }
                         self.stack.truncate(start);
+                        // `new_array_inner` marks the object elements contained.
                         let a = self.new_array_marked(items);
                         self.push(a);
                     }
