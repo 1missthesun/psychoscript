@@ -1685,3 +1685,314 @@ fn inline_closure_call_suspends_and_resumes_mid_chain() {
     // total = 36 + 416 = 452
     assert_eq!(done.result.unwrap().to_json(), json!(452));
 }
+
+#[test]
+fn register_arith_and_u8_fast_load_semantics() {
+    let rt = Runtime::make();
+
+    // Basic const/let/var declaration initializers and statement-position reassignments,
+    // including aliasing (dst == a, dst == b, dst == arr, dst == idx) and non-finite results.
+    let outcome = run(
+        &rt,
+        r#"
+        function arithOps(x, y) {
+            const sum = x + y;
+            const diff = x - y;
+            const prod = x * y;
+            const quot = x / y;
+            let a = x;
+            let b = y;
+            a = a + b;
+            b = a - b;
+            a = a * b;
+            b = a / b;
+            var v = x + y;
+            v = v - y;
+            const zero = 0;
+            const nanVal = zero / zero;
+            const infVal = x / zero;
+            return [sum, diff, prod, quot, a, b, v, Number.isNaN(nanVal), infVal === Infinity];
+        }
+        return arithOps(12, 4);
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([16, 8, 48, 3, 192, 16, 12, true, true])
+    );
+
+    // const reassignment and named function expression self-binding reassignment must still throw TypeError.
+    let outcome = run(
+        &rt,
+        r#"
+        function checkConst() {
+            const a = 1;
+            const b = 2;
+            const c = 3;
+            const arr = new Uint8Array([10, 20, 30]);
+            const idx = 0;
+            const errs = [];
+            try { c = a + b; } catch (e) { errs.push(e instanceof TypeError); }
+            try { c = a - b; } catch (e) { errs.push(e instanceof TypeError); }
+            try { c = a * b; } catch (e) { errs.push(e instanceof TypeError); }
+            try { c = a / b; } catch (e) { errs.push(e instanceof TypeError); }
+            try { c = arr[idx]; } catch (e) { errs.push(e instanceof TypeError); }
+            try { c = arr[idx + 1]; } catch (e) { errs.push(e instanceof TypeError); }
+            const f = function selfName(x, y) {
+                try { selfName = x + y; return false; } catch (e) { return e instanceof TypeError; }
+            };
+            errs.push(f(1, 2));
+            return errs;
+        }
+        return checkConst();
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([true, true, true, true, true, true, true])
+    );
+
+    // TDZ self-references and pre-declaration writes must still throw ReferenceError.
+    let outcome = run(
+        &rt,
+        r#"
+        function checkTdz() {
+            const errs = [];
+            try {
+                const a = 1;
+                let x = x + a;
+                errs.push(x);
+            } catch (e) { errs.push(e instanceof ReferenceError); }
+            try {
+                const arr = new Uint8Array([1, 2, 3]);
+                let i = arr[i];
+                errs.push(i);
+            } catch (e) { errs.push(e instanceof ReferenceError); }
+            try {
+                const arr = new Uint8Array([1, 2, 3]);
+                let i = arr[i + 1];
+                errs.push(i);
+            } catch (e) { errs.push(e instanceof ReferenceError); }
+            try {
+                const a = 1;
+                const b = 2;
+                z = a + b;
+                let z = 0;
+                errs.push(z);
+            } catch (e) { errs.push(e instanceof ReferenceError); }
+            return errs;
+        }
+        return checkTdz();
+        "#,
+    );
+    assert_eq!(outcome.result.unwrap(), json!([true, true, true, true]));
+
+    // TypedArrays: Uint8Array, Uint8ClampedArray, Int32Array, Float64Array, BigInt64Array,
+    // subarray offset views, OOB -> undefined, negative idx + off == 0, off == 255, ArrayBuffer/DataView.
+    let outcome = run(
+        &rt,
+        r#"
+        function checkTyped() {
+            const u8 = new Uint8Array([10, 20, 30, 40, 255]);
+            const u8sub = u8.subarray(1, 4); // [20, 30, 40]
+            const u8c = new Uint8ClampedArray([0, 128, 255, 42]);
+            const i32 = new Int32Array([-7, 0, 123456]);
+            const f64 = new Float64Array([1.5, NaN, -0]);
+            const bi64 = new BigInt64Array([9007199254740993n, -5n]);
+            const big = new Uint8Array(260);
+            big[256] = 99;
+
+            const i0 = 0;
+            const i1 = 1;
+            const iNeg = -1;
+            const iOob = 10;
+
+            const r0 = u8[i0];
+            const r1 = u8[i0 + 1];
+            const r2 = u8[i0 + 2];
+            const r3 = u8[i0 + 3];
+            const rOob = u8[iOob];
+            const rNeg = u8[iNeg + 1];
+            const s0 = u8sub[i0];
+            const s2 = u8sub[i0 + 2];
+            const sOob = u8sub[i0 + 3];
+            const c1 = u8c[i0 + 1];
+            const c3 = u8c[i1 + 2];
+            const n0 = i32[i0];
+            const n2 = i32[i0 + 2];
+            const f0 = f64[i0];
+            const f1 = f64[i0 + 1];
+            const f2 = f64[i0 + 2];
+            const b0 = bi64[i0];
+            const b1 = bi64[i0 + 1];
+            const far = big[i1 + 255];
+
+            // Aliasing: dst == idx and dst == arr
+            let idx = 1;
+            idx = u8[idx + 1]; // u8[2] == 30
+            let arr = [ [42], [99] ];
+            let k = 0;
+            arr = arr[k];
+            const aliased = arr[k];
+
+            // ArrayBuffer / DataView custom property fallback
+            const ab = new ArrayBuffer(4);
+            ab[0] = 77;
+            const ab0 = ab[i0];
+
+            return [
+                r0, r1, r2, r3, rOob === undefined, rNeg,
+                s0, s2, sOob === undefined,
+                c1, c3,
+                n0, n2,
+                f0, Number.isNaN(f1), Object.is(f2, -0),
+                b0 === 9007199254740993n, b1 === -5n,
+                far, idx, aliased, ab0,
+            ];
+        }
+        return checkTyped();
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([
+            10, 20, 30, 40, true, 10, 20, 40, true, 128, 42, -7, 123456, 1.5, true, true, true,
+            true, 99, 30, 42, 77
+        ])
+    );
+
+    // Sparse arrays, holes, prototype getters, own getters, strings, string-builder safety,
+    // string key + offset ("1" + 1 = "11", "1" + 0 = "10"), BigInt arithmetic, optional chaining, nullish base.
+    let outcome = run(
+        &rt,
+        r#"
+        function checkSlowPaths() {
+            const sparse = [10, , 30];
+            Object.defineProperty(Object.prototype, 1, {
+                configurable: true,
+                get() { return 222; },
+            });
+            let g0;
+            let g1;
+            let g2;
+            try {
+                const i = 0;
+                g0 = sparse[i];
+                g1 = sparse[i + 1];
+                g2 = sparse[i + 2];
+            } finally {
+                delete Object.prototype[1];
+            }
+
+            // String indexing and string-builder aliasing safety
+            let sb = "he";
+            sb += "llo";
+            const i1 = 1;
+            const ch = sb[i1];
+            const ch2 = sb[i1 + 1];
+            const suffix = "!";
+            const copy = sb + suffix;
+            sb += " world";
+
+            // String key + offset must perform JS string concatenation ("1" + 1 === "11", "1" + 0 === "10")
+            const map = { "1": 11, "10": 100, "11": 111 };
+            const sk = "1";
+            const m0 = map[sk];
+            const mZero = map[sk + 0];
+            const mOne = map[sk + 1];
+
+            // BigInt through AddLocal3/SubLocal3/MulLocal3/DivLocal3
+            const ba = 100n;
+            const bb = 25n;
+            const bSum = ba + bb;
+            const bSub = ba - bb;
+            const bMul = ba * bb;
+            const bDiv = ba / bb;
+
+            // Optional chaining must not be fused into GetElemLocalTo
+            const nil = null;
+            const opt = nil?.[i1];
+
+            // valueOf() evaluation order on null[obj + 1] vs null[obj]
+            const log = [];
+            const keyObj = {
+                valueOf() { log.push("v"); return 0; },
+                toString() { log.push("s"); return "0"; },
+            };
+            try { const bad0 = nil[keyObj]; } catch (e) { log.push(e instanceof TypeError ? "T0" : "?"); }
+            try { const bad1 = nil[keyObj + 1]; } catch (e) { log.push(e instanceof TypeError ? "T1" : "?"); }
+
+            // Object with own getter + valueOf key
+            const withGetter = {
+                n: 5,
+                get 3() { return this.n * 10; },
+            };
+            const kObj = { valueOf() { return 2; } };
+            const gv = withGetter[kObj + 1];
+
+            return [
+                g0, g1, g2,
+                ch, ch2, copy, sb,
+                m0, mZero, mOne,
+                bSum === 125n, bSub === 75n, bMul === 2500n, bDiv === 4n,
+                opt === undefined,
+                log.join(","),
+                gv,
+            ];
+        }
+        return checkSlowPaths();
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([
+            10,
+            222,
+            30,
+            "e",
+            "l",
+            "hello!",
+            "hello world",
+            11,
+            100,
+            111,
+            true,
+            true,
+            true,
+            true,
+            true,
+            "T0,v,T1",
+            50
+        ])
+    );
+
+    // Site::Key error location on fused `let v = arr[k + 1];` matches unfused `return arr[k + 1];`
+    // (both inline slow path and convert-frame valueOf path).
+    for init_k in [
+        "const k = 1n;",
+        "const k = Symbol.iterator;",
+        "const k = { valueOf() { return 1n; } };",
+        "const k = { valueOf() { return Symbol.iterator; } };",
+    ] {
+        let fused = run(
+            &rt,
+            &format!("const arr = [1, 2]; {init_k}\nlet v = arr[k + 1]; return v;"),
+        )
+        .result
+        .unwrap_err();
+        let unfused = run(
+            &rt,
+            &format!("const arr = [1, 2]; {init_k}\nreturn  arr[k + 1];"),
+        )
+        .result
+        .unwrap_err();
+        assert_eq!(
+            fused.location,
+            unfused.location,
+            "fused vs unfused error location mismatch for `{init_k}`: {} vs {}",
+            fused.message_lossy(),
+            unfused.message_lossy()
+        );
+        assert_eq!(fused.location, Some((2, 13)));
+    }
+}

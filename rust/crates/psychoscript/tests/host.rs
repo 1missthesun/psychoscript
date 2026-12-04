@@ -1298,3 +1298,159 @@ fn a_located_host_error_is_caught_as_its_class_and_located_at_the_call() {
         json!([true, "bad arg", "TypeError: bad arg"])
     );
 }
+
+#[test]
+fn register_arith_and_elem_local_to_namespace_and_suspend_resume() {
+    // 1. Namespace numeric-key rejection on GetElemLocalTo (off == 0 and off > 0).
+    let ns_rt = Runtime::make().globals(|_| {
+        [(
+            "tools",
+            HostValue::from(Namespace::new(
+                |_| Ok(vec!["ping".into()]),
+                |path| -> psychoscript::Resolved {
+                    if path.len() == 1 && path[0] == "ping" {
+                        HostFunction::new(|_, _| Ok(HostValue::from("pong"))).into()
+                    } else {
+                        Failure::missing("not found").into()
+                    }
+                },
+            )),
+        )]
+    });
+    let e0 = error(
+        &ns_rt,
+        "const i = 0;
+const v = tools[i];
+return v;",
+    );
+    assert!(
+        e0.message_lossy().contains("TypeError"),
+        "{}",
+        e0.message_lossy()
+    );
+    let e1 = error(
+        &ns_rt,
+        "const i = 0;
+const v = tools[i + 1];
+return v;",
+    );
+    assert!(
+        e1.message_lossy().contains("TypeError"),
+        "{}",
+        e1.message_lossy()
+    );
+    assert_eq!(
+        value(
+            &ns_rt,
+            r#"const k = "ping"; const fn = tools[k]; return fn();"#,
+        ),
+        json!("pong")
+    );
+
+    // Helper: issues a suspend before starting so the first back-edge inside valueOf() or a getter
+    // suspends cleanly, saves via to_bytes(), and resumes in a brand-new Runtime.
+    let roundtrip_suspend = |code: &str, expected: Json| {
+        let rt = Runtime::make();
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let (outcome, answer) = std::thread::scope(|s| {
+            let h = s.spawn(move || suspender.suspend(None));
+            std::thread::sleep(Duration::from_millis(25));
+            (program.run_resumable().unwrap(), h.join().unwrap())
+        });
+        let saved = suspended(outcome).state;
+        assert_eq!(suspended(answer.unwrap()).state, saved);
+        let resumed = done(
+            Runtime::make()
+                .resume_bytes(&to_bytes(&saved))
+                .unwrap()
+                .run_resumable()
+                .unwrap(),
+        );
+        assert_eq!(resumed.result.unwrap(), expected);
+    };
+
+    // 2. Suspend + snapshot round-trip inside valueOf() during AddLocal3 and MulLocal3.
+    roundtrip_suspend(
+        r#"
+        function run() {
+            const a = { valueOf() { let n = 0; for (let i = 0; i < 200000; i++) n += 1; return n - 199997; } };
+            const b = 7;
+            let c = a + b;
+            let d = 10;
+            d = c * b;
+            return [c, d];
+        }
+        return run();
+        "#,
+        json!([10, 70]),
+    );
+
+    // 3a. Suspend + snapshot round-trip inside a getter reached via GetElemLocalTo (off > 0 and off == 0).
+    roundtrip_suspend(
+        r#"
+        function run() {
+            const obj = {
+                base: 100,
+                get 2() { let n = 0; for (let i = 0; i < 200000; i++) n += 1; return this.base + (n - 199977); },
+            };
+            const idx = 1;
+            const res = obj[idx + 1];
+            const idx2 = 2;
+            const res2 = obj[idx2];
+            const extra = 5;
+            const total = res + extra;
+            return [res, res2, total];
+        }
+        return run();
+        "#,
+        json!([123, 123, 128]),
+    );
+
+    // 3b. Suspend + snapshot round-trip inside key.valueOf() during GetElemLocalTo with a getter target.
+    roundtrip_suspend(
+        r#"
+        function run() {
+            const obj = {
+                base: 50,
+                get 4() { return this.base + 7; },
+            };
+            const k = { valueOf() { let n = 0; for (let i = 0; i < 200000; i++) n += 1; return n - 199997; } };
+            const v = obj[k + 1];
+            const one = 1;
+            const v2 = v + one;
+            return [v, v2];
+        }
+        return run();
+        "#,
+        json!([57, 58]),
+    );
+
+    // 4. Throwing valueOf() mid-op leaves dst unchanged / in TDZ.
+    let err_out = value(
+        &ns_rt,
+        r#"
+        function run() {
+            const boom = { valueOf() { throw new RangeError("boom"); } };
+            const b = 1;
+            let keep = 99;
+            let caught1 = false;
+            try { keep = boom + b; } catch (e) { caught1 = e instanceof RangeError; }
+            let caught2 = false;
+            try {
+                let fresh = boom + b;
+                return fresh;
+            } catch (e) {
+                caught2 = e instanceof RangeError;
+            }
+            const arr = [1, 2];
+            let keep2 = 55;
+            let caught3 = false;
+            try { keep2 = arr[boom + 1]; } catch (e) { caught3 = e instanceof RangeError; }
+            return [keep, caught1, caught2, keep2, caught3];
+        }
+        return run();
+        "#,
+    );
+    assert_eq!(err_out, json!([99, true, true, 55, true]));
+}

@@ -256,11 +256,22 @@ pub enum Op {
     IterClose(u32),
     IterCloseQuiet(u32),
     ForIn(u32),
+    /// Direct destination-register local superinstruction (`LOCAL_OP_*`):
+    /// - `LOCAL_OP_ADD/SUB/MUL/DIV`: `local[dst] = local[a] op local[b]` with `x = dst | (a << 16)`, `y = b`.
+    /// - `LOCAL_OP_GET_ELEM`: `local[dst] = local[arr][local[idx] + off]` with `x = dst | (arr << 16)`, `y = idx | (off << 16)`.
+    ///
+    /// Uses `Op`'s existing `(u8, u32, u32)` payload shape so the dispatch header stays at 4 loads.
+    LocalStore(u8, u32, u32),
 }
 
 // Keep bytecode dense: new superinstructions must fit within the existing 12-byte Op layout.
 const _: () = assert!(std::mem::size_of::<Op>() == 12);
 
+pub const LOCAL_OP_ADD: u8 = 0;
+pub const LOCAL_OP_SUB: u8 = 1;
+pub const LOCAL_OP_MUL: u8 = 2;
+pub const LOCAL_OP_DIV: u8 = 3;
+pub const LOCAL_OP_GET_ELEM: u8 = 4;
 pub const ITER_FOR_OF: u8 = 0;
 pub const ITER_DESTRUCTURE: u8 = 1;
 pub const ITER_DELEGATE: u8 = 2;
@@ -528,6 +539,7 @@ pub(crate) fn rebase_op(
         | Op::AddLocal(_)
         | Op::AddLocalI(_, _)
         | Op::SubLocalI(_, _)
+        | Op::LocalStore(_, _, _)
         | Op::IncLocal(_)
         | Op::DecLocal(_)
         | Op::Jump(_)

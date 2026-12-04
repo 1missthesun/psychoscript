@@ -540,6 +540,13 @@ impl Slot {
         }
     }
 
+    /// A number guaranteed not to be NaN (e.g. converted from an integer), skipping the NaN canonicalization check.
+    #[inline(always)]
+    pub fn finite(f: f64) -> Slot {
+        debug_assert!(!f.is_nan());
+        Slot(f.to_bits())
+    }
+
     #[inline(always)]
     pub fn is_num(self) -> bool {
         self.0 < TAGGED
