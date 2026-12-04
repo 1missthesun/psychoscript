@@ -2112,6 +2112,7 @@ impl<'a, 's> Compiler<'a, 's> {
         self.protos.insert(
             0,
             FuncProto {
+                ic: crate::bytecode::Ic::new(f.code.len()),
                 name,
                 code: f.code,
                 pos: f.pos,
@@ -2368,6 +2369,7 @@ impl<'a, 's> Compiler<'a, 's> {
         self.pos = saved_pos;
         let name = self.atom(spec.name);
         self.protos.push(FuncProto {
+            ic: crate::bytecode::Ic::new(f.code.len()),
             name,
             code: f.code,
             pos: f.pos,

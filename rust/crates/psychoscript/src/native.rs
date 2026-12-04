@@ -149,6 +149,7 @@ pub enum Step {
 /// The code of every native frame, which never runs: one instruction for each place it continues from.
 pub fn proto() -> FuncProto {
     FuncProto {
+        ic: crate::bytecode::Ic::new(4),
         name: 0,
         code: vec![Op::Nop; 4],
         pos: Vec::new(),

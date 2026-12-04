@@ -484,3 +484,97 @@ fn bigint_literal_past_the_range_fails_to_parse() {
     let fs = "f".repeat(((1 << 20) - 64) / 4);
     assert!(run(&rt, &format!("void 0x{fs}n")).result.is_ok());
 }
+
+#[test]
+fn property_hint_ic_preserves_semantics_across_shapes_accessors_and_threads() {
+    let rt = Runtime::make();
+    // Same GetProp / GetMethod sites observing polymorphic shapes, slot shifts, shadowing,
+    // accessors, pending error stacks, built-in accessors, and restricted function properties.
+    let outcome = run(
+        &rt,
+        r#"
+        const readX = (o) => o.x;
+        const readNope = (o) => o.nope;
+        const callM = (o) => o.m();
+        // Keep `x` at slot 1 on `proto` so `c.x = 40` (slot 0 on `c`) tests mismatched-index shadowing.
+        const proto = { a: 0, x: 10, m() { return this.x + 1; } };
+        const a = { a: 1, x: 2 };
+        const b = { x: 3, a: 4 };
+        const c = Object.create(proto);
+        const nullProto = Object.create(null);
+        const out = [readX(a), readX(b), readX(c), callM(c)];
+        // Missed reads: 1-level (Object.prototype), null-proto, and 2-level chain.
+        out.push(readNope(a) === undefined, readNope(nullProto) === undefined, readNope(c) === undefined);
+        // Shift slot order via delete + re-insert, then replace own data prop with getter.
+        delete a.a;
+        out.push(readX(a));
+        Object.defineProperty(a, "x", { get() { return 99; }, configurable: true });
+        out.push(readX(a));
+        // Warm IC on proto slot 1, then shadow with own slot 0, then delete own to reveal proto again.
+        out.push(readX(c));
+        c.x = 40;
+        out.push(readX(c), callM(c));
+        delete c.x;
+        out.push(readX(c));
+        // Replace prototype data property with an accessor after warming the IC.
+        Object.defineProperty(proto, "x", { get() { return 77; }, configurable: true });
+        out.push(readX(c));
+        // Un-awaited Promise receiver must still reject missing properties instead of returning undefined.
+        const p = Promise.resolve(1);
+        let promiseThrew = false;
+        try { void readNope(p); } catch (e) { promiseThrew = e instanceof Error && e.message.includes("un-awaited Promise"); }
+        out.push(promiseThrew, typeof p.then);
+        // Pending error stack, virtual function/array/collection properties, restricted caller/arguments.
+        const readStack = (o) => o.stack;
+        const plain = { stack: "plain" };
+        const err = new Error("boom");
+        const inheritedErr = Object.create(new Error("sub"));
+        out.push(readStack(plain), readStack(err).startsWith("Error: boom"), readStack(inheritedErr).startsWith("Error: sub"));
+        const readRestricted = (f) => {
+            let threw = 0;
+            try { void f.caller; } catch (e) { if (e instanceof TypeError) threw++; }
+            try { void f.arguments; } catch (e) { if (e instanceof TypeError) threw++; }
+            return threw;
+        };
+        const fn = function named(p, q) { return p + q; };
+        out.push(readRestricted(fn), readRestricted(Function.prototype), fn.name, fn.length);
+        const m = new Map([["k", 1]]);
+        const s = new Set([1, 2]);
+        const arr = [10, 20];
+        out.push(m.size, s.size, arr.length, arr.push(30), arr.length);
+        return out;
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([
+            2, 3, 10, 11, true, true, true, 2, 99, 10, 40, 41, 10, 77, true, "function", "plain",
+            true, true, 2, 2, "named", 2, 1, 2, 2, 3, 3
+        ])
+    );
+
+    // A CompiledProgram's per-instruction IC is safe to share across threads concurrently.
+    let compiled = rt
+        .compile(
+            r#"
+            const read = (o) => o.v;
+            const s1 = { a: 1, v: 10 };
+            const s2 = { v: 20, b: 2 };
+            const s3 = Object.create({ v: 30 });
+            let sum = 0;
+            for (let i = 0; i < 200; i++) sum += read(s1) + read(s2) + read(s3);
+            return sum;
+            "#,
+        )
+        .unwrap();
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let rt = rt.clone();
+            let compiled = compiled.clone();
+            std::thread::spawn(move || rt.execute(&compiled).result.unwrap())
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().unwrap(), json!(12000));
+    }
+}
