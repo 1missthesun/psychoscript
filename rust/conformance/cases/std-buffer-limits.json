@@ -1,0 +1,97 @@
+{
+  "bindings": {},
+  "ok": true,
+  "value": [
+    10000000,
+    [
+      "RangeError",
+      "The argument 'size' is invalid. Received 10000001",
+      "ERR_OUT_OF_RANGE"
+    ],
+    [
+      "RangeError",
+      "The argument 'size' is invalid. Received 10000001",
+      "ERR_OUT_OF_RANGE"
+    ],
+    [
+      "RangeError",
+      "The argument 'size' is invalid. Received 500000000",
+      "ERR_OUT_OF_RANGE"
+    ],
+    [
+      "RangeError",
+      "The argument 'size' is invalid. Received 10000001",
+      "ERR_OUT_OF_RANGE"
+    ],
+    [
+      "RangeError",
+      "The argument 'size' is invalid. Received 10000001",
+      "ERR_OUT_OF_RANGE"
+    ],
+    10000000,
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    10000000,
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    10,
+    [
+      1,
+      2,
+      3,
+      0,
+      0
+    ],
+    2,
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    0,
+    2,
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ],
+    [
+      "RangeError",
+      "Invalid array length",
+      null
+    ]
+  ],
+  "logs": [],
+  "metadata": null
+}

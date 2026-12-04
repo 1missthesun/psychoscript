@@ -40,7 +40,8 @@ export const resolveModule = (
 ): Value => {
   const name = moduleName(specifier)
   const named = Object.hasOwn(hosted, name) ? hosted[name] : undefined
-  return global(name) ?? (named === undefined ? undefined : global(named)) ?? aliases[name]?.(global)
+  const alias = Object.hasOwn(aliases, name) ? aliases[name] : undefined
+  return global(name) ?? (named === undefined ? undefined : global(named)) ?? alias?.(global)
 }
 
 function pick(global: (name: string) => Value, names: ReadonlyArray<string>): Value {

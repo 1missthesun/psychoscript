@@ -115,7 +115,7 @@ export class HostCalls {
         return resolving.promise
       }
       if (waiting.length > 0) return this.wait(waiting, callee, values, site, resolving)
-      const policy = fn instanceof DurableFn ? "durable" : fn.idempotent ? "idempotent" : "async"
+      const policy = fn instanceof DurableFn ? "durable" : idempotentCall(fn, crossed.args) ? "idempotent" : "async"
       const call = this.queue(target, policy, crossed.args, false, resolving, site)
       call.fn = fn
       call.holdsFunctions = back !== undefined && back.length > 0
@@ -298,5 +298,16 @@ export class HostCalls {
     }
     resolving.resolve(value)
     return true
+  }
+}
+
+// Whether a call of `fn` is safe to run twice, decided once when the call is queued. A predicate gets the arguments as
+// they crossed to the host; a throwing predicate, or one that gives something other than `true`, is not idempotent.
+const idempotentCall = (fn: Fn<unknown>, args: ReadonlyArray<unknown>): boolean => {
+  if (typeof fn.idempotent !== "function") return fn.idempotent === true
+  try {
+    return fn.idempotent(args) === true
+  } catch {
+    return false
   }
 }

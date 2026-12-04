@@ -241,10 +241,35 @@ fn this_buf(vm: &mut Vm, this: &Value, name: &str) -> Result<Id, Value> {
     ))
 }
 
+fn byte_length(r: crate::strings::StrRef, enc: Enc) -> usize {
+    let text = r.s;
+    match enc {
+        Enc::Utf8 => crate::strings::host_text(text).len(),
+        Enc::Latin1 | Enc::Ascii => r.len16(),
+        Enc::Utf16le => r.len16() * 2,
+        Enc::Hex => text.len() / 2,
+        Enc::Base64 | Enc::Base64Url => {
+            let mut len = text.len();
+            let b = text.as_bytes();
+            if len > 0 && b[len - 1] == b'=' {
+                len -= 1;
+            }
+            if len > 0 && b[len - 1] == b'=' {
+                len -= 1;
+            }
+            len * 3 / 4
+        }
+    }
+}
+
 fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Value> {
     if let Value::Str(s) = value {
         let enc = encoding(vm, second)?.unwrap_or(Enc::Utf8);
-        return Ok(encode(vm.atoms.sref(*s), enc));
+        let r = vm.atoms.sref(*s);
+        if byte_length(r, enc) > MAX_ARRAY_LEN {
+            return Err(vm.range_error("Invalid array length"));
+        }
+        return Ok(encode(r, enc));
     }
     // As in Node, the offset and length apply only to an ArrayBuffer, so bytes are copied whole.
     if let Some(data) = bytes_of(vm, value) {
@@ -253,6 +278,9 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
     if let Value::Obj(id) = value {
         let id = *id;
         if matches!(vm.heap[id as usize].kind, Kind::Array(_)) {
+            if vm.array_len(id) > MAX_ARRAY_LEN {
+                return Err(vm.range_error("Invalid array length"));
+            }
             vm.densify(id)?;
         }
         if let Kind::Array(items) = &vm.heap[id as usize].kind {
@@ -272,19 +300,27 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
         if let (Value::Str(t), Value::Obj(did)) = (t, d)
             && vm.text(t) == "Buffer"
             && matches!(vm.heap[did as usize].kind, Kind::Array(_))
-            && vm.densify(did).is_ok()
-            && let Kind::Array(items) = &vm.heap[did as usize].kind
         {
-            let items = items.clone();
-            let mut out = Vec::with_capacity(items.len());
-            for v in items {
-                out.push(to_u8(vm.number_of(&v)?));
+            if vm.array_len(did) > MAX_ARRAY_LEN {
+                return Err(vm.range_error("Invalid array length"));
             }
-            return Ok(out);
+            vm.densify(did)?;
+            if let Kind::Array(items) = &vm.heap[did as usize].kind {
+                let items = items.clone();
+                let mut out = Vec::with_capacity(items.len());
+                for v in items {
+                    out.push(to_u8(vm.number_of(&v)?));
+                }
+                return Ok(out);
+            }
         }
         let lk = vm.names.length;
         if let Value::Num(n) = vm.get_obj(id, lk) {
-            let n = to_integer(n).clamp(0.0, MAX_ARRAY_LEN as f64) as usize;
+            let n = to_integer(n).max(0.0);
+            if n > MAX_ARRAY_LEN as f64 {
+                return Err(vm.range_error("Invalid array length"));
+            }
+            let n = n as usize;
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let v = vm.get_elem(value, &Value::Num(i as f64))?;
@@ -352,7 +388,11 @@ fn buffer_copy_bytes_from(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> R
         }
     }
     let size = b.elem.size();
-    let data = b.to_vec(vm)[start * size..end * size].to_vec();
+    let byte_len = end.saturating_sub(start).saturating_mul(size);
+    if byte_len > MAX_ARRAY_LEN {
+        return Err(vm.range_error("Invalid array length"));
+    }
+    let data = b.data(vm)[start * size..end * size].to_vec();
     Ok(wrap(vm, data))
 }
 
@@ -476,24 +516,7 @@ fn buffer_byte_length(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         Value::Str(e) => encoding_of(vm.text(e)).unwrap_or(Enc::Utf8),
         _ => Enc::Utf8,
     };
-    let text = vm.text(s);
-    let n = match enc {
-        Enc::Utf8 => crate::strings::host_text(text).len(),
-        Enc::Latin1 | Enc::Ascii => vm.atoms.sref(s).len16(),
-        Enc::Utf16le => vm.atoms.sref(s).len16() * 2,
-        Enc::Hex => text.len() / 2,
-        Enc::Base64 | Enc::Base64Url => {
-            let mut len = text.len();
-            let b = text.as_bytes();
-            if len > 0 && b[len - 1] == b'=' {
-                len -= 1;
-            }
-            if len > 0 && b[len - 1] == b'=' {
-                len -= 1;
-            }
-            len * 3 / 4
-        }
-    };
+    let n = byte_length(vm.atoms.sref(s), enc);
     Ok(Value::Num(n as f64))
 }
 
@@ -502,6 +525,9 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     if let Value::Obj(id) = list
         && matches!(vm.heap[id as usize].kind, Kind::Array(_))
     {
+        if vm.array_len(id) > MAX_ARRAY_LEN {
+            return Err(vm.range_error("Invalid array length"));
+        }
         vm.densify(id)?;
     }
     let items = match list {
@@ -517,9 +543,11 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             "Buffer.concat expects an array of Buffers, received {d}."
         )));
     }
+    // Only the views here: copying each part before the total is checked would let one buffer listed many times
+    // fill the host's memory.
     let mut parts = Vec::with_capacity(items.len());
     for item in &items {
-        match bytes_of(vm, item) {
+        match as_bytes(vm, item) {
             Some(b) => parts.push(b),
             None => {
                 let d = describe_value(vm, item);
@@ -530,10 +558,23 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         }
     }
     let total = match arg(args, 1) {
-        Value::Undef => parts.iter().map(Vec::len).sum(),
+        Value::Undef => parts
+            .iter()
+            .fold(0usize, |sum, part| sum.saturating_add(part.byte_len())),
         v => size(vm, &v)?,
     };
-    let mut out: Vec<u8> = parts.concat();
+    if total > MAX_ARRAY_LEN {
+        return Err(vm.range_error("Invalid array length"));
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    for part in &parts {
+        let data = part.data(vm);
+        let take = data.len().min(total - out.len());
+        out.extend_from_slice(&data[..take]);
+        if out.len() == total {
+            break;
+        }
+    }
     out.resize(total, 0);
     Ok(wrap(vm, out))
 }

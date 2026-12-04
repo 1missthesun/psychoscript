@@ -659,7 +659,9 @@ with a hint to encode as text first (`TextDecoder`, `toBase64`, `toHex`).
 
 - [x] `ArrayBuffer`: `new ArrayBuffer(length)`, `byteLength`, `slice` (a copy), `ArrayBuffer.isView`, and the
       `resizable` (always `false`), `maxByteLength` (the length) and `detached` (always `false`) accessors. One buffer
-      holds at most 10,000,000 bytes, the cap on what one built-in may allocate (as for array lengths).
+      holds at most 10,000,000 bytes, the cap on what one built-in may allocate (as for array lengths). So does a
+      `Buffer`: `Buffer.alloc`, `allocUnsafe` and `allocUnsafeSlow` past it throw Node's `ERR_OUT_OF_RANGE`
+      `RangeError` for an invalid size, and `Buffer.concat` or `Buffer.from` past it a `RangeError`.
 - [ ] Resizable buffers (`maxByteLength` in the options is a `TypeError`), `resize`, `transfer` and
       `transferToFixedLength` (no buffer is ever detached), `SharedArrayBuffer`, and `Atomics`.
 - [x] `new Uint8Array(length | array | iterable | array-like | Uint8Array | ArrayBuffer)`, `Uint8Array.from`, `Uint8Array.of`, `fromBase64`
@@ -752,8 +754,9 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
 - [x] A call's `type`: `sync` blocks the program until the function (or the Promise it returns) completes; `async`
       hands the program a promise at once and starts the work eagerly; `sync-thenable` blocks, and an object result
       can also be awaited or chained. An `idempotent` async call is interrupted by a suspend and called again, with
-      the same key, on resume; otherwise a suspend fails while a call is running. `Host.durableFn` keeps its work
-      running across a suspend through `start`, `wait`, and `cancel`.
+      the same key, on resume; `idempotent` is `true` or a predicate on the arguments, decided once when the call
+      is queued and kept in the saved call; otherwise a suspend fails while a call is running. `Host.durableFn` keeps
+      its work running across a suspend through `start`, `wait`, and `cancel`.
 - [x] `Host.observe(value, { before, after })` (Promise and Effect APIs) hooks a `Host.Fn`, `Host.DurableFn`,
       `Host.Namespace` or plain JS function: `before` runs before each attempt and its failure stops the call, and
       `after` runs once when the value, Promise, Effect or `HostWork` the function gave has ended (`success`,

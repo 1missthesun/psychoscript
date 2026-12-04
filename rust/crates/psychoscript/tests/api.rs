@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use psychoscript::{
     Data, DiagnosticKind, HostFunction, HostString, HostValue, Json, Limits, ProgramOptions,
-    RunOutcome, Runtime, Translate, TranslateFunctions, from_bytes, to_bytes,
+    RunOutcome, Runtime, Translate, TranslateFunctions, Val, from_bytes, to_bytes,
 };
 use serde_json::json;
 
@@ -3108,4 +3108,109 @@ fn for_loop_superinstruction_and_local_imm_to_semantics() {
         .result
         .unwrap_err();
     assert_eq!(cmp_exotic_err.location, Some((4, 3)));
+}
+
+// The cycle check skips its walk for an object nothing holds, so whatever puts a value inside an array, an arguments
+// object, a plain object or an error has to say so: storing that container back into the value is still refused,
+// as the reference refuses it. Each value below reaches its container without having been inside one before.
+#[test]
+fn a_cycle_is_refused_however_the_value_got_inside_its_container() {
+    let rt = Runtime::make().globals(|_| {
+        [
+            (
+                "give",
+                HostFunction::new(|_, _| {
+                    let inner = HostValue::object([("n", HostValue::Number(1.0))]);
+                    HostValue::object([
+                        ("inner", inner),
+                        ("list", HostValue::array([HostValue::array([])])),
+                    ])
+                }),
+            ),
+            (
+                "write",
+                HostFunction::direct(|ctx, args| {
+                    let (o, k, v) = (args.get(0), args.get(1), args.get(2));
+                    match k.as_f64() {
+                        Some(i) => ctx.set_index(o, i as u32, v)?,
+                        None => ctx.set(o, "x", v)?,
+                    }
+                    Ok(Val::undefined())
+                }),
+            ),
+            (
+                "pack",
+                HostFunction::direct(|ctx, args| Ok(ctx.array(&[args.get(0)]))),
+            ),
+            (
+                "append",
+                HostFunction::direct(|ctx, args| {
+                    ctx.array_push(args.get(0), args.get(1))?;
+                    Ok(Val::undefined())
+                }),
+            ),
+        ]
+    });
+    let outcome = run(
+        &rt,
+        r#"const from = (x) => { const s = new Set(); s.add(x); return s }
+        const makers = {
+            "literal field": (x) => ({ x }),
+            "computed field": (x) => ({ ["k" + 1]: x }),
+            "class field": (x) => new (class { f = x })(),
+            "member write": (x) => { const o = {}; o.x = x; return o },
+            "array literal": (x) => [x],
+            "array literal after a spread": (x) => [...[], x],
+            "index write": (x) => { const a = []; a[0] = x; return a },
+            "index write past the end": (x) => { const a = []; a[3] = x; return a },
+            "sparse index write": (x) => { const a = []; a[4000000000] = x; return a },
+            "push": (x) => { const a = []; a.push(x); return a },
+            "unshift": (x) => { const a = []; a.unshift(x); return a },
+            "splice": (x) => { const a = [0]; a.splice(0, 1, x); return a },
+            "fill": (x) => [0].fill(x),
+            "with": (x) => [0].with(0, x),
+            "toSpliced": (x) => [0].toSpliced(0, 1, x),
+            "concat": (x) => [].concat(x),
+            "Array.of": (x) => Array.of(x),
+            "map": (x) => [0].map(() => x),
+            "flatMap": (x) => [0].flatMap(() => x),
+            "Array.from an iterable": (x) => Array.from(from(x)),
+            "Array.from with a mapper": (x) => Array.from([0], () => x),
+            "Array.from an array-like": (x) => Array.from({ length: 1 }, () => x),
+            "array spread": (x) => [...from(x)],
+            "array rest pattern": (x) => { const [...r] = from(x); return r },
+            "iterator toArray": (x) => from(x).values().toArray(),
+            "iterator result": (x) => from(x).values().next(),
+            "generator result": (x) => (function* () { yield x })().next(),
+            "arguments": (x) => (function () { return arguments })(x),
+            "arguments write": (x) => (function () { arguments[0] = x; return arguments })(0),
+            "rest parameter": (x) => ((...r) => r)(x),
+            "Object.groupBy": (x) => Object.groupBy(from(x), () => "k"),
+            "Map.groupBy": (x) => Map.groupBy(from(x), () => "k").get("k"),
+            "AggregateError": (x) => new AggregateError(from(x)),
+            "JSON.parse reviver": (x) => JSON.parse('{"a":1}', (k, v) => (k === "a" ? x : v)),
+            "Promise.all": (x) => Promise.all(from(x)),
+            "Promise.allSettled": (x) => Promise.allSettled(from(x)),
+            "direct host write": (x) => { const o = {}; write(o, "x", x); return o },
+            "direct host index write": (x) => { const a = []; write(a, 0, x); return a },
+            "direct host array": (x) => pack(x),
+            "direct host push": (x) => { const a = []; append(a, x); return a },
+        }
+        const accepted = []
+        const refused = (name, store) => {
+            try { store(); accepted.push(name) } catch (e) { if (!e.message.includes("circular")) accepted.push(name + ": " + e.message) }
+        }
+        for (const [name, make] of Object.entries(makers)) {
+            const x = {}
+            const made = await make(x)
+            refused(name, () => (x.back = made))
+        }
+        const object = give(), array = give()
+        refused("a host object's field", () => (object.inner.back = object))
+        refused("a host array's item", () => array.list[0].push(array))
+        ;((strings) => refused("a template's raw strings", () => strings.raw.push(strings)))`a`
+        refused("a lazy built-in's method", () => (Symbol.prototype[Symbol.toPrimitive].self = Symbol.prototype))
+        return accepted"#,
+    );
+    assert_eq!(outcome.result.unwrap(), json!([]));
 }

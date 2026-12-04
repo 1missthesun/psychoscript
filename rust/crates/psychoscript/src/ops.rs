@@ -1130,6 +1130,18 @@ impl Vm {
         self.define_other(id, key, val);
     }
 
+    /// Like `define`, when any object in `val` is already marked `contained`.
+    #[inline(never)]
+    pub(crate) fn define_marked(&mut self, id: Id, key: Atom, val: Value) {
+        let o = &mut self.heap[id as usize];
+        if matches!(o.kind, Kind::Ordinary) {
+            o.props.define_field(key, val);
+            self.guard(id, key);
+            return;
+        }
+        self.define_other(id, key, val);
+    }
+
     #[inline(never)]
     fn define_other(&mut self, id: Id, key: Atom, val: Value) {
         let index = self.atoms.index(key);
@@ -2854,7 +2866,7 @@ impl Vm {
                 Ok(Some(match kind {
                     IterKind::Values => v,
                     IterKind::Keys => Value::Num(pos as f64),
-                    IterKind::Entries => self.new_array(vec![Value::Num(pos as f64), v]),
+                    IterKind::Entries => self.new_array_marked(vec![Value::Num(pos as f64), v]),
                 }))
             }
             Kind::MapIter { target, pos, kind } if direct => {
@@ -2873,7 +2885,11 @@ impl Vm {
                 Ok(Some(match kind {
                     IterKind::Keys => k,
                     IterKind::Values => v,
-                    IterKind::Entries => self.new_array(vec![k, v]),
+                    IterKind::Entries => {
+                        self.heap.mark_contained(k);
+                        self.heap.mark_contained(v);
+                        self.new_array_marked(vec![k, v])
+                    }
                 }))
             }
             Kind::StrIter { s, pos } if direct => {

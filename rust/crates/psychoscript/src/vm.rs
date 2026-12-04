@@ -897,7 +897,7 @@ impl Vm {
     fn append_rebased_module(
         &mut self,
         program: &crate::bytecode::Program,
-        module_atoms: &Strings,
+        module_atoms: &impl crate::strings::StrTable,
         source_id: u32,
         (proto_base, const_base, global_base, template_base): (u32, u32, u32, u32),
         live: bool,
@@ -914,7 +914,7 @@ impl Vm {
             if live && vm.atoms.bufs.len() >= MAX_STRINGS {
                 vm.out_of_memory();
             }
-            let mapped = vm.atoms.intern(module_atoms.text(a));
+            let mapped = vm.atoms.intern(module_atoms.atom_text(a));
             if live {
                 vm.gc_shade_atom(mapped);
             }
@@ -928,7 +928,7 @@ impl Vm {
         for &v in &program.consts {
             let mapped = match v {
                 Value::Str(s) => {
-                    let sv = self.string_val(module_atoms.get(s).to_owned());
+                    let sv = self.string_val(module_atoms.get_str(s).to_owned());
                     if live && self.heap.marking {
                         self.gc_shade_value(sv);
                     }
@@ -952,7 +952,7 @@ impl Vm {
                 .map(|opt| {
                     opt.map(|v| match v {
                         Value::Str(s) => {
-                            let sv = self.string_val(module_atoms.get(s).to_owned());
+                            let sv = self.string_val(module_atoms.get_str(s).to_owned());
                             if live && self.heap.marking {
                                 self.gc_shade_value(sv);
                             }
@@ -967,7 +967,7 @@ impl Vm {
                 .iter()
                 .map(|&v| match v {
                     Value::Str(s) => {
-                        let sv = self.string_val(module_atoms.get(s).to_owned());
+                        let sv = self.string_val(module_atoms.get_str(s).to_owned());
                         if live && self.heap.marking {
                             self.gc_shade_value(sv);
                         }
@@ -1010,6 +1010,9 @@ impl Vm {
         self.protos.reserve(program.protos.len());
         for proto in &program.protos {
             let mut p = (**proto).clone();
+            if p.ic.0.len() != p.code.len() {
+                p.ic = crate::bytecode::Ic::new(p.code.len());
+            }
             p.name = remap_atom(self, p.name);
             p.source_tag = source_tag;
             for op in &mut p.code {
@@ -1129,14 +1132,48 @@ impl Vm {
         }
         self.alloc(o)
     }
+    /// Creates a new ordinary object with its initial `contained` flag set.
+    #[inline(never)]
+    pub(crate) fn new_object_contained(&mut self, contained: bool) -> Id {
+        let proto = self.realm.object_proto;
+        self.alloc(Obj::new_contained(Some(proto), Kind::Ordinary, contained))
+    }
+
+    #[inline(always)]
+    fn new_array_inner(&mut self, items: Vec<Value>, contained: bool) -> Value {
+        self.charge_heap(crate::heap::ELEMENT_BYTES * items.len() as u64);
+        self.heap.mark_contained_slice(&items);
+        let proto = self.realm.array_proto;
+        Value::Obj(self.alloc(Obj::new_contained(
+            Some(proto),
+            Kind::Array(items),
+            contained,
+        )))
+    }
 
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
     pub fn new_array(&mut self, items: Vec<Value>) -> Value {
-        self.charge_heap(crate::heap::ELEMENT_BYTES * items.len() as u64);
-        self.heap.mark_contained_slice(&items);
-        let proto = self.realm.array_proto;
-        Value::Obj(self.alloc(Obj::new(Some(proto), Kind::Array(items))))
+        if !items.is_empty() {
+            self.heap.mark_contained_slice(&items);
+        }
+        self.new_array_inner(items, false)
+    }
+
+    /// Creates a new array whose object elements are already marked `contained`.
+    #[inline(never)]
+    pub(crate) fn new_array_marked(&mut self, items: Vec<Value>) -> Value {
+        self.new_array_inner(items, false)
+    }
+
+    /// Creates a new array whose object elements are already marked `contained`, with its own `contained` flag set.
+    #[inline(never)]
+    pub(crate) fn new_array_marked_contained(
+        &mut self,
+        items: Vec<Value>,
+        contained: bool,
+    ) -> Value {
+        self.new_array_inner(items, contained)
     }
 
     pub fn char_str(&mut self, c: u16) -> Value {
@@ -5554,10 +5591,13 @@ impl Vm {
                             Vec::with_capacity(count)
                         };
                         for slot in &self.stack[start..] {
+                            if let Some(id) = slot.obj() {
+                                self.heap.mark_contained_id(id);
+                            }
                             items.push(slot.get());
                         }
                         self.stack.truncate(start);
-                        let a = self.new_array(items);
+                        let a = self.new_array_marked(items);
                         self.push(a);
                     }
                     Op::ArrayPush => {

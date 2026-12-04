@@ -567,9 +567,15 @@ impl Vm {
                         self.define(o, reason, *e);
                     }
                 }
+                self.heap.mark_contained_id(o);
                 Some(Value::Obj(o))
             }
-            _ => None,
+            _ => {
+                match outcome {
+                    Ok(v) | Err(v) => self.heap.mark_contained(v),
+                }
+                None
+            }
         };
         let Kind::Combinator(c) = &mut self.heap[comb as usize].kind else {
             return;
@@ -605,7 +611,7 @@ impl Vm {
         }
         let kind = c.kind;
         let values = std::mem::take(&mut c.values);
-        let arr = self.new_array(values);
+        let arr = self.new_array_marked(values);
         if kind == CombKind::Any {
             let proto = self.realm.aggregate_error_proto;
             let e = self.make_error(proto, "All promises were rejected");

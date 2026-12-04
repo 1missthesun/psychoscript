@@ -252,7 +252,7 @@ fn array_ctor(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         if n < 0.0 || n.fract() != 0.0 || n > MAX_ARRAY_LEN as f64 {
             return Err(vm.range_error("Invalid array length."));
         }
-        return Ok(vm.new_array(vec![Value::Uninit; n as usize]));
+        return Ok(vm.new_array_marked(vec![Value::Uninit; n as usize]));
     }
     Ok(vm.new_array(args.to_vec()))
 }
@@ -304,9 +304,9 @@ impl ForOf for ArrayFromIterable {
         let out = fr.slot(vm, FROM_OUT).obj().unwrap_or(0);
         let v = r.get();
         if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-            items.push(v);
-            vm.heap.mark_contained(v);
-        }
+        items.push(v);
+        vm.heap.mark_contained(v);
+    }
         Ok(Flow::Next)
     }
 
@@ -562,9 +562,9 @@ pub(crate) fn from_like_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Ste
         Input::Returned(r) => {
             let v = r.get();
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                items.push(v);
-                vm.heap.mark_contained(v);
-            }
+            items.push(v);
+            vm.heap.mark_contained(v);
+        }
             fuel::step(vm);
             i += 1;
             fr.set_index(vm, 4, i);
@@ -594,22 +594,27 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         && matches!(vm.heap[id as usize].kind, Kind::Array(_))
     {
         charge_growth(vm, 1);
-        vm.reject_circular(id, &args[0], "Array.push result")?;
+        let val = args[0];
+        if let Value::Obj(obj) = val {
+            vm.reject_circular(id, &val, "Array.push result")?;
+            vm.heap.mark_contained_id(obj);
+        }
         if let Kind::Array(items) = &mut vm.heap[id as usize].kind {
             if items.len() >= MAX_ARRAY_LEN {
                 return Err(vm.range_error("Invalid array length."));
             }
-            items.push(args[0]);
-            let len = items.len();
-            vm.heap.mark_contained(args[0]);
-            return Ok(Value::Num(len as f64));
+            items.push(val);
+            return Ok(Value::Num(items.len() as f64));
         }
     }
     let id = arr_id(vm, &this, callee)?;
     check_mutable(vm, id, Some(args.len() as i64))?;
     charge_growth(vm, args.len() as i64);
     for a in args {
-        vm.reject_circular(id, a, "Array.push result")?;
+        if let Value::Obj(obj) = *a {
+            vm.reject_circular(id, a, "Array.push result")?;
+            vm.heap.mark_contained_id(obj);
+        }
     }
     if is_sparse(vm, id) {
         return push_sparse(vm, id, args);
@@ -632,6 +637,7 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 pub(crate) fn push_slow(vm: &mut Vm, id: Id, val: Value) -> Res {
     check_mutable(vm, id, Some(1))?;
     vm.reject_circular(id, &val, "Array.push result")?;
+    vm.heap.mark_contained(val);
     if vm.heap_meter.is_some() {
         vm.charge_elements(1);
     }
@@ -701,7 +707,10 @@ fn a_unshift(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     check_mutable(vm, id, Some(args.len() as i64))?;
     charge_growth(vm, args.len() as i64);
     for a in args {
-        vm.reject_circular(id, a, "Array.unshift result")?;
+        if let Value::Obj(obj) = *a {
+            vm.reject_circular(id, a, "Array.unshift result")?;
+            vm.heap.mark_contained_id(obj);
+        }
     }
     let items = array_items(vm, id)?;
     items.splice(0..0, args.iter().cloned());
@@ -723,7 +732,7 @@ fn a_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             return slice_sparse(vm, id, s, e);
         }
         let out = items(vm, id)[s..e].to_vec();
-        Ok(vm.new_array(out))
+        Ok(vm.new_array_marked(out))
     })
 }
 
@@ -742,7 +751,7 @@ fn slice_sparse(vm: &mut Vm, id: Id, s: usize, e: usize) -> Res {
             out[i - s] = v;
         }
     }
-    Ok(vm.new_array(out))
+    Ok(vm.new_array_marked(out))
 }
 
 fn splice_args(vm: &mut Vm, args: &[Value], n: usize) -> Result<(usize, usize), Value> {
@@ -762,14 +771,17 @@ fn a_splice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let (start, count) = splice_args(vm, args, n)?;
         let insert: Vec<Value> = args.iter().skip(2).cloned().collect();
         for a in &insert {
-            vm.reject_circular(id, a, "Array.splice result")?;
+            if let Value::Obj(obj) = *a {
+                vm.reject_circular(id, a, "Array.splice result")?;
+                vm.heap.mark_contained_id(obj);
+            }
         }
         let growth = insert.len() as i64 - count as i64;
         charge_growth(vm, growth);
         vm.heap.mark_contained_slice(&insert);
         let items = items_mut(vm, id, Some(growth))?;
         let removed: Vec<Value> = items.splice(start..start + count, insert).collect();
-        Ok(vm.new_array(removed))
+        Ok(vm.new_array_marked(removed))
     })
 }
 
@@ -779,8 +791,11 @@ fn a_to_spliced(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let n = len(vm, id);
         let (start, count) = splice_args(vm, args, n)?;
         let mut out = without_holes(items(vm, id));
+        if args.len() > 2 {
+            vm.heap.mark_contained_slice(&args[2..]);
+        }
         out.splice(start..start + count, args.iter().skip(2).cloned());
-        Ok(vm.new_array(out))
+        Ok(vm.new_array_marked(out))
     })
 }
 
@@ -793,13 +808,16 @@ fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 vm.densify(*o)?;
                 out.extend_from_slice(items(vm, *o));
             }
-            v => out.push(*v),
+            v => {
+                vm.heap.mark_contained(*v);
+                out.push(*v);
+            }
         }
         if out.len() > MAX_ARRAY_LEN {
             return Err(vm.range_error("Invalid array length."));
         }
     }
-    Ok(vm.new_array(out))
+    Ok(vm.new_array_marked(out))
 }
 
 pub fn join(vm: &mut Vm, id: Id, sep: &str, seen: &mut Vec<Id>) -> Result<String, Value> {
@@ -1085,7 +1103,7 @@ fn a_to_reversed(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     let id = dense_id(vm, &this, callee)?;
     let mut out = without_holes(items(vm, id));
     out.reverse();
-    Ok(vm.new_array(out))
+    Ok(vm.new_array_marked(out))
 }
 
 fn a_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -1373,9 +1391,12 @@ fn each_call(
 /// What the callback's result `r` on element `i` does: the method's result when it stops the walk.
 #[inline]
 fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<Value> {
-    let r = r.get();
     match mode {
         MAP => {
+            if let Some(oid) = r.obj() {
+                vm.heap.mark_contained_id(oid);
+            }
+            let r = r.get();
             if let Some(Kind::Array(out)) = fr
                 .slot(vm, EACH_OUT)
                 .obj()
@@ -1387,6 +1408,7 @@ fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<
             None
         }
         FILTER => {
+            let r = r.get();
             let v = fr.get(vm, EACH_V);
             if vm.truthy(&r)
                 && let Some(Kind::Array(out)) = fr
@@ -1399,10 +1421,10 @@ fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<
             }
             None
         }
-        SOME => vm.truthy(&r).then_some(Value::Bool(true)),
-        EVERY => (!vm.truthy(&r)).then_some(Value::Bool(false)),
-        FIND | FIND_LAST => vm.truthy(&r).then(|| fr.get(vm, EACH_V)),
-        FIND_INDEX | FIND_LAST_INDEX => vm.truthy(&r).then_some(Value::Num(i as f64)),
+        SOME => vm.truthy(&r.get()).then_some(Value::Bool(true)),
+        EVERY => (!vm.truthy(&r.get())).then_some(Value::Bool(false)),
+        FIND | FIND_LAST => vm.truthy(&r.get()).then(|| fr.get(vm, EACH_V)),
+        FIND_INDEX | FIND_LAST_INDEX => vm.truthy(&r.get()).then_some(Value::Num(i as f64)),
         _ => None,
     }
 }
@@ -1480,7 +1502,7 @@ fn a_map(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         return Err(vm.range_error("Invalid array length."));
     }
     // Skipped indexes stay holes.
-    let out = vm.new_array(vec![Value::Uninit; len(vm, id)]);
+    let out = vm.new_array_marked(vec![Value::Uninit; len(vm, id)]);
     each_start(vm, id, callee, args, MAP, "Array.map", out)
 }
 
@@ -2027,7 +2049,7 @@ pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
     sorted.resize(n + fr.index(vm, SORT_UNDEFS), Value::Undef);
     let this = fr.this_slot(vm).get();
     match fr.index(vm, SORT_TARGET) {
-        SORT_COPY => Ok(Step::Done(vm.new_array(sorted))),
+        SORT_COPY => Ok(Step::Done(vm.new_array_marked(sorted))),
         SORT_BYTES => {
             if let Some(id) = this.as_obj() {
                 super::bytes::put_sorted(vm, id, &sorted);
@@ -2138,7 +2160,7 @@ fn a_to_sorted(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         return sort_with(vm, callee, this, list, cmp, 0, SORT_COPY);
     }
     let sorted = sort_default(vm, list, "toSorted")?;
-    Ok(vm.new_array(sorted))
+    Ok(vm.new_array_marked(sorted))
 }
 
 /// Flattens `list` into `out`, dropping holes at every level.
@@ -2171,7 +2193,7 @@ fn a_flat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let list = items(vm, id).to_vec();
         let mut out = Vec::new();
         flatten(vm, &mut out, &list, depth.min(64.0));
-        Ok(vm.new_array(out))
+        Ok(vm.new_array_marked(out))
     })
 }
 
@@ -2382,8 +2404,10 @@ fn a_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             return Err(vm.range_error("Array.with index is out of range."));
         };
         let mut out = without_holes(items(vm, id));
-        out[i] = arg(args, 1);
-        Ok(vm.new_array(out))
+        let v = arg(args, 1);
+        vm.heap.mark_contained(v);
+        out[i] = v;
+        Ok(vm.new_array_marked(out))
     })
 }
 

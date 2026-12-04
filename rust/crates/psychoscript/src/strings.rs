@@ -795,6 +795,149 @@ impl Strings {
     }
 }
 
+/// Read-only string/atom lookup shared between full [`Strings`] (used during snapshot restore)
+/// and compact [`ModuleStrings`] (stored in [`CompiledModule`](crate::CompiledModule)).
+pub(crate) trait StrTable {
+    fn get_str(&self, id: StrId) -> &str;
+    fn atom_text(&self, a: Atom) -> &str;
+}
+
+impl StrTable for Strings {
+    #[inline]
+    fn get_str(&self, id: StrId) -> &str {
+        self.get(id)
+    }
+
+    #[inline]
+    fn atom_text(&self, a: Atom) -> &str {
+        self.text(a)
+    }
+}
+
+/// Compact, immutable string/atom delta table stored inside a [`CompiledModule`](crate::CompiledModule).
+///
+/// Built-in strings and atoms (`0..base_bufs`, `0..base_atoms`) resolve directly from
+/// `builtins::image().atoms` without cloning it; only strings and atoms introduced by the module
+/// itself are stored here in three flat allocations (`text`, `ends`, `atom_str`).
+pub(crate) struct ModuleStrings {
+    /// Concatenated UTF-8 (or canonical carrier) text of all delta strings.
+    text: Box<str>,
+    /// Cumulative byte end offset in `text` for each delta string (`len == delta_bufs`).
+    ends: Box<[u32]>,
+    /// `StrId` of each delta atom beyond `builtins::image().atoms` (`len == delta_atoms`).
+    atom_str: Box<[StrId]>,
+}
+
+impl ModuleStrings {
+    /// Extracts the delta beyond `builtins::image().atoms` from a freshly compiled `Strings`.
+    pub(crate) fn from_strings(strings: &Strings) -> Self {
+        let (base_bufs, base_atoms) = crate::builtins::image().atoms.counts();
+        let (total_bufs, total_atoms) = strings.counts();
+        let delta_bufs = total_bufs.saturating_sub(base_bufs);
+        let delta_atoms = total_atoms.saturating_sub(base_atoms);
+
+        let total_bytes: usize = (base_bufs..total_bufs)
+            .map(|i| strings.get(i as StrId).len())
+            .sum();
+        let mut text = String::with_capacity(total_bytes);
+        let mut ends = Vec::with_capacity(delta_bufs);
+        for i in base_bufs..total_bufs {
+            text.push_str(strings.get(i as StrId));
+            let end =
+                u32::try_from(text.len()).expect("module string table exceeds u32::MAX bytes");
+            ends.push(end);
+        }
+
+        let mut atom_str = Vec::with_capacity(delta_atoms);
+        for a in base_atoms..total_atoms {
+            atom_str.push(strings.atom_str(a as Atom));
+        }
+
+        Self {
+            text: text.into_boxed_str(),
+            ends: ends.into_boxed_slice(),
+            atom_str: atom_str.into_boxed_slice(),
+        }
+    }
+
+    /// Constructs a `ModuleStrings` from pre-validated decoded delta buffers.
+    pub(crate) fn from_delta(text: Box<str>, ends: Box<[u32]>, atom_str: Box<[StrId]>) -> Self {
+        Self {
+            text,
+            ends,
+            atom_str,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let (base_bufs, base_atoms) = crate::builtins::image().atoms.counts();
+        (
+            base_bufs + self.ends.len(),
+            base_atoms + self.atom_str.len(),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn delta_text(&self) -> &str {
+        &self.text
+    }
+
+    #[inline]
+    pub(crate) fn delta_ends(&self) -> &[u32] {
+        &self.ends
+    }
+
+    #[inline]
+    pub(crate) fn delta_atom_str(&self) -> &[StrId] {
+        &self.atom_str
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: StrId) -> &str {
+        let base = &crate::builtins::image().atoms;
+        let base_bufs = base.bufs.len();
+        let idx = id as usize;
+        if idx < base_bufs {
+            base.get(id)
+        } else {
+            let i = idx - base_bufs;
+            let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+            let end = self.ends[i] as usize;
+            &self.text[start..end]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn atom_str(&self, a: Atom) -> StrId {
+        let base = &crate::builtins::image().atoms;
+        let base_atoms = base.atom_str.len();
+        let idx = a as usize;
+        if idx < base_atoms {
+            base.atom_str(a)
+        } else {
+            self.atom_str[idx - base_atoms]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn text(&self, a: Atom) -> &str {
+        self.get(self.atom_str(a))
+    }
+}
+
+impl StrTable for ModuleStrings {
+    #[inline]
+    fn get_str(&self, id: StrId) -> &str {
+        self.get(id)
+    }
+
+    #[inline]
+    fn atom_text(&self, a: Atom) -> &str {
+        self.text(a)
+    }
+}
+
 impl<'a> StrRef<'a> {
     /// Length in UTF-16 code units, as JavaScript counts it.
     pub fn len16(self) -> usize {

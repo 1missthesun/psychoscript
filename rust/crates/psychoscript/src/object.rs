@@ -969,6 +969,17 @@ impl Obj {
         }
     }
 
+    pub fn new_contained(proto: Option<Id>, kind: Kind, contained: bool) -> Obj {
+        Obj {
+            proto,
+            props: Props::default(),
+            kind,
+            flags: 0,
+            contained,
+            visit: 0,
+        }
+    }
+
     /// A run's copy of an object of the image, whose kinds are the few with nothing a run owns alone. Its properties
     /// stay the image's until the run writes one.
     pub(crate) fn clone_base(&'static self) -> Obj {
