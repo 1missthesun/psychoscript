@@ -575,6 +575,7 @@ impl<'a> HostCtx<'a> {
         if self.vm.heap.marking {
             self.vm.gc_shade_value(val.v);
         }
+        self.vm.heap.mark_contained(val.v);
         // Indexing `&mut self.vm.heap[id as usize]` runs the SATB write barrier while marking.
         if let Kind::Array(items) = &mut self.vm.heap[id as usize].kind {
             items.push(val.v);

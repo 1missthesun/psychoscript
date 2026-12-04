@@ -1570,7 +1570,7 @@ impl<'s> Parser<'s> {
             return Err(vm.range_error("Maximum call stack size exceeded"));
         }
         self.i += 1;
-        let id = vm.new_object();
+        let id = vm.new_object_contained(self.depth > 1);
         let children = self.children(vm);
         self.ws();
         if self.s.get(self.i) != Some(&b'}') {
@@ -1596,7 +1596,7 @@ impl<'s> Parser<'s> {
             self.ws();
             let v = self.value(vm)?;
             let a = vm.atoms.intern(&k);
-            vm.define(id, a, v);
+            vm.define_marked(id, a, v);
             if let Some(c) = children {
                 vm.define(c, a, self.snapshot);
             }
@@ -1626,8 +1626,9 @@ impl<'s> Parser<'s> {
         self.ws();
         if self.s.get(self.i) == Some(&b']') {
             self.i += 1;
+            let nested = self.depth > 1;
             self.depth -= 1;
-            let a = vm.new_array(items);
+            let a = vm.new_array_marked_contained(items, nested);
             return Ok(self.snapshot_of(vm, a, children));
         }
         loop {
@@ -1642,8 +1643,9 @@ impl<'s> Parser<'s> {
                 Some(b',') => self.i += 1,
                 Some(b']') => {
                     self.i += 1;
+                    let nested = self.depth > 1;
                     self.depth -= 1;
-                    let a = vm.new_array(items);
+                    let a = vm.new_array_marked_contained(items, nested);
                     return Ok(self.snapshot_of(vm, a, children));
                 }
                 _ => return Err(self.error(vm)),

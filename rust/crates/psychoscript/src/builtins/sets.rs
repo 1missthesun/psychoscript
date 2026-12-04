@@ -302,6 +302,7 @@ fn map_groups(vm: &mut Vm, pairs: impl Iterator<Item = (Value, Value)>) -> Value
             Some(Value::Obj(arr)) => {
                 if let Kind::Array(items) = &mut vm.heap[arr as usize].kind {
                     items.push(item);
+                    vm.heap.mark_contained(item);
                 }
             }
             _ => {
@@ -322,6 +323,7 @@ fn object_groups(vm: &mut Vm, pairs: impl Iterator<Item = (Value, Value)>) -> Re
             Some(Value::Obj(arr)) => {
                 if let Kind::Array(items) = &mut vm.heap[arr as usize].kind {
                     items.push(item);
+                    vm.heap.mark_contained(item);
                 }
             }
             _ => {

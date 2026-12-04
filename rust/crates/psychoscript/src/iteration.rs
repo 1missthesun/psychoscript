@@ -861,6 +861,7 @@ fn next_step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Val
             let out = fr.slot(vm, OUT).obj().unwrap_or(0);
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
                 items.push(v);
+                vm.heap.mark_contained(v);
             }
             call_next(vm, fr, it, next)
         }
@@ -965,6 +966,7 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
                         return Err(vm.range_error("Invalid array length"));
                     }
                     items.push(v);
+                    vm.heap.mark_contained(v);
                 }
             }
             Ok(None) => return spread_done(vm, fr),
@@ -983,6 +985,7 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
                     return Err(vm.range_error("Invalid array length"));
                 }
                 items.push(v);
+                vm.heap.mark_contained(v);
             }
         }
         return spread_done(vm, fr);
