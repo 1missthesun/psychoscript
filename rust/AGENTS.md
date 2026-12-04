@@ -34,7 +34,7 @@ Rules and verification gates for `rust/`. Complements the repository root `AGENT
   - `offset_of!(Vm, stack) + size_of::<Vec<Slot>>() <= 512` (`offset_of!(Vm, stack) <= 488` for arm64 paired load/store; box cold/rare `Vm` state at the tail).
   - `size_of::<object::Kind>() == 32` (box payloads > 24 B).
   - Keep `Option<CallSite>` niche-packed (8 B).
-- **Hot-path instruction bar (deterministic, any machine):** within **±0.1%** callgrind instruction count (`Ir`) vs `origin/dev` across all 9 standard bench programs (`numeric-loop`, `closure-recursion`, `array-callbacks`, `promise-fan-out`, `tool-fan-out`, `json-round-trip`, `generator-iteration`, `string-building`, `map-set-ops`), using release builds, equal-length binary paths, and `env -i`.
+- **Hot-path instruction bar (deterministic, any machine):** within **±0.1%** callgrind instruction count (`Ir`) vs `origin/dev` across all 9 standard bench programs (`numeric-loop`, `closure-recursion`, `array-callbacks`, `promise-fan-out`, `tool-fan-out`, `json-round-trip`, `generator-iteration`, `string-building`, `map-set-ops`), using release builds, equal-length binary paths, and `env -i` (run `bash scripts/callgrind-gate.sh` from `rust/`).
 - **GC pause & allocation discipline:** GC steps must stay bounded (no unbounded fixpoint, sweep, or trim steps); keep `trace::<false>` zero-cost when no weak tables exist; hot loops must allocate 0 Rust heap allocs per iteration; 0 leaked bytes across lifetimes and GC cycles.
 
 ## Required Gates
@@ -73,7 +73,14 @@ git diff --exit-code -- conformance
 bash test262/run.sh
 ```
 
-### 3. Strobe gates (from repository root, `perf/rust.bench.ts`)
+### 3. Callgrind & Strobe gates
+
+```sh
+# Deterministic callgrind instruction gate (Linux, from rust/, <= +0.1% Ir vs origin/dev):
+bash scripts/callgrind-gate.sh
+```
+
+From repository root (`perf/rust.bench.ts`):
 
 ```sh
 # Deterministic per-PR gates (safe on any machine): zero-alloc, no-leak, durable
