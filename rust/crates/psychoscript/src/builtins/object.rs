@@ -2220,6 +2220,7 @@ pub(crate) fn family_step(
         SUB_HOST_WAIT => crate::cross::wait_step(vm, fr, input),
         crate::accessors::SUB_GETTER_METHOD => crate::accessors::getter_method_step(vm, fr, input),
         crate::accessors::SUB_SETTER => crate::accessors::setter_step(vm, fr, input),
+        crate::accessors::SUB_SETTER_DROP => crate::accessors::setter_drop_step(vm, fr, input),
         crate::accessors::SUB_COPY => crate::accessors::copy_step(vm, fr, input),
         _ => Ok(crate::native::Step::Done(Value::Undef)),
     }

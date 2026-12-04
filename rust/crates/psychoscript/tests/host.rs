@@ -521,12 +521,23 @@ fn api_runtime() -> Runtime {
 
 #[test]
 fn a_namespace_is_a_lazy_path_addressed_object_of_functions() {
+    let rt = api_runtime();
     assert_eq!(
         value(
-            &api_runtime(),
+            &rt,
             "return [await api.issues.list(), Object.keys(api), Object.keys(api.issues), typeof api.x]"
         ),
         json!([["#1"], ["issues"], ["list"], "function"])
+    );
+    // Numeric-key rejection on fused `ns[idx + 1]` (including custom `valueOf`) must match `ns[1]`.
+    let plain = error(&rt, "return api[1]");
+    let fused = error(
+        &rt,
+        "const ns = api; const idx = { valueOf() { return 0; } }; return ns[idx + 1]",
+    );
+    assert_eq!(
+        (fused.kind.name(), fused.message_lossy().lines().next()),
+        (plain.kind.name(), plain.message_lossy().lines().next())
     );
 }
 

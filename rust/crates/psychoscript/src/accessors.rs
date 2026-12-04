@@ -413,6 +413,7 @@ impl Vm {
 pub(crate) const SUB_GETTER_METHOD: u16 = 8;
 /// A write that met a program setter: its slots are the setter, the receiver and the value, which the write gives.
 pub(crate) const SUB_SETTER: u16 = 9;
+pub(crate) const SUB_SETTER_DROP: u16 = 11;
 
 pub(crate) fn getter_method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     match input {
@@ -438,6 +439,18 @@ pub(crate) fn setter_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
         Input::Returned(_) => Ok(Step::Done(fr.get(vm, 2))),
         Input::Threw(e) => Err(e),
         Input::Finished(_) => Ok(Step::Done(Value::Undef)),
+    }
+}
+
+pub(crate) fn setter_drop_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
+    match input {
+        Input::Start => {
+            let (s, o, v) = (fr.slot(vm, 0), fr.slot(vm, 1), fr.slot(vm, 2));
+            fr.call_slots(vm, s, o, [v])
+        }
+        Input::Returned(_) => Ok(Step::DoneEmpty),
+        Input::Threw(e) => Err(e),
+        Input::Finished(_) => Ok(Step::DoneEmpty),
     }
 }
 
@@ -691,6 +704,24 @@ impl Vm {
         let r = self.enter_native_with(
             crate::native::NativeOp::Callbacks,
             SUB_SETTER,
+            Value::Undef,
+            Value::Undef,
+            &[s, receiver, v],
+        );
+        self.entered = false;
+        r.map(|_| ())
+    }
+
+    /// Like `enter_setter`, for statement-position writes whose result is discarded.
+    pub(crate) fn enter_setter_drop(
+        &mut self,
+        s: Value,
+        receiver: Value,
+        v: Value,
+    ) -> Result<(), Value> {
+        let r = self.enter_native_with(
+            crate::native::NativeOp::Callbacks,
+            SUB_SETTER_DROP,
             Value::Undef,
             Value::Undef,
             &[s, receiver, v],

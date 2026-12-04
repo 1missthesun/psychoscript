@@ -834,3 +834,273 @@ fn set_prop_ic_and_length_fast_path_soundness() {
     );
     assert_eq!(outcome.result.unwrap(), json!([10, 20]));
 }
+
+#[test]
+fn loop_and_elem_superinstructions_preserve_spec_semantics() {
+    let rt = Runtime::make();
+
+    // Critical ECMA-262 evaluation-order check: RHS mutating index/array MUST NOT fuse into SetElemLocalOff.
+    let out = run(
+        &rt,
+        r#"
+        let a = [0, 0, 0, 0, 0, 0, 0];
+        let i = 0;
+        a[i + 1] = (i = 5, 99);
+        let b = [0, 0, 0, 0];
+        let j = 0;
+        b[j + 1] = ++j;
+        let log = [];
+        let n = null;
+        let k = 0;
+        let err = "";
+        try {
+            n[k + 1] = (log.push("rhs"), 42);
+        } catch (e) {
+            err = e.name;
+        }
+        return [a[1], a[6], i, b[1], b[2], j, log.length, err];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([99, 0, 5, 1, 0, 1, 0, "TypeError"])
+    );
+
+    // TypedArray and dense Array fast paths + out-of-bounds + holes + accessors + non-num slow paths.
+    let out = run(
+        &rt,
+        r#"
+        const buf = new Uint8Array(12);
+        let at = 0;
+        for (let x = 0; x <= 2; x++) {
+            buf[at] = x * 10 + 1;
+            buf[at + 1] = x * 10 + 2;
+            buf[at + 2] = x * 10 + 3;
+            buf[at + 3] = x * 10 + 4;
+            at += 4;
+        }
+        let sum = 0;
+        let p = 0;
+        const limit = 12;
+        while (p < limit) {
+            sum += buf[p] + buf[p + 1] + buf[p + 2] + buf[p + 3];
+            p += 4;
+        }
+        const oobRead = buf[p];
+        buf[p] = 77;
+
+        // Dense array write + hole fallback + setter in statement position (must keep stack balanced).
+        const arr = [1, 2, 3, 4];
+        let idx = 1;
+        arr[idx] = 20;
+        arr[idx + 1] = 30;
+        const setterLog = [];
+        const obj = {
+            set 2(v) { setterLog.push(v); },
+            get 2() { return 200; }
+        };
+        obj[idx + 1] = 55;
+        const readGetter = obj[idx + 1];
+
+        // String index with offset: "2" + 1 === "21", NOT 3!
+        const dict = { "21": 420, "3": -1 };
+        let sk = "2";
+        const strOffRead = dict[sk + 1];
+        dict[sk + 1] = 421;
+        const strOffAfter = dict["21"];
+
+        // Object index with custom valueOf on GetElemLocalOff & SetElemLocalOff.
+        let convOrder = [];
+        const keyObj = { valueOf() { convOrder.push("k"); return 1; } };
+        const box = [10, 20, 30, 40];
+        const convRead = box[keyObj + 1];
+        box[keyObj + 2] = 999;
+
+        return [
+            sum,
+            oobRead === undefined,
+            arr[1],
+            arr[2],
+            setterLog,
+            readGetter,
+            strOffRead,
+            strOffAfter,
+            convRead,
+            box[3],
+            convOrder,
+        ];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([150, true, 20, 30, [55], 200, 420, 421, 30, 999, ["k", "k"]])
+    );
+
+    // AddLocalI / SubLocalI / DecLocal fast & slow paths (including string concat, BigInt, -0, const error).
+    let out = run(
+        &rt,
+        r#"
+        let n = 10;
+        n += 4;
+        n -= 3;
+        n--;
+        n += -2;
+        n -= -5;
+        let s = "5";
+        s += 4;
+        let s2 = "5";
+        s2 -= 1;
+        let s3 = "5";
+        s3--;
+        let b = 5n;
+        b--;
+        let negZeroAdd = -0;
+        negZeroAdd += 0;
+        let negZeroSub = -0;
+        negZeroSub -= 0;
+        let bigAddErr = "";
+        try { let bg = 1n; bg += 4; } catch (e) { bigAddErr = e.name; }
+        let bigSubErr = "";
+        try { let bg = 1n; bg -= 4; } catch (e) { bigSubErr = e.name; }
+        let constErr = "";
+        try { const c = 1; c += 4; } catch (e) { constErr = e.name; }
+        return [
+            n,
+            s,
+            s2,
+            s3,
+            b.toString(),
+            Object.is(negZeroAdd, 0),
+            Object.is(negZeroSub, -0),
+            bigAddErr,
+            bigSubErr,
+            constErr,
+        ];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([
+            13,
+            "54",
+            4,
+            4,
+            "4",
+            true,
+            true,
+            "TypeError",
+            "TypeError",
+            "TypeError"
+        ])
+    );
+
+    // JumpIfFalseLtLocal / JumpIfFalseLeLocal edge cases (NaN, strings, left-to-right valueOf).
+    let out = run(
+        &rt,
+        r#"
+        let order = [];
+        const la = { valueOf() { order.push("a"); return 1; } };
+        const lb = { valueOf() { order.push("b"); return 2; } };
+        let hitLt = false;
+        if (la < lb) { hitLt = true; }
+        let hitLe = false;
+        if (lb <= la) { hitLe = true; }
+        const nan = NaN;
+        const one = 1;
+        let nanLt = false;
+        if (nan < one) { nanLt = true; }
+        let nanLe = false;
+        if (one <= nan) { nanLe = true; }
+        const sa = "apple";
+        const sb = "banana";
+        let strLt = false;
+        if (sa < sb) { strLt = true; }
+        // String builder local compared with object whose valueOf mutates it via += must not alias.
+        let bs = "a";
+        bs += "b";
+        const mutL = { valueOf() { bs += "zzz"; return "abm"; } };
+        let bLt = false;
+        if (bs < mutL) { bLt = true; }
+        let bs2 = "a";
+        bs2 += "b";
+        const mutR = { valueOf() { bs2 += "zzz"; return "abm"; } };
+        let bLe = false;
+        if (mutR <= bs2) { bLe = true; }
+        return [hitLt, hitLe, nanLt, nanLe, strLt, order, bLt, bs, bLe, bs2];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([
+            true,
+            false,
+            false,
+            false,
+            true,
+            ["a", "b", "b", "a"],
+            true,
+            "abzzz",
+            false,
+            "abzzz"
+        ])
+    );
+
+    // Strict ECMA-262 evaluation order: coercing/throwing RHS MUST run AFTER target/key prep.
+    let out = run(
+        &rt,
+        r#"
+        const log = [];
+        const a = [0, 0, 0];
+        const idx = { valueOf() { log.push("idx"); return 0; } };
+        const rhs = { valueOf() { log.push("rhs"); return 77; } };
+        a[idx + 1] = rhs + 0;
+
+        let rhsCalled = false;
+        const rhs2 = { valueOf() { rhsCalled = true; return 1; } };
+        let n = null;
+        let k = 0;
+        let nullErr = "";
+        try {
+            n[k] = rhs2 + 0;
+        } catch (e) {
+            nullErr = e.name;
+        }
+
+        let divZeroErr = "";
+        try {
+            n[k] = 1n / 0n;
+        } catch (e) {
+            divZeroErr = e.name;
+        }
+
+        // Primitive prototype setter with custom valueOf key: both pure literal (SetElemLocalOff)
+        // and coercing expression (PrepElemLocalOff + SetElemDrop) must invoke the setter cleanly.
+        const seen = [];
+        Object.defineProperty(Number.prototype, "2", {
+            set(v) { seen.push(v); },
+            configurable: true,
+        });
+        try {
+            let x = 42;
+            const pk = { valueOf() { return 1; } };
+            x[pk + 1] = 55;
+            x[pk + 1] = 50 + 6;
+        } finally {
+            delete Number.prototype["2"];
+        }
+
+        return [a[1], log, rhsCalled, nullErr, divZeroErr, seen];
+        "#,
+    );
+    assert_eq!(
+        out.result.unwrap(),
+        json!([
+            77,
+            ["idx", "rhs"],
+            false,
+            "TypeError",
+            "TypeError",
+            [55, 56]
+        ])
+    );
+}

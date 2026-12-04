@@ -61,7 +61,16 @@ pub enum Op {
     GetProp(Atom),
     SetProp(Atom),
     GetElem,
+    /// `local_arr[local_idx]` (`off == 0`) or `local_arr[local_idx + off]` (`off >= 1`): `(off, arr, idx)`.
+    GetElemLocalOff(u8, u32, u32),
     SetElem,
+    /// Statement-position `SetElem` that discards the assigned value.
+    SetElemDrop,
+    /// Pre-RHS target preparation for statement-position `local_arr[local_idx + off] = rhs`:
+    /// pushes `[arr, key]` after `write_key` so `rhs` runs after base/key evaluation and validation.
+    PrepElemLocalOff(u8, u32, u32),
+    /// Statement-position `local_arr[local_idx + off] = pop()` when RHS is proven pure: `(off, arr, idx)`.
+    SetElemLocalOff(u8, u32, u32),
     /// A destructuring pattern's read of `key`: a member read that lets a promise's missing key read as undefined.
     DestructProp(Atom),
     /// `obj key` -> `value`: [`Op::DestructProp`] with a key that `ToKey` made.
@@ -169,8 +178,14 @@ pub enum Op {
     Template(u32),
     /// `local += pop()` in statement position, appending in place to a string only this local holds.
     AddLocal(u32),
+    /// `local += k` on a plain local in statement position for an integer immediate.
+    AddLocalI(u32, i32),
+    /// `local -= k` on a plain local in statement position for an integer immediate.
+    SubLocalI(u32, i32),
     /// `local++` on a plain local in statement position.
     IncLocal(u32),
+    /// `local--` on a plain local in statement position.
+    DecLocal(u32),
 
     Jump(u32),
     JumpIfFalse(u32),
@@ -179,6 +194,10 @@ pub enum Op {
     JumpUnless(Arith, u32),
     /// `JumpUnless` with an integer immediate as the right operand: `a` -> ``.
     JumpUnlessI(Arith, i32, u32),
+    /// Fused `GetLocal2(a, b) + Lt + JumpIfFalse(t)`: `((a as u32) | ((b as u32) << 16), t)`.
+    JumpIfFalseLtLocal(u32, u32),
+    /// Fused `GetLocal2(a, b) + Le + JumpIfFalse(t)`: `((a as u32) | ((b as u32) << 16), t)`.
+    JumpIfFalseLeLocal(u32, u32),
     JumpIfFalseKeep(u32),
     JumpIfTrueKeep(u32),
     JumpIfNotNullishKeep(u32),
@@ -232,6 +251,9 @@ pub enum Op {
     IterCloseQuiet(u32),
     ForIn(u32),
 }
+
+// Keep bytecode dense: new superinstructions must fit within the existing 12-byte Op layout.
+const _: () = assert!(std::mem::size_of::<Op>() == 12);
 
 pub const ITER_FOR_OF: u8 = 0;
 pub const ITER_DESTRUCTURE: u8 = 1;
@@ -432,7 +454,11 @@ pub(crate) fn rebase_op(
         | Op::Arguments
         | Op::Rest(_)
         | Op::GetElem
+        | Op::GetElemLocalOff(_, _, _)
         | Op::SetElem
+        | Op::SetElemDrop
+        | Op::PrepElemLocalOff(_, _, _)
+        | Op::SetElemLocalOff(_, _, _)
         | Op::DestructElem
         | Op::WriteKey
         | Op::DelElem
@@ -491,12 +517,17 @@ pub(crate) fn rebase_op(
         | Op::ToStr
         | Op::Concat(_)
         | Op::AddLocal(_)
+        | Op::AddLocalI(_, _)
+        | Op::SubLocalI(_, _)
         | Op::IncLocal(_)
+        | Op::DecLocal(_)
         | Op::Jump(_)
         | Op::JumpIfFalse(_)
         | Op::JumpIfTrue(_)
         | Op::JumpUnless(_, _)
         | Op::JumpUnlessI(_, _, _)
+        | Op::JumpIfFalseLtLocal(_, _)
+        | Op::JumpIfFalseLeLocal(_, _)
         | Op::JumpIfFalseKeep(_)
         | Op::JumpIfTrueKeep(_)
         | Op::JumpIfNotNullishKeep(_)
