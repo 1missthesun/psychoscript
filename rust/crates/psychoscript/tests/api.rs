@@ -1104,3 +1104,237 @@ fn loop_and_elem_superinstructions_preserve_spec_semantics() {
         ])
     );
 }
+
+#[test]
+fn local_arith_superinstructions_soundness_and_slow_paths() {
+    let rt = Runtime::make();
+
+    // ArithLocalL evaluation-order guards: LHS must be read before RHS mutates it.
+    let order_cases: &[(&str, serde_json::Value)] = &[
+        ("let a = 3; return a + (a = 10);", json!(13)),
+        ("let a = 3; return a + (++a);", json!(7)),
+        ("let a = 3; return a + (a++);", json!(6)),
+        ("let a = 3; return a + (--a);", json!(5)),
+        ("let a = 3; return a + (a--);", json!(6)),
+        ("let a = 3; return a + (a += 10);", json!(16)),
+        ("let a = 0; return a + (a ||= 10);", json!(10)),
+        ("let a = 3; return a + (a &&= 10);", json!(13)),
+        ("let a = null; return a + (a ??= 10);", json!(10)),
+        ("let a = 3; return a - (a = 10);", json!(-7)),
+        ("let a = 3; return a + ([a] = [10], 5);", json!(8)),
+        (
+            "let a = 3; let y; return a + (([y = (a = 9)] = []), 5);",
+            json!(8),
+        ),
+        ("let a = 3; return a + (([a = 9] = []), 5);", json!(8)),
+        (
+            "let a = 3; return a + (({ x: a } = { x: 10 }), 5);",
+            json!(8),
+        ),
+        ("let a = 3; return a + (({ a } = { a: 10 }), 5);", json!(8)),
+        ("let a = 3; return a + (({ a = 10 } = {}), 5);", json!(8)),
+        ("let a = 3; return a + ([...a] = [10], 5);", json!(8)),
+        (
+            "let a = 3; return a + (({ ...a } = { x: 10 }), 5);",
+            json!(8),
+        ),
+        ("let a = 3; return a + (({ [a = 9]: 1 }), 5);", json!(8)),
+        (
+            "let a = 3; const o = {}; return a + (o[a = 1] = 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; const o = { 3: 0 }; return a + (o[a] = 5);",
+            json!(8),
+        ),
+        (
+            "class B {} let a = 3; return a + ((class C extends (a = 9, B) {}), 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; return a + ((class { [a = 9]() {} }), 5);",
+            json!(8),
+        ),
+        (
+            "let a = 3; return a + ((class { [a = 9] = 1; }), 5);",
+            json!(8),
+        ),
+        (
+            "function tag(s, v) { return v; } let a = 3; return a + tag`${a = 9}`;",
+            json!(12),
+        ),
+        (
+            "let a = 3; const o = { f(x) { return x; } }; return a + o?.f(a = 9);",
+            json!(12),
+        ),
+        (
+            "let a = 3; function bump() { return 5; } return a + bump();",
+            json!(8),
+        ),
+        (
+            "let a = 3; return a + ((() => { let a = 1; a = 99; return 5; })());",
+            json!(8),
+        ),
+    ];
+    for (src, expected) in order_cases {
+        let out = run(&rt, src);
+        assert_eq!(out.result.unwrap(), *expected, "case failed: {src}");
+    }
+
+    // Non-commutative ops across ArithLocals, ArithLocalR, and ArithLocalL.
+    let non_comm = run(
+        &rt,
+        r#"
+        const a = 10, b = 3, f = () => 3, g = () => 10;
+        return [
+            a - b, a / b > 3.33, a % b, a < b, a <= b, a > b, a >= b,
+            g() - b, g() / b > 3.33, g() % b, g() < b, g() > b,
+            a - f(), a / f() > 3.33, a % f(), a < f(), a > f(),
+        ];
+        "#,
+    );
+    assert_eq!(
+        non_comm.result.unwrap(),
+        json!([
+            7, true, 1, false, false, true, true, 7, true, 1, false, true, 7, true, 1, false, true,
+        ])
+    );
+
+    // Non-numeric slow paths: strings (incl. builder safety), NaN, -0.0, BigInt, valueOf, StrictEq/Ne.
+    let slow_paths = run(
+        &rt,
+        r#"
+        let s1 = "a", s2 = "b";
+        const fStr = () => "c";
+        let bld = "hi";
+        bld += "!";
+        const empty = "";
+        const copy1 = empty + bld;
+        const copy2 = bld + empty;
+        const copy3 = ("" + "") + bld;
+        const copy4 = bld + ("" + "");
+        bld += "?";
+
+        let nan = NaN, one = 1, nz = -0.0, pz = 0.0;
+        const fOne = () => 1;
+        const fNz = () => -0.0;
+
+        let b1 = 10n, b2 = 3n;
+        const fBig = () => 3n;
+
+        let calls = 0;
+        const obj = { valueOf() { calls++; return 7; } };
+        const obj2 = { valueOf() { calls++; return 4; } };
+        const fObj = () => obj2;
+        const seq = obj === obj2;
+        const sne = obj !== obj2;
+        const seqL = obj === fObj();
+        const seqR = fObj() === obj;
+        const callsAfterStrict = calls;
+        const sumVO = obj + obj2;
+        const sumVOL = obj + fObj();
+        const sumVOR = fObj() + obj;
+
+        const u = undefined, n = null, t = true, fl = false;
+        return [
+            s1 + s2, s1 + fStr(), fStr() + s2,
+            copy1, copy2, copy3, copy4, bld,
+            Number.isNaN(nan + one), nan === nan, nan !== nan, nan < one, nan <= one, nan > one, nan >= one,
+            nz === pz, nz !== pz, Object.is(nz + nz, -0), Object.is(nz + fNz(), -0), Object.is(nz % one, -0), Object.is(nz % fOne(), -0),
+            String(b1 + b2), String(b1 - b2), String(b1 * b2), String(b1 / b2), String(b1 % b2),
+            b1 < b2, b1 > b2, b1 === b1, b1 !== b2, b1 === one,
+            String(b1 + fBig()), String(fBig() - b1),
+            seq, sne, seqL, seqR, callsAfterStrict, sumVO, sumVOL, sumVOR, calls,
+            u === n, u !== n, u === u, n === n, t === fl, t !== fl, t === t,
+        ];
+        "#,
+    );
+    assert_eq!(
+        slow_paths.result.unwrap(),
+        json!([
+            "ab", "ac", "cb", "hi!", "hi!", "hi!", "hi!", "hi!?", true, false, true, false, false,
+            false, false, true, false, true, true, true, true, "13", "7", "30", "3", "1", false,
+            true, true, true, false, "13", "-7", false, true, false, false, 0, 11, 11, 11, 6,
+            false, true, true, true, false, true, true,
+        ])
+    );
+
+    // Captured string local mutated inside valueOf must preserve the already-read LHS.
+    let reentrant = run(
+        &rt,
+        r#"
+        let s = "ab";
+        s += "cd";
+        const o = { valueOf() { s += "!!"; return "XY"; } };
+        const res = s + o;
+        return [res, s];
+        "#,
+    );
+    assert_eq!(reentrant.result.unwrap(), json!(["abcdXY", "abcd!!"]));
+
+    // Uncaptured string-builder local on ArithLocals / ArithLocalL / ArithLocalR slow paths:
+    // builder flag must be cleared before slow-path concatenation so later `+=` cannot alias.
+    let uncaptured_builder = run(
+        &rt,
+        r#"
+        const box = { valueOf() { return ""; } };
+        const mkBox = () => box;
+        let s = "ab";
+        s += "cd";
+        const a = s + box;
+        const b = box + s;
+        const c = s + mkBox();
+        const d = mkBox() + s;
+        s += "!!";
+        return [a, b, c, d, s];
+        "#,
+    );
+    assert_eq!(
+        uncaptured_builder.result.unwrap(),
+        json!(["abcd", "abcd", "abcd", "abcd", "abcd!!"])
+    );
+
+    // Left-before-right valueOf evaluation order on <, <=, >, >=, -, % across all 3 fused ops.
+    let value_of_order = run(
+        &rt,
+        r#"
+        const log = [];
+        const mk = (tag, v) => ({ valueOf() { log.push(tag); return v; } });
+        const l = mk("L", 10), r = mk("R", 3);
+        const getL = () => l, getR = () => r;
+        const res = [
+            // ArithLocals
+            l < r, l <= r, l > r, l >= r, l - r, l % r,
+            // ArithLocalR
+            getL() < r, getL() <= r, getL() > r, getL() >= r, getL() - r, getL() % r,
+            // ArithLocalL
+            l < getR(), l <= getR(), l > getR(), l >= getR(), l - getR(), l % getR(),
+        ];
+        return [res, log.join("")];
+        "#,
+    );
+    assert_eq!(
+        value_of_order.result.unwrap(),
+        json!([
+            [
+                false, false, true, true, 7, 1, false, false, true, true, 7, 1, false, false, true,
+                true, 7, 1,
+            ],
+            "LR".repeat(18),
+        ])
+    );
+
+    // Deep right-nested local chain compiles in O(1) stack in expr_writes_symbol and runs cleanly.
+    let depth = 400;
+    let mut deep_src = String::from("let a = 1; return ");
+    for _ in 0..depth {
+        deep_src.push_str("a + (");
+    }
+    deep_src.push('a');
+    for _ in 0..depth {
+        deep_src.push(')');
+    }
+    deep_src.push(';');
+    let deep_out = run(&rt, &deep_src);
+    assert_eq!(deep_out.result.unwrap(), json!(depth + 1));
+}

@@ -4078,7 +4078,7 @@ impl Vm {
                     if a.is_num() && b.is_num() {
                         let r = a.f() $op b.f();
                         self.stack.pop();
-                        self.stack[n - 2] = Slot::pack(Value::Bool(r));
+                        self.stack[n - 2] = Slot::bool(r);
                         continue;
                     }
                     let b = self.pop();
@@ -4125,10 +4125,10 @@ impl Vm {
                     }
                     Op::Undef => self.stack.push(Slot::UNDEF),
                     Op::Null => self.push(Value::Null),
-                    Op::True => self.push(Value::Bool(true)),
-                    Op::False => self.push(Value::Bool(false)),
+                    Op::True => self.stack.push(Slot::TRUE),
+                    Op::False => self.stack.push(Slot::FALSE),
                     Op::Uninit => self.stack.push(Slot::UNINIT),
-                    Op::Int(i) => self.stack.push(Slot::num(i as f64)),
+                    Op::Int(i) => self.stack.push(Slot((i as f64).to_bits())),
                     Op::Const(i) => {
                         let v = self.consts[i as usize];
                         self.push(v);
@@ -4154,24 +4154,64 @@ impl Vm {
                         let a = self.stack[n - 1];
                         let y = k as f64;
                         if a.is_num() {
-                            let x = a.f();
-                            self.stack[n - 1] = match op {
-                                Arith::Add => Slot::num(x + y),
-                                Arith::Sub => Slot::num(x - y),
-                                Arith::Mul => Slot::num(x * y),
-                                Arith::Div => Slot::num(x / y),
-                                Arith::Mod => Slot::num(js_rem(x, y)),
-                                Arith::Lt => Slot::pack(Value::Bool(x < y)),
-                                Arith::Le => Slot::pack(Value::Bool(x <= y)),
-                                Arith::Gt => Slot::pack(Value::Bool(x > y)),
-                                Arith::Ge => Slot::pack(Value::Bool(x >= y)),
-                                Arith::StrictEq => Slot::pack(Value::Bool(x == y)),
-                                Arith::StrictNe => Slot::pack(Value::Bool(x != y)),
-                            };
+                            self.stack[n - 1] = arith_num(op, a.f(), y);
                         } else {
                             self.stack.pop();
-                            let ac = crate::conversion::arith_code(op);
-                            let r = slow!(code::ARITH, a.get(), Value::Num(y), ac, 0);
+                            self.frames[fi].pc = pc;
+                            let r = match self.arith_slow(op, a, Slot(y.to_bits())) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => continue 'outer,
+                                Err(e) => throw!(e),
+                            };
+                            self.push(r);
+                        }
+                    }
+                    Op::ArithLocals(op, a, b) => {
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[base + b as usize];
+                        if va.is_num() && vb.is_num() {
+                            self.stack.push(arith_num(op, va.f(), vb.f()));
+                        } else {
+                            self.frames[fi].pc = pc;
+                            let r = match self.arith_slow(op, va, vb) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => continue 'outer,
+                                Err(e) => throw!(e),
+                            };
+                            self.push(r);
+                        }
+                    }
+                    Op::ArithLocalR(op, b) => {
+                        let n = self.stack.len();
+                        let va = self.stack[n - 1];
+                        let vb = self.stack[base + b as usize];
+                        if va.is_num() && vb.is_num() {
+                            self.stack[n - 1] = arith_num(op, va.f(), vb.f());
+                        } else {
+                            self.stack.pop();
+                            self.frames[fi].pc = pc;
+                            let r = match self.arith_slow(op, va, vb) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => continue 'outer,
+                                Err(e) => throw!(e),
+                            };
+                            self.push(r);
+                        }
+                    }
+                    Op::ArithLocalL(op, a) => {
+                        let n = self.stack.len();
+                        let va = self.stack[base + a as usize];
+                        let vb = self.stack[n - 1];
+                        if va.is_num() && vb.is_num() {
+                            self.stack[n - 1] = arith_num(op, va.f(), vb.f());
+                        } else {
+                            self.stack.pop();
+                            self.frames[fi].pc = pc;
+                            let r = match self.arith_slow(op, va, vb) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => continue 'outer,
+                                Err(e) => throw!(e),
+                            };
                             self.push(r);
                         }
                     }
@@ -5344,10 +5384,13 @@ impl Vm {
                         pc = t as usize;
                     }
                     Op::JumpIfFalse(t) => {
-                        let v = self.pop();
-                        let jump = match v {
-                            Value::Bool(b) => !b,
-                            v => !self.truthy(&v),
+                        let v = self.stack.pop().unwrap_or_default();
+                        let jump = if v == Slot::FALSE {
+                            true
+                        } else if v == Slot::TRUE {
+                            false
+                        } else {
+                            !self.truthy(&v.get())
                         };
                         if jump {
                             pc = t as usize;
@@ -6348,6 +6391,49 @@ impl Vm {
             self.outcome = Some(Err(e));
             return Ok(());
         }
+    }
+}
+
+impl Vm {
+    /// Non-numeric slow path for fused arithmetic opcodes, kept out of `run_frames` to avoid
+    /// bloating the dispatch loop.
+    #[cold]
+    #[inline(never)]
+    fn arith_slow(&mut self, op: Arith, a: Slot, b: Slot) -> Result<Option<Value>, Value> {
+        let va = a.get();
+        let vb = b.get();
+        if matches!(op, Arith::StrictEq | Arith::StrictNe) {
+            let eq = self.strict_eq(&va, &vb);
+            return Ok(Some(Value::Bool(eq == matches!(op, Arith::StrictEq))));
+        }
+        if let Value::Str(id) = va {
+            self.atoms.bufs[id as usize].builder = false;
+        }
+        if let Value::Str(id) = vb {
+            self.atoms.bufs[id as usize].builder = false;
+        }
+        if op == Arith::Add && !matches!((&va, &vb), (Value::Obj(_), _) | (_, Value::Obj(_))) {
+            return self.add(va, vb).map(Some);
+        }
+        let ac = crate::conversion::arith_code(op);
+        self.slow_op(crate::conversion::code::ARITH, va, vb, ac, 0)
+    }
+}
+
+#[inline(always)]
+fn arith_num(op: Arith, x: f64, y: f64) -> Slot {
+    match op {
+        Arith::Add => Slot::num(x + y),
+        Arith::Sub => Slot::num(x - y),
+        Arith::Mul => Slot::num(x * y),
+        Arith::Div => Slot::num(x / y),
+        Arith::Mod => Slot::num(js_rem(x, y)),
+        Arith::Lt => Slot::bool(x < y),
+        Arith::Le => Slot::bool(x <= y),
+        Arith::Gt => Slot::bool(x > y),
+        Arith::Ge => Slot::bool(x >= y),
+        Arith::StrictEq => Slot::bool(x == y),
+        Arith::StrictNe => Slot::bool(x != y),
     }
 }
 

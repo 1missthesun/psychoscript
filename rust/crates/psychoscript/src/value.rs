@@ -523,6 +523,13 @@ impl Default for Slot {
 impl Slot {
     pub const UNDEF: Slot = Slot(T_UNDEF << 48);
     pub const UNINIT: Slot = Slot(T_UNINIT << 48);
+    pub const FALSE: Slot = Slot::bool(false);
+    pub const TRUE: Slot = Slot::bool(true);
+
+    #[inline(always)]
+    pub const fn bool(b: bool) -> Slot {
+        Slot((T_BOOL << 48) | b as u64)
+    }
 
     #[inline(always)]
     pub fn num(f: f64) -> Slot {
@@ -571,7 +578,7 @@ impl Slot {
             Value::Num(f) => Slot::num(f),
             Value::Undef => Slot::UNDEF,
             Value::Null => Slot(T_NULL << 48),
-            Value::Bool(b) => Slot(T_BOOL << 48 | b as u64),
+            Value::Bool(b) => Slot::bool(b),
             Value::Str(s) => Slot(T_STR << 48 | s as u64),
             Value::Obj(o) => Slot(T_OBJ << 48 | o as u64),
             Value::Sym(s) => Slot(T_SYM << 48 | s as u64),

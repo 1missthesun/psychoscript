@@ -1453,6 +1453,20 @@ impl<'a, 's> Compiler<'a, 's> {
                 (Op::ArithI(a, k), Op::JumpIfFalse(t)) if a.is_comparison() => {
                     Some(Op::JumpUnlessI(a, k, t))
                 }
+                (Op::ArithLocals(Arith::Lt, a, b), Op::JumpIfFalse(t)) => {
+                    if let (Ok(a), Ok(b)) = (u16::try_from(a), u16::try_from(b)) {
+                        Some(Op::JumpIfFalseLtLocal((a as u32) | ((b as u32) << 16), t))
+                    } else {
+                        None
+                    }
+                }
+                (Op::ArithLocals(Arith::Le, a, b), Op::JumpIfFalse(t)) => {
+                    if let (Ok(a), Ok(b)) = (u16::try_from(a), u16::try_from(b)) {
+                        Some(Op::JumpIfFalseLeLocal((a as u32) | ((b as u32) << 16), t))
+                    } else {
+                        None
+                    }
+                }
                 (prev, Op::JumpIfFalse(t)) => Arith::of(prev)
                     .filter(|a| a.is_comparison())
                     .map(|a| Op::JumpUnless(a, t)),
@@ -2116,6 +2130,37 @@ impl<'a, 's> Compiler<'a, 's> {
             Store::Local(l) => Some(l),
             Store::Cell(_) => None,
         }
+    }
+
+    /// A plain, initialized-for-sure local (including `const`) of the current function,
+    /// for fused local-operand arithmetic instructions. Returns the original `oxc_semantic`
+    /// `SymbolId` (valid for `scoping.get_resolved_reference_ids`) and slot index.
+    fn plain_local_expr(&self, expr: &Expression<'a>) -> Option<(SymbolId, u32)> {
+        let Expression::Identifier(id) = expr.without_parentheses() else {
+            return None;
+        };
+        let orig = self.ident_symbol(id)?;
+        let slot = self.plain_local_read(id)?;
+        Some((orig, slot))
+    }
+
+    /// Whether `expr` contains any write reference to `target` (assignment, update, or
+    /// destructuring target). Because `target` is a non-captured `Store::Local` of the current
+    /// function, nested functions and calls/getters/`valueOf` cannot mutate it; scanning
+    /// `scoping`'s precomputed references is O(1)-stack and avoids walking `expr`.
+    fn expr_writes_symbol(&self, expr: &Expression<'a>, target: SymbolId) -> bool {
+        let rhs = expr.span();
+        self.scoping
+            .get_resolved_reference_ids(target)
+            .iter()
+            .any(|rid| {
+                let reference = self.scoping.get_reference(*rid);
+                if !reference.is_write() {
+                    return false;
+                }
+                let span = self.nodes.kind(reference.node_id()).span();
+                span.start >= rhs.start && span.end <= rhs.end
+            })
     }
 
     /// Exact integer literal fitting in `i32` (excluding `-0.0`), for `AddLocalI`/`SubLocalI`.
@@ -3702,9 +3747,34 @@ impl<'a, 's> Compiler<'a, 's> {
             Expression::FunctionExpression(f) => self.closure_for_function(f, None)?,
             Expression::UnaryExpression(u) => self.unary(u)?,
             Expression::BinaryExpression(b) => {
+                let op = binary_op(b.operator);
+                if let Some(arith) = Arith::of(op) {
+                    let lhs = self.plain_local_expr(&b.left);
+                    let rhs = self.plain_local_expr(&b.right);
+                    match (lhs, rhs) {
+                        (Some((_, a)), Some((_, bi))) => {
+                            self.emit(Op::ArithLocals(arith, a, bi));
+                            return Ok(());
+                        }
+                        (None, Some((_, bi))) => {
+                            self.expr(&b.left)?;
+                            self.emit(Op::ArithLocalR(arith, bi));
+                            return Ok(());
+                        }
+                        (Some((sym, ai)), None)
+                            if !is_int_literal(&b.right)
+                                && !self.expr_writes_symbol(&b.right, sym) =>
+                        {
+                            self.expr(&b.right)?;
+                            self.emit(Op::ArithLocalL(arith, ai));
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
                 self.expr(&b.left)?;
                 self.expr(&b.right)?;
-                self.emit(binary_op(b.operator));
+                self.emit(op);
             }
             Expression::LogicalExpression(l) => {
                 self.expr(&l.left)?;
@@ -4593,6 +4663,21 @@ fn pattern_name<'x>(p: &'x BindingPattern) -> Option<&'x str> {
 
 fn is_builtin_global(name: &str) -> bool {
     crate::builtins::GLOBAL_NAMES.contains(&name)
+}
+
+fn is_int_literal(expr: &Expression<'_>) -> bool {
+    let n = match expr.without_parentheses() {
+        Expression::NumericLiteral(n) => n.value,
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+            if let Expression::NumericLiteral(n) = &u.argument {
+                -n.value
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+    n.fract() == 0.0 && n.abs() <= i32::MAX as f64 && !(n == 0.0 && n.is_sign_negative())
 }
 
 fn binary_op(op: BinaryOperator) -> Op {
