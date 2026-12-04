@@ -754,8 +754,9 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
 - [x] A call's `type`: `sync` blocks the program until the function (or the Promise it returns) completes; `async`
       hands the program a promise at once and starts the work eagerly; `sync-thenable` blocks, and an object result
       can also be awaited or chained. An `idempotent` async call is interrupted by a suspend and called again, with
-      the same key, on resume; otherwise a suspend fails while a call is running. `Host.durableFn` keeps its work
-      running across a suspend through `start`, `wait`, and `cancel`.
+      the same key, on resume; `idempotent` is `true` or a predicate on the arguments, decided once when the call
+      is queued and kept in the saved call; otherwise a suspend fails while a call is running. `Host.durableFn` keeps
+      its work running across a suspend through `start`, `wait`, and `cancel`.
 - [x] `Host.observe(value, { before, after })` (Promise and Effect APIs) hooks a `Host.Fn`, `Host.DurableFn`,
       `Host.Namespace` or plain JS function: `before` runs before each attempt and its failure stops the call, and
       `after` runs once when the value, Promise, Effect or `HostWork` the function gave has ended (`success`,

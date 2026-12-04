@@ -122,9 +122,10 @@ console.log(JSON.stringify(result))
 ```
 
 The aborted call to `fetchNumber(2)` runs again on resume with the same `call.key`, which is why it is marked
-`idempotent`. Without that, `suspend()` rejects with a `SuspendError` while the call is in progress, and the run goes
-on. A snapshot records the build that wrote it (package version plus a hash of the opcodes, prelude, codecs and
-built-ins); resuming it in another build, or from malformed bytes, rejects with a `SnapshotError`.
+`idempotent` (a predicate could decide that from the arguments, per call). Without that, `suspend()` rejects with a
+`SuspendError` while the call is in progress, and the run goes on. A snapshot records the build that wrote it (package
+version plus a hash of the opcodes, prelude, codecs and built-ins); resuming it in another build, or from malformed
+bytes, rejects with a `SnapshotError`.
 `suspend({ maxBytes })` caps the snapshot size.
 
 ## Host functions
@@ -138,7 +139,9 @@ template's host tag receives both the cooked strings and their original `raw` st
   `signal`, and `suspending()`. `options.type`:
   - `"sync"` (default): the program waits for the result.
   - `"async"`: the program gets a promise at once. Add `idempotent: true` if it is safe to run twice, so the run can
-    be suspended while the call is in progress.
+    be suspended while the call is in progress; `idempotent: (args) => ...` decides per call, from the arguments as
+    they crossed to the host, once when the call is queued. A throwing predicate, or one that doesn't return `true`,
+    leaves the call not idempotent.
   - `"sync-thenable"`: like `sync`, but an object result can also be awaited.
 
   `constructible: true` allows `new`; `takesFunctions: true` lets it receive functions it returned earlier;
