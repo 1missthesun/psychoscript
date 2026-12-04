@@ -421,10 +421,17 @@ pub fn parse_float_prefix(s: &str) -> f64 {
     t[..end].parse::<f64>().unwrap_or(f64::NAN)
 }
 
+#[inline]
 pub fn to_int32(x: f64) -> i32 {
-    if x.is_finite() && x.abs() < 2147483648.0 {
+    if (-2147483648.0..2147483648.0).contains(&x) {
         return x as i32;
     }
+    to_int32_slow(x)
+}
+
+#[cold]
+#[inline(never)]
+fn to_int32_slow(x: f64) -> i32 {
     if !x.is_finite() {
         return 0;
     }
