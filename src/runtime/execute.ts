@@ -498,7 +498,7 @@ export class Running<R> {
       (error: unknown) => ({ error }),
     )
     const first = await Promise.race([running, stopped.promise]).finally(() => {
-      clearTimeout(timer)
+      if (timer !== undefined) clearTimeout(timer)
       signal?.removeEventListener("abort", onAbort)
     })
     if (typeof first === "string") {

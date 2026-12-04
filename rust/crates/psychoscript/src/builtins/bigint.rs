@@ -209,6 +209,10 @@ impl Vm {
             self.gc_shade_big(id);
             return Value::Big(id);
         }
+        let bytes = crate::heap::bigint_bytes(&n);
+        if bytes > 0 {
+            self.charge_heap(bytes);
+        }
         let id = self.alloc(Obj::new(None, Kind::BigInt(n)));
         self.bigints.add(h, id);
         Value::Big(id)

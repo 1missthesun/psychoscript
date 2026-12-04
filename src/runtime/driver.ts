@@ -25,26 +25,33 @@ export const CANCELLED: unique symbol = Symbol("psychoscript.cancelled")
 
 /**
  * Lets the host's event loop run before the next slice: `setImmediate` where there is one (Node, Bun), else a
- * `MessageChannel` message (browsers, where `setTimeout(0)` waits at least 4 ms once nested), else `setTimeout`.
+ * `MessageChannel` message (browsers, where `setTimeout(0)` waits at least 4 ms once nested), else `setTimeout`, else a
+ * microtask on timerless hosts.
  */
 const yieldToHost = (): Promise<void> =>
   new Promise((resolve) => {
     if (typeof setImmediate === "function") return void setImmediate(resolve)
-    if (typeof MessageChannel !== "function") return void setTimeout(resolve, 0)
-    // A port listening keeps some runtimes alive, so each yield closes its own channel.
-    const channel = new MessageChannel()
-    channel.port1.onmessage = () => {
-      channel.port1.close()
-      resolve()
+    if (typeof MessageChannel === "function") {
+      // A port listening keeps some runtimes alive, so each yield closes its own channel.
+      const channel = new MessageChannel()
+      channel.port1.onmessage = () => {
+        channel.port1.close()
+        resolve()
+      }
+      channel.port2.postMessage(undefined)
+      return
     }
-    channel.port2.postMessage(undefined)
+    if (typeof setTimeout === "function") {
+      try {
+        setTimeout(resolve, 0)
+        return
+      } catch {}
+    }
+    void Promise.resolve().then(resolve)
   })
 
 /** For tests: `onPark` is called each time a run has nothing to do but wait on host calls in flight. */
 export const parking: { onPark?: () => void } = {}
-
-/** For tests: how many per-call observer entries the latest driver keeps (see `reported` and `observed`). */
-export const observerEntries: { last?: () => number } = {}
 
 /**
  * Runs the VM (see `Vm`): the only place program execution meets the host. It calls `vm.run` until the program ends,
@@ -82,7 +89,6 @@ export class Driver {
     /** The run's opaque context, given to every host call. */
     private readonly context: unknown,
   ) {
-    observerEntries.last = () => this.reported.size + this.observed.size
   }
 
   /**

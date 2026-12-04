@@ -1190,3 +1190,93 @@ fn max_heap_bytes_enforced_on_rust_ctx_set_loops() {
     assert_eq!(err.kind, DiagnosticKind::MemoryLimitExceeded);
     assert!(session.is_fatal());
 }
+
+#[test]
+fn local_and_direct_calls_across_arities_and_interleaved_sessions() {
+    let rt = Runtime::make().globals(|_| {
+        vec![(
+            "sumDirect",
+            HostValue::Function(HostFunction::direct(|_ctx, args| {
+                let mut sum = args.this().as_f64().unwrap_or(0.0);
+                for i in 0..args.len() {
+                    sum += args.get(i).as_f64().unwrap_or(0.0);
+                }
+                Ok(Val::num(sum))
+            })),
+        )]
+    });
+
+    let mut s1 = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let mut s2 = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    s2.set_data(42usize);
+
+    let reentrant_seen = Rc::new(Cell::new(0usize));
+    let seen_on_drop = Rc::clone(&reentrant_seen);
+    struct ReentrantDropGuard(Option<psychoscript::LiveSession>, Rc<Cell<usize>>);
+    impl Drop for ReentrantDropGuard {
+        fn drop(&mut self) {
+            if let Some(other) = &self.0 {
+                // Re-enters LIVE_STORES during unregister_live_store's drop of s1's store.
+                let v = other.with_data::<usize, _>(|n| *n).unwrap_or(0);
+                self.1.set(v);
+            }
+        }
+    }
+
+    // Register local_fn on both sessions and alternate calls (cache hit + cache miss).
+    for (sess, bias) in [(&mut s1, 100.0), (&mut s2, 200.0)] {
+        sess.enter(|ctx| {
+            let f = ctx
+                .local_fn("sumLocal", move |_ctx, args| {
+                    let mut sum = bias + args.this().as_f64().unwrap_or(0.0);
+                    for i in 0..args.len() {
+                        sum += args.get(i).as_f64().unwrap_or(0.0);
+                    }
+                    Ok(Val::num(sum))
+                })
+                .unwrap();
+            ctx.set_global("sumLocal", f).unwrap();
+        })
+        .unwrap();
+    }
+
+    // Exercise 0, 1, 4, 8 (stack fast path) and 9, 12 (arg_pool fallback) via direct bytecode Call.
+    let script = r#"
+        const check = (fn, bias) => {
+            const a0 = fn();
+            const a1 = fn(2);
+            const a4 = fn(2, 3, 4, 5);
+            const a8 = fn(2, 3, 4, 5, 6, 7, 8, 9);
+            const a9 = fn(2, 3, 4, 5, 6, 7, 8, 9, 10);
+            const a12 = fn(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
+            const withThis = fn.call(1, 2, 3);
+            return a0 === bias
+                && a1 === bias + 2
+                && a4 === bias + 14
+                && a8 === bias + 44
+                && a9 === bias + 54
+                && a12 === bias + 90
+                && withThis === bias + 6;
+        };
+        return check(sumDirect, 0) && check(sumLocal, BIAS);
+    "#;
+    let run_check = |sess: &mut psychoscript::LiveSession, bias: i32| {
+        let code = script.replace("BIAS", &bias.to_string());
+        let ok = sess
+            .enter(|ctx| ctx.eval_module(&code, "arity.js").unwrap().as_bool())
+            .unwrap();
+        assert_eq!(ok, Some(true));
+    };
+    run_check(&mut s1, 100);
+    run_check(&mut s2, 200);
+    run_check(&mut s1, 100);
+
+    // Drop s1 while its store owns s2 inside a Drop impl that re-enters LIVE_STORES.
+    s1.set_data(ReentrantDropGuard(Some(s2), seen_on_drop));
+    drop(s1);
+    assert_eq!(reentrant_seen.get(), 42);
+}

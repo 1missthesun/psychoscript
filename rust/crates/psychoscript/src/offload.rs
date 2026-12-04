@@ -14,6 +14,7 @@ use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::exec::BoxFuture;
 use crate::program::Running;
 use crate::run::{RUN_STACK_BUDGET, THREAD_STACK_BASE};
 use crate::time::Instant;
@@ -35,6 +36,8 @@ pub struct Offload {
 enum ToHome {
     /// Host code for the driving thread to run.
     Job(Job),
+    /// A future for the driving thread to poll cooperatively while the worker waits for its result.
+    Await(BoxFuture<'static, ()>),
     /// The run, back after a stretch of compute.
     Back(Box<Running>),
     /// The interpreter panicked on the worker; the panic continues where the run is driven, as it would have there.
@@ -64,6 +67,20 @@ impl Home {
         answer.recv().ok()
     }
 
+    /// Drives `future` cooperatively on the thread driving the run while this worker waits for its result; `None` when
+    /// the run is being dropped.
+    pub fn block_on<R: Send + 'static>(
+        &self,
+        future: impl std::future::Future<Output = R> + Send + 'static,
+    ) -> Option<R> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.send(ToHome::Await(Box::pin(async move {
+            let _ = reply.send(future.await);
+        })))
+        .ok()?;
+        answer.recv().ok()
+    }
+
     fn send(&self, message: ToHome) -> Result<(), ToHome> {
         self.tx.send(message).map_err(|e| e.0)?;
         if let Some(w) = self
@@ -83,6 +100,8 @@ pub struct Worker {
     to_worker: Option<Sender<Box<Running>>>,
     from_worker: Receiver<ToHome>,
     waker: Arc<Mutex<Option<Waker>>>,
+    /// A future the worker asked the driving thread to poll cooperatively (`ToHome::Await`).
+    pending: Option<BoxFuture<'static, ()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -115,6 +134,7 @@ impl Worker {
             to_worker: Some(to_worker),
             from_worker,
             waker,
+            pending: None,
             thread: Some(thread),
         })
     }
@@ -128,11 +148,19 @@ impl Worker {
     }
 
     /// Runs the host code the worker hands back, until the run comes back.
-    pub fn poll(&self, cx: &Context<'_>) -> Poll<Box<Running>> {
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Box<Running>> {
         let mut registered = false;
         loop {
+            if let Some(fut) = &mut self.pending {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => self.pending = None,
+                }
+                registered = false;
+            }
             match self.from_worker.try_recv() {
                 Ok(ToHome::Job(job)) => job(),
+                Ok(ToHome::Await(fut)) => self.pending = Some(fut),
                 Ok(ToHome::Back(r)) => return Poll::Ready(r),
                 Ok(ToHome::Panicked(panic)) => std::panic::resume_unwind(panic),
                 Err(TryRecvError::Disconnected) => {
@@ -151,10 +179,13 @@ impl Worker {
 
     /// Waits for the run to come back, running none of its host code, so it is dropped on the driving thread. The run
     /// was asked to stop, which it does at its next safe point.
-    pub fn reclaim(&self) -> Option<Box<Running>> {
+    pub fn reclaim(&mut self) -> Option<Box<Running>> {
+        // Drop any awaited future on the driving thread first, closing its reply channel so the worker unblocks.
+        self.pending = None;
         loop {
             match self.from_worker.recv() {
                 Ok(ToHome::Job(job)) => drop(job),
+                Ok(ToHome::Await(fut)) => drop(fut),
                 Ok(ToHome::Back(r)) => return Some(r),
                 Ok(ToHome::Panicked(_)) | Err(_) => return None,
             }

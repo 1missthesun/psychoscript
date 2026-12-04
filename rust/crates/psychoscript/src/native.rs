@@ -74,8 +74,9 @@ pub enum NativeOp {
     Iteration,
     /// A conversion that calls the program, by sub-op (see `conversion.rs`).
     Convert,
-    /// Stops the frame below at its entry for a suspend (see `Vm::push_closure_frame_out`). It never outlives its
-    /// first step, so no snapshot holds it and it has no code in `OPS`.
+    /// Stops the frame below at its entry for a suspend (`sub == 0`, see `Vm::push_closure_frame_out`), or parks a
+    /// cooperative `Returned::Block` host call on the driving thread (`sub != 0`, see `host::block_step`). Never
+    /// appears in a snapshot, so it has no code in `OPS`.
     EntryPause,
 }
 
@@ -148,6 +149,7 @@ pub enum Step {
 /// The code of every native frame, which never runs: one instruction for each place it continues from.
 pub fn proto() -> FuncProto {
     FuncProto {
+        ic: crate::bytecode::Ic::new(4),
         name: 0,
         code: vec![Op::Nop; 4],
         pos: Vec::new(),
@@ -202,7 +204,8 @@ pub fn step(vm: &mut Vm, op: NativeOp, sub: u16, base: usize, input: Input) -> R
         NativeOp::Callbacks => crate::builtins::object::family_step(vm, sub, frame, input),
         NativeOp::Iteration => crate::iteration::step(vm, sub, frame, input),
         NativeOp::Convert => crate::conversion::step(vm, sub, frame, input),
-        NativeOp::EntryPause => Ok(Step::Pause),
+        NativeOp::EntryPause if sub == 0 => Ok(Step::Pause),
+        NativeOp::EntryPause => crate::host::block_step(vm, sub),
     }
 }
 
