@@ -436,7 +436,6 @@ fn array_from_async(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
             at
         }
     };
-    let proto = vm.protos[at].clone();
     let fp = vm.realm.async_function_proto;
     // Its `fields` hold where the program called it, where its failures point (see `Vm::locate`).
     let origin = vm
@@ -446,8 +445,8 @@ fn array_from_async(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
     let f = vm.alloc(Obj::new(
         Some(fp),
         Kind::Closure(Box::new(Closure {
-            proto,
-            upvals: std::sync::Arc::from(Vec::new()),
+            proto_id: at as u32,
+            upvals: Upvals::EMPTY,
             this: Value::Undef,
             home: Value::Undef,
             fields: origin,

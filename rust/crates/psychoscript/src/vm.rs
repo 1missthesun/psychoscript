@@ -65,11 +65,89 @@ pub enum Resume {
     Native,
 }
 
+const SLOT_IC_SIZE: usize = 512;
+const SLOT_IC_MASK: usize = SLOT_IC_SIZE - 1;
+const PROTO_IC_SIZE: usize = 128;
+const PROTO_IC_MASK: usize = PROTO_IC_SIZE - 1;
+const IC_NONE: u8 = 0;
+const IC_PROTO_ARRAY: u8 = 1;
+const IC_PROTO_MAP: u8 = 2;
+const IC_PROTO_SET: u8 = 3;
+const IC_PROTO_STR: u8 = 4;
+const IC_PROTO_NUM: u8 = 5;
+
+/// Direct-mapped prototype method cache shared across all call sites by `(kind, key)`.
+/// Only stores permanent base-image objects (`id < heap.base_len`) from unmodified built-in
+/// prototype chains, invalidated automatically when `heap.base_epoch` changes.
+#[derive(Clone, Copy)]
+pub(crate) struct ProtoIc {
+    key: Atom,
+    epoch: u32,
+    val: Slot,
+    kind: u8,
+}
+
+impl ProtoIc {
+    const EMPTY: ProtoIc = ProtoIc {
+        key: u32::MAX,
+        epoch: 0,
+        val: Slot::UNDEF,
+        kind: IC_NONE,
+    };
+}
+
+#[inline(always)]
+fn slot_ic_idx(proto_id: usize, pc: usize) -> usize {
+    let site = ((proto_id as u32) << 16) ^ (pc as u32);
+    (site.wrapping_mul(2_654_435_761) >> 23) as usize & SLOT_IC_MASK
+}
+
+#[inline(always)]
+fn proto_ic_idx(kind: u8, key: Atom) -> usize {
+    let h = ((kind as u32) << 24) ^ key;
+    (h.wrapping_mul(2_654_435_761) >> 25) as usize & PROTO_IC_MASK
+}
+
+#[inline(always)]
+fn slot_truthy_fast(s: Slot) -> Option<bool> {
+    const T_UNDEF_BITS: u64 = 0xfff9 << 48;
+    const T_NULL_BITS: u64 = 0xfffa << 48;
+    const T_FALSE_BITS: u64 = 0xfffb << 48;
+    const T_TRUE_BITS: u64 = (0xfffb << 48) | 1;
+    if s.0 == T_TRUE_BITS {
+        return Some(true);
+    }
+    if s.0 == T_FALSE_BITS || s.0 == T_UNDEF_BITS || s.0 == T_NULL_BITS {
+        return Some(false);
+    }
+    if s.is_num() {
+        let f = s.f();
+        return Some(f != 0.0 && !f.is_nan());
+    }
+    if s.obj().is_some() {
+        return Some(true);
+    }
+    None
+}
+
+pub const NATIVE_PROTO: u32 = u32::MAX;
+
+/// How a running frame accesses its captured upvalues without atomic refcounts or heap allocations.
+pub enum FrameUpvals {
+    Empty,
+    /// Small closures (<= 4 upvalues): copied inline into the frame so `GetUpval`/`SetUpval` avoid heap indirection.
+    Inline { len: u8, data: [u32; 4] },
+    /// Larger closures: borrows upvals from the rooted `Closure` heap object.
+    Closure(Id),
+    /// Restored from a snapshot without a live closure binding.
+    Owned(Box<[u32]>),
+}
+
 pub struct Frame {
-    pub func: Arc<FuncProto>,
+    pub proto_id: u32,
     pub pc: usize,
     pub base: usize,
-    pub upvals: Arc<[u32]>,
+    pub upvals: FrameUpvals,
     /// Where this frame's exception handlers start in `Vm::handlers`.
     pub hbase: u32,
     /// Arguments beyond the declared parameters, kept for rest parameters and `arguments`.
@@ -313,7 +391,6 @@ pub struct Vm {
     json_walks: u32,
     /// The code of every native frame (see `native.rs`).
     pub(crate) native_proto: Arc<FuncProto>,
-    no_upvals: Arc<[u32]>,
     /// Set by a built-in that pushed a native frame instead of returning its result (`enter_native`).
     pub(crate) entered: bool,
     /// The array-iteration protector: true until a program changes `Array.prototype[Symbol.iterator]` or the built-in
@@ -378,6 +455,14 @@ pub struct Vm {
     /// Globals explicitly resolved or written via `HostCtx::get_global` / `set_global`, so a
     /// later `load_module` does not clobber them with a runtime host global.
     pub(crate) resolved_globals: Option<Box<rustc_hash::FxHashSet<Atom>>>,
+    /// Recycled small property buffers returned by GC sweep to avoid malloc/free churn.
+    pub(crate) prop_pool: Vec<Vec<Prop>>,
+    /// Recycled small array element buffers returned by GC sweep.
+    pub(crate) elem_pool: Vec<Vec<Value>>,
+    /// Compact direct-mapped own-property slot hints (1 KiB).
+    slot_ic: Box<[u16; SLOT_IC_SIZE]>,
+    /// Compact shared prototype-method cache keyed by `(kind, atom)` (3 KiB).
+    proto_ic: Box<[ProtoIc; PROTO_IC_SIZE]>,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -508,7 +593,6 @@ impl Vm {
             snapshot_base: crate::snapshot::Base::default(),
             resumed: false,
             native_proto: Arc::new(crate::native::proto()),
-            no_upvals: Arc::from([]),
             entered: false,
             arrays_walked: true,
             code: std::sync::Arc::from(""),
@@ -539,7 +623,65 @@ impl Vm {
             live: None,
             object_ids: std::cell::RefCell::new(None),
             resolved_globals: None,
+            prop_pool: Vec::new(),
+            elem_pool: Vec::new(),
+            slot_ic: Box::new([0u16; SLOT_IC_SIZE]),
+            proto_ic: Box::new([ProtoIc::EMPTY; PROTO_IC_SIZE]),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cache_proto_ic(&mut self, kind: u8, key: Atom, val: Value) {
+        let Value::Obj(fid) = val else {
+            return;
+        };
+        let base_len = self.heap.base_len();
+        if (fid as usize) >= base_len {
+            return;
+        }
+        let proto_id = match kind {
+            IC_PROTO_ARRAY => {
+                if key == self.names.length || self.atoms.index(key).is_some() {
+                    return;
+                }
+                self.realm.array_proto
+            }
+            IC_PROTO_MAP => {
+                if key == self.names.size {
+                    return;
+                }
+                self.realm.map_proto
+            }
+            IC_PROTO_SET => {
+                if key == self.names.size {
+                    return;
+                }
+                self.realm.set_proto
+            }
+            IC_PROTO_STR => {
+                if key == self.names.length || self.atoms.index(key).is_some() {
+                    return;
+                }
+                self.realm.string_proto
+            }
+            IC_PROTO_NUM => self.realm.number_proto,
+            _ => return,
+        };
+        if (proto_id as usize) >= base_len
+            || (self.realm.object_proto as usize) >= base_len
+            || self.heap[proto_id as usize].proto != Some(self.realm.object_proto)
+            || self.heap[self.realm.object_proto as usize].proto.is_some()
+        {
+            return;
+        }
+        let idx = proto_ic_idx(kind, key);
+        self.proto_ic[idx] = ProtoIc {
+            key,
+            epoch: self.heap.base_epoch,
+            val: Slot::pack(val),
+            kind,
+        };
     }
 
     /// Makes a program's BigInt constants. A run makes them before its snapshot base, so they are part of the fresh
@@ -1031,7 +1173,13 @@ impl Vm {
         let proto = self.realm.object_proto;
         let mut o = Obj::new(Some(proto), Kind::Ordinary);
         if n != 0 {
-            o.props = Props::with_capacity(n);
+            o.props = if n <= 16
+                && let Some(buf) = self.prop_pool.pop()
+            {
+                Props::from_vec(buf, n)
+            } else {
+                Props::with_capacity(n)
+            };
         }
         self.alloc(o)
     }
@@ -1118,10 +1266,50 @@ impl Vm {
         Value::Str(self.atoms.atom_str(a))
     }
 
+    #[inline(always)]
+    pub(crate) fn proto_ref(&self, id: u32) -> &FuncProto {
+        if id == NATIVE_PROTO {
+            &self.native_proto
+        } else {
+            &self.protos[id as usize]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn proto_arc(&self, id: u32) -> Arc<FuncProto> {
+        if id == NATIVE_PROTO {
+            self.native_proto.clone()
+        } else {
+            self.protos[id as usize].clone()
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn frame_upvals<'a>(&'a self, f: &'a Frame) -> &'a [u32] {
+        match &f.upvals {
+            FrameUpvals::Empty => &[],
+            FrameUpvals::Inline { len, data } => &data[..*len as usize],
+            FrameUpvals::Closure(id) => match &self.heap[*id as usize].kind {
+                Kind::Closure(c) => c.upvals.as_slice(),
+                _ => &[],
+            },
+            FrameUpvals::Owned(b) => b,
+        }
+    }
+
     pub fn strict_eq(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Num(x), Value::Num(y)) => x == y,
-            (Value::Str(x), Value::Str(y)) => x == y || self.atoms.get(*x) == self.atoms.get(*y),
+            (Value::Str(x), Value::Str(y)) => {
+                if x == y {
+                    return true;
+                }
+                let (ax, ay) = (self.atoms.bufs[*x as usize].atom, self.atoms.bufs[*y as usize].atom);
+                if ax != crate::strings::NO_ATOM && ay != crate::strings::NO_ATOM {
+                    return ax == ay;
+                }
+                self.atoms.get(*x) == self.atoms.get(*y)
+            }
             (Value::Obj(x), Value::Obj(y)) => x == y,
             // The interner gives each BigInt value one object.
             (Value::Big(x), Value::Big(y)) => x == y,
@@ -2075,14 +2263,9 @@ impl Vm {
     fn push_native_frame(&mut self, op: crate::native::NativeOp, sub: u16, base: usize) {
         let hbase = self.handlers.len() as u32;
         match self.spare_frames.pop() {
-            // Reuse a retired frame in place; one that ran a native frame keeps the shared code and no upvalues.
             Some(mut f) => {
-                if !Arc::ptr_eq(&f.func, &self.native_proto) {
-                    f.func = self.native_proto.clone();
-                }
-                if !f.upvals.is_empty() {
-                    f.upvals = self.no_upvals.clone();
-                }
+                f.proto_id = NATIVE_PROTO;
+                f.upvals = FrameUpvals::Empty;
                 if !f.extra.is_empty() {
                     f.extra = Box::default();
                 }
@@ -2096,10 +2279,10 @@ impl Vm {
                 self.push_frame(f);
             }
             None => self.push_frame(Box::new(Frame {
-                func: self.native_proto.clone(),
+                proto_id: NATIVE_PROTO,
                 pc: crate::native::START,
                 base,
-                upvals: self.no_upvals.clone(),
+                upvals: FrameUpvals::Empty,
                 hbase,
                 extra: Box::default(),
                 argc: 0,
@@ -2145,7 +2328,7 @@ impl Vm {
     ) -> Result<(), Value> {
         // A class constructor runs only for `new` (see `classes.rs`).
         if let Kind::Closure(c) = &self.heap[id as usize].kind
-            && c.proto.class != 0
+            && self.proto_ref(c.proto_id).class != 0
             && !std::mem::take(&mut self.constructing)
         {
             self.stack.truncate(fpos);
@@ -2162,19 +2345,41 @@ impl Vm {
         if self.budget <= 0 {
             return self.push_closure_frame_out(id, fpos, argc, is_base);
         }
-        let (is_arrow, arrow_this, np, nlocals, needs_extra, is_async, is_generator, is_program) = {
+        let (
+            proto_id,
+            upvals,
+            is_arrow,
+            arrow_this,
+            np,
+            nlocals,
+            needs_extra,
+            is_async,
+            is_generator,
+            is_program,
+        ) = {
             let Kind::Closure(c) = &self.heap[id as usize].kind else {
                 return Ok(());
             };
+            let proto = self.proto_ref(c.proto_id);
+            let upvals = match &c.upvals {
+                Upvals::Inline { len: 0, .. } => FrameUpvals::Empty,
+                Upvals::Inline { len, data } => FrameUpvals::Inline {
+                    len: *len,
+                    data: *data,
+                },
+                Upvals::Box(_) => FrameUpvals::Closure(id),
+            };
             (
-                c.proto.is_arrow,
+                c.proto_id,
+                upvals,
+                proto.is_arrow,
                 c.this,
-                c.proto.nparams as usize,
-                c.proto.nlocals as usize,
-                c.proto.needs_extra,
-                c.proto.is_async,
-                c.proto.is_generator,
-                c.proto.is_program,
+                proto.nparams as usize,
+                proto.nlocals as usize,
+                proto.needs_extra,
+                proto.is_async,
+                proto.is_generator,
+                proto.is_program,
             )
         };
         if is_arrow {
@@ -2201,18 +2406,10 @@ impl Vm {
             FrameKind::Normal
         };
         let hbase = self.handlers.len() as u32;
-        // Reuse a retired frame and write its fields in place; skip Arc refcount traffic when the recycled frame
-        // already holds the same FuncProto or upvals slice.
         match self.spare_frames.pop() {
             Some(mut spare) => {
-                if let Kind::Closure(c) = &self.heap[id as usize].kind {
-                    if !Arc::ptr_eq(&spare.func, &c.proto) {
-                        spare.func = c.proto.clone();
-                    }
-                    if !Arc::ptr_eq(&spare.upvals, &c.upvals) {
-                        spare.upvals = c.upvals.clone();
-                    }
-                }
+                spare.proto_id = proto_id;
+                spare.upvals = upvals;
                 spare.pc = 0;
                 spare.base = base;
                 spare.hbase = hbase;
@@ -2226,12 +2423,8 @@ impl Vm {
                 self.push_frame(spare);
             }
             None => {
-                let Kind::Closure(c) = &self.heap[id as usize].kind else {
-                    return Ok(());
-                };
-                let (proto, upvals) = (c.proto.clone(), c.upvals.clone());
                 self.push_frame(Box::new(Frame {
-                    func: proto,
+                    proto_id,
                     pc: 0,
                     base,
                     upvals,
@@ -2264,7 +2457,7 @@ impl Vm {
         self.budget += 1;
         // The check before took a class constructor's `new`.
         if let Kind::Closure(c) = &self.heap[id as usize].kind
-            && c.proto.class != 0
+            && self.proto_ref(c.proto_id).class != 0
         {
             self.constructing = true;
         }
@@ -2283,10 +2476,10 @@ impl Vm {
         let base = self.stack.len() + 2;
         self.stack.extend_from_slice(&[Slot::UNDEF, Slot::UNDEF]);
         self.frames.push(Box::new(Frame {
-            func: self.native_proto.clone(),
+            proto_id: NATIVE_PROTO,
             pc: crate::native::START,
             base,
-            upvals: self.no_upvals.clone(),
+            upvals: FrameUpvals::Empty,
             hbase: self.handlers.len() as u32,
             extra: Box::default(),
             argc: 0,
@@ -2444,7 +2637,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| !matches!(f.kind, FrameKind::Native(..)))
-            .and_then(|f| f.func.callee(f.pc.wrapping_sub(1)))
+            .and_then(|f| self.proto_ref(f.proto_id).callee(f.pc.wrapping_sub(1)))
     }
 
     /// The source offset of that call, where an error about what it returns points.
@@ -2461,14 +2654,15 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| !matches!(f.kind, FrameKind::Native(..)))?;
-        let offset = frame.func.pos.get(frame.pc.wrapping_sub(1)).copied()?;
+        let func = self.proto_ref(frame.proto_id);
+        let offset = func.pos.get(frame.pc.wrapping_sub(1)).copied()?;
         if self.program.is_none() {
             return Some(crate::bytecode::CallSite::from_tag(
-                frame.func.source_tag,
+                func.source_tag,
                 offset,
             ));
         }
-        Some(self.call_location_with_program(frame.func.source(), offset))
+        Some(self.call_location_with_program(func.source(), offset))
     }
 
     #[cold]
@@ -2493,8 +2687,8 @@ impl Vm {
         self.frames
             .iter()
             .rev()
-            .filter(|f| !matches!(f.kind, FrameKind::Native(..)) && f.func.source() == 0)
-            .filter_map(|f| f.func.pos.get(f.pc.wrapping_sub(1)).copied())
+            .filter(|f| !matches!(f.kind, FrameKind::Native(..)) && self.proto_ref(f.proto_id).source() == 0)
+            .filter_map(|f| self.proto_ref(f.proto_id).pos.get(f.pc.wrapping_sub(1)).copied())
             .find(|&o| self.in_program(o))
     }
 
@@ -2694,7 +2888,7 @@ impl Vm {
                     .frames
                     .iter()
                     .rev()
-                    .find(|f| std::ptr::eq(&*f.func, func))
+                    .find(|f| std::ptr::eq(self.proto_ref(f.proto_id), func))
                 && let Some(Value::Obj(c)) =
                     self.stack.get(fr.base.wrapping_sub(2)).map(|s| s.get())
                 && let Kind::Closure(c) = &self.heap[c as usize].kind
@@ -2919,7 +3113,10 @@ impl Vm {
                 self.stack.extend(tail);
                 self.call_op_settling(argc + n)
             }
-            Kind::Closure(c) if !c.proto.is_async && !c.proto.is_generator => {
+            Kind::Closure(c)
+                if !self.proto_ref(c.proto_id).is_async
+                    && !self.proto_ref(c.proto_id).is_generator =>
+            {
                 // Its frame's unit is not spent: credit the budget the call takes it from.
                 self.budget += 1;
                 self.call_op(argc)
@@ -2946,7 +3143,7 @@ impl Vm {
         else {
             return;
         };
-        let (func, pc) = (caller.func.clone(), caller.pc);
+        let (func, pc) = (self.proto_arc(caller.proto_id), caller.pc);
         self.locate(e, &func, pc);
     }
 
@@ -3437,12 +3634,15 @@ impl Vm {
         *state = GenState::Running(saved);
         // Move the frame unchanged and adjust it in place: narrow writes to a moved value stall its copy.
         self.push_frame(frame);
-        let f = self.frames.last_mut().expect("frame");
-        f.kind = FrameKind::Generator(g, resume);
-        f.is_base = is_base;
-        f.hbase = hbase;
-        let at = f.func.code.get(f.yield_pc as usize);
-        let pushes = f.yield_pc != NO_YIELD && !matches!(at, Some(Op::YieldDrop(_)));
+        let (proto_id, yield_pc) = {
+            let f = self.frames.last_mut().expect("frame");
+            f.kind = FrameKind::Generator(g, resume);
+            f.is_base = is_base;
+            f.hbase = hbase;
+            (f.proto_id, f.yield_pc)
+        };
+        let at = self.proto_ref(proto_id).code.get(yield_pc as usize).copied();
+        let pushes = yield_pc != NO_YIELD && !matches!(at, Some(Op::YieldDrop(_)));
         // The reference's `yield*` loops back through a back-edge each time it is resumed there.
         if from_yield && matches!(at, Some(Op::YieldStar(_))) {
             self.spend(1);
@@ -3476,12 +3676,14 @@ impl Vm {
     /// Hands a `throw` (1) or `return` (2) request to the generator frame just entered, which has yielded before.
     /// `return(v)` runs the return path after its `yield`; `throw(e)` throws there, or at a `yield*` forwards it.
     fn deliver_abrupt(&mut self, kind: u8, v: Value) -> Result<(), Result<Exit, Value>> {
-        let f = self.frames.last_mut().expect("frame");
-        let at = f.yield_pc as usize;
+        let (proto_id, at) = {
+            let f = self.frames.last().expect("frame");
+            (f.proto_id, f.yield_pc as usize)
+        };
         if kind == REQ_RETURN {
-            f.pc = at + 1;
-        } else if matches!(f.func.code.get(at), Some(Op::YieldStar(_))) {
-            f.pc = at + 2;
+            self.frames.last_mut().expect("frame").pc = at + 1;
+        } else if matches!(self.proto_ref(proto_id).code.get(at), Some(Op::YieldStar(_))) {
+            self.frames.last_mut().expect("frame").pc = at + 2;
         } else {
             return self.handle_throw(v);
         }
@@ -3504,26 +3706,31 @@ impl Vm {
                 self.push(r);
             }
             Resume::Delegate => {
-                let Some(f) = self.frames.last_mut() else {
+                let Some(f) = self.frames.last() else {
                     return;
                 };
-                if let Some(Op::DelegateResult(exit, _)) = f.func.code.get(f.pc) {
-                    f.pc = *exit as usize;
+                let exit = match self.proto_ref(f.proto_id).code.get(f.pc) {
+                    Some(Op::DelegateResult(exit, _)) => Some(*exit as usize),
+                    _ => None,
+                };
+                if let Some(exit) = exit {
+                    self.frames.last_mut().expect("frame").pc = exit;
                 }
                 self.push(v);
             }
             Resume::Iter => {
-                let Some(f) = self.frames.last_mut() else {
+                let Some(f) = self.frames.last() else {
                     return;
                 };
                 let base = f.base;
-                match f.func.code.get(f.pc.wrapping_sub(1)) {
+                let op = self.proto_ref(f.proto_id).code.get(f.pc.wrapping_sub(1)).copied();
+                match op {
                     Some(Op::IterNext(slot, exit)) => {
-                        f.pc = *exit as usize;
-                        self.stack[base + *slot as usize] = Slot::UNDEF;
+                        self.frames.last_mut().expect("frame").pc = exit as usize;
+                        self.stack[base + slot as usize] = Slot::UNDEF;
                     }
                     Some(Op::IterStep(slot)) => {
-                        self.stack[base + *slot as usize] = Slot::UNDEF;
+                        self.stack[base + slot as usize] = Slot::UNDEF;
                         self.stack.push(Slot::UNDEF);
                     }
                     _ => self.push(v),
@@ -3736,38 +3943,62 @@ impl Vm {
 
     #[inline(never)]
     fn make_closure(&mut self, idx: u32) -> Value {
-        let proto = self.protos[idx as usize].clone();
         let f = self.frames.last().expect("frame");
-        let upvals: Arc<[u32]> = proto
-            .captures
-            .iter()
-            .map(|c| match c {
-                Capture::Cell(i) => self.stack[f.base + *i as usize].0 as u32,
-                Capture::Upval(i) => f.upvals[*i as usize],
-            })
-            .collect();
-        let this = if proto.is_arrow {
-            self.stack[f.base - 1].get()
+        let f_base = f.base;
+        let f_upvals = self.frame_upvals(f);
+        let proto = &self.protos[idx as usize];
+        let ncaps = proto.captures.len();
+        let upvals = if ncaps == 0 {
+            Upvals::EMPTY
+        } else if ncaps <= 4 {
+            let mut data = [0u32; 4];
+            for (dst, c) in data[..ncaps].iter_mut().zip(proto.captures.iter()) {
+                *dst = match c {
+                    Capture::Cell(i) => self.stack[f_base + *i as usize].0 as u32,
+                    Capture::Upval(i) => f_upvals[*i as usize],
+                };
+            }
+            Upvals::Inline {
+                len: ncaps as u8,
+                data,
+            }
+        } else {
+            let v: Vec<u32> = proto
+                .captures
+                .iter()
+                .map(|c| match c {
+                    Capture::Cell(i) => self.stack[f_base + *i as usize].0 as u32,
+                    Capture::Upval(i) => f_upvals[*i as usize],
+                })
+                .collect();
+            Upvals::Box(v.into_boxed_slice())
+        };
+        let is_arrow = proto.is_arrow;
+        let has_home = proto.home;
+        let is_generator = proto.is_generator;
+        let is_async = proto.is_async;
+        let this = if is_arrow {
+            self.stack[f_base - 1].get()
         } else {
             Value::Undef
         };
         // An arrow that uses `super` takes its method's home object.
-        let home = if proto.home {
-            self.home_of(self.stack[f.base - 2].get())
+        let home = if has_home {
+            self.home_of(self.stack[f_base - 2].get())
         } else {
             Value::Undef
         };
-        let fp = match (proto.is_generator, proto.is_async) {
+        let fp = match (is_generator, is_async) {
             (true, true) => self.realm.async_generator_function_proto,
             (true, false) => self.realm.generator_function_proto,
             (false, true) => self.realm.async_function_proto,
             (false, false) => self.realm.function_proto,
         };
-        let generator = proto.is_generator.then_some(proto.is_async);
+        let generator = is_generator.then_some(is_async);
         let id = self.alloc(Obj::new(
             Some(fp),
             Kind::Closure(Box::new(Closure {
-                proto,
+                proto_id: idx,
                 upvals,
                 this,
                 home,
@@ -3872,7 +4103,6 @@ impl Vm {
 
     /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge, leaving its frames for later.
     fn run_frames(&mut self, resumable: bool) -> Result<Exit, Value> {
-        let mut func = self.native_proto.clone();
         'outer: loop {
             if self.suspend_wanted {
                 self.gc_between(resumable);
@@ -3893,10 +4123,7 @@ impl Vm {
                     }
                 }
             }
-            if !Arc::ptr_eq(&func, &self.frames[fi].func) {
-                func = self.frames[fi].func.clone();
-            }
-            let code: &[Op] = &func.code;
+            let proto_id = self.frames[fi].proto_id as usize;
             let base = self.frames[fi].base;
             let mut pc = self.frames[fi].pc;
 
@@ -3904,7 +4131,8 @@ impl Vm {
                 ($e:expr) => {{
                     let e = $e;
                     self.frames[fi].pc = pc;
-                    self.locate(&e, &func, pc);
+                    let f = self.protos[proto_id].clone();
+                    self.locate(&e, &f, pc);
                     match self.handle_throw(e) {
                         Ok(()) => continue 'outer,
                         Err(r) => return r,
@@ -4015,7 +4243,7 @@ impl Vm {
             }
 
             loop {
-                let op = code[pc];
+                let op = self.protos[proto_id].code[pc];
                 pc += 1;
                 match op {
                     Op::Nop => {}
@@ -4143,12 +4371,28 @@ impl Vm {
                         }
                     }
                     Op::GetUpval(i) => {
-                        let c = self.frames[fi].upvals[i as usize];
+                        let c = match &self.frames[fi].upvals {
+                            FrameUpvals::Inline { data, .. } => data[i as usize],
+                            FrameUpvals::Closure(cid) => match &self.heap[*cid as usize].kind {
+                                Kind::Closure(cl) => cl.upvals[i as usize],
+                                _ => 0,
+                            },
+                            FrameUpvals::Owned(b) => b[i as usize],
+                            FrameUpvals::Empty => 0,
+                        };
                         let v = self.cells[c as usize];
                         self.stack.push(v);
                     }
                     Op::GetUpvalChk(i, name) => {
-                        let c = self.frames[fi].upvals[i as usize];
+                        let c = match &self.frames[fi].upvals {
+                            FrameUpvals::Inline { data, .. } => data[i as usize],
+                            FrameUpvals::Closure(cid) => match &self.heap[*cid as usize].kind {
+                                Kind::Closure(cl) => cl.upvals[i as usize],
+                                _ => 0,
+                            },
+                            FrameUpvals::Owned(b) => b[i as usize],
+                            FrameUpvals::Empty => 0,
+                        };
                         let v = self.cells[c as usize];
                         if v == Slot::UNINIT {
                             throw!(self.tdz_error(name));
@@ -4157,7 +4401,15 @@ impl Vm {
                     }
                     Op::SetUpval(i) => {
                         let v = self.stack.pop().unwrap_or_default();
-                        let c = self.frames[fi].upvals[i as usize];
+                        let c = match &self.frames[fi].upvals {
+                            FrameUpvals::Inline { data, .. } => data[i as usize],
+                            FrameUpvals::Closure(cid) => match &self.heap[*cid as usize].kind {
+                                Kind::Closure(cl) => cl.upvals[i as usize],
+                                _ => 0,
+                            },
+                            FrameUpvals::Owned(b) => b[i as usize],
+                            FrameUpvals::Empty => 0,
+                        };
                         if self.heap.marking {
                             self.gc_cell_write(c as usize);
                         }
@@ -4234,7 +4486,7 @@ impl Vm {
                     }
                     Op::Arguments => {
                         let f = &self.frames[fi];
-                        let n = (f.argc as usize).min(func.nparams as usize);
+                        let n = (f.argc as usize).min(self.protos[proto_id].nparams as usize);
                         let mut items: Vec<Value> =
                             self.stack[base..base + n].iter().map(|s| s.get()).collect();
                         for v in &items {
@@ -4265,18 +4517,53 @@ impl Vm {
                         if let Some(id) = top.obj() {
                             let obj = &self.heap[id as usize];
                             if matches!(obj.kind, Kind::Ordinary) {
-                                if let Some(p) = obj.props.prop(a)
+                                let ic_idx = slot_ic_idx(proto_id, pc);
+                                let hint = self.slot_ic[ic_idx] as usize;
+                                let items = &*obj.props.items;
+                                if let Some(p) = items.get(hint)
+                                    && p.key == a
                                     && p.flags & (ACCESSOR | PENDING_STACK) == 0
                                     && p.slot() != Slot::UNINIT
                                 {
                                     *top = p.slot();
                                     continue;
                                 }
+                                if let Some(slot_i) = obj.props.find(a) {
+                                    let p = &items[slot_i];
+                                    if p.flags & (ACCESSOR | PENDING_STACK) == 0
+                                        && p.slot() != Slot::UNINIT
+                                    {
+                                        if slot_i <= u16::MAX as usize {
+                                            self.slot_ic[ic_idx] = slot_i as u16;
+                                        }
+                                        *top = p.slot();
+                                        continue;
+                                    }
+                                }
                             } else if let Kind::Array(items) = &obj.kind
                                 && a == self.names.length
                                 && obj.flags & SPARSE == 0
                             {
                                 *top = Slot::num(items.len() as f64);
+                                continue;
+                            } else if let Kind::Map(m) | Kind::Set(m) = &obj.kind
+                                && a == self.names.size
+                                && obj.props.items.is_empty()
+                                && self.heap.base_epoch == 0
+                                && obj.proto
+                                    == Some(if matches!(obj.kind, Kind::Map(_)) {
+                                        self.realm.map_proto
+                                    } else {
+                                        self.realm.set_proto
+                                    })
+                            {
+                                *top = Slot::num(m.live as f64);
+                                continue;
+                            }
+                        } else if top.is_str() && a == self.names.length {
+                            let sid = top.payload();
+                            if self.atoms.bufs[sid as usize].ascii {
+                                *top = Slot::num(self.atoms.byte_len(sid) as f64);
                                 continue;
                             }
                         }
@@ -4359,6 +4646,43 @@ impl Vm {
                         }
                     }
                     Op::SetProp(a) => {
+                        let n = self.stack.len();
+                        let (o_slot, v_slot) = (self.stack[n - 2], self.stack[n - 1]);
+                        if let Some(id) = o_slot.obj()
+                            && v_slot.obj().is_none()
+                            && !self.heap.marking
+                            && (id as usize) >= self.heap.base_len()
+                        {
+                            let ic_idx = slot_ic_idx(proto_id, pc);
+                            let hint = self.slot_ic[ic_idx] as usize;
+                            let obj = &mut self.heap[id as usize];
+                            if matches!(obj.kind, Kind::Ordinary)
+                                && obj.flags & (FROZEN | ACCESSORS) == 0
+                                && let Items::Own(items) = &mut obj.props.items
+                            {
+                                if let Some(p) = items.get_mut(hint)
+                                    && p.key == a
+                                    && p.flags & (WRITABLE | ACCESSOR | PENDING_STACK) == WRITABLE
+                                {
+                                    p.set_slot(v_slot);
+                                    self.stack[n - 2] = v_slot;
+                                    self.stack.pop();
+                                    continue;
+                                }
+                                if let Some(slot_i) = obj.props.find(a) {
+                                    let p = &mut obj.props.items[slot_i];
+                                    if p.flags & (WRITABLE | ACCESSOR | PENDING_STACK) == WRITABLE {
+                                        p.set_slot(v_slot);
+                                        if slot_i <= u16::MAX as usize {
+                                            self.slot_ic[ic_idx] = slot_i as u16;
+                                        }
+                                        self.stack[n - 2] = v_slot;
+                                        self.stack.pop();
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         let v = self.pop();
                         let o = self.pop();
                         tri!(self.check_assignment_at(&o, a, &v));
@@ -4370,6 +4694,58 @@ impl Vm {
                         self.push(v);
                     }
                     Op::GetElem => {
+                        let n = self.stack.len();
+                        let (o_slot, k_slot) = (self.stack[n - 2], self.stack[n - 1]);
+                        if let Some(id) = o_slot.obj() {
+                            if k_slot.is_num() {
+                                let f = k_slot.f();
+                                let idx = f as usize;
+                                if idx as f64 == f {
+                                    let obj = &self.heap[id as usize];
+                                    if obj.flags & (SPARSE | ACCESSORS) == 0
+                                        && let Kind::Array(items) = &obj.kind
+                                        && let Some(&v) = items.get(idx)
+                                        && !matches!(v, Value::Uninit)
+                                    {
+                                        self.stack[n - 2] = Slot::pack(v);
+                                        self.stack.pop();
+                                        continue;
+                                    }
+                                }
+                            } else if k_slot.is_str() {
+                                let atom = self.atoms.bufs[k_slot.payload() as usize].atom;
+                                if atom != crate::strings::NO_ATOM && atom != self.names.stack {
+                                    let obj = &self.heap[id as usize];
+                                    if matches!(obj.kind, Kind::Ordinary) {
+                                        let ic_idx = slot_ic_idx(proto_id, pc);
+                                        let hint = self.slot_ic[ic_idx] as usize;
+                                        let items = &*obj.props.items;
+                                        if let Some(p) = items.get(hint)
+                                            && p.key == atom
+                                            && p.flags & (ACCESSOR | PENDING_STACK) == 0
+                                            && p.slot() != Slot::UNINIT
+                                        {
+                                            self.stack[n - 2] = p.slot();
+                                            self.stack.pop();
+                                            continue;
+                                        }
+                                        if let Some(slot_i) = obj.props.find(atom) {
+                                            let p = &items[slot_i];
+                                            if p.flags & (ACCESSOR | PENDING_STACK) == 0
+                                                && p.slot() != Slot::UNINIT
+                                            {
+                                                if slot_i <= u16::MAX as usize {
+                                                    self.slot_ic[ic_idx] = slot_i as u16;
+                                                }
+                                                self.stack[n - 2] = p.slot();
+                                                self.stack.pop();
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let k = self.pop();
                         let o = self.pop();
                         if let Some(v) = self.get_elem_fast(o, k) {
@@ -4421,14 +4797,69 @@ impl Vm {
                     }
                     Op::GetMethod(a) => {
                         let o_slot = self.stack.last().copied().unwrap_or_default();
+                        let mut proto_kind = IC_NONE;
                         if let Some(id) = o_slot.obj() {
                             let obj = &self.heap[id as usize];
-                            if matches!(obj.kind, Kind::Ordinary)
-                                && let Some(p) = obj.props.prop(a)
-                                && p.flags & (ACCESSOR | PENDING_STACK) == 0
-                                && p.slot() != Slot::UNINIT
+                            match &obj.kind {
+                                Kind::Ordinary => {
+                                    let ic_idx = slot_ic_idx(proto_id, pc);
+                                    let hint = self.slot_ic[ic_idx] as usize;
+                                    let items = &*obj.props.items;
+                                    if let Some(p) = items.get(hint)
+                                        && p.key == a
+                                        && p.flags & (ACCESSOR | PENDING_STACK) == 0
+                                        && p.slot() != Slot::UNINIT
+                                    {
+                                        *self.stack.last_mut().expect("stack") = p.slot();
+                                        self.stack.push(o_slot);
+                                        continue;
+                                    }
+                                    if let Some(slot_i) = obj.props.find(a) {
+                                        let p = &items[slot_i];
+                                        if p.flags & (ACCESSOR | PENDING_STACK) == 0
+                                            && p.slot() != Slot::UNINIT
+                                        {
+                                            if slot_i <= u16::MAX as usize {
+                                                self.slot_ic[ic_idx] = slot_i as u16;
+                                            }
+                                            *self.stack.last_mut().expect("stack") = p.slot();
+                                            self.stack.push(o_slot);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Kind::Array(_)
+                                    if obj.props.items.is_empty()
+                                        && obj.proto == Some(self.realm.array_proto) =>
+                                {
+                                    proto_kind = IC_PROTO_ARRAY;
+                                }
+                                Kind::Map(_)
+                                    if obj.props.items.is_empty()
+                                        && obj.proto == Some(self.realm.map_proto) =>
+                                {
+                                    proto_kind = IC_PROTO_MAP;
+                                }
+                                Kind::Set(_)
+                                    if obj.props.items.is_empty()
+                                        && obj.proto == Some(self.realm.set_proto) =>
+                                {
+                                    proto_kind = IC_PROTO_SET;
+                                }
+                                _ => {}
+                            }
+                        } else if o_slot.is_str() {
+                            proto_kind = IC_PROTO_STR;
+                        } else if o_slot.is_num() {
+                            proto_kind = IC_PROTO_NUM;
+                        }
+                        if proto_kind != IC_NONE {
+                            let pic = self.proto_ic[proto_ic_idx(proto_kind, a)];
+                            if pic.kind == proto_kind
+                                && pic.key == a
+                                && pic.epoch == self.heap.base_epoch
                             {
-                                *self.stack.last_mut().expect("stack") = p.slot();
+                                *self.stack.last_mut().expect("stack") = pic.val;
                                 self.stack.push(o_slot);
                                 continue;
                             }
@@ -4436,6 +4867,9 @@ impl Vm {
                         let o = self.pop();
                         match tri!(self.op_read(&o, a)) {
                             Read::Value(f) => {
+                                if proto_kind != IC_NONE {
+                                    self.cache_proto_ic(proto_kind, a, f);
+                                }
                                 self.push(f);
                                 self.push(o);
                             }
@@ -4569,9 +5003,17 @@ impl Vm {
                     Op::CtorReturn(derived) => tri!(self.ctor_return(derived)),
                     Op::DefineClassField(a, computed) => tri!(self.define_class_field(a, computed)),
                     Op::DefineField(a) => {
-                        let v = self.pop();
-                        if let Value::Obj(id) = self.top() {
-                            self.define(id, a, v);
+                        let v_slot = self.stack.pop().unwrap_or_default();
+                        if let Some(id) = self.stack.last().copied().unwrap_or_default().obj() {
+                            if matches!(self.heap[id as usize].kind, Kind::Ordinary) {
+                                if let Some(cid) = v_slot.obj() {
+                                    self.heap.mark_contained_id(cid);
+                                }
+                                self.heap[id as usize].props.define_field_slot(a, v_slot);
+                                self.guard(id, a);
+                            } else {
+                                self.define(id, a, v_slot.get());
+                            }
                         }
                     }
                     Op::DefineElem => {
@@ -4590,11 +5032,22 @@ impl Vm {
                         self.push(Value::Obj(id));
                     }
                     Op::NewArray(n) => {
-                        let items = self
-                            .stack
-                            .drain(self.stack.len() - n as usize..)
-                            .map(Slot::get)
-                            .collect();
+                        let count = n as usize;
+                        let start = self.stack.len() - count;
+                        let mut items = if count <= 32
+                            && let Some(mut buf) = self.elem_pool.pop()
+                        {
+                            if buf.capacity() < count {
+                                buf.reserve(count - buf.len());
+                            }
+                            buf
+                        } else {
+                            Vec::with_capacity(count)
+                        };
+                        for slot in &self.stack[start..] {
+                            items.push(slot.get());
+                        }
+                        self.stack.truncate(start);
                         let a = self.new_array(items);
                         self.push(a);
                     }
@@ -4784,7 +5237,7 @@ impl Vm {
                     Op::ToNumber | Op::ToNumeric => {
                         let a = self.pop();
                         if self.operand_calls(&a) {
-                            let which = match (op, code.get(pc..pc + 3)) {
+                            let which = match (op, self.protos[proto_id].code.get(pc..pc + 3)) {
                                 (Op::ToNumeric, Some(next)) if next.contains(&Op::Dec) => 1,
                                 (Op::ToNumeric, _) => 0,
                                 _ => 2,
@@ -4792,7 +5245,7 @@ impl Vm {
                             conv_op!(code::TO_NUMBER, a, Value::Undef, Value::Undef, which, 0);
                         }
                         if self.is_opaque_operand(&a) {
-                            let msg = match (op, code.get(pc..pc + 3)) {
+                            let msg = match (op, self.protos[proto_id].code.get(pc..pc + 3)) {
                                 (Op::ToNumeric, Some(next)) if next.contains(&Op::Dec) => {
                                     "'--' requires a data value."
                                 }
@@ -4970,10 +5423,10 @@ impl Vm {
                         pc = t as usize;
                     }
                     Op::JumpIfFalse(t) => {
-                        let v = self.pop();
-                        let jump = match v {
-                            Value::Bool(b) => !b,
-                            v => !self.truthy(&v),
+                        let s = self.stack.pop().unwrap_or_default();
+                        let jump = match slot_truthy_fast(s) {
+                            Some(b) => !b,
+                            None => !self.truthy(&s.get()),
                         };
                         if jump {
                             pc = t as usize;
@@ -5019,8 +5472,12 @@ impl Vm {
                         }
                     }
                     Op::JumpIfTrue(t) => {
-                        let v = self.pop();
-                        if self.truthy(&v) {
+                        let s = self.stack.pop().unwrap_or_default();
+                        let take = match slot_truthy_fast(s) {
+                            Some(b) => b,
+                            None => self.truthy(&s.get()),
+                        };
+                        if take {
                             if (t as usize) < pc {
                                 tri!(self.tick());
                                 if self.suspend_wanted && resumable && !self.gc_point() {
@@ -5148,8 +5605,8 @@ impl Vm {
                             )
                             && self.frames[fi - 1].pc == crate::native::RETURNED
                             && self.frames[fi].argc == 2
-                            && func.nparams >= 2
-                            && !func.needs_extra
+                            && self.protos[proto_id].nparams >= 2
+                            && !self.protos[proto_id].needs_extra
                             && let Some((a, b)) = crate::builtins::array::sort_next_pair(
                                 self,
                                 self.frames[fi - 1].base,
@@ -5160,8 +5617,9 @@ impl Vm {
                             self.budget -= 2;
                             self.stack[base] = a;
                             self.stack[base + 1] = b;
-                            let end = base + func.nlocals as usize;
-                            if func.nlocals > 2 {
+                            let nlocals = self.protos[proto_id].nlocals as usize;
+                            let end = base + nlocals;
+                            if nlocals > 2 {
                                 self.stack[base + 2..end].fill(Slot::UNDEF);
                             }
                             self.stack.truncate(end);
@@ -5240,7 +5698,7 @@ impl Vm {
                         continue 'outer;
                     }
                     Op::GeneratorStart => {
-                        let is_async = func.is_async;
+                        let is_async = self.protos[proto_id].is_async;
                         let (pk, callee) = (self.names.prototype, self.stack[base - 2].get());
                         let proto = match callee {
                             Value::Obj(c) => self.get_obj(c, pk).as_obj(),
@@ -5476,11 +5934,12 @@ impl Vm {
                                 match step {
                                     Some((v, done)) => {
                                         self.push(v);
-                                        pc = match code.get(pc) {
+                                        let ops = &self.protos[proto_id].code;
+                                        pc = match ops.get(pc) {
                                             Some(Op::DelegateResult(exit, _)) if done => {
                                                 *exit as usize
                                             }
-                                            _ => delegate_continue(code, pc + 1),
+                                            _ => delegate_continue(ops, pc + 1),
                                         };
                                     }
                                     None => {
@@ -5519,7 +5978,7 @@ impl Vm {
                         pc = if done {
                             exit as usize
                         } else {
-                            delegate_continue(code, pc)
+                            delegate_continue(&self.protos[proto_id].code, pc)
                         };
                     }
                     Op::GetAsyncIter(slot, ctx) => {
@@ -5841,20 +6300,40 @@ impl Vm {
     #[cfg_attr(debug_assertions, inline(never))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn get_elem_fast(&self, o: Value, k: Value) -> Option<Value> {
-        let (Value::Obj(id), Value::Num(n)) = (o, k) else {
+        let Value::Obj(id) = o else {
             return None;
         };
-        if n as usize as f64 != n {
-            return None;
-        }
-        match &self.heap[id as usize].kind {
-            Kind::Array(items) => items
-                .get(n as usize)
-                .copied()
-                .filter(|v| !matches!(v, Value::Uninit)),
-            // A typed array's element, read in place; a BigInt array's go the general way.
-            Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
-                Some(b.num(self, n as usize).map_or(Value::Undef, Value::Num))
+        match k {
+            Value::Num(n) => {
+                if n as usize as f64 != n {
+                    return None;
+                }
+                match &self.heap[id as usize].kind {
+                    Kind::Array(items) => items
+                        .get(n as usize)
+                        .copied()
+                        .filter(|v| !matches!(v, Value::Uninit)),
+                    // A typed array's element, read in place; a BigInt array's go the general way.
+                    Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
+                        Some(b.num(self, n as usize).map_or(Value::Undef, Value::Num))
+                    }
+                    _ => None,
+                }
+            }
+            Value::Str(s) => {
+                let atom = self.atoms.bufs[s as usize].atom;
+                if atom == crate::strings::NO_ATOM || atom == self.names.stack {
+                    return None;
+                }
+                let obj = &self.heap[id as usize];
+                if matches!(obj.kind, Kind::Ordinary)
+                    && let Some(p) = obj.props.prop(atom)
+                    && p.flags & (ACCESSOR | PENDING_STACK) == 0
+                    && p.slot() != Slot::UNINIT
+                {
+                    return Some(p.value());
+                }
+                None
             }
             _ => None,
         }

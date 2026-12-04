@@ -207,13 +207,12 @@ pub(crate) fn eval_compiled_in_session(vm: &mut Vm, module: &CompiledModule) {
 }
 
 fn make_module_entry(vm: &mut Vm, entry_idx: usize) -> Value {
-    let proto = vm.protos[entry_idx].clone();
     let fp = vm.realm.function_proto;
     Value::Obj(vm.alloc(crate::object::Obj::new(
         Some(fp),
         Kind::Closure(Box::new(crate::object::Closure {
-            proto,
-            upvals: Arc::from(Vec::new()),
+            proto_id: entry_idx as u32,
+            upvals: crate::object::Upvals::EMPTY,
             this: Value::Undef,
             home: Value::Undef,
             fields: Value::Undef,
@@ -899,7 +898,7 @@ fn format_readonly_inner(
                     out.push(']');
                 }
                 Kind::Closure(c) => {
-                    let n = crate::strings::host_text(vm.atoms.text(c.proto.name));
+                    let n = crate::strings::host_text(vm.atoms.text(vm.proto_ref(c.proto_id).name));
                     if n.is_empty() {
                         out.push_str("[Function (anonymous)]");
                     } else {

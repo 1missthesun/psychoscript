@@ -1,6 +1,6 @@
 //! Parses with oxc, resolves bindings with oxc_semantic, rejects syntax outside the subset, and emits bytecode.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
@@ -64,6 +64,159 @@ fn skip_static(source: &str, start: u32) -> u32 {
 
 /// The most a thread's parse arena keeps between compiles: a larger one, grown by a large program, is let go.
 const ARENA_KEEP_BYTES: usize = 256 * 1024;
+const PREFIX_MIN_BYTES: usize = 16 * 1024;
+const PREFIX_CACHE_MAX: usize = 4;
+
+#[derive(Clone)]
+struct PrefixBinding {
+    name: String,
+    slot: u32,
+    is_const: bool,
+}
+
+struct CachedPrefix {
+    prefix: Arc<str>,
+    tail_hint: [u8; 16],
+    nesting: usize,
+    stub: String,
+    stub_stmts: usize,
+    bindings: Vec<PrefixBinding>,
+    unbound_names: FxHashSet<String>,
+    atoms: Strings,
+    protos: Vec<Arc<FuncProto>>,
+    top_code: Vec<Op>,
+    top_pos: Vec<u32>,
+    top_nlocals: u32,
+    top_callees: Vec<(u32, Box<str>)>,
+    top_sites: Vec<(u32, [u32; 2])>,
+    consts: Vec<Value>,
+    str_consts: FxHashMap<String, u32>,
+    num_consts: FxHashMap<u64, u32>,
+    big_consts: FxHashMap<String, u32>,
+    bigints: Vec<(u32, num_bigint::BigInt)>,
+    globals: Vec<Atom>,
+    global_of: FxHashMap<Atom, u32>,
+    templates: Vec<TemplateSite>,
+    names_constructor: bool,
+}
+
+fn prefix_cache() -> &'static Mutex<Vec<Arc<CachedPrefix>>> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<CachedPrefix>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn fresh_atoms_counts() -> (usize, usize) {
+    static COUNTS: OnceLock<(usize, usize)> = OnceLock::new();
+    *COUNTS.get_or_init(|| Strings::fresh().counts())
+}
+
+fn match_cached_prefix(source: &str) -> Option<Arc<CachedPrefix>> {
+    if source.len() < PREFIX_MIN_BYTES + 16 {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let cache = prefix_cache().lock().ok()?;
+    let mut best: Option<Arc<CachedPrefix>> = None;
+    for entry in cache.iter() {
+        let plen = entry.prefix.len();
+        if bytes.len() <= plen {
+            continue;
+        }
+        if best.as_ref().is_some_and(|b| b.prefix.len() >= plen) {
+            continue;
+        }
+        if bytes[plen - 16..plen] == entry.tail_hint
+            && bytes[..plen] == *entry.prefix.as_bytes()
+        {
+            best = Some(Arc::clone(entry));
+        }
+    }
+    best
+}
+
+fn store_cached_prefix(entry: Arc<CachedPrefix>) {
+    let Ok(mut cache) = prefix_cache().lock() else {
+        return;
+    };
+    if let Some(pos) = cache.iter().position(|e| *e.prefix == *entry.prefix) {
+        let existing = cache.remove(pos);
+        cache.push(existing);
+        return;
+    }
+    if cache.len() >= PREFIX_CACHE_MAX {
+        cache.remove(0);
+    }
+    cache.push(entry);
+}
+
+/// If `source` begins with a cached compiled prefix, returns `(prefix_len, prefix_nesting_bound)`
+/// so `run::compile_with_budget` can bound nesting without rescanning the prefix bytes.
+pub(crate) fn cached_prefix_nesting(source: &str) -> Option<(usize, usize)> {
+    let entry = match_cached_prefix(source)?;
+    Some((entry.prefix.len(), entry.nesting))
+}
+
+fn tail_starts_cleanly(tail: &str) -> bool {
+    let trimmed = tail.trim_start();
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$' || first == b'{') {
+        return false;
+    }
+    for kw in ["else", "catch", "finally", "in", "instanceof"] {
+        if let Some(rest) = trimmed.strip_prefix(kw)
+            && !rest
+                .as_bytes()
+                .first()
+                .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_prefix_split(source: &str, program: &oxc_ast::ast::Program) -> Option<(usize, usize)> {
+    if program.body.len() < 2 || !program.directives.is_empty() {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut seen: FxHashSet<&str> = FxHashSet::default();
+    let mut best: Option<(usize, usize)> = None;
+    for (i, st) in program.body[..program.body.len() - 1].iter().enumerate() {
+        let Statement::VariableDeclaration(decl) = st else {
+            break;
+        };
+        let mut ok = true;
+        for d in &decl.declarations {
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                ok = false;
+                break;
+            };
+            if !seen.insert(id.name.as_str()) {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            break;
+        }
+        let end = decl.span.end as usize;
+        if end >= PREFIX_MIN_BYTES && bytes.get(end - 1) == Some(&b';') {
+            best = Some((i + 1, end));
+        }
+    }
+    best
+}
+
+fn shift_offset(o: u32, stub_len: u32, prefix_len: u32) -> u32 {
+    if o >= stub_len {
+        o - stub_len + prefix_len
+    } else {
+        prefix_len
+    }
+}
 
 fn compile_as(source: &str, atoms: &mut Strings, internal: bool, sync_module: bool) -> R<Program> {
     thread_local! {
@@ -92,6 +245,16 @@ fn compile_in(
     internal: bool,
     sync_module: bool,
 ) -> R<Program> {
+    let can_use_prefix_cache = !internal
+        && !sync_module
+        && source.len() >= PREFIX_MIN_BYTES + 16
+        && atoms.counts() == fresh_atoms_counts();
+    if can_use_prefix_cache
+        && let Some(entry) = match_cached_prefix(source)
+        && let Some(prog) = compile_tail(allocator, &entry, &source[entry.prefix.len()..], atoms)
+    {
+        return Ok(prog);
+    }
     if source.trim().is_empty() {
         return Err(CompileError {
             kind: DiagnosticKind::ParseError,
@@ -138,22 +301,22 @@ fn compile_in(
             offset: None,
         });
     }
-    // A BigInt literal past the size cap fails to parse, at its start, as the reference's parser refuses it.
-    struct BigLiterals(Option<u32>);
-    impl<'a> Visit<'a> for BigLiterals {
-        fn visit_big_int_literal(&mut self, it: &BigIntLiteral<'a>) {
-            if self.0.is_none_or(|at| it.span.start < at)
-                && !crate::builtins::bigint::fits(
-                    &num_bigint::BigInt::parse_bytes(it.value.as_bytes(), 10).unwrap_or_default(),
-                )
-            {
-                self.0 = Some(it.span.start);
-            }
+    // Cold miss on a large program with a reusable leading declaration prefix: compile and cache the prefix once,
+    // then compile the tail through the exact same deterministic path used on cache hits.
+    if can_use_prefix_cache
+        && await_alias.is_none()
+        && let Some((_k, split)) = find_prefix_split(source, &parsed.program)
+        && tail_starts_cleanly(&source[split..])
+        && let Some(entry) = compile_prefix(&source[..split])
+    {
+        store_cached_prefix(Arc::clone(&entry));
+        if let Some(prog) = compile_tail(allocator, &entry, &source[split..], atoms) {
+            return Ok(prog);
         }
     }
-    let mut big = BigLiterals(None);
-    big.visit_program(&parsed.program);
-    if let Some(at) = big.0 {
+    let mut pre = PreCheck::default();
+    pre.visit_program(&parsed.program);
+    if let Some(at) = pre.big_literal {
         return Err(CompileError {
             kind: DiagnosticKind::ParseError,
             message: format!("RangeError: {}", crate::builtins::bigint::TOO_BIG),
@@ -175,30 +338,14 @@ fn compile_in(
             offset: Some(export.span().start),
         });
     }
-    // Acorn does not read decorators: the first `@` is an unexpected character.
-    struct Decorators(Option<u32>);
-    impl<'a> Visit<'a> for Decorators {
-        fn visit_decorator(&mut self, it: &Decorator<'a>) {
-            if self.0.is_none_or(|at| it.span.start < at) {
-                self.0 = Some(it.span.start);
-            }
-        }
-    }
-    let mut decorators = Decorators(None);
-    decorators.visit_program(program);
-    if let Some(at) = decorators.0 {
+    if let Some(at) = pre.decorator {
         return Err(CompileError {
             kind: DiagnosticKind::ParseError,
             message: parse_message("Unexpected character '@'"),
             offset: Some(at),
         });
     }
-    let mut depth = DepthCheck {
-        depth: 0,
-        deepest: None,
-    };
-    depth.visit_program(program);
-    if let Some(offset) = depth.deepest {
+    if let Some(offset) = pre.deepest {
         return Err(CompileError {
             kind: DiagnosticKind::ParseError,
             message: format!("SyntaxError: Program is nested more than {MAX_NESTING} levels deep."),
@@ -218,8 +365,8 @@ fn compile_in(
     c.internal = internal;
     c.sync_module = sync_module;
     c.source = program.source_text;
-    c.find_unbound(program);
-    c.find_field_values(program);
+    c.apply_withs(&pre.withs);
+    c.field_values = pre.fields;
     c.compute_captured();
     c.compile_program(program)?;
     Ok(Program {
@@ -230,6 +377,419 @@ fn compile_in(
         templates: c.templates,
         names_constructor: c.names_constructor,
     })
+}
+
+fn compile_prefix(prefix_src: &str) -> Option<Arc<CachedPrefix>> {
+    if prefix_src.len() < PREFIX_MIN_BYTES {
+        return None;
+    }
+    let allocator = Allocator::default();
+    let mut parsed = parse(&allocator, prefix_src, SourceType::mjs());
+    if parsed.fatal_error
+        || parsed
+            .diagnostics
+            .errors()
+            .any(|d| !accepted_by_reference(d))
+    {
+        return None;
+    }
+    let mut pre = PreCheck::default();
+    pre.visit_program(&parsed.program);
+    if pre.big_literal.is_some()
+        || pre.decorator.is_some()
+        || pre.deepest.is_some()
+        || !pre.withs.is_empty()
+        || !parsed.program.directives.is_empty()
+    {
+        return None;
+    }
+    parsed.program.source_type = SourceType::script();
+    let program = &parsed.program;
+    if program.body.iter().any(|s| s.is_module_declaration()) {
+        return None;
+    }
+    let semantic = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .with_build_nodes(true)
+        .build(program);
+    if semantic.diagnostics.errors().next().is_some() {
+        return None;
+    }
+    let scoping = semantic.semantic.scoping();
+    let root_scope = program.scope_id.get()?;
+    let mut stub = String::new();
+    let mut stub_stmts = 0usize;
+    let mut decl_meta: Vec<(String, SymbolId, bool)> = Vec::new();
+    for st in &program.body {
+        let Statement::VariableDeclaration(decl) = st else {
+            return None;
+        };
+        let is_const = decl.kind.is_const();
+        let kw = match decl.kind {
+            VariableDeclarationKind::Const => "const ",
+            VariableDeclarationKind::Let => "let ",
+            VariableDeclarationKind::Var => "var ",
+            _ => return None,
+        };
+        stub.push_str(kw);
+        for (idx, d) in decl.declarations.iter().enumerate() {
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                return None;
+            };
+            let sym = id.symbol_id.get()?;
+            if idx > 0 {
+                stub.push(',');
+            }
+            stub.push_str(id.name.as_str());
+            if is_const {
+                stub.push_str("=0");
+            }
+            decl_meta.push((id.name.as_str().to_owned(), sym, is_const));
+        }
+        stub.push(';');
+        stub_stmts += 1;
+    }
+    stub.push('\n');
+
+    let mut atoms = Strings::fresh();
+    let mut c = Compiler::new(scoping, semantic.semantic.nodes(), &mut atoms);
+    c.source = program.source_text;
+    c.field_values = pre.fields;
+    c.compute_captured();
+    // Force every top-level prefix binding into a Cell so closures in any tail can capture it seamlessly.
+    for &(_, sym, _) in &decl_meta {
+        c.captured.insert(sym);
+    }
+    c.fns.push(FnState::new(false));
+    c.f().is_async = true;
+    let _ = c.atom("");
+    let syms = c.declare_scope(root_scope);
+    c.init_scope(&syms);
+    for st in &program.body {
+        if c.stmt(st).is_err() {
+            return None;
+        }
+    }
+    let f = c.fns.pop()?;
+    let mut bindings = Vec::with_capacity(decl_meta.len());
+    for (name, sym, is_const) in decl_meta {
+        let info = c.syms.get(&sym)?;
+        let Store::Cell(slot) = info.store else {
+            return None;
+        };
+        bindings.push(PrefixBinding {
+            name,
+            slot,
+            is_const,
+        });
+    }
+    let mut top_code = f.code;
+    for op in &mut top_code {
+        if let Op::Closure(i) = op {
+            *i += 1;
+        }
+    }
+    let mut protos = c.protos;
+    for p in &mut protos {
+        for op in &mut p.code {
+            if let Op::Closure(i) = op {
+                *i += 1;
+            }
+        }
+    }
+    let unbound_names: FxHashSet<String> = scoping
+        .root_unresolved_references()
+        .keys()
+        .map(|k| k.as_str().to_owned())
+        .collect();
+    let mut tail_hint = [0u8; 16];
+    let pbytes = prefix_src.as_bytes();
+    tail_hint.copy_from_slice(&pbytes[pbytes.len() - 16..]);
+    let consts = c.consts;
+    let str_consts = c.str_consts;
+    let num_consts = c.num_consts;
+    let big_consts = c.big_consts;
+    let bigints = c.bigints;
+    let globals = c.globals;
+    let global_of = c.global_of;
+    let templates = c.templates;
+    let names_constructor = c.names_constructor;
+
+    Some(Arc::new(CachedPrefix {
+        prefix: Arc::from(prefix_src),
+        tail_hint,
+        nesting: crate::nesting::bound(prefix_src),
+        stub,
+        stub_stmts,
+        bindings,
+        unbound_names,
+        atoms,
+        protos: protos.into_iter().map(Arc::new).collect(),
+        top_code,
+        top_pos: f.pos,
+        top_nlocals: f.nlocals,
+        top_callees: f.callees,
+        top_sites: f.sites,
+        consts,
+        str_consts,
+        num_consts,
+        big_consts,
+        bigints,
+        globals,
+        global_of,
+        templates,
+        names_constructor,
+    }))
+}
+
+fn compile_tail(
+    allocator: &Allocator,
+    prefix: &CachedPrefix,
+    tail: &str,
+    atoms: &mut Strings,
+) -> Option<Program> {
+    if !tail_starts_cleanly(tail) {
+        return None;
+    }
+    let stub_len = prefix.stub.len();
+    let mut combined = String::with_capacity(stub_len + tail.len());
+    combined.push_str(&prefix.stub);
+    combined.push_str(tail);
+
+    let mut parsed = parse(allocator, &combined, SourceType::mjs());
+    if parsed.fatal_error
+        || parsed
+            .diagnostics
+            .errors()
+            .any(|d| !accepted_by_reference(d))
+    {
+        return None;
+    }
+    let mut pre = PreCheck::default();
+    pre.visit_program(&parsed.program);
+    if pre.big_literal.is_some()
+        || pre.decorator.is_some()
+        || pre.deepest.is_some()
+        || !pre.withs.is_empty()
+    {
+        return None;
+    }
+    parsed.program.source_type = SourceType::script();
+    let program = &parsed.program;
+    if program.body.len() <= prefix.stub_stmts
+        || (program.body[prefix.stub_stmts].span().start as usize) < stub_len
+        || program.body.iter().any(|s| s.is_module_declaration())
+    {
+        return None;
+    }
+    // Reject unless `prefix` is the exact canonical maximal split `find_prefix_split` would pick
+    // on a cold cache, guaranteeing identical bytecode & snapshot hashes regardless of cache history.
+    if program.body.len() > prefix.stub_stmts + 1 {
+        let mut seen: FxHashSet<&str> = prefix.bindings.iter().map(|b| b.name.as_str()).collect();
+        let combined_bytes = combined.as_bytes();
+        for st in &program.body[prefix.stub_stmts..program.body.len() - 1] {
+            let Statement::VariableDeclaration(decl) = st else {
+                break;
+            };
+            let mut ok = true;
+            for d in &decl.declarations {
+                let BindingPattern::BindingIdentifier(id) = &d.id else {
+                    ok = false;
+                    break;
+                };
+                if !seen.insert(id.name.as_str()) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            let end = decl.span.end as usize;
+            if combined_bytes.get(end.saturating_sub(1)) == Some(&b';') {
+                return None;
+            }
+        }
+    }
+    let semantic = SemanticBuilder::new()
+        .with_check_syntax_error(true)
+        .with_build_nodes(true)
+        .build(program);
+    if semantic.diagnostics.errors().next().is_some() {
+        return None;
+    }
+    let scoping = semantic.semantic.scoping();
+    let root_scope = program.scope_id.get()?;
+    let mut prefix_syms: FxHashSet<SymbolId> = FxHashSet::default();
+    let mut prebound: Vec<(SymbolId, &PrefixBinding)> = Vec::with_capacity(prefix.bindings.len());
+    for pb in &prefix.bindings {
+        let sym = scoping.get_binding(root_scope, pb.name.as_str().into())?;
+        if !scoping.symbol_redeclarations(sym).is_empty() {
+            return None;
+        }
+        prefix_syms.insert(sym);
+        prebound.push((sym, pb));
+    }
+    // Reject if tail declares any top-level binding that shadows an unbound global read in prefix.
+    for (name, &sym) in scoping.get_bindings(root_scope) {
+        if !prefix_syms.contains(&sym) && prefix.unbound_names.contains(name.as_str()) {
+            return None;
+        }
+    }
+
+    let mut scratch_atoms = prefix.atoms.clone();
+    let mut c = Compiler::new(scoping, semantic.semantic.nodes(), &mut scratch_atoms);
+    c.source = program.source_text;
+    c.consts = prefix.consts.clone();
+    c.str_consts = prefix.str_consts.clone();
+    c.num_consts = prefix.num_consts.clone();
+    c.big_consts = prefix.big_consts.clone();
+    c.bigints = prefix.bigints.clone();
+    c.globals = prefix.globals.clone();
+    c.global_of = prefix.global_of.clone();
+    c.templates = prefix.templates.clone();
+    c.names_constructor = prefix.names_constructor;
+    c.field_values = pre.fields;
+    c.compute_captured();
+
+    let mut top = FnState::new(false);
+    top.is_async = true;
+    top.code = prefix.top_code.clone();
+    top.pos = prefix.top_pos.clone();
+    top.nlocals = prefix.top_nlocals;
+    top.callees = prefix.top_callees.clone();
+    top.sites = prefix.top_sites.clone();
+    top.barrier = top.code.len();
+    let prefix_code_len = top.code.len();
+    let prefix_sites_len = top.sites.len();
+    c.fns.push(top);
+
+    let name = c.atom("");
+    for (sym, pb) in prebound {
+        let atom = c.atom(&pb.name);
+        c.syms.insert(
+            sym,
+            SymInfo {
+                depth: 0,
+                store: Store::Cell(pb.slot),
+                tdz: false,
+                is_const: pb.is_const,
+                decl_end: 0,
+                switch_scoped: false,
+                name: atom,
+            },
+        );
+    }
+    // Declare and initialize any new top-level bindings introduced by tail.
+    let mut tail_syms: Vec<SymbolId> = scoping
+        .get_bindings(root_scope)
+        .values()
+        .copied()
+        .filter(|s| !prefix_syms.contains(s) && c.is_bound(*s))
+        .collect();
+    tail_syms.sort();
+    for &s in &tail_syms {
+        c.declare_symbol(s, None, false);
+    }
+    c.init_scope(&tail_syms);
+
+    let tail_body = &program.body[prefix.stub_stmts..];
+    if c.hoist_functions(tail_body).is_err() {
+        return None;
+    }
+    let n = tail_body.len();
+    for (i, st) in tail_body.iter().enumerate() {
+        if i + 1 == n
+            && let Statement::ExpressionStatement(e) = st
+        {
+            c.pos = e.span.start;
+            if c.expr(&e.expression).is_err() {
+                return None;
+            }
+            c.emit(Op::Return);
+            break;
+        }
+        if c.stmt(st).is_err() {
+            return None;
+        }
+    }
+    c.emit(Op::Undef);
+    c.emit(Op::Return);
+
+    let mut f = c.fns.pop()?;
+    let stub_u32 = stub_len as u32;
+    let pref_u32 = prefix.prefix.len() as u32;
+    let closure_shift = 1 + prefix.protos.len() as u32;
+
+    for op in &mut f.code[prefix_code_len..] {
+        if let Op::Closure(i) = op {
+            *i += closure_shift;
+        }
+    }
+    for p in &mut f.pos[prefix_code_len..] {
+        *p = shift_offset(*p, stub_u32, pref_u32);
+    }
+    for (_, pair) in &mut f.sites[prefix_sites_len..] {
+        pair[0] = shift_offset(pair[0], stub_u32, pref_u32);
+        pair[1] = shift_offset(pair[1], stub_u32, pref_u32);
+    }
+
+    let mut tail_protos = c.protos;
+    for proto in &mut tail_protos {
+        for op in &mut proto.code {
+            if let Op::Closure(i) = op {
+                *i += closure_shift;
+            }
+        }
+        for p in &mut proto.pos {
+            *p = shift_offset(*p, stub_u32, pref_u32);
+        }
+        for (_, pair) in &mut proto.sites {
+            pair[0] = shift_offset(pair[0], stub_u32, pref_u32);
+            pair[1] = shift_offset(pair[1], stub_u32, pref_u32);
+        }
+        if let Some(t) = &mut proto.text {
+            t[0] = shift_offset(t[0], stub_u32, pref_u32);
+            t[1] = shift_offset(t[1], stub_u32, pref_u32);
+        }
+    }
+
+    let mut final_protos = Vec::with_capacity(1 + prefix.protos.len() + tail_protos.len());
+    final_protos.push(Arc::new(FuncProto {
+        name,
+        code: f.code,
+        pos: f.pos,
+        nparams: 0,
+        length: 0,
+        nlocals: f.nlocals,
+        captures: Vec::new(),
+        is_async: true,
+        is_generator: false,
+        is_arrow: false,
+        is_program: true,
+        is_module_entry: false,
+        class: 0,
+        home: false,
+        needs_extra: false,
+        implicit: false,
+        callees: f.callees,
+        sites: f.sites,
+        text: None,
+        source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
+    }));
+    final_protos.extend(prefix.protos.iter().cloned());
+    final_protos.extend(tail_protos.into_iter().map(Arc::new));
+
+    let prog = Program {
+        protos: final_protos,
+        consts: c.consts,
+        bigints: c.bigints,
+        globals: c.globals,
+        templates: c.templates,
+        names_constructor: c.names_constructor,
+    };
+    *atoms = scratch_atoms;
+    Some(prog)
 }
 
 fn parse<'a>(allocator: &'a Allocator, text: &'a str, source_type: SourceType) -> ParserReturn<'a> {
@@ -484,13 +1044,19 @@ impl<'a> Visit<'a> for TopLevelAwait {
     }
 }
 
-/// Measures nesting without recursing past the limit.
-struct DepthCheck {
+/// Single-pass AST pre-check fusing nesting depth, oversized BigInt literals, unsupported decorators,
+/// `with` bodies, and class field initializer spans (previously 5 separate AST walks).
+#[derive(Default)]
+struct PreCheck {
     depth: u32,
     deepest: Option<u32>,
+    big_literal: Option<u32>,
+    decorator: Option<u32>,
+    withs: Vec<oxc_span::Span>,
+    fields: Vec<oxc_span::Span>,
 }
 
-impl DepthCheck {
+impl PreCheck {
     fn enter(&mut self, offset: u32) -> bool {
         self.depth += 1;
         if self.depth > MAX_NESTING {
@@ -501,7 +1067,35 @@ impl DepthCheck {
     }
 }
 
-impl<'a> Visit<'a> for DepthCheck {
+impl<'a> Visit<'a> for PreCheck {
+    fn visit_big_int_literal(&mut self, it: &BigIntLiteral<'a>) {
+        if self.big_literal.is_none_or(|at| it.span.start < at)
+            && !crate::builtins::bigint::fits(
+                &num_bigint::BigInt::parse_bytes(it.value.as_bytes(), 10).unwrap_or_default(),
+            )
+        {
+            self.big_literal = Some(it.span.start);
+        }
+    }
+
+    fn visit_decorator(&mut self, it: &Decorator<'a>) {
+        if self.decorator.is_none_or(|at| it.span.start < at) {
+            self.decorator = Some(it.span.start);
+        }
+    }
+
+    fn visit_with_statement(&mut self, it: &WithStatement<'a>) {
+        self.withs.push(it.body.span());
+        walk::walk_with_statement(self, it);
+    }
+
+    fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        if let Some(v) = &it.value {
+            self.fields.push(v.span());
+        }
+        walk::walk_property_definition(self, it);
+    }
+
     fn visit_expression(&mut self, it: &Expression<'a>) {
         if self.enter(it.span().start) {
             walk::walk_expression(self, it);
@@ -1555,7 +2149,10 @@ impl<'a, 's> Compiler<'a, 's> {
             return *i;
         }
         let i = self.consts.len() as u32;
-        let id = self.atoms.alloc(s.to_owned());
+        let id = match self.atoms.lookup_shaded(s) {
+            Some(a) => self.atoms.atom_str(a),
+            None => self.atoms.alloc(s.to_owned()),
+        };
         self.consts.push(Value::Str(id));
         self.str_consts.insert(s.to_owned(), i);
         i
@@ -1915,21 +2512,12 @@ impl<'a, 's> Compiler<'a, 's> {
         !self.unbound.contains(&s)
     }
 
-    fn find_unbound(&mut self, program: &oxc_ast::ast::Program) {
-        struct Withs(Vec<oxc_span::Span>);
-        impl<'a> Visit<'a> for Withs {
-            fn visit_with_statement(&mut self, it: &WithStatement<'a>) {
-                self.0.push(it.body.span());
-            }
-        }
-        let mut withs = Withs(Vec::new());
-        withs.visit_program(program);
-        if withs.0.is_empty() {
+    fn apply_withs(&mut self, withs: &[oxc_span::Span]) {
+        if withs.is_empty() {
             return;
         }
         let inside = |span: oxc_span::Span| {
             withs
-                .0
                 .iter()
                 .any(|w| w.start <= span.start && span.end <= w.end)
         };
@@ -4520,22 +5108,6 @@ fn is_anonymous_fn(e: &Expression) -> bool {
 }
 
 impl<'a, 's> Compiler<'a, 's> {
-    /// Notes the class field initializers, whose references come from a function of their own.
-    fn find_field_values(&mut self, program: &oxc_ast::ast::Program) {
-        struct Fields(Vec<oxc_span::Span>);
-        impl<'a> Visit<'a> for Fields {
-            fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
-                if let Some(v) = &it.value {
-                    self.0.push(v.span());
-                }
-                walk::walk_property_definition(self, it);
-            }
-        }
-        let mut f = Fields(Vec::new());
-        f.visit_program(program);
-        self.field_values = f.0;
-    }
-
     /// Whether a reference at `at` is in a field initializer that its declaration at `decl` is not in.
     fn in_other_field(&self, at: u32, decl: u32) -> bool {
         self.field_values

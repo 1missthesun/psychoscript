@@ -988,6 +988,31 @@ fn call_host(
     {
         return crate::session::call_direct(vm, body.clone(), this, args, &target.label);
     }
+    if let Callee::Fn(f) = f
+        && matches!(f.body, Body::Sync(_))
+        && let Some(fast) = &f.plain_json
+        && args.len() <= 1
+        && vm.reads.table.is_empty()
+        && home_of(vm).is_none()
+    {
+        let raw = template_raw(vm, args);
+        let root = args.first().copied().unwrap_or(Value::Undef);
+        let call_id = vm.host.next_call();
+        vm.host.enter_sync(call_id, target.label.clone());
+        let call_site = vm.call_location();
+        let call = vm
+            .host
+            .call(call_id, vm.call_site_code(call_site))
+            .with_raw(raw);
+        let span = vm.host_span();
+        let mut encode = || try_plain_json(vm, root);
+        let res = fast(&mut encode, &call);
+        vm.end_host_span(span);
+        vm.host.leave_sync();
+        if let Some(res) = res {
+            return sync_result(vm, f, Returned::Now(res), target, call_id);
+        }
+    }
     let takes = matches!(f, Callee::Fn(f) if f.takes_functions);
     let raw = template_raw(vm, args);
     vm.lends.clear();
@@ -1901,6 +1926,212 @@ fn simple_object_len(vm: &Vm, id: Id) -> Option<usize> {
         Some(o.props.items.len())
     } else {
         None
+    }
+}
+
+/// Serializes a plain acyclic tree of ordinary objects, dense arrays, and JSON primitives straight
+/// from the VM heap to JSON text, returning `None` for any exotic value so the caller falls back
+/// to the full `to_host` path with identical semantics and error messages.
+fn try_plain_json(vm: &Vm, root: Value) -> Option<String> {
+    let max_depth = vm.value_depth().min(64);
+    let mut seen: Vec<Id> = Vec::with_capacity(16);
+    let init_cap = match root {
+        Value::Obj(_) => 256,
+        Value::Str(s) => vm.text(s).len().min(256) + 2,
+        _ => 24,
+    };
+    let mut out = String::with_capacity(init_cap);
+    if write_plain_val(vm, root, 0, max_depth, &mut seen, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn write_plain_str(s: &str, out: &mut String) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&str> = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0..=0x1f => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        if let Some(e) = esc {
+            out.push_str(e);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.push_str("\\u00");
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+#[inline]
+fn write_plain_i64(n: i64, out: &mut String) {
+    let mut buf = [0u8; 20];
+    let mut at = buf.len();
+    let mut m = n.unsigned_abs();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (m % 10) as u8;
+        m /= 10;
+        if m == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        out.push('-');
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[at..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn write_plain_num(n: f64, out: &mut String) {
+    if !n.is_finite() {
+        out.push_str("null");
+    } else if n.fract() == 0.0 && n.abs() < 9.0e15 {
+        write_plain_i64(n as i64, out);
+    } else if let Some(num) = serde_json::Number::from_f64(n) {
+        use std::fmt::Write;
+        let _ = write!(out, "{num}");
+    } else {
+        out.push_str("null");
+    }
+}
+
+fn write_plain_val(
+    vm: &Vm,
+    v: Value,
+    depth: usize,
+    max_depth: usize,
+    seen: &mut Vec<Id>,
+    out: &mut String,
+) -> bool {
+    if depth > max_depth {
+        return false;
+    }
+    match v {
+        Value::Undef | Value::Uninit | Value::Null => {
+            out.push_str("null");
+            true
+        }
+        Value::Bool(b) => {
+            out.push_str(if b { "true" } else { "false" });
+            true
+        }
+        Value::Num(n) => {
+            write_plain_num(n, out);
+            true
+        }
+        Value::Str(s) => {
+            let text = vm.text(s);
+            if crate::strings::has_mark(text) {
+                return false;
+            }
+            write_plain_str(text, out);
+            true
+        }
+        Value::Sym(_) | Value::Big(_) => false,
+        Value::Obj(id) => {
+            if seen.contains(&id) {
+                return false;
+            }
+            let o = &vm.heap[id as usize];
+            match &o.kind {
+                Kind::Ordinary => {
+                    if o.flags & ACCESSORS != 0 {
+                        return false;
+                    }
+                    seen.push(id);
+                    out.push('{');
+                    let mut first = true;
+                    for p in o.props.items.iter() {
+                        if p.flags & (ACCESSOR | PENDING_STACK) != 0 {
+                            seen.pop();
+                            return false;
+                        }
+                        if vm.atoms.index(p.key).is_some() {
+                            seen.pop();
+                            return false;
+                        }
+                        if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
+                            continue;
+                        }
+                        let ktext = vm.atoms.text(p.key);
+                        if ktext == "__proto__" {
+                            continue;
+                        }
+                        if crate::strings::has_mark(ktext) {
+                            seen.pop();
+                            return false;
+                        }
+                        let val = p.value();
+                        if matches!(val, Value::Undef | Value::Uninit) {
+                            if depth + 1 > max_depth {
+                                seen.pop();
+                                return false;
+                            }
+                            continue;
+                        }
+                        if !first {
+                            out.push(',');
+                        }
+                        first = false;
+                        write_plain_str(ktext, out);
+                        out.push(':');
+                        if !write_plain_val(vm, val, depth + 1, max_depth, seen, out) {
+                            seen.pop();
+                            return false;
+                        }
+                    }
+                    out.push('}');
+                    seen.pop();
+                    true
+                }
+                Kind::Array(items) => {
+                    if o.flags & SPARSE != 0 {
+                        return false;
+                    }
+                    seen.push(id);
+                    out.push('[');
+                    for (i, &item) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        if matches!(item, Value::Uninit) {
+                            out.push_str("null");
+                        } else if !write_plain_val(vm, item, depth + 1, max_depth, seen, out) {
+                            seen.pop();
+                            return false;
+                        }
+                    }
+                    out.push(']');
+                    seen.pop();
+                    true
+                }
+                _ => false,
+            }
+        }
     }
 }
 

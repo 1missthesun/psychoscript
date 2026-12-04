@@ -51,6 +51,9 @@ pub struct StrBuf {
     /// For a string in a `grow` buffer, its offset there. Otherwise, when not `NO_WTF`, the text is a carrier and
     /// `Strings::wtf[aux]` holds the code units.
     aux: u32,
+    /// When this string is the canonical string of an interned atom (`atom_str[atom] == id`), its atom;
+    /// otherwise `NO_ATOM`. Cleared when that atom is swept or when a builder string is mutated in place.
+    pub(crate) atom: Atom,
 }
 
 pub(crate) const NO_GROW: u32 = u32::MAX;
@@ -70,6 +73,7 @@ impl StrBuf {
             grow: NO_GROW,
             len: 0,
             aux: NO_WTF,
+            atom: NO_ATOM,
         }
     }
 
@@ -275,6 +279,7 @@ impl Strings {
             grow: g as u32,
             len: s.len() as u32,
             aux: start as u32,
+            atom: NO_ATOM,
         })
     }
 
@@ -350,6 +355,7 @@ impl Strings {
             grow: NO_GROW,
             len: BUILTIN,
             aux: NO_WTF,
+            atom: NO_ATOM,
         });
         (self.bufs.len() - 1) as StrId
     }
@@ -362,6 +368,7 @@ impl Strings {
             grow: NO_GROW,
             len: 0,
             aux: NO_WTF,
+            atom: NO_ATOM,
         })
     }
 
@@ -452,6 +459,7 @@ impl Strings {
             grow: g as u32,
             len,
             aux: start as u32,
+            atom: NO_ATOM,
         })
     }
 
@@ -518,6 +526,11 @@ impl Strings {
         let ascii = self.bufs[b as usize].ascii;
         if !(ascii && self.bufs[a as usize].ascii) && (self.is_wtf(a) || self.is_wtf(b)) {
             return self.push_wtf(a, b);
+        }
+        let ab = &self.bufs[a as usize];
+        // Mutating a builder string invalidates any cached atom (builders are never interned, guard defensively).
+        if ab.atom != NO_ATOM {
+            self.bufs[a as usize].atom = NO_ATOM;
         }
         let ab = &self.bufs[a as usize];
         // A builder made short leaves the short strings' buffer for text of its own, which it extends from now on.
@@ -612,6 +625,13 @@ impl Strings {
         self.map.get(s).copied()
     }
 
+    /// Like [`lookup`], shading the atom's string if an incremental GC cycle is active so callers
+    /// that retain its `StrId` uphold the write barrier.
+    pub fn lookup_shaded(&mut self, s: &str) -> Option<Atom> {
+        let a = self.map.get(s).copied()?;
+        Some(self.found(a))
+    }
+
     pub fn intern_static(&mut self, s: &'static str) -> Atom {
         if let Some(a) = self.map.get(s) {
             return self.found(*a);
@@ -620,7 +640,12 @@ impl Strings {
         self.insert_atom(Cow::Borrowed(s), id)
     }
 
+    #[inline]
     pub fn intern_id(&mut self, id: StrId) -> Atom {
+        let cached = self.bufs[id as usize].atom;
+        if cached != NO_ATOM {
+            return self.found(cached);
+        }
         if let Some(a) = self.map.get(self.get(id)) {
             return self.found(*a);
         }
@@ -722,6 +747,7 @@ impl Strings {
             self.atom_str.push(id);
             self.atom_index
                 .push(index_of_key(&text).unwrap_or(u32::MAX));
+            self.bufs[id as usize].atom = a;
             self.map.insert(Cow::Owned(text), a);
         }
         Ok(())
@@ -734,6 +760,7 @@ impl Strings {
         let a = self.atom_str.len() as Atom;
         self.atom_str.push(id);
         self.atom_index.push(index_of_key(&s).unwrap_or(u32::MAX));
+        self.bufs[id as usize].atom = a;
         self.map.insert(s, a);
         a
     }

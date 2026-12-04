@@ -560,8 +560,14 @@ impl Program {
                 if r.vm.gc_pending() && r.vm.fatal.is_none() {
                     r.vm.gc_point();
                 }
-                // And where a run that waits collects, in time it was not going to use.
-                if r.vm.fatal.is_none() && r.vm.outcome.is_none() && !r.vm.suspended {
+                // And where a run that waits collects, in time it was not going to use — only after
+                // ready host callbacks (such as flushing posted view trees) have been delivered.
+                if r.vm.fatal.is_none()
+                    && r.vm.outcome.is_none()
+                    && !r.vm.suspended
+                    && !r.vm.host.tasks.has_ready()
+                    && r.vm.host.queued.is_empty()
+                {
                     r.vm.gc_idle();
                 }
                 if r.vm.heap_meter.is_some() && r.vm.fatal.is_none() && r.vm.outcome.is_none() {

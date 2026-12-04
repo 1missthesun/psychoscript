@@ -300,8 +300,19 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
 
     fn frame(&mut self, f: &Frame) {
         self.vals(f.extra.iter());
-        for c in f.upvals.iter() {
-            (self.0)(Ref::Cell(*c));
+        match &f.upvals {
+            crate::vm::FrameUpvals::Closure(id) => self.id(*id),
+            crate::vm::FrameUpvals::Inline { len, data } => {
+                for c in &data[..*len as usize] {
+                    (self.0)(Ref::Cell(*c));
+                }
+            }
+            crate::vm::FrameUpvals::Empty => {}
+            crate::vm::FrameUpvals::Owned(u) => {
+                for c in u.iter() {
+                    (self.0)(Ref::Cell(*c));
+                }
+            }
         }
         if let FrameKind::Generator(g, resume) = f.kind {
             self.id(g);

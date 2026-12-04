@@ -25,7 +25,6 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::DiagnosticKind;
-use std::sync::Arc;
 
 use crate::object::{Kind, Obj};
 use crate::reach::Ref;
@@ -430,7 +429,7 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
         // A BigInt counts nothing, as the reference counts its primitives.
         Kind::Accessor(_) | Kind::Storage(_) | Kind::BigInt(_) => 0,
         // The program's body, which the reference runs with no function object.
-        Kind::Closure(c) if vm.protos.first().is_some_and(|p| Arc::ptr_eq(p, &c.proto)) => 0,
+        Kind::Closure(c) if c.proto_id == 0 && !vm.protos.is_empty() => 0,
         Kind::Array(items) | Kind::Arguments(items) => own + ELEMENT_BYTES * items.len() as u64,
         Kind::Map(m) | Kind::Set(m) => own + ENTRY_BYTES * m.live as u64,
         Kind::WeakMap(_) | Kind::WeakSet(_) => own,

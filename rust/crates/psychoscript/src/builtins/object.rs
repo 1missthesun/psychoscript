@@ -939,12 +939,15 @@ pub fn class_tag(vm: &Vm, v: &Value) -> &'static str {
     match &vm.heap[id as usize].kind {
         Kind::Error(_) => "Error",
         Kind::Native { .. } if super::array::is_from_async(vm, id) => "AsyncFunction",
-        Kind::Closure(c) => match (c.proto.is_generator, c.proto.is_async) {
-            (true, true) => "AsyncGeneratorFunction",
-            (true, false) => "GeneratorFunction",
-            (false, true) => "AsyncFunction",
-            (false, false) => "Function",
-        },
+        Kind::Closure(c) => {
+            let proto = vm.proto_ref(c.proto_id);
+            match (proto.is_generator, proto.is_async) {
+                (true, true) => "AsyncGeneratorFunction",
+                (true, false) => "GeneratorFunction",
+                (false, true) => "AsyncFunction",
+                (false, false) => "Function",
+            }
+        }
         _ => tag_of(vm, v),
     }
 }
@@ -1049,7 +1052,10 @@ fn function_to_string(vm: &mut Vm, this: Value, _: &[Value], _: Id) -> Res {
         return Err(vm.type_error("Function.prototype.toString called on incompatible receiver."));
     };
     let (span, source) = match &vm.heap[id as usize].kind {
-        Kind::Closure(c) => (c.proto.text, c.proto.source()),
+        Kind::Closure(c) => {
+            let proto = vm.proto_ref(c.proto_id);
+            (proto.text, proto.source())
+        }
         _ => (None, 0),
     };
     if let Some(text) =

@@ -5,7 +5,6 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use crate::DiagnosticKind;
-use crate::bytecode::FuncProto;
 pub use crate::strings::{
     Atom, SYM_ASYNC_ITERATOR, SYM_ITERATOR, SYM_LAST, SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
 };
@@ -56,6 +55,16 @@ impl Prop {
     #[inline(always)]
     pub fn set_value(&mut self, value: Value) {
         self.value = Slot::pack(value);
+    }
+
+    #[inline(always)]
+    pub fn set_slot(&mut self, slot: Slot) {
+        self.value = slot;
+    }
+
+    #[inline(always)]
+    pub fn from_slot(key: Atom, value: Slot, flags: u8) -> Prop {
+        Prop { value, key, flags }
     }
 }
 
@@ -154,7 +163,45 @@ impl Props {
         }
     }
 
-    /// Room for exactly `n` properties, for an object whose count is known as it is made.
+    /// Room for `n` properties, reusing a pre-allocated buffer when supplied.
+    #[inline]
+    pub fn from_vec(mut v: Vec<Prop>, n: usize) -> Self {
+        if v.capacity() < n {
+            v.reserve(n - v.len());
+        }
+        Self {
+            items: Items::Own(v),
+            index: None,
+        }
+    }
+
+    /// Fast path for defining a default-flags property directly from a packed `Slot`.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn define_field_slot(&mut self, key: Atom, value: Slot) {
+        if self.index.is_none()
+            && let Items::Own(items) = &mut self.items
+            && items.len() < INDEX_THRESHOLD
+            && items.len() < items.capacity()
+        {
+            for p in items.iter_mut() {
+                if p.key == key {
+                    p.set_slot(value);
+                    p.flags = DEFAULT_FLAGS;
+                    return;
+                }
+            }
+            items.push(Prop::from_slot(key, value, DEFAULT_FLAGS));
+            return;
+        }
+        match self.find(key) {
+            Some(i) => {
+                self.items[i].set_slot(value);
+                self.items[i].flags = DEFAULT_FLAGS;
+            }
+            None => self.push_new(key, value.get(), DEFAULT_FLAGS),
+        }
+    }
     #[inline]
     pub fn reserve_exact(&mut self, n: usize) {
         self.items.own().reserve_exact(n);
@@ -368,9 +415,54 @@ pub struct Thrown {
     pub trace: Option<String>,
 }
 
+/// A closure's captured upvalue cell indices: up to 4 inline (zero heap allocation, zero atomic refcount),
+/// spilling to `Box<[u32]>` only for closures with 5+ captures.
+pub enum Upvals {
+    Inline { len: u8, data: [u32; 4] },
+    Box(Box<[u32]>),
+}
+
+impl Upvals {
+    pub const EMPTY: Upvals = Upvals::Inline {
+        len: 0,
+        data: [0; 4],
+    };
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u32] {
+        match self {
+            Upvals::Inline { len, data } => &data[..*len as usize],
+            Upvals::Box(b) => b,
+        }
+    }
+
+    pub fn from_vec(v: Vec<u32>) -> Self {
+        if v.len() <= 4 {
+            let mut data = [0u32; 4];
+            data[..v.len()].copy_from_slice(&v);
+            Upvals::Inline {
+                len: v.len() as u8,
+                data,
+            }
+        } else {
+            Upvals::Box(v.into_boxed_slice())
+        }
+    }
+}
+
+impl std::ops::Deref for Upvals {
+    type Target = [u32];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
 pub struct Closure {
-    pub proto: Arc<FuncProto>,
-    pub upvals: Arc<[u32]>,
+    /// Index into `Vm::protos` (never shrinks during a VM's lifetime; zero atomic refcount ops).
+    pub proto_id: u32,
+    pub upvals: Upvals,
     pub this: Value,
     /// [[HomeObject]]: the object a method was defined on, which `super` reads from; undefined for others.
     pub home: Value,
