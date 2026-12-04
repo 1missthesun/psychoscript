@@ -3,10 +3,9 @@
 //! `$DONOTEVALUATE` are host functions; `assert` itself is program code the runner prepends.
 
 use std::cell::RefCell;
-use std::sync::Arc;
 
 use crate::builtins::arg;
-use crate::object::{Closure, Kind, Obj};
+use crate::object::{Closure, Kind, Obj, Upvals};
 use crate::strings::Strings;
 use crate::value::{Id, Value};
 use crate::vm::{NativeFn, Res, Vm};
