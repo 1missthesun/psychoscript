@@ -6027,10 +6027,6 @@ fn compare<T: PartialOrd>(op: Arith, x: T, y: T) -> bool {
     }
 }
 
-impl Vm {
-
-}
-
 #[inline]
 fn to_i32(x: f64) -> i32 {
     crate::value::to_int32(x)
