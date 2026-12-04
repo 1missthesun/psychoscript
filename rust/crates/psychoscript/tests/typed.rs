@@ -1151,3 +1151,16 @@ fn typed_array_fill_all_element_sizes_subranges_and_offset_views() {
         ])
     );
 }
+
+#[test]
+fn buffer_copy_bytes_from_caps_byte_length_at_max_array_len() {
+    let rt = Runtime::make();
+    let v = value(
+        &rt,
+        "const f = new Float64Array(2_000_000); let err = null; try { Buffer.copyBytesFrom(f); } catch (e) { err = [e.name, e.message]; } return [err, Buffer.copyBytesFrom(f, 0, 4).length, Buffer.copyBytesFrom(f, 0, 1_250_000).length]",
+    );
+    assert_eq!(
+        v,
+        json!([["RangeError", "Invalid array length"], 32, 10_000_000])
+    );
+}

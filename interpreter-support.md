@@ -659,7 +659,9 @@ with a hint to encode as text first (`TextDecoder`, `toBase64`, `toHex`).
 
 - [x] `ArrayBuffer`: `new ArrayBuffer(length)`, `byteLength`, `slice` (a copy), `ArrayBuffer.isView`, and the
       `resizable` (always `false`), `maxByteLength` (the length) and `detached` (always `false`) accessors. One buffer
-      holds at most 10,000,000 bytes, the cap on what one built-in may allocate (as for array lengths).
+      holds at most 10,000,000 bytes, the cap on what one built-in may allocate (as for array lengths). So does a
+      `Buffer`: `Buffer.alloc`, `allocUnsafe` and `allocUnsafeSlow` past it throw Node's `ERR_OUT_OF_RANGE`
+      `RangeError` for an invalid size, and `Buffer.concat` or `Buffer.from` past it a `RangeError`.
 - [ ] Resizable buffers (`maxByteLength` in the options is a `TypeError`), `resize`, `transfer` and
       `transferToFixedLength` (no buffer is ever detached), `SharedArrayBuffer`, and `Atomics`.
 - [x] `new Uint8Array(length | array | iterable | array-like | Uint8Array | ArrayBuffer)`, `Uint8Array.from`, `Uint8Array.of`, `fromBase64`
