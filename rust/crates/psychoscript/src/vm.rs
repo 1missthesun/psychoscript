@@ -3769,6 +3769,44 @@ impl Vm {
         Some(s)
     }
 
+    /// An instruction's write to an existing writable own data property of `id`, through the site's
+    /// hint. The caller ensures `val` is not a heap object (so circular-reference checking is a no-op).
+    #[inline(never)]
+    fn ic_write(&mut self, func: &FuncProto, pc: usize, id: Id, key: Atom, val: Slot) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let o = &self.heap[id as usize];
+        if o.flags & (FROZEN | SPARSE) != 0
+            || !(matches!(o.kind, Kind::Ordinary)
+                || (matches!(o.kind, Kind::Array(_)) && key != self.names.length))
+        {
+            return false;
+        }
+        let ic = &func.ic.0[pc - 1];
+        let hint = ic.load(Relaxed) as usize;
+        let (idx, missed) = if let Some(p) = o.props.items.get(hint)
+            && p.key == key
+        {
+            (hint, false)
+        } else {
+            let Some(i) = o.props.find(key) else {
+                return false;
+            };
+            (i, true)
+        };
+        let p = &o.props.items[idx];
+        if p.flags & (WRITABLE | ACCESSOR | PENDING_STACK) != WRITABLE || p.slot() == Slot::UNINIT {
+            return false;
+        }
+        if missed {
+            ic.store(idx as u32, Relaxed);
+        }
+        self.guard(id, key);
+        if let Some(p) = self.heap[id as usize].props.items.get_mut(idx) {
+            p.set_slot(val);
+        }
+        true
+    }
+
     #[inline(always)]
     pub(crate) fn pop(&mut self) -> Value {
         self.stack.pop().unwrap_or_default().get()
@@ -4269,7 +4307,23 @@ impl Vm {
 
                     Op::GetProp(a) => {
                         let n = self.stack.len();
-                        if let Some(id) = self.stack[n - 1].obj()
+                        let os = self.stack[n - 1];
+                        if a == self.names.length {
+                            if let Some(id) = os.obj() {
+                                let o = &self.heap[id as usize];
+                                if let Kind::Array(items) = &o.kind
+                                    && o.flags & SPARSE == 0
+                                {
+                                    self.stack[n - 1] = Slot::index(items.len());
+                                    continue;
+                                }
+                            } else if os.is_str() {
+                                self.stack[n - 1] =
+                                    Slot::index(self.atoms.sref(os.payload()).len16());
+                                continue;
+                            }
+                        }
+                        if let Some(id) = os.obj()
                             && let Some(v) = self.ic_read(func, pc, id, a)
                         {
                             self.stack[n - 1] = v;
@@ -4354,6 +4408,16 @@ impl Vm {
                         }
                     }
                     Op::SetProp(a) => {
+                        let n = self.stack.len();
+                        let (os, vs) = (self.stack[n - 2], self.stack[n - 1]);
+                        if let Some(id) = os.obj()
+                            && vs.obj().is_none()
+                            && self.ic_write(func, pc, id, a, vs)
+                        {
+                            self.stack[n - 2] = vs;
+                            self.stack.pop();
+                            continue;
+                        }
                         let v = self.pop();
                         let o = self.pop();
                         tri!(self.check_assignment_at(&o, a, &v));

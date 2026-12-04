@@ -533,6 +533,8 @@ pub(crate) fn rebase_op(
     true
 }
 
+const _: () = assert!(std::mem::size_of::<Op>() == 12);
+
 /// One inline-cache word per instruction: where a member instruction last found its key in the holder's
 /// properties. A hint only, checked on every use, so a stale or shared one is never wrong.
 #[derive(Debug, Default)]

@@ -578,3 +578,259 @@ fn property_hint_ic_preserves_semantics_across_shapes_accessors_and_threads() {
         assert_eq!(h.join().unwrap(), json!(12000));
     }
 }
+#[test]
+fn set_prop_ic_and_length_fast_path_soundness() {
+    let rt = Runtime::make();
+
+    // 1. Monomorphic & polymorphic SetProp IC hits, assignment expression results, and slot shifts via delete.
+    let outcome = run(
+        &rt,
+        r#"
+        function update(o, v) {
+            const ret = (o.x = v);
+            o.y = ret * 2;
+            return ret;
+        }
+        const blocks = [];
+        for (let i = 0; i < 16; i++) {
+            blocks.push({ a: i, x: 0, y: 0, asleep: false });
+        }
+        let sum = 0;
+        for (let step = 0; step < 50; step++) {
+            for (let i = 0; i < blocks.length; i++) {
+                const b = blocks[i];
+                sum += update(b, step + i);
+                b.asleep = (step & 1) === 1;
+            }
+        }
+        // Polymorphic shapes at the same warmed SetProp site (x at slot 0, 1, 2, 3).
+        const s0 = { x: 0, y: 0 };
+        const s1 = { pad1: 1, x: 0, y: 0 };
+        const s2 = { pad1: 1, pad2: 2, y: 0, x: 0 };
+        const s3 = { pad1: 1, pad2: 2, pad3: 3, x: 0, y: 0 };
+        for (const s of [s0, s1, s2, s3, s0, s2, s1, s3]) {
+            update(s, 7);
+        }
+        // Slot shift via delete + re-insert on the same object.
+        const shifted = { first: 1, x: 10, y: 20 };
+        update(shifted, 11);
+        delete shifted.first;
+        update(shifted, 12);
+        return [
+            sum,
+            blocks[15].x,
+            blocks[15].y,
+            blocks[15].asleep,
+            s0.x + s1.x + s2.x + s3.x,
+            s0.y + s1.y + s2.y + s3.y,
+            shifted.x,
+            shifted.y,
+        ];
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([25600, 64, 128, true, 28, 56, 12, 24])
+    );
+
+    // 2. Frozen, sealed, non-writable, and accessor properties after warming up the same SetProp site.
+    let outcome = run(
+        &rt,
+        r#"
+        function writeX(o, v) {
+            o.x = v;
+        }
+        function catchWrite(o, v) {
+            try {
+                writeX(o, v);
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        }
+        // Warm up the IC slot for `o.x = v` at index 1.
+        const warm = { k: 0, x: 1 };
+        for (let i = 0; i < 10; i++) writeX(warm, i);
+
+        // Frozen object with `x` at the SAME index 1.
+        const frozen = Object.freeze({ k: 0, x: 42 });
+        const frozenRes = catchWrite(frozen, 99);
+
+        // Sealed object: existing writable prop succeeds; new prop throws TypeError.
+        const sealed = Object.seal({ k: 0, x: 10 });
+        const sealedExisting = catchWrite(sealed, 55);
+        const sealedNew = (() => {
+            try {
+                sealed.z = 1;
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        })();
+
+        // Object.defineProperty changing an existing data prop IN-PLACE at the SAME slot index (1).
+        const mutated = { k: 0, x: 1 };
+        writeX(mutated, 2);
+        Object.defineProperty(mutated, "x", { writable: false });
+        const roRes = catchWrite(mutated, 3);
+
+        // Change data prop in-place at index 1 to accessor with setter.
+        let setterLog = [];
+        const toAccessor = { k: 0, x: 1 };
+        writeX(toAccessor, 5);
+        Object.defineProperty(toAccessor, "x", {
+            get() { return setterLog.length; },
+            set(v) { setterLog.push(v); },
+            configurable: true,
+        });
+        writeX(toAccessor, 77);
+        writeX(toAccessor, 88);
+
+        // Change accessor in-place at index 1 to getter-only accessor.
+        Object.defineProperty(toAccessor, "x", {
+            get() { return 123; },
+            set: undefined,
+            configurable: true,
+        });
+        const getterOnlyRes = catchWrite(toAccessor, 99);
+
+        return [
+            warm.x,
+            frozenRes,
+            frozen.x,
+            sealedExisting,
+            sealed.x,
+            sealedNew,
+            roRes,
+            mutated.x,
+            setterLog,
+            getterOnlyRes,
+            toAccessor.x,
+        ];
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([
+            9,
+            "TypeError",
+            42,
+            "ok",
+            55,
+            "TypeError",
+            "TypeError",
+            2,
+            [77, 88],
+            "TypeError",
+            123
+        ])
+    );
+
+    // 3. Array.length reads & writes (dense, truncation, growth, sparse, frozen, custom own property).
+    let outcome = run(
+        &rt,
+        r#"
+        function getLen(v) {
+            return v.length;
+        }
+        const a = [10, 20, 30, 40];
+        const l0 = getLen(a);
+        a.length = 2;
+        const l1 = getLen(a);
+        const truncElem = a[2];
+        a.length = 5;
+        const l2 = getLen(a);
+        // Custom own property on an array hits SetProp IC safely without affecting length.
+        a.tag = 1;
+        a.tag = 42;
+        // Sparse array must read length from own property, not dense prefix.
+        const sp = [];
+        sp[30000000] = 7;
+        const spLen = getLen(sp);
+        // Frozen array refuses length mutation and custom property mutation.
+        const fa = Object.freeze([1, 2, 3]);
+        let faLenErr = "";
+        try { fa.length = 0; } catch (e) { faLenErr = e.name; }
+        // Non-array/non-string objects with `.length` (plain, getter, function, typed array).
+        const plain = { length: 17 };
+        const withGetter = { get length() { return 99; } };
+        const fn = (x, y, z) => x + y + z;
+        const u8 = new Uint8Array(6);
+        return [
+            l0, l1, truncElem === undefined, l2, a.tag, spLen, faLenErr, fa.length,
+            getLen(plain), getLen(withGetter), getLen(fn), getLen(u8),
+        ];
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([4, 2, true, 5, 42, 30000001, "TypeError", 3, 17, 99, 3, 6])
+    );
+
+    // 4. String `.length` (empty, ASCII, BMP non-ASCII, surrogate pairs, concatenation, lone surrogate).
+    let outcome = run(
+        &rt,
+        r#"
+        function strLen(s) {
+            return s.length;
+        }
+        const empty = "";
+        const ascii = "hello";
+        const bmp = "caf\u00e9";
+        const emoji = "\u{1F600}";
+        const mixed = "a" + emoji + "b";
+        const lone = "\uD800";
+        return [
+            strLen(empty),
+            strLen(ascii),
+            strLen(bmp),
+            strLen(emoji),
+            strLen(mixed),
+            strLen(lone),
+        ];
+        "#,
+    );
+    assert_eq!(outcome.result.unwrap(), json!([0, 5, 4, 2, 4, 1]));
+
+    // 5. Circular object assignment after warming up SetProp with primitives must still throw.
+    let outcome = run(
+        &rt,
+        r#"
+        function setNext(o, v) {
+            o.next = v;
+        }
+        const node = { next: 0 };
+        for (let i = 0; i < 10; i++) setNext(node, i);
+        try {
+            setNext(node, node);
+            return "allowed";
+        } catch (e) {
+            return e.name;
+        }
+        "#,
+    );
+    assert_eq!(outcome.result.unwrap(), json!("TypeError"));
+
+    // 6. Writing `.next` on ArrayIterator.prototype through a warmed SetProp site clears `arrays_walked`.
+    let outcome = run(
+        &rt,
+        r#"
+        function setNext(o, v) {
+            o.next = v;
+        }
+        const dummy = { next: 0 };
+        setNext(dummy, 1);
+        setNext(dummy, 2);
+        const iterProto = Object.getPrototypeOf([][Symbol.iterator]());
+        let calls = 0;
+        setNext(iterProto, function () {
+            calls++;
+            return calls <= 2 ? { value: calls * 10, done: false } : { value: undefined, done: true };
+        });
+        const out = [];
+        for (const x of [1, 2, 3]) out.push(x);
+        return out;
+        "#,
+    );
+    assert_eq!(outcome.result.unwrap(), json!([10, 20]));
+}

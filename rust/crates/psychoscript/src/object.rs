@@ -57,6 +57,11 @@ impl Prop {
     pub fn set_value(&mut self, value: Value) {
         self.value = Slot::pack(value);
     }
+
+    #[inline(always)]
+    pub fn set_slot(&mut self, value: Slot) {
+        self.value = value;
+    }
 }
 
 /// An object's properties in insertion order: its own vector, or for a built-in of the fresh runtime that the run
