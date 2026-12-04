@@ -962,6 +962,17 @@ struct Target {
     owner: Option<String>,
 }
 
+/// A synchronous `Returned::Block` host call parked cooperatively on the driving thread.
+pub(crate) struct PendingBlock {
+    pub(crate) work: BoxFuture<'static, HostResult>,
+    pub(crate) result: Option<HostResult>,
+    call_id: u64,
+    target: Target,
+    thenable: bool,
+    /// When the wait on the driving thread last resumed, to exclude it from `Clock::Wall` slices.
+    pub(crate) wall_since: crate::time::Instant,
+}
+
 /// Calls a host function from the program, which reached it as `callee`. Its arguments cross to the host now. An
 /// async or durable function's call starts at once and the program gets its promise; a failure crossing rejects it.
 /// A synchronous one is called now: its value crosses back at once, and work it left pending is a promise. When the
@@ -1103,24 +1114,143 @@ fn call_host(
     let returned = match returned {
         // The run waits for the work: the reference's driver takes over, starting the calls queued so far.
         Returned::Block(work) => {
-            vm.host.next_epoch();
-            launch_inner(vm);
-            Returned::Now(block(vm, work))
+            return handle_block(vm, f.thenable, work, target, call_id, callee, span);
         }
         returned => returned,
     };
     vm.end_host_span(span);
     vm.host.leave_sync();
-    take_back(vm);
-    let r = sync_result(vm, f, returned, target, call_id);
+    if !vm.lends.is_empty() {
+        take_back(vm);
+    }
+    let r = sync_result(vm, f.thenable, returned, target, call_id);
     vm.lends.clear();
     r
 }
 
+/// Cold path for a synchronous host call that returned `Returned::Block`: either yields cooperatively to
+/// `Program::poll_run` at `run_depth == 1` on the driving thread, or blocks (cooperatively via `ToHome::Await`
+/// when offloaded on a worker thread, inline otherwise).
+#[cold]
+#[inline(never)]
+fn handle_block(
+    vm: &mut Vm,
+    thenable: bool,
+    work: BoxFuture<'static, HostResult>,
+    target: Target,
+    call_id: u64,
+    callee: Value,
+    span: Option<crate::time::Instant>,
+) -> Res {
+    vm.host.next_epoch();
+    launch_inner(vm);
+    if home_of(vm).is_none() && vm.cooperative_block && vm.run_depth() == 1 {
+        // End the host span for `body` + `launch_inner` before yielding; `Program::poll_run` excludes
+        // the wait and each poll of `work` from CPU time and slices.
+        vm.end_host_span(span);
+        let sub = if matches!(callee, Value::Obj(id) if vm.is_namespace(id)) {
+            2
+        } else {
+            1
+        };
+        if let Err(e) = vm.enter_native_with(
+            crate::native::NativeOp::EntryPause,
+            sub,
+            Value::Undef,
+            Value::Undef,
+            &[],
+        ) {
+            drop(work);
+            vm.host.leave_sync();
+            take_back(vm);
+            vm.lends.clear();
+            return Err(e);
+        }
+        vm.pending_block = Some(Box::new(PendingBlock {
+            work,
+            result: None,
+            call_id,
+            target,
+            thenable,
+            wall_since: crate::time::Instant::now(),
+        }));
+        return Ok(Value::Undef);
+    }
+    let host_result = block(vm, work);
+    vm.end_host_span(span);
+    vm.host.leave_sync();
+    take_back(vm);
+    let r = sync_result(vm, thenable, Returned::Now(host_result), target, call_id);
+    vm.lends.clear();
+    r
+}
+
+/// Step function for `NativeOp::EntryPause` with `sub != 0`: pauses a resumable run at `run_depth == 1` so
+/// `Program::poll_run` can poll `PendingBlock::work` cooperatively, then delivers its result or thrown error.
+#[cold]
+#[inline(never)]
+pub(crate) fn block_step(vm: &mut Vm, sub: u16) -> Result<crate::native::Step, Value> {
+    if vm.run_depth() == 1
+        && vm.cooperative_block
+        && vm
+            .pending_block
+            .as_ref()
+            .is_some_and(|pb| pb.result.is_none())
+    {
+        if let Some(f) = vm.frames.last_mut() {
+            f.pc = crate::native::START;
+        }
+        vm.suspended = true;
+        return Err(Value::Uninit);
+    }
+    let Some(pb) = vm.pending_block.take() else {
+        return Ok(crate::native::Step::Done(Value::Undef));
+    };
+    let host_result = match pb.result {
+        Some(r) => r,
+        None => {
+            // Re-entrant Rust frame (`run_depth > 1`) or non-cooperative entry: block inline.
+            let span = vm.host_span();
+            let r = block(vm, pb.work);
+            vm.end_host_span(span);
+            r
+        }
+    };
+    vm.host.leave_sync();
+    take_back(vm);
+    let r = sync_result(
+        vm,
+        pb.thenable,
+        Returned::Now(host_result),
+        pb.target,
+        pb.call_id,
+    );
+    vm.lends.clear();
+    if sub == 2 {
+        vm.bytecode_builtin();
+    }
+    r.map(crate::native::Step::Done)
+}
+
+/// Cancels an in-progress cooperative `Returned::Block` wait (on timeout, fatal error, or `Program::drop`):
+/// drops its future on the driving thread, clears the sync-call guard, and returns any lent typed-array bytes.
+#[cold]
+#[inline(never)]
+pub(crate) fn abandon_pending_block(vm: &mut Vm) {
+    if let Some(pb) = vm.pending_block.take() {
+        vm.suspended = false;
+        drop(pb);
+        vm.host.leave_sync();
+        take_back(vm);
+        vm.lends.clear();
+    }
+}
+
 /// What a synchronous call's result is to the program, once the bytes it was lent are back.
+#[inline(always)]
 fn sync_result(
     vm: &mut Vm,
-    f: &HostFunction,
+    thenable: bool,
     returned: Returned,
     target: Target,
     call_id: u64,
@@ -1137,7 +1267,7 @@ fn sync_result(
                     locate_at(vm, e, site);
                     std::mem::take(&mut v).discard();
                 })?;
-            Ok(if f.thenable { promise_like(vm, v) } else { v })
+            Ok(if thenable { promise_like(vm, v) } else { v })
         }
         Returned::Now(Err(thrown)) => {
             let site = vm.call_location();
@@ -1225,14 +1355,34 @@ fn block(vm: &mut Vm, work: BoxFuture<'static, HostResult>) -> HostResult {
         None => wait(&mut vm.host.tasks, work, deadline),
         Some(home) => {
             let mut tasks = std::mem::take(&mut vm.host.tasks);
-            let Some((tasks, waited)) = home.run(move || {
-                let waited = wait(&mut tasks, work, deadline);
-                (tasks, waited)
+            let Some((tasks, settled, done)) = home.block_on(async move {
+                let mut settled = Vec::new();
+                let mut armed = false;
+                let mut work = work;
+                let done = std::future::poll_fn(|cx| {
+                    tasks.set_parent(Some(cx.waker()));
+                    settled.extend(tasks.poll_ready());
+                    if let Poll::Ready(r) = work.as_mut().poll(cx) {
+                        return Poll::Ready(Some(r));
+                    }
+                    match deadline {
+                        Some(at) if crate::time::Instant::now() >= at => Poll::Ready(None),
+                        Some(at) if !armed => {
+                            armed = true;
+                            crate::exec::wake_at(at, &tasks.parent_waker());
+                            Poll::Pending
+                        }
+                        _ => Poll::Pending,
+                    }
+                })
+                .await;
+                tasks.set_parent(None);
+                (tasks, settled, Some(done))
             }) else {
                 return Err(HostValue::Interrupt);
             };
             vm.host.tasks = tasks;
-            waited
+            (settled, done)
         }
     };
     if let Some(c) = &mut vm.cpu {

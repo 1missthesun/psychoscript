@@ -378,6 +378,10 @@ pub struct Vm {
     /// Globals explicitly resolved or written via `HostCtx::get_global` / `set_global`, so a
     /// later `load_module` does not clobber them with a runtime host global.
     pub(crate) resolved_globals: Option<Box<rustc_hash::FxHashSet<Atom>>>,
+    /// A synchronous `Returned::Block` host call waiting cooperatively on the driving thread (`host.rs`).
+    pub(crate) pending_block: Option<Box<crate::host::PendingBlock>>,
+    /// Whether a `Returned::Block` at `run_depth == 1` may unwind to `Program::poll_run` to wait cooperatively.
+    pub(crate) cooperative_block: bool,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -539,7 +543,14 @@ impl Vm {
             live: None,
             object_ids: std::cell::RefCell::new(None),
             resolved_globals: None,
+            pending_block: None,
+            cooperative_block: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn run_depth(&self) -> u32 {
+        self.run_depth
     }
 
     /// Makes a program's BigInt constants. A run makes them before its snapshot base, so they are part of the fresh

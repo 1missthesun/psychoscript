@@ -441,6 +441,7 @@ impl Program {
         let State::Running(mut r) = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!("only a running program waits")
         };
+        crate::host::abandon_pending_block(&mut r.vm);
         r.vm.fatal = Some((crate::DiagnosticKind::ExecutionFailure, CANNOT_WAIT.into()));
         let outcome = RunOutcome::Done(run::finish(*r));
         self.shared.finish(&outcome);
@@ -484,7 +485,7 @@ impl Program {
             // Back from a stretch of compute on the worker, or still away running its host code.
             let computed = matches!(self.state, State::Away);
             if computed {
-                let Some(worker) = &self.worker else {
+                let Some(worker) = &mut self.worker else {
                     unreachable!("a run is only away on its worker")
                 };
                 match worker.poll(cx) {
@@ -504,10 +505,28 @@ impl Program {
                 // Between jobs no native frame of the run is on the stack, so it may continue from wherever it is polled.
                 r.vm.stack_base = &probe as *const u8 as usize;
                 r.vm.stack_budget = run::RUN_STACK_BUDGET;
+                // Under `Clock::Wall` + `slice_ms`, time spent waiting on a cooperative `Returned::Block` future is
+                // host wait time, not part of the compute slice.
+                if let Some(pb) = r.vm.pending_block.as_deref_mut()
+                    && r.vm.cpu.is_none()
+                {
+                    let elapsed = pb.wall_since.elapsed();
+                    pb.wall_since = Instant::now();
+                    if let Some(s) = r.vm.slice.as_deref_mut()
+                        && let Some(w) = &mut s.wall
+                    {
+                        *w += elapsed;
+                    }
+                }
                 if r.vm.check_time().is_err() {
+                    crate::host::abandon_pending_block(&mut r.vm);
                     break;
                 }
-                if self.offload {
+                let waiting_block =
+                    r.vm.pending_block
+                        .as_ref()
+                        .is_some_and(|pb| pb.result.is_none());
+                if self.offload && !waiting_block {
                     r.vm.host.offload().at = Some(Instant::now() + offload::OFFLOAD_AFTER);
                 }
                 if !r.started {
@@ -526,7 +545,9 @@ impl Program {
                     }
                     snapshot::restart_calls(&mut r.vm);
                     if r.vm.frames.is_empty() && !r.resumed() {
+                        r.vm.cooperative_block = true;
                         run::call_main(&mut r.vm);
+                        r.vm.cooperative_block = false;
                     }
                 }
                 let span = r.vm.host_span();
@@ -539,41 +560,91 @@ impl Program {
                     }
                     r.vm.inbox.push_back((p, s));
                 }
-                let away = std::mem::take(&mut self.move_away);
-                if let Some(worker) = self.worker.as_ref().filter(|_| away) {
-                    r.vm.host.offload().at = None;
-                    let State::Running(mut r) = std::mem::replace(&mut self.state, State::Away)
-                    else {
-                        unreachable!()
-                    };
-                    if let Some(c) = &mut r.vm.cpu {
-                        c.leave(false);
+                if r.vm.fatal.is_some() {
+                    crate::host::abandon_pending_block(&mut r.vm);
+                    break;
+                }
+                if r.vm
+                    .pending_block
+                    .as_ref()
+                    .is_none_or(|pb| pb.result.is_some())
+                {
+                    let away = std::mem::take(&mut self.move_away);
+                    if let Some(worker) = self.worker.as_ref().filter(|_| away) {
+                        r.vm.host.offload().at = None;
+                        let State::Running(mut r) = std::mem::replace(&mut self.state, State::Away)
+                        else {
+                            unreachable!()
+                        };
+                        if let Some(c) = &mut r.vm.cpu {
+                            c.leave(false);
+                        }
+                        worker.compute(r);
+                        continue;
                     }
-                    worker.compute(r);
-                    continue;
-                }
-                let _ = r.vm.continue_frames();
-                if !r.vm.suspended {
-                    let _ = r.vm.drive();
-                }
-                // The stop for the host is a safe point: a step that came due on the way finishes here.
-                if r.vm.gc_pending() && r.vm.fatal.is_none() {
-                    r.vm.gc_point();
-                }
-                // And where a run that waits collects, in time it was not going to use.
-                if r.vm.fatal.is_none() && r.vm.outcome.is_none() && !r.vm.suspended {
-                    r.vm.gc_idle();
-                }
-                if r.vm.heap_meter.is_some() && r.vm.fatal.is_none() && r.vm.outcome.is_none() {
-                    r.vm.heap_point(0);
-                    if !r.vm.suspended {
-                        r.vm.heap_wait();
+                    r.vm.cooperative_block = true;
+                    let _ = r.vm.continue_frames();
+                    if !r.vm.suspended && r.vm.pending_block.is_none() {
+                        let _ = r.vm.drive();
+                    }
+                    r.vm.cooperative_block = false;
+                    if r.vm.pending_block.is_none() {
+                        // The stop for the host is a safe point: a step that came due on the way finishes here.
+                        if r.vm.gc_pending() && r.vm.fatal.is_none() {
+                            r.vm.gc_point();
+                        }
+                        // And where a run that waits collects, in time it was not going to use.
+                        if r.vm.fatal.is_none() && r.vm.outcome.is_none() && !r.vm.suspended {
+                            r.vm.gc_idle();
+                        }
+                        if r.vm.heap_meter.is_some()
+                            && r.vm.fatal.is_none()
+                            && r.vm.outcome.is_none()
+                        {
+                            r.vm.heap_point(0);
+                            if !r.vm.suspended {
+                                r.vm.heap_wait();
+                            }
+                        }
+                        #[cfg(feature = "gc-stats")]
+                        r.vm.publish_stats();
                     }
                 }
-                #[cfg(feature = "gc-stats")]
-                r.vm.publish_stats();
                 if let Some(o) = &mut r.vm.host.offload {
                     o.at = None;
+                }
+            }
+            // A synchronous `Returned::Block` future waiting cooperatively on the driving thread: poll it here without
+            // checkpointing, round-tripping, or running microtasks until it resolves.
+            if r.vm.pending_block.is_some() {
+                r.vm.host.tasks.set_parent(Some(cx.waker()));
+                let span = r.vm.host_span();
+                let poll =
+                    r.vm.pending_block
+                        .as_deref_mut()
+                        .expect("pending_block")
+                        .work
+                        .as_mut()
+                        .poll(cx);
+                r.vm.end_host_span(span);
+                match poll {
+                    Poll::Ready(res) => {
+                        r.vm.suspended = false;
+                        if let Some(pb) = r.vm.pending_block.as_deref_mut() {
+                            pb.result = Some(res);
+                        }
+                        continue;
+                    }
+                    Poll::Pending => {
+                        if let Some(pb) = r.vm.pending_block.as_deref_mut() {
+                            pb.wall_since = Instant::now();
+                        }
+                        arm_timeout(r);
+                        if r.vm.host.tasks.has_ready() {
+                            continue;
+                        }
+                        return Poll::Pending;
+                    }
                 }
             }
             // The run stopped: the reference's driver starts the host calls queued so far, unless the heap is over its
@@ -653,28 +724,7 @@ impl Program {
             if self.shared.requested.load(Ordering::Relaxed) {
                 continue;
             }
-            if let Some(ms) = r.vm.limits.timeout_ms {
-                match &mut r.vm.cpu {
-                    None if !r.timer_armed => {
-                        r.timer_armed = true;
-                        exec::wake_at(
-                            r.vm.start + Duration::from_millis(ms),
-                            &r.vm.host.tasks.parent_waker(),
-                        );
-                    }
-                    // Waits count on the wall clock: wake the run where this one would pass the backstop, unless a
-                    // timer armed for an earlier wait is still to fire, which wakes it sooner.
-                    Some(c) => {
-                        let now = Instant::now();
-                        if c.armed.is_none_or(|at| at <= now) {
-                            let at = now + c.wait_left(Duration::from_millis(ms));
-                            c.armed = Some(at);
-                            exec::wake_at(at, &r.vm.host.tasks.parent_waker());
-                        }
-                    }
-                    None => {}
-                }
-            }
+            arm_timeout(r);
             // A task may have finished between the poll and handing over the waker.
             if r.vm.host.tasks.has_ready() {
                 continue;
@@ -815,11 +865,40 @@ impl Program {
     }
 }
 
+/// Arms the shared timer thread for `r`'s `timeout_ms` while the run waits on the host.
+fn arm_timeout(r: &mut Running) {
+    if let Some(ms) = r.vm.limits.timeout_ms {
+        match &mut r.vm.cpu {
+            None if !r.timer_armed => {
+                r.timer_armed = true;
+                exec::wake_at(
+                    r.vm.start + Duration::from_millis(ms),
+                    &r.vm.host.tasks.parent_waker(),
+                );
+            }
+            // Waits count on the wall clock: wake the run where this one would pass the backstop, unless a
+            // timer armed for an earlier wait is still to fire, which wakes it sooner.
+            Some(c) => {
+                let now = Instant::now();
+                if c.armed.is_none_or(|at| at <= now) {
+                    let at = now + c.wait_left(Duration::from_millis(ms));
+                    c.armed = Some(at);
+                    exec::wake_at(at, &r.vm.host.tasks.parent_waker());
+                }
+            }
+            None => {}
+        }
+    }
+}
+
 impl Drop for Program {
     /// A run away on its worker is asked to stop at its next safe point and comes back, so it ends here, where its
     /// host calls are cancelled.
     fn drop(&mut self) {
-        let Some(worker) = self.worker.take() else {
+        if let State::Running(r) = &mut self.state {
+            crate::host::abandon_pending_block(&mut r.vm);
+        }
+        let Some(mut worker) = self.worker.take() else {
             return;
         };
         if let State::Away = self.state {

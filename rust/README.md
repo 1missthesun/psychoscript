@@ -170,9 +170,13 @@ Known differences:
 
 - **Threading:** a run stays on the thread that drives it; as a future, compute past 1 ms moves to a worker of the
   run's own (unless `Runtime::offload(false)` keeps it on the calling thread) while host code is always handed back to
-  the executor, in the same order. On wasm32, without threads, the
-  run yields to its executor there instead, and a thread can't wait: a synchronous run waiting on host work that
-  isn't ready, or a sync host function's `Returned::Block` work, ends in an `ExecutionFailure` saying so.
+  the executor, in the same order. Under `execute_async`/`run_async`, a sync host function's `Returned::Block` future
+  is polled cooperatively on single-threaded executors and `wasm32` (at all depths once offloaded; pre-offload, with
+  `Runtime::offload(false)`, and on `wasm32` for normal JS calls, getters/setters, `toString`, callbacks, iterators,
+  and JSON, falling back to `block_on` only for narrow re-entrant `run_depth > 1` calls such as `HostFunction::direct`
+  re-entering JS). On wasm32, without threads, the run yields to its executor there instead, and a thread can't wait: a
+  synchronous run waiting on host work that isn't ready, or a `Returned::Block` fallback there, ends in an
+  `ExecutionFailure` saying so.
 - **Memory:** an incremental, non-moving mark-sweep collector (`collector.rs`) frees what a run can no longer reach,
   at safe points only (`bench/GC.md`). `Limits::max_heap_bytes` caps what a run can reach, in the size model of
   `heap.rs`.
