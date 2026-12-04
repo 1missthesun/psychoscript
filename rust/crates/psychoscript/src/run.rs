@@ -11,7 +11,7 @@ use crate::nesting;
 use crate::object::{Closure, Kind, Obj};
 use crate::program::Running;
 use crate::runtime::{ProgramOptions, Run};
-use crate::strings::Strings;
+use crate::strings::{ModuleStrings, Strings};
 use crate::value::Value;
 use crate::vm::Vm;
 use crate::{Data, Diagnostic, DiagnosticKind, HostString, Outcome, Runtime};
@@ -96,7 +96,7 @@ pub struct CompiledModule(Arc<CompiledModuleInner>);
 struct CompiledModuleInner {
     source: Arc<ModuleSource>,
     program: Program,
-    atoms: Strings,
+    atoms: ModuleStrings,
 }
 
 impl CompiledModule {
@@ -114,8 +114,40 @@ impl CompiledModule {
         self.0.source.clone()
     }
 
-    pub(crate) fn parts(&self) -> (&Program, &Strings) {
+    pub(crate) fn parts(&self) -> (&Program, &ModuleStrings) {
         (&self.0.program, &self.0.atoms)
+    }
+
+    pub(crate) fn from_parts(
+        source: Arc<ModuleSource>,
+        program: Program,
+        atoms: ModuleStrings,
+    ) -> Self {
+        Self(Arc::new(CompiledModuleInner {
+            source,
+            program,
+            atoms,
+        }))
+    }
+
+    /// Encodes this compiled module into a compact, version-checked binary representation that
+    /// can be stored or embedded and restored with [`CompiledModule::from_bytes`] without
+    /// re-parsing or re-compiling its JavaScript source.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        crate::module_bytes::encode(self)
+    }
+
+    /// Decodes a compiled module previously produced by [`CompiledModule::to_bytes`] in the same
+    /// build of `psychoscript`.
+    ///
+    /// **Trust model:** serialized `.psbc` blobs are host-trusted precompiled artifacts (e.g.
+    /// generated in `build.rs` or stored in a host-controlled cache). Untrusted user JavaScript
+    /// should be compiled from source via [`Runtime::compile_module`](crate::Runtime::compile_module).
+    /// Decoding verifies a 64-bit payload checksum and structurally validates all tables, slots,
+    /// spans, and jump targets, rejecting corrupted, truncated, or wrong-build bytes without
+    /// panicking.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::DecodeError> {
+        crate::module_bytes::decode(bytes)
     }
 }
 
@@ -165,6 +197,7 @@ pub(crate) fn compile_module_with_budget(
         name: Arc::from(name),
         code: Arc::from(code),
     });
+    let atoms = ModuleStrings::from_strings(&atoms);
     Ok(CompiledModule(Arc::new(CompiledModuleInner {
         source,
         program,

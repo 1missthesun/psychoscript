@@ -868,7 +868,7 @@ impl Vm {
     fn append_rebased_module(
         &mut self,
         program: &crate::bytecode::Program,
-        module_atoms: &Strings,
+        module_atoms: &impl crate::strings::StrTable,
         source_id: u32,
         (proto_base, const_base, global_base, template_base): (u32, u32, u32, u32),
         live: bool,
@@ -885,7 +885,7 @@ impl Vm {
             if live && vm.atoms.bufs.len() >= MAX_STRINGS {
                 vm.out_of_memory();
             }
-            let mapped = vm.atoms.intern(module_atoms.text(a));
+            let mapped = vm.atoms.intern(module_atoms.atom_text(a));
             if live {
                 vm.gc_shade_atom(mapped);
             }
@@ -899,7 +899,7 @@ impl Vm {
         for &v in &program.consts {
             let mapped = match v {
                 Value::Str(s) => {
-                    let sv = self.string_val(module_atoms.get(s).to_owned());
+                    let sv = self.string_val(module_atoms.get_str(s).to_owned());
                     if live && self.heap.marking {
                         self.gc_shade_value(sv);
                     }
@@ -923,7 +923,7 @@ impl Vm {
                 .map(|opt| {
                     opt.map(|v| match v {
                         Value::Str(s) => {
-                            let sv = self.string_val(module_atoms.get(s).to_owned());
+                            let sv = self.string_val(module_atoms.get_str(s).to_owned());
                             if live && self.heap.marking {
                                 self.gc_shade_value(sv);
                             }
@@ -938,7 +938,7 @@ impl Vm {
                 .iter()
                 .map(|&v| match v {
                     Value::Str(s) => {
-                        let sv = self.string_val(module_atoms.get(s).to_owned());
+                        let sv = self.string_val(module_atoms.get_str(s).to_owned());
                         if live && self.heap.marking {
                             self.gc_shade_value(sv);
                         }
@@ -981,6 +981,9 @@ impl Vm {
         self.protos.reserve(program.protos.len());
         for proto in &program.protos {
             let mut p = (**proto).clone();
+            if p.ic.0.len() != p.code.len() {
+                p.ic = crate::bytecode::Ic::new(p.code.len());
+            }
             p.name = remap_atom(self, p.name);
             p.source_tag = source_tag;
             for op in &mut p.code {
