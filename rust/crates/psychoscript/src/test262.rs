@@ -80,12 +80,13 @@ fn run_here(code: &str, timeout_ms: u64) -> Run {
     vm.load(program);
     // As a run starts (`run::start`): what is made so far is the fresh runtime's, which the collector keeps.
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
+    let proto = vm.protos[0].clone();
     let fp = vm.realm.function_proto;
     let main = Value::Obj(vm.alloc(Obj::new(
         Some(fp),
         Kind::Closure(Box::new(Closure {
-            proto_id: 0,
-            upvals: Upvals::EMPTY,
+            proto,
+            upvals: Arc::from(Vec::new()),
             this: Value::Undef,
             home: Value::Undef,
             fields: Value::Undef,

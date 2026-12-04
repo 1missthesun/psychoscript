@@ -22,7 +22,7 @@ impl Vm {
     pub(crate) fn class_of(&self, v: &Value) -> u8 {
         match v {
             Value::Obj(id) => match &self.heap[*id as usize].kind {
-                Kind::Closure(c) => self.proto_ref(c.proto_id).class,
+                Kind::Closure(c) => c.proto.class,
                 _ => 0,
             },
             _ => 0,

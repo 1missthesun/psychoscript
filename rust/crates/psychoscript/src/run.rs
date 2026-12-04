@@ -8,7 +8,7 @@ use crate::compiler::{self, CompileError};
 use crate::convert;
 use crate::host::{self, RunHost};
 use crate::nesting;
-use crate::object::{Closure, Kind, Obj, Upvals};
+use crate::object::{Closure, Kind, Obj};
 use crate::program::Running;
 use crate::runtime::{ProgramOptions, Run};
 use crate::strings::Strings;
@@ -436,12 +436,13 @@ pub fn failed_suspended() -> Outcome {
 
 /// Runs the program's body to its first suspension.
 pub fn call_main(vm: &mut Vm) {
+    let proto = vm.protos[0].clone();
     let fp = vm.realm.function_proto;
     let main = Value::Obj(vm.alloc(Obj::new(
         Some(fp),
         Kind::Closure(Box::new(Closure {
-            proto_id: 0,
-            upvals: Upvals::EMPTY,
+            proto,
+            upvals: Arc::from(Vec::new()),
             this: Value::Undef,
             home: Value::Undef,
             fields: Value::Undef,

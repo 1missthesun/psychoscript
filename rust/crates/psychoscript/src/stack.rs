@@ -57,7 +57,7 @@ impl Vm {
                     let f = &self.frames[i];
                     let site = self.frame_site(f);
                     let Some(site) = site else { continue };
-                    let source = self.proto_ref(f.proto_id).source();
+                    let source = f.func.source();
                     if shown == 0
                         && let Some(top) = top
                         && (source != top_source || !self.frame_encloses(i, top))
@@ -126,33 +126,31 @@ impl Vm {
     /// A frame's site for `stack`: none for a native frame, built-in code, an implicit constructor, or the host's
     /// lines.
     fn frame_site(&self, f: &crate::vm::Frame) -> Option<u32> {
-        let func = self.proto_ref(f.proto_id);
-        if matches!(f.kind, FrameKind::Native(..)) || func.implicit {
+        if matches!(f.kind, FrameKind::Native(..)) || f.func.implicit {
             return None;
         }
-        let site = func.pos.get(f.pc.saturating_sub(1)).copied()?;
-        (func.source() != 0 || self.in_program(site)).then_some(site)
+        let site = f.func.pos.get(f.pc.saturating_sub(1)).copied()?;
+        (f.func.source() != 0 || self.in_program(site)).then_some(site)
     }
 
     /// Whether a failure at `top` happened in frame `i`: at the instruction it is at, or a part of it, or the call an
     /// `await` there awaits.
     fn frame_encloses(&self, i: usize, top: u32) -> bool {
         let f = &self.frames[i];
-        let func = self.proto_ref(f.proto_id);
         let at = f.pc.saturating_sub(1);
-        func.pos.get(at) == Some(&top)
+        f.func.pos.get(at) == Some(&top)
             || [crate::bytecode::Site::Object, crate::bytecode::Site::Key]
                 .into_iter()
-                .any(|s| func.site(at, s) == Some(top))
-            || (matches!(func.code.get(at), Some(crate::bytecode::Op::Await))
+                .any(|s| f.func.site(at, s) == Some(top))
+            || (matches!(f.func.code.get(at), Some(crate::bytecode::Op::Await))
                 && at > 0
-                && func.pos.get(at - 1) == Some(&top))
+                && f.func.pos.get(at - 1) == Some(&top))
     }
 
     /// The name frame `i` shows: none for the program's own or a module's top-level entry.
     fn frame_name(&mut self, i: usize) -> Option<String> {
         let f = &self.frames[i];
-        let func = self.proto_arc(f.proto_id);
+        let func = f.func.clone();
         let callee = self.stack.get(f.base.wrapping_sub(2)).map(|s| s.get());
         self.name_of(&func, callee)
     }
@@ -207,11 +205,7 @@ impl Vm {
     )> {
         let saved = self.coroutines.get(c as usize)?.saved.as_ref()?;
         let f = saved.frame.as_ref()?;
-        Some((
-            self.proto_arc(f.proto_id),
-            f.pc,
-            saved.stack.first().map(|s| s.get()),
-        ))
+        Some((f.func.clone(), f.pc, saved.stack.first().map(|s| s.get())))
     }
 
     /// One `stack` line for a site of a program or named module: `at name (file:line:col)`, or `at file:line:col`.
@@ -379,11 +373,10 @@ impl Vm {
             return;
         }
         let f = &self.frames[fi];
-        let func = self.proto_ref(f.proto_id);
-        let source = func.source();
+        let source = f.func.source();
         let offset = match f.kind {
             FrameKind::Native(..) => None,
-            _ => func.pos.get(f.pc.saturating_sub(1)).copied(),
+            _ => f.func.pos.get(f.pc.saturating_sub(1)).copied(),
         };
         let line = offset
             .map(|o| self.stack_line(o, None, source))

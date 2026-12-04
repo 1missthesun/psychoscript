@@ -1875,7 +1875,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                     }
                     out.push(']');
                 }
-                Kind::Closure(c) if vm.proto_ref(c.proto_id).class != 0 => {
+                Kind::Closure(c) if c.proto.class != 0 => {
                     let s = vm.class_shown(id);
                     out.push_str(&s);
                 }

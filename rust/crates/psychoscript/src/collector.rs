@@ -200,10 +200,8 @@ pub struct Heap {
     /// one, which copies them all (`own_base`). Most runs never do. Object `i` past them is at `i - base.len()` in
     /// the chunks. Empty in a heap made from scratch, as the image's is.
     base: Base,
+    /// `base`'s length, kept so the hot id-to-slot paths skip the `Base` match.
     base_len: usize,
-    /// Incremented whenever any built-in base object (`i < base_len`) is mutably accessed,
-    /// invalidating prototype/singleton method inline caches.
-    pub(crate) base_epoch: u32,
     len: usize,
     pub(crate) marking: bool,
     /// The run has made a `WeakMap` or `WeakSet`: marking looks for the tables it reaches and the keys values wait for,
@@ -277,7 +275,6 @@ impl Heap {
             chunks: vec![Vec::with_capacity(n.min(HEAP_CHUNK))],
             base: Base::Own(Vec::new()),
             base_len: 0,
-            base_epoch: 1,
             len: 0,
             marking: false,
             weak: false,
@@ -352,7 +349,6 @@ impl Heap {
             let j = i - self.base_len;
             return &mut self.chunks[j >> HEAP_CHUNK_BITS][j & HEAP_CHUNK_MASK];
         }
-        self.base_epoch = self.base_epoch.wrapping_add(1);
         &mut self.own_base()[i]
     }
 

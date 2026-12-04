@@ -816,13 +816,12 @@ fn result_done(vm: &mut Vm, fr: Frame, v: Value, both: bool) -> Value {
     let done = fr.index(vm, RESULT_AT) == 2;
     if fr.index(vm, RESULT_FOR) == FOR_DELEGATE {
         let (c, exit) = (caller(vm), fr.index(vm, RESULT_EXIT));
-        let (proto_id, pc) = (vm.frames[c].proto_id, vm.frames[c].pc);
-        let next_pc = if done {
+        let f = &mut vm.frames[c];
+        f.pc = if done {
             exit
         } else {
-            crate::vm::delegate_continue(&vm.proto_ref(proto_id).code, pc)
+            crate::vm::delegate_continue(&f.func.code, f.pc)
         };
-        vm.frames[c].pc = next_pc;
         return v;
     }
     vm.new_array(vec![v, Value::Bool(done)])
@@ -1205,15 +1204,11 @@ fn resume_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     };
     // The value is pushed; a done one leaves through the following `DelegateResult`'s exit, else it is skipped.
     let c = caller(vm);
-    let (proto_id, pc) = (vm.frames[c].proto_id, vm.frames[c].pc);
-    let next_pc = {
-        let code = &vm.proto_ref(proto_id).code;
-        match code.get(pc) {
-            Some(crate::bytecode::Op::DelegateResult(exit, _)) if done => *exit as usize,
-            _ => crate::vm::delegate_continue(code, pc + 1),
-        }
+    let f = &mut vm.frames[c];
+    f.pc = match f.func.code.get(f.pc) {
+        Some(crate::bytecode::Op::DelegateResult(exit, _)) if done => *exit as usize,
+        _ => crate::vm::delegate_continue(&f.func.code, f.pc + 1),
     };
-    vm.frames[c].pc = next_pc;
     Ok(Step::Done(v))
 }
 
