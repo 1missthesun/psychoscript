@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `require` and `import` of a name that is an `Object.prototype` key (`constructor`, `valueOf`, `toString`, ...)
+  fail with `Cannot import` like any unknown module, instead of returning a host value.
 - `Host.fn(..., { source })`: the `name` and `length` the program sees come from another function, so a wrapper
   keeps the name and length of the function it stands for.
 - `Host.observe(value, { before, after })` (Promise and Effect APIs): hooks around every call of a `Host.Fn`,
