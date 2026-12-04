@@ -1058,22 +1058,35 @@ impl Vm {
                 return Ok(());
             }
         }
-        if let (Value::Obj(id), Value::Num(n)) = (v, k) {
-            let o = &mut self.heap[*id as usize];
-            if o.flags == 0
-                && let Kind::Array(items) = &mut o.kind
+        if let (Value::Obj(id), Value::Num(n)) = (v, k)
+            && let i = *n as usize
+            && i as f64 == *n
+        {
+            // A present own element is overwritten in place. A hole or an append goes through the chain's setters
+            // when it has any (an inherited `"0"` setter takes the write), so only a chain without them appends here.
+            let o = &self.heap[*id as usize];
+            let dense = match &o.kind {
+                Kind::Array(items) if o.flags == 0 => Some((
+                    items.len(),
+                    items.get(i).is_some_and(|x| !matches!(x, Value::Uninit)),
+                )),
+                _ => None,
+            };
+            if let Some((len, present)) = dense
+                && (present || (i == len && i < MAX_ARRAY_LEN && !self.accessors_on_chain(*id)))
             {
-                let i = *n as usize;
-                if i as f64 == *n && i < items.len() {
-                    items[i] = val;
-                    self.heap.mark_contained(val);
-                    return Ok(());
+                if let Kind::Array(items) = &mut self.heap[*id as usize].kind {
+                    if present {
+                        items[i] = val;
+                    } else {
+                        items.push(val);
+                    }
                 }
-                if i as f64 == *n && i == items.len() {
-                    items.push(val);
-                    self.heap.mark_contained(val);
-                    return Ok(());
+                self.heap.mark_contained(val);
+                if !present {
+                    self.charge_elements(1);
                 }
+                return Ok(());
             }
         }
         // The reference resolves the base as a read does, so a nullish one fails as a read.

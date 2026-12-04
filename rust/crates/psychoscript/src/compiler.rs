@@ -580,6 +580,16 @@ fn compile_tail(
     {
         return None;
     }
+    // A whole-program compile hoists the tail's function declarations ahead of the prefix's statements, and what
+    // they read decides how the prefix's free names compile (a free write throws a TypeError rather than a
+    // ReferenceError once a hoisted function made the name a global). The prefix here was compiled before them, so
+    // such a tail compiles whole.
+    if program.body[prefix.stub_stmts..]
+        .iter()
+        .any(|s| matches!(s, Statement::FunctionDeclaration(_)))
+    {
+        return None;
+    }
     // Reject unless `prefix` is the exact canonical maximal split `find_prefix_split` would pick
     // on a cold cache, guaranteeing identical bytecode & snapshot hashes regardless of cache history.
     if program.body.len() > prefix.stub_stmts + 1 {

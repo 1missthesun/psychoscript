@@ -1253,6 +1253,8 @@ impl Vm {
         if let Kind::Array(items) = &mut self.heap[id as usize].kind {
             items.push(v);
         }
+        self.heap.mark_contained(v);
+        self.charge_elements(1);
         true
     }
 
@@ -5539,7 +5541,9 @@ impl Vm {
                     Op::NewArray(n) => {
                         let count = n as usize;
                         let start = self.stack.len() - count;
-                        let mut items = if count <= 32
+                        // An empty literal takes no pooled buffer: it would keep that capacity for as long as it lives.
+                        let mut items = if count != 0
+                            && count <= 32
                             && let Some(mut buf) = self.elem_pool.pop()
                         {
                             if buf.capacity() < count {
@@ -7153,7 +7157,8 @@ impl Vm {
             return match self.arith_local3_slow(va, vb, dst, op)? {
                 Some(v) => {
                     self.stack[base + dst as usize] = Slot::pack(v);
-                    Ok(true)
+                    // A string it made may have made a measurement due: the loop's safe point takes it, as after `Add`.
+                    Ok(!self.suspend_wanted)
                 }
                 None => Ok(false),
             };

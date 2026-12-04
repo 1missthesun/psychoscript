@@ -1008,21 +1008,30 @@ fn call_host(
         && vm.reads.table.is_empty()
         && home_of(vm).is_none()
     {
-        let raw = template_raw(vm, args);
         let root = args.first().copied().unwrap_or(Value::Undef);
-        let call_id = vm.host.next_call();
-        vm.host.enter_sync(call_id, target.label.clone());
-        let call_site = vm.call_location();
-        let call = vm
-            .host
-            .call(call_id, vm.call_site_code(call_site))
-            .with_raw(raw);
+        // Encoded before the call takes an id: a value the encoder declines goes the ordinary way with the same id
+        // sequence (and so the same durable call keys) as a run that never tried, such as one on an offload worker.
         let span = vm.host_span();
-        let mut encode = || try_plain_json(vm, root);
-        let res = fast(&mut encode, &call);
+        let text = try_plain_json(vm, root);
         vm.end_host_span(span);
-        vm.host.leave_sync();
-        if let Some(res) = res {
+        if let Some(text) = text {
+            let raw = template_raw(vm, args);
+            let call_id = vm.host.next_call();
+            vm.host.enter_sync(call_id, target.label.clone());
+            let call_site = vm.call_location();
+            let call = vm
+                .host
+                .call(call_id, vm.call_site_code(call_site))
+                .with_raw(raw);
+            let span = vm.host_span();
+            let mut text = Some(text);
+            let mut encode = || text.take();
+            let res = fast(&mut encode, &call);
+            vm.end_host_span(span);
+            vm.host.leave_sync();
+            // It always answers given the text (`HostFunction::with_plain_json`); a host that still declines ends the
+            // call as undefined rather than taking a second id.
+            let res = res.unwrap_or(Ok(HostValue::Undefined));
             return sync_result(vm, f.thenable, Returned::Now(res), target, call_id);
         }
     }

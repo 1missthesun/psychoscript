@@ -968,9 +968,9 @@ pub struct HostFunction {
     pub(crate) own_name: bool,
     pub(crate) properties: Properties,
     /// Optional zero-copy fast path for a sync function that only consumes its first argument as JSON text.
-    /// Runs only for `Body::Sync` when `args.len() <= 1`; the callback invokes the supplied encoder inside
-    /// its own host-accounting scope and returns `None` when the encoder rejects an exotic value so `call_host`
-    /// falls back to the ordinary `Body::Sync` path with identical semantics.
+    /// Runs only for `Body::Sync` when `args.len() <= 1`, and only once the argument has encoded: a value the
+    /// encoder declines (an exotic one) takes the ordinary `Body::Sync` path before the call takes an id. The
+    /// callback gets the text from the supplied encoder inside its own host-accounting scope and answers the call.
     pub(crate) plain_json: Option<
         Arc<dyn Fn(&mut dyn FnMut() -> Option<String>, &Call) -> Option<HostResult> + Send + Sync>,
     >,
