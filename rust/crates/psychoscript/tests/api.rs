@@ -1,10 +1,13 @@
 //! Host-facing behavior the conformance cases do not cover: limits, diagnostics and the data boundary.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use psychoscript::{
     Data, DiagnosticKind, HostFunction, HostString, HostValue, Json, Limits, ProgramOptions,
-    Runtime, Translate, TranslateFunctions,
+    RunOutcome, Runtime, Translate, TranslateFunctions, from_bytes, to_bytes,
 };
 use serde_json::json;
 
@@ -1427,4 +1430,258 @@ fn local_arith_superinstructions_soundness_and_slow_paths() {
     deep_src.push(';');
     let deep_out = run(&rt, &deep_src);
     assert_eq!(deep_out.result.unwrap(), json!(depth + 1));
+}
+
+#[test]
+fn inline_closure_call_semantics_and_frame_cache() {
+    let rt = Runtime::make();
+
+    // 1. Strict `this`, method `this`, arrow lexical `this`, fewer/exact/extra args,
+    //    `arguments.length`, rest params, class-without-new fallback, async & generator calls.
+    let outcome = run(
+        &rt,
+        r#"
+        function warm(a, b) { return a + b; }
+        // Populate spare_frames first so subsequent calls exercise the inline closure fast path.
+        let sum = 0;
+        for (let i = 0; i < 16; i++) sum += warm(i, 1);
+
+        function strictThis() { return this === undefined; }
+        const obj = {
+            tag: 42,
+            method() { return this.tag; },
+            makeArrow() { return () => this.tag; },
+        };
+        const arrow = obj.makeArrow();
+        const other = { tag: 99, arrow };
+
+        function padAndArgs(a, b, c) {
+            let local;
+            return [
+                a === undefined ? "U" : a,
+                b === undefined ? "U" : b,
+                c === undefined ? "U" : c,
+                local === undefined ? "U" : local,
+                arguments.length,
+                arguments[0] === undefined ? "U" : arguments[0],
+                arguments[2] === undefined ? "U" : arguments[2],
+            ];
+        }
+        function withRest(a, ...rest) { return [a, rest.length, rest[0] ?? -1]; }
+
+        class Box { constructor(v) { this.v = v; } }
+        let classErr = "";
+        try { Box(1); } catch (e) { classErr = e.name; }
+
+        function* gen(x) { yield x + 1; yield x + 2; }
+        async function addAsync(x, y) { return x + y; }
+
+        const g = gen(10);
+        const asyncVal = await addAsync(7, 8);
+
+        return {
+            sum,
+            plainThisUndef: strictThis(),
+            methodThis: obj.method(),
+            arrowPlain: arrow(),
+            arrowAsMethod: other.arrow(),
+            pad0: padAndArgs(),
+            pad1: padAndArgs(5),
+            pad2: padAndArgs(5, 6),
+            pad3: padAndArgs(5, 6, 7),
+            pad4: padAndArgs(5, 6, 7, 8),
+            rest0: withRest(1),
+            rest2: withRest(1, 20, 30),
+            classErr,
+            genVals: [g.next().value, g.next().value],
+            asyncVal,
+        };
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap().to_json(),
+        json!({
+            "sum": 136,
+            "plainThisUndef": true,
+            "methodThis": 42,
+            "arrowPlain": 42,
+            "arrowAsMethod": 42,
+            "pad0": ["U", "U", "U", "U", 0, "U", "U"],
+            "pad1": [5, "U", "U", "U", 1, 5, "U"],
+            "pad2": [5, 6, "U", "U", 2, 5, "U"],
+            "pad3": [5, 6, 7, "U", 3, 5, 7],
+            "pad4": [5, 6, 7, "U", 4, 5, 7],
+            "rest0": [1, 0, -1],
+            "rest2": [1, 2, 20],
+            "classErr": "TypeError",
+            "genVals": [11, 12],
+            "asyncVal": 15,
+        })
+    );
+
+    // 2. Depth 8 mutual recursion / call chain (all 8 protos hit the 8-slot frame cache)
+    //    and depth 10 chain (exercises eviction without corrupting caller frames).
+    let outcome = run(
+        &rt,
+        r#"
+        function c0(n) { return n <= 0 ? 1 : c1(n - 1) + 1; }
+        function c1(n) { return n <= 0 ? 1 : c2(n - 1) + 2; }
+        function c2(n) { return n <= 0 ? 1 : c3(n - 1) + 3; }
+        function c3(n) { return n <= 0 ? 1 : c4(n - 1) + 4; }
+        function c4(n) { return n <= 0 ? 1 : c5(n - 1) + 5; }
+        function c5(n) { return n <= 0 ? 1 : c6(n - 1) + 6; }
+        function c6(n) { return n <= 0 ? 1 : c7(n - 1) + 7; }
+        function c7(n) { return n <= 0 ? 1 : c0(n - 1) + 8; }
+
+        function d0(x) { return d1(x) + 1; }
+        function d1(x) { return d2(x) + 1; }
+        function d2(x) { return d3(x) + 1; }
+        function d3(x) { return d4(x) + 1; }
+        function d4(x) { return d5(x) + 1; }
+        function d5(x) { return d6(x) + 1; }
+        function d6(x) { return d7(x) + 1; }
+        function d7(x) { return d8(x) + 1; }
+        function d8(x) { return d9(x) + 1; }
+        function d9(x) { return x * 2; }
+
+        let total8 = 0;
+        for (let i = 0; i < 40; i++) total8 += c0(16);
+        let total10 = 0;
+        for (let i = 0; i < 20; i++) total10 += d0(i);
+        return [c0(16), total8, total10];
+        "#,
+    );
+    // 2 full cycles of (1+2+3+4+5+6+7+8 = 36) + base 1 = 73.
+    // d0(i) = 2*i + 9 -> sum_{i=0..19} (2*i + 9) = 380 + 180 = 560.
+    assert_eq!(outcome.result.unwrap().to_json(), json!([73, 2920, 560]));
+
+    // 3. Exact call-stack overflow depth parity (MAX_DEPTH = 10_000 frames above program),
+    //    both cold and after spare_frames are pre-populated.
+    let outcome = run(
+        &rt,
+        r#"
+        function warm(n) { return n > 0 ? warm(n - 1) : 0; }
+        warm(64);
+        let depth = 0;
+        function rec() {
+            depth += 1;
+            return rec();
+        }
+        try {
+            rec();
+            return ["no-throw", depth];
+        } catch (e) {
+            return [e.name, e.message, depth];
+        }
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap().to_json(),
+        json!(["RangeError", "Maximum call stack size exceeded", 10_000])
+    );
+}
+
+#[test]
+fn inline_closure_call_suspends_and_resumes_mid_chain() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicBool::new(false));
+
+    let make_rt = |entered: Option<Arc<AtomicBool>>, released: Option<Arc<AtomicBool>>| {
+        Runtime::make().globals(move |_| {
+            let e = entered.clone();
+            let r = released.clone();
+            let r2 = released.clone();
+            [
+                (
+                    "mark",
+                    HostFunction::new(move |_, _| {
+                        if let Some(flag) = &e {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        HostValue::Undefined
+                    }),
+                ),
+                (
+                    "held",
+                    HostFunction::new(move |_, _| {
+                        HostValue::Bool(r.as_ref().is_some_and(|f| !f.load(Ordering::SeqCst)))
+                    }),
+                ),
+                (
+                    "tick",
+                    HostFunction::new(move |args, _| {
+                        let _ = &r2;
+                        args.into_iter().next().unwrap_or_default()
+                    }),
+                ),
+            ]
+        })
+    };
+
+    // Pause deep inside an 8-closure call chain, serialize via to_bytes/from_bytes,
+    // and resume in a brand-new Runtime.
+    let code = r#"
+        function f1(x) { return f2(x + 1) + 10; }
+        function f2(x) { return f3(x + 2) + 20; }
+        function f3(x) { return f4(x + 3) + 30; }
+        function f4(x) { return f5(x + 4) + 40; }
+        function f5(x) { return f6(x + 5) + 50; }
+        function f6(x) { return f7(x + 6) + 60; }
+        function f7(x) { return f8(x + 7) + 70; }
+        function f8(x) {
+            mark();
+            while (held()) {}
+            return tick(x + 8);
+        }
+        // Pre-warm spare frames before the suspended call chain.
+        let pre = 0;
+        function leaf(a, b) { return a + b; }
+        for (let i = 0; i < 8; i++) pre += leaf(i, 1);
+        return pre + f1(100);
+    "#;
+
+    let rt = make_rt(Some(entered.clone()), Some(released.clone()));
+    let program = rt.program(code, &ProgramOptions::new());
+    let suspender = program.suspender();
+    let (outcome, suspend_res) = thread::scope(|s| {
+        let e = entered.clone();
+        let r = released.clone();
+        let handle = s.spawn(move || {
+            while !e.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut res = suspender.suspend(None);
+            for _ in 0..1000 {
+                match res {
+                    Err(err) if !err.running.is_empty() => thread::sleep(Duration::from_millis(1)),
+                    _ => break,
+                }
+                res = suspender.suspend(None);
+            }
+            r.store(true, Ordering::SeqCst);
+            res
+        });
+        let outcome = program.run_resumable().expect("resumable");
+        (outcome, handle.join().unwrap())
+    });
+
+    assert!(suspend_res.is_ok(), "suspend failed: {suspend_res:?}");
+    let RunOutcome::Suspended(suspended) = outcome else {
+        panic!("expected suspended outcome");
+    };
+    let bytes = to_bytes(&suspended.state);
+    let restored = from_bytes(&bytes).expect("from_bytes");
+    let fresh_rt = make_rt(None, None);
+    let resumed = fresh_rt
+        .resume(&restored)
+        .expect("resume")
+        .run_resumable()
+        .expect("resumed");
+    let RunOutcome::Done(done) = resumed else {
+        panic!("expected completed outcome after resume");
+    };
+    // pre = sum_{i=0..7} (i + 1) = 36
+    // f8 arg = 100 + 1+2+3+4+5+6+7 = 128; f8 returns 136; + 70+60+50+40+30+20+10 = 280 -> 416
+    // total = 36 + 416 = 452
+    assert_eq!(done.result.unwrap().to_json(), json!(452));
 }

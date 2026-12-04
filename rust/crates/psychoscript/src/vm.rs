@@ -2158,7 +2158,69 @@ impl Vm {
     }
 
     /// Pushes a frame for the closure at `stack[fpos]`, with receiver and `argc` arguments above it.
+    /// The plain-closure fast path handles retired-frame reuse without
+    /// `extra` args, async coroutine setup, or `MAX_DEPTH` counting; keeping it here rather than
+    /// in `run_frames` or `call_op` accelerates both `Op::Call` and `call_packed` callbacks
+    /// without adding register pressure to the dispatch loop or native calls.
+    #[inline(never)]
     fn push_closure_frame(
+        &mut self,
+        id: Id,
+        fpos: usize,
+        argc: usize,
+        is_base: bool,
+    ) -> Result<(), Value> {
+        if !self.spare_frames.is_empty()
+            && self.budget > 1
+            && self.frames.len() < MAX_DEPTH
+            && let Kind::Closure(c) = &self.heap[id as usize].kind
+            && c.proto.class == 0
+            && !c.proto.is_async
+            && (argc <= c.proto.nparams as usize || !c.proto.needs_extra)
+        {
+            self.budget -= 1;
+            let base = fpos + 2;
+            if c.proto.is_arrow {
+                self.stack[fpos + 1] = Slot::pack(c.this);
+            }
+            let np = c.proto.nparams as usize;
+            let nlocals = c.proto.nlocals as usize;
+            if argc > np {
+                self.stack.truncate(base + np);
+            }
+            if self.stack.len() != base + nlocals {
+                self.stack.resize(base + nlocals, Slot::UNDEF);
+            }
+            let Some(mut spare) = self.spare_frames.pop() else {
+                unreachable!();
+            };
+            if !Arc::ptr_eq(&spare.func, &c.proto) {
+                spare.func = c.proto.clone();
+            }
+            if !Arc::ptr_eq(&spare.upvals, &c.upvals)
+                && !(spare.upvals.is_empty() && c.upvals.is_empty())
+            {
+                spare.upvals = c.upvals.clone();
+            }
+            if !spare.extra.is_empty() {
+                spare.extra = Box::default();
+            }
+            spare.pc = 0;
+            spare.base = base;
+            spare.hbase = self.handlers.len() as u32;
+            spare.argc = argc as u32;
+            spare.kind = FrameKind::Normal;
+            spare.is_base = is_base;
+            spare.yield_pc = NO_YIELD;
+            self.frames.push(spare);
+            return Ok(());
+        }
+        self.push_closure_frame_slow(id, fpos, argc, is_base)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_closure_frame_slow(
         &mut self,
         id: Id,
         fpos: usize,
@@ -2198,8 +2260,10 @@ impl Vm {
                 self.stack.truncate(base + np);
             }
         }
-        self.stack
-            .resize(base + c.proto.nlocals as usize, Slot::UNDEF);
+        let target_len = base + c.proto.nlocals as usize;
+        if self.stack.len() != target_len {
+            self.stack.resize(target_len, Slot::UNDEF);
+        }
         let hbase = self.handlers.len() as u32;
         let kind = if c.proto.is_async && !c.proto.is_generator {
             let is_program = c.proto.is_program;
@@ -2230,16 +2294,17 @@ impl Vm {
                 {
                     spare.upvals = c.upvals.clone();
                 }
+                if !extra.is_empty() || !spare.extra.is_empty() {
+                    spare.extra = extra;
+                }
+                spare.pc = 0;
+                spare.base = base;
+                spare.hbase = hbase;
+                spare.argc = argc as u32;
+                spare.kind = kind;
+                spare.is_base = is_base;
+                spare.yield_pc = NO_YIELD;
                 self.push_frame(spare);
-                let f = self.frames.last_mut().expect("frame");
-                f.pc = 0;
-                f.base = base;
-                f.hbase = hbase;
-                f.extra = extra;
-                f.argc = argc as u32;
-                f.kind = kind;
-                f.is_base = is_base;
-                f.yield_pc = NO_YIELD;
             }
             None => {
                 let frame = Box::new(Frame {
