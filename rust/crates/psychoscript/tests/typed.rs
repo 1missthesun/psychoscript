@@ -934,3 +934,220 @@ fn a_suspended_run_keeps_the_typed_arrays_it_made_on_the_way() {
         json!(["[object ArrayBuffer]", 2, true, 5, "ArrayBuffer", 4])
     );
 }
+
+#[test]
+fn typed_array_fill_all_element_sizes_subranges_and_offset_views() {
+    let rt = Runtime::make();
+    // 1-, 2-, 4-, and 8-byte typed arrays: zero fill, uniform-byte fill, non-uniform pattern fill,
+    // subranges (positive, negative, empty/inverted), and offset views leaving surrounding buffer untouched.
+    let v = value(
+        &rt,
+        r#"
+        const out = [];
+
+        // 1-byte: Uint8Array, Int8Array, Uint8ClampedArray
+        const u8 = new Uint8Array([1, 2, 3, 4, 5, 6]);
+        u8.fill(0, 1, 4);
+        u8.fill(255, 4, 6);
+        u8.fill(9, 4, 2); // empty range (start > end) is a no-op
+        u8.fill(257, 0, 1); // wraps to 1
+        out.push(Array.from(u8));
+
+        const i8 = new Int8Array(6);
+        i8.fill(-1, 1, 5);
+        i8.fill(42, -3, -1);
+        out.push(Array.from(i8));
+
+        const u8c = new Uint8ClampedArray(5);
+        u8c.fill(300, 0, 2);
+        u8c.fill(-5, 2, 3);
+        u8c.fill(2.5, 3, 4);
+        u8c.fill(1.5, 4, 5);
+        out.push(Array.from(u8c));
+
+        // 2-byte: Uint16Array, Int16Array, Float16Array
+        const u16 = new Uint16Array(6);
+        u16.fill(0x1234, 1, 5);
+        u16.fill(0, 2, 4);
+        u16.fill(0xffff, 5, 6);
+        out.push(Array.from(u16));
+
+        const i16 = new Int16Array(5);
+        i16.fill(-1, 0, 5); // uniform 0xff bytes
+        i16.fill(-12345, 1, 4); // non-uniform 2-byte pattern
+        out.push(Array.from(i16));
+
+        const f16 = new Float16Array(4);
+        f16.fill(1.5, 1, 3);
+        out.push(Array.from(f16));
+
+        // 4-byte: Uint32Array, Int32Array, Float32Array
+        const u32 = new Uint32Array(6);
+        u32.fill(0x12345678, 0, 6);
+        u32.fill(0, 1, 3);
+        u32.fill(0xffffffff, 4, 5);
+        out.push(Array.from(u32));
+
+        const i32 = new Int32Array(5);
+        i32.fill(-1, 0, 5);
+        i32.fill(-0x1234567, 1, 4);
+        out.push(Array.from(i32));
+
+        const f32 = new Float32Array(5);
+        f32.fill(3.25, 1, 4);
+        f32.fill(0, 2, 3);
+        out.push(Array.from(f32));
+
+        // 8-byte: Float64Array, BigInt64Array, BigUint64Array
+        const f64 = new Float64Array(5);
+        f64.fill(1.23456789012345, 1, 4);
+        f64.fill(0, 2, 3);
+        out.push(Array.from(f64));
+
+        const bi64 = new BigInt64Array(4);
+        bi64.fill(-1n, 0, 4); // uniform 0xff
+        bi64.fill(0x0102030405060708n, 1, 3); // non-uniform 8-byte
+        out.push(Array.from(bi64).map(String));
+
+        const bu64 = new BigUint64Array(4);
+        bu64.fill(0x1111111111111111n, 0, 2); // uniform 0x11
+        bu64.fill(0xdeadbeefcafebaben, 2, 4); // non-uniform 8-byte
+        out.push(Array.from(bu64).map(String));
+
+        // Offset views: surrounding buffer bytes must stay untouched
+        const buf = new ArrayBuffer(32);
+        const all = new Uint8Array(buf);
+        all.fill(0xaa);
+        new Uint32Array(buf, 8, 3).fill(0x01020304);
+        new Uint16Array(buf, 20, 2).fill(0x5566);
+        new Uint8Array(buf, 26, 2).fill(0x77);
+        out.push(Array.from(all));
+
+        // Same-kind set (including overlapping views on one buffer)
+        const sbuf = new ArrayBuffer(24);
+        const words = new Uint32Array(sbuf);
+        words.set([10, 20, 30, 40, 50, 60]);
+        // Forward overlap: copy [0..4] to [2..6] -> [10, 20, 10, 20, 30, 40]
+        words.set(words.subarray(0, 4), 2);
+        const afterFwd = Array.from(words);
+        // Backward overlap: copy [2..6] to [0..4] -> [10, 20, 30, 40, 30, 40]
+        words.set(words.subarray(2, 6), 0);
+        const afterBwd = Array.from(words);
+        // Different buffer same-kind set
+        const dst = new Uint32Array(6);
+        dst.set(words);
+        out.push(afterFwd, afterBwd, Array.from(dst));
+
+        return out;
+        "#,
+    );
+    assert_eq!(
+        v,
+        json!([
+            [1, 0, 0, 0, 255, 255],
+            [0, -1, -1, 42, 42, 0],
+            [255, 255, 0, 2, 2],
+            [0, 0x1234, 0, 0, 0x1234, 0xffff],
+            [-1, -12345, -12345, -12345, -1],
+            [0, 1.5, 1.5, 0],
+            [
+                0x12345678u32,
+                0,
+                0,
+                0x12345678u32,
+                0xffffffffu32,
+                0x12345678u32
+            ],
+            [-1, -0x1234567, -0x1234567, -0x1234567, -1],
+            [0, 3.25, 0, 3.25, 0],
+            [0, 1.23456789012345, 0, 1.23456789012345, 0],
+            ["-1", "72623859790382856", "72623859790382856", "-1"],
+            [
+                "1229782938247303441",
+                "1229782938247303441",
+                "16045690984503098046",
+                "16045690984503098046"
+            ],
+            [
+                0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0x04, 0x03, 0x02, 0x01, 0x04, 0x03,
+                0x02, 0x01, 0x04, 0x03, 0x02, 0x01, 0x66, 0x55, 0x66, 0x55, 0xaa, 0xaa, 0x77, 0x77,
+                0xaa, 0xaa, 0xaa, 0xaa
+            ],
+            [10, 20, 10, 20, 30, 40],
+            [10, 20, 30, 40, 30, 40],
+            [10, 20, 30, 40, 30, 40]
+        ])
+    );
+
+    // Same-buffer set edge cases: invalid offsets (negative, ±Infinity, OOB, empty+Infinity),
+    // truncating offsets (NaN, -0.5 -> 0), and BigInt64Array <-> BigUint64Array overlapping set.
+    let edges = value(
+        &rt,
+        r#"
+        const capture = (fn) => {
+            try {
+                fn();
+                return "ok";
+            } catch (e) {
+                return e.name + ": " + e.message;
+            }
+        };
+        const buf = new ArrayBuffer(24);
+        const w = new Uint32Array(buf);
+        w.set([1, 2, 3, 4, 5, 6]);
+        const errs = [
+            capture(() => w.set(w.subarray(0, 2), -1)),
+            capture(() => w.set(w.subarray(0, 2), Infinity)),
+            capture(() => w.set(w.subarray(0, 2), -Infinity)),
+            capture(() => w.set(w.subarray(0, 4), 3)),
+            capture(() => w.set(w.subarray(0, 0), Infinity)),
+        ];
+        // NaN and -0.5 truncate to 0
+        w.set(w.subarray(4, 6), NaN);
+        const afterNan = Array.from(w);
+        w.set(w.subarray(2, 4), -0.5);
+        const afterNegHalf = Array.from(w);
+
+        // BigInt64Array <-> BigUint64Array overlapping same-buffer set (two's complement bits)
+        const bbuf = new ArrayBuffer(32);
+        const bi = new BigInt64Array(bbuf);
+        const bu = new BigUint64Array(bbuf);
+        bi.set([-1n, -2n, 3n, 4n]);
+        // Forward overlap across signed/unsigned views: copy bi[0..3] into bu[1..4]
+        bu.set(bi.subarray(0, 3), 1);
+        const afterBigFwd = [Array.from(bi).map(String), Array.from(bu).map(String)];
+        // Backward overlap across unsigned/signed views: copy bu[1..4] into bi[0..3]
+        bi.set(bu.subarray(1, 4), 0);
+        const afterBigBwd = [Array.from(bi).map(String), Array.from(bu).map(String)];
+
+        return [errs, afterNan, afterNegHalf, afterBigFwd, afterBigBwd];
+        "#,
+    );
+    assert_eq!(
+        edges,
+        json!([
+            [
+                "RangeError: Uint32Array.set: the source does not fit at that offset.",
+                "RangeError: Uint32Array.set: the source does not fit at that offset.",
+                "RangeError: Uint32Array.set: the source does not fit at that offset.",
+                "RangeError: Uint32Array.set: the source does not fit at that offset.",
+                "RangeError: Uint32Array.set: the source does not fit at that offset."
+            ],
+            [5, 6, 3, 4, 5, 6],
+            [3, 4, 3, 4, 5, 6],
+            [
+                ["-1", "-1", "-2", "3"],
+                [
+                    "18446744073709551615",
+                    "18446744073709551615",
+                    "18446744073709551614",
+                    "3"
+                ]
+            ],
+            [
+                ["-1", "-2", "3", "3"],
+                ["18446744073709551615", "18446744073709551614", "3", "3"]
+            ]
+        ])
+    );
+}

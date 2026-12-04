@@ -113,25 +113,28 @@ impl Elem {
     #[inline]
     pub fn read(self, b: &[u8]) -> f64 {
         match self {
-            Elem::U8 | Elem::ArrayBuffer | Elem::DataView => b[0] as f64,
-            Elem::U16 => u16::from_le_bytes([b[0], b[1]]) as f64,
+            Elem::U8 | Elem::U8C | Elem::ArrayBuffer | Elem::DataView => b[0] as f64,
             Elem::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
             Elem::I32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
             Elem::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-            Elem::F64 => f64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])),
+            Elem::F64 => f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            Elem::U16 => u16::from_le_bytes([b[0], b[1]]) as f64,
             Elem::I8 => b[0] as i8 as f64,
-            Elem::U8C => b[0] as f64,
             Elem::I16 => i16::from_le_bytes([b[0], b[1]]) as f64,
             Elem::F16 => f16_to_f64(u16::from_le_bytes([b[0], b[1]])),
             // A BigInt's value as the nearest number: `big` reads it exactly.
-            Elem::BigI64 => i64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])) as f64,
-            Elem::BigU64 => u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])) as f64,
+            Elem::BigI64 => {
+                i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f64
+            }
+            Elem::BigU64 => {
+                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f64
+            }
         }
     }
 
     /// A BigInt element little-endian at the start of `b`, exactly.
     pub fn read_big(self, b: &[u8]) -> i128 {
-        let raw = b[..8].try_into().unwrap_or([0; 8]);
+        let raw = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
         match self {
             Elem::BigU64 => u64::from_le_bytes(raw) as i128,
             _ => i64::from_le_bytes(raw) as i128,
@@ -144,32 +147,25 @@ impl Elem {
     pub fn write(self, n: f64, out: &mut [u8]) {
         match self {
             Elem::U8 | Elem::ArrayBuffer | Elem::DataView => out[0] = to_u8(n),
-            Elem::U16 => out[..2].copy_from_slice(&(to_u32(n) as u16).to_le_bytes()),
+            Elem::U8C => out[0] = to_u8_clamped(n),
             Elem::U32 => out[..4].copy_from_slice(&to_u32(n).to_le_bytes()),
-            Elem::I32 => out[..4].copy_from_slice(&(to_u32(n) as i32).to_le_bytes()),
+            Elem::I32 => out[..4].copy_from_slice(&to_i32(n).to_le_bytes()),
             Elem::F32 => {
                 let f = if n.is_nan() { f32::NAN } else { n as f32 };
-                out[..4].copy_from_slice(&f.to_le_bytes())
+                out[..4].copy_from_slice(&f.to_le_bytes());
             }
             Elem::F64 => {
                 let f = if n.is_nan() { f64::NAN } else { n };
-                out[..8].copy_from_slice(&f.to_le_bytes())
+                out[..8].copy_from_slice(&f.to_le_bytes());
             }
-            Elem::I8 => out[0] = to_u32(n) as u8,
-            // ToUint8Clamp: NaN is 0, then clamped, rounding half to even.
-            Elem::U8C => {
-                out[0] = if n.is_nan() {
-                    0
-                } else {
-                    n.clamp(0.0, 255.0).round_ties_even() as u8
-                }
-            }
-            Elem::I16 => out[..2].copy_from_slice(&(to_u32(n) as u16).to_le_bytes()),
+            Elem::U16 => out[..2].copy_from_slice(&to_u16(n).to_le_bytes()),
+            Elem::I8 => out[0] = to_i8(n) as u8,
+            Elem::I16 => out[..2].copy_from_slice(&to_i16(n).to_le_bytes()),
             Elem::F16 => out[..2].copy_from_slice(&f64_to_f16(n).to_le_bytes()),
             // A number into a BigInt element only from the host's side; the program's writes take BigInts.
             Elem::BigI64 | Elem::BigU64 => {
                 let i = if n.is_finite() { n.trunc() as i64 } else { 0 };
-                out[..8].copy_from_slice(&i.to_le_bytes())
+                out[..8].copy_from_slice(&i.to_le_bytes());
             }
         }
     }
@@ -259,12 +255,76 @@ pub fn big_bytes(vm: &Vm, v: &Value) -> [u8; 8] {
     le[..8].try_into().unwrap_or([0; 8])
 }
 
-/// ToUint32: modulo 2^32, with NaN and infinities as 0. ToUint16 and ToInt32 are its low bits.
+/// ToUint32: modulo 2^32, with NaN and infinities as 0.
+#[inline]
 pub fn to_u32(n: f64) -> u32 {
+    if (0.0..4294967296.0).contains(&n) {
+        return n as u32;
+    }
+    to_u32_slow(n)
+}
+
+#[cold]
+#[inline(never)]
+fn to_u32_slow(n: f64) -> u32 {
     if !n.is_finite() {
         return 0;
     }
     n.trunc().rem_euclid(4294967296.0) as u32
+}
+
+/// ToInt32: signed 32-bit two's complement, with NaN and infinities as 0.
+#[inline]
+pub fn to_i32(n: f64) -> i32 {
+    if (-2147483648.0..2147483648.0).contains(&n) {
+        return n as i32;
+    }
+    to_u32_slow(n) as i32
+}
+
+/// ToUint16: modulo 2^16, with NaN and infinities as 0.
+#[inline]
+pub fn to_u16(n: f64) -> u16 {
+    if (0.0..65536.0).contains(&n) {
+        return n as u16;
+    }
+    to_u16_slow(n)
+}
+
+#[cold]
+#[inline(never)]
+fn to_u16_slow(n: f64) -> u16 {
+    if !n.is_finite() {
+        return 0;
+    }
+    n.trunc().rem_euclid(65536.0) as u16
+}
+
+/// ToInt16: signed 16-bit two's complement, with NaN and infinities as 0.
+#[inline]
+pub fn to_i16(n: f64) -> i16 {
+    if (-32768.0..32768.0).contains(&n) {
+        return n as i16;
+    }
+    to_u16_slow(n) as i16
+}
+
+/// ToInt8: signed 8-bit two's complement, with NaN and infinities as 0.
+#[inline]
+pub fn to_i8(n: f64) -> i8 {
+    if (-128.0..128.0).contains(&n) {
+        return n as i8;
+    }
+    to_u8_slow(n) as i8
+}
+
+/// ToUint8Clamp: NaN is 0, clamped to 0..=255, rounding half to even.
+#[inline]
+pub fn to_u8_clamped(n: f64) -> u8 {
+    if (0.0..=255.0).contains(&n) {
+        return n.round_ties_even() as u8;
+    }
+    if n > 255.0 { 255 } else { 0 }
 }
 
 /// A typed array: a view of `len` elements at byte `start` of a storage object, a `Kind::Storage` heap object that
@@ -358,18 +418,41 @@ impl Bytes {
         }
     }
 
-    /// The element at `i`, as a number. Out of line: inlined, it reshapes the dispatch loop's fast path for a few
-    /// instructions' gain.
-    #[inline(never)]
+    /// The element at `i`, as a number.
+    #[inline]
     pub fn num(&self, vm: &Vm, i: usize) -> Option<f64> {
         if i >= self.len {
             return None;
         }
-        let size = self.elem.size();
-        let at = self.start + i * size;
-        storage(vm, self.store)
-            .get(at..at + size)
-            .map(|b| self.elem.read(b))
+        let buf = storage(vm, self.store);
+        match self.elem {
+            Elem::U8 | Elem::U8C => buf.get(self.start + i).map(|&b| b as f64),
+            Elem::U32 => {
+                let at = self.start + i * 4;
+                buf.get(at..at + 4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+            }
+            Elem::I32 => {
+                let at = self.start + i * 4;
+                buf.get(at..at + 4)
+                    .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+            }
+            Elem::F32 => {
+                let at = self.start + i * 4;
+                buf.get(at..at + 4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
+            }
+            Elem::F64 => {
+                let at = self.start + i * 8;
+                buf.get(at..at + 8)
+                    .map(|b| f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+            }
+            elem => {
+                let size = elem.size();
+                let at = self.start + i * size;
+                buf.get(at..at + size).map(|b| elem.read(b))
+            }
+        }
     }
 
     /// Writes the element at `i`, converted; an index out of range writes nothing.
@@ -378,10 +461,51 @@ impl Bytes {
         if i >= self.len {
             return;
         }
-        let size = self.elem.size();
-        let at = self.start + i * size;
-        if let Some(b) = storage_mut(vm, self.store).get_mut(at..at + size) {
-            self.elem.write(n, b);
+        let buf = storage_mut(vm, self.store);
+        match self.elem {
+            Elem::U8 => {
+                if let Some(slot) = buf.get_mut(self.start + i) {
+                    *slot = to_u8(n);
+                }
+            }
+            Elem::U8C => {
+                if let Some(slot) = buf.get_mut(self.start + i) {
+                    *slot = to_u8_clamped(n);
+                }
+            }
+            Elem::U32 => {
+                let at = self.start + i * 4;
+                if let Some(b) = buf.get_mut(at..at + 4) {
+                    b.copy_from_slice(&to_u32(n).to_le_bytes());
+                }
+            }
+            Elem::I32 => {
+                let at = self.start + i * 4;
+                if let Some(b) = buf.get_mut(at..at + 4) {
+                    b.copy_from_slice(&to_i32(n).to_le_bytes());
+                }
+            }
+            Elem::F32 => {
+                let at = self.start + i * 4;
+                if let Some(b) = buf.get_mut(at..at + 4) {
+                    let f = if n.is_nan() { f32::NAN } else { n as f32 };
+                    b.copy_from_slice(&f.to_le_bytes());
+                }
+            }
+            Elem::F64 => {
+                let at = self.start + i * 8;
+                if let Some(b) = buf.get_mut(at..at + 8) {
+                    let f = if n.is_nan() { f64::NAN } else { n };
+                    b.copy_from_slice(&f.to_le_bytes());
+                }
+            }
+            elem => {
+                let size = elem.size();
+                let at = self.start + i * size;
+                if let Some(b) = buf.get_mut(at..at + size) {
+                    elem.write(n, b);
+                }
+            }
         }
     }
 
@@ -443,7 +567,17 @@ impl Bytes {
 }
 
 /// ToUint8: modulo 256, with NaN and infinities as 0.
+#[inline]
 pub fn to_u8(n: f64) -> u8 {
+    if (0.0..256.0).contains(&n) {
+        return n as u8;
+    }
+    to_u8_slow(n)
+}
+
+#[cold]
+#[inline(never)]
+fn to_u8_slow(n: f64) -> u8 {
     if !n.is_finite() {
         return 0;
     }
@@ -979,7 +1113,36 @@ pub(super) fn collect(
                 vm.type_error("Cannot mix BigInt and other types, use explicit conversions")
             );
         }
-        if elem.is_big() {
+        if elem.is_big() || b.elem == elem {
+            if let Sink::Set { target, offset } = into {
+                let dst = bytes_ref(vm, target);
+                if b.store == dst.store {
+                    let offset = match offset {
+                        Value::Undef => 0.0,
+                        v => super::builtin_integer(vm, &v)?,
+                    };
+                    if offset < 0.0 || b.len as f64 + offset > dst.len as f64 {
+                        let name = dst.elem.name();
+                        return Err(vm.range_error(&format!(
+                            "{name}.set: the source does not fit at that offset."
+                        )));
+                    }
+                    let size = dst.elem.size();
+                    if let Some(byte_len) = b.len.checked_mul(size)
+                        && byte_len > 0
+                        && let Some(src_end) = b.start.checked_add(byte_len)
+                        && let Some(off_bytes) = (offset as usize).checked_mul(size)
+                        && let Some(dst_start) = dst.start.checked_add(off_bytes)
+                        && let Some(dst_end) = dst_start.checked_add(byte_len)
+                    {
+                        let buf = storage_mut(vm, dst.store);
+                        if src_end <= buf.len() && dst_end <= buf.len() {
+                            buf.copy_within(b.start..src_end, dst_start);
+                        }
+                    }
+                    return Ok(Value::Undef);
+                }
+            }
             return collected_bytes(vm, b.to_vec(vm), b.len, into);
         }
         let values = b.nums(vm);
@@ -1145,8 +1308,14 @@ fn collected_bytes(vm: &mut Vm, bytes: Vec<u8>, count: usize, into: Sink) -> Res
             "{name}.set: the source does not fit at that offset."
         )));
     }
-    let start = b.start + offset as usize * b.elem.size();
-    storage_mut(vm, b.store)[start..start + bytes.len()].copy_from_slice(&bytes);
+    let size = b.elem.size();
+    if let Some(off_bytes) = (offset as usize).checked_mul(size)
+        && let Some(start) = b.start.checked_add(off_bytes)
+        && let Some(end) = start.checked_add(bytes.len())
+        && let Some(dst) = storage_mut(vm, b.store).get_mut(start..end)
+    {
+        dst.copy_from_slice(&bytes);
+    }
     Ok(Value::Undef)
 }
 
@@ -1531,9 +1700,11 @@ fn u_fill(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let len = len_of(vm, id);
     let s = rel_index(vm, &arg(args, 1), len, 0)?;
     let e = rel_index(vm, &arg(args, 2), len, len)?;
-    let b = bytes_ref(vm, id);
-    for i in s..e {
-        b.put(vm, i, v);
+    if e > s {
+        let b = bytes_ref(vm, id);
+        if let Some(target) = b.data_mut(vm).get_mut(s..e) {
+            target.fill(v);
+        }
     }
     Ok(this)
 }
@@ -2576,5 +2747,177 @@ pub(crate) fn family_step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Res
         WALK => walk_step(vm, fr, input),
         REDUCE => reduce_step(vm, fr, input),
         _ => Ok(Step::Done(Value::Undef)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_to_u8(n: f64) -> u8 {
+        if !n.is_finite() {
+            return 0;
+        }
+        n.trunc().rem_euclid(256.0) as u8
+    }
+
+    fn ref_to_i8(n: f64) -> i8 {
+        ref_to_u8(n) as i8
+    }
+
+    fn ref_to_u16(n: f64) -> u16 {
+        if !n.is_finite() {
+            return 0;
+        }
+        n.trunc().rem_euclid(65536.0) as u16
+    }
+
+    fn ref_to_i16(n: f64) -> i16 {
+        ref_to_u16(n) as i16
+    }
+
+    fn ref_to_u32(n: f64) -> u32 {
+        if !n.is_finite() {
+            return 0;
+        }
+        n.trunc().rem_euclid(4294967296.0) as u32
+    }
+
+    fn ref_to_i32(n: f64) -> i32 {
+        ref_to_u32(n) as i32
+    }
+
+    fn ref_to_u8_clamped(n: f64) -> u8 {
+        if n.is_nan() {
+            0
+        } else {
+            n.clamp(0.0, 255.0).round_ties_even() as u8
+        }
+    }
+
+    #[test]
+    fn integer_conversions_match_ecma262_edge_cases() {
+        let mut samples = vec![
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+            1e-300,
+            -1e-300,
+            0.1,
+            -0.1,
+            0.49999999999999994,
+            0.5,
+            -0.5,
+            0.5000000000000001,
+            0.9,
+            -0.9,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            3.5,
+            -3.5,
+            126.5,
+            127.0,
+            127.5,
+            127.9,
+            128.0_f64.next_down(),
+            128.0,
+            128.0_f64.next_up(),
+            128.5,
+            -127.5,
+            -127.9,
+            -128.0_f64.next_up(),
+            -128.0,
+            -128.0_f64.next_down(),
+            -128.5,
+            -129.0,
+            254.5,
+            255.0,
+            255.4,
+            255.5,
+            255.9,
+            256.0_f64.next_down(),
+            256.0,
+            256.0_f64.next_up(),
+            256.5,
+            257.0,
+            -255.0,
+            -255.5,
+            -256.0,
+            -256.5,
+            -257.0,
+            32767.0,
+            32767.9,
+            32768.0_f64.next_down(),
+            32768.0,
+            32768.5,
+            -32767.9,
+            -32768.0,
+            -32768.0_f64.next_down(),
+            -32768.5,
+            -32769.0,
+            65535.0,
+            65535.9,
+            65536.0_f64.next_down(),
+            65536.0,
+            65536.5,
+            -65535.0,
+            -65536.0,
+            -65537.0,
+            2147483647.0,
+            2147483648.0_f64.next_down(),
+            2147483648.0,
+            2147483648.5,
+            2147483649.0,
+            -2147483647.0,
+            -2147483648.0,
+            -2147483648.0_f64.next_down(),
+            -2147483648.5,
+            -2147483649.0,
+            4294967295.0,
+            4294967296.0_f64.next_down(),
+            4294967296.0,
+            4294967296.5,
+            4294967297.0,
+            -4294967295.0,
+            -4294967296.0,
+            -4294967297.0,
+            9007199254740991.0,  // 2^53 - 1
+            9007199254740992.0,  // 2^53
+            -9007199254740991.0, // -(2^53 - 1)
+            -9007199254740992.0, // -2^53
+            1e20,
+            -1e20,
+        ];
+        // Dense sweep around 0..=260 including half-integers for round-ties-even.
+        for i in -10..=260 {
+            samples.push(i as f64);
+            samples.push(i as f64 + 0.5);
+        }
+
+        for n in samples {
+            assert_eq!(to_u8(n), ref_to_u8(n), "to_u8({n:?})");
+            assert_eq!(to_i8(n), ref_to_i8(n), "to_i8({n:?})");
+            assert_eq!(to_u16(n), ref_to_u16(n), "to_u16({n:?})");
+            assert_eq!(to_i16(n), ref_to_i16(n), "to_i16({n:?})");
+            assert_eq!(to_u32(n), ref_to_u32(n), "to_u32({n:?})");
+            assert_eq!(to_i32(n), ref_to_i32(n), "to_i32({n:?})");
+            assert_eq!(
+                to_u8_clamped(n),
+                ref_to_u8_clamped(n),
+                "to_u8_clamped({n:?})"
+            );
+        }
     }
 }

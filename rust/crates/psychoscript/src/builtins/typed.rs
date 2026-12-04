@@ -325,9 +325,12 @@ fn view_set(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let n = vm.number_of(&list[0])?;
         let mut out = [0u8; 8];
         match ty {
-            0 | 1 => out[0] = super::bytes::to_u32(n) as u8,
-            2 | 3 => out[..2].copy_from_slice(&(super::bytes::to_u32(n) as u16).to_le_bytes()),
-            4 | 5 => out[..4].copy_from_slice(&super::bytes::to_u32(n).to_le_bytes()),
+            0 => out[0] = super::bytes::to_i8(n) as u8,
+            1 => out[0] = super::bytes::to_u8(n),
+            2 => out[..2].copy_from_slice(&super::bytes::to_i16(n).to_le_bytes()),
+            3 => out[..2].copy_from_slice(&super::bytes::to_u16(n).to_le_bytes()),
+            4 => out[..4].copy_from_slice(&super::bytes::to_i32(n).to_le_bytes()),
+            5 => out[..4].copy_from_slice(&super::bytes::to_u32(n).to_le_bytes()),
             6 => out[..2].copy_from_slice(&super::bytes::f64_to_f16(n).to_le_bytes()),
             7 => out[..4].copy_from_slice(&(n as f32).to_le_bytes()),
             _ => out.copy_from_slice(&n.to_le_bytes()),
@@ -547,11 +550,42 @@ fn t_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let len = bytes_ref(vm, id).len;
     let s = rel_index(vm, &arg(args, 1), len, 0)?;
     let e = rel_index(vm, &arg(args, 2), len, len)?;
+    if e <= s {
+        return Ok(this);
+    }
     let b = bytes_ref(vm, id);
     let size = b.elem.size();
-    let bytes = b.data_mut(vm);
-    for i in s..e.max(s) {
-        bytes[i * size..(i + 1) * size].copy_from_slice(&one[..size]);
+    let Some(target) = b.data_mut(vm).get_mut(s * size..e * size) else {
+        return Ok(this);
+    };
+    let first = one[0];
+    if size == 1 || one[..size].iter().all(|&byte| byte == first) {
+        target.fill(first);
+    } else {
+        match size {
+            2 => {
+                let pat = [one[0], one[1]];
+                let (chunks, _) = target.as_chunks_mut::<2>();
+                chunks.fill(pat);
+            }
+            4 => {
+                let pat = [one[0], one[1], one[2], one[3]];
+                let (chunks, _) = target.as_chunks_mut::<4>();
+                chunks.fill(pat);
+            }
+            8 => {
+                let pat = [
+                    one[0], one[1], one[2], one[3], one[4], one[5], one[6], one[7],
+                ];
+                let (chunks, _) = target.as_chunks_mut::<8>();
+                chunks.fill(pat);
+            }
+            _ => {
+                for c in target.chunks_exact_mut(size) {
+                    c.copy_from_slice(&one[..size]);
+                }
+            }
+        }
     }
     Ok(this)
 }
