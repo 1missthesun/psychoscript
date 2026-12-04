@@ -2138,11 +2138,12 @@ impl Vm {
         argc: usize,
         is_base: bool,
     ) -> Result<(), Value> {
+        let mut c = match &self.heap[id as usize].kind {
+            Kind::Closure(c) => c.as_ref(),
+            _ => return Ok(()),
+        };
         // A class constructor runs only for `new` (see `classes.rs`).
-        if let Kind::Closure(c) = &self.heap[id as usize].kind
-            && c.proto.class != 0
-            && !std::mem::take(&mut self.constructing)
-        {
+        if c.proto.class != 0 && !std::mem::take(&mut self.constructing) {
             self.stack.truncate(fpos);
             return Err(self.class_call_error(id));
         }
@@ -2157,47 +2158,55 @@ impl Vm {
         if self.budget <= 0 {
             return self.push_closure_frame_out(id, fpos, argc, is_base);
         }
-        let Kind::Closure(c) = &self.heap[id as usize].kind else {
-            return Ok(());
-        };
-        let proto = c.proto.clone();
-        let upvals = c.upvals.clone();
-        if proto.is_arrow {
+        if c.proto.is_arrow {
             self.stack[fpos + 1] = Slot::pack(c.this);
         }
         let base = fpos + 2;
-        let np = proto.nparams as usize;
+        let np = c.proto.nparams as usize;
         let mut extra: Box<[Value]> = Box::default();
         if argc > np {
-            if proto.needs_extra {
+            if c.proto.needs_extra {
                 extra = self.stack.drain(base + np..).map(Slot::get).collect();
             } else {
                 self.stack.truncate(base + np);
             }
         }
         self.stack
-            .resize(base + proto.nlocals as usize, Slot::UNDEF);
-        let kind = if proto.is_async && !proto.is_generator {
-            let promise = if proto.is_program {
+            .resize(base + c.proto.nlocals as usize, Slot::UNDEF);
+        let hbase = self.handlers.len() as u32;
+        let kind = if c.proto.is_async && !c.proto.is_generator {
+            let is_program = c.proto.is_program;
+            let promise = if is_program {
                 None
             } else {
                 Some(self.new_promise())
             };
-            FrameKind::Async(self.new_coroutine(promise))
+            let coro = self.new_coroutine(promise);
+            let Kind::Closure(reloaded) = &self.heap[id as usize].kind else {
+                return Ok(());
+            };
+            c = reloaded.as_ref();
+            FrameKind::Async(coro)
         } else {
             FrameKind::Normal
         };
-        let hbase = self.handlers.len() as u32;
         // Reuse a retired frame and write its fields in place: building a fresh one on the stack and copying it in
-        // stalls on store forwarding.
+        // stalls on store forwarding. Keep its existing `func`/`upvals` `Arc`s when they already match to avoid
+        // atomic refcount churn on recursive and callback-heavy calls.
         match self.spare_frames.pop() {
-            Some(spare) => {
+            Some(mut spare) => {
+                if !Arc::ptr_eq(&spare.func, &c.proto) {
+                    spare.func = c.proto.clone();
+                }
+                if !Arc::ptr_eq(&spare.upvals, &c.upvals)
+                    && !(spare.upvals.is_empty() && c.upvals.is_empty())
+                {
+                    spare.upvals = c.upvals.clone();
+                }
                 self.push_frame(spare);
                 let f = self.frames.last_mut().expect("frame");
-                f.func = proto;
                 f.pc = 0;
                 f.base = base;
-                f.upvals = upvals;
                 f.hbase = hbase;
                 f.extra = extra;
                 f.argc = argc as u32;
@@ -2205,19 +2214,22 @@ impl Vm {
                 f.is_base = is_base;
                 f.yield_pc = NO_YIELD;
             }
-            None => self.push_frame(Box::new(Frame {
-                func: proto,
-                pc: 0,
-                base,
-                upvals,
-                hbase,
-                extra,
-                argc: argc as u32,
-                kind,
-                is_base,
-                yield_pc: NO_YIELD,
-                depth: 0,
-            })),
+            None => {
+                let frame = Box::new(Frame {
+                    func: c.proto.clone(),
+                    pc: 0,
+                    base,
+                    upvals: c.upvals.clone(),
+                    hbase,
+                    extra,
+                    argc: argc as u32,
+                    kind,
+                    is_base,
+                    yield_pc: NO_YIELD,
+                    depth: 0,
+                });
+                self.push_frame(frame);
+            }
         }
         Ok(())
     }
@@ -3774,6 +3786,10 @@ impl Vm {
 
     /// The dispatch loop. `resumable` lets a suspend stop it at a back-edge, leaving its frames for later.
     fn run_frames(&mut self, resumable: bool) -> Result<Exit, Value> {
+        // Keep the two most recent `Arc<FuncProto>`s across frame switches so recursive and caller↔callee loops
+        // swap pointers instead of cloning/dropping on every frame transition.
+        let mut func: Option<Arc<FuncProto>> = None;
+        let mut other: Option<Arc<FuncProto>> = None;
         'outer: loop {
             let fi = self.frames.len() - 1;
             if let FrameKind::Native(op, sub) = self.frames[fi].kind {
@@ -3791,7 +3807,21 @@ impl Vm {
                     }
                 }
             }
-            let func = self.frames[fi].func.clone();
+            if !func
+                .as_ref()
+                .is_some_and(|f| Arc::ptr_eq(f, &self.frames[fi].func))
+            {
+                std::mem::swap(&mut func, &mut other);
+                if !func
+                    .as_ref()
+                    .is_some_and(|f| Arc::ptr_eq(f, &self.frames[fi].func))
+                {
+                    func = Some(self.frames[fi].func.clone());
+                }
+            }
+            let Some(func) = func.as_deref() else {
+                unreachable!();
+            };
             let code: &[Op] = &func.code;
             let base = self.frames[fi].base;
             let mut pc = self.frames[fi].pc;
@@ -3800,7 +3830,7 @@ impl Vm {
                 ($e:expr) => {{
                     let e = $e;
                     self.frames[fi].pc = pc;
-                    self.locate(&e, &func, pc);
+                    self.locate(&e, func, pc);
                     match self.handle_throw(e) {
                         Ok(()) => continue 'outer,
                         Err(r) => return r,
