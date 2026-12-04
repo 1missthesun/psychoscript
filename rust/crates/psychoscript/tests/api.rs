@@ -2782,3 +2782,292 @@ fn get_prop_local_semantics_getters_primitives_and_error_locations() {
         }
     }
 }
+
+#[test]
+fn for_loop_superinstruction_and_local_imm_to_semantics() {
+    let rt = Runtime::make();
+    let outcome = rt.execute(
+        r#"
+        const out = [];
+
+        // Counted for-loop (< and <=), var/let, prefix/postfix ++, 0-iter, empty body.
+        const n5 = 5;
+        let sLt = 0;
+        for (let i = 0; i < n5; i++) sLt += i;
+        let sLe = 0;
+        for (let i = 0; i <= n5; ++i) sLe += i;
+        let zeroLt = 0;
+        for (let i = 5; i < n5; i++) zeroLt++;
+        let zeroLe = 0;
+        for (let i = 6; i <= n5; i++) zeroLe++;
+        var emptyI = 0;
+        for (emptyI = 0; emptyI < n5; emptyI++) {}
+        out.push(sLt, sLe, zeroLt, zeroLe, emptyI);
+
+        // break, continue, labeled continue/break, try/finally continue.
+        const n6 = 6;
+        let bcSum = 0;
+        let finCount = 0;
+        for (let i = 0; i < n6; i++) {
+            try {
+                if (i === 1) continue;
+                if (i === 4) break;
+                bcSum += i;
+            } finally {
+                finCount++;
+            }
+        }
+        let nested = 0;
+        const limY = 3;
+        const limX = 4;
+        outer: for (let y = 0; y <= limY; y++) {
+            for (let x = 0; x < limX; x++) {
+                if (x === 2) continue outer;
+                nested += y * 10 + x;
+            }
+        }
+        out.push(bcSum, finCount, nested);
+
+        // Body mutates i and limit; NaN index and NaN limit.
+        let dynLim = 8;
+        const seen = [];
+        for (let i = 0; i < dynLim; i++) {
+            seen.push(i);
+            if (i === 1) i = 3;
+            if (i === 4) dynLim = 6;
+        }
+        let nanIters = 0;
+        let nanLim = 5;
+        for (let i = 0; i < nanLim; i++) {
+            nanIters++;
+            if (i === 1) i = NaN;
+        }
+        let nanLimVal = NaN;
+        let zeroNan = 0;
+        for (let i = 0; i < nanLimVal; i++) zeroNan++;
+        out.push(seen.join(","), nanIters, zeroNan);
+
+        // Per-iteration let closure capture still isolates bindings.
+        const fns = [];
+        const capN = 3;
+        for (let i = 0; i < capN; i++) fns.push(() => i);
+        out.push(fns.map((f) => f()).join(","));
+
+        // Non-numeric slow paths: BigInt, string limit, valueOf on limit and index.
+        const bigLim = 3n;
+        let bigSum = 0n;
+        for (let i = 0n; i < bigLim; i++) bigSum += i;
+        let bigLeSum = 0n;
+        for (let i = 0n; i <= bigLim; i++) bigLeSum += i;
+        const strLim = "3";
+        let strCount = 0;
+        for (let i = 0; i < strLim; i++) strCount++;
+
+        let limCalls = 0;
+        const objLim = { valueOf() { limCalls++; return 3; } };
+        const limLog = [];
+        for (let vi = 0; vi < objLim; vi++) {
+            limLog.push(vi);
+        }
+
+        // Index becomes an object with valueOf() that mutates limit (which also has valueOf()).
+        let bothLimVal = 2;
+        const bothLim = { valueOf() { return bothLimVal; } };
+        const bothSeen = [];
+        for (let i = 0; i <= bothLim; i++) {
+            bothSeen.push(Number(i));
+            if (i === 0) {
+                i = { valueOf() { bothLimVal = 4; return 2; } };
+            }
+        }
+        out.push(Number(bigSum), Number(bigLeSum), strCount, limCalls + ":" + limLog.join(","), bothSeen.join(","));
+
+        // const loop index still throws TypeError.
+        let constLoopThrew = false;
+        try {
+            const cn = 2;
+            for (const i = 0; i < cn; i++) {}
+        } catch (e) {
+            constLoopThrew = e instanceof TypeError;
+        }
+        out.push(constLoopThrew);
+
+        // Local-immediate 3-operand arithmetic: init, assign, compound, aliasing, -0.0 preservation.
+        const base = 10;
+        const add1 = base + 5;
+        const addNeg = base + (-3);
+        const sub1 = base - 4;
+        const subImm = 1 - base;
+        const subImm255 = 255 - base;
+        const mulR = base * 4;
+        const mulL = 5 * base;
+        const divR = base / 4;
+        let alias = 20;
+        alias = 1 - alias;
+        alias = alias + 19;
+        alias = alias - 10;
+        alias = alias * 3;
+        alias = alias / 5;
+        let comp = 10;
+        comp += 5;
+        comp -= 3;
+        comp *= 2;
+        comp /= 4;
+        out.push(add1, addNeg, sub1, subImm, subImm255, mulR, mulL, divR, alias, comp);
+
+        // -0.0 sign preservation (must NOT conflate x - 0 with x + 0 or -0 literal with +0).
+        const negZero = -0;
+        const mzSub0 = negZero - 0;
+        const mzAdd0 = negZero + 0;
+        const mulNeg0 = base * -0;
+        const divNeg0 = base / -0;
+        out.push(
+            Object.is(mzSub0, -0),
+            Object.is(mzAdd0, 0),
+            Object.is(mulNeg0, -0),
+            divNeg0 === -Infinity
+        );
+
+        // Non-numeric slow paths for local-imm-to: string, BigInt error, valueOf/toPrimitive hints.
+        const str5 = "5";
+        const sAdd = str5 + 1;
+        const sSub = str5 - 1;
+        const sSubImm = 1 - str5;
+        const sMul = str5 * 3;
+        const sDiv = str5 / 2;
+        let bigMixThrew = false;
+        try {
+            const b5 = 5n;
+            const bad = b5 + 1;
+            void bad;
+        } catch (e) {
+            bigMixThrew = e instanceof TypeError;
+        }
+        const hints = [];
+        const hintObj = {
+            [Symbol.toPrimitive](h) {
+                hints.push(h);
+                return 6;
+            }
+        };
+        const hAdd = hintObj + 1;
+        const hSub = hintObj - 1;
+        const hSubImm = 10 - hintObj;
+        const hMul = hintObj * 2;
+        const hDiv = hintObj / 3;
+        out.push(sAdd, sSub, sSubImm, sMul, sDiv, bigMixThrew, hints.join(","), hAdd, hSub, hSubImm, hMul, hDiv);
+
+        // TDZ self-reference and const reassignment errors remain intact.
+        let tdzThrew = false;
+        try {
+            let tdz = 1 - tdz;
+            void tdz;
+        } catch (e) {
+            tdzThrew = e instanceof ReferenceError;
+        }
+        let constAssignThrew = false;
+        try {
+            const locked = 1;
+            locked = base + 1;
+        } catch (e) {
+            constAssignThrew = e instanceof TypeError;
+        }
+        out.push(tdzThrew, constAssignThrew);
+
+        return out;
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([
+            10,
+            15,
+            0,
+            0,
+            5,
+            5,
+            5,
+            124,
+            "0,1,4,5",
+            2,
+            0,
+            "0,1,2",
+            3,
+            6,
+            3,
+            "4:0,1,2",
+            "0,3,4",
+            true,
+            15,
+            7,
+            6,
+            -9,
+            245,
+            40,
+            50,
+            2.5,
+            -6,
+            6,
+            true,
+            true,
+            true,
+            true,
+            "51",
+            4,
+            -4,
+            15,
+            2.5,
+            true,
+            "default,number,number,number,number",
+            7,
+            5,
+            4,
+            12,
+            2,
+            true,
+            true
+        ])
+    );
+
+    // Comparison error inside a fused ForLoopLt (mutating limit to Symbol.iterator / unconvertible object)
+    // must point at the test clause (`i < lim`), not the update clause (`i++`).
+    let cmp_sym_err = rt
+        .execute(
+            "let lim = 3;\nfor (\n  let i = 0;\n  i < lim;\n  i++\n) {\n  if (i === 1) lim = Symbol.iterator;\n}\n",
+        )
+        .result
+        .unwrap_err();
+    assert_eq!(cmp_sym_err.location, Some((4, 3)));
+    let cmp_obj_err = rt
+        .execute(
+            "let lim = 3;\nfor (\n  let i = 0;\n  i < lim;\n  i++\n) {\n  if (i === 1) lim = Object.create(null);\n}\n",
+        )
+        .result
+        .unwrap_err();
+    assert_eq!(cmp_obj_err.location, Some((4, 3)));
+
+    // Update error inside a fused ForLoopLt (mutating index to Object.create(null) or
+    // an unconvertible object with valueOf/toString returning objects) must still point
+    // at the update clause (`i++`), not the test clause (`i < lim`).
+    let upd_err = rt
+        .execute(
+            "const lim = 3;\nfor (\n  let i = 0;\n  i < lim;\n  i++\n) {\n  if (i === 1) i = Object.create(null);\n}\n",
+        )
+        .result
+        .unwrap_err();
+    assert_eq!(upd_err.location, Some((5, 3)));
+    let upd_conv_err = rt
+        .execute(
+            "const lim = 3;\nfor (\n  let i = 0;\n  i < lim;\n  i++\n) {\n  if (i === 1) i = { valueOf() { return {}; }, toString() { return {}; } };\n}\n",
+        )
+        .result
+        .unwrap_err();
+    assert_eq!(upd_conv_err.location, Some((5, 3)));
+    let cmp_exotic_err = rt
+        .execute(
+            "let lim = 3;\nfor (\n  let i = 0;\n  i < lim;\n  i++\n) {\n  if (i === 1) lim = { [Symbol.toPrimitive]: 123 };\n}\n",
+        )
+        .result
+        .unwrap_err();
+    assert_eq!(cmp_exotic_err.location, Some((4, 3)));
+}

@@ -148,6 +148,10 @@ pub(crate) mod code {
     pub const MUL_SUB: u8 = 44;
     /// `(a * b) + (c * d)`
     pub const DOT2: u8 = 45;
+    /// `extra` is `arith_code(Lt/Le)`, `extra2` is the loop body target taken when the comparison is truthy.
+    pub const FOR_LOOP_CMP: u8 = 46;
+    /// `extra` packs `idx | (lim << 8) | (is_le << 16)`, `extra2` is the loop body target.
+    pub const FOR_LOOP_INC: u8 = 47;
 }
 
 const ARITHS: [Arith; 11] = [
@@ -517,6 +521,9 @@ impl Vm {
             }
             ARITH | JUMP_UNLESS => self.arith(ARITHS[extra as usize % ARITHS.len()], a, b)?,
             ARITH_LOCAL => self.arith(ARITHS[extra2 as usize % ARITHS.len()], a, b)?,
+            FOR_LOOP_CMP => self
+                .arith(ARITHS[extra as usize % ARITHS.len()], a, b)
+                .map_err(|e| self.at_site(e, crate::bytecode::Site::Key))?,
             EQ | NE => {
                 self.loose_eq_operands(&a, &b)?;
                 Value::Bool(self.loose_eq(&a, &b)? == (code == EQ))
@@ -582,6 +589,15 @@ impl Vm {
                 }
                 let x = self.number_of(&p)?;
                 Value::Num(if extra2 == 0 { x + 1.0 } else { x - 1.0 })
+            }
+            FOR_LOOP_INC => {
+                self.data_operand(&a, "'++' requires a data value.")?;
+                let p = self.primitive_of(&a, Hint::Number)?;
+                if let Value::Big(id) = p {
+                    return self.big_unary(INC, id);
+                }
+                let x = self.number_of(&p)?;
+                Value::Num(x + 1.0)
             }
             TO_STR => Value::Str(self.string_of(&a)?),
             // A program getter or setter the access meets is handed back for the convert frame to call (`run_op`).
@@ -763,15 +779,21 @@ impl Frame {
     }
 }
 
-/// Tags an error raised during a staged multi-operator `OP` convert frame (`ADD_MUL..=DOT2`) with
-/// the active sub-operation's source site, covering both direct `step` failures and synchronous
-/// `Step::Call` failures in `Vm::native_op`.
+/// Tags an error raised during a staged multi-operator `OP` convert frame (`ADD_MUL..=DOT2`,
+/// `FOR_LOOP_INC`, `FOR_LOOP_CMP`) with the active sub-operation's source site, covering both
+/// direct `step` failures and synchronous `Step::Call` failures in `Vm::native_op`.
 pub(crate) fn tag_op_error(vm: &mut Vm, sub: u16, base: usize, e: Value) -> Value {
     if sub == OP && base + CHAIN_STAGE < vm.stack.len() {
         let code = vm.stack[base + CODE].f() as u8;
         if is_chain_code(code) {
             let stage = vm.stack[base + CHAIN_STAGE].f() as usize;
             return vm.at_site(e, chain_stage_site(code, stage));
+        }
+        if code == code::FOR_LOOP_INC {
+            return vm.at_site(e, crate::bytecode::Site::Instruction);
+        }
+        if code == code::FOR_LOOP_CMP {
+            return vm.at_site(e, crate::bytecode::Site::Key);
         }
     }
     e
@@ -1280,6 +1302,57 @@ fn finish_op(
     match code {
         code::JUMP_UNLESS => {
             if !vm.truthy(&v) {
+                vm.frames[caller].pc = extra2 as usize;
+            }
+            Ok(Step::DoneEmpty)
+        }
+        code::FOR_LOOP_CMP => {
+            let Some(caller) = vm.frames.len().checked_sub(2) else {
+                return Ok(Step::DoneEmpty);
+            };
+            if vm.truthy(&v) && (extra2 as usize) < vm.frames[caller].func.code.len() {
+                vm.frames[caller].pc = extra2 as usize;
+            }
+            Ok(Step::DoneEmpty)
+        }
+        code::FOR_LOOP_INC => {
+            let Some(caller) = vm.frames.len().checked_sub(2) else {
+                return Ok(Step::DoneEmpty);
+            };
+            let idx = (extra & 0xff) as usize;
+            let lim = ((extra >> 8) & 0xff) as usize;
+            let is_le = ((extra >> 16) & 1) != 0;
+            let caller_base = vm.frames[caller].base;
+            if let Some(at) = caller_base.checked_add(idx)
+                && let Some(s) = vm.stack.get_mut(at)
+            {
+                *s = Slot::pack(v);
+            }
+            let lv = caller_base
+                .checked_add(lim)
+                .and_then(|at| vm.stack.get(at))
+                .copied()
+                .unwrap_or_default()
+                .get();
+            let cmp = if is_le { Arith::Le } else { Arith::Lt };
+            let ac = arith_code(cmp);
+            fr.set_index(vm, CODE, code::FOR_LOOP_CMP as usize);
+            if vm.operand_calls(&lv) {
+                fr.set_index(vm, STAGE, 0);
+                fr.set(vm, ANSWERS, Value::Undef);
+                fr.set_index(vm, PHASE, CONVERTING);
+                fr.set(vm, A, v);
+                fr.set(vm, B, lv);
+                fr.set(vm, C, Value::Undef);
+                fr.set_index(vm, EXTRA, ac as usize);
+                fr.set_index(vm, EXTRA2, extra2 as usize);
+                fr.set(vm, LISTING, Value::Bool(false));
+                return run_op(vm, fr);
+            }
+            let r = vm
+                .arith(cmp, v, lv)
+                .map_err(|e| vm.at_site(e, crate::bytecode::Site::Key))?;
+            if vm.truthy(&r) && (extra2 as usize) < vm.frames[caller].func.code.len() {
                 vm.frames[caller].pc = extra2 as usize;
             }
             Ok(Step::DoneEmpty)

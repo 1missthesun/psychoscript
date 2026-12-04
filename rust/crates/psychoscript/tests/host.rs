@@ -1530,3 +1530,179 @@ fn direct_host_ctx_primitives_array_push_with_str_freeze_and_call() {
         })
     );
 }
+
+#[test]
+fn for_loop_and_local_imm_survive_suspend_and_snapshot_roundtrip() {
+    // 1. Mid-loop suspend + snapshot round-trip at ForLoopLt/ForLoopLe back-edges must not
+    //    skip or double-increment the loop index.
+    let gate = Latch::default();
+    let g = gate.clone();
+    let rt = Runtime::make().globals(move |_| {
+        let g = g.clone();
+        [(
+            "ready",
+            HostValue::from(HostFunction::new(move |_, _| {
+                drop(g.wait());
+                HostValue::Undefined
+            })),
+        )]
+    });
+    let code = r#"
+        const n = 20000;
+        let sum = 0;
+        let iters = 0;
+        for (let i = 0; i < n; i++) {
+            if (i === 10) ready();
+            sum += i;
+            iters++;
+        }
+        const m = 500;
+        let leSum = 0;
+        for (let j = 0; j <= m; j++) {
+            leSum += j;
+        }
+        return [sum, iters, leSum];
+    "#;
+    let program = compiled(&rt, code);
+    let options = ProgramOptions::new().run_id("forloop-backedge-rt");
+    let (answer, ran) = suspend_at(&rt, &program, &options, &gate, || {});
+    // Even if the loop finished before suspend landed, either outcome must produce exact totals;
+    // when suspended, snapshot round-trip via to_bytes/resume_bytes must produce exact totals.
+    let outcome = match (answer, ran) {
+        (Ok(_), RunOutcome::Suspended(s)) => done(
+            rt.resume_bytes(&to_bytes(&s.state))
+                .unwrap()
+                .run_resumable()
+                .unwrap(),
+        ),
+        (_, RunOutcome::Done(o)) => o,
+        (Err(e), RunOutcome::Suspended(_)) => panic!("suspend err with suspended run: {e:?}"),
+    };
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([199_990_000, 20_000, 125_250])
+    );
+
+    // 2. Deterministic back-edge suspend via await inside a ForLoopLt body + snapshot round-trip.
+    let gate_await = Latch::default();
+    let ga = gate_await.clone();
+    let rt_await = Runtime::make().globals(move |_| {
+        let ga = ga.clone();
+        [(
+            "wait",
+            HostValue::from(
+                HostFunction::new_async(move |_, _| {
+                    let w = ga.wait();
+                    async move { Ok(w.await) }
+                })
+                .idempotent(),
+            ),
+        )]
+    });
+    let code_await = r#"
+        const n = 5;
+        const trace = [];
+        for (let i = 0; i < n; i++) {
+            trace.push(i);
+            if (i === 2) await wait();
+        }
+        return trace.join(",");
+    "#;
+    let prog_await = compiled(&rt_await, code_await);
+    let (ans_a, ran_a) = suspend_at(
+        &rt_await,
+        &prog_await,
+        &ProgramOptions::new().run_id("forloop-await-rt"),
+        &gate_await,
+        || {},
+    );
+    ans_a.unwrap();
+    let state_a = suspended(ran_a).state;
+    gate_await.open(HostValue::Undefined);
+    let out_a = done(
+        rt_await
+            .resume_bytes(&to_bytes(&state_a))
+            .unwrap()
+            .run_resumable()
+            .unwrap(),
+    );
+    assert_eq!(out_a.result.unwrap(), json!("0,1,2,3,4"));
+
+    // 3. Suspend + snapshot round-trip inside valueOf() of SubImmLocalTo and ForLoopLt/Le slow paths.
+    let gate2 = Latch::default();
+    let g2 = gate2.clone();
+    let rt2 = Runtime::make().globals(move |_| {
+        let g2 = g2.clone();
+        [(
+            "spinReady",
+            HostValue::from(HostFunction::new(move |_, _| {
+                drop(g2.wait());
+                HostValue::Undefined
+            })),
+        )]
+    });
+    let code2 = r#"
+        let calls = 0;
+        const src = {
+            valueOf() {
+                calls++;
+                if (calls === 1) {
+                    spinReady();
+                    let spin = 0;
+                    const s = 50000;
+                    for (let k = 0; k < s; k++) spin += k;
+                    void spin;
+                }
+                return 10;
+            }
+        };
+        const a = 1 - src;
+        const b = src + 5;
+        const c = src - 3;
+        const d = src * 4;
+        const e = src / 2;
+        let limHits = 0;
+        const lim = {
+            valueOf() {
+                limHits++;
+                return 3;
+            }
+        };
+        let total = 0;
+        for (let i = 0; i < lim; i++) {
+            total += i;
+        }
+        let bothLimVal = 2;
+        const bothLim = { valueOf() { return bothLimVal; } };
+        let bothSum = 0;
+        for (let i = 0; i <= bothLim; i++) {
+            bothSum += Number(i);
+            if (i === 0) {
+                i = { valueOf() { bothLimVal = 4; return 2; } };
+            }
+        }
+        return [a, b, c, d, e, total, calls, limHits, bothSum];
+    "#;
+    let program2 = compiled(&rt2, code2);
+    let (ans2, ran2) = suspend_at(
+        &rt2,
+        &program2,
+        &ProgramOptions::new().run_id("localimm-valueof-rt"),
+        &gate2,
+        || {},
+    );
+    let outcome2 = match (ans2, ran2) {
+        (Ok(_), RunOutcome::Suspended(s)) => done(
+            rt2.resume_bytes(&to_bytes(&s.state))
+                .unwrap()
+                .run_resumable()
+                .unwrap(),
+        ),
+        (_, RunOutcome::Done(o)) => o,
+        (Err(e), RunOutcome::Suspended(_)) => panic!("suspend err with suspended run: {e:?}"),
+    };
+    assert_eq!(
+        outcome2.result.unwrap(),
+        json!([-9, 15, 7, 40, 5, 3, 5, 4, 7])
+    );
+}
