@@ -59,6 +59,8 @@ pub enum Op {
     Rest(u32),
 
     GetProp(Atom),
+    /// `GetLocal(i)` followed by `GetProp(a)`: reads property `a` of local `i` without pushing the receiver.
+    GetPropLocal(u32, Atom),
     SetProp(Atom),
     GetElem,
     /// `local_arr[local_idx]` (`off == 0`) or `local_arr[local_idx + off]` (`off >= 1`): `(off, arr, idx)`.
@@ -452,6 +454,7 @@ pub(crate) fn rebase_op(
         | Op::ThrowConst(a)
         | Op::ThrowRef(a)
         | Op::GetProp(a)
+        | Op::GetPropLocal(_, a)
         | Op::SetProp(a)
         | Op::DestructProp(a)
         | Op::GetPropW(a)
@@ -688,6 +691,7 @@ impl FuncProto {
             | Op::ThrowConst(a)
             | Op::ThrowRef(a)
             | Op::GetProp(a)
+            | Op::GetPropLocal(_, a)
             | Op::SetProp(a)
             | Op::DestructProp(a)
             | Op::GetPropW(a)

@@ -2493,3 +2493,292 @@ fn fused_linear_algebra_and_direct_arith_imm_suspend_and_resume() {
         })
     );
 }
+
+#[test]
+fn get_prop_local_semantics_getters_primitives_and_error_locations() {
+    let rt = Runtime::make();
+
+    // 1. Monomorphic & polymorphic objects, deleted properties, frozen objects, own/proto getters,
+    //    and prototype getters on string/number primitives (including string builder aliasing safety).
+    let outcome = run(
+        &rt,
+        r#"
+        function readMonomorphic(objs) {
+            let sum = 0;
+            for (let i = 0; i < objs.length; i++) {
+                const o = objs[i];
+                sum += o.x + o.y;
+            }
+            return sum;
+        }
+        const mono = [];
+        for (let i = 0; i < 100; i++) mono.push({ x: i, y: i * 2 });
+        const monoSum = readMonomorphic(mono);
+
+        // Exercise GetLocal2 -> GetLocal + GetPropLocal split across `i < arr.length`,
+        // `sum += o.x`, `x * o.y`, `f(a, b.c)`, and UTF-16 string `.length` on locals.
+        function pair(a, b) {
+            return a + b;
+        }
+        let splitSum = 0;
+        let scaledSum = 0;
+        let callSum = 0;
+        const scale = 3;
+        for (let i = 0; i < mono.length; i++) {
+            const o = mono[i];
+            splitSum += o.x;
+            splitSum += o.y;
+            scaledSum += scale * o.y;
+            callSum += pair(i, o.x);
+        }
+        const emoji = "a😀b";
+        let strIters = 0;
+        for (let i = 0; i < emoji.length; i++) strIters++;
+        // Sparse array must bypass the dense .length fast path and still report exact length.
+        const sparse = [];
+        sparse[10] = 1;
+        let sparseIters = 0;
+        for (let i = 0; i < sparse.length; i++) sparseIters++;
+
+        // Polymorphic shapes, deleted properties, and frozen objects at the same GetPropLocal site.
+        function readVal(o) {
+            return o.val;
+        }
+        const p1 = { val: 10, extra: 1 };
+        const p2 = { a: 1, val: 20 };
+        const p3 = Object.freeze({ a: 1, b: 2, val: 30 });
+        const p4 = { pad: 0, val: 40 };
+        const polyBefore = [readVal(p1), readVal(p2), readVal(p3), readVal(p4)];
+        delete p4.pad;
+        const afterShift = readVal(p4);
+        delete p4.val;
+        const afterDelete = readVal(p4) === undefined;
+
+        // Own getter and prototype getter on local receiver.
+        const proto = {};
+        let protoCalls = 0;
+        Object.defineProperty(proto, "g", {
+            get() {
+                protoCalls++;
+                return this.base + 5;
+            },
+            configurable: true,
+        });
+        const child = Object.create(proto);
+        child.base = 37;
+        const ownGetterObj = {
+            base: 100,
+            get g() {
+                return this.base + 1;
+            },
+        };
+        function readG(o) {
+            return o.g;
+        }
+        const getters = [readG(child), readG(ownGetterObj), protoCalls];
+
+        // Prototype getter on a string primitive that captures `this` while the local string
+        // is in builder mode: clearing builder=false on slow path keeps the captured string intact.
+        let capturedThis = null;
+        Object.defineProperty(String.prototype, "captureSelf", {
+            get() {
+                capturedThis = this;
+                return this.length;
+            },
+            configurable: true,
+        });
+        let s = "hello";
+        s += " world";
+        const lenBefore = s.captureSelf;
+        const lenProp = s.length;
+        s += "!";
+        const capturedStr = String(capturedThis);
+        delete String.prototype.captureSelf;
+
+        // Prototype getter on a number primitive.
+        Object.defineProperty(Number.prototype, "doubled", {
+            get() {
+                return Number(this) * 2;
+            },
+            configurable: true,
+        });
+        const num = 21;
+        const numDoubled = num.doubled;
+        delete Number.prototype.doubled;
+
+        // Function.length and arguments.length on locals must bypass dense Array.length fast path.
+        function threeArgs(a, b, c) {
+            const args = arguments;
+            return [threeArgs.length, args.length];
+        }
+        const fnAndArgsLen = threeArgs(1, 2, 3, 4);
+
+        return {
+            monoSum,
+            splitSum,
+            scaledSum,
+            callSum,
+            strIters,
+            sparseIters,
+            polyBefore,
+            afterShift,
+            afterDelete,
+            getters,
+            lenBefore,
+            lenProp,
+            capturedStr,
+            s,
+            numDoubled,
+            fnAndArgsLen,
+        };
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!({
+            "monoSum": 14850,
+            "splitSum": 14850,
+            "scaledSum": 29700,
+            "callSum": 9900,
+            "strIters": 4,
+            "sparseIters": 11,
+            "polyBefore": [10, 20, 30, 40],
+            "afterShift": 40,
+            "afterDelete": true,
+            "getters": [42, 101, 1],
+            "lenBefore": 11,
+            "lenProp": 11,
+            "capturedStr": "hello world",
+            "s": "hello world!",
+            "numDoubled": 42,
+            "fnAndArgsLen": [3, 4],
+        })
+    );
+
+    // TDZ: accessing a property of a lexical local before its declaration must stay GetLocalChk
+    // and throw ReferenceError (not fuse into GetPropLocal).
+    let tdz_err = run(
+        &rt,
+        "function f() { return x.foo; let x = { foo: 1 }; }\nreturn f();",
+    )
+    .result
+    .unwrap_err();
+    assert_eq!(tdz_err.kind, DiagnosticKind::ExecutionFailure);
+    assert!(
+        tdz_err.message.to_string_lossy().contains("ReferenceError"),
+        "unexpected TDZ error: {}",
+        tdz_err.message.to_string_lossy()
+    );
+
+    // 2. Null/undefined error message AND exact (line, col) location parity between fused
+    //    GetPropLocal (`o.foo`, `o["foo"]`, `(o).foo`) and unfused GetProp (`(0, o).foo`).
+    let check_err = |code: &str| {
+        let err = run(&rt, code).result.unwrap_err();
+        (
+            err.kind,
+            err.location,
+            err.message.to_string_lossy().into_owned(),
+        )
+    };
+    let fused_null = check_err("const o = null;\nreturn o.foo;");
+    let paren_null = check_err("const o = null;\nreturn (o).foo;");
+    let unfused_null = check_err("const o = null;\nreturn (0, o).foo;");
+    assert_eq!(fused_null.0, DiagnosticKind::ExecutionFailure);
+    assert_eq!(fused_null.1, Some((2, 8)));
+    assert_eq!(paren_null.1, Some((2, 9)));
+    assert_eq!(unfused_null.1, Some((2, 9)));
+    assert!(
+        fused_null
+            .2
+            .contains("Cannot read properties of null (reading 'foo')"),
+        "unexpected fused null error: {}",
+        fused_null.2
+    );
+    assert!(
+        unfused_null
+            .2
+            .contains("Cannot read properties of null (reading 'foo')"),
+        "unexpected unfused null error: {}",
+        unfused_null.2
+    );
+
+    let fused_undef = check_err("let u;\nreturn u.bar;");
+    assert_eq!(fused_undef.0, DiagnosticKind::ExecutionFailure);
+    assert_eq!(fused_undef.1, Some((2, 8)));
+    assert!(
+        fused_undef
+            .2
+            .contains("Cannot read properties of undefined (reading 'bar')"),
+        "unexpected fused undef error: {}",
+        fused_undef.2
+    );
+
+    let fused_computed = check_err("const o = null;\nreturn o['baz'];");
+    assert_eq!(fused_computed.0, DiagnosticKind::ExecutionFailure);
+    assert_eq!(fused_computed.1, Some((2, 8)));
+    assert!(
+        fused_computed
+            .2
+            .contains("Cannot read properties of null (reading 'baz')"),
+        "unexpected fused computed error: {}",
+        fused_computed.2
+    );
+
+    // GetLocal2 -> GetLocal + GetPropLocal split preserves exact error location on `x + o.foo`.
+    let split_null = check_err("const x = 1, o = null;\nreturn x + o.foo;");
+    assert_eq!(split_null.0, DiagnosticKind::ExecutionFailure);
+    assert_eq!(split_null.1, Some((2, 12)));
+    assert!(
+        split_null
+            .2
+            .contains("Cannot read properties of null (reading 'foo')"),
+        "unexpected split null error: {}",
+        split_null.2
+    );
+
+    // 3. Suspending getter invoked through GetPropLocal survives suspend -> to_bytes -> from_bytes -> resume.
+    let getter_code = r#"
+        const obj = {
+            get heavy() {
+                let acc = 0;
+                for (let i = 0; i < 1_000_000; i++) {
+                    acc = (acc + i) % 1_000_003;
+                }
+                return acc;
+            },
+        };
+        return obj.heavy + 7;
+    "#;
+    let expected = run(&rt, getter_code).json().expect("baseline getter");
+    let prog = rt.program(getter_code, &ProgramOptions::new());
+    let suspender = prog.suspender();
+    let (res, ans) = std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            suspender.suspend(None)
+        });
+        (
+            prog.run_resumable().expect("run_resumable"),
+            h.join().unwrap(),
+        )
+    });
+    match res {
+        psychoscript::RunOutcome::Done(o) => {
+            assert_eq!(o.json().expect("done getter"), expected);
+        }
+        psychoscript::RunOutcome::Suspended(s) => {
+            assert!(matches!(
+                ans.expect("suspend answer"),
+                psychoscript::RunOutcome::Suspended(_)
+            ));
+            let bytes = psychoscript::to_bytes(&s.state);
+            let decoded = psychoscript::from_bytes(&bytes).expect("from_bytes");
+            let resumed = Runtime::make().resume(&decoded).expect("resume");
+            let final_out = match resumed.run_resumable().expect("resumed getter") {
+                psychoscript::RunOutcome::Done(o) => o,
+                psychoscript::RunOutcome::Suspended(_) => panic!("unexpected second suspend"),
+            };
+            assert_eq!(final_out.json().expect("resumed result"), expected);
+        }
+    }
+}
