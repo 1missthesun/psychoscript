@@ -53,7 +53,7 @@ pub struct DecodeError {
 }
 
 impl DecodeError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -142,17 +142,17 @@ pub(crate) fn bytecode_format_id() -> u64 {
 // ---------- compact LE / varint writer & bounds-checked reader ----------
 
 #[inline]
-fn write_u8(out: &mut Vec<u8>, v: u8) {
+pub(crate) fn write_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
 }
 
 #[inline]
-fn write_bool(out: &mut Vec<u8>, v: bool) {
+pub(crate) fn write_bool(out: &mut Vec<u8>, v: bool) {
     out.push(u8::from(v));
 }
 
 #[inline]
-fn write_var_u32(out: &mut Vec<u8>, mut v: u32) {
+pub(crate) fn write_var_u32(out: &mut Vec<u8>, mut v: u32) {
     while v >= 0x80 {
         out.push((v as u8 & 0x7f) | 0x80);
         v >>= 7;
@@ -161,13 +161,13 @@ fn write_var_u32(out: &mut Vec<u8>, mut v: u32) {
 }
 
 #[inline]
-fn write_var_i32(out: &mut Vec<u8>, v: i32) {
+pub(crate) fn write_var_i32(out: &mut Vec<u8>, v: i32) {
     // Zigzag encode signed i32 -> u32 so small negative/positive values take 1 byte.
     let zz = ((v << 1) ^ (v >> 31)) as u32;
     write_var_u32(out, zz);
 }
 
-fn fnv64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         h ^= b as u64;
@@ -177,20 +177,20 @@ fn fnv64(bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-fn write_len(out: &mut Vec<u8>, len: usize) {
+pub(crate) fn write_len(out: &mut Vec<u8>, len: usize) {
     let n = u32::try_from(len).expect("serialized length exceeds u32::MAX");
     write_var_u32(out, n);
 }
 
 #[inline]
-fn write_str(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn write_str(out: &mut Vec<u8>, s: &str) {
     write_len(out, s.len());
     out.extend_from_slice(s.as_bytes());
 }
 
 #[cold]
 #[inline(never)]
-fn err_static(msg: &'static str) -> DecodeError {
+pub(crate) fn err_static(msg: &'static str) -> DecodeError {
     DecodeError::new(msg)
 }
 
@@ -200,23 +200,23 @@ fn eof() -> DecodeError {
     DecodeError::new("Invalid module bytes: unexpected end of input.")
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
 
     #[inline(always)]
-    fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.bytes.len() - self.pos
     }
 
     #[inline(always)]
-    fn read_u8(&mut self) -> R<u8> {
+    pub(crate) fn read_u8(&mut self) -> R<u8> {
         let Some(&b) = self.bytes.get(self.pos) else {
             return Err(eof());
         };
@@ -225,7 +225,7 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(always)]
-    fn read_bool(&mut self) -> R<bool> {
+    pub(crate) fn read_bool(&mut self) -> R<bool> {
         match self.read_u8()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -236,7 +236,7 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(always)]
-    fn read_array<const N: usize>(&mut self) -> R<[u8; N]> {
+    pub(crate) fn read_array<const N: usize>(&mut self) -> R<[u8; N]> {
         let slice = self.take_bytes(N)?;
         let mut arr = [0u8; N];
         arr.copy_from_slice(slice);
@@ -244,22 +244,22 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(always)]
-    fn read_u32_le(&mut self) -> R<u32> {
+    pub(crate) fn read_u32_le(&mut self) -> R<u32> {
         Ok(u32::from_le_bytes(self.read_array::<4>()?))
     }
 
     #[inline(always)]
-    fn read_u64_le(&mut self) -> R<u64> {
+    pub(crate) fn read_u64_le(&mut self) -> R<u64> {
         Ok(u64::from_le_bytes(self.read_array::<8>()?))
     }
 
     #[inline(always)]
-    fn read_f64_le(&mut self) -> R<f64> {
+    pub(crate) fn read_f64_le(&mut self) -> R<f64> {
         Ok(f64::from_le_bytes(self.read_array::<8>()?))
     }
 
     #[inline(always)]
-    fn read_var_u32(&mut self) -> R<u32> {
+    pub(crate) fn read_var_u32(&mut self) -> R<u32> {
         let b = self.read_u8()?;
         if b < 0x80 {
             return Ok(u32::from(b));
@@ -287,7 +287,7 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(always)]
-    fn read_var_i32(&mut self) -> R<i32> {
+    pub(crate) fn read_var_i32(&mut self) -> R<i32> {
         let zz = self.read_var_u32()?;
         Ok(((zz >> 1) as i32) ^ -((zz & 1) as i32))
     }
@@ -295,7 +295,7 @@ impl<'a> Reader<'a> {
     /// Reads a count of items where each item requires at least `min_bytes_per_item` bytes,
     /// capping pre-allocation safely against malformed huge counts.
     #[inline(always)]
-    fn read_count(&mut self, min_bytes_per_item: usize) -> R<usize> {
+    pub(crate) fn read_count(&mut self, min_bytes_per_item: usize) -> R<usize> {
         let n = self.read_var_u32()? as usize;
         if n > self.remaining() / min_bytes_per_item.max(1) {
             return Err(err_static(
@@ -306,7 +306,7 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(always)]
-    fn take_bytes(&mut self, len: usize) -> R<&'a [u8]> {
+    pub(crate) fn take_bytes(&mut self, len: usize) -> R<&'a [u8]> {
         let end = self
             .pos
             .checked_add(len)
@@ -318,7 +318,7 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(always)]
-    fn read_str(&mut self) -> R<&'a str> {
+    pub(crate) fn read_str(&mut self) -> R<&'a str> {
         let len = self.read_var_u32()? as usize;
         let bytes = self.take_bytes(len)?;
         std::str::from_utf8(bytes)
@@ -394,7 +394,7 @@ macro_rules! define_op_codec {
     (
         $( $tag:literal => $variant:ident $shape:ident ),* $(,)?
     ) => {
-        fn encode_op(out: &mut Vec<u8>, op: Op) {
+        pub(crate) fn encode_op(out: &mut Vec<u8>, op: Op) {
             match op {
                 $(
                     define_op_codec!(@pat $variant $shape, a, b, c) => {
@@ -405,7 +405,7 @@ macro_rules! define_op_codec {
             }
         }
 
-        fn decode_op(r: &mut Reader<'_>) -> R<Op> {
+        pub(crate) fn decode_op(r: &mut Reader<'_>) -> R<Op> {
             match r.read_u8()? {
                 $(
                     $tag => define_op_codec!(@dec r $variant $shape),
@@ -1265,9 +1265,25 @@ const SLOT_CELL_USE: u8 = 4;
 /// Exhaustive match on [`Op`]: adding a new opcode forces validation here too.
 fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: usize) -> R<()> {
     let (_, total_atoms) = atoms.counts();
+    validate_protos(
+        program,
+        |a| (a as usize) < total_atoms && atoms.atom_str(a) != crate::strings::NO_ATOM,
+        source_code_len,
+        |_| true,
+    )
+}
+
+/// [`validate_program`] for the prototypes `check` names, with atoms that `atom_ok` accepts: a program decoded on
+/// top of prototypes already checked (`compiler::program_bytes`) checks only its own.
+pub(crate) fn validate_protos(
+    program: &Program,
+    atom_ok: impl Fn(Atom) -> bool,
+    source_code_len: usize,
+    check: impl Fn(usize) -> bool,
+) -> R<()> {
     let max_new_object_props = source_code_len.clamp(64, MAX_NEW_OBJECT_PROPS) as u32;
     let check_atom = |a: Atom| -> R<()> {
-        if (a as usize) < total_atoms && atoms.atom_str(a) != crate::strings::NO_ATOM {
+        if atom_ok(a) {
             Ok(())
         } else {
             Err(DecodeError::new(format!(
@@ -1304,7 +1320,10 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
     };
 
     let mut slot_flags: Vec<u8> = Vec::new();
-    for proto in &program.protos {
+    for (index, proto) in program.protos.iter().enumerate() {
+        if !check(index) {
+            continue;
+        }
         let code_len = proto.code.len();
         let nlocals = proto.nlocals;
         let nupvals = proto.captures.len() as u32;

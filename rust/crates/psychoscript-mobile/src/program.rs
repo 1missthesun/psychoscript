@@ -236,6 +236,44 @@ pub(crate) fn refused(f: Failure) -> PsychoScriptError {
     }
 }
 
+/// For Rust hosts (not exported to Swift/Kotlin): a compiled program as bytes the host keeps between processes, so a
+/// program it ran before starts without compiling after a restart. See `psychoscript::Compiled::to_bytes`.
+impl Program {
+    /// The program as bytes for [`Program::from_bytes`] in a later process: only what it adds to the prelude
+    /// [`Program::with_prelude`] compiled it after, so they need that prelude cached first ([`prelude_import`]).
+    /// `None` for a program compiled without one.
+    pub fn to_bytes(&self) -> Option<Vec<u8>> {
+        self.compiled.to_bytes()
+    }
+
+    /// The program `to_bytes` gave for `source` (the same source), or why they can't be used: another build's,
+    /// another program's, damaged, or their prelude not cached. The host compiles `source` then.
+    pub fn from_bytes(source: String, bytes: &[u8], input_name: String) -> Result<Program, String> {
+        let compiled = Compiled::from_bytes(&source, bytes).map_err(|e| e.to_string())?;
+        let first_line = source.split('\n').next().unwrap_or("").into();
+        Ok(Program {
+            compiled,
+            input_name,
+            first_line,
+        })
+    }
+}
+
+/// The compiled prelude `source` starts with as bytes, once a program starting with it compiled in this process.
+pub fn prelude_export(source: &str) -> Option<Vec<u8>> {
+    psychoscript::prelude_bytes::export(source)
+}
+
+/// Caches a prelude [`prelude_export`] gave, for programs that start with it; `source` is one that does.
+pub fn prelude_import(bytes: &[u8], source: &str) -> Result<usize, String> {
+    psychoscript::prelude_bytes::import(bytes, source).map_err(|e| e.to_string())
+}
+
+/// This build's bytecode id: bytes a build with another id wrote are refused, so a host keys its cache on it.
+pub fn bytecode_build_id() -> u64 {
+    psychoscript::prelude_bytes::build_id()
+}
+
 impl Program {
     fn json(&self, slot: Slot, options: RunOptions) -> Result<String, PsychoScriptError> {
         let out = self.execute(slot, &options, None)?.to_json_string();

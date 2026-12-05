@@ -52,6 +52,50 @@ impl Compiled {
     pub fn code(&self) -> &str {
         &self.0.code
     }
+
+    /// The program as bytes a host can keep (a disk cache) and start from in a later process with
+    /// [`Compiled::from_bytes`], without parsing or compiling it again. They hold only what the program added to the
+    /// long prelude it was compiled after ([`Runtime::compile_after_prelude`](crate::Runtime::compile_after_prelude)),
+    /// so they are small, and need that prelude cached first (compiled, or put back with [`prelude_bytes::import`]).
+    /// `None` for a program compiled without such a prelude.
+    ///
+    /// Host-trusted bytes, like [`CompiledModule::to_bytes`]'s: kept by the host, read back by this build.
+    pub fn to_bytes(&self) -> Option<Vec<u8>> {
+        compiler::program_bytes::encode_tail(&self.0.code, &self.0.program, &self.0.atoms)
+    }
+
+    /// The program [`Compiled::to_bytes`] gave for the source `code`, which must be the same source. Fails when the
+    /// bytes are another build's, another program's, damaged, or need a prelude this process hasn't cached; the host
+    /// then compiles `code` instead.
+    pub fn from_bytes(code: &str, bytes: &[u8]) -> Result<Compiled, crate::DecodeError> {
+        let (program, atoms) = compiler::program_bytes::decode_tail(code, bytes)?;
+        Ok(Compiled(Arc::new(CompiledProgram {
+            code: Arc::from(code),
+            program,
+            atoms,
+        })))
+    }
+}
+
+/// The long preludes a process compiled once to reuse for every program that starts with one
+/// ([`Runtime::compile_after_prelude`](crate::Runtime::compile_after_prelude)), as bytes a host keeps between
+/// processes, so its first program after a restart skips compiling the prelude too.
+pub mod prelude_bytes {
+    /// The compiled prelude `program` starts with, as bytes, once this process has compiled (or imported) it.
+    pub fn export(program: &str) -> Option<Vec<u8>> {
+        crate::compiler::program_bytes::export_prefix(program)
+    }
+
+    /// Caches a prelude [`export`] gave, for programs that start with it; `program` is one that does (the prelude
+    /// and anything after it). Returns the prelude's length in bytes.
+    pub fn import(bytes: &[u8], program: &str) -> Result<usize, crate::DecodeError> {
+        crate::compiler::program_bytes::import_prefix(bytes, program)
+    }
+
+    /// This build's bytecode id: bytes from a build with another id are refused, so a host may key its cache on it.
+    pub fn build_id() -> u64 {
+        crate::module_bytes::bytecode_format_id()
+    }
 }
 
 impl std::fmt::Debug for Compiled {

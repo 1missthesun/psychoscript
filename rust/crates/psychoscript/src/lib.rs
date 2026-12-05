@@ -71,7 +71,7 @@ pub use host_function::{
 pub use live_session::{LiveSession, Root};
 pub use module_bytes::DecodeError;
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
-pub use run::{Code, Compiled, CompiledModule};
+pub use run::{Code, Compiled, CompiledModule, prelude_bytes};
 pub use runtime::{
     Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions, TranslatePromises,
 };

@@ -62,6 +62,9 @@ fn skip_static(source: &str, start: u32) -> u32 {
     (source.len() - rest.trim_start().len()) as u32
 }
 
+#[path = "program_bytes.rs"]
+pub(crate) mod program_bytes;
+
 /// The most a thread's parse arena keeps between compiles: a larger one, grown by a large program, is let go.
 const ARENA_KEEP_BYTES: usize = 256 * 1024;
 const PREFIX_MIN_BYTES: usize = 16 * 1024;
@@ -76,6 +79,8 @@ struct PrefixBinding {
 
 struct CachedPrefix {
     prefix: Arc<str>,
+    /// FNV-1a of `prefix`, which names it in bytes kept between processes (`program_bytes`); made when first asked.
+    hash: OnceLock<u64>,
     tail_hint: [u8; 16],
     nesting: usize,
     stub: String,
@@ -515,6 +520,7 @@ fn compile_prefix(prefix_src: &str) -> Option<Arc<CachedPrefix>> {
 
     Some(Arc::new(CachedPrefix {
         prefix: Arc::from(prefix_src),
+        hash: OnceLock::new(),
         tail_hint,
         nesting: crate::nesting::bound(prefix_src),
         stub,
