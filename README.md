@@ -361,9 +361,9 @@ Promise microtask scheduler, there is no built-in runtime environment.
   must be passed in as a host global.
 - **No module loader or `export`.** `import` and `require` only bind host globals (and configured module aliases) before
   execution starts. Programs can't load files or packages from disk, and `export` is a syntax error.
-- **No passing program functions to the host (yet).** Host call arguments are copied across the boundary, so guest
-  callbacks can't be passed to host functions today (and host objects aren't classes). Passing program functions to the
-  host will be supported in the future.
+- **No calling program functions from the host.** Host call arguments are copied across the boundary, so a host
+  function can't call a program's callback (and host objects aren't classes). With `translate: { functions: "source" }`
+  the host gets a program function's text instead, which it can keep and run later.
 
 ### Language and standard library
 
