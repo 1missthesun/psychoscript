@@ -33,7 +33,7 @@
     "nul": null,
     "date": "SyntaxError: JSON.parse received invalid JSON: JSON Parse error: Unable to parse JSON string",
     "map": "SyntaxError: JSON.parse received invalid JSON: JSON Parse error: Unexpected identifier \"object\"",
-    "fn": "SyntaxError: JSON.parse received invalid JSON: JSON Parse error: Unexpected identifier \"object\"",
+    "fn": "SyntaxError: JSON.parse received invalid JSON: JSON Parse error: Unexpected token '('",
     "boxedText": {},
     "same": [
       true,

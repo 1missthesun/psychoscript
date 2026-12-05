@@ -13,6 +13,7 @@ import { DEFAULT_VALUE_DEPTH, fitsBigIntSize } from "./limits.js"
 import { Interruption } from "./signals.js"
 import { Source } from "./source.js"
 import { compileCodes, type Vm } from "../vm.js"
+import { Op } from "../opcodes.js"
 import type { Code } from "../code.js"
 import type { Translate } from "../runtime.js"
 
@@ -177,6 +178,31 @@ export class Script {
    */
   get ast(): Program {
     return this.source.program
+  }
+
+  #globals: ReadonlyArray<string> | undefined
+
+  /**
+   * The global names the program reads or assigns, sorted: every name it uses without declaring it anywhere, such as a
+   * host global, a built-in (`console`, `undefined`) or a name no run will have. A name only read by `typeof` is
+   * left out, since that never fails. Worked out from the bytecode the first time it is read.
+   */
+  get globals(): ReadonlyArray<string> {
+    if (this.#globals !== undefined) return this.#globals
+    if (this.codes instanceof RangeError) throw this.codes
+    const names = new Set<string>()
+    for (const code of this.codes) {
+      const words = code.code
+      for (let pc = 0; pc < words.length; pc++) {
+        const w = words[pc]!
+        // Operand a: 0 reads, 1 is `typeof`, 2 assigns.
+        if ((w & 0xff) !== Op.GET_GLOBAL || ((w >>> 8) & 0xff) === 1) continue
+        const prefix = pc > 0 && (words[pc - 1]! & 0xff) === Op.EXTRA ? words[pc - 1]! : 0
+        names.add(code.consts[((prefix >>> 16) << 16) | (w >>> 16)] as string)
+      }
+    }
+    this.#globals = [...names].sort()
+    return this.#globals
   }
 }
 

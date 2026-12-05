@@ -1051,13 +1051,18 @@ fn function_receiver(vm: &mut Vm, this: &Value, method: &str) -> Result<(), Valu
     )))
 }
 
-// A program function's source text as written; a built-in, host or bound function has none, so it gets the spec's
-// NativeFunction form. Conversions such as `String(fn)` don't use it.
 fn function_to_string(vm: &mut Vm, this: Value, _: &[Value], _: Id) -> Res {
     function_receiver(vm, &this, "toString")?;
     let Some(id) = this.as_obj() else {
         return Err(vm.type_error("Function.prototype.toString called on incompatible receiver."));
     };
+    let text = function_text(vm, id);
+    Ok(vm.string_val(text))
+}
+
+/// A program function's source text as written; a built-in, host or bound function has none, so it gets the spec's
+/// NativeFunction form. `Function.prototype.toString` and conversions such as `String(fn)` give it.
+pub(crate) fn function_text(vm: &mut Vm, id: Id) -> String {
     let (span, source) = match &vm.heap[id as usize].kind {
         Kind::Closure(c) => (c.proto.text, c.proto.source()),
         _ => (None, 0),
@@ -1065,15 +1070,14 @@ fn function_to_string(vm: &mut Vm, this: Value, _: &[Value], _: Id) -> Res {
     if let Some(text) =
         span.and_then(|[start, end]| vm.source_code(source).get(start as usize..end as usize))
     {
-        let text = text.to_owned();
-        return Ok(vm.string_val(text));
+        return text.to_owned();
     }
     let nk = vm.names.name;
     let name = match vm.get_obj(id, nk) {
         Value::Str(s) => vm.text(s).to_owned(),
         _ => String::new(),
     };
-    Ok(vm.string_val(format!("function {name}() {{ [native code] }}")))
+    format!("function {name}() {{ [native code] }}")
 }
 
 fn function_call(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {

@@ -883,7 +883,7 @@ impl Json<'_> {
             return Ok(Tok::Eof);
         };
         match c {
-            b'{' | b'}' | b'[' | b']' | b',' | b':' | b'.' => {
+            b'{' | b'}' | b'[' | b']' | b',' | b':' | b'.' | b'(' | b')' | b'=' | b';' => {
                 self.i += 1;
                 Ok(Tok::Punct(c))
             }

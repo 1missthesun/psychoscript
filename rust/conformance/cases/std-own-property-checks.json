@@ -73,7 +73,7 @@
       "TypeError",
       "Binary operators require data values."
     ],
-    "[object Function]"
+    "async () => {}"
   ],
   "logs": [],
   "metadata": null

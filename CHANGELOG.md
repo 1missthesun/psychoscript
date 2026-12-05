@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `String(fn)`, `` `${fn}` `` and the other conversions of a function to a string give the same text as `fn.toString()`,
+  as in JavaScript, instead of `"[object Function]"`: `[fn].join()`, `new Error(fn).message` and `o[fn]`'s key
+  too. A program's own `fn.toString` is still not called.
+- `script.globals`: the sorted global names a compiled program reads or assigns, without names only read by
+  `typeof`. A host can check them before keeping a program to run later.
+
 - `Host.fn`'s `idempotent` option (Promise and Effect APIs) may be a predicate: `idempotent(args)` decides once, when
   the call is queued, whether that call can be interrupted by a suspend and called again on resume. A throwing
   predicate, or one that doesn't return `true`, leaves the call not idempotent; the saved call keeps the decision.
@@ -66,8 +72,7 @@
   `+Symbol()` throws the same `TypeError` in every engine.
 - `Function.prototype.toString` returns a program function's source text as written: an arrow or `function` as is, a
   method or accessor from its name, a class as its whole `class … {}`. Built-in, bound and host functions return
-  `function name() { [native code] }`. A host can now keep a function a program hands it as text. `String(fn)` is
-  unchanged.
+  `function name() { [native code] }`. A host can now keep a function a program hands it as text.
 - `ArrayBuffer`: the constructor, `byteLength`, `slice`, `ArrayBuffer.isView`, and the `resizable`, `maxByteLength`
   and `detached` accessors. `Uint8Array` and `Buffer` sit on real `ArrayBuffer`s: `.buffer` works,
   `new Uint8Array(arrayBuffer, offset, length)`, `subarray` and `Buffer.from(arrayBuffer, offset, length)` view its

@@ -438,6 +438,28 @@ describe("runtime.compile", () => {
     expect(script.ast).toEqual(parsed.program)
   })
 
+  test("globals lists the names a program uses without declaring them, without typeof-only reads", () => {
+    const script = compiled(`
+      const limit = 3
+      const run = async (input) => {
+        const { days = fallback, ...rest } = input
+        function count(n) { return n <= 0 ? 0 : 1 + count(n - 1) }
+        const Named = class Inner { m() { return Inner } }
+        switch (days) {
+          case 1: { let picked = days; return picked }
+          case 2: const other = 2; return other + limit
+        }
+        const shorthand = { days, missing }
+        if (typeof maybe === "undefined") written = 1
+        return [count(days), Named, shorthand, console.log(rest), undefined]
+      }
+      return function () { const first = () => arguments[0]; return first() + run(twice(limit)) }
+    `)
+    expect(script.globals).toEqual(["console", "fallback", "missing", "twice", "undefined", "written"])
+    expect(script.globals).toBe(script.globals)
+    expect(compiled("return typeof nothing").globals).toEqual([])
+  })
+
   test("compiling gives the diagnostic a run would fail with first; unsupported syntax still fails where it runs", async () => {
     for (const code of ["  ", "return (", "export const x = 1"]) {
       const result = runtime.compile(code)

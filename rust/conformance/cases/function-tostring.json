@@ -21,7 +21,7 @@
     "function map() { [native code] }",
     "function bound declared() { [native code] }",
     "function fromAsync() { [native code] }",
-    "[object Function]",
+    "async (input) => { return input.x + 1 }",
     "async (input) => { return input.x + 1 }",
     "TypeError"
   ],
