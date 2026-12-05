@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/psychoscript", "crates/psychoscript-gpu", "crates/psychoscript-mobile", "bench", "test262"]
+members = ["crates/psychoscript", "crates/psychoscript-gpu", "crates/psychoscript-mobile", "crates/psychoscript-web", "bench", "test262"]
 # wgpu-hal patched (below), not a member: not built, linted or formatted as ours.
 exclude = ["vendor/wgpu-hal"]
 
