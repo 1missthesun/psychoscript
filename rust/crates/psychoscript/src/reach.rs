@@ -95,6 +95,7 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     ]
     .into_iter()
     .chain(std.typed)
+    .chain(std.typed_values)
     {
         t.id(id);
     }

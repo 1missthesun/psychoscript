@@ -2268,8 +2268,10 @@ impl Vm {
             && let Some(values) = self.realm.std.typed_values
         {
             let b = **b;
-            if self.walks(v) && matches!(self.peek(*id, SYM_ITERATOR), Value::Obj(m) if m == values) {
-                return Ok(b.nums(self).into_iter().map(Value::Num).collect());
+            // Past the array length limit, the iterator's own steps throw the `RangeError`, as before.
+            if b.len < MAX_ARRAY_LEN && self.walks(v) && matches!(self.peek(*id, SYM_ITERATOR), Value::Obj(m) if m == values) {
+                let size = b.elem.size();
+                return Ok(b.data(self).chunks_exact(size).map(|c| Value::Num(b.elem.read(c))).collect());
             }
         }
         if let Value::Obj(id) = v {

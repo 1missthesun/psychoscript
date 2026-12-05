@@ -695,7 +695,9 @@ pub(crate) fn encode_tail(code: &str, program: &Program, atoms: &Strings) -> Opt
     let e = match_cached_prefix(code)?;
     let n = e.protos.len();
     let top = program.protos.first()?;
-    if program.protos.len() <= n
+    // Sharing the prefix's functions is what shows the program was compiled through it; a prefix with none can't show
+    // that (a whole-program compile looks the same), so its programs aren't kept.
+    if n == 0 || program.protos.len() <= n
         || !program.protos[1..=n].iter().zip(e.protos.iter()).all(|(a, b)| Arc::ptr_eq(a, b))
         || !top.is_program
         || top.code.len() < e.top_code.len()
