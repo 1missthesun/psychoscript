@@ -54,14 +54,20 @@ impl JsProgram {
         max_program_bytes: Option<f64>,
         input_name: Option<String>,
     ) -> Result<JsProgram, JsValue> {
-        Program::with_prelude(
-            source,
-            prelude_bytes.max(0.0) as usize,
-            max_program_bytes.map(|m| m.max(1.0) as usize),
-            input_name,
-        )
-        .map(JsProgram)
-        .map_err(thrown)
+        // Byte counts are whole, finite and in range: anything else (NaN, Infinity, a fraction, a prelude past the
+        // source's end) would round into a limit nobody asked for.
+        let count = |n: f64| (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= usize::MAX as f64).then_some(n as usize);
+        let prelude = count(prelude_bytes).filter(|&n| n <= source.len());
+        let max = match max_program_bytes {
+            Some(m) => count(m).filter(|&n| n >= 1).map(Some),
+            None => Some(None),
+        };
+        let (Some(prelude), Some(max)) = (prelude, max) else {
+            return Err(js_sys::RangeError::new("withPrelude: preludeBytes and maxProgramBytes must be whole byte counts within the source").into());
+        };
+        Program::with_prelude(source, prelude, max, input_name)
+            .map(JsProgram)
+            .map_err(thrown)
     }
 
     /// Runs the program with `inputJson` behind its input function; returns its completion value as JSON.
