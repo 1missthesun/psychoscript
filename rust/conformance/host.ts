@@ -219,6 +219,7 @@ const suspend = async (entry: Entry) => {
 }
 
 const drop = { functions: "drop" }
+const source = { functions: "source" }
 const wait = { promises: "await" }
 const executes: Array<Entry> = [
   // Sync, async and sync-thenable functions.
@@ -289,6 +290,15 @@ const executes: Array<Entry> = [
   },
   { code: `note({ p: Promise.resolve(1) })`, translate: drop },
   { code: `return { a: 1, f() {}, list: [() => 1] }`, translate: drop },
+  // functions: "source".
+  {
+    code: `note({ q: "x", format(v) { return v }, arrow: (a) => a + 1, run: async (input) => { await input }, named: function named(x) { return x }, nested: { f: Math.max, list: [class A { m() {} }, note.bind(null)] } }, [1, () => 2, note], () => 3, new Map([["k", () => 1]]))`,
+    translate: source,
+  },
+  { code: `const code = async (input) => {\n  return input\n}\nnote({ action: { code } }); return String(code) === code.toString()`, translate: source },
+  { code: `note({ list: api.issues.list, f() {} }, [api.issues.list])`, translate: source },
+  { code: `note({ p: Promise.resolve(1) })`, translate: source },
+  { code: `return { a: 1, f() {}, list: [() => 1] }`, translate: source },
   // promises: "await".
   {
     code: `const slow = (async () => { await null; await null; return "slow" })()
@@ -422,6 +432,8 @@ const suspensions: Array<Entry> = [
   { code: `const a = job(1, { b: [2] }); const b = job(); return [await a, await b, count()]`, runId: "d" },
   // functions: "mark" keeps a call's function markers across a suspend.
   { code: `return (await job({ on() {} }, [() => 1, 2])) + 1`, runId: "d", translate: { functions: "mark" } },
+  // functions: "source" keeps a call's function text across a suspend.
+  { code: `return (await job({ on() {} }, [() => 1, 2])) + 1`, runId: "d", translate: source },
   // promises: "await" keeps waiting across a suspend.
   { code: `return [note({ n: wait() }), await wait()]`, runId: "t", translate: wait },
   // Accessors and their halves are saved with the run.

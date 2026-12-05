@@ -165,6 +165,9 @@ pub enum TranslateFunctions {
     /// Puts [`HostValue::FunctionMarker`](crate::HostValue::FunctionMarker) in its place, and
     /// [`Data::FunctionMarker`] in the run's result where a function would vanish too.
     Mark,
+    /// Puts the text `fn.toString()` gives in its place, as a string. A host namespace's function is left out, and
+    /// the run's result leaves functions out.
+    Source,
 }
 
 /// A program promise inside an argument.

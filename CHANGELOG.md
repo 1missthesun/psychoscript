@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `translate: { functions: "source" }`: a program function inside a host call's argument crosses as its text, the
+  string `fn.toString()` gives, instead of failing the call or being left out. A host namespace's function is left
+  out, and the run's result leaves functions out as under `"drop"`. Rust: `TranslateFunctions::Source`.
+
 - `String(fn)`, `` `${fn}` `` and the other conversions of a function to a string give the same text as `fn.toString()`,
   as in JavaScript, instead of `"[object Function]"`: `[fn].join()`, `new Error(fn).message` and `o[fn]`'s key
   too. A program's own `fn.toString` is still not called.

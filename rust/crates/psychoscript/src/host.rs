@@ -1886,8 +1886,15 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
     if vm.host.translate.functions != TranslateFunctions::Error
         && vm.heap[id as usize].is_callable()
     {
-        let mark = vm.host.translate.functions == TranslateFunctions::Mark;
-        return Ok(Visit::Done(mark.then_some(HostValue::FunctionMarker)));
+        return Ok(Visit::Done(match vm.host.translate.functions {
+            TranslateFunctions::Mark => Some(HostValue::FunctionMarker),
+            // A namespace path has no text of its own, so `Source` leaves it out as `Drop` does.
+            TranslateFunctions::Source if !vm.is_namespace(id) => {
+                let text = crate::builtins::object::function_text(vm, id);
+                Some(HostValue::String(HostString::from_run_text(&text)))
+            }
+            _ => None,
+        }));
     }
     if cx.seen.contains(&id) {
         return Err(cannot_cross(

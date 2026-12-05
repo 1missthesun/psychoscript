@@ -29,9 +29,11 @@ export type Translate = {
   /**
    * A program function inside an argument: `"error"` (the default) fails the call; `"drop"` leaves it out, as
    * `JSON.stringify` does: an object's key is left out, an array's item is `null`, and an argument is `undefined`;
-   * `"mark"` puts `Host.functionMarker` in its place, and in the run's result where a function would be left out.
+   * `"mark"` puts `Host.functionMarker` in its place, and in the run's result where a function would be left out;
+   * `"source"` puts the text `fn.toString()` gives in its place (a host namespace's function is left out, and the
+   * run's result leaves functions out).
    */
-  readonly functions?: "error" | "drop" | "mark" | undefined
+  readonly functions?: "error" | "drop" | "mark" | "source" | undefined
   /**
    * A program promise inside an argument: `"error"` (the default) fails the call; `"await"` makes the call wait for it
    * to settle and use its value. A rejection fails the call with its reason.
