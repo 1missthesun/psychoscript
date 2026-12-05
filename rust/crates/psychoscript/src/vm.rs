@@ -1801,9 +1801,16 @@ impl Vm {
         let backstop = limit * crate::cpu::WAIT_BACKSTOP;
         match s.from {
             None => {
-                if wall.elapsed() >= limit / crate::cpu::SLICE_SLACK {
-                    s.from = Some(c.read());
-                    s.wall = Some(Instant::now() + limit);
+                let now = Instant::now();
+                if now.saturating_duration_since(wall) >= limit / crate::cpu::SLICE_SLACK {
+                    let from = if c.is_active() {
+                        c.read()
+                    } else {
+                        c.enter_at(now);
+                        (c.used(), c.total())
+                    };
+                    s.from = Some(from);
+                    s.wall = Some(now + limit);
                 }
                 false
             }
@@ -1830,7 +1837,16 @@ impl Vm {
         if self.limits.slice_ms.is_none() {
             return;
         }
-        let wall = Some(Instant::now());
+        self.slice_restart_at(Instant::now());
+    }
+
+    /// With `Limits::slice_ms`, starts a stretch at an already-sampled wall-clock `now`.
+    #[inline]
+    pub(crate) fn slice_restart_at(&mut self, now: Instant) {
+        if self.limits.slice_ms.is_none() {
+            return;
+        }
+        let wall = Some(now);
         match self.slice.as_deref_mut() {
             Some(s) => s.reset(wall),
             None => self.slice = Some(Box::new(crate::cpu::Slice { from: None, wall })),
@@ -1921,11 +1937,26 @@ impl Vm {
         (used, carried)
     }
 
+    /// Whether host wall-clock time needs to be recorded for the active clock or slice.
+    #[inline]
+    fn host_span_active(&self) -> bool {
+        match self.cpu.as_deref() {
+            Some(c) => c.is_active(),
+            None => self.slice.as_deref().is_some_and(|s| s.wall.is_some()),
+        }
+    }
+
+    /// Host work starts at an already-sampled `now`, when the active clock or slice excludes host wall time.
+    #[inline]
+    pub(crate) fn host_span_at(&self, now: Instant) -> Option<Instant> {
+        self.host_span_active().then_some(now)
+    }
+
     /// Host work starts, which neither the CPU time (`Clock::ThreadCpu`) nor a stretch under `Limits::slice_ms` counts:
     /// when it started on the wall clock, as each leaves out its wall-clock duration.
     #[inline]
     pub(crate) fn host_span(&mut self) -> Option<Instant> {
-        (self.cpu.is_some() || self.slice.is_some()).then(Instant::now)
+        self.host_span_active().then(Instant::now)
     }
 
     /// The host work that began at `span` ends.

@@ -106,11 +106,47 @@ impl CpuMeter {
         *self = Self::new();
     }
 
+    /// Whether a stretch is currently active (has read the calling thread's CPU clock baseline).
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.mark.is_some()
+    }
+
+    /// Accumulated CPU time without host calls as of the last reading.
+    #[inline]
+    pub(crate) fn used(&self) -> Duration {
+        self.used
+    }
+
+    /// Accumulated CPU time with host calls as of the last reading.
+    #[inline]
+    pub(crate) fn total(&self) -> Duration {
+        self.total
+    }
+
     /// The run starts, having used `used`, and spent what `carried` says, before it was resumed.
     pub(crate) fn start(&mut self, used: Duration, carried: &Carried) {
         self.used = used;
         self.total = carried.total;
         self.waited = carried.waited;
+    }
+
+    /// Like [`enter`](Self::enter), reusing an already-sampled wall-clock `now`.
+    pub(crate) fn enter_at(&mut self, now: Instant) {
+        if let Some(since) = self.wait_since.take() {
+            self.waited += now.saturating_duration_since(since);
+        }
+        if self.mark.is_none() {
+            self.host = Duration::ZERO;
+            if let Some(cpu) = ThreadClock::current_now() {
+                self.mark = Some(Mark {
+                    cpu,
+                    wall: now,
+                    #[cfg(debug_assertions)]
+                    thread: std::thread::current().id(),
+                });
+            }
+        }
     }
 
     /// A stretch of the run starts on the calling thread; a wait in progress ends.

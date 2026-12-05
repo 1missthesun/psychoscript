@@ -480,25 +480,32 @@ impl LiveSession {
             return Err(crate::run::diagnostic(kind, message));
         }
 
-        vm.start = Instant::now();
+        let now = Instant::now();
+        vm.start = now;
         vm.start_cpu_meter();
-        if let Some(c) = &mut vm.cpu {
-            c.enter();
+        // When only `slice_ms` is set (no `timeout_ms`), defer `ThreadClock::current_now()`
+        // until `slice_over` passes `SLICE_SLACK` so short UI entries avoid thread-CPU syscalls
+        // and per-host-call `Instant::now()` reads.
+        if vm.limits.timeout_ms.is_some()
+            && let Some(c) = &mut vm.cpu
+        {
+            c.enter_at(now);
         }
         if vm.limits.slice_ms.is_some() {
-            vm.slice_restart();
+            vm.slice_restart_at(now);
         }
         vm.stack_base = &probe as *const u8 as usize;
         vm.stack_budget = crate::run::RUN_STACK_BUDGET;
         vm.start_handover_fuel();
 
-        // Ensures `CpuMeter::leave` runs even if `f` panics, and poisons the VM on unwind so a
-        // caught panic cannot leave a half-unwound VM usable.
+        // Resets the per-entry `CpuMeter` without folding discarded exit totals even if `f`
+        // panics, and poisons the VM on unwind so a caught panic cannot leave a half-unwound VM
+        // usable.
         struct CpuLeave<'v>(&'v mut Vm);
         impl Drop for CpuLeave<'_> {
             fn drop(&mut self) {
                 if let Some(c) = &mut self.0.cpu {
-                    c.leave(false);
+                    c.reset();
                 }
                 if std::thread::panicking() {
                     self.0.fatal.get_or_insert_with(|| {
@@ -513,7 +520,7 @@ impl LiveSession {
         let guard = CpuLeave(vm);
 
         let used_before = guard.0.gc_used();
-        let span = guard.0.host_span();
+        let span = guard.0.host_span_at(now);
         let result = {
             let mut ctx = HostCtx::new(guard.0, span);
             let r = f(&mut ctx);
