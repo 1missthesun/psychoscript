@@ -79,6 +79,8 @@ pub struct StdProtos {
     pub buffer: Id,
     pub text_encoder: Id,
     pub text_decoder: Id,
+    /// `%TypedArray%.prototype.values`, every typed array's `Symbol.iterator` until a program changes it.
+    pub typed_values: Option<Id>,
     pub weak_map: Id,
     pub weak_set: Id,
     pub iterator_helper: Id,

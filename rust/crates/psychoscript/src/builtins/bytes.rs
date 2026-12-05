@@ -1043,6 +1043,7 @@ pub fn setup(vm: &mut Vm) {
     let vk = vm.atoms.intern_static("values");
     let values = vm.get_obj(proto, vk);
     vm.define_hidden(proto, SYM_ITERATOR, values);
+    vm.realm.std.typed_values = values.as_obj();
 
     let ep = vm.plain(op);
     vm.realm.std.text_encoder = ep;

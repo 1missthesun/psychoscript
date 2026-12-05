@@ -2258,6 +2258,20 @@ impl Vm {
 
     #[inline(never)]
     pub fn iterate_to_vec(&mut self, v: &Value) -> Result<Vec<Value>, Value> {
+        // A typed array whose iteration nothing changed (its `Symbol.iterator` the built-in `values`, the array
+        // iterator's `next` the built-in one): its elements read in place, as its iterator gives them one `next` call
+        // and result object at a time.
+        if let Value::Obj(id) = v
+            && let Kind::Bytes(b) = &self.heap[*id as usize].kind
+            && b.elem.has_elements()
+            && !b.elem.is_big()
+            && let Some(values) = self.realm.std.typed_values
+        {
+            let b = **b;
+            if self.walks(v) && matches!(self.peek(*id, SYM_ITERATOR), Value::Obj(m) if m == values) {
+                return Ok(b.nums(self).into_iter().map(Value::Num).collect());
+            }
+        }
         if let Value::Obj(id) = v {
             match &self.heap[*id as usize].kind {
                 Kind::Array(_) if !self.array_walked(*id) => {}
