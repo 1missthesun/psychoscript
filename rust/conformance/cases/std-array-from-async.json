@@ -6,7 +6,7 @@
     1,
     "[object AsyncFunction]",
     "function",
-    "[object Function]",
+    "function fromAsync() { [native code] }",
     [
       "length",
       "name",

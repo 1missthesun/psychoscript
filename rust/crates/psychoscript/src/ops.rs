@@ -1873,8 +1873,16 @@ impl Vm {
                 });
             }
             Value::Obj(id) => {
-                // An opaque value converts without consulting its methods (`$vmToPrimitive` keeps it).
+                // An opaque value converts without consulting its methods (`$vmToPrimitive` keeps it); a function
+                // to its source text, as `Function.prototype.toString` gives it.
                 if self.is_opaque_operand(v) {
+                    if self.heap[*id as usize].is_callable() && !self.is_namespace(*id) {
+                        let text = crate::builtins::object::function_text(self, *id);
+                        return Ok(match self.string_val(text) {
+                            Value::Str(s) => s,
+                            _ => self.static_id(""),
+                        });
+                    }
                     let text = self.opaque_text(*id);
                     return Ok(self.static_id(text));
                 }

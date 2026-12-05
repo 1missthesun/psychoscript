@@ -197,7 +197,7 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
 - [x] `Function.prototype.toString` gives a program function's source text as written: an arrow or `function` as is,
       a method or accessor from its name (`get g() {}`, `async *gen() {}`, without a class element's `static`), and
       a class its whole `class … {}`. The text survives a suspend and resume. Built-in, bound and host functions give
-      `function name() { [native code] }`. Conversions don't call it: `String(fn)` stays `"[object Function]"`.
+      `function name() { [native code] }`. `String(fn)` and `` `${fn}` `` give the same text.
 - [x] `JSON.parse` revivers and `JSON.stringify` function replacers see the holder object as `this`. A reviver's third
       argument is `{ source }` for a primitive it has not changed (`JSON.parse("1.0", (k, v, c) => c.source)` is
       `"1.0"`) and `{}` otherwise.
@@ -278,14 +278,14 @@ Math.floor)` is `"3"`). A detached method loses its receiver, as in JS: `values.
       assigning a read-only one (`Math.PI`, `fn.name`) throws a `TypeError`, as in strict mode. `delete` of a
       non-reference (`delete 0`, `delete f()`) evaluates the operand and is `true`; `delete x` on a variable throws.
 - [x] Coercion helpers and template interpolation accept functions and namespaces: `String(fn)` and `${fn}` give
-      `"[object Function]"` rather than the source text (`fn.toString()` gives the text), `isNaN(fn)` is `true`.
+      the same text as `fn.toString()` (a program-installed `fn.toString` is not called), `isNaN(fn)` is `true`.
 - [x] `==` and `!=` follow IsLooselyEqual: objects (including functions and host references) compare by identity, a
       nullish operand never coerces the other side, and a data object facing a primitive converts through its own
       `valueOf`/`toString` (default hint) (`fn == null` is `false`, `fn == fn` is `true`, `[1] == 1` and `[1, 2] == "1,2"` are `true`).
       `switch` matches cases with `===`, so `switch (fn) { case fn: }` selects, and `Object.is` compares any two
       values. Operators inspect only their direct operands, so `rows == null` on a large array costs the same as
       `rows === null`, and an object merely holding a function inside (`[fn] + ""`, `-[fn]`) coerces like any other
-      data object (`"[object Function]"`, `NaN`).
+      data object (`[fn] + ""` is the function's text, `-[fn]` is `NaN`).
 - [ ] Coercing a function, promise, generator, or host reference itself: `fn + ""`, `-fn`, `fn++`, and `fn == 1`
       throw `TypeError: Binary operators require data values.` (or the unary/update form) where JavaScript would use
       the source text or `NaN`.

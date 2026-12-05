@@ -372,11 +372,14 @@ export abstract class Callable extends Opaque {
   }
   /**
    * What `Function.prototype.toString` returns: a program function's source text as written. A built-in, host or bound
-   * function has none, so it gets the spec's NativeFunction form. Conversions such as `String(fn)` don't use it.
+   * function has none, so it gets the spec's NativeFunction form. Conversions such as `String(fn)` give it too.
    */
   source(): string {
     const name = get(this, "name")
     return `function ${typeof name === "string" ? name : ""}() { [native code] }`
+  }
+  override toString() {
+    return this.source()
   }
 }
 

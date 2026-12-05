@@ -68,15 +68,22 @@ describe("Function.prototype.toString", () => {
     })
   })
 
-  test("leaves conversions as they were and rejects a value that isn't a function", async () => {
+  test("conversions give the same text, and a value that isn't a function is rejected", async () => {
     expect(
       await sources(`
-        const f = () => 1
+        const f = async (input) => input.days * 2
         let error
         try { Function.prototype.toString.call({}) } catch (e) { error = e.constructor.name }
-        return [String(f), \`\${f}\`, Function.prototype.toString.call(f), error]
+        return [String(f), \`\${f}\`, f.toString(), String(Math.max), \`\${class A {}}\`, error]
       `),
-    ).toEqual(["[object Function]", "[object Function]", "() => 1", "TypeError"])
+    ).toEqual([
+      "async (input) => input.days * 2",
+      "async (input) => input.days * 2",
+      "async (input) => input.days * 2",
+      "function max() { [native code] }",
+      "class A {}",
+      "TypeError",
+    ])
   })
 
   test("reads the same text from a compiled program run again", async () => {

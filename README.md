@@ -313,6 +313,10 @@ Runs of the same source text, and runs restored from it, share its parse and byt
 that compiled. A text that failed to compile is compiled again next time. `runtime.compile(code)` gives a
 `Script` as its `value`, with its syntax tree as `script.ast`, so a host that checks a program's tree before running it
 parses it only once. Every run of the script and the cache share that tree: read it and don't change it.
+`script.globals` lists, sorted, the global names the program reads or assigns: names it uses without declaring them,
+such as host globals, bindings and built-ins (`console`, `undefined`). A name only read by `typeof` is left out. A host
+can check it before keeping a program to run later, for a name no run will have. It is worked out the first time it is
+read.
 
 ## Security model
 

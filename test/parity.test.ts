@@ -1259,7 +1259,7 @@ describe("loose equality and operator gates on opaque references", () => {
         x++
         return [[1, [2]] + "", ({ a: 1 }) * 2, [fn] + "", Number.isNaN(-[fn]), Number.isNaN(x), typeof fn, !fn]
       `),
-    ).toEqual(["1,2", null, "[object Function]", true, true, "function", false])
+    ).toEqual(["1,2", null, "() => 1", true, true, "function", false])
   })
 })
 
@@ -1610,7 +1610,7 @@ describe("ToPrimitive: operators and conversions honor program valueOf and toStr
         f.valueOf = () => 5
         return [String(f), \`\${f}\`, [f].join(), new Error(f).message, isNaN(Number(f)), isNaN(Math.abs(f))]
       `),
-    ).toEqual(["[object Function]", "[object Function]", "[object Function]", "[object Function]", true, true])
+    ).toEqual(["() => 1", "() => 1", "() => 1", "() => 1", true, true])
   })
 
   test("== converts an object facing a non-nullish primitive through its own valueOf", async () => {
@@ -1873,7 +1873,7 @@ describe("computed property keys convert through the object's own toString", () 
   test("opaque values keep their built-in key form and a host reference toString is never called", async () => {
     expect(
       await value(`
-        const o = { "[object Function]": 1, "[object Promise]": 2 }
+        const o = { "() => 1": 1, "[object Promise]": 2 }
         return [o[() => 1], o[Promise.resolve("k")]]
       `),
     ).toEqual([1, 2])
