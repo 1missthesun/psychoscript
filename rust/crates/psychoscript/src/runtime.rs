@@ -422,6 +422,23 @@ impl Runtime {
         crate::run::compile_program(code, self.setup.limits.source_limit())
     }
 
+    /// [`Runtime::compile`] for a program whose first `prelude_bytes` bytes are the host's own code, such as a
+    /// runtime it puts before every program: [`Limits::max_source_bytes`](crate::Limits::max_source_bytes) limits
+    /// only the bytes after them, so the program's own budget doesn't shrink as the host's code grows. The prelude
+    /// is trusted: nothing caps its length. A long prelude of top-level declarations is compiled once per process and
+    /// reused by every program that starts with it. `prelude_bytes` past the end of `code` counts all of it.
+    pub fn compile_after_prelude(
+        &self,
+        code: &str,
+        prelude_bytes: usize,
+    ) -> Result<Compiled, Diagnostic> {
+        crate::run::compile_program_after_prelude(
+            code,
+            prelude_bytes,
+            self.setup.limits.source_limit(),
+        )
+    }
+
     /// Parses and compiles a synchronous named module once into an immutable, `Send + Sync`
     /// [`CompiledModule`] ready to be executed in any [`Session`](crate::Session) via
     /// [`Session::eval_compiled`](crate::Session::eval_compiled) or

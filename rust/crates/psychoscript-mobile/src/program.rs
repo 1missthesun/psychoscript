@@ -65,6 +65,38 @@ impl Program {
         })
     }
 
+    /// Compiles `source` whose first `prelude_bytes` bytes (UTF-8) are the host's own code, such as a runtime it
+    /// puts before every program. The size limit (`max_program_bytes`, or PsychoScript's default of 256 KiB) counts
+    /// only the bytes after the prelude, so a program's own budget doesn't shrink as the host's code grows; the
+    /// prelude is trusted and has none. A long prelude of top-level declarations compiles once per process. Fails
+    /// with `Syntax` when the source doesn't parse or the program is over the limit.
+    #[uniffi::constructor(default(input_name = "__input"))]
+    pub fn with_prelude(
+        source: String,
+        prelude_bytes: u64,
+        max_program_bytes: Option<u64>,
+        input_name: String,
+    ) -> Result<Program, PsychoScriptError> {
+        let limits = Limits {
+            max_source_bytes: max_program_bytes
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX).max(1)),
+            ..Default::default()
+        };
+        let compiled = Runtime::make()
+            .limits(limits)
+            .compile_after_prelude(
+                &source,
+                usize::try_from(prelude_bytes).unwrap_or(usize::MAX),
+            )
+            .map_err(|d| PsychoScriptError::from_diagnostic(d, None, None))?;
+        let first_line = source.split('\n').next().unwrap_or("").into();
+        Ok(Program {
+            compiled,
+            input_name,
+            first_line,
+        })
+    }
+
     /// Runs the program with `input_json` behind its input function and returns its result as
     /// JSON (`undefined` as `null`).
     #[uniffi::method(default(options))]

@@ -130,9 +130,33 @@ impl std::fmt::Debug for CompiledModule {
 
 /// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
 pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, Diagnostic> {
+    compile_program_after_prelude(code, 0, max_source_bytes)
+}
+
+/// [`compile_program`] for a program whose first `prelude_bytes` bytes are the host's own code (a runtime it puts
+/// before every program): `max_source_bytes` limits only the bytes after them, so the host's code never takes from
+/// the program's own budget. What the cap guards, the cost of parsing and compiling an untrusted source, doesn't
+/// apply to a prelude the host wrote, and the compiler caches a long one's compiled form (`compiler::compile_in`),
+/// so it is parsed once per process rather than once a program.
+pub fn compile_program_after_prelude(
+    code: &str,
+    prelude_bytes: usize,
+    max_source_bytes: usize,
+) -> Result<Compiled, Diagnostic> {
+    let own = code.len() - prelude_bytes.min(code.len());
+    if prelude_bytes > 0 && own > max_source_bytes {
+        let e = CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: format!(
+                "Program is larger than {max_source_bytes} bytes (after its {prelude_bytes}-byte prelude)."
+            ),
+            offset: None,
+        };
+        return Err(compile_diagnostic(code, None, e));
+    }
+    let cap = max_source_bytes.saturating_add(prelude_bytes.min(code.len()));
     let mut atoms = Strings::fresh();
-    let program = compile(code, &mut atoms, max_source_bytes)
-        .map_err(|e| compile_diagnostic(code, None, e))?;
+    let program = compile(code, &mut atoms, cap).map_err(|e| compile_diagnostic(code, None, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
         code: Arc::from(code),
         program,
