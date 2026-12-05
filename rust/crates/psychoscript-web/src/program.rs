@@ -30,6 +30,28 @@ impl Program {
         })
     }
 
+    /// Compiles `source` whose first `prelude_bytes` bytes (UTF-8) are the host's own trusted code, such as a runtime
+    /// it puts before every program: the size limit (`max_program_bytes`, or the default 256 KiB) counts only the
+    /// bytes after it, so a program's own budget doesn't shrink as the host's code grows.
+    pub fn with_prelude(
+        source: &str,
+        prelude_bytes: usize,
+        max_program_bytes: Option<usize>,
+        input_name: Option<String>,
+    ) -> Result<Program, Error> {
+        let compiled = Runtime::make()
+            .limits(Limits {
+                max_source_bytes: max_program_bytes.map(|n| n.max(1)),
+                ..Limits::default()
+            })
+            .compile_after_prelude(source, prelude_bytes)
+            .map_err(|d| Error::from_diagnostic(d, None))?;
+        Ok(Program {
+            compiled,
+            input_name: input_name.unwrap_or_else(|| "__input".to_owned()),
+        })
+    }
+
     /// Runs the program to its end with `input_json` behind its input function, under `timeout_ms` of active time,
     /// and returns its result as JSON (`undefined` as `null`), at most `max_output_bytes` of it.
     pub fn run(
