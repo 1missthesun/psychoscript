@@ -53,7 +53,7 @@ use crate::object::{Kind, Obj};
 use crate::reach::Ref;
 use crate::strings::{Atom, NO_ATOM, NO_GROW, StrBuf, StrId, Strings};
 use crate::value::{Id, Slot, Value};
-use crate::vm::{MAX_OBJECTS, Vm};
+use crate::vm::{MAX_OBJECTS, MAX_STRINGS, Vm};
 
 const WHITE: u8 = 0;
 const GREY: u8 = 1;
@@ -1317,7 +1317,7 @@ impl Vm {
     }
 
     /// Slots in use: every object, cell and string not on a free list.
-    fn gc_used(&self) -> usize {
+    pub(crate) fn gc_used(&self) -> usize {
         self.heap.len() - self.gc.free_len() + self.cells.len() - self.gc.cell_free.len()
             + self.atoms.bufs.len()
             - self.atoms.gc.free.len()
@@ -1456,6 +1456,92 @@ impl Vm {
         }
     }
 
+    /// Runs exit GC work at the end of `LiveSession::enter`.
+    ///
+    /// Normal low-allocation entries (`used < gc.trigger`) take at most one bounded incremental
+    /// step using the same `IDLE_MAX` / `IDLE_ROOM` thresholds as [`Self::gc_idle`]. When an
+    /// entry pushes usage past `gc.trigger` while in-frame GC was suppressed, this paces through
+    /// the accumulated allocation debt so sustained burst loops cannot outrun collection and hit
+    /// `MAX_OBJECTS` / `MAX_STRINGS`. When live arena occupancy reaches 75% of either hard cap,
+    /// it finishes a collection cycle directly.
+    pub(crate) fn gc_live_exit(&mut self, used_before: usize) {
+        if self.gc_busy() {
+            return;
+        }
+        // Pure-Rust `HostCtx::string` loops bypass `gc_alloc` and JS fuel checks, setting only
+        // `atoms.gc.wanted`; poll here so string-only sessions stay paced.
+        if self.atoms.gc.wanted {
+            self.gc_poll();
+        }
+        if stress() {
+            if self.gc.requested {
+                self.gc_point();
+            }
+            return;
+        }
+        let used = self.gc_used();
+        let near_cap = |vm: &Vm| {
+            (vm.heap.len() >= MAX_OBJECTS * 3 / 4
+                && vm.heap.len() - vm.gc.free_len() >= MAX_OBJECTS * 3 / 4)
+                || vm.atoms.at_limit(MAX_STRINGS * 3 / 4)
+        };
+        if near_cap(self) && (self.gc.phase != Phase::Idle || used >= self.gc.live + IDLE_ROOM) {
+            let was_running = self.gc.phase != Phase::Idle;
+            self.gc_finish_cycle();
+            if was_running && near_cap(self) {
+                self.gc_finish_cycle();
+            }
+            return;
+        }
+        if used >= self.gc.trigger {
+            let mut stepped = false;
+            if self.gc.phase == Phase::Idle {
+                // `gc_start` zeroes `gc.debt`; carry only this entry's excess burst past the
+                // first step so idle free-list reuse across earlier quiet frames never causes a
+                // spurious stop-the-world stall when crossing `trigger`.
+                let burst = used.saturating_sub(used_before);
+                self.gc.requested = false;
+                self.gc_step();
+                stepped = true;
+                if self.gc.phase != Phase::Idle && burst >= 2 * STEP {
+                    self.gc.debt = burst - STEP;
+                }
+            }
+            while self.gc.phase != Phase::Idle && self.gc.debt + self.atoms.gc.debt >= STEP {
+                self.gc.requested = false;
+                self.gc_step();
+                stepped = true;
+            }
+            if !stepped && self.gc.phase != Phase::Idle && (self.gc.requested || used <= IDLE_MAX) {
+                self.gc.requested = false;
+                self.gc_step();
+            }
+            self.gc_clear_suspend_if_idle();
+            return;
+        }
+        if self.gc.requested {
+            self.gc_point();
+        } else if used <= IDLE_MAX
+            && (self.gc.phase != Phase::Idle
+                || used >= self.gc.live + IDLE_ROOM.max(self.gc.live / 2))
+        {
+            self.gc_run_step();
+        }
+    }
+
+    fn gc_run_step(&mut self) {
+        self.gc.requested = false;
+        self.gc_step();
+        self.gc_clear_suspend_if_idle();
+    }
+
+    fn gc_clear_suspend_if_idle(&mut self) {
+        if !self.gc.requested && self.gc.owns_suspend {
+            self.gc.owns_suspend = false;
+            self.suspend_wanted = false;
+        }
+    }
+
     /// Whether `v` refers to a heap object or string that is already freed or doomed to be swept
     /// by the current GC cycle (white in `SweepWeak`, or white ahead of the sweep cursor in
     /// `Sweep`). Live slots behind the sweep cursor (already reset to `WHITE`) or allocated past
@@ -1512,16 +1598,13 @@ impl Vm {
         if self.gc_busy() {
             return;
         }
+        if self.atoms.gc.wanted {
+            self.gc_poll();
+        }
         if self.gc.phase == Phase::Idle && !self.gc.requested && self.gc_used() < self.gc.trigger {
             return;
         }
-        self.gc.requested = false;
-        self.gc.debt = self.gc.debt.max(STEP);
-        self.gc_step();
-        if !self.gc.requested && self.gc.owns_suspend {
-            self.gc.owns_suspend = false;
-            self.suspend_wanted = false;
-        }
+        self.gc_run_step();
     }
 
     /// Finishes any in-progress GC cycle and runs one complete
@@ -2497,6 +2580,168 @@ mod tests {
                 weak_sizes(vm),
                 (150, 100),
                 "{stop:?}: after the resumed run's cycle"
+            );
+        }
+    }
+
+    #[test]
+    fn gc_live_exit_is_bounded_reclaims_dead_slots_and_handles_edge_cases() {
+        let mut vm = test_vm();
+
+        // Retain 60,000 live objects and establish an exact `gc.live` baseline.
+        let live_count = 60_000usize;
+        let dead_count = 50_000usize;
+        let mut keep = Vec::with_capacity(live_count);
+        for _ in 0..live_count {
+            keep.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+        }
+        let holder = vm.alloc(Obj::new(None, Kind::Array(keep)));
+        vm.push(Value::Obj(holder));
+        collect_full(&mut vm);
+        let expected_live = vm.gc_used();
+
+        if stress() {
+            // In stress mode `gc_live_exit` only polls string requests and honors `gc_point`.
+            let _ = vm.string_of_str("stress_poll_test");
+            vm.atoms.gc.wanted = true;
+            vm.gc_live_exit(expected_live);
+            assert!(!vm.atoms.gc.wanted);
+            vm.pop();
+            return;
+        }
+
+        // Below `live + max(IDLE_ROOM, live / 2)`: early return leaves GC idle.
+        for _ in 0..100 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        let low_used = vm.gc_used();
+        vm.gc_live_exit(expected_live);
+        assert!(vm.gc.phase == Phase::Idle);
+        assert_eq!(vm.gc_used(), low_used);
+
+        // Add remaining dead slots (~110k total: >= live + live / 2, < trigger, <= IDLE_MAX).
+        for _ in 0..(dead_count - 100) {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        let used = vm.gc_used();
+        assert!(used <= IDLE_MAX && used < vm.gc.trigger);
+        assert!(vm.gc.phase == Phase::Idle);
+
+        // While `gc_busy()`, `gc_live_exit` returns without starting collection or clearing suspend.
+        vm.json_walk = 1;
+        vm.gc_live_exit(used);
+        assert!(vm.gc.phase == Phase::Idle);
+        vm.json_walk = 0;
+
+        // Collector-owned suspend request clears cleanly after a single incremental start step.
+        vm.gc_request();
+        assert!(vm.gc.owns_suspend && vm.suspend_wanted);
+        vm.gc_live_exit(used);
+        assert!(
+            vm.gc.phase != Phase::Idle,
+            "single gc_live_exit should advance incrementally instead of finishing the whole cycle"
+        );
+        assert!(!vm.gc.requested);
+        assert!(!vm.gc.owns_suspend);
+        assert!(!vm.suspend_wanted);
+
+        // Mid-cycle `debt >= 768` consumes MAX_WORK/MUL (512) and re-arms `gc_request()`.
+        vm.gc.debt = 768;
+        vm.gc.requested = false;
+        vm.gc_live_exit(used);
+        assert!(vm.gc.phase != Phase::Idle);
+        assert_eq!(vm.gc.debt, 256);
+        assert!(vm.gc.requested);
+        assert!(vm.gc.owns_suspend);
+        assert!(vm.suspend_wanted);
+
+        // `atoms.gc.debt` must not be inflated by a redundant `gc.debt.max(STEP)`:
+        // 600 - 512 = 88 (< STEP), so `gc.requested` must clear rather than re-arming.
+        vm.gc.debt = 0;
+        vm.atoms.gc.debt = 600;
+        vm.gc.requested = false;
+        vm.gc_live_exit(used);
+        assert_eq!(vm.gc.debt, 88);
+        assert!(!vm.gc.requested);
+        assert!(!vm.gc.owns_suspend);
+        assert!(!vm.suspend_wanted);
+
+        // An externally owned `suspend_wanted` flag must remain untouched across `gc_live_exit`.
+        vm.suspend_wanted = true;
+        let mut steps = 3usize;
+        while vm.gc.phase != Phase::Idle {
+            vm.gc_live_exit(used);
+            steps += 1;
+            assert!(steps < 1_000, "gc_live_exit did not converge to Idle");
+        }
+        assert!(
+            steps >= 5,
+            "expected multi-step incremental idle cycle, got {steps}"
+        );
+        assert_eq!(
+            vm.gc_used(),
+            expected_live,
+            "expected all {dead_count} dead slots to be reclaimed"
+        );
+        assert!(!vm.gc.requested);
+        assert!(!vm.gc.owns_suspend);
+        assert!(
+            vm.suspend_wanted,
+            "external suspend_wanted must be preserved"
+        );
+        vm.suspend_wanted = false;
+
+        // Above `IDLE_MAX` but below `trigger` with no request: early return leaves GC idle.
+        let mut big = Vec::with_capacity(IDLE_MAX - live_count + 1_024);
+        for _ in 0..(IDLE_MAX - live_count + 1_024) {
+            big.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+        }
+        let big_holder = vm.alloc(Obj::new(None, Kind::Array(big)));
+        vm.push(Value::Obj(big_holder));
+        collect_full(&mut vm);
+        let big_used = vm.gc_used();
+        assert!(big_used > IDLE_MAX && big_used < vm.gc.trigger);
+        vm.gc.requested = false;
+        vm.gc_live_exit(big_used);
+        assert!(
+            vm.gc.phase == Phase::Idle,
+            "used > IDLE_MAX below trigger without request must stay Idle"
+        );
+        vm.pop();
+        vm.pop();
+    }
+
+    #[test]
+    fn gc_live_exit_bounds_sustained_object_and_string_bursts_below_half_caps() {
+        let mut vm = test_vm();
+
+        // 10,000 transient objects/frame * 200 frames = 2,000,000 (= MAX_OBJECTS).
+        for _ in 0..200 {
+            let before = vm.gc_used();
+            for _ in 0..10_000 {
+                vm.alloc(Obj::new(None, Kind::Ordinary));
+            }
+            vm.gc_live_exit(before);
+            assert!(vm.fatal.is_none(), "unexpected fatal: {:?}", vm.fatal);
+            assert!(
+                vm.heap.len() < MAX_OBJECTS / 2,
+                "heap grew past half cap: {}",
+                vm.heap.len()
+            );
+        }
+
+        // 10,000 pure-Rust string allocations/frame * 150 frames = 1,500,000 strings.
+        for _ in 0..150 {
+            let before = vm.gc_used();
+            for _ in 0..10_000 {
+                let _ = vm.string_of_str("transient_str");
+            }
+            vm.gc_live_exit(before);
+            assert!(vm.fatal.is_none(), "unexpected fatal: {:?}", vm.fatal);
+            assert!(
+                vm.atoms.bufs.len() < MAX_STRINGS / 2,
+                "string arena grew past half cap: {}",
+                vm.atoms.bufs.len()
             );
         }
     }

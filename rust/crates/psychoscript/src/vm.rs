@@ -6862,6 +6862,17 @@ impl Vm {
         Some(ids.get_or_assign(id))
     }
 
+    /// Whether `drain_jobs` has queued microtasks, settled host inbox results, unlaunched host
+    /// calls, or ready async tasks. Checked by `LiveSession::enter` so empty frames skip
+    /// `drain_jobs` and avoid a duplicate `gc_point()` step before `gc_live_exit()`.
+    #[inline]
+    pub(crate) fn has_pending_work(&self) -> bool {
+        !self.jobs.is_empty()
+            || !self.inbox.is_empty()
+            || !self.host.queued.is_empty()
+            || self.host.tasks.has_ready()
+    }
+
     /// Drains ready microtask jobs and already-settled host inbox results (and launches any queued
     /// async host calls) without requiring `self.outcome` to be set. Used by `LiveSession::enter`.
     pub(crate) fn drain_jobs(&mut self) {

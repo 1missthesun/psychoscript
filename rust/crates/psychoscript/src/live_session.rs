@@ -459,13 +459,18 @@ impl LiveSession {
     /// Runs `f` directly inside the live VM with no `'static` bound and no JS wrapper overhead.
     ///
     /// Resets per-entry limits (`timeout_ms`, `Clock::ThreadCpu`, `slice_ms`, native stack base),
-    /// runs `f(&mut ctx)`, drains ready microtasks/jobs, runs pending/idle GC and heap-limit
-    /// accounting when not fatal, and returns `Ok(r)` or `Err(diag)` if a fatal limit/error
-    /// occurred (which also sticks for all subsequent entries).
+    /// runs `f(&mut ctx)`, drains ready microtasks/jobs when any are queued, runs exit GC and
+    /// heap-limit accounting when not fatal, and returns `Ok(r)` or `Err(diag)` if a fatal
+    /// limit/error occurred (which also sticks for all subsequent entries).
     ///
     /// Garbage collection does not run while `f(&mut ctx)` executes (so unrooted [`Val`] locals
-    /// on the Rust stack stay valid, bounded by `MAX_OBJECTS` per single entry); collection runs
-    /// immediately after `f` returns. In long-lived render loops, call [`LiveSession::take_logs`]
+    /// on the Rust stack stay valid, bounded by `MAX_OBJECTS` per single entry). On normal
+    /// low-allocation entries with no queued microtasks, exit GC executes at most one bounded
+    /// incremental step immediately after `f` returns; queued microtasks may also trigger
+    /// incremental steps during draining, and high-allocation bursts that cross the GC trigger (or
+    /// approach `MAX_OBJECTS` / `MAX_STRINGS`) pay down proportional debt to keep heap growth
+    /// bounded. Call [`LiveSession::collect_garbage`] when entering a rest period where a full
+    /// collection cycle is desired. In long-lived render loops, call [`LiveSession::take_logs`]
     /// and [`LiveSession::take_unhandled_rejections`] periodically so buffered logs and rejected
     /// promises do not accumulate.
     pub fn enter<R>(&mut self, f: impl FnOnce(&mut HostCtx<'_>) -> R) -> Result<R, Diagnostic> {
@@ -507,6 +512,7 @@ impl LiveSession {
         }
         let guard = CpuLeave(vm);
 
+        let used_before = guard.0.gc_used();
         let span = guard.0.host_span();
         let result = {
             let mut ctx = HostCtx::new(guard.0, span);
@@ -516,14 +522,11 @@ impl LiveSession {
             r
         };
 
-        if guard.0.fatal.is_none() {
+        if guard.0.fatal.is_none() && guard.0.has_pending_work() {
             guard.0.drain_jobs();
         }
         if guard.0.fatal.is_none() {
-            if guard.0.gc_pending() {
-                guard.0.gc_point();
-            }
-            guard.0.gc_idle();
+            guard.0.gc_live_exit(used_before);
             guard.0.heap_enter_end();
         }
         #[cfg(feature = "gc-stats")]
@@ -866,5 +869,48 @@ mod tests {
         );
         let _ = doomed_id;
         session.unroot(&[live_root, wm_root]);
+    }
+
+    #[test]
+    fn enter_without_microtasks_runs_single_gc_step() {
+        if std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1") {
+            return;
+        }
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+
+        // Retain 40,000 objects so `trigger` (~80k) sits well above the mid-cycle debt check
+        // and marking does not finish in a single step.
+        let keep_root = session
+            .enter(|ctx| {
+                let mut items = Vec::with_capacity(40_000);
+                for _ in 0..40_000 {
+                    items.push(ctx.object());
+                }
+                let arr = ctx.array(&items);
+                ctx.root(arr).unwrap()
+            })
+            .unwrap();
+        session.collect_garbage();
+
+        // Start a fresh cycle (`Phase::Mark`, debt = 0), then allocate 768 objects with no
+        // queued microtasks. One step spends MAX_WORK/MUL (512), leaving 256 >= STEP so
+        // `gc_pending()` stays true; a duplicate step inside empty `drain_jobs()` would drain
+        // the remaining 256 debt and leave `gc_pending() == false`.
+        session.vm_mut().gc_start_for_test();
+        session
+            .enter(|ctx| {
+                for _ in 0..768 {
+                    let _ = ctx.object();
+                }
+            })
+            .unwrap();
+        assert!(
+            session.vm().gc_pending(),
+            "empty drain_jobs() must not consume a second GC step during enter()"
+        );
+        session.unroot(&[keep_root]);
     }
 }
