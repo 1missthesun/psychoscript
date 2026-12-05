@@ -289,7 +289,7 @@ test("reuse: false makes the built-ins for every run", async () => {
 
 test("each field of a runtime and its VM is either built-ins, checked by clean, or the run's, made again for each run", () => {
   // Kept for the next run: changing anything they hold makes the runtime not clean (`changed`, the protector).
-  const builtIns = ["builtins", "prelude", "protector", "made", "intrinsicGlobals"]
+  const builtIns = ["builtins", "prelude", "protector", "made", "intrinsicGlobals", "intrinsicScope"]
   // Made again by `reset` and `attach` for every run.
   const perRun = ["logs", "vm", "intrinsics", "hosts", "hostNamespaces", "sources", "globalScope", "modules", "moduleGlobals", "namespaces", "consoleState"]
   const ctx = new Interpreter<unknown>({ builtins: createBuiltins() })
@@ -338,7 +338,8 @@ test("a finished program holds only its outcome, not the runtime a later run is 
   expect(await rt.execute("mine(); throw new Error('b')")).toMatchObject({ ok: false })
   // A later run, so nothing holds the failed run as the most recent one.
   expect(await rt.execute("return 1")).toMatchObject({ ok: true })
-  for (let i = 0; i < 3; i++) {
+  // A JIT compile still running on another thread can hold the failed run's VM for a moment: collect until it ends.
+  for (let i = 0; i < 3 || (i < 200 && closures[1]!.deref() !== undefined); i++) {
     await Bun.sleep(1)
     Bun.gc(true)
   }
