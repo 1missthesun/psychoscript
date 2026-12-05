@@ -1,7 +1,7 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { beforeEach, describe, expect, test } from "bun:test"
 import { Host } from "../src/host-function.js"
 import { Runtime } from "../src/runtime.js"
-import { compileProgram, finishExecution, makeProgram, resumeProgram, reuseRule, type Setup, startProgram } from "../src/runtime/execute.js"
+import { compileProgram, finishExecution, makeProgram, resumeProgram, type Setup, startProgram } from "../src/runtime/execute.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
 import { Arr, Fn, Native, Obj } from "../src/runtime/objects.js"
@@ -9,24 +9,22 @@ import { makeSetup, type Options } from "../src/runtime/options.js"
 import { Vm } from "../src/vm.js"
 import { digestDifference, realmDigest } from "./realm-digest.js"
 
-// A Runtime hands a run's built-ins to its next run when the run left them as made. These tests run an attack (A)
-// and then a probe (B) on one Runtime: B must answer exactly as it does in a runtime of its own, whether A's
+// A run hands its built-ins to the next run, of any runtime in the process, when the run left them as made. These
+// tests run an attack (A) and then a probe (B): B must answer exactly as it does in a runtime of its own, whether A's
 // built-ins were handed on (A changed nothing they hold) or dropped (A changed them, or A's run can't hand them on).
+// Every runtime of the suite shares the process's idle list, so every test runs on built-ins earlier tests left clean.
 
-// The suite shares one list of idle runtimes between all runtimes (see preload.ts); these tests watch each one's own.
-let shared: typeof reuseRule.shared
-beforeAll(() => {
-  shared = reuseRule.shared
-  reuseRule.shared = undefined
-})
-afterAll(() => {
-  reuseRule.shared = shared
+// The process's idle runtimes. Each test here starts with none, so it knows which one a run hands on.
+const idle = makeSetup({}).idle!
+beforeEach(() => {
+  idle.length = 0
 })
 
 const later = Promise.withResolvers<void>()
 const globals = () => ({
   api: { items: [1, 2, 3], nested: { name: "api" } },
   echo: Host.fn(([value]) => value),
+  argKeys: Host.fn(([value]) => Object.keys(value as object)),
   key: Host.fn((_, call) => call.key.slice(call.key.lastIndexOf(":"))),
   slow: Host.fn(async () => {
     await later.promise
@@ -41,7 +39,7 @@ const globals = () => ({
 const runtime = (options: Options = {}) => {
   const setup: Setup<never> = makeSetup({ globals, limits: { timeoutMs: 2000 }, ...options })
   const run = (code: string, bindings?: Record<string, string>) => finishExecution(startProgram(setup, code, bindings).run())
-  return { setup, run, idle: () => setup.idle ?? [] }
+  return { setup, run, idle: () => (setup.idle === undefined ? [] : idle) }
 }
 
 const fresh = realmDigest(new Interpreter({ builtins: createBuiltins() }))
@@ -173,6 +171,103 @@ test("a run of native callback loops (sort, map, filter, groupBy...) hands on it
   const attack = "const rows = Array.from({ length: 50 }, (_, i) => ({ i, k: (i * 7) % 11 })); const sorted = rows.toSorted((a, b) => a.k - b.k || a.i - b.i); rows.sort((a, b) => b.i - a.i); const m = sorted.map((r) => r.i).filter((i) => i % 2).flatMap((i) => [i, i]); const g = Object.groupBy(rows, (r) => r.k % 3); new Map([[1, 2]]).forEach((v) => v); return [m.reduce((a, b) => a + b, 0), m.some((x) => x > 40), m.every((x) => x >= 0), m.find((x) => x > 10), m.findLast((x) => x < 10), Object.keys(g).length, Array.from('abc', (c) => c.toUpperCase()).join('')]"
   // In round-trip mode the loops' slices restore the run into a new runtime, which is never handed on.
   expect(await pair(attack)).toEqual({ ok: true, handedOn: process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1" })
+})
+
+describe("runtimes share the process's built-ins, and nothing else", () => {
+  // Runtimes made with other limits, host globals, translate options and module names than the one whose run handed the
+  // built-ins on. Each still has the probe's host globals.
+  const others: Record<string, Options> = {
+    "other limits": { limits: { timeoutMs: 5000, maxValueDepth: 16, maxOutputBytes: 1_000_000 } },
+    "other host globals": { globals: () => ({ ...globals(), bOnly: "b" }) },
+    "other translate options": { translate: { functions: "drop", promises: "await" } },
+    "other module names": { modules: { mine: "api" } },
+  }
+  const attacks: Record<string, readonly [attack: string, handedOn: boolean]> = {
+    "a change to a built-in": ["Object.prototype.polluted = 1; Array.prototype.push(1); Math.max.cache = {}; return 1", false],
+    "freezing a built-in": ["Object.freeze(Object.prototype); return 1", false],
+    "a required module": ["require('crypto').leak = 1; return 1", false],
+    "the run's own state": ["var leakedVar = 1; function leakedFn() {} api.leak = 1; key(); console.count('a'); return 1", true],
+  }
+  for (const [other, options] of Object.entries(others))
+    for (const [name, [attack, handedOn]] of Object.entries(attacks))
+      test(`${name}, then a runtime with ${other}`, async () => {
+        const a = runtime({ globals: () => ({ ...globals(), aOnly: "a" }) })
+        const b = runtime(options)
+        await a.run("return 1")
+        const before = idle[0]!
+        expect(await a.run(attack)).toMatchObject({ ok: true })
+        expect(idle[0] === before).toBe(handedOn)
+        if (handedOn) expect(digestDifference(fresh, realmDigest(before))).toBeUndefined()
+        expect(await b.run(probe)).toEqual(expected)
+        // The other runtime's run started from them and handed them on again (in round-trip mode its host calls
+        // continue it in a restored runtime, which is never handed on).
+        if (handedOn && process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1") expect(idle.length === 1 && idle[0] === before).toBe(true)
+        expect(await b.run("return [typeof aOnly, typeof bOnly]")).toMatchObject({
+          ok: true,
+          value: ["undefined", other === "other host globals" ? "string" : "undefined"],
+        })
+        expect(await a.run(probe)).toEqual(expected)
+      })
+
+  test("a run binds its own runtime's options to built-ins another runtime's run handed on", async () => {
+    const a = runtime({ limits: { timeoutMs: 2000, maxValueDepth: 256 }, translate: { functions: "mark" } })
+    const b = runtime({ limits: { timeoutMs: 2000, maxValueDepth: 2 }, translate: { functions: "drop" } })
+    // Deeper than the default limit of 32.
+    const deep = "return JSON.parse('['.repeat(40) + ']'.repeat(40))"
+    const fn = "return argKeys({ f: () => 1, x: 1 })"
+    // Each run starts from the built-ins the other runtime's last run handed on.
+    expect(await a.run("return 1")).toMatchObject({ ok: true })
+    expect(await b.run(deep)).toMatchObject({ ok: false, error: { message: "RangeError: Value exceeds the maximum depth of 2." } })
+    expect(await b.run("return 1")).toMatchObject({ ok: true })
+    expect(await a.run(deep)).toMatchObject({ ok: true })
+    expect(await b.run(fn)).toMatchObject({ ok: true, value: ["x"] })
+    expect(await a.run(fn)).toMatchObject({ ok: true, value: ["f", "x"] })
+    expect(await runtime().run(fn)).toMatchObject({ ok: false })
+  })
+
+  test("a run on another runtime, started from a host function, sees nothing of the calling run", async () => {
+    const b = runtime()
+    const a = runtime({
+      globals: () => ({ ...globals(), nested: Host.fn(([code]) => b.run(code as string)) }),
+    })
+    const result = await a.run(`
+      Object.prototype.mine = 1
+      var leakedVar = "a"
+      const seen = await nested("return [({}).mine, typeof leakedVar, typeof nested]")
+      const changed = await nested("Object.prototype.polluted = 1; var leakedVar = 'b'; return 1")
+      const clean = await nested("var leakedVar = 'b'; return typeof leakedVar")
+      return [seen, changed.ok, clean.value, ({}).polluted, leakedVar, ({}).mine]`)
+    expect(result).toMatchObject({ ok: true, value: [{ ok: true, value: [null, "undefined", "undefined"] }, true, "string", null, "a", 1] })
+    // The calling run changed a built-in, so it handed nothing on; its nested clean run did.
+    expect(idle.length).toBe(1)
+    expect(digestDifference(fresh, realmDigest(idle[0]!))).toBeUndefined()
+    expect(await a.run(probe)).toEqual(expected)
+    expect(await b.run(probe)).toEqual(expected)
+  })
+
+  test("concurrent runs of several runtimes each get built-ins of their own", async () => {
+    const runtimes = [runtime(), runtime(others["other limits"]), runtime(others["other translate options"])]
+    const gate = Promise.withResolvers<void>()
+    const results = await Promise.all(
+      Array.from({ length: 60 }, async (_, i) => {
+        if (i % 4 === 0) await gate.promise
+        if (i === 13) gate.resolve()
+        const rt = runtimes[i % 3]!
+        if (i % 2 === 1) return rt.run(probe)
+        const attack = i % 4 === 0 ? "Object.prototype.polluted = 1; Array.prototype.push(1); " : ""
+        return rt.run(`${attack}var leakedVar = ${i}; api.leak = ${i}; console.count("a"); await echo(1); await echo(2); return ${i}`)
+      }),
+    )
+    results.forEach((result, i) => {
+      if (i % 2 === 1) expect(result).toEqual(expected)
+      else expect(result).toMatchObject({ ok: true, value: i, logs: ["a: 1"] })
+    })
+    if (process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1") expect(idle.length).toBeGreaterThan(0)
+    expect(idle.length).toBeLessThanOrEqual(8)
+    expect(new Set(idle).size).toBe(idle.length)
+    for (const ctx of idle) expect(digestDifference(fresh, realmDigest(ctx))).toBeUndefined()
+    for (const rt of runtimes) expect(await rt.run(probe)).toEqual(expected)
+  })
 })
 
 describe("a run that can't vouch for its built-ins keeps them", () => {

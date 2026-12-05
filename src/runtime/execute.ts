@@ -140,8 +140,8 @@ export type Setup<R> = {
   /** Globals made as program values (a test harness), made again the same way for a restored run. */
   readonly programGlobals?: Globals<R> | undefined
   /**
-   * Runtimes whose built-ins no run changed, waiting for this runtime's next runs (see `Options.reuse`); absent when
-   * every run makes its own.
+   * Runtimes whose built-ins no run changed, waiting for the next run of any runtime in the process (see
+   * `Options.reuse`); absent when every run makes its own.
    */
   readonly idle?: Array<Interpreter<unknown>> | undefined
 }
@@ -328,11 +328,11 @@ const runOptions = <R>(setup: Setup<R>, run: Run, bindings: Readonly<Record<stri
 })
 
 /**
- * A runtime for a new run: one an earlier run of this runtime left clean (see `release`), bound to this run, or a new
+ * A runtime for a new run: one an earlier run of any runtime left clean (see `release`), bound to this run, or a new
  * one. Nothing of the earlier run is left in it: `reset` dropped its state, and its built-ins are as made.
  */
 const acquire = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
-  const ctx = idleOf(setup)?.pop() as Interpreter<R> | undefined
+  const ctx = setup.idle?.pop() as Interpreter<R> | undefined
   if (ctx === undefined) return instantiate(setup, run, bindings)
   ctx.attach(runOptions(setup, run, bindings))
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
@@ -341,7 +341,7 @@ const acquire = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string
   return ctx
 }
 
-// Idle runtimes a Runtime keeps; runs in flight past this many make their own and drop them after.
+// Idle runtimes the process keeps; runs in flight past this many make their own and drop them after.
 const MAX_IDLE = 8
 
 /**
@@ -349,23 +349,17 @@ const MAX_IDLE = 8
  * checks that the run may hand it on at all (see `Running.execute`).
  */
 const release = <R>(setup: Setup<R>, ctx: Interpreter<R>): void => {
-  const idle = idleOf(setup)
+  const idle = setup.idle
   if (idle === undefined || idle.length >= MAX_IDLE || !ctx.clean) return
   ctx.reset()
   reuseRule.released?.(ctx as Interpreter<unknown>)
   idle.push(ctx as Interpreter<unknown>)
 }
 
-/**
- * The test suite's reuse mode: with `shared`, every runtime that reuses built-ins takes them from one list, so each
- * test runs on built-ins earlier tests used; `released` sees each runtime handed on. Internal: only tests set them.
- */
+/** The test suite's hook: `released` sees each runtime handed on. Internal: only tests set it. */
 export const reuseRule: {
-  shared: Array<Interpreter<unknown>> | undefined
   released?: ((ctx: Interpreter<unknown>) => void) | undefined
-} = { shared: undefined }
-
-const idleOf = <R>(setup: Setup<R>) => (setup.idle === undefined ? undefined : (reuseRule.shared ?? setup.idle))
+} = {}
 
 /**
  * The round-trip test mode: at every host stop and every slice, which come every few loop back-edges and calls, a run's

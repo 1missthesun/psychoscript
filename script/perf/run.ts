@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-// psychoscript benchmark runner: cold, warm, polluted, mixed and repeat cells, on Bun (src/) and Node (dist/).
+// psychoscript benchmark runner: cold, warm, polluted, mixed, repeat and runtimes cells, on Bun (src/) and Node (dist/).
 // Usage: bun run script/perf/run.ts [options]          see script/perf/README.md
 //        bun run script/perf/run.ts gate [options]     Bun only: fail when exec OSR exits while timing exceed --max-exits
 
@@ -17,7 +17,7 @@ const here = fileURLToPath(new URL(".", import.meta.url))
 const args = parseArgs({
   allowPositionals: true,
   options: {
-    cells: { type: "string", default: "cold,warm,polluted,mixed,repeat" },
+    cells: { type: "string", default: "cold,warm,polluted,mixed,repeat,runtimes" },
     engine: { type: "string", default: "bun" },
     head: { type: "string", default: resolve(here, "../..") },
     base: { type: "string" },
