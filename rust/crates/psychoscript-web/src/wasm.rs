@@ -45,6 +45,25 @@ impl JsProgram {
             .map_err(thrown)
     }
 
+    /// Compiles `source` whose first `preludeBytes` (UTF-8) are the host's trusted runtime: the size limit
+    /// (`maxProgramBytes`, else 256 KiB) counts only the rest.
+    #[wasm_bindgen(js_name = withPrelude)]
+    pub fn with_prelude(
+        source: &str,
+        prelude_bytes: f64,
+        max_program_bytes: Option<f64>,
+        input_name: Option<String>,
+    ) -> Result<JsProgram, JsValue> {
+        Program::with_prelude(
+            source,
+            prelude_bytes.max(0.0) as usize,
+            max_program_bytes.map(|m| m.max(1.0) as usize),
+            input_name,
+        )
+        .map(JsProgram)
+        .map_err(thrown)
+    }
+
     /// Runs the program with `inputJson` behind its input function; returns its completion value as JSON.
     pub fn run(
         &self,
