@@ -5,6 +5,7 @@ import { Cell, HOLE, UnloadedCell } from "../opcodes.js"
 import {
   type BindingSummary,
   captureIsland,
+  islandIndex,
   liveSourceIds,
   planUnload,
   restoreIsland,
@@ -288,12 +289,14 @@ export class CellSession<R = never> {
       const skipped = [...plan.skipped]
       const unloaded: Array<string> = []
       const keys: Array<string> = []
+      const index = plan.islands.length > 0 ? islandIndex(this.ctx.vm, this.bindingsMap, this.orphans) : undefined
       for (const island of plan.islands) {
         const bytes = captureIsland(this.ctx.vm, {
           island,
           bindings: this.bindingsMap,
           orphans: this.orphans,
           sources: this.sources,
+          index,
         })
         if (bytes === undefined) {
           skipped.push(...island)
@@ -357,6 +360,9 @@ export class CellSession<R = never> {
         message: `The session's state couldn't be saved: ${error instanceof Error ? error.message : String(error)}`,
         running: [],
       })
+    }
+    if (this.sources.size > snapshot.header.sources.length) {
+      this.dropUnusedSources(new Set(snapshot.header.sources.map((source) => source.id)))
     }
     if (options?.maxBytes !== undefined) {
       const size = toBytes(snapshot).byteLength
@@ -441,7 +447,10 @@ export class CellSession<R = never> {
   }
 
   private pruneLiveSources(): void {
-    const used = liveSourceIds(this.ctx.vm, this.bindingsMap)
+    this.dropUnusedSources(liveSourceIds(this.ctx.vm, this.bindingsMap))
+  }
+
+  private dropUnusedSources(used: ReadonlySet<string>): void {
     for (const id of [...this.sources.keys()]) {
       if (used.has(id)) continue
       this.sources.delete(id)

@@ -207,6 +207,7 @@ export const captureVm = (
     anchors.set(session.orphans, "session.orphans")
   }
   const usedSources = session === undefined ? undefined : new Set<string>()
+  const seenUnloaded = session === undefined ? undefined : new Set<string>()
   const internals = new Map<unknown, string>()
   for (const [name, value] of vm.intrinsics) if (!(value instanceof Obj)) internals.set(value, name)
   const roots =
@@ -231,6 +232,8 @@ export const captureVm = (
       if (value === HOLE) return "hole"
       if (value instanceof UnloadedCell) {
         if (session === undefined) invalid("unexpected unloaded cell outside a session snapshot.")
+        if (seenUnloaded!.has(value.key)) return ["session.unloaded", value.key]
+        seenUnloaded!.add(value.key)
         return ["session.unloaded", value.key, [...value.names]]
       }
       if (typeof value === "symbol" || value instanceof Obj) return undefined
@@ -318,7 +321,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
   }
   const sources = sourcesOf(vm)
   const anchors = new Map<string, object>(anchorsOf(vm).map(([object, name]) => [name, object]))
-  const unloadedByKey = new Map<string, UnloadedCell>()
+  const unloadedByKey = new Map<string, { readonly cell: UnloadedCell; defined: boolean }>()
   let decodedUnloadedRefs = 0
   if (session !== undefined) {
     anchors.set("session.bindings", session.bindings)
@@ -341,28 +344,41 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       if (data[0] === "code" && typeof data[1] === "string" && typeof data[2] === "number") {
         return vm.sourceCodes.get(data[1])?.[data[2]]
       }
-      if (
-        session !== undefined &&
-        data[0] === "session.unloaded" &&
-        typeof data[1] === "string" &&
-        data[1].length > 0 &&
-        Array.isArray(data[2]) &&
-        data[2].length > 0 &&
-        data[2].every((item) => typeof item === "string")
-      ) {
-        const names = data[2] as ReadonlyArray<string>
-        if (new Set(names).size !== names.length) invalid("duplicate names in unloaded cell metadata.")
-        decodedUnloadedRefs++
-        const existing = unloadedByKey.get(data[1])
-        if (existing !== undefined) {
-          if (existing.names.length !== names.length || existing.names.some((n, i) => n !== names[i])) {
-            invalid("conflicting unloaded cell metadata.")
-          }
-          return existing
+      if (session !== undefined && data[0] === "session.unloaded" && typeof data[1] === "string" && data[1].length > 0) {
+        const key = data[1]
+        if (data.length === 2) {
+          decodedUnloadedRefs++
+          const existing = unloadedByKey.get(key)
+          if (existing !== undefined) return existing.cell
+          const placeholder = new UnloadedCell(key, [])
+          unloadedByKey.set(key, { cell: placeholder, defined: false })
+          return placeholder
         }
-        const created = new UnloadedCell(data[1], names)
-        unloadedByKey.set(data[1], created)
-        return created
+        if (
+          data.length === 3 &&
+          Array.isArray(data[2]) &&
+          data[2].length > 0 &&
+          data[2].every((item) => typeof item === "string")
+        ) {
+          const names = data[2] as ReadonlyArray<string>
+          if (new Set(names).size !== names.length) invalid("duplicate names in unloaded cell metadata.")
+          decodedUnloadedRefs++
+          const existing = unloadedByKey.get(key)
+          if (existing !== undefined) {
+            if (existing.defined) {
+              if (existing.cell.names.length !== names.length || existing.cell.names.some((n, i) => n !== names[i])) {
+                invalid("conflicting unloaded cell metadata.")
+              }
+              return existing.cell
+            }
+            ;(existing.cell as { names: ReadonlyArray<string> }).names = names
+            existing.defined = true
+            return existing.cell
+          }
+          const created = new UnloadedCell(key, names)
+          unloadedByKey.set(key, { cell: created, defined: true })
+          return created
+        }
       }
       return undefined
     },
@@ -382,6 +398,9 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       vm.hosts.input !== undefined
     ) {
       invalid("session snapshot is not idle.")
+    }
+    for (const entry of unloadedByKey.values()) {
+      if (!entry.defined) invalid("missing unloaded cell metadata.")
     }
     const unloadedCount = checkSessionMaps(session.bindings, session.orphans)
     if (decodedUnloadedRefs !== unloadedCount) invalid("unexpected unloaded cell reference outside session bindings.")
@@ -429,6 +448,8 @@ const checkSessionMaps = (
   bindings: Map<string, SavedCellBinding>,
   orphans: Map<string, Map<CellBindingKind, Cell>>,
 ): number => {
+  const checkedUnloaded = new Set<UnloadedCell>()
+  let expectedUnloaded = 0
   let unloadedCount = 0
   const seenCells = new Set<Cell>()
   for (const [name, entry] of bindings) {
@@ -464,16 +485,21 @@ const checkSessionMaps = (
     }
     if (entry.cell.v instanceof UnloadedCell) {
       const token = entry.cell.v
-      if (token.key.length === 0 || !token.names.includes(name)) invalid("unloaded cell does not list its binding.")
-      for (const sibling of token.names) {
-        const other = bindings.get(sibling)
-        if (other === undefined || !(other.cell.v instanceof UnloadedCell) || other.cell.v.key !== token.key) {
-          invalid("unloaded cell group is incomplete.")
+      if (!checkedUnloaded.has(token)) {
+        checkedUnloaded.add(token)
+        if (token.key.length === 0 || token.names.length === 0) invalid("unloaded cell does not list its binding.")
+        for (const sibling of token.names) {
+          const other = bindings.get(sibling)
+          if (other === undefined || other.cell.v !== token) {
+            invalid("unloaded cell group is incomplete.")
+          }
         }
+        expectedUnloaded += token.names.length
       }
       unloadedCount++
     }
   }
+  if (unloadedCount !== expectedUnloaded) invalid("unloaded cell does not list its binding.")
   for (const [name, kinds] of orphans) {
     if (typeof name !== "string" || !(kinds instanceof Map)) invalid("invalid session orphan entry.")
     for (const [kind, cell] of kinds) {
@@ -592,16 +618,20 @@ export const planUnload = (
           pinnedGroup.add(find(name))
           return false
         }
-        return !isStopped(item, false)
-      },
-      visit: (item) => {
+        if (isStopped(item, false)) return false
         if (pinned.has(item)) {
           pinnedGroup.add(find(name))
-          return
+          return false
         }
         const prev = owner.get(item)
-        if (prev === undefined) owner.set(item, name)
-        else union(prev, name)
+        if (prev !== undefined) {
+          union(prev, name)
+          return false
+        }
+        return true
+      },
+      visit: (item) => {
+        owner.set(item, name)
       },
     })
   }
@@ -660,6 +690,31 @@ export const liveSourceIds = (
   return used
 }
 
+export interface IslandIndex {
+  readonly sources: ReadonlyMap<string, Source>
+  readonly cellToName: ReadonlyMap<object, string>
+  readonly orphanToKey: ReadonlyMap<object, readonly [string, CellBindingKind]>
+  readonly internals: ReadonlyMap<unknown, string>
+}
+
+/** Builds reusable lookup maps shared across every `captureIsland` call in one `unload()`. */
+export const islandIndex = (
+  vm: Vm,
+  bindings: ReadonlyMap<string, SavedCellBinding>,
+  orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>,
+): IslandIndex => {
+  if (vm.intrinsics.size === 0) vm.initIntrinsics()
+  const cellToName = new Map<object, string>()
+  for (const [name, entry] of bindings) cellToName.set(entry.cell, name)
+  const orphanToKey = new Map<object, readonly [string, CellBindingKind]>()
+  for (const [name, map] of orphans) {
+    for (const [kind, cell] of map) orphanToKey.set(cell, [name, kind])
+  }
+  const internals = new Map<unknown, string>()
+  for (const [name, value] of vm.intrinsics) if (!(value instanceof Obj)) internals.set(value, name)
+  return { sources: sourcesOf(vm), cellToName, orphanToKey, internals }
+}
+
 /** Serializes one disjoint binding island (and the cell sources its closures need) to bytes for a `SessionStore`. */
 export const captureIsland = (
   vm: Vm,
@@ -668,20 +723,14 @@ export const captureIsland = (
     readonly bindings: ReadonlyMap<string, SavedCellBinding>
     readonly orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>
     readonly sources: ReadonlyMap<string, SavedCellSource>
+    readonly index?: IslandIndex
   },
 ): Uint8Array | undefined => {
   if (vm.intrinsics.size === 0) vm.initIntrinsics()
   const ctx = vm.ctx
   const names = ctx.intrinsics
-  const sources = sourcesOf(vm)
-  const cellToName = new Map<object, string>()
-  for (const [name, entry] of options.bindings) cellToName.set(entry.cell, name)
-  const orphanToKey = new Map<object, readonly [string, CellBindingKind]>()
-  for (const [name, map] of options.orphans) {
-    for (const [kind, cell] of map) orphanToKey.set(cell, [name, kind])
-  }
-  const internals = new Map<unknown, string>()
-  for (const [name, value] of vm.intrinsics) if (!(value instanceof Obj)) internals.set(value, name)
+  const { sources, cellToName, orphanToKey, internals } =
+    options.index ?? islandIndex(vm, options.bindings, options.orphans)
   const usedSources = new Set<string>()
   const lost: Array<string> = []
   const values = options.island.map((name) => options.bindings.get(name)!.cell.v)
