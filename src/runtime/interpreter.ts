@@ -44,9 +44,11 @@ export class Interpreter<R> {
   sources!: Map<string, Source>
   /** The global bindings: the intrinsics, the host's globals, and the program's bindings. */
   globalScope!: Map<string, Binding>
-  private modules!: Map<string, Value>
+  /** @internal */
+  modules!: Map<string, Value>
   private moduleGlobals!: Readonly<Record<string, string>>
-  private namespaces!: Map<string, Obj>
+  /** @internal */
+  namespaces!: Map<string, Obj>
   /** Whether arrays may still be iterated directly; see `Protector`. Saved with the run. */
   readonly protector = new Protector()
   /** What `console.count`, `group` and `time` remember between calls. Saved with the run. */

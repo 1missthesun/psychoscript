@@ -2,6 +2,7 @@ import type { Json } from "./data.js"
 import type { DurableFn, Fn } from "./runtime/contract.js"
 import type { HostTarget } from "./host.js"
 import { locate } from "./runtime/errors.js"
+import type { UnloadedCell } from "./opcodes.js"
 import type { AstNode } from "./runtime/model.js"
 import type { Callable, Cursor, GeneratorObj, Obj, PromiseObj, Value } from "./runtime/objects.js"
 import type { Completion } from "./runtime/signals.js"
@@ -161,5 +162,6 @@ type Settles = {
 export type Stop =
   | { readonly kind: "done"; readonly completion: Completion }
   | { readonly kind: "host"; readonly calls: ReadonlyArray<HostCall> }
+  | { readonly kind: "fault"; readonly unloaded: UnloadedCell }
   | { readonly kind: "slice" }
   | { readonly kind: "stuck"; readonly node: AstNode | undefined }

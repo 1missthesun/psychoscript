@@ -18,6 +18,7 @@ import type {
   Statement,
   VariableDeclaration,
 } from "acorn"
+import { PendingThrow } from "../runtime/model.js"
 import type { Source } from "../runtime/source.js"
 import { CodeFlags } from "../opcodes.js"
 
@@ -29,7 +30,11 @@ export const defaultSuperCalls = new WeakSet<CallExpression>()
 
 type FunctionNode = Program | FunctionDeclaration | FunctionExpression | ArrowFunctionExpression
 
-type DeclKind = "var" | "let" | "const" | "function" | "param" | "catch" | "import" | "self" | "this" | "arguments" | "home" | "newTarget"
+export type CellBindingKind = "var" | "let" | "const" | "function" | "class"
+
+export type OuterBindings = ReadonlyMap<string, { readonly kind: CellBindingKind }>
+
+type DeclKind = CellBindingKind | "param" | "catch" | "import" | "self" | "this" | "arguments" | "home" | "newTarget"
 
 export type Decl = {
   readonly name: string
@@ -39,6 +44,7 @@ export type Decl = {
   captured: boolean
   used: boolean
   slot: number
+  persistent?: boolean
   /** When a body `var` shares a name with a parameter or `arguments` in a separate `paramScope`. */
   copyFromParam?: Decl | undefined
 }
@@ -129,7 +135,20 @@ const skipStatic = (code: string, start: number): number => {
   return at
 }
 
-export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis => {
+export const analyzeScopes = (source: Source, internal = false, outerBindings?: OuterBindings): ScopeAnalysis => {
+  const outer = outerBindings === undefined ? undefined : new Scope(undefined)
+  for (const [name, binding] of outerBindings ?? []) {
+    outer!.decls.set(name, {
+      name,
+      kind: binding.kind,
+      fnIndex: -1,
+      mutable: binding.kind !== "const",
+      captured: false,
+      used: false,
+      slot: -1,
+      persistent: true,
+    })
+  }
   const functions: Array<FunctionInfo> = []
   const nodeToFunction = new Map<FunctionNode, FunctionInfo>()
   const scopeOfNode = new Map<AnyNode, Scope>()
@@ -226,6 +245,28 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
       if (node.type !== "Program") scopeOfNode.set(node.body, bodyScope)
       const stmts = node.type === "Program" ? node.body : (node.body as BlockStatement).body
       hoistStatementList(stmts, bodyScope, bodyScope, fnInfo, isProgram)
+      if (isProgram && outerBindings !== undefined) {
+        for (const decl of bodyScope.decls.values()) {
+          if (decl.kind === "import" || decl.kind === "this") continue
+          const prior = outerBindings.get(decl.name)?.kind
+          const hoisted = decl.kind === "var" || decl.kind === "function"
+          const lexical = decl.kind === "let" || decl.kind === "const"
+          const compatible =
+            prior === undefined ||
+            prior === decl.kind ||
+            (hoisted && (prior === "var" || prior === "function")) ||
+            (lexical && (prior === "let" || prior === "const"))
+          if (!compatible) {
+            throw new PendingThrow(
+              "SyntaxError",
+              `Identifier '${decl.name}' has already been declared.`,
+              undefined,
+              "ParseError",
+            )
+          }
+          decl.persistent = true
+        }
+      }
       for (const stmt of stmts) visitStatement(stmt, bodyScope, bodyScope, fnInfo)
     }
 
@@ -255,8 +296,10 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
       }
     }
     for (const stmt of stmts) if (stmt.type === "VariableDeclaration") declareLexical(stmt, lexicalScope, fnInfo)
-    for (const stmt of stmts)
-      if (stmt.type === "ClassDeclaration" && stmt.id) addDecl(lexicalScope, fnInfo, stmt.id.name, "let", true)
+    for (const stmt of stmts) {
+      if (stmt.type !== "ClassDeclaration" || !stmt.id) continue
+      addDecl(lexicalScope, fnInfo, stmt.id.name, isProgram && outerBindings !== undefined ? "class" : "let", true)
+    }
     for (const stmt of stmts) {
       if (stmt.type !== "FunctionDeclaration" || !stmt.id || (internal && isProgram)) continue
       const decl = addDecl(lexicalScope, fnInfo, stmt.id.name, "function", true)
@@ -657,18 +700,22 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
     return fn
   }
 
-  visitFunction(source.program, undefined, -1)
+  const program = visitFunction(source.program, outer, -1)
 
   const ensureUpvalue = (fnIndex: number, decl: Decl): number => {
     const fnInfo = functions[fnIndex]!
     const existing = fnInfo.upvalueMap.get(decl)
     if (existing !== undefined) return existing
     const upvalIndex = fnInfo.upvalues.length
-    if (fnInfo.parentIndex === decl.fnIndex) fnInfo.upvalues.push({ from: 0, index: -1, decl })
+    if (fnIndex === 0 && decl.persistent) fnInfo.upvalues.push({ from: 1, index: upvalIndex, decl })
+    else if (!decl.persistent && fnInfo.parentIndex === decl.fnIndex) fnInfo.upvalues.push({ from: 0, index: -1, decl })
     else fnInfo.upvalues.push({ from: 1, index: ensureUpvalue(fnInfo.parentIndex, decl), decl })
     fnInfo.upvalueMap.set(decl, upvalIndex)
     return upvalIndex
   }
+
+  // Program upvalues are supplied by the session environment, including declarations with no use sites.
+  for (const decl of program.bodyScope.decls.values()) if (decl.persistent) ensureUpvalue(0, decl)
 
   const lookupDecl = (scope: Scope | undefined, name: string): Decl | undefined =>
     scope === undefined ? undefined : (scope.decls.get(name) ?? lookupDecl(scope.parent, name))
@@ -680,6 +727,7 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
     const decl = lookupDecl(item.scope, item.name)
     if (decl === undefined) return { kind: "global", name: item.name }
     decl.used = true
+    if (decl.persistent) return { kind: "upval", upvalIndex: ensureUpvalue(item.fnIndex, decl), decl }
     const owner = functions[decl.fnIndex]!
     if (decl.kind === "arguments") owner.flags |= CodeFlags.USES_ARGUMENTS | CodeFlags.NEEDS_ARGS
     if (decl.kind === "this") owner.flags |= CodeFlags.USES_THIS
@@ -720,7 +768,7 @@ export const analyzeScopes = (source: Source, internal = false): ScopeAnalysis =
       })
     } else fnInfo.flags |= CodeFlags.NEEDS_ARGS
     for (const decl of fnInfo.allDecls) {
-      if ((decl.kind === "this" || decl.kind === "arguments") && !decl.used) continue
+      if (decl.persistent || ((decl.kind === "this" || decl.kind === "arguments") && !decl.used)) continue
       assignSlot(decl)
     }
     fnInfo.locals = fnInfo.localNames.length

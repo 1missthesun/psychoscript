@@ -432,6 +432,116 @@ const registry = (extra: ReadonlyArray<ClassSpec> | undefined) => {
 
 // --- Encoding ---
 
+/** Walks every non-primitive object or user symbol reachable from `roots` using the codec's own class specs. */
+export const walkGraph = (
+  roots: ReadonlyArray<unknown>,
+  options: {
+    readonly specs?: ReadonlyArray<ClassSpec> | undefined
+    readonly hosts?: HostBridge | undefined
+    /** Return `false` to stop descending into `value` (it is not passed to `visit`). */
+    readonly enter?: (value: object | symbol) => boolean
+    readonly visit?: (value: object | symbol) => void
+  },
+): void => {
+  const byCtor = registry(options.specs).byCtor
+  const seen = new Set<object | symbol>()
+  const stack: Array<unknown> = [...roots]
+  const push = (value: unknown) => {
+    if (value !== null && (typeof value === "object" || typeof value === "symbol")) stack.push(value)
+  }
+  while (stack.length > 0) {
+    const item = stack.pop()
+    if (item === null || (typeof item !== "object" && typeof item !== "symbol")) continue
+    if (seen.has(item)) continue
+    seen.add(item)
+    if (typeof item === "symbol") {
+      if (symbolNames.has(item)) continue
+      if (options.enter?.(item) === false) continue
+      options.visit?.(item)
+      continue
+    }
+    if (options.enter?.(item) === false) continue
+    options.visit?.(item)
+    if (Array.isArray(item)) {
+      if (item.length > 1024) {
+        const keys = Object.keys(item)
+        for (let i = 0; i < keys.length; i++) push((item as unknown as { [key: string]: unknown })[keys[i]!])
+      } else {
+        for (let i = 0; i < item.length; i++) if (i in item) push(item[i])
+        if (Object.hasOwn(item, "raw")) push((item as { raw?: unknown }).raw)
+      }
+      continue
+    }
+    if (item instanceof Map) {
+      for (const [k, v] of item) {
+        push(k)
+        push(v)
+      }
+      continue
+    }
+    if (item instanceof Set) {
+      for (const v of item) push(v)
+      continue
+    }
+    if (item instanceof URL) {
+      push(item.searchParams)
+      continue
+    }
+    if (item instanceof Uint8Array || item instanceof DataView) {
+      push(item.buffer)
+      continue
+    }
+    const spec = byCtor.get(item.constructor)
+    if (spec !== undefined && spec.name !== "Native") {
+      const record = item as { [field: string]: unknown }
+      if (spec.view !== undefined) {
+        for (const v of spec.view(item as never)) push(v)
+      } else {
+        for (const field of spec.fields) if (Object.hasOwn(item, field)) push(record[field])
+      }
+      if (item instanceof Obj) {
+        if (item.proto !== null) push(item.proto)
+        for (const [k, slot] of item.props) {
+          if (typeof k === "symbol") push(k)
+          if (slot instanceof StackSlot && slot.trace !== undefined) continue
+          if ("value" in slot) push(slot.value)
+          else {
+            push(accessorFunction(slot.get))
+            push(accessorFunction(slot.set))
+          }
+        }
+      }
+      continue
+    }
+    if (item instanceof Obj) {
+      if (item instanceof Native) {
+        const origin = options.hosts?.origin(item)
+        if (origin !== undefined) push(origin.root)
+      }
+      if (item.proto !== null) push(item.proto)
+      for (const [k, slot] of item.props) {
+        if (typeof k === "symbol") push(k)
+        if ("value" in slot) push(slot.value)
+        else {
+          push(accessorFunction(slot.get))
+          push(accessorFunction(slot.set))
+        }
+      }
+      continue
+    }
+    if (item instanceof Error) {
+      const record = item as unknown as { [key: string]: unknown }
+      for (const key of Object.keys(item)) push(record[key])
+      continue
+    }
+    const proto = Object.getPrototypeOf(item)
+    if (proto === Object.prototype || proto === null) {
+      const record = item as { [key: string]: unknown }
+      for (const key of Object.keys(item)) push(record[key])
+    }
+  }
+}
+
 /** Encodes everything reachable from `roots`: the roots' values and the records they refer to. */
 export const encode = (
   roots: ReadonlyArray<unknown>,

@@ -399,7 +399,7 @@ test("each field of a runtime and its VM is either built-ins, checked by clean, 
   // A VM is never reused: each run gets a new one, so all of its fields are the run's. A new field still needs a
   // look: it must not hold anything shared with the built-ins that the run could change.
   expect(Object.keys(ctx.vm).sort()).toEqual(
-    ["ctx", "depth", "frames", "fuel", "hosts", "intrinsics", "outcome", "pool", "redo", "scheduler", "sliceStart", "sliced", "sourceCodes", "templates", "tripEvery", "valueDepth", "markFunctions"].sort(),
+    ["ctx", "depth", "fault", "frames", "fuel", "hosts", "intrinsics", "outcome", "pool", "redo", "scheduler", "sessionCells", "sliceStart", "sliced", "sourceCodes", "templates", "tripEvery", "unloadedCount", "valueDepth", "markFunctions"].sort(),
   )
   expect(ctx.vm).toBeInstanceOf(Vm)
 })

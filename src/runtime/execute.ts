@@ -1,5 +1,6 @@
 import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
+import type { UnloadedCell } from "../opcodes.js"
 import { type Call, DurableFn, Interrupted } from "./contract.js"
 import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { normalizeError } from "./errors.js"
@@ -267,6 +268,9 @@ export const resumeProgram = <R>(
   try {
       const state = saved instanceof Uint8Array ? fromBytes(saved) : saved
       const saw = header(state)
+      if (saw.session !== undefined) {
+        throw new SnapshotError("This state is a session snapshot; restore it with runtime.experimental.restore().")
+      }
       const resumed: Setup<R> = {
         ...setup,
         limits: {
@@ -304,23 +308,38 @@ const restoreInto = (saved: unknown, vm: Vm): Snapshot =>
   })
 
 // A new runtime for a run: intrinsics, the host globals, the program's bindings, and its VM.
-const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string, Json>>): Interpreter<R> => {
-  const ctx = new Interpreter<R>({ builtins: createBuiltins(), ...runOptions(setup, run, bindings) })
-  if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
+export const instantiate = <R>(
+  setup: Setup<R>,
+  run: Run,
+  bindings?: Readonly<Record<string, Json>>,
+  cell = false,
+  hostNames?: Set<string>,
+): Interpreter<R> => {
+  const ctx = new Interpreter<R>({ builtins: createBuiltins(), ...runOptions(setup, run, bindings, hostNames) })
+  if (roundTrip && !cell) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
   ctx.vm.markFunctions = setup.translate?.functions === "mark"
   return ctx
 }
 
 // What binds a runtime to one run: the host globals made for it, its module names and its bindings.
-const runOptions = <R>(setup: Setup<R>, run: Run, bindings: Readonly<Record<string, Json>> | undefined) => ({
+const runOptions = <R>(
+  setup: Setup<R>,
+  run: Run,
+  bindings: Readonly<Record<string, Json>> | undefined,
+  hostNames?: Set<string>,
+) => ({
   modules: setup.modules,
-  globals: (ctx: Interpreter<R>) => [
-    ...(setup.programGlobals?.(ctx) ?? []),
-    ...(setup.globals === undefined
-      ? []
-      : hostGlobals(ctx, setup.globals(run), setup.translate, setup.adapt, setup.limits.maxValueDepth)),
-  ],
+  globals: (ctx: Interpreter<R>) => {
+    const entries = [
+      ...(setup.programGlobals?.(ctx) ?? []),
+      ...(setup.globals === undefined
+        ? []
+        : hostGlobals(ctx, setup.globals(run), setup.translate, setup.adapt, setup.limits.maxValueDepth)),
+    ]
+    if (hostNames !== undefined) for (const [name] of entries) hostNames.add(name)
+    return entries
+  },
   bindings:
     bindings === undefined
       ? undefined
@@ -396,6 +415,8 @@ export class Running<R> {
     private readonly activeBefore: number,
     private readonly prepare: () => readonly [Interpreter<R>, Run] | Result,
     private readonly resuming = false,
+    private readonly cell = false,
+    private readonly onFault?: (unloaded: UnloadedCell) => void | Promise<void>,
   ) {}
 
   /** Makes the run's runtime and driver, then runs the program until it ends or is suspended. */
@@ -422,8 +443,8 @@ export class Running<R> {
     const [ctx, run] = prepared as readonly [Interpreter<R>, Run]
     this.ctx = ctx
     this.run_ = run
-    this.driver = new Driver(ctx.vm, options?.context)
-    if (roundTrip) this.driver.checkpoint = () => this.trip()
+    this.driver = new Driver(ctx.vm, options?.context, this.cell, this.onFault)
+    if (roundTrip && !this.cell) this.driver.checkpoint = () => this.trip()
     this.startedAt = Date.now()
     return this.execute(options?.signal)
   }
@@ -534,8 +555,10 @@ export class Running<R> {
     }
     // Only a cancelled run gives CANCELLED, and that is the other branch.
     const outcome = first.outcome as Outcome
-    // A run that failed, was stopped, suspended or restored, or left host work running keeps its runtime to itself.
-    if (outcome.ok === true && this.settled && !this.resuming && this.trips === 0) release(this.setup, this.ctx)
+    // A run that failed, was stopped, suspended, restored, is a session cell, or left host work running keeps its runtime.
+    if (outcome.ok === true && this.settled && !this.resuming && !this.cell && this.trips === 0) {
+      release(this.setup, this.ctx)
+    }
     return this.bound(outcome)
   }
 
@@ -652,6 +675,7 @@ const attempt = <A>(run: () => A): { ok: true; value: A } | { ok: false; error: 
 
 export const parseProgram = (
   code: string,
+  sourceId = "main",
 ): { ok: true; program: Program; source: Source } | { ok: false; error: Diagnostic } => {
   try {
     const program = BigIntLimitParser.parse(code, {
@@ -675,7 +699,7 @@ export const parseProgram = (
         },
       }
     }
-    return { ok: true, program, source: new Source("main", code, program) }
+    return { ok: true, program, source: new Source(sourceId, code, program) }
   } catch (error) {
     // Only acorn's own syntax errors become a located ParseError; anything else keeps the generic failure path.
     if (!(error instanceof SyntaxError) || !isAcornError(error)) throw error

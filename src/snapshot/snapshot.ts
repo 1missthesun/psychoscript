@@ -105,6 +105,8 @@ export type Header = {
     readonly code: string
     readonly hash: string
     readonly bytecode: string
+    /** Outer top-level bindings visible when this session cell compiled; absent for single-run snapshots. */
+    readonly outer?: ReadonlyArray<readonly [string, "var" | "let" | "const" | "function" | "class"]>
   }>
   readonly limits: {
     readonly timeoutMs: number | null
@@ -116,6 +118,8 @@ export type Header = {
   readonly budget: { readonly activeMs: number }
   /** The host's own state for the run (`run.metadata`), given back on resume. */
   readonly metadata: Json
+  /** Present only on idle session snapshots (`runtime.experimental.session`). */
+  readonly session?: { readonly nextSource: number }
 }
 
 export type SnapshotHeader = Header
@@ -159,6 +163,23 @@ const depth = (value: unknown): number =>
 /** A saved state's header, checked in full, before anything is restored. */
 export const header = (saved: unknown): Header => validate(saved).header
 
+const BINDING_KINDS = new Set(["var", "let", "const", "function", "class"])
+
+const bindingKind = (value: unknown): "var" | "let" | "const" | "function" | "class" =>
+  typeof value === "string" && BINDING_KINDS.has(value)
+    ? (value as "var" | "let" | "const" | "function" | "class")
+    : fail(`unknown binding kind ${String(value)}.`)
+
+const nonNegativeInt = (value: unknown, what: string): number =>
+  Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : fail(`${what} is not a non-negative integer.`)
+
+const outerBindings = (value: unknown): ReadonlyArray<readonly [string, "var" | "let" | "const" | "function" | "class"]> =>
+  array(value, "a source's outer bindings").map((entry) => {
+    const pair = array(entry, "an outer binding")
+    if (pair.length !== 2) fail("an outer binding must be a [name, kind] pair.")
+    return [string(pair[0], "an outer binding name"), bindingKind(pair[1])] as const
+  })
+
 // The header is checked in full; records are checked as they are decoded.
 export const validate = (saved: unknown): Snapshot => {
   const root = object(saved, "the snapshot")
@@ -166,17 +187,23 @@ export const validate = (saved: unknown): Snapshot => {
   const header = object(root.header, "the header")
   const limits = object(header.limits, "the limits")
   const budget = object(header.budget, "the budget")
+  const session =
+    header.session === undefined
+      ? undefined
+      : { nextSource: nonNegativeInt(object(header.session, "the session header").nextSource, "session.nextSource") }
   const checked: Header = {
     build: string(header.build, "the build"),
     hosts: string(header.hosts, "the host globals"),
     runId: string(header.runId, "the run id"),
     sources: array(header.sources, "the sources").map((item) => {
       const source = object(item, "a source")
+      if (session !== undefined && source.outer === undefined) fail("a session source is missing outer bindings.")
       return {
         id: string(source.id, "a source id"),
         code: string(source.code, "a source"),
         hash: string(source.hash, "a source hash"),
         bytecode: string(source.bytecode, "a bytecode hash"),
+        ...(source.outer === undefined ? {} : { outer: outerBindings(source.outer) }),
       }
     }),
     limits: {
@@ -186,9 +213,10 @@ export const validate = (saved: unknown): Snapshot => {
     },
     budget: { activeMs: number(budget.activeMs, "the active time") },
     metadata: json(header.metadata, "the metadata"),
+    ...(session === undefined ? {} : { session }),
   }
   const roots = array(root.roots, "the roots")
-  if (roots.length < 3) fail("there are fewer than three roots.")
+  if (roots.length < (session === undefined ? 3 : 5)) fail("there are too few roots.")
   return {
     format: FORMAT,
     header: checked,

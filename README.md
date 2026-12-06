@@ -128,6 +128,17 @@ version plus a hash of the opcodes, prelude, codecs and built-ins); resuming it 
 bytes, rejects with a `SnapshotError`.
 `suspend({ maxBytes })` caps the snapshot size.
 
+### Experimental: persistent sessions
+
+`runtime.experimental.session(options?)` keeps one interpreter alive across sequential `eval(code, options?)` calls
+so top-level `let`, `const`, `var`, `function`, and `class` declarations persist (and can be redeclared across
+calls with the same kind, or between `const` and `let`). `session.save(options?)` snapshots the idle session in the same build- and host-pinned format (pruning cell
+sources that no live function references), and `runtime.experimental.restore(state, options?)` loads it back. Passing a pluggable `store: { put, get }` (sync or
+async) enables `session.unload(names?)` to move cold top-level bindings (grouping shared objects into islands) out of
+memory and fault them back in lazily on access. `session.bindings()` returns a shallow summary (`lastCell`, `loaded`,
+`storeKey`) without running getters or reading `store`. Available on both `psychoscript`
+and `psychoscript/effect`; may change without compatibility guarantees.
+
 ## Host functions
 
 `globals` is called for each run (and again on resume) with the `Run`: its `id`, and `metadata`, JSON the host keeps

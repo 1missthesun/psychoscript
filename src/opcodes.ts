@@ -9,6 +9,14 @@ export class Cell {
   constructor(public v: unknown) {}
 }
 
+/** Placeholder stored in a session `Cell.v` while its binding group is unloaded to a host `SessionStore`. */
+export class UnloadedCell {
+  constructor(
+    readonly key: string,
+    readonly names: ReadonlyArray<string>,
+  ) {}
+}
+
 const initCell = new Cell(0)
 initCell.v = 1.5
 initCell.v = ""

@@ -3,7 +3,7 @@ import type { Diagnostic } from "./runtime/model.js"
 import { conversions, isSupportedCallback } from "./runtime/callback.js"
 import { isHostStackOverflow, locate, materialize, stackFrame, traceFailure } from "./runtime/errors.js"
 import type { Interpreter } from "./runtime/interpreter.js"
-import { type Builtins, isErrorType } from "./runtime/intrinsics.js"
+import { type Builtins, createErrorValue, isErrorType } from "./runtime/intrinsics.js"
 import {
   checkArrayLength,
   checkStringLength,
@@ -150,6 +150,7 @@ import {
   type RegExpSite,
   type TemplateSite,
   UnaryOp,
+  UnloadedCell,
 } from "./opcodes.js"
 import { ClassInfo, hidden } from "./runtime/objects.js"
 
@@ -239,6 +240,8 @@ const encloses = (frame: Frame, site: AstNode | undefined, node: AstNode): boole
 
 const EXEC_DONE = 0
 const EXEC_FUEL = 1
+// Note: 2 is returned inline for host blocking (called === 2 / made === 2 / getter).
+const EXEC_FAULT = 3
 
 const allocRegs = (size: number): Array<unknown> => {
   const regs: Array<unknown> = []
@@ -309,6 +312,12 @@ export class Vm {
   valueDepth = DEFAULT_VALUE_DEPTH
   /** The runtime's `translate: { functions: "mark" }`: a function in the result is `Host.functionMarker`. */
   markFunctions = false
+  /** Persistent top-level bindings for a session so unresolved reads from earlier cells can see names declared later. */
+  sessionCells: ReadonlyMap<string, { readonly cell: Cell }> | undefined = undefined
+  /** Number of session binding cells currently holding an `UnloadedCell` placeholder. */
+  unloadedCount = 0
+  /** Pending cell fault when `exec()` paused before an upvalue op. */
+  fault: UnloadedCell | undefined = undefined
   /**
    * The reads an iterator op replays while it runs again after a getter (`Mode.REDO`). It never outlives the
    * `exec` turn the getter returned in, so it is never saved.
@@ -332,7 +341,8 @@ export class Vm {
     }
   }
 
-  private initIntrinsics(): void {
+  /** @internal Populates the intrinsic map used by snapshot encoding/decoding. */
+  initIntrinsics(): void {
     registerVmIntrinsics(this.intrinsics, this)
     registerAsyncIntrinsics(this.intrinsics, this)
     registerGeneratorIntrinsics(this.intrinsics, this)
@@ -346,7 +356,7 @@ export class Vm {
   }
 
   /** Queues the program's body as the root frame, from its bytecode (`compileCodes`) when it is compiled already. */
-  start(source: Source, compiled?: ReadonlyArray<Code> | RangeError): void {
+  start(source: Source, compiled?: ReadonlyArray<Code> | RangeError, cells = EMPTY_CELLS): void {
     if (!warmed) warmupVm(this)
     this.ctx.sources.set(source.id, source)
     const codes = compiled ?? compileCodes(source)
@@ -359,7 +369,7 @@ export class Vm {
     const progCode = codes[0]!
     const frame = this.acquire(progCode)
     frame.fn = null
-    frame.cells = EMPTY_CELLS
+    frame.cells = cells
     frame.pc = 0
     frame.sp = progCode.locals
     frame.thisValue = undefined
@@ -371,12 +381,47 @@ export class Vm {
     this.frames.push(frame)
   }
 
+  /** Leaves the VM idle and ready for another session cell after its driver has stopped its host work. */
+  finishCell(): void {
+    const hosts = this.hosts
+    for (const call of [...hosts.queued, ...hosts.running.values()]) {
+      call.resolving?.reject(
+        createErrorValue(this.ctx.builtins.Error, "Host call was cancelled when the previous cell ended."),
+      )
+    }
+    hosts.queued.length = 0
+    hosts.running.clear()
+    hosts.inbox.length = 0
+    hosts.blocked = undefined
+    hosts.input = undefined
+
+    const scheduler = this.scheduler
+    for (const [root, parked] of scheduler.parked) {
+      const reaction = parked.promise.reactions.find((item) => item.kind === "await" && item.frames[0] === root)
+      if (reaction !== undefined) scheduler.detach(parked.promise, reaction)
+    }
+    scheduler.parked.clear()
+    scheduler.queue.length = 0
+    scheduler.head = 0
+    scheduler.unhandled.clear()
+
+    this.frames.length = 0
+    this.pool.length = 0
+    this.depth = 0
+    this.redo = undefined
+    this.fault = undefined
+    this.fuel = INITIAL_FUEL
+    this.sliceStart = -1
+    this.sliced = false
+    this.outcome = undefined
+  }
+
   /**
    * Runs until it has to stop (`Stop`), in this order: hand over queued host calls; a due slice; continue the job a
    * completed blocking call waits on; wait while the job on the stack is blocked; continue a sliced job before any
    * other; the outcome; the next job; one inbox completion; wait for running calls; stuck.
    */
-  run(): Stop {
+  run(drainJobs = false): Stop {
     if (this.sliceStart < 0) this.sliceStart = performance.now()
     if (this.tripEvery > 0) this.fuel = this.tripEvery
     const sched = this.scheduler
@@ -409,9 +454,15 @@ export class Vm {
         try {
           signal = this.exec()
         } catch (error) {
+          if (error instanceof UnloadedCell) return { kind: "fault", unloaded: error }
           if (error instanceof NotYetImplemented) throw error
           this.unwind(error)
           continue
+        }
+        if (signal === EXEC_FAULT) {
+          const unloaded = this.fault!
+          this.fault = undefined
+          return { kind: "fault", unloaded }
         }
         if (signal === EXEC_FUEL) {
           this.fuel = this.tripEvery || INITIAL_FUEL
@@ -421,7 +472,9 @@ export class Vm {
         }
         continue
       }
-      if (this.outcome !== undefined) return { kind: "done", completion: this.outcome }
+      if (this.outcome !== undefined && (!drainJobs || (!sched.hasJobs && hosts.inbox.length === 0))) {
+        return { kind: "done", completion: this.outcome }
+      }
       const job = sched.dequeue()
       if (job !== undefined) {
         sched.beginJob(job)
@@ -754,6 +807,12 @@ export class Vm {
             const idx = w >>> 16
             const v = cells[idx]!.v
             if (v === hole) this.failTdz(frame, fcode.upvalNames[idx]!, pc, sp)
+            if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
+              frame.pc = pc
+              frame.sp = sp
+              this.fault = v
+              return EXEC_FAULT
+            }
             regs[sp++] = v
             pc++
             continue
@@ -766,6 +825,9 @@ export class Vm {
             const cell = cells[idx]!
             if (kind !== 1 && (cell.v === hole || kind === 2)) {
               this.failPut(frame, fcode.upvalNames[idx]!, cell.v, pc, sp)
+            }
+            if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell && this.faultOnPut(frame, cell.v, pc, sp)) {
+              return EXEC_FAULT
             }
             cell.v = v
             pc++
@@ -1699,6 +1761,17 @@ export class Vm {
     throw referenceError(`Cannot access '${name}' before initialization.`, frame.code.siteAt(pc))
   }
 
+  private faultOnPut(frame: Frame, unloaded: UnloadedCell, pc: number, sp: number): boolean {
+    if (unloaded.names.length > 1) {
+      frame.pc = pc
+      frame.sp = sp + 1
+      this.fault = unloaded
+      return true
+    }
+    this.unloadedCount--
+    return false
+  }
+
   private failPut(frame: Frame, name: string, current: unknown, pc: number, sp: number): never {
     frame.pc = pc
     frame.sp = sp
@@ -1710,20 +1783,27 @@ export class Vm {
 
   private execGetGlobal(frame: Frame, mode: number, name: string, pc: number, sp: number): Value {
     const fcode = frame.code
-    const binding = this.ctx.globalScope.get(name)
+    const global = this.ctx.globalScope.get(name)
     if (mode === 2) {
       frame.pc = pc
       frame.sp = sp - 1
-      if (binding === undefined) throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
+      if (global === undefined) throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
       throw typeError(`Cannot assign to constant '${name}'.`, fcode.siteAt(pc))
     }
-    if (binding === undefined) {
+    if (global !== undefined) return mode === 1 ? typeofValue(global.value) : global.value
+    const cell = this.sessionCells?.get(name)?.cell
+    if (cell === undefined || cell.v === HOLE) {
       if (mode === 1) return "undefined"
       frame.pc = pc
       frame.sp = sp
       throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
     }
-    return mode === 1 ? typeofValue(binding.value) : binding.value
+    if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell) {
+      frame.pc = instructionStart(fcode.code, pc)
+      frame.sp = sp
+      throw cell.v
+    }
+    return mode === 1 ? typeofValue(cell.v as Value) : (cell.v as Value)
   }
 
   private execArgs(frame: Frame, kind: number, bx: number): unknown {
@@ -3381,6 +3461,14 @@ export class Vm {
         if (a !== PutKind.INIT && (cell.v === HOLE || a === PutKind.CONST)) {
           this.failPut(frame, (op === Op.PUT_CELL ? fcode.localNames : fcode.upvalNames)[bx]!, cell.v, pc, sp)
         }
+        if (op === Op.PUT_UPVAL && this.unloadedCount > 0 && cell.v instanceof UnloadedCell) {
+          if (cell.v.names.length > 1) {
+            frame.pc = instructionStart(fcode.code, pc)
+            frame.sp = sp + 1
+            throw cell.v
+          }
+          this.unloadedCount--
+        }
         cell.v = v
         return pc + 1
       }
@@ -3396,6 +3484,11 @@ export class Vm {
       case Op.GET_UPVAL: {
         const v = cells[bx]!.v
         if (v === HOLE) this.failTdz(frame, fcode.upvalNames[bx]!, pc, sp)
+        if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
+          frame.pc = instructionStart(fcode.code, pc)
+          frame.sp = sp
+          throw v
+        }
         regs[sp++] = v
         frame.sp = sp
         return pc + 1
