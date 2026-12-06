@@ -313,9 +313,10 @@ fn host_errors_become_program_errors() {
             (
                 "boom",
                 HostFunction::new(|_, _| -> psychoscript::HostResult {
-                    Err(HostValue::from_json(
-                        &json!({ "status": 404, "nested": { "a": 1 } }),
-                    ))
+                    Err(HostValue::object([
+                        ("status", HostValue::Number(404.0)),
+                        ("nested", HostValue::object([("a", HostValue::Number(1.0))])),
+                    ]))
                 }),
             ),
         ]

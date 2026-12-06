@@ -23,10 +23,6 @@ pub enum Data {
 /// How deep `Data::copy` and `Data::discard` recurse at a time: little stack, and as deep as data usually is.
 const LEVELS: usize = 64;
 
-/// How the result's JSON carries a [`Data::FunctionMarker`] out of the run: a string no run text can be, as a lone
-/// `MARK` starts no carrier escape (see `strings`).
-pub(crate) const FUNCTION_MARKER: &str = "\u{10FFFF}";
-
 impl Data {
     /// The data as a `serde_json::Value`, with U+FFFD for each unpaired surrogate.
     pub fn to_json(&self) -> Json {
@@ -68,31 +64,6 @@ impl Data {
                     .map(|(k, v)| (k.into(), Data::from_json(v)))
                     .collect(),
             ),
-        }
-    }
-
-    /// JSON whose strings and keys are a run's text (see `strings`), as the result crosses out of the run.
-    pub(crate) fn from_run_json(json: Json) -> Self {
-        match json {
-            Json::Null => Data::Null,
-            Json::Bool(b) => Data::Bool(b),
-            Json::Number(n) => Data::Number(n),
-            Json::String(s) if s == FUNCTION_MARKER => Data::FunctionMarker,
-            Json::String(s) => Data::String(HostString::from_run_text(&s)),
-            Json::Array(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(Data::from_run_json(item));
-                }
-                Data::Array(out)
-            }
-            Json::Object(map) => {
-                let mut out = Vec::with_capacity(map.len());
-                for (k, v) in map {
-                    out.push((HostString::from_run_text(&k), Data::from_run_json(v)));
-                }
-                Data::Object(out)
-            }
         }
     }
 
@@ -165,7 +136,8 @@ fn write_string(out: &mut String, s: &HostString) {
 }
 
 impl PartialEq<Json> for Data {
-    /// Equal when the data is well formed and has the same JSON; numbers compare as `serde_json` does.
+    /// Equal when the data is well formed and has the same JSON; numbers compare as `serde_json` does. An object's keys
+    /// compare in order, or by name without `preserve-order`, when `Json` keeps none.
     fn eq(&self, other: &Json) -> bool {
         match (self, other) {
             (Data::Null, Json::Null) => true,
@@ -175,11 +147,35 @@ impl PartialEq<Json> for Data {
             (Data::Array(a), Json::Array(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b)
             }
+            #[cfg(feature = "preserve-order")]
             (Data::Object(a), Json::Object(b)) => {
                 a.len() == b.len()
                     && a.iter()
                         .zip(b)
                         .all(|((ka, va), (kb, vb))| ka == kb && va == vb)
+            }
+            #[cfg(not(feature = "preserve-order"))]
+            (Data::Object(a), Json::Object(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                if a.len() <= 16 {
+                    a.iter().enumerate().all(|(i, (k, v))| {
+                        k.as_str().and_then(|s| b.get(s)).is_some_and(|j| v == j)
+                            && a[..i].iter().all(|(prev, _)| prev != k)
+                    })
+                } else {
+                    let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                        a.len(),
+                        Default::default(),
+                    );
+                    a.iter().all(|(k, v)| {
+                        k.as_str()
+                            .filter(|s| seen.insert(*s))
+                            .and_then(|s| b.get(s))
+                            .is_some_and(|j| v == j)
+                    })
+                }
             }
             _ => false,
         }

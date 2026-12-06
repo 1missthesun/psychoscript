@@ -102,7 +102,7 @@ fn run_here(code: &str, timeout_ms: u64) -> Run {
     }
     let result = match (vm.fatal.clone(), vm.outcome.take()) {
         (Some((kind, message)), _) => Err(diagnostic(kind, message)),
-        (None, Some(Ok(v))) => match convert::to_json(&mut vm, &v) {
+        (None, Some(Ok(v))) => match convert::to_data(&mut vm, &v) {
             Ok(_) => Ok(()),
             Err(e) => Err(failure(&mut vm, &e)),
         },

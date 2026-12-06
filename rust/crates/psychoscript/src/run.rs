@@ -492,10 +492,10 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
     }
     let result = match (vm.fatal.clone(), vm.outcome.take()) {
         (Some((kind, message)), _) => Err(diagnostic(kind, message)),
-        (None, Some(Ok(v))) => match vm.result_json.take() {
-            Some(j) => Ok(Data::from_run_json(j)),
-            None => match convert::to_json(vm, &v) {
-                Ok(j) => Ok(Data::from_run_json(j)),
+        (None, Some(Ok(v))) => match vm.result_data.take() {
+            Some(d) => Ok(d),
+            None => match convert::to_data(vm, &v) {
+                Ok(d) => Ok(d),
                 Err(e) => Err(diagnose(vm, &e, code)),
             },
         },

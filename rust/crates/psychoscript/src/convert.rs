@@ -7,7 +7,7 @@ use crate::object::*;
 
 use crate::value::{Id, Slot, Value, write_num};
 use crate::vm::{Res, Vm};
-use crate::{DiagnosticKind, Json};
+use crate::{Data, DiagnosticKind, HostString};
 
 /// The deepest nesting a value may have where it crosses between the program and the host, and `JSON.stringify`
 /// copies on its fast path, unless [`Limits::max_value_depth`](crate::Limits::max_value_depth) says otherwise.
@@ -33,10 +33,9 @@ impl Vm {
     }
 }
 
-/// A string of the result as run text (a carrier keeps unpaired surrogates: see `strings`), which `Data` decodes
-/// once the result has crossed.
-pub(crate) fn host_string(vm: &Vm, s: crate::strings::StrId) -> String {
-    vm.text(s).to_owned()
+/// A string of the result, decoded from run text (a carrier keeps unpaired surrogates: see `strings`).
+pub(crate) fn host_data(vm: &Vm, s: crate::strings::StrId) -> Data {
+    Data::String(HostString::from_run_text(vm.text(s)))
 }
 
 /// Host data as a fresh program value, bounded by `vm.value_depth()`, failing with a `TypeError` past it.
@@ -126,34 +125,35 @@ pub fn from_data(vm: &mut Vm, d: &crate::Data) -> Value {
     }
 }
 
-pub(crate) fn json_number(n: f64) -> Json {
+pub(crate) fn data_number(n: f64) -> Data {
     if n.fract() == 0.0 && n.abs() < 9.2e18 {
-        return Json::from(n as i64);
+        return Data::Number((n as i64).into());
     }
     serde_json::Number::from_f64(n)
-        .map(Json::Number)
-        .unwrap_or(Json::Null)
+        .map(Data::Number)
+        .unwrap_or(Data::Null)
 }
 
-/// A program value as the host sees it: what `JSON.stringify` would serialize, plus the boundary table.
-pub fn to_json(vm: &mut Vm, v: &Value) -> Result<Json, Value> {
+/// A program value as the host sees it: what `JSON.stringify` would serialize, plus the boundary table. Built as
+/// `Data`, not `Json`, so an object keeps its keys in the program's order whatever order `serde_json` keeps.
+pub fn to_data(vm: &mut Vm, v: &Value) -> Result<Data, Value> {
     let mut stack = Vec::new();
-    Ok(to_json_inner(vm, v, Key::Empty, &mut stack)?.unwrap_or(Json::Null))
+    Ok(to_data_inner(vm, v, Key::Empty, &mut stack)?.unwrap_or(Data::Null))
 }
 
-fn to_json_inner(
+fn to_data_inner(
     vm: &mut Vm,
     v: &Value,
     key: Key,
     stack: &mut Vec<Id>,
-) -> Result<Option<Json>, Value> {
+) -> Result<Option<Data>, Value> {
     let v = apply_to_json(vm, v, key, None)?;
     let v = crate::builtins::exotic::json_value(vm, &v, true)?;
     Ok(Some(match &v {
-        Value::Null => Json::Null,
-        Value::Bool(b) => Json::Bool(*b),
-        Value::Num(n) => json_number(*n),
-        Value::Str(s) => Json::String(host_string(vm, *s)),
+        Value::Null => Data::Null,
+        Value::Bool(b) => Data::Bool(*b),
+        Value::Num(n) => data_number(*n),
+        Value::Str(s) => host_data(vm, *s),
         Value::Undef | Value::Uninit | Value::Sym(_) => return Ok(None),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
         Value::Obj(id) => {
@@ -176,50 +176,56 @@ fn to_json_inner(
                     let mut out = Vec::with_capacity(items.len());
                     for (i, item) in items.iter().enumerate() {
                         out.push(
-                            to_json_inner(vm, item, Key::Index(i), stack)?.unwrap_or(Json::Null),
+                            to_data_inner(vm, item, Key::Index(i), stack)?.unwrap_or(Data::Null),
                         );
                     }
-                    Json::Array(out)
+                    Data::Array(out)
                 }
                 Kind::Set(m) => {
                     let items: Vec<Value> = m.iter().map(|(k, _)| *k).collect();
                     let mut out = Vec::with_capacity(items.len());
                     for (i, item) in items.iter().enumerate() {
                         out.push(
-                            to_json_inner(vm, item, Key::Index(i), stack)?.unwrap_or(Json::Null),
+                            to_data_inner(vm, item, Key::Index(i), stack)?.unwrap_or(Data::Null),
                         );
                     }
-                    Json::Array(out)
+                    Data::Array(out)
                 }
                 Kind::Error(_) => {
-                    let mut map = serde_json::Map::new();
+                    let mut map = Vec::new();
                     let (name, message) = error_parts(vm, id);
-                    map.insert("name".into(), Json::String(name));
-                    map.insert("message".into(), Json::String(message));
+                    map.push((
+                        "name".into(),
+                        Data::String(HostString::from_run_text(&name)),
+                    ));
+                    map.push((
+                        "message".into(),
+                        Data::String(HostString::from_run_text(&message)),
+                    ));
                     for (k, val) in vm.own_entries(id) {
                         let ks = vm.atoms.text(k).to_owned();
                         if ks == "__proto__" || ks == "name" || ks == "message" {
                             continue;
                         }
-                        if let Some(j) = to_json_inner(vm, &val, Key::Atom(k), stack)? {
-                            map.insert(ks, j);
+                        if let Some(j) = to_data_inner(vm, &val, Key::Atom(k), stack)? {
+                            map.push((HostString::from_run_text(&ks), j));
                         }
                     }
-                    Json::Object(map)
+                    Data::Object(map)
                 }
                 Kind::Ordinary | Kind::Arguments(_) => {
-                    let mut map = serde_json::Map::new();
+                    let mut map = Vec::new();
                     for (k, val) in vm.own_entries(id) {
                         if vm.atoms.text(k) == "__proto__" {
                             continue;
                         }
-                        if let Some(j) = to_json_inner(vm, &val, Key::Atom(k), stack)? {
-                            map.insert(host_string(vm, vm.atoms.atom_str(k)), j);
+                        if let Some(j) = to_data_inner(vm, &val, Key::Atom(k), stack)? {
+                            map.push((HostString::from_run_text(vm.text(vm.atoms.atom_str(k))), j));
                         }
                     }
-                    Json::Object(map)
+                    Data::Object(map)
                 }
-                _ => Json::Object(serde_json::Map::new()),
+                _ => Data::Object(Vec::new()),
             };
             stack.pop();
             out

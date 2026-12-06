@@ -305,7 +305,7 @@ pub struct Vm {
     pub fatal: Option<(DiagnosticKind, String)>,
     pub outcome: Option<Result<Value, Value>>,
     /// The program's result once it has crossed to the host.
-    pub result_json: Option<crate::Json>,
+    pub result_data: Option<crate::Data>,
     /// A host call waiting for promises in its arguments parks its frames (see `park_frames`) with this coroutine.
     pub(crate) park: bool,
     pub(crate) park_coroutine: u32,
@@ -518,7 +518,7 @@ impl Vm {
             budget: HANDOVER_FUEL,
             fatal: None,
             outcome: None,
-            result_json: None,
+            result_data: None,
             park: false,
             park_coroutine: 0,
             native_depth: 0,
