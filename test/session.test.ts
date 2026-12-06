@@ -760,3 +760,278 @@ test("corrupted store blob rejects with SnapshotError instead of leaking into gu
   await session.unload(["secret"])
   await expect(session.eval("try { return secret } catch (e) { return e.message }")).rejects.toThrow(SnapshotError)
 })
+
+test("session.program supports mid-cell suspend and resume across durable host calls and chained restarts", async () => {
+  const started = Promise.withResolvers<string>()
+  const gate1 = Promise.withResolvers<number>()
+  const started2 = Promise.withResolvers<void>()
+  const gate2 = Promise.withResolvers<number>()
+  const makeRt = () =>
+    Runtime.make({
+      globals: (run) => ({
+        step1: Host.durableFn<{ ticket: string }>({
+          start: (args) => {
+            const label = String(args[0])
+            run.metadata = { seen: label }
+            started.resolve(label)
+            return { ticket: label }
+          },
+          wait: async (data) => {
+            const v = await gate1.promise
+            return `${data.ticket}:${v}`
+          },
+          cancel: () => {},
+        }),
+        step2: Host.fn(
+          async (args) => {
+            started2.resolve()
+            return (args[0] as number) + (await gate2.promise)
+          },
+          { type: "async", idempotent: true },
+        ),
+      }),
+    })
+
+  const rt1 = makeRt()
+  const s1 = rt1.experimental.session()
+  await evalOk(s1, "const base = 10")
+
+  const cell = s1.program(
+    `
+      console.log("before-1")
+      let early = base + 5
+      const a = await step1(inputs.tag)
+      console.log("between")
+      const b = await step2(early)
+      return { a, b, tag: inputs.tag }
+    `,
+    { bindings: { inputs: { tag: "job" } } },
+  )
+  const run1 = cell.run()
+  expect(await started.promise).toBe("job")
+  const susp1 = await cell.suspend()
+  expect(susp1.ok).toBe("suspended")
+  expect(await run1).toEqual(susp1)
+  if (susp1.ok !== "suspended") throw new Error("expected suspended")
+  expect(susp1.state.header.session?.suspended).toBe(true)
+
+  // Detached pre-handoff session refuses further operations.
+  expect(() => s1.save()).toThrow(Runtime.SuspendError)
+  await expect(s1.eval("1")).rejects.toThrow("suspended")
+
+  // Idle restore rejects suspended snapshots; resume rejects idle snapshots.
+  const rt2 = makeRt()
+  expect(() => rt2.experimental.restore(toBytes(susp1.state))).toThrow(SnapshotError)
+  const idleSnap = rt2.experimental.session().save()
+  expect(() => rt2.experimental.resume(toBytes(idleSnap))).toThrow(SnapshotError)
+
+  // Resume #1 -> finish step1 -> hit step2 -> suspend a second time.
+  const r2 = rt2.experimental.resume(toBytes(susp1.state))
+  expect(() => r2.session.save()).toThrow(Runtime.SuspendError)
+  const run2 = r2.program.run()
+  gate1.resolve(7)
+  await started2.promise
+  const susp2 = await r2.program.suspend()
+  expect(susp2.ok).toBe("suspended")
+  expect(await run2).toEqual(susp2)
+  if (susp2.ok !== "suspended") throw new Error("expected second suspend")
+
+  // Resume #2 -> complete cell -> verify logs, metadata, inputs cleanup, and subsequent eval + save.
+  const rt3 = makeRt()
+  const r3 = rt3.experimental.resume(toBytes(susp2.state))
+  gate2.resolve(27)
+  const done = await r3.program.run()
+  expect(done.ok).toBe(true)
+  if (done.ok !== true) throw new Error("expected ok")
+  expect(done.value).toEqual({ a: "job:7", b: 42, tag: "job" })
+  expect(done.logs).toEqual(["before-1", "between"])
+  expect(done.metadata).toEqual({ seen: "job" })
+
+  // Per-cell `inputs` were cleaned up on finish, and all bindings from before & during the cell persist.
+  expect(await evalOk(r3.session, "[typeof inputs, base, early, a, b]")).toEqual(["undefined", 10, 15, "job:7", 42])
+  const savedIdle = r3.session.save()
+  expect(savedIdle.header.session?.suspended).toBeUndefined()
+  const restoredIdle = rt3.experimental.restore(toBytes(savedIdle))
+  expect(await evalOk(restoredIdle, "[base, early, a, b]")).toEqual([10, 15, "job:7", 42])
+})
+
+test("mid-cell suspend preserves orphan TDZ adoption and const/let redeclaration rollback on throw", async () => {
+  const blobs = new Map<string, Uint8Array>()
+  let seq = 0
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const k = `b${++seq}`
+      blobs.set(k, bytes)
+      return k
+    },
+    get: (key) => blobs.get(key)!,
+  }
+  let entered = Promise.withResolvers<void>()
+  let gate = Promise.withResolvers<number>()
+  const makeRt = () =>
+    Runtime.make({
+      globals: () => ({
+        wait: Host.fn(
+          async () => {
+            entered.resolve()
+            return await gate.promise
+          },
+          { type: "async", idempotent: true },
+        ),
+      }),
+    })
+
+  const rt1 = makeRt()
+  const s1 = rt1.experimental.session({ store })
+  // Create an orphan TDZ cell captured by readLate, plus a const binding unloaded to store.
+  const first = await s1.eval(`
+    function readLate() { return late }
+    throw new Error("boom")
+    let late = 99
+  `)
+  expect(first.ok).toBe(false)
+  await evalOk(s1, "const cold = { n: 1 }")
+  await evalOk(s1, "const hot = 5")
+  await s1.unload(["cold"])
+
+  // Suspend mid-await while adopting `late` (orphan), rekind-ing unloaded `cold` and loaded `hot`.
+  const p = s1.program(`
+    let partial = 1
+    let late = await wait()
+    let cold = { n: 2 }
+    let hot = 6
+  `)
+  const runP = p.run()
+  await entered.promise
+  const susp = await p.suspend()
+  expect(susp.ok).toBe("suspended")
+  await runP
+  if (susp.ok !== "suspended") throw new Error("expected suspended")
+
+  // Branch A: resume and throw -> `late` returns to orphans, `cold` & `hot` roll back to const, `partial` persists.
+  entered = Promise.withResolvers<void>()
+  gate = Promise.withResolvers<number>()
+  const rtA = makeRt()
+  const resA = rtA.experimental.resume(toBytes(susp.state), { store })
+  gate.reject(new Error("fail-after-resume"))
+  const outA = await resA.program.run()
+  expect(outA.ok).toBe(false)
+  expect(await evalOk(resA.session, "partial")).toBe(1)
+  expect((await resA.session.eval("readLate()")).ok).toBe(false)
+  expect((await resA.session.eval("cold = 0")).ok).toBe(false)
+  expect((await resA.session.eval("hot = 0")).ok).toBe(false)
+  expect(await evalOk(resA.session, "cold.n")).toBe(1)
+
+  // Branch B: resume same snapshot and succeed -> `readLate()` reads the adopted cell value!
+  entered = Promise.withResolvers<void>()
+  gate = Promise.withResolvers<number>()
+  const rtB = makeRt()
+  const resB = rtB.experimental.resume(toBytes(susp.state), { store })
+  gate.resolve(77)
+  const outB = await resB.program.run()
+  expect(outB.ok).toBe(true)
+  expect(await evalOk(resB.session, "[readLate(), cold.n, hot]")).toEqual([77, 2, 6])
+})
+
+test("mid-cell suspend works while awaiting an async SessionStore.get fault", async () => {
+  const blobs = new Map<string, Uint8Array>()
+  let seq = 0
+  let faultStarted = Promise.withResolvers<void>()
+  let faultGate = Promise.withResolvers<void>()
+  let holdFault = true
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const k = `k${++seq}`
+      blobs.set(k, bytes)
+      return k
+    },
+    get: async (key) => {
+      if (holdFault) {
+        faultStarted.resolve()
+        await faultGate.promise
+      }
+      return blobs.get(key)!
+    },
+  }
+  const rt = Runtime.make()
+  const s = rt.experimental.session({ store })
+  await evalOk(s, 'const big = "hello-world"')
+  await s.unload(["big"])
+
+  const p = s.program("const len = big.length; return len")
+  const runP = p.run()
+  await faultStarted.promise
+  const susp = await p.suspend()
+  expect(susp.ok).toBe("suspended")
+  await runP
+  // Release stale fault on the detached session — must not throw or corrupt anything.
+  faultGate.resolve()
+  if (susp.ok !== "suspended") throw new Error("expected suspended")
+
+  holdFault = false
+  const resumed = rt.experimental.resume(toBytes(susp.state), { store })
+  const out = await resumed.program.run()
+  expect(out).toMatchObject({ ok: true, value: 11 })
+  expect(await evalOk(resumed.session, "len")).toBe(11)
+})
+
+test("session.program rejects suspend during a non-idempotent call and lets it finish", async () => {
+  const started = Promise.withResolvers<void>()
+  const gate = Promise.withResolvers<string>()
+  const rt = Runtime.make({
+    globals: () => ({
+      sideEffect: Host.fn(
+        async () => {
+          started.resolve()
+          return await gate.promise
+        },
+        { type: "async" },
+      ),
+    }),
+  })
+  const s = rt.experimental.session()
+  const p = s.program("const r = await sideEffect(); return r")
+  const runP = p.run()
+  await started.promise
+  await expect(p.suspend()).rejects.toThrow(Runtime.SuspendError)
+  gate.resolve("done")
+  expect(await runP).toMatchObject({ ok: true, value: "done" })
+  expect(await evalOk(s, "r")).toBe("done")
+})
+
+test("psychoscript/effect supports session.program suspend and experimental.resume", async () => {
+  const started = Promise.withResolvers<void>()
+  const gate = Promise.withResolvers<number>()
+  const makeRt = () =>
+    EffectRuntime.make({
+      globals: () => ({
+        fetchNum: EffectHost.fn(
+          () =>
+            Effect.promise(async () => {
+              started.resolve()
+              return await gate.promise
+            }),
+          { type: "async", idempotent: true },
+        ),
+      }),
+    })
+
+  const rt1 = makeRt()
+  const s1 = rt1.experimental.session()
+  await Effect.runPromise(s1.eval("const k = 3"))
+  const prog = s1.program("const v = k * (await fetchNum()); return v")
+  const running = Effect.runPromise(prog.run())
+  await started.promise
+  const suspended = await Effect.runPromise(prog.suspend())
+  expect(suspended.ok).toBe("suspended")
+  await running
+  if (suspended.ok !== "suspended") throw new Error("expected suspended")
+
+  const rt2 = makeRt()
+  const resumed = await Effect.runPromise(rt2.experimental.resume(toBytes(suspended.state)))
+  gate.resolve(14)
+  const ended = await Effect.runPromise(resumed.program.run())
+  expect(ended).toMatchObject({ ok: true, value: 42 })
+  const check = await Effect.runPromise(resumed.session.eval("v"))
+  expect(check).toMatchObject({ ok: true, value: 42 })
+})

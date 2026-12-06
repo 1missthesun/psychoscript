@@ -118,8 +118,12 @@ export type Header = {
   readonly budget: { readonly activeMs: number }
   /** The host's own state for the run (`run.metadata`), given back on resume. */
   readonly metadata: Json
-  /** Present only on idle session snapshots (`runtime.experimental.session`). */
-  readonly session?: { readonly nextSource: number }
+  /** Present only on session snapshots (`runtime.experimental.session`). */
+  readonly session?: {
+    readonly nextSource: number
+    /** Present when the snapshot holds a suspended in-flight session cell. */
+    readonly suspended?: true
+  }
 }
 
 export type SnapshotHeader = Header
@@ -190,7 +194,14 @@ export const validate = (saved: unknown): Snapshot => {
   const session =
     header.session === undefined
       ? undefined
-      : { nextSource: nonNegativeInt(object(header.session, "the session header").nextSource, "session.nextSource") }
+      : (() => {
+          const raw = object(header.session, "the session header")
+          if (raw.suspended !== undefined && raw.suspended !== true) fail("session.suspended must be true when present.")
+          return {
+            nextSource: nonNegativeInt(raw.nextSource, "session.nextSource"),
+            ...(raw.suspended === true ? { suspended: true as const } : {}),
+          }
+        })()
   const checked: Header = {
     build: string(header.build, "the build"),
     hosts: string(header.hosts, "the host globals"),
@@ -216,7 +227,7 @@ export const validate = (saved: unknown): Snapshot => {
     ...(session === undefined ? {} : { session }),
   }
   const roots = array(root.roots, "the roots")
-  if (roots.length < (session === undefined ? 3 : 5)) fail("there are too few roots.")
+  if (roots.length < (session === undefined ? 3 : session.suspended ? 6 : 5)) fail("there are too few roots.")
   return {
     format: FORMAT,
     header: checked,

@@ -58,12 +58,13 @@ export type CaptureOptions = {
   readonly metadata?: Json
   /** Throw on the first value with no data form, instead of reporting it in `lost`. */
   readonly strict: boolean
-  /** Extra roots and cell source metadata for an idle session snapshot. */
+  /** Extra roots and cell source metadata for a session snapshot (idle, or suspended when `pending` is set). */
   readonly session?: {
     readonly bindings: Map<string, SavedCellBinding>
     readonly orphans: Map<string, Map<CellBindingKind, Cell>>
     readonly sources: ReadonlyMap<string, SavedCellSource>
     readonly nextSource: number
+    readonly pending?: Map<string, unknown>
   }
 }
 
@@ -71,11 +72,13 @@ export type RestoreOptions = {
   /** Parses a saved program source (cached by text for single-run snapshots). */
   readonly parse: (code: string, id: string) => Source
   readonly interruption: () => Interruption
-  /** Target maps filled in place when restoring an idle session snapshot. */
+  /** Target maps filled in place when restoring a session snapshot. */
   readonly session?: {
     readonly bindings: Map<string, SavedCellBinding>
     readonly orphans: Map<string, Map<CellBindingKind, Cell>>
     readonly hasStore: boolean
+    readonly pending?: Map<string, unknown>
+    readonly allowSuspended?: boolean
   }
 }
 
@@ -205,6 +208,7 @@ export const captureVm = (
   if (session !== undefined) {
     anchors.set(session.bindings, "session.bindings")
     anchors.set(session.orphans, "session.orphans")
+    if (session.pending !== undefined) anchors.set(session.pending, "session.pending")
   }
   const usedSources = session === undefined ? undefined : new Set<string>()
   const seenUnloaded = session === undefined ? undefined : new Set<string>()
@@ -213,7 +217,9 @@ export const captureVm = (
   const roots =
     session === undefined
       ? [vm, ctx, ctx.globalScope, ...names.changed()]
-      : [vm, ctx, ctx.globalScope, session.bindings, session.orphans, ...names.changed()]
+      : session.pending === undefined
+        ? [vm, ctx, ctx.globalScope, session.bindings, session.orphans, ...names.changed()]
+        : [vm, ctx, ctx.globalScope, session.bindings, session.orphans, session.pending, ...names.changed()]
   const encoded = encode(roots, {
     nameOf: (value) => names.nameOf(value),
     unchanged,
@@ -271,7 +277,14 @@ export const captureVm = (
       limits: options.limits ?? { timeoutMs: null, maxOutputBytes: null },
       budget: { activeMs: options.activeMs ?? 0 },
       metadata: options.metadata ?? null,
-      ...(session === undefined ? {} : { session: { nextSource: session.nextSource } }),
+      ...(session === undefined
+        ? {}
+        : {
+            session: {
+              nextSource: session.nextSource,
+              ...(session.pending === undefined ? {} : { suspended: true as const }),
+            },
+          }),
     },
     roots: encoded.roots,
     records: encoded.records,
@@ -298,10 +311,23 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
   }
   const session = options.session
   if (session === undefined && header.session !== undefined) {
-    throw new SnapshotError("This state is a session snapshot; restore it with runtime.experimental.restore().")
+    throw new SnapshotError(
+      header.session.suspended
+        ? "This state is a suspended session cell; resume it with runtime.experimental.resume()."
+        : "This state is a session snapshot; restore it with runtime.experimental.restore().",
+    )
   }
   if (session !== undefined && header.session === undefined) {
     throw new SnapshotError("This state is a suspended run; resume it with runtime.resume().")
+  }
+  if (session !== undefined && header.session !== undefined) {
+    const isSuspended = header.session.suspended === true
+    if (isSuspended && !session.allowSuspended) {
+      throw new SnapshotError("This session snapshot has a suspended cell; resume it with runtime.experimental.resume().")
+    }
+    if (!isSuspended && session.allowSuspended) {
+      throw new SnapshotError("This session snapshot is idle; restore it with runtime.experimental.restore().")
+    }
   }
   for (const source of header.sources) {
     if (hash(source.code) !== source.hash) throw new SnapshotError(`Source ${source.id} does not match its hash.`)
@@ -326,6 +352,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
   if (session !== undefined) {
     anchors.set("session.bindings", session.bindings)
     anchors.set("session.orphans", session.orphans)
+    if (session.pending !== undefined) anchors.set("session.pending", session.pending)
   }
   decode(snapshot, {
     named: (name) => ctx.intrinsics.valueOf(name),
@@ -384,33 +411,40 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     },
   })
   if (session !== undefined) {
-    if (
-      vm.frames.length > 0 ||
-      vm.depth !== 0 ||
-      vm.sliced ||
-      vm.outcome !== undefined ||
-      vm.scheduler.hasJobs ||
-      vm.scheduler.parked.size > 0 ||
-      vm.hosts.running.size > 0 ||
-      vm.hosts.queued.length > 0 ||
-      vm.hosts.inbox.length > 0 ||
-      vm.hosts.blocked !== undefined ||
-      vm.hosts.input !== undefined
-    ) {
-      invalid("session snapshot is not idle.")
+    const isSuspended = session.allowSuspended === true
+    if (!isSuspended) {
+      if (
+        vm.frames.length > 0 ||
+        vm.depth !== 0 ||
+        vm.sliced ||
+        vm.outcome !== undefined ||
+        vm.scheduler.hasJobs ||
+        vm.scheduler.parked.size > 0 ||
+        vm.hosts.running.size > 0 ||
+        vm.hosts.queued.length > 0 ||
+        vm.hosts.inbox.length > 0 ||
+        vm.hosts.blocked !== undefined ||
+        vm.hosts.input !== undefined
+      ) {
+        invalid("session snapshot is not idle.")
+      }
     }
     for (const entry of unloadedByKey.values()) {
       if (!entry.defined) invalid("missing unloaded cell metadata.")
     }
-    const unloadedCount = checkSessionMaps(session.bindings, session.orphans)
+    const allowedHoles = isSuspended ? checkPendingCell(session.pending, session.bindings) : undefined
+    const unloadedCount = checkSessionMaps(session.bindings, session.orphans, allowedHoles)
     if (decodedUnloadedRefs !== unloadedCount) invalid("unexpected unloaded cell reference outside session bindings.")
-    rejectSessionCellsInFrameRegs(
-      [...session.bindings.values()].map((b) => b.cell.v),
-      session.bindings,
-      session.orphans,
-    )
+    const roots = isSuspended
+      ? [vm, ctx, ctx.globalScope, session.pending, ...[...session.bindings.values()].map((b) => b.cell.v)]
+      : [...session.bindings.values()].map((b) => b.cell.v)
+    rejectSessionCellsInFrameRegs(roots, session.bindings, session.orphans, isSuspended)
     if (unloadedCount > 0 && !session.hasStore) {
-      throw new SnapshotError("This session has unloaded bindings; pass a store to runtime.experimental.restore().")
+      throw new SnapshotError(
+        isSuspended
+          ? "This session has unloaded bindings; pass a store to runtime.experimental.resume()."
+          : "This session has unloaded bindings; pass a store to runtime.experimental.restore().",
+      )
     }
     vm.unloadedCount = unloadedCount
   }
@@ -419,20 +453,73 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
 
 const BINDING_KINDS = new Set<string>(["var", "let", "const", "function", "class"])
 
+const checkPendingCell = (
+  pending: Map<string, unknown> | undefined,
+  bindings: ReadonlyMap<string, SavedCellBinding>,
+): Set<string> => {
+  if (pending === undefined) return invalid("suspended session snapshot is missing pending cell metadata.")
+  const currentCell = pending.get("currentCell")
+  if (!Number.isSafeInteger(currentCell) || (currentCell as number) < 0) return invalid("invalid pending session cell id.")
+  const added = pending.get("added")
+  if (!Array.isArray(added)) return invalid("invalid pending session declarations.")
+  const allowedHoles = new Set<string>()
+  for (const name of added) {
+    if (typeof name !== "string" || !bindings.has(name)) return invalid("pending session declaration is missing from bindings.")
+    allowedHoles.add(name)
+  }
+  const rekinded = pending.get("rekinded")
+  if (!Array.isArray(rekinded)) return invalid("invalid pending session rekinded list.")
+  for (const item of rekinded) {
+    if (
+      typeof item !== "object" ||
+      item === null ||
+      typeof (item as { name?: unknown }).name !== "string" ||
+      !bindings.has((item as { name: string }).name) ||
+      !BINDING_KINDS.has(String((item as { prevKind?: unknown }).prevKind))
+    ) {
+      return invalid("invalid pending session rekinded entry.")
+    }
+    const key = (item as { prevUnloadedKey?: unknown }).prevUnloadedKey
+    if (key !== undefined && (typeof key !== "string" || key.length === 0)) {
+      return invalid("invalid pending session unloaded key.")
+    }
+  }
+  const savedBindings = pending.get("savedBindings")
+  if (!Array.isArray(savedBindings)) return invalid("invalid pending session bindings.")
+  for (const pair of savedBindings) {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string") {
+      invalid("invalid pending session binding pair.")
+    }
+    const prev = pair[1]
+    if (prev !== undefined && (typeof prev !== "object" || prev === null || !Object.hasOwn(prev, "value"))) {
+      invalid("invalid pending session saved binding.")
+    }
+  }
+  return allowedHoles
+}
+
 const rejectSessionCellsInFrameRegs = (
   roots: ReadonlyArray<unknown>,
   bindings: ReadonlyMap<string, SavedCellBinding>,
   orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>,
+  attachProgramCells = false,
 ): void => {
   const topCells = new Set<object>()
   for (const entry of bindings.values()) topCells.add(entry.cell)
   for (const map of orphans.values()) for (const cell of map.values()) topCells.add(cell)
-  if (topCells.size === 0) return
+  if (topCells.size === 0 && !attachProgramCells) return
   walkGraph(roots, {
     specs: vmSpecs(),
     enter: (item) => {
       if (typeof item === "symbol" || topCells.has(item)) return false
       if (item instanceof Frame) {
+        if (attachProgramCells && item.fn === null && item.mode === Mode.PROGRAM && item.code.upvalNames.length > 0) {
+          item.cells = item.code.upvalNames.map((name) => {
+            const binding = bindings.get(name)
+            if (binding === undefined) return invalid(`program frame references unknown session binding ${name}.`)
+            return binding.cell
+          })
+        }
         for (const reg of item.regs) {
           if (typeof reg === "object" && reg !== null && topCells.has(reg)) {
             invalid("session cell cannot appear inside a frame register.")
@@ -447,6 +534,7 @@ const rejectSessionCellsInFrameRegs = (
 const checkSessionMaps = (
   bindings: Map<string, SavedCellBinding>,
   orphans: Map<string, Map<CellBindingKind, Cell>>,
+  allowedHoles?: ReadonlySet<string>,
 ): number => {
   const checkedUnloaded = new Set<UnloadedCell>()
   let expectedUnloaded = 0
@@ -462,7 +550,7 @@ const checkSessionMaps = (
       !BINDING_KINDS.has(entry.kind) ||
       !(entry.cell instanceof Cell) ||
       seenCells.has(entry.cell) ||
-      entry.cell.v === HOLE ||
+      (entry.cell.v === HOLE && !allowedHoles?.has(name)) ||
       typeof entry.cellId !== "string" ||
       !Number.isSafeInteger(entry.lastCell) ||
       entry.lastCell < 0

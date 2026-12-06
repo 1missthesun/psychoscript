@@ -1,6 +1,7 @@
 import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
 import type { UnloadedCell } from "../opcodes.js"
+import type { CaptureOptions } from "../snapshot.js"
 import { type Call, DurableFn, Interrupted } from "./contract.js"
 import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { normalizeError } from "./errors.js"
@@ -269,7 +270,11 @@ export const resumeProgram = <R>(
       const state = saved instanceof Uint8Array ? fromBytes(saved) : saved
       const saw = header(state)
       if (saw.session !== undefined) {
-        throw new SnapshotError("This state is a session snapshot; restore it with runtime.experimental.restore().")
+        throw new SnapshotError(
+          saw.session.suspended
+            ? "This state is a suspended session cell; resume it with runtime.experimental.resume()."
+            : "This state is a session snapshot; restore it with runtime.experimental.restore().",
+        )
       }
       const resumed: Setup<R> = {
         ...setup,
@@ -282,17 +287,22 @@ export const resumeProgram = <R>(
       const run: Run = { id: saw.runId, metadata: saw.metadata }
       const fresh = instantiate(resumed, run)
       const snapshot = restoreInto(state, fresh.vm)
-      for (const call of fresh.vm.calls()) {
-        if (call.status !== "started") continue
-        if (call.path === undefined || !(fresh.hosts?.resolve(call.path) instanceof DurableFn)) {
-          throw new SnapshotError(
-            `The pending durable call ${call.key} (${call.label}) cannot resume because that function is no longer a durable function in this runtime.`,
-          )
-        }
-      }
+      checkDurableCalls(fresh)
       return new Running(resumed, snapshot.header.budget.activeMs, () => [fresh, run] as const, true)
   } catch (error) {
     throw error instanceof SnapshotError ? error : new SnapshotError(String(error))
+  }
+}
+
+/** Verifies every in-flight `started` durable call still resolves to a durable function on `ctx`. */
+export const checkDurableCalls = (ctx: Interpreter<unknown>): void => {
+  for (const call of ctx.vm.calls()) {
+    if (call.status !== "started") continue
+    if (call.path === undefined || !(ctx.hosts?.resolve(call.path) instanceof DurableFn)) {
+      throw new SnapshotError(
+        `The pending durable call ${call.key} (${call.label}) cannot resume because that function is no longer a durable function in this runtime.`,
+      )
+    }
   }
 }
 
@@ -417,6 +427,8 @@ export class Running<R> {
     private readonly resuming = false,
     private readonly cell = false,
     private readonly onFault?: (unloaded: UnloadedCell) => void | Promise<void>,
+    private readonly sessionCapture?: () => CaptureOptions["session"],
+    private readonly onSuspend?: () => void,
   ) {}
 
   /** Makes the run's runtime and driver, then runs the program until it ends or is suspended. */
@@ -571,6 +583,7 @@ export class Running<R> {
   private stop(saved: Suspended): void {
     this.finished = true
     this.suspended = saved
+    this.onSuspend?.()
     this.driver.detach()
   }
 
@@ -604,6 +617,7 @@ export class Running<R> {
         activeMs: this.activeBefore + Date.now() - this.startedAt,
         metadata: this.run_.metadata,
         strict: false,
+        ...(this.sessionCapture === undefined ? {} : { session: this.sessionCapture() }),
       }),
     )
     if (!saved.ok) {

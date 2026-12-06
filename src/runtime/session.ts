@@ -16,9 +16,12 @@ import { fromBytes, hash, header, type Snapshot, SnapshotError, toBytes } from "
 import { Interrupted } from "./contract.js"
 import { normalizeError } from "./errors.js"
 import {
+  checkDurableCalls,
   checkMaxBytes,
   finishExecution,
   instantiate,
+  makeProgram,
+  type Outcome,
   parseProgram,
   type Result,
   Running,
@@ -96,6 +99,7 @@ export class CellSession<R = never> {
   private readonly store: SessionStore | undefined
   private nextSource = 0
   private busy = false
+  private suspended = false
   private runToken = 0
 
   private constructor(
@@ -168,107 +172,240 @@ export class CellSession<R = never> {
     }
   }
 
+  static resume<R>(
+    setup: Setup<R>,
+    saved: Snapshot | Uint8Array | unknown,
+    options?: RestoreSessionOptions,
+  ): { readonly session: CellSession<R>; readonly program: ReturnType<typeof makeProgram<R>> } {
+    try {
+      const state = saved instanceof Uint8Array ? fromBytes(saved) : saved
+      const saw = header(state)
+      if (saw.session === undefined) {
+        throw new SnapshotError("This state is a suspended run; resume it with runtime.resume().")
+      }
+      if (!saw.session.suspended) {
+        throw new SnapshotError("This session snapshot is idle; restore it with runtime.experimental.restore().")
+      }
+      const resumed: Setup<R> = {
+        ...setup,
+        limits: {
+          timeoutMs: saw.limits.timeoutMs ?? undefined,
+          maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
+          maxValueDepth: saw.limits.maxValueDepth,
+        },
+      }
+      const run = { id: saw.runId, metadata: saw.metadata }
+      const hostNames = new Set<string>()
+      const ctx = instantiate(resumed, run, undefined, true, hostNames)
+      const session = new CellSession(resumed, run, ctx, hostNames, options?.store)
+      const pendingMap = new Map<string, unknown>()
+      const snapshot = ctx.vm.restore(state, {
+        parse: parseSavedSource,
+        interruption: () => new Interruption(),
+        session: {
+          bindings: session.bindingsMap,
+          orphans: session.orphans,
+          pending: pendingMap,
+          hasStore: options?.store !== undefined,
+          allowSuspended: true,
+        },
+      })
+      checkDurableCalls(ctx)
+      for (const source of snapshot.header.sources) {
+        session.sources.set(source.id, {
+          id: source.id,
+          code: source.code,
+          textHash: source.hash,
+          outer: source.outer!,
+        })
+      }
+      session.nextSource = snapshot.header.session!.nextSource
+      session.busy = true
+      const pending: PendingCell = {
+        currentCell: pendingMap.get("currentCell") as number,
+        added: [...(pendingMap.get("added") as ReadonlyArray<string>)],
+        rekinded: [...(pendingMap.get("rekinded") as ReadonlyArray<RekindedEntry>)],
+        savedBindings: [...(pendingMap.get("savedBindings") as ReadonlyArray<readonly [string, Binding | undefined]>)],
+      }
+      return {
+        session,
+        program: session.wrapCellProgram(pending, snapshot.header.budget.activeMs, true, () => [ctx, session.run] as const),
+      }
+    } catch (error) {
+      throw error instanceof SnapshotError ? error : new SnapshotError(String(error))
+    }
+  }
+
   /** Evaluates one cell against this session's persistent top-level bindings. */
   async runCell(code: string, options?: ProgramOptions & RunOptions): Promise<Result> {
-    if (options?.signal?.aborted) throw new Interrupted()
-    if (this.busy) throw new Error("A cell is already running in this session.")
-    this.busy = true
-    const token = ++this.runToken
+    return finishExecution(this.cellProgram(code, options).run(options))
+  }
+
+  /** Returns a one-shot suspendable program that executes one cell against this session's bindings. */
+  cellProgram(code: string, options?: ProgramOptions): ReturnType<typeof makeProgram<R>> {
     const ctx = this.ctx
-    const added = new Map<string, SavedCellBinding>()
-    const rekinded: Array<{ readonly binding: SavedCellBinding; readonly prevKind: CellBindingKind; readonly prevValue: unknown }> = []
-    const savedBindings: Array<readonly [string, Binding | undefined]> = []
-    let currentCell = this.nextSource
-    try {
-      applyCellBindings(ctx, this.hostNames, options?.bindings, savedBindings)
+    const pending: PendingCell = {
+      currentCell: this.nextSource,
+      added: [],
+      rekinded: [],
+      savedBindings: [],
+    }
+    return this.wrapCellProgram(pending, 0, false, () => {
+      applyCellBindings(ctx, this.hostNames, options?.bindings, pending.savedBindings)
       if (options?.runId !== undefined) {
         this.run.id = options.runId
         ctx.vm.hosts.runId = options.runId
         ctx.vm.hosts.nextID = 0
       }
+      const failed = (error: Diagnostic): Result => ({ ok: false, error, metadata: this.run.metadata })
+      if (code.trim().length === 0) return failed({ kind: "ParseError", message: "Code cannot be empty." })
+      const id = nextCellId(ctx, this.nextSource)
+      const parsed = parseProgram(code, id.name)
+      if (!parsed.ok) return failed(parsed.error)
+      const outer = [...this.bindingsMap.entries()].map(([name, binding]) => [name, binding.kind] as const)
+      try {
+        const compiled = compileCell(parsed.source, this.bindingsMap)
+        const staged = new Map<string, SavedCellBinding>()
+        for (const [name, kind] of compiled.declarations) {
+          const existing = this.bindingsMap.get(name)
+          if (existing !== undefined) {
+            if (existing.kind !== kind && (existing.kind === "let" || existing.kind === "const")) {
+              const prev = existing.cell.v
+              pending.rekinded.push(
+                prev instanceof UnloadedCell
+                  ? { name, prevKind: existing.kind, prevUnloadedKey: prev.key }
+                  : { name, prevKind: existing.kind, prevValue: prev },
+              )
+              existing.kind = kind
+            }
+            continue
+          }
+          const orphanMap = this.orphans.get(name)
+          const orphan = orphanMap?.get(kind)
+          if (orphan !== undefined) {
+            orphanMap!.delete(kind)
+            if (orphanMap!.size === 0) this.orphans.delete(name)
+          }
+          staged.set(name, {
+            kind,
+            cell: orphan ?? new Cell(kind === "var" ? undefined : HOLE),
+            cellId: id.name,
+            lastCell: id.counter,
+          })
+        }
+        for (const [name, binding] of staged) {
+          this.bindingsMap.set(name, binding)
+          pending.added.push(name)
+        }
+        const upvalNames = compiled.codes[0]!.upvalNames
+        const cells = upvalNames.map((name) => {
+          const binding = this.bindingsMap.get(name)!
+          binding.lastCell = id.counter
+          return binding.cell
+        })
+        pending.currentCell = id.counter
+        this.nextSource = id.counter
+        this.sources.set(id.name, { id: id.name, code, textHash: hash(code), outer })
+        ctx.vm.start(parsed.source, compiled.codes, cells)
+        return [ctx, this.run] as const
+      } catch (error) {
+        return failed(normalizeError(error))
+      }
+    })
+  }
+
+  private wrapCellProgram(
+    pending: PendingCell,
+    activeBefore: number,
+    resuming: boolean,
+    prepare: () => readonly [Interpreter<R>, { id: string; metadata: Json }] | Result,
+  ): ReturnType<typeof makeProgram<R>> {
+    let activeSignal: AbortSignal | undefined
+    let owned = resuming
+    let cleaned = false
+    const finalized = Promise.withResolvers<void>()
+    const inner = makeProgram<R>(() => {
+      if (activeSignal?.aborted) throw new Interrupted()
+      if (!resuming) {
+        if (this.suspended) {
+          throw new Error("This session was suspended; resume its snapshot with runtime.experimental.resume().")
+        }
+        if (this.busy) throw new Error("A cell is already running in this session.")
+        this.busy = true
+        owned = true
+      }
+      const token = ++this.runToken
       const onFault =
         this.store === undefined
           ? undefined
-          : (unloaded: UnloadedCell) => this.faultIn(unloaded, token, currentCell, options?.signal)
-      const running = new Running(
-        this.setup,
-        0,
-        () => {
-          const failed = (error: Diagnostic): Result => ({ ok: false, error, metadata: this.run.metadata })
-          if (code.trim().length === 0) return failed({ kind: "ParseError", message: "Code cannot be empty." })
-          const id = nextCellId(ctx, this.nextSource)
-          const parsed = parseProgram(code, id.name)
-          if (!parsed.ok) return failed(parsed.error)
-          const outer = [...this.bindingsMap.entries()].map(([name, binding]) => [name, binding.kind] as const)
-          try {
-            const compiled = compileCell(parsed.source, this.bindingsMap)
-            for (const [name, kind] of compiled.declarations) {
-              const existing = this.bindingsMap.get(name)
-              if (existing !== undefined) {
-                if (existing.kind !== kind && (existing.kind === "let" || existing.kind === "const")) {
-                  rekinded.push({ binding: existing, prevKind: existing.kind, prevValue: existing.cell.v })
-                  existing.kind = kind
-                }
-                continue
-              }
-              const orphan = this.orphans.get(name)?.get(kind)
-              added.set(name, {
-                kind,
-                cell: orphan ?? new Cell(kind === "var" ? undefined : HOLE),
-                cellId: id.name,
-                lastCell: id.counter,
-              })
-            }
-            for (const [name, binding] of added) this.bindingsMap.set(name, binding)
-            const upvalNames = compiled.codes[0]!.upvalNames
-            const cells = upvalNames.map((name) => {
-              const binding = this.bindingsMap.get(name)!
-              binding.lastCell = id.counter
-              return binding.cell
-            })
-            currentCell = id.counter
-            this.nextSource = id.counter
-            this.sources.set(id.name, { id: id.name, code, textHash: hash(code), outer })
-            ctx.vm.start(parsed.source, compiled.codes, cells)
-            return [ctx, this.run] as const
-          } catch (error) {
-            return failed(normalizeError(error))
+          : (unloaded: UnloadedCell) => this.faultIn(unloaded, token, pending.currentCell, activeSignal)
+      const sessionCapture = () => ({
+        bindings: this.bindingsMap,
+        orphans: this.orphans,
+        sources: this.sources,
+        nextSource: this.nextSource,
+        pending: encodePendingCell(pending),
+      })
+      const onSuspend = () => {
+        this.suspended = true
+        this.runToken++
+      }
+      return new Running(this.setup, activeBefore, prepare, resuming, true, onFault, sessionCapture, onSuspend)
+    })
+    return {
+      run: async (runOptions?: RunOptions): Promise<Outcome> => {
+        activeSignal = runOptions?.signal
+        let outcome: Outcome | undefined
+        try {
+          outcome = await inner.run(runOptions)
+          return outcome
+        } finally {
+          if (owned && !cleaned && outcome?.ok !== "suspended" && !this.suspended) {
+            cleaned = true
+            this.finishPending(pending, outcome)
           }
-        },
-        false,
-        true,
-        onFault,
-      )
-      const result = await finishExecution(running.run(options))
-      if (!result.ok) {
-        for (const item of rekinded) {
-          if (item.binding.cell.v === item.prevValue) item.binding.kind = item.prevKind
+          finalized.resolve()
         }
-      }
-      return result
-    } finally {
-      for (const [name, binding] of added) {
-        if (this.bindingsMap.get(name) !== binding) continue
-        if (binding.cell.v === HOLE) {
-          this.bindingsMap.delete(name)
-          const orphans = this.orphans.get(name) ?? new Map<CellBindingKind, Cell>()
-          orphans.set(binding.kind, binding.cell)
-          this.orphans.set(name, orphans)
-        } else {
-          const orphans = this.orphans.get(name)
-          orphans?.delete(binding.kind)
-          if (orphans?.size === 0) this.orphans.delete(name)
-        }
-      }
-      for (const binding of this.bindingsMap.values()) {
-        if (!(binding.cell.v instanceof UnloadedCell) && binding.summary !== undefined) delete binding.summary
-      }
-      this.runToken++
-      restoreCellBindings(ctx, savedBindings)
-      ctx.vm.finishCell()
-      ctx.logs.length = 0
-      this.busy = false
+      },
+      suspend: async (maxBytes?: number): Promise<Outcome> => {
+        const outcome = await inner.suspend(maxBytes)
+        if (outcome.ok !== "suspended") await finalized.promise
+        return outcome
+      },
     }
+  }
+
+  private finishPending(pending: PendingCell, outcome: Outcome | undefined): void {
+    if (outcome === undefined || outcome.ok === false) {
+      for (const item of pending.rekinded) {
+        const binding = this.bindingsMap.get(item.name)
+        if (binding === undefined) continue
+        const cur = binding.cell.v
+        const unchanged =
+          item.prevUnloadedKey !== undefined
+            ? cur instanceof UnloadedCell && cur.key === item.prevUnloadedKey
+            : cur === item.prevValue
+        if (unchanged) binding.kind = item.prevKind
+      }
+    }
+    for (const name of pending.added) {
+      const binding = this.bindingsMap.get(name)
+      if (binding === undefined) continue
+      if (binding.cell.v === HOLE) {
+        this.bindingsMap.delete(name)
+        const orphans = this.orphans.get(name) ?? new Map<CellBindingKind, Cell>()
+        orphans.set(binding.kind, binding.cell)
+        this.orphans.set(name, orphans)
+      }
+    }
+    for (const binding of this.bindingsMap.values()) {
+      if (!(binding.cell.v instanceof UnloadedCell) && binding.summary !== undefined) delete binding.summary
+    }
+    this.runToken++
+    restoreCellBindings(this.ctx, pending.savedBindings)
+    this.ctx.vm.finishCell()
+    this.ctx.logs.length = 0
+    this.busy = false
   }
 
   /**
@@ -278,6 +415,12 @@ export class CellSession<R = never> {
   async unload(names?: ReadonlyArray<string>): Promise<UnloadResult> {
     if (this.store === undefined) {
       throw new SuspendError({ message: "The session has no store configured for unloading bindings.", running: [] })
+    }
+    if (this.suspended) {
+      throw new SuspendError({
+        message: "This session was suspended; resume its snapshot with runtime.experimental.resume().",
+        running: [],
+      })
     }
     if (this.busy) {
       throw new SuspendError({ message: "The session can't unload bindings while busy.", running: [] })
@@ -333,6 +476,12 @@ export class CellSession<R = never> {
   /** Serializes this session's idle state to a snapshot. Fails with `SuspendError` while busy or over `maxBytes`. */
   save(options?: SuspendOptions): Snapshot {
     checkMaxBytes(options?.maxBytes)
+    if (this.suspended) {
+      throw new SuspendError({
+        message: "This session was suspended; resume its snapshot with runtime.experimental.resume().",
+        running: [],
+      })
+    }
     if (this.busy) {
       throw new SuspendError({ message: "The session can't be saved while a cell is running.", running: [] })
     }
@@ -459,6 +608,28 @@ export class CellSession<R = never> {
     }
   }
 }
+
+type RekindedEntry = {
+  readonly name: string
+  readonly prevKind: CellBindingKind
+  readonly prevValue?: unknown
+  readonly prevUnloadedKey?: string
+}
+
+type PendingCell = {
+  currentCell: number
+  readonly added: Array<string>
+  readonly rekinded: Array<RekindedEntry>
+  readonly savedBindings: Array<readonly [string, Binding | undefined]>
+}
+
+const encodePendingCell = (pending: PendingCell): Map<string, unknown> =>
+  new Map<string, unknown>([
+    ["currentCell", pending.currentCell],
+    ["added", [...pending.added]],
+    ["rekinded", pending.rekinded.map((item) => ({ ...item }))],
+    ["savedBindings", pending.savedBindings.map(([name, prev]) => [name, prev])],
+  ])
 
 const parseSavedSource = (code: string, id: string) => {
   const parsed = parseProgram(code, id)
