@@ -323,15 +323,13 @@ test("unsaveable host values like StreamingResponse degrade cleanly across save/
   expect(await restored.eval("await res.text()")).toMatchObject({ ok: false })
 })
 
-test("snapshot validation enforces strict hosts/build, maxBytes, and rejects cross-API snapshots", async () => {
+test("snapshot validation enforces strict build, maxBytes, and rejects cross-API snapshots", async () => {
   const r1 = Runtime.make({ globals: () => ({ a: Host.fn(() => 1) }) })
-  const r2 = Runtime.make({ globals: () => ({ a: Host.fn(() => 1), b: Host.fn(() => 2) }) })
   const session = r1.experimental.session()
   await evalOk(session, "const x = 42")
   const snap = session.save()
 
   expect(() => session.save({ maxBytes: 10 })).toThrow(Runtime.SuspendError)
-  expect(() => r2.experimental.restore(snap)).toThrow(SnapshotError)
 
   const tampered = fromBytes(toBytes(snap)) as { header: { build: string } }
   tampered.header.build = "other-build"
@@ -1034,4 +1032,174 @@ test("psychoscript/effect supports session.program suspend and experimental.resu
   expect(ended).toMatchObject({ ok: true, value: 42 })
   const check = await Effect.runPromise(resumed.session.eval("v"))
   expect(check).toMatchObject({ ok: true, value: 42 })
+})
+
+test("idle session restore allows added, updated, and unused removed host globals", async () => {
+  const r1 = Runtime.make({
+    globals: () => ({
+      keep: Host.fn(() => "v1"),
+      oldFn: Host.fn(() => 99),
+      oldObj: { nested: Host.fn(() => "gone") },
+      oldPrim: "v1",
+      oldNs: Host.namespace({ keys: () => ["ping"], resolve: () => Host.fn(() => "pong") }),
+      Math: { custom: true },
+      ver: "1.0",
+    }),
+  })
+  const s1 = r1.experimental.session({ bindings: { keptBinding: "ok", becomesHost: "from-binding" } })
+  expect(await evalOk(s1, "const count = 5; [keep(), oldFn(), oldPrim, oldNs.ping(), Math.custom, ver, becomesHost]")).toEqual([
+    "v1",
+    99,
+    "v1",
+    "pong",
+    true,
+    "1.0",
+    "from-binding",
+  ])
+  const snap1 = toBytes(s1.save())
+
+  // Original session keeps its own host globals intact after save().
+  expect(await evalOk(s1, "[oldFn(), Math.custom]")).toEqual([99, true])
+
+  const r2 = Runtime.make({
+    globals: () => ({
+      keep: Host.fn(() => "v2"),
+      added: Host.fn(([n]) => Number(n) * 3),
+      addedNs: Host.namespace({ keys: () => ["hi"], resolve: () => Host.fn(() => "hello") }),
+      ver: "2.0",
+      becomesHost: "from-host",
+    }),
+  })
+  const s2 = r2.experimental.restore(snap1)
+  expect(
+    await evalOk(
+      s2,
+      `[count, keep(), added(7), addedNs.hi(), ver, keptBinding, becomesHost, Math.max(2, 9), typeof oldFn, typeof oldObj, typeof oldPrim, typeof oldNs]`,
+    ),
+  ).toEqual([5, "v2", 21, "hello", "2.0", "ok", "from-host", 9, "undefined", "undefined", "undefined", "undefined"])
+
+  // Re-saving under r2 and restoring into r3 with 'added' removed also succeeds.
+  const r3 = Runtime.make({ globals: () => ({ keep: Host.fn(() => "v3") }) })
+  const s3 = r3.experimental.restore(toBytes(s2.save()))
+  expect(await evalOk(s3, "[count, keep(), keptBinding, typeof added, typeof addedNs]")).toEqual([
+    5,
+    "v3",
+    "ok",
+    "undefined",
+    "undefined",
+  ])
+})
+
+test("idle session restore rejects missing referenced, mutated, or snapshot-hooked host globals", async () => {
+  // Direct reference to removed host function.
+  const rWithFn = Runtime.make({ globals: () => ({ oldFn: Host.fn(() => 1) }) })
+  const rEmpty = Runtime.make()
+  const sRef = rWithFn.experimental.session()
+  await evalOk(sRef, "const saved = oldFn; const count = 5")
+  expect(() => rEmpty.experimental.restore(toBytes(sRef.save()))).toThrow(SnapshotError)
+
+  // Closure mentioning removed host global by name restores; throws ReferenceError only if called.
+  const sClosure = rWithFn.experimental.session()
+  await evalOk(sClosure, "const ask = () => oldFn(); const count = 5")
+  const rClosure = rEmpty.experimental.restore(toBytes(sClosure.save()))
+  expect(await evalOk(rClosure, "count")).toBe(5)
+  expect(await rClosure.eval("ask()")).toMatchObject({
+    ok: false,
+    error: { kind: "ExecutionFailure", message: expect.stringContaining("ReferenceError") },
+  })
+
+  // Direct HostNamespace reference restores and throws TypeError when called after removal.
+  const rWithNs = Runtime.make({
+    globals: () => ({ tools: Host.namespace({ keys: () => ["a"], resolve: () => Host.fn(() => 1) }) }),
+  })
+  const sNs = rWithNs.experimental.session()
+  await evalOk(sNs, "const savedTools = tools")
+  const rNs = rEmpty.experimental.restore(toBytes(sNs.save()))
+  expect(await rNs.eval("savedTools.a()")).toMatchObject({
+    ok: false,
+    error: { kind: "ExecutionFailure", message: expect.stringContaining("TypeError") },
+  })
+
+  // Mutated host object removed in restoring runtime rejects with SnapshotError.
+  const rWithObj = Runtime.make({ globals: () => ({ cfg: { a: 1 } }) })
+  const sMut = rWithObj.experimental.session()
+  await evalOk(sMut, "cfg.a = 2")
+  expect(() => rEmpty.experimental.restore(toBytes(sMut.save()))).toThrow(SnapshotError)
+
+  // HostValue whose owner lost snapshot hooks rejects with SnapshotError.
+  const makeHandle = (value: number) => ({ read: () => value })
+  const rWithHooks = Runtime.make({
+    globals: () => ({
+      open: Host.fn(([n]) => makeHandle(Number(n)), {
+        snapshot: {
+          encode: (h) => ({ value: (h as { read: () => number }).read() }),
+          decode: (d) => makeHandle((d as { value: number }).value),
+        },
+      }),
+    }),
+  })
+  const rNoHooks = Runtime.make({
+    globals: () => ({ open: Host.fn(([n]) => makeHandle(Number(n))) }),
+  })
+  const sHook = rWithHooks.experimental.session()
+  await evalOk(sHook, "const h = open(7)")
+  expect(() => rNoHooks.experimental.restore(toBytes(sHook.save()))).toThrow(SnapshotError)
+})
+
+test("unloaded islands fault in across host changes and reject missing referenced host globals", async () => {
+  const blobs = new Map<string, Uint8Array>()
+  let seq = 0
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const key = `b${++seq}`
+      blobs.set(key, bytes)
+      return key
+    },
+    get: (key) => blobs.get(key)!,
+  }
+
+  const r1 = Runtime.make({ globals: () => ({ oldFn: Host.fn(() => 123) }) })
+  const s1 = r1.experimental.session({ store })
+  await evalOk(s1, "const healthy = { v: 10 }; const ref = oldFn")
+  const unloaded = await s1.unload(["healthy", "ref"])
+  expect([...unloaded.unloaded].sort()).toEqual(["healthy", "ref"])
+  const saved = toBytes(s1.save())
+
+  const r2 = Runtime.make({ globals: () => ({ newFn: Host.fn(() => 456) }) })
+  const s2 = r2.experimental.restore(saved, { store })
+  expect(await evalOk(s2, "[healthy.v, newFn()]")).toEqual([10, 456])
+
+  // Faulting in the island referencing removed oldFn throws SnapshotError, bypassing guest try/catch.
+  await expect(s2.eval("try { return ref() } catch (e) { return e.message }")).rejects.toThrow(SnapshotError)
+
+  // Non-string raw.hosts in island blob is still rejected.
+  const healthyKey = s1.bindings().find((b) => b.name === "healthy")!.storeKey!
+  const tampered = JSON.parse(new TextDecoder().decode(blobs.get(healthyKey)!)) as { hosts: unknown }
+  tampered.hosts = 42
+  blobs.set(healthyKey, new TextEncoder().encode(JSON.stringify(tampered)))
+  const s3 = r2.experimental.restore(saved, { store })
+  await expect(s3.eval("healthy.v")).rejects.toThrow(SnapshotError)
+})
+
+test("mid-cell experimental.resume stays strict on host globals", async () => {
+  const started = Promise.withResolvers<void>()
+  const makePark = () =>
+    Host.fn(
+      () => {
+        started.resolve()
+        return new Promise(() => {})
+      },
+      { type: "async", idempotent: true },
+    )
+  const r1 = Runtime.make({ globals: () => ({ park: makePark() }) })
+  const r2 = Runtime.make({ globals: () => ({ park: makePark(), extra: Host.fn(() => 1) }) })
+  const s1 = r1.experimental.session()
+  const prog = s1.program("return await park()")
+  const running = prog.run()
+  await started.promise
+  const suspended = await prog.suspend()
+  await running
+  expect(suspended.ok).toBe("suspended")
+  if (suspended.ok !== "suspended") throw new Error("expected suspended")
+  expect(() => r2.experimental.resume(toBytes(suspended.state))).toThrow(SnapshotError)
 })

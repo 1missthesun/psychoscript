@@ -293,8 +293,9 @@ export const captureVm = (
 }
 
 /**
- * Restores a saved state into `vm`, a fresh one made for a new runtime with the same host globals and no bindings,
- * after checking the snapshot belongs to this build, these host globals, its own sources and their bytecode.
+ * Restores a saved state into `vm`, a fresh one made for a new runtime with no bindings, after checking the snapshot
+ * belongs to this build, its own sources and their bytecode. Single-run and suspended-session resumes also require an
+ * identical `hostsId`; idle session restores resolve only referenced host globals by name during decode.
  */
 export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snapshot => {
   const snapshot = validate(saved)
@@ -305,9 +306,6 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     throw new SnapshotError(
       `This state was saved by another psychoscript build (${header.build}); this runtime is ${expected}, so it can't resume it.`,
     )
-  }
-  if (header.hosts !== hostsId(ctx)) {
-    throw new SnapshotError("This state was saved by a runtime with other host globals; resume it with the same ones.")
   }
   const session = options.session
   if (session === undefined && header.session !== undefined) {
@@ -328,6 +326,9 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     if (!isSuspended && session.allowSuspended) {
       throw new SnapshotError("This session snapshot is idle; restore it with runtime.experimental.restore().")
     }
+  }
+  if ((session === undefined || session.allowSuspended === true) && header.hosts !== hostsId(ctx)) {
+    throw new SnapshotError("This state was saved by a runtime with other host globals; resume it with the same ones.")
   }
   for (const source of header.sources) {
     if (hash(source.code) !== source.hash) throw new SnapshotError(`Source ${source.id} does not match its hash.`)
@@ -902,9 +903,7 @@ export const restoreIsland = (
     throw new SnapshotError(`Island was saved by another psychoscript build (${String(raw.build)}).`)
   }
   const ctx = vm.ctx
-  if (raw.hosts !== hostsId(ctx)) {
-    throw new SnapshotError("Island was saved by a runtime with other host globals.")
-  }
+  if (typeof raw.hosts !== "string") invalid("island host globals hash is not text.")
   if (
     !Array.isArray(raw.names) ||
     raw.names.length !== options.expected.length ||

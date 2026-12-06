@@ -147,6 +147,7 @@ export class CellSession<R = never> {
       const run = { id: saw.runId, metadata: saw.metadata }
       const hostNames = new Set<string>()
       const ctx = instantiate(resumed, run, undefined, true, hostNames)
+      const freshGlobals = new Map(ctx.globalScope)
       const session = new CellSession(resumed, run, ctx, hostNames, options?.store)
       const snapshot = ctx.vm.restore(state, {
         parse: parseSavedSource,
@@ -157,6 +158,11 @@ export class CellSession<R = never> {
           hasStore: options?.store !== undefined,
         },
       })
+      // Re-bind the restoring runtime's host globals (which win over saved session bindings, matching Interpreter.attach)
+      // and restore any built-in previously shadowed by a host global that this runtime no longer defines.
+      for (const [name, binding] of freshGlobals) {
+        if (hostNames.has(name) || !ctx.globalScope.has(name)) ctx.globalScope.set(name, binding)
+      }
       for (const source of snapshot.header.sources) {
         session.sources.set(source.id, {
           id: source.id,
@@ -486,6 +492,15 @@ export class CellSession<R = never> {
       throw new SuspendError({ message: "The session can't be saved while a cell is running.", running: [] })
     }
     const limits = this.setup.limits
+    // Omit unreferenced host globals from globalScope so an idle snapshot can restore on a runtime whose host set
+    // changed; direct references in bindings/closures, cached modules, and mutated host objects are still encoded.
+    const savedHosts: Array<readonly [string, Binding]> = []
+    for (const name of this.hostNames) {
+      const binding = this.ctx.globalScope.get(name)
+      if (binding === undefined) continue
+      savedHosts.push([name, binding])
+      this.ctx.globalScope.delete(name)
+    }
     let snapshot: Snapshot
     try {
       snapshot = this.ctx.vm.capture({
@@ -509,6 +524,8 @@ export class CellSession<R = never> {
         message: `The session's state couldn't be saved: ${error instanceof Error ? error.message : String(error)}`,
         running: [],
       })
+    } finally {
+      for (const [name, binding] of savedHosts) this.ctx.globalScope.set(name, binding)
     }
     if (this.sources.size > snapshot.header.sources.length) {
       this.dropUnusedSources(new Set(snapshot.header.sources.map((source) => source.id)))

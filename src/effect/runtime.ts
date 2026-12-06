@@ -69,7 +69,8 @@ export type Runtime<R = never> = {
     /** Starts a persistent session whose top-level declarations survive across sequential `eval` calls. */
     readonly session: (options?: SessionOptions) => Session<R>
     /**
-     * Restores a saved idle session into this runtime, which must be the same build with the same host globals.
+     * Restores a saved idle session into this runtime, which must be the same build and provide every host global
+     * directly referenced or mutated by the saved state (added or unused removed host globals are allowed).
      * Fails with `SnapshotError` when the state can't be restored here (or lacks a `store` for unloaded bindings).
      */
     readonly restore: (
