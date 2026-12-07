@@ -3552,6 +3552,349 @@ fn results_and_host_values_keep_the_programs_key_order() {
 }
 
 #[test]
+fn const_folding_preserves_tdz_reference_errors() {
+    let rt = Runtime::make();
+    let cases = [
+        (
+            "direct hoisted call",
+            "f(); const X = 96; function f() { return X; }",
+        ),
+        (
+            "registered arrow before decl",
+            "let f; function reg(g) { f = g; } reg(() => X); f(); const X = 96;",
+        ),
+        (
+            "iife calling hoisted fn",
+            "const a = (() => f())(); const X = 96; function f() { return X; }",
+        ),
+        (
+            "nested transitive hoisted call",
+            "function outer() { const a = callF(); const X = 96; function f() { return X; } function callF() { return f(); } } outer();",
+        ),
+        (
+            "multi-hop hoisted chain",
+            "g(); const X = 96; function g() { return h(); } function h() { return f(); } function f() { return X; }",
+        ),
+        (
+            "mutual recursion entered before decl",
+            "b(true); const X = 96; function a() { return b(false); } function b(go) { return go ? a() : X; }",
+        ),
+        (
+            "arrow inside early hoisted fn",
+            "f(); const X = 96; function f() { const g = () => X; return g(); }",
+        ),
+        ("typeof in tdz", "typeof X; const X = 1;"),
+        ("self-referential const", "const X = X + 1;"),
+        ("forward const reference", "const Y = X + 1; const X = 1;"),
+        ("multi-declarator forward ref", "const Y = X, X = 1;"),
+        (
+            "switch hoisted call before const",
+            "switch (0) { case 0: f(); case 1: const X = 1; function f() { return X; } }",
+        ),
+        (
+            "switch skipped const case",
+            "switch (1) { case 0: const X = 1; break; case 1: return (() => X)(); }",
+        ),
+        (
+            "parameter default calls hoisted fn",
+            "function outer(a = f()) { const X = 96; function f() { return X; } } outer();",
+        ),
+        (
+            "generator yields hoisted fn before const",
+            "function* g() { yield f; const X = 96; function f() { return X; } } const fn = g().next().value; fn();",
+        ),
+        (
+            "redeclared hoisted fn",
+            "function f() { return 0; } f(); const X = 96; function f() { return X; }",
+        ),
+        (
+            "finally block tdz",
+            "try {} finally { const Y = X + 1; const X = 1; }",
+        ),
+        (
+            "for loop closure created before const",
+            "for (let i = 0; i < 2; i++) { const g = () => K; g(); const K = 10; }",
+        ),
+        (
+            "class ctor closure before const",
+            "let saved; class C { constructor() { saved = () => X; } } new C(); saved(); const X = 96;",
+        ),
+        (
+            "shadowed inner const tdz",
+            "const X = 1; { const Y = X; const X = 2; }",
+        ),
+        (
+            "shadowed inner const tdz via hoisted fn",
+            "const X = 1; { f(); const X = 2; function f() { return X; } }",
+        ),
+        ("compound assign in tdz", "X += 1; const X = 96;"),
+        ("unary op in tdz", "return -X; const X = 96;"),
+    ];
+    for (label, code) in cases {
+        let err = run(&rt, code)
+            .result
+            .expect_err(&format!("{label}: expected ReferenceError"));
+        let msg = err.message.to_string_lossy();
+        assert!(
+            msg.contains("ReferenceError"),
+            "{label}: expected ReferenceError, got {}: {msg}",
+            err.kind
+        );
+    }
+
+    // Sloppy-mode Annex B block function escaping a throwing try block before `const X` initializes.
+    let err = run(
+        &rt,
+        "function boom() { throw new Error('boom'); } try { boom(); const X = 1; function f() { return X; } } catch (e) {} f();",
+    )
+    .result
+    .expect_err("sloppy try-escape must throw ReferenceError");
+    assert!(
+        err.message.to_string_lossy().contains("ReferenceError"),
+        "expected ReferenceError, got {}",
+        err.message.to_string_lossy()
+    );
+}
+
+#[test]
+fn const_folding_preserves_const_assignment_and_typeof() {
+    let rt = Runtime::make();
+    for code in [
+        "const X = 96; X = 1;",
+        "const X = 96; X += 1;",
+        "const X = 96; X++;",
+        "const X = 96; const f = () => { X = 1; }; f();",
+        "const X = 1; X &&= 2;",
+    ] {
+        let err = run(&rt, code)
+            .result
+            .expect_err(&format!("{code}: expected TypeError"));
+        assert!(
+            err.message.to_string_lossy().contains("TypeError"),
+            "{code}: got {}",
+            err.message.to_string_lossy()
+        );
+    }
+    // Logical assignment short-circuits before storing.
+    assert_eq!(
+        run(&rt, "const X = 0; X &&= 2; return X;").result.unwrap(),
+        json!(0)
+    );
+    // `typeof` initialized primitive constants.
+    assert_eq!(
+        run(
+            &rt,
+            "const N = 1, B = true, Z = null, U = undefined; return [typeof N, typeof B, typeof Z, typeof U];",
+        )
+        .result
+        .unwrap(),
+        json!(["number", "boolean", "object", "undefined"])
+    );
+    // Diagnostic keeps identifier name when calling a folded constant.
+    let err = run(&rt, "const X = 96; X();").result.unwrap_err();
+    assert!(
+        err.message
+            .to_string_lossy()
+            .contains("X is not a function"),
+        "got {}",
+        err.message.to_string_lossy()
+    );
+}
+
+#[test]
+fn const_folding_ieee754_and_bitwise_exact() {
+    let rt = Runtime::make();
+    let res = run(
+        &rt,
+        r#"
+        const Z = 0;
+        const NZ = -0;
+        const NZ2 = -(0);
+        const INF = 1 / 0;
+        const NINF = -1 / 0;
+        const NAN = 0 / 0;
+        const A = 96;
+        const B = A * 2;
+        const C = B - 2;
+        const M1 = 96, M2 = M1 * 2, M3 = M2 - 2;
+        const FX = 1.0000000000000002;
+        const FY = 1.0000000000000002;
+        const FZ = -1.0;
+        const MIN_I32 = -2147483648;
+        let dynZero = 0;
+        let fmaDynX = FX;
+        return [
+            Object.is(NZ, -0),
+            Object.is(NZ2, -0),
+            Object.is(-NZ, 0),
+            Object.is(+NZ, -0),
+            Object.is(-Z, -0),
+            Object.is(Z * -1, -0),
+            Object.is(-0 + -0, -0),
+            Object.is(-0 + 0, 0),
+            Object.is(-0 % 2, -0),
+            1 / NZ === -Infinity,
+            INF === Infinity,
+            NINF === -Infinity,
+            Number.isNaN(NAN),
+            NAN === NAN,
+            NAN !== NAN,
+            NAN < 1,
+            NAN <= 1,
+            NAN > 1,
+            NAN >= 1,
+            -0 === 0,
+            -0 < 0,
+            -0 <= 0,
+            !NAN,
+            !NZ,
+            !0,
+            !1,
+            !null,
+            !undefined,
+            !true,
+            !false,
+            0.1 + 0.2 === 0.30000000000000004,
+            FX * FY + FZ === fmaDynX * FY + FZ,
+            ~0 === -1,
+            ~(-1) === 0,
+            ~(0 / 0) === -1,
+            (0xff000000 >>> 0) === 4278190080,
+            (-1 >>> 0) === 4294967295,
+            (-8 >> 1) === -4,
+            (1 << 31) === -2147483648,
+            (0b1010 & 0b1100) === 0b1000,
+            (0b1010 | 0b1100) === 0b1110,
+            (0b1010 ^ 0b1100) === 0b0110,
+            (17 % 5) === 2,
+            (-17 % 5) === -2,
+            Number.isNaN(1 % 0),
+            A === 96 && B === 192 && C === 190,
+            M1 === 96 && M2 === 192 && M3 === 190,
+            dynZero + MIN_I32 === -2147483648,
+            dynZero < MIN_I32,
+        ];
+        "#,
+    )
+    .result
+    .unwrap();
+    let expected = vec![
+        true, true, true, true, true, true, true, true, true, true, true, true, true, false, true,
+        false, false, false, false, true, false, true, true, true, true, false, true, true, false,
+        true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+        true, true, true, true, false,
+    ];
+    assert_eq!(res, json!(expected));
+}
+
+#[test]
+fn const_folding_scopes_modules_and_depth_caps() {
+    let rt = Runtime::make();
+    // Module-style CJS pattern with impure statement between consts, hoisted factory, and object method.
+    let mod_src = r#"
+        "use strict";
+        const SIM_W = 96;
+        const SQRT = Math.sqrt;
+        const SIM_H = 60;
+        const CELLS = SIM_W * SIM_H;
+        const NAN = 0 / 0;
+        const NZ = -0;
+        const INF = 1 / 0;
+        function make() {
+            const cells = CELLS * 2;
+            const buf = new Float32Array(256);
+            buf[2 + SIM_W * 2] = 42;
+            return {
+                paint() {
+                    const a = buf;
+                    const base = 2;
+                    const v = a[base + SIM_W * 2];
+                    a[base + SIM_W * 2] = SIM_W;
+                    return [SIM_W * 2 + SIM_H + SQRT(0), cells, v, a[194], Number.isNaN(NAN), Object.is(NZ, -0), INF === Infinity];
+                },
+            };
+        }
+        return [make().paint(), make.toString().includes("SIM_W")];
+    "#;
+    let compiled = rt.compile_module(mod_src, "fold_mod.js").unwrap();
+    let bytes = compiled.to_bytes();
+    let decoded = psychoscript::CompiledModule::from_bytes(&bytes).unwrap();
+    let (mut sess, init) = rt.session("null;", &ProgramOptions::new());
+    init.result.unwrap();
+    let out = sess.eval_compiled(&decoded).result.unwrap();
+    assert_eq!(out, json!([[252, 11520, 42, 96, true, true, true], true]));
+
+    // Non-const `let` must not fold.
+    assert_eq!(
+        run(&rt, "let X = 1; const f = () => X; X = 2; return f();")
+            .result
+            .unwrap(),
+        json!(2)
+    );
+
+    // Shadowed inner `const` / `let` and shadowed `undefined`.
+    assert_eq!(
+        run(
+            &rt,
+            r#"
+            const X = 1;
+            let innerConst, innerLet;
+            { const X = 2; innerConst = (() => X)(); }
+            { let X = 3; innerLet = (() => X)(); }
+            function shadowUndef(undefined) { return undefined; }
+            const blockUndef = (() => { const undefined = 7; return undefined; })();
+            return [X, innerConst, innerLet, shadowUndef(42), blockUndef];
+            "#,
+        )
+        .result
+        .unwrap(),
+        json!([1, 2, 3, 42, 7])
+    );
+
+    // Per-iteration loop block closure captured after `const K`.
+    assert_eq!(
+        run(
+            &rt,
+            r#"
+            let saved;
+            const out = [];
+            for (let i = 0; i < 2; i++) {
+                if (i === 1) out.push(saved());
+                const K = 10;
+                function h() { return K; }
+                saved = h;
+            }
+            out.push(saved());
+            return out;
+            "#,
+        )
+        .result
+        .unwrap(),
+        json!([10, 10])
+    );
+
+    // 500-deep constant chain compiles cleanly without stack overflow.
+    let mut chain = String::from("const c0 = 1;\n");
+    for i in 1..=500 {
+        chain.push_str(&format!("const c{i} = c{} + 1;\n", i - 1));
+    }
+    chain.push_str("return c500;");
+    assert_eq!(run(&rt, &chain).result.unwrap(), json!(501));
+
+    // Nested expression deeper than MAX_CONST_FOLD_DEPTH (64) compiles and evaluates accurately.
+    let mut deep = String::from("return ");
+    for _ in 0..120 {
+        deep.push('(');
+    }
+    deep.push('1');
+    for _ in 0..120 {
+        deep.push_str(" + 1)");
+    }
+    deep.push(';');
+    assert_eq!(run(&rt, &deep).result.unwrap(), json!(121));
+}
+
+#[test]
 fn string_char_code_at_fast_path_and_method_ic_match_ecma262() {
     let rt = Runtime::make();
     let code = r#"
