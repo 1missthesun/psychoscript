@@ -1007,11 +1007,12 @@ export const restoreIsland = (
           BINDING_KINDS.has(data[2])
         ) {
           const kind = data[2] as CellBindingKind
-          const orphan = options.orphans.get(data[1])?.get(kind)
+          const orphanMap = options.orphans.get(data[1])
+          const orphan = orphanMap?.get(kind) ?? orphanMap?.values().next().value
           if (orphan !== undefined) return orphan
-          // The orphan cell may have been promoted to a live binding after a later declaration succeeded.
+          // The orphan cell may have been promoted to a live binding (possibly under a new kind) after a later declaration succeeded.
           const promoted = options.bindings.get(data[1])
-          if (promoted !== undefined && promoted.kind === kind) return promoted.cell
+          if (promoted !== undefined) return promoted.cell
           return invalid(`missing session orphan ${data[1]}.`)
         }
         if (data[0] === "intrinsic" && typeof data[1] === "string") {

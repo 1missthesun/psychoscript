@@ -18,7 +18,6 @@ import type {
   Statement,
   VariableDeclaration,
 } from "acorn"
-import { PendingThrow } from "../runtime/model.js"
 import type { Source } from "../runtime/source.js"
 import { CodeFlags } from "../opcodes.js"
 
@@ -248,22 +247,6 @@ export const analyzeScopes = (source: Source, internal = false, outerBindings?: 
       if (isProgram && outerBindings !== undefined) {
         for (const decl of bodyScope.decls.values()) {
           if (decl.kind === "import" || decl.kind === "this") continue
-          const prior = outerBindings.get(decl.name)?.kind
-          const hoisted = decl.kind === "var" || decl.kind === "function"
-          const lexical = decl.kind === "let" || decl.kind === "const"
-          const compatible =
-            prior === undefined ||
-            prior === decl.kind ||
-            (hoisted && (prior === "var" || prior === "function")) ||
-            (lexical && (prior === "let" || prior === "const"))
-          if (!compatible) {
-            throw new PendingThrow(
-              "SyntaxError",
-              `Identifier '${decl.name}' has already been declared.`,
-              undefined,
-              "ParseError",
-            )
-          }
           decl.persistent = true
         }
       }

@@ -354,17 +354,36 @@ export class CellSession<R = never> {
     const id = nextCellId(ctx, this.nextSource)
     const parsed = parseProgram(code, id.name)
     if (!parsed.ok) return failed(parsed.error)
-    const outer = [...this.bindingsMap.entries()].map(([name, binding]) => [name, binding.kind] as const)
     const added: Array<string> = []
     const rekinded: Array<RekindedEntry> = []
     try {
-      const compiled = compileCell(parsed.source, this.bindingsMap)
       const cellBindings = buildCellBindings(ctx, this.hostNames, options?.bindings)
+      const cellBindingNames = cellBindings.length === 0 ? undefined : new Set(cellBindings.map(([name]) => name))
+      const compileOuter =
+        cellBindingNames !== undefined && cellBindings.some(([name]) => this.bindingsMap.has(name))
+          ? new Map([...this.bindingsMap].filter(([name]) => !cellBindingNames.has(name)))
+          : this.bindingsMap
+      const outer = [...compileOuter.entries()].map(([name, binding]) => [name, binding.kind] as const)
+      const compiled = compileCell(parsed.source, compileOuter)
+      for (const name of compiled.declarations.keys()) {
+        if (this.hostNames.has(name)) {
+          return failed({
+            kind: "ParseError",
+            message: `Cannot declare top-level '${name}' because it is a host global.`,
+          })
+        }
+        if (cellBindingNames?.has(name)) {
+          return failed({
+            kind: "ParseError",
+            message: `Cannot declare top-level '${name}' because it is a cell binding.`,
+          })
+        }
+      }
       const staged = new Map<string, SavedCellBinding>()
       for (const [name, kind] of compiled.declarations) {
         const existing = this.bindingsMap.get(name)
         if (existing !== undefined) {
-          if (existing.kind !== kind && (existing.kind === "let" || existing.kind === "const")) {
+          if (existing.kind !== kind) {
             const prev = existing.cell.v
             rekinded.push(
               prev instanceof UnloadedCell
@@ -376,10 +395,18 @@ export class CellSession<R = never> {
           continue
         }
         const orphanMap = this.orphans.get(name)
-        const orphan = orphanMap?.get(kind)
-        if (orphan !== undefined) {
-          orphanMap!.delete(kind)
+        const orphanEntry =
+          orphanMap === undefined
+            ? undefined
+            : orphanMap.has(kind)
+              ? ([kind, orphanMap.get(kind)!] as const)
+              : orphanMap.entries().next().value
+        let orphan: Cell | undefined
+        if (orphanEntry !== undefined) {
+          orphanMap!.delete(orphanEntry[0])
           if (orphanMap!.size === 0) this.orphans.delete(name)
+          orphan = orphanEntry[1]
+          if (kind === "var") orphan.v = undefined
         }
         staged.set(name, {
           kind,
