@@ -6965,45 +6965,65 @@ impl Vm {
 
     /// Out-of-line body for `Op::LocalStore(kind, x, y)` so 3-register arithmetic and direct
     /// destination-register element loads add minimal code and zero register pressure to `Vm::run_frames`.
+    /// Keep `#[cold]` so LLVM preserves `Vm::run_frames`'s hot register allocation and block layout.
     #[cold]
     #[inline(never)]
     fn exec_local_op(&mut self, pc: usize, kind: u8, x: u32, y: u32) -> Result<bool, Value> {
         let fi = self.frames.len() - 1;
         let base = self.frames[fi].base;
         let dst = x as u8;
-        if kind != crate::bytecode::LOCAL_OP_GET_ELEM {
-            let (va, vb, op) = if kind <= crate::bytecode::LOCAL_OP_DIV {
-                let va = self.stack[base + (x >> 16) as usize];
-                let vb = self.stack[base + y as usize];
-                let op = match kind {
-                    crate::bytecode::LOCAL_OP_ADD => Arith::Add,
-                    crate::bytecode::LOCAL_OP_SUB => Arith::Sub,
-                    crate::bytecode::LOCAL_OP_MUL => Arith::Mul,
-                    _ => Arith::Div,
-                };
-                (va, vb, op)
-            } else {
-                let s = self.stack[base + (x >> 16) as usize];
-                let k = Slot::num(f64::from(y as i32));
-                match kind {
-                    crate::bytecode::LOCAL_OP_ADD_I => (s, k, Arith::Add),
-                    crate::bytecode::LOCAL_OP_SUB_I => (s, k, Arith::Sub),
-                    crate::bytecode::LOCAL_OP_SUB_IMM => (k, s, Arith::Sub),
-                    crate::bytecode::LOCAL_OP_MUL_I => (s, k, Arith::Mul),
-                    _ => (s, k, Arith::Div),
-                }
-            };
+        if kind < crate::bytecode::LOCAL_OP_GET_ELEM {
+            let va = self.stack[base + (x >> 16) as usize];
+            let vb = self.stack[base + y as usize];
             if va.is_num() && vb.is_num() {
                 let (a, b) = (va.f(), vb.f());
-                let r = match op {
-                    Arith::Add => a + b,
-                    Arith::Sub => a - b,
-                    Arith::Mul => a * b,
+                let r = match kind {
+                    crate::bytecode::LOCAL_OP_ADD => a + b,
+                    crate::bytecode::LOCAL_OP_SUB => a - b,
+                    crate::bytecode::LOCAL_OP_MUL => a * b,
                     _ => a / b,
                 };
                 self.stack[base + dst as usize] = Slot::num(r);
                 return Ok(true);
             }
+            let op = match kind {
+                crate::bytecode::LOCAL_OP_ADD => Arith::Add,
+                crate::bytecode::LOCAL_OP_SUB => Arith::Sub,
+                crate::bytecode::LOCAL_OP_MUL => Arith::Mul,
+                _ => Arith::Div,
+            };
+            self.frames[fi].pc = pc;
+            return match self.arith_local3_slow(va, vb, dst, op)? {
+                Some(v) => {
+                    self.stack[base + dst as usize] = Slot::pack(v);
+                    Ok(true)
+                }
+                None => Ok(false),
+            };
+        }
+        if kind > crate::bytecode::LOCAL_OP_GET_ELEM {
+            let s = self.stack[base + (x >> 16) as usize];
+            let kf = f64::from(y as i32);
+            if s.is_num() {
+                let a = s.f();
+                let r = match kind {
+                    crate::bytecode::LOCAL_OP_ADD_I => a + kf,
+                    crate::bytecode::LOCAL_OP_SUB_I => a - kf,
+                    crate::bytecode::LOCAL_OP_SUB_IMM => kf - a,
+                    crate::bytecode::LOCAL_OP_MUL_I => a * kf,
+                    _ => a / kf,
+                };
+                self.stack[base + dst as usize] = Slot::num(r);
+                return Ok(true);
+            }
+            let k = Slot::finite(kf);
+            let (va, vb, op) = match kind {
+                crate::bytecode::LOCAL_OP_ADD_I => (s, k, Arith::Add),
+                crate::bytecode::LOCAL_OP_SUB_I => (s, k, Arith::Sub),
+                crate::bytecode::LOCAL_OP_SUB_IMM => (k, s, Arith::Sub),
+                crate::bytecode::LOCAL_OP_MUL_I => (s, k, Arith::Mul),
+                _ => (s, k, Arith::Div),
+            };
             self.frames[fi].pc = pc;
             return match self.arith_local3_slow(va, vb, dst, op)? {
                 Some(v) => {
@@ -7030,16 +7050,25 @@ impl Vm {
                     Kind::Bytes(b)
                         if matches!(
                             b.elem,
-                            crate::builtins::bytes::Elem::U8 | crate::builtins::bytes::Elem::U8C
+                            crate::builtins::bytes::Elem::U8
+                                | crate::builtins::bytes::Elem::U8C
+                                | crate::builtins::bytes::Elem::F32
                         ) =>
                     {
                         let v = if i < b.len {
-                            b.start
-                                .checked_add(i)
-                                .and_then(|at| {
-                                    crate::builtins::bytes::storage(self, b.store).get(at)
-                                })
-                                .map_or(Slot::UNDEF, |&byte| Slot::finite(byte as f64))
+                            let buf = crate::builtins::bytes::storage(self, b.store);
+                            if b.elem == crate::builtins::bytes::Elem::F32 {
+                                buf.get(b.start..)
+                                    .and_then(|tail| tail.as_chunks::<4>().0.get(i))
+                                    .map_or(Slot::UNDEF, |&raw| {
+                                        Slot::num(f32::from_le_bytes(raw) as f64)
+                                    })
+                            } else {
+                                b.start
+                                    .checked_add(i)
+                                    .and_then(|at| buf.get(at))
+                                    .map_or(Slot::UNDEF, |&byte| Slot::finite(byte as f64))
+                            }
                         } else {
                             Slot::UNDEF
                         };

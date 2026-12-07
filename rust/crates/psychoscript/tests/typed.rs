@@ -1164,3 +1164,217 @@ fn buffer_copy_bytes_from_caps_byte_length_at_max_array_len() {
         json!([["RangeError", "Invalid array length"], 32, 10_000_000])
     );
 }
+
+#[test]
+fn local_store_typed_array_loads_stores_subarrays_oob_nan_and_neg_zero() {
+    let rt = Runtime::make();
+    let v = value(
+        &rt,
+        r#"
+        function checkFloats(Ctor) {
+            const arr = new Ctor(6);
+            arr[0] = 1.5;
+            arr[1] = -0.0;
+            arr[2] = NaN;
+            arr[3] = -4.25;
+            arr[4] = 8.5;
+            arr[5] = Infinity;
+            const i = 0;
+            const v0 = arr[i];
+            const v2 = arr[i + 2];
+            const j = 1;
+            const negZero = arr[j];
+            const v3 = arr[j + 2];
+            const k = 4;
+            const oob = arr[k + 2];
+            const oobDirect = arr[k + 5];
+            const sub = arr.subarray(2, 5);
+            const si = 0;
+            const sv0 = sub[si];
+            const sv2 = sub[si + 2];
+            const soob = sub[si + 3];
+            sub[1] = -0.0;
+            const subNegZero = arr[3];
+            return [
+                v0,
+                Number.isNaN(v2),
+                Object.is(negZero, -0),
+                v3,
+                oob === undefined,
+                oobDirect === undefined,
+                Number.isNaN(sv0),
+                sv2,
+                soob === undefined,
+                Object.is(subNegZero, -0),
+            ];
+        }
+
+        function checkInts(Ctor, inputs) {
+            const arr = new Ctor(inputs.length);
+            for (let idx = 0; idx < inputs.length; idx++) {
+                arr[idx] = inputs[idx];
+            }
+            const i = 0;
+            const v0 = arr[i];
+            const v2 = arr[i + 2];
+            const j = 1;
+            const v1 = arr[j];
+            const v3 = arr[j + 2];
+            const oob = arr[i + 10];
+            const sub = arr.subarray(1, 4);
+            const sv0 = sub[i];
+            const sv2 = sub[i + 2];
+            const soob = sub[i + 3];
+            const negZeroIsPosZero = Object.is(v1, 0);
+            return [v0, v1, v2, v3, oob === undefined, sv0, sv2, soob === undefined, negZeroIsPosZero];
+        }
+
+        function checkArithLocalStore(a, b, s) {
+            const add = a + b;
+            const sub = a - b;
+            const mul = a * b;
+            const div = a / b;
+            const addI = a + 7;
+            const subI = a - 3;
+            const subImm = 20 - a;
+            const mulI = a * 4;
+            const divI = a / 2;
+            const strAdd = s + 7;
+            const obj = { valueOf() { return 5; } };
+            const objSubImm = 12 - obj;
+            const objAdd = obj + b;
+            return [add, sub, mul, div, addI, subI, subImm, mulI, divI, strAdd, objSubImm, objAdd];
+        }
+
+        // Non-canonical negative f32 NaN payloads written via aliasing Uint32Array must still
+        // canonicalize to NaN (never collide with negative-qNaN Slot tags) on LocalStore loads.
+        const rawNanBuf = new ArrayBuffer(8);
+        const rawNanU32 = new Uint32Array(rawNanBuf);
+        const rawNanF32 = new Float32Array(rawNanBuf);
+        rawNanU32[0] = 0xffff_ffff;
+        rawNanU32[1] = 0xffc0_0000;
+        const ni = 0;
+        const negNan0 = rawNanF32[ni];
+        const negNan1 = rawNanF32[ni + 1];
+        if (typeof negNan0 !== "number" || !Number.isNaN(negNan0) || typeof negNan1 !== "number" || !Number.isNaN(negNan1)) {
+            throw new Error("non-canonical f32 NaN was not canonicalized");
+        }
+
+        return [
+            checkFloats(Float32Array),
+            checkFloats(Float64Array),
+            checkInts(Int32Array, [-2147483648, -0.0, NaN, 2147483647, -7]),
+            checkInts(Uint32Array, [4294967295, -0.0, NaN, 7, -1]),
+            checkInts(Uint8Array, [255, -0.0, NaN, 300, -1]),
+            checkInts(Uint8ClampedArray, [255, -0.0, NaN, 300, -5]),
+            checkInts(Uint16Array, [65535, -0.0, NaN, 65537, -1]),
+            checkArithLocalStore(10, 4, "n="),
+        ];
+        "#,
+    );
+    assert_eq!(
+        v,
+        json!([
+            [1.5, true, true, -4.25, true, true, true, 8.5, true, true],
+            [1.5, true, true, -4.25, true, true, true, 8.5, true, true],
+            [
+                -2147483648,
+                0,
+                0,
+                2147483647,
+                true,
+                0,
+                2147483647,
+                true,
+                true
+            ],
+            [4294967295u32, 0, 0, 7, true, 0, 7, true, true],
+            [255, 0, 0, 44, true, 0, 44, true, true],
+            [255, 0, 0, 255, true, 0, 255, true, true],
+            [65535, 0, 0, 1, true, 0, 1, true, true],
+            [14, 6, 40, 2.5, 17, 7, 10, 40, 5, "n=7", 7, 9],
+        ])
+    );
+}
+
+#[test]
+fn crafted_snapshot_overflowing_bytes_view_reads_undef_and_ignores_writes() {
+    let rt = Runtime::make();
+    let (sess, started) = rt.session(
+        r#"
+        const backing = new ArrayBuffer(16);
+        const raw = new Uint8Array(backing);
+        for (let i = 0; i < 16; i++) raw[i] = i + 1;
+        const views = [
+            new Uint8Array(backing, 0, 4),
+            new Uint8ClampedArray(backing, 0, 4),
+            new Uint16Array(backing, 0, 4),
+            new Uint32Array(backing, 0, 4),
+            new Int32Array(backing, 0, 4),
+            new Float32Array(backing, 0, 4),
+            new Float64Array(backing, 0, 2),
+        ];
+        return {
+            probe() {
+                const ok = [];
+                for (let k = 0; k < views.length; k++) {
+                    const a = views[k];
+                    const i = 0;
+                    const v0 = a[i];
+                    const v1 = a[i + 1];
+                    const big = 1073741824;
+                    const vb = a[big];
+                    a[i] = 99;
+                    a[i + 1] = 99;
+                    a[big] = 99;
+                    ok.push(
+                        v0 === undefined
+                            && v1 === undefined
+                            && vb === undefined
+                            && a[0] === undefined,
+                    );
+                }
+                return [ok, Array.from(raw)];
+            },
+        };
+        "#,
+        &psychoscript::ProgramOptions::new(),
+    );
+    started.result.unwrap();
+    let mut saved = sess.save().unwrap();
+    // Corrupt every typed-array view in `views` (length <= 4, not the 16-byte `raw` or ArrayBuffer)
+    // so `start + i * elem_size` would overflow `usize` without checked slicing.
+    let heap = saved.0["state"]["heap"].as_array_mut().unwrap();
+    let mut mutated = 0usize;
+    for entry in heap.iter_mut() {
+        let Some(kind) = entry.get_mut(3).and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        if kind.first().and_then(|v| v.as_str()) == Some("y")
+            && kind.get(4).and_then(|v| v.as_bool()) == Some(false)
+            && kind.get(3).and_then(|v| v.as_u64()).is_some_and(|n| n <= 4)
+        {
+            kind[2] = json!(usize::MAX - 2);
+            kind[3] = json!(usize::MAX);
+            mutated += 1;
+        }
+    }
+    assert_eq!(mutated, 7);
+
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in serde_json::to_vec(&saved.0["state"]).unwrap() {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    saved.0["header"]["state"] = json!(format!("{h:016x}"));
+
+    let mut restored = rt.restore_session(&saved).unwrap();
+    let out = restored.call("probe", &[]).result.unwrap().to_json();
+    assert_eq!(
+        out,
+        json!([
+            [true, true, true, true, true, true, true],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        ])
+    );
+}
