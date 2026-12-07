@@ -795,6 +795,14 @@ export const captureSuspended = (
       running: [],
     })
   }
+  const blocking = saved.value.blocking
+  if (blocking.length > 0) {
+    restoreRunning()
+    return new SuspendError({
+      message: `The ${options.label} can't be suspended while it holds a response from ${[...new Set(blocking)].join(", ")} whose body is still live.`,
+      running: [],
+    })
+  }
   const snapshot = saved.value.snapshot
   if (options.maxBytes !== undefined) {
     const size = toBytes(snapshot).byteLength

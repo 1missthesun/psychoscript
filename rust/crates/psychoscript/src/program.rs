@@ -782,6 +782,14 @@ impl Program {
                 let result = captured
                     .map_err(|refusal| refused(&r.vm, refusal))
                     .and_then(|state| {
+                        // A response the state still reaches with a body that can deliver data would resume without it.
+                        let live = crate::host::live_responses(&r.vm);
+                        if !live.is_empty() {
+                            return Err(SuspendError::other(format!(
+                                "The run can't be suspended while it holds a response from {} whose body is still live.",
+                                live.join(", ")
+                            )));
+                        }
                         let size = snapshot::to_bytes(&state).len();
                         match max_bytes {
                             Some(max) if size > max => Err(SuspendError::other(format!(

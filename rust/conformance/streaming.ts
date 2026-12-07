@@ -25,7 +25,8 @@
 // - `hold(...args)`: `Host.fn`, `type: "sync-thenable"`; gives `{ items: args }`. A call whose arguments hold a pending
 //   promise parks the frames it is called from until the promise settles.
 // - `wait(...)`: `Host.fn`, `type: "async"`, `idempotent: true`; never settles before the run was suspended and resumed,
-//   and gives `1` once it is called again after the resume. Only the suspensions resume.
+//   and gives `1` once it is called again after the resume. Only the suspensions resume. When a suspension's suspend
+//   is refused, the calls waiting then settle with `1` instead, so the run can go on to its end.
 // Every `run` takes one parameter (`length` 1); each function is named by its global.
 //
 // streaming.json: `{ programs: [{ code, outcome, log }], suspensions: [{ code, suspend, resume?, log }] }`.
@@ -34,7 +35,9 @@
 //   50 ms after `fetch` was called), resumes the suspended state from bytes (`Language.toBytes`) in the same runtime,
 //   and records `suspend: { ok: true }` and `resume: { ok: true, value } | { ok: false, kind, message }` (a
 //   `SnapshotError` failing the resume: `{ ok: false, message }`), or `suspend: { ok: false, message }` for a
-//   `SuspendError`, or `suspend: { ok: false, outcome }` when the run had already ended.
+//   `SuspendError`, or `suspend: { ok: false, outcome }` when the run had already ended. A refused suspend also
+//   records how the run, left running, ended: `outcome`, as the programs' is, or `"timeout"` when it hadn't ended
+//   `REFUSED_MS` after its waits settled.
 // - `log`: what `fetch`'s bodies, `send` and `refuse` logged, in order.
 
 import { join } from "node:path"
@@ -98,9 +101,12 @@ const respond = (spec: Spec, log: Array<unknown>) => {
   return new ref.Language.StreamingResponse(response, spec.redirected ?? false)
 }
 
-// The run's globals; `fetched` is called 50 ms after `fetch` is, and `wait` answers once `resumed()` is true, calling
-// `started` when it is called before.
-const globals = (log: Array<unknown>, wait: { resumed: () => boolean; started: () => void }, fetched?: () => void) => ({
+// How a run's `wait` behaves: it answers once `resumed()` is true, calling `started` when it is called before, and the
+// calls waiting then settle once `release` is called.
+type Wait = { resumed: () => boolean; started: () => void; waiting?: Array<() => void> }
+
+// The run's globals; `fetched` is called 50 ms after `fetch` is.
+const globals = (log: Array<unknown>, wait: Wait, fetched?: () => void) => ({
   tools,
   fetch: Host.fn(
     ([spec]: ReadonlyArray<unknown>) =>
@@ -133,13 +139,14 @@ const globals = (log: Array<unknown>, wait: { resumed: () => boolean; started: (
     (_: ReadonlyArray<unknown>) =>
       wait.resumed()
         ? Effect.succeed(1)
-        : Effect.callback(() => {
+        : Effect.callback((resume: (effect: unknown) => void) => {
+            wait.waiting?.push(() => resume(Effect.succeed(1)))
             wait.started()
           }),
     { type: "async", idempotent: true },
   ),
 })
-const runtime = (log: Array<unknown>, wait: { resumed: () => boolean; started: () => void }, fetched?: () => void) =>
+const runtime = (log: Array<unknown>, wait: Wait, fetched?: () => void) =>
   Runtime.make({ globals: () => globals(log, wait, fetched), translate: { functions: "drop", promises: "await" } })
 
 const text = {
@@ -424,16 +431,17 @@ const programs: Array<string> = [
    reader.releaseLock(); return await reader.closed.catch((e) => e.message)`,
 ]
 
+const outcomeOf = (
+  result: { ok: true; value: unknown; logs?: unknown } | { ok: false; error: { kind: string; message: string } },
+) =>
+  result.ok
+    ? { ok: true, value: result.value, ...(result.logs ? { logs: result.logs } : {}) }
+    : { ok: false, kind: result.error.kind, message: result.error.message }
+
 const record = async (code: string) => {
   const log: Array<unknown> = []
   const result = await Effect.runPromise(runtime(log, { resumed: () => false, started: () => {} }).execute(code))
-  return {
-    code,
-    outcome: result.ok
-      ? { ok: true, value: result.value, ...(result.logs ? { logs: result.logs } : {}) }
-      : { ok: false, kind: result.error.kind, message: result.error.message },
-    log,
-  }
+  return { code, outcome: outcomeOf(result), log }
 }
 
 // Busy loops: the reference starts queued calls whenever its interpreter runs out of fuel (10,000 units: one per loop
@@ -914,6 +922,17 @@ const suspensions: Array<string> = [
    const body = await get(); await wait({}); return body.locked`,
   `async function get() { const r = await fetch(${JSON.stringify(text)}); return r.text }
    const text = await get(); await wait({}); return await text()`,
+  // A suspend is refused while the run still reaches a body that can deliver data, and goes through once the run read
+  // it to its end, cancelled it, or holds only data taken from it.
+  `const reader = (await fetch(${JSON.stringify(text)})).body.getReader(); await wait({}); return (await reader.read()).value.length`,
+  `const reader = (await fetch(${JSON.stringify(text)})).body.getReader(); const first = await reader.read(); await wait({}); return [first.value.length, (await reader.read()).value.length]`,
+  `const reader = (await fetch(${JSON.stringify(text)})).body.getReader(); while (!(await reader.read()).done) {} await wait({}); return typeof reader.read`,
+  `const it = (await fetch(${JSON.stringify(text)})).body[Symbol.asyncIterator](); await wait({}); return (await it.next()).value.length`,
+  `const r = await fetch(${JSON.stringify(text)}); let n = 0; for await (const chunk of r.body) n += chunk.length; await wait({}); return [n, r.bodyUsed]`,
+  `const r = await fetch(${JSON.stringify(text)}); await r.body.cancel(); await wait({}); return r.bodyUsed`,
+  `const r = await fetch(${JSON.stringify(text)}); const copy = r.clone(); await r.text(); await wait({}); return await copy.text()`,
+  `const r = await fetch(${JSON.stringify(json)}); try { await r.json() } catch {} await wait({}); return r.bodyUsed`,
+  `const r = await fetch({ status: 204 }); await wait({}); return [r.status, r.body]`,
   // Suspended while a response has arrived but the run has not taken it yet: a busy loop holds the run. Busy loops here
   // and in frames/ spin for 250 ms of wall-clock time, so the suspend (50 ms after `fetch` here, 20 ms in the Rust
   // replay) lands inside them on any machine, and the resumed run leaves them at once instead of spinning on.
@@ -957,19 +976,43 @@ for (const family of ["arrays", "iterators", "collections", "callbacks", "core",
   suspensions.push(...own.suspensions)
 }
 
+// How long a run whose suspend was refused may take to end once its waits settled.
+const REFUSED_MS = 5000
+
 const suspend = async (code: string) => {
   const log: Array<unknown> = []
   let resumed = false
   let started!: () => void
   const waiting = new Promise<void>((done) => (started = done))
   // Without `wait`, the suspend comes once the response has arrived.
-  const made = runtime(log, { resumed: () => resumed, started }, /\bwait\(/.test(code) ? undefined : started)
+  const waits: Array<() => void> = []
+  const made = runtime(
+    log,
+    { resumed: () => resumed, started, waiting: waits },
+    /\bwait\(/.test(code) ? undefined : started,
+  )
   const program = made.program(code)
   const fiber = Effect.runFork(program.run())
   await waiting
   const suspended = await Effect.runPromise(Effect.result(program.suspend()))
+  if (suspended._tag === "Failure") {
+    // A refused suspend leaves the run running: let its waits settle, and record how it ends.
+    for (const release of waits.splice(0)) release()
+    const timeout = Symbol("timeout")
+    const ended = await Promise.race([
+      Effect.runPromise(Fiber.join(fiber)),
+      new Promise<typeof timeout>((done) => setTimeout(() => done(timeout), REFUSED_MS)),
+    ])
+    if (ended === timeout) await Effect.runPromise(Fiber.interrupt(fiber))
+    const message = suspended.failure.message
+    return {
+      code,
+      suspend: { ok: false, message },
+      outcome: ended === timeout ? "timeout" : ended.ok === "suspended" ? "suspended" : outcomeOf(ended),
+      log,
+    }
+  }
   await Effect.runPromise(Fiber.join(fiber))
-  if (suspended._tag === "Failure") return { code, suspend: { ok: false, message: suspended.failure.message }, log }
   const outcome = suspended.success
   if (outcome.ok !== "suspended") return { code, suspend: { ok: false, outcome }, log }
   resumed = true

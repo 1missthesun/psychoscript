@@ -143,6 +143,11 @@ export type HostBridge = {
   readonly decode: (owner: string, data: unknown) => object
   /** Makes `target`, a restored program function, call the host function `origin` leads to. */
   readonly rewrap: (target: Native, origin: HostOrigin) => void
+  /**
+   * What a program function stands for when it is live host state that blocks a suspend (see `StreamingResponse`):
+   * the label of the call that returned it.
+   */
+  readonly blocksSuspend?: (value: Native) => string | undefined
 }
 
 /** What the encoder asks of the runtime whose state it saves. */
@@ -156,6 +161,8 @@ export type EncodeEnv = {
   readonly nodeId: (node: AstNode) => readonly [source: string, index: number] | undefined
   /** Values with no data form are reported here; strict encoding throws on the first instead. */
   readonly lost: Array<string>
+  /** The labels of the live host values the state reaches that block a suspend (`HostBridge.blocksSuspend`). */
+  readonly blocking?: Array<string> | undefined
   readonly strict: boolean
   readonly hosts?: HostBridge | undefined
   /** More classes to save (the VM's frames and closures), after the built-in ones. */
@@ -677,6 +684,8 @@ class Encoder {
         const fields = this.fields(object, hostFunction)
         return { t: "HostFunction", e: origin.owner, h: root, k: [...origin.path], l: origin.label, ...fields }
       }
+      const blocking = this.env.hosts?.blocksSuspend?.(object)
+      if (blocking !== undefined) this.env.blocking?.push(blocking)
       this.env.lost.push(`the function ${functionName(object)}`)
       return { t: "LostNative", ...this.fields(object, hostFunction) }
     }

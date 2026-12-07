@@ -196,10 +196,16 @@ export const buildId = (): string =>
 export const captureVm = (
   vm: Vm,
   options: CaptureOptions,
-): { readonly snapshot: Snapshot; readonly lost: ReadonlyArray<string> } => {
+): {
+  readonly snapshot: Snapshot
+  readonly lost: ReadonlyArray<string>
+  /** The labels of the live host values the state reaches (`HostBridge.blocksSuspend`), which a suspend must not save. */
+  readonly blocking: ReadonlyArray<string>
+} => {
   vm.compact()
   const ctx = vm.ctx
   const lost: Array<string> = []
+  const blocking: Array<string> = []
   const names = ctx.intrinsics
   const programs = [...ctx.sources.values()]
   const session = options.session
@@ -231,6 +237,7 @@ export const captureVm = (
       return [id.source, id.index]
     },
     lost,
+    blocking,
     strict: options.strict,
     hosts: ctx.hosts,
     specs: vmSpecs(),
@@ -289,7 +296,7 @@ export const captureVm = (
     roots: encoded.roots,
     records: encoded.records,
   }
-  return { snapshot, lost }
+  return { snapshot, lost, blocking }
 }
 
 /**

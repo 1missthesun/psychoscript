@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Breaking:** a suspend fails with a `SuspendError`, leaving the run running, while the state it would save still
+  reaches a `StreamingResponse`, its body, or a reader or iterator taken from it, and the body can still deliver data.
+  It used to save the response as lost, so the resumed run lost the body. Whether the program still holds the response
+  is what the snapshot reaches, not what the host's collector freed, so a response the program dropped never blocks;
+  nor does one whose body the program saw end: read with a body method, read to `done` with a reader or `for await`,
+  or cancelled. An idle `session.save()` still saves a held response as lost (using it after a restore throws): it is
+  a checkpoint of a session that goes on running with the live response, and failing it would keep an older snapshot.
+  Rust: the same, with the same message.
+
 - Runtimes share the built-ins runs hand on: a run of a new `Runtime` starts from the built-ins any earlier run in the
   process left as made, instead of making them again (about 0.12 ms of a 0.13 ms short run). It still gets its own
   runtime's limits, host globals and options, and sees nothing of the earlier run. The process keeps at most 8 idle

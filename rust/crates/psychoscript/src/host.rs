@@ -1765,6 +1765,68 @@ fn hosted(vm: &Vm, id: Id) -> Option<HostFunction> {
     }
 }
 
+/// The calls that gave the streaming responses the run still reaches with a body that can deliver data, in the order
+/// a walk from its roots meets them: a suspend saving such a state would resume without the body, so it is refused.
+pub(crate) fn live_responses(vm: &Vm) -> Vec<String> {
+    use crate::reach::Ref;
+    let mut objects = vec![false; vm.heap.len()];
+    let mut cells = vec![false; vm.cells.len()];
+    let mut work: Vec<Id> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut see = |r: Ref, work: &mut Vec<Id>| match r {
+        Ref::Obj(id) => {
+            if let Some(seen) = objects.get_mut(id as usize)
+                && !*seen
+            {
+                *seen = true;
+                work.push(id);
+            }
+        }
+        // A stack slot that only looks like a cell's index may name no cell.
+        Ref::Cell(c) => {
+            if let Some(seen) = cells.get_mut(c as usize)
+                && !*seen
+            {
+                *seen = true;
+                if let Value::Obj(id) = vm.cells[c as usize].get()
+                    && let Some(seen) = objects.get_mut(id as usize)
+                    && !*seen
+                {
+                    *seen = true;
+                    work.push(id);
+                }
+            }
+        }
+        Ref::Str(_) | Ref::Atom(_) => {}
+    };
+    crate::reach::roots(vm, &mut |r| see(r, &mut work));
+    while let Some(id) = work.pop() {
+        let o = &vm.heap[id as usize];
+        if let Kind::Native {
+            f,
+            data: Value::Num(index),
+            ..
+        } = &o.kind
+            && std::ptr::fn_addr_eq(*f, host_native as crate::vm::NativeFn)
+            && let Some(FnEntry {
+                f: Callee::Fn(hf), ..
+            }) = vm.host.functions.get(*index as usize)
+            && let Some(held) = &hf.held
+            && held.live()
+            && !labels.contains(&held.label)
+        {
+            labels.push(held.label.clone());
+        }
+        let mut found = Vec::new();
+        crate::reach::head(o, &mut |r| found.push(r));
+        crate::reach::bulk_of::<false>(o, 0, usize::MAX, &mut |r| found.push(r));
+        for r in found {
+            see(r, &mut work);
+        }
+    }
+    labels
+}
+
 /// How the reference describes a value that cannot be passed to the host.
 pub(crate) fn describe(vm: &Vm, v: &Value) -> &'static str {
     match v {
@@ -2401,7 +2463,8 @@ fn response_from_host(
     place: &Place,
     depth: usize,
 ) -> Result<Value, Value> {
-    let surface = crate::streaming::surface(response, &vm.host.epoch);
+    let surface = crate::streaming::surface(response, &vm.host.epoch, label);
+    let held = surface.held.clone();
     let proto = vm.realm.object_proto;
     let result = vm.alloc(Obj::new(Some(proto), Kind::Ordinary));
     let body = match surface.body {
@@ -2414,13 +2477,14 @@ fn response_from_host(
                 b.locked,
                 &format!("{label}.body.locked"),
                 place,
+                &held,
             );
             let [tee, pipe_through, pipe_to] = b.unsupported;
             let methods = [
                 (vm.atoms.intern_static("cancel"), b.cancel, "cancel"),
                 (
                     vm.atoms.intern_static("getReader"),
-                    get_reader(b.attach, label, place),
+                    get_reader(b.attach, label, place).holding(&held),
                     "getReader",
                 ),
                 (vm.atoms.intern_static(tee.0), tee.1, tee.0),
@@ -2479,6 +2543,7 @@ fn response_from_host(
         surface.body_used,
         &format!("{label}.bodyUsed"),
         place,
+        &held,
     );
     for (key, f) in surface.methods {
         let f = response_fn(vm, f, &format!("{label}.{key}"), place);
@@ -2565,9 +2630,10 @@ fn live_accessor(
     g: crate::streaming::Getter,
     label: &str,
     place: &Place,
+    held: &Option<Arc<crate::streaming::Held>>,
 ) {
     let name = format!("get {key}");
-    let f = HostFunction::live_getter(&name, g);
+    let f = HostFunction::live_getter(&name, g).holding(held);
     let f = wrap(vm, Callee::Fn(f), label, &place.child(None), None);
     let k = vm.atoms.intern_static(key);
     vm.define_accessor_half(id, k, false, f, false);

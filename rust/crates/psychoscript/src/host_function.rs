@@ -867,6 +867,8 @@ pub struct HostFunction {
     /// Whether its name is its own, even when empty; otherwise an unnamed function is named by where it is.
     pub(crate) own_name: bool,
     pub(crate) properties: Properties,
+    /// The streaming response it was made for, whose live body blocks a suspend while the run still reaches it.
+    pub(crate) held: Option<Arc<crate::streaming::Held>>,
 }
 
 /// A host function's own properties in the program (see [`HostFunction::properties`]).
@@ -954,7 +956,14 @@ impl HostFunction {
             snapshot: None,
             own_name: false,
             properties: Arc::new([]),
+            held: None,
         }
+    }
+
+    /// Ties it to the streaming response it was made for (see [`crate::streaming::Held`]).
+    pub(crate) fn holding(mut self, held: &Option<Arc<crate::streaming::Held>>) -> Self {
+        self.held = held.clone();
+        self
     }
 
     /// A function a resumed run lost: calling it throws `message`.

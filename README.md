@@ -187,7 +187,10 @@ template's host tag receives both the cooked strings and their original `raw` st
   `ns.a.b(...)`, or `Host.missing(message, suggestions)`.
 - **`Host.fail(kind, message, suggestions)`**: throw it to give the program an error with your own `kind`.
 - **`StreamingResponse`**: return `new StreamingResponse(response)` to give the program a `Response`-like object whose
-  body streams (`text()`, `json()`, `bytes()`, `clone()`, `body` readers, `for await`).
+  body streams (`text()`, `json()`, `bytes()`, `clone()`, `body` readers, `for await`). A suspend fails with a
+  `SuspendError`, leaving the run running, while the state it would save still reaches the response, its body, or a
+  reader or iterator taken from it, and the body can still deliver data. A response the program dropped, or whose
+  body it read to the end or cancelled, never blocks. An idle `session.save()` still saves a held response as lost: using it after a restore throws.
 - **`translate`** (runtime option): what happens to a program function or promise inside an argument. By default both
   fail the call; `{ functions: "drop", promises: "await" }` drops functions (as `JSON.stringify` does) and awaits
   promises. `functions: "mark"` puts `Host.functionMarker` where each function was, in arguments and in the run's

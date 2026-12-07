@@ -33,6 +33,7 @@ import {
   HeadersObj,
   HostNamespace,
   MapObj,
+  Native,
   Obj,
   OMITTED,
   PromiseObj,
@@ -81,6 +82,8 @@ const unsupported = (name: string) => (): never => {
   throw new TypeError(`${name} is not supported in this runtime; read the body with bytes(), text() or arrayBuffer().`)
 }
 
+type HeldResponse = { readonly label: string; readonly live: () => boolean }
+
 const setterOnly = (slot: Slot): boolean => !("value" in slot) && slot.get === undefined
 
 export const hostGlobals = <R>(
@@ -112,6 +115,10 @@ export const hostGlobals = <R>(
   // around their calls (permission checks, say) runs when the program calls them, and the host could call one
   // without it.
   const hosted = new WeakMap<object, Function>()
+  // The streaming response behind each program function made for one and each host function its own functions return,
+  // so a suspend whose state reaches any of them knows the program still holds the response.
+  const heldBy = new WeakMap<Obj, HeldResponse>()
+  const responseOf = new WeakMap<Function, HeldResponse>()
 
   // With `waiting`, a promise that hasn't fulfilled goes there instead, and the copy is to be made again once it settles.
   // `back` collects the host functions that cross back; without it they are treated like any function.
@@ -278,6 +285,8 @@ export const hostGlobals = <R>(
       const within = place.within
       const made = wrap(plain(value), label, { label, path: place.global, owner: within?.owner }, value)
       if (place.installed !== true) hosted.set(made, value)
+      const held = responseOf.get(value)
+      if (held !== undefined) heldBy.set(made, held)
       if (within !== undefined && within.path !== undefined) {
         origins.set(made, { owner: within.owner, root: within.root, path: within.path, label })
       }
@@ -295,6 +304,28 @@ export const hostGlobals = <R>(
       if (value instanceof StreamingResponse) {
         const response = value.response
         const body = response.body
+        // Set once the program saw the body end: a body method settled after it could read the body (which some Bun
+        // versions leave locked), a read or an iterator's step came back done, or a cancel or an iterator's return went
+        // through. Until then the body can still deliver data; one that errored counts as live too.
+        let ended = false
+        const end = <A>(result: A): A => {
+          ended = true
+          return result
+        }
+        const held = body === null ? undefined : { label, live: () => !ended }
+        // Ties the functions on what is made for this response to it, so a saved state reaching any of them holds it.
+        const hold = <V extends Obj>(made: V): V => {
+          if (held === undefined) return made
+          for (const slot of made.props.values()) {
+            for (const fn of "value" in slot ? [slot.value] : [slot.get, slot.set])
+              if (fn instanceof Native) heldBy.set(fn, held)
+          }
+          return made
+        }
+        const tie = <F extends Function>(fn: F): F => {
+          if (held !== undefined) responseOf.set(fn, held)
+          return fn
+        }
         const stream = new Obj(builtins.Object)
         if (body) {
           defineAccessorHalf(
@@ -307,7 +338,7 @@ export const hostGlobals = <R>(
           define(
             stream,
             "cancel",
-            next(async (reason?: unknown) => body.cancel(reason), `${label}.body.cancel`),
+            next(async (reason?: unknown) => end(await body.cancel(reason)), `${label}.body.cancel`),
           )
           // Made here rather than by a host function so the reader can hold `closed`, one promise for every read.
           define(
@@ -324,8 +355,11 @@ export const hostGlobals = <R>(
                 const reader = body.getReader()
                 const made = next(
                   {
-                    read: async () => reader.read(),
-                    cancel: async (reason?: unknown) => reader.cancel(reason),
+                    read: async () => {
+                      const step = await reader.read()
+                      return step.done ? end(step) : step
+                    },
+                    cancel: async (reason?: unknown) => end(await reader.cancel(reason)),
                     releaseLock: () => reader.releaseLock(),
                   },
                   `${label}.body.getReader()`,
@@ -349,7 +383,7 @@ export const hostGlobals = <R>(
                   },
                 })
                 defineAccessorHalf(made, "closed", "get", getter, false)
-                return made
+                return hold(made)
               },
             }),
           )
@@ -366,8 +400,11 @@ export const hostGlobals = <R>(
             next(() => {
               const iterator = body.values()
               return {
-                next: async () => iterator.next(),
-                return: async () => iterator.return!(),
+                next: tie(async () => {
+                  const step = await iterator.next()
+                  return step.done === true ? end(step) : step
+                }),
+                return: tie(async () => end(await iterator.return!())),
               }
             }, `${label}.body[Symbol.asyncIterator]`),
           )
@@ -388,7 +425,15 @@ export const hostGlobals = <R>(
           define(
             result,
             key,
-            next(async () => response[key](), `${label}.${key}`),
+            next(async () => {
+              // A locked body rejects without being read, so the reader holding it keeps the response live.
+              const unlocked = response.body?.locked !== true
+              try {
+                return await response[key]()
+              } finally {
+                if (unlocked && response.bodyUsed) ended = true
+              }
+            }, `${label}.${key}`),
           )
         for (const key of ["blob", "formData"] as const)
           define(
@@ -401,7 +446,8 @@ export const hostGlobals = <R>(
           "clone",
           next(() => new StreamingResponse(response.clone() as typeof response, value.redirected), `${label}.clone`),
         )
-        return result
+        hold(stream)
+        return hold(result)
       }
       if (value instanceof RegExp) return new RegExpObj(builtins.RegExp, value.source, value.flags)
       if (typeof Buffer !== "undefined" && Buffer.isBuffer(value))
@@ -616,6 +662,10 @@ export const hostGlobals = <R>(
       return at instanceof Fn || at instanceof DurableFn ? at : undefined
     },
     origin: (value) => origins.get(value),
+    blocksSuspend: (value) => {
+      const held = heldBy.get(value)
+      return held !== undefined && held.live() ? held.label : undefined
+    },
     encode: (owner, root) => hostStep(owner, "save", () => hooks(owner).encode(root)),
     decode: (owner, data) => {
       const root = hostStep(owner, "restore", () => hooks(owner).decode(data))

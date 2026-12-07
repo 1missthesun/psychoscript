@@ -163,6 +163,24 @@ pub(crate) struct Stream {
     /// The readers released while the stream was still readable, whose `closed` rejects.
     released_open: Vec<u64>,
     wakers: Vec<Waker>,
+    /// Whether the program saw the body end, as the reference tracks it: a read or an iterator's step came back done,
+    /// a body method settled after it could read the body, or a cancel or an iterator's return went through. Until
+    /// then the body can still deliver data (one that errored counts too), and a suspend reaching it is refused.
+    ended: bool,
+}
+
+/// The streaming response a program function was made for: its body blocks a suspend while it is live and the run
+/// still reaches the function.
+pub(crate) struct Held {
+    /// The call that gave the response: `fetch`, `fetch.clone`.
+    pub(crate) label: String,
+    stream: Arc<Mutex<Stream>>,
+}
+
+impl Held {
+    pub(crate) fn live(&self) -> bool {
+        !lock(&self.stream).ended
+    }
 }
 
 fn type_error(message: &str) -> HostValue {
@@ -206,6 +224,7 @@ impl Stream {
             iters: FxHashMap::default(),
             released_open: Vec::new(),
             wakers: Vec::new(),
+            ended: false,
         }
     }
 
@@ -279,6 +298,10 @@ impl Stream {
         let progress = match op {
             Op::Consume(kind) => {
                 if self.disturbed {
+                    // The reference marks the body read when a body method could read it: it wasn't locked.
+                    if self.reader.is_none() {
+                        self.ended = true;
+                    }
                     Progress::Done(Err(type_error("Body already used")))
                 } else if self.reader.is_some() {
                     Progress::Done(Err(locked()))
@@ -325,7 +348,10 @@ impl Stream {
                         iter: Some(iter),
                     }
                 }
-                _ => Progress::Done(Ok(step(HostValue::Undefined, true))),
+                _ => {
+                    self.ended = true;
+                    Progress::Done(Ok(step(HostValue::Undefined, true)))
+                }
             },
             Op::Return(iter) => match self.iters.get_mut(&iter) {
                 Some(it) if !it.finished => {
@@ -335,7 +361,10 @@ impl Stream {
                     self.release(reader);
                     Progress::Done(cancelled.map(|_| step(HostValue::Undefined, true)))
                 }
-                _ => Progress::Done(Ok(step(HostValue::Undefined, true))),
+                _ => {
+                    self.ended = true;
+                    Progress::Done(Ok(step(HostValue::Undefined, true)))
+                }
             },
         };
         self.started.insert(ticket, progress);
@@ -345,10 +374,14 @@ impl Stream {
     fn cancel(&mut self, reason: HostValue) -> HostResult {
         self.disturbed = true;
         match &self.flow {
-            Flow::Closed => Ok(HostValue::Undefined),
+            Flow::Closed => {
+                self.ended = true;
+                Ok(HostValue::Undefined)
+            }
             Flow::Errored(e) => Err(e.clone()),
             Flow::Readable => {
                 self.flow = Flow::Closed;
+                self.ended = true;
                 self.body.cancel(reason);
                 self.wake();
                 Ok(HostValue::Undefined)
@@ -424,12 +457,21 @@ impl Stream {
                         buf.extend_from_slice(&b);
                         continue;
                     }
-                    None => consumed(*kind, std::mem::take(buf)),
-                    Some(Err(e)) => Err(e),
+                    None => {
+                        self.ended = true;
+                        consumed(*kind, std::mem::take(buf))
+                    }
+                    Some(Err(e)) => {
+                        self.ended = true;
+                        Err(e)
+                    }
                 },
                 Progress::Read { iter, .. } => {
                     let iter = *iter;
                     let ended = !matches!(chunk, Some(Ok(_)));
+                    if chunk.is_none() {
+                        self.ended = true;
+                    }
                     let result = match chunk {
                         Some(Ok(b)) => Ok(step(HostValue::Bytes(b), false)),
                         None => Ok(step(HostValue::Undefined, true)),
@@ -611,6 +653,8 @@ pub(crate) struct Surface {
     pub methods: Vec<(&'static str, HostFunction)>,
     pub body_used: Getter,
     pub body: Option<BodySurface>,
+    /// The response the getters and `getReader` are tied to; none without a body.
+    pub held: Option<Arc<Held>>,
 }
 
 /// A reader `getReader` attached: its methods, and the host function its `closed` reads once.
@@ -654,7 +698,13 @@ fn first(args: Vec<HostValue>) -> HostValue {
     args.into_iter().next().unwrap_or_default()
 }
 
-pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch) -> Surface {
+pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch, label: &str) -> Surface {
+    let held = response.body.as_ref().map(|stream| {
+        Arc::new(Held {
+            label: label.to_owned(),
+            stream: stream.clone(),
+        })
+    });
     let kinds = [
         ("text", Consume::Text),
         ("json", Consume::Json),
@@ -683,7 +733,7 @@ pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch) -> Surface {
                     }
                 }
             });
-            (key, f)
+            (key, f.holding(&held))
         })
         .collect();
     for (key, name) in [
@@ -691,7 +741,7 @@ pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch) -> Surface {
         ("formData", "Response.formData()"),
     ] {
         let f = HostFunction::internal_async("", 0, move |_| async move { Err(unsupported(name)) });
-        methods.push((key, f));
+        methods.push((key, f.holding(&held)));
     }
     let clone = {
         let (template, epoch) = (response.clone(), epoch.clone());
@@ -703,6 +753,7 @@ pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch) -> Surface {
             }
             Ok(HostValue::Response(copy))
         })
+        .holding(&held)
     };
     methods.push(("clone", clone));
     let Some(stream) = response.body.clone() else {
@@ -710,6 +761,7 @@ pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch) -> Surface {
             methods,
             body_used: Arc::new(|| Value::Bool(false)),
             body: None,
+            held,
         };
     };
     let body_used = {
@@ -725,9 +777,10 @@ pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch) -> Surface {
         HostFunction::internal_async("", 1, move |args| {
             op_call(&stream, &epoch, Op::CancelStream(first(args)))
         })
+        .holding(&held)
     };
     let attach = {
-        let (stream, epoch) = (stream.clone(), epoch.clone());
+        let (stream, epoch, held) = (stream.clone(), epoch.clone(), held.clone());
         Arc::new(move || {
             let reader = observed(&stream, &epoch).attach().ok()?;
             let closed = {
@@ -740,18 +793,22 @@ pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch) -> Surface {
                         attached,
                     }
                 })
+                .holding(&held)
             };
-            Some((reader_object(&stream, &epoch, reader), closed))
+            Some((reader_object(&stream, &epoch, reader, &held), closed))
         }) as Arc<dyn Fn() -> Option<Attached> + Send + Sync>
     };
-    let tee = HostFunction::internal("", 0, |_| Err(unsupported("ReadableStream.tee()")));
+    let tee =
+        HostFunction::internal("", 0, |_| Err(unsupported("ReadableStream.tee()"))).holding(&held);
     let pipe_through =
-        HostFunction::internal("", 0, |_| Err(unsupported("ReadableStream.pipeThrough()")));
+        HostFunction::internal("", 0, |_| Err(unsupported("ReadableStream.pipeThrough()")))
+            .holding(&held);
     let pipe_to = HostFunction::internal_async("", 0, |_| async {
         Err(unsupported("ReadableStream.pipeTo()"))
-    });
+    })
+    .holding(&held);
     let iterate = {
-        let (stream, epoch) = (stream.clone(), epoch.clone());
+        let (stream, epoch, tied) = (stream.clone(), epoch.clone(), held.clone());
         HostFunction::internal("", 0, move |_| {
             let mut s = observed(&stream, &epoch);
             let reader = s.attach()?;
@@ -769,18 +826,21 @@ pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch) -> Surface {
                 HostFunction::internal_async("next", 0, move |_| {
                     op_call(&stream, &epoch, Op::Next(iter))
                 })
+                .holding(&tied)
             };
             let ret = {
                 let (stream, epoch) = (stream.clone(), epoch.clone());
                 HostFunction::internal_async("return", 0, move |_| {
                     op_call(&stream, &epoch, Op::Return(iter))
                 })
+                .holding(&tied)
             };
             Ok(HostValue::object([
                 ("next", HostValue::Function(next)),
                 ("return", HostValue::Function(ret)),
             ]))
         })
+        .holding(&held)
     };
     Surface {
         methods,
@@ -796,21 +856,29 @@ pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch) -> Surface {
             ],
             iterate,
         }),
+        held,
     }
 }
 
-fn reader_object(stream: &Arc<Mutex<Stream>>, epoch: &Epoch, reader: u64) -> HostValue {
+fn reader_object(
+    stream: &Arc<Mutex<Stream>>,
+    epoch: &Epoch,
+    reader: u64,
+    held: &Option<Arc<Held>>,
+) -> HostValue {
     let read = {
         let (stream, epoch) = (stream.clone(), epoch.clone());
         HostFunction::internal_async("read", 0, move |_| {
             op_call(&stream, &epoch, Op::Read(reader))
         })
+        .holding(held)
     };
     let cancel = {
         let (stream, epoch) = (stream.clone(), epoch.clone());
         HostFunction::internal_async("cancel", 1, move |args| {
             op_call(&stream, &epoch, Op::CancelReader(reader, first(args)))
         })
+        .holding(held)
     };
     let release = {
         let (stream, epoch) = (stream.clone(), epoch.clone());
@@ -818,6 +886,7 @@ fn reader_object(stream: &Arc<Mutex<Stream>>, epoch: &Epoch, reader: u64) -> Hos
             observed(&stream, &epoch).release(reader);
             Ok(HostValue::Undefined)
         })
+        .holding(held)
     };
     HostValue::object([
         ("read", HostValue::Function(read)),
