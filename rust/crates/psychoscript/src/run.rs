@@ -141,11 +141,12 @@ impl CompiledModule {
     /// build of `psychoscript`.
     ///
     /// **Trust model:** serialized `.psbc` blobs are host-trusted precompiled artifacts (e.g.
-    /// generated in `build.rs` or stored in a host-controlled cache). Untrusted user JavaScript
-    /// should be compiled from source via [`Runtime::compile_module`](crate::Runtime::compile_module).
-    /// Decoding verifies a 64-bit payload checksum and structurally validates all tables, slots,
-    /// spans, and jump targets, rejecting corrupted, truncated, or wrong-build bytes without
-    /// panicking.
+    /// generated in `build.rs` or stored in a host-controlled cache). Decoding verifies a 64-bit
+    /// payload checksum and structurally validates all tables, slots, spans, and jump targets so
+    /// corrupted, truncated, or wrong-build bytes are rejected without panicking or
+    /// over-allocating. However, *executing* forged `.psbc` bytes can panic the VM or bypass
+    /// [`Limits::timeout_ms`](crate::Limits::timeout_ms), so untrusted input must always be
+    /// compiled from source via [`Runtime::compile_module`](crate::Runtime::compile_module).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::DecodeError> {
         crate::module_bytes::decode(bytes)
     }
