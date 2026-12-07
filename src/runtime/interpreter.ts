@@ -44,9 +44,11 @@ export class Interpreter<R> {
   sources!: Map<string, Source>
   /** The global bindings: the intrinsics, the host's globals, and the program's bindings. */
   globalScope!: Map<string, Binding>
-  private modules!: Map<string, Value>
+  /** @internal */
+  modules!: Map<string, Value>
   private moduleGlobals!: Readonly<Record<string, string>>
-  private namespaces!: Map<string, Obj>
+  /** @internal */
+  namespaces!: Map<string, Obj>
   /** Whether arrays may still be iterated directly; see `Protector`. Saved with the run. */
   readonly protector = new Protector()
   /** What `console.count`, `group` and `time` remember between calls. Saved with the run. */
@@ -55,6 +57,8 @@ export class Interpreter<R> {
   private readonly made: ReadonlyArray<Obj>
   /** The intrinsic globals, by name, as made. */
   private readonly intrinsicGlobals: ReadonlyArray<readonly [string, Value]>
+  /** Their bindings, made once: every run's global scope starts as a copy. */
+  private readonly intrinsicScope: ReadonlyMap<string, Binding>
 
   constructor(options: {
     readonly builtins: Builtins
@@ -75,6 +79,11 @@ export class Interpreter<R> {
     this.prelude = prelude
     this.made = made
     this.intrinsicGlobals = intrinsics
+    this.intrinsicScope = new Map<string, Binding>([
+      // Program code has no receiver: top-level `this` is undefined, as in a module.
+      ["this", { value: undefined }],
+      ...intrinsics.map(([name, value]) => [name, { value }] as const),
+    ])
     this.builtins.Array.guard = { key: IteratorSymbol, protector: this.protector }
     this.builtins.Iterator.guard = { key: "next", protector: this.protector }
     this.reset()
@@ -106,8 +115,7 @@ export class Interpreter<R> {
     this.moduleGlobals = {}
     this.namespaces = new Map()
     this.consoleState = { counts: new Map(), timers: new Map(), indent: "" }
-    // Program code has no receiver: top-level `this` is undefined, as in a module.
-    this.globalScope = new Map<string, Binding>([["this", { value: undefined }]])
+    this.globalScope = new Map(this.intrinsicScope)
     this.intrinsics = this.names([])
     // The VM never runs host work itself, so it does not need the services that work runs with.
     this.vm = new Vm(this as Interpreter<unknown>)
@@ -124,7 +132,7 @@ export class Interpreter<R> {
     this.moduleGlobals = options.modules ?? {}
     const hosts = options.globals?.(this) ?? []
     if (hosts.length > 0) this.intrinsics = this.names(hosts)
-    for (const [name, value] of [...this.intrinsicGlobals, ...(options.bindings?.(this) ?? []), ...hosts]) {
+    for (const [name, value] of [...(options.bindings?.(this) ?? []), ...hosts]) {
       this.globalScope.set(name, { value })
     }
   }

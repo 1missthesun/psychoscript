@@ -1,6 +1,7 @@
 import type { Json } from "../data.js"
 import { type Engine, engines, preferEngine } from "../engine.js"
 import type { Run, Setup } from "./execute.js"
+import type { Interpreter } from "./interpreter.js"
 import { MAX_VALUE_DEPTH_LIMIT } from "./limits.js"
 
 /** Budgets enforced on each run. Time counts active time only, across every resume of a run. */
@@ -29,9 +30,11 @@ export type Translate = {
   /**
    * A program function inside an argument: `"error"` (the default) fails the call; `"drop"` leaves it out, as
    * `JSON.stringify` does: an object's key is left out, an array's item is `null`, and an argument is `undefined`;
-   * `"mark"` puts `Host.functionMarker` in its place, and in the run's result where a function would be left out.
+   * `"mark"` puts `Host.functionMarker` in its place, and in the run's result where a function would be left out;
+   * `"source"` puts the text `fn.toString()` gives in its place (a host namespace's function is left out, and the
+   * run's result leaves functions out).
    */
-  readonly functions?: "error" | "drop" | "mark" | undefined
+  readonly functions?: "error" | "drop" | "mark" | "source" | undefined
   /**
    * A program promise inside an argument: `"error"` (the default) fails the call; `"await"` makes the call wait for it
    * to settle and use its value. A rejection fails the call with its reason.
@@ -63,10 +66,10 @@ export type Options<G extends Globals = Globals> = {
    */
   readonly engine?: Engine | undefined
   /**
-   * Whether a run may start from the built-ins an earlier run of this runtime used, instead of making them again (most
-   * of a short run's cost). Only built-ins no program changed are handed on, and only by a run that returned with no
-   * host work left running; the next run sees nothing of the earlier one. `false` makes them for every run. Default
-   * `true`.
+   * Whether a run may start from the built-ins an earlier run used, of this runtime or any other in the process that
+   * reuses them, instead of making them again (most of a short run's cost). Only built-ins no program changed are handed
+   * on, and only by a run that returned with no host work left running; the next run sees nothing of the earlier one.
+   * `false` makes them for every run. Default `true`.
    */
   readonly reuse?: boolean | undefined
 }
@@ -85,6 +88,10 @@ export type SuspendOptions = {
   readonly maxBytes?: number
 }
 
+// Built-ins depend on no runtime's options (a run binds its own when it starts), so every runtime that reuses them shares
+// one list of idle ones.
+const idle: Array<Interpreter<unknown>> = []
+
 /** A runtime's setup from its options. Throws a `RangeError` for invalid limits or an unknown engine. */
 export const makeSetup = <R>(options: Options<Globals>): Setup<R> => {
   const setup: Setup<R> = {
@@ -99,7 +106,7 @@ export const makeSetup = <R>(options: Options<Globals>): Setup<R> => {
       functions: options.translate?.functions ?? "error",
       promises: options.translate?.promises ?? "error",
     },
-    idle: options.reuse === false ? undefined : [],
+    idle: options.reuse === false ? undefined : idle,
   }
   if (options.engine !== undefined) {
     if (!engines.includes(options.engine)) throw new RangeError(`engine must be one of ${engines.join(", ")}.`)

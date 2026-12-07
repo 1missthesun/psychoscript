@@ -13,7 +13,7 @@ categories = ["compilers"]
 exclude = ["tests/"]
 
 [features]
-default = ["locale"]
+default = ["locale", "preserve-order"]
 # Locale-aware `Date/Number/BigInt.prototype.toLocale*String` and `String.prototype.localeCompare` via ICU4X
 # compiled CLDR data. Disable (`default-features = false`) for lean embedded builds.
 locale = [
@@ -25,6 +25,9 @@ locale = [
     "dep:fixed_decimal",
     "dep:writeable",
 ]
+# `serde_json/preserve_order`: `Json` objects keep their keys in insertion order. Embedders that want serde_json's
+# sorted maps build without it (`default-features = false`); Cargo would otherwise turn it on in every crate of theirs.
+preserve-order = ["serde_json/preserve_order"]
 # The test262 harness globals, for the parity runner in test262/ only.
 test262 = []
 # Per-run heap counts and collection pauses through `Run::heap_stats`, for the memory benchmarks in bench/ only.
@@ -62,7 +65,7 @@ oxc_syntax = "0.159"
 regress = { version = "0.12.0", default-features = false, features = ["std", "utf16"] }
 rustc-hash = "2"
 # `float_roundtrip`: a saved state's numbers read back from `to_bytes` exactly, not to the nearest few ulps.
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
 tz-rs = "0.7"
 unicode-normalization = "0.1"
 url = "2.5"

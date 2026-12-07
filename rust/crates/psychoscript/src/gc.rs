@@ -25,12 +25,12 @@ pub struct HeapStats {
 impl Vm {
     /// Live slots now, freed ones left out: objects, cells, strings, atoms.
     pub fn heap_counts(&self) -> (u64, u64, u64, u64) {
-        let (objects, cells) = self.gc.free_counts();
+        let (objects, cells) = self.gc_free_counts();
         (
             (self.heap.len() - objects) as u64,
             (self.cells.len() - cells) as u64,
-            (self.atoms.bufs.len() - self.atoms.gc.free.len()) as u64,
-            (self.atoms.atom_str.len() - self.atoms.gc.atom_free.len()) as u64,
+            (self.atoms.bufs.len() - self.atoms.bufs_free_len()) as u64,
+            (self.atoms.atom_str.len() - self.atoms.atom_free_len()) as u64,
         )
     }
 

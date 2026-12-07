@@ -128,6 +128,22 @@ version plus a hash of the opcodes, prelude, codecs and built-ins); resuming it 
 bytes, rejects with a `SnapshotError`.
 `suspend({ maxBytes })` caps the snapshot size.
 
+### Experimental: persistent sessions
+
+`runtime.experimental.session(options?)` keeps one interpreter alive across sequential or cooperatively concurrent
+`eval(code, options?)` / `program(code, options?)` calls so top-level `let`, `const`, `var`, `function`, and `class`
+declarations persist (and can be redeclared across calls with any kind; redeclaring `let`, `const`, or `class` allocates a fresh binding cell so running cells and earlier closures keep theirs, while `var`/`function` pairs share the live cell; top-level declarations cannot shadow host globals). Active
+cells interleave at `await` with isolated per-cell `logs`, `bindings`, `runId`, cancellation, and timeouts.
+`session.save(options?)` snapshots the idle session in the same build-pinned format (pruning cell sources that no live
+function references), and `runtime.experimental.restore(state, options?)` loads it back (allowing host globals to be
+added or unused ones removed while still rejecting missing referenced/mutated host globals). `session.suspend(options?)`
+(or `program.suspend(options?)`) snapshots all active cells together into one snapshot; `runtime.experimental.resume(state, options?)`
+returns `{ session, program, programs }` and still requires identical host globals. Passing a pluggable `store: { put, get }` (sync or
+async) enables `session.unload(names?)` to move cold top-level bindings (grouping shared objects into islands) out of
+memory and fault them back in lazily on access. `session.bindings()` returns a shallow summary (`lastCell`, `loaded`,
+`storeKey`) without running getters or reading `store`. Available on both `psychoscript`
+and `psychoscript/effect`; may change without compatibility guarantees.
+
 ## Host functions
 
 `globals` is called for each run (and again on resume) with the `Run`: its `id`, and `metadata`, JSON the host keeps
@@ -175,7 +191,9 @@ template's host tag receives both the cooked strings and their original `raw` st
 - **`translate`** (runtime option): what happens to a program function or promise inside an argument. By default both
   fail the call; `{ functions: "drop", promises: "await" }` drops functions (as `JSON.stringify` does) and awaits
   promises. `functions: "mark"` puts `Host.functionMarker` where each function was, in arguments and in the run's
-  result, so the host sees where they were; it can't call them, and can't pass a marker back.
+  result, so the host sees where they were; it can't call them, and can't pass a marker back. `functions: "source"`
+  puts the function's text in its place, the string `fn.toString()` gives (`function name() { [native code] }` for a
+  built-in, bound or host function); the run's result still leaves functions out.
 
 ```ts
 import { Host, Runtime } from "psychoscript"
@@ -301,12 +319,13 @@ the layout of `Error.stack`. An unrecognized engine gets the wider warm-up.
 
 ### Reusing built-ins
 
-Making a run's built-ins (`Object.prototype`, `Array`, `JSON` and the rest) is most of a short run's cost. A runtime
-hands them from one run to the next when the earlier run left every one of them as made, and only then: a run that
-changed a built-in, failed, timed out, was aborted or suspended, was resumed, or returned with host work still running
-keeps its own, and the next run gets new ones. Everything else (globals, bindings, host globals, logs, console state,
-imported modules, promises, host calls) is made again for every run, so a run sees nothing of an earlier one. A runtime
-keeps at most 8 idle sets, about 0.5 MB each. `Runtime.make({ reuse: false })` makes new built-ins for every run.
+Making a run's built-ins (`Object.prototype`, `Array`, `JSON` and the rest) is most of a short run's cost. A run hands
+them to the next run, of its runtime or any other in the process, when it left every one of them as made, and only then:
+a run that changed a built-in, failed, timed out, was aborted or suspended, was resumed, or returned with host work
+still running keeps its own, and the next run gets new ones. Everything else (globals, bindings, host globals, logs, console state,
+imported modules, promises, host calls) is made again for every run, so a run sees nothing of an earlier one, and each
+run gets its own runtime's limits, host globals and options. The process keeps at most 8 idle sets, about 0.5 MB each.
+`Runtime.make({ reuse: false })` makes new built-ins for every run.
 
 Runs of the same source text, and runs restored from it, share its parse and bytecode, as runs of one
 `runtime.compile` result do. One cache holds them for the whole process: the last 64 texts of up to 100,000 characters
@@ -358,9 +377,9 @@ Promise microtask scheduler, there is no built-in runtime environment.
   must be passed in as a host global.
 - **No module loader or `export`.** `import` and `require` only bind host globals (and configured module aliases) before
   execution starts. Programs can't load files or packages from disk, and `export` is a syntax error.
-- **No passing program functions to the host (yet).** Host call arguments are copied across the boundary, so guest
-  callbacks can't be passed to host functions today (and host objects aren't classes). Passing program functions to the
-  host will be supported in the future.
+- **No calling program functions from the host.** Host call arguments are copied across the boundary, so a host
+  function can't call a program's callback (and host objects aren't classes). With `translate: { functions: "source" }`
+  the host gets a program function's text instead, which it can keep and run later.
 
 ### Language and standard library
 

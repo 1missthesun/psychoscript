@@ -27,6 +27,7 @@ import {
   keys,
   Arr,
   Bytes,
+  Callable,
   DateObj,
   ErrorObj,
   HeadersObj,
@@ -130,7 +131,9 @@ export const hostGlobals = <R>(
       return host
     }
     if (translate.functions !== "error" && typeofValue(value) === "function") {
-      return translate.functions === "drop" ? OMITTED : functionMarker
+      if (translate.functions === "mark") return functionMarker
+      // A namespace path has no text of its own, so `"source"` leaves it out as `"drop"` does.
+      return translate.functions === "source" && value instanceof Callable ? value.source() : OMITTED
     }
     if (seen.has(value as object)) throw typeError(`${label} contains a circular value.`)
     if (waiting !== undefined && value instanceof PromiseObj) {

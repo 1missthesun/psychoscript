@@ -362,6 +362,7 @@ fn runtime(entry: &Json, state: &State) -> Runtime {
         functions: match entry["translate"]["functions"].as_str() {
             Some("drop") => TranslateFunctions::Drop,
             Some("mark") => TranslateFunctions::Mark,
+            Some("source") => TranslateFunctions::Source,
             _ => TranslateFunctions::Error,
         },
         promises: match entry["translate"]["promises"].as_str() {

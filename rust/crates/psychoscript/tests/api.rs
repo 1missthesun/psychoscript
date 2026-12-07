@@ -3110,6 +3110,318 @@ fn for_loop_superinstruction_and_local_imm_to_semantics() {
     assert_eq!(cmp_exotic_err.location, Some((4, 3)));
 }
 
+#[test]
+fn for_loop_add_assign_one_fusion_and_soundness() {
+    let rt = Runtime::make();
+    let outcome = rt.execute(
+        r#"
+        const out = [];
+
+        // Fused forms: let/var/existing local, < and <=, i += 1, i = i + 1, i = 1 + i,
+        // negative/fractional/-0/multi-declarator init, 0-iter, empty body.
+        const n5 = 5;
+        let sLt = 0;
+        for (let i = 0; i < n5; i += 1) sLt += i;
+        let sLe = 0;
+        for (let i = 0; i <= n5; i += 1) sLe += i;
+        let sVar = 0;
+        for (var vi = 0; vi < n5; vi += 1) sVar += vi;
+        let sAssign = 0;
+        for (let i = 0; i < n5; i = i + 1) sAssign += i;
+        let sComm = 0;
+        for (let i = 0; i <= n5; i = 1 + i) sComm += i;
+        let existing = "before";
+        let sExist = 0;
+        for (existing = 0; existing < n5; existing += 1) sExist += existing;
+        let sMulti = 0;
+        for (let i = 0, lim = 4; i < lim; i += 1) sMulti += i;
+        let sNeg = 0;
+        const n2 = 2;
+        for (let i = -3; i < n2; i += 1) sNeg += i;
+        const fracSeen = [];
+        const n3 = 3;
+        for (let i = 0.5; i < n3; i += 1) fracSeen.push(i);
+        const negZeroFirst = [];
+        for (let i = -0; i < n2; i += 1) negZeroFirst.push(Object.is(i, -0));
+        let negOneToPosZero = false;
+        for (let i = -1; i < n2; i += 1) {
+            if (i === 0) negOneToPosZero = Object.is(i, 0);
+        }
+        let zeroIter = 0;
+        for (let i = 5; i < n5; i += 1) zeroIter += 1;
+        out.push(
+            sLt,
+            sLe,
+            sVar,
+            vi,
+            sAssign,
+            sComm,
+            sExist,
+            existing,
+            sMulti,
+            sNeg,
+            fracSeen.join(","),
+            negZeroFirst.join(","),
+            negOneToPosZero,
+            zeroIter
+        );
+
+        // break, continue, labeled continue, try/finally, nested loops.
+        const n6 = 6;
+        let bcSum = 0;
+        let finCount = 0;
+        for (let i = 0; i < n6; i += 1) {
+            try {
+                if (i === 1) continue;
+                if (i === 4) break;
+                bcSum += i;
+            } finally {
+                finCount += 1;
+            }
+        }
+        let nested = 0;
+        const limY = 3;
+        const limX = 4;
+        outer: for (let y = 0; y <= limY; y += 1) {
+            for (let x = 0; x < limX; x = x + 1) {
+                if (x === 2) continue outer;
+                nested += y * 10 + x;
+            }
+        }
+        out.push(bcSum, finCount, nested);
+
+        // Non-numeric / dynamic limits (NaN, string, BigInt, valueOf, mutated limit).
+        const nanLim = NaN;
+        let nanCount = 0;
+        for (let i = 0; i < nanLim; i += 1) nanCount += 1;
+        const strLim = "3";
+        let strCount = 0;
+        for (let i = 0; i < strLim; i += 1) strCount += 1;
+        const bigLim = 3n;
+        let bigCmpCount = 0;
+        for (let i = 0; i < bigLim; i += 1) bigCmpCount += 1;
+        let limCalls = 0;
+        const objLim = { valueOf() { limCalls += 1; return 3; } };
+        const objSeen = [];
+        for (let i = 0; i < objLim; i += 1) objSeen.push(i);
+        let dynLim = 6;
+        let dynCount = 0;
+        for (let i = 0; i < dynLim; i += 1) {
+            dynCount += 1;
+            if (i === 2) dynLim = 4;
+        }
+        out.push(nanCount, strCount, bigCmpCount, limCalls + ":" + objSeen.join(","), dynCount);
+
+        // Soundness non-fusion cases: must follow JS `+ 1` semantics, NOT `++`.
+        // 1. String init: concatenates instead of incrementing numerically.
+        const strInitSeen = [];
+        const strBound = "0111";
+        for (let i = "0"; i.length < strBound.length; i += 1) strInitSeen.push(i);
+        const strLexSeen = [];
+        const strLexLim = "1";
+        for (let i = "0"; i < strLexLim; i += 1) {
+            strLexSeen.push(i);
+            if (strLexSeen.length === 3) break;
+        }
+        // 2. BigInt init: `0n += 1` and `0n + 1` must throw TypeError.
+        let bigInitAddAssignThrew = false;
+        try {
+            const bl = 3n;
+            for (let i = 0n; i < bl; i += 1) {}
+        } catch (e) {
+            bigInitAddAssignThrew = e instanceof TypeError;
+        }
+        let bigInitAssignThrew = false;
+        try {
+            const bl = 3n;
+            for (let i = 0n; i < bl; i = i + 1) {}
+        } catch (e) {
+            bigInitAssignThrew = e instanceof TypeError;
+        }
+        // 3. Body reassigns i to string -> `"x" + 1 === "x1"` (not NaN).
+        let afterStrMut = null;
+        for (let i = 0; i < n3; i += 1) {
+            if (i === 1) i = "x";
+            afterStrMut = i;
+        }
+        var varStrMut;
+        for (varStrMut = 0; varStrMut < n3; varStrMut += 1) {
+            if (varStrMut === 1) varStrMut = "x";
+        }
+        // 4. Body reassigns i to BigInt -> must throw TypeError.
+        let bodyBigThrew = false;
+        try {
+            for (let i = 0; i < n3; i += 1) {
+                if (i === 1) i = 1n;
+            }
+        } catch (e) {
+            bodyBigThrew = e instanceof TypeError;
+        }
+        // 5. Body reassigns i via object with ToPrimitive default vs number hint.
+        const hints = [];
+        for (let i = 0; i < n3; i += 1) {
+            if (i === 0) {
+                i = {
+                    [Symbol.toPrimitive](hint) {
+                        hints.push(hint);
+                        return 1;
+                    }
+                };
+            }
+        }
+        // 6. Write to i in subsequent declarator of f.init blocks fusion.
+        const initWriteSeen = [];
+        for (let i = 0, _ = (i = "a"); i.length < n3; i += 1) initWriteSeen.push(i);
+        var initVarWrite;
+        for (var initVarWrite = 0, _ = (initVarWrite = "a"); initVarWrite < "b"; initVarWrite += 1) {
+            if (initVarWrite.length === 3) break;
+        }
+        // 7. Write to i in f.test blocks fusion.
+        const testWriteSeen = [];
+        for (let i = 0; (i = "a"), i.length < n3; i += 1) {
+            testWriteSeen.push(i);
+            break;
+        }
+        // 8. Captured per-iteration let blocks fusion and isolates closures.
+        const fns = [];
+        for (let i = 0; i < n3; i += 1) fns.push(() => i);
+        // 9. Step != 1 blocks fusion.
+        const step2 = [];
+        for (let i = 0; i < n6; i += 2) step2.push(i);
+        // 10. Destructuring / logical-assign / for-of writes in f.body block fusion.
+        var destrArr;
+        for (destrArr = 0; destrArr < n3; destrArr += 1) {
+            if (destrArr === 1) [destrArr] = ["z"];
+        }
+        var destrObj;
+        for (destrObj = 0; destrObj < n3; destrObj += 1) {
+            if (destrObj === 1) ({ destrObj } = { destrObj: "z" });
+        }
+        var logOr;
+        for (logOr = 0; logOr < n3; logOr += 1) {
+            logOr ||= "z";
+        }
+        var forOfWrite;
+        for (forOfWrite = 0; forOfWrite < n3; forOfWrite += 1) {
+            if (forOfWrite === 1) for (forOfWrite of ["z"]) {}
+        }
+        // 11. `var` redeclaration inside f.body or f.init blocks fusion.
+        for (var redeclBody = 0; redeclBody < n3; redeclBody += 1) {
+            if (redeclBody === 1) {
+                var redeclBody = "z";
+            }
+        }
+        for (hoistBody = 0; hoistBody < n3; hoistBody += 1) {
+            if (hoistBody === 1) {
+                var hoistBody = "z";
+            }
+        }
+        for (var redeclInit = 0, redeclInit = "a"; redeclInit < "b"; redeclInit += 1) {
+            if (redeclInit.length === 3) break;
+        }
+        // 12. const index still throws TypeError.
+        let constThrew = false;
+        try {
+            for (const i = 0; i < n2; i += 1) {}
+        } catch (e) {
+            constThrew = e instanceof TypeError;
+        }
+        // 13. Outer i already incremented when comparison throws on Symbol limit.
+        var afterCmpErr = -1;
+        try {
+            let lim = 3;
+            for (afterCmpErr = 0; afterCmpErr < lim; afterCmpErr += 1) {
+                if (afterCmpErr === 1) lim = Symbol.iterator;
+            }
+        } catch (e) {}
+
+        out.push(
+            strInitSeen.join(","),
+            strLexSeen.join(","),
+            bigInitAddAssignThrew,
+            bigInitAssignThrew,
+            afterStrMut,
+            varStrMut,
+            bodyBigThrew,
+            hints.join(","),
+            initWriteSeen.join(","),
+            initVarWrite,
+            testWriteSeen.join(","),
+            fns.map((f) => f()).join(","),
+            step2.join(","),
+            destrArr,
+            destrObj,
+            logOr,
+            forOfWrite,
+            redeclBody,
+            hoistBody,
+            redeclInit,
+            constThrew,
+            afterCmpErr
+        );
+        return out;
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([
+            10,
+            15,
+            10,
+            5,
+            10,
+            15,
+            10,
+            5,
+            6,
+            -5,
+            "0.5,1.5,2.5",
+            "true,false",
+            true,
+            0,
+            5,
+            5,
+            124,
+            0,
+            3,
+            3,
+            "4:0,1,2",
+            4,
+            "0,01,011",
+            "0,01,011",
+            true,
+            true,
+            "x",
+            "x1",
+            true,
+            "default",
+            "a,a1",
+            "a11",
+            "a",
+            "0,1,2",
+            "0,2,4",
+            "z1",
+            "z1",
+            "z1",
+            "z1",
+            "z1",
+            "z1",
+            "a11",
+            true,
+            2
+        ])
+    );
+
+    // Comparison error inside a fused `i += 1` / `i = i + 1` loop must point at `i < lim`.
+    for upd in ["i += 1", "i = i + 1", "i = 1 + i"] {
+        let src = format!(
+            "let lim = 3;\nfor (\n  let i = 0;\n  i < lim;\n  {upd}\n) {{\n  if (i === 1) lim = Symbol.iterator;\n}}\n"
+        );
+        let err = rt.execute(&src).result.unwrap_err();
+        assert_eq!(err.location, Some((4, 3)), "update form: {upd}");
+    }
+}
+
 // The cycle check skips its walk for an object nothing holds, so whatever puts a value inside an array, an arguments
 // object, a plain object or an error has to say so: storing that container back into the value is still refused,
 // as the reference refuses it. Each value below reaches its container without having been inside one before.
@@ -3213,4 +3525,608 @@ fn a_cycle_is_refused_however_the_value_got_inside_its_container() {
         return accepted"#,
     );
     assert_eq!(outcome.result.unwrap(), json!([]));
+}
+
+/// An object's keys, in the order the data has them.
+fn keys(d: &Data) -> Vec<String> {
+    match d {
+        Data::Object(fields) => fields
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn results_and_host_values_keep_the_programs_key_order() {
+    // Every way a result crosses (the flat fast path, the fast walk, the walk a promise needs, an error), and a host
+    // call's arguments, keep insertion order with or without `preserve-order`.
+    let rt = Runtime::make();
+    let result = |code: &str| run(&rt, code).result.unwrap();
+    assert_eq!(keys(&result("return { b: 1, a: 2 }")), ["b", "a"]);
+    let nested = result("return { z: { y: 1, x: 2 }, m: [], c: 1, b: 2, a: 3 }");
+    assert_eq!(keys(&nested), ["z", "m", "c", "b", "a"]);
+    let Data::Object(fields) = &nested else {
+        unreachable!()
+    };
+    assert_eq!(keys(&fields[0].1), ["y", "x"]);
+    assert_eq!(
+        keys(&result("return { b: Promise.resolve(1), a: 2 }")),
+        ["b", "a"]
+    );
+    let err = result("const e = new Error('m'); e.name = 'Custom'; e.z = 1; e.a = 2; return e");
+    assert_eq!(keys(&err), ["name", "message", "z", "a"]);
+    assert_eq!(err.get("name"), Some(&Data::from("Custom")));
+    let dup = Data::Object(vec![("a".into(), Data::Null), ("a".into(), Data::Null)]);
+    assert_ne!(dup, json!({ "a": null, "b": 1 }));
+    let big_dup = Data::Object(
+        (0..16)
+            .map(|i| (format!("k{i}").into(), Data::Null))
+            .chain([("k0".into(), Data::Null)])
+            .collect(),
+    );
+    let mut big_map = serde_json::Map::new();
+    for i in 0..17 {
+        big_map.insert(format!("k{i}"), serde_json::Value::Null);
+    }
+    assert_ne!(big_dup, serde_json::Value::Object(big_map));
+    let (rt, seen) = echo();
+    let back = run(&rt, "return Object.keys(echo({ b: 1, a: 2 }))")
+        .result
+        .unwrap();
+    assert_eq!(back, json!(["b", "a"]));
+    let seen = seen.lock().unwrap()[0].clone();
+    let HostValue::Object(fields) = seen else {
+        panic!("{seen:?}")
+    };
+    assert_eq!(
+        fields
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+        ["b", "a"]
+    );
+}
+
+#[test]
+fn const_folding_preserves_tdz_reference_errors() {
+    let rt = Runtime::make();
+    let cases = [
+        (
+            "direct hoisted call",
+            "f(); const X = 96; function f() { return X; }",
+        ),
+        (
+            "registered arrow before decl",
+            "let f; function reg(g) { f = g; } reg(() => X); f(); const X = 96;",
+        ),
+        (
+            "iife calling hoisted fn",
+            "const a = (() => f())(); const X = 96; function f() { return X; }",
+        ),
+        (
+            "nested transitive hoisted call",
+            "function outer() { const a = callF(); const X = 96; function f() { return X; } function callF() { return f(); } } outer();",
+        ),
+        (
+            "multi-hop hoisted chain",
+            "g(); const X = 96; function g() { return h(); } function h() { return f(); } function f() { return X; }",
+        ),
+        (
+            "mutual recursion entered before decl",
+            "b(true); const X = 96; function a() { return b(false); } function b(go) { return go ? a() : X; }",
+        ),
+        (
+            "arrow inside early hoisted fn",
+            "f(); const X = 96; function f() { const g = () => X; return g(); }",
+        ),
+        ("typeof in tdz", "typeof X; const X = 1;"),
+        ("self-referential const", "const X = X + 1;"),
+        ("forward const reference", "const Y = X + 1; const X = 1;"),
+        ("multi-declarator forward ref", "const Y = X, X = 1;"),
+        (
+            "switch hoisted call before const",
+            "switch (0) { case 0: f(); case 1: const X = 1; function f() { return X; } }",
+        ),
+        (
+            "switch skipped const case",
+            "switch (1) { case 0: const X = 1; break; case 1: return (() => X)(); }",
+        ),
+        (
+            "parameter default calls hoisted fn",
+            "function outer(a = f()) { const X = 96; function f() { return X; } } outer();",
+        ),
+        (
+            "generator yields hoisted fn before const",
+            "function* g() { yield f; const X = 96; function f() { return X; } } const fn = g().next().value; fn();",
+        ),
+        (
+            "redeclared hoisted fn",
+            "function f() { return 0; } f(); const X = 96; function f() { return X; }",
+        ),
+        (
+            "finally block tdz",
+            "try {} finally { const Y = X + 1; const X = 1; }",
+        ),
+        (
+            "for loop closure created before const",
+            "for (let i = 0; i < 2; i++) { const g = () => K; g(); const K = 10; }",
+        ),
+        (
+            "class ctor closure before const",
+            "let saved; class C { constructor() { saved = () => X; } } new C(); saved(); const X = 96;",
+        ),
+        (
+            "shadowed inner const tdz",
+            "const X = 1; { const Y = X; const X = 2; }",
+        ),
+        (
+            "shadowed inner const tdz via hoisted fn",
+            "const X = 1; { f(); const X = 2; function f() { return X; } }",
+        ),
+        ("compound assign in tdz", "X += 1; const X = 96;"),
+        ("unary op in tdz", "return -X; const X = 96;"),
+    ];
+    for (label, code) in cases {
+        let err = run(&rt, code)
+            .result
+            .expect_err(&format!("{label}: expected ReferenceError"));
+        let msg = err.message.to_string_lossy();
+        assert!(
+            msg.contains("ReferenceError"),
+            "{label}: expected ReferenceError, got {}: {msg}",
+            err.kind
+        );
+    }
+
+    // Sloppy-mode Annex B block function escaping a throwing try block before `const X` initializes.
+    let err = run(
+        &rt,
+        "function boom() { throw new Error('boom'); } try { boom(); const X = 1; function f() { return X; } } catch (e) {} f();",
+    )
+    .result
+    .expect_err("sloppy try-escape must throw ReferenceError");
+    assert!(
+        err.message.to_string_lossy().contains("ReferenceError"),
+        "expected ReferenceError, got {}",
+        err.message.to_string_lossy()
+    );
+}
+
+#[test]
+fn const_folding_preserves_const_assignment_and_typeof() {
+    let rt = Runtime::make();
+    for code in [
+        "const X = 96; X = 1;",
+        "const X = 96; X += 1;",
+        "const X = 96; X++;",
+        "const X = 96; const f = () => { X = 1; }; f();",
+        "const X = 1; X &&= 2;",
+    ] {
+        let err = run(&rt, code)
+            .result
+            .expect_err(&format!("{code}: expected TypeError"));
+        assert!(
+            err.message.to_string_lossy().contains("TypeError"),
+            "{code}: got {}",
+            err.message.to_string_lossy()
+        );
+    }
+    // Logical assignment short-circuits before storing.
+    assert_eq!(
+        run(&rt, "const X = 0; X &&= 2; return X;").result.unwrap(),
+        json!(0)
+    );
+    // `typeof` initialized primitive constants.
+    assert_eq!(
+        run(
+            &rt,
+            "const N = 1, B = true, Z = null, U = undefined; return [typeof N, typeof B, typeof Z, typeof U];",
+        )
+        .result
+        .unwrap(),
+        json!(["number", "boolean", "object", "undefined"])
+    );
+    // Diagnostic keeps identifier name when calling a folded constant.
+    let err = run(&rt, "const X = 96; X();").result.unwrap_err();
+    assert!(
+        err.message
+            .to_string_lossy()
+            .contains("X is not a function"),
+        "got {}",
+        err.message.to_string_lossy()
+    );
+}
+
+#[test]
+fn const_folding_ieee754_and_bitwise_exact() {
+    let rt = Runtime::make();
+    let res = run(
+        &rt,
+        r#"
+        const Z = 0;
+        const NZ = -0;
+        const NZ2 = -(0);
+        const INF = 1 / 0;
+        const NINF = -1 / 0;
+        const NAN = 0 / 0;
+        const A = 96;
+        const B = A * 2;
+        const C = B - 2;
+        const M1 = 96, M2 = M1 * 2, M3 = M2 - 2;
+        const FX = 1.0000000000000002;
+        const FY = 1.0000000000000002;
+        const FZ = -1.0;
+        const MIN_I32 = -2147483648;
+        let dynZero = 0;
+        let fmaDynX = FX;
+        return [
+            Object.is(NZ, -0),
+            Object.is(NZ2, -0),
+            Object.is(-NZ, 0),
+            Object.is(+NZ, -0),
+            Object.is(-Z, -0),
+            Object.is(Z * -1, -0),
+            Object.is(-0 + -0, -0),
+            Object.is(-0 + 0, 0),
+            Object.is(-0 % 2, -0),
+            1 / NZ === -Infinity,
+            INF === Infinity,
+            NINF === -Infinity,
+            Number.isNaN(NAN),
+            NAN === NAN,
+            NAN !== NAN,
+            NAN < 1,
+            NAN <= 1,
+            NAN > 1,
+            NAN >= 1,
+            -0 === 0,
+            -0 < 0,
+            -0 <= 0,
+            !NAN,
+            !NZ,
+            !0,
+            !1,
+            !null,
+            !undefined,
+            !true,
+            !false,
+            0.1 + 0.2 === 0.30000000000000004,
+            FX * FY + FZ === fmaDynX * FY + FZ,
+            ~0 === -1,
+            ~(-1) === 0,
+            ~(0 / 0) === -1,
+            (0xff000000 >>> 0) === 4278190080,
+            (-1 >>> 0) === 4294967295,
+            (-8 >> 1) === -4,
+            (1 << 31) === -2147483648,
+            (0b1010 & 0b1100) === 0b1000,
+            (0b1010 | 0b1100) === 0b1110,
+            (0b1010 ^ 0b1100) === 0b0110,
+            (17 % 5) === 2,
+            (-17 % 5) === -2,
+            Number.isNaN(1 % 0),
+            A === 96 && B === 192 && C === 190,
+            M1 === 96 && M2 === 192 && M3 === 190,
+            dynZero + MIN_I32 === -2147483648,
+            dynZero < MIN_I32,
+        ];
+        "#,
+    )
+    .result
+    .unwrap();
+    let expected = vec![
+        true, true, true, true, true, true, true, true, true, true, true, true, true, false, true,
+        false, false, false, false, true, false, true, true, true, true, false, true, true, false,
+        true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+        true, true, true, true, false,
+    ];
+    assert_eq!(res, json!(expected));
+}
+
+#[test]
+fn const_folding_scopes_modules_and_depth_caps() {
+    let rt = Runtime::make();
+    // Module-style CJS pattern with impure statement between consts, hoisted factory, and object method.
+    let mod_src = r#"
+        "use strict";
+        const SIM_W = 96;
+        const SQRT = Math.sqrt;
+        const SIM_H = 60;
+        const CELLS = SIM_W * SIM_H;
+        const NAN = 0 / 0;
+        const NZ = -0;
+        const INF = 1 / 0;
+        function make() {
+            const cells = CELLS * 2;
+            const buf = new Float32Array(256);
+            buf[2 + SIM_W * 2] = 42;
+            return {
+                paint() {
+                    const a = buf;
+                    const base = 2;
+                    const v = a[base + SIM_W * 2];
+                    a[base + SIM_W * 2] = SIM_W;
+                    return [SIM_W * 2 + SIM_H + SQRT(0), cells, v, a[194], Number.isNaN(NAN), Object.is(NZ, -0), INF === Infinity];
+                },
+            };
+        }
+        return [make().paint(), make.toString().includes("SIM_W")];
+    "#;
+    let compiled = rt.compile_module(mod_src, "fold_mod.js").unwrap();
+    let bytes = compiled.to_bytes();
+    let decoded = psychoscript::CompiledModule::from_bytes(&bytes).unwrap();
+    let (mut sess, init) = rt.session("null;", &ProgramOptions::new());
+    init.result.unwrap();
+    let out = sess.eval_compiled(&decoded).result.unwrap();
+    assert_eq!(out, json!([[252, 11520, 42, 96, true, true, true], true]));
+
+    // Non-const `let` must not fold.
+    assert_eq!(
+        run(&rt, "let X = 1; const f = () => X; X = 2; return f();")
+            .result
+            .unwrap(),
+        json!(2)
+    );
+
+    // Shadowed inner `const` / `let` and shadowed `undefined`.
+    assert_eq!(
+        run(
+            &rt,
+            r#"
+            const X = 1;
+            let innerConst, innerLet;
+            { const X = 2; innerConst = (() => X)(); }
+            { let X = 3; innerLet = (() => X)(); }
+            function shadowUndef(undefined) { return undefined; }
+            const blockUndef = (() => { const undefined = 7; return undefined; })();
+            return [X, innerConst, innerLet, shadowUndef(42), blockUndef];
+            "#,
+        )
+        .result
+        .unwrap(),
+        json!([1, 2, 3, 42, 7])
+    );
+
+    // Per-iteration loop block closure captured after `const K`.
+    assert_eq!(
+        run(
+            &rt,
+            r#"
+            let saved;
+            const out = [];
+            for (let i = 0; i < 2; i++) {
+                if (i === 1) out.push(saved());
+                const K = 10;
+                function h() { return K; }
+                saved = h;
+            }
+            out.push(saved());
+            return out;
+            "#,
+        )
+        .result
+        .unwrap(),
+        json!([10, 10])
+    );
+
+    // 500-deep constant chain compiles cleanly without stack overflow.
+    let mut chain = String::from("const c0 = 1;\n");
+    for i in 1..=500 {
+        chain.push_str(&format!("const c{i} = c{} + 1;\n", i - 1));
+    }
+    chain.push_str("return c500;");
+    assert_eq!(run(&rt, &chain).result.unwrap(), json!(501));
+
+    // Nested expression deeper than MAX_CONST_FOLD_DEPTH (64) compiles and evaluates accurately.
+    let mut deep = String::from("return ");
+    for _ in 0..120 {
+        deep.push('(');
+    }
+    deep.push('1');
+    for _ in 0..120 {
+        deep.push_str(" + 1)");
+    }
+    deep.push(';');
+    assert_eq!(run(&rt, &deep).result.unwrap(), json!(121));
+}
+
+#[test]
+fn string_char_code_at_fast_path_and_method_ic_match_ecma262() {
+    let rt = Runtime::make();
+    let code = r#"
+        const checks = [];
+        const ok = (name, cond) => { if (!cond) checks.push(name); };
+        const throwsType = (name, fn) => {
+            try { fn(); checks.push(name + ": no throw"); }
+            catch (e) { if (!(e instanceof TypeError)) checks.push(name + ": " + e); }
+        };
+
+        // ASCII, empty string, multi-byte UTF-8, surrogate pairs, lone surrogates
+        ok("ascii", "ABC".charCodeAt(0) === 65 && "ABC".charCodeAt(1) === 66 && "ABC".charCodeAt(2) === 67);
+        ok("empty", Number.isNaN("".charCodeAt(0)) && Number.isNaN("".charCodeAt()));
+        ok("latin1", "é".charCodeAt(0) === 0xe9 && Number.isNaN("é".charCodeAt(1)));
+        ok("surrogate pair", "😀".charCodeAt(0) === 0xd83d && "😀".charCodeAt(1) === 0xde00 && Number.isNaN("😀".charCodeAt(2)));
+        const lone = "a\uD800\uDFFFb";
+        ok("lone surrogates",
+            lone.charCodeAt(0) === 97 &&
+            lone.charCodeAt(1) === 0xd800 &&
+            lone.charCodeAt(2) === 0xdfff &&
+            lone.charCodeAt(3) === 98 &&
+            Number.isNaN(lone.charCodeAt(4)));
+
+        // ToIntegerOrInfinity edge cases (repeated so method IC is warmed)
+        const s = "xyz";
+        for (let k = 0; k < 4; k++) {
+            ok("argc0", s.charCodeAt() === 120);
+            ok("undef", s.charCodeAt(undefined) === 120);
+            ok("+0/-0", s.charCodeAt(0) === 120 && s.charCodeAt(-0) === 120);
+            ok("NaN", s.charCodeAt(NaN) === 120);
+            ok("-0.5 -> 0", s.charCodeAt(-0.5) === 120);
+            ok("-0.9999 -> 0", s.charCodeAt(-0.9999999999999999) === 120);
+            ok("0.9 -> 0", s.charCodeAt(0.9) === 120);
+            ok("1.9 -> 1", s.charCodeAt(1.9) === 121);
+            ok("-1", Number.isNaN(s.charCodeAt(-1)));
+            ok("-1.5", Number.isNaN(s.charCodeAt(-1.5)));
+            ok("+Inf/-Inf", Number.isNaN(s.charCodeAt(Infinity)) && Number.isNaN(s.charCodeAt(-Infinity)));
+            ok("large", Number.isNaN(s.charCodeAt(2147483647)) && Number.isNaN(s.charCodeAt(2147483648)) && Number.isNaN(s.charCodeAt(2 ** 40)) && Number.isNaN(s.charCodeAt(2 ** 64)));
+            ok("oob", Number.isNaN(s.charCodeAt(3)) && Number.isNaN(s.charCodeAt(999)));
+        }
+
+        // Non-numeric indices and argc >= 2 fallback
+        let side = 0;
+        const box = { valueOf() { side++; return 2; } };
+        ok("str idx", s.charCodeAt("1") === 121);
+        ok("null/bool idx", s.charCodeAt(null) === 120 && s.charCodeAt(false) === 120 && s.charCodeAt(true) === 121);
+        ok("valueOf idx", s.charCodeAt(box) === 122 && side === 1);
+        ok("argc2 num", s.charCodeAt(1, 999) === 121);
+        ok("argc2 valueOf", s.charCodeAt(box, "ignored") === 122 && side === 2);
+        throwsType("symbol idx", () => s.charCodeAt(Symbol.iterator));
+        throwsType("bigint idx", () => s.charCodeAt(1n));
+
+        // Non-string receivers via .call
+        const cca = String.prototype.charCodeAt;
+        ok("call num", cca.call(123, 0) === 49 && cca.call(123, 2) === 51 && cca.call(123) === 49);
+        ok("call obj", cca.call({ toString() { return "pq"; } }, 1) === 113);
+        throwsType("call null", () => cca.call(null, 0));
+        throwsType("call undef", () => cca.call(undefined, 0));
+        throwsType("call null argc0", () => cca.call(null));
+
+        // Own primitive properties (`length` and index) never bypassed by String.prototype IC
+        throwsType("str.length()", () => "abc".length());
+        String.prototype.length = () => 42;
+        try {
+            throwsType("str.length() shadowed", () => "abc".length());
+        } finally {
+            delete String.prototype.length;
+        }
+        throwsType("str[0]()", () => "abc"[0]());
+
+        // Polymorphic GetMethod site (string <-> object)
+        const poly = (x) => x.charCodeAt(0);
+        const custom = { charCodeAt(i) { return 900 + i; } };
+        ok("poly", poly("A") === 65 && poly(custom) === 900 && poly("B") === 66 && poly(custom) === 900);
+
+        // Getter on String.prototype (receives primitive string `this` in strict mode)
+        let getterThis = null;
+        Object.defineProperty(String.prototype, "__testFoo", {
+            configurable: true,
+            get() {
+                "use strict";
+                getterThis = typeof this + ":" + this;
+                return function(n) { return this.charCodeAt(n) + 1; };
+            },
+        });
+        try {
+            const callFoo = (v) => v.__testFoo(1);
+            ok("proto getter 1", callFoo("ab") === 99 && getterThis === "string:ab");
+            getterThis = null;
+            ok("proto getter 2", callFoo("cd") === 101 && getterThis === "string:cd");
+        } finally {
+            delete String.prototype.__testFoo;
+        }
+
+        // Overriding and deleting String.prototype.charCodeAt reflect immediately
+        const callCca = (v, i) => v.charCodeAt(i);
+        ok("before override", callCca("ab", 0) === 97 && callCca("ab", 1) === 98);
+        String.prototype.charCodeAt = function(i) { return 1000 + i; };
+        try {
+            ok("after override", callCca("ab", 0) === 1000 && callCca("ab", 1) === 1001);
+            delete String.prototype.charCodeAt;
+            throwsType("after delete", () => callCca("ab", 0));
+        } finally {
+            String.prototype.charCodeAt = cca;
+        }
+        ok("after restore", callCca("ab", 0) === 97);
+
+        return checks;
+    "#;
+    assert_eq!(run(&rt, code).result.unwrap(), json!([]));
+
+    // Snapshot round-trip through to_bytes / from_bytes on a fresh Runtime preserves charCodeAt.
+    let (mut sess, started) = rt.session(
+        r#"
+            const s = "Aé😀\uD800";
+            const cca = String.prototype.charCodeAt;
+            return {
+                read(idx) {
+                    return [
+                        s.charCodeAt(),
+                        s.charCodeAt(undefined),
+                        s.charCodeAt(-0.5),
+                        s.charCodeAt(idx),
+                        s.charCodeAt(2),
+                        s.charCodeAt(3),
+                        s.charCodeAt(4),
+                        Number.isNaN(s.charCodeAt(-1)),
+                        Number.isNaN(s.charCodeAt(99)),
+                        s.charCodeAt(NaN),
+                        cca.call(123, 1),
+                    ];
+                },
+            };
+        "#,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(started.result.unwrap(), json!(null));
+    let expected = json!([65, 65, 65, 0xe9, 0xd83d, 0xde00, 0xd800, true, true, 65, 50]);
+    assert_eq!(
+        sess.call("read", &[Data::from(json!(1))]).result.unwrap(),
+        expected
+    );
+    let bytes = to_bytes(&sess.save().expect("save"));
+    let restored = from_bytes(&bytes).expect("from_bytes");
+    let fresh = Runtime::make();
+    let mut again = fresh.restore_session(&restored).expect("restore_session");
+    assert_eq!(
+        again.call("read", &[Data::from(json!(1))]).result.unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn logical_keep_jumps_preserve_exact_values_and_short_circuit() {
+    let rt = Runtime::make();
+    let code = r#"
+        const checks = [];
+        const ok = (name, cond) => { if (!cond) checks.push(name); };
+
+        let hits = 0;
+        const rhs = (v) => { hits++; return v; };
+        const obj = { k: 1 };
+        const sym = Symbol.iterator;
+
+        // Truthy values: `&&` pops and evaluates RHS; `||` keeps LHS and skips RHS
+        const truthy = [true, 1, -1, Infinity, "x", 1n, sym, obj];
+        for (const v of truthy) {
+            const h0 = hits;
+            ok("and truthy " + String(v), (v && rhs("R")) === "R" && hits === h0 + 1);
+            ok("or truthy " + String(v), Object.is(v || rhs("R"), v) && hits === h0 + 1);
+        }
+
+        // Falsy values: `&&` keeps exact LHS (including -0 and NaN) and skips RHS; `||` evaluates RHS
+        const falsy = [false, 0, -0, NaN, "", null, undefined, 0n];
+        for (const v of falsy) {
+            const h0 = hits;
+            ok("and falsy " + String(v), Object.is(v && rhs("R"), v) && hits === h0);
+            ok("or falsy " + String(v), (v || rhs("R")) === "R" && hits === h0 + 1);
+        }
+
+        // Chained boolean range checks (common parser/base64 pattern)
+        const classify = (c) =>
+            (c >= 65 && c <= 90) ? 1 :
+            (c >= 97 && c <= 122) ? 2 :
+            (c === 43 || c === 47) ? 3 : 0;
+        ok("chain", classify(64) === 0 && classify(65) === 1 && classify(90) === 1 &&
+            classify(97) === 2 && classify(122) === 2 && classify(43) === 3 &&
+            classify(47) === 3 && classify(48) === 0);
+
+        // Chained undefined / boolean fallback
+        ok("undef chain", (undefined && rhs(1)) === undefined && (undefined || false || "ok") === "ok");
+        ok("neg zero kept", Object.is(0 || -0, -0) && Object.is(true && -0, -0));
+
+        return checks;
+    "#;
+    assert_eq!(run(&rt, code).result.unwrap(), json!([]));
 }

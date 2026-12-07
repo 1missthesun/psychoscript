@@ -423,8 +423,8 @@ pub fn parse_float_prefix(s: &str) -> f64 {
 
 #[inline]
 pub fn to_int32(x: f64) -> i32 {
-    if (-2147483648.0..2147483648.0).contains(&x) {
-        return x as i32;
+    if (-9_007_199_254_740_992.0..9_007_199_254_740_992.0).contains(&x) {
+        return (x as i64) as i32;
     }
     to_int32_slow(x)
 }
@@ -495,6 +495,130 @@ mod tests {
         assert_eq!(parse_float_prefix("2.5e1x"), 25.0);
         assert!(str_to_num("\u{180e}").is_nan());
         assert!(str_to_num("1\u{180e}").is_nan());
+    }
+
+    #[test]
+    fn to_int32_fast_matches_slow() {
+        let mut cases = vec![
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            f64::from_bits(0x8000_0000_0000_0001),
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            0.1,
+            -0.1,
+            0.5,
+            -0.5,
+            0.9,
+            -0.9,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            1.999_999_999,
+            -1.999_999_999,
+            (i32::MAX - 1) as f64,
+            i32::MAX as f64,
+            i32::MAX as f64 + 0.5,
+            i32::MAX as f64 + 1.0,
+            i32::MAX as f64 + 2.0,
+            i32::MIN as f64 + 1.0,
+            i32::MIN as f64,
+            i32::MIN as f64 - 0.5,
+            i32::MIN as f64 - 1.0,
+            i32::MIN as f64 - 2.0,
+            0x8000_0000u32 as f64,
+            0xdead_beefu32 as f64,
+            0xff00_0000u32 as f64,
+            0xffff_fffeu32 as f64,
+            0xffff_ffffu32 as f64,
+            -(0x8000_0000u32 as f64),
+            -(0xdead_beefu32 as f64),
+            -(0xff00_0000u32 as f64),
+            -(0xffff_ffffu32 as f64),
+            4_294_967_295.0,
+            4_294_967_295.9,
+            4_294_967_296.0,
+            4_294_967_297.0,
+            4_294_967_301.0,
+            -4_294_967_295.0,
+            -4_294_967_295.9,
+            -4_294_967_296.0,
+            -4_294_967_297.0,
+            -4_294_967_301.0,
+            (1u64 << 32) as f64 + 0x8000_0000u32 as f64,
+            -((1u64 << 32) as f64 + 0x8000_0000u32 as f64),
+            4_503_599_627_370_496.0,
+            -4_503_599_627_370_496.0,
+            9_007_199_254_740_990.0,
+            9_007_199_254_740_991.0,
+            9_007_199_254_740_992.0,
+            9_007_199_254_740_994.0,
+            -9_007_199_254_740_990.0,
+            -9_007_199_254_740_991.0,
+            -9_007_199_254_740_992.0,
+            -9_007_199_254_740_994.0,
+            9_223_372_036_854_775_808.0,
+            -9_223_372_036_854_775_808.0,
+            1e20,
+            -1e20,
+            1e30,
+            -1e30,
+            f64::MAX,
+            f64::MIN,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        // Adjacent ULPs around every signed/unsigned/safe-integer boundary.
+        for b in [
+            2_147_483_648.0f64,
+            -2_147_483_648.0,
+            4_294_967_296.0,
+            -4_294_967_296.0,
+            9_007_199_254_740_992.0,
+            -9_007_199_254_740_992.0,
+        ] {
+            let bits = b.to_bits();
+            cases.push(f64::from_bits(bits - 1));
+            cases.push(f64::from_bits(bits + 1));
+        }
+        for x in cases {
+            assert_eq!(
+                to_int32(x),
+                to_int32_slow(x),
+                "to_int32 mismatch for {x:?} (bits={:#018x})",
+                x.to_bits()
+            );
+            assert_eq!(
+                to_uint32(x),
+                to_int32_slow(x) as u32,
+                "to_uint32 mismatch for {x:?}"
+            );
+        }
+        // Spot-check exact ECMA-262 values for unsigned 32-bit bitmasks and safe-int boundaries.
+        assert_eq!(to_int32(0x8000_0000u32 as f64), i32::MIN);
+        assert_eq!(to_int32(0xff00_0000u32 as f64), -16_777_216);
+        assert_eq!(to_int32(0xdead_beefu32 as f64), 0xdead_beefu32 as i32);
+        assert_eq!(to_int32(0xffff_ffffu32 as f64), -1);
+        assert_eq!(to_int32(9_007_199_254_740_991.0), -1);
+        assert_eq!(to_int32(-9_007_199_254_740_991.0), 1);
+        assert_eq!(to_int32(9_007_199_254_740_992.0), 0);
+        assert_eq!(to_int32(-9_007_199_254_740_992.0), 0);
+
+        // Deterministic sweep across arbitrary bit patterns and scaled doubles in [-2^53, 2^53).
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..50_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let raw = f64::from_bits(s);
+            assert_eq!(to_int32(raw), to_int32_slow(raw), "raw {raw:?}");
+            let signed = ((s as i64) >> 10) as f64 + ((s & 0xff) as f64) / 256.0;
+            assert_eq!(to_int32(signed), to_int32_slow(signed), "signed {signed:?}");
+        }
     }
 }
 

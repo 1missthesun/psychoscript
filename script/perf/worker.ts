@@ -9,7 +9,7 @@ import { agentGlobals, agents } from "./corpus/agents.js"
 import { dataGlobals, history, HISTORY_VERSION } from "./corpus/history.js"
 import { targets } from "./corpus/targets.js"
 
-export type Cell = "cold" | "warm" | "polluted" | "mixed" | "repeat"
+export type Cell = "cold" | "warm" | "polluted" | "mixed" | "repeat" | "runtimes"
 
 export type Job = {
   readonly cell: Cell
@@ -253,18 +253,22 @@ const report = await (async () => {
     }
   }
   // mixed: every body gets a unique suffix, so each execute parses and compiles new text, as a long-lived agent host
-  // sees. repeat: the same 30 texts over and over.
-  const rt = ps.Runtime.make({ globals: () => agentGlobals(ps.Host) })
-  const unique = job.cell === "mixed"
+  // sees. repeat: the same 30 texts over and over. runtimes: as mixed, each body on a Runtime made for it, as a host that
+  // makes a runtime per tool set or per call does.
+  const make = () => ps.Runtime.make({ globals: () => agentGlobals(ps.Host) })
+  const shared = make()
+  const runtime = () => (job.cell === "runtimes" ? make() : shared)
+  const unique = job.cell !== "repeat"
   let n = 0
   const text = (code: string) => (unique ? code + "\n// " + n++ : code)
-  for (let r = 0; r < job.settle; r++) for (const code of agents) await run(rt, text(code))
+  for (let r = 0; r < job.settle; r++) for (const code of agents) await run(runtime(), text(code))
   console.error("=====MEASURE")
   const per: Array<Array<number>> = agents.map(() => [])
   const g0 = { ...guest }
   for (let r = 0; r < job.iters; r++)
     for (const [i, code] of agents.entries()) {
       const body = text(code)
+      const rt = runtime()
       const s = performance.now()
       await run(rt, body)
       per[i]!.push((performance.now() - s) * 1000)

@@ -427,31 +427,41 @@ impl Bytes {
         }
         let buf = storage(vm, self.store);
         match self.elem {
-            Elem::U8 | Elem::U8C => buf.get(self.start + i).map(|&b| b as f64),
-            Elem::U32 => {
-                let at = self.start + i * 4;
-                buf.get(at..at + 4)
-                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
-            }
-            Elem::I32 => {
-                let at = self.start + i * 4;
-                buf.get(at..at + 4)
-                    .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
-            }
-            Elem::F32 => {
-                let at = self.start + i * 4;
-                buf.get(at..at + 4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64)
-            }
-            Elem::F64 => {
-                let at = self.start + i * 8;
-                buf.get(at..at + 8)
-                    .map(|b| f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-            }
+            Elem::U8 | Elem::U8C => self
+                .start
+                .checked_add(i)
+                .and_then(|at| buf.get(at))
+                .map(|&b| b as f64),
+            Elem::U32 => buf
+                .get(self.start..)?
+                .as_chunks::<4>()
+                .0
+                .get(i)
+                .map(|&b| u32::from_le_bytes(b) as f64),
+            Elem::I32 => buf
+                .get(self.start..)?
+                .as_chunks::<4>()
+                .0
+                .get(i)
+                .map(|&b| i32::from_le_bytes(b) as f64),
+            Elem::F32 => buf
+                .get(self.start..)?
+                .as_chunks::<4>()
+                .0
+                .get(i)
+                .map(|&b| f32::from_le_bytes(b) as f64),
+            Elem::F64 => buf
+                .get(self.start..)?
+                .as_chunks::<8>()
+                .0
+                .get(i)
+                .map(|&b| f64::from_le_bytes(b)),
             elem => {
+                let tail = buf.get(self.start..)?;
                 let size = elem.size();
-                let at = self.start + i * size;
-                buf.get(at..at + size).map(|b| elem.read(b))
+                let at = i.checked_mul(size)?;
+                let end = at.checked_add(size)?;
+                tail.get(at..end).map(|b| elem.read(b))
             }
         }
     }
@@ -465,45 +475,56 @@ impl Bytes {
         let buf = storage_mut(vm, self.store);
         match self.elem {
             Elem::U8 => {
-                if let Some(slot) = buf.get_mut(self.start + i) {
+                if let Some(at) = self.start.checked_add(i)
+                    && let Some(slot) = buf.get_mut(at)
+                {
                     *slot = to_u8(n);
                 }
             }
             Elem::U8C => {
-                if let Some(slot) = buf.get_mut(self.start + i) {
+                if let Some(at) = self.start.checked_add(i)
+                    && let Some(slot) = buf.get_mut(at)
+                {
                     *slot = to_u8_clamped(n);
                 }
             }
             Elem::U32 => {
-                let at = self.start + i * 4;
-                if let Some(b) = buf.get_mut(at..at + 4) {
-                    b.copy_from_slice(&to_u32(n).to_le_bytes());
+                if let Some(tail) = buf.get_mut(self.start..)
+                    && let Some(slot) = tail.as_chunks_mut::<4>().0.get_mut(i)
+                {
+                    *slot = to_u32(n).to_le_bytes();
                 }
             }
             Elem::I32 => {
-                let at = self.start + i * 4;
-                if let Some(b) = buf.get_mut(at..at + 4) {
-                    b.copy_from_slice(&to_i32(n).to_le_bytes());
+                if let Some(tail) = buf.get_mut(self.start..)
+                    && let Some(slot) = tail.as_chunks_mut::<4>().0.get_mut(i)
+                {
+                    *slot = to_i32(n).to_le_bytes();
                 }
             }
             Elem::F32 => {
-                let at = self.start + i * 4;
-                if let Some(b) = buf.get_mut(at..at + 4) {
+                if let Some(tail) = buf.get_mut(self.start..)
+                    && let Some(slot) = tail.as_chunks_mut::<4>().0.get_mut(i)
+                {
                     let f = if n.is_nan() { f32::NAN } else { n as f32 };
-                    b.copy_from_slice(&f.to_le_bytes());
+                    *slot = f.to_le_bytes();
                 }
             }
             Elem::F64 => {
-                let at = self.start + i * 8;
-                if let Some(b) = buf.get_mut(at..at + 8) {
+                if let Some(tail) = buf.get_mut(self.start..)
+                    && let Some(slot) = tail.as_chunks_mut::<8>().0.get_mut(i)
+                {
                     let f = if n.is_nan() { f64::NAN } else { n };
-                    b.copy_from_slice(&f.to_le_bytes());
+                    *slot = f.to_le_bytes();
                 }
             }
             elem => {
                 let size = elem.size();
-                let at = self.start + i * size;
-                if let Some(b) = buf.get_mut(at..at + size) {
+                if let Some(tail) = buf.get_mut(self.start..)
+                    && let Some(at) = i.checked_mul(size)
+                    && let Some(end) = at.checked_add(size)
+                    && let Some(b) = tail.get_mut(at..end)
+                {
                     elem.write(n, b);
                 }
             }

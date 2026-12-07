@@ -1,7 +1,7 @@
 import { isSupportedCallback, requireCallback, withReads } from "../runtime/callback.js"
 import type { Builtins } from "../runtime/intrinsics.js"
 import { SORT_RUN, keyOrder, sortKeys, sorted, type SortInto } from "../stdlib/array.js"
-import { finishBytes } from "../stdlib/bytes.js"
+import { finishBytes } from "../stdlib/typed-array.js"
 import { weakKey } from "../stdlib/collections.js"
 import { buildPairs } from "../stdlib/url.js"
 import type { Interpreter } from "../runtime/interpreter.js"

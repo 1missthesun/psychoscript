@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Runtimes share the built-ins runs hand on: a run of a new `Runtime` starts from the built-ins any earlier run in the
+  process left as made, instead of making them again (about 0.12 ms of a 0.13 ms short run). It still gets its own
+  runtime's limits, host globals and options, and sees nothing of the earlier run. The process keeps at most 8 idle
+  sets, where each runtime kept 8 before.
+
+- `translate: { functions: "source" }`: a program function inside a host call's argument crosses as its text, the
+  string `fn.toString()` gives, instead of failing the call or being left out. A host namespace's function is left
+  out, and the run's result leaves functions out as under `"drop"`. Rust: `TranslateFunctions::Source`.
+
 - `String(fn)`, `` `${fn}` `` and the other conversions of a function to a string give the same text as `fn.toString()`,
   as in JavaScript, instead of `"[object Function]"`: `[fn].join()`, `new Error(fn).message` and `o[fn]`'s key
   too. A program's own `fn.toString` is still not called.

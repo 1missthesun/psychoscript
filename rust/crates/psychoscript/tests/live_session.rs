@@ -1758,3 +1758,387 @@ fn host_ctx_freeze_rejects_typed_array_and_namespace_and_sparse_push_checks_faul
         })
         .unwrap();
 }
+
+#[test]
+fn live_session_thread_cpu_slice_only_runs_local_fn_and_enforces_slice() {
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: None,
+        slice_ms: Some(40),
+        clock: Clock::ThreadCpu,
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+    let render_root = session
+        .enter(|ctx| {
+            let bump = ctx
+                .local_fn("bump", |_ctx, args| {
+                    let x = args.get(0).as_f64().unwrap_or(0.0);
+                    Ok(Val::num(x + 1.0))
+                })
+                .unwrap();
+            ctx.set_global("bump", bump).unwrap();
+            let render = ctx
+                .eval_module(
+                    "return function render(seed) { let s = seed; for (let i = 0; i < 100; i++) s = bump(s); return s; };",
+                    "render.js",
+                )
+                .unwrap();
+            ctx.root(render).unwrap()
+        })
+        .unwrap();
+
+    for i in 0..20 {
+        let out = session
+            .enter(|ctx| {
+                let render = ctx.get_root(render_root).unwrap();
+                ctx.call(render, Val::undefined(), &[Val::num(i as f64)])
+                    .unwrap()
+                    .as_f64()
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(out, (i + 100) as f64);
+    }
+    assert!(!session.is_fatal());
+
+    let err = session
+        .enter(|ctx| {
+            let _ = ctx.eval_module("while (true) {}", "spin.js");
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::SliceExceeded);
+    assert!(session.is_fatal());
+}
+
+#[test]
+fn live_session_thread_cpu_slice_excludes_host_sleep_before_and_after_arming() {
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: None,
+        slice_ms: Some(40),
+        clock: Clock::ThreadCpu,
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    let run_root = session
+        .enter(|ctx| {
+            let nap = ctx
+                .local_fn("nap", |_ctx, args| {
+                    let ms = args.get(0).as_f64().unwrap_or(0.0) as u64;
+                    std::thread::sleep(Duration::from_millis(ms));
+                    Ok(Val::num(1.0))
+                })
+                .unwrap();
+            ctx.set_global("nap", nap).unwrap();
+            let run = ctx
+                .eval_module(
+                    r#"
+                    return function run() {
+                        // First call runs before SLICE_SLACK arms the thread-CPU clock.
+                        let sum = nap(80);
+                        // Cross FUEL so check_time()/slice_over() runs and arms CpuMeter.
+                        for (let i = 0; i < 25_000; i++) sum += i & 1;
+                        // Second call runs after CpuMeter is armed and must also be excluded.
+                        sum += nap(80);
+                        for (let i = 0; i < 25_000; i++) sum += i & 1;
+                        return sum;
+                    };
+                    "#,
+                    "sleep_slice.js",
+                )
+                .unwrap();
+            ctx.root(run).unwrap()
+        })
+        .unwrap();
+
+    let out = session
+        .enter(|ctx| {
+            let run = ctx.get_root(run_root).unwrap();
+            ctx.call(run, Val::undefined(), &[])
+                .unwrap()
+                .as_f64()
+                .unwrap()
+        })
+        .expect("host sleeps longer than slice_ms must not trigger SliceExceeded");
+    assert_eq!(out, 25_002.0);
+    assert!(!session.is_fatal());
+}
+
+#[test]
+fn live_session_thread_cpu_slice_excludes_host_work_between_calls_after_arming() {
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: None,
+        slice_ms: Some(80),
+        clock: Clock::ThreadCpu,
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    let (arm_root, tick_root, get_micro_root) = session
+        .enter(|ctx| {
+            let nap = ctx
+                .local_fn("nap", |_ctx, args| {
+                    let ms = args.get(0).as_f64().unwrap_or(0.0) as u64;
+                    std::thread::sleep(Duration::from_millis(ms));
+                    Ok(Val::undefined())
+                })
+                .unwrap();
+            ctx.set_global("nap", nap).unwrap();
+            let arm = ctx
+                .eval_module(
+                    r#"
+                    return function arm() {
+                        // Pass slice_ms / SLICE_SLACK (5 ms) then cross FUEL to arm CpuMeter.
+                        nap(15);
+                        let s = 0;
+                        for (let i = 0; i < 25_000; i++) s += i & 1;
+                        return s;
+                    };
+                    "#,
+                    "arm.js",
+                )
+                .unwrap();
+            let api = ctx
+                .eval_module(
+                    r#"
+                    let micro = 0;
+                    return {
+                        tick() {
+                            let s = 0;
+                            for (let i = 0; i < 25_000; i++) s += i & 1;
+                            Promise.resolve().then(() => {
+                                let m = 0;
+                                for (let i = 0; i < 25_000; i++) m += i & 1;
+                                micro = m;
+                            });
+                            return s;
+                        },
+                        micro() {
+                            return micro;
+                        },
+                    };
+                    "#,
+                    "tick.js",
+                )
+                .unwrap();
+            let tick = ctx.get(api, "tick").unwrap();
+            let get_micro = ctx.get(api, "micro").unwrap();
+            (
+                ctx.root(arm).unwrap(),
+                ctx.root(tick).unwrap(),
+                ctx.root(get_micro).unwrap(),
+            )
+        })
+        .unwrap();
+
+    let (a, b) = session
+        .enter(|ctx| {
+            let arm = ctx.get_root(arm_root).unwrap();
+            let tick = ctx.get_root(tick_root).unwrap();
+            let a = ctx
+                .call(arm, Val::undefined(), &[])
+                .unwrap()
+                .as_f64()
+                .unwrap();
+
+            // CpuMeter armed mid-call; HostCtx::call must have refreshed `self.span` so both
+            // sleeping and spinning CPU in Rust before the next call are excluded from the slice.
+            std::thread::sleep(Duration::from_millis(100));
+            let spin_start = std::time::Instant::now();
+            let mut acc = 0u64;
+            while spin_start.elapsed() < Duration::from_millis(110) {
+                acc = std::hint::black_box(acc.wrapping_mul(31).wrapping_add(7));
+            }
+            let _ = std::hint::black_box(acc);
+
+            let b = ctx
+                .call(tick, Val::undefined(), &[])
+                .unwrap()
+                .as_f64()
+                .unwrap();
+
+            // Sleep again before returning so `end_host_span` before `drain_jobs` is also covered.
+            std::thread::sleep(Duration::from_millis(100));
+            (a, b)
+        })
+        .expect("host sleep and CPU spin between ctx.call invocations must be excluded");
+
+    assert_eq!(a, 12_500.0);
+    assert_eq!(b, 12_500.0);
+    let micro = session
+        .enter(|ctx| {
+            let get_micro = ctx.get_root(get_micro_root).unwrap();
+            ctx.call(get_micro, Val::undefined(), &[])
+                .unwrap()
+                .as_f64()
+                .unwrap()
+        })
+        .unwrap();
+    assert_eq!(micro, 12_500.0);
+    assert!(!session.is_fatal());
+
+    let err = session
+        .enter(|ctx| {
+            let _ = ctx.eval_module("while (true) {}", "spin_after.js");
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::SliceExceeded);
+    assert!(session.is_fatal());
+}
+
+#[test]
+fn live_session_thread_cpu_timeout_and_eval_after_enter() {
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: Some(40),
+        slice_ms: None,
+        clock: Clock::ThreadCpu,
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    for i in 0..20 {
+        let v = session.enter(|_| i).unwrap();
+        assert_eq!(v, i);
+    }
+
+    let mod_out = session.eval_module("return 40 + 2;", "after_enter.js");
+    assert_eq!(mod_out.json().unwrap(), serde_json::json!(42));
+
+    let compiled = rt
+        .compile_module("return 6 * 7;", "after_enter_compiled.js")
+        .unwrap();
+    let compiled_out = session.eval_compiled(&compiled);
+    assert_eq!(compiled_out.json().unwrap(), serde_json::json!(42));
+
+    let err = session
+        .enter(|ctx| {
+            let _ = ctx.eval_module("while (true) {}", "timeout_spin.js");
+        })
+        .unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::TimeoutExceeded);
+    assert!(session.is_fatal());
+}
+
+#[test]
+fn enter_reclaims_transient_objects_and_local_fns_incrementally_without_collect_garbage() {
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // Retain a ~40k-object scene graph via a Root without calling collect_garbage().
+    let scene_len = 40_000usize;
+    let scene_root = session
+        .enter(|ctx| {
+            let mut items = Vec::with_capacity(scene_len);
+            for _ in 0..scene_len {
+                items.push(ctx.object());
+            }
+            let arr = ctx.array(&items);
+            ctx.root(arr).unwrap()
+        })
+        .unwrap();
+
+    // Run 200 frame entries, each allocating 240 transient objects and 1 ephemeral local_fn closure
+    // (staying below STEP=256 per entry so incremental idle steps drive reclamation).
+    let frames = 200usize;
+    let transient_per_frame = 240usize;
+    let dropped = Rc::new(Cell::new(0usize));
+    let mut prev_dropped = 0usize;
+    let mut frames_with_drops = 0usize;
+    let mut max_dropped_in_one_frame = 0usize;
+
+    for frame in 0..frames {
+        let guard = DropGuard(Rc::clone(&dropped));
+        session
+            .enter(|ctx| {
+                let cb = ctx
+                    .local_fn("frameTransient", move |_, args| {
+                        let _keep = &guard;
+                        Ok(args.get(0))
+                    })
+                    .unwrap();
+                let res = ctx
+                    .call(cb, Val::undefined(), &[Val::num(frame as f64)])
+                    .unwrap();
+                assert_eq!(res.as_f64(), Some(frame as f64));
+                for _ in 0..transient_per_frame {
+                    let _ = ctx.object();
+                }
+            })
+            .unwrap();
+        let now = dropped.get();
+        let delta = now - prev_dropped;
+        if delta > 0 {
+            frames_with_drops += 1;
+            max_dropped_in_one_frame = max_dropped_in_one_frame.max(delta);
+            prev_dropped = now;
+        }
+    }
+
+    let total_dropped = dropped.get();
+    assert!(
+        total_dropped >= 50,
+        "expected incremental GC across enter() calls to reclaim dead local_fn closures without collect_garbage(), only dropped {total_dropped}/{frames}"
+    );
+    // Stop-the-world gc_idle() would drop an entire cycle's ~80+ closures in <= 2 frames.
+    assert!(
+        frames_with_drops >= 5 && max_dropped_in_one_frame < total_dropped / 2,
+        "expected incremental sweeping across multiple enter() calls, got frames_with_drops={frames_with_drops}, max_in_one_frame={max_dropped_in_one_frame}, total_dropped={total_dropped}"
+    );
+
+    // Retained scene graph remains completely intact.
+    session
+        .enter(|ctx| {
+            let arr = ctx.get_root(scene_root).expect("scene root must stay live");
+            assert_eq!(
+                ctx.get(arr, "length").unwrap().as_f64(),
+                Some(scene_len as f64)
+            );
+        })
+        .unwrap();
+    session.unroot(&[scene_root]);
+}
+
+#[test]
+fn enter_sustained_object_and_pure_rust_string_bursts_do_not_oom() {
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: None,
+        ..Default::default()
+    });
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .unwrap();
+
+    // 10,000 transient objects/frame * 300 frames = 3,000,000 (> MAX_OBJECTS = 2,000,000).
+    for frame in 0..300 {
+        session
+            .enter(|ctx| {
+                for _ in 0..10_000 {
+                    let _ = ctx.object();
+                }
+            })
+            .unwrap_or_else(|e| panic!("object burst OOM at frame {frame}: {}", e.message));
+    }
+    assert!(!session.is_fatal());
+
+    // 10,000 pure-Rust ctx.string() calls/frame * 500 frames = 5,000,000 (> MAX_STRINGS = 4,000,000).
+    for frame in 0..500 {
+        session
+            .enter(|ctx| {
+                for _ in 0..10_000 {
+                    let _ = ctx.string("transient_payload");
+                }
+            })
+            .unwrap_or_else(|e| panic!("string burst OOM at frame {frame}: {}", e.message));
+    }
+    assert!(!session.is_fatal());
+}

@@ -12,10 +12,10 @@
 
 use rustc_hash::FxHashSet;
 
-use crate::Json;
 use crate::object::*;
 use crate::value::{Id, Slot, Value};
 use crate::vm::{NATIVE_FUEL, Reaction, Res, Vm};
+use crate::{Data, HostString};
 
 /// The visits of objects seen already the fast path allows (`VISIT_BUDGET`): it gives up at the last.
 const REVISITS: u32 = 2048;
@@ -71,7 +71,7 @@ pub enum Step {
 
 /// What the fast path made of a value: its JSON (`None` for undefined), or a need for the walk.
 pub enum Fast {
-    Json(Option<Json>),
+    Json(Option<Data>),
     Walk,
 }
 
@@ -79,13 +79,9 @@ pub enum Fast {
 pub fn fast(vm: &mut Vm, v: &Value) -> Result<Fast, Value> {
     match v {
         Value::Undef | Value::Uninit => return Ok(Fast::Json(None)),
-        Value::Null => return Ok(Fast::Json(Some(Json::Null))),
-        Value::Bool(b) => return Ok(Fast::Json(Some(Json::Bool(*b)))),
-        Value::Str(s) => {
-            return Ok(Fast::Json(Some(Json::String(crate::convert::host_string(
-                vm, *s,
-            )))));
-        }
+        Value::Null => return Ok(Fast::Json(Some(Data::Null))),
+        Value::Bool(b) => return Ok(Fast::Json(Some(Data::Bool(*b)))),
+        Value::Str(s) => return Ok(Fast::Json(Some(crate::convert::host_data(vm, *s)))),
         Value::Num(n) => return Ok(Fast::Json(Some(number(*n)))),
         _ => {}
     }
@@ -104,16 +100,16 @@ pub fn fast(vm: &mut Vm, v: &Value) -> Result<Fast, Value> {
     })
 }
 
-fn number(n: f64) -> Json {
+fn number(n: f64) -> Data {
     if n.is_finite() {
-        crate::convert::json_number(n)
+        crate::convert::data_number(n)
     } else {
-        Json::Null
+        Data::Null
     }
 }
 
 /// A plain object of at most four data properties, all primitives, without its own `toJSON`.
-fn flat(vm: &Vm, v: &Value) -> Option<Json> {
+fn flat(vm: &Vm, v: &Value) -> Option<Data> {
     let Value::Obj(id) = v else { return None };
     let o = &vm.heap[*id as usize];
     if !matches!(o.kind, Kind::Ordinary)
@@ -125,7 +121,7 @@ fn flat(vm: &Vm, v: &Value) -> Option<Json> {
     {
         return None;
     }
-    let mut out = serde_json::Map::new();
+    let mut out = Vec::new();
     for p in &o.props.items {
         if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
             continue;
@@ -136,15 +132,15 @@ fn flat(vm: &Vm, v: &Value) -> Option<Json> {
         }
         let j = match p.value() {
             Value::Undef | Value::Uninit => continue,
-            Value::Null => Json::Null,
-            Value::Bool(b) => Json::Bool(b),
+            Value::Null => Data::Null,
+            Value::Bool(b) => Data::Bool(b),
             Value::Num(n) => number(n),
-            Value::Str(s) => Json::String(crate::convert::host_string(vm, s)),
+            Value::Str(s) => crate::convert::host_data(vm, s),
             _ => return None,
         };
-        out.insert(k.to_owned(), j);
+        out.push((HostString::from_run_text(k), j));
     }
-    Some(Json::Object(out))
+    Some(Data::Object(out))
 }
 
 struct FastWalk {
@@ -158,7 +154,7 @@ struct FastWalk {
 /// What `FastWalk::step` makes of a value: its JSON (`None` for undefined), a need for the walk, or the object whose
 /// children it copies next.
 enum Visited {
-    Done(Option<Json>),
+    Done(Option<Data>),
     Walk,
     Open(Id),
 }
@@ -171,7 +167,7 @@ impl FastWalk {
         vm: &mut Vm,
         cur: &Value,
         depth: u32,
-    ) -> Result<Option<Option<Json>>, Value> {
+    ) -> Result<Option<Option<Data>>, Value> {
         let id = match self.step(vm, cur, depth) {
             Ok(Visited::Open(id)) => id,
             Ok(Visited::Done(j)) => return Ok(Some(j)),
@@ -198,13 +194,10 @@ impl FastWalk {
         let id = match cur {
             Value::Undef | Value::Uninit => return Ok(Visited::Done(None)),
             Value::Num(n) => return Ok(Visited::Done(Some(number(*n)))),
-            Value::Null => return Ok(Visited::Done(Some(Json::Null))),
-            Value::Bool(b) => return Ok(Visited::Done(Some(Json::Bool(*b)))),
-            Value::Str(s) => {
-                let s = crate::convert::host_string(vm, *s);
-                return Ok(Visited::Done(Some(Json::String(s))));
-            }
-            Value::Sym(_) => return Ok(Visited::Done(Some(Json::Object(serde_json::Map::new())))),
+            Value::Null => return Ok(Visited::Done(Some(Data::Null))),
+            Value::Bool(b) => return Ok(Visited::Done(Some(Data::Bool(*b)))),
+            Value::Str(s) => return Ok(Visited::Done(Some(crate::convert::host_data(vm, *s)))),
+            Value::Sym(_) => return Ok(Visited::Done(Some(Data::Object(Vec::new())))),
             // A BigInt crosses only through the program's `toJSON`, which the walk calls.
             Value::Big(_) if crate::builtins::bigint::has_to_json(vm) => return Ok(Visited::Walk),
             Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
@@ -252,7 +245,7 @@ impl FastWalk {
             Kind::SearchParams(_) | Kind::Headers(_) => {
                 let v = crate::builtins::exotic::json_value(vm, cur, true)?;
                 return Ok(Visited::Done(Some(
-                    plain_json(vm, &v).unwrap_or(Json::Null),
+                    plain_json(vm, &v).unwrap_or(Data::Null),
                 )));
             }
             _ => {}
@@ -269,7 +262,7 @@ impl FastWalk {
     }
 
     /// An array's items, or a Set's, as a JSON array.
-    fn items(&mut self, vm: &mut Vm, id: Id, depth: u32) -> Result<Option<Option<Json>>, Value> {
+    fn items(&mut self, vm: &mut Vm, id: Id, depth: u32) -> Result<Option<Option<Data>>, Value> {
         let items: Vec<Value> = match &vm.heap[id as usize].kind {
             Kind::Array(items) => items
                 .iter()
@@ -284,48 +277,56 @@ impl FastWalk {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             match self.visit(vm, &item, depth + 1) {
-                Ok(Some(j)) => out.push(j.unwrap_or(Json::Null)),
+                Ok(Some(j)) => out.push(j.unwrap_or(Data::Null)),
                 Ok(None) => return Ok(None),
                 Err(e) => return Err(e),
             }
         }
-        Ok(Some(Some(Json::Array(out))))
+        Ok(Some(Some(Data::Array(out))))
     }
 
     /// An object's own enumerable data, an error's name and message first.
-    fn fields(&mut self, vm: &mut Vm, id: Id, depth: u32) -> Result<Option<Option<Json>>, Value> {
+    fn fields(&mut self, vm: &mut Vm, id: Id, depth: u32) -> Result<Option<Option<Data>>, Value> {
+        let is_error = matches!(vm.heap[id as usize].kind, Kind::Error(_));
         let mut entries = Vec::new();
-        if matches!(vm.heap[id as usize].kind, Kind::Error(_)) {
+        if is_error {
             for k in [vm.names.name, vm.names.message] {
                 entries.push((k, vm.get_obj(id, k)));
             }
         }
         entries.extend(vm.own_entries(id));
-        let mut out = serde_json::Map::new();
+        let mut out: Vec<(HostString, Data)> = Vec::new();
         for (k, v) in entries {
             let name = vm.atoms.text(k);
             if name == "__proto__" {
                 continue;
             }
-            let name = name.to_owned();
+            let name = HostString::from_run_text(name);
             match self.visit(vm, &v, depth + 1) {
+                // An error's own name or message, after the two read first, keeps their place.
                 Ok(Some(Some(j))) => {
-                    out.insert(name, j);
+                    if is_error
+                        && (k == vm.names.name || k == vm.names.message)
+                        && let Some(field) = out.iter_mut().take(2).find(|(n, _)| *n == name)
+                    {
+                        field.1 = j;
+                    } else {
+                        out.push((name, j));
+                    }
                 }
                 Ok(Some(None)) => {}
                 Ok(None) => return Ok(None),
                 Err(e) => return Err(e),
             }
         }
-        Ok(Some(Some(Json::Object(out))))
+        Ok(Some(Some(Data::Object(out))))
     }
 }
 
-/// A function in the result: under `functions: mark`, the marker (see [`crate::data::FUNCTION_MARKER`]); otherwise it
+/// A function in the result: under `functions: mark`, the marker ([`Data::FunctionMarker`]); otherwise it
 /// is left out.
-pub(crate) fn marked(vm: &Vm) -> Option<Json> {
-    (vm.host.translate.functions == crate::TranslateFunctions::Mark)
-        .then(|| Json::String(crate::data::FUNCTION_MARKER.to_owned()))
+pub(crate) fn marked(vm: &Vm) -> Option<Data> {
+    (vm.host.translate.functions == crate::TranslateFunctions::Mark).then_some(Data::FunctionMarker)
 }
 
 /// An object `{}` makes: an ordinary object whose prototype is `Object.prototype`.
@@ -336,7 +337,7 @@ fn is_plain(vm: &Vm, id: Id) -> bool {
 
 /// The JSON of a Date or URL `id` whose `toJSON` `f` is its prototype's, which the fast path makes itself without
 /// calling it, as the reference does (even when the program replaced the prototype's method); `None` for any other.
-fn builtin_to_json(vm: &mut Vm, id: Id, f: &Value) -> Option<Json> {
+fn builtin_to_json(vm: &mut Vm, id: Id, f: &Value) -> Option<Data> {
     let proto = match vm.heap[id as usize].kind {
         Kind::Date(_) => vm.realm.std.date,
         Kind::Url(_) => vm.realm.std.url,
@@ -350,15 +351,17 @@ fn builtin_to_json(vm: &mut Vm, id: Id, f: &Value) -> Option<Json> {
         return None;
     }
     Some(match &vm.heap[id as usize].kind {
-        Kind::Date(t) if t.is_finite() => Json::String(crate::builtins::date::iso_string(*t)),
-        Kind::Url(u) => Json::String(u.url.as_str().to_owned()),
-        _ => Json::Null,
+        Kind::Date(t) if t.is_finite() => Data::String(HostString::from_run_text(
+            &crate::builtins::date::iso_string(*t),
+        )),
+        Kind::Url(u) => Data::String(HostString::from_run_text(u.url.as_str())),
+        _ => Data::Null,
     })
 }
 
 /// The reference's `toPlainJson`: what the walk built, as host JSON; `None` for undefined. A function here is one the
 /// result marks: the walk leaves out every other.
-fn plain_json(vm: &Vm, v: &Value) -> Option<Json> {
+fn plain_json(vm: &Vm, v: &Value) -> Option<Data> {
     let id = match v {
         Value::Obj(id) => *id,
         v => return plain_scalar(vm, v),
@@ -369,38 +372,36 @@ fn plain_json(vm: &Vm, v: &Value) -> Option<Json> {
         Kind::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for i in items {
-                out.push(plain_json(vm, i).unwrap_or(Json::Null));
+                out.push(plain_json(vm, i).unwrap_or(Data::Null));
             }
-            Json::Array(out)
+            Data::Array(out)
         }
-        _ if vm.heap[id as usize].is_callable() => {
-            Json::String(crate::data::FUNCTION_MARKER.to_owned())
-        }
+        _ if vm.heap[id as usize].is_callable() => Data::FunctionMarker,
         _ => {
-            let mut out = serde_json::Map::new();
+            let mut out = Vec::new();
             for p in &vm.heap[id as usize].props.items {
                 if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
                     continue;
                 }
                 if let Some(j) = plain_json(vm, &p.value()) {
-                    out.insert(vm.atoms.text(p.key).to_owned(), j);
+                    out.push((HostString::from_run_text(vm.atoms.text(p.key)), j));
                 }
             }
-            Json::Object(out)
+            Data::Object(out)
         }
     })
 }
 
 // Apart in a debug build, to keep the frames of a deep value small; inlined in a release build.
 #[cfg_attr(debug_assertions, inline(never))]
-fn plain_scalar(vm: &Vm, v: &Value) -> Option<Json> {
+fn plain_scalar(vm: &Vm, v: &Value) -> Option<Data> {
     Some(match v {
         Value::Undef | Value::Uninit => return None,
-        Value::Null => Json::Null,
-        Value::Bool(b) => Json::Bool(*b),
-        Value::Num(n) => crate::convert::json_number(*n),
-        Value::Str(s) => Json::String(crate::convert::host_string(vm, *s)),
-        Value::Sym(_) | Value::Obj(_) | Value::Big(_) => Json::Object(serde_json::Map::new()),
+        Value::Null => Data::Null,
+        Value::Bool(b) => Data::Bool(*b),
+        Value::Num(n) => crate::convert::data_number(*n),
+        Value::Str(s) => crate::convert::host_data(vm, *s),
+        Value::Sym(_) | Value::Obj(_) | Value::Big(_) => Data::Object(Vec::new()),
     })
 }
 
@@ -419,7 +420,7 @@ pub fn program_result(vm: &mut Vm, v: Value) -> Result<(), Value> {
         }
         match fast(vm, &v) {
             Ok(Fast::Json(j)) => {
-                vm.result_json = Some(j.unwrap_or(Json::Null));
+                vm.result_data = Some(j.unwrap_or(Data::Null));
                 vm.outcome = Some(Ok(v));
                 return Ok(());
             }
@@ -506,7 +507,7 @@ enum Walked {
     /// It calls a `toJSON`: the function, its receiver and the key.
     Call([Value; 3]),
     /// It ended, with the result crossed or an error.
-    Done(Result<Vec<Option<Json>>, Value>),
+    Done(Result<Vec<Option<Data>>, Value>),
 }
 
 /// Runs the walk until it awaits, calls a `toJSON` or ends; only a fatal error is an `Err`.
@@ -637,10 +638,10 @@ pub(crate) fn park(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Re
     Ok(Value::Undef)
 }
 
-fn finish(vm: &mut Vm, outcome: Result<Vec<Option<Json>>, Value>) -> Result<(), Value> {
+fn finish(vm: &mut Vm, outcome: Result<Vec<Option<Data>>, Value>) -> Result<(), Value> {
     match outcome {
-        Ok(mut json) => {
-            vm.result_json = Some(json.pop().flatten().unwrap_or(Json::Null));
+        Ok(mut data) => {
+            vm.result_data = Some(data.pop().flatten().unwrap_or(Data::Null));
             vm.outcome = Some(Ok(Value::Undef));
         }
         Err(e) => vm.outcome = Some(Err(e)),

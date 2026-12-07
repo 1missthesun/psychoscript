@@ -60,9 +60,11 @@ import {
 } from "../opcodes.js"
 import {
   analyzeScopes,
-  type Decl,
+  type CellBindingKind,
   type ClassNode,
+  type Decl,
   type FunctionInfo,
+  type OuterBindings,
   type ResolvedRef,
   type Scope,
   type ScopeAnalysis,
@@ -175,14 +177,27 @@ export const compileSource = (source: Source, options?: CompileOptions): Readonl
   const cached = cacheable ? compiled.get(source) : undefined
   if (cached !== undefined) return cached
 
-  const analysis = analyzeScopes(source, internal)
+  const codes = compileAnalyzed(source, analyzeScopes(source, internal), forceExtra)
+  if (cacheable) compiled.set(source, codes)
+  return codes
+}
+
+/** Compiles a session cell without caching: its root frame receives cells in `codes[0].upvalNames` order. */
+export const compileCell = (source: Source, outerBindings: OuterBindings) => {
+  const analysis = analyzeScopes(source, false, outerBindings)
+  const declarations = new Map<string, CellBindingKind>()
+  for (const decl of analysis.functions[0]!.bodyScope.decls.values()) {
+    if (decl.persistent) declarations.set(decl.name, decl.kind as CellBindingKind)
+  }
+  return { declarations, codes: compileAnalyzed(source, analysis, false) }
+}
+
+const compileAnalyzed = (source: Source, analysis: ScopeAnalysis, forceExtra: boolean): ReadonlyArray<Code> => {
   // Every function shares its final source reference. Fill in its hash after hashing the otherwise final code, rather
   // than allocating a second Code and copying every constant pool just to replace that reference.
   const sourceRef = { id: source.id, hash: "" }
   const codes = analysis.functions.map((fnInfo) => compileFunction(source, sourceRef, analysis, fnInfo, forceExtra))
   sourceRef.hash = hashOf(codes)
-
-  if (cacheable) compiled.set(source, codes)
   return codes
 }
 
@@ -306,7 +321,9 @@ const compileFunctionBody = (
     builder.emit(decl.captured ? Op.GET_CELL : Op.GET_LOCAL, 0, decl.slot, idx(node), 1)
 
   const emitStoreDecl = (decl: Decl, isInit: boolean, node?: AstNode) =>
-    builder.emit(decl.captured ? Op.PUT_CELL : Op.PUT_LOCAL, putKind(decl, isInit), decl.slot, idx(node), -1)
+    decl.persistent
+      ? builder.emit(Op.PUT_UPVAL, putKind(decl, isInit), fnInfo.upvalueMap.get(decl)!, idx(node), -1)
+      : builder.emit(decl.captured ? Op.PUT_CELL : Op.PUT_LOCAL, putKind(decl, isInit), decl.slot, idx(node), -1)
 
   const emitLoadRef = (ref: ResolvedRef, node: AstNode, isTypeof = false): void => {
     if (ref.kind === "local") emitLoadDecl(ref.decl, node)
@@ -1771,7 +1788,7 @@ const compileFunctionBody = (
     }
     emitImports(prog.body)
     for (const decl of fnInfo.bodyScope.decls.values()) {
-      if (decl.kind !== "var") continue
+      if (decl.kind !== "var" || decl.persistent) continue
       builder.emit(Op.PUSH_UNDEF, 0, 0, -1, 1)
       emitStoreDecl(decl, true)
     }

@@ -2,11 +2,12 @@
 //!
 //! **Trust model:** `.psbc` blobs are **host-trusted precompiled artifacts** (for example,
 //! precompiled in `build.rs` and embedded via `include_bytes!`, or stored in a host-controlled
-//! cache). Untrusted user JavaScript must always be compiled from source via
-//! [`Runtime::compile_module`](crate::Runtime::compile_module). Even so, decoding verifies a
-//! 64-bit payload checksum and structurally validates every length, tag, index, slot, and jump
-//! target so corrupted, truncated, or wrong-build blobs always return `Err(DecodeError)` without
-//! panicking or over-allocating.
+//! cache). Decoding verifies a 64-bit payload checksum and structurally validates every length,
+//! tag, index, slot, and jump target so corrupted, truncated, or wrong-build blobs return
+//! `Err(DecodeError)` without panicking or over-allocating. However, *executing* forged `.psbc`
+//! bytes can panic the VM or bypass [`Limits::timeout_ms`](crate::Limits::timeout_ms), so callers
+//! must only load host-trusted artifacts and always compile untrusted JavaScript from source via
+//! [`Runtime::compile_module`](crate::Runtime::compile_module).
 //!
 //! Format (`PSBC` v1):
 //! - Header (24 bytes): 4-byte magic (`"PSBC"`), `u32` LE version, `u64` LE `bytecode_format_id()`
@@ -24,8 +25,10 @@ use std::sync::{Arc, OnceLock};
 use num_bigint::{BigInt, Sign};
 
 use crate::bytecode::{
-    Arith, CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, ITER_FOR_AWAIT, Ic, LOCAL_OP_DIV,
-    LOCAL_OP_DIV_I, LOCAL_OP_GET_ELEM, ModuleSource, Op, PROGRAM_SOURCE_TAG, Program, TemplateSite,
+    Arith, CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE,
+    ITER_FOR_AWAIT, ITER_FOR_OF, ITER_SPREAD, Ic, LOCAL_OP_ADD, LOCAL_OP_ADD_I, LOCAL_OP_DIV,
+    LOCAL_OP_DIV_I, LOCAL_OP_GET_ELEM, LOCAL_OP_MUL, LOCAL_OP_MUL_I, LOCAL_OP_SUB, LOCAL_OP_SUB_I,
+    LOCAL_OP_SUB_IMM, ModuleSource, Op, PROGRAM_SOURCE_TAG, Program, TemplateSite,
 };
 use crate::run::CompiledModule;
 use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
@@ -101,6 +104,27 @@ impl Fnv {
     }
 }
 
+const LOCAL_OP_SCHEMA: [(&str, u8); 10] = [
+    ("LOCAL_OP_ADD", LOCAL_OP_ADD),
+    ("LOCAL_OP_SUB", LOCAL_OP_SUB),
+    ("LOCAL_OP_MUL", LOCAL_OP_MUL),
+    ("LOCAL_OP_DIV", LOCAL_OP_DIV),
+    ("LOCAL_OP_GET_ELEM", LOCAL_OP_GET_ELEM),
+    ("LOCAL_OP_ADD_I", LOCAL_OP_ADD_I),
+    ("LOCAL_OP_SUB_I", LOCAL_OP_SUB_I),
+    ("LOCAL_OP_SUB_IMM", LOCAL_OP_SUB_IMM),
+    ("LOCAL_OP_MUL_I", LOCAL_OP_MUL_I),
+    ("LOCAL_OP_DIV_I", LOCAL_OP_DIV_I),
+];
+
+const ITER_SCHEMA: [(&str, u8); 5] = [
+    ("ITER_FOR_OF", ITER_FOR_OF),
+    ("ITER_DESTRUCTURE", ITER_DESTRUCTURE),
+    ("ITER_DELEGATE", ITER_DELEGATE),
+    ("ITER_SPREAD", ITER_SPREAD),
+    ("ITER_FOR_AWAIT", ITER_FOR_AWAIT),
+];
+
 /// Deterministic fingerprint of this build's bytecode ISA, base string/atom table, and snapshot
 /// build identity. Any change to opcodes, codec layout, built-in strings/atoms, or crate version
 /// changes this value and causes `from_bytes` to reject stale `.psbc` bytes cleanly.
@@ -129,10 +153,16 @@ pub(crate) fn bytecode_format_id() -> u64 {
         h.u64(SYM_LAST as u64);
         h.u64(CLASS_BASE as u64);
         h.u64(CLASS_DERIVED as u64);
-        h.u64(LOCAL_OP_DIV as u64);
-        h.u64(LOCAL_OP_GET_ELEM as u64);
-        h.u64(LOCAL_OP_DIV_I as u64);
-        h.u64(ITER_FOR_AWAIT as u64);
+        h.u64(LOCAL_OP_SCHEMA.len() as u64);
+        for &(name, val) in &LOCAL_OP_SCHEMA {
+            h.str(name);
+            h.u64(val as u64);
+        }
+        h.u64(ITER_SCHEMA.len() as u64);
+        for &(name, val) in &ITER_SCHEMA {
+            h.str(name);
+            h.u64(val as u64);
+        }
         hash_arith_schema(&mut h);
         hash_op_schema(&mut h);
         h.0
@@ -1748,4 +1778,32 @@ pub(crate) fn validate_protos(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytecode_format_id_hashes_all_sub_opcode_constants_and_round_trips() {
+        let local_vals: Vec<u8> = LOCAL_OP_SCHEMA.iter().map(|&(_, v)| v).collect();
+        let expected_local: Vec<u8> = (0..=LOCAL_OP_DIV_I).collect();
+        assert_eq!(local_vals, expected_local);
+
+        let iter_vals: Vec<u8> = ITER_SCHEMA.iter().map(|&(_, v)| v).collect();
+        let expected_iter: Vec<u8> = (0..=ITER_FOR_AWAIT).collect();
+        assert_eq!(iter_vals, expected_iter);
+
+        assert_ne!(bytecode_format_id(), 0);
+
+        let compiled = crate::run::compile_module(
+            "const sum = (a, b) => a + b; return { sum };",
+            "test.js",
+            1024,
+        )
+        .expect("compile_module");
+        let bytes = compiled.to_bytes();
+        let decoded = CompiledModule::from_bytes(&bytes).expect("from_bytes");
+        assert_eq!(decoded.to_bytes(), bytes);
+    }
 }

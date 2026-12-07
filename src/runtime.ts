@@ -17,9 +17,30 @@ import {
   type Suspended,
 } from "./runtime/execute.js"
 import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
+import {
+  CellSession,
+  type RestoreSessionOptions,
+  type SessionBinding,
+  type SessionBindingKind,
+  type SessionOptions,
+  type SessionStore,
+  type UnloadResult,
+} from "./runtime/session.js"
+import type { Snapshot } from "./snapshot/snapshot.js"
 
 export { Script, SuspendError }
-export type { Outcome, Result, Run, Suspended }
+export type {
+  Outcome,
+  RestoreSessionOptions,
+  Result,
+  Run,
+  SessionBinding,
+  SessionBindingKind,
+  SessionOptions,
+  SessionStore,
+  Suspended,
+  UnloadResult,
+}
 export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "./runtime/options.js"
 
 /** How one run is stopped: aborting `signal` makes it reject with an `AbortError`. */
@@ -52,6 +73,47 @@ export type Runtime = {
    * when it can't be resumed here.
    */
   readonly resume: (state: Suspended["state"] | Uint8Array) => Program
+  /** Experimental APIs that may change or be removed without compatibility guarantees. */
+  readonly experimental: {
+    /** Starts a persistent session whose top-level declarations survive across sequential `eval` calls. */
+    readonly session: (options?: SessionOptions) => Session
+    /**
+     * Restores a saved idle session into this runtime, which must be the same build and provide every host global
+     * directly referenced or mutated by the saved state (added or unused removed host globals are allowed).
+     * Throws a `SnapshotError` when the state can't be restored here (or lacks a `store` for unloaded bindings).
+     */
+    readonly restore: (state: Snapshot | Uint8Array, options?: RestoreSessionOptions) => Session
+    /**
+     * Resumes a session snapshot that was suspended mid-cell via `session.program(code).suspend()`.
+     * Run `program.run()` to finish (or re-suspend) the cell; once it completes, `session` is idle and ready for more cells.
+     */
+    readonly resume: (state: Snapshot | Uint8Array, options?: RestoreSessionOptions) => ResumedSession
+  }
+}
+
+/** A restored session with its in-flight suspended cell(s) ready to run once. */
+export type ResumedSession = {
+  readonly session: Session
+  /** The first suspended cell's program handle (convenience alias for `programs[0].program`). */
+  readonly program: Program
+  /** Every suspended cell's program handle in start order, tagged with its `runId`. */
+  readonly programs: ReadonlyArray<{ readonly runId: string; readonly program: Program }>
+}
+
+/** A persistent interpreter session. Multiple `eval` / `program` cells may interleave cooperatively at `await`. */
+export type Session = {
+  /** Evaluates code against the session's persistent top-level bindings. Rejects with `AbortError` on abort. */
+  readonly eval: (code: string, options?: ExecuteOptions) => Promise<Result>
+  /** Returns a one-shot suspendable program that executes one cell against this session's persistent bindings. */
+  readonly program: (code: string, options?: ProgramOptions) => Program
+  /** Suspends all currently running cells into one snapshot. Rejects with `SuspendError` when idle or blocked. */
+  readonly suspend: (options?: SuspendOptions) => Promise<Suspended>
+  /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
+  readonly unload: (names?: ReadonlyArray<string>) => Promise<UnloadResult>
+  /** Saves the idle session to a snapshot. Throws `SuspendError` while busy or over `options.maxBytes`. */
+  readonly save: (options?: SuspendOptions) => Snapshot
+  /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
+  readonly bindings: () => ReadonlyArray<SessionBinding>
 }
 
 /**
@@ -84,8 +146,29 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
     program: (code, programOptions) => wrap(start(code, programOptions)),
     compile: compileProgram,
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))),
+    experimental: {
+      session: (sessionOptions) => wrapSession(CellSession.create(setup, sessionOptions)),
+      restore: (state, restoreOptions) => wrapSession(CellSession.restore(setup, state, restoreOptions)),
+      resume: (state, restoreOptions) => {
+        const resumed = CellSession.resume(setup, state, restoreOptions)
+        const programs = resumed.programs.map((item) => ({ runId: item.runId, program: wrap(item.program) }))
+        return { session: wrapSession(resumed.session), program: programs[0]!.program, programs }
+      },
+    },
   }
 }
+
+const wrapSession = (session: CellSession<never>): Session => ({
+  eval: (code, executeOptions) => aborting(session.runCell(code, executeOptions), executeOptions?.signal),
+  program: (code, programOptions) => wrap(session.cellProgram(code, programOptions)),
+  suspend: async (suspendOptions) => {
+    checkMaxBytes(suspendOptions?.maxBytes)
+    return session.suspend(suspendOptions)
+  },
+  unload: (names) => session.unload(names),
+  save: (suspendOptions) => session.save(suspendOptions),
+  bindings: () => session.bindings(),
+})
 
 const wrap = (program: ReturnType<typeof makeProgram<never>>): Program => ({
   run: (runOptions) => aborting(program.run({ signal: runOptions?.signal }), runOptions?.signal),

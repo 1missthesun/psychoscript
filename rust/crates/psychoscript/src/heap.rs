@@ -94,6 +94,13 @@ impl HeapMeter {
         self.debt += old_len.saturating_sub(self.objects) as u64 * OBJECT_BYTES;
         self.objects = new_len;
     }
+
+    /// Charges any uncharged string growth up to `old_len` and resets the high-water mark after the collector frees
+    /// slots at the string arena's end.
+    pub(crate) fn on_strings_truncate(&mut self, old_len: usize, new_len: usize) {
+        self.debt += old_len.saturating_sub(self.strings) as u64 * STRING_BYTES;
+        self.strings = new_len;
+    }
 }
 
 impl Vm {
@@ -126,14 +133,10 @@ impl Vm {
         let outer = self.gc.record_made();
         // Its strings go at the end, as built-in names do, so they are the ones past `str_len`: freed slots wait.
         let str_len = self.atoms.bufs.len();
-        let str_free =
-            (!self.atoms.gc.free.is_empty()).then(|| std::mem::take(&mut self.atoms.gc.free));
+        let str_free = self.atoms.pause_free();
         setup(self);
-        if let Some(free) = str_free {
-            // Only a collection step frees strings, and steps run only at safe points, never inside setup.
-            debug_assert!(self.atoms.gc.free.is_empty());
-            self.atoms.gc.free = free;
-        }
+        // Only a collection step frees strings, and steps run only at safe points, never inside setup.
+        self.atoms.resume_free(str_free);
         let made = self.gc.made(outer);
         self.lazy_builtins.extend(made);
         self.lazy_builtins.extend(len as Id..self.heap.len() as Id);
@@ -316,10 +319,10 @@ pub(crate) fn bigint_bytes(n: &crate::builtins::bigint::BigNum) -> u64 {
 pub(crate) fn measure(vm: &Vm) -> u64 {
     let mut w = Walk {
         vm,
-        objects: vec![false; vm.heap.len()],
-        cells: vec![false; vm.cells.len()],
-        strings: vec![false; vm.atoms.bufs.len()],
-        atoms: vec![false; vm.atoms.atom_str.len()],
+        objects: BitSet::new(vm.heap.len()),
+        cells: BitSet::new(vm.cells.len()),
+        strings: BitSet::new(vm.atoms.bufs.len()),
+        atoms: BitSet::new(vm.atoms.atom_str.len()),
         work: Vec::new(),
         weak: Vec::new(),
         bytes: 0,
@@ -328,15 +331,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
     let stack = vm.atoms.map.get("stack");
     let named = [Some(&vm.names.name), Some(&vm.names.length)];
     let base = vm.snapshot_base.heap;
-    let mut own = vec![false; vm.heap.len().saturating_sub(base)];
-    for id in &vm.lazy_builtins {
-        if let Some(b) = (*id as usize)
-            .checked_sub(base)
-            .and_then(|i| own.get_mut(i))
-        {
-            *b = true;
-        }
-    }
+    let own = lazy_builtin_bitset(vm, base);
     // O(N + E) ephemeron fixpoint: each reachable `WeakMap` is scanned once, parking values whose keys are not yet
     // visited in `waiting` and releasing them as soon as their key is popped.
     let mut scanned_weak = 0;
@@ -355,7 +350,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                 w.bytes += bigint_bytes(n);
                 continue;
             }
-            if (id as usize) < base || own[id as usize - base] {
+            if (id as usize) < base || own.get(id as usize - base) {
                 // A built-in: what the program stored on it counts, its own names and texts do not.
                 crate::reach::children(o, &mut |r| {
                     if !matches!(r, Ref::Str(_)) {
@@ -403,7 +398,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                         w.value(v);
                         continue;
                     };
-                    if w.objects.get(kid as usize) == Some(&true) {
+                    if w.objects.get(kid as usize) {
                         w.value(v);
                     } else {
                         waiting.entry(kid).or_default().push(v);
@@ -420,7 +415,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             let live = m
                 .iter()
                 .filter(|(k, _)| match *k {
-                    Value::Obj(kid) => w.objects.get(kid as usize) == Some(&true),
+                    Value::Obj(kid) => w.objects.get(kid as usize),
                     _ => true,
                 })
                 .count();
@@ -456,12 +451,81 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
     }
 }
 
+/// Compact, bounds-checked bit set replacing `Vec<bool>` mark arrays in [`measure`].
+struct BitSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl BitSet {
+    fn new(len: usize) -> Self {
+        let mut words = vec![0u64; len.div_ceil(64)];
+        let rem = len & 63;
+        if rem != 0
+            && let Some(last) = words.last_mut()
+        {
+            // Pre-set padding bits `len..words.len() * 64` so `insert` needs only one bounds check.
+            *last = !0u64 << rem;
+        }
+        Self { words, len }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> bool {
+        i < self.len
+            && self
+                .words
+                .get(i >> 6)
+                .is_some_and(|&w| (w & (1u64 << (i & 63))) != 0)
+    }
+
+    /// Sets bit `i`, returning `true` when `i < self.len` and the bit was previously unset.
+    #[inline]
+    fn insert(&mut self, i: usize) -> bool {
+        let Some(word) = self.words.get_mut(i >> 6) else {
+            return false;
+        };
+        let mask = 1u64 << (i & 63);
+        let old = *word;
+        if (old & mask) != 0 {
+            return false;
+        }
+        *word = old | mask;
+        true
+    }
+}
+
+/// Builds the lazy-built-in mask above `base`, sized only through the highest in-range lazy ID
+/// (and allocating 0 bytes when `vm.lazy_builtins` has no in-range entries).
+fn lazy_builtin_bitset(vm: &Vm, base: usize) -> BitSet {
+    if vm.lazy_builtins.is_empty() {
+        return BitSet::new(0);
+    }
+    let heap_above_base = vm.heap.len().saturating_sub(base);
+    let own_len = vm
+        .lazy_builtins
+        .iter()
+        .filter_map(|&id| (id as usize).checked_sub(base))
+        .filter(|&i| i < heap_above_base)
+        .max()
+        .map_or(0, |max_i| max_i + 1);
+    let mut own = BitSet::new(own_len);
+    if own_len > 0 {
+        for &id in &vm.lazy_builtins {
+            if let Some(i) = (id as usize).checked_sub(base) {
+                own.insert(i);
+            }
+        }
+    }
+    own
+}
+
 struct Walk<'v> {
     vm: &'v Vm,
-    objects: Vec<bool>,
-    cells: Vec<bool>,
-    strings: Vec<bool>,
-    atoms: Vec<bool>,
+    objects: BitSet,
+    cells: BitSet,
+    strings: BitSet,
+    atoms: BitSet,
     work: Vec<Id>,
     weak: Vec<Id>,
     bytes: u64,
@@ -471,19 +535,13 @@ impl Walk<'_> {
     fn see(&mut self, r: Ref) {
         match r {
             Ref::Obj(id) => {
-                if let Some(seen) = self.objects.get_mut(id as usize)
-                    && !*seen
-                {
-                    *seen = true;
+                if self.objects.insert(id as usize) {
                     self.work.push(id);
                 }
             }
             Ref::Str(s) => self.string(s),
             Ref::Cell(c) => {
-                if let Some(seen) = self.cells.get_mut(c as usize)
-                    && !*seen
-                {
-                    *seen = true;
+                if self.cells.insert(c as usize) {
                     self.value(self.vm.cells[c as usize].get());
                 }
             }
@@ -492,12 +550,8 @@ impl Walk<'_> {
     }
 
     fn atom(&mut self, a: Atom) {
-        if (a as usize) < self.vm.snapshot_base.atoms {
+        if (a as usize) < self.vm.snapshot_base.atoms || !self.atoms.insert(a as usize) {
             return;
-        }
-        match self.atoms.get_mut(a as usize) {
-            Some(seen) if !*seen => *seen = true,
-            _ => return,
         }
         let Some(&s) = self.vm.atoms.atom_str.get(a as usize) else {
             return;
@@ -521,12 +575,208 @@ impl Walk<'_> {
     }
 
     fn string(&mut self, s: u32) {
-        let i = s as usize;
-        if self.strings.get(i) != Some(&false) {
+        if !self.strings.insert(s as usize) {
             return;
         }
-        self.strings[i] = true;
         let r = self.vm.atoms.sref(s);
         self.bytes += STRING_BYTES + 2 * r.len16() as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ProgramOptions, Runtime};
+
+    #[test]
+    fn bitset_empty_and_out_of_range() {
+        let mut bs = BitSet::new(0);
+        assert_eq!(bs.words.capacity(), 0);
+        for i in [0, 1, 63, 64, 65, usize::MAX] {
+            assert!(!bs.get(i), "empty get({i})");
+            assert!(!bs.insert(i), "empty insert({i})");
+        }
+    }
+
+    #[test]
+    fn bitset_word_boundaries_and_padding_bits() {
+        for len in [1, 63, 64, 65, 127, 128, 129, 200] {
+            let mut bs = BitSet::new(len);
+            assert_eq!(bs.words.len(), len.div_ceil(64));
+
+            // Out-of-range indices, including padding bits inside the final u64 word, must stay false.
+            let word_end = bs.words.len() * 64;
+            for i in [
+                len,
+                len + 1,
+                word_end.saturating_sub(1),
+                word_end,
+                usize::MAX,
+            ] {
+                if i >= len {
+                    assert!(!bs.get(i), "len={len} get({i})");
+                    assert!(!bs.insert(i), "len={len} insert({i})");
+                    assert!(!bs.get(i), "len={len} get after insert({i})");
+                }
+            }
+
+            // Boundary indices inside `0..len` toggle from unset -> set once without disturbing neighbors.
+            let mut probes = vec![0, 1, 62, 63, 64, 65, 126, 127, 128, len - 1];
+            probes.retain(|&i| i < len);
+            probes.sort_unstable();
+            probes.dedup();
+            for &i in &probes {
+                assert!(!bs.get(i), "len={len} initial get({i})");
+                assert!(bs.insert(i), "len={len} first insert({i})");
+                assert!(bs.get(i), "len={len} post-insert get({i})");
+                assert!(!bs.insert(i), "len={len} second insert({i})");
+            }
+            for i in 0..len {
+                assert_eq!(bs.get(i), probes.contains(&i), "len={len} check({i})");
+            }
+        }
+    }
+
+    #[test]
+    fn measure_empty_lazy_builtins_allocates_zero_own_bytes() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                let v = ctx
+                    .eval_module(
+                        r#"
+                        const kept = [];
+                        const dup = "shared_text";
+                        for (let i = 0; i < 140; i++) {
+                            let count = i;
+                            kept.push({ i, s: (i & 1) === 0 ? dup : "u" + i, inc: () => ++count });
+                        }
+                        return kept;
+                        "#,
+                        "init.js",
+                    )
+                    .unwrap();
+                ctx.set_global("__kept", v).unwrap();
+                let vm = ctx.vm();
+                assert!(vm.lazy_builtins.is_empty());
+                let own = lazy_builtin_bitset(vm, vm.snapshot_base.heap);
+                assert_eq!(own.len, 0);
+                assert_eq!(own.words.capacity(), 0);
+                let baseline = measure(vm);
+                assert!(baseline > 140 * OBJECT_BYTES);
+
+                // Out-of-range lazy built-in IDs (below base or >= heap.len()) stay ignored and allocate nothing.
+                let base = vm.snapshot_base.heap;
+                let vm_mut = ctx.vm_mut();
+                vm_mut.lazy_builtins.push(0);
+                if base > 0 {
+                    vm_mut.lazy_builtins.push((base - 1) as Id);
+                }
+                vm_mut.lazy_builtins.push(vm_mut.heap.len() as Id);
+                vm_mut.lazy_builtins.push(Id::MAX);
+                let own_oob = lazy_builtin_bitset(vm_mut, base);
+                assert_eq!(own_oob.len, 0);
+                assert_eq!(own_oob.words.capacity(), 0);
+                assert_eq!(measure(vm_mut), baseline);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn measure_populated_lazy_builtins_and_weak_ephemerons() {
+        let rt = Runtime::make();
+        // Early lazy built-ins stay compact even when many user objects follow them.
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                let api = ctx
+                    .eval_module(
+                        r#"
+                        const wm = new WeakMap();
+                        const ws = new WeakSet();
+                        const k1 = { tag: 1 };
+                        const k2 = { tag: 2 };
+                        const payload = { s: "ephemeron_value" };
+                        const big = BigInt("0x100000000000000000000000000000000"); // 129 bits -> counted
+                        const small = BigInt(42);
+                        // Chained ephemeron (k1 -> k2 -> payload) plus unreachable dead entries.
+                        wm.set(k2, payload);
+                        wm.set(k1, k2);
+                        wm.set({ dead: 1 }, { drop: "dead_payload_text" });
+                        ws.add(k1);
+                        ws.add({ dead: 2 });
+                        const filler = [];
+                        for (let i = 0; i < 400; i++) filler.push({ i });
+                        let alive = k1;
+                        return {
+                            keep() { return [wm, ws, alive, big, small, filler.length]; },
+                            dropKey() { alive = null; },
+                        };
+                        "#,
+                        "weak.js",
+                    )
+                    .unwrap();
+                ctx.set_global("__api", api).unwrap();
+                let vm = ctx.vm();
+                let base = vm.snapshot_base.heap;
+                assert!(!vm.lazy_builtins.is_empty());
+                let own = lazy_builtin_bitset(vm, base);
+                let heap_above_base = vm.heap.len().saturating_sub(base);
+                assert!(
+                    own.len < heap_above_base,
+                    "expected compact own bitset ({} < {})",
+                    own.len,
+                    heap_above_base
+                );
+            })
+            .unwrap();
+
+        let with_key = session.heap_bytes() as u64;
+        // Dropping `k1` makes `k1`, `k2`, `payload`, `"ephemeron_value"`, two WeakMap entries, and one WeakSet entry unreachable.
+        session
+            .enter(|ctx| {
+                let api = ctx.get_global("__api").unwrap();
+                let drop_key = ctx.get(api, "dropKey").unwrap();
+                ctx.call(drop_key, api, &[]).unwrap();
+            })
+            .unwrap();
+        let without_key = session.heap_bytes() as u64;
+        // eval_module keys above snapshot_base.atoms count once while live ("tag" shared by k1/k2, "s" on payload).
+        let expected_delta = 3 * (OBJECT_BYTES + PROPERTY_BYTES)
+            + (STRING_BYTES + 2 * "ephemeron_value".len() as u64)
+            + (STRING_BYTES + 2 * "tag".len() as u64)
+            + (STRING_BYTES + 2 * "s".len() as u64)
+            + 3 * ENTRY_BYTES;
+        assert_eq!(with_key - without_key, expected_delta);
+
+        // Late lazy built-in loaded after user objects counts 0 itself and preserves user accounting.
+        let mut live = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+        live.enter(|ctx| {
+            let v = ctx
+                .eval_module(
+                    "const a = []; for (let i = 0; i < 150; i++) a.push({ i }); return a;",
+                    "init.js",
+                )
+                .unwrap();
+            ctx.set_global("__a", v).unwrap();
+        })
+        .unwrap();
+        let before_date = live.heap_bytes();
+        live.enter(|ctx| {
+            let _ = ctx
+                .eval_module("return new Date(0).getTime();", "date.js")
+                .unwrap();
+            assert!(!ctx.vm().lazy_builtins.is_empty());
+        })
+        .unwrap();
+        let after_date = live.heap_bytes();
+        assert_eq!(after_date, before_date);
     }
 }

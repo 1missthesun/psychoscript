@@ -2,6 +2,7 @@ import type { Json } from "./data.js"
 import type { DurableFn, Fn } from "./runtime/contract.js"
 import type { HostTarget } from "./host.js"
 import { locate } from "./runtime/errors.js"
+import type { UnloadedCell } from "./opcodes.js"
 import type { AstNode } from "./runtime/model.js"
 import type { Callable, Cursor, GeneratorObj, Obj, PromiseObj, Value } from "./runtime/objects.js"
 import type { Completion } from "./runtime/signals.js"
@@ -35,7 +36,7 @@ export type Combination = {
  * - `asyncFromSync`: an async-from-sync iterator method's result value settled: answer `made` with it, closing the
  *   synchronous iterator `close` first on a rejection when one is given.
  */
-export type Reaction =
+export type Reaction = (
   | { readonly kind: "await"; readonly frames: Array<Frame> }
   | { readonly kind: "settle"; readonly target: Resolving }
   | {
@@ -61,12 +62,15 @@ export type Reaction =
       readonly close: Cursor | undefined
       readonly site: AstNode
     }
+) & { tag?: number }
 
-/** One queued job, as data: run a settled promise's reaction (resuming parked frames, say), or adopt a thenable. */
-export type Job =
+/** One queued job, as data: run a settled promise's reaction, adopt a thenable, or start a session cell. */
+export type Job = (
   | { readonly kind: "reaction"; readonly reaction: Reaction; readonly settled: Completion }
   | { readonly kind: "thenable"; readonly promise: PromiseObj; readonly thenable: Obj; readonly then: Value }
   | { readonly kind: "thenable-get"; readonly promise: PromiseObj; readonly thenable: Obj }
+  | { readonly kind: "cell"; readonly frame: Frame; readonly tag: number }
+) & { tag?: number }
 
 /**
  * How a host call runs, from its function's options (see `Host.Type`): `sync` and `sync-thenable` calls block the job
@@ -95,6 +99,8 @@ export class HostCall {
   work: unknown = undefined
   /** Whether host functions crossed back among its arguments: they have no data form, so it blocks a suspend. */
   holdsFunctions = false
+  /** Owning session cell tag for concurrent cells; undefined for single-run programs. */
+  tag: number | undefined = undefined
   /** What the program names it by, where it is among the host globals, and whose hooks save what it returns. */
   readonly label: string
   readonly path: ReadonlyArray<string> | undefined
@@ -159,7 +165,8 @@ type Settles = {
  * - `stuck`: nothing can run or settle any more; `node` is the `await` that waits forever, when one is known.
  */
 export type Stop =
-  | { readonly kind: "done"; readonly completion: Completion }
+  | { readonly kind: "done"; readonly completion: Completion; readonly tag?: number }
   | { readonly kind: "host"; readonly calls: ReadonlyArray<HostCall> }
+  | { readonly kind: "fault"; readonly unloaded: UnloadedCell }
   | { readonly kind: "slice" }
   | { readonly kind: "stuck"; readonly node: AstNode | undefined }

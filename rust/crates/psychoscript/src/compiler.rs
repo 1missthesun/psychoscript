@@ -708,7 +708,8 @@ fn compile_tail(
     c.init_scope(&tail_syms);
 
     let tail_body = &program.body[prefix.stub_stmts..];
-    if c.hoist_functions(tail_body).is_err() {
+    // No call-position analysis across the prelude boundary: every tail function is ready from the start.
+    if c.hoist_functions(tail_body, None, program.span).is_err() {
         return None;
     }
     let n = tail_body.len();
@@ -1775,6 +1776,27 @@ fn unsupported(what: &str, span: oxc_span::Span) -> CompileError {
 }
 
 #[derive(Clone, Copy)]
+enum ConstPrim {
+    Num(f64),
+    Bool(bool),
+    Null,
+    Undef,
+}
+
+impl ConstPrim {
+    fn num(n: f64) -> Self {
+        // Canonicalize NaN bit patterns so bytecode and module bytes match across architectures.
+        ConstPrim::Num(if n.is_nan() { f64::NAN } else { n })
+    }
+}
+
+/// Recursion and node-visit caps for compile-time constant folding.
+const MAX_CONST_FOLD_DEPTH: u8 = 64;
+const MAX_CONST_FOLD_NODES: u16 = 256;
+/// Bounds hoisted-function reachability analysis per statement list on adversarial inputs.
+const MAX_HOIST_GRAPH_FNS: usize = 512;
+
+#[derive(Clone, Copy)]
 enum Store {
     Local(u32),
     Cell(u32),
@@ -1846,6 +1868,9 @@ struct FnState<'a> {
     new_target: u32,
     /// A method whose `super` reads its home object, or an arrow that takes it from its method.
     home: bool,
+    /// Conservative lower bound on the source offset in the immediate parent function at which
+    /// this closure can first be created or reached (for TDZ-sound outer `const` propagation).
+    min_call_pos: u32,
 }
 
 struct Compiler<'a, 's> {
@@ -1854,6 +1879,7 @@ struct Compiler<'a, 's> {
     atoms: &'s mut Strings,
     fns: Vec<FnState<'a>>,
     syms: FxHashMap<SymbolId, SymInfo>,
+    const_vals: FxHashMap<SymbolId, ConstPrim>,
     captured: FxHashSet<SymbolId>,
     protos: Vec<FuncProto>,
     consts: Vec<Value>,
@@ -1915,6 +1941,7 @@ impl<'a, 's> Compiler<'a, 's> {
             atoms,
             fns: Vec::new(),
             syms: FxHashMap::default(),
+            const_vals: FxHashMap::default(),
             captured: FxHashSet::default(),
             protos: Vec::new(),
             consts: Vec::new(),
@@ -2251,6 +2278,21 @@ impl<'a, 's> Compiler<'a, 's> {
         self.emit(Op::Const(i));
     }
 
+    fn push_const_prim(&mut self, val: ConstPrim) {
+        match val {
+            ConstPrim::Num(n) => self.push_num(n),
+            ConstPrim::Bool(b) => {
+                self.emit(if b { Op::True } else { Op::False });
+            }
+            ConstPrim::Null => {
+                self.emit(Op::Null);
+            }
+            ConstPrim::Undef => {
+                self.emit(Op::Undef);
+            }
+        }
+    }
+
     /// A BigInt literal, from its decimal digits; past the size cap, the RangeError where it stands.
     fn push_bigint(&mut self, digits: &str) {
         if let Some(i) = self.big_consts.get(digits) {
@@ -2467,10 +2509,144 @@ impl<'a, 's> Compiler<'a, 's> {
         Ok(())
     }
 
-    fn hoist_functions(&mut self, stmts: &'a [Statement<'a>]) -> R<()> {
+    /// Records pure primitive `const` initializers declared directly in a non-`switch` statement list
+    /// before hoisting sibling functions, so safe reads inside those functions can fold them.
+    fn scan_const_decls(&mut self, stmts: &'a [Statement<'a>]) {
+        for st in stmts {
+            let Statement::VariableDeclaration(d) = st else {
+                continue;
+            };
+            if d.kind != VariableDeclarationKind::Const {
+                continue;
+            }
+            for decl in &d.declarations {
+                let (BindingPattern::BindingIdentifier(id), Some(init)) = (&decl.id, &decl.init)
+                else {
+                    continue;
+                };
+                let Some(sym) = id.symbol_id.get() else {
+                    continue;
+                };
+                let sym = self.class_inner.get(&sym).copied().unwrap_or(sym);
+                let Some(info) = self.syms.get(&sym).copied() else {
+                    continue;
+                };
+                if !info.is_const || info.switch_scoped || info.depth != self.depth() {
+                    continue;
+                }
+                if let Some(val) = self.eval_const_expr(init) {
+                    self.const_vals.insert(sym, val);
+                }
+            }
+        }
+    }
+
+    /// Returns a conservative lower bound on the source offset inside the current function from
+    /// which each direct `FunctionDeclaration` in `decls` can first be transitively reached.
+    fn compute_hoist_call_pos(
+        &self,
+        decls: &[&'a Function<'a>],
+        scope: Option<ScopeId>,
+        block_span: oxc_span::Span,
+    ) -> Vec<u32> {
+        let Some(scope) = scope else {
+            return vec![0; decls.len()];
+        };
+        if decls.len() > MAX_HOIST_GRAPH_FNS {
+            return vec![0; decls.len()];
+        }
+        let enclosing_fn = |pos: u32| -> Option<usize> {
+            let k = decls.partition_point(|d| d.span.start <= pos);
+            let j = k.checked_sub(1)?;
+            (pos < decls[j].span.end).then_some(j)
+        };
+        let mut early = vec![u32::MAX; decls.len()];
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
+        for (i, f) in decls.iter().enumerate() {
+            let Some(sym) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+                early[i] = 0;
+                continue;
+            };
+            if !self.is_bound(sym)
+                || self.scoping.symbol_scope_id(sym) != scope
+                || !self.scoping.symbol_redeclarations(sym).is_empty()
+            {
+                early[i] = 0;
+                continue;
+            }
+            for &rid in self.scoping.get_resolved_reference_ids(sym) {
+                let pos = self
+                    .nodes
+                    .kind(self.scoping.get_reference(rid).node_id())
+                    .span()
+                    .start;
+                if pos < block_span.start {
+                    early[i] = early[i].min(pos);
+                } else if pos >= block_span.end {
+                    early[i] = early[i].min(block_span.start);
+                } else if let Some(j) = enclosing_fn(pos) {
+                    if j != i {
+                        adj[j].push(i);
+                    }
+                } else {
+                    early[i] = early[i].min(pos);
+                }
+            }
+        }
+        let mut heap = std::collections::BinaryHeap::new();
+        for (i, &e) in early.iter().enumerate() {
+            if e < u32::MAX {
+                heap.push(std::cmp::Reverse((e, i)));
+            }
+        }
+        while let Some(std::cmp::Reverse((e, u))) = heap.pop() {
+            if e != early[u] {
+                continue;
+            }
+            for &v in &adj[u] {
+                if e < early[v] {
+                    early[v] = e;
+                    heap.push(std::cmp::Reverse((e, v)));
+                }
+            }
+        }
+        early
+    }
+
+    fn hoist_functions(
+        &mut self,
+        stmts: &'a [Statement<'a>],
+        scope: Option<ScopeId>,
+        block_span: oxc_span::Span,
+    ) -> R<()> {
+        let decls: Vec<&'a Function<'a>> = stmts
+            .iter()
+            .filter_map(|st| match st {
+                Statement::FunctionDeclaration(f) => Some(f.as_ref()),
+                _ => None,
+            })
+            .collect();
+        if decls.is_empty() {
+            return Ok(());
+        }
+        let early = self.compute_hoist_call_pos(&decls, scope, block_span);
+        for (f, min_call_pos) in decls.into_iter().zip(early) {
+            self.closure_for_function_at(f, None, min_call_pos)?;
+            let id = f.id.as_ref().and_then(|id| id.symbol_id.get());
+            match id {
+                Some(s) => self.store_symbol(s, BindMode::Init, f.span.start)?,
+                None => {
+                    self.emit(Op::Pop);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn hoist_functions_at(&mut self, stmts: &'a [Statement<'a>], min_call_pos: u32) -> R<()> {
         for st in stmts {
             if let Statement::FunctionDeclaration(f) = st {
-                self.closure_for_function(f, None)?;
+                self.closure_for_function_at(f, None, min_call_pos)?;
                 let id = f.id.as_ref().and_then(|id| id.symbol_id.get());
                 match id {
                     Some(s) => self.store_symbol(s, BindMode::Init, f.span.start)?,
@@ -2481,6 +2657,141 @@ impl<'a, 's> Compiler<'a, 's> {
             }
         }
         Ok(())
+    }
+
+    /// Returns the known primitive value of `const` binding `s` if a read at `ref_pos` inside
+    /// the current function is statically guaranteed to observe `s` initialized (never in TDZ).
+    fn const_val_of(&self, s: SymbolId, ref_pos: u32) -> Option<ConstPrim> {
+        let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        let val = *self.const_vals.get(&s)?;
+        let info = self.syms.get(&s)?;
+        if !info.is_const || info.switch_scoped {
+            return None;
+        }
+        if info.depth == self.depth() {
+            (!self.needs_check(info, ref_pos)).then_some(val)
+        } else if info.depth < self.depth() {
+            // Any descendant closure at depth > info.depth can run only after the direct child
+            // closure at `info.depth + 1` has been created or reached inside `info.depth`.
+            (self.fns[info.depth + 1].min_call_pos >= info.decl_end).then_some(val)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates a pure, non-throwing primitive constant expression with exact IEEE-754 semantics.
+    fn eval_const_expr(&self, expr: &Expression<'_>) -> Option<ConstPrim> {
+        let mut budget = MAX_CONST_FOLD_NODES;
+        self.eval_const_expr_rec(expr, 0, &mut budget)
+    }
+
+    fn eval_const_expr_rec(
+        &self,
+        expr: &Expression<'_>,
+        depth: u8,
+        budget: &mut u16,
+    ) -> Option<ConstPrim> {
+        if depth >= MAX_CONST_FOLD_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        match expr {
+            Expression::NumericLiteral(n) => Some(ConstPrim::num(n.value)),
+            Expression::BooleanLiteral(b) => Some(ConstPrim::Bool(b.value)),
+            Expression::NullLiteral(_) => Some(ConstPrim::Null),
+            Expression::ParenthesizedExpression(p) => {
+                self.eval_const_expr_rec(&p.expression, depth + 1, budget)
+            }
+            Expression::Identifier(id) => match self.ident_symbol(id) {
+                Some(s) => self.const_val_of(s, id.span.start),
+                None if id.name == "undefined" => Some(ConstPrim::Undef),
+                None => None,
+            },
+            Expression::UnaryExpression(u) => {
+                let v = self.eval_const_expr_rec(&u.argument, depth + 1, budget)?;
+                match (u.operator, v) {
+                    (UnaryOperator::UnaryNegation, ConstPrim::Num(x)) => Some(ConstPrim::num(-x)),
+                    (UnaryOperator::UnaryPlus, ConstPrim::Num(x)) => Some(ConstPrim::num(x)),
+                    (UnaryOperator::BitwiseNot, ConstPrim::Num(x)) => {
+                        Some(ConstPrim::num((!crate::value::to_int32(x)) as f64))
+                    }
+                    (UnaryOperator::LogicalNot, ConstPrim::Num(x)) => {
+                        Some(ConstPrim::Bool(x == 0.0 || x.is_nan()))
+                    }
+                    (UnaryOperator::LogicalNot, ConstPrim::Bool(b)) => Some(ConstPrim::Bool(!b)),
+                    (UnaryOperator::LogicalNot, ConstPrim::Null | ConstPrim::Undef) => {
+                        Some(ConstPrim::Bool(true))
+                    }
+                    _ => None,
+                }
+            }
+            Expression::BinaryExpression(b) => {
+                let ConstPrim::Num(a) = self.eval_const_expr_rec(&b.left, depth + 1, budget)?
+                else {
+                    return None;
+                };
+                let ConstPrim::Num(c) = self.eval_const_expr_rec(&b.right, depth + 1, budget)?
+                else {
+                    return None;
+                };
+                match b.operator {
+                    BinaryOperator::Addition => Some(ConstPrim::num(a + c)),
+                    BinaryOperator::Subtraction => Some(ConstPrim::num(a - c)),
+                    BinaryOperator::Multiplication => Some(ConstPrim::num(a * c)),
+                    BinaryOperator::Division => Some(ConstPrim::num(a / c)),
+                    BinaryOperator::Remainder => Some(ConstPrim::num(crate::vm::js_rem(a, c))),
+                    BinaryOperator::BitwiseAnd => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num((x & y) as f64))
+                    }
+                    BinaryOperator::BitwiseOR => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num((x | y) as f64))
+                    }
+                    BinaryOperator::BitwiseXOR => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num((x ^ y) as f64))
+                    }
+                    BinaryOperator::ShiftLeft => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num(x.wrapping_shl(y as u32 & 31) as f64))
+                    }
+                    BinaryOperator::ShiftRight => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num((x >> (y as u32 & 31)) as f64))
+                    }
+                    BinaryOperator::ShiftRightZeroFill => {
+                        let (x, y) = (crate::value::to_int32(a), crate::value::to_int32(c));
+                        Some(ConstPrim::num(((x as u32) >> (y as u32 & 31)) as f64))
+                    }
+                    BinaryOperator::LessThan => Some(ConstPrim::Bool(a < c)),
+                    BinaryOperator::LessEqualThan => Some(ConstPrim::Bool(a <= c)),
+                    BinaryOperator::GreaterThan => Some(ConstPrim::Bool(a > c)),
+                    BinaryOperator::GreaterEqualThan => Some(ConstPrim::Bool(a >= c)),
+                    BinaryOperator::StrictEquality => Some(ConstPrim::Bool(a == c)),
+                    BinaryOperator::StrictInequality => Some(ConstPrim::Bool(a != c)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `expr` folds to a number that `push_num` emits as `Op::Int`.
+    fn is_int_const(&self, expr: &Expression<'_>) -> bool {
+        let Some(ConstPrim::Num(n)) = self.eval_const_expr(expr) else {
+            return false;
+        };
+        n.fract() == 0.0 && n.abs() <= i32::MAX as f64 && !(n == 0.0 && n.is_sign_negative())
+    }
+
+    /// Exact constant integer in `1..=255` for fused `arr[idx + off]` element offsets.
+    fn u8_pos_const(&self, expr: &Expression<'_>) -> Option<u8> {
+        let ConstPrim::Num(v) = self.eval_const_expr(expr)? else {
+            return None;
+        };
+        // Require off >= 1 so off == 0 unambiguously means plain `arr[idx]` with no `+`.
+        (v.fract() == 0.0 && v >= 1.0 && v <= u8::MAX as f64).then_some(v as u8)
     }
 
     fn needs_check(&self, info: &SymInfo, ref_pos: u32) -> bool {
@@ -2526,6 +2837,10 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn load_symbol(&mut self, s: SymbolId, ref_pos: u32) -> R<()> {
         let s = self.class_inner.get(&s).copied().unwrap_or(s);
+        if let Some(val) = self.const_val_of(s, ref_pos) {
+            self.push_const_prim(val);
+            return Ok(());
+        }
         let info = self.symbol_info(s)?;
         let chk = self.needs_check(&info, ref_pos);
         if info.depth == self.depth() {
@@ -2832,12 +3147,9 @@ impl<'a, 's> Compiler<'a, 's> {
                 } else if let Expression::BinaryExpression(b) = key
                     && b.operator == BinaryOperator::Addition
                     && let Some(idx) = self.plain_local_read_u8(&b.left)
-                    && let Expression::NumericLiteral(n) = b.right.without_parentheses()
-                    && n.value >= 1.0
-                    && n.value <= 255.0
-                    && n.value.fract() == 0.0
+                    && let Some(off) = self.u8_pos_const(&b.right)
                 {
-                    (idx, n.value as u8)
+                    (idx, off)
                 } else {
                     return false;
                 };
@@ -2888,7 +3200,7 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     /// Emits a `LocalStore` local-immediate arithmetic op writing directly into `dst`, when `rhs` is a binary
-    /// `+ / - / * / /` between a plain readable local (< 256) and an exact `i32` literal (excluding `-0.0`).
+    /// `+ / - / * / /` between a plain readable local (< 256) and an exact `i32` constant (excluding `-0.0`).
     fn try_emit_local_imm_to(&mut self, dst: u8, rhs: &'a Expression<'a>) -> bool {
         let Expression::BinaryExpression(b) = rhs.without_parentheses() else {
             return false;
@@ -2902,21 +3214,20 @@ impl<'a, 's> Compiler<'a, 's> {
                 };
                 let (Some(src), Some(k)) = (
                     self.plain_local_read(id).and_then(|l| u8::try_from(l).ok()),
-                    Self::i32_literal(rhs),
+                    self.i32_const(rhs),
                 ) else {
                     return false;
                 };
                 (crate::bytecode::LOCAL_OP_ADD_I, src, k)
             }
             BinaryOperator::Subtraction => {
-                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i32_literal(rhs)) {
+                if let (Expression::Identifier(id), Some(k)) = (lhs, self.i32_const(rhs)) {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
                     };
                     (crate::bytecode::LOCAL_OP_SUB_I, src, k)
-                } else if let (Some(k), Expression::Identifier(id)) = (Self::i32_literal(lhs), rhs)
-                {
+                } else if let (Some(k), Expression::Identifier(id)) = (self.i32_const(lhs), rhs) {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
@@ -2927,14 +3238,13 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
             }
             BinaryOperator::Multiplication => {
-                if let (Expression::Identifier(id), Some(k)) = (lhs, Self::i32_literal(rhs)) {
+                if let (Expression::Identifier(id), Some(k)) = (lhs, self.i32_const(rhs)) {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
                     };
                     (crate::bytecode::LOCAL_OP_MUL_I, src, k)
-                } else if let (Some(k), Expression::Identifier(id)) = (Self::i32_literal(lhs), rhs)
-                {
+                } else if let (Some(k), Expression::Identifier(id)) = (self.i32_const(lhs), rhs) {
                     let Some(src) = self.plain_local_read(id).and_then(|l| u8::try_from(l).ok())
                     else {
                         return false;
@@ -2950,7 +3260,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 };
                 let (Some(src), Some(k)) = (
                     self.plain_local_read(id).and_then(|l| u8::try_from(l).ok()),
-                    Self::i32_literal(rhs),
+                    self.i32_const(rhs),
                 ) else {
                     return false;
                 };
@@ -2963,17 +3273,132 @@ impl<'a, 's> Compiler<'a, 's> {
         true
     }
 
-    /// Exact integer literal fitting in `i32` (excluding `-0.0`), for `AddLocalI`/`SubLocalI`.
-    fn i32_literal(e: &Expression) -> Option<i32> {
-        let v = match e.without_parentheses() {
-            Expression::NumericLiteral(n) => n.value,
+    fn is_numeric_literal(e: &Expression) -> bool {
+        match e.without_parentheses() {
+            Expression::NumericLiteral(_) => true,
             Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
-                let Expression::NumericLiteral(n) = u.argument.without_parentheses() else {
+                matches!(
+                    u.argument.without_parentheses(),
+                    Expression::NumericLiteral(_)
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn is_num_one(e: &Expression) -> bool {
+        matches!(e.without_parentheses(), Expression::NumericLiteral(n) if n.value == 1.0)
+    }
+
+    /// Plain mutable local incremented by `1` in `for (...; i < lim; u)`: `i++`/`++i`, or
+    /// `i += 1` / `i = i + 1` / `i = 1 + i` when `f.init` sets `i` to a numeric literal and
+    /// `i` has no other write or redeclaration inside the remainder of the loop (so `i` stays
+    /// a JS `Number` and `+ 1` is identical to `++`).
+    fn for_loop_inc_local(&self, f: &ForStatement<'a>, u: &Expression<'a>) -> Option<u32> {
+        match u.without_parentheses() {
+            Expression::UpdateExpression(upd) if upd.operator == UpdateOperator::Increment => {
+                let SimpleAssignmentTarget::AssignmentTargetIdentifier(upd_id) = &upd.argument
+                else {
                     return None;
                 };
-                -n.value
+                self.plain_local(upd_id)
             }
-            _ => return None,
+            Expression::AssignmentExpression(a) => {
+                let AssignmentTarget::AssignmentTargetIdentifier(upd_id) = &a.left else {
+                    return None;
+                };
+                let idx_u32 = self.plain_local(upd_id)?;
+                let idx_sym = self.ident_symbol(upd_id)?;
+                let upd_ref = upd_id.reference_id.get()?;
+                match a.operator {
+                    AssignmentOperator::Addition if Self::is_num_one(&a.right) => {}
+                    AssignmentOperator::Assign => {
+                        let Expression::BinaryExpression(bin) = a.right.without_parentheses()
+                        else {
+                            return None;
+                        };
+                        let is_idx = |e: &Expression| {
+                            matches!(
+                                e.without_parentheses(),
+                                Expression::Identifier(id) if self.ident_symbol(id) == Some(idx_sym)
+                            )
+                        };
+                        if bin.operator != BinaryOperator::Addition
+                            || !((is_idx(&bin.left) && Self::is_num_one(&bin.right))
+                                || (Self::is_num_one(&bin.left) && is_idx(&bin.right)))
+                        {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                let init_end = match f.init.as_ref()? {
+                    ForStatementInit::VariableDeclaration(d)
+                        if matches!(
+                            d.kind,
+                            VariableDeclarationKind::Let | VariableDeclarationKind::Var
+                        ) =>
+                    {
+                        let decl = d.declarations.iter().rev().find(|decl| {
+                            matches!(
+                                &decl.id,
+                                BindingPattern::BindingIdentifier(bid)
+                                    if bid.symbol_id.get() == Some(idx_sym)
+                            )
+                        })?;
+                        decl.init.as_ref().filter(|e| Self::is_numeric_literal(e))?;
+                        decl.span.end
+                    }
+                    other => {
+                        let Expression::AssignmentExpression(init_a) =
+                            other.as_expression()?.without_parentheses()
+                        else {
+                            return None;
+                        };
+                        let AssignmentTarget::AssignmentTargetIdentifier(init_id) = &init_a.left
+                        else {
+                            return None;
+                        };
+                        if init_a.operator != AssignmentOperator::Assign
+                            || self.ident_symbol(init_id) != Some(idx_sym)
+                            || !Self::is_numeric_literal(&init_a.right)
+                        {
+                            return None;
+                        }
+                        init_a.span.end
+                    }
+                };
+                let loop_end = f.span.end;
+                let in_tail = |span: oxc_span::Span| span.start >= init_end && span.end <= loop_end;
+                if in_tail(self.scoping.symbol_span(idx_sym))
+                    || self
+                        .scoping
+                        .symbol_redeclarations(idx_sym)
+                        .iter()
+                        .any(|r| in_tail(r.span))
+                {
+                    return None;
+                }
+                let has_other_write =
+                    self.scoping
+                        .get_resolved_reference_ids(idx_sym)
+                        .iter()
+                        .any(|rid| {
+                            *rid != upd_ref && {
+                                let r = self.scoping.get_reference(*rid);
+                                r.is_write() && in_tail(self.nodes.kind(r.node_id()).span())
+                            }
+                        });
+                (!has_other_write).then_some(idx_u32)
+            }
+            _ => None,
+        }
+    }
+
+    /// Exact constant integer fitting in `i32` (excluding `-0.0`), for `AddLocalI`/`SubLocalI`/`LocalStore`.
+    fn i32_const(&self, e: &Expression) -> Option<i32> {
+        let ConstPrim::Num(v) = self.eval_const_expr(e)? else {
+            return None;
         };
         if v.fract() == 0.0
             && v >= i32::MIN as f64
@@ -3001,17 +3426,9 @@ impl<'a, 's> Compiler<'a, 's> {
                 let Expression::Identifier(idx_id) = bin.left.without_parentheses() else {
                     return None;
                 };
-                let Expression::NumericLiteral(n) = bin.right.without_parentheses() else {
-                    return None;
-                };
-                let v = n.value;
-                // Require off >= 1 so off == 0 unambiguously means plain `arr[idx]` with no `+`.
-                if v.fract() == 0.0 && v >= 1.0 && v <= u8::MAX as f64 {
-                    let idx_l = self.plain_local_read(idx_id)?;
-                    Some((v as u8, arr_l, idx_l))
-                } else {
-                    None
-                }
+                let off = self.u8_pos_const(&bin.right)?;
+                let idx_l = self.plain_local_read(idx_id)?;
+                Some((off, arr_l, idx_l))
             }
             _ => None,
         }
@@ -3021,6 +3438,9 @@ impl<'a, 's> Compiler<'a, 's> {
     /// and never to throw, so evaluating `e` before reading `arr`/`idx` in `SetElemLocalOff` is
     /// completely unobservable.
     fn is_pure_set_elem_rhs(&self, e: &Expression) -> bool {
+        if self.eval_const_expr(e).is_some() {
+            return true;
+        }
         match e.without_parentheses() {
             Expression::NumericLiteral(_)
             | Expression::BooleanLiteral(_)
@@ -3155,7 +3575,8 @@ impl<'a, 's> Compiler<'a, 's> {
         };
         self.init_scope(&syms);
         self.imports(&program.body)?;
-        self.hoist_functions(&program.body)?;
+        self.scan_const_decls(&program.body);
+        self.hoist_functions(&program.body, program.scope_id.get(), program.span)?;
         if program.body.is_empty()
             && let Some(d) = program.directives.last()
         {
@@ -3216,6 +3637,15 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     fn closure_for_function(&mut self, f: &'a Function<'a>, name: Option<&str>) -> R<()> {
+        self.closure_for_function_at(f, name, f.span.start)
+    }
+
+    fn closure_for_function_at(
+        &mut self,
+        f: &'a Function<'a>,
+        name: Option<&str>,
+        min_call_pos: u32,
+    ) -> R<()> {
         let Some(body) = &f.body else {
             return Err(unsupported("Function declarations without a body", f.span));
         };
@@ -3241,6 +3671,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_arrow: false,
             self_sym,
             text: Some([f.span.start, f.span.end]),
+            min_call_pos,
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -3271,6 +3702,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_arrow: true,
             self_sym: None,
             text: Some([f.span.start, f.span.end]),
+            min_call_pos: f.span.start,
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -3286,6 +3718,7 @@ impl<'a, 's> Compiler<'a, 's> {
         self.f().class = spec.class;
         self.f().fields = spec.fields;
         self.f().method = spec.method;
+        self.f().min_call_pos = spec.min_call_pos;
         let no_items: &[FormalParameter<'a>] = &[];
         let (items, rest) = match spec.params {
             Some(p) => (&p.items[..], p.rest.as_deref()),
@@ -3393,7 +3826,8 @@ impl<'a, 's> Compiler<'a, 's> {
         }
         match spec.body {
             FnBody::Block(b) => {
-                self.hoist_functions(&b.statements)?;
+                self.scan_const_decls(&b.statements);
+                self.hoist_functions(&b.statements, spec.scope, b.span)?;
                 for st in &b.statements {
                     self.stmt(st)?;
                 }
@@ -3479,7 +3913,8 @@ impl<'a, 's> Compiler<'a, 's> {
             None => Vec::new(),
         };
         self.init_scope(&syms);
-        self.hoist_functions(&b.body)?;
+        self.scan_const_decls(&b.body);
+        self.hoist_functions(&b.body, b.scope_id.get(), b.span)?;
         self.stmts(&b.body)
     }
 
@@ -3630,7 +4065,7 @@ impl<'a, 's> Compiler<'a, 's> {
             && let Some(l) = self.plain_local(id)
         {
             self.pos = a.span.start;
-            if let Some(k) = Self::i32_literal(&a.right) {
+            if let Some(k) = self.i32_const(&a.right) {
                 self.emit(Op::AddLocalI(l, k));
             } else {
                 self.expr(&a.right)?;
@@ -3642,7 +4077,7 @@ impl<'a, 's> Compiler<'a, 's> {
             && a.operator == AssignmentOperator::Subtraction
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
             && let Some(l) = self.plain_local(id)
-            && let Some(k) = Self::i32_literal(&a.right)
+            && let Some(k) = self.i32_const(&a.right)
         {
             self.pos = a.span.start;
             self.emit(Op::SubLocalI(l, k));
@@ -3655,7 +4090,7 @@ impl<'a, 's> Compiler<'a, 's> {
             )
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
             && let Some(dst) = self.plain_local(id).and_then(|l| u8::try_from(l).ok())
-            && let Some(k) = Self::i32_literal(&a.right)
+            && let Some(k) = self.i32_const(&a.right)
         {
             let kind = if a.operator == AssignmentOperator::Multiplication {
                 crate::bytecode::LOCAL_OP_MUL_I
@@ -4010,10 +4445,7 @@ impl<'a, 's> Compiler<'a, 's> {
             && let Expression::Identifier(lhs_id) = b.left.without_parentheses()
             && let Expression::Identifier(rhs_id) = b.right.without_parentheses()
             && let Some(u) = &f.update
-            && let Expression::UpdateExpression(upd) = u.without_parentheses()
-            && upd.operator == UpdateOperator::Increment
-            && let SimpleAssignmentTarget::AssignmentTargetIdentifier(upd_id) = &upd.argument
-            && let Some(idx_u32) = self.plain_local(upd_id)
+            && let Some(idx_u32) = self.for_loop_inc_local(f, u)
             && let Ok(idx) = u8::try_from(idx_u32)
             && self.plain_local_read(lhs_id) == Some(idx_u32)
             && let Some(lim) = self
@@ -4294,7 +4726,7 @@ impl<'a, 's> Compiler<'a, 's> {
         };
         self.init_scope(&syms);
         for case in &s.cases {
-            self.hoist_functions(&case.consequent)?;
+            self.hoist_functions_at(&case.consequent, s.span.start)?;
         }
         let mut jumps = Vec::new();
         for case in &s.cases {
@@ -4717,8 +5149,18 @@ impl<'a, 's> Compiler<'a, 's> {
             Expression::ObjectExpression(o) => self.object_lit(o)?,
             Expression::ArrowFunctionExpression(a) => self.closure_for_arrow(a, None)?,
             Expression::FunctionExpression(f) => self.closure_for_function(f, None)?,
-            Expression::UnaryExpression(u) => self.unary(u)?,
+            Expression::UnaryExpression(u) => {
+                if let Some(val) = self.eval_const_expr(e) {
+                    self.push_const_prim(val);
+                } else {
+                    self.unary(u)?;
+                }
+            }
             Expression::BinaryExpression(b) => {
+                if let Some(val) = self.eval_const_expr(e) {
+                    self.push_const_prim(val);
+                    return Ok(());
+                }
                 if self.try_emit_linear_op(b) {
                     return Ok(());
                 }
@@ -4737,7 +5179,7 @@ impl<'a, 's> Compiler<'a, 's> {
                             return Ok(());
                         }
                         (Some((sym, ai)), None)
-                            if !is_int_literal(&b.right)
+                            if !self.is_int_const(&b.right)
                                 && !self.expr_writes_symbol(&b.right, sym) =>
                         {
                             self.expr(&b.right)?;
@@ -5560,6 +6002,8 @@ struct FnSpec<'a, 'n> {
     self_sym: Option<SymbolId>,
     /// The function's source text, as `Function.prototype.toString` returns it (see `FuncProto::text`).
     text: Option<[u32; 2]>,
+    /// Earliest source offset in the immediate parent function at which this closure can execute.
+    min_call_pos: u32,
 }
 
 impl<'a> FnState<'a> {
@@ -5587,6 +6031,7 @@ impl<'a> FnState<'a> {
             this_upval: None,
             new_target: 0,
             home: false,
+            min_call_pos: 0,
         }
     }
 }
@@ -5644,21 +6089,6 @@ fn pattern_name<'x>(p: &'x BindingPattern) -> Option<&'x str> {
 
 fn is_builtin_global(name: &str) -> bool {
     crate::builtins::GLOBAL_NAMES.contains(&name)
-}
-
-fn is_int_literal(expr: &Expression<'_>) -> bool {
-    let n = match expr.without_parentheses() {
-        Expression::NumericLiteral(n) => n.value,
-        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
-            if let Expression::NumericLiteral(n) = &u.argument {
-                -n.value
-            } else {
-                return false;
-            }
-        }
-        _ => return false,
-    };
-    n.fract() == 0.0 && n.abs() <= i32::MAX as f64 && !(n == 0.0 && n.is_sign_negative())
 }
 
 fn binary_op(op: BinaryOperator) -> Op {
@@ -5960,6 +6390,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     is_arrow: false,
                     self_sym: None,
                     text: Some([c.span.start, c.span.end]),
+                    min_call_pos: c.span.start,
                 })?
             }
             None => self.compile_function(FnSpec {
@@ -5975,6 +6406,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 is_arrow: false,
                 self_sym: None,
                 text: Some([c.span.start, c.span.end]),
+                min_call_pos: c.span.start,
             })?,
         };
         self.pos = c.span.start;
@@ -6040,6 +6472,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 is_arrow: false,
                 self_sym: None,
                 text: None,
+                min_call_pos: c.span.start,
             })?;
             self.pos = c.span.start;
             self.emit(Op::Closure(idx));
@@ -6065,6 +6498,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 is_arrow: false,
                 self_sym: None,
                 text: None,
+                min_call_pos: c.span.start,
             })?;
             self.pos = c.span.start;
             self.emit(Op::Dup);
@@ -6100,6 +6534,7 @@ impl<'a, 's> Compiler<'a, 's> {
             is_arrow: false,
             self_sym: None,
             text: Some(text),
+            min_call_pos: f.span.start,
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -6197,6 +6632,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     is_arrow: false,
                     self_sym: None,
                     text: Some(text),
+                    min_call_pos: f.span.start,
                 })?;
                 self.emit(Op::Closure(idx));
                 Ok(())
@@ -6395,5 +6831,204 @@ impl<'a, 's> Compiler<'a, 's> {
             return self.throw_message("Destructuring into super.x is not supported.", at);
         }
         self.throw_syntax("Super", at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_safe_outer_consts_and_fuses_immediates() {
+        let src = r#"
+            "use strict";
+            const SQRT = Math.sqrt;
+            const SIM_W = 96;
+            const SIM_H = 60;
+            const PERTURBANCE = 0.03;
+            function make() {
+                const buf = new Float32Array(256);
+                function update() {
+                    let s = 0;
+                    for (let x = 0; x < SIM_W; x += 1) {
+                        const row = x * SIM_W;
+                        s += buf[row + SIM_W * 2] * PERTURBANCE + (SIM_H - 2);
+                    }
+                    return s;
+                }
+                return {
+                    paint(u) {
+                        const sx = u * SIM_W;
+                        const a = buf;
+                        const base = 0;
+                        const hY = a[base + SIM_W * 2];
+                        return sx + hY + a[base + SIM_W * 2] + SQRT(0.6 * 0.6 + 1);
+                    },
+                    update,
+                };
+            }
+            return make;
+        "#;
+        let mut atoms = Strings::new();
+        let prog = compile_module(src, &mut atoms).unwrap_or_else(|e| panic!("{}", e.message));
+        let update = prog
+            .protos
+            .iter()
+            .find(|p| atoms.text(p.name) == "update")
+            .expect("update proto");
+        let paint = prog
+            .protos
+            .iter()
+            .find(|p| atoms.text(p.name) == "paint")
+            .expect("paint proto");
+
+        // Neither `update` nor `paint` may emit `GetUpvalChk` for any folded numeric `const`.
+        for proto in [update, paint] {
+            for op in &proto.code {
+                if let Op::GetUpvalChk(_, name) = *op {
+                    let text = atoms.text(name);
+                    assert!(
+                        !matches!(text, "SIM_W" | "SIM_H" | "PERTURBANCE"),
+                        "unexpected GetUpvalChk({text}) in {}",
+                        atoms.text(proto.name)
+                    );
+                }
+            }
+        }
+        // `update` only captures `buf`, not `SIM_W`/`SIM_H`/`PERTURBANCE`.
+        assert_eq!(update.captures.len(), 1);
+        assert!(
+            update
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::JumpUnlessI(Arith::Lt, 96, _))),
+            "expected fused JumpUnlessI(Lt, 96) in update: {:?}",
+            update.code
+        );
+        assert!(
+            update
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::LocalStore(crate::bytecode::LOCAL_OP_MUL_I, _, 96))),
+            "expected fused LocalStore(MUL_I, 96) in update: {:?}",
+            update.code
+        );
+        assert!(
+            update.code.iter().any(|op| matches!(op, Op::AddI(192))),
+            "expected folded AddI(192) in update: {:?}",
+            update.code
+        );
+        assert!(
+            paint
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::LocalStore(crate::bytecode::LOCAL_OP_MUL_I, _, 96))),
+            "expected fused LocalStore(MUL_I, 96) in paint: {:?}",
+            paint.code
+        );
+        assert!(
+            paint
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::LocalStore(crate::bytecode::LOCAL_OP_GET_ELEM, _, idx_off) if (idx_off >> 16) == 192)),
+            "expected fused LocalStore(GET_ELEM, off=192) in paint: {:?}",
+            paint.code
+        );
+        assert!(
+            paint
+                .code
+                .iter()
+                .any(|op| matches!(op, Op::GetElemLocalOff(192, _, _))),
+            "expected fused GetElemLocalOff(192) in paint: {:?}",
+            paint.code
+        );
+        // `0.6 * 0.6 + 1` folds to a single constant `1.36`.
+        let expected_bits = (0.6_f64 * 0.6_f64 + 1.0_f64).to_bits();
+        assert!(
+            prog.consts
+                .iter()
+                .any(|v| matches!(v, Value::Num(n) if n.to_bits() == expected_bits))
+        );
+    }
+
+    #[test]
+    fn keeps_upval_chk_for_early_hoisted_call() {
+        let src = "g(); const X = 96; function g() { return f(); } function f() { return X; }";
+        let mut atoms = Strings::new();
+        let prog = compile(src, &mut atoms).unwrap_or_else(|e| panic!("{}", e.message));
+        let f = prog
+            .protos
+            .iter()
+            .find(|p| atoms.text(p.name) == "f")
+            .expect("f proto");
+        assert!(
+            f.code.iter().any(|op| matches!(op, Op::GetUpvalChk(_, _))),
+            "expected TDZ GetUpvalChk in f: {:?}",
+            f.code
+        );
+    }
+
+    #[test]
+    fn canonicalizes_folded_nan_bits() {
+        let mut atoms = Strings::new();
+        let prog = compile("return 0 / 0;", &mut atoms).unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(
+            prog.consts
+                .iter()
+                .any(|v| matches!(v, Value::Num(n) if n.to_bits() == f64::NAN.to_bits()))
+        );
+    }
+
+    fn has_for_loop(src: &str) -> (bool, bool) {
+        let mut atoms = Strings::new();
+        let prog = compile(src, &mut atoms).unwrap_or_else(|e| panic!("compile: {}", e.message));
+        let lt = prog
+            .protos
+            .iter()
+            .any(|f| f.code.iter().any(|op| matches!(op, Op::ForLoopLt(_, _))));
+        let le = prog
+            .protos
+            .iter()
+            .any(|f| f.code.iter().any(|op| matches!(op, Op::ForLoopLe(_, _))));
+        (lt, le)
+    }
+
+    #[test]
+    fn fuses_numeric_add_one_for_loops_only_when_sound() {
+        for src in [
+            "function f(n) { for (let i = 0; i < n; i += 1) {} }",
+            "function f(n) { for (var i = 0; i < n; i += 1) {} }",
+            "function f(n) { let i; for (i = 0; i < n; i += 1) {} }",
+            "function f(n) { for (let i = -3; i < n; i = i + 1) {} }",
+            "function f(n) { for (let i = 0.5; i < n; i = 1 + i) {} }",
+            "function f(n) { for (let i = -0, k = 1; i < n; i += 1) {} }",
+        ] {
+            assert_eq!(
+                has_for_loop(src),
+                (true, false),
+                "expected ForLoopLt: {src}"
+            );
+        }
+        assert_eq!(
+            has_for_loop("function f(n) { for (let i = 0; i <= n; i += 1) {} }"),
+            (false, true)
+        );
+        for src in [
+            "function f(n) { for (let i = '0'; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0n; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0; i < n; i += 2) {} }",
+            "function f(n) { let i = 0; for (; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { i = 'x'; } }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { [i] = ['x']; } }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { ({ i } = { i: 'x' }); } }",
+            "function f(n) { for (let i = 0, _ = (i = 'x'); i < n; i += 1) {} }",
+            "function f(n) { for (var i = 0; i < n; i += 1) { var i = 'x'; } }",
+            "function f(n) { for (i = 0; i < n; i += 1) { var i = 'x'; } }",
+            "function f(n) { for (var i = 0, [i] = ['x']; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { const g = () => i; } }",
+            "function f(n) { for (const i = 0; i < n; i += 1) {} }",
+        ] {
+            assert_eq!(has_for_loop(src), (false, false), "must not fuse: {src}");
+        }
     }
 }

@@ -1,71 +1,11 @@
-import { Invoke } from "../runtime/signals.js"
-import { checkArrayLength, checkStringLength } from "../runtime/limits.js"
-import { constructor, methods, prototypeFrom, receiver, requiresNew, iteratorMethods } from "../runtime/native.js"
-import { IteratorSymbol, rangeError, syntaxError, typeError } from "../runtime/model.js"
-import {
-  ArrayBufferObj,
-  binaryBytes,
-  define,
-  defineAccessor,
-  frozen,
-  get,
-  hidden,
-  Bytes,
-  Obj,
-  coerceToInteger,
-  coerceToNumber,
-  coerceToString,
-  record,
-  type Value,
-} from "../runtime/objects.js"
+import { checkArrayLength } from "../runtime/limits.js"
+import { constructor, methods, prototypeFrom, receiver, requiresNew } from "../runtime/native.js"
+import { rangeError, syntaxError, typeError } from "../runtime/model.js"
+import { binaryBytes, defineAccessor, get, Bytes, Obj, coerceToString, record, type Value } from "../runtime/objects.js"
 import { describeValue } from "../runtime/references.js"
-import { requireCallback, readsPending, withReads } from "../runtime/callback.js"
+import { readsPending, withReads } from "../runtime/callback.js"
 import type { Interpreter } from "../runtime/interpreter.js"
-import { sortArray } from "./array.js"
-import { viewOf } from "./typed-array.js"
-
-/**
- * The bytes a Uint8Array, array, or other iterable of numbers describes, read in the prelude: a new Uint8Array with
- * prototype `into`, or set into the Uint8Array `into` at `offset`. The host array clamps each value.
- */
-const collectBytes = <R>(
-  ctx: Interpreter<R>,
-  source: Value,
-  name: string,
-  into: Obj,
-  offset: number,
-  mapper?: Value,
-  thisArg?: Value,
-) => {
-  const callback = mapper === undefined ? undefined : requireCallback(mapper, name)
-  if (source instanceof Bytes && callback === undefined) return finishBytes(new Uint8Array(source.bytes), into, offset)
-  return new Invoke(
-    ctx.prelude.fn("collectBytes"),
-    undefined,
-    [source, name, callback, thisArg, into, offset],
-    undefined,
-  )
-}
-
-export const finishBytes = (bytes: Uint8Array, into: Obj, offset: number): Value => {
-  if (!(into instanceof Bytes)) return new Bytes(into, bytes)
-  if (!Number.isInteger(offset) || offset < 0 || bytes.length + offset > into.bytes.length) {
-    throw rangeError("Uint8Array.set: the source does not fit at that offset.")
-  }
-  into.bytes.set(bytes, offset)
-  return undefined
-}
-
-const constructBytes = <R>(ctx: Interpreter<R>, args: Array<Value>, proto: Obj) => {
-  const source = args[0]
-  if (source instanceof ArrayBufferObj) return viewOf(source, args, proto)
-  if (source !== null && typeof source === "object") return collectBytes(ctx, source, "new Uint8Array(...)", proto, 0)
-  // ToIndex: fractions truncate and NaN is 0.
-  const length = source === undefined ? 0 : Math.trunc(coerceToNumber(source)) || 0
-  if (!Number.isFinite(length) || length < 0) throw rangeError(`Invalid typed array length: ${coerceToString(source)}`)
-  checkArrayLength(length)
-  return new Bytes(proto, new Uint8Array(length))
-}
+import { typedArrayGlobal } from "./typed-array.js"
 
 const base64Alphabets = ["base64", "base64url"] as const
 const lastChunkHandlings = ["loose", "strict", "stop-before-partial"] as const
@@ -92,14 +32,7 @@ const base64Option = <const T extends string>(
 
 export const uint8ArrayGlobal = <R>(ctx: Interpreter<R>) => {
   const builtins = ctx.builtins
-  const proto = builtins.Uint8Array
-  const wrap = (bytes: Uint8Array) => new Bytes(proto, bytes)
-  const uint8Array = constructor(builtins, proto, {
-    name: "Uint8Array",
-    length: 3,
-    call: requiresNew("Uint8Array"),
-    construct: (args, newTarget) => constructBytes(ctx, args, prototypeFrom(newTarget, proto)),
-  })
+  const wrap = (bytes: Uint8Array) => new Bytes(builtins.Uint8Array, bytes)
   const decode = (name: string, args: Array<Value>, from: (text: string) => Uint8Array) => {
     if (typeof args[0] !== "string") throw typeError(`Uint8Array.${name} expects a string.`)
     try {
@@ -108,29 +41,6 @@ export const uint8ArrayGlobal = <R>(ctx: Interpreter<R>) => {
       throw syntaxError(`Uint8Array.${name}: the string is not valid ${name === "fromHex" ? "hex" : "base64"}.`)
     }
   }
-  methods(builtins, uint8Array, [
-    ["from", 1, (_, args) => collectBytes(ctx, args[0], "Uint8Array.from", proto, 0, args[1], args[2])],
-    ["of", 0, (_, args) => wrap(Uint8Array.from(args, coerceToNumber))],
-    [
-      "fromBase64",
-      1,
-      (_, args) => {
-        if (typeof args[0] !== "string") throw typeError("Uint8Array.fromBase64 expects a string.")
-        return withReads(() => {
-          const options = base64Options(args[1], "Uint8Array.fromBase64")
-          const alphabet = base64Option(options, "alphabet", base64Alphabets, "Uint8Array.fromBase64")
-          const lastChunkHandling = base64Option(
-            options,
-            "lastChunkHandling",
-            lastChunkHandlings,
-            "Uint8Array.fromBase64",
-          )
-          return decode("fromBase64", args, (text) => Uint8Array.fromBase64(text, { alphabet, lastChunkHandling }))
-        })
-      },
-    ],
-    ["fromHex", 1, (_, args) => decode("fromHex", args, (text) => Uint8Array.fromHex(text))],
-  ])
   const written = (name: string, format: string, run: () => { read: number; written: number }) => {
     try {
       const result = run()
@@ -139,185 +49,75 @@ export const uint8ArrayGlobal = <R>(ctx: Interpreter<R>) => {
       throw syntaxError(`${name}: the string is not valid ${format}.`)
     }
   }
-  define(uint8Array, "BYTES_PER_ELEMENT", 1, frozen)
-  define(proto, "BYTES_PER_ELEMENT", 1, frozen)
-
   const self = (thisValue: Value, name: string) => receiver(Bytes, thisValue, `Uint8Array.prototype.${name}`)
-  const optNumber = (value: Value): number | undefined => (value === undefined ? undefined : coerceToInteger(value))
-  // Uint8Array cannot contain NaN, so non-number search values never match a byte.
-  const search = (value: Value) => (typeof value === "number" ? value : NaN)
-  defineAccessor(proto, "buffer", (thisValue) => self(thisValue, "buffer").bufferObj(builtins))
-  defineAccessor(proto, "length", (thisValue) => self(thisValue, "length").bytes.length)
-  defineAccessor(proto, "byteLength", (thisValue) => self(thisValue, "byteLength").bytes.byteLength)
-  defineAccessor(proto, "byteOffset", (thisValue) => self(thisValue, "byteOffset").bytes.byteOffset)
-  methods(builtins, proto, [
-    ["at", 1, (thisValue, args) => self(thisValue, "at").bytes.at(optNumber(args[0]) ?? 0)],
-    [
-      "slice",
-      2,
-      (thisValue, args) => {
-        const target = self(thisValue, "slice")
-        return target.derive(builtins, target.bytes.slice(optNumber(args[0]), optNumber(args[1])))
-      },
-    ],
-    // A view on the same memory, as in JS: writes through one are visible through the other.
-    [
-      "subarray",
-      2,
-      (thisValue, args) => {
-        const target = self(thisValue, "subarray")
-        const view = target.bytes.subarray(optNumber(args[0]), optNumber(args[1]))
-        return target.view(builtins, view.byteOffset - target.bytes.byteOffset, view.length)
-      },
-    ],
-    [
-      "set",
-      1,
-      (thisValue, args) => {
-        const target = self(thisValue, "set")
-        return collectBytes(ctx, args[0], "Uint8Array.set", target, optNumber(args[1]) ?? 0)
-      },
-    ],
-    [
-      "fill",
-      1,
-      (thisValue, args) => {
-        const target = self(thisValue, "fill")
-        target.bytes.fill(coerceToNumber(args[0]), optNumber(args[1]), optNumber(args[2]))
-        return target
-      },
-    ],
-    [
-      "reverse",
-      0,
-      (thisValue) => {
-        const target = self(thisValue, "reverse")
-        target.bytes.reverse()
-        return target
-      },
-    ],
-    [
-      "sort",
-      1,
-      (thisValue, args) => {
-        const target = self(thisValue, "sort")
-        // Without a comparator, typed arrays sort numerically rather than by string.
-        if (args[0] === undefined) {
-          target.bytes.sort()
-          return target
-        }
-        return sortArray(ctx, target, args[0], "Uint8Array.sort")
-      },
-    ],
-    [
-      "toSorted",
-      1,
-      (thisValue, args) => {
-        const copy = wrap(self(thisValue, "toSorted").bytes.slice())
-        if (args[0] === undefined) {
-          copy.bytes.sort()
-          return copy
-        }
-        return sortArray(ctx, copy, args[0], "Uint8Array.toSorted")
-      },
-    ],
-    ["toReversed", 0, (thisValue) => wrap(self(thisValue, "toReversed").bytes.toReversed())],
-    [
-      "with",
-      2,
-      (thisValue, args) => {
-        const bytes = self(thisValue, "with").bytes
-        const index = optNumber(args[0]) ?? 0
-        const resolved = index < 0 ? bytes.length + index : index
-        // The value is converted before the index is checked, as in JS.
-        const value = coerceToNumber(args[1])
-        if (resolved < 0 || resolved >= bytes.length) throw rangeError("Uint8Array.with index is out of range.")
-        return wrap(bytes.with(resolved, value))
-      },
-    ],
-    [
-      "copyWithin",
-      2,
-      (thisValue, args) => {
-        const target = self(thisValue, "copyWithin")
-        target.bytes.copyWithin(optNumber(args[0]) ?? 0, optNumber(args[1]) ?? 0, optNumber(args[2]))
-        return target
-      },
-    ],
-    ["indexOf", 1, (thisValue, args) => self(thisValue, "indexOf").bytes.indexOf(search(args[0]), optNumber(args[1]))],
-    [
-      "lastIndexOf",
-      1,
-      (thisValue, args) => {
-        const target = self(thisValue, "lastIndexOf").bytes
-        return args.length < 2
-          ? target.lastIndexOf(search(args[0]))
-          : target.lastIndexOf(search(args[0]), optNumber(args[1]))
-      },
-    ],
-    [
-      "includes",
-      1,
-      (thisValue, args) => self(thisValue, "includes").bytes.includes(search(args[0]), optNumber(args[1])),
-    ],
-    [
-      "join",
-      1,
-      (thisValue, args) => {
-        const joined = self(thisValue, "join").bytes.join(args[0] === undefined ? "," : coerceToString(args[0]))
-        checkStringLength(joined.length)
-        return joined
-      },
-    ],
-    ["toString", 0, (thisValue) => self(thisValue, "toString").bytes.join(",")],
-    [
-      "toBase64",
-      0,
-      (thisValue, args) => {
-        const bytes = self(thisValue, "toBase64").bytes
-        return withReads(() => {
-          const options = base64Options(args[0], "Uint8Array.prototype.toBase64")
-          const alphabet = base64Option(options, "alphabet", base64Alphabets, "Uint8Array.prototype.toBase64")
-          return bytes.toBase64({
-            alphabet,
-            omitPadding: options !== undefined && Boolean(get(options, "omitPadding")),
+  return typedArrayGlobal(ctx, "Uint8Array", {
+    statics: [
+      [
+        "fromBase64",
+        1,
+        (_, args) => {
+          if (typeof args[0] !== "string") throw typeError("Uint8Array.fromBase64 expects a string.")
+          return withReads(() => {
+            const options = base64Options(args[1], "Uint8Array.fromBase64")
+            const alphabet = base64Option(options, "alphabet", base64Alphabets, "Uint8Array.fromBase64")
+            const lastChunkHandling = base64Option(
+              options,
+              "lastChunkHandling",
+              lastChunkHandlings,
+              "Uint8Array.fromBase64",
+            )
+            return decode("fromBase64", args, (text) => Uint8Array.fromBase64(text, { alphabet, lastChunkHandling }))
           })
-        })
-      },
+        },
+      ],
+      ["fromHex", 1, (_, args) => decode("fromHex", args, (text) => Uint8Array.fromHex(text))],
     ],
-    ["toHex", 0, (thisValue) => self(thisValue, "toHex").bytes.toHex()],
-    [
-      "setFromBase64",
-      1,
-      (thisValue, args) => {
-        const bytes = self(thisValue, "setFromBase64").bytes
-        const name = "Uint8Array.prototype.setFromBase64"
-        if (typeof args[0] !== "string") throw typeError(`${name} expects a string.`)
-        const text = args[0]
-        return withReads(() => {
-          const options = base64Options(args[1], name)
-          const alphabet = base64Option(options, "alphabet", base64Alphabets, name)
-          const lastChunkHandling = base64Option(options, "lastChunkHandling", lastChunkHandlings, name)
-          return written(name, "base64", () => bytes.setFromBase64(text, { alphabet, lastChunkHandling }))
-        })
-      },
+    methods: [
+      [
+        "toBase64",
+        0,
+        (thisValue, args) => {
+          const bytes = self(thisValue, "toBase64").bytes
+          return withReads(() => {
+            const options = base64Options(args[0], "Uint8Array.prototype.toBase64")
+            const alphabet = base64Option(options, "alphabet", base64Alphabets, "Uint8Array.prototype.toBase64")
+            return bytes.toBase64({
+              alphabet,
+              omitPadding: options !== undefined && Boolean(get(options, "omitPadding")),
+            })
+          })
+        },
+      ],
+      ["toHex", 0, (thisValue) => self(thisValue, "toHex").bytes.toHex()],
+      [
+        "setFromBase64",
+        1,
+        (thisValue, args) => {
+          const bytes = self(thisValue, "setFromBase64").bytes
+          const name = "Uint8Array.prototype.setFromBase64"
+          if (typeof args[0] !== "string") throw typeError(`${name} expects a string.`)
+          const text = args[0]
+          return withReads(() => {
+            const options = base64Options(args[1], name)
+            const alphabet = base64Option(options, "alphabet", base64Alphabets, name)
+            const lastChunkHandling = base64Option(options, "lastChunkHandling", lastChunkHandlings, name)
+            return written(name, "base64", () => bytes.setFromBase64(text, { alphabet, lastChunkHandling }))
+          })
+        },
+      ],
+      [
+        "setFromHex",
+        1,
+        (thisValue, args) => {
+          const bytes = self(thisValue, "setFromHex").bytes
+          const name = "Uint8Array.prototype.setFromHex"
+          if (typeof args[0] !== "string") throw typeError(`${name} expects a string.`)
+          const text = args[0]
+          return written(name, "hex", () => bytes.setFromHex(text))
+        },
+      ],
     ],
-    [
-      "setFromHex",
-      1,
-      (thisValue, args) => {
-        const bytes = self(thisValue, "setFromHex").bytes
-        const name = "Uint8Array.prototype.setFromHex"
-        if (typeof args[0] !== "string") throw typeError(`${name} expects a string.`)
-        const text = args[0]
-        return written(name, "hex", () => bytes.setFromHex(text))
-      },
-    ],
-    ...iteratorMethods(builtins, self),
-    // The callback methods are the prelude's.
-  ])
-  define(proto, IteratorSymbol, get(proto, "values"), hidden)
-  return uint8Array
+  })
 }
 
 export const textEncoderGlobal = <R>(ctx: Interpreter<R>) => {

@@ -316,8 +316,34 @@ describe("translate", () => {
     if (!result.ok) expect(result.error.message).toContain("un-awaited Promise")
   })
 
-  test("functions: mark puts Host.functionMarker in the result; a marker can't come back", async () => {
-    const { runtime } = translating({ functions: "mark" })
+  test("functions: source puts each function's text where it was, as fn.toString() gives it", async () => {
+    const { runtime, calls } = translating({ functions: "source" })
+    const text = "async (input) => {\n  return input\n}"
+    expect(
+      await value(
+        runtime,
+        `const code = ${text}
+keep({ action: { code }, arrow: (a) => a + 1, named: function named(x) { return x }, format(v) { return v }, nested: { f: Math.max, b: keep.bind(null), c: class A {} } }, [() => 2], code)
+return [String(code), code.toString()]`,
+      ),
+    ).toEqual([text, text])
+    expect(calls).toEqual([
+      [
+        {
+          action: { code: text },
+          arrow: "(a) => a + 1",
+          named: "function named(x) { return x }",
+          format: "format(v) { return v }",
+          nested: { f: "function max() { [native code] }", b: "function bound keep() { [native code] }", c: "class A {}" },
+        },
+        ["() => 2"],
+        text,
+      ],
+    ])
+    expect(await value(runtime, `return { a: 1, f() {}, list: [() => 1] }`)).toEqual({ a: 1, list: [null] })
+  })
+
+  test("functions: mark puts Host.functionMarker in the result; a marker can't come back", async () => {    const { runtime } = translating({ functions: "mark" })
     const m = Host.functionMarker
     // The result's type stays `Json`; under "mark" it may also hold the marker.
     const marked = async (code: string): Promise<unknown> => value(runtime, code)
