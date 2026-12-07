@@ -3072,6 +3072,318 @@ fn for_loop_superinstruction_and_local_imm_to_semantics() {
     assert_eq!(cmp_exotic_err.location, Some((4, 3)));
 }
 
+#[test]
+fn for_loop_add_assign_one_fusion_and_soundness() {
+    let rt = Runtime::make();
+    let outcome = rt.execute(
+        r#"
+        const out = [];
+
+        // Fused forms: let/var/existing local, < and <=, i += 1, i = i + 1, i = 1 + i,
+        // negative/fractional/-0/multi-declarator init, 0-iter, empty body.
+        const n5 = 5;
+        let sLt = 0;
+        for (let i = 0; i < n5; i += 1) sLt += i;
+        let sLe = 0;
+        for (let i = 0; i <= n5; i += 1) sLe += i;
+        let sVar = 0;
+        for (var vi = 0; vi < n5; vi += 1) sVar += vi;
+        let sAssign = 0;
+        for (let i = 0; i < n5; i = i + 1) sAssign += i;
+        let sComm = 0;
+        for (let i = 0; i <= n5; i = 1 + i) sComm += i;
+        let existing = "before";
+        let sExist = 0;
+        for (existing = 0; existing < n5; existing += 1) sExist += existing;
+        let sMulti = 0;
+        for (let i = 0, lim = 4; i < lim; i += 1) sMulti += i;
+        let sNeg = 0;
+        const n2 = 2;
+        for (let i = -3; i < n2; i += 1) sNeg += i;
+        const fracSeen = [];
+        const n3 = 3;
+        for (let i = 0.5; i < n3; i += 1) fracSeen.push(i);
+        const negZeroFirst = [];
+        for (let i = -0; i < n2; i += 1) negZeroFirst.push(Object.is(i, -0));
+        let negOneToPosZero = false;
+        for (let i = -1; i < n2; i += 1) {
+            if (i === 0) negOneToPosZero = Object.is(i, 0);
+        }
+        let zeroIter = 0;
+        for (let i = 5; i < n5; i += 1) zeroIter += 1;
+        out.push(
+            sLt,
+            sLe,
+            sVar,
+            vi,
+            sAssign,
+            sComm,
+            sExist,
+            existing,
+            sMulti,
+            sNeg,
+            fracSeen.join(","),
+            negZeroFirst.join(","),
+            negOneToPosZero,
+            zeroIter
+        );
+
+        // break, continue, labeled continue, try/finally, nested loops.
+        const n6 = 6;
+        let bcSum = 0;
+        let finCount = 0;
+        for (let i = 0; i < n6; i += 1) {
+            try {
+                if (i === 1) continue;
+                if (i === 4) break;
+                bcSum += i;
+            } finally {
+                finCount += 1;
+            }
+        }
+        let nested = 0;
+        const limY = 3;
+        const limX = 4;
+        outer: for (let y = 0; y <= limY; y += 1) {
+            for (let x = 0; x < limX; x = x + 1) {
+                if (x === 2) continue outer;
+                nested += y * 10 + x;
+            }
+        }
+        out.push(bcSum, finCount, nested);
+
+        // Non-numeric / dynamic limits (NaN, string, BigInt, valueOf, mutated limit).
+        const nanLim = NaN;
+        let nanCount = 0;
+        for (let i = 0; i < nanLim; i += 1) nanCount += 1;
+        const strLim = "3";
+        let strCount = 0;
+        for (let i = 0; i < strLim; i += 1) strCount += 1;
+        const bigLim = 3n;
+        let bigCmpCount = 0;
+        for (let i = 0; i < bigLim; i += 1) bigCmpCount += 1;
+        let limCalls = 0;
+        const objLim = { valueOf() { limCalls += 1; return 3; } };
+        const objSeen = [];
+        for (let i = 0; i < objLim; i += 1) objSeen.push(i);
+        let dynLim = 6;
+        let dynCount = 0;
+        for (let i = 0; i < dynLim; i += 1) {
+            dynCount += 1;
+            if (i === 2) dynLim = 4;
+        }
+        out.push(nanCount, strCount, bigCmpCount, limCalls + ":" + objSeen.join(","), dynCount);
+
+        // Soundness non-fusion cases: must follow JS `+ 1` semantics, NOT `++`.
+        // 1. String init: concatenates instead of incrementing numerically.
+        const strInitSeen = [];
+        const strBound = "0111";
+        for (let i = "0"; i.length < strBound.length; i += 1) strInitSeen.push(i);
+        const strLexSeen = [];
+        const strLexLim = "1";
+        for (let i = "0"; i < strLexLim; i += 1) {
+            strLexSeen.push(i);
+            if (strLexSeen.length === 3) break;
+        }
+        // 2. BigInt init: `0n += 1` and `0n + 1` must throw TypeError.
+        let bigInitAddAssignThrew = false;
+        try {
+            const bl = 3n;
+            for (let i = 0n; i < bl; i += 1) {}
+        } catch (e) {
+            bigInitAddAssignThrew = e instanceof TypeError;
+        }
+        let bigInitAssignThrew = false;
+        try {
+            const bl = 3n;
+            for (let i = 0n; i < bl; i = i + 1) {}
+        } catch (e) {
+            bigInitAssignThrew = e instanceof TypeError;
+        }
+        // 3. Body reassigns i to string -> `"x" + 1 === "x1"` (not NaN).
+        let afterStrMut = null;
+        for (let i = 0; i < n3; i += 1) {
+            if (i === 1) i = "x";
+            afterStrMut = i;
+        }
+        var varStrMut;
+        for (varStrMut = 0; varStrMut < n3; varStrMut += 1) {
+            if (varStrMut === 1) varStrMut = "x";
+        }
+        // 4. Body reassigns i to BigInt -> must throw TypeError.
+        let bodyBigThrew = false;
+        try {
+            for (let i = 0; i < n3; i += 1) {
+                if (i === 1) i = 1n;
+            }
+        } catch (e) {
+            bodyBigThrew = e instanceof TypeError;
+        }
+        // 5. Body reassigns i via object with ToPrimitive default vs number hint.
+        const hints = [];
+        for (let i = 0; i < n3; i += 1) {
+            if (i === 0) {
+                i = {
+                    [Symbol.toPrimitive](hint) {
+                        hints.push(hint);
+                        return 1;
+                    }
+                };
+            }
+        }
+        // 6. Write to i in subsequent declarator of f.init blocks fusion.
+        const initWriteSeen = [];
+        for (let i = 0, _ = (i = "a"); i.length < n3; i += 1) initWriteSeen.push(i);
+        var initVarWrite;
+        for (var initVarWrite = 0, _ = (initVarWrite = "a"); initVarWrite < "b"; initVarWrite += 1) {
+            if (initVarWrite.length === 3) break;
+        }
+        // 7. Write to i in f.test blocks fusion.
+        const testWriteSeen = [];
+        for (let i = 0; (i = "a"), i.length < n3; i += 1) {
+            testWriteSeen.push(i);
+            break;
+        }
+        // 8. Captured per-iteration let blocks fusion and isolates closures.
+        const fns = [];
+        for (let i = 0; i < n3; i += 1) fns.push(() => i);
+        // 9. Step != 1 blocks fusion.
+        const step2 = [];
+        for (let i = 0; i < n6; i += 2) step2.push(i);
+        // 10. Destructuring / logical-assign / for-of writes in f.body block fusion.
+        var destrArr;
+        for (destrArr = 0; destrArr < n3; destrArr += 1) {
+            if (destrArr === 1) [destrArr] = ["z"];
+        }
+        var destrObj;
+        for (destrObj = 0; destrObj < n3; destrObj += 1) {
+            if (destrObj === 1) ({ destrObj } = { destrObj: "z" });
+        }
+        var logOr;
+        for (logOr = 0; logOr < n3; logOr += 1) {
+            logOr ||= "z";
+        }
+        var forOfWrite;
+        for (forOfWrite = 0; forOfWrite < n3; forOfWrite += 1) {
+            if (forOfWrite === 1) for (forOfWrite of ["z"]) {}
+        }
+        // 11. `var` redeclaration inside f.body or f.init blocks fusion.
+        for (var redeclBody = 0; redeclBody < n3; redeclBody += 1) {
+            if (redeclBody === 1) {
+                var redeclBody = "z";
+            }
+        }
+        for (hoistBody = 0; hoistBody < n3; hoistBody += 1) {
+            if (hoistBody === 1) {
+                var hoistBody = "z";
+            }
+        }
+        for (var redeclInit = 0, redeclInit = "a"; redeclInit < "b"; redeclInit += 1) {
+            if (redeclInit.length === 3) break;
+        }
+        // 12. const index still throws TypeError.
+        let constThrew = false;
+        try {
+            for (const i = 0; i < n2; i += 1) {}
+        } catch (e) {
+            constThrew = e instanceof TypeError;
+        }
+        // 13. Outer i already incremented when comparison throws on Symbol limit.
+        var afterCmpErr = -1;
+        try {
+            let lim = 3;
+            for (afterCmpErr = 0; afterCmpErr < lim; afterCmpErr += 1) {
+                if (afterCmpErr === 1) lim = Symbol.iterator;
+            }
+        } catch (e) {}
+
+        out.push(
+            strInitSeen.join(","),
+            strLexSeen.join(","),
+            bigInitAddAssignThrew,
+            bigInitAssignThrew,
+            afterStrMut,
+            varStrMut,
+            bodyBigThrew,
+            hints.join(","),
+            initWriteSeen.join(","),
+            initVarWrite,
+            testWriteSeen.join(","),
+            fns.map((f) => f()).join(","),
+            step2.join(","),
+            destrArr,
+            destrObj,
+            logOr,
+            forOfWrite,
+            redeclBody,
+            hoistBody,
+            redeclInit,
+            constThrew,
+            afterCmpErr
+        );
+        return out;
+        "#,
+    );
+    assert_eq!(
+        outcome.result.unwrap(),
+        json!([
+            10,
+            15,
+            10,
+            5,
+            10,
+            15,
+            10,
+            5,
+            6,
+            -5,
+            "0.5,1.5,2.5",
+            "true,false",
+            true,
+            0,
+            5,
+            5,
+            124,
+            0,
+            3,
+            3,
+            "4:0,1,2",
+            4,
+            "0,01,011",
+            "0,01,011",
+            true,
+            true,
+            "x",
+            "x1",
+            true,
+            "default",
+            "a,a1",
+            "a11",
+            "a",
+            "0,1,2",
+            "0,2,4",
+            "z1",
+            "z1",
+            "z1",
+            "z1",
+            "z1",
+            "z1",
+            "a11",
+            true,
+            2
+        ])
+    );
+
+    // Comparison error inside a fused `i += 1` / `i = i + 1` loop must point at `i < lim`.
+    for upd in ["i += 1", "i = i + 1", "i = 1 + i"] {
+        let src = format!(
+            "let lim = 3;\nfor (\n  let i = 0;\n  i < lim;\n  {upd}\n) {{\n  if (i === 1) lim = Symbol.iterator;\n}}\n"
+        );
+        let err = rt.execute(&src).result.unwrap_err();
+        assert_eq!(err.location, Some((4, 3)), "update form: {upd}");
+    }
+}
+
 // The cycle check skips its walk for an object nothing holds, so whatever puts a value inside an array, an arguments
 // object, a plain object or an error has to say so: storing that container back into the value is still refused,
 // as the reference refuses it. Each value below reaches its container without having been inside one before.

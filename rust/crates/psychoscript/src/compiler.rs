@@ -2360,6 +2360,128 @@ impl<'a, 's> Compiler<'a, 's> {
         true
     }
 
+    fn is_numeric_literal(e: &Expression) -> bool {
+        match e.without_parentheses() {
+            Expression::NumericLiteral(_) => true,
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+                matches!(
+                    u.argument.without_parentheses(),
+                    Expression::NumericLiteral(_)
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn is_num_one(e: &Expression) -> bool {
+        matches!(e.without_parentheses(), Expression::NumericLiteral(n) if n.value == 1.0)
+    }
+
+    /// Plain mutable local incremented by `1` in `for (...; i < lim; u)`: `i++`/`++i`, or
+    /// `i += 1` / `i = i + 1` / `i = 1 + i` when `f.init` sets `i` to a numeric literal and
+    /// `i` has no other write or redeclaration inside the remainder of the loop (so `i` stays
+    /// a JS `Number` and `+ 1` is identical to `++`).
+    fn for_loop_inc_local(&self, f: &ForStatement<'a>, u: &Expression<'a>) -> Option<u32> {
+        match u.without_parentheses() {
+            Expression::UpdateExpression(upd) if upd.operator == UpdateOperator::Increment => {
+                let SimpleAssignmentTarget::AssignmentTargetIdentifier(upd_id) = &upd.argument
+                else {
+                    return None;
+                };
+                self.plain_local(upd_id)
+            }
+            Expression::AssignmentExpression(a) => {
+                let AssignmentTarget::AssignmentTargetIdentifier(upd_id) = &a.left else {
+                    return None;
+                };
+                let idx_u32 = self.plain_local(upd_id)?;
+                let idx_sym = self.ident_symbol(upd_id)?;
+                let upd_ref = upd_id.reference_id.get()?;
+                match a.operator {
+                    AssignmentOperator::Addition if Self::is_num_one(&a.right) => {}
+                    AssignmentOperator::Assign => {
+                        let Expression::BinaryExpression(bin) = a.right.without_parentheses()
+                        else {
+                            return None;
+                        };
+                        let is_idx = |e: &Expression| {
+                            matches!(
+                                e.without_parentheses(),
+                                Expression::Identifier(id) if self.ident_symbol(id) == Some(idx_sym)
+                            )
+                        };
+                        if bin.operator != BinaryOperator::Addition
+                            || !((is_idx(&bin.left) && Self::is_num_one(&bin.right))
+                                || (Self::is_num_one(&bin.left) && is_idx(&bin.right)))
+                        {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                let init_end = match f.init.as_ref()? {
+                    ForStatementInit::VariableDeclaration(d)
+                        if matches!(
+                            d.kind,
+                            VariableDeclarationKind::Let | VariableDeclarationKind::Var
+                        ) =>
+                    {
+                        let decl = d.declarations.iter().rev().find(|decl| {
+                            matches!(
+                                &decl.id,
+                                BindingPattern::BindingIdentifier(bid)
+                                    if bid.symbol_id.get() == Some(idx_sym)
+                            )
+                        })?;
+                        decl.init.as_ref().filter(|e| Self::is_numeric_literal(e))?;
+                        decl.span.end
+                    }
+                    other => {
+                        let Expression::AssignmentExpression(init_a) =
+                            other.as_expression()?.without_parentheses()
+                        else {
+                            return None;
+                        };
+                        let AssignmentTarget::AssignmentTargetIdentifier(init_id) = &init_a.left
+                        else {
+                            return None;
+                        };
+                        if init_a.operator != AssignmentOperator::Assign
+                            || self.ident_symbol(init_id) != Some(idx_sym)
+                            || !Self::is_numeric_literal(&init_a.right)
+                        {
+                            return None;
+                        }
+                        init_a.span.end
+                    }
+                };
+                let loop_end = f.span.end;
+                let in_tail = |span: oxc_span::Span| span.start >= init_end && span.end <= loop_end;
+                if in_tail(self.scoping.symbol_span(idx_sym))
+                    || self
+                        .scoping
+                        .symbol_redeclarations(idx_sym)
+                        .iter()
+                        .any(|r| in_tail(r.span))
+                {
+                    return None;
+                }
+                let has_other_write =
+                    self.scoping
+                        .get_resolved_reference_ids(idx_sym)
+                        .iter()
+                        .any(|rid| {
+                            *rid != upd_ref && {
+                                let r = self.scoping.get_reference(*rid);
+                                r.is_write() && in_tail(self.nodes.kind(r.node_id()).span())
+                            }
+                        });
+                (!has_other_write).then_some(idx_u32)
+            }
+            _ => None,
+        }
+    }
+
     /// Exact integer literal fitting in `i32` (excluding `-0.0`), for `AddLocalI`/`SubLocalI`.
     fn i32_literal(e: &Expression) -> Option<i32> {
         let v = match e.without_parentheses() {
@@ -3407,10 +3529,7 @@ impl<'a, 's> Compiler<'a, 's> {
             && let Expression::Identifier(lhs_id) = b.left.without_parentheses()
             && let Expression::Identifier(rhs_id) = b.right.without_parentheses()
             && let Some(u) = &f.update
-            && let Expression::UpdateExpression(upd) = u.without_parentheses()
-            && upd.operator == UpdateOperator::Increment
-            && let SimpleAssignmentTarget::AssignmentTargetIdentifier(upd_id) = &upd.argument
-            && let Some(idx_u32) = self.plain_local(upd_id)
+            && let Some(idx_u32) = self.for_loop_inc_local(f, u)
             && let Ok(idx) = u8::try_from(idx_u32)
             && self.plain_local_read(lhs_id) == Some(idx_u32)
             && let Some(lim) = self
@@ -5795,5 +5914,65 @@ impl<'a, 's> Compiler<'a, 's> {
             return self.throw_message("Destructuring into super.x is not supported.", at);
         }
         self.throw_syntax("Super", at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compile;
+    use crate::bytecode::Op;
+    use crate::strings::Strings;
+
+    fn has_for_loop(src: &str) -> (bool, bool) {
+        let mut atoms = Strings::new();
+        let prog = compile(src, &mut atoms).unwrap_or_else(|e| panic!("compile: {}", e.message));
+        let lt = prog
+            .protos
+            .iter()
+            .any(|f| f.code.iter().any(|op| matches!(op, Op::ForLoopLt(_, _))));
+        let le = prog
+            .protos
+            .iter()
+            .any(|f| f.code.iter().any(|op| matches!(op, Op::ForLoopLe(_, _))));
+        (lt, le)
+    }
+
+    #[test]
+    fn fuses_numeric_add_one_for_loops_only_when_sound() {
+        for src in [
+            "function f(n) { for (let i = 0; i < n; i += 1) {} }",
+            "function f(n) { for (var i = 0; i < n; i += 1) {} }",
+            "function f(n) { let i; for (i = 0; i < n; i += 1) {} }",
+            "function f(n) { for (let i = -3; i < n; i = i + 1) {} }",
+            "function f(n) { for (let i = 0.5; i < n; i = 1 + i) {} }",
+            "function f(n) { for (let i = -0, k = 1; i < n; i += 1) {} }",
+        ] {
+            assert_eq!(
+                has_for_loop(src),
+                (true, false),
+                "expected ForLoopLt: {src}"
+            );
+        }
+        assert_eq!(
+            has_for_loop("function f(n) { for (let i = 0; i <= n; i += 1) {} }"),
+            (false, true)
+        );
+        for src in [
+            "function f(n) { for (let i = '0'; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0n; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0; i < n; i += 2) {} }",
+            "function f(n) { let i = 0; for (; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { i = 'x'; } }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { [i] = ['x']; } }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { ({ i } = { i: 'x' }); } }",
+            "function f(n) { for (let i = 0, _ = (i = 'x'); i < n; i += 1) {} }",
+            "function f(n) { for (var i = 0; i < n; i += 1) { var i = 'x'; } }",
+            "function f(n) { for (i = 0; i < n; i += 1) { var i = 'x'; } }",
+            "function f(n) { for (var i = 0, [i] = ['x']; i < n; i += 1) {} }",
+            "function f(n) { for (let i = 0; i < n; i += 1) { const g = () => i; } }",
+            "function f(n) { for (const i = 0; i < n; i += 1) {} }",
+        ] {
+            assert_eq!(has_for_loop(src), (false, false), "must not fuse: {src}");
+        }
     }
 }
