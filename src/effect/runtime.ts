@@ -88,18 +88,23 @@ export type Runtime<R = never> = {
   }
 }
 
-/** A restored session with its in-flight suspended cell ready to run once. */
+/** A restored session with its in-flight suspended cell(s) ready to run once. */
 export type ResumedSession<R = never> = {
   readonly session: Session<R>
+  /** The first suspended cell's program handle (convenience alias for `programs[0].program`). */
   readonly program: Program<R, SnapshotError>
+  /** Every suspended cell's program handle in start order, tagged with its `runId`. */
+  readonly programs: ReadonlyArray<{ readonly runId: string; readonly program: Program<R, SnapshotError> }>
 }
 
-/** A persistent interpreter session whose cells run in the caller's fiber. Only one `eval`, `program`, or `unload` may run at a time. */
+/** A persistent interpreter session whose cells run in their callers' fibers and may interleave cooperatively at `await`. */
 export type Session<R = never> = {
   /** Evaluates code against the session's persistent top-level bindings. */
   readonly eval: (code: string, options?: ProgramOptions) => Effect.Effect<Result, SnapshotError, R>
   /** Returns a one-shot suspendable program that executes one cell against this session's persistent bindings. */
   readonly program: (code: string, options?: ProgramOptions) => Program<R, SnapshotError>
+  /** Suspends all currently running cells into one snapshot. Fails with `SuspendError` when idle or blocked. */
+  readonly suspend: (options?: SuspendOptions) => Effect.Effect<Suspended, SuspendError>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
   readonly unload: (names?: ReadonlyArray<string>) => Effect.Effect<UnloadResult, SuspendError>
   /** Saves the idle session to a snapshot. Fails with `SuspendError` while busy or over `options.maxBytes`. */
@@ -174,9 +179,14 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
         Effect.try({
           try: () => {
             const resumed = CellSession.resume<R>(setup, state, restoreOptions)
+            const programs = resumed.programs.map((item) => ({
+              runId: item.runId,
+              program: wrap<R>(item.program) as Program<R, SnapshotError>,
+            }))
             return {
               session: wrapSession<R>(resumed.session),
-              program: wrap<R>(resumed.program) as Program<R, SnapshotError>,
+              program: programs[0]!.program,
+              programs,
             }
           },
           catch: (error) => (error instanceof SnapshotError ? error : new SnapshotError(String(error))),
@@ -191,6 +201,10 @@ const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
       fromPromise((signal) => session.runCell(code, { ...programOptions, signal, context: services })),
     ) as Effect.Effect<Result, SnapshotError, R>,
   program: (code, programOptions) => wrap<R>(session.cellProgram(code, programOptions)) as Program<R, SnapshotError>,
+  suspend: (suspendOptions) => {
+    checkMaxBytes(suspendOptions?.maxBytes)
+    return fromPromise(() => session.suspend(suspendOptions)) as Effect.Effect<Suspended, SuspendError>
+  },
   unload: (names) => fromPromise(() => session.unload(names)) as Effect.Effect<UnloadResult, SuspendError>,
   save: (suspendOptions) => {
     checkMaxBytes(suspendOptions?.maxBytes)

@@ -282,11 +282,10 @@ test("await, microtask drain, abort, interrupt of pending host work, and concurr
   await evalOk(session, "Promise.resolve(3).then((v) => { n += v }); null")
   expect(await evalOk(session, "n")).toBe(15)
 
-  // Concurrent eval and save while running are rejected.
+  // Save and unload while running are rejected; aborting a running cell keeps prior state and cancels its wait.
   const controller = new AbortController()
   const pending = session.eval("n++; let never = await wait()", { signal: controller.signal })
   await started.promise
-  await expect(session.eval("n = 0")).rejects.toThrow("A cell is already running")
   expect(() => session.save()).toThrow(Runtime.SuspendError)
 
   controller.abort("stop")
@@ -1202,4 +1201,361 @@ test("mid-cell experimental.resume stays strict on host globals", async () => {
   expect(suspended.ok).toBe("suspended")
   if (suspended.ok !== "suspended") throw new Error("expected suspended")
   expect(() => r2.experimental.resume(toBytes(suspended.state))).toThrow(SnapshotError)
+})
+
+test("concurrent cells interleave across await, share bindings, and isolate logs, runId, keys, and per-cell bindings", async () => {
+  const gateA = Promise.withResolvers<string>()
+  const gateB = Promise.withResolvers<string>()
+  const seen: Array<{ readonly key: string; readonly runId: string; readonly label: string }> = []
+  const rt = Runtime.make({
+    globals: (run) => ({
+      who: Host.fn(() => run.id),
+      waitFor: Host.fn(
+        async ([label], call) => {
+          seen.push({ key: call.key, runId: run.id, label: String(label) })
+          return label === "A" ? await gateA.promise : await gateB.promise
+        },
+        { type: "async" },
+      ),
+    }),
+  })
+  const session = rt.experimental.session({ runId: "base", bindings: { shared: "from-session" } })
+  await evalOk(session, "function readInput() { return inputs.name }")
+
+  const cellA = session.eval(
+    `
+    console.log("A:start:" + inputs.name + ":" + who());
+    const a = await waitFor("A");
+    console.log("A:end:" + readInput() + ":" + who());
+    return { a, input: inputs.name, shared, who: who() };
+  `,
+    { runId: "run-A", bindings: { inputs: { name: "alpha" } } },
+  )
+  const cellB = session.eval(
+    `
+    console.log("B:start:" + inputs.name + ":" + who());
+    const b = await waitFor("B");
+    console.log("B:end:" + readInput() + ":" + who());
+    return { b, input: inputs.name, shared, who: who() };
+  `,
+    { runId: "run-B", bindings: { inputs: { name: "beta" }, shared: "from-B" } },
+  )
+
+  // Let B finish before A.
+  gateB.resolve("done-B")
+  const resB = await cellB
+  expect(resB).toMatchObject({
+    ok: true,
+    value: { b: "done-B", input: "beta", shared: "from-B", who: "run-B" },
+    logs: ["B:start:beta:run-B", "B:end:beta:run-B"],
+  })
+  // Session is still busy while A is running.
+  expect(() => session.save()).toThrow(Runtime.SuspendError)
+
+  gateA.resolve("done-A")
+  const resA = await cellA
+  expect(resA).toMatchObject({
+    ok: true,
+    value: { a: "done-A", input: "alpha", shared: "from-session", who: "run-A" },
+    logs: ["A:start:alpha:run-A", "A:end:alpha:run-A"],
+  })
+
+  expect(seen).toEqual([
+    { key: "run-A:1", runId: "run-A", label: "A" },
+    { key: "run-B:1", runId: "run-B", label: "B" },
+  ])
+  // Both cells' declarations persist and temporary bindings are cleaned up.
+  expect(await evalOk(session, "[a, b, shared, typeof inputs, who()]")).toEqual([
+    "done-A",
+    "done-B",
+    "from-session",
+    "undefined",
+    "base",
+  ])
+  const restored = rt.experimental.restore(toBytes(session.save()))
+  expect(await evalOk(restored, "[a, b]")).toEqual(["done-A", "done-B"])
+})
+
+test("concurrent cell abort and timeout affect only the targeted cell", async () => {
+  const startedA = Promise.withResolvers<void>()
+  const startedB = Promise.withResolvers<void>()
+  const gateA = Promise.withResolvers<string>()
+  let abortedA = false
+  let abortedB = false
+  const rt = Runtime.make({
+    globals: () => ({
+      park: Host.fn(
+        ([which], call) => {
+          if (which === "A") {
+            startedA.resolve()
+            call.signal.addEventListener("abort", () => {
+              abortedA = true
+            })
+            return gateA.promise
+          }
+          startedB.resolve()
+          call.signal.addEventListener("abort", () => {
+            abortedB = true
+          })
+          return new Promise(() => {})
+        },
+        { type: "async" },
+      ),
+    }),
+  })
+  const s = rt.experimental.session()
+  const ctrlB = new AbortController()
+  const runA = s.eval('const a = await park("A"); return a')
+  const runB = s.eval('const b = await park("B"); return b', { signal: ctrlB.signal })
+  await Promise.all([startedA.promise, startedB.promise])
+
+  ctrlB.abort("cancel-b")
+  await expect(runB).rejects.toMatchObject({ name: "AbortError", cause: "cancel-b" })
+  expect(abortedB).toBe(true)
+  expect(abortedA).toBe(false)
+
+  gateA.resolve("still-alive")
+  expect(await runA).toMatchObject({ ok: true, value: "still-alive" })
+  expect(await evalOk(s, "[a, typeof b]")).toEqual(["still-alive", "undefined"])
+
+  // Per-cell timeout: slow cell times out while fast sibling finishes cleanly.
+  const startedSlow = Promise.withResolvers<void>()
+  const rtTimeout = Runtime.make({
+    limits: { timeoutMs: 60 },
+    globals: () => ({
+      slow: Host.fn(
+        () => {
+          startedSlow.resolve()
+          return new Promise(() => {})
+        },
+        { type: "async" },
+      ),
+    }),
+  })
+  const st = rtTimeout.experimental.session()
+  const slowCell = st.eval("const s = await slow(); return s")
+  await startedSlow.promise
+  expect(await evalOk(st, "const fast = 7; fast")).toBe(7)
+  expect(await slowCell).toMatchObject({ ok: false, error: { kind: "TimeoutExceeded" } })
+  expect(await evalOk(st, "[fast, typeof s]")).toEqual([7, "undefined"])
+})
+
+test("concurrent cell TDZ gives a clear error when reading or writing another running cell's uninitialized binding", async () => {
+  const started = Promise.withResolvers<void>()
+  const gate = Promise.withResolvers<number>()
+  const gateOther = Promise.withResolvers<void>()
+  const rt = Runtime.make({
+    globals: () => ({
+      slow: Host.fn(
+        () => {
+          started.resolve()
+          return gate.promise
+        },
+        { type: "async" },
+      ),
+      other: Host.fn(() => gateOther.promise, { type: "async" }),
+    }),
+  })
+  const s = rt.experimental.session()
+  await evalOk(s, "const lateRead = () => x")
+
+  const cellA = s.eval("const x = await slow(); var z = 99; return x")
+  await started.promise
+
+  // Direct read, assignment, and late-bound closure all report the running-cell TDZ error.
+  expect(await s.eval("x")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("another running cell declared it") },
+  })
+  expect(await s.eval("x = 1")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("another running cell declared it") },
+  })
+  expect(await s.eval("lateRead()")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("another running cell declared it") },
+  })
+  // Defining a closure capturing x without calling it succeeds (runtime TDZ, no false positive).
+  await evalOk(s, "const readLater = () => x")
+  // var is hoisted to undefined per normal JS semantics.
+  expect(await evalOk(s, "typeof z")).toBe("undefined")
+
+  // A sibling that awaits until after Cell A finishes reads the initialized x.
+  const waiter = s.eval("await other(); return x")
+  gate.resolve(42)
+  expect(await cellA).toMatchObject({ ok: true, value: 42 })
+  gateOther.resolve()
+  expect(await waiter).toMatchObject({ ok: true, value: 42 })
+  expect(await evalOk(s, "[readLater(), lateRead(), z]")).toEqual([42, 42, 99])
+})
+
+test("cross-cell promise resolution preserves each cell's own logs and bindings", async () => {
+  const rt = Runtime.make({
+    globals: () => ({
+      tick: Host.fn(async () => undefined, { type: "async" }),
+    }),
+  })
+  const s = rt.experimental.session()
+  await evalOk(s, "let wake; const ready = new Promise((r) => { wake = r })")
+
+  const cellA = s.eval('await tick(); const v = await ready; console.log("A:" + tag + ":" + v); return v', {
+    bindings: { tag: "alpha" },
+  })
+  const cellB = s.eval('await tick(); wake(123); console.log("B:" + tag); return "ok"', {
+    bindings: { tag: "beta" },
+  })
+  const [resA, resB] = await Promise.all([cellA, cellB])
+  expect(resA).toMatchObject({ ok: true, value: 123, logs: ["A:alpha:123"] })
+  expect(resB).toMatchObject({ ok: true, value: "ok", logs: ["B:beta"] })
+})
+
+test("concurrent fault-in of the same unloaded island deduplicates store.get calls", async () => {
+  const blobs = new Map<string, Uint8Array>()
+  let seq = 0
+  let gets = 0
+  const gate = Promise.withResolvers<void>()
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const k = `b${++seq}`
+      blobs.set(k, bytes)
+      return k
+    },
+    get: async (key) => {
+      gets++
+      await gate.promise
+      return blobs.get(key)!
+    },
+  }
+  const s = Runtime.make().experimental.session({ store })
+  await evalOk(s, "const big = [1, 2, 3, 4]")
+  await s.unload(["big"])
+
+  const p1 = s.eval("big.length")
+  const p2 = s.eval("big[3]")
+  await Promise.resolve()
+  gate.resolve()
+  expect(await p1).toMatchObject({ ok: true, value: 4 })
+  expect(await p2).toMatchObject({ ok: true, value: 4 })
+  expect(gets).toBe(1)
+})
+
+test("multi-cell session.suspend and experimental.resume preserve logs, bindings, runIds, and per-fiber Effect services", async () => {
+  const startedA = Promise.withResolvers<void>()
+  const startedB = Promise.withResolvers<void>()
+  const gateA = Promise.withResolvers<number>()
+  const gateB = Promise.withResolvers<number>()
+  let phase = 1
+  const makeRt = () =>
+    Runtime.make({
+      globals: () => ({
+        step: Host.fn(
+          async ([which]) => {
+            if (phase === 1) {
+              if (which === "A") startedA.resolve()
+              else startedB.resolve()
+              return new Promise(() => {})
+            }
+            return which === "A" ? await gateA.promise : await gateB.promise
+          },
+          { type: "async", idempotent: true },
+        ),
+      }),
+    })
+
+  const rt1 = makeRt()
+  const s1 = rt1.experimental.session()
+  await expect(s1.suspend()).rejects.toThrow(Runtime.SuspendError)
+  await evalOk(s1, "const base = 10")
+
+  const progA = s1.program('console.log("a1:" + inputs.k); const a = base + (await step("A")); console.log("a2:" + inputs.k); return a', {
+    runId: "cell-A",
+    bindings: { inputs: { k: "ka" } },
+  })
+  const progB = s1.program('console.log("b1:" + inputs.k); const b = base + (await step("B")); console.log("b2:" + inputs.k); return b', {
+    runId: "cell-B",
+    bindings: { inputs: { k: "kb" } },
+  })
+  const runA = progA.run()
+  const runB = progB.run()
+  await Promise.all([startedA.promise, startedB.promise])
+
+  const susp = await s1.suspend()
+  expect(susp.ok).toBe("suspended")
+  expect(await runA).toEqual(susp)
+  expect(await runB).toEqual(susp)
+
+  phase = 2
+  const rt2 = makeRt()
+  const resumed = rt2.experimental.resume(toBytes(susp.state))
+  expect(resumed.programs.map((p) => p.runId)).toEqual(["cell-A", "cell-B"])
+
+  // Start cell B before cell A and finish out of order.
+  const resBP = resumed.programs[1]!.program.run()
+  gateB.resolve(5)
+  expect(await resBP).toMatchObject({ ok: true, value: 15, logs: ["b1:kb", "b2:kb"] })
+
+  const resAP = resumed.programs[0]!.program.run()
+  gateA.resolve(32)
+  expect(await resAP).toMatchObject({ ok: true, value: 42, logs: ["a1:ka", "a2:ka"] })
+
+  expect(await evalOk(resumed.session, "[base, a, b, typeof inputs]")).toEqual([10, 42, 15, "undefined"])
+})
+
+test("psychoscript/effect isolates per-fiber services across concurrent cells and multi-cell resume", async () => {
+  const { Context } = await import("effect")
+  class Caller extends Context.Service<Caller, string>()("Caller") {}
+  const startedA = Promise.withResolvers<void>()
+  const startedB = Promise.withResolvers<void>()
+  const gateA = Promise.withResolvers<void>()
+  const gateB = Promise.withResolvers<void>()
+  let phase = 1
+
+  const makeRt = () =>
+    EffectRuntime.make({
+      globals: () => ({
+        whoami: EffectHost.fn(
+          ([which]) =>
+            Effect.gen(function* () {
+              const name = yield* Caller
+              yield* Effect.promise(async () => {
+                if (phase === 1) {
+                  if (which === "A") startedA.resolve()
+                  else startedB.resolve()
+                  await new Promise(() => {})
+                }
+                if (which === "A") await gateA.promise
+                else await gateB.promise
+              })
+              return name
+            }),
+          { type: "async", idempotent: true },
+        ),
+      }),
+    })
+
+  const s1 = makeRt().experimental.session()
+  const pA = s1.program('const a = await whoami("A"); return a', { runId: "eff-A" })
+  const pB = s1.program('const b = await whoami("B"); return b', { runId: "eff-B" })
+  const rA = Effect.runPromise(Effect.provideService(pA.run(), Caller, "fiber-A"))
+  const rB = Effect.runPromise(Effect.provideService(pB.run(), Caller, "fiber-B"))
+  await Promise.all([startedA.promise, startedB.promise])
+
+  const susp = await Effect.runPromise(s1.suspend())
+  expect(susp.ok).toBe("suspended")
+  expect(await rA).toEqual(susp)
+  expect(await rB).toEqual(susp)
+
+  phase = 2
+  const resumed = await Effect.runPromise(makeRt().experimental.resume(toBytes(susp.state)))
+  expect(resumed.programs.map((p) => p.runId)).toEqual(["eff-A", "eff-B"])
+  const outA = Effect.runPromise(Effect.provideService(resumed.programs[0]!.program.run(), Caller, "resumed-A"))
+  const outB = Effect.runPromise(Effect.provideService(resumed.programs[1]!.program.run(), Caller, "resumed-B"))
+  gateB.resolve()
+  gateA.resolve()
+  expect(await outA).toMatchObject({ ok: true, value: "resumed-A" })
+  expect(await outB).toMatchObject({ ok: true, value: "resumed-B" })
+  expect(await Effect.runPromise(Effect.provideService(resumed.session.eval("[a, b]"), Caller, "check"))).toMatchObject({
+    ok: true,
+    value: ["resumed-A", "resumed-B"],
+  })
 })

@@ -1,6 +1,5 @@
 import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
-import type { UnloadedCell } from "../opcodes.js"
 import type { CaptureOptions } from "../snapshot.js"
 import { type Call, DurableFn, Interrupted } from "./contract.js"
 import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
@@ -425,10 +424,6 @@ export class Running<R> {
     private readonly activeBefore: number,
     private readonly prepare: () => readonly [Interpreter<R>, Run] | Result,
     private readonly resuming = false,
-    private readonly cell = false,
-    private readonly onFault?: (unloaded: UnloadedCell) => void | Promise<void>,
-    private readonly sessionCapture?: () => CaptureOptions["session"],
-    private readonly onSuspend?: () => void,
   ) {}
 
   /** Makes the run's runtime and driver, then runs the program until it ends or is suspended. */
@@ -455,8 +450,8 @@ export class Running<R> {
     const [ctx, run] = prepared as readonly [Interpreter<R>, Run]
     this.ctx = ctx
     this.run_ = run
-    this.driver = new Driver(ctx.vm, options?.context, this.cell, this.onFault)
-    if (roundTrip && !this.cell) this.driver.checkpoint = () => this.trip()
+    this.driver = new Driver(ctx.vm, options?.context)
+    if (roundTrip) this.driver.checkpoint = () => this.trip()
     this.startedAt = Date.now()
     return this.execute(options?.signal)
   }
@@ -568,7 +563,7 @@ export class Running<R> {
     // Only a cancelled run gives CANCELLED, and that is the other branch.
     const outcome = first.outcome as Outcome
     // A run that failed, was stopped, suspended, restored, is a session cell, or left host work running keeps its runtime.
-    if (outcome.ok === true && this.settled && !this.resuming && !this.cell && this.trips === 0) {
+    if (outcome.ok === true && this.settled && !this.resuming && this.trips === 0) {
       release(this.setup, this.ctx)
     }
     return this.bound(outcome)
@@ -583,63 +578,16 @@ export class Running<R> {
   private stop(saved: Suspended): void {
     this.finished = true
     this.suspended = saved
-    this.onSuspend?.()
     this.driver.detach()
   }
 
-  /**
-   * Saves the run's state, with no effect on the run: the calls that block a suspend, or the state as it is now. The
-   * program shares this thread with the caller, so it is at a step boundary.
-   */
   private save(maxBytes: number | undefined): Suspended | SuspendError {
-    const vm = this.ctx.vm
-    const running = this.driver.blocking()
-    if (running.length > 0) {
-      return new SuspendError({
-        message: `The run can't be suspended while ${running.map((call) => call.path).join(", ")} ${running.length === 1 ? "is" : "are"} running.`,
-        running,
-      })
-    }
-    // Idempotent calls in flight are saved as queued so they run again on resume under the same key.
-    const idempotent = vm.calls().filter((call) => call.status === "running")
-    for (const call of idempotent) call.status = "queued"
-    const restoreRunning = () => {
-      for (const call of idempotent) call.status = "running"
-    }
-    const limits = this.setup.limits
-    const saved = attempt(() =>
-      vm.capture({
-        limits: {
-          timeoutMs: limits.timeoutMs ?? null,
-          maxOutputBytes: limits.maxOutputBytes ?? null,
-          ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
-        },
-        activeMs: this.activeBefore + Date.now() - this.startedAt,
-        metadata: this.run_.metadata,
-        strict: false,
-        ...(this.sessionCapture === undefined ? {} : { session: this.sessionCapture() }),
-      }),
-    )
-    if (!saved.ok) {
-      restoreRunning()
-      const error = saved.error
-      return new SuspendError({
-        message: `The run's state couldn't be saved: ${error instanceof Error ? error.message : String(error)}`,
-        running: [],
-      })
-    }
-    const snapshot = saved.value.snapshot
-    if (maxBytes !== undefined) {
-      const size = toBytes(snapshot).byteLength
-      if (size > maxBytes) {
-        restoreRunning()
-        return new SuspendError({
-          message: `The run's state takes ${size} bytes, more than the ${maxBytes}-byte limit, so it couldn't be suspended.`,
-          running: [],
-        })
-      }
-    }
-    return { ok: "suspended", state: snapshot }
+    return captureSuspended(this.ctx.vm, this.setup.limits, {
+      label: "run",
+      activeMs: this.activeBefore + Date.now() - this.startedAt,
+      metadata: this.run_.metadata,
+      maxBytes,
+    })
   }
 
   // The round-trip test mode's checkpoint: saves the state to bytes and continues in a brand-new runtime, made with
@@ -795,7 +743,73 @@ const fitting = <T>(items: ReadonlyArray<T>, budget: number, size: (item: T) => 
 }
 
 // Warnings have a separate budget so result data cannot starve diagnostics.
-const boundOutput = (result: Result, maxOutputBytes: number): Result => {
+/** Shared suspend snapshot capture for single-run programs and concurrent sessions; leaves `vm` unchanged on error. */
+export const captureSuspended = (
+  vm: Vm,
+  limits: Limits,
+  options: {
+    readonly label: "run" | "session"
+    readonly activeMs: number
+    readonly metadata: Json
+    readonly maxBytes: number | undefined
+    readonly session?: CaptureOptions["session"]
+  },
+): Suspended | SuspendError => {
+  const running = vm
+    .calls()
+    .filter(
+      (call) =>
+        call.holdsFunctions ||
+        (call.status !== "queued" && call.status !== "started" && call.policy !== "idempotent"),
+    )
+    .map((call) => ({ key: call.key, path: call.label }))
+  if (running.length > 0) {
+    return new SuspendError({
+      message: `The ${options.label} can't be suspended while ${running.map((call) => call.path).join(", ")} ${running.length === 1 ? "is" : "are"} running.`,
+      running,
+    })
+  }
+  // Idempotent calls in flight are saved as queued so they run again on resume under the same key.
+  const idempotent = vm.calls().filter((call) => call.status === "running")
+  for (const call of idempotent) call.status = "queued"
+  const restoreRunning = () => {
+    for (const call of idempotent) call.status = "running"
+  }
+  const saved = attempt(() =>
+    vm.capture({
+      limits: {
+        timeoutMs: limits.timeoutMs ?? null,
+        maxOutputBytes: limits.maxOutputBytes ?? null,
+        ...(limits.maxValueDepth === undefined ? {} : { maxValueDepth: limits.maxValueDepth }),
+      },
+      activeMs: options.activeMs,
+      metadata: options.metadata,
+      strict: false,
+      ...(options.session === undefined ? {} : { session: options.session }),
+    }),
+  )
+  if (!saved.ok) {
+    restoreRunning()
+    return new SuspendError({
+      message: `The ${options.label}'s state couldn't be saved: ${saved.error instanceof Error ? saved.error.message : String(saved.error)}`,
+      running: [],
+    })
+  }
+  const snapshot = saved.value.snapshot
+  if (options.maxBytes !== undefined) {
+    const size = toBytes(snapshot).byteLength
+    if (size > options.maxBytes) {
+      restoreRunning()
+      return new SuspendError({
+        message: `The ${options.label}'s state takes ${size} bytes, more than the ${options.maxBytes}-byte limit, so it couldn't be suspended.`,
+        running: [],
+      })
+    }
+  }
+  return { ok: "suspended", state: snapshot }
+}
+
+export const boundOutput = (result: Result, maxOutputBytes: number): Result => {
   const serialized = result.ok ? (JSON.stringify(result.value) ?? "null") : ""
   const valueBytes = result.ok ? utf8ByteLength(serialized) : 0
   const valueTruncated = valueBytes > maxOutputBytes

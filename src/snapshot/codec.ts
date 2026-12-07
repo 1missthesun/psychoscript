@@ -350,6 +350,7 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
       "blocking",
       "resolving",
       "site",
+      "tag",
     ],
     skip: ["fn", "work", "holdsFunctions"],
     // A call holding host functions is never saved.

@@ -15,7 +15,7 @@ import type { UnloadedCell } from "../opcodes.js"
 import { SnapshotError } from "../snapshot/snapshot.js"
 import type { HostCall } from "../scheduler.js"
 import { locate } from "./errors.js"
-import { HostFailure, PendingThrow } from "./model.js"
+import { type AstNode, HostFailure, PendingThrow } from "./model.js"
 import type { Vm } from "../vm.js"
 import { abrupt, type Completion, Interruption, normal } from "./signals.js"
 
@@ -55,6 +55,20 @@ const yieldToHost = (): Promise<void> =>
 /** For tests: `onPark` is called each time a run has nothing to do but wait on host calls in flight. */
 export const parking: { onPark?: () => void } = {}
 
+/** Optional per-cell hooks used when one `Driver` multiplexes concurrent session cells. */
+export type DriverHooks = {
+  readonly contextFor?: (tag: number | undefined) => unknown
+  readonly canLaunch?: (tag: number | undefined) => boolean
+  /** Handles a completed tagged cell; return `true` to keep the driver loop running. */
+  readonly onCellDone?: (tag: number, completion: Completion) => boolean
+  /** Handles a `SnapshotError` or `Interrupted` from faulting an unloaded island; return `true` to keep running. */
+  readonly onCellFaultError?: (tag: number | undefined, error: SnapshotError | Interrupted) => boolean
+  /** Handles an interrupted blocking host call belonging to `tag`; return `true` to keep the driver running. */
+  readonly onCellInterrupted?: (tag: number) => boolean
+  /** Handles a `stuck` stop; return `"wait"` to park or `"stop"` to end the loop. */
+  readonly onStuck?: (node: AstNode | undefined) => "wait" | "stop"
+}
+
 /**
  * Runs the VM (see `Vm`): the only place program execution meets the host. It calls `vm.run` until the program ends,
  * and does what each stop asks: yields to the event loop for a slice, and starts the host calls the VM queued,
@@ -92,7 +106,17 @@ export class Driver {
     private readonly context: unknown,
     private readonly drainJobs = false,
     private readonly onFault?: (unloaded: UnloadedCell) => void | Promise<void>,
+    private readonly hooks?: DriverHooks,
   ) {}
+
+  private contextOf(tag: number | undefined): unknown {
+    return this.hooks?.contextFor !== undefined ? this.hooks.contextFor(tag) : this.context
+  }
+
+  /** Wakes a parked driver loop (for example when a new concurrent session cell is queued). */
+  poke(): void {
+    this.wake?.()
+  }
 
   /**
    * Runs the VM until the program's body completes, then returns how it ended, `SUSPENDED` once the run was suspended
@@ -108,7 +132,7 @@ export class Driver {
       const stop = this.vm.run(this.drainJobs)
       if (stop.kind === "fault") {
         this.checkpoint?.()
-        if (this.suspending) continue
+        if (this.interrupted || this.suspending || this.cancelled) continue
         if (this.onFault === undefined) {
           return abrupt(new PendingThrow("Error", "Unloaded session binding cannot be read without a store."))
         }
@@ -126,6 +150,12 @@ export class Driver {
             if (this.interrupted || this.suspending || this.cancelled) continue
           }
         } catch (error) {
+          if (
+            (error instanceof SnapshotError || error instanceof Interrupted) &&
+            this.hooks?.onCellFaultError?.(this.vm.activeTag, error)
+          ) {
+            continue
+          }
           if (error instanceof Interrupted || error instanceof SnapshotError) throw error
           if (this.interrupted || this.suspending || this.cancelled) continue
           this.vm.unwind(new PendingThrow("Error", error instanceof Error ? error.message : String(error)))
@@ -150,6 +180,14 @@ export class Driver {
         continue
       }
       if (stop.kind === "stuck") {
+        if (this.hooks?.onStuck !== undefined) {
+          const action = this.hooks.onStuck(stop.node)
+          if (action === "wait") {
+            await this.settled()
+            continue
+          }
+          return CANCELLED
+        }
         return abrupt(
           new PendingThrow(
             "Error",
@@ -158,26 +196,14 @@ export class Driver {
           ),
         )
       }
+      if (stop.tag !== undefined && this.hooks?.onCellDone !== undefined) {
+        if (this.hooks.onCellDone(stop.tag, stop.completion)) continue
+        return CANCELLED
+      }
       const outcome = stop.completion
       if (!outcome.ok && outcome.error instanceof Interruption) throw new Interrupted()
       return outcome
     }
-  }
-
-  /**
-   * The host calls that block a suspend now: every call in progress except an idempotent call, or a durable call in
-   * `started`. A call queued but not started starts on resume, unless its arguments hold host functions, which
-   * can't be saved.
-   */
-  blocking(): Array<{ readonly key: string; readonly path: string }> {
-    return this.vm
-      .calls()
-      .filter(
-        (call) =>
-          call.holdsFunctions ||
-          (call.status !== "queued" && call.status !== "started" && call.policy !== "idempotent"),
-      )
-      .map((call) => ({ key: call.key, path: call.label }))
   }
 
   /**
@@ -215,49 +241,67 @@ export class Driver {
    */
   interrupt(): Promise<void> {
     this.stopping = true
-    return (this.stopped ??= this.stop())
+    return (this.stopped ??= this.stopCalls(undefined))
   }
 
-  private async stop(): Promise<void> {
-    while (this.pending.size > 0) {
-      const entries = [...this.pending.values()]
-      this.pending.clear()
+  /** Stops only host work belonging to concurrent session cell `tag`. */
+  interruptTag(tag: number): Promise<void> {
+    return this.stopCalls(tag)
+  }
+
+  private async stopCalls(tag: number | undefined): Promise<void> {
+    while (true) {
+      const entries: Array<Pending> = []
+      for (const [id, entry] of [...this.pending]) {
+        if (tag !== undefined && entry.tag !== tag) continue
+        this.pending.delete(id)
+        if (tag !== undefined) this.detached.add(id)
+        entries.push(entry)
+      }
+      if (entries.length === 0) break
       for (const entry of entries) entry.abort()
       await Promise.all(entries.map((entry) => entry.done))
     }
     // A suspended run's durable work keeps running, to be waited on at resume.
     if (this.suspending) return
-    const calls = this.vm.calls()
+    const calls = tag === undefined ? this.vm.calls() : this.vm.calls().filter((call) => call.tag === tag)
     for (const call of calls) {
       if (call.status !== "started") continue
       call.status = "completed"
       const fn = this.function(call)
       if (!(fn instanceof DurableFn)) continue
-      const entry = new Pending()
+      const entry = new Pending(call.tag)
+      const ctx = this.contextOf(call.tag)
       await new Promise<void>((resolve) => {
         try {
-          settle(fn.cancel(call.data as Json, this.call(call, entry)), entry, this.context, () => resolve())
+          settle(fn.cancel(call.data as Json, this.call(call, entry)), entry, ctx, () => resolve())
         } catch {
           resolve()
         }
       })
     }
     // `wait` or `cancel` has run by now, and its `after` with it.
-    for (const call of calls) this.ended(call.id)
+    for (const call of calls) {
+      if (tag !== undefined) this.detached.delete(call.id)
+      this.ended(call.id)
+    }
   }
 
-  /** Starts calls that were queued (including idempotent ones) and waits on durable calls in `started`. */
-  resume(): void {
+  /** Starts queued calls (and waits on durable `started` calls), optionally filtered to cell `tag`. */
+  resume(tag?: number): void {
     if (this.suspending) return
     for (const call of this.vm.calls()) {
+      if (tag !== undefined && call.tag !== tag) continue
       if (call.status === "queued") this.launch(call)
       else if (call.status === "started") this.wait(call)
     }
+    if (tag !== undefined) this.poke()
   }
 
   // Starts host work now; its outcome goes back to the VM: a blocking call's continues the job that made it, a
   // concurrent call's waits in the inbox and settles its promise in a later job, in completion order.
   private launch(call: HostCall): void {
+    if (this.hooks?.canLaunch !== undefined && !this.hooks.canLaunch(call.tag)) return
     call.status = "running"
     const work = call.work
     if (work !== undefined) return this.begin(call, () => work)
@@ -306,7 +350,7 @@ export class Driver {
       get: () => this.observed.get(call.id),
       set: (value) => void this.observed.set(call.id, value),
     }
-    return new CallContext(call.key, call.args, () => this.suspending, entry, this.context, reported, observed)
+    return new CallContext(call.key, call.args, () => this.suspending, entry, this.contextOf(call.tag), reported, observed)
   }
 
   // A call is over: its observer state is not needed again, and `after` has run by now.
@@ -323,7 +367,7 @@ export class Driver {
     next?: (value: unknown) => void,
   ): void {
     const id = call.id
-    const entry = new Pending()
+    const entry = new Pending(call.tag)
     this.pending.set(id, entry)
     const finish = (settled: Settled) => {
       if (this.pending.get(id) === entry) this.pending.delete(id)
@@ -335,7 +379,7 @@ export class Driver {
     } catch (error) {
       return finish({ ok: false, error })
     }
-    settle(result, entry, this.context, finish)
+    settle(result, entry, this.contextOf(call.tag), finish)
   }
 
   private report(id: number, settled: Settled, next: ((value: unknown) => void) | undefined): void {
@@ -347,6 +391,11 @@ export class Driver {
     if (call === undefined) return this.ended(id)
     const interrupted = !settled.ok && settled.error instanceof Interrupted
     if (call.blocking && interrupted) {
+      if (call.tag !== undefined && this.hooks?.onCellInterrupted?.(call.tag)) {
+        this.ended(id)
+        this.wake?.()
+        return
+      }
       // Blocking work interrupted on its own interrupts the execution.
       this.interrupted = true
       this.wake?.()
@@ -398,6 +447,7 @@ class CallContext {
 // One call in flight: its abort controller, made when the call first reads its signal, and, for `HostWork`, how to
 // stop it and when it ends, which stopping the run waits for.
 class Pending {
+  constructor(readonly tag?: number) {}
   controller: AbortController | undefined
   // The controller of a call the VM made itself, whose Promise this entry settles.
   made: (() => AbortController | undefined) | undefined

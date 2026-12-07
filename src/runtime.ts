@@ -91,18 +91,23 @@ export type Runtime = {
   }
 }
 
-/** A restored session with its in-flight suspended cell ready to run once. */
+/** A restored session with its in-flight suspended cell(s) ready to run once. */
 export type ResumedSession = {
   readonly session: Session
+  /** The first suspended cell's program handle (convenience alias for `programs[0].program`). */
   readonly program: Program
+  /** Every suspended cell's program handle in start order, tagged with its `runId`. */
+  readonly programs: ReadonlyArray<{ readonly runId: string; readonly program: Program }>
 }
 
-/** A persistent interpreter session. Only one `eval`, `program`, or `unload` may run at a time. */
+/** A persistent interpreter session. Multiple `eval` / `program` cells may interleave cooperatively at `await`. */
 export type Session = {
   /** Evaluates code against the session's persistent top-level bindings. Rejects with `AbortError` on abort. */
   readonly eval: (code: string, options?: ExecuteOptions) => Promise<Result>
   /** Returns a one-shot suspendable program that executes one cell against this session's persistent bindings. */
   readonly program: (code: string, options?: ProgramOptions) => Program
+  /** Suspends all currently running cells into one snapshot. Rejects with `SuspendError` when idle or blocked. */
+  readonly suspend: (options?: SuspendOptions) => Promise<Suspended>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
   readonly unload: (names?: ReadonlyArray<string>) => Promise<UnloadResult>
   /** Saves the idle session to a snapshot. Throws `SuspendError` while busy or over `options.maxBytes`. */
@@ -146,7 +151,8 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
       restore: (state, restoreOptions) => wrapSession(CellSession.restore(setup, state, restoreOptions)),
       resume: (state, restoreOptions) => {
         const resumed = CellSession.resume(setup, state, restoreOptions)
-        return { session: wrapSession(resumed.session), program: wrap(resumed.program) }
+        const programs = resumed.programs.map((item) => ({ runId: item.runId, program: wrap(item.program) }))
+        return { session: wrapSession(resumed.session), program: programs[0]!.program, programs }
       },
     },
   }
@@ -155,6 +161,10 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
 const wrapSession = (session: CellSession<never>): Session => ({
   eval: (code, executeOptions) => aborting(session.runCell(code, executeOptions), executeOptions?.signal),
   program: (code, programOptions) => wrap(session.cellProgram(code, programOptions)),
+  suspend: async (suspendOptions) => {
+    checkMaxBytes(suspendOptions?.maxBytes)
+    return session.suspend(suspendOptions)
+  },
   unload: (names) => session.unload(names),
   save: (suspendOptions) => session.save(suspendOptions),
   bindings: () => session.bindings(),
