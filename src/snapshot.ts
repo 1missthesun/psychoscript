@@ -435,13 +435,19 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
     for (const entry of unloadedByKey.values()) {
       if (!entry.defined) invalid("missing unloaded cell metadata.")
     }
-    const allowedHoles = isSuspended ? checkPendingCell(session.pending, session.bindings) : undefined
-    const unloadedCount = checkSessionMaps(session.bindings, session.orphans, allowedHoles)
+    const pendingInfo = isSuspended ? checkPendingCell(session.pending, session.bindings) : undefined
+    const unloadedCount = checkSessionMaps(session.bindings, session.orphans, pendingInfo?.allowedHoles)
     if (decodedUnloadedRefs !== unloadedCount) invalid("unexpected unloaded cell reference outside session bindings.")
     const roots = isSuspended
       ? [vm, ctx, ctx.globalScope, session.pending, ...[...session.bindings.values()].map((b) => b.cell.v)]
       : [...session.bindings.values()].map((b) => b.cell.v)
-    rejectSessionCellsInFrameRegs(roots, session.bindings, session.orphans, isSuspended)
+    rejectSessionCellsInFrameRegs(
+      roots,
+      session.bindings,
+      session.orphans,
+      pendingInfo?.programCells,
+      pendingInfo?.extraSessionCells,
+    )
     if (unloadedCount > 0 && !session.hasStore) {
       throw new SnapshotError(
         isSuspended
@@ -459,10 +465,40 @@ const BINDING_KINDS = new Set<string>(["var", "let", "const", "function", "class
 const isPosInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 1
 const isObj = (v: unknown): v is { readonly [key: string]: unknown } => typeof v === "object" && v !== null
 
+const checkSavedBinding = (entry: unknown): SavedCellBinding => {
+  if (
+    !isObj(entry) ||
+    !BINDING_KINDS.has(String(entry.kind)) ||
+    !(entry.cell instanceof Cell) ||
+    typeof entry.cellId !== "string" ||
+    !Number.isSafeInteger(entry.lastCell) ||
+    (entry.lastCell as number) < 0
+  ) {
+    return invalid("invalid session binding entry.")
+  }
+  if (entry.summary !== undefined) {
+    if (
+      !isObj(entry.summary) ||
+      typeof entry.summary.type !== "string" ||
+      typeof entry.summary.sizeHint !== "number" ||
+      !Number.isFinite(entry.summary.sizeHint) ||
+      entry.summary.sizeHint < 0 ||
+      typeof entry.summary.preview !== "string"
+    ) {
+      return invalid("invalid session binding summary.")
+    }
+  }
+  return entry as unknown as SavedCellBinding
+}
+
 const checkPendingCell = (
   pending: Map<string, unknown> | undefined,
   bindings: ReadonlyMap<string, SavedCellBinding>,
-): Set<string> => {
+): {
+  readonly allowedHoles: Set<Cell>
+  readonly programCells: Map<number, ReadonlyArray<Cell>>
+  readonly extraSessionCells: Set<object>
+} => {
   if (pending === undefined) return invalid("suspended session snapshot is missing pending cell metadata.")
   if (!isPosInt(pending.get("nextTag"))) return invalid("invalid pending session tag counter.")
   const activeTag = pending.get("activeTag")
@@ -470,7 +506,10 @@ const checkPendingCell = (
   const cells = pending.get("cells")
   if (!Array.isArray(cells) || cells.length === 0) return invalid("suspended session snapshot has no pending cells.")
   const seenTags = new Set<number>()
-  const allowedHoles = new Set<string>()
+  const allowedHoles = new Set<Cell>()
+  const programCells = new Map<number, ReadonlyArray<Cell>>()
+  const extraSessionCells = new Set<object>()
+  const prevBindings: Array<SavedCellBinding> = []
   for (const entry of cells) {
     if (!isObj(entry)) return invalid("invalid pending session cell entry.")
     if (!isPosInt(entry.tag) || seenTags.has(entry.tag)) return invalid("invalid pending session cell tag.")
@@ -480,9 +519,20 @@ const checkPendingCell = (
     if (typeof entry.activeMs !== "number" || !Number.isFinite(entry.activeMs) || entry.activeMs < 0) return invalid("invalid pending session activeMs.")
     if (!Array.isArray(entry.logs) || entry.logs.some((line) => typeof line !== "string")) return invalid("invalid pending session logs.")
     if (!Array.isArray(entry.added)) return invalid("invalid pending session declarations.")
-    for (const name of entry.added) {
-      if (typeof name !== "string" || !bindings.has(name)) return invalid("pending session declaration is missing from bindings.")
-      allowedHoles.add(name)
+    for (const item of entry.added) {
+      if (!isObj(item) || typeof item.name !== "string" || !bindings.has(item.name)) {
+        return invalid("pending session declaration is missing from bindings.")
+      }
+      const binding = checkSavedBinding(item.binding)
+      if (allowedHoles.has(binding.cell)) return invalid("duplicate pending session declaration cell.")
+      allowedHoles.add(binding.cell)
+      extraSessionCells.add(binding.cell)
+      if (item.prev !== undefined) {
+        const prev = checkSavedBinding(item.prev)
+        if (prev.cell === binding.cell) return invalid("pending session previous binding matches new binding.")
+        prevBindings.push(prev)
+        extraSessionCells.add(prev.cell)
+      }
     }
     if (!Array.isArray(entry.rekinded)) return invalid("invalid pending session rekinded list.")
     for (const item of entry.rekinded) {
@@ -494,7 +544,13 @@ const checkPendingCell = (
         !BINDING_KINDS.has(String(item.prevKind)) ||
         (key !== undefined && (typeof key !== "string" || key.length === 0))
       ) return invalid("invalid pending session rekinded entry.")
+      extraSessionCells.add(checkSavedBinding(item.binding).cell)
     }
+    if (!Array.isArray(entry.cells) || entry.cells.some((c) => !(c instanceof Cell))) {
+      return invalid("invalid pending session cell upvalues.")
+    }
+    programCells.set(entry.tag, entry.cells as ReadonlyArray<Cell>)
+    for (const c of entry.cells as ReadonlyArray<Cell>) extraSessionCells.add(c)
     if (!Array.isArray(entry.bindings)) return invalid("invalid pending session bindings.")
     for (const pair of entry.bindings) {
       if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !isObj(pair[1]) || !Object.hasOwn(pair[1], "value")) {
@@ -502,34 +558,44 @@ const checkPendingCell = (
       }
     }
   }
+  for (const prev of prevBindings) {
+    if (prev.cell.v === HOLE && !allowedHoles.has(prev.cell)) {
+      return invalid("pending session previous binding is uninitialized.")
+    }
+    if (prev.cell.v instanceof UnloadedCell) {
+      return invalid("pending session previous binding is unloaded.")
+    }
+  }
   if (activeTag !== undefined && !seenTags.has(activeTag)) return invalid("pending session active tag does not match a pending cell.")
-  return allowedHoles
+  return { allowedHoles, programCells, extraSessionCells }
 }
 
 const rejectSessionCellsInFrameRegs = (
   roots: ReadonlyArray<unknown>,
   bindings: ReadonlyMap<string, SavedCellBinding>,
   orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>,
-  attachProgramCells = false,
+  programCells?: ReadonlyMap<number, ReadonlyArray<Cell>>,
+  extraSessionCells?: ReadonlySet<object>,
 ): void => {
   const topCells = new Set<object>()
   for (const entry of bindings.values()) topCells.add(entry.cell)
   for (const map of orphans.values()) for (const cell of map.values()) topCells.add(cell)
-  if (topCells.size === 0 && !attachProgramCells) return
+  const forbidden = extraSessionCells === undefined ? topCells : new Set<object>([...topCells, ...extraSessionCells])
+  if (forbidden.size === 0 && programCells === undefined) return
   walkGraph(roots, {
     specs: vmSpecs(),
     enter: (item) => {
       if (typeof item === "symbol" || topCells.has(item)) return false
       if (item instanceof Frame) {
-        if (attachProgramCells && item.fn === null && item.mode === Mode.PROGRAM && item.code.upvalNames.length > 0) {
-          item.cells = item.code.upvalNames.map((name) => {
-            const binding = bindings.get(name)
-            if (binding === undefined) return invalid(`program frame references unknown session binding ${name}.`)
-            return binding.cell
-          })
+        if (programCells !== undefined && item.fn === null && item.mode === Mode.PROGRAM && item.code.upvalNames.length > 0) {
+          const cells = typeof item.target === "number" ? programCells.get(item.target) : undefined
+          if (cells === undefined || cells.length !== item.code.upvalNames.length) {
+            return invalid("program frame cells do not match pending session cell.")
+          }
+          item.cells = cells
         }
         for (const reg of item.regs) {
-          if (typeof reg === "object" && reg !== null && topCells.has(reg)) {
+          if (typeof reg === "object" && reg !== null && forbidden.has(reg)) {
             invalid("session cell cannot appear inside a frame register.")
           }
         }
@@ -542,43 +608,21 @@ const rejectSessionCellsInFrameRegs = (
 const checkSessionMaps = (
   bindings: Map<string, SavedCellBinding>,
   orphans: Map<string, Map<CellBindingKind, Cell>>,
-  allowedHoles?: ReadonlySet<string>,
+  allowedHoles?: ReadonlySet<Cell>,
 ): number => {
   const checkedUnloaded = new Set<UnloadedCell>()
   let expectedUnloaded = 0
   let unloadedCount = 0
   const seenCells = new Set<Cell>()
   for (const [name, entry] of bindings) {
-    if (
-      typeof name !== "string" ||
-      name.length === 0 ||
-      name === "this" ||
-      typeof entry !== "object" ||
-      entry === null ||
-      !BINDING_KINDS.has(entry.kind) ||
-      !(entry.cell instanceof Cell) ||
-      seenCells.has(entry.cell) ||
-      (entry.cell.v === HOLE && !allowedHoles?.has(name)) ||
-      typeof entry.cellId !== "string" ||
-      !Number.isSafeInteger(entry.lastCell) ||
-      entry.lastCell < 0
-    ) {
+    if (typeof name !== "string" || name.length === 0 || name === "this") {
       invalid("invalid session binding entry.")
     }
-    seenCells.add(entry.cell)
-    if (entry.summary !== undefined) {
-      if (
-        typeof entry.summary !== "object" ||
-        entry.summary === null ||
-        typeof entry.summary.type !== "string" ||
-        typeof entry.summary.sizeHint !== "number" ||
-        !Number.isFinite(entry.summary.sizeHint) ||
-        entry.summary.sizeHint < 0 ||
-        typeof entry.summary.preview !== "string"
-      ) {
-        invalid("invalid session binding summary.")
-      }
+    const checked = checkSavedBinding(entry)
+    if (seenCells.has(checked.cell) || (checked.cell.v === HOLE && !allowedHoles?.has(checked.cell))) {
+      invalid("invalid session binding entry.")
     }
+    seenCells.add(checked.cell)
     if (entry.cell.v instanceof UnloadedCell) {
       const token = entry.cell.v
       if (!checkedUnloaded.has(token)) {
@@ -599,7 +643,13 @@ const checkSessionMaps = (
   for (const [name, kinds] of orphans) {
     if (typeof name !== "string" || !(kinds instanceof Map)) invalid("invalid session orphan entry.")
     for (const [kind, cell] of kinds) {
-      if (!BINDING_KINDS.has(kind) || !(cell instanceof Cell) || seenCells.has(cell) || cell.v !== HOLE) {
+      if (
+        !BINDING_KINDS.has(kind) ||
+        !(cell instanceof Cell) ||
+        seenCells.has(cell) ||
+        allowedHoles?.has(cell) ||
+        cell.v !== HOLE
+      ) {
         invalid("invalid session orphan cell.")
       }
       seenCells.add(cell)

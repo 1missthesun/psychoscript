@@ -39,7 +39,7 @@ test("top-level declarations persist across calls, including destructuring and b
   ])
 })
 
-test("redeclarations share live boxes with earlier closures across kinds and keep same-cell duplicates strict", async () => {
+test("redeclarations isolate let/const/class in fresh cells, share var/function cells, and keep same-cell duplicates strict", async () => {
   const session = Runtime.make().experimental.session()
   await evalOk(
     session,
@@ -51,19 +51,30 @@ test("redeclarations share live boxes with earlier closures across kinds and kee
     const read = () => () => [n, k, v, f(), new C().value(), instance.value()]
   `,
   )
+  // Bare reassignment still mutates the shared cell seen by earlier closures.
   await evalOk(session, "n = 7; v = 9")
   expect(await evalOk(session, "read()()")).toEqual([7, 2, 9, 4, 5, 5])
+  // Self-referencing lexical redeclaration hits TDZ on the fresh cell and rolls back to the prior binding.
+  expect(await session.eval("let n = n + 1")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("Cannot access 'n' before initialization") },
+  })
+  expect(await evalOk(session, "n")).toBe(7)
+  // var and function reuse the existing live cell; let, const, and class allocate fresh cells.
   expect(
     await evalOk(
       session,
       `
-    let n = n + 1; const k = 10; var v = 11
+    let n = 8; const k = 10; var v = 11
     function f() { return 12 }
     class C { value() { return 13 } }
-    read()()
+    [read()(), [n, k, v, f(), new C().value()]]
   `,
     ),
-  ).toEqual([8, 10, 11, 12, 13, 5])
+  ).toEqual([
+    [7, 2, 11, 12, 5, 5],
+    [8, 10, 11, 12, 13],
+  ])
   expect(await session.eval("k = 99")).toMatchObject({
     ok: false,
     error: { message: expect.stringContaining("Cannot assign to constant 'k'") },
@@ -73,21 +84,27 @@ test("redeclarations share live boxes with earlier closures across kinds and kee
   expect(await session.eval("let z = 1; const z = 2")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
   expect(await session.eval("const w = 1; var w = 2")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
   expect(await session.eval("   ")).toMatchObject({ ok: false, error: { kind: "ParseError" } })
-  // Failed cross-cell redeclaration rolls back kind (const stays const).
+  // Failed cross-cell redeclaration rolls back to the previous const binding.
   expect(await session.eval("var k = (() => { throw 'boom' })()")).toMatchObject({ ok: false })
+  expect(await evalOk(session, "k")).toBe(10)
   expect(await session.eval("k = 50")).toMatchObject({
     ok: false,
     error: { message: expect.stringContaining("Cannot assign to constant 'k'") },
   })
-  // Cross-cell redeclaration works across const/let/var/function/class and shares the live cell with closures.
-  expect(await evalOk(session, "var k = 99; k = 100; [k, read()()[1]]")).toEqual([100, 100])
+  // Cross-kind const -> var allocates a fresh cell (earlier const closure keeps 2); var <-> function shares its cell.
+  expect(await evalOk(session, "var k = 99; k = 100; [k, read()()[1]]")).toEqual([100, 2])
   expect(await evalOk(session, "const k = 10; k")).toBe(10)
   expect(await session.eval("k = 11")).toMatchObject({
     ok: false,
     error: { message: expect.stringContaining("Cannot assign to constant 'k'") },
   })
-  expect(await evalOk(session, "var k; k = 12; [k, read()()[1]]")).toEqual([12, 12])
-  expect(await evalOk(session, "function k() { return 77 }; [k(), typeof read()()[1]]")).toEqual([77, "function"])
+  expect(await evalOk(session, "var k; const readVarK = () => k; k = 12; [k, read()()[1], readVarK()]")).toEqual([12, 2, 12])
+  expect(await evalOk(session, "function k() { return 77 }; [k(), typeof read()()[1], typeof readVarK(), readVarK()()]")).toEqual([
+    77,
+    "number",
+    "function",
+    77,
+  ])
   expect(await evalOk(session, "let k = 88; const v = 22; [k, v]")).toEqual([88, 22])
   expect(await session.eval("v = 23")).toMatchObject({
     ok: false,
@@ -166,7 +183,7 @@ test("save and restore preserves values, closures, shadowing, shared identity, a
   await evalOk(restored2, "const tax = 1; const fConst = () => tax")
   await evalOk(restored2, "let tax = 2; tax = 3")
   const restored3 = runtime.experimental.restore(toBytes(restored2.save()))
-  expect(await evalOk(restored3, "[fConst(), (tax = 4, fConst())]")).toEqual([3, 4])
+  expect(await evalOk(restored3, "[fConst(), tax, (tax = 4, fConst()), tax]")).toEqual([1, 3, 1, 4])
 })
 
 test("save prunes cell sources not referenced by live functions or error stacks", async () => {
@@ -1624,4 +1641,144 @@ test("psychoscript/effect isolates per-fiber services across concurrent cells an
     ok: true,
     value: ["resumed-A", "resumed-B"],
   })
+})
+
+const gatedRuntime = () => {
+  const gates = new Map<string, PromiseWithResolvers<string | void>>()
+  const started = new Map<string, PromiseWithResolvers<void>>()
+  const get = <T,>(map: Map<string, PromiseWithResolvers<T>>, k: string) => {
+    let p = map.get(k)
+    if (p === undefined) map.set(k, (p = Promise.withResolvers<T>()))
+    return p
+  }
+  const rt = Runtime.make({
+    globals: () => ({
+      wait: Host.fn(
+        async ([k]: readonly string[]) => {
+          get(started, k!).resolve()
+          return await get(gates, k!).promise
+        },
+        { type: "async", idempotent: true },
+      ),
+    }),
+  })
+  return { rt, wait: (k: string) => get(gates, k), entered: (k: string) => get(started, k).promise }
+}
+
+test("concurrent redeclarations allocate fresh cells across await while bare let mutates in place", async () => {
+  const { rt, wait, entered } = gatedRuntime()
+  const s = rt.experimental.session()
+  await evalOk(s, "let shared = 1")
+
+  const c1 = s.eval(`
+    const box = "worker-5"; let n = 1; class K { id() { return "k1" } }
+    const fromCb = async () => { await wait("c1"); return [box, n, new K().id(), shared] }
+    return await fromCb()
+  `)
+  await entered("c1")
+  const c2 = await evalOk(
+    s,
+    `const box = "worker-12"; let n = 2; class K { id() { return "k2" } }; shared = 9; [box, n, new K().id(), shared]`,
+  )
+  // Cross-kind const -> var / function also allocates a fresh cell without mutating c1's const box.
+  expect(await evalOk(s, `var box = "worker-99"; box`)).toBe("worker-99")
+  wait("c1").resolve()
+
+  expect(c2).toEqual(["worker-12", 2, "k2", 9])
+  expect(await c1).toMatchObject({ ok: true, value: ["worker-5", 1, "k1", 9] })
+  expect(await evalOk(s, `[box, n, new K().id(), shared]`)).toEqual(["worker-99", 2, "k2", 9])
+})
+
+test("failed concurrent redeclarations roll back cleanly (orphan, double-reject, and rekind races)", async () => {
+  const { rt, wait, entered } = gatedRuntime()
+  const s = rt.experimental.session()
+
+  // Orphan race: c1 rejects before init while concurrent c2 succeeds with a fresh cell.
+  const c1 = s.eval(`const x = await wait("o1"); return x`)
+  await entered("o1")
+  const c2 = s.eval(`const x = await wait("o2"); return x`)
+  await entered("o2")
+  wait("o1").reject(new Error("boom1"))
+  expect(await c1).toMatchObject({ ok: false })
+  wait("o2").resolve("ok")
+  expect(await c2).toMatchObject({ ok: true, value: "ok" })
+  expect(await evalOk(s, "x")).toBe("ok")
+
+  // Double-reject chain splicing + in-flight rekind: old const x ("ok") is restored and never mutated.
+  const d1 = s.eval(`let x = await wait("d1"); return x`)
+  await entered("d1")
+  const d2 = s.eval(`let x = await wait("d2"); return x`)
+  await entered("d2")
+  expect(await s.eval("x = 'bad'")).toMatchObject({ ok: false })
+  wait("d1").reject(new Error("fail1"))
+  expect(await d1).toMatchObject({ ok: false })
+  wait("d2").reject(new Error("fail2"))
+  expect(await d2).toMatchObject({ ok: false })
+  expect(await evalOk(s, "x")).toBe("ok")
+  expect(await s.eval("x = 'nope'")).toMatchObject({
+    ok: false,
+    error: { message: expect.stringContaining("Cannot assign to constant 'x'") },
+  })
+})
+
+test("save/restore and concurrent suspend/resume keep distinct redeclared const cells", async () => {
+  const { rt, entered } = gatedRuntime()
+  const s = rt.experimental.session()
+  await evalOk(s, `const box = "a"; const readOld = () => box`)
+  await evalOk(s, `const box = "b"`)
+  const restored = rt.experimental.restore(toBytes(s.save()))
+  expect(await evalOk(restored, "[readOld(), box]")).toEqual(["a", "b"])
+
+  const p1 = restored.program(`const box = "w5"; await wait("s1"); return box`, { runId: "r1" }).run()
+  await entered("s1")
+  const p2 = restored.program(`const box = "w12"; await wait("s2"); return box`, { runId: "r2" }).run()
+  await entered("s2")
+  const susp = await restored.suspend()
+  expect(await p1).toEqual(susp)
+  expect(await p2).toEqual(susp)
+
+  const g2 = gatedRuntime()
+  const resumed = g2.rt.experimental.resume(toBytes(susp.state))
+  const r1 = resumed.programs[0]!.program.run()
+  const r2 = resumed.programs[1]!.program.run()
+  g2.wait("s1").resolve()
+  g2.wait("s2").resolve()
+  expect(await r1).toMatchObject({ ok: true, value: "w5" })
+  expect(await r2).toMatchObject({ ok: true, value: "w12" })
+  expect(await evalOk(resumed.session, "box")).toBe("w12")
+})
+
+test("redeclaring an unloaded const faults it in safely for live closures and save/restore", async () => {
+  const blobs = new Map<string, Uint8Array>()
+  let seq = 0
+  let gate: PromiseWithResolvers<void> | undefined
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const k = `b${++seq}`
+      blobs.set(k, bytes)
+      return k
+    },
+    get: async (key) => {
+      if (gate !== undefined) await gate.promise
+      return blobs.get(key)!
+    },
+  }
+  const rt = Runtime.make()
+  const s = rt.experimental.session({ store })
+  await evalOk(s, `const x = { v: 1 }; const getX = () => x.v`)
+  await s.unload(["x"])
+
+  // Abort during async pre-fault leaves the existing binding intact.
+  gate = Promise.withResolvers<void>()
+  const ac = new AbortController()
+  const aborted = s.program(`const x = { v: 2 }`).run({ signal: ac.signal }).catch((e) => e)
+  ac.abort()
+  expect(await aborted).toMatchObject({ name: "AbortError" })
+  gate.resolve()
+  gate = undefined
+
+  await evalOk(s, `const x = { v: 2 }`)
+  expect(await evalOk(s, "[getX(), x.v]")).toEqual([1, 2])
+  const restored = rt.experimental.restore(toBytes(s.save()), { store })
+  expect(await evalOk(restored, "[getX(), x.v]")).toEqual([1, 2])
 })

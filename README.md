@@ -132,7 +132,7 @@ bytes, rejects with a `SnapshotError`.
 
 `runtime.experimental.session(options?)` keeps one interpreter alive across sequential or cooperatively concurrent
 `eval(code, options?)` / `program(code, options?)` calls so top-level `let`, `const`, `var`, `function`, and `class`
-declarations persist (and can be redeclared across calls with any kind; top-level declarations cannot shadow host globals). Active
+declarations persist (and can be redeclared across calls with any kind; redeclaring `let`, `const`, or `class` allocates a fresh binding cell so running cells and earlier closures keep theirs, while `var`/`function` pairs share the live cell; top-level declarations cannot shadow host globals). Active
 cells interleave at `await` with isolated per-cell `logs`, `bindings`, `runId`, cancellation, and timeouts.
 `session.save(options?)` snapshots the idle session in the same build-pinned format (pruning cell sources that no live
 function references), and `runtime.experimental.restore(state, options?)` loads it back (allowing host globals to be

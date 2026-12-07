@@ -116,6 +116,7 @@ export class CellSession<R = never> {
   private nextSource = 0
   private nextTag = 1
   private stoppingCount = 0
+  private preparingFaults = 0
   private unloading = false
   private suspended = false
   private faultEpoch = 0
@@ -141,7 +142,7 @@ export class CellSession<R = never> {
   }
 
   private get busy(): boolean {
-    return this.active.size > 0 || this.stoppingCount > 0 || this.unloading
+    return this.active.size > 0 || this.stoppingCount > 0 || this.preparingFaults > 0 || this.unloading
   }
 
   private hasLiveCells(): boolean {
@@ -150,8 +151,12 @@ export class CellSession<R = never> {
   }
 
   private isPendingInOtherCell(name: string, tag: number | undefined): boolean {
+    const current = tag === undefined ? undefined : this.active.get(tag)
+    if (current?.added.some((entry) => entry.name === name && entry.binding.cell.v === HOLE)) return false
     for (const cell of this.active.values()) {
-      if (!cell.done && cell.tag !== tag && cell.added.includes(name)) return true
+      if (!cell.done && cell.tag !== tag && cell.added.some((entry) => entry.name === name && entry.binding.cell.v === HOLE)) {
+        return true
+      }
     }
     return false
   }
@@ -257,8 +262,9 @@ export class CellSession<R = never> {
       const programs = (pending!.get("cells") as ReadonlyArray<EncodedPendingCell>).map((item) => {
         const cell = makeLiveCell({
           ...item,
-          added: [...item.added],
+          added: item.added.map((entry) => ({ ...entry })),
           rekinded: item.rekinded.map((entry) => ({ ...entry })),
+          cells: [...item.cells],
           bindings: item.bindings.map(([name, binding]) => [name, binding] as const),
           logs: [...item.logs],
           activeBefore: item.activeMs,
@@ -289,7 +295,7 @@ export class CellSession<R = never> {
     })
   }
 
-  private programHandle(resumed: LiveCell | undefined, resolveCell: () => LiveCell | Result): CellProgramHandle {
+  private programHandle(resumed: LiveCell | undefined, resolveCell: () => PrepareOutcome): CellProgramHandle {
     let claimed = false
     let cell = resumed
     let immediate: Outcome | undefined
@@ -312,9 +318,26 @@ export class CellSession<R = never> {
           }
           throw new Interrupted()
         }
-        let target: LiveCell | Result
+        let target: PrepareOutcome
         try {
-          target = resolveCell()
+          while (true) {
+            target = resolveCell()
+            if (!("fault" in target)) break
+            this.preparingFaults++
+            try {
+              await raceAbort(target.fault, runOptions?.signal)
+            } catch (error) {
+              if (this.active.size === 0 && this.preparingFaults === 1) {
+                this.faultEpoch++
+                this.inflightFaults.clear()
+              }
+              if (error instanceof Interrupted || error instanceof SnapshotError) throw error
+              target = { ok: false, error: normalizeError(error), metadata: this.run.metadata }
+              break
+            } finally {
+              this.preparingFaults--
+            }
+          }
         } catch (error) {
           ready.reject(new SuspendError({ message: "The program didn't start.", running: [] }))
           throw error
@@ -347,15 +370,13 @@ export class CellSession<R = never> {
     }
   }
 
-  private prepareCell(code: string, options: ProgramOptions | undefined): LiveCell | Result {
+  private prepareCell(code: string, options: ProgramOptions | undefined): PrepareOutcome {
     const ctx = this.ctx
     const failed = (error: Diagnostic): Result => ({ ok: false, error, metadata: this.run.metadata })
     if (code.trim().length === 0) return failed({ kind: "ParseError", message: "Code cannot be empty." })
     const id = nextCellId(ctx, this.nextSource)
     const parsed = parseProgram(code, id.name)
     if (!parsed.ok) return failed(parsed.error)
-    const added: Array<string> = []
-    const rekinded: Array<RekindedEntry> = []
     try {
       const cellBindings = buildCellBindings(ctx, this.hostNames, options?.bindings)
       const cellBindingNames = cellBindings.length === 0 ? undefined : new Set(cellBindings.map(([name]) => name))
@@ -379,45 +400,41 @@ export class CellSession<R = never> {
           })
         }
       }
-      const staged = new Map<string, SavedCellBinding>()
+      // Fault in any unloaded binding before replacing it so live closures never hold a detached UnloadedCell.
       for (const [name, kind] of compiled.declarations) {
         const existing = this.bindingsMap.get(name)
-        if (existing !== undefined) {
+        if (existing === undefined || (isHoistedKind(existing.kind) && isHoistedKind(kind))) continue
+        if (existing.cell.v instanceof UnloadedCell) {
+          const fault = this.faultIn(existing.cell.v, this.faultEpoch, id.counter)
+          if (fault instanceof Promise) return { fault }
+        }
+      }
+      const added: Array<AddedEntry> = []
+      const rekinded: Array<RekindedEntry> = []
+      for (const [name, kind] of compiled.declarations) {
+        const existing = this.bindingsMap.get(name)
+        if (existing !== undefined && isHoistedKind(existing.kind) && isHoistedKind(kind)) {
           if (existing.kind !== kind) {
             const prev = existing.cell.v
             rekinded.push(
               prev instanceof UnloadedCell
-                ? { name, prevKind: existing.kind, prevUnloadedKey: prev.key }
-                : { name, prevKind: existing.kind, prevValue: prev },
+                ? { name, binding: existing, prevKind: existing.kind, prevUnloadedKey: prev.key }
+                : { name, binding: existing, prevKind: existing.kind, prevValue: prev },
             )
             existing.kind = kind
           }
           continue
         }
-        const orphanMap = this.orphans.get(name)
-        const orphanEntry =
-          orphanMap === undefined
-            ? undefined
-            : orphanMap.has(kind)
-              ? ([kind, orphanMap.get(kind)!] as const)
-              : orphanMap.entries().next().value
-        let orphan: Cell | undefined
-        if (orphanEntry !== undefined) {
-          orphanMap!.delete(orphanEntry[0])
-          if (orphanMap!.size === 0) this.orphans.delete(name)
-          orphan = orphanEntry[1]
-          if (kind === "var") orphan.v = undefined
-        }
-        staged.set(name, {
+        const orphan = existing === undefined ? this.takeOrphan(name, kind) : undefined
+        if (orphan !== undefined && kind === "var") orphan.v = undefined
+        const binding: SavedCellBinding = {
           kind,
           cell: orphan ?? new Cell(kind === "var" ? undefined : HOLE),
           cellId: id.name,
           lastCell: id.counter,
-        })
-      }
-      for (const [name, binding] of staged) {
+        }
         this.bindingsMap.set(name, binding)
-        added.push(name)
+        added.push({ name, binding, prev: existing })
       }
       const cells = compiled.codes[0]!.upvalNames.map((name) => {
         const binding = this.bindingsMap.get(name)!
@@ -437,11 +454,13 @@ export class CellSession<R = never> {
         currentCell: id.counter,
         added,
         rekinded,
+        cells,
         bindings: cellBindings,
         logs: [],
         activeBefore: 0,
       })
     } catch (error) {
+      if (error instanceof Interrupted || error instanceof SnapshotError) throw error
       return failed(normalizeError(error))
     }
   }
@@ -609,7 +628,7 @@ export class CellSession<R = never> {
     if (!succeeded) {
       for (const item of cell.rekinded) {
         const binding = this.bindingsMap.get(item.name)
-        if (binding === undefined) continue
+        if (binding !== item.binding) continue
         const cur = binding.cell.v
         const unchanged =
           item.prevUnloadedKey !== undefined
@@ -619,14 +638,29 @@ export class CellSession<R = never> {
       }
     }
     this.active.delete(cell.tag)
-    for (const name of cell.added) {
-      const binding = this.bindingsMap.get(name)
-      if (binding === undefined) continue
-      if (binding.cell.v === HOLE && !this.isPendingInOtherCell(name, cell.tag)) {
-        this.bindingsMap.delete(name)
-        const orphans = this.orphans.get(name) ?? new Map<CellBindingKind, Cell>()
-        orphans.set(binding.kind, binding.cell)
-        this.orphans.set(name, orphans)
+    for (const entry of cell.added) {
+      const uninitialized =
+        entry.binding.cell.v === HOLE ||
+        (!succeeded && entry.prev !== undefined && entry.binding.kind === "var" && entry.binding.cell.v === undefined)
+      if (!uninitialized) continue
+      if (this.bindingsMap.get(entry.name) === entry.binding) {
+        if (entry.prev !== undefined) {
+          this.bindingsMap.set(entry.name, entry.prev)
+        } else {
+          this.bindingsMap.delete(entry.name)
+          const orphans = this.orphans.get(entry.name) ?? new Map<CellBindingKind, Cell>()
+          orphans.set(entry.binding.kind, entry.binding.cell)
+          this.orphans.set(entry.name, orphans)
+        }
+        continue
+      }
+      // Splice this uninitialized entry out of any newer active cell's rollback chain so it cannot restore a dead HOLE.
+      for (const other of this.active.values()) {
+        for (const candidate of other.added) {
+          if (candidate.name === entry.name && candidate.prev === entry.binding) {
+            candidate.prev = entry.prev
+          }
+        }
       }
     }
     for (const binding of this.bindingsMap.values()) {
@@ -634,7 +668,7 @@ export class CellSession<R = never> {
     }
     this.ctx.vm.cancelCell(cell.tag)
     if (this.active.size === 0) {
-      this.faultEpoch++
+      if (this.preparingFaults === 0) this.faultEpoch++
       this.ctx.vm.finishCell()
       this.idleLogs.length = 0
       this.ctx.logs = this.idleLogs
@@ -662,9 +696,12 @@ export class CellSession<R = never> {
         running: [],
       })
     }
-    if (this.stoppingCount > 0) {
+    if (this.stoppingCount > 0 || this.preparingFaults > 0) {
       throw new SuspendError({
-        message: "The session can't be suspended while a finished cell is still stopping its host work.",
+        message:
+          this.stoppingCount > 0
+            ? "The session can't be suspended while a finished cell is still stopping its host work."
+            : "The session can't be suspended while a cell is loading unloaded bindings.",
         running: [],
       })
     }
@@ -904,6 +941,16 @@ export class CellSession<R = never> {
     return promise
   }
 
+  private takeOrphan(name: string, kind: CellBindingKind): Cell | undefined {
+    const map = this.orphans.get(name)
+    if (map === undefined) return undefined
+    const key = map.has(kind) ? kind : map.keys().next().value!
+    const cell = map.get(key)!
+    map.delete(key)
+    if (map.size === 0) this.orphans.delete(name)
+    return cell
+  }
+
   private dropUnusedSources(used: ReadonlySet<string>): void {
     for (const id of [...this.sources.keys()]) {
       if (used.has(id)) continue
@@ -914,8 +961,39 @@ export class CellSession<R = never> {
   }
 }
 
+const isHoistedKind = (kind: CellBindingKind): boolean => kind === "var" || kind === "function"
+
+type PrepareOutcome = LiveCell | Result | { readonly fault: Promise<void> }
+
+const raceAbort = (promise: Promise<void>, signal: AbortSignal | undefined): Promise<void> => {
+  promise.catch(() => {})
+  if (signal === undefined) return promise
+  if (signal.aborted) return Promise.reject(new Interrupted())
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Interrupted())
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      () => {
+        signal.removeEventListener("abort", onAbort)
+        resolve()
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+type AddedEntry = {
+  readonly name: string
+  readonly binding: SavedCellBinding
+  prev: SavedCellBinding | undefined
+}
+
 type RekindedEntry = {
   readonly name: string
+  readonly binding: SavedCellBinding
   readonly prevKind: CellBindingKind
   readonly prevValue?: unknown
   readonly prevUnloadedKey?: string
@@ -927,8 +1005,9 @@ type EncodedPendingCell = {
   readonly currentCell: number
   readonly activeMs: number
   readonly logs: ReadonlyArray<string>
-  readonly added: ReadonlyArray<string>
+  readonly added: ReadonlyArray<AddedEntry>
   readonly rekinded: ReadonlyArray<RekindedEntry>
+  readonly cells: ReadonlyArray<Cell>
   readonly bindings: ReadonlyArray<readonly [string, Binding]>
 }
 
@@ -936,8 +1015,9 @@ type LiveCell = {
   readonly tag: number
   readonly runId: string
   readonly currentCell: number
-  readonly added: Array<string>
+  readonly added: Array<AddedEntry>
   readonly rekinded: Array<RekindedEntry>
+  readonly cells: ReadonlyArray<Cell>
   readonly bindings: Array<readonly [string, Binding]>
   readonly logs: Array<string>
   readonly activeBefore: number
@@ -975,8 +1055,9 @@ const encodePendingCells = (
           currentCell: cell.currentCell,
           activeMs: cell.activeBefore + (cell.attached ? now - cell.startedAt : 0),
           logs: [...cell.logs],
-          added: [...cell.added],
+          added: cell.added.map((item) => ({ ...item })),
           rekinded: cell.rekinded.map((item) => ({ ...item })),
+          cells: [...cell.cells],
           bindings: cell.bindings.map(([name, binding]) => [name, binding]),
         }),
       ),
