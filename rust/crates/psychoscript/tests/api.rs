@@ -3238,3 +3238,202 @@ fn results_and_host_values_keep_the_programs_key_order() {
         ["b", "a"]
     );
 }
+
+#[test]
+fn string_char_code_at_fast_path_and_method_ic_match_ecma262() {
+    let rt = Runtime::make();
+    let code = r#"
+        const checks = [];
+        const ok = (name, cond) => { if (!cond) checks.push(name); };
+        const throwsType = (name, fn) => {
+            try { fn(); checks.push(name + ": no throw"); }
+            catch (e) { if (!(e instanceof TypeError)) checks.push(name + ": " + e); }
+        };
+
+        // ASCII, empty string, multi-byte UTF-8, surrogate pairs, lone surrogates
+        ok("ascii", "ABC".charCodeAt(0) === 65 && "ABC".charCodeAt(1) === 66 && "ABC".charCodeAt(2) === 67);
+        ok("empty", Number.isNaN("".charCodeAt(0)) && Number.isNaN("".charCodeAt()));
+        ok("latin1", "é".charCodeAt(0) === 0xe9 && Number.isNaN("é".charCodeAt(1)));
+        ok("surrogate pair", "😀".charCodeAt(0) === 0xd83d && "😀".charCodeAt(1) === 0xde00 && Number.isNaN("😀".charCodeAt(2)));
+        const lone = "a\uD800\uDFFFb";
+        ok("lone surrogates",
+            lone.charCodeAt(0) === 97 &&
+            lone.charCodeAt(1) === 0xd800 &&
+            lone.charCodeAt(2) === 0xdfff &&
+            lone.charCodeAt(3) === 98 &&
+            Number.isNaN(lone.charCodeAt(4)));
+
+        // ToIntegerOrInfinity edge cases (repeated so method IC is warmed)
+        const s = "xyz";
+        for (let k = 0; k < 4; k++) {
+            ok("argc0", s.charCodeAt() === 120);
+            ok("undef", s.charCodeAt(undefined) === 120);
+            ok("+0/-0", s.charCodeAt(0) === 120 && s.charCodeAt(-0) === 120);
+            ok("NaN", s.charCodeAt(NaN) === 120);
+            ok("-0.5 -> 0", s.charCodeAt(-0.5) === 120);
+            ok("-0.9999 -> 0", s.charCodeAt(-0.9999999999999999) === 120);
+            ok("0.9 -> 0", s.charCodeAt(0.9) === 120);
+            ok("1.9 -> 1", s.charCodeAt(1.9) === 121);
+            ok("-1", Number.isNaN(s.charCodeAt(-1)));
+            ok("-1.5", Number.isNaN(s.charCodeAt(-1.5)));
+            ok("+Inf/-Inf", Number.isNaN(s.charCodeAt(Infinity)) && Number.isNaN(s.charCodeAt(-Infinity)));
+            ok("large", Number.isNaN(s.charCodeAt(2147483647)) && Number.isNaN(s.charCodeAt(2147483648)) && Number.isNaN(s.charCodeAt(2 ** 40)) && Number.isNaN(s.charCodeAt(2 ** 64)));
+            ok("oob", Number.isNaN(s.charCodeAt(3)) && Number.isNaN(s.charCodeAt(999)));
+        }
+
+        // Non-numeric indices and argc >= 2 fallback
+        let side = 0;
+        const box = { valueOf() { side++; return 2; } };
+        ok("str idx", s.charCodeAt("1") === 121);
+        ok("null/bool idx", s.charCodeAt(null) === 120 && s.charCodeAt(false) === 120 && s.charCodeAt(true) === 121);
+        ok("valueOf idx", s.charCodeAt(box) === 122 && side === 1);
+        ok("argc2 num", s.charCodeAt(1, 999) === 121);
+        ok("argc2 valueOf", s.charCodeAt(box, "ignored") === 122 && side === 2);
+        throwsType("symbol idx", () => s.charCodeAt(Symbol.iterator));
+        throwsType("bigint idx", () => s.charCodeAt(1n));
+
+        // Non-string receivers via .call
+        const cca = String.prototype.charCodeAt;
+        ok("call num", cca.call(123, 0) === 49 && cca.call(123, 2) === 51 && cca.call(123) === 49);
+        ok("call obj", cca.call({ toString() { return "pq"; } }, 1) === 113);
+        throwsType("call null", () => cca.call(null, 0));
+        throwsType("call undef", () => cca.call(undefined, 0));
+        throwsType("call null argc0", () => cca.call(null));
+
+        // Own primitive properties (`length` and index) never bypassed by String.prototype IC
+        throwsType("str.length()", () => "abc".length());
+        String.prototype.length = () => 42;
+        try {
+            throwsType("str.length() shadowed", () => "abc".length());
+        } finally {
+            delete String.prototype.length;
+        }
+        throwsType("str[0]()", () => "abc"[0]());
+
+        // Polymorphic GetMethod site (string <-> object)
+        const poly = (x) => x.charCodeAt(0);
+        const custom = { charCodeAt(i) { return 900 + i; } };
+        ok("poly", poly("A") === 65 && poly(custom) === 900 && poly("B") === 66 && poly(custom) === 900);
+
+        // Getter on String.prototype (receives primitive string `this` in strict mode)
+        let getterThis = null;
+        Object.defineProperty(String.prototype, "__testFoo", {
+            configurable: true,
+            get() {
+                "use strict";
+                getterThis = typeof this + ":" + this;
+                return function(n) { return this.charCodeAt(n) + 1; };
+            },
+        });
+        try {
+            const callFoo = (v) => v.__testFoo(1);
+            ok("proto getter 1", callFoo("ab") === 99 && getterThis === "string:ab");
+            getterThis = null;
+            ok("proto getter 2", callFoo("cd") === 101 && getterThis === "string:cd");
+        } finally {
+            delete String.prototype.__testFoo;
+        }
+
+        // Overriding and deleting String.prototype.charCodeAt reflect immediately
+        const callCca = (v, i) => v.charCodeAt(i);
+        ok("before override", callCca("ab", 0) === 97 && callCca("ab", 1) === 98);
+        String.prototype.charCodeAt = function(i) { return 1000 + i; };
+        try {
+            ok("after override", callCca("ab", 0) === 1000 && callCca("ab", 1) === 1001);
+            delete String.prototype.charCodeAt;
+            throwsType("after delete", () => callCca("ab", 0));
+        } finally {
+            String.prototype.charCodeAt = cca;
+        }
+        ok("after restore", callCca("ab", 0) === 97);
+
+        return checks;
+    "#;
+    assert_eq!(run(&rt, code).result.unwrap(), json!([]));
+
+    // Snapshot round-trip through to_bytes / from_bytes on a fresh Runtime preserves charCodeAt.
+    let (mut sess, started) = rt.session(
+        r#"
+            const s = "Aé😀\uD800";
+            const cca = String.prototype.charCodeAt;
+            return {
+                read(idx) {
+                    return [
+                        s.charCodeAt(),
+                        s.charCodeAt(undefined),
+                        s.charCodeAt(-0.5),
+                        s.charCodeAt(idx),
+                        s.charCodeAt(2),
+                        s.charCodeAt(3),
+                        s.charCodeAt(4),
+                        Number.isNaN(s.charCodeAt(-1)),
+                        Number.isNaN(s.charCodeAt(99)),
+                        s.charCodeAt(NaN),
+                        cca.call(123, 1),
+                    ];
+                },
+            };
+        "#,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(started.result.unwrap(), json!(null));
+    let expected = json!([65, 65, 65, 0xe9, 0xd83d, 0xde00, 0xd800, true, true, 65, 50]);
+    assert_eq!(
+        sess.call("read", &[Data::from(json!(1))]).result.unwrap(),
+        expected
+    );
+    let bytes = to_bytes(&sess.save().expect("save"));
+    let restored = from_bytes(&bytes).expect("from_bytes");
+    let fresh = Runtime::make();
+    let mut again = fresh.restore_session(&restored).expect("restore_session");
+    assert_eq!(
+        again.call("read", &[Data::from(json!(1))]).result.unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn logical_keep_jumps_preserve_exact_values_and_short_circuit() {
+    let rt = Runtime::make();
+    let code = r#"
+        const checks = [];
+        const ok = (name, cond) => { if (!cond) checks.push(name); };
+
+        let hits = 0;
+        const rhs = (v) => { hits++; return v; };
+        const obj = { k: 1 };
+        const sym = Symbol.iterator;
+
+        // Truthy values: `&&` pops and evaluates RHS; `||` keeps LHS and skips RHS
+        const truthy = [true, 1, -1, Infinity, "x", 1n, sym, obj];
+        for (const v of truthy) {
+            const h0 = hits;
+            ok("and truthy " + String(v), (v && rhs("R")) === "R" && hits === h0 + 1);
+            ok("or truthy " + String(v), Object.is(v || rhs("R"), v) && hits === h0 + 1);
+        }
+
+        // Falsy values: `&&` keeps exact LHS (including -0 and NaN) and skips RHS; `||` evaluates RHS
+        const falsy = [false, 0, -0, NaN, "", null, undefined, 0n];
+        for (const v of falsy) {
+            const h0 = hits;
+            ok("and falsy " + String(v), Object.is(v && rhs("R"), v) && hits === h0);
+            ok("or falsy " + String(v), (v || rhs("R")) === "R" && hits === h0 + 1);
+        }
+
+        // Chained boolean range checks (common parser/base64 pattern)
+        const classify = (c) =>
+            (c >= 65 && c <= 90) ? 1 :
+            (c >= 97 && c <= 122) ? 2 :
+            (c === 43 || c === 47) ? 3 : 0;
+        ok("chain", classify(64) === 0 && classify(65) === 1 && classify(90) === 1 &&
+            classify(97) === 2 && classify(122) === 2 && classify(43) === 3 &&
+            classify(47) === 3 && classify(48) === 0);
+
+        // Chained undefined / boolean fallback
+        ok("undef chain", (undefined && rhs(1)) === undefined && (undefined || false || "ok") === "ok");
+        ok("neg zero kept", Object.is(0 || -0, -0) && Object.is(true && -0, -0));
+
+        return checks;
+    "#;
+    assert_eq!(run(&rt, code).result.unwrap(), json!([]));
+}

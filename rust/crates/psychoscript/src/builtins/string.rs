@@ -59,10 +59,12 @@ pub fn setup(vm: &mut Vm) {
             ("substr", 2, s_substr),
             ("isWellFormed", 0, s_is_well_formed),
             ("toWellFormed", 0, s_to_well_formed),
-            ("charCodeAt", 1, s_char_code_at),
-            ("codePointAt", 1, s_code_point_at),
-            ("concat", 1, s_concat),
         ],
+    );
+    vm.fast_method(sp, "charCodeAt", 1, s_char_code_at, FastMath::StrCharCodeAt);
+    vm.methods(
+        sp,
+        &[("codePointAt", 1, s_code_point_at), ("concat", 1, s_concat)],
     );
     let iter = vm.native_fn("[Symbol.iterator]", 0, s_iterator, Value::Undef);
     vm.define_hidden(sp, SYM_ITERATOR, iter);
@@ -1643,6 +1645,8 @@ pub(crate) fn fast_math_of(f: crate::vm::NativeFn) -> FastMath {
     use crate::vm::NativeFn;
     if std::ptr::fn_addr_eq(f, super::collections::gen_next as NativeFn) {
         FastMath::GeneratorNext
+    } else if std::ptr::fn_addr_eq(f, s_char_code_at as NativeFn) {
+        FastMath::StrCharCodeAt
     } else if std::ptr::fn_addr_eq(f, m_floor as NativeFn) {
         FastMath::Floor
     } else if std::ptr::fn_addr_eq(f, m_ceil as NativeFn) {

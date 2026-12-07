@@ -2561,10 +2561,11 @@ impl Vm {
         res
     }
 
-    /// Fast native dispatch for `Generator.prototype.next` and pure-numeric 1-arg/2-arg `Math.*`
-    /// directly on stack `Slot`s, falling back to `call_native_dispatch` otherwise. Outlined with the
-    /// same 4-arg register signature as `call_native_dispatch` so `call_op` stays small and tail-calls
-    /// both paths without spilling `argc`.
+    /// Fast native dispatch for `Generator.prototype.next`, `String.prototype.charCodeAt`, and
+    /// pure-numeric 1-arg/2-arg `Math.*` directly on stack `Slot`s, falling back to
+    /// `call_native_dispatch` otherwise. Outlined with the same 4-arg register signature as
+    /// `call_native_dispatch` so `call_op` stays small and tail-calls both paths without spilling
+    /// `argc`.
     #[inline(never)]
     fn call_fast_native(
         &mut self,
@@ -2594,6 +2595,26 @@ impl Vm {
                 if a.is_num() {
                     let x = a.f();
                     match fast {
+                        FastMath::StrCharCodeAt => {
+                            let this = self.stack[fpos + 1];
+                            if this.is_str() {
+                                let i = if x > -1.0 && x < i32::MAX as f64 {
+                                    Some(x as i32 as usize)
+                                } else if x.is_nan() {
+                                    Some(0)
+                                } else if x >= i32::MAX as f64 && x < usize::MAX as f64 {
+                                    Some(x as usize)
+                                } else {
+                                    None
+                                };
+                                Some(
+                                    i.and_then(|i| self.atoms.sref(this.payload()).code_unit(i))
+                                        .map_or(f64::NAN, f64::from),
+                                )
+                            } else {
+                                None
+                            }
+                        }
                         FastMath::Floor => Some(x.floor()),
                         FastMath::Ceil => Some(x.ceil()),
                         FastMath::Trunc => Some(x.trunc()),
@@ -2606,6 +2627,14 @@ impl Vm {
                         FastMath::Fround => Some(x as f32 as f64),
                         _ => None,
                     }
+                } else if fast == FastMath::StrCharCodeAt && a == Slot::UNDEF {
+                    let this = self.stack[fpos + 1];
+                    this.is_str().then(|| {
+                        self.atoms
+                            .sref(this.payload())
+                            .code_unit(0)
+                            .map_or(f64::NAN, f64::from)
+                    })
                 } else {
                     None
                 }
@@ -2623,6 +2652,14 @@ impl Vm {
                 } else {
                     None
                 }
+            } else if argc == 0 && fast == FastMath::StrCharCodeAt {
+                let this = self.stack[fpos + 1];
+                this.is_str().then(|| {
+                    self.atoms
+                        .sref(this.payload())
+                        .code_unit(0)
+                        .map_or(f64::NAN, f64::from)
+                })
             } else {
                 None
             };
@@ -5286,7 +5323,18 @@ impl Vm {
                     }
                     Op::GetMethod(a) => {
                         let n = self.stack.len();
-                        if let Some(id) = self.stack[n - 1].obj()
+                        let os = self.stack[n - 1];
+                        let target = if let Some(id) = os.obj() {
+                            Some(id)
+                        } else if os.is_str()
+                            && a != self.names.length
+                            && self.atoms.index(a).is_none()
+                        {
+                            Some(self.realm.string_proto)
+                        } else {
+                            None
+                        };
+                        if let Some(id) = target
                             && let Some(f) = self.ic_read(func, pc, id, a)
                         {
                             let o = self.stack[n - 1];
@@ -6034,16 +6082,30 @@ impl Vm {
                         }
                     }
                     Op::JumpIfFalseKeep(t) => {
-                        let v = self.top();
-                        if !self.truthy(&v) {
+                        let v = self.stack.last().copied().unwrap_or_default();
+                        let jump = if v == Slot::FALSE {
+                            true
+                        } else if v == Slot::TRUE {
+                            false
+                        } else {
+                            v == Slot::UNDEF || !self.truthy(&v.get())
+                        };
+                        if jump {
                             pc = t as usize;
                         } else {
                             self.stack.pop();
                         }
                     }
                     Op::JumpIfTrueKeep(t) => {
-                        let v = self.top();
-                        if self.truthy(&v) {
+                        let v = self.stack.last().copied().unwrap_or_default();
+                        let jump = if v == Slot::TRUE {
+                            true
+                        } else if v == Slot::FALSE || v == Slot::UNDEF {
+                            false
+                        } else {
+                            self.truthy(&v.get())
+                        };
+                        if jump {
                             pc = t as usize;
                         } else {
                             self.stack.pop();
@@ -7467,5 +7529,70 @@ mod js_rem_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod string_ic_tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use crate::Limits;
+    use crate::bytecode::Op;
+    use crate::host::RunHost;
+    use std::sync::Arc;
+
+    use crate::object::{Closure, FastMath, Kind, Obj};
+    use crate::strings::Strings;
+    use crate::value::Value;
+
+    #[test]
+    fn string_proto_char_code_at_uses_fast_math_and_method_ic() {
+        let mut vm = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        let sp = vm.realm.string_proto;
+        let key = vm.atoms.intern("charCodeAt");
+        let proto = &vm.heap[sp as usize];
+        assert!(matches!(proto.kind, Kind::Ordinary));
+        assert!(vm.ic_plain(proto, key));
+        let expected_slot = proto
+            .props
+            .find(key)
+            .expect("charCodeAt on String.prototype");
+        let Value::Obj(fn_id) = proto.props.items[expected_slot].value() else {
+            panic!("charCodeAt must be a function object");
+        };
+        let Kind::Native { f, fast, .. } = vm.heap[fn_id as usize].kind else {
+            panic!("charCodeAt must be Kind::Native");
+        };
+        assert!(fast == FastMath::StrCharCodeAt);
+        assert!(crate::builtins::string::fast_math_of(f) == FastMath::StrCharCodeAt);
+
+        let mut atoms = Strings::fresh();
+        let Ok(program) =
+            crate::compiler::compile_module("return 'abc'.charCodeAt(1);", &mut atoms)
+        else {
+            panic!("compile failed");
+        };
+        let entry = program.protos[0].clone();
+        let site = entry
+            .code
+            .iter()
+            .position(|op| matches!(op, Op::GetMethod(_)))
+            .expect("Op::GetMethod emitted for 'abc'.charCodeAt(1)");
+        assert_ne!(entry.ic.0[site].load(Relaxed) as usize, expected_slot);
+        let mut run_vm = super::Vm::new(RunHost::bare(), Limits::default(), atoms);
+        run_vm.load(program);
+        let main = Value::Obj(run_vm.alloc(Obj::new(
+            Some(run_vm.realm.function_proto),
+            Kind::Closure(Box::new(Closure {
+                proto: entry.clone(),
+                upvals: Arc::from(Vec::new()),
+                this: Value::Undef,
+                home: Value::Undef,
+                fields: Value::Undef,
+            })),
+        )));
+        let out = run_vm.call(&main, Value::Undef, &[]).expect("call");
+        assert!(matches!(out, Value::Num(n) if n == 98.0));
+        assert_eq!(entry.ic.0[site].load(Relaxed) as usize, expected_slot);
     }
 }

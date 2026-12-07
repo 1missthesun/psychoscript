@@ -752,7 +752,7 @@ pub struct AsyncRequest {
     pub promise: Id,
 }
 
-/// Pure-numeric `Math.*` built-ins that `Op::Call` can evaluate directly on `Slot`s without leaving `run_frames`.
+/// Built-ins that `Op::Call` can evaluate directly on `Slot`s without building a native call argument slice.
 /// Fits in the padding byte of `Kind::Native`, keeping `size_of::<Kind>() == 32`.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -760,6 +760,7 @@ pub enum FastMath {
     #[default]
     None = 0,
     GeneratorNext,
+    StrCharCodeAt,
     Floor,
     Ceil,
     Trunc,
