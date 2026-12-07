@@ -1166,6 +1166,138 @@ fn buffer_copy_bytes_from_caps_byte_length_at_max_array_len() {
 }
 
 #[test]
+fn element_index_boundaries_and_sparse_fallback() {
+    let rt = Runtime::make();
+    let v = value(
+        &rt,
+        r#"
+        const arr = [10, 20, 30];
+        const nz = -0;
+        const zero = 0;
+        const frac = 1.5;
+        const neg = -1;
+        const i31max = 2147483647;
+        const i31 = 2147483648;
+        const u32maxm1 = 4294967294;
+        const nan = NaN;
+        const pinf = Infinity;
+        const ninf = -Infinity;
+
+        // Read/write through local-offset, drop, value-producing, and local-to-local element ops.
+        const rNz = arr[nz];
+        arr[nz] = 11;
+        const kept = (arr[zero] = 12);
+        arr[i31] = 77;
+        const rI31 = arr[i31];
+        const rI31Off = arr[i31max + 1];
+        const lenAfterI31 = arr.length;
+
+        arr[i31max + 1] = 88;
+        const rI31Updated = arr[i31];
+
+        arr[u32maxm1] = 99;
+        const rU32MaxM1 = arr[u32maxm1];
+        const lenAfterU32 = arr.length;
+
+        const u32max = 4294967295;
+        const u32over = 4294967296;
+        arr[u32max] = 101;
+        arr[u32over] = 102;
+        const plainHigh = [arr[u32max], arr[u32over], arr.length];
+
+        const nonIdx = [arr[frac], arr[neg], arr[nan], arr[pinf], arr[ninf]];
+
+        const u8 = new Uint8Array([5, 6, 7]);
+        const u8Nz = u8[nz];
+        u8[nz] = 42;
+        u8[i31] = 99;
+        u8[frac] = 99;
+        u8[neg] = 99;
+        u8[nan] = 99;
+        u8[pinf] = 99;
+        u8[ninf] = 99;
+        const u8Reads = [
+            u8[0], u8[i31], u8[i31max + 1], u8[frac], u8[neg], u8[nan], u8[pinf], u8[ninf],
+        ];
+
+        return [
+            rNz, kept, arr[0], rI31, rI31Off, lenAfterI31, rI31Updated, rU32MaxM1, lenAfterU32,
+            plainHigh, nonIdx, u8Nz, u8Reads,
+        ];
+        "#,
+    );
+    assert_eq!(
+        v,
+        json!([
+            10,
+            12,
+            12,
+            77,
+            77,
+            2_147_483_649u64,
+            88,
+            99,
+            4_294_967_295u64,
+            [101, 102, 4_294_967_295u64],
+            [null, null, null, null, null],
+            5,
+            [42, null, null, null, null, null, null, null],
+        ])
+    );
+}
+
+#[test]
+fn bitwise_to_int32_unsigned_32bit_and_safe_int_boundaries() {
+    let rt = Runtime::make();
+    let v = value(
+        &rt,
+        r#"
+        const pack = (r, g, b) => (r | (g << 8) | (b << 16) | 0xff000000) >>> 0;
+        const words = new Uint32Array(2);
+        words[0] = pack(0x12, 0x34, 0x56);
+        words[1] = (0xdeadbeef ^ 0x00ff00ff) >>> 0;
+        return [
+            words[0],
+            words[1],
+            0x80000000 | 0,
+            0xff000000 | 0,
+            0xffffffff | 0,
+            ~0xff000000,
+            4294967301 | 0,
+            -4294967301 | 0,
+            9007199254740991 | 0,
+            -9007199254740991 | 0,
+            9007199254740992 | 0,
+            -9007199254740992 | 0,
+            NaN | 0,
+            Infinity | 0,
+            -Infinity | 0,
+        ];
+        "#,
+    );
+    assert_eq!(
+        v,
+        json!([
+            0xff56_3412u32,
+            0xde52_be10u32,
+            i32::MIN,
+            -16_777_216,
+            -1,
+            0x00ff_ffff,
+            5,
+            -5,
+            -1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
+    );
+}
+
+#[test]
 fn local_store_typed_array_loads_stores_subarrays_oob_nan_and_neg_zero() {
     let rt = Runtime::make();
     let v = value(

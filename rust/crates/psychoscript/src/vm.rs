@@ -4733,8 +4733,12 @@ impl Vm {
                         }
                     }
                     Op::SetLocal(i) => {
-                        let v = self.stack.pop().unwrap_or_default();
-                        self.stack[base + i as usize] = v;
+                        // Guard on Some(v) so the empty-stack path does not share the
+                        // bounds-check panic Location with `stack[base + i]`, preventing
+                        // LLVM from hoisting the cold Location `lea` into the hot path.
+                        if let Some(v) = self.stack.pop() {
+                            self.stack[base + i as usize] = v;
+                        }
                     }
                     Op::GetLocalChk(i, name) => {
                         let v = self.stack[base + i as usize];
@@ -5039,28 +5043,25 @@ impl Vm {
                         let (os, ks) = (self.stack[n - 2], self.stack[n - 1]);
                         if let Some(id) = os.obj()
                             && ks.is_num()
+                            && let Some(i) = fast_index(ks.f())
                         {
-                            let x = ks.f();
-                            let i = x as usize;
-                            if i as f64 == x {
-                                match &self.heap[id as usize].kind {
-                                    Kind::Array(items) => {
-                                        if let Some(v) = items.get(i)
-                                            && !matches!(v, Value::Uninit)
-                                        {
-                                            self.stack[n - 2] = Slot::pack(*v);
-                                            self.stack.pop();
-                                            continue;
-                                        }
-                                    }
-                                    Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
-                                        let v = b.num(self, i).map_or(Slot::UNDEF, Slot::num);
-                                        self.stack[n - 2] = v;
+                            match &self.heap[id as usize].kind {
+                                Kind::Array(items) => {
+                                    if let Some(v) = items.get(i)
+                                        && !matches!(v, Value::Uninit)
+                                    {
+                                        self.stack[n - 2] = Slot::pack(*v);
                                         self.stack.pop();
                                         continue;
                                     }
-                                    _ => {}
                                 }
+                                Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
+                                    let v = b.num(self, i).map_or(Slot::UNDEF, Slot::num);
+                                    self.stack[n - 2] = v;
+                                    self.stack.pop();
+                                    continue;
+                                }
+                                _ => {}
                             }
                         }
                         let k = self.pop();
@@ -5089,8 +5090,7 @@ impl Vm {
                             } else {
                                 idx_s.f() + off as f64
                             };
-                            let i = n as usize;
-                            if i as f64 == n {
+                            if let Some(i) = fast_index(n) {
                                 match &self.heap[id as usize].kind {
                                     Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
                                         let v = b.num(self, i).map_or(Slot::UNDEF, Slot::num);
@@ -5127,46 +5127,40 @@ impl Vm {
                             (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
                         if let Some(id) = os.obj()
                             && ks.is_num()
+                            && let Some(i) = fast_index(ks.f())
                         {
-                            let x = ks.f();
-                            let i = x as usize;
-                            if i as f64 == x {
-                                let o = &self.heap[id as usize];
-                                match &o.kind {
-                                    Kind::Bytes(b)
-                                        if vs.is_num()
-                                            && b.elem.has_elements()
-                                            && !b.elem.is_big() =>
-                                    {
-                                        let b = **b;
-                                        b.set_num(self, i, vs.f());
-                                        self.stack[n - 3] = vs;
-                                        self.stack.truncate(n - 2);
-                                        continue;
-                                    }
-                                    Kind::Array(items) if vs.obj().is_none() && o.flags == 0 => {
-                                        if i < items.len() {
-                                            if !matches!(items[i], Value::Uninit) {
-                                                let v = vs.get();
-                                                if let Kind::Array(items) =
-                                                    &mut self.heap[id as usize].kind
-                                                {
-                                                    items[i] = v;
-                                                }
-                                                self.stack[n - 3] = vs;
-                                                self.stack.truncate(n - 2);
-                                                continue;
+                            let o = &self.heap[id as usize];
+                            match &o.kind {
+                                Kind::Bytes(b)
+                                    if vs.is_num() && b.elem.has_elements() && !b.elem.is_big() =>
+                                {
+                                    let b = **b;
+                                    b.set_num(self, i, vs.f());
+                                    self.stack[n - 3] = vs;
+                                    self.stack.truncate(n - 2);
+                                    continue;
+                                }
+                                Kind::Array(items) if vs.obj().is_none() && o.flags == 0 => {
+                                    if i < items.len() {
+                                        if !matches!(items[i], Value::Uninit) {
+                                            let v = vs.get();
+                                            if let Kind::Array(items) =
+                                                &mut self.heap[id as usize].kind
+                                            {
+                                                items[i] = v;
                                             }
-                                        } else if i == items.len()
-                                            && self.array_append_slot(id, i, vs)
-                                        {
                                             self.stack[n - 3] = vs;
                                             self.stack.truncate(n - 2);
                                             continue;
                                         }
+                                    } else if i == items.len() && self.array_append_slot(id, i, vs)
+                                    {
+                                        self.stack[n - 3] = vs;
+                                        self.stack.truncate(n - 2);
+                                        continue;
                                     }
-                                    _ => {}
                                 }
+                                _ => {}
                             }
                         }
                         let v = self.pop();
@@ -5193,36 +5187,30 @@ impl Vm {
                         self.stack.truncate(n - 3);
                         if let Some(id) = os.obj()
                             && ks.is_num()
+                            && let Some(i) = fast_index(ks.f())
                         {
-                            let n = ks.f();
-                            let i = n as usize;
-                            if i as f64 == n {
-                                let obj = &self.heap[id as usize];
-                                match &obj.kind {
-                                    Kind::Bytes(b)
-                                        if b.elem.has_elements()
-                                            && !b.elem.is_big()
-                                            && vs.is_num() =>
-                                    {
-                                        let b = **b;
-                                        b.set_num(self, i, vs.f());
-                                        continue;
-                                    }
-                                    Kind::Array(items)
-                                        if obj.flags == 0
-                                            && vs.obj().is_none()
-                                            && i < items.len()
-                                            && !matches!(items[i], Value::Uninit) =>
-                                    {
-                                        let v = vs.get();
-                                        if let Kind::Array(items) = &mut self.heap[id as usize].kind
-                                        {
-                                            items[i] = v;
-                                        }
-                                        continue;
-                                    }
-                                    _ => {}
+                            let obj = &self.heap[id as usize];
+                            match &obj.kind {
+                                Kind::Bytes(b)
+                                    if b.elem.has_elements() && !b.elem.is_big() && vs.is_num() =>
+                                {
+                                    let b = **b;
+                                    b.set_num(self, i, vs.f());
+                                    continue;
                                 }
+                                Kind::Array(items)
+                                    if obj.flags == 0
+                                        && vs.obj().is_none()
+                                        && i < items.len()
+                                        && !matches!(items[i], Value::Uninit) =>
+                                {
+                                    let v = vs.get();
+                                    if let Kind::Array(items) = &mut self.heap[id as usize].kind {
+                                        items[i] = v;
+                                    }
+                                    continue;
+                                }
+                                _ => {}
                             }
                         }
                         match tri!(self.set_elem_drop_slow(os, ks, vs)) {
@@ -5279,8 +5267,7 @@ impl Vm {
                             } else {
                                 idx_s.f() + off as f64
                             };
-                            let i = n as usize;
-                            if i as f64 == n {
+                            if let Some(i) = fast_index(n) {
                                 let obj = &self.heap[id as usize];
                                 match &obj.kind {
                                     Kind::Bytes(b)
@@ -7106,8 +7093,7 @@ impl Vm {
             } else {
                 idx_s.f() + off as f64
             };
-            let i = n as usize;
-            if i as f64 == n {
+            if let Some(i) = fast_index(n) {
                 match &self.heap[id as usize].kind {
                     Kind::Bytes(b)
                         if matches!(
@@ -7341,6 +7327,20 @@ fn compare(op: Arith, x: f64, y: f64) -> bool {
     }
 }
 
+/// Non-negative 31-bit integer index fast path (`cvttsd2si` + `cvtsi2sd` + `ucomisd` on x86-64,
+/// avoiding `llvm.fptoui.sat.i64.f64` and unsigned `u64 -> f64` conversion); indices `>= 2^31`
+/// fall through to the slow path.
+#[inline(always)]
+fn fast_index(x: f64) -> Option<usize> {
+    if (0.0..2_147_483_648.0).contains(&x) {
+        let i = x as i32;
+        if i as f64 == x {
+            return Some(i as usize);
+        }
+    }
+    None
+}
+
 #[inline]
 fn to_i32(x: f64) -> i32 {
     crate::value::to_int32(x)
@@ -7528,6 +7528,44 @@ mod js_rem_tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fast_index_tests {
+    use super::fast_index;
+
+    #[test]
+    fn fast_index_boundaries() {
+        assert_eq!(fast_index(-0.0), Some(0));
+        assert_eq!(fast_index(0.0), Some(0));
+        assert_eq!(fast_index(1.0), Some(1));
+        assert_eq!(fast_index(42.0), Some(42));
+        assert_eq!(fast_index(2_147_483_646.0), Some(2_147_483_646));
+        assert_eq!(fast_index(2_147_483_647.0), Some(2_147_483_647));
+
+        for x in [
+            -1.0,
+            -0.5,
+            -2_147_483_648.0,
+            0.5,
+            1.5,
+            f64::from_bits(1),
+            f64::from_bits(0x8000_0000_0000_0001),
+            2_147_483_647.5,
+            f64::from_bits(2_147_483_648.0f64.to_bits() - 1),
+            2_147_483_648.0,
+            2_147_483_649.0,
+            4_294_967_294.0,
+            4_294_967_295.0,
+            4_294_967_296.0,
+            9_007_199_254_740_991.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(fast_index(x), None, "expected None for {x:?}");
         }
     }
 }
