@@ -1729,7 +1729,7 @@ fn push_log(vm: &mut Vm, prefix: &str, message: &str) -> Res {
             }
         }
     }
-    vm.logs.push(line);
+    vm.push_log_line(line);
     Ok(Value::Undef)
 }
 

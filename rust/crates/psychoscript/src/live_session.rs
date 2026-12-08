@@ -552,7 +552,9 @@ impl LiveSession {
     ///
     /// Call periodically in long-lived render loops to avoid unbounded log buffering.
     pub fn take_logs(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.vm_mut().logs)
+        self.vm_mut()
+            .take_logs()
+            .0
             .into_iter()
             .map(|l| crate::strings::host_text(&l).into_owned())
             .collect()

@@ -1447,7 +1447,8 @@ fn uint8_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         );
     }
     let n = typed_length(vm, &source)?;
-    Ok(new_bytes(vm, vec![0; n], false))
+    let data = crate::heap::storage_zeroed(vm, n)?;
+    Ok(new_bytes(vm, data, false))
 }
 
 /// A typed array's length from a primitive, as ToIndex reads it: fractions truncate and NaN is 0.

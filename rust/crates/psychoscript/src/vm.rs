@@ -409,6 +409,12 @@ pub struct Vm {
     pub(crate) pending_block: Option<Box<crate::host::PendingBlock>>,
     /// Whether a `Returned::Block` at `run_depth == 1` may unwind to `Program::poll_run` to wait cooperatively.
     pub(crate) cooperative_block: bool,
+    /// The bytes `logs` keeps, as `bound_output` counts a line: its UTF-8 bytes as the host sees them, plus one.
+    /// Derived from `logs`, not saved with the run (`recount_logs`).
+    pub(crate) log_bytes: u64,
+    /// The `console` lines past `max_output_bytes` that `logs` no longer keeps, for the final truncation report.
+    /// Derived from `logs`, not saved with the run.
+    pub(crate) log_dropped: usize,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -606,6 +612,8 @@ impl Vm {
             resolved_globals: None,
             pending_block: None,
             cooperative_block: false,
+            log_bytes: 0,
+            log_dropped: 0,
         }
     }
 

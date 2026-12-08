@@ -129,11 +129,10 @@ fn number_text(n: f64) -> String {
 fn buffer_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     requires_new(vm, &this, "ArrayBuffer")?;
     match to_index(vm, &arg(args, 0))? {
-        Some(n) if n <= MAX_BUFFER_BYTES as f64 => Ok(super::bytes::new_typed(
-            vm,
-            vec![0; n as usize],
-            Elem::ArrayBuffer,
-        )),
+        Some(n) if n <= MAX_BUFFER_BYTES as f64 => {
+            let data = crate::heap::storage_zeroed(vm, n as usize)?;
+            Ok(super::bytes::new_typed(vm, data, Elem::ArrayBuffer))
+        }
         _ => Err(vm.range_error("Invalid array buffer length")),
     }
 }
@@ -447,7 +446,8 @@ fn typed_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         return collect(vm, &source, &what, None, false, Sink::New(elem), callee);
     }
     let n = super::bytes::typed_length(vm, &source)?;
-    Ok(super::bytes::new_typed(vm, vec![0; n * elem.size()], elem))
+    let data = crate::heap::storage_zeroed(vm, n * elem.size())?;
+    Ok(super::bytes::new_typed(vm, data, elem))
 }
 
 fn typed_from(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {

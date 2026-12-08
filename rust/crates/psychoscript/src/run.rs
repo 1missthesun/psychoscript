@@ -619,7 +619,8 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
     } else {
         Vec::new()
     };
-    let logs = std::mem::take(&mut vm.logs)
+    let (logged, dropped) = vm.take_logs();
+    let logs = logged
         .iter()
         .map(|l| HostString::from_run_text(l))
         .collect();
@@ -633,6 +634,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
             metadata,
         },
         vm.limits.max_output_bytes,
+        dropped,
     )
 }
 
@@ -886,8 +888,9 @@ pub(crate) fn line_col(code: &str, offset: u32) -> (u32, u32) {
     (line, col)
 }
 
-/// Keeps the result and logs within `max_output_bytes`, the way the reference does.
-fn bound_output(mut outcome: Outcome, max: Option<usize>) -> Outcome {
+/// Keeps the result and logs within `max_output_bytes`, the way the reference does. `dropped` counts the log
+/// lines the VM no longer kept once they passed the limit, so the report still names how many there were.
+fn bound_output(mut outcome: Outcome, max: Option<usize>, dropped: usize) -> Outcome {
     let Some(max) = max else { return outcome };
     let mut value_bytes = 0;
     if let Ok(v) = &outcome.result {
@@ -935,8 +938,8 @@ fn bound_output(mut outcome: Outcome, max: Option<usize>) -> Outcome {
         }
         kept += 1;
     }
-    if kept < outcome.logs.len() {
-        let total = outcome.logs.len();
+    let total = outcome.logs.len() + dropped;
+    if kept < total {
         outcome.logs.truncate(kept);
         outcome
             .logs

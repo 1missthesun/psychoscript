@@ -12,7 +12,10 @@
 //!   nothing, though the objects the program stored on it do.
 //! - A string value or dynamically interned property key: `STRING_BYTES` plus two per UTF-16 code unit, once per
 //!   live string allocation (`StrId`). Compile-time/built-in property keys count as part of their property, an error's
-//!   `stack` text as part of the error, and a built-in's own texts nothing.
+//!   `stack` text as part of the error, a built-in's own texts nothing, and a string the program stores on a built-in
+//!   like any other string it made.
+//! - A `console` line the run logged and still keeps: its UTF-8 bytes plus one, once per line; `max_output_bytes`
+//!   bounds what it keeps.
 //! - A BigInt wider than 128 bits: `BIGINT_BYTES` plus one per magnitude byte (`bits.div_ceil(8)`), once per
 //!   distinct value (BigInts are interned). Smaller BigInts count nothing.
 //!
@@ -147,6 +150,82 @@ impl Vm {
         self.charge_heap(n as u64 * ELEMENT_BYTES);
     }
 
+    /// Adds a `console` line: once `max_output_bytes` worth of lines is kept, the rest are only counted, as
+    /// `bound_output` would drop them; what is kept is charged to the heap meter as it is logged.
+    pub(crate) fn push_log_line(&mut self, line: String) {
+        let bytes = log_line_bytes(&line);
+        if let Some(max) = self.limits.max_output_bytes
+            && (self.log_dropped > 0 || self.log_bytes.saturating_add(bytes) > max as u64)
+        {
+            self.log_dropped += 1;
+            return;
+        }
+        self.log_bytes += bytes;
+        self.charge_heap(bytes);
+        self.logs.push(line);
+    }
+
+    /// Takes the `console` lines logged and how many were past `max_output_bytes`, resetting both.
+    pub(crate) fn take_logs(&mut self) -> (Vec<String>, usize) {
+        self.log_bytes = 0;
+        (
+            std::mem::take(&mut self.logs),
+            std::mem::take(&mut self.log_dropped),
+        )
+    }
+
+    /// Recounts what restored `logs` keeps: a run saved and resumed continues within the output limit it had.
+    /// The lines counted but not kept before the save are not saved with it, so the final report counts the ones
+    /// this segment logged.
+    pub(crate) fn recount_logs(&mut self) {
+        self.log_bytes = self.logs.iter().map(|l| log_line_bytes(l)).sum();
+        self.log_dropped = 0;
+    }
+
+    /// Admits `bytes` of storage about to be allocated: under a heap limit, what cannot fit is refused before the
+    /// allocator sees it, and the limit's error ends the run instead.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn heap_admit(&mut self, bytes: usize) -> bool {
+        let Some((limit, rough)) = self.heap_meter.as_deref().and_then(|m| {
+            let limit = m.limit?;
+            let bytes = bytes as u64;
+            let rough = m
+                .live
+                .unwrap_or(0)
+                .saturating_add(m.debt)
+                .saturating_add(bytes);
+            Some((limit, rough))
+        }) else {
+            return true;
+        };
+        if self.fatal.is_some() {
+            return false;
+        }
+        let bytes = bytes as u64;
+        if rough <= limit {
+            return true;
+        }
+        // The rough count includes garbage the last measurement didn't see: measure what is reachable first.
+        self.heap_measure();
+        if self.fatal.is_some() {
+            return false;
+        }
+        let live = self.heap_meter.as_deref().and_then(|m| m.live).unwrap_or(0);
+        if live.saturating_add(bytes) <= limit {
+            return true;
+        }
+        self.heap_over(limit);
+        false
+    }
+
+    /// Ends the run with the limit's `MemoryLimitExceeded`, as a measurement over it does.
+    fn heap_over(&mut self, limit: u64) {
+        let message = format!("Execution exceeded its memory limit of {limit} bytes.");
+        self.fatal = Some((DiagnosticKind::MemoryLimitExceeded, message));
+        self.stop_soon();
+    }
+
     /// Charges the heap meter with the own properties `id` gained since it had `before`.
     pub(crate) fn charge_props(&mut self, id: Id, before: usize) {
         let now = self.heap[id as usize].props.len();
@@ -264,10 +343,29 @@ impl Vm {
         if bytes <= limit || self.fatal.is_some() {
             return;
         }
-        let message = format!("Execution exceeded its memory limit of {limit} bytes.");
-        self.fatal = Some((DiagnosticKind::MemoryLimitExceeded, message));
-        self.stop_soon();
+        self.heap_over(limit);
     }
+}
+
+/// What one `console` line counts as once it crosses to the host, as `bound_output` measures it: its UTF-8 bytes,
+/// with U+FFFD's three for each unpaired surrogate, plus one for the line itself.
+fn log_line_bytes(line: &str) -> u64 {
+    crate::strings::host_text(line).len() as u64 + 1
+}
+
+/// A zero-filled storage buffer of `len` bytes: the heap limit admits it before it is allocated, and reserving it
+/// fails into `ExecutionFailure` rather than aborting the process when the allocator cannot provide it.
+pub(crate) fn storage_zeroed(vm: &mut Vm, len: usize) -> Result<Vec<u8>, Value> {
+    if !vm.heap_admit(len) {
+        return Err(Value::Undef);
+    }
+    let mut data = Vec::new();
+    if data.try_reserve_exact(len).is_err() {
+        vm.out_of_memory();
+        return Err(Value::Undef);
+    }
+    data.resize(len, 0);
+    Ok(data)
 }
 
 /// Size of a heap BigInt in the shared model, independent of internal storage: `BIGINT_BYTES` plus its
@@ -297,6 +395,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
     let stack = vm.atoms.map.get("stack");
     let named = [Some(&vm.names.name), Some(&vm.names.length)];
     let base = vm.snapshot_base.heap;
+    let base_strings = vm.snapshot_base.bufs;
     let own = lazy_builtin_bitset(vm, base);
     // O(N + E) ephemeron fixpoint: each reachable `WeakMap` is scanned once, parking values whose keys are not yet
     // visited in `waiting` and releasing them as soon as their key is popped.
@@ -317,9 +416,14 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                 continue;
             }
             if (id as usize) < base || own.get(id as usize - base) {
-                // A built-in: what the program stored on it counts, its own names and texts do not.
+                // A built-in: what the program stored on it counts, its own names and texts do not. A string is the
+                // runtime's own when it is a base one or its lazy setup marked it, and the program's otherwise.
                 crate::reach::children(o, &mut |r| {
-                    if !matches!(r, Ref::Str(_)) {
+                    let builtin = match r {
+                        Ref::Str(s) => (s as usize) < base_strings || vm.atoms.is_builtin(s),
+                        _ => false,
+                    };
+                    if !builtin {
                         w.see(r)
                     }
                 });
@@ -388,7 +492,8 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             w.bytes += ENTRY_BYTES * live as u64;
         }
     }
-    w.bytes
+    // The console lines the run keeps live in the VM, outside the heap, and count as they are logged.
+    w.bytes + vm.log_bytes
 }
 
 fn object_bytes(vm: &Vm, o: &Obj) -> u64 {

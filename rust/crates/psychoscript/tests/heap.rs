@@ -257,6 +257,102 @@ fn huge_dynamic_property_keys_trip_memory_limit() {
 }
 
 #[test]
+fn strings_a_program_stores_on_built_ins_count() {
+    // The built-in objects are the runtime's own, but a string the program puts on one is the program's: a huge one
+    // is over the limit rather than invisible to the measurement.
+    let rt = capped(1_000_000);
+    for code in [
+        "Object.prototype.x = 'a'.repeat(5_000_000); return 1",
+        "Array.prototype.x = 'a'.repeat(5_000_000); return 1",
+        "Math.x = 'a'.repeat(5_000_000); return 1",
+    ] {
+        assert_eq!(
+            kind(&rt, code),
+            DiagnosticKind::MemoryLimitExceeded,
+            "{code}"
+        );
+    }
+    // Under the limit the same string is kept, and the built-in's own names and texts still count nothing.
+    assert_eq!(
+        capped(1_000_000)
+            .execute("Object.prototype.x = 'a'.repeat(100_000); return Object.prototype.x.length")
+            .result
+            .unwrap(),
+        json!(100000)
+    );
+}
+
+#[test]
+fn log_lines_are_counted_and_capped() {
+    // Logging forever under a heap limit stops the run: the lines the VM keeps count against it.
+    assert_eq!(
+        kind(
+            &capped(1_000_000),
+            "for (;;) console.log('x'.repeat(10_000))"
+        ),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+    // With an output limit, the VM keeps only the lines that fit, and the report still counts every line logged.
+    let rt = Runtime::make().limits(Limits {
+        max_output_bytes: Some(500),
+        ..Limits::default()
+    });
+    let o = rt.execute("for (let i = 0; i < 10; i++) console.log('x'.repeat(100))");
+    assert!(o.truncated);
+    assert_eq!(o.logs.len(), 5);
+    assert_eq!(o.logs[4], "[logs truncated: showing 4 of 10 lines]");
+    assert!(
+        o.logs[..4]
+            .iter()
+            .all(|l| l.as_str().is_some_and(|s| s.len() == 100))
+    );
+    // Capped, a log bomb stays well under a heap limit instead of growing the VM without bound.
+    let o = Runtime::make()
+        .limits(Limits {
+            max_output_bytes: Some(1000),
+            max_heap_bytes: Some(2_000_000),
+            ..Limits::default()
+        })
+        .execute("for (let i = 0; i < 10_000; i++) console.log('x'.repeat(100)); return 1");
+    assert_eq!(o.result.unwrap(), json!(1));
+    assert!(o.truncated);
+    assert!(o.logs.len() <= 10, "{:?}", o.logs.len());
+    assert!(
+        o.logs
+            .last()
+            .and_then(|l| l.as_str())
+            .is_some_and(|s| s.starts_with("[logs truncated: showing "))
+    );
+}
+
+#[test]
+fn storage_allocations_are_admitted_before_they_allocate() {
+    // A buffer far over the limit fails as a memory limit without the allocator seeing the bytes.
+    let rt = capped(1_000_000);
+    for code in [
+        "new ArrayBuffer(50_000_000); return 1",
+        "new Uint8Array(9_000_000); return 1",
+        "new Float64Array(10_000_000); return 1",
+        "Buffer.alloc(9_000_000); return 1",
+        "Buffer.allocUnsafe(9_000_000); return 1",
+    ] {
+        assert_eq!(
+            kind(&rt, code),
+            DiagnosticKind::MemoryLimitExceeded,
+            "{code}"
+        );
+    }
+    // What fits under the limit is allocated and measured as its bytes.
+    assert_eq!(
+        capped(1_000_000)
+            .execute("const b = new Uint8Array(400_000); b[1] = 7; return [b.length, b[1]]")
+            .result
+            .unwrap(),
+        json!([400000, 7])
+    );
+}
+
+#[test]
 fn run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats() {
     use std::sync::{Mutex, OnceLock};
 
