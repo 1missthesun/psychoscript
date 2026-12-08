@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A snapshot's build id no longer includes the package version: it is only the hash of what restoring depends on (the
+  format, opcodes, frame modes, compiler version, prelude and helper bytecode, static intrinsic names, and the codec's
+  shape, which now also covers which classes save their properties, anchored classes and error classes). A release that
+  changes none of them restores the last one's snapshots instead of refusing them as another build. Ids from earlier
+  releases (`<version>+<hash>`) still don't match, so this release reads none of them.
+
 - **Breaking:** a suspend fails with a `SuspendError`, leaving the run running, while the state it would save still
   reaches a `StreamingResponse`, its body, or a reader or iterator taken from it, and the body can still deliver data.
   It used to save the response as lost, so the resumed run lost the body. Whether the program still holds the response

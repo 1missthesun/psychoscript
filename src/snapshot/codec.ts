@@ -430,9 +430,13 @@ const errorClasses = new Map<string, Function>([
 ])
 const errorNames = new Map([...errorClasses].map(([name, ctor]) => [ctor, name]))
 
-/** The names of every class with a codec: a build that saves a different set cannot read this one's snapshots. */
+/** What the codec's records look like: a build with a different shape cannot read this one's snapshots. */
 export const codecShape = (extra: ReadonlyArray<ClassSpec> = []): string =>
-  JSON.stringify([[...builtinSpecs(), ...extra].map((spec) => [spec.name, spec.fields]), [...symbols.keys()]])
+  JSON.stringify([
+    [...builtinSpecs(), ...extra].map((spec) => [spec.name, spec.fields, spec.obj === true, spec.anchor ?? null]),
+    [...symbols.keys()],
+    [...errorClasses.keys()],
+  ])
 
 const registry = (extra: ReadonlyArray<ClassSpec> | undefined) => {
   const { byCtor, byName } = builtinRegistry()

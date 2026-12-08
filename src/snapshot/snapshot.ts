@@ -92,7 +92,7 @@ export type Snapshot = {
 }
 
 export type Header = {
-  /** The build that wrote it: the package version, and a hash of the opcodes, the prelude's bytecode, codecs, and built-ins. */
+  /** The build that wrote it: a hash of the format, the opcodes, the prelude's bytecode, codecs, and built-ins. */
   readonly build: string
   /**
    * A hash of the host's globals (their names, the namespaces among them, and the host functions with `snapshot`

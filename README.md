@@ -123,9 +123,9 @@ console.log(JSON.stringify(result))
 
 The aborted call to `fetchNumber(2)` runs again on resume with the same `call.key`, which is why it is marked
 `idempotent` (a predicate could decide that from the arguments, per call). Without that, `suspend()` rejects with a
-`SuspendError` while the call is in progress, and the run goes on. A snapshot records the build that wrote it (package
-version plus a hash of the opcodes, prelude, codecs and built-ins); resuming it in another build, or from malformed
-bytes, rejects with a `SnapshotError`.
+`SuspendError` while the call is in progress, and the run goes on. A snapshot records the build that wrote it (a hash of
+the format, opcodes, prelude, codecs and built-ins, not the package version); resuming it in another build, or from
+malformed bytes, rejects with a `SnapshotError`.
 `suspend({ maxBytes })` caps the snapshot size.
 
 ### Experimental: persistent sessions

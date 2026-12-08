@@ -1,4 +1,3 @@
-import packageJson from "../package.json" with { type: "json" }
 import type { Interruption } from "./runtime/signals.js"
 import { staticNames, unchanged } from "./runtime/intrinsic-names.js"
 import { Arr, ClassInfo, Fn, Native, Obj } from "./runtime/objects.js"
@@ -184,12 +183,14 @@ export const savedFrames = (snapshot: Snapshot): Array<string> => {
 let build: string | undefined
 
 /**
- * The VM build a snapshot belongs to: the package version, and a hash of the format, the opcode table, the frame
+ * The VM build a snapshot belongs to: a hash of what restoring one depends on, the format, the opcode table, the frame
  * modes, the compiler version, the prelude's and the internal helpers' bytecode, the static intrinsic names, and the
- * codec's shape. A runtime must have been made first (the intrinsic names come from it).
+ * codec's shape. It leaves out the package version, so a release that changes none of them reads the last one's
+ * snapshots. A change to how the codec writes records that the shape doesn't show needs a `FORMAT` bump. A runtime
+ * must have been made first (the intrinsic names come from it).
  */
 export const buildId = (): string =>
-  (build ??= `${packageJson.version}+${hash(
+  (build ??= hash(
     [
       FORMAT,
       JSON.stringify(Object.entries(Op)),
@@ -200,7 +201,7 @@ export const buildId = (): string =>
       staticNames().join("\n"),
       codecShape(vmSpecs()),
     ].join("\n"),
-  )}`)
+  ))
 
 /** Saves a VM's state as it is now, with every built-in or host global the run changed. Changes nothing. */
 export const captureVm = (

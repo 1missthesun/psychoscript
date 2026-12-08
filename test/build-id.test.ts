@@ -21,9 +21,19 @@ describe("build id", () => {
         output(["bun", ...preload, fixture]),
       ),
     )
-    expect(ids[0]).toMatch(/\+[0-9a-f]+\n$/)
+    expect(ids[0]).toMatch(/^[0-9a-f]+\n$/)
     expect(ids[1]).toBe(ids[0]!)
     expect(ids[2]).toBe(ids[0]!)
+  })
+
+  test("the build id ignores the package version", async () => {
+    const fixture = path.join(import.meta.dir, "fixtures/build-id.ts")
+    expect(await output(["bun", fixture, "version"])).toBe(await output(["bun", fixture]))
+  })
+
+  test("the build id changes with what a snapshot depends on", async () => {
+    const fixture = path.join(import.meta.dir, "fixtures/build-id.ts")
+    expect(await output(["bun", fixture, "opcode"])).not.toBe(await output(["bun", fixture]))
   })
 
   // A process with the test262 harness loaded saves the run; the child that resumes it has not loaded it.
