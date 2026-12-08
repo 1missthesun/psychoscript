@@ -30,12 +30,45 @@ pub struct Limits {
     /// to that much past it, and its host calls are left out as for the timeout: with them, it may use ten times the
     /// slice. `None` (the default) is no limit.
     pub slice_ms: Option<u64>,
+    /// The most steps a run may take: one for each loop back-edge, function call and job, plus what a built-in's call
+    /// spends. A run past it stops with [`DiagnosticKind::StepExceeded`], where it is, rather than waiting for the
+    /// clock: an embedder can then bound a run by its work rather than by the machine it runs on. Counted from the
+    /// start of a run, of a session's call, or of a live session's entry, and kept across a suspend and resume.
+    /// `None` (the default) is no limit, and leaves the interpreter's loop with no extra work at all.
+    pub max_steps: Option<u64>,
 }
 
 impl Limits {
     pub(crate) fn source_limit(&self) -> usize {
         self.max_source_bytes
             .unwrap_or(crate::DEFAULT_MAX_SOURCE_BYTES)
+    }
+
+    /// The limits the reference refuses with a `RangeError`, as a message: [`Runtime::limits`](crate::Runtime::limits)
+    /// panics with it, and a per-call limit set on a live session is refused with it instead.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.timeout_ms == Some(0) {
+            return Err("timeoutMs must be a safe integer greater than or equal to 1.".into());
+        }
+        if self.max_heap_bytes == Some(0) {
+            return Err("maxHeapBytes must be a safe integer greater than or equal to 1.".into());
+        }
+        if !self
+            .max_value_depth
+            .is_none_or(|d| (1..=crate::MAX_VALUE_DEPTH_LIMIT).contains(&d))
+        {
+            return Err(format!(
+                "maxValueDepth must be an integer from 1 to {}.",
+                crate::MAX_VALUE_DEPTH_LIMIT
+            ));
+        }
+        if self.max_source_bytes == Some(0) {
+            return Err("max_source_bytes must be at least 1.".into());
+        }
+        if self.max_steps == Some(0) {
+            return Err("max_steps must be at least 1.".into());
+        }
+        Ok(())
     }
 }
 
@@ -66,6 +99,8 @@ pub enum DiagnosticKind {
     SliceExceeded,
     /// The run's reachable heap went over `max_heap_bytes`.
     MemoryLimitExceeded,
+    /// The run took more steps than `max_steps`.
+    StepExceeded,
     ExecutionFailure,
     /// Warning only: additional warnings were omitted by `max_output_bytes`.
     Truncated,
@@ -83,6 +118,7 @@ impl DiagnosticKind {
             DiagnosticKind::TimeoutExceeded => "TimeoutExceeded",
             DiagnosticKind::SliceExceeded => "SliceExceeded",
             DiagnosticKind::MemoryLimitExceeded => "MemoryLimitExceeded",
+            DiagnosticKind::StepExceeded => "StepExceeded",
             DiagnosticKind::ExecutionFailure => "ExecutionFailure",
             DiagnosticKind::Truncated => "Truncated",
             DiagnosticKind::Host(name) => name,
@@ -98,6 +134,7 @@ impl DiagnosticKind {
             "TimeoutExceeded" => DiagnosticKind::TimeoutExceeded,
             "SliceExceeded" => DiagnosticKind::SliceExceeded,
             "MemoryLimitExceeded" => DiagnosticKind::MemoryLimitExceeded,
+            "StepExceeded" => DiagnosticKind::StepExceeded,
             "ExecutionFailure" => DiagnosticKind::ExecutionFailure,
             "Truncated" => DiagnosticKind::Truncated,
             other => DiagnosticKind::Host(other.into()),

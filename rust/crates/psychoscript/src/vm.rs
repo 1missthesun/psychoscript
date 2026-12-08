@@ -1503,8 +1503,16 @@ impl Vm {
     fn budget_out(&mut self, check: bool) -> Result<(), Value> {
         let spent = self.host.meter.start - self.budget;
         self.settle_budget();
-        // A replay's fuel is given back when it ends (see `conversion.rs`): it starts nothing meanwhile.
+        // A replay's fuel is given back when it ends (see `conversion.rs`): its steps are not the run's, and it starts
+        // nothing meanwhile.
         let replaying = self.replay_meter.is_some();
+        if !replaying
+            && let Some(cap) = self.limits.max_steps
+            && self.host.meter.steps > cap
+        {
+            self.step_exceeded(cap);
+            return Err(Value::Undef);
+        }
         if self.host.meter.handover <= 0 {
             self.host.meter.handover = HANDOVER_FUEL;
             if !replaying {
@@ -1541,15 +1549,53 @@ impl Vm {
     }
 
     /// Charges what was spent since the budget was set to both counters.
-    fn settle_budget(&mut self) {
+    #[inline(never)]
+    pub(crate) fn settle_budget(&mut self) {
         let used = self.host.meter.start - self.budget;
         self.host.meter.handover -= used;
         self.host.meter.fuel -= used;
+        if self.replay_meter.is_none() && self.limits.max_steps.is_some() {
+            self.host.meter.steps = self.host.meter.steps.saturating_add(used.max(0) as u64);
+        }
         self.host.meter.start = self.budget;
     }
 
-    fn rebudget(&mut self) {
-        let b = self.host.meter.handover.min(self.host.meter.fuel).max(1);
+    /// Starts a call's step budget from now: the steps spent before it are forgotten, and its first check lands on the
+    /// cap rather than wherever the last call's budget was left.
+    pub(crate) fn start_step_budget(&mut self) {
+        if self.limits.max_steps.is_none() {
+            return;
+        }
+        self.settle_budget();
+        self.host.meter.steps = 0;
+        self.rebudget();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_exceeded(&mut self, cap: u64) {
+        self.fatal.get_or_insert_with(|| {
+            (
+                DiagnosticKind::StepExceeded,
+                format!("The program ran more than {cap} steps."),
+            )
+        });
+    }
+
+    /// Steps spent since the run, call or entry started, including the current unsettled batch.
+    pub(crate) fn steps_used(&self) -> u64 {
+        let pending = (self.host.meter.start - self.budget).max(0) as u64;
+        self.host.meter.steps.saturating_add(pending)
+    }
+
+    pub(crate) fn rebudget(&mut self) {
+        let mut b = self.host.meter.handover.min(self.host.meter.fuel).max(1);
+        // With a step budget, stop at the cap rather than the fuel's next check: `budget_out` then accounts exactly
+        // the steps left. A run without one takes the same path it always did.
+        if let Some(cap) = self.limits.max_steps {
+            let left = cap.saturating_sub(self.host.meter.steps);
+            b = b.min(i32::try_from(left).unwrap_or(i32::MAX).max(1));
+        }
         self.budget = b;
         self.host.meter.start = b;
     }
@@ -1579,14 +1625,30 @@ impl Vm {
         self.spend(n);
     }
 
+    /// Settles pending budget and accounts `extra` bulk steps against `Limits::max_steps`.
+    #[inline(never)]
+    fn settle_budget_plus(&mut self, extra: u64) {
+        self.settle_budget();
+        if self.replay_meter.is_none()
+            && let Some(cap) = self.limits.max_steps
+        {
+            let steps = self.host.meter.steps.saturating_add(extra);
+            self.host.meter.steps = steps;
+            if steps > cap {
+                self.step_exceeded(cap);
+                self.host.meter.fuel = 1;
+            }
+        }
+    }
+
     /// `n` back-edges at once, as one at a time would spend them, where no program code runs between them.
     pub(crate) fn fuel_steps(&mut self, n: usize) {
         if n == 0 {
             return;
         }
-        self.settle_budget();
-        let left = self.host.meter.handover as u64;
         let n = n as u64;
+        self.settle_budget_plus(n);
+        let left = self.host.meter.handover as u64;
         if n < left {
             self.host.meter.handover = (left - n) as i32;
         } else {
@@ -3021,8 +3083,11 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn launch_queued(&mut self) {
+        if self.fatal.is_some() || self.replay_meter.is_some() {
+            return;
+        }
         // The reference measures the heap here when that is due, where its driver takes the calls.
-        if self.heap_meter.is_some() && self.fatal.is_none() && self.replay_meter.is_none() {
+        if self.heap_meter.is_some() {
             self.heap_point(0);
             // Over the limit, the run ends before the calls start, as there.
             if self.fatal.is_some() {

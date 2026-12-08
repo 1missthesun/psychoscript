@@ -1139,15 +1139,21 @@ fn host_panic_inside_enter_poisons_session_cleanly() {
         .live_session("undefined;", &ProgramOptions::new())
         .unwrap();
 
-    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = session.enter(|_ctx| {
+    // A panic in the host closure comes back as a diagnostic instead of unwinding into the host.
+    let err = session
+        .enter(|_ctx| {
             panic!("intentional host panic");
-        });
-    }));
-    assert!(panic_res.is_err());
+        })
+        .unwrap_err();
     assert!(
         session.is_fatal(),
         "panic inside enter must poison LiveSession"
+    );
+    assert_eq!(err.kind, DiagnosticKind::ExecutionFailure);
+    assert!(
+        err.message.to_string_lossy().contains("panicked"),
+        "unexpected fatal msg: {}",
+        err.message
     );
 
     let mut ran = false;

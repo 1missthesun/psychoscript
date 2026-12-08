@@ -95,6 +95,24 @@ impl HeapMeter {
     }
 }
 
+/// Previous `Vm::heap_meter` state saved across a scoped limit override (`LiveSession::enter_with`).
+pub(crate) enum SavedHeapMeter {
+    /// Limit did not change; nothing to restore.
+    Unchanged,
+    /// `Vm::heap_meter` was `None` before; drop the temporary meter and clear `atoms.metered`.
+    WasNone,
+    /// `Vm::heap_meter` was temporarily removed (`Some(a) -> None` without `measure_heap`); put it back.
+    Paused {
+        meter: Box<HeapMeter>,
+        atoms_metered: bool,
+    },
+    /// `Vm::heap_meter` stayed `Some` and only its `limit` changed; restore `limit` and `atoms.metered`.
+    Limit {
+        limit: Option<u64>,
+        atoms_metered: bool,
+    },
+}
+
 impl Vm {
     /// Starts pacing measurements once the run is set up, if it has a heap limit or measures at its waits; a restored
     /// run measures at its first safe point under a limit, else at its first wait.
@@ -113,6 +131,96 @@ impl Vm {
                 strings: self.atoms.bufs.len(),
             })
         });
+    }
+
+    /// Applies a scoped `max_heap_bytes` override for a `LiveSession::enter_with` call, returning the previous
+    /// meter state to be passed to [`Vm::restore_heap_limit`].
+    pub(crate) fn enter_heap_limit(&mut self, new_limit: Option<u64>) -> SavedHeapMeter {
+        let prev_limit = self.heap_meter.as_deref().and_then(|m| m.limit);
+        if prev_limit == new_limit {
+            return SavedHeapMeter::Unchanged;
+        }
+        let Some(m) = self.heap_meter.as_deref() else {
+            // `prev_limit` was `None` and `new_limit` is `Some`: attach a temporary meter with unknown `live`
+            // so the first safe point, storage admission, or entry exit measures the live heap accurately.
+            self.atoms.metered = true;
+            self.atoms.take_reused();
+            self.heap_meter = Some(Box::new(HeapMeter {
+                limit: new_limit,
+                waits: false,
+                debt: 0,
+                live: None,
+                objects: self.heap.len(),
+                strings: self.atoms.bufs.len(),
+            }));
+            return SavedHeapMeter::WasNone;
+        };
+        let waits = m.waits;
+        let atoms_metered = self.atoms.metered;
+        if new_limit.is_none() && !waits {
+            let meter = self.heap_meter.take().expect("heap_meter");
+            self.atoms.metered = false;
+            self.atoms.take_reused();
+            return SavedHeapMeter::Paused {
+                meter,
+                atoms_metered,
+            };
+        }
+        self.heap_charge(0);
+        let m = self.heap_meter.as_deref_mut().expect("heap_meter");
+        m.limit = new_limit;
+        if let Some(cap) = new_limit
+            && m.live.is_some_and(|live| live.saturating_add(m.debt) > cap)
+        {
+            // Tightened below current estimate: force re-measurement rather than waiting for hysteresis debt.
+            m.live = None;
+            m.debt = 0;
+        }
+        SavedHeapMeter::Limit {
+            limit: prev_limit,
+            atoms_metered,
+        }
+    }
+
+    /// Restores the heap meter state saved by [`Vm::enter_heap_limit`].
+    pub(crate) fn restore_heap_limit(&mut self, saved: SavedHeapMeter) {
+        match saved {
+            SavedHeapMeter::Unchanged => {}
+            SavedHeapMeter::WasNone => {
+                self.heap_meter = None;
+                self.atoms.metered = false;
+                self.atoms.take_reused();
+            }
+            SavedHeapMeter::Paused {
+                mut meter,
+                atoms_metered,
+            } => {
+                // Arena growth during the unmetered entry was uncounted; force re-measurement on next check.
+                meter.live = None;
+                meter.debt = 0;
+                meter.objects = self.heap.len();
+                meter.strings = self.atoms.bufs.len();
+                self.heap_meter = Some(meter);
+                self.atoms.metered = atoms_metered;
+                self.atoms.take_reused();
+            }
+            SavedHeapMeter::Limit {
+                limit,
+                atoms_metered,
+            } => {
+                self.heap_charge(0);
+                if let Some(m) = self.heap_meter.as_deref_mut() {
+                    m.limit = limit;
+                    if let Some(cap) = limit
+                        && m.live.is_some_and(|live| live.saturating_add(m.debt) > cap)
+                    {
+                        m.live = None;
+                        m.debt = 0;
+                    }
+                }
+                self.atoms.metered = atoms_metered;
+            }
+        }
     }
 
     /// Runs `setup`, a lazy group's, noting the objects and strings it makes as built-ins, meter or not: a state saved
@@ -187,15 +295,13 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn heap_admit(&mut self, bytes: usize) -> bool {
-        let Some((limit, rough)) = self.heap_meter.as_deref().and_then(|m| {
+        let Some((limit, needs_measure)) = self.heap_meter.as_deref().and_then(|m| {
             let limit = m.limit?;
             let bytes = bytes as u64;
-            let rough = m
+            let needs_measure = m
                 .live
-                .unwrap_or(0)
-                .saturating_add(m.debt)
-                .saturating_add(bytes);
-            Some((limit, rough))
+                .is_none_or(|live| live.saturating_add(m.debt).saturating_add(bytes) > limit);
+            Some((limit, needs_measure))
         }) else {
             return true;
         };
@@ -203,7 +309,7 @@ impl Vm {
             return false;
         }
         let bytes = bytes as u64;
-        if rough <= limit {
+        if !needs_measure {
             return true;
         }
         // The rough count includes garbage the last measurement didn't see: measure what is reachable first.

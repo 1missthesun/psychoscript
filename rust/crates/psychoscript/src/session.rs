@@ -34,7 +34,7 @@ pub struct Session {
 impl Session {
     pub(crate) fn start(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> (Self, Outcome) {
         let mut program = Program::session(rt, code, options);
-        let outcome = program.drive_session(|_| {});
+        let outcome = program.drive_session_guarded(|_| {});
         if let (Err(failed), Some(vm)) = (&outcome.result, program.session_vm()) {
             vm.fatal
                 .get_or_insert_with(|| (failed.kind.clone(), failed.message.to_run_text()));
@@ -50,7 +50,8 @@ impl Session {
     /// returned as `this`, and runs until its value, awaited if a promise, has crossed back: its outcome, with what the
     /// run logged since the last outcome. Jobs and host calls the call leaves pending go on in later calls.
     pub fn call(&mut self, name: &str, args: &[Data]) -> Outcome {
-        self.program.drive_session(|vm| call(vm, name, args))
+        self.program
+            .drive_session_guarded(|vm| call(vm, name, args))
     }
 
     /// Merges a precompiled [`CompiledModule`] into this session and executes it through the session
@@ -61,7 +62,7 @@ impl Session {
     /// cache module exports per specifier rather than repeatedly re-evaluating the same module.
     pub fn eval_compiled(&mut self, module: &CompiledModule) -> Outcome {
         self.program
-            .drive_session(|vm| eval_compiled_in_session(vm, module))
+            .drive_session_guarded(|vm| eval_compiled_in_session(vm, module))
     }
 
     /// Compiles `source` as a synchronous named module (respecting
@@ -76,7 +77,8 @@ impl Session {
         }
         let limit = vm.limits.source_limit();
         let metadata = vm.host.run.metadata();
-        match crate::run::compile_module(source, name, limit) {
+        let budget = self.program.compile_stack_bytes();
+        match crate::run::compile_module_guarded(source, name, limit, budget) {
             Ok(compiled) => self.eval_compiled(&compiled),
             Err(diag) => Outcome {
                 result: Err(diag),

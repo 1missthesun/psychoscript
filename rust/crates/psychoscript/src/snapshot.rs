@@ -653,6 +653,12 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     if let Some(n) = limits.max_value_depth {
         header["limits"]["maxValueDepth"] = json!(n);
     }
+    // A run with a step budget goes on from the steps it took: saved with it, so a resume doesn't hand it a fresh one.
+    // Without the limit nothing is written, so an ordinary state is byte for byte what it always was.
+    if let Some(n) = limits.max_steps {
+        header["limits"]["maxSteps"] = json!(n);
+        header["budget"]["stepsUsed"] = json!(vm.steps_used());
+    }
     Ok(Snapshot(
         json!({ "format": FORMAT, "header": header, "state": state }),
     ))
@@ -2672,6 +2678,8 @@ pub struct Restored {
     /// The shape of the host globals it was saved with (`hosts_id`).
     pub hosts: String,
     pub limits: Limits,
+    /// Steps the run had spent against `Limits::max_steps`, 0 when it has none.
+    pub steps: u64,
     pub active: std::time::Duration,
     pub carried: crate::cpu::Carried,
 }
@@ -2735,7 +2743,9 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             },
             // Not saved: it bounds the source a run starts from, and a state brings its own.
             max_source_bytes: None,
+            max_steps: limits.get("maxSteps").and_then(J::as_u64),
         },
+        steps: budget.get("stepsUsed").and_then(J::as_u64).unwrap_or(0),
         active: {
             let active_ms = field(budget, "activeMs")?.as_u64().unwrap_or(0);
             match budget.get("activeUs").and_then(J::as_u64) {
@@ -3235,6 +3245,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
         };
         vm.host.restarts.push(restart);
     }
+    vm.rebudget();
     Ok(())
 }
 

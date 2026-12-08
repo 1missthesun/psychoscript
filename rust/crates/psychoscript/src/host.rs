@@ -457,6 +457,9 @@ pub(crate) struct Meter {
     /// Whether the native called last stands for a call of the reference's bytecode, which spends fifty on it: see
     /// `fuel::Conversions`.
     pub counted: bool,
+    /// The steps spent against `Limits::max_steps` since the run, call or entry started: counted on the cold path
+    /// (`Vm::budget_out`), so a run without the limit pays nothing for it.
+    pub steps: u64,
 }
 
 impl RunHost {
@@ -503,6 +506,7 @@ impl RunHost {
                 fuel: crate::vm::FUEL,
                 bytecode: false,
                 counted: false,
+                steps: 0,
             },
             providers: None,
             extra: None,

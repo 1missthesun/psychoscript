@@ -163,10 +163,15 @@ impl std::fmt::Debug for CompiledModule {
     }
 }
 
-/// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
-pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, Diagnostic> {
+/// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything, using at most
+/// `stack_budget` bytes of native stack in place.
+pub fn compile_program(
+    code: &str,
+    max_source_bytes: usize,
+    stack_budget: usize,
+) -> Result<Compiled, Diagnostic> {
     let mut atoms = Strings::fresh();
-    let program = compile(code, &mut atoms, max_source_bytes)
+    let program = compile_with_budget(code, &mut atoms, max_source_bytes, stack_budget, false)
         .map_err(|e| compile_diagnostic(code, None, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
         code: Arc::from(code),
@@ -177,13 +182,37 @@ pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, 
 
 /// Parses and compiles a synchronous named module once, tagging it with `name` for per-module
 /// `file:line:col` stack traces and `Function.prototype.toString`.
+#[cfg(test)]
 pub fn compile_module(
     code: &str,
     name: &str,
     max_source_bytes: usize,
 ) -> Result<CompiledModule, Diagnostic> {
-    compile_module_with_budget(code, name, max_source_bytes, RUN_STACK_BUDGET)
+    compile_module_in(code, name, max_source_bytes, RUN_STACK_BUDGET)
+}
+
+/// [`compile_module`] with the native stack it may use compiling in place before it moves to a helper thread.
+pub(crate) fn compile_module_in(
+    code: &str,
+    name: &str,
+    max_source_bytes: usize,
+    stack_budget: usize,
+) -> Result<CompiledModule, Diagnostic> {
+    compile_module_with_budget(code, name, max_source_bytes, stack_budget)
         .map_err(|e| compile_diagnostic(code, Some(name), e))
+}
+
+/// [`compile_module_in`] with a panic in the compiler turned into a diagnostic instead of unwinding into the host.
+pub(crate) fn compile_module_guarded(
+    code: &str,
+    name: &str,
+    max_source_bytes: usize,
+    stack_budget: usize,
+) -> Result<CompiledModule, Diagnostic> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        compile_module_in(code, name, max_source_bytes, stack_budget)
+    }))
+    .unwrap_or_else(|_| Err(internal_diagnostic()))
 }
 
 /// Compiles a synchronous named module using `budget` bytes of native stack before moving to a
@@ -331,15 +360,20 @@ fn settled(run: Result<Outcome, crate::Interrupted>) -> Outcome {
 
 /// A defect in the interpreter, reported instead of unwinding into the host.
 fn internal_error() -> Outcome {
-    failed(Diagnostic {
+    failed(internal_diagnostic())
+}
+
+/// The diagnostic a defect in the interpreter reports, instead of unwinding into the host.
+pub(crate) fn internal_diagnostic() -> Diagnostic {
+    Diagnostic {
         kind: DiagnosticKind::ExecutionFailure,
         message: "Internal interpreter error.".into(),
         location: None,
         suggestions: Vec::new(),
-    })
+    }
 }
 
-fn failed(error: Diagnostic) -> Outcome {
+pub(crate) fn failed(error: Diagnostic) -> Outcome {
     Outcome {
         result: Err(error),
         warnings: Vec::new(),
@@ -390,7 +424,14 @@ pub fn start(
         Code::Compiled(c) => (c.0.code.clone(), c.0.program.clone(), c.0.atoms.clone()),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
-            match compile(code, &mut atoms, rt.setup().limits.source_limit()) {
+            let budget = rt.setup().compile_stack_bytes;
+            match compile_with_budget(
+                code,
+                &mut atoms,
+                rt.setup().limits.source_limit(),
+                budget,
+                false,
+            ) {
                 Ok(p) => (Arc::from(code), p, atoms),
                 Err(e) => return Err(Box::new(failed(compile_diagnostic(code, None, e)))),
             }
@@ -474,11 +515,13 @@ pub fn start_for_resume(
     let code = restored.code;
     let mut atoms = Strings::fresh();
     // The run that saved the state accepted its source: it compiles again whatever its size.
-    let mut program = compile(&code, &mut atoms, code.len()).map_err(|_| {
-        crate::snapshot::SnapshotError::new(
-            "Source main does not compile in this build, so it can't resume.",
-        )
-    })?;
+    let budget = rt.setup().compile_stack_bytes;
+    let mut program =
+        compile_with_budget(&code, &mut atoms, code.len(), budget, false).map_err(|_| {
+            crate::snapshot::SnapshotError::new(
+                "Source main does not compile in this build, so it can't resume.",
+            )
+        })?;
     let bytecode = crate::snapshot::bytecode_hash(&program);
     let setup = rt.setup();
     let boot = match setup.boot_image() {
@@ -509,6 +552,9 @@ pub fn start_for_resume(
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
         let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
             .map_err(crate::snapshot::SnapshotError::new)?;
+        // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
+        vm.host.meter.steps = restored.steps;
+        vm.rebudget();
         vm.snapshot_base = crate::snapshot::Base::of(&vm);
         vm.start_heap_meter(true, setup.measure_heap);
         let code: Arc<str> = Arc::from(code);
@@ -524,6 +570,9 @@ pub fn start_for_resume(
     host.set_providers(setup.clock.clone(), setup.random.clone());
     host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, restored.limits, atoms);
+    // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
+    vm.host.meter.steps = restored.steps;
+    vm.rebudget();
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);

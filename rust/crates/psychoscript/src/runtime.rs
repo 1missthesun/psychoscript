@@ -1,6 +1,7 @@
 //! The runtime a host makes, the counterpart of the reference's `Runtime.make`: the host globals every run gets, its
 //! modules, limits and translation, and the outcome of a run.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -249,6 +250,9 @@ pub(crate) struct Setup {
     pub random: Option<Arc<dyn crate::providers::RandomProvider>>,
     pub measure_heap: bool,
     pub offload: bool,
+    /// Native stack given to compiling a program or module in place; below the run budget, deeper programs move to a
+    /// helper thread with the stack they need.
+    pub compile_stack_bytes: usize,
 }
 
 impl Default for Setup {
@@ -268,6 +272,7 @@ impl Default for Setup {
             random: None,
             measure_heap: false,
             offload: true,
+            compile_stack_bytes: crate::run::RUN_STACK_BUDGET,
         }
     }
 }
@@ -448,29 +453,13 @@ impl Runtime {
     ///
     /// # Panics
     ///
-    /// When `timeout_ms`, `max_heap_bytes` or `max_source_bytes` is `Some(0)`, or `max_value_depth` is `Some(0)` or
+    /// When `timeout_ms`, `max_heap_bytes`, `max_source_bytes` or `max_steps` is `Some(0)`, or `max_value_depth` is `Some(0)` or
     /// more than [`MAX_VALUE_DEPTH_LIMIT`](crate::MAX_VALUE_DEPTH_LIMIT), which the reference refuses with a
     /// `RangeError`.
     pub fn limits(mut self, limits: Limits) -> Self {
-        assert!(
-            limits.timeout_ms != Some(0),
-            "timeoutMs must be a safe integer greater than or equal to 1."
-        );
-        assert!(
-            limits.max_heap_bytes != Some(0),
-            "maxHeapBytes must be a safe integer greater than or equal to 1."
-        );
-        assert!(
-            limits
-                .max_value_depth
-                .is_none_or(|d| (1..=crate::MAX_VALUE_DEPTH_LIMIT).contains(&d)),
-            "maxValueDepth must be an integer from 1 to {}.",
-            crate::MAX_VALUE_DEPTH_LIMIT
-        );
-        assert!(
-            limits.max_source_bytes != Some(0),
-            "max_source_bytes must be at least 1."
-        );
+        if let Err(message) = limits.validate() {
+            panic!("{message}");
+        }
         Arc::make_mut(&mut self.setup).limits = limits;
         self
     }
@@ -507,6 +496,16 @@ impl Runtime {
     /// same either way.
     pub fn measure_heap(mut self, on: bool) -> Self {
         Arc::make_mut(&mut self.setup).measure_heap = on;
+        self
+    }
+
+    /// The native stack a run compiling a program or module in place may use, in bytes; 512 KiB by default. A program
+    /// nested too deeply for it compiles on a helper thread with the stack its nesting needs, which the thread the
+    /// host drives the run on may not have; on wasm32, where no helper thread can be spawned, such a program fails with
+    /// an `ExecutionFailure` instead. Raise it for a host thread with more stack (or a wasm32 stack that can take more), and
+    /// lower it for a thread with less, so its compiles move to a helper thread.
+    pub fn compile_stack_bytes(mut self, bytes: usize) -> Self {
+        Arc::make_mut(&mut self.setup).compile_stack_bytes = bytes;
         self
     }
 
@@ -597,7 +596,14 @@ impl Runtime {
     /// without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
     /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
     pub fn compile(&self, code: &str) -> Result<Compiled, Diagnostic> {
-        crate::run::compile_program(code, self.setup.limits.source_limit())
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            crate::run::compile_program(
+                code,
+                self.setup.limits.source_limit(),
+                self.setup.compile_stack_bytes,
+            )
+        }))
+        .unwrap_or_else(|_| Err(crate::run::internal_diagnostic()))
     }
 
     /// Parses and compiles a synchronous named module once into an immutable, `Send + Sync`
@@ -606,7 +612,12 @@ impl Runtime {
     /// [`HostCtx::eval_compiled`](crate::HostCtx::eval_compiled). Respects
     /// [`Limits::max_source_bytes`](crate::Limits::max_source_bytes).
     pub fn compile_module(&self, source: &str, name: &str) -> Result<CompiledModule, Diagnostic> {
-        crate::run::compile_module(source, name, self.setup.limits.source_limit())
+        crate::run::compile_module_guarded(
+            source,
+            name,
+            self.setup.limits.source_limit(),
+            self.setup.compile_stack_bytes,
+        )
     }
 
     /// A program continuing a suspended run, from its state. It keeps the limits it was saved with, and its globals
