@@ -782,3 +782,117 @@ fn small_bigints_and_large_bigint_heap_bytes_across_snapshot_round_trip() {
     assert_eq!(resumed, throughout);
     assert_eq!(direct, throughout);
 }
+
+#[test]
+fn host_ctx_set_huge_key_trips_memory_limit() {
+    use psychoscript::{ProgramOptions, Val};
+
+    let mut session = capped(2 * 1024 * 1024)
+        .live_session("undefined;", &ProgramOptions::new())
+        .expect("live session");
+    let huge_key = "h".repeat(1_500_000); // 3 MB UTF-16 > 2 MiB limit
+    let err = session
+        .enter(|ctx| {
+            let obj = ctx.object();
+            ctx.set_global("HOST_HUGE", obj).unwrap();
+            let _ = ctx.set(obj, &huge_key, Val::num(1.0));
+        })
+        .expect_err("HostCtx::set with huge newly interned key should exceed memory limit");
+    assert_eq!(err.kind, DiagnosticKind::MemoryLimitExceeded);
+
+    // Re-setting an already-interned key must not double-charge or trip a tight cap.
+    let mut reuse = capped(64 * 1024)
+        .live_session("undefined;", &ProgramOptions::new())
+        .expect("live session");
+    let key = "k".repeat(20_000); // ~40 KiB UTF-16 < 64 KiB limit
+    reuse
+        .enter(|ctx| {
+            let obj = ctx.object();
+            ctx.set_global("HOST_OBJ", obj).unwrap();
+            for i in 0..10 {
+                ctx.set(obj, &key, Val::num(i as f64)).unwrap();
+            }
+        })
+        .expect("reusing an already-interned key should stay within limit");
+}
+
+#[test]
+fn json_stringify_flush_charges_heap_meter_debt() {
+    // Shared 80k-char ASCII string (~160 KiB live) repeated 6x flushes ~480 KiB into `J_OUT`
+    // (`Kind::Storage`) before `toJSON` runs (~640 KiB live > 512 KiB cap). Without charging
+    // `out.len()` in `convert::flush`, `toJSON`'s throw unwinds `J_OUT` before any `heap_measure`.
+    let code = r#"
+        const chunk = "a".repeat(80_000);
+        const stop = {
+            toJSON() {
+                let s = 0;
+                for (let i = 0; i < 12_000; i++) s += i;
+                throw new Error("aborted:" + s);
+            },
+        };
+        try {
+            JSON.stringify([chunk, chunk, chunk, chunk, chunk, chunk, stop]);
+        } catch {}
+        return "escaped";
+    "#;
+    assert_eq!(
+        kind(&capped(512 * 1024), code),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+}
+
+#[test]
+fn reused_string_slots_trip_memory_limit_without_arena_growth() {
+    use psychoscript::ProgramOptions;
+
+    // Pre-allocate `SLOTS` (12,000 * 16 B = 192 KiB live under a 320 KiB cap), churn dead strings
+    // behind a pinned tail string so GC sweeps them into `StrGc::free` without truncating `bufs`,
+    // settle `live`, then overwrite `SLOTS[i]` with distinct empty strings (`2 * len == 0`, 0 fuel).
+    // Each reused slot still costs `STRING_BYTES` (16 B), pushing live heap to ~384 KiB > 320 KiB.
+    let mut session = capped(320 * 1024)
+        .live_session("undefined;", &ProgramOptions::new())
+        .expect("live session");
+    session
+        .enter(|ctx| {
+            let v = ctx
+                .eval_module(
+                    r#"
+                    const slots = new Array(12_000).fill(null);
+                    for (let i = 0; i < 16_000; i++) {
+                        let tmp = "dead_" + i;
+                        if (tmp.length === 0) return tmp;
+                    }
+                    const pin = "tail_pin_" + 1;
+                    return { slots, pin };
+                    "#,
+                    "setup.js",
+                )
+                .unwrap();
+            ctx.set_global("STATE", v).unwrap();
+        })
+        .unwrap();
+    // Drive incremental GC to finish sweeping the dead strings and trigger a measurement to zero debt.
+    for r in 0..8 {
+        session
+            .enter(|ctx| {
+                let _ = ctx
+                    .eval_module(
+                        &format!("for (let i = 0; i < 500; i++) {{ let t = 'w{r}_' + i; }}"),
+                        "warm.js",
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+    }
+    let err = session
+        .enter(|ctx| {
+            let state = ctx.get_global("STATE").unwrap();
+            let slots = ctx.get(state, "slots").unwrap();
+            for i in 0..12_000u32 {
+                let empty = ctx.string("");
+                ctx.set_index(slots, i, empty).unwrap();
+            }
+        })
+        .expect_err("reused empty string slots should charge STRING_BYTES and trip memory limit");
+    assert_eq!(err.kind, DiagnosticKind::MemoryLimitExceeded);
+}

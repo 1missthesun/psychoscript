@@ -97,7 +97,10 @@ impl Vm {
     /// run measures at its first safe point under a limit, else at its first wait.
     pub(crate) fn start_heap_meter(&mut self, restored: bool, waits: bool) {
         let limit = self.limits.max_heap_bytes;
-        self.heap_meter = (limit.is_some() || waits).then(|| {
+        let metered = limit.is_some() || waits;
+        self.atoms.metered = metered;
+        self.atoms.take_reused();
+        self.heap_meter = metered.then(|| {
             Box::new(HeapMeter {
                 limit,
                 waits,
@@ -150,14 +153,18 @@ impl Vm {
         self.charge_heap(now.saturating_sub(before) as u64 * PROPERTY_BYTES);
     }
 
-    /// Charges what the arenas grew by, and `fuel` units of the reference's fuel.
+    /// Charges what the arenas grew by (including reused string slots), and `fuel` units of the reference's fuel.
     fn heap_charge(&mut self, fuel: u64) {
-        let (objects, strings) = (self.heap.len(), self.atoms.bufs.len());
         let Some(m) = self.heap_meter.as_deref_mut() else {
             return;
         };
+        let (objects, strings, reused) = (
+            self.heap.len(),
+            self.atoms.bufs.len(),
+            self.atoms.take_reused(),
+        );
         m.debt += objects.saturating_sub(m.objects) as u64 * OBJECT_BYTES
-            + strings.saturating_sub(m.strings) as u64 * STRING_BYTES
+            + (strings.saturating_sub(m.strings) as u64 + reused as u64) * STRING_BYTES
             + fuel * FUEL_BYTES;
         m.objects = objects;
         m.strings = strings;

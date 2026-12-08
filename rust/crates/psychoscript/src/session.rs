@@ -382,13 +382,19 @@ impl<'a> HostCtx<'a> {
     }
 
     fn key(&mut self, name: &str) -> crate::strings::Atom {
-        match crate::strings::has_mark(name) {
-            false => self.vm.atoms.intern(name),
-            true => self
-                .vm
-                .atoms
-                .intern(&crate::strings::external_text(name.to_owned())),
+        let text = match crate::strings::has_mark(name) {
+            false => Cow::Borrowed(name),
+            true => Cow::Owned(crate::strings::external_text(name.to_owned())),
+        };
+        if self.vm.heap_meter.is_none() {
+            return self.vm.atoms.intern(&text);
         }
+        let before = self.vm.atoms.map.len();
+        let atom = self.vm.atoms.intern(&text);
+        if self.vm.atoms.map.len() > before {
+            self.vm.charge_heap(2 * text.len() as u64);
+        }
+        atom
     }
 
     /// `typeof v`.

@@ -926,6 +926,8 @@ pub struct StrGc {
     color: Vec<u8>,
     /// Allocations not yet paid for; the VM reads it, as strings cannot ask for a safe point themselves.
     debt: usize,
+    /// Freed string slots reused since the last `heap_charge` (incremented only while `Strings::metered`).
+    reused: usize,
     /// The VM should look at the debt or the threshold.
     pub(crate) wanted: bool,
     sweep: (usize, usize),
@@ -951,6 +953,7 @@ impl StrGc {
             free: Vec::new(),
             color: Vec::new(),
             debt: 0,
+            reused: 0,
             wanted: false,
             sweep: (0, 0),
             atom_free: Vec::new(),
@@ -965,6 +968,14 @@ impl StrGc {
 }
 
 impl Strings {
+    /// Drains freed string slots reused since the last `heap_charge` without initializing `LazyStrGc`.
+    #[inline]
+    pub(crate) fn take_reused(&mut self) -> usize {
+        self.gc
+            .get_mut()
+            .map_or(0, |gc| std::mem::take(&mut gc.reused))
+    }
+
     /// Free string slots across `StrGc::free` and any active `AuxTrim::Bufs`.
     #[inline(always)]
     pub(crate) fn bufs_free_len(&self) -> usize {
@@ -1107,6 +1118,9 @@ impl Strings {
             }
             _ => gc.free.pop(),
         }?;
+        if self.metered {
+            gc.reused = gc.reused.saturating_add(1);
+        }
         gc.color[id as usize] = reused_color(gc.phase, id as usize, gc.sweep.0, BLACK);
         Some(id)
     }
@@ -3765,6 +3779,77 @@ mod tests {
             vm.fatal
         );
         vm.pop();
+    }
+
+    #[test]
+    fn reused_string_slots_charge_debt_only_when_metered() {
+        // Metered: reusing freed string slots charges exact `STRING_BYTES` per slot via `StrGc::reused`.
+        let limits = Limits {
+            max_heap_bytes: Some(256 * 1024),
+            ..Limits::default()
+        };
+        let mut vm = Vm::new(RunHost::bare(), limits, Strings::fresh());
+        vm.setup();
+        vm.snapshot_base = Base::of(&vm);
+        vm.start_heap_meter(false, false);
+        assert!(vm.atoms.metered);
+
+        for _ in 0..2_000 {
+            let _ = vm.atoms.alloc(String::new());
+        }
+        // Pin one tail string so `AuxTrim::Bufs` cannot truncate the freed slots away.
+        let pin = vm.atoms.alloc(String::from("pin"));
+        vm.push(Value::Str(pin));
+        collect_full(&mut vm);
+        assert!(vm.atoms.bufs_free_len() >= 2_000);
+
+        vm.heap_point(0);
+        let bufs_before = vm.atoms.bufs.len();
+        let debt_before = vm.heap_meter.as_deref().unwrap().debt;
+        for _ in 0..1_000 {
+            let _ = vm.atoms.alloc(String::new());
+        }
+        assert_eq!(vm.atoms.bufs.len(), bufs_before);
+        assert_eq!(vm.atoms.gc.reused, 1_000);
+
+        vm.heap_point(0);
+        let debt_after = vm.heap_meter.as_deref().unwrap().debt;
+        assert_eq!(vm.atoms.gc.reused, 0);
+        assert_eq!(
+            debt_after - debt_before,
+            1_000 * crate::heap::STRING_BYTES,
+            "reused string slots must charge STRING_BYTES each"
+        );
+        vm.pop();
+
+        // Unlimited: `take_reused()` does not initialize `LazyStrGc`, and `push_slow` leaves `reused == 0`.
+        let mut fresh = Strings::new();
+        assert!(!fresh.metered);
+        assert_eq!(fresh.take_reused(), 0);
+        assert!(!fresh.gc.is_init());
+
+        let mut unlimited = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        unlimited.setup();
+        unlimited.snapshot_base = Base::of(&unlimited);
+        unlimited.start_heap_meter(false, false);
+        assert!(!unlimited.atoms.metered);
+        if unlimited.atoms.gc_limit > 0 {
+            assert!(!unlimited.atoms.gc.is_init());
+        }
+        for _ in 0..2_000 {
+            let _ = unlimited.atoms.alloc(String::new());
+        }
+        let upin = unlimited.atoms.alloc(String::from("pin"));
+        unlimited.push(Value::Str(upin));
+        collect_full(&mut unlimited);
+        let ubufs_before = unlimited.atoms.bufs.len();
+        for _ in 0..1_000 {
+            let _ = unlimited.atoms.alloc(String::new());
+        }
+        assert_eq!(unlimited.atoms.bufs.len(), ubufs_before);
+        assert_eq!(unlimited.atoms.gc.reused, 0);
+        assert_eq!(unlimited.atoms.take_reused(), 0);
+        unlimited.pop();
     }
 
     #[test]
