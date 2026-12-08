@@ -1569,7 +1569,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "psychoscript"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "fixed_decimal",
  "icu_calendar",
@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "psychoscript-gpu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "psychoscript",
  "psychoscript-gpu",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "psychoscript-mobile"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "objc2-metal",
