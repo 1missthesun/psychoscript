@@ -82,6 +82,11 @@ export type SessionBinding = {
   readonly cellId: string
   /** Monotonic cell number when this binding was last created, referenced, or loaded. */
   readonly lastCell: number
+  /**
+   * The last cell that read or wrote this binding as it ran: its declaration, any read (`typeof x` too) or assignment,
+   * including through closures made in earlier cells. A cell that only names it in code that didn't run doesn't count.
+   */
+  readonly lastUsedCell: number
   /** Whether the binding's value is currently resident in memory (`false` while unloaded to `store`). */
   readonly loaded: boolean
   /** Opaque `SessionStore` key when `loaded` is `false`. */
@@ -177,6 +182,7 @@ export class CellSession<R = never> {
     this.ctx.logs = cell?.logs ?? this.idleLogs
     this.run.id = cell?.runId ?? this.baseRunId
     if (cell === undefined) return
+    this.ctx.vm.currentCell = cell.currentCell
     for (const [name, binding] of cell.bindings) {
       this.appliedPrev.push([name, this.ctx.globalScope.get(name)])
       this.ctx.globalScope.set(name, binding)
@@ -434,6 +440,7 @@ export class CellSession<R = never> {
           cell: orphan ?? new Cell(kind === "var" ? undefined : HOLE),
           cellId: id.name,
           lastCell: id.counter,
+          lastUsedCell: id.counter,
         }
         this.bindingsMap.set(name, binding)
         added.push({ name, binding, prev: existing })
@@ -719,6 +726,7 @@ export class CellSession<R = never> {
     const vm = this.ctx.vm
     const prevActiveTag = vm.activeTag
     vm.setActiveTag(undefined)
+    for (const binding of this.bindingsMap.values()) binding.lastUsedCell = lastUsed(binding)
     const now = Date.now()
     const saved = captureSuspended(vm, this.setup.limits, {
       label: "session",
@@ -837,6 +845,7 @@ export class CellSession<R = never> {
       savedHosts.push([name, binding])
       this.ctx.globalScope.delete(name)
     }
+    for (const binding of this.bindingsMap.values()) binding.lastUsedCell = lastUsed(binding)
     let snapshot: Snapshot
     try {
       snapshot = this.ctx.vm.capture({
@@ -891,6 +900,7 @@ export class CellSession<R = never> {
           ...info,
           cellId: binding.cellId,
           lastCell: binding.lastCell,
+          lastUsedCell: lastUsed(binding),
           loaded: false,
           storeKey: binding.cell.v.key,
         })
@@ -902,6 +912,7 @@ export class CellSession<R = never> {
         ...summarize(binding.cell.v as Value),
         cellId: binding.cellId,
         lastCell: binding.lastCell,
+        lastUsedCell: lastUsed(binding),
         loaded: true,
       })
     }
@@ -966,6 +977,10 @@ export class CellSession<R = never> {
 }
 
 const isHoistedKind = (kind: CellBindingKind): boolean => kind === "var" || kind === "function"
+
+// The last use a save recorded, or a later one the binding's cell has seen since.
+const lastUsed = (binding: SavedCellBinding): number =>
+  Math.max(binding.lastUsedCell ?? binding.lastCell, binding.cell.used)
 
 type PrepareOutcome = LiveCell | Result | { readonly fault: Promise<void> }
 

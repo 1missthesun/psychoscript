@@ -457,11 +457,11 @@ test("bindings() is bounded and never invokes getters", async () => {
   `,
   )
   expect(session.bindings()).toEqual([
-    { name: "label", kind: "let", type: "string", sizeHint: 5, preview: '"hello"', cellId: "cell-1", lastCell: 1, loaded: true },
-    { name: "items", kind: "const", type: "object", sizeHint: 2, preview: "[Array]", cellId: "cell-1", lastCell: 1, loaded: true },
-    { name: "o", kind: "const", type: "object", sizeHint: 1, preview: "[Object]", cellId: "cell-1", lastCell: 1, loaded: true },
-    { name: "buf", kind: "const", type: "object", sizeHint: 12, preview: "[Uint8Array]", cellId: "cell-1", lastCell: 1, loaded: true },
-    { name: "large", kind: "const", type: "string", sizeHint: 200, preview: `"${"x".repeat(80)}"…`, cellId: "cell-1", lastCell: 1, loaded: true },
+    { name: "label", kind: "let", type: "string", sizeHint: 5, preview: '"hello"', cellId: "cell-1", lastCell: 1, lastUsedCell: 1, loaded: true },
+    { name: "items", kind: "const", type: "object", sizeHint: 2, preview: "[Array]", cellId: "cell-1", lastCell: 1, lastUsedCell: 1, loaded: true },
+    { name: "o", kind: "const", type: "object", sizeHint: 1, preview: "[Object]", cellId: "cell-1", lastCell: 1, lastUsedCell: 1, loaded: true },
+    { name: "buf", kind: "const", type: "object", sizeHint: 12, preview: "[Uint8Array]", cellId: "cell-1", lastCell: 1, lastUsedCell: 1, loaded: true },
+    { name: "large", kind: "const", type: "string", sizeHint: 200, preview: `"${"x".repeat(80)}"…`, cellId: "cell-1", lastCell: 1, lastUsedCell: 1, loaded: true },
   ])
 })
 
@@ -478,6 +478,18 @@ test("bindings() sizeHint counts nested values and estimates big ones from a sam
     ["nested", 10],
     ["wide", 1 + 10000 + 10000 * 101],
   ])
+})
+
+test("bindings report the last cell that read or wrote each one, through closures and typeof too", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(session, "let a = 1; let b = 2; let c = 3; const readA = () => a")
+  await evalOk(session, "readA()")
+  await evalOk(session, "typeof b")
+  // Naming `c` in code that doesn't run bumps `lastCell` but isn't a use.
+  await evalOk(session, "if (false) c")
+  const used = (s: Runtime.Session) => Object.fromEntries(s.bindings().map((item) => [item.name, item.lastUsedCell]))
+  expect(used(session)).toEqual({ a: 2, b: 3, c: 1, readA: 2 })
+  expect(used(Runtime.make().experimental.restore(session.save()))).toEqual({ a: 2, b: 3, c: 1, readA: 2 })
 })
 
 test("psychoscript/effect supports experimental.session and experimental.restore", async () => {

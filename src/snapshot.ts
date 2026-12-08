@@ -39,6 +39,8 @@ export type SavedCellBinding = {
   readonly cell: Cell
   readonly cellId: string
   lastCell: number
+  /** As of the last save (`Cell.used` has later uses); absent in snapshots made before it was saved. */
+  lastUsedCell?: number
   summary?: BindingSummary
 }
 
@@ -91,7 +93,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       ctor: Vm,
       anchor: "vm",
       fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome", "activeTag", "cellOutcomes"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner"],
+      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner", "currentCell"],
       reset: restoreStack,
     },
     {
@@ -142,7 +144,15 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
     { name: "VmInternalFn", ctor: VmInternalFn, fields: ["code", "boundArgs"] },
     { name: "FinallyTarget", ctor: FinallyTarget, fields: ["vm", "made", "site", "outcome"] },
     { name: "AsyncFromSyncCloseTarget", ctor: AsyncFromSyncCloseTarget, fields: ["made", "reason"] },
-    { name: "Cell", ctor: Cell, fields: ["v"] },
+    {
+      name: "Cell",
+      ctor: Cell,
+      fields: ["v"],
+      skip: ["used"],
+      reset: (cell: Cell) => {
+        cell.used = 0
+      },
+    },
     { name: "CustomIter", ctor: CustomIter, fields: ["done", "rawGen", "iterator", "next"] },
   ])
 
@@ -491,7 +501,9 @@ const checkSavedBinding = (entry: unknown): SavedCellBinding => {
     !(entry.cell instanceof Cell) ||
     typeof entry.cellId !== "string" ||
     !Number.isSafeInteger(entry.lastCell) ||
-    (entry.lastCell as number) < 0
+    (entry.lastCell as number) < 0 ||
+    (entry.lastUsedCell !== undefined &&
+      (!Number.isSafeInteger(entry.lastUsedCell) || (entry.lastUsedCell as number) < 0))
   ) {
     return invalid("invalid session binding entry.")
   }

@@ -324,6 +324,8 @@ export class Vm {
   sessionCells: ReadonlyMap<string, { readonly cell: Cell }> | undefined = undefined
   /** Number of session binding cells currently holding an `UnloadedCell` placeholder. */
   unloadedCount = 0
+  /** The session cell running now, which every binding read or write stamps on its `Cell` (`Cell.used`). */
+  currentCell = 0
   /** Pending cell fault when `exec()` paused before an upvalue op. */
   fault: UnloadedCell | undefined = undefined
   /**
@@ -888,7 +890,8 @@ export class Vm {
           case 17: {
             // Op.GET_UPVAL
             const idx = w >>> 16
-            const v = cells[idx]!.v
+            const cell = cells[idx]!
+            const v = cell.v
             if (v === hole) this.failTdz(frame, fcode.upvalNames[idx]!, pc, sp)
             if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
               frame.pc = pc
@@ -896,6 +899,7 @@ export class Vm {
               this.fault = v
               return EXEC_FAULT
             }
+            cell.used = this.currentCell
             regs[sp++] = v
             pc++
             continue
@@ -912,6 +916,7 @@ export class Vm {
             if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell && this.faultOnPut(frame, cell.v, pc, sp)) {
               return EXEC_FAULT
             }
+            cell.used = this.currentCell
             cell.v = v
             pc++
             continue
@@ -1897,6 +1902,7 @@ export class Vm {
       frame.sp = sp
       throw cell.v
     }
+    cell.used = this.currentCell
     return mode === 1 ? typeofValue(cell.v as Value) : (cell.v as Value)
   }
 
@@ -3574,6 +3580,7 @@ export class Vm {
           }
           this.unloadedCount--
         }
+        if (op === Op.PUT_UPVAL) cell.used = this.currentCell
         cell.v = v
         return pc + 1
       }
@@ -3587,13 +3594,15 @@ export class Vm {
         regs[bx] = new Cell((regs[bx] as Cell).v)
         return pc + 1
       case Op.GET_UPVAL: {
-        const v = cells[bx]!.v
+        const cell = cells[bx]!
+        const v = cell.v
         if (v === HOLE) this.failTdz(frame, fcode.upvalNames[bx]!, pc, sp)
         if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
           frame.pc = instructionStart(fcode.code, pc)
           frame.sp = sp
           throw v
         }
+        cell.used = this.currentCell
         regs[sp++] = v
         frame.sp = sp
         return pc + 1
