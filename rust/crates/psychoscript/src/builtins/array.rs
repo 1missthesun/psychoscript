@@ -826,6 +826,7 @@ pub fn join(vm: &mut Vm, id: Id, sep: &str, seen: &mut Vec<Id>) -> Result<String
     let mut out = String::new();
     let n = len(vm, id);
     for i in 0..n {
+        super::budget_point(vm, i, 1023)?;
         if i > 0 {
             out.push_str(sep);
         }

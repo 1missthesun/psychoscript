@@ -842,7 +842,10 @@ pub fn string_match(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     let unicode = data(vm, id).full_unicode();
     data_mut(vm, id).last_index = 0.0;
     let mut out = Vec::new();
+    let mut iter = 0usize;
     while let Some(m) = exec_raw(vm, id, &subject)? {
+        super::budget_point(vm, iter, 255)?;
+        iter += 1;
         if out.len() >= MAX_ARRAY_LEN {
             return Err(vm.range_error("Invalid array length"));
         }
@@ -877,7 +880,10 @@ pub fn string_match_all(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     let unicode = data(vm, cid).full_unicode();
     let indices = data(vm, cid).has('d');
     let mut out = Vec::new();
+    let mut iter = 0usize;
     while let Some(m) = exec_raw(vm, cid, &subject)? {
+        super::budget_point(vm, iter, 255)?;
+        iter += 1;
         if out.len() >= MAX_ARRAY_LEN {
             return Err(vm.range_error("Invalid array length"));
         }
@@ -1019,7 +1025,10 @@ fn collect_matches(vm: &mut Vm, id: Id, subject: &Subject, all: bool) -> Result<
         data_mut(vm, id).last_index = 0.0;
     }
     let mut found = Vec::new();
+    let mut iter = 0usize;
     while let Some(m) = exec_raw(vm, id, subject)? {
+        super::budget_point(vm, iter, 255)?;
+        iter += 1;
         let captures = m
             .captures
             .iter()
@@ -1172,7 +1181,10 @@ pub fn string_split(vm: &mut Vm, s: StrId, re: Id, limit: Value) -> Res {
     }
     let mut p = 0;
     let mut q = 0;
+    let mut iter = 0usize;
     while q < size {
+        super::budget_point(vm, iter, 255)?;
+        iter += 1;
         let Some(m) = find(&regex, unicode, &subject, q) else {
             break;
         };

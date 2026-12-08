@@ -249,6 +249,91 @@ fn a_loop_that_never_awaits_stops_at_the_slice() {
     assert!(sliced_out(&o), "{:?}", o.result);
 }
 
+/// The String methods that walk a global pattern's matches in Rust, away from the interpreter's own safe points: the
+/// code and expected length of a run over 200,000 matches, and the code a timed run uses. The timed runs pass a
+/// million matches, so they spend their budget in the built-in's loop rather than in building the string; `matchAll`
+/// collects every match before it returns, so one `next()` runs that loop too.
+const GLOBAL_LOOPS: [(&str, &str, usize, &str); 4] = [
+    (
+        "match",
+        "return text.match(/a/g).length",
+        200_000,
+        "return text.match(/a/g).length",
+    ),
+    (
+        "matchAll",
+        "return [...text.matchAll(/a/g)].length",
+        200_000,
+        "return text.matchAll(/a/g).next().done",
+    ),
+    (
+        "replace",
+        "return text.replace(/a/g, \"b\").length",
+        200_000,
+        "return text.replace(/a/g, \"b\").length",
+    ),
+    (
+        "split",
+        "return text.split(/a/).length",
+        200_001,
+        "return text.split(/a/).length",
+    ),
+];
+
+/// A run whose `text` is `n` a's.
+fn with_text(n: usize) -> ProgramOptions {
+    ProgramOptions::new().bindings([("text", json!("a".repeat(n)))])
+}
+
+#[test]
+fn a_long_global_match_loop_stops_at_the_timeout() {
+    let _quiet = quiet();
+    for (what, output_code, len, timed_code) in GLOBAL_LOOPS {
+        let o = Runtime::make().execute_with(output_code, &with_text(200_000));
+        assert_eq!(o.result.unwrap(), json!(len), "{what}");
+        let start = Instant::now();
+        let o = Runtime::make()
+            .limits(limits(5, Clock::Wall))
+            .execute_with(timed_code, &with_text(1_000_000));
+        let took = start.elapsed();
+        assert!(timed_out(&o), "{what}: {:?} after {took:?}", o.result);
+        assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+    }
+}
+
+#[test]
+fn a_long_global_match_loop_stops_at_the_slice() {
+    let _quiet = quiet();
+    for (what, _, _, code) in GLOBAL_LOOPS {
+        let start = Instant::now();
+        let o = Runtime::make()
+            .limits(sliced(5, Clock::Wall))
+            .execute_with(code, &with_text(1_000_000));
+        let took = start.elapsed();
+        assert!(sliced_out(&o), "{what}: {:?} after {took:?}", o.result);
+        assert_eq!(
+            o.result.unwrap_err().message_lossy(),
+            "The program ran longer than 5ms without awaiting.",
+            "{what}"
+        );
+        assert!(took < Duration::from_secs(2), "{what}: {took:?}");
+    }
+}
+
+#[test]
+fn a_huge_join_stops_at_its_timeout() {
+    let _quiet = quiet();
+    // A sparse array of five million holes: joining it walks every one in Rust.
+    let code = "return new Array(5_000_000).join(\",\").length";
+    let o = Runtime::make().execute(code);
+    assert_eq!(o.result.unwrap(), json!(4_999_999));
+    let start = Instant::now();
+    let o = Runtime::make().limits(limits(5, Clock::Wall)).execute(code);
+    let took = start.elapsed();
+    assert!(timed_out(&o), "{:?} after {took:?}", o.result);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
 #[test]
 fn a_program_that_awaits_the_host_often_runs_past_the_slice() {
     let _quiet = quiet();
