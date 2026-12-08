@@ -1,0 +1,33 @@
+[package]
+name = "psychoscript-std"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standard library for PsychoScript: WinterTC-shaped fetch, Web Crypto, streams, compression, zip, env, fs, process, time, and handle-aware secrets"
+readme = "README.md"
+keywords = ["javascript", "psychoscript", "stdlib", "fetch", "sandbox"]
+categories = ["web-programming", "api-bindings"]
+# The tests stay in the repository.
+exclude = ["tests/"]
+
+[features]
+default = ["fetch", "crypto", "compression"]
+# fetch, Request, Response, Blob, File, FormData, AbortController and streams over HTTP and HTTPS.
+fetch = ["dep:ureq", "dep:rustls", "dep:url"]
+# crypto.getRandomValues, crypto.randomUUID and crypto.subtle (digest, HMAC, RSA and ECDSA signing).
+crypto = ["dep:ring"]
+# CompressionStream, DecompressionStream and zip archives.
+compression = ["dep:flate2"]
+
+[dependencies]
+psychoscript = { version = "0.2.1", path = "../psychoscript", default-features = false }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+thiserror = "2"
+zeroize = "1.9"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+url = { version = "2.5", optional = true }
+ring = { version = "0.17", optional = true }
+flate2 = { version = "1.1", optional = true }
