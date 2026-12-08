@@ -1,0 +1,625 @@
+//! ES modules for PsychoScript: a loader-extensible module system with live bindings, top-level await and
+//! dynamic import.
+//!
+//! A [`ModuleLoader`] turns a specifier into one of three things: source, which this module lowers and compiles;
+//! a compiled module, ready to run; or a value the host already holds. Static imports are discovered and compiled
+//! ahead of the run, in parallel, so an `import` is a lookup in a cache when the program reaches it. The
+//! JavaScript half is the cached boot module `"std:modules"`, which installs `__ps_mod`; the embedder's half is
+//! the host global `__ps_mod_host` this extension contributes, which resolves ids to compiled modules and values.
+//!
+//! An embedder picks a loader ([`MemoryLoader`] for a map of modules, [`FsLoader`] for a directory), makes the
+//! module system from it, and adds it to the runtime as an extension.
+
+mod graph;
+mod loaders;
+mod lower;
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+
+use psychoscript::{
+    CompileOptions, Compiled, CompiledModule, Data, Diagnostic, DiagnosticKind, HostError,
+    HostFunction, HostValue, Outcome, ProgramOptions, Run, Runtime, Val,
+};
+
+pub use loaders::{FsLoader, MemoryLoader};
+
+use graph::{CachedCompiled, ResolvedEdge, ResolvedGraph};
+
+/// What a [`ModuleLoader`] found for one import specifier.
+#[derive(Debug, Clone)]
+pub enum LoadedModule {
+    /// Source to lower and compile: the id is the module's canonical name.
+    Source {
+        id: String,
+        code: String,
+        /// Whether the source is erasable TypeScript.
+        typescript: bool,
+    },
+    /// A module already compiled, by the id it is cached under.
+    Compiled {
+        id: String,
+        module: CompiledModule,
+        /// Whether the module has top-level await; its factory is then async.
+        has_tla: bool,
+    },
+    /// A value the host holds, exposed to the program as a namespace over its properties.
+    Value { id: String, value: HostValue },
+}
+
+/// Where modules come from: an embedder implements this over a filesystem, a map, a package store or anything
+/// else. Loading happens while a program is prepared, so it may block; the graph compiles modules on several
+/// threads and calls this from each of them.
+pub trait ModuleLoader: Send + Sync {
+    /// Loads one specifier, relative to the module the import is in (`None` for an entry program), or
+    /// `Ok(None)` when nothing here answers it and the host's own modules should.
+    fn load(&self, referrer: Option<&str>, specifier: &str)
+    -> Result<Option<LoadedModule>, String>;
+
+    /// A digest of what the loader may reach, folded into a snapshot's `hosts_id` when the runtime asks for one.
+    fn scope_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Called once for each module this graph compiled, before the program runs. A loader that caches compiled
+    /// modules can keep it; the default does nothing.
+    fn on_compiled(&self, _id: &str, _module: &CompiledModule, _has_tla: bool) {}
+}
+
+/// Why a module could not be prepared.
+#[derive(Debug, thiserror::Error)]
+pub enum ModuleError {
+    /// A loader failed to load a specifier.
+    #[error("cannot load module \"{specifier}\": {message}")]
+    Load {
+        referrer: Option<String>,
+        specifier: String,
+        message: String,
+    },
+    /// A source module could not be parsed.
+    #[error("cannot parse module \"{name}\": {}", .diagnostic.message_lossy())]
+    Parse {
+        name: String,
+        diagnostic: Diagnostic,
+    },
+    /// A module could not be compiled.
+    #[error("cannot compile module \"{name}\": {}", .diagnostic.message_lossy())]
+    Compile {
+        name: String,
+        diagnostic: Diagnostic,
+    },
+    /// Precompiled bytes could not be decoded.
+    #[error("cannot decode a precompiled module: {0}")]
+    Decode(#[from] psychoscript::DecodeError),
+    /// The module system itself failed: a bug or an impossible state.
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl ModuleError {
+    /// The error as a run's diagnostic: a parse or compile error keeps its own diagnostic, and the rest become
+    /// execution failures.
+    pub fn into_diagnostic(self) -> Diagnostic {
+        match self {
+            ModuleError::Parse { diagnostic, .. } | ModuleError::Compile { diagnostic, .. } => {
+                diagnostic
+            }
+            ModuleError::Load {
+                referrer,
+                specifier,
+                message,
+            } => {
+                let message = match referrer {
+                    Some(referrer) => format!(
+                        "Cannot load module \"{specifier}\" imported from \"{referrer}\": {message}"
+                    ),
+                    None => format!("Cannot load module \"{specifier}\": {message}"),
+                };
+                execution_failure(message)
+            }
+            ModuleError::Decode(error) => {
+                execution_failure(format!("Cannot decode a precompiled module: {error}"))
+            }
+            ModuleError::Internal(message) => execution_failure(message),
+        }
+    }
+
+    /// The diagnostic behind a parse or compile error, for a caller that wants its location and suggestions.
+    pub fn diagnostic(&self) -> Option<&Diagnostic> {
+        match self {
+            ModuleError::Parse { diagnostic, .. } | ModuleError::Compile { diagnostic, .. } => {
+                Some(diagnostic)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn execution_failure(message: String) -> Diagnostic {
+    Diagnostic {
+        kind: DiagnosticKind::ExecutionFailure,
+        message: message.into(),
+        location: None,
+        suggestions: Vec::new(),
+    }
+}
+
+/// A module compiled ahead of time, with the source it came from.
+#[derive(Debug, Clone)]
+pub struct PrecompiledModule {
+    /// The module's canonical name.
+    pub id: String,
+    /// The compiled module as `.psbc` bytes, for a cache.
+    pub bytes: Vec<u8>,
+    pub module: CompiledModule,
+    /// Whether the module has top-level await.
+    pub has_tla: bool,
+    /// The specifiers of its static imports, for a loader that must find them ahead of time.
+    pub static_imports: Vec<String>,
+    pub typescript: bool,
+}
+
+/// An entry program whose imports are discovered, compiled and cached, ready to run any number of times.
+#[derive(Debug, Clone)]
+pub struct PreparedEntry {
+    /// The entry's canonical name.
+    pub name: String,
+    /// The lowered entry: plain JavaScript that calls the module runtime for its imports.
+    pub code: String,
+    pub typescript: bool,
+    /// Whether the entry has top-level await, directly or through an import.
+    pub has_tla: bool,
+    /// The specifiers of the entry's static imports.
+    pub static_imports: Vec<String>,
+    /// How many modules and values its graph loaded.
+    pub loaded_count: usize,
+}
+
+impl PreparedEntry {
+    /// The lowered entry program.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn is_typescript(&self) -> bool {
+        self.typescript
+    }
+
+    pub fn has_tla(&self) -> bool {
+        self.has_tla
+    }
+
+    /// Compiles the lowered entry once, for `Runtime::execute_with` or a repeated run.
+    pub fn compile(&self, runtime: &Runtime) -> Result<Compiled, Diagnostic> {
+        runtime.compile_with(
+            &self.code,
+            &CompileOptions::new().typescript(self.typescript),
+        )
+    }
+
+    /// The options a run of this entry needs.
+    pub fn program_options(&self) -> ProgramOptions {
+        ProgramOptions::new().typescript(self.typescript)
+    }
+}
+
+/// The module system of a runtime: a loader, the compiled modules found so far, and the host global the module
+/// runtime resolves ids through.
+///
+/// Cloning it shares the cache, so an embedder prepares a program on one clone and runs it on the runtime that has
+/// another.
+#[derive(Clone)]
+pub struct Modules {
+    inner: Arc<ModulesInner>,
+}
+
+struct ModulesInner {
+    loader: Arc<dyn ModuleLoader>,
+    cache: RwLock<Cache>,
+}
+
+#[derive(Default)]
+struct Cache {
+    compiled: HashMap<String, CachedCompiled>,
+    values: HashMap<String, HostValue>,
+    edges: HashMap<(String, String), ResolvedEdge>,
+}
+
+impl ModulesInner {
+    /// Takes a resolved graph in, replacing what was cached for the same ids and edges.
+    ///
+    /// The lock is taken only here, and never held across a loader call or an evaluation.
+    fn merge(
+        &self,
+        resolved: ResolvedGraph,
+        root_edge: Option<((String, String), ResolvedEdge)>,
+        refresh_edges: bool,
+    ) {
+        let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
+        if refresh_edges {
+            cache.edges.clear();
+        }
+        for (id, compiled) in resolved.compiled {
+            cache.compiled.insert(id, compiled);
+        }
+        for (id, value) in resolved.values {
+            cache.values.insert(id, value);
+        }
+        for (edge, resolved) in resolved.edges {
+            cache.edges.insert(edge, resolved);
+        }
+        if let Some((key, edge)) = root_edge {
+            cache.edges.insert(key, edge);
+        }
+    }
+}
+
+impl Modules {
+    /// A module system over a loader.
+    pub fn new(loader: impl ModuleLoader + 'static) -> Self {
+        Self::from_arc(Arc::new(loader))
+    }
+
+    /// A module system over a loader the embedder already shares.
+    pub fn from_arc(loader: Arc<dyn ModuleLoader>) -> Self {
+        Self {
+            inner: Arc::new(ModulesInner {
+                loader,
+                cache: RwLock::new(Cache::default()),
+            }),
+        }
+    }
+
+    /// Lowers and compiles one module on its own, without resolving its imports. Its `has_tla` is what the
+    /// source has itself.
+    pub fn precompile(
+        code: &str,
+        name: &str,
+        typescript: bool,
+    ) -> Result<PrecompiledModule, ModuleError> {
+        Self::precompile_with_tla(code, name, typescript, false)
+    }
+
+    /// As [`Modules::precompile`], with the module's top-level await forced on: a loader may know it from
+    /// elsewhere, as for a module whose import of an async module was already lowered.
+    pub fn precompile_with_tla(
+        code: &str,
+        name: &str,
+        typescript: bool,
+        force_tla: bool,
+    ) -> Result<PrecompiledModule, ModuleError> {
+        let analysis = lower::analyze_module(code, name, typescript)?;
+        let has_tla = analysis.local_has_tla || force_tla;
+        let lowered = lower::lower_module(
+            code,
+            name,
+            typescript,
+            lower::LowerKind::Module { has_tla },
+            |_| has_tla,
+        )?;
+        let module = Runtime::make()
+            .compile_module_with(
+                &lowered.code,
+                name,
+                &CompileOptions::new().typescript(typescript),
+            )
+            .map_err(|diagnostic| ModuleError::Compile {
+                name: name.to_owned(),
+                diagnostic,
+            })?;
+        Ok(PrecompiledModule {
+            id: name.to_owned(),
+            bytes: module.to_bytes(),
+            module,
+            has_tla,
+            static_imports: lowered.static_imports,
+            typescript,
+        })
+    }
+
+    /// Discovers, compiles and caches everything an entry imports, and lowers the entry itself.
+    pub fn prepare_entry(
+        &self,
+        code: &str,
+        name: &str,
+        typescript: bool,
+    ) -> Result<PreparedEntry, ModuleError> {
+        let mut resolved =
+            graph::prepare_entry_graph(self.inner.loader.as_ref(), code, name, typescript)?;
+        let entry = resolved.entry_lowered.take().ok_or_else(|| {
+            ModuleError::Internal(format!(
+                "the module graph of \"{name}\" has no lowered entry"
+            ))
+        })?;
+        let has_tla = resolved.root_has_tla;
+        let loaded_count = resolved.loaded_count;
+        self.inner.merge(resolved, None, true);
+        Ok(PreparedEntry {
+            name: name.to_owned(),
+            code: entry.code,
+            typescript,
+            has_tla,
+            static_imports: entry.static_imports,
+            loaded_count,
+        })
+    }
+
+    /// Prepares a synchronous module for `Session::eval_compiled`: its imports are cached, and what it returns is
+    /// its exports.
+    ///
+    /// A module with top-level await cannot be executed by a synchronous evaluation, so it is refused here.
+    pub fn prepare_module(
+        &self,
+        code: &str,
+        name: &str,
+        typescript: bool,
+    ) -> Result<CompiledModule, ModuleError> {
+        let entry = self.prepare_entry(code, name, typescript)?;
+        if entry.has_tla {
+            return Err(ModuleError::Internal(format!(
+                "module \"{name}\" uses top-level await and cannot be prepared for a synchronous evaluation"
+            )));
+        }
+        Runtime::make()
+            .compile_module_with(
+                &entry.code,
+                name,
+                &CompileOptions::new().typescript(typescript),
+            )
+            .map_err(|diagnostic| ModuleError::Compile {
+                name: name.to_owned(),
+                diagnostic,
+            })
+    }
+
+    /// Prepares and compiles an entry program.
+    pub fn compile_entry(
+        &self,
+        runtime: &Runtime,
+        code: &str,
+        name: &str,
+        typescript: bool,
+    ) -> Result<Compiled, Diagnostic> {
+        self.prepare_entry(code, name, typescript)
+            .map_err(ModuleError::into_diagnostic)?
+            .compile(runtime)
+    }
+
+    /// Prepares, compiles and runs an entry program.
+    pub fn run(&self, runtime: &Runtime, code: &str, name: &str, typescript: bool) -> Outcome {
+        self.run_with(runtime, code, name, typescript, &ProgramOptions::new())
+    }
+
+    /// As [`Modules::run`], with the run's own program options; `typescript` is applied to them.
+    pub fn run_with(
+        &self,
+        runtime: &Runtime,
+        code: &str,
+        name: &str,
+        typescript: bool,
+        options: &ProgramOptions,
+    ) -> Outcome {
+        let entry = match self.prepare_entry(code, name, typescript) {
+            Ok(entry) => entry,
+            Err(error) => return failed(error.into_diagnostic()),
+        };
+        match entry.compile(runtime) {
+            Ok(compiled) => {
+                runtime.execute_with(&compiled, &options.clone().typescript(typescript))
+            }
+            Err(diagnostic) => failed(diagnostic),
+        }
+    }
+
+    /// Forgets every module and edge found so far; the loader is kept.
+    pub fn clear_cache(&self) {
+        let mut cache = self
+            .inner
+            .cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.compiled.clear();
+        cache.values.clear();
+        cache.edges.clear();
+    }
+}
+
+fn failed(diagnostic: Diagnostic) -> Outcome {
+    Outcome {
+        result: Err(diagnostic),
+        warnings: Vec::new(),
+        logs: Vec::new(),
+        truncated: false,
+        metadata: Data::Null,
+    }
+}
+
+impl psychoscript::Extension for Modules {
+    /// `__ps_mod_host`: what the boot module's `__ps_mod` asks for a specifier, a module's factory and a host
+    /// value. Each call takes the cache lock only for a lookup or an insert, and evaluates modules outside it.
+    fn globals(&self, _run: &Run) -> Vec<(String, HostValue)> {
+        let lookup = {
+            let inner = self.inner.clone();
+            HostFunction::direct(move |ctx, args| {
+                let referrer = ctx
+                    .text(args.get(0))
+                    .map(|text| text.into_owned())
+                    .unwrap_or_default();
+                let specifier = ctx
+                    .text(args.get(1))
+                    .map(|text| text.into_owned())
+                    .unwrap_or_default();
+                let edge = match resolve_edge(&inner, &referrer, &specifier) {
+                    Ok(edge) => edge,
+                    Err(message) => return Err(ctx.error(&message)),
+                };
+                let object = ctx.object();
+                match edge {
+                    ResolvedEdge::Fallthrough => {
+                        ctx.set(object, "k", Val::num(0.0))?;
+                    }
+                    ResolvedEdge::Compiled { id, has_tla } => {
+                        ctx.set(object, "k", Val::num(1.0))?;
+                        let id = ctx.string(&id);
+                        ctx.set(object, "id", id)?;
+                        ctx.set(object, "tla", Val::bool(has_tla))?;
+                    }
+                    ResolvedEdge::Value { id } => {
+                        ctx.set(object, "k", Val::num(2.0))?;
+                        let id = ctx.string(&id);
+                        ctx.set(object, "id", id)?;
+                    }
+                }
+                Ok(object)
+            })
+        };
+
+        let eval = {
+            let inner = self.inner.clone();
+            HostFunction::direct(move |ctx, args| {
+                let id = ctx
+                    .text(args.get(0))
+                    .map(|text| text.into_owned())
+                    .unwrap_or_default();
+                // Clone the module and drop the lock before evaluating: a module's evaluation may import another
+                // and come back through this same function.
+                let module = {
+                    let cache = inner.cache.read().unwrap_or_else(PoisonError::into_inner);
+                    cache
+                        .compiled
+                        .get(&id)
+                        .map(|compiled| compiled.module.clone())
+                };
+                let Some(module) = module else {
+                    let message = format!("Unknown module \"{id}\".");
+                    return Err(ctx.error(&message));
+                };
+                ctx.eval_compiled(&module)
+            })
+        };
+
+        let value = {
+            let inner = self.inner.clone();
+            HostFunction::new(move |args, _call| {
+                let id = args
+                    .first()
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let value = {
+                    let cache = inner.cache.read().unwrap_or_else(PoisonError::into_inner);
+                    cache.values.get(&id).cloned()
+                };
+                match value {
+                    Some(value) => Ok(value),
+                    None => Err(HostError::located(
+                        "Error",
+                        format!("Unknown module \"{id}\"."),
+                    )),
+                }
+            })
+        };
+
+        vec![(
+            "__ps_mod_host".to_owned(),
+            HostValue::object([
+                ("lookup", HostValue::from(lookup)),
+                ("eval", HostValue::from(eval)),
+                ("value", HostValue::from(value)),
+            ]),
+        )]
+    }
+
+    /// The module runtime, compiled once for the process.
+    fn boot_modules(&self) -> Vec<CompiledModule> {
+        runtime_boot_module().into_iter().collect()
+    }
+
+    fn scope_id(&self) -> Option<String> {
+        self.inner.loader.scope_id()
+    }
+}
+
+/// Resolves one edge the cache doesn't have, loading it and, for source, its whole graph.
+///
+/// No lock is held while the loader or the graph runs.
+fn resolve_edge(
+    inner: &ModulesInner,
+    referrer: &str,
+    specifier: &str,
+) -> Result<ResolvedEdge, String> {
+    let key = (referrer.to_owned(), specifier.to_owned());
+    {
+        let cache = inner.cache.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(edge) = cache.edges.get(&key) {
+            return Ok(edge.clone());
+        }
+    }
+
+    let referrer = if referrer.is_empty() {
+        None
+    } else {
+        Some(referrer)
+    };
+    let loaded = inner.loader.load(referrer, specifier)?;
+    let edge = match loaded {
+        None => ResolvedEdge::Fallthrough,
+        Some(LoadedModule::Value { id, value }) => {
+            let mut cache = inner.cache.write().unwrap_or_else(PoisonError::into_inner);
+            cache.values.insert(id.clone(), value);
+            ResolvedEdge::Value { id }
+        }
+        Some(LoadedModule::Compiled {
+            id,
+            module,
+            has_tla,
+        }) => {
+            let mut cache = inner.cache.write().unwrap_or_else(PoisonError::into_inner);
+            cache
+                .compiled
+                .insert(id.clone(), CachedCompiled { module, has_tla });
+            ResolvedEdge::Compiled { id, has_tla }
+        }
+        Some(LoadedModule::Source {
+            id,
+            code,
+            typescript,
+        }) => {
+            let resolved =
+                graph::prepare_dynamic_root(inner.loader.as_ref(), id.clone(), code, typescript)
+                    .map_err(|error| error.to_string())?;
+            let root_has_tla = resolved.root_has_tla;
+            let root_id = resolved.root_id.clone().unwrap_or(id);
+            inner.merge(resolved, None, false);
+            ResolvedEdge::Compiled {
+                id: root_id,
+                has_tla: root_has_tla,
+            }
+        }
+    };
+    {
+        let mut cache = inner.cache.write().unwrap_or_else(PoisonError::into_inner);
+        cache.edges.insert(key, edge.clone());
+    }
+    Ok(edge)
+}
+
+/// The JavaScript half, compiled once per process. A failure would be a bug in this crate, and leaves the module
+/// runtime uninstalled rather than panicking.
+const RUNTIME_SOURCE: &str = include_str!("runtime.js");
+
+static RUNTIME_MODULE: OnceLock<Option<CompiledModule>> = OnceLock::new();
+
+fn runtime_boot_module() -> Option<CompiledModule> {
+    RUNTIME_MODULE
+        .get_or_init(|| {
+            Runtime::make()
+                .compile_module(RUNTIME_SOURCE, "std:modules")
+                .ok()
+        })
+        .clone()
+}

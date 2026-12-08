@@ -1643,6 +1643,12 @@ name = "psychoscript-std"
 version = "0.2.0"
 dependencies = [
  "flate2",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
  "psychoscript",
  "ring",
  "rustls",

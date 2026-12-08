@@ -43,6 +43,8 @@ mod crypto;
 #[cfg(feature = "fetch")]
 mod fetch;
 mod fs;
+#[cfg(feature = "modules")]
+pub mod modules;
 mod process;
 mod scope;
 mod secrets;

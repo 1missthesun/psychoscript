@@ -182,7 +182,7 @@ fn under_any(roots: &[PathBuf], path: &Path) -> bool {
 
 /// Removes the "." and ".." of a path without touching the file system, so a path can be compared before its
 /// ancestors are resolved.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -227,7 +227,7 @@ fn existing_ancestor(path: &Path) -> (PathBuf, Vec<OsString>) {
 
 /// The canonical path of "path", or of the deepest existing ancestor with the segments that do not exist yet
 /// re-attached: a root that has not been made yet still scopes what would land under it.
-fn canonicalize_loose(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_loose(path: &Path) -> Option<PathBuf> {
     let (existing, rest) = existing_ancestor(path);
     let mut resolved = if existing.as_os_str().is_empty() {
         std::env::current_dir().ok()?
@@ -536,7 +536,7 @@ pub(crate) fn scope_digest(
 }
 
 /// Two FNV-1a lanes with their own offsets and primes.
-struct Digest {
+pub(crate) struct Digest {
     first: u64,
     second: u64,
 }
@@ -547,27 +547,32 @@ const SECOND_OFFSET: u64 = 0x8422_2325_cbf2_9ce4;
 const SECOND_PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
 
 impl Digest {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             first: FIRST_OFFSET,
             second: SECOND_OFFSET,
         }
     }
 
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.first = (self.first ^ u64::from(byte)).wrapping_mul(FIRST_PRIME);
             self.second = (self.second ^ u64::from(byte)).wrapping_mul(SECOND_PRIME);
         }
     }
 
-    fn count(&mut self, count: usize) {
+    pub(crate) fn count(&mut self, count: usize) {
         self.bytes(&(count as u64).to_le_bytes());
     }
 
-    fn text(&mut self, text: &str) {
+    pub(crate) fn text(&mut self, text: &str) {
         self.count(text.len());
         self.bytes(text.as_bytes());
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn finish_with(&self, prefix: &str) -> String {
+        format!("{prefix}:{:016x}{:016x}", self.first, self.second)
     }
 
     fn finish(&self) -> String {

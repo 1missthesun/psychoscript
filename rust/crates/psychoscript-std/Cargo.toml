@@ -13,13 +13,22 @@ categories = ["web-programming", "api-bindings"]
 exclude = ["tests/"]
 
 [features]
-default = ["fetch", "crypto", "compression"]
+default = ["fetch", "crypto", "compression", "modules"]
 # fetch, Request, Response, Blob, File, FormData, AbortController and streams over HTTP and HTTPS.
 fetch = ["dep:ureq", "dep:rustls", "dep:url"]
 # crypto.getRandomValues, crypto.randomUUID and crypto.subtle (digest, HMAC, RSA and ECDSA signing).
 crypto = ["dep:ring"]
 # CompressionStream, DecompressionStream and zip archives.
 compression = ["dep:flate2"]
+# ES module system: embedder-extensible loader, parallel graph compilation, live bindings, TLA, dynamic import.
+modules = [
+    "dep:oxc_allocator",
+    "dep:oxc_ast",
+    "dep:oxc_ast_visit",
+    "dep:oxc_parser",
+    "dep:oxc_semantic",
+    "dep:oxc_span",
+]
 
 [dependencies]
 psychoscript = { version = "0.4", path = "../psychoscript", default-features = false }
@@ -31,3 +40,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 url = { version = "2.5", optional = true }
 ring = { version = "0.17", optional = true }
 flate2 = { version = "1.1", optional = true }
+oxc_allocator = { version = "0.159", optional = true }
+oxc_ast = { version = "0.159", optional = true }
+oxc_ast_visit = { version = "0.159", optional = true }
+oxc_parser = { version = "0.159", default-features = false, optional = true }
+oxc_semantic = { version = "0.159", optional = true }
+oxc_span = { version = "0.159", optional = true }
