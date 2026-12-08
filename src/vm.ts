@@ -418,19 +418,24 @@ export class Vm {
 
   /** Cancels and clears only state belonging to session cell `tag`, leaving sibling active cells untouched. */
   cancelCell(tag: number): void {
-    if (this.frames.length > 0 && this.activeTag === tag) {
+    const previousTag = this.activeTag
+    if (this.frames.length > 0 && previousTag === tag) {
       this.frames.length = 0
       this.depth = 0
       this.redo = undefined
       this.fault = undefined
       this.sliced = false
-      this.setActiveTag(undefined)
-    } else if (this.activeTag === tag) {
-      this.setActiveTag(undefined)
     }
-    this.hosts.cancelTag(tag, () =>
-      createErrorValue(this.ctx.builtins.Error, "Host call was cancelled when the previous cell ended."),
-    )
+    // Attribute cancelled host-call rejections to `tag` so `scheduler.cancelTag(tag)` reaps them instead of leaving
+    // them untagged in `unhandled` or misattributing them to a sibling cell.
+    this.setActiveTag(tag)
+    try {
+      this.hosts.cancelTag(tag, () =>
+        createErrorValue(this.ctx.builtins.Error, "Host call was cancelled when the previous cell ended."),
+      )
+    } finally {
+      this.setActiveTag(previousTag === tag ? undefined : previousTag)
+    }
     this.scheduler.cancelTag(tag)
     this.cellOutcomes.delete(tag)
   }

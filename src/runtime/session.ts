@@ -490,7 +490,7 @@ export class CellSession<R = never> {
   }
 
   private ensureDriver(): Driver {
-    if (this.driver !== undefined) return this.driver
+    if (this.driver !== undefined && !this.driver.finished) return this.driver
     const epoch = this.faultEpoch
     const onFault =
       this.store === undefined
@@ -550,7 +550,9 @@ export class CellSession<R = never> {
         }
       })
       .finally(() => {
-        if (this.driver === driver) this.driver = undefined
+        if (this.driver !== driver) return
+        this.driver = undefined
+        if (this.hasLiveCells() && !this.suspended) this.ensureDriver()
       })
     return driver
   }

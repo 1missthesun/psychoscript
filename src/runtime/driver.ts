@@ -97,6 +97,7 @@ export class Driver {
   private cancelled = false
   // Blocking host work interrupted on its own, which interrupts the execution.
   private interrupted = false
+  private done = false
   /** Called at every slice and host stop, before queued calls start: the round-trip test mode swaps the VM. */
   checkpoint: (() => void) | undefined
 
@@ -125,85 +126,94 @@ export class Driver {
    * rejects with `Interrupted`.
    */
   async run(): Promise<Completion | typeof SUSPENDED | typeof CANCELLED> {
-    while (true) {
-      if (this.interrupted) throw new Interrupted()
-      if (this.suspending) return SUSPENDED
-      if (this.cancelled) return CANCELLED
-      const stop = this.vm.run(this.drainJobs)
-      if (stop.kind === "fault") {
-        this.checkpoint?.()
-        if (this.interrupted || this.suspending || this.cancelled) continue
-        if (this.onFault === undefined) {
-          return abrupt(new PendingThrow("Error", "Unloaded session binding cannot be read without a store."))
-        }
-        try {
-          const loading = this.onFault(stop.unloaded)
-          if (loading instanceof Promise) {
-            await new Promise<void>((resolve, reject) => {
-              this.wake = () => {
-                if (this.interrupted || this.suspending || this.cancelled) resolve()
-              }
-              loading.then(resolve, reject)
-            }).finally(() => {
-              this.wake = undefined
-            })
-            if (this.interrupted || this.suspending || this.cancelled) continue
-          }
-        } catch (error) {
-          if (
-            (error instanceof SnapshotError || error instanceof Interrupted) &&
-            this.hooks?.onCellFaultError?.(this.vm.activeTag, error)
-          ) {
-            continue
-          }
-          if (error instanceof Interrupted || error instanceof SnapshotError) throw error
+    try {
+      while (true) {
+        if (this.interrupted) throw new Interrupted()
+        if (this.suspending) return SUSPENDED
+        if (this.cancelled) return CANCELLED
+        const stop = this.vm.run(this.drainJobs)
+        if (stop.kind === "fault") {
+          this.checkpoint?.()
           if (this.interrupted || this.suspending || this.cancelled) continue
-          this.vm.unwind(new PendingThrow("Error", error instanceof Error ? error.message : String(error)))
-        }
-        continue
-      }
-      if (stop.kind === "slice") {
-        this.checkpoint?.()
-        await yieldToHost()
-        continue
-      }
-      if (stop.kind === "host") {
-        if (stop.calls.length === 0) {
-          parking.onPark?.()
-          await this.settled()
+          if (this.onFault === undefined) {
+            return abrupt(new PendingThrow("Error", "Unloaded session binding cannot be read without a store."))
+          }
+          try {
+            const loading = this.onFault(stop.unloaded)
+            if (loading instanceof Promise) {
+              await new Promise<void>((resolve, reject) => {
+                this.wake = () => {
+                  if (this.interrupted || this.suspending || this.cancelled) resolve()
+                }
+                loading.then(resolve, reject)
+              }).finally(() => {
+                this.wake = undefined
+              })
+              if (this.interrupted || this.suspending || this.cancelled) continue
+            }
+          } catch (error) {
+            if (
+              (error instanceof SnapshotError || error instanceof Interrupted) &&
+              this.hooks?.onCellFaultError?.(this.vm.activeTag, error)
+            ) {
+              continue
+            }
+            if (error instanceof Interrupted || error instanceof SnapshotError) throw error
+            if (this.interrupted || this.suspending || this.cancelled) continue
+            this.vm.unwind(new PendingThrow("Error", error instanceof Error ? error.message : String(error)))
+          }
           continue
         }
-        this.checkpoint?.()
-        // Suspended now: the calls stay queued, and start on resume.
-        if (this.suspending) continue
-        for (const handed of stop.calls) this.launch(this.vm.call(handed.id) ?? handed)
-        continue
-      }
-      if (stop.kind === "stuck") {
-        if (this.hooks?.onStuck !== undefined) {
-          const action = this.hooks.onStuck(stop.node)
-          if (action === "wait") {
+        if (stop.kind === "slice") {
+          this.checkpoint?.()
+          await yieldToHost()
+          continue
+        }
+        if (stop.kind === "host") {
+          if (stop.calls.length === 0) {
+            parking.onPark?.()
             await this.settled()
             continue
           }
+          this.checkpoint?.()
+          // Suspended now: the calls stay queued, and start on resume.
+          if (this.suspending) continue
+          for (const handed of stop.calls) this.launch(this.vm.call(handed.id) ?? handed)
+          continue
+        }
+        if (stop.kind === "stuck") {
+          if (this.hooks?.onStuck !== undefined) {
+            const action = this.hooks.onStuck(stop.node)
+            if (action === "wait") {
+              await this.settled()
+              continue
+            }
+            return CANCELLED
+          }
+          return abrupt(
+            new PendingThrow(
+              "Error",
+              "The program is waiting on a promise that can never settle: nothing else is running, so nothing can resolve it. There are no timers or sleep, so don't wait or poll inside a program.",
+              stop.node,
+            ),
+          )
+        }
+        if (stop.tag !== undefined && this.hooks?.onCellDone !== undefined) {
+          if (this.hooks.onCellDone(stop.tag, stop.completion)) continue
           return CANCELLED
         }
-        return abrupt(
-          new PendingThrow(
-            "Error",
-            "The program is waiting on a promise that can never settle: nothing else is running, so nothing can resolve it. There are no timers or sleep, so don't wait or poll inside a program.",
-            stop.node,
-          ),
-        )
+        const outcome = stop.completion
+        if (!outcome.ok && outcome.error instanceof Interruption) throw new Interrupted()
+        return outcome
       }
-      if (stop.tag !== undefined && this.hooks?.onCellDone !== undefined) {
-        if (this.hooks.onCellDone(stop.tag, stop.completion)) continue
-        return CANCELLED
-      }
-      const outcome = stop.completion
-      if (!outcome.ok && outcome.error instanceof Interruption) throw new Interrupted()
-      return outcome
+    } finally {
+      this.done = true
     }
+  }
+
+  /** Whether `run` has exited (flipped synchronously before its returned promise settles). */
+  get finished(): boolean {
+    return this.done
   }
 
   /**
