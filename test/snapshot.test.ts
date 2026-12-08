@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { Runtime } from "../src/effect/index.js"
+import { Runtime as PromiseRuntime } from "../src/index.js"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
 import { Obj } from "../src/runtime/objects.js"
-import { type Snapshot, SnapshotError } from "../src/snapshot/snapshot.js"
+import { decode, encode, walkGraph } from "../src/snapshot/codec.js"
+import { type Snapshot, SnapshotError, toBytes } from "../src/snapshot/snapshot.js"
 import { hashOf } from "../src/code.js"
 import { compileSource } from "../src/compiler/compile.js"
 import { moduleUrl, parseVmSource, runProgram } from "./run.js"
@@ -190,6 +192,7 @@ type Saved = {
   readonly format: number
   readonly header: Snapshot["header"]
   readonly records: Array<{ readonly t: string; readonly f: Array<unknown>; readonly o?: Array<unknown> }>
+  readonly strings?: ReadonlyArray<string>
 }
 
 /** A VM sliced once inside a loop, and its state. */
@@ -298,8 +301,9 @@ await outer()`
     const notFrame = savedAfter(chain, 9)
     const promise = ref(notFrame, ref(notFrame, inner(notFrame).f[8]).f[2])
     const reaction = ref(notFrame, (ref(notFrame, promise.f[2]) as unknown as { v: Array<unknown> }).v[0])
+    const kindKey = (key: unknown) => (typeof key === "number" ? notFrame.strings?.[key] : key)
     const object = notFrame.records.findIndex(
-      (record) => record.t === "Object" && (record as unknown as { e: Array<unknown> }).e[0] === "kind",
+      (record) => record.t === "Object" && kindKey((record as unknown as { e: Array<unknown> }).e[0]) === "kind",
     )
     ;(ref(notFrame, (reaction as unknown as { e: Array<unknown> }).e[3]) as unknown as { v: Array<unknown> }).v = [
       ["r", object],
@@ -329,7 +333,7 @@ await outer()`
 describe("snapshots", () => {
   test("hold code by source and function index, with the source's bytecode hash, and never bytecode", () => {
     const snapshot = sliced()
-    expect(snapshot.format).toBe(4)
+    expect(snapshot.format).toBe(5)
     const source = snapshot.header.sources[0]!
     expect(source.id).toBe("main")
     expect(source.bytecode).toBe(hashOf(compileSource(parse(source.code))))
@@ -458,5 +462,211 @@ describe("determinism", () => {
     const child = Bun.spawn(["bun", "-e", script], { stdout: "pipe", stderr: "inherit" })
     expect(JSON.parse(await new Response(child.stdout).text())).toEqual(local)
     expect(await child.exited).toBe(0)
+  })
+})
+
+describe("string interning and array probe", () => {
+  const codecEncodeEnv = {
+    nameOf: () => undefined,
+    unchanged: () => false,
+    anchorOf: () => undefined,
+    nodeId: () => undefined,
+    lost: [] as Array<string>,
+    strict: true,
+  }
+  const codecDecodeEnv = {
+    named: () => undefined,
+    anchor: () => undefined,
+    node: () => undefined,
+    interruption: () => {
+      throw new Error("unexpected")
+    },
+  }
+
+  test("round-trips special strings, prototype keys, lone surrogates, and circular objects", async () => {
+    const rt = PromiseRuntime.make()
+    const s = rt.experimental.session()
+    const bigKey = "repeated_long_property_key_" + "k".repeat(200)
+    const tricky = [
+      "",
+      '["$",0]',
+      '["$",0]_long_tag_like_string',
+      "\uD800lone_high_surrogate",
+      "\uDFFFlone_low_surrogate",
+      "null\0byte\0inside_string",
+      "\uFEFFbom_prefixed_string",
+      "🎉👨‍👩‍👧‍👦_emoji_sequence_string",
+    ]
+    const setup = await s.eval(`
+      const tricky = ${JSON.stringify(tricky)};
+      const duplicated = [...tricky, ...tricky];
+      const uniqueOnly = "never_repeated_unique_string_value_xyz_987654";
+      const makeRow = (n) => {
+        const o = Object.create(null);
+        o["__proto__"] = tricky[0];
+        o["constructor"] = tricky[1];
+        o["prototype"] = tricky[2];
+        o["toString"] = tricky[3];
+        o["hasOwnProperty"] = tricky[4];
+        o["valueOf"] = tricky[5];
+        o[${JSON.stringify(bigKey)}] = tricky[n % tricky.length];
+        return o;
+      };
+      const shared = makeRow(0);
+      const rows = [shared, makeRow(1), makeRow(6), makeRow(7), shared];
+      const m = new Map([[tricky[1], tricky[7]], [tricky[6], tricky[1]]]);
+      const set = new Set([tricky[7], tricky[6]]);
+      return true;
+    `)
+    expect(setup).toMatchObject({ ok: true })
+    const snap = s.save()
+    expect(snap.strings).toContain(bigKey)
+    expect(snap.strings).toContain("__proto__")
+    expect(snap.strings).toContain("constructor")
+    expect(snap.strings).toContain('["$",0]_long_tag_like_string')
+    expect(snap.strings).not.toContain("never_repeated_unique_string_value_xyz_987654")
+    expect(snap.strings).not.toContain("")
+
+    const bytes = toBytes(snap)
+    const restored = rt.experimental.restore(bytes)
+    const check = await restored.eval(`return {
+      sameDup: duplicated.length === 16 && duplicated[3] === "\uD800lone_high_surrogate" && duplicated[11] === duplicated[3],
+      highCode: duplicated[3].charCodeAt(0),
+      lowCode: duplicated[4].charCodeAt(0),
+      protoKey: rows[0]["__proto__"] === "" && rows[1]["constructor"] === '["$",0]' && rows[1]["prototype"] === '["$",0]_long_tag_like_string' && rows[1]["toString"] === duplicated[3],
+      bigKey: rows[2][${JSON.stringify(bigKey)}] === duplicated[6] && rows[3][${JSON.stringify(bigKey)}] === duplicated[7],
+      shared: rows[0] === rows[4],
+      mapOk: m.get('["$",0]') === duplicated[7] && m.get(duplicated[6]) === '["$",0]',
+      setOk: set.has(duplicated[7]) && set.has(duplicated[6]),
+      uniqueOk: uniqueOnly === "never_repeated_unique_string_value_xyz_987654",
+    }`)
+    expect(check).toMatchObject({
+      ok: true,
+      value: {
+        sameDup: true,
+        highCode: 0xd800,
+        lowCode: 0xdfff,
+        protoKey: true,
+        bigKey: true,
+        shared: true,
+        mapOk: true,
+        setOk: true,
+        uniqueOk: true,
+      },
+    })
+
+    // Direct codec circular object round-trip with repeated keys & values.
+    const cyclicA: Record<string, unknown> = { repeated_field_name: "repeated_circular_payload_value" }
+    const cyclicB: Record<string, unknown> = { repeated_field_name: "repeated_circular_payload_value", peer: cyclicA }
+    cyclicA.peer = cyclicB
+    const encodedCyclic = encode([cyclicA], codecEncodeEnv)
+    expect(encodedCyclic.strings).toContain("repeated_field_name")
+    expect(encodedCyclic.strings).toContain("repeated_circular_payload_value")
+    const [decodedCyclic] = decode(JSON.parse(JSON.stringify(encodedCyclic)), codecDecodeEnv) as [Record<string, unknown>]
+    expect(decodedCyclic.repeated_field_name).toBe("repeated_circular_payload_value")
+    expect((decodedCyclic.peer as Record<string, unknown>).peer).toBe(decodedCyclic)
+  })
+
+  test("omits string table when no strings repeat and rejects forged string references", () => {
+    const unique = encode([{ a: "one_unique_value_1", b: "two_unique_value_2" }], codecEncodeEnv)
+    expect(unique.strings).toBeUndefined()
+    expect(decode(JSON.parse(JSON.stringify(unique)), codecDecodeEnv)).toEqual([
+      { a: "one_unique_value_1", b: "two_unique_value_2" },
+    ])
+
+    const bad = (saved: { roots: ReadonlyArray<unknown>; records: ReadonlyArray<unknown>; strings?: ReadonlyArray<unknown> }) => {
+      try {
+        decode(saved, codecDecodeEnv)
+      } catch (error) {
+        expect(error).toBeInstanceOf(SnapshotError)
+        return (error as Error).message
+      }
+      throw new Error("decoded forged snapshot")
+    }
+    expect(bad({ roots: [["$", 0]], records: [] })).toContain("string 0 does not exist")
+    expect(bad({ roots: [["$", -1]], records: [], strings: ["ok"] })).toContain("not a count")
+    expect(bad({ roots: [["$", 1.5]], records: [], strings: ["ok"] })).toContain("not a count")
+    expect(bad({ roots: [], records: [], strings: [123] })).toContain("not text")
+    expect(bad({ roots: [["r", 0]], records: [{ t: "Object", e: [5, 1] }], strings: ["a"] })).toContain("string 5 does not exist")
+    expect(
+      bad({ roots: [["r", 0]], records: [{ t: "Error", c: "Error", m: "x", e: [0, 1] }], strings: ["__proto__"] }),
+    ).toContain("an error field is named __proto__")
+  })
+
+  test("round-trips dense, sparse, alternating, boundary, undefined-vs-hole, and raw-bearing large arrays", async () => {
+    const rt = PromiseRuntime.make()
+    const s = rt.experimental.session()
+    const res = await s.eval(`
+      const dense = new Array(2000);
+      for (let i = 0; i < 2000; i++) dense[i] = i % 5 === 0 ? undefined : i;
+      delete dense[7];
+      dense.extra = "kept_on_array_props";
+
+      const hugeSparse = [];
+      hugeSparse[10_000_000] = 99;
+
+      const leadingSparse = [];
+      for (let i = 0; i < 100; i++) leadingSparse[i] = i;
+      leadingSparse[10_000_000] = 77;
+
+      const alternating = new Array(2000);
+      for (let i = 0; i < 2000; i += 2) alternating[i] = i;
+
+      const third = new Array(2000);
+      for (let i = 0; i < 2000; i += 3) third[i] = i;
+
+      const oddSparse = new Array(1025);
+      for (let i = 0; i < 512; i++) oddSparse[i] = i;
+
+      const oddDense = new Array(1025);
+      for (let i = 0; i < 513; i++) oddDense[i] = i;
+    `)
+    expect(res).toMatchObject({ ok: true })
+    const snap = s.save()
+    const restored = rt.experimental.restore(toBytes(snap))
+    const check = await restored.eval(`return {
+      denseLen: dense.length,
+      denseUndefIn: 0 in dense && dense[0] === undefined,
+      denseHoleOut: !(7 in dense),
+      denseVal: dense[1999],
+      denseExtra: dense.extra,
+      hugeSparse: hugeSparse.length === 10_000_001 && hugeSparse[10_000_000] === 99 && !(0 in hugeSparse),
+      leadingSparse: leadingSparse.length === 10_000_001 && leadingSparse[99] === 99 && !(100 in leadingSparse) && leadingSparse[10_000_000] === 77,
+      alt: alternating.length === 2000 && (0 in alternating) && !(1 in alternating) && alternating[1998] === 1998,
+      third: third.length === 2000 && (0 in third) && !(1 in third) && third[1998] === 1998,
+      oddSparse: oddSparse.length === 1025 && (511 in oddSparse) && !(512 in oddSparse),
+      oddDense: oddDense.length === 1025 && (512 in oddDense) && !(513 in oddDense),
+    }`)
+    expect(check).toMatchObject({
+      ok: true,
+      value: {
+        denseLen: 2000,
+        denseUndefIn: true,
+        denseHoleOut: true,
+        denseVal: 1999,
+        denseExtra: "kept_on_array_props",
+        hugeSparse: true,
+        leadingSparse: true,
+        alt: true,
+        third: true,
+        oddSparse: true,
+        oddDense: true,
+      },
+    })
+
+    // Exact sparse vs dense representation and non-enumerable `raw` traversal for length > 1024.
+    const rawTarget = { marker: true }
+    const largeWithRaw = new Array(1025).fill("a")
+    Object.defineProperty(largeWithRaw, "raw", { value: [rawTarget] })
+    const visited = new Set<object | symbol>()
+    walkGraph([largeWithRaw], { visit: (v) => visited.add(v) })
+    expect(visited.has(rawTarget)).toBe(true)
+
+    const oddSparseHost = new Array(1025)
+    for (let i = 0; i < 512; i++) oddSparseHost[i] = i
+    const oddDenseHost = new Array(1025)
+    for (let i = 0; i < 513; i++) oddDenseHost[i] = i
+    expect(encode([oddSparseHost], codecEncodeEnv).records[0]!.s).toBeDefined()
+    expect(encode([oddDenseHost], codecEncodeEnv).records[0]!.v).toBeDefined()
   })
 })

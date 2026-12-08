@@ -157,13 +157,23 @@ export const savedFrames = (snapshot: Snapshot): Array<string> => {
   const records = snapshot.records as ReadonlyArray<
     { t?: string; f?: ReadonlyArray<unknown>; o?: ReadonlyArray<unknown> } | undefined
   >
+  const strings = snapshot.strings
+  const resolveStr = (v: unknown): unknown =>
+    typeof v === "number" ? strings?.[v] : Array.isArray(v) && v[0] === "$" ? strings?.[v[1] as number] : v
   return records.flatMap((record) => {
     if (record?.t !== "Frame") return []
     const fn = record.f![fields.indexOf("fn")]
     const redo = record.f![fields.indexOf("mode")] === Mode.REDO ? " (redo)" : ""
     if (Array.isArray(fn) && fn[0] === "r") {
       const props = records[fn[1] as number]!.o!
-      return [`${String(props[props.indexOf("name") + 1])}${redo}`]
+      let name: unknown
+      for (let i = 0; i < props.length; i += 3) {
+        if (resolveStr(props[i]) === "name") {
+          name = resolveStr(props[i + 1])
+          break
+        }
+      }
+      return [`${String(name)}${redo}`]
     }
     const [, source, index] = (record.f![fields.indexOf("code")] as [string, [string, string, number]])[1]
     const codes = source === "@vm-internal" ? getInternalPrelude().codes : compiledPrelude().codes
@@ -295,6 +305,7 @@ export const captureVm = (
     },
     roots: encoded.roots,
     records: encoded.records,
+    ...(encoded.strings === undefined ? {} : { strings: encoded.strings }),
   }
   return { snapshot, lost, blocking }
 }
@@ -935,6 +946,7 @@ export const captureIsland = (
       sources: headerSources,
       roots: encoded.roots,
       records: encoded.records,
+      ...(encoded.strings === undefined ? {} : { strings: encoded.strings }),
     }),
   )
 }
@@ -978,8 +990,12 @@ export const restoreIsland = (
   const rawSources = raw.sources
   const rawRoots = raw.roots
   const rawRecords = raw.records
+  const rawStrings = raw.strings
   if (!Array.isArray(rawSources) || !Array.isArray(rawRoots) || !Array.isArray(rawRecords)) {
     return invalid("island blob is missing sources, roots, or records.")
+  }
+  if (rawStrings !== undefined && (!Array.isArray(rawStrings) || rawStrings.some((s) => typeof s !== "string"))) {
+    return invalid("island string table is malformed.")
   }
   if (rawRoots.length !== options.expected.length) return invalid("island root count mismatch.")
   for (const rec of rawRecords) {
@@ -1043,7 +1059,7 @@ export const restoreIsland = (
   const sources = sourcesOf(vm)
   for (const [id, source] of stagedSources) sources.set(id, source)
   const values = decode(
-    { roots: rawRoots, records: rawRecords },
+    { roots: rawRoots, records: rawRecords, ...(rawStrings === undefined ? {} : { strings: rawStrings }) },
     {
       named: (name) => ctx.intrinsics.valueOf(name),
       anchor: () => undefined,

@@ -189,7 +189,10 @@ export const compileCell = (source: Source, outerBindings: OuterBindings) => {
   for (const decl of analysis.functions[0]!.bodyScope.decls.values()) {
     if (decl.persistent) declarations.set(decl.name, decl.kind as CellBindingKind)
   }
-  return { declarations, codes: compileAnalyzed(source, analysis, false) }
+  const outer = analysis.functions[0]!.upvalues
+    .filter((u) => u.decl.fnIndex === -1)
+    .map((u) => [u.decl.name, u.decl.kind as CellBindingKind] as const)
+  return { declarations, outer, codes: compileAnalyzed(source, analysis, false) }
 }
 
 const compileAnalyzed = (source: Source, analysis: ScopeAnalysis, forceExtra: boolean): ReadonlyArray<Code> => {

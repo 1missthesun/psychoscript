@@ -384,7 +384,6 @@ export class CellSession<R = never> {
         cellBindingNames !== undefined && cellBindings.some(([name]) => this.bindingsMap.has(name))
           ? new Map([...this.bindingsMap].filter(([name]) => !cellBindingNames.has(name)))
           : this.bindingsMap
-      const outer = [...compileOuter.entries()].map(([name, binding]) => [name, binding.kind] as const)
       const compiled = compileCell(parsed.source, compileOuter)
       for (const name of compiled.declarations.keys()) {
         if (this.hostNames.has(name)) {
@@ -444,7 +443,7 @@ export class CellSession<R = never> {
       const tag = this.nextTag++
       const runId = options?.runId ?? this.baseRunId
       this.nextSource = id.counter
-      this.sources.set(id.name, { id: id.name, code, textHash: hash(code), outer })
+      this.sources.set(id.name, { id: id.name, code, textHash: hash(code), outer: compiled.outer })
       ctx.vm.hosts.cellRunIds.set(tag, runId)
       ctx.vm.hosts.cellNextIds.set(tag, 0)
       ctx.vm.startCell(tag, parsed.source, compiled.codes, cells)

@@ -76,7 +76,7 @@ export const fromBytes = (bytes: Uint8Array): unknown => {
 }
 
 /** The snapshot format this build writes and reads (see `src/snapshot.ts`). */
-export const FORMAT = 4
+export const FORMAT = 5
 
 /**
  * A suspended run's whole state as JSON: a header that says which build and sources it belongs to and what budget it
@@ -88,6 +88,7 @@ export type Snapshot = {
   readonly header: Header
   readonly roots: ReadonlyArray<Encoded>
   readonly records: ReadonlyArray<Record>
+  readonly strings?: ReadonlyArray<string>
 }
 
 export type Header = {
@@ -105,7 +106,7 @@ export type Header = {
     readonly code: string
     readonly hash: string
     readonly bytecode: string
-    /** Outer top-level bindings visible when this session cell compiled; absent for single-run snapshots. */
+    /** Outer top-level bindings referenced when this session cell compiled; absent for single-run snapshots. */
     readonly outer?: ReadonlyArray<readonly [string, "var" | "let" | "const" | "function" | "class"]>
   }>
   readonly limits: {
@@ -228,11 +229,16 @@ export const validate = (saved: unknown): Snapshot => {
   }
   const roots = array(root.roots, "the roots")
   if (roots.length < (session === undefined ? 3 : session.suspended ? 6 : 5)) fail("there are too few roots.")
+  const strings =
+    root.strings === undefined
+      ? undefined
+      : array(root.strings, "the string table").map((item) => string(item, "an interned string"))
   return {
     format: FORMAT,
     header: checked,
     roots: roots as ReadonlyArray<Encoded>,
     records: array(root.records, "the records") as ReadonlyArray<Record>,
+    ...(strings === undefined ? {} : { strings }),
   }
 }
 

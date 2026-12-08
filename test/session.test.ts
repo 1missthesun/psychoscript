@@ -1914,3 +1914,116 @@ test("cancelling a cell with an unawaited host call neither leaks nor misattribu
   )
   expect(await b3).toEqual(susp2)
 })
+
+test("session snapshots prune source.outer to referenced bindings and scale linearly across closures", async () => {
+  const rt = Runtime.make()
+  const measure = async (count: number) => {
+    const s = rt.experimental.session()
+    for (let i = 0; i < count; i++) {
+      const prev = i > 0 ? `v${i - 1}` : "0"
+      await evalOk(s, `const v${i} = ${i}; const f${i} = () => v${i} + ${prev}`)
+    }
+    const snap = s.save()
+    return { snap, bytes: toBytes(snap) }
+  }
+  const small = await measure(100)
+  const large = await measure(220)
+  for (const source of large.snap.header.sources) {
+    expect(source.outer!.length).toBeLessThanOrEqual(1)
+  }
+  expect(large.bytes.byteLength / small.bytes.byteLength).toBeLessThan(2.5)
+
+  const restored = rt.experimental.restore(large.bytes)
+  const checks = await evalOk(
+    restored,
+    `[${Array.from({ length: 220 }, (_, i) => `f${i}() === ${i + (i > 0 ? i - 1 : 0)}`).join(",")}]`,
+  )
+  expect((checks as Array<boolean>).every(Boolean)).toBe(true)
+})
+
+test("pruned source.outer preserves typeof, const errors, shadowing, destructuring, for..of, and classes", async () => {
+  const rt = Runtime.make()
+  const s = rt.experimental.session()
+  await evalOk(s, "const locked = 10; let counter = 1; var shared = 2; const unusedA = 1; const unusedB = 2")
+  await evalOk(s, "class Base { base() { return locked } }")
+  await evalOk(s, "const keySym = 'computed_key_value'; const initVal = 7")
+  await evalOk(
+    s,
+    `
+    const unusedShadow = 99
+    function readTypeof() { return [typeof locked, typeof missingGlobal] }
+    function mutateConst() { try { locked = 20; return 'ok' } catch (e) { return e.name } }
+    function updateAll(arr) {
+      let unusedA = 500
+      for (counter of arr) {}
+      ;({ shared } = { shared: shared + 5 })
+      return [unusedA, counter, shared]
+    }
+    const nested = () => () => locked + counter
+    class Sub extends Base {
+      field = initVal;
+      [keySym]() { return this.base() + this.field }
+    }
+    const inst = new Sub()
+  `,
+  )
+  const snap = s.save()
+  const last = snap.header.sources[snap.header.sources.length - 1]!
+  const names = new Set(last.outer!.map(([name]) => name))
+  expect(names.has("unusedA")).toBe(false)
+  expect(names.has("unusedB")).toBe(false)
+  expect(names.has("locked")).toBe(true)
+  expect(names.has("counter")).toBe(true)
+  expect(names.has("shared")).toBe(true)
+  expect(names.has("Base")).toBe(true)
+  expect(names.has("keySym")).toBe(true)
+  expect(names.has("initVal")).toBe(true)
+
+  const restored = rt.experimental.restore(toBytes(snap))
+  expect(await evalOk(restored, "readTypeof()")).toEqual(["number", "undefined"])
+  expect(await evalOk(restored, "mutateConst()")).toBe("TypeError")
+  expect(await evalOk(restored, "updateAll([3, 4])")).toEqual([500, 4, 7])
+  expect(await evalOk(restored, "nested()()")).toBe(14)
+  expect(await evalOk(restored, "inst[keySym]()")).toBe(17)
+})
+
+test("unloaded islands intern repeated strings and prune outer bindings across fault-in", async () => {
+  const blobs = new Map<string, Uint8Array>()
+  let seq = 0
+  const store: Runtime.SessionStore = {
+    put: (bytes) => {
+      const k = `b${++seq}`
+      blobs.set(k, bytes)
+      return k
+    },
+    get: (key) => blobs.get(key)!,
+  }
+  const rt = Runtime.make()
+  const s = rt.experimental.session({ store })
+  await evalOk(s, "const unrelated1 = 1; const unrelated2 = 2; const factor = 3")
+  await evalOk(
+    s,
+    `
+    const longVal = "repeated_island_payload_segment_0123456789"
+    const payload = {
+      items: Array.from({ length: 20 }, (_, i) => ({ status_label: longVal, row_index: i })),
+      fn: (x) => x * factor,
+    }
+  `,
+  )
+  const { keys } = await s.unload(["payload"])
+  const blob = JSON.parse(new TextDecoder().decode(blobs.get(keys[0]!)!)) as {
+    strings?: Array<string>
+    sources: Array<{ outer: Array<[string, string]> }>
+  }
+  expect(blob.strings).toContain("status_label")
+  expect(blob.strings).toContain("repeated_island_payload_segment_0123456789")
+  expect(blob.sources.flatMap((src) => src.outer.map(([n]) => n))).not.toContain("unrelated1")
+
+  const restored = rt.experimental.restore(toBytes(s.save()), { store })
+  expect(await evalOk(restored, "[payload.items[0].status_label, payload.items[19].row_index, payload.fn(5)]")).toEqual([
+    "repeated_island_payload_segment_0123456789",
+    19,
+    15,
+  ])
+})
