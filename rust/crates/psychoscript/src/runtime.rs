@@ -181,16 +181,47 @@ pub enum TranslatePromises {
     Await,
 }
 
+/// Options for compiling source code with [`Runtime::compile_with`] or [`Runtime::compile_module_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    pub(crate) typescript: bool,
+}
+
+impl CompileOptions {
+    /// Default compile options (plain JavaScript).
+    pub const fn new() -> Self {
+        Self { typescript: false }
+    }
+
+    /// Enables or disables erasable TypeScript mode (default `false`).
+    pub const fn typescript(mut self, enabled: bool) -> Self {
+        self.typescript = enabled;
+        self
+    }
+
+    /// Whether erasable TypeScript mode is enabled.
+    pub const fn is_typescript(&self) -> bool {
+        self.typescript
+    }
+}
+
 /// Options for one program: [`Runtime::program`], [`Runtime::execute_with`], the reference's `ProgramOptions`.
 #[derive(Clone, Debug, Default)]
 pub struct ProgramOptions {
     pub(crate) bindings: Vec<(HostString, Data)>,
     pub(crate) run_id: Option<String>,
+    pub(crate) typescript: bool,
 }
 
 impl ProgramOptions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables or disables erasable TypeScript mode (default `false`).
+    pub fn typescript(mut self, enabled: bool) -> Self {
+        self.typescript = enabled;
+        self
     }
 
     /// Read-only JSON values bound in the program's outer scope, shadowable by top-level declarations. A host
@@ -596,9 +627,19 @@ impl Runtime {
     /// without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
     /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
     pub fn compile(&self, code: &str) -> Result<Compiled, Diagnostic> {
+        self.compile_with(code, &CompileOptions::default())
+    }
+
+    /// [`Runtime::compile`] with [`CompileOptions`]: erasable TypeScript mode.
+    pub fn compile_with(
+        &self,
+        code: &str,
+        options: &CompileOptions,
+    ) -> Result<Compiled, Diagnostic> {
         std::panic::catch_unwind(AssertUnwindSafe(|| {
             crate::run::compile_program(
                 code,
+                options.typescript,
                 self.setup.limits.source_limit(),
                 self.setup.compile_stack_bytes,
             )
@@ -612,9 +653,20 @@ impl Runtime {
     /// [`HostCtx::eval_compiled`](crate::HostCtx::eval_compiled). Respects
     /// [`Limits::max_source_bytes`](crate::Limits::max_source_bytes).
     pub fn compile_module(&self, source: &str, name: &str) -> Result<CompiledModule, Diagnostic> {
+        self.compile_module_with(source, name, &CompileOptions::default())
+    }
+
+    /// [`Runtime::compile_module`] with [`CompileOptions`]: erasable TypeScript mode.
+    pub fn compile_module_with(
+        &self,
+        source: &str,
+        name: &str,
+        options: &CompileOptions,
+    ) -> Result<CompiledModule, Diagnostic> {
         crate::run::compile_module_guarded(
             source,
             name,
+            options.typescript,
             self.setup.limits.source_limit(),
             self.setup.compile_stack_bytes,
         )

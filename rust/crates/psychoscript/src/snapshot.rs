@@ -545,6 +545,8 @@ fn cross(c: &crate::cross::Cross) -> J {
 /// What a capture needs to know beyond the VM.
 pub struct Capture<'c> {
     pub code: &'c str,
+    /// Whether the program was compiled in erasable TypeScript mode.
+    pub typescript: bool,
     pub active: std::time::Duration,
     pub carried: crate::cpu::Carried,
 }
@@ -596,8 +598,8 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     let base = vm.snapshot_base;
     // The run accepted its source when it started: it compiles again whatever its size.
     let fresh = &mut crate::strings::Strings::fresh();
-    let program =
-        crate::run::compile(c.code, fresh, c.code.len()).map_err(|e| Refusal::Other(e.message))?;
+    let program = crate::run::compile(c.code, c.typescript, fresh, c.code.len())
+        .map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
     // Deep metadata is saved flat: as plain JSON, it would pass the nesting limit of the JSON reader in `from_bytes`.
     let (metadata, metadata_data) = vm.host.run.update_metadata(|m| {
@@ -631,6 +633,10 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
         "base": base.json(),
         "state": state_hash(&state),
     });
+    // Omitted in plain JavaScript mode, so JavaScript snapshots stay byte-for-byte as they were.
+    if c.typescript {
+        header["source"]["typescript"] = json!(true);
+    }
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
@@ -669,7 +675,7 @@ impl Enc<'_> {
         let vm = self.vm;
         let base = vm.snapshot_base;
         let (texts, atoms) = vm.atoms.save_from(base.bufs, base.atoms);
-        let baseline = baseline(vm, c.code)?;
+        let baseline = baseline(vm, c.code, c.typescript)?;
         let mut changed = Vec::new();
         for (id, o) in vm.heap.iter().enumerate().take(base.heap) {
             let now = self.obj(o)?;
@@ -748,7 +754,13 @@ impl Enc<'_> {
             state["modules"] = json!({
                 "sources": loaded.sources[boot_sources..]
                     .iter()
-                    .map(|s| json!([&*s.name, &*s.code]))
+                    .map(|s| {
+                        if s.typescript {
+                            json!([&*s.name, &*s.code, true])
+                        } else {
+                            json!([&*s.name, &*s.code])
+                        }
+                    })
                     .collect::<Vec<_>>(),
                 "loads": loaded.loads,
             });
@@ -1245,9 +1257,9 @@ fn hex_bytes(s: &str) -> R<Vec<u8>> {
 }
 
 /// Each object of a fresh run's base, encoded, to see which ones the run changed.
-fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
+fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
     let mut atoms = crate::strings::Strings::fresh();
-    let program = crate::run::compile(code, &mut atoms, code.len())
+    let program = crate::run::compile(code, typescript, &mut atoms, code.len())
         .map_err(|e| SnapshotError::new(e.message))?;
     let h = &vm.host;
     let mut host = host::RunHost::new(
@@ -2673,6 +2685,7 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
 /// A saved state, checked against this runtime and ready to resume.
 pub struct Restored {
     pub code: String,
+    pub typescript: bool,
     pub run_id: Option<String>,
     pub metadata: crate::Data,
     /// The shape of the host globals it was saved with (`hosts_id`).
@@ -2704,6 +2717,12 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     if field(source, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
         return Err(SnapshotError::new("Source main does not match its hash."));
     }
+    let typescript = match source.get("typescript") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("the source's typescript flag is invalid."))?,
+    };
     if field(header, "state")?.as_str() != Some(state_hash(field(s, "state")?).as_str()) {
         return Err(invalid("its state does not match its hash."));
     }
@@ -2716,6 +2735,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     };
     Ok(Restored {
         code,
+        typescript,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
             Some(saved) if !saved.is_null() => data_from(saved)?,
@@ -2825,9 +2845,24 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     let mut pending_bigints: Vec<(usize, num_bigint::BigInt)> = Vec::new();
     if let Some(mods) = st.get("modules") {
         for pair in field_list(mods, "sources")? {
+            let arr = pair
+                .as_array()
+                .ok_or_else(|| invalid("a module source is not a list."))?;
+            let typescript = match arr.len() {
+                2 => false,
+                3 => arr[2]
+                    .as_bool()
+                    .ok_or_else(|| invalid("a module source's typescript flag is invalid."))?,
+                _ => {
+                    return Err(invalid(
+                        "a module source is not a list of two or three items.",
+                    ));
+                }
+            };
             restored_sources.push(Arc::new(crate::bytecode::ModuleSource {
                 name: Arc::from(string(at(pair, 0)?)?),
                 code: Arc::from(string(at(pair, 1)?)?),
+                typescript,
             }));
         }
         let loads: Vec<Option<u32>> = field_list(mods, "loads")?
@@ -2860,6 +2895,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                     let mut mod_atoms = crate::strings::Strings::fresh();
                     let program = crate::run::compile_module_program(
                         &src.code,
+                        src.typescript,
                         &mut mod_atoms,
                         src.code.len(),
                     )

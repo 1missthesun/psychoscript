@@ -31,6 +31,8 @@ pub(crate) struct Running {
     /// The prototype of the program's body: `0` for a fresh run, past the boot modules' protos when the runtime
     /// has them.
     pub entry_proto: usize,
+    /// Whether the program was compiled in erasable TypeScript mode.
+    pub typescript: bool,
     started: bool,
     timer_armed: bool,
     /// Active time earlier runs of the same execution used, before a resume.
@@ -442,6 +444,7 @@ impl Program {
         }
         let capture = snapshot::Capture {
             code: &r.code,
+            typescript: r.typescript,
             active: Duration::ZERO,
             carried: Default::default(),
         };
@@ -823,6 +826,7 @@ impl Program {
             &r.vm,
             &snapshot::Capture {
                 code: &r.code,
+                typescript: r.typescript,
                 active,
                 carried,
             },
@@ -1026,6 +1030,7 @@ impl Program {
         };
         let c = snapshot::Capture {
             code: &r.code,
+            typescript: r.typescript,
             active: Duration::ZERO,
             carried: Default::default(),
         };
@@ -1048,16 +1053,17 @@ fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::Sna
 }
 
 impl Running {
-    pub fn new(vm: Vm, code: Arc<str>) -> Self {
-        Self::new_with_entry(vm, code, 0)
+    pub fn new(vm: Vm, code: Arc<str>, typescript: bool) -> Self {
+        Self::new_with_entry(vm, code, 0, typescript)
     }
 
     /// A run whose body is prototype `entry_proto` of the VM's tables.
-    pub fn new_with_entry(vm: Vm, code: Arc<str>, entry_proto: usize) -> Self {
+    pub fn new_with_entry(vm: Vm, code: Arc<str>, entry_proto: usize, typescript: bool) -> Self {
         Self {
             vm,
             code,
             entry_proto,
+            typescript,
             started: false,
             timer_armed: false,
             active_before: Duration::ZERO,

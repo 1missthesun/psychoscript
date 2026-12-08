@@ -7789,7 +7789,7 @@ mod string_ic_tests {
 
         let mut atoms = Strings::fresh();
         let Ok(program) =
-            crate::compiler::compile_module("return 'abc'.charCodeAt(1);", &mut atoms)
+            crate::compiler::compile_module("return 'abc'.charCodeAt(1);", false, &mut atoms)
         else {
             panic!("compile failed");
         };

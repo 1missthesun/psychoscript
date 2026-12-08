@@ -94,6 +94,10 @@ pub(crate) fn boot_modules_digest(modules: &[CompiledModule]) -> String {
         h = fnv(h, &(code.len() as u64).to_le_bytes());
         h = fnv(h, code.as_bytes());
         h = fnv(h, crate::snapshot::bytecode_hash(m.parts().0).as_bytes());
+        // Only TypeScript modules fold this in, so JavaScript-only boot digests stay as they were.
+        if m.is_typescript() {
+            h = fnv(h, b"ts");
+        }
     }
     format!("{h:016x}")
 }
@@ -235,7 +239,7 @@ mod tests {
     use super::*;
 
     fn module(code: &str, name: &str) -> CompiledModule {
-        crate::run::compile_module(code, name, 1 << 20).unwrap()
+        crate::run::compile_module(code, name, false, 1 << 20).unwrap()
     }
 
     #[test]

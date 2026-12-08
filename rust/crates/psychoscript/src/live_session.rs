@@ -727,7 +727,7 @@ impl LiveSession {
         let limit = vm.limits.source_limit();
         let metadata = vm.host.run.metadata();
         let budget = self.program.compile_stack_bytes();
-        match crate::run::compile_module_guarded(source, name, limit, budget) {
+        match crate::run::compile_module_guarded(source, name, false, limit, budget) {
             Ok(compiled) => self.eval_compiled(&compiled),
             Err(diag) => Outcome {
                 result: Err(diag),

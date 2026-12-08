@@ -14,9 +14,16 @@
 //! close nothing. No reading of that line can nest deeper than that, and the readings agree again at the line's end,
 //! unless the line can start something that spans lines (a template, a block comment, a string continued with a
 //! backslash); then, as after source the parser cannot tokenize, everything to the end counts raw.
+//!
+//! A TypeScript source nests in three more ways, which the scan reads when it is told the source is one. A `<` may
+//! open a list of types, whose commas separate types that nest as the list does: until a `>` closes it, neither a
+//! comma nor a line break ends an item. A type may follow a word (`keyof`, `as`) or `extends` on the next line, so a
+//! line break there ends no item either. And a `/` divides after a list of types, after a `!` that asserts a value,
+//! and after the types `const` and `void`, where JavaScript reads a regular expression: there it may be either.
 
-/// The bound for `code`: never less than its deepest syntax nesting, close to it for ordinary programs.
-pub fn bound(code: &str) -> usize {
+/// The bound for `code`, read as TypeScript when `typescript` is set: never less than its deepest syntax nesting,
+/// close to it for ordinary programs.
+pub fn bound(code: &str, typescript: bool) -> usize {
     let mut scan = Scan {
         src: code.as_bytes(),
         at: 0,
@@ -25,6 +32,7 @@ pub fn bound(code: &str) -> usize {
         newline: false,
         control: false,
         dot: false,
+        ts: typescript,
     };
     scan.run();
     let mut child = 0;
@@ -47,6 +55,8 @@ struct Frame {
     chained: usize,
     /// Parentheses holding an `if`, `for`, `while` or `with` head: a statement follows.
     control: bool,
+    /// TypeScript: the `<` of the current item that no `>` has closed. Each may hold a list of types.
+    angles: usize,
 }
 
 impl Frame {
@@ -58,6 +68,7 @@ impl Frame {
             best: 0,
             chained: 0,
             control,
+            angles: 0,
         }
     }
 
@@ -65,6 +76,7 @@ impl Frame {
         self.best = self.best.max(self.tokens + self.child);
         self.tokens = 0;
         self.child = 0;
+        self.angles = 0;
     }
 
     fn close(&mut self) -> usize {
@@ -130,6 +142,8 @@ struct Scan<'a> {
     control: bool,
     /// The previous token was a `.` of member access: a keyword after it is a property name.
     dot: bool,
+    /// The source is TypeScript.
+    ts: bool,
 }
 
 impl Scan<'_> {
@@ -173,6 +187,12 @@ impl Scan<'_> {
                 b')' | b']' | b'}' => {
                     self.at += 1;
                     self.close(b);
+                }
+                // A comma inside `<` and `>` separates the types of a list, which nest as the list does.
+                b',' if self.top().angles > 0 => {
+                    self.token(false);
+                    self.after(OPERATOR);
+                    self.at += 1;
                 }
                 b';' | b',' => {
                     self.top().end_item();
@@ -229,6 +249,29 @@ impl Scan<'_> {
                     self.dot = !spread;
                     self.at += 1;
                 }
+                b'<' if self.ts => {
+                    self.token(false);
+                    self.top().angles += 1;
+                    self.after(OPERATOR);
+                    self.at += 1;
+                }
+                // The `>` of `=>` closes no list. Any other may close one, and a `/` after a list divides.
+                b'>' if self.ts => {
+                    self.token(false);
+                    let arrow = self.at > 0 && self.src[self.at - 1] == b'=';
+                    if !arrow {
+                        let top = self.top();
+                        top.angles = top.angles.saturating_sub(1);
+                    }
+                    self.after(if arrow { OPERATOR } else { EITHER });
+                    self.at += 1;
+                }
+                // After a value a `!` may assert it non-null, and then a `/` divides.
+                b'!' if self.ts && self.prev.slash != Slash::Regex => {
+                    self.token(false);
+                    self.after(EITHER);
+                    self.at += 1;
+                }
                 // `++` and `--` may be postfix, after which a `/` divides, or prefix, after which it may not.
                 b'+' | b'-' => {
                     self.token(false);
@@ -264,7 +307,7 @@ impl Scan<'_> {
 
     /// Counts a token in the current item, first ending the item when a line break before it ends a statement.
     fn token(&mut self, starts_statement: bool) {
-        if self.newline && starts_statement && self.prev.ends {
+        if self.newline && starts_statement && self.prev.ends && self.top().angles == 0 {
             self.top().end_item();
         }
         self.newline = false;
@@ -301,6 +344,9 @@ impl Scan<'_> {
             self.top().tokens += 1;
             if matches!(b, b'(' | b'[' | b'{') {
                 self.frames.push(Frame::new(b, false));
+            }
+            if b == b'<' && self.ts {
+                self.top().angles += 1;
             }
         }
         self.at = end;
@@ -345,10 +391,10 @@ impl Scan<'_> {
         let member = self.dot;
         // Words that continue the statement before a line break.
         let continues = !member
-            && matches!(
+            && (matches!(
                 word,
                 b"in" | b"instanceof" | b"of" | b"else" | b"catch" | b"finally" | b"while"
-            );
+            ) || (self.ts && matches!(word, b"extends" | b"as" | b"satisfies" | b"is")));
         self.token(!continues);
         if matches!(word, b"else" | b"do") {
             self.top().chained += 1;
@@ -359,6 +405,9 @@ impl Scan<'_> {
             // Keywords in some places and names in others.
             b"await" | b"yield" | b"of" | b"let" => EITHER,
             b"get" | b"set" | b"static" | b"async" | b"accessor" => PREFIX,
+            // A type: after `as const` or `as void` a `/` divides.
+            b"const" | b"void" if self.ts => EITHER,
+            _ if self.ts && is_type_word(word) => PREFIX,
             _ if is_keyword(word) => OPERATOR,
             _ => VALUE,
         };
@@ -470,6 +519,22 @@ fn line_end(src: &[u8], at: usize) -> usize {
         .unwrap_or(src.len())
 }
 
+/// TypeScript's words that a type follows, across a line break too.
+fn is_type_word(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"abstract"
+            | b"as"
+            | b"asserts"
+            | b"infer"
+            | b"is"
+            | b"keyof"
+            | b"readonly"
+            | b"satisfies"
+            | b"unique"
+    )
+}
+
 /// Words after which an expression, not an operator, comes next.
 fn is_keyword(word: &[u8]) -> bool {
     matches!(
@@ -509,7 +574,9 @@ fn is_keyword(word: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::bound;
+    fn bound(code: &str) -> usize {
+        super::bound(code, false)
+    }
 
     #[test]
     fn brackets_in_strings_comments_templates_and_regexes_do_not_count() {
@@ -645,6 +712,35 @@ mod tests {
             let b = bound(&case);
             assert!(b >= n, "{} is bounded by {b}", &case[..case.len().min(70)]);
         }
+    }
+
+    /// Each source nests 400 deep where the reading of JavaScript ends an item or reads a regular expression.
+    #[test]
+    fn typescript_hides_no_nesting_either() {
+        let n = 400;
+        let d = format!("{}1{}", "(".repeat(n), ")".repeat(n));
+        let cases = [
+            format!("type X = {}B{}", "A<0, ".repeat(n), ">".repeat(n)),
+            format!("const x = {}1", "<T,>(a: T) => ".repeat(n)),
+            format!("const x = f<{}B{}>()", "A<0,\n".repeat(n), ">".repeat(n)),
+            format!("type X = {}B", "keyof\n".repeat(n)),
+            format!("type X = {}B", "abstract\nnew () => ".repeat(n)),
+            format!("type X = {}D", "A\nextends B ? C :\n".repeat(n)),
+            format!("const x = 1{}", " as\nunknown".repeat(n)),
+            format!("const x = f<T> / {d} / 1"),
+            format!("const x = a! / {d} / 1"),
+            format!("const x = 1 as const / {d} / 1"),
+            format!("const x = 1 as void / {d} / 1"),
+        ];
+        for case in cases {
+            let b = super::bound(&case, true);
+            assert!(b >= n, "{} is bounded by {b}", &case[..case.len().min(70)]);
+        }
+        // What it keeps for the lists costs ordinary code little: a comparison holds its line's item open, no more.
+        let lines =
+            "const narrow = width < 80\nconst wide = width > 120\nif (narrow) { f<A, B>(a, b) }\n";
+        let bounded = super::bound(&lines.repeat(200), true);
+        assert!(bounded < 40, "{bounded}");
     }
 
     #[test]
