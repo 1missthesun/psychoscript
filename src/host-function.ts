@@ -8,10 +8,12 @@ import {
   type DurableCall as RunDurableCall,
   type ObservedCall as RunObservedCall,
   Fn,
+  Getter,
   HostDefect,
   HostWork,
   Interrupted,
   Namespace,
+  promiseWork,
   type Settled,
   type Snapshot,
   type Type,
@@ -36,7 +38,7 @@ export type ObservedCall = Call & {
 }
 
 export type { CallResult, Snapshot, Type }
-export { DurableFn, Fn, Namespace }
+export { DurableFn, Fn, Getter, Namespace }
 export { functionMarker } from "./runtime/contract.js"
 
 export type Options =
@@ -101,14 +103,41 @@ export const fn = (f: (args: ReadonlyArray<any>, call: Call) => unknown, options
     options.properties,
   )
 
+export type GetterOptions = {
+  /** Whether the property is enumerable on the object. Defaults to `true`. */
+  readonly enumerable?: boolean
+  readonly snapshot?: Snapshot | undefined
+}
+
+/**
+ * A lazy property getter backed by a synchronous host function: `f` is called only when the program reads the
+ * property, and may return a value or a Promise (which suspends the read until it settles).
+ */
+export const getter = (f: (call: Call) => unknown, options: GetterOptions = {}): Getter =>
+  new Getter(
+    new Fn(
+      (_args, call) => {
+        const result = f(call)
+        return result instanceof Promise ? promiseWork(result) : result
+      },
+      "sync",
+      false,
+      options.snapshot,
+      false,
+      false,
+      f,
+    ),
+    options.enumerable ?? true,
+  )
+
 /** Hooks around every call of an observed host function. A failing `before` stops the call. */
 export type ObserveHooks = {
   readonly before?: ((call: ObservedCall) => void | Promise<void>) | undefined
   readonly after?: ((call: ObservedCall, result: CallResult) => void | Promise<void>) | undefined
 }
 
-/** What `observe` accepts: a host function, a durable function, a namespace, or a plain JS function. */
-export type Observable = Fn | DurableFn | Namespace | ((...args: Array<any>) => unknown)
+/** What `observe` accepts: a host function, a durable function, a getter, a namespace, or a plain JS function. */
+export type Observable = Fn | DurableFn | Getter | Namespace | ((...args: Array<any>) => unknown)
 
 /**
  * An observed host function: observing keeps the function's kind. A union is observed as a union of what each kind
@@ -119,11 +148,13 @@ export type Observed<T> =
     ? Fn
     : T extends DurableFn<any>
       ? DurableFn
-      : T extends Namespace<any>
-        ? Namespace
-        : T extends (...args: any) => any
-          ? Fn
-          : never
+      : T extends Getter<any>
+        ? Getter
+        : T extends Namespace<any>
+          ? Namespace
+          : T extends (...args: any) => any
+            ? Fn
+            : never
 
 /**
  * Wraps a host function so `before` runs before each call and `after` sees how it ended, once. Observe-only: the
@@ -145,10 +176,14 @@ type RawDurablePhase = (data: unknown, call: DurableCall) => unknown
 const observeValue = (value: unknown, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): unknown => {
   if (value instanceof Fn) return observeFn(value, hooks, path, seen)
   if (value instanceof DurableFn) return observeDurable(value, hooks, path, seen)
+  if (value instanceof Getter) return observeGetter(value, hooks, path, seen)
   if (value instanceof Namespace) return observeNamespace(value, hooks, path, seen)
   if (typeof value === "function") return observeFn(lower(value), hooks, path, seen)
   return value
 }
+
+const observeGetter = (getter: Getter<any>, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): Getter =>
+  new Getter(observeFn(getter.fn, hooks, path, seen), getter.enumerable)
 
 const observeFn = (fn: Fn<any>, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): Fn =>
   new Fn(
@@ -215,7 +250,13 @@ const observeMembers = (members: object, hooks: ObserveHooks, path: ReadonlyArra
 }
 
 const observeMember = (value: unknown, hooks: ObserveHooks, path: ReadonlyArray<string>, seen: Set<object>): unknown => {
-  if (value instanceof Fn || value instanceof DurableFn || value instanceof Namespace || typeof value === "function") {
+  if (
+    value instanceof Fn ||
+    value instanceof DurableFn ||
+    value instanceof Getter ||
+    value instanceof Namespace ||
+    typeof value === "function"
+  ) {
     return observeValue(value, hooks, path, seen)
   }
   if (isPlainObject(value)) return observeMembers(value, hooks, path, seen)

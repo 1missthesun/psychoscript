@@ -8,11 +8,13 @@ import {
   DurableFn,
   type DurableCall,
   Fn,
+  Getter,
   HostDefect,
   HostWork,
   Interrupted,
   Namespace,
   type ObservedCall,
+  promiseWork,
   type Snapshot,
   type Type,
 } from "../runtime/contract.js"
@@ -26,7 +28,7 @@ import { adapt, work } from "./work.js"
 // join the runtime's environment. An Effect runs as `HostWork` with the services the run was started with.
 
 export type { Call, CallResult, DurableCall, ObservedCall, Snapshot, Type }
-export { DurableFn, Fn, Namespace }
+export { DurableFn, Fn, Getter, Namespace }
 export { functionMarker } from "../runtime/contract.js"
 
 export type Properties = Readonly<Record<string, unknown>>
@@ -119,6 +121,37 @@ export const fn = <
   return made
 }
 
+export type GetterOptions = {
+  /** Whether the property is enumerable on the object. Defaults to `true`. */
+  readonly enumerable?: boolean
+  readonly snapshot?: Snapshot | undefined
+}
+
+/**
+ * A lazy property getter backed by a synchronous host function: `f` is called only when the program reads the
+ * property, and may return a value, a Promise, or an Effect (which suspends the read until it settles).
+ */
+export const getter = <F extends (call: Call) => unknown>(
+  f: F,
+  options: GetterOptions = {},
+): Getter<Requirements<ReturnType<F>>> => {
+  const run = (_args: ReadonlyArray<unknown>, call: Call) => {
+    const result = f(call)
+    return result instanceof Promise ? promiseWork(result) : result
+  }
+  const made = new Fn<Requirements<ReturnType<F>>>(
+    (args, call) => adapt(run(args, call)),
+    "sync",
+    false,
+    options.snapshot,
+    false,
+    false,
+    f,
+  )
+  raw.set(made, run)
+  return new Getter(made, options.enumerable ?? true)
+}
+
 /** A hook that runs before a call: `R` is the services it needs. */
 type Before<R> = (call: ObservedCall) => Effect.Effect<void, unknown, R>
 
@@ -143,14 +176,16 @@ export type Observed<T, R = never> =
     ? Fn<R1 | R>
     : T extends DurableFn<infer R1>
       ? DurableFn<R1 | R>
-      : T extends Namespace<infer R1>
-        ? Namespace<R1 | R>
-        : T extends (...args: any) => any
-          ? Fn<R>
-          : never
+      : T extends Getter<infer R1>
+        ? Getter<R1 | R>
+        : T extends Namespace<infer R1>
+          ? Namespace<R1 | R>
+          : T extends (...args: any) => any
+            ? Fn<R>
+            : never
 
-/** What `observe` accepts: a host function, a durable function, a namespace, or a plain JS function. */
-export type Observable = Fn<any> | DurableFn<any> | Namespace<any> | ((...args: Array<any>) => unknown)
+/** What `observe` accepts: a host function, a durable function, a getter, a namespace, or a plain JS function. */
+export type Observable = Fn<any> | DurableFn<any> | Getter<any> | Namespace<any> | ((...args: Array<any>) => unknown)
 
 /**
  * Wraps a host function so `before` runs before each call and `after` sees how it ended, once. Observe-only: the
@@ -177,10 +212,18 @@ const observeValue = <R1, R2>(
 ): unknown => {
   if (value instanceof Fn) return observeFn(value, hooks, path, seen)
   if (value instanceof DurableFn) return observeDurable(value, hooks, path, seen)
+  if (value instanceof Getter) return observeGetter(value, hooks, path, seen)
   if (value instanceof Namespace) return observeNamespace(value, hooks, path, seen)
   if (typeof value === "function") return observeFn(lower(value), hooks, path, seen)
   return value
 }
+
+const observeGetter = <R1, R2>(
+  getter: Getter<any>,
+  hooks: ObserveHooks<R1, R2>,
+  path: ReadonlyArray<string>,
+  seen: Set<object>,
+): Getter<R1 | R2> => new Getter(observeFn(getter.fn, hooks, path, seen), getter.enumerable)
 
 const observeFn = <R1, R2>(
   fn: Fn<any>,
@@ -266,7 +309,13 @@ const observeMember = <R1, R2>(
   path: ReadonlyArray<string>,
   seen: Set<object>,
 ): unknown => {
-  if (value instanceof Fn || value instanceof DurableFn || value instanceof Namespace || typeof value === "function") {
+  if (
+    value instanceof Fn ||
+    value instanceof DurableFn ||
+    value instanceof Getter ||
+    value instanceof Namespace ||
+    typeof value === "function"
+  ) {
     return observeValue(value, hooks, path, seen)
   }
   if (isPlainObject(value)) return observeMembers(value, hooks, path, seen)

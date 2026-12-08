@@ -3,6 +3,7 @@ import {
   DurableFn,
   Fn,
   functionMarker,
+  Getter,
   HostWork,
   Namespace,
   promiseControllers,
@@ -224,6 +225,12 @@ export const hostGlobals = <R>(
     for (const key in value as object) {
       if (!Object.hasOwn(value as object, key)) continue
       const item = (value as Record<string, unknown>)[key]
+      if (item instanceof Getter) {
+        const propLabel = `${label}.${key}`
+        const made = wrap(item.fn, propLabel, { label: propLabel, path: undefined, owner: undefined }, undefined, undefined, `get ${key}`)
+        defineAccessorHalf(copied, key, "get", made, item.enumerable)
+        continue
+      }
       // A fresh ordinary object: defining a key is adding its default data slot.
       copied.props.set(key, {
         value: shallow && isPrimitive(item) ? item : fromHost(item, `${label}.${key}`, depth + 1, seen),
@@ -248,6 +255,23 @@ export const hostGlobals = <R>(
         },
         installed: place.installed,
       })
+    const attachGetter = (target: Obj, key: string, item: Getter<unknown>, propLabel: string) => {
+      const globalPath = place.global !== undefined ? [...place.global, key] : undefined
+      const within = place.within && {
+        ...place.within,
+        path: place.within.path === undefined ? undefined : [...place.within.path, key],
+      }
+      if (globalPath !== undefined && item.fn.snapshot !== undefined) {
+        owners.set(propLabel, item.fn.snapshot)
+        shape.push(`${propLabel} (snapshot hooks)`)
+      }
+      const owner = item.fn.snapshot !== undefined && globalPath !== undefined ? propLabel : within?.owner
+      const made = wrap(item.fn, propLabel, { label: propLabel, path: globalPath, owner }, undefined, undefined, `get ${key}`)
+      if (within !== undefined && within.path !== undefined) {
+        origins.set(made, { owner: within.owner, root: within.root, path: within.path, label: propLabel })
+      }
+      defineAccessorHalf(target, key, "get", made, item.enumerable)
+    }
     const attachProperties = (target: Obj, source: object, properties: Readonly<Record<string, unknown>>) => {
       const entries = Object.entries(properties)
       if (entries.length === 0) return
@@ -257,7 +281,10 @@ export const hostGlobals = <R>(
       seen.add(source)
       if (properties !== source) seen.add(properties)
       try {
-        for (const [key, item] of entries) define(target, key, next(item, `${label}.${key}`, key))
+        for (const [key, item] of entries) {
+          if (item instanceof Getter) attachGetter(target, key, item, `${label}.${key}`)
+          else define(target, key, next(item, `${label}.${key}`, key))
+        }
       } finally {
         seen.delete(source)
         if (properties !== source) seen.delete(properties)
@@ -269,6 +296,9 @@ export const hostGlobals = <R>(
         owners.set(label, value.snapshot)
         shape.push(`${label} (snapshot hooks)`)
       }
+    }
+    if (value instanceof Getter) {
+      throw typeError(`${label} produced a host getter, which must be a property of an object.`)
     }
     if (value instanceof Fn || value instanceof DurableFn) {
       const within = place.within
@@ -511,7 +541,10 @@ export const hostGlobals = <R>(
       const prototype = Object.getPrototypeOf(value)
       if (prototype === Object.prototype || prototype === null) {
         const copied = new Obj(builtins.Object)
-        for (const [key, item] of Object.entries(value)) define(copied, key, next(item, `${label}.${key}`, key))
+        for (const [key, item] of Object.entries(value)) {
+          if (item instanceof Getter) attachGetter(copied, key, item, `${label}.${key}`)
+          else define(copied, key, next(item, `${label}.${key}`, key))
+        }
         seen.delete(value)
         return copied
       }
@@ -528,13 +561,15 @@ export const hostGlobals = <R>(
     target: HostTarget,
     source?: Function,
     callee?: Obj,
+    getterName?: string,
   ) => {
     const named = source ?? (fn instanceof Fn ? (fn.source ?? fn.run) : undefined)
     const own: unknown = named?.name
     // A host function made inline has no name of its own: it is named by where it is.
     const name =
-      source === undefined && (typeof own !== "string" || own === "") ? label.slice(label.lastIndexOf(".") + 1) : own
-    const length: unknown = named?.length ?? 0
+      getterName ??
+      (source === undefined && (typeof own !== "string" || own === "") ? label.slice(label.lastIndexOf(".") + 1) : own)
+    const length: unknown = getterName !== undefined ? 0 : (named?.length ?? 0)
     const made = native(builtins, {
       runtime: "host",
       name: typeof name === "string" ? name : "",
@@ -631,7 +666,10 @@ export const hostGlobals = <R>(
       } catch (reason) {
         throw failure(reason, label)
       }
-      if (result instanceof HostWork) return { kind: "block", work: result }
+      if (result instanceof HostWork) {
+        promiseControllers.set(result, () => controller)
+        return { kind: "block", work: result }
+      }
       if (result instanceof Promise) {
         promiseControllers.set(result, () => controller)
         return { kind: "pending", work: result }
@@ -659,7 +697,7 @@ export const hostGlobals = <R>(
         if (typeof at !== "object" || at === null || !Object.hasOwn(at, key)) return undefined
         at = (at as { readonly [key: string]: unknown })[key]
       }
-      return at instanceof Fn || at instanceof DurableFn ? at : undefined
+      return at instanceof Fn || at instanceof DurableFn ? at : at instanceof Getter ? at.fn : undefined
     },
     origin: (value) => origins.get(value),
     blocksSuspend: (value) => {
@@ -687,16 +725,17 @@ export const hostGlobals = <R>(
           ? (at as { readonly [key: string | number]: unknown })[key]
           : undefined
       }, origin.root)
-      if (typeof host !== "function" && !(host instanceof Fn) && !(host instanceof DurableFn)) {
+      const hostFn = host instanceof Getter ? host.fn : host
+      if (typeof hostFn !== "function" && !(hostFn instanceof Fn) && !(hostFn instanceof DurableFn)) {
         throw new SnapshotError(
           `The host function ${origin.owner} restored a value with no function at ${origin.label}, so this state can't resume.`,
         )
       }
       const made = wrap(
-        typeof host === "function" ? plain(host) : host,
+        typeof hostFn === "function" ? plain(hostFn) : hostFn,
         origin.label,
         { label: origin.label, path: undefined, owner: origin.owner },
-        typeof host === "function" ? host : undefined,
+        typeof hostFn === "function" ? hostFn : undefined,
         target,
       )
       // The restored function keeps its own properties; only what calling it does comes from the new one.

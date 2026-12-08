@@ -165,8 +165,12 @@ template's host tag receives both the cooked strings and their original `raw` st
   functions inside its results across a resume; `properties` attaches own members
   (methods, nested objects, constants) so one global or returned function can be both callable and have properties
   (plain functions' own enumerable properties cross the same way).
+- **`Host.getter(f, options)`**: a lazy, getter-only property on a host object (or `properties`). `f(call)` runs only
+  when the program reads the property, and may return a plain value, a Promise, or (in the Effect API) an Effect —
+  suspending the read until it settles and converting the result through the host boundary. `options.enumerable`
+  defaults to `true`; `options.snapshot` keeps functions inside its results across a resume.
 - **`Host.observe(value, { before, after })`** (Promise and Effect APIs): wraps a `Host.fn`, a
-  `Host.durableFn`, a `Host.namespace` or a plain JS function with hooks around every call: `before` runs before the
+  `Host.durableFn`, a `Host.getter`, a `Host.namespace` or a plain JS function with hooks around every call: `before` runs before the
   work (returning a Promise or Effect in the respective API), and `after` runs once when the call really ends, with
   `success`, `failure` or `interrupted` (a suspend fires it not at all). For a durable function `before` runs once,
   before `start` and never on a resume, and `after` runs when `wait` ends, or when `cancel` ends a real abort that

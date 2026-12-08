@@ -98,10 +98,10 @@ export class HostWork {
 }
 
 /**
- * The abort controller of the call that returned a Promise, for calls the VM makes before the driver adopts their work:
- * the driver aborts it when it stops the call.
+ * The abort controller of a call that returned a Promise or `HostWork`, for calls the VM makes before the driver adopts
+ * their work: the driver aborts it when it stops the call.
  */
-export const promiseControllers = new WeakMap<Promise<unknown>, () => AbortController | undefined>()
+export const promiseControllers = new WeakMap<object, () => AbortController | undefined>()
 
 /** A host failure that is a defect, not a failure the host meant: it gets the call's source location. */
 export class HostDefect {
@@ -157,6 +157,34 @@ export class DurableFn<R = never> {
     /** Own properties attached to the function in the program (methods, nested objects, constants). */
     readonly properties?: Readonly<Record<string, unknown>>,
   ) {}
+}
+
+/** A lazy property getter backed by a synchronous host function; see `Host.getter`. */
+export class Getter<R = never> {
+  declare readonly requirements?: (_: never) => R
+  constructor(
+    readonly fn: Fn<R>,
+    readonly enumerable = true,
+  ) {}
+}
+
+/** Wraps a Promise as blocking `HostWork`, so a sync host call (like `Host.getter`) waits for its resolved value. */
+export const promiseWork = (promise: Promise<unknown>): HostWork => {
+  // The driver starts this work on the next turn; mark it observed so an early rejection is not unhandled.
+  promise.catch(() => {})
+  return new HostWork((_context, done) => {
+    let ended = false
+    const finish = (settled: Settled) => {
+      if (ended) return
+      ended = true
+      done(settled)
+    }
+    promise.then(
+      (value) => finish({ ok: true, value }),
+      (error) => finish({ ok: false, error }),
+    )
+    return () => finish({ ok: false, error: new Interrupted() })
+  })
 }
 
 /** A lazy object of host functions, addressed by path; see `Host.namespace`. */

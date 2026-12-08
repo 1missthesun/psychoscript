@@ -476,6 +476,7 @@ class Pending {
 // Settles what a host function returned: `HostWork` starts, a Promise settles, and anything else is its value.
 const settle = (result: unknown, entry: Pending, context: unknown, finish: (settled: Settled) => void): void => {
   if (result instanceof HostWork) {
+    entry.made = promiseControllers.get(result)
     let ended = false
     let resolve: (() => void) | undefined
     entry.stop = result.start(context, (settled) => {
