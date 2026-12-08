@@ -12,7 +12,7 @@ use crate::bytecode::{Arith, Capture, FuncProto, Op, Program, TemplateSite};
 use crate::compiler::{DELEGATE_ASYNC, DELEGATE_NO_ARG};
 use crate::conversion::code;
 use crate::object::*;
-use crate::strings::{StrId, Strings};
+use crate::strings::{StrId, StrTable, Strings};
 use crate::value::{Id, Slot, Value};
 use crate::{DiagnosticKind, Limits};
 
@@ -477,6 +477,40 @@ impl Vm {
         Self::bare(host, limits, atoms, names, char_strs)
     }
 
+    /// A VM that starts from a runtime's cached boot image: the state its boot modules left, ready for a program.
+    pub(crate) fn from_boot(
+        host: crate::host::RunHost,
+        limits: Limits,
+        boot: &crate::extension::BootImage,
+    ) -> Result<Vm, &'static str> {
+        let mut vm = Self::bare(
+            host,
+            limits,
+            boot.atoms.clone(),
+            boot.names.clone(),
+            boot.char_strs.clone(),
+        );
+        vm.heap = crate::collector::Heap::from_boot(&boot.heap_objs, boot.heap_weak)?;
+        vm.cells = boot.cells.clone();
+        vm.realm = boot.realm.clone();
+        vm.global_map = boot.global_map.clone();
+        vm.protos = boot.protos.clone();
+        vm.consts = boot.consts.clone();
+        vm.templates = boot.templates.clone();
+        vm.template_objs = boot.template_objs.clone();
+        vm.globals = boot.globals.clone();
+        vm.global_names = boot.global_names.clone();
+        vm.bigints = boot.bigints.clone();
+        vm.arrays_walked = boot.arrays_walked;
+        if !boot.loaded_sources.is_empty() {
+            vm.loaded_code = Some(Box::new(LoadedCodeState {
+                sources: boot.loaded_sources.clone(),
+                loads: Vec::new(),
+            }));
+        }
+        Ok(vm)
+    }
+
     fn bare(
         host: crate::host::RunHost,
         limits: Limits,
@@ -604,6 +638,77 @@ impl Vm {
         let (gp, next) = (self.realm.generator_proto, self.names.next);
         if let Value::Obj(f) = self.get_obj(gp, next) {
             self.realm.generator_next = f;
+        }
+    }
+
+    /// Installs the lazy built-ins and host globals a program refers to, before its slots are appended to a boot
+    /// image's tables: what `load_module` does for a module, for a program starting from a boot image.
+    pub(crate) fn ensure_program_atoms(
+        &mut self,
+        program: &crate::bytecode::Program,
+        program_atoms: &crate::strings::Strings,
+    ) {
+        self.preserving_global_map(|vm| {
+            if program.names_constructor {
+                crate::builtins::ensure(vm, crate::builtins::LAZY_COLLECTIONS);
+                crate::builtins::ensure(vm, crate::builtins::LAZY_SYMBOLS);
+                crate::builtins::ensure(vm, crate::builtins::LAZY_FROM_ASYNC);
+            }
+            for &a in &program.globals {
+                crate::builtins::ensure_global(vm, program_atoms.atom_text(a));
+            }
+        });
+    }
+
+    /// Appends a program's tables to a boot image's, as `load_module` appends a module's. Returns its entry
+    /// prototype's index and where its global slots start. BigInt constants are made here, before the snapshot base.
+    pub(crate) fn append_program_after_boot(
+        &mut self,
+        program: &crate::bytecode::Program,
+        program_atoms: &crate::strings::Strings,
+    ) -> Result<(usize, usize), &'static str> {
+        let Some(bases) = self.check_module_capacity(program) else {
+            return Err("Program exceeds VM table capacity after boot modules.");
+        };
+        let mut pending_bigints = Vec::new();
+        if !self.append_rebased_module(
+            program,
+            program_atoms,
+            0,
+            bases,
+            false,
+            &mut pending_bigints,
+        ) {
+            return Err("Program bytecode rebasing overflowed after boot modules.");
+        }
+        for (const_idx, n) in pending_bigints {
+            self.consts[const_idx] = self.big_val(n);
+        }
+        let (gp, next) = (self.realm.generator_proto, self.names.next);
+        if let Value::Obj(f) = self.get_obj(gp, next) {
+            self.realm.generator_next = f;
+        }
+        Ok((bases.0 as usize, bases.2 as usize))
+    }
+
+    /// Points the boot image's first `count` global slots at what their names hold now that the runtime's host
+    /// globals are installed: one the boot modules left unset, or one a host global overrides.
+    pub(crate) fn sync_boot_globals(&mut self, count: usize) {
+        for i in 0..count.min(self.globals.len()) {
+            let a = self.global_names[i];
+            let stale = matches!(self.globals[i], Value::Uninit)
+                || crate::host::has_host_global(self, self.atoms.text(a));
+            if stale && let Some(&v) = self.global_map.get(&a) {
+                self.globals[i] = v;
+            }
+        }
+    }
+
+    /// Resolves the global slots from `from` on: the appended program's own, after its bindings and host globals.
+    pub(crate) fn resolve_global_slots(&mut self, from: usize) {
+        for i in from..self.globals.len() {
+            let a = self.global_names[i];
+            self.globals[i] = self.global_map.get(&a).copied().unwrap_or(Value::Uninit);
         }
     }
 

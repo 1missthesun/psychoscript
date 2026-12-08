@@ -3,6 +3,8 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use rustc_hash::FxHashSet;
+
 use crate::bytecode::{ModuleSource, Program};
 use crate::compiler::{self, CompileError};
 use crate::convert;
@@ -11,10 +13,10 @@ use crate::nesting;
 use crate::object::{Closure, Kind, Obj};
 use crate::program::Running;
 use crate::runtime::{ProgramOptions, Run};
-use crate::strings::{ModuleStrings, Strings};
+use crate::strings::{ModuleStrings, StrTable, Strings};
 use crate::value::Value;
 use crate::vm::Vm;
-use crate::{Data, Diagnostic, DiagnosticKind, HostString, Outcome, Runtime};
+use crate::{Data, Diagnostic, DiagnosticKind, HostString, Limits, Outcome, Runtime};
 
 /// Native stack that parsing and compiling may use per unit of [`nesting::bound`], measured with
 /// `bench/examples/stack_probe.rs`, with headroom. The costliest form per unit is a chain of prefix operators: 819 B a
@@ -347,6 +349,37 @@ fn failed(error: Diagnostic) -> Outcome {
     }
 }
 
+/// Builds a run's VM from the runtime's boot image: the state its boot modules left, the program's own tables
+/// appended after them. Returns its entry prototype's index and where its global slots start.
+pub(crate) fn init_boot_vm(
+    host: RunHost,
+    limits: Limits,
+    boot: &Arc<crate::extension::BootImage>,
+    program: &crate::bytecode::Program,
+    program_atoms: &Strings,
+) -> Result<(Vm, usize, usize), &'static str> {
+    let mut vm = Vm::from_boot(host, limits, boot)?;
+    vm.start_cpu_meter();
+    vm.ensure_program_atoms(program, program_atoms);
+    // The boot image's own globals and the program's, each defined once: the boot image's atoms are this VM's.
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    for &a in &boot.global_names {
+        let name = vm.atoms.text(a).to_owned();
+        if seen.insert(name.clone()) {
+            host::define_host_global_by_name(&mut vm, &name);
+        }
+    }
+    for &a in &program.globals {
+        let name = program_atoms.atom_text(a).to_owned();
+        if seen.insert(name.clone()) {
+            host::define_host_global_by_name(&mut vm, &name);
+        }
+    }
+    vm.sync_boot_globals(boot.globals.len());
+    let (entry_proto, global_base) = vm.append_program_after_boot(program, program_atoms)?;
+    Ok((vm, entry_proto, global_base))
+}
+
 /// Compiles a program and sets up its run, or the outcome when it does not compile.
 pub fn start(
     rt: &Runtime,
@@ -366,8 +399,44 @@ pub fn start(
     let setup = rt.setup();
     let run = Run::new(options.run_id.clone(), Data::Null);
     let globals = setup.globals_for(&run);
+    if let Some(boot) = setup.boot_image() {
+        let boot = match boot {
+            Ok(boot) => boot,
+            Err(d) => return Err(Box::new(failed(d))),
+        };
+        let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+        host.set_providers(setup.clock.clone(), setup.random.clone());
+        host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
+        let (mut vm, entry_proto, global_base) =
+            match init_boot_vm(host, setup.limits, &boot, &program, &atoms) {
+                Ok(made) => made,
+                Err(m) => {
+                    return Err(Box::new(failed(diagnostic(
+                        DiagnosticKind::ExecutionFailure,
+                        m.into(),
+                    ))));
+                }
+            };
+        vm.snapshot_base = crate::snapshot::Base::of(&vm);
+        vm.start_heap_meter(false, setup.measure_heap);
+        for (k, v) in &options.bindings {
+            // Host globals of the same name win, as in the reference.
+            if k.as_str().is_some_and(|k| host::has_host_global(&vm, k)) {
+                continue;
+            }
+            let val = convert::from_data(&mut vm, v);
+            let a = vm.atoms.intern(&k.to_run_text());
+            vm.global_map.insert(a, val);
+        }
+        vm.resolve_global_slots(global_base);
+        vm.code = code.clone();
+        vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+        vm.locale = setup.locale.clone();
+        return Ok(Box::new(Running::new_with_entry(vm, code, entry_proto)));
+    }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
+    host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, setup.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
@@ -412,15 +481,48 @@ pub fn start_for_resume(
     })?;
     let bytecode = crate::snapshot::bytecode_hash(&program);
     let setup = rt.setup();
+    let boot = match setup.boot_image() {
+        Some(Ok(boot)) => Some(boot),
+        Some(Err(d)) => {
+            return Err(crate::snapshot::SnapshotError::new(format!(
+                "Boot module failed: {}",
+                d.message
+            )));
+        }
+        None => None,
+    };
     let run = Run::new(restored.run_id, restored.metadata);
     let globals = setup.globals_for(&run);
-    if crate::snapshot::hosts_id(&globals) != restored.hosts {
+    if crate::snapshot::hosts_id_with(
+        &globals,
+        &setup.scope_ids,
+        boot.as_deref().map(|boot| boot.digest.as_str()),
+    ) != restored.hosts
+    {
         return Err(crate::snapshot::SnapshotError::new(
             "This state was saved by a runtime with other host globals; resume it with the same ones.",
         ));
     }
+    if let Some(boot) = boot {
+        let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+        host.set_providers(setup.clock.clone(), setup.random.clone());
+        host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
+        let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
+            .map_err(crate::snapshot::SnapshotError::new)?;
+        vm.snapshot_base = crate::snapshot::Base::of(&vm);
+        vm.start_heap_meter(true, setup.measure_heap);
+        let code: Arc<str> = Arc::from(code);
+        vm.code = code.clone();
+        vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+        vm.locale = setup.locale.clone();
+        return Ok(Resumed {
+            running: Box::new(Running::new_with_entry(vm, code, entry_proto)),
+            bytecode,
+        });
+    }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
+    host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, restored.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
@@ -457,8 +559,8 @@ pub fn failed_suspended() -> Outcome {
 }
 
 /// Runs the program's body to its first suspension.
-pub fn call_main(vm: &mut Vm) {
-    let proto = vm.protos[0].clone();
+pub fn call_main(vm: &mut Vm, entry: usize) {
+    let proto = vm.protos[entry].clone();
     let fp = vm.realm.function_proto;
     let main = Value::Obj(vm.alloc(Obj::new(
         Some(fp),
@@ -593,7 +695,7 @@ pub(crate) fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
 }
 
 /// The diagnostic for an uncaught value.
-fn diagnose(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
+pub(crate) fn diagnose(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
     diagnose_with(vm, e, code, "")
 }
 

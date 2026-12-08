@@ -23,6 +23,7 @@ mod cross;
 mod data;
 mod diagnostic;
 mod exec;
+mod extension;
 #[cfg(feature = "gc-stats")]
 mod gc;
 mod heap;
@@ -62,12 +63,14 @@ pub use convert::MAX_VALUE_DEPTH_LIMIT;
 pub use data::Data;
 pub use diagnostic::{Clock, Diagnostic, DiagnosticKind, Interrupted, Limits};
 pub use exec::BoxFuture;
+pub use extension::Extension;
 #[cfg(feature = "gc-stats")]
 #[doc(hidden)]
 pub use gc::HeapStats;
 pub use host_function::{
     Call, CallType, DurableCall, DurableFunction, Failure, HostError, HostFunction, HostResult,
-    HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, TypedArray, TypedKind,
+    HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, SuspendGuard, TypedArray,
+    TypedKind,
 };
 pub use live_session::{LiveSession, Root};
 pub use module_bytes::DecodeError;

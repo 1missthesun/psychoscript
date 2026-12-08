@@ -12,6 +12,7 @@ use crate::strings::StrId;
 use crate::value::{Id, Value, to_integer};
 use crate::vm::{Res, Vm};
 
+#[derive(Clone)]
 pub struct RegExpData {
     pub source: String,
     pub flags: String,

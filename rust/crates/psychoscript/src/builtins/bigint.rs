@@ -48,7 +48,7 @@ pub fn fits(n: &BigInt) -> bool {
 }
 
 /// The interner: each live BigInt's object by the value's hash.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Interned {
     by_hash: FxHashMap<u64, Id>,
     /// The rare BigInts whose hash another one holds in `by_hash`.
@@ -74,6 +74,7 @@ fn inline_of(id: Id) -> Option<i128> {
 
 /// A heap BigInt's integer: in place up to 128 bits (as two words, so it aligns as the rest of an object does), else
 /// boxed. One that fits in place is never boxed, and one that fits in an id is never on the heap.
+#[derive(Clone)]
 pub enum BigNum {
     Small([u64; 2]),
     Large(Box<BigInt>),

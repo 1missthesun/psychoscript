@@ -215,11 +215,32 @@ impl ProgramOptions {
 
 type GlobalsFn = dyn Fn(&Run) -> Vec<(String, HostValue)> + Send + Sync;
 
+/// Where a runtime's globals come from, one entry per registration, in the order they were added.
+#[derive(Clone)]
+enum GlobalsSource {
+    Direct(Arc<GlobalsFn>),
+    Extension(Arc<dyn crate::Extension>),
+}
+
+/// Where a runtime's module aliases come from, one entry per registration, in the order they were added.
+#[derive(Clone)]
+enum ModuleSource {
+    Direct(Vec<(String, String)>),
+    Extension(Vec<(String, String)>),
+}
+
+/// The boot image a runtime's boot modules made, once something needs it.
+type BootCache = Arc<std::sync::OnceLock<Result<Arc<crate::extension::BootImage>, Diagnostic>>>;
+
 /// What a runtime shares with every run it starts.
 #[derive(Clone)]
 pub(crate) struct Setup {
-    pub globals: Option<Arc<GlobalsFn>>,
+    globals_sources: Vec<GlobalsSource>,
+    module_sources: Vec<ModuleSource>,
     pub modules: Arc<[(String, String)]>,
+    pub boot_modules: Vec<CompiledModule>,
+    boot_cache: BootCache,
+    pub scope_ids: Arc<[String]>,
     pub limits: Limits,
     pub translate: Translate,
     pub program_lines: Option<(u32, u32)>,
@@ -233,8 +254,12 @@ pub(crate) struct Setup {
 impl Default for Setup {
     fn default() -> Self {
         Self {
-            globals: None,
+            globals_sources: Vec::new(),
+            module_sources: Vec::new(),
             modules: Arc::from([]),
+            boot_modules: Vec::new(),
+            boot_cache: Arc::new(std::sync::OnceLock::new()),
+            scope_ids: Arc::from([]),
             limits: Limits::default(),
             translate: Translate::default(),
             program_lines: None,
@@ -248,12 +273,66 @@ impl Default for Setup {
 }
 
 impl Setup {
-    /// The host globals for a run, made when it starts or resumes.
+    /// The host globals for a run, made when it starts or resumes, in registration order: a later source's entry
+    /// with the same name wins.
     pub(crate) fn globals_for(&self, run: &Run) -> crate::host::Globals {
-        match &self.globals {
-            Some(globals) => globals(run).into(),
-            None => std::sync::Arc::from([]),
+        match self.globals_sources.as_slice() {
+            [] => std::sync::Arc::from([]),
+            // The fast path a runtime without extensions has always taken.
+            [GlobalsSource::Direct(globals)] => globals(run).into(),
+            [GlobalsSource::Extension(ext)] => ext.globals(run).into(),
+            sources => {
+                let mut out: Vec<(String, HostValue)> = Vec::new();
+                for source in sources {
+                    let made = match source {
+                        GlobalsSource::Direct(globals) => globals(run),
+                        GlobalsSource::Extension(ext) => ext.globals(run),
+                    };
+                    for (k, v) in made {
+                        match out.iter_mut().find(|(name, _)| *name == k) {
+                            Some(entry) => {
+                                let old = std::mem::replace(&mut entry.1, v);
+                                old.discard();
+                            }
+                            None => out.push((k, v)),
+                        }
+                    }
+                }
+                out.into()
+            }
         }
+    }
+
+    /// Merges the module alias sources in registration order: a later entry with the same specifier overwrites the
+    /// earlier one's target.
+    fn rebuild_modules(&mut self) {
+        let mut merged: Vec<(String, String)> = Vec::new();
+        for source in &self.module_sources {
+            let entries = match source {
+                ModuleSource::Direct(entries) | ModuleSource::Extension(entries) => entries,
+            };
+            for (k, v) in entries {
+                match merged.iter_mut().find(|(name, _)| name == k) {
+                    Some(entry) => entry.1 = v.clone(),
+                    None => merged.push((k.clone(), v.clone())),
+                }
+            }
+        }
+        self.modules = merged.into();
+    }
+
+    /// The state the boot modules left, made once and cached; none without boot modules.
+    pub(crate) fn boot_image(
+        &self,
+    ) -> Option<Result<Arc<crate::extension::BootImage>, Diagnostic>> {
+        if self.boot_modules.is_empty() {
+            return None;
+        }
+        Some(
+            self.boot_cache
+                .get_or_init(|| crate::extension::BootImage::build(&self.boot_modules))
+                .clone(),
+        )
     }
 }
 
@@ -281,25 +360,87 @@ impl Runtime {
         K: Into<String>,
         V: Into<HostValue>,
     {
-        Arc::make_mut(&mut self.setup).globals = Some(Arc::new(move |run| {
-            globals(run)
-                .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect()
-        }));
+        // A later `.globals` replaces an earlier one, while extensions keep their place in the order.
+        let setup = Arc::make_mut(&mut self.setup);
+        setup
+            .globals_sources
+            .retain(|source| !matches!(source, GlobalsSource::Direct(_)));
+        setup
+            .globals_sources
+            .push(GlobalsSource::Direct(Arc::new(move |run| {
+                globals(run)
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect()
+            })));
         self
     }
 
     /// Module names that load a global, beyond its own name: `("bun", "Bun")` makes `import "bun"` load `Bun`.
+    /// A later `modules` replaces an earlier one; an extension's aliases compose with it.
     pub fn modules<K: Into<String>, V: Into<String>>(
         mut self,
         modules: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        Arc::make_mut(&mut self.setup).modules = modules
-            .into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect::<Vec<_>>()
-            .into();
+        let setup = Arc::make_mut(&mut self.setup);
+        setup
+            .module_sources
+            .retain(|source| !matches!(source, ModuleSource::Direct(_)));
+        setup.module_sources.push(ModuleSource::Direct(
+            modules
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        ));
+        setup.rebuild_modules();
+        self
+    }
+
+    /// Adds an [`Extension`](crate::Extension): host globals, module aliases, boot modules and a capability scope,
+    /// in addition to what this runtime already has. Extensions compose in the order they are added.
+    pub fn extension(mut self, ext: impl crate::Extension + 'static) -> Self {
+        let mods = ext.modules();
+        let boots = ext.boot_modules();
+        let scope = ext.scope_id();
+        let setup = Arc::make_mut(&mut self.setup);
+        setup
+            .globals_sources
+            .push(GlobalsSource::Extension(Arc::new(ext)));
+        if !mods.is_empty() {
+            setup.module_sources.push(ModuleSource::Extension(mods));
+            setup.rebuild_modules();
+        }
+        if !boots.is_empty() {
+            setup.boot_modules.extend(boots);
+            setup.boot_cache = Arc::new(std::sync::OnceLock::new());
+        }
+        if let Some(scope) = scope {
+            let mut ids = setup.scope_ids.to_vec();
+            ids.push(scope);
+            setup.scope_ids = ids.into();
+        }
+        self
+    }
+
+    /// Runs `modules` synchronously once per runtime, before any program, and caches the state they leave for every
+    /// run to start from.
+    pub fn boot_modules(mut self, modules: impl IntoIterator<Item = CompiledModule>) -> Self {
+        let setup = Arc::make_mut(&mut self.setup);
+        let before = setup.boot_modules.len();
+        setup.boot_modules.extend(modules);
+        if setup.boot_modules.len() != before {
+            setup.boot_cache = Arc::new(std::sync::OnceLock::new());
+        }
+        self
+    }
+
+    /// Folds a canonical capability scope digest into snapshot `hosts_id`, so a state saved by a runtime with this
+    /// scope resumes only under the same one.
+    pub fn scope_id(mut self, scope: impl Into<String>) -> Self {
+        let setup = Arc::make_mut(&mut self.setup);
+        let mut ids = setup.scope_ids.to_vec();
+        ids.push(scope.into());
+        setup.scope_ids = ids.into();
         self
     }
 

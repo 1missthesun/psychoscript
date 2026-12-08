@@ -489,6 +489,28 @@ impl Heap {
         heap
     }
 
+    /// Flattens a boot VM's heap into a contiguous owned vector for caching in `BootImage`.
+    pub(crate) fn flatten_for_boot(&self) -> Result<Vec<Obj>, &'static str> {
+        let mut out = Vec::with_capacity(self.len);
+        for o in self.iter() {
+            out.push(o.clone_boot()?);
+        }
+        Ok(out)
+    }
+
+    /// Creates a fresh run's heap initialized from a cached `BootImage`.
+    pub(crate) fn from_boot(objs: &[Obj], weak: bool) -> Result<Heap, &'static str> {
+        let mut base = Vec::with_capacity(objs.len());
+        for o in objs {
+            base.push(o.clone_boot()?);
+        }
+        let mut heap = Heap::with_capacity(34);
+        heap.len = base.len();
+        heap.base = Base::Own(base);
+        heap.weak = weak;
+        Ok(heap)
+    }
+
     /// The fresh runtime's objects as the run's own, copied from the image's at the first write to one.
     #[cold]
     #[inline(never)]

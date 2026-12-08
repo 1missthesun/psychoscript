@@ -89,8 +89,9 @@ impl Session {
     }
 
     /// The session's state as of its last call, which [`Runtime::restore_session`] continues. Fails while a host call
-    /// that can't be saved is in flight (as [`Suspender::suspend`](crate::Suspender::suspend) does), or once the
-    /// session failed. The session goes on either way.
+    /// that can't be saved is in flight, while the session reaches an active [`SuspendGuard`](crate::SuspendGuard) or
+    /// live [`StreamingResponse`](crate::StreamingResponse) (as [`Suspender::suspend`](crate::Suspender::suspend)
+    /// does), or once the session failed. The session goes on either way.
     pub fn save(&self) -> Result<Snapshot, SuspendError> {
         self.program.save_session()
     }

@@ -329,8 +329,14 @@ fn hex(h: u64) -> String {
 }
 
 /// The shape of a run's host globals: their names, the functions among them by label (with whether they have
-/// `snapshot` hooks or are durable), and their namespaces, the reference's `hosts` shape.
-pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
+/// `snapshot` hooks or are durable), and their namespaces, the reference's `hosts` shape, optionally folding in
+/// capability scope digests and a boot-modules digest. When `scopes` is empty and `boot_digest` is `None`, the
+/// hashed string and digest are identical to the plain globals shape.
+pub(crate) fn hosts_id_with(
+    globals: &[(String, HostValue)],
+    scopes: &[String],
+    boot_digest: Option<&str>,
+) -> String {
     fn shape(v: &HostValue, label: &str, text: &mut String) {
         match v {
             HostValue::Function(f) => {
@@ -365,6 +371,16 @@ pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
         text.push(',');
         shape(value, name, &mut text);
         text.push('\n');
+    }
+    if !scopes.is_empty() {
+        text.push_str("\0scope:");
+        for scope in scopes {
+            text.push_str(&format!("{}:{scope};", scope.len()));
+        }
+    }
+    if let Some(boot) = boot_digest {
+        text.push_str("\0boot:");
+        text.push_str(boot);
     }
     hex(hash(text.as_bytes()))
 }
@@ -591,7 +607,11 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     });
     let mut header = json!({
         "build": build_id(),
-        "hosts": hosts_id(&vm.host.globals),
+        "hosts": hosts_id_with(
+            &vm.host.globals,
+            vm.host.scope_ids(),
+            vm.host.boot_digest(),
+        ),
         "runId": vm.host.run.id.get().cloned(),
         "metadata": metadata,
         "metadataData": metadata_data,
@@ -703,13 +723,24 @@ impl Enc<'_> {
         if let Some(s) = &vm.session {
             state["session"] = json!({ "exports": s.exports.as_ref().map(val) });
         }
-        // Only runs that loaded named modules emit `modules`, keeping single-file snapshots unchanged.
+        // The boot image's own cells, which a boot run's base covers and a resumed run rebuilds from the image.
+        if base.cells > 0 {
+            state["bootCells"] = json!(
+                vm.cells[..base.cells.min(vm.cells.len())]
+                    .iter()
+                    .map(slot)
+                    .collect::<Vec<_>>()
+            );
+        }
+        // Only runs that loaded named modules emit `modules`, keeping single-file snapshots unchanged. A boot run's
+        // loaded sources start with the boot image's, which a resumed run rebuilds rather than saves.
+        let boot_sources = vm.host.boot().map_or(0, |boot| boot.loaded_sources.len());
         if let Some(loaded) = vm.loaded_code.as_deref()
-            && !loaded.sources.is_empty()
+            && (loaded.sources.len() > boot_sources
+                || (boot_sources > 0 && !loaded.loads.is_empty()))
         {
             state["modules"] = json!({
-                "sources": loaded
-                    .sources
+                "sources": loaded.sources[boot_sources..]
                     .iter()
                     .map(|s| json!([&*s.name, &*s.code]))
                     .collect::<Vec<_>>(),
@@ -1213,12 +1244,29 @@ fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
     let program = crate::run::compile(code, &mut atoms, code.len())
         .map_err(|e| SnapshotError::new(e.message))?;
     let h = &vm.host;
-    let host = host::RunHost::new(
+    let mut host = host::RunHost::new(
         h.globals.clone(),
         h.modules.clone(),
         h.translate,
         h.run.clone(),
     );
+    host.extra = h.extra.clone();
+    // A boot run's base starts from the boot image, as the run did.
+    if let Some(boot) = vm.host.boot() {
+        let (fresh, _, _) = crate::run::init_boot_vm(host, *vm.limits, boot, &program, &atoms)
+            .map_err(SnapshotError::new)?;
+        let mut enc = Enc {
+            protos: fresh
+                .protos
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (Arc::as_ptr(p) as usize, i))
+                .collect(),
+            vm: &fresh,
+            natives: natives(),
+        };
+        return fresh.heap.iter().map(|o| enc.obj(o)).collect::<R<Vec<_>>>();
+    }
     let mut fresh = Vm::new(host, *vm.limits, atoms);
     fresh.setup();
     crate::builtins::ensure_program(&mut fresh, &program);
@@ -2761,7 +2809,9 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .map(usize_)
         .transpose()?
         .unwrap_or(vm.protos.len());
-    let mut restored_sources: Vec<Arc<crate::bytecode::ModuleSource>> = Vec::new();
+    // A boot run's VM starts with the boot image's own sources, which the saved sources follow.
+    let mut restored_sources: Vec<Arc<crate::bytecode::ModuleSource>> =
+        vm.module_sources().to_vec();
     let mut pending_bigints: Vec<(usize, num_bigint::BigInt)> = Vec::new();
     if let Some(mods) = st.get("modules") {
         for pair in field_list(mods, "sources")? {
@@ -2865,6 +2915,16 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     // The restored state may hold what this runtime made anew for the run, a host global's value.
     vm.heap.mark_all_contained();
 
+    // A boot run's cells start from the boot image's, saved as they are now rather than rebuilt from the image.
+    if base.cells > 0 {
+        let boot_cells = field_list(st, "bootCells")?;
+        if boot_cells.len() != base.cells || vm.cells.len() < base.cells {
+            return Err(invalid("boot cells do not match."));
+        }
+        for (i, c) in boot_cells.iter().enumerate() {
+            vm.cells[i] = dec.slot(c)?;
+        }
+    }
     let cells = field_list(st, "cells")?;
     vm.cells.truncate(base.cells);
     for c in cells {

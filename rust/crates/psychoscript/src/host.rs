@@ -387,11 +387,22 @@ pub struct RunHost {
     /// The host's clock and random providers (`Runtime::clock`, `Runtime::random`), boxed so the default path
     /// keeps `RunHost` compact and allocates nothing. Not saved with the run.
     pub(crate) providers: Option<Box<HostProviders>>,
+    /// What only an extension-made runtime has: its capability scopes and cached boot image. Boxed and `None` for a
+    /// runtime without extensions, so a default run pays nothing for it.
+    pub(crate) extra: Option<Box<HostExtra>>,
 }
 
 pub(crate) struct HostProviders {
     pub(crate) clock: Option<Arc<dyn crate::providers::ClockProvider>>,
     pub(crate) random: Option<Arc<dyn crate::providers::RandomProvider>>,
+}
+
+/// The extra state a runtime built from extensions hands every run: its capability scope digests and the boot image
+/// its boot modules made, which a snapshot folds into `hosts_id` and a suspend needs to know about.
+#[derive(Clone, Default)]
+pub(crate) struct HostExtra {
+    pub scope_ids: Arc<[String]>,
+    pub boot: Option<Arc<crate::extension::BootImage>>,
 }
 
 /// A call in flight a resumed run starts again: its promise, id, label, path, arguments, owner, site, and how.
@@ -494,6 +505,7 @@ impl RunHost {
                 counted: false,
             },
             providers: None,
+            extra: None,
         }
     }
 
@@ -517,6 +529,46 @@ impl RunHost {
     #[inline]
     pub(crate) fn random(&self) -> Option<&dyn crate::providers::RandomProvider> {
         self.providers.as_deref().and_then(|p| p.random.as_deref())
+    }
+
+    /// Sets what only an extension-made runtime has, or leaves none for a default run: nothing is boxed unless there
+    /// is a scope or a boot image.
+    pub(crate) fn set_extra(
+        &mut self,
+        scope_ids: Arc<[String]>,
+        boot: Option<Arc<crate::extension::BootImage>>,
+    ) {
+        if scope_ids.is_empty() && boot.is_none() {
+            return;
+        }
+        self.extra = Some(Box::new(HostExtra { scope_ids, boot }));
+    }
+
+    /// The capability scope digests folded into this run's snapshot `hosts_id`.
+    pub(crate) fn scope_ids(&self) -> &[String] {
+        self.extra.as_deref().map_or(&[], |extra| &extra.scope_ids)
+    }
+
+    /// The boot image this run started from, when its runtime has boot modules.
+    pub(crate) fn boot(&self) -> Option<&Arc<crate::extension::BootImage>> {
+        self.extra.as_deref().and_then(|extra| extra.boot.as_ref())
+    }
+
+    /// The digest of the boot image this run started from, for snapshot `hosts_id`.
+    pub(crate) fn boot_digest(&self) -> Option<&str> {
+        self.boot().map(|boot| boot.digest.as_str())
+    }
+
+    /// Whether transparent round-trip test mode should skip checkpointing right now: an active
+    /// `SuspendGuard` or a `StreamingResponse` whose host accessors cannot survive a transparent
+    /// round-trip.
+    pub(crate) fn has_roundtrip_blocker(&self) -> bool {
+        self.functions.iter().any(|entry| {
+            matches!(
+                &entry.f,
+                Callee::Fn(hf) if hf.suspend_guard.as_ref().is_some_and(|g| g.is_active() || g.is_streaming())
+            )
+        })
     }
 
     /// A run with no host globals, for what the snapshot's tables need.
@@ -1796,14 +1848,28 @@ fn hosted(vm: &Vm, id: Id) -> Option<HostFunction> {
     }
 }
 
-/// The calls that gave the streaming responses the run still reaches with a body that can deliver data, in the order
-/// a walk from its roots meets them: a suspend saving such a state would resume without the body, so it is refused.
-pub(crate) fn live_responses(vm: &Vm) -> Vec<String> {
+/// What a suspend would lose: the streaming response calls whose body can still deliver data, and the active guards
+/// of host functions the run still reaches, in the order a walk from its roots meets them.
+#[derive(Default)]
+pub(crate) struct SuspendBlockers {
+    pub responses: Vec<String>,
+    pub guards: Vec<String>,
+}
+
+/// The host functions the run still reaches that block a suspend: a streaming response's body, which would resume
+/// without its data, or an active [`SuspendGuard`](crate::SuspendGuard), which would lose its resource.
+pub(crate) fn suspend_blockers(vm: &Vm) -> SuspendBlockers {
     use crate::reach::Ref;
+    // A run with no active guard anywhere pays nothing: no bitmaps, no walk of the heap.
+    if !vm.host.functions.iter().any(|entry| {
+        matches!(&entry.f, Callee::Fn(hf) if hf.suspend_guard.as_ref().is_some_and(|g| g.is_active()))
+    }) {
+        return SuspendBlockers::default();
+    }
+    let mut out = SuspendBlockers::default();
     let mut objects = vec![false; vm.heap.len()];
     let mut cells = vec![false; vm.cells.len()];
     let mut work: Vec<Id> = Vec::new();
-    let mut labels: Vec<String> = Vec::new();
     let mut see = |r: Ref, work: &mut Vec<Id>| match r {
         Ref::Obj(id) => {
             if let Some(seen) = objects.get_mut(id as usize)
@@ -1842,11 +1908,18 @@ pub(crate) fn live_responses(vm: &Vm) -> Vec<String> {
             && let Some(FnEntry {
                 f: Callee::Fn(hf), ..
             }) = vm.host.functions.get(*index as usize)
-            && let Some(held) = &hf.held
-            && held.live()
-            && !labels.contains(&held.label)
+            && let Some(guard) = &hf.suspend_guard
+            && guard.is_active()
         {
-            labels.push(held.label.clone());
+            let target = if guard.is_streaming() {
+                &mut out.responses
+            } else {
+                &mut out.guards
+            };
+            let reason = guard.reason();
+            if !target.iter().any(|seen| seen == reason) {
+                target.push(reason.to_owned());
+            }
         }
         let mut found = Vec::new();
         crate::reach::head(o, &mut |r| found.push(r));
@@ -1855,7 +1928,7 @@ pub(crate) fn live_responses(vm: &Vm) -> Vec<String> {
             see(r, &mut work);
         }
     }
-    labels
+    out
 }
 
 /// How the reference describes a value that cannot be passed to the host.
@@ -2661,7 +2734,7 @@ fn live_accessor(
     g: crate::streaming::Getter,
     label: &str,
     place: &Place,
-    held: &Option<Arc<crate::streaming::Held>>,
+    held: &Option<crate::SuspendGuard>,
 ) {
     let name = format!("get {key}");
     let f = HostFunction::live_getter(&name, g).holding(held);

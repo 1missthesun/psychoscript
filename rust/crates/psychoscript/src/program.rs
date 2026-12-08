@@ -28,6 +28,9 @@ enum State {
 pub(crate) struct Running {
     pub vm: Vm,
     pub code: Arc<str>,
+    /// The prototype of the program's body: `0` for a fresh run, past the boot modules' protos when the runtime
+    /// has them.
+    pub entry_proto: usize,
     started: bool,
     timer_armed: bool,
     /// Active time earlier runs of the same execution used, before a resume.
@@ -405,6 +408,7 @@ impl Program {
             active: Duration::ZERO,
             carried: Default::default(),
         };
+        check_suspend_blockers(&r.vm)?;
         snapshot::capture(&r.vm, &capture).map_err(|refusal| refused(&r.vm, refusal))
     }
 
@@ -546,7 +550,7 @@ impl Program {
                     snapshot::restart_calls(&mut r.vm);
                     if r.vm.frames.is_empty() && !r.resumed() {
                         r.vm.cooperative_block = true;
-                        run::call_main(&mut r.vm);
+                        run::call_main(&mut r.vm, r.entry_proto);
                         r.vm.cooperative_block = false;
                     }
                 }
@@ -763,9 +767,18 @@ impl Program {
         // The reference hands queued calls to its driver at every stop, before anyone can suspend the run.
         crate::host::launch(&mut r.vm);
         let request = self.shared.take_request();
-        if request.is_none() && r.skip > 0 {
-            r.skip -= 1;
-            return None;
+        if request.is_none() {
+            if r.skip > 0 {
+                r.skip -= 1;
+                return None;
+            }
+            // Transparent round-trip mode skips points holding un-restorable live host calls,
+            // active suspend guards, or streaming-response accessors (which become Lost on resume).
+            if r.vm.host.calls.iter().any(|c| c.path.is_none()) || r.vm.host.has_roundtrip_blocker()
+            {
+                r.round_trip_every = r.round_trip_every.saturating_mul(2).min(ROUNDTRIP_MAX);
+                return None;
+            }
         }
         let (used, carried) = r.vm.budget_used();
         let active = used.max(r.active_before);
@@ -782,14 +795,8 @@ impl Program {
                 let result = captured
                     .map_err(|refusal| refused(&r.vm, refusal))
                     .and_then(|state| {
-                        // A response the state still reaches with a body that can deliver data would resume without it.
-                        let live = crate::host::live_responses(&r.vm);
-                        if !live.is_empty() {
-                            return Err(SuspendError::other(format!(
-                                "The run can't be suspended while it holds a response from {} whose body is still live.",
-                                live.join(", ")
-                            )));
-                        }
+                        // A live response body or an active guard the state still reaches would resume without it.
+                        check_suspend_blockers(&r.vm)?;
                         let size = snapshot::to_bytes(&state).len();
                         match max_bytes {
                             Some(max) if size > max => Err(SuspendError::other(format!(
@@ -817,11 +824,7 @@ impl Program {
                 let Ok(state) = captured else {
                     return None;
                 };
-                // A call whose function can't be found again holds live host values: as the reference does, the
-                // round trip waits until it completes.
-                if r.vm.host.calls.iter().any(|c| c.path.is_none()) {
-                    return None;
-                }
+                // Already checked before capture when `request.is_none()`.
                 let bytes = snapshot::to_bytes(&state);
                 // A large state skips the next round trips in proportion to its size, as the reference's round-trip
                 // mode does (at a quarter of its rate, to keep more points): a deep or heavy run still round-trips
@@ -919,6 +922,25 @@ impl Drop for Program {
 const CANNOT_WAIT: &str = "The run waits for asynchronous host work, which a synchronous run can't wait for on \
                            wasm32: drive it as a future, with `execute_async` or `run_async`.";
 
+/// Refuses a suspend (or a save) when the run still reaches a live response body or an active guard: the state
+/// would resume without the data or the resource.
+fn check_suspend_blockers(vm: &Vm) -> Result<(), SuspendError> {
+    let blockers = crate::host::suspend_blockers(vm);
+    if !blockers.responses.is_empty() {
+        return Err(SuspendError::other(format!(
+            "The run can't be suspended while it holds a response from {} whose body is still live.",
+            blockers.responses.join(", ")
+        )));
+    }
+    if !blockers.guards.is_empty() {
+        return Err(SuspendError::other(format!(
+            "The run can't be suspended while it holds an active resource: {}.",
+            blockers.guards.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// Why the run's state couldn't be saved.
 fn refused(vm: &Vm, refusal: Refusal) -> SuspendError {
     match refusal {
@@ -989,9 +1011,15 @@ fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::Sna
 
 impl Running {
     pub fn new(vm: Vm, code: Arc<str>) -> Self {
+        Self::new_with_entry(vm, code, 0)
+    }
+
+    /// A run whose body is prototype `entry_proto` of the VM's tables.
+    pub fn new_with_entry(vm: Vm, code: Arc<str>, entry_proto: usize) -> Self {
         Self {
             vm,
             code,
+            entry_proto,
             started: false,
             timer_armed: false,
             active_before: Duration::ZERO,

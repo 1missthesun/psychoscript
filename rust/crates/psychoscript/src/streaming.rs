@@ -21,7 +21,7 @@ use std::task::{Context, Poll, Waker};
 
 use rustc_hash::FxHashMap;
 
-use crate::host_function::{HostError, HostFunction, HostResult, HostValue};
+use crate::host_function::{HostError, HostFunction, HostResult, HostValue, SuspendGuard};
 use crate::value::Value;
 
 /// A response body the host streams to the program.
@@ -167,20 +167,8 @@ pub(crate) struct Stream {
     /// a body method settled after it could read the body, or a cancel or an iterator's return went through. Until
     /// then the body can still deliver data (one that errored counts too), and a suspend reaching it is refused.
     ended: bool,
-}
-
-/// The streaming response a program function was made for: its body blocks a suspend while it is live and the run
-/// still reaches the function.
-pub(crate) struct Held {
-    /// The call that gave the response: `fetch`, `fetch.clone`.
-    pub(crate) label: String,
-    stream: Arc<Mutex<Stream>>,
-}
-
-impl Held {
-    pub(crate) fn live(&self) -> bool {
-        !lock(&self.stream).ended
-    }
+    /// The guards of the functions made for this body, which block a suspend until the program sees it end.
+    guards: Vec<SuspendGuard>,
 }
 
 fn type_error(message: &str) -> HostValue {
@@ -225,6 +213,15 @@ impl Stream {
             released_open: Vec::new(),
             wakers: Vec::new(),
             ended: false,
+            guards: Vec::new(),
+        }
+    }
+
+    /// Marks the body ended for the program, releasing the guards of its functions: it can deliver no more data.
+    fn mark_ended(&mut self) {
+        self.ended = true;
+        for guard in self.guards.drain(..) {
+            guard.release();
         }
     }
 
@@ -300,7 +297,7 @@ impl Stream {
                 if self.disturbed {
                     // The reference marks the body read when a body method could read it: it wasn't locked.
                     if self.reader.is_none() {
-                        self.ended = true;
+                        self.mark_ended();
                     }
                     Progress::Done(Err(type_error("Body already used")))
                 } else if self.reader.is_some() {
@@ -349,7 +346,7 @@ impl Stream {
                     }
                 }
                 _ => {
-                    self.ended = true;
+                    self.mark_ended();
                     Progress::Done(Ok(step(HostValue::Undefined, true)))
                 }
             },
@@ -362,7 +359,7 @@ impl Stream {
                     Progress::Done(cancelled.map(|_| step(HostValue::Undefined, true)))
                 }
                 _ => {
-                    self.ended = true;
+                    self.mark_ended();
                     Progress::Done(Ok(step(HostValue::Undefined, true)))
                 }
             },
@@ -375,13 +372,13 @@ impl Stream {
         self.disturbed = true;
         match &self.flow {
             Flow::Closed => {
-                self.ended = true;
+                self.mark_ended();
                 Ok(HostValue::Undefined)
             }
             Flow::Errored(e) => Err(e.clone()),
             Flow::Readable => {
                 self.flow = Flow::Closed;
-                self.ended = true;
+                self.mark_ended();
                 self.body.cancel(reason);
                 self.wake();
                 Ok(HostValue::Undefined)
@@ -451,6 +448,7 @@ impl Stream {
                 },
             };
             let progress = self.started.get_mut(&ticket).expect("a started call");
+            let ended;
             let done = match progress {
                 Progress::Consume { kind, buf } => match chunk {
                     Some(Ok(b)) => {
@@ -458,26 +456,24 @@ impl Stream {
                         continue;
                     }
                     None => {
-                        self.ended = true;
+                        ended = true;
                         consumed(*kind, std::mem::take(buf))
                     }
                     Some(Err(e)) => {
-                        self.ended = true;
+                        ended = true;
                         Err(e)
                     }
                 },
                 Progress::Read { iter, .. } => {
                     let iter = *iter;
-                    let ended = !matches!(chunk, Some(Ok(_)));
-                    if chunk.is_none() {
-                        self.ended = true;
-                    }
+                    let read_ended = !matches!(chunk, Some(Ok(_)));
+                    ended = chunk.is_none();
                     let result = match chunk {
                         Some(Ok(b)) => Ok(step(HostValue::Bytes(b), false)),
                         None => Ok(step(HostValue::Undefined, true)),
                         Some(Err(e)) => Err(e),
                     };
-                    if ended
+                    if read_ended
                         && let Some(iter) = iter
                         && let Some(it) = self.iters.get_mut(&iter)
                     {
@@ -489,6 +485,9 @@ impl Stream {
                 }
                 Progress::Done(_) => unreachable!(),
             };
+            if ended {
+                self.mark_ended();
+            }
             self.reading.pop_front();
             self.started.insert(ticket, Progress::Done(done));
             self.wake();
@@ -653,8 +652,8 @@ pub(crate) struct Surface {
     pub methods: Vec<(&'static str, HostFunction)>,
     pub body_used: Getter,
     pub body: Option<BodySurface>,
-    /// The response the getters and `getReader` are tied to; none without a body.
-    pub held: Option<Arc<Held>>,
+    /// The guard of the body the getters and `getReader` are tied to; none without a body.
+    pub held: Option<SuspendGuard>,
 }
 
 /// A reader `getReader` attached: its methods, and the host function its `closed` reads once.
@@ -700,10 +699,14 @@ fn first(args: Vec<HostValue>) -> HostValue {
 
 pub(crate) fn surface(response: &StreamingResponse, epoch: &Epoch, label: &str) -> Surface {
     let held = response.body.as_ref().map(|stream| {
-        Arc::new(Held {
-            label: label.to_owned(),
-            stream: stream.clone(),
-        })
+        let mut s = lock(stream);
+        let guard = SuspendGuard::streaming(label.to_owned());
+        if s.ended {
+            guard.release();
+        } else {
+            s.guards.push(guard.clone());
+        }
+        guard
     });
     let kinds = [
         ("text", Consume::Text),
@@ -864,7 +867,7 @@ fn reader_object(
     stream: &Arc<Mutex<Stream>>,
     epoch: &Epoch,
     reader: u64,
-    held: &Option<Arc<Held>>,
+    held: &Option<SuspendGuard>,
 ) -> HostValue {
     let read = {
         let (stream, epoch) = (stream.clone(), epoch.clone());
