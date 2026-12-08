@@ -444,7 +444,7 @@ test("snapshot validation enforces strict build, maxBytes, and rejects cross-API
   }
 })
 
-test("bindings() is shallow, bounded, and never invokes getters", async () => {
+test("bindings() is bounded and never invokes getters", async () => {
   const session = Runtime.make().experimental.session()
   await evalOk(
     session,
@@ -462,6 +462,21 @@ test("bindings() is shallow, bounded, and never invokes getters", async () => {
     { name: "o", kind: "const", type: "object", sizeHint: 1, preview: "[Object]", cellId: "cell-1", lastCell: 1, loaded: true },
     { name: "buf", kind: "const", type: "object", sizeHint: 12, preview: "[Uint8Array]", cellId: "cell-1", lastCell: 1, loaded: true },
     { name: "large", kind: "const", type: "string", sizeHint: 200, preview: `"${"x".repeat(80)}"…`, cellId: "cell-1", lastCell: 1, loaded: true },
+  ])
+})
+
+test("bindings() sizeHint counts nested values and estimates big ones from a sample", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(
+    session,
+    `
+    const nested = { rows: ["ab", { s: "cde" }] }; nested.rows.push(nested.rows[1])
+    const wide = { rows: Array.from({ length: 10000 }, () => ({ s: "x".repeat(100) })) }
+  `,
+  )
+  expect(session.bindings().map((b) => [b.name, b.sizeHint])).toEqual([
+    ["nested", 10],
+    ["wide", 1 + 10000 + 10000 * 101],
   ])
 })
 
@@ -623,6 +638,13 @@ test("shared objects, ArrayBuffers, and private closure state unload as one isla
   await evalOk(restored, "let alias = 0")
   expect(await evalOk(restored, "shared.n")).toBe(9)
   expect(gets.length).toBeGreaterThanOrEqual(4)
+})
+
+test("arrays don't pin each other through their shared element attributes", async () => {
+  const { store } = makeMemoryStore(0)
+  const session = Runtime.make().experimental.session({ store })
+  await evalOk(session, "const cold = [{ x: 1 }]; const hot = [2]; const a = { s: {} }; const b = { s: a.s }")
+  expect(await session.unload(["cold", "a"])).toMatchObject({ unloaded: ["cold"], skipped: ["a"] })
 })
 
 test("late-declared global reads fault unloaded variables cleanly", async () => {

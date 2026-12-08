@@ -203,6 +203,11 @@ export type ClassSpec = {
   readonly ctor: Function
   /** Saved fields, in the order a constructor makes them. */
   readonly fields: ReadonlyArray<string>
+  /**
+   * Saved fields holding a VM-internal record that many objects share as a value (an array's element attributes), so
+   * `walkGraph` doesn't treat it as an object they share.
+   */
+  readonly inert?: ReadonlyArray<string>
   /** Own fields that are not saved: caches and runtime configuration, set to `reset`'s values. */
   readonly skip?: ReadonlyArray<string>
   /** Own fields with the same value on every instance. */
@@ -224,7 +229,7 @@ const callable = { tag: "Function" }
 // Built on first use: the VM's modules and this one import each other, so the classes aren't there at load time.
 const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
   { name: "Obj", ctor: Obj, fields: [], obj: true, constants: { tag: "Object" } },
-  { name: "Arr", ctor: Arr, fields: ["items", "elements"], obj: true, constants: { tag: "Array" } },
+  { name: "Arr", ctor: Arr, fields: ["items", "elements"], inert: ["elements"], obj: true, constants: { tag: "Array" } },
   { name: "ErrorObj", ctor: ErrorObj, fields: ["failure"], obj: true, constants: { tag: "Error" } },
   { name: "Arguments", ctor: Arguments, fields: [], obj: true, constants: { tag: "Arguments" } },
   // Only named natives are saved (by name); an unnamed one is a host function, saved as `LostNative`.
@@ -509,7 +514,9 @@ export const walkGraph = (
       if (spec.view !== undefined) {
         for (const v of spec.view(item as never)) push(v)
       } else {
-        for (const field of spec.fields) if (Object.hasOwn(item, field)) push(record[field])
+        for (const field of spec.fields) {
+          if (Object.hasOwn(item, field) && spec.inert?.includes(field) !== true) push(record[field])
+        }
       }
       if (item instanceof Obj) {
         if (item.proto !== null) push(item.proto)

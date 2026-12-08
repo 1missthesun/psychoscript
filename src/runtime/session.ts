@@ -67,12 +67,15 @@ export type UnloadResult = {
   readonly keys: ReadonlyArray<string>
 }
 
-/** A shallow summary of one initialized top-level binding in a session. */
+/** A summary of one initialized top-level binding in a session. */
 export type SessionBinding = {
   readonly name: string
   readonly kind: SessionBindingKind
   readonly type: string
-  /** String length, item/entry/property count, or byte length, depending on the value. */
+  /**
+   * String length, item/entry/property count, or byte length, depending on the value, summed over what its elements,
+   * entries and data properties reach. A big object or graph is sampled, so its hint is an estimate.
+   */
   readonly sizeHint: number
   readonly preview: string
   /** The cell id that first created this binding. */
@@ -875,7 +878,7 @@ export class CellSession<R = never> {
     return snapshot
   }
 
-  /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
+  /** Bounded summary of initialized top-level bindings. Never invokes getters or reads `store`. */
   bindings(): ReadonlyArray<SessionBinding> {
     const entries: Array<SessionBinding> = []
     for (const [name, binding] of this.bindingsMap) {
@@ -1093,15 +1096,47 @@ const summarize = (value: Value): BindingSummary => {
   return { type, sizeHint: sizeOf(value), preview: previewOf(value, type) }
 }
 
+// How many values `sizeOf` counts per binding, and how many entries of each object, so a huge graph costs no more
+// than a small one.
+const SIZE_BUDGET = 4096
+const SIZE_SAMPLE = 64
+
+// Sums `ownSize` over the value and what its elements, entries and data properties reach, breadth first, without
+// following prototypes or running getters. An object's first `SIZE_SAMPLE` entries stand for all of them, and counting
+// stops after `SIZE_BUDGET` values, so for a big graph the result is an estimate.
 const sizeOf = (value: Value): number => {
-  if (typeof value === "string") return value.length
+  const seen = new Set<Obj>()
+  const queue: Array<readonly [Value, number]> = [[value, 1]]
+  let total = 0
+  for (let at = 0; at < queue.length && at < SIZE_BUDGET; at++) {
+    const [item, weight] = queue[at]!
+    if (typeof item === "string") total += item.length * weight
+    if (!(item instanceof Obj) || seen.has(item)) continue
+    seen.add(item)
+    const size = ownSize(item)
+    total += size * weight
+    const sample = entries(item).take(SIZE_SAMPLE).toArray()
+    const scale = sample.length < SIZE_SAMPLE ? weight : (weight * size) / SIZE_SAMPLE
+    for (const entry of sample) for (const child of entry) if (queue.length < SIZE_BUDGET) queue.push([child, scale])
+  }
+  return Math.round(total)
+}
+
+const ownSize = (value: Obj): number => {
   if (value instanceof Arr) return value.items.length
   if (value instanceof MapObj) return value.map.size
   if (value instanceof SetObj) return value.set.size
   if (value instanceof ArrayBufferObj) return value.data.byteLength
   if (value instanceof DataViewObj) return value.view.byteLength
   if (value instanceof Bytes) return value.bytes.byteLength
-  return value instanceof Obj ? value.props.size : 0
+  return value.props.size
+}
+
+function* entries(value: Obj): Generator<ReadonlyArray<Value>> {
+  if (value instanceof Arr) return yield* value.items.values().map((item) => [item])
+  if (value instanceof MapObj) return yield* value.map
+  if (value instanceof SetObj) return yield* value.set.liveKeys().map((key) => [key])
+  for (const slot of value.props.values()) if ("value" in slot) yield [slot.value]
 }
 
 const previewOf = (value: Value, type: string): string => {
