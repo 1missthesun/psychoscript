@@ -165,11 +165,15 @@ const MAX_OFFSET_MS: f64 = 64_800_000.0;
 
 /// The run's clock when it has one (`ClockProvider`), else the host's.
 #[inline]
-pub(crate) fn now_ms(vm: &Vm) -> f64 {
-    match vm.host.clock() {
-        Some(clock) => clock.now_ms(),
-        None => system_now_ms(),
+pub(crate) fn now_ms(vm: &mut Vm) -> Result<f64, Value> {
+    if let Some(clock) = vm.host.clock() {
+        let res = clock.now_ms();
+        return match res {
+            Ok(ms) => Ok(ms),
+            Err(msg) => Err(vm.error(&msg)),
+        };
     }
+    Ok(system_now_ms())
 }
 
 /// Sanitized `utc_offset_ms` from a host `ClockProvider`: non-finite values become UTC `(0.0, "UTC")`, and finite
@@ -798,12 +802,12 @@ fn from_components(n: &[f64]) -> f64 {
 
 fn date_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     if !matches!(this, Value::Uninit) {
-        let s = display(time_clip(now_ms(vm)));
+        let s = display(time_clip(now_ms(vm)?));
         return Ok(vm.string_val(s));
     }
     let mut c = Conversions::default();
     let t = match args.len() {
-        0 => time_clip(now_ms(vm)),
+        0 => time_clip(now_ms(vm)?),
         1 => {
             if let Some(t) = time_of(vm, &args[0]) {
                 t
@@ -826,7 +830,7 @@ fn date_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 }
 
 fn date_now(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
-    Ok(Value::Num(time_clip(now_ms(vm))))
+    Ok(Value::Num(time_clip(now_ms(vm)?)))
 }
 
 fn date_parse(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {

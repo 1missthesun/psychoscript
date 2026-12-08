@@ -1,6 +1,6 @@
 [package]
 name = "psychoscript-std"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -22,7 +22,7 @@ crypto = ["dep:ring"]
 compression = ["dep:flate2"]
 
 [dependencies]
-psychoscript = { version = "0.3", path = "../psychoscript", default-features = false }
+psychoscript = { version = "0.4", path = "../psychoscript", default-features = false }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = "2"
 zeroize = "1.9"

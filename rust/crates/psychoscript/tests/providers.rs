@@ -8,8 +8,9 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use psychoscript::{
-    ClockProvider, DisabledRandom, FixedClock, HostFunction, HostValue, Json, ProgramOptions,
-    RandomProvider, RunOutcome, Runtime, SeededRandom, Snapshot, SystemClock, from_bytes, to_bytes,
+    ClockProvider, DisabledClock, DisabledRandom, FixedClock, HostFunction, HostValue, Json,
+    ProgramOptions, RandomProvider, RunOutcome, Runtime, SeededRandom, Snapshot, SystemClock,
+    from_bytes, to_bytes,
 };
 use serde_json::json;
 
@@ -247,8 +248,8 @@ struct SteppingClock {
 }
 
 impl ClockProvider for SteppingClock {
-    fn now_ms(&self) -> f64 {
-        self.now.fetch_add(self.step, Ordering::Relaxed) as f64
+    fn now_ms(&self) -> Result<f64, String> {
+        Ok(self.now.fetch_add(self.step, Ordering::Relaxed) as f64)
     }
 }
 
@@ -284,8 +285,8 @@ const SUMMER_END: f64 = 1_793_491_200_000.0;
 struct DstClock(f64);
 
 impl ClockProvider for DstClock {
-    fn now_ms(&self) -> f64 {
-        self.0
+    fn now_ms(&self) -> Result<f64, String> {
+        Ok(self.0)
     }
 
     fn utc_offset_ms(&self, utc_ms: f64) -> (f64, String) {
@@ -338,6 +339,133 @@ fn a_clock_whose_offset_depends_on_the_instant_shifts_time_like_dst() {
         run(&summer, "return Date.parse('2026-07-15T12:00:00')"),
         json!(1_784_109_600_000i64)
     );
+}
+
+// ---------- ClockProvider: DisabledClock & failing clocks ----------
+
+#[test]
+fn a_disabled_clock_fails_current_time_reads_with_message_and_location() {
+    const MESSAGE: &str = "E_NONDETERMINISTIC: clock disabled";
+    let rt = Runtime::make().clock(DisabledClock::new(MESSAGE));
+
+    // Uncaught failures produce a Diagnostic carrying the message and exact source line & column.
+    let cases = [
+        ("const a = 1;\nconst b = 2;\n  return Date.now();", (3, 10)),
+        ("const a = 1;\nconst b = 2;\n  return new Date();", (3, 10)),
+        ("const a = 1;\nconst b = 2;\n  return Date();", (3, 10)),
+        (
+            "const a = 1;\nconst b = 2;\n  return Date[\"now\"]();",
+            (3, 10),
+        ),
+        ("const a = 1;\nconst b = 2;\n  console.time(\"x\");", (3, 3)),
+    ];
+    for (code, expected_loc) in cases {
+        let diag = rt.execute(code).result.unwrap_err();
+        let message = diag.message_lossy();
+        assert!(message.contains(MESSAGE), "{code}: {message}");
+        assert_eq!(diag.location, Some(expected_loc), "{code}: {diag:?}");
+    }
+
+    // JS try/catch catches the error cleanly.
+    assert_eq!(
+        run(
+            &rt,
+            "try { Date.now(); } catch (e) { return [e.name, e.message]; }"
+        ),
+        json!(["Error", MESSAGE])
+    );
+    assert_eq!(thrown(&rt, "new Date()"), json!(["Error", MESSAGE]));
+    assert_eq!(thrown(&rt, "Date()"), json!(["Error", MESSAGE]));
+    assert_eq!(thrown(&rt, "Date[\"now\"]()"), json!(["Error", MESSAGE]));
+    assert_eq!(
+        thrown_code(&rt, "console.time(\"x\");"),
+        json!(["Error", MESSAGE])
+    );
+}
+
+#[test]
+fn a_disabled_clock_allows_deterministic_dates_in_utc() {
+    let rt = Runtime::make().clock(DisabledClock::new("E_NONDETERMINISTIC: clock disabled"));
+    assert_eq!(
+        run(
+            &rt,
+            r#"
+            const epoch = new Date(0);
+            const iso = new Date("2026-01-01T00:00:00Z");
+            return [
+                epoch.toISOString(),
+                epoch.getTimezoneOffset(),
+                epoch.toTimeString(),
+                iso.toISOString(),
+                Date.UTC(2026, 0, 1),
+                Date.parse("2026-01-01T00:00:00Z"),
+            ];
+            "#
+        ),
+        json!([
+            "1970-01-01T00:00:00.000Z",
+            0,
+            "00:00:00 GMT+0000 (Coordinated Universal Time)",
+            "2026-01-01T00:00:00.000Z",
+            1_767_225_600_000i64,
+            1_767_225_600_000i64
+        ])
+    );
+}
+
+/// A clock that succeeds once with `first_ms` and fails every subsequent read.
+struct OneShotClock {
+    first_ms: f64,
+    reads: AtomicU64,
+}
+
+impl ClockProvider for OneShotClock {
+    fn now_ms(&self) -> Result<f64, String> {
+        if self.reads.fetch_add(1, Ordering::Relaxed) == 0 {
+            Ok(self.first_ms)
+        } else {
+            Err("clock budget exhausted".into())
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_succeeds_once_then_fails_propagates_the_second_error() {
+    let rt = Runtime::make().clock(OneShotClock {
+        first_ms: 42_000.0,
+        reads: AtomicU64::new(0),
+    });
+    assert_eq!(
+        run(
+            &rt,
+            r#"
+            const first = Date.now();
+            let second;
+            try {
+                Date.now();
+            } catch (e) {
+                second = [e.name, e.message];
+            }
+            return [first, second];
+            "#
+        ),
+        json!([42_000, ["Error", "clock budget exhausted"]])
+    );
+
+    // console.time succeeds on the first reading, then console.timeEnd fails on the second.
+    let rt = Runtime::make().clock(OneShotClock {
+        first_ms: 1000.0,
+        reads: AtomicU64::new(0),
+    });
+    let diag = rt
+        .execute("console.time(\"t\");\nconsole.timeEnd(\"t\");")
+        .result
+        .unwrap_err();
+    assert!(
+        diag.message_lossy().contains("clock budget exhausted"),
+        "{diag:?}"
+    );
+    assert_eq!(diag.location, Some((2, 1)), "{diag:?}");
 }
 
 // ---------- ClockProvider across suspend, resume and sessions ----------

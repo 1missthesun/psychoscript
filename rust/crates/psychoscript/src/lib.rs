@@ -76,7 +76,8 @@ pub use live_session::{LiveSession, Root};
 pub use module_bytes::DecodeError;
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
 pub use providers::{
-    ClockProvider, DisabledRandom, FixedClock, RandomProvider, SeededRandom, SystemClock,
+    ClockProvider, DisabledClock, DisabledRandom, FixedClock, RandomProvider, SeededRandom,
+    SystemClock,
 };
 pub use run::{Code, Compiled, CompiledModule};
 pub use runtime::{

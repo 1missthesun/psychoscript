@@ -13,7 +13,7 @@
 /// resuming runtime's provider, so a clock is never saved in a snapshot.
 pub trait ClockProvider: Send + Sync {
     /// The current wall-clock time, in milliseconds since the Unix epoch.
-    fn now_ms(&self) -> f64;
+    fn now_ms(&self) -> Result<f64, String>;
 
     /// The local time zone's offset from UTC at `utc_ms`, in milliseconds, east of UTC positive (for example
     /// `3_600_000.0` for UTC+1), and its designation such as `"UTC"` or `"PST"`.
@@ -32,8 +32,8 @@ pub trait ClockProvider: Send + Sync {
 pub struct SystemClock;
 
 impl ClockProvider for SystemClock {
-    fn now_ms(&self) -> f64 {
-        crate::builtins::date::system_now_ms()
+    fn now_ms(&self) -> Result<f64, String> {
+        Ok(crate::builtins::date::system_now_ms())
     }
 
     fn utc_offset_ms(&self, utc_ms: f64) -> (f64, String) {
@@ -71,12 +71,35 @@ impl FixedClock {
 }
 
 impl ClockProvider for FixedClock {
-    fn now_ms(&self) -> f64 {
-        self.now_ms
+    fn now_ms(&self) -> Result<f64, String> {
+        Ok(self.now_ms)
     }
 
     fn utc_offset_ms(&self, _utc_ms: f64) -> (f64, String) {
         (self.offset_ms, self.designation.clone())
+    }
+}
+
+/// A clock that refuses every read of the current time, for a host that makes wall-clock time an error the program
+/// sees: `now_ms` fails with `message`, while `utc_offset_ms` stays UTC so deterministic dates (`new Date(0)`,
+/// `Date.parse`) still work.
+#[derive(Clone, Debug)]
+pub struct DisabledClock {
+    message: String,
+}
+
+impl DisabledClock {
+    /// A clock whose reads of the current time fail with `message`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl ClockProvider for DisabledClock {
+    fn now_ms(&self) -> Result<f64, String> {
+        Err(self.message.clone())
     }
 }
 

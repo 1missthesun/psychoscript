@@ -47,8 +47,8 @@ impl Clock {
 }
 
 impl ClockProvider for Clock {
-    fn now_ms(&self) -> f64 {
-        self.now() as f64
+    fn now_ms(&self) -> Result<f64, String> {
+        Ok(self.now() as f64)
     }
 
     fn utc_offset_ms(&self, utc_ms: f64) -> (f64, String) {
