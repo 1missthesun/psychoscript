@@ -384,6 +384,14 @@ pub struct RunHost {
     pub(crate) epoch: crate::streaming::Epoch,
     /// The VM's fuel counters, which it checks only when its step budget runs out.
     pub(crate) meter: Meter,
+    /// The host's clock and random providers (`Runtime::clock`, `Runtime::random`), boxed so the default path
+    /// keeps `RunHost` compact and allocates nothing. Not saved with the run.
+    pub(crate) providers: Option<Box<HostProviders>>,
+}
+
+pub(crate) struct HostProviders {
+    pub(crate) clock: Option<Arc<dyn crate::providers::ClockProvider>>,
+    pub(crate) random: Option<Arc<dyn crate::providers::RandomProvider>>,
 }
 
 /// A call in flight a resumed run starts again: its promise, id, label, path, arguments, owner, site, and how.
@@ -485,7 +493,30 @@ impl RunHost {
                 bytecode: false,
                 counted: false,
             },
+            providers: None,
         }
+    }
+
+    pub(crate) fn set_providers(
+        &mut self,
+        clock: Option<Arc<dyn crate::providers::ClockProvider>>,
+        random: Option<Arc<dyn crate::providers::RandomProvider>>,
+    ) {
+        self.providers = if clock.is_some() || random.is_some() {
+            Some(Box::new(HostProviders { clock, random }))
+        } else {
+            None
+        };
+    }
+
+    #[inline]
+    pub(crate) fn clock(&self) -> Option<&dyn crate::providers::ClockProvider> {
+        self.providers.as_deref().and_then(|p| p.clock.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn random(&self) -> Option<&dyn crate::providers::RandomProvider> {
+        self.providers.as_deref().and_then(|p| p.random.as_deref())
     }
 
     /// A run with no host globals, for what the snapshot's tables need.
@@ -2951,6 +2982,9 @@ fn is_runtime_module(specifier: &str) -> bool {
     specifier.starts_with("node:")
         || specifier == "bun"
         || specifier.starts_with("bun:")
+        || specifier
+            .strip_prefix("std:")
+            .is_some_and(|rest| !rest.is_empty())
         || CORE_MODULES.contains(&specifier.split('/').next().unwrap_or_default())
 }
 

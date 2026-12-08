@@ -366,7 +366,8 @@ pub fn start(
     let setup = rt.setup();
     let run = Run::new(options.run_id.clone(), Data::Null);
     let globals = setup.globals_for(&run);
-    let host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    host.set_providers(setup.clock.clone(), setup.random.clone());
     let mut vm = Vm::new(host, setup.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
@@ -418,7 +419,8 @@ pub fn start_for_resume(
             "This state was saved by a runtime with other host globals; resume it with the same ones.",
         ));
     }
-    let host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    host.set_providers(setup.clock.clone(), setup.random.clone());
     let mut vm = Vm::new(host, restored.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();

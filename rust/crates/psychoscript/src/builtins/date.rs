@@ -9,6 +9,7 @@ use super::fuel::Conversions;
 use crate::locale::DateKind;
 use crate::object::*;
 use crate::ops::Hint;
+use crate::providers::ClockProvider;
 use crate::value::{Id, Value};
 use crate::vm::{Res, Vm};
 
@@ -136,8 +137,8 @@ fn zone() -> Option<&'static tz::TimeZone> {
     .as_ref()
 }
 
-/// The zone's offset from UTC in milliseconds at UTC time `t`, with its designation.
-fn offset_at(t: f64) -> (f64, String) {
+/// The host zone's offset from UTC in milliseconds at UTC time `t`, with its designation.
+pub(crate) fn system_utc_offset_ms(t: f64) -> (f64, String) {
     let Some(z) = zone() else {
         return (0.0, "UTC".into());
     };
@@ -151,24 +152,58 @@ fn offset_at(t: f64) -> (f64, String) {
     }
 }
 
-fn local_time(t: f64) -> f64 {
-    t + offset_at(t).0
-}
-
-/// UTC(t): the UTC time of local time `t`.
-fn utc(t: f64) -> f64 {
-    if !t.is_finite() {
-        return f64::NAN;
-    }
-    let guess = t - offset_at(t).0;
-    t - offset_at(guess).0
-}
-
-pub(crate) fn now() -> f64 {
+/// The host's clock in milliseconds since the epoch.
+pub(crate) fn system_now_ms() -> f64 {
     crate::time::SystemTime::now()
         .duration_since(crate::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as f64)
         .unwrap_or(0.0)
+}
+
+/// The maximum supported timezone offset magnitude: ±18:00:00 in milliseconds, matching `icu_time::UtcOffset`.
+const MAX_OFFSET_MS: f64 = 64_800_000.0;
+
+/// The run's clock when it has one (`ClockProvider`), else the host's.
+#[inline]
+pub(crate) fn now_ms(vm: &Vm) -> f64 {
+    match vm.host.clock() {
+        Some(clock) => clock.now_ms(),
+        None => system_now_ms(),
+    }
+}
+
+/// Sanitized `utc_offset_ms` from a host `ClockProvider`: non-finite values become UTC `(0.0, "UTC")`, and finite
+/// values are clamped to `±64_800_000.0` ms (±18:00:00) so calendar arithmetic and ICU4X agree and never overflow.
+pub(crate) fn clock_utc_offset_ms(t: f64, clock: &dyn ClockProvider) -> (f64, String) {
+    let (offset, designation) = clock.utc_offset_ms(t);
+    if !offset.is_finite() {
+        return (0.0, "UTC".into());
+    }
+    (offset.clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS), designation)
+}
+
+/// The zone's offset from UTC in milliseconds at UTC time `t`, with its designation.
+fn offset_at(t: f64, clock: Option<&dyn ClockProvider>) -> (f64, String) {
+    match clock {
+        Some(clock) => clock_utc_offset_ms(t, clock),
+        None => system_utc_offset_ms(t),
+    }
+}
+
+fn local_time(t: f64, clock: Option<&dyn ClockProvider>) -> f64 {
+    if !t.is_finite() {
+        return f64::NAN;
+    }
+    t + offset_at(t, clock).0
+}
+
+/// UTC(t): the UTC time of local time `t`.
+fn utc(t: f64, clock: Option<&dyn ClockProvider>) -> f64 {
+    if !t.is_finite() {
+        return f64::NAN;
+    }
+    let guess = t - offset_at(t, clock).0;
+    t - offset_at(guess, clock).0
 }
 
 // ---------- formatting ----------
@@ -224,8 +259,8 @@ fn utc_string(t: f64) -> String {
     )
 }
 
-fn date_string(t: f64) -> String {
-    let f = fields(local_time(t));
+fn date_string(t: f64, clock: Option<&dyn ClockProvider>) -> String {
+    let f = fields(local_time(t, clock));
     format!(
         "{} {} {:02} {}",
         DAYS[f.weekday as usize],
@@ -243,8 +278,8 @@ fn zone_name(designation: &str, offset: f64) -> String {
     }
 }
 
-fn time_string(t: f64) -> String {
-    let (offset, designation) = offset_at(t);
+fn time_string(t: f64, clock: Option<&dyn ClockProvider>) -> String {
+    let (offset, designation) = offset_at(t, clock);
     let f = fields(t + offset);
     let mins = (offset / 60_000.0) as i64;
     format!(
@@ -271,7 +306,7 @@ fn digits(b: &[u8], i: &mut usize, n: usize) -> Option<i64> {
 }
 
 /// The ECMAScript date-time string format, as JavaScriptCore accepts it.
-fn parse_iso(s: &str) -> Option<f64> {
+fn parse_iso(s: &str, clock: Option<&dyn ClockProvider>) -> Option<f64> {
     let b = s.as_bytes();
     let mut i = 0;
     let year = match b.first()? {
@@ -360,7 +395,7 @@ fn parse_iso(s: &str) -> Option<f64> {
     let t = make_date(dayn, make_time(h as f64, m as f64, sec as f64, ms));
     Some(match offset {
         Some(o) => t - o,
-        None if has_time => utc(t),
+        None if has_time => utc(t, clock),
         None => t,
     })
 }
@@ -484,7 +519,7 @@ fn zone_word(w: &str) -> Option<i64> {
 
 /// The fallback formats JavaScriptCore accepts: RFC 2822, `toString` output, `Month D, YYYY`, `M/D/YYYY` and
 /// the like, in local time unless a zone is given.
-fn parse_legacy(s: &str) -> Option<f64> {
+fn parse_legacy(s: &str, clock: Option<&dyn ClockProvider>) -> Option<f64> {
     let toks = tokens(s)?;
     let (mut year, mut month, mut dt): (Option<i64>, Option<i64>, Option<i64>) = (None, None, None);
     let (mut h, mut mi, mut sec, mut ms) = (None::<i64>, 0i64, 0i64, 0i64);
@@ -651,12 +686,12 @@ fn parse_legacy(s: &str) -> Option<f64> {
     );
     Some(match offset {
         Some(o) => t - o as f64 * 60_000.0,
-        None => utc(t),
+        None => utc(t, clock),
     })
 }
 
-pub fn parse(s: &str) -> f64 {
-    let t = parse_iso(s).or_else(|| parse_legacy(s.trim()));
+fn parse_with_clock(s: &str, clock: Option<&dyn ClockProvider>) -> f64 {
+    let t = parse_iso(s, clock).or_else(|| parse_legacy(s.trim(), clock));
     time_clip(t.unwrap_or(f64::NAN))
 }
 
@@ -763,12 +798,12 @@ fn from_components(n: &[f64]) -> f64 {
 
 fn date_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     if !matches!(this, Value::Uninit) {
-        let s = iso_string(now());
+        let s = display(time_clip(now_ms(vm)));
         return Ok(vm.string_val(s));
     }
     let mut c = Conversions::default();
     let t = match args.len() {
-        0 => now(),
+        0 => time_clip(now_ms(vm)),
         1 => {
             if let Some(t) = time_of(vm, &args[0]) {
                 t
@@ -776,27 +811,27 @@ fn date_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
                 let mut p = [args[0]];
                 c.convert(vm, &[Hint::Default], &mut p, false)?;
                 match p[0] {
-                    Value::Str(s) => parse(vm.text(s)),
+                    Value::Str(s) => parse_with_clock(vm.text(s), vm.host.clock()),
                     v => time_clip(vm.number_of(&v)?),
                 }
             }
         }
         _ => {
             let n = numbers(vm, &mut c, args)?;
-            time_clip(utc(from_components(&n)))
+            time_clip(utc(from_components(&n), vm.host.clock()))
         }
     };
     let r = Ok(new_date(vm, t));
     c.finish(vm, r)
 }
 
-fn date_now(_vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
-    Ok(Value::Num(now()))
+fn date_now(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
+    Ok(Value::Num(time_clip(now_ms(vm))))
 }
 
 fn date_parse(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let s = vm.string_of(&arg(args, 0))?;
-    Ok(Value::Num(parse(vm.text(s))))
+    Ok(Value::Num(parse_with_clock(vm.text(s), vm.host.clock())))
 }
 
 fn date_utc(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
@@ -837,16 +872,31 @@ fn format_with(vm: &mut Vm, this: &Value, name: &str, f: fn(f64) -> String) -> R
     Ok(vm.string_val(s))
 }
 
+fn format_with_clock(
+    vm: &mut Vm,
+    this: &Value,
+    name: &str,
+    f: fn(f64, Option<&dyn ClockProvider>) -> String,
+) -> Res {
+    let t = this_date(vm, this, name)?.1;
+    let s = if t.is_finite() {
+        f(t, vm.host.clock())
+    } else {
+        "Invalid Date".into()
+    };
+    Ok(vm.string_val(s))
+}
+
 fn to_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     format_with(vm, &this, "toString", iso_string)
 }
 
 fn to_date_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
-    format_with(vm, &this, "toDateString", date_string)
+    format_with_clock(vm, &this, "toDateString", date_string)
 }
 
 fn to_time_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
-    format_with(vm, &this, "toTimeString", time_string)
+    format_with_clock(vm, &this, "toTimeString", time_string)
 }
 
 fn to_utc_string(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
@@ -1076,10 +1126,25 @@ fn locale_read(
     };
     // The default providers check a time zone against their data before the call; a host's checks it itself.
     match date_locale::resolve(t, &request, vm.locale.is_none()) {
-        Ok(Some(options)) => match provider.format_date(t, &request.tags, &options) {
-            Ok(s) => Ok(vm.string_val(s)),
-            Err(message) => Err(vm.range_error(&message)),
-        },
+        Ok(Some(options)) => {
+            // The built-in ICU provider with a run clock and no `timeZone` formats in the clock's zone, not the
+            // host's ambient one.
+            #[cfg(feature = "locale")]
+            let formatted = if vm.locale.is_none()
+                && vm.host.clock().is_some()
+                && options.time_zone.is_none()
+            {
+                date_locale::format_with_clock(t, &request.tags, &options, vm.host.clock())
+            } else {
+                provider.format_date(t, &request.tags, &options)
+            };
+            #[cfg(not(feature = "locale"))]
+            let formatted = provider.format_date(t, &request.tags, &options);
+            match formatted {
+                Ok(s) => Ok(vm.string_val(s)),
+                Err(message) => Err(vm.range_error(&message)),
+            }
+        }
         Ok(None) => Ok(vm.string_val("Invalid Date".into())),
         Err(date_locale::DateError::Range(message)) => Err(vm.range_error(&message)),
         Err(date_locale::DateError::Type(message)) => Err(vm.type_error(&message)),
@@ -1091,7 +1156,9 @@ fn get_timezone_offset(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res 
     if !t.is_finite() {
         return Ok(Value::Num(f64::NAN));
     }
-    Ok(Value::Num((t - local_time(t)) / 60_000.0 + 0.0))
+    Ok(Value::Num(
+        (t - local_time(t, vm.host.clock())) / 60_000.0 + 0.0,
+    ))
 }
 
 const GETTERS: [&str; 16] = [
@@ -1123,7 +1190,11 @@ fn getter(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
         return Ok(Value::Num(f64::NAN));
     }
     let local = which < 8;
-    let f = fields(if local { local_time(t) } else { t });
+    let f = fields(if local {
+        local_time(t, vm.host.clock())
+    } else {
+        t
+    });
     Ok(Value::Num(match which % 8 {
         0 => f.year,
         1 => f.month,
@@ -1192,7 +1263,7 @@ fn set(vm: &mut Vm, c: &mut Conversions, this: Value, args: &[Value], callee: Id
         let t = if time.is_nan() {
             0.0
         } else if local {
-            local_time(time)
+            local_time(time, vm.host.clock())
         } else {
             time
         };
@@ -1229,7 +1300,11 @@ fn set(vm: &mut Vm, c: &mut Conversions, this: Value, args: &[Value], callee: Id
                 time_within_day(t),
             ),
         };
-        time_clip(if local { utc(date) } else { date })
+        time_clip(if local {
+            utc(date, vm.host.clock())
+        } else {
+            date
+        })
     };
     vm.heap[id as usize].kind = Kind::Date(new);
     Ok(Value::Num(new))

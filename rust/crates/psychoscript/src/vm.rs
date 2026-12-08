@@ -1306,6 +1306,11 @@ impl Vm {
         ))
     }
 
+    pub fn error(&mut self, msg: &str) -> Value {
+        let p = self.realm.error_proto;
+        self.failure(p, msg, DiagnosticKind::ExecutionFailure)
+    }
+
     pub fn type_error(&mut self, msg: &str) -> Value {
         let p = self.realm.type_error_proto;
         self.failure(p, msg, DiagnosticKind::ExecutionFailure)

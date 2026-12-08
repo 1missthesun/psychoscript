@@ -1110,14 +1110,22 @@ pub fn setup_globals(vm: &mut Vm) {
     vm.global("structuredClone", clone);
 }
 
-/// Random bytes from the operating system, falling back to the run's generator where there is none.
-fn random_bytes(vm: &mut Vm, n: usize) -> Vec<u8> {
-    use std::io::Read;
+/// Random bytes from the host's provider if configured, else the operating system, falling back to the run's
+/// generator where there is none.
+fn random_bytes(vm: &mut Vm, n: usize) -> Result<Vec<u8>, Value> {
     let mut buf = vec![0u8; n];
+    if let Some(random) = vm.host.random() {
+        let res = random.fill_bytes(&mut buf);
+        return match res {
+            Ok(()) => Ok(buf),
+            Err(msg) => Err(vm.error(&msg)),
+        };
+    }
+    use std::io::Read;
     if let Ok(mut f) = std::fs::File::open("/dev/urandom")
         && f.read_exact(&mut buf).is_ok()
     {
-        return buf;
+        return Ok(buf);
     }
     for b in buf.iter_mut() {
         let mut x = vm.rng;
@@ -1127,11 +1135,11 @@ fn random_bytes(vm: &mut Vm, n: usize) -> Vec<u8> {
         vm.rng = x;
         *b = (x >> 24) as u8;
     }
-    buf
+    Ok(buf)
 }
 
 fn crypto_random_uuid(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
-    let mut b = random_bytes(vm, 16);
+    let mut b = random_bytes(vm, 16)?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h = super::bytes::hex_encode(&b);
@@ -1164,7 +1172,7 @@ fn crypto_get_random_values(vm: &mut Vm, _this: Value, args: &[Value], _: Id) ->
             )));
         }
     };
-    let data = random_bytes(vm, view.byte_len());
+    let data = random_bytes(vm, view.byte_len())?;
     view.data_mut(vm).copy_from_slice(&data);
     Ok(target)
 }

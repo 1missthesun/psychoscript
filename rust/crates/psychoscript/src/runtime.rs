@@ -224,6 +224,8 @@ pub(crate) struct Setup {
     pub translate: Translate,
     pub program_lines: Option<(u32, u32)>,
     pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
+    pub clock: Option<Arc<dyn crate::providers::ClockProvider>>,
+    pub random: Option<Arc<dyn crate::providers::RandomProvider>>,
     pub measure_heap: bool,
     pub offload: bool,
 }
@@ -237,6 +239,8 @@ impl Default for Setup {
             translate: Translate::default(),
             program_lines: None,
             locale: None,
+            clock: None,
+            random: None,
             measure_heap: false,
             offload: true,
         }
@@ -370,6 +374,25 @@ impl Runtime {
     /// [`FallbackLocale`](crate::locale::FallbackLocale)); see [`LocaleProvider`](crate::locale::LocaleProvider).
     pub fn locale(mut self, provider: impl crate::locale::LocaleProvider + 'static) -> Self {
         Arc::make_mut(&mut self.setup).locale = Some(Arc::new(provider));
+        self
+    }
+
+    /// What supplies the current wall-clock time and local time zone for `Date` (and `console.time`), instead of
+    /// the host OS clock; see [`ClockProvider`](crate::providers::ClockProvider). With the default ICU locale
+    /// provider, `Date.prototype.toLocale*String` also uses the clock's offset when no `timeZone` option is given
+    /// (a custom [`Runtime::locale`] provider controls `toLocale*String` itself). Not saved in snapshots: a resumed
+    /// run uses the resuming runtime's clock.
+    pub fn clock(mut self, provider: impl crate::providers::ClockProvider + 'static) -> Self {
+        Arc::make_mut(&mut self.setup).clock = Some(Arc::new(provider));
+        self
+    }
+
+    /// What supplies randomness for `Math.random`, `crypto.randomUUID` and `crypto.getRandomValues`, instead of
+    /// the default generator; see [`RandomProvider`](crate::providers::RandomProvider). Shared across runs started
+    /// from this runtime (and its clones), and not saved in snapshots: a resumed run uses the resuming runtime's
+    /// provider.
+    pub fn random(mut self, provider: impl crate::providers::RandomProvider + 'static) -> Self {
+        Arc::make_mut(&mut self.setup).random = Some(Arc::new(provider));
         self
     }
 
