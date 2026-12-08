@@ -26,6 +26,22 @@ return [
     Math = 1
   }),
   attempt(() => {
+    BigInt = 1
+  }),
+  attempt(() => {
+    require = 1
+  }),
+  attempt(() => {
+    globalThis = 1
+  }),
+  attempt(() => {
+    typeof globalThis
+    globalThis = 1
+  }),
+  attempt(() => {
+    tools = 1
+  }),
+  attempt(() => {
     unknownName = 1
   }),
   (() => {

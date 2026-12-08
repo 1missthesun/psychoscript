@@ -2,6 +2,7 @@
 //! direction and the runtime configurations the reference records are replayed from `conformance/boundary.json`;
 //! these cover the rest.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use psychoscript::{
@@ -597,5 +598,61 @@ fn a_module_name_loads_its_global() {
             return [file("a").name, Loaded === Bun, typeof require("bun").file, typeof (await import("bun")).file]"#
         ),
         json!(["a", true, "function", "function"])
+    );
+}
+
+#[test]
+fn global_names_lists_every_builtin_as_immutable_and_excludes_unbound_names() {
+    let names = psychoscript::global_names();
+    let unique: HashSet<&str> = names.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        names.len(),
+        "duplicate entry in global_names()"
+    );
+    assert!(names.contains(&"BigInt"));
+    assert!(names.contains(&"require"));
+    assert!(names.contains(&"undefined"));
+    assert!(!names.contains(&"globalThis"));
+
+    let rt = Runtime::make();
+    for &name in names {
+        assert_eq!(
+            value(
+                &rt,
+                &format!("return [typeof {name} === 'undefined', void {name}]")
+            ),
+            json!([name == "undefined", null]),
+            "reading built-in {name}"
+        );
+        assert_eq!(
+            failure(&rt, &format!("{name} = 1")),
+            format!("TypeError: Cannot assign to constant '{name}'.\n    at <program>:1:1"),
+            "assigning built-in {name}"
+        );
+    }
+
+    assert_eq!(
+        failure(&rt, "globalThis = 1"),
+        "ReferenceError: Unknown identifier 'globalThis'.\n    at <program>:1:1"
+    );
+    assert_eq!(
+        failure(&rt, "typeof globalThis; globalThis = 1"),
+        "ReferenceError: Unknown identifier 'globalThis'.\n    at <program>:1:20"
+    );
+
+    let host_rt = Runtime::make().globals(|_| {
+        [
+            ("globalThis", HostValue::object::<&str>([])),
+            ("explicitUndef", HostValue::Undefined),
+        ]
+    });
+    assert_eq!(
+        failure(&host_rt, "globalThis = 1"),
+        "TypeError: Cannot assign to constant 'globalThis'.\n    at <program>:1:1"
+    );
+    assert_eq!(
+        failure(&host_rt, "explicitUndef = 1"),
+        "TypeError: Cannot assign to constant 'explicitUndef'.\n    at <program>:1:1"
     );
 }
