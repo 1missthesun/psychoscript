@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix: a write inside an object held in a host global array (`seed[0].n = 7`) is saved. Host arrays' elements are
+  now named like their properties, so the write marks the element changed; before, a snapshot saved the array by name
+  and restoring it brought back the original element.
+
 - Fix: writing an element of a built-in or host global array by a number index (`seed[0] = 7`) now marks it changed,
   so a snapshot saves its contents. Before, the array was saved by name and restored with its original elements; a
   string index (`seed["0"]`) already worked.

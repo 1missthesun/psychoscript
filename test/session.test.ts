@@ -817,6 +817,14 @@ test("an element written to a host global array by index survives save and resto
   expect(await evalOk(restored, "seed")).toEqual([7, 8])
 })
 
+test("a write inside an object in a host global array survives save and restore", async () => {
+  const runtime = Runtime.make({ globals: () => ({ seed: [{ n: 1 }] }) })
+  const session = runtime.experimental.session()
+  await evalOk(session, "seed[0].n = 7")
+  const restored = runtime.experimental.restore(toBytes(session.save()))
+  expect(await evalOk(restored, "seed[0].n")).toBe(7)
+})
+
 test("unload throws SuspendError when no store is configured", async () => {
   const session = Runtime.make().experimental.session()
   await evalOk(session, "const x = 1")
