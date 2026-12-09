@@ -66,6 +66,8 @@ export type CaptureOptions = {
     readonly sources: ReadonlyMap<string, SavedCellSource>
     readonly nextSource: number
     readonly pending?: Map<string, unknown>
+    /** The run ids of the cells in `pending`, written to the header. */
+    readonly runIds?: ReadonlyArray<string>
   }
 }
 
@@ -310,7 +312,8 @@ export const captureVm = (
         : {
             session: {
               nextSource: session.nextSource,
-              ...(session.pending === undefined ? {} : { suspended: true as const }),
+              ...(session.pending === undefined ? {} : { suspended: true as const, runIds: session.runIds ?? [] }),
+              storeKeys: [...seenUnloaded!],
             },
           }),
     },

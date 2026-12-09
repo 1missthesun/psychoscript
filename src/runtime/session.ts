@@ -739,6 +739,7 @@ export class CellSession<R = never> {
         sources: this.sources,
         nextSource: this.nextSource,
         pending: encodePendingCells(this.nextTag, prevActiveTag, live, now),
+        runIds: [...new Set(live.map((cell) => cell.runId))],
       },
     })
     if (saved instanceof SuspendError) {

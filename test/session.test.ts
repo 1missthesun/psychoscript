@@ -1618,6 +1618,35 @@ test("multi-cell session.suspend and experimental.resume preserve logs, bindings
   expect(await evalOk(resumed.session, "[base, a, b, typeof inputs]")).toEqual([10, 42, 15, "undefined"])
 })
 
+test("session snapshot headers list the suspended run ids and every store key they reference", async () => {
+  const { store } = makeMemoryStore(0)
+  const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
+  const runtime = Runtime.make({
+    globals: () => ({
+      wait: Host.fn(
+        ([at]) => {
+          started[at as number]!.resolve()
+          return new Promise(() => {})
+        },
+        { type: "async", idempotent: true },
+      ),
+    }),
+  })
+  const session = runtime.experimental.session({ store })
+  await evalOk(session, "const a = [1]; const b = [2]; const c = [3]")
+  await session.unload(["a"])
+  const storeKeys = () => session.bindings().flatMap((binding) => binding.storeKey ?? [])
+  expect(session.save().header.session?.storeKeys).toEqual(storeKeys())
+
+  await session.unload(["c"])
+  void session.program("await wait(0); a", { runId: "run-A" }).run()
+  void session.program("await wait(1); b", { runId: "run-B" }).run()
+  await Promise.all(started.map((item) => item.promise))
+  const suspended = await session.suspend()
+  expect(suspended.state.header.session).toMatchObject({ runIds: ["run-A", "run-B"], storeKeys: storeKeys() })
+  expect(storeKeys()).toHaveLength(2)
+})
+
 test("psychoscript/effect isolates per-fiber services across concurrent cells and multi-cell resume", async () => {
   const { Context } = await import("effect")
   class Caller extends Context.Service<Caller, string>()("Caller") {}

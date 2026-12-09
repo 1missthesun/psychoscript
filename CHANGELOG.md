@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Sessions (experimental): a session snapshot's `header.session.storeKeys` lists every `SessionStore` key it
+  references, and a suspended one's `header.session.runIds` the run ids of its cells. A host can keep the right blobs
+  and find a suspended cell's run without reading the records or calling `session.bindings()`. Snapshots keep their
+  format.
+
 - A snapshot's build id no longer includes the package version: it is only the hash of what restoring depends on (the
   format, opcodes, frame modes, compiler version, prelude and helper bytecode, static intrinsic names, and the codec's
   shape, which now also covers which classes save their properties, anchored classes and error classes). A release that

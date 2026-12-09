@@ -143,6 +143,8 @@ async) enables `session.unload(names?)` to move cold top-level bindings (groupin
 memory and fault them back in lazily on access. `session.bindings()` returns a summary (`lastCell`, `lastUsedCell`,
 `loaded`, `storeKey`, and a `sizeHint` counted a bounded way into nested values) without running getters or reading
 `store`; `lastUsedCell` is the last cell that read or wrote a binding as it ran, through earlier cells' closures too.
+A session snapshot's `header.session.storeKeys` lists every store key it references, and a suspended one's
+`header.session.runIds` the run ids of its cells.
 Available on both `psychoscript` and `psychoscript/effect`; may change without compatibility guarantees.
 
 ## Host functions
