@@ -18,7 +18,7 @@ use psychoscript::{
     Program, ProgramOptions, RunOutcome, Runtime, Snapshot, Suspender,
 };
 use psychoscript_std::modules::{
-    FsLoader, LoadedModule, MemoryLoader, ModuleLoader, Modules, PreparedEntry,
+    FsLoader, LoadedModule, MemoryLoader, ModuleError, ModuleLoader, Modules, PreparedEntry,
 };
 use psychoscript_std::{Host, Std};
 use serde_json::{Value, json};
@@ -2080,6 +2080,429 @@ fn fs_loader_cache_hits_and_invalidates_on_a_changed_file() {
         "an edited file is read again: {} -> {}",
         misses_after_first,
         loader.cache_misses()
+    );
+}
+
+// ---- several roots and a resolver of the embedder's own ------------------------------------------------------------
+
+#[test]
+fn fs_loader_multi_root_entry_imports_follow_root_order() {
+    let dir = TempDir::new("fs-roots-order");
+    dir.write("root1/shared.js", "export const where = \"root1\";");
+    dir.write("root1/only-first.js", "export const where = \"root1\";");
+    dir.write("root2/shared.js", "export const where = \"root2\";");
+    dir.write("root2/only-second.js", "export const where = \"root2\";");
+    let root1 = dir.join("root1");
+    let root2 = dir.join("root2");
+    let entry = r#"
+        import { where as shared } from "./shared.js";
+        import { where as second } from "./only-second.js";
+        return [shared, second];
+    "#;
+
+    let first = FsLoader::in_roots([root1.clone(), root2.clone()]);
+    assert_eq!(
+        first.base_dir(),
+        root1.as_path(),
+        "the first root is the base"
+    );
+    assert_eq!(first.roots(), &[root1.clone(), root2.clone()]);
+    let bench = module_bench(Modules::new(first.clone()), &root1);
+    assert_eq!(bench.ok(entry), json!(["root1", "root2"]));
+
+    // Reversing the roots reverses which file shadows which, and changes the loader's identity.
+    let reversed = FsLoader::in_roots([root2.clone(), root1.clone()]);
+    assert_eq!(reversed.base_dir(), root2.as_path());
+    assert_eq!(reversed.roots(), &[root2.clone(), root1.clone()]);
+    let bench = module_bench(Modules::new(reversed.clone()), &root2);
+    assert_eq!(bench.ok(entry), json!(["root2", "root2"]));
+    assert_ne!(
+        first.scope_id(),
+        reversed.scope_id(),
+        "root order is part of the loader's identity"
+    );
+}
+
+#[test]
+fn fs_loader_bare_specifiers_resolve_across_roots_when_enabled() {
+    let dir = TempDir::new("fs-roots-bare");
+    dir.write("root1/pkg/util.js", "export const where = \"root1\";");
+    dir.write("root2/pkg/util.js", "export const where = \"root2\";");
+    dir.write("root2/pkg/extra.js", "export const where = \"root2\";");
+    let root1 = dir.join("root1");
+    let root2 = dir.join("root2");
+    let entry = r#"
+        import { where as shadowed } from "pkg/util.js";
+        import { where as extensionless } from "pkg/util";
+        import { where as fallback } from "pkg/extra";
+        return [shadowed, extensionless, fallback];
+    "#;
+
+    let loader = FsLoader::in_roots([root1.clone(), root2.clone()]).with_bare_in_roots(true);
+    let bench = module_bench(Modules::new(loader), &root1);
+    assert_eq!(
+        bench.ok(entry),
+        json!(["root1", "root1", "root2"]),
+        "an earlier root shadows a later one, and a missing file falls through to the next root"
+    );
+
+    let reversed = FsLoader::in_roots([root2.clone(), root1.clone()]).with_bare_in_roots(true);
+    let bench = module_bench(Modules::new(reversed), &root2);
+    assert_eq!(bench.ok(entry), json!(["root2", "root2", "root2"]));
+}
+
+#[test]
+fn fs_loader_bare_specifiers_are_left_to_the_host_by_default() {
+    let dir = TempDir::new("fs-roots-bare-off");
+    dir.write("root1/pkg/util.js", "export const where = \"root1\";");
+    let root1 = dir.join("root1");
+    let loader = FsLoader::in_roots([root1.clone()]);
+
+    // The file exists, but a bare specifier is the host's to answer: nothing is read and nothing is cached.
+    assert!(matches!(loader.load(None, "pkg/util.js"), Ok(None)));
+    assert!(matches!(loader.load(None, "pkg/util"), Ok(None)));
+    assert_eq!(
+        loader.cache_misses(),
+        0,
+        "no file was read for a bare specifier"
+    );
+
+    let bench = module_bench(Modules::new(loader), &root1);
+    let diagnostic = bench.failed("import \"pkg/util.js\"; return 1;");
+    assert!(
+        !diagnostic.message_lossy().contains("Module not found"),
+        "the loader did not answer it as a missing file: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+#[test]
+fn fs_loader_bare_in_roots_still_falls_through_to_host_modules() {
+    let dir = TempDir::new("fs-roots-fallthrough");
+    dir.write("root1/local.js", "export const local = \"local\";");
+    // A directory a bare specifier could be mistaken for: a built-in namespace still belongs to the host.
+    #[cfg(unix)]
+    {
+        dir.write("root1/std:/fs.js", "export const read = null;");
+        dir.write("root1/node:/buffer.js", "export const Buffer = null;");
+    }
+    let root1 = dir.join("root1");
+    let loader = FsLoader::in_roots([root1.clone()]).with_bare_in_roots(true);
+    assert!(matches!(loader.load(None, "std:fs"), Ok(None)));
+    assert!(matches!(loader.load(None, "node:buffer"), Ok(None)));
+    assert!(matches!(loader.load(None, "url"), Ok(None)));
+
+    let bench = module_bench(Modules::new(loader), &root1);
+    assert_eq!(
+        bench.ok(r#"
+            import fs from "std:fs";
+            import { URL } from "url";
+            import { Buffer } from "node:buffer";
+            import { local } from "./local.js";
+            return [
+              typeof fs.read,
+              new URL("https://example.com/a/b?c=1").pathname,
+              Buffer.from("hi").toString("hex"),
+              local
+            ];
+            "#),
+        json!(["function", "/a/b", "6869", "local"])
+    );
+
+    assert_eq!(
+        bench.ok(r#"
+            try {
+              await import("not-a-root-package");
+              return "resolved";
+            } catch (e) {
+              return String(e.message).includes("not-a-root-package");
+            }
+            "#),
+        json!(true),
+        "a bare specifier no root has is the host's to refuse, not the loader's to find"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_loader_multi_root_blocks_escapes_through_every_route() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("fs-roots-escape");
+    dir.write("root1/local.js", "export const local = 1;");
+    dir.write("outside/secret.js", "export const secret = \"secret\";");
+    let root1 = dir.join("root1");
+    let root2 = dir.join("root2");
+    std::fs::create_dir_all(&root2).expect("the second root");
+    symlink(dir.join("outside/secret.js"), root1.join("link.js")).expect("a file symlink");
+
+    let loader = FsLoader::in_roots([root1.clone(), root2.clone()]).with_bare_in_roots(true);
+    let bench = module_bench(Modules::new(loader), &root1);
+
+    let relative =
+        bench.failed("import { secret } from \"./../outside/secret.js\"; return secret;");
+    assert!(
+        relative
+            .message_lossy()
+            .contains("outside the run's file system scope"),
+        "a relative escape: {}",
+        relative.message_lossy()
+    );
+
+    let bare =
+        bench.failed("import { secret } from \"pkg/../../outside/secret.js\"; return secret;");
+    assert!(
+        bare.message_lossy()
+            .contains("outside the run's file system scope"),
+        "a bare escape is refused, never swallowed as not found: {}",
+        bare.message_lossy()
+    );
+
+    let linked = bench.failed("import { secret } from \"link.js\"; return secret;");
+    assert!(
+        linked
+            .message_lossy()
+            .contains("outside the run's file system scope"),
+        "a link out of the roots: {}",
+        linked.message_lossy()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_loader_resolver_is_confined_to_the_roots() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("fs-roots-resolver-escape");
+    dir.write("root1/local.js", "export const local = 1;");
+    dir.write("outside/secret.js", "export const secret = \"secret\";");
+    let root1 = dir.join("root1");
+    let root2 = dir.join("root2");
+    std::fs::create_dir_all(&root2).expect("the second root");
+    symlink(dir.join("outside/secret.js"), root1.join("link.js")).expect("a file symlink");
+
+    let outside = dir.join("outside/secret.js");
+    let linked = root1.join("link.js");
+    let loader = FsLoader::in_roots([root1.clone(), root2.clone()]).with_resolver(
+        move |_referrer, specifier, _roots| match specifier {
+            "@evil/absolute" => Ok(Some(outside.clone())),
+            "@evil/link" => Ok(Some(linked.clone())),
+            _ => Ok(None),
+        },
+    );
+    let bench = module_bench(Modules::new(loader), &root1);
+
+    let absolute = bench.failed("import { secret } from \"@evil/absolute\"; return secret;");
+    assert!(
+        absolute
+            .message_lossy()
+            .contains("outside the run's file system scope"),
+        "a resolver's absolute path outside the roots is denied: {}",
+        absolute.message_lossy()
+    );
+
+    let link = bench.failed("import { secret } from \"@evil/link\"; return secret;");
+    assert!(
+        link.message_lossy()
+            .contains("outside the run's file system scope"),
+        "a resolver's link out of the roots is denied: {}",
+        link.message_lossy()
+    );
+}
+
+#[test]
+fn fs_loader_resolver_loads_caches_and_invalidates_transitively() {
+    let dir = TempDir::new("fs-roots-resolver");
+    dir.write(
+        "root2/special/math.js",
+        "import { leaf } from \"./leaf.js\";\nexport const value = () => \"math-1:\" + leaf;",
+    );
+    dir.write("root2/special/leaf.js", "export const leaf = \"leaf-1\";");
+    let root1 = dir.join("root1");
+    let root2 = dir.join("root2");
+    std::fs::create_dir_all(&root1).expect("the first root");
+
+    let loader = FsLoader::in_roots([root1.clone(), root2.clone()]).with_resolver(
+        |_referrer, specifier, roots| match specifier {
+            "@lib/math" => Ok(Some(roots[1].join("special/math.js"))),
+            _ => Ok(None),
+        },
+    );
+    let bench = module_bench(Modules::new(loader.clone()), &root1);
+    let entry = r#"import { value } from "@lib/math"; return value();"#;
+
+    assert_eq!(bench.ok(entry), json!("math-1:leaf-1"));
+    let misses = loader.cache_misses();
+    let hits = loader.cache_hits();
+    assert!(misses > 0, "the first run reads the file");
+
+    assert_eq!(bench.ok(entry), json!("math-1:leaf-1"));
+    assert!(
+        loader.cache_hits() > hits,
+        "an unchanged run is served from the cache: {} -> {}",
+        hits,
+        loader.cache_hits()
+    );
+    assert_eq!(loader.cache_misses(), misses, "nothing was read again");
+
+    dir.write(
+        "root2/special/leaf.js",
+        "export const leaf = \"leaf-22222\";",
+    );
+    assert_eq!(bench.ok(entry), json!("math-1:leaf-22222"));
+    assert!(
+        loader.cache_misses() > misses,
+        "a changed leaf invalidates the module that imports it: {} -> {}",
+        misses,
+        loader.cache_misses()
+    );
+}
+
+#[test]
+fn fs_loader_resolver_falls_through_and_surfaces_refusals() {
+    let dir = TempDir::new("fs-roots-resolver-fallthrough");
+    dir.write("root1/local.js", "export const local = \"local\";");
+    let root1 = dir.join("root1");
+    let loader =
+        FsLoader::in_roots([root1.clone()]).with_resolver(|_referrer, specifier, _roots| {
+            if specifier == "@boom" {
+                Err("the host refused it".to_owned())
+            } else {
+                Ok(None)
+            }
+        });
+    let bench = module_bench(Modules::new(loader), &root1);
+    assert_eq!(
+        bench.ok("import { local } from \"./local.js\"; return local;"),
+        json!("local"),
+        "a resolver that answers None leaves the default rules in charge"
+    );
+
+    let error = bench
+        .modules
+        .prepare_entry("import \"@boom\"; return 1;", "entry.js", false)
+        .expect_err("the resolver refused the specifier");
+    assert!(
+        matches!(error, ModuleError::Load { .. }),
+        "a resolver's refusal is a load error: {error}"
+    );
+    assert!(
+        error.to_string().contains("the host refused it"),
+        "the refusal says why: {error}"
+    );
+}
+
+#[test]
+fn fs_loader_multi_root_cache_invalidates_across_roots() {
+    let dir = TempDir::new("fs-roots-cross-cache");
+    dir.write(
+        "root1/main.js",
+        "import { leaf } from \"extra/leaf.js\";\nexport const combo = () => \"main:\" + leaf;",
+    );
+    dir.write("root2/extra/leaf.js", "export const leaf = \"leaf-1\";");
+    let root1 = dir.join("root1");
+    let root2 = dir.join("root2");
+    let loader = FsLoader::in_roots([root1.clone(), root2.clone()]).with_bare_in_roots(true);
+    let bench = module_bench(Modules::new(loader.clone()), &root1);
+    let entry = "import { combo } from \"./main.js\"; return combo();";
+
+    assert_eq!(bench.ok(entry), json!("main:leaf-1"));
+    let misses = loader.cache_misses();
+    let hits = loader.cache_hits();
+    assert_eq!(bench.ok(entry), json!("main:leaf-1"));
+    assert!(loader.cache_hits() > hits, "the second run hits the cache");
+    assert_eq!(
+        loader.cache_misses(),
+        misses,
+        "the second run reads nothing"
+    );
+
+    dir.write("root2/extra/leaf.js", "export const leaf = \"leaf-99999\";");
+    assert_eq!(bench.ok(entry), json!("main:leaf-99999"));
+    assert!(
+        loader.cache_misses() > misses,
+        "a leaf under the second root invalidates an importer under the first"
+    );
+}
+
+#[test]
+fn fs_loader_same_filename_in_two_roots_never_collides() {
+    let dir = TempDir::new("fs-roots-collide");
+    dir.write("root1/helper.js", "export const who = \"root1\";");
+    dir.write("root2/helper.js", "export const who = \"root2\";");
+    dir.write(
+        "root1/a.js",
+        "import { who } from \"./helper.js\";\nexport const a = \"a:\" + who;",
+    );
+    dir.write(
+        "root2/b.js",
+        "import { who } from \"./helper.js\";\nexport const b = \"b:\" + who;",
+    );
+    let root1 = dir.join("root1");
+    let root2 = dir.join("root2");
+    let loader = FsLoader::in_roots([root1.clone(), root2.clone()]);
+    let bench = module_bench(Modules::new(loader), &root1);
+
+    assert_eq!(
+        bench.ok(r#"
+            import { a } from "./a.js";
+            import { b } from "./b.js";
+            return [a, b];
+            "#),
+        json!(["a:root1", "b:root2"]),
+        "each caller's helper is its own module, not the other root's"
+    );
+}
+
+#[test]
+fn fs_loader_with_no_roots_answers_nothing() {
+    let dir = TempDir::new("fs-roots-empty");
+    let loader = FsLoader::in_roots(Vec::<PathBuf>::new());
+    assert!(loader.roots().is_empty());
+    assert_eq!(loader.base_dir(), Path::new("."));
+    assert!(matches!(loader.load(None, "std:fs"), Ok(None)));
+    assert!(
+        loader.load(None, "./x.js").is_err(),
+        "with no root there is nowhere to look"
+    );
+
+    let bench = module_bench(Modules::new(loader), dir.path());
+    let diagnostic = bench.failed("import \"./x.js\"; return 1;");
+    assert!(
+        diagnostic.message_lossy().contains("Module not found"),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+#[test]
+fn fs_loader_scope_id_tells_every_configuration_apart() {
+    let dir = TempDir::new("fs-roots-scope");
+    let root1 = dir.join("root1");
+    let root2 = dir.join("root2");
+    std::fs::create_dir_all(&root1).expect("the first root");
+    std::fs::create_dir_all(&root2).expect("the second root");
+
+    let shapes = [
+        FsLoader::in_roots([root1.clone(), root2.clone()]),
+        FsLoader::in_roots([root2.clone(), root1.clone()]),
+        FsLoader::in_roots([root1.clone(), root2.clone()]).with_bare_in_roots(true),
+        FsLoader::in_roots([root1.clone(), root2.clone()]).with_resolver(|_, _, _| Ok(None)),
+    ];
+    let ids: Vec<String> = shapes
+        .iter()
+        .map(|loader| loader.scope_id().expect("a file loader has an identity"))
+        .collect();
+    for (index, left) in ids.iter().enumerate() {
+        for right in &ids[index + 1..] {
+            assert_ne!(left, right, "each loader shape has its own identity");
+        }
+    }
+
+    // One root named either way is the same loader, so it keeps the same identity.
+    assert_eq!(
+        FsLoader::in_root(root1.clone()).scope_id(),
+        FsLoader::in_roots([root1.clone()]).scope_id()
     );
 }
 
