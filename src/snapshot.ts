@@ -474,6 +474,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       ? [vm, ctx, ctx.globalScope, session.pending, ...[...session.bindings.values()].map((b) => b.cell.v)]
       : [...session.bindings.values()].map((b) => b.cell.v)
     rejectSessionCellsInFrameRegs(
+      snapshot.records,
       roots,
       session.bindings,
       session.orphans,
@@ -605,6 +606,7 @@ const checkPendingCell = (
 }
 
 const rejectSessionCellsInFrameRegs = (
+  records: ReadonlyArray<unknown>,
   roots: ReadonlyArray<unknown>,
   bindings: ReadonlyMap<string, SavedCellBinding>,
   orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>,
@@ -616,6 +618,8 @@ const rejectSessionCellsInFrameRegs = (
   for (const map of orphans.values()) for (const cell of map.values()) topCells.add(cell)
   const forbidden = extraSessionCells === undefined ? topCells : new Set<object>([...topCells, ...extraSessionCells])
   if (forbidden.size === 0 && programCells === undefined) return
+  // Only a frame has registers, and an idle state rarely saves one: don't walk the whole graph for nothing.
+  if (!records.some((record) => (record as { readonly t: unknown }).t === "Frame")) return
   walkGraph(roots, {
     specs: vmSpecs(),
     enter: (item) => {
@@ -1137,7 +1141,7 @@ export const restoreIsland = (
   for (const v of values) {
     if (v === HOLE || v instanceof Cell || v instanceof UnloadedCell) return invalid("invalid island root value.")
   }
-  rejectSessionCellsInFrameRegs(values, options.bindings, options.orphans)
+  rejectSessionCellsInFrameRegs(rawRecords, values, options.bindings, options.orphans)
   for (const entry of staged) {
     ctx.sources.set(entry.id, entry.parsed)
     vm.sourceCodes.set(entry.id, entry.codes)

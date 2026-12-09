@@ -405,6 +405,18 @@ test("unsaveable host values like StreamingResponse degrade cleanly across save/
   expect(await restored.eval("await res.text()")).toMatchObject({ ok: false })
 })
 
+test("restore rejects a session cell placed in a saved frame's registers", async () => {
+  const session = Runtime.make().experimental.session()
+  await evalOk(session, "let x = 4242; function* g(n) { yield n } const it = g(7); it.next()")
+  const snap = fromBytes(toBytes(session.save())) as {
+    records: Array<{ t: string; f: Array<unknown>; v: Array<unknown> }>
+  }
+  const cell = snap.records.findIndex((record) => record.t === "Cell" && record.f[0] === 4242)
+  const regs = snap.records.find((record) => record.t === "Frame")!.f[4] as [string, number]
+  snap.records[regs[1]]!.v[0] = ["r", cell]
+  expect(() => Runtime.make().experimental.restore(snap as never)).toThrow("session cell cannot appear inside a frame register")
+})
+
 test("snapshot validation enforces strict build, maxBytes, and rejects cross-API snapshots", async () => {
   const r1 = Runtime.make({ globals: () => ({ a: Host.fn(() => 1) }) })
   const session = r1.experimental.session()
