@@ -34,8 +34,17 @@ impl Hint {
 impl Vm {
     // ---------- property reads ----------
 
-    #[inline(never)]
+    /// A member read through a static key (`ob.k`): a host-items object's missing key is the host's, with
+    /// `computed` false.
+    #[inline]
     pub fn get(&mut self, v: &Value, key: Atom) -> Res {
+        self.get_computed(v, key, false)
+    }
+
+    /// A member read; `computed` says its key came from a bracket expression (`ob['k']`, `ob[expr]`, `ob[0]`)
+    /// rather than a static name, and is what a host-items object's `get` hook is told.
+    #[inline(never)]
+    pub(crate) fn get_computed(&mut self, v: &Value, key: Atom, computed: bool) -> Res {
         match v {
             Value::Obj(id) => {
                 if key == self.names.stack {
@@ -44,7 +53,7 @@ impl Vm {
                         && let Kind::HostItems(hooks) = &self.heap[*id as usize].kind
                     {
                         let get = hooks[0];
-                        return self.host_item_get(*id, get, key);
+                        return self.host_item_get(*id, get, key, computed);
                     }
                     return Ok(v);
                 }
@@ -56,7 +65,7 @@ impl Vm {
                     match &self.heap[*id as usize].kind {
                         Kind::HostItems(hooks) => {
                             let get = hooks[0];
-                            return self.host_item_get(*id, get, key);
+                            return self.host_item_get(*id, get, key, computed);
                         }
                         Kind::Promise(_) if !self.has_key(*id, key) => {
                             return Err(self.unawaited());
@@ -258,17 +267,18 @@ impl Vm {
     }
 
     /// A host-items object's key that neither it nor its prototypes have: the host's read (`Kind::HostItems`). A
-    /// symbol is never the host's.
+    /// symbol is never the host's. The hook's second argument is `computed`: whether the key came from a bracket
+    /// expression.
     #[cold]
     #[inline(never)]
-    fn host_item_get(&mut self, id: Id, get: Value, key: Atom) -> Res {
+    fn host_item_get(&mut self, id: Id, get: Value, key: Atom, computed: bool) -> Res {
         if key <= SYM_LAST || self.has_key(id, key) || !self.is_callable(&get) {
             return Ok(Value::Undef);
         }
         let k = Value::Str(self.atoms.atom_str(key));
         let outer = self.op_access;
         self.op_access = false;
-        let r = self.call(&get, Value::Obj(id), &[k]);
+        let r = self.call(&get, Value::Obj(id), &[k, Value::Bool(computed)]);
         self.op_access = outer;
         r
     }
@@ -283,6 +293,7 @@ impl Vm {
         set: Value,
         key: Atom,
         val: Value,
+        computed: bool,
     ) -> Option<Result<(), Value>> {
         if key <= SYM_LAST || !self.is_callable(&set) || self.has_key(id, key) {
             return None;
@@ -290,23 +301,31 @@ impl Vm {
         let k = Value::Str(self.atoms.atom_str(key));
         let outer = self.op_access;
         self.op_access = false;
-        let r = self.call(&set, Value::Obj(id), &[k, val]).map(drop);
+        let r = self
+            .call(&set, Value::Obj(id), &[k, val, Value::Bool(computed)])
+            .map(drop);
         self.op_access = outer;
         Some(r)
     }
 
     /// A host-items object's delete of a key that neither it nor its prototypes have: the host's `delete` is
-    /// called with the object as `this` and the key's text. `false` when there is no hook.
+    /// called with the object as `this`, the key's text and `computed`. `false` when there is no hook.
     #[cold]
     #[inline(never)]
-    fn host_item_delete(&mut self, id: Id, del: Value, key: Atom) -> Result<bool, Value> {
+    fn host_item_delete(
+        &mut self,
+        id: Id,
+        del: Value,
+        key: Atom,
+        computed: bool,
+    ) -> Result<bool, Value> {
         if !self.is_callable(&del) {
             return Ok(false);
         }
         let k = Value::Str(self.atoms.atom_str(key));
         let outer = self.op_access;
         self.op_access = false;
-        let r = self.call(&del, Value::Obj(id), &[k]);
+        let r = self.call(&del, Value::Obj(id), &[k, Value::Bool(computed)]);
         self.op_access = outer;
         r.map(|ret| self.truthy(&ret))
     }
@@ -491,7 +510,7 @@ impl Vm {
             _ => {}
         }
         let a = self.key_of(k)?;
-        self.get(v, a)
+        self.get_computed(v, a, true)
     }
 
     #[inline(never)]
@@ -791,10 +810,24 @@ impl Vm {
         r
     }
 
-    #[inline(never)]
+    /// A member write through a static key (`ob.k = v`), with `computed` false.
+    #[inline]
     pub fn set(&mut self, v: &Value, key: Atom, val: Value) -> Result<(), Value> {
+        self.set_computed(v, key, val, false)
+    }
+
+    /// A member write; `computed` says its key came from a bracket expression and is what a host-items object's
+    /// `set` hook is told.
+    #[inline(never)]
+    pub(crate) fn set_computed(
+        &mut self,
+        v: &Value,
+        key: Atom,
+        val: Value,
+        computed: bool,
+    ) -> Result<(), Value> {
         match v {
-            Value::Obj(id) => self.set_obj(*id, key, val),
+            Value::Obj(id) => self.set_obj_computed(*id, key, val, computed),
             // The reference resolves the base as a read does, so a nullish one fails as a read.
             Value::Undef | Value::Null | Value::Uninit => {
                 let k = self.key_text(key);
@@ -903,13 +936,27 @@ impl Vm {
         Ok(key)
     }
 
-    #[inline(never)]
+    /// A member write on an object by a static key, with `computed` false.
+    #[inline]
     pub fn set_obj(&mut self, id: Id, key: Atom, val: Value) -> Result<(), Value> {
+        self.set_obj_computed(id, key, val, false)
+    }
+
+    /// A member write on an object; `computed` says its key came from a bracket expression and is what a
+    /// host-items object's `set` hook is told.
+    #[inline(never)]
+    pub(crate) fn set_obj_computed(
+        &mut self,
+        id: Id,
+        key: Atom,
+        val: Value,
+        computed: bool,
+    ) -> Result<(), Value> {
         match &self.heap[id as usize].kind {
             Kind::Promise(_) if !self.has_key(id, key) => return Err(self.unawaited()),
             Kind::HostItems(hooks) => {
                 let set = hooks[1];
-                if let Some(r) = self.host_item_set(id, set, key, val) {
+                if let Some(r) = self.host_item_set(id, set, key, val, computed) {
                     return r;
                 }
             }
@@ -1168,7 +1215,7 @@ impl Vm {
             return Err(self.nullish_read(t, &k));
         }
         let a = self.key_of(k)?;
-        self.set(v, a, val)
+        self.set_computed(v, a, val, true)
     }
 
     /// Writes element `i` of dense array `id` past its end, holes before it, charged to the heap meter.
@@ -1237,8 +1284,21 @@ impl Vm {
         self.heap[id as usize].props.insert(key, val, HIDDEN);
     }
 
-    #[inline(never)]
+    /// A member delete through a static key (`delete ob.k`), with `computed` false.
+    #[inline]
     pub fn delete(&mut self, v: &Value, key: Atom) -> Result<bool, Value> {
+        self.delete_computed(v, key, false)
+    }
+
+    /// A member delete; `computed` says its key came from a bracket expression and is what a host-items object's
+    /// `delete` hook is told.
+    #[inline(never)]
+    pub(crate) fn delete_computed(
+        &mut self,
+        v: &Value,
+        key: Atom,
+        computed: bool,
+    ) -> Result<bool, Value> {
         let Value::Obj(id) = v else {
             return self.delete_primitive(v, key);
         };
@@ -1253,7 +1313,7 @@ impl Vm {
             && !self.has_key(id, key)
         {
             let del = hooks[2];
-            if self.host_item_delete(id, del, key)? {
+            if self.host_item_delete(id, del, key, computed)? {
                 return Ok(true);
             }
             let k = self.key_text(key);

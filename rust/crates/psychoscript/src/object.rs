@@ -820,9 +820,10 @@ pub enum Kind {
     /// A path into a host namespace among the globals, the reference's `HostNamespace`.
     Namespace(NsPath),
     /// An ordinary object whose keys missing from it and its prototypes are the host's. The three slots are
-    /// `get`, `set` and `delete`: a read calls `get` (this, key), a write calls `set` (this, key, value) when it is
-    /// a function, and a delete calls `delete` (this, key) when it is a function. Made only by
-    /// [`HostCtx::host_items`](crate::HostCtx::host_items) and its sibling
+    /// `get`, `set` and `delete`: a read calls `get` (this, key, computed), a write calls `set` (this, key, value,
+    /// computed) when it is a function, and a delete calls `delete` (this, key, computed) when it is a function.
+    /// `computed` is `false` for a static name (`ob.k`) and `true` for a bracket key (`ob['k']`, `ob[expr]`,
+    /// `ob[0]`). Made only by [`HostCtx::host_items`](crate::HostCtx::host_items) and its sibling
     /// [`HostCtx::host_items_with_delete`](crate::HostCtx::host_items_with_delete).
     HostItems(Box<[Value; 3]>),
     /// Shared state of a promise's resolve/reject pair: the promise, and whether either already ran.

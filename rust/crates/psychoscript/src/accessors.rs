@@ -859,6 +859,23 @@ impl Vm {
         Ok(self.setter_hit.take())
     }
 
+    /// `op_write` whose `computed` says whether the key came from a bracket expression, as a super property
+    /// write does when its key is computed.
+    #[inline]
+    pub(crate) fn op_write_computed(
+        &mut self,
+        o: &Value,
+        key: Atom,
+        v: Value,
+        computed: bool,
+    ) -> Result<Option<Value>, Value> {
+        self.op_access = true;
+        let r = self.set_computed(o, key, v, computed);
+        self.op_access = false;
+        r?;
+        Ok(self.setter_hit.take())
+    }
+
     /// `op_write` for a computed key.
     #[inline]
     pub(crate) fn op_write_elem(

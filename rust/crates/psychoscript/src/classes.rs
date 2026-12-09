@@ -453,7 +453,7 @@ impl Vm {
             return Err(self.type_error(&format!("Cannot set property {k} of {d}.")));
         }
         self.check_assignment_at(&this, key, &v)?;
-        if let Some(s) = self.op_write(&this, key, v)? {
+        if let Some(s) = self.op_write_computed(&this, key, v, flags & 2 != 0)? {
             return Ok(Some((s, this, v)));
         }
         self.push(v);

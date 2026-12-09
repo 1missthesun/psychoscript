@@ -481,10 +481,12 @@ impl<'a> HostCtx<'a> {
     }
 
     /// A new object with prototype `proto` (an object, or null) whose keys missing from it and its prototypes are
-    /// the host's: reading one calls `get` with the object as `this` and the key's text, writing one calls `set`
-    /// with the key and the value (without `set`, a write makes an own property as usual). A symbol key is never
-    /// the host's. Keyed or indexed access to a host's collections: `items["name"]`, `items[0]`. `get` and `set`
-    /// are host functions (a program function is called the same way, inline).
+    /// the host's: reading one calls `get` with the object as `this`, the key's text and `computed`, writing one
+    /// calls `set` with the key, the value and `computed` (without `set`, a write makes an own property as usual).
+    /// `computed` is `false` for a static name (`items.name`) and `true` for a bracket key (`items["name"]`,
+    /// `items[0]`, `items[expr]`), so a host can tell the two apart. A symbol key is never the host's. Keyed or
+    /// indexed access to a host's collections: `items["name"]`, `items[0]`. `get` and `set` are host functions (a
+    /// program function is called the same way, inline).
     ///
     /// There is no `delete` hook here, so deleting a missing non-symbol key fails deletion and throws `TypeError`
     /// (PsychoScript is always strict mode). To take deletes, use
@@ -500,7 +502,8 @@ impl<'a> HostCtx<'a> {
     }
 
     /// [`host_items`](Self::host_items) with a host `delete`: deleting a key that neither the object nor its
-    /// prototypes have calls `delete(key)` with the object as `this`; a truthy return deletes (the program sees
+    /// prototypes have calls `delete(key, computed)` with the object as `this`; `computed` is `false` for
+    /// `delete items.name` and `true` for `delete items["name"]`. A truthy return deletes (the program sees
     /// `true`), a falsy one throws `TypeError`, and an error `delete` throws propagates unchanged. Own properties
     /// and symbol keys delete normally without the hook.
     ///

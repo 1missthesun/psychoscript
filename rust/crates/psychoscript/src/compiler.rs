@@ -4446,7 +4446,7 @@ impl<'a, 's> Compiler<'a, 's> {
         span: Span,
         keep: bool,
     ) -> R<KeyRef> {
-        if let Some(k) = static_key(key, computed) {
+        if !computed && let Some(k) = static_key(key, false) {
             let a = self.atom(&k);
             self.emit(Op::DestructProp(a));
             return Ok(KeyRef::Static(k));
@@ -4911,13 +4911,6 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     fn elem_key(&mut self, object: &'a Expression<'a>, key: &'a Expression<'a>) -> R<()> {
-        if let Expression::StringLiteral(s) = key {
-            let a = self.atom(&js_str(&s.value));
-            if self.atoms.index(a).is_none() {
-                self.emit_member(Op::GetProp(a), object, Some(key));
-                return Ok(());
-            }
-        }
         self.expr(key)?;
         self.emit_member(Op::GetElem, object, Some(key));
         Ok(())

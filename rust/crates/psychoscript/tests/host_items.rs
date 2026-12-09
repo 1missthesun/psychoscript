@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use psychoscript::{
-    CompiledModule, Extension, HostFunction, HostValue, ProgramOptions, Run, RunOutcome, Runtime,
-    Val, from_bytes, to_bytes,
+    CompiledModule, Extension, HostCtx, HostFunction, HostValue, ProgramOptions, Run, RunOutcome,
+    Runtime, Val, from_bytes, to_bytes,
 };
 use serde_json::json;
 
@@ -626,4 +626,532 @@ fn host_items_with_delete_works_in_cached_boot_image() {
         );
         assert_eq!(out, json!(["v", true, null, "yes", true, null]));
     }
+}
+
+// ---------- `computed`: a hook is told whether the key came from a bracket expression ----------
+
+/// A log of `(key, computed)` reads.
+type ReadLog = Arc<Mutex<Vec<(String, bool)>>>;
+/// A log of `(key, value, computed)` writes, the value as the hook formats it.
+type WriteLog = Arc<Mutex<Vec<(String, String, bool)>>>;
+/// A log of `(key, computed)` deletes.
+type DeleteLog = Arc<Mutex<Vec<(String, bool)>>>;
+
+fn text_of<'a>(ctx: &HostCtx<'a>, v: Val<'a>) -> String {
+    ctx.text(v).map(|t| t.into_owned()).unwrap_or_default()
+}
+
+/// A runtime whose host-items hooks record each call's key and `computed` flag. Reads serve a small, generic map;
+/// writes and deletes are only recorded. `m` reads as a callable, for method calls and tagged templates.
+fn computed_runtime(reads: ReadLog, writes: WriteLog, deletes: DeleteLog) -> Runtime {
+    Runtime::make().globals(move |_| {
+        let (r, w, d) = (reads.clone(), writes.clone(), deletes.clone());
+        let get = HostFunction::direct(move |ctx, args| {
+            let key = text_of(ctx, args.get(0));
+            let computed = args.get(1).as_bool().unwrap_or(false);
+            r.lock().unwrap().push((key.clone(), computed));
+            Ok(match key.as_str() {
+                "m" => ctx.get_global("Object")?,
+                "n" => Val::num(1.0),
+                "0" | "k" | "name" | "stack" | "v" => ctx.string("v"),
+                _ => Val::undefined(),
+            })
+        });
+        let set = HostFunction::direct(move |ctx, args| {
+            let key = text_of(ctx, args.get(0));
+            let value = ctx.format_val(args.get(1));
+            let computed = args.get(2).as_bool().unwrap_or(false);
+            w.lock().unwrap().push((key, value, computed));
+            Ok(Val::undefined())
+        });
+        let del = HostFunction::direct(move |ctx, args| {
+            let key = text_of(ctx, args.get(0));
+            let computed = args.get(1).as_bool().unwrap_or(false);
+            d.lock().unwrap().push((key, computed));
+            Ok(Val::bool(true))
+        });
+        let make =
+            HostFunction::direct(|ctx, args| ctx.host_items(args.get(0), args.get(1), args.get(2)));
+        let make4 = HostFunction::direct(|ctx, args| {
+            ctx.host_items_with_delete(args.get(0), args.get(1), args.get(2), args.get(3))
+        });
+        [
+            ("get", HostValue::Function(get)),
+            ("set", HostValue::Function(set)),
+            ("del", HostValue::Function(del)),
+            ("make", HostValue::Function(make)),
+            ("make4", HostValue::Function(make4)),
+        ]
+    })
+}
+
+/// Reads: a static name (`ob.k`) is not computed; every bracket key is (`ob['k']`, `ob[expr]`, `ob[0]`, a key
+/// object's `toString`), in every read form: plain, index, method call and tagged template.
+#[test]
+fn reads_report_whether_the_key_was_computed() {
+    let reads: ReadLog = Arc::default();
+    let rt = computed_runtime(reads.clone(), Arc::default(), Arc::default());
+    let out = result(
+        &rt,
+        r#"const ob = make({}, get, undefined);
+        const key = "k";
+        const f = () => "k";
+        const keyObj = { toString() { return "k" } };
+        const a = ob.k;
+        const b = ob['k'];
+        const c = ob[key];
+        const d = ob[f()];
+        const e = ob[0];
+        const g = ob[keyObj];
+        const h = ob.stack;
+        const i = ob['stack'];
+        const j = ob.m();
+        const l = ob['m']();
+        const m = ob.m`x`;
+        const n = ob['m']`x`;
+        return [a, b, c, d, e, g, h, i, typeof j, typeof l, typeof m, typeof n];"#,
+    );
+    assert_eq!(
+        out,
+        json!([
+            "v", "v", "v", "v", "v", "v", "v", "v", "object", "object", "object", "object"
+        ])
+    );
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [
+            ("k".to_owned(), false),
+            ("k".to_owned(), true),
+            ("k".to_owned(), true),
+            ("k".to_owned(), true),
+            ("0".to_owned(), true),
+            ("k".to_owned(), true),
+            ("stack".to_owned(), false),
+            ("stack".to_owned(), true),
+            ("m".to_owned(), false),
+            ("m".to_owned(), true),
+            ("m".to_owned(), false),
+            ("m".to_owned(), true),
+        ]
+    );
+}
+
+/// The fused element reads the compiler emits for a local base and key (`GetElemLocalOff`, and the
+/// `LocalStore(.., GET_ELEM, ..)` a statement read into a local uses) are computed too.
+#[test]
+fn fused_local_element_reads_report_computed() {
+    let reads: ReadLog = Arc::default();
+    let rt = computed_runtime(reads.clone(), Arc::default(), Arc::default());
+    let out = result(
+        &rt,
+        r#"const ob = make({}, get, undefined);
+        const direct = (o, k) => o[k];
+        const into = (o, k) => { let x = 0; x = o[k]; return x; };
+        let total = "";
+        for (let i = 0; i < 3; i++) total += direct(ob, "k");
+        return [into(ob, "k"), total];"#,
+    );
+    assert_eq!(out, json!(["v", "vvv"]));
+    let k = || ("k".to_owned(), true);
+    assert_eq!(*reads.lock().unwrap(), [k(), k(), k(), k()]);
+}
+
+/// Writes: a static name is not computed and every bracket key is, including a key object's `toString` and the
+/// fused forms the compiler emits for a statement write with local operands (`SetElemLocalOff` for a pure value,
+/// `SetElemDrop` otherwise).
+#[test]
+fn writes_report_whether_the_key_was_computed() {
+    let writes: WriteLog = Arc::default();
+    let rt = computed_runtime(Arc::default(), writes.clone(), Arc::default());
+    let out = result(
+        &rt,
+        r#"const ob = make({}, get, set);
+        const key = "k";
+        const keyObj = { toString() { return "k" } };
+        const side = () => "side";
+        const pure = (o, k) => { o[k] = 6; };
+        const impure = (o, k) => { o[k] = side(); };
+        ob.a = 1;
+        ob['b'] = 2;
+        ob[key] = 3;
+        ob[0] = 4;
+        ob[keyObj] = 5;
+        pure(ob, "c");
+        impure(ob, "d");
+        return [1];"#,
+    );
+    assert_eq!(out, json!([1]));
+    let w = |key: &str, value: &str, computed: bool| (key.to_owned(), value.to_owned(), computed);
+    assert_eq!(
+        *writes.lock().unwrap(),
+        [
+            w("a", "1", false),
+            w("b", "2", true),
+            w("k", "3", true),
+            w("0", "4", true),
+            w("k", "5", true),
+            w("c", "6", true),
+            w("d", "side", true),
+        ]
+    );
+}
+
+/// A compound assignment, an update and a logical assignment report the same `computed` for the read and the write,
+/// from the access form alone.
+#[test]
+fn compound_updates_and_logical_assignment_report_computed() {
+    let reads: ReadLog = Arc::default();
+    let writes: WriteLog = Arc::default();
+    let rt = computed_runtime(reads.clone(), writes.clone(), Arc::default());
+    let out = result(
+        &rt,
+        r#"const ob = make({}, get, set);
+        const key = "n";
+        const a = ob.n += 1;
+        const b = ob['n'] += 1;
+        const c = ob[key] += 1;
+        ob.n++;
+        ++ob.n;
+        ob['n']++;
+        ++ob['n'];
+        ob.n2 ??= 5;
+        ob['n3'] ??= 6;
+        const keep = ob.n ??= 7;
+        return [a, b, c, keep];"#,
+    );
+    assert_eq!(out, json!([2, 2, 2, 1]));
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [
+            ("n".to_owned(), false),
+            ("n".to_owned(), true),
+            ("n".to_owned(), true),
+            ("n".to_owned(), false),
+            ("n".to_owned(), false),
+            ("n".to_owned(), true),
+            ("n".to_owned(), true),
+            ("n2".to_owned(), false),
+            ("n3".to_owned(), true),
+            ("n".to_owned(), false),
+        ]
+    );
+    let w = |key: &str, value: &str, computed: bool| (key.to_owned(), value.to_owned(), computed);
+    assert_eq!(
+        *writes.lock().unwrap(),
+        [
+            w("n", "2", false),
+            w("n", "2", true),
+            w("n", "2", true),
+            w("n", "2", false),
+            w("n", "2", false),
+            w("n", "2", true),
+            w("n", "2", true),
+            w("n2", "5", false),
+            w("n3", "6", true),
+        ]
+    );
+}
+
+/// Optional chaining reports the access form, and a nullish base short-circuits both forms cleanly.
+#[test]
+fn optional_chaining_reports_computed_and_short_circuits() {
+    let reads: ReadLog = Arc::default();
+    let rt = computed_runtime(reads.clone(), Arc::default(), Arc::default());
+    let out = result(
+        &rt,
+        r#"const ob = make({}, get, undefined);
+        const key = "k";
+        const a = ob?.k;
+        const b = ob?.['k'];
+        const c = ob?.[key];
+        const d = null?.k;
+        const e = null?.['k'];
+        const f = undefined?.[key];
+        return [a, b, c, d, e, f];"#,
+    );
+    assert_eq!(out, json!(["v", "v", "v", null, null, null]));
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [
+            ("k".to_owned(), false),
+            ("k".to_owned(), true),
+            ("k".to_owned(), true),
+        ]
+    );
+}
+
+/// A destructuring read reports `computed` from its key's form: a static name is not computed, and a bracket key
+/// (a string literal's or an expression's) is.
+#[test]
+fn destructuring_reports_computed() {
+    let reads: ReadLog = Arc::default();
+    let rt = computed_runtime(reads.clone(), Arc::default(), Arc::default());
+    let out = result(
+        &rt,
+        r#"const ob = make({}, get, undefined);
+        const key = "k";
+        const { k } = ob;
+        const { ['k']: a } = ob;
+        const { [key]: b } = ob;
+        const { ['k']: c = "d" } = ob;
+        return [k, a, b, c];"#,
+    );
+    assert_eq!(out, json!(["v", "v", "v", "v"]));
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [
+            ("k".to_owned(), false),
+            ("k".to_owned(), true),
+            ("k".to_owned(), true),
+            ("k".to_owned(), true),
+        ]
+    );
+}
+
+/// Deletes: a static name is not computed and every bracket key is.
+#[test]
+fn deletes_report_whether_the_key_was_computed() {
+    let deletes: DeleteLog = Arc::default();
+    let rt = computed_runtime(Arc::default(), Arc::default(), deletes.clone());
+    let out = result(
+        &rt,
+        r#"const ob = make4({}, get, undefined, del);
+        const key = "k";
+        const keyObj = { toString() { return "k" } };
+        return [delete ob.k, delete ob['k'], delete ob[key], delete ob[keyObj]];"#,
+    );
+    assert_eq!(out, json!([true, true, true, true]));
+    assert_eq!(
+        *deletes.lock().unwrap(),
+        [
+            ("k".to_owned(), false),
+            ("k".to_owned(), true),
+            ("k".to_owned(), true),
+            ("k".to_owned(), true),
+        ]
+    );
+}
+
+/// Ordinary objects are unaffected: dot and bracket access agree, and no hook runs.
+#[test]
+fn ordinary_objects_are_unaffected() {
+    let reads: ReadLog = Arc::default();
+    let writes: WriteLog = Arc::default();
+    let deletes: DeleteLog = Arc::default();
+    let rt = computed_runtime(reads.clone(), writes.clone(), deletes.clone());
+    let out = result(
+        &rt,
+        r#"const o = { k: 1 };
+        const err = (f) => { try { f(); return "no error" } catch (e) { return e.constructor.name + ":" + e.message } };
+        o.k = 2;
+        o['k'] = 3;
+        const nullish = err(() => null.k);
+        return [o.k, o['k'], o.k === o['k'], Object.keys(o),
+                nullish === err(() => null['k']),
+                err(() => undefined.k) === err(() => undefined['k']),
+                nullish];"#,
+    );
+    assert_eq!(
+        out,
+        json!([
+            3,
+            3,
+            true,
+            ["k"],
+            true,
+            true,
+            "TypeError:Cannot read properties of null (reading 'k')."
+        ])
+    );
+    assert!(reads.lock().unwrap().is_empty());
+    assert!(writes.lock().unwrap().is_empty());
+    assert!(deletes.lock().unwrap().is_empty());
+}
+
+/// A compiled module's bytes (`CompiledModule::to_bytes` / `from_bytes`) carry the access form, so a decoded module
+/// still tells the hook which keys were computed.
+#[test]
+fn computed_distinction_survives_compiled_module_round_trip() {
+    let reads: ReadLog = Arc::default();
+    let rt = computed_runtime(reads.clone(), Arc::default(), Arc::default());
+    let module = rt
+        .compile_module(
+            r#"const ob = make({}, get, undefined);
+            const key = "k";
+            return [ob.k, ob['k'], ob[key]];"#,
+            "computed.js",
+        )
+        .expect("compile");
+    let decoded = CompiledModule::from_bytes(&module.to_bytes()).expect("from bytes");
+    let (mut session, init) = rt.session("null;", &ProgramOptions::new());
+    init.result.unwrap();
+    let out = session.eval_compiled(&decoded).result.unwrap();
+    assert_eq!(out, json!(["v", "v", "v"]));
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [
+            ("k".to_owned(), false),
+            ("k".to_owned(), true),
+            ("k".to_owned(), true),
+        ]
+    );
+}
+
+/// A session keeps the access form of a program's members across `save` / `restore_session`.
+#[test]
+fn computed_distinction_survives_session_save_and_restore() {
+    let reads: ReadLog = Arc::default();
+    let writes: WriteLog = Arc::default();
+    let rt = computed_runtime(reads.clone(), writes.clone(), Arc::default());
+    let (mut session, _) = rt.session(
+        r#"const ob = make({}, get, set);
+        return {
+            readDot: () => ob.k,
+            readElem: () => ob['k'],
+            writeDot: () => { ob.d = 1; return 1; },
+            writeElem: () => { ob['d'] = 2; return 2; },
+        };"#,
+        &ProgramOptions::new(),
+    );
+    let call = |s: &mut psychoscript::Session, name: &str| s.call(name, &[]).json().unwrap();
+    assert_eq!(call(&mut session, "readDot"), json!("v"));
+    let bytes = to_bytes(&session.save().expect("save"));
+    assert_eq!(call(&mut session, "readElem"), json!("v"));
+    assert_eq!(call(&mut session, "writeDot"), json!(1));
+    let mut restored = rt
+        .restore_session(&from_bytes(&bytes).expect("from bytes"))
+        .expect("restore");
+    assert_eq!(call(&mut restored, "readDot"), json!("v"));
+    assert_eq!(call(&mut restored, "writeElem"), json!(2));
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [
+            ("k".to_owned(), false),
+            ("k".to_owned(), true),
+            ("k".to_owned(), false),
+        ]
+    );
+    let w = |key: &str, value: &str, computed: bool| (key.to_owned(), value.to_owned(), computed);
+    assert_eq!(
+        *writes.lock().unwrap(),
+        [w("d", "1", false), w("d", "2", true)]
+    );
+}
+
+/// A run suspended between a dot read and a bracket read resumes with both access forms intact.
+#[test]
+fn computed_distinction_survives_suspend_and_resume() {
+    let reads: ReadLog = Arc::default();
+    let rt = computed_runtime(reads.clone(), Arc::default(), Arc::default());
+    let code = r#"const ob = make({}, get, undefined);
+        let n = 0;
+        for (let i = 0; i < 5e7; i++) n += i % 3;
+        const a = ob.k;
+        const b = ob['k'];
+        return [a, b, n > 0];"#;
+    let program = rt.program(code, &ProgramOptions::new());
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let mut res = suspender.suspend(None);
+            while matches!(&res, Err(e) if !e.running.is_empty()) {
+                std::thread::sleep(Duration::from_millis(1));
+                res = suspender.suspend(None);
+            }
+        });
+        program.run_resumable().expect("resumable")
+    });
+    let RunOutcome::Suspended(suspended) = outcome else {
+        panic!("the run ended before the suspend")
+    };
+    let bytes = to_bytes(&suspended.state);
+    let resumed = rt
+        .resume(&from_bytes(&bytes).expect("from bytes"))
+        .expect("resume");
+    let RunOutcome::Done(done) = resumed.run_resumable().expect("resumed run") else {
+        panic!("suspended again")
+    };
+    assert_eq!(done.json().expect("result"), json!(["v", "v", true]));
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [("k".to_owned(), false), ("k".to_owned(), true)]
+    );
+}
+
+/// The flag is the hook's last argument, so a hook that reads only the arguments it knows still works.
+#[test]
+fn hooks_receive_the_flag_after_their_other_arguments() {
+    let arity: Arc<Mutex<Vec<(&'static str, usize)>>> = Arc::default();
+    let rt = Runtime::make().globals({
+        let arity = arity.clone();
+        move |_| {
+            let at = arity.clone();
+            let get = HostFunction::direct(move |ctx, args| {
+                at.lock().unwrap().push(("get", args.len()));
+                let text = ctx.format_val(args.get(0));
+                Ok(ctx.string(&text))
+            });
+            let at = arity.clone();
+            let set = HostFunction::direct(move |_ctx, args| {
+                at.lock().unwrap().push(("set", args.len()));
+                Ok(Val::undefined())
+            });
+            let at = arity.clone();
+            let del = HostFunction::direct(move |_ctx, args| {
+                at.lock().unwrap().push(("delete", args.len()));
+                Ok(Val::bool(true))
+            });
+            let make4 = HostFunction::direct(|ctx, args| {
+                ctx.host_items_with_delete(args.get(0), args.get(1), args.get(2), args.get(3))
+            });
+            [
+                ("get", HostValue::Function(get)),
+                ("set", HostValue::Function(set)),
+                ("del", HostValue::Function(del)),
+                ("make4", HostValue::Function(make4)),
+            ]
+        }
+    });
+    let out = result(
+        &rt,
+        r#"const ob = make4({}, get, set, del);
+        ob.k = 1;
+        delete ob.k;
+        return ob.k;"#,
+    );
+    assert_eq!(out, json!("k"));
+    assert_eq!(
+        *arity.lock().unwrap(),
+        [("set", 3), ("delete", 2), ("get", 2)]
+    );
+}
+
+/// A `super` property write lands on `this`, so when a base constructor returns a host-items object the flag follows
+/// the `super` member's own form: `super.x = v` is not computed and `super[key] = v` is.
+#[test]
+fn super_writes_report_whether_the_key_was_computed() {
+    let writes: WriteLog = Arc::default();
+    let rt = computed_runtime(Arc::default(), writes.clone(), Arc::default());
+    let out = result(
+        &rt,
+        r#"const ob = make({}, get, set);
+        class Base { constructor() { return ob; } }
+        class Derived extends Base {
+            constructor() {
+                super();
+                super.x = 1;
+                const key = "y";
+                super[key] = 2;
+            }
+        }
+        new Derived();
+        return [1];"#,
+    );
+    assert_eq!(out, json!([1]));
+    let w = |key: &str, value: &str, computed: bool| (key.to_owned(), value.to_owned(), computed);
+    assert_eq!(
+        *writes.lock().unwrap(),
+        [w("x", "1", false), w("y", "2", true)]
+    );
 }

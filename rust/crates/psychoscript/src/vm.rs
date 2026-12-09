@@ -5546,7 +5546,7 @@ impl Vm {
                             throw!(self.namespace_key_error(o.as_obj().unwrap_or(0)));
                         }
                         let a = tri!(self.key_of(&k));
-                        let r = tri!(self.delete(&o, a));
+                        let r = tri!(self.delete_computed(&o, a, true));
                         self.push(Value::Bool(r));
                     }
                     Op::In => {
