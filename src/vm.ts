@@ -47,6 +47,7 @@ import {
   HostNamespace,
   IteratorObj,
   Bytes,
+  changed,
   MapObj,
   SetObj,
   Native,
@@ -1020,6 +1021,8 @@ export class Vm {
               const items = o.items
               // A hole or a new element looks at the prototypes first, which may hold a program setter there.
               if (keyVal < items.length && (keyVal in items || this.plainArrayChain(o))) {
+                // A built-in or host global array is saved by name until it changes.
+                changed(o)
                 if (keyVal === 0) items[0] = ""
                 items[keyVal] = v
                 sp -= 2
@@ -1028,6 +1031,7 @@ export class Vm {
                 continue
               }
               if (keyVal === items.length && keyVal < 10_000_000 && this.plainArrayChain(o)) {
+                changed(o)
                 items.push(v)
                 sp -= 2
                 regs[sp - 1] = v

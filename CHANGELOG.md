@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix: writing an element of a built-in or host global array by a number index (`seed[0] = 7`) now marks it changed,
+  so a snapshot saves its contents. Before, the array was saved by name and restored with its original elements; a
+  string index (`seed["0"]`) already worked.
+
 - Sessions (experimental): a session snapshot's `header.session.storeKeys` lists every `SessionStore` key it
   references, and a suspended one's `header.session.runIds` the run ids of its cells. A host can keep the right blobs
   and find a suspended cell's run without reading the records or calling `session.bindings()`. Snapshots keep their
