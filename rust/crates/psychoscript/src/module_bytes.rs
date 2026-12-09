@@ -9,13 +9,14 @@
 //! must only load host-trusted artifacts and always compile untrusted JavaScript from source via
 //! [`Runtime::compile_module`](crate::Runtime::compile_module).
 //!
-//! Format (`PSBC` v1):
+//! Format (`PSBC` v2):
 //! - Header (24 bytes): 4-byte magic (`"PSBC"`), `u32` LE version, `u64` LE `bytecode_format_id()`
 //!   (hashes `snapshot::build_id()`, `builtins::image().atoms`, and the exhaustive `Op`/`Arith`
 //!   codec schema; never includes `Runtime::locale`), and `u64` LE FNV-1a checksum over the
 //!   entire payload following the header.
-//! - `ModuleSource`: module name and source text (UTF-8), preserved intact so stack traces,
-//!   `Function.prototype.toString`, and portable session snapshots work identically after decoding.
+//! - `ModuleSource`: module name, source text (UTF-8) and an erasable TypeScript flag, preserved
+//!   intact so stack traces, `Function.prototype.toString`, and portable session snapshots work
+//!   identically after decoding.
 //! - Delta `ModuleStrings`: only the strings and interned atoms beyond `builtins::image().atoms`.
 //! - `Program`: `names_constructor`, `consts`, `bigints`, `globals`, `templates`, `protos`.
 
@@ -35,7 +36,7 @@ use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
 use crate::value::Value;
 
 const MAGIC: [u8; 4] = *b"PSBC";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 /// Header length in bytes: magic (4) + version (4) + format_id (8) + payload_checksum (8).
 const HEADER_LEN: usize = 24;
 /// Maximum locals allowed in a single decoded prototype.
@@ -701,6 +702,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
     // ModuleSource
     write_str(&mut out, &source.name);
     write_str(&mut out, &source.code);
+    write_bool(&mut out, source.typescript);
 
     // Delta Strings (relative to builtins::image().atoms):
     // one contiguous UTF-8 text blob, followed by per-string lengths and delta atom StrIds.
@@ -902,9 +904,11 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     // ModuleSource
     let name = r.read_str()?;
     let code = r.read_str()?;
+    let typescript = r.read_bool()?;
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
         code: Arc::from(code),
+        typescript,
     });
 
     // Delta Strings (contiguous UTF-8 blob + cumulative end offsets + delta atom StrIds)
@@ -1799,6 +1803,7 @@ mod tests {
         let compiled = crate::run::compile_module(
             "const sum = (a, b) => a + b; return { sum };",
             "test.js",
+            false,
             1024,
         )
         .expect("compile_module");

@@ -1717,16 +1717,17 @@ fn compiled_module_from_bytes_rejects_untrusted_and_corrupted_input() {
 
     // 5. Valid checksum + hostile/malformed tails exercise structural decoding without OOM/panic.
     let header_prefix = &valid[..16];
-    let hostile_tails: [&[u8]; 8] = [
+    let hostile_tails: [&[u8]; 9] = [
         &[0xff, 0xff, 0xff, 0xff, 0x0f],
         &[0xff, 0xff, 0xff, 0xff, 0xff],
         &[0x01, 0xff],                                     // invalid UTF-8 in name
         &[0x00, 0x01, 0xff],                               // invalid UTF-8 in code
-        &[0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f],       // huge delta text len
-        &[0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f], // huge delta bufs count
-        &[0x00, 0x00, 0x00, 0x00, 0x00, 0x02],             // invalid bool for names_constructor
+        &[0x00, 0x00, 0x02],                               // invalid bool for the typescript flag
+        &[0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f], // huge delta text len
+        &[0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f], // huge delta bufs count
+        &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02],       // invalid bool for names_constructor
         &[
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ], // 0 protos
     ];
     for tail in hostile_tails {
@@ -1745,8 +1746,9 @@ fn compiled_module_from_bytes_rejects_untrusted_and_corrupted_input() {
                               ops_raw: &[u8],
                               op_count: u32|
      -> Vec<u8> {
-        // name="", code="", delta_text="", delta_bufs=0, delta_atoms=0, names_constructor=false
-        let mut p = vec![0u8; 6];
+        // name="", code="", typescript=false, delta_text="", delta_bufs=0, delta_atoms=0,
+        // names_constructor=false
+        let mut p = vec![0u8; 7];
         p.extend_from_slice(consts_raw);
         p.extend_from_slice(bigints_raw);
         p.push(0); // globals = 0
@@ -1938,8 +1940,9 @@ fn compiled_module_from_bytes_rejects_untrusted_and_corrupted_input() {
                             child_caps: &[u8],
                             child_cap_count: u32|
      -> Vec<u8> {
-        // name, code, delta_text, delta_bufs, delta_atoms, names_constructor, consts, bigints, globals, templates, protos=2
-        let mut p = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        // name, code, typescript, delta_text, delta_bufs, delta_atoms, names_constructor, consts,
+        // bigints, globals, templates, protos=2
+        let mut p = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
         // proto 0 (entry)
         push_var_u32(&mut p, 4);
         p.extend_from_slice(&[0, 0, 2, ENTRY_FLAGS, 0, 0, 0]); // nparams=0, len=0, nlocals=2, flags, class=0, text=None, caps=0

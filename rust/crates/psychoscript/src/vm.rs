@@ -12,7 +12,7 @@ use crate::bytecode::{Arith, Capture, FuncProto, Op, Program, TemplateSite};
 use crate::compiler::{DELEGATE_ASYNC, DELEGATE_NO_ARG};
 use crate::conversion::code;
 use crate::object::*;
-use crate::strings::{StrId, Strings};
+use crate::strings::{StrId, StrTable, Strings};
 use crate::value::{Id, Slot, Value};
 use crate::{DiagnosticKind, Limits};
 
@@ -436,6 +436,12 @@ pub struct Vm {
     pub(crate) pending_block: Option<Box<crate::host::PendingBlock>>,
     /// Whether a `Returned::Block` at `run_depth == 1` may unwind to `Program::poll_run` to wait cooperatively.
     pub(crate) cooperative_block: bool,
+    /// The bytes `logs` keeps, as `bound_output` counts a line: its UTF-8 bytes as the host sees them, plus one.
+    /// Derived from `logs`, not saved with the run (`recount_logs`).
+    pub(crate) log_bytes: u64,
+    /// The `console` lines past `max_output_bytes` that `logs` no longer keeps, for the final truncation report.
+    /// Derived from `logs`, not saved with the run.
+    pub(crate) log_dropped: usize,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -502,6 +508,40 @@ impl Vm {
             .map(|c| atoms.alloc_static(&ASCII[c..c + 1]))
             .collect();
         Self::bare(host, limits, atoms, names, char_strs)
+    }
+
+    /// A VM that starts from a runtime's cached boot image: the state its boot modules left, ready for a program.
+    pub(crate) fn from_boot(
+        host: crate::host::RunHost,
+        limits: Limits,
+        boot: &crate::extension::BootImage,
+    ) -> Result<Vm, &'static str> {
+        let mut vm = Self::bare(
+            host,
+            limits,
+            boot.atoms.clone(),
+            boot.names.clone(),
+            boot.char_strs.clone(),
+        );
+        vm.heap = crate::collector::Heap::from_boot(&boot.heap_objs, boot.heap_weak)?;
+        vm.cells = boot.cells.clone();
+        vm.realm = boot.realm.clone();
+        vm.global_map = boot.global_map.clone();
+        vm.protos = boot.protos.clone();
+        vm.consts = boot.consts.clone();
+        vm.templates = boot.templates.clone();
+        vm.template_objs = boot.template_objs.clone();
+        vm.globals = boot.globals.clone();
+        vm.global_names = boot.global_names.clone();
+        vm.bigints = boot.bigints.clone();
+        vm.arrays_walked = boot.arrays_walked;
+        if !boot.loaded_sources.is_empty() {
+            vm.loaded_code = Some(Box::new(LoadedCodeState {
+                sources: boot.loaded_sources.clone(),
+                loads: Vec::new(),
+            }));
+        }
+        Ok(vm)
     }
 
     fn bare(
@@ -601,6 +641,8 @@ impl Vm {
             elem_pool: Vec::new(),
             pending_block: None,
             cooperative_block: false,
+            log_bytes: 0,
+            log_dropped: 0,
         }
     }
 
@@ -633,6 +675,77 @@ impl Vm {
         let (gp, next) = (self.realm.generator_proto, self.names.next);
         if let Value::Obj(f) = self.get_obj(gp, next) {
             self.realm.generator_next = f;
+        }
+    }
+
+    /// Installs the lazy built-ins and host globals a program refers to, before its slots are appended to a boot
+    /// image's tables: what `load_module` does for a module, for a program starting from a boot image.
+    pub(crate) fn ensure_program_atoms(
+        &mut self,
+        program: &crate::bytecode::Program,
+        program_atoms: &crate::strings::Strings,
+    ) {
+        self.preserving_global_map(|vm| {
+            if program.names_constructor {
+                crate::builtins::ensure(vm, crate::builtins::LAZY_COLLECTIONS);
+                crate::builtins::ensure(vm, crate::builtins::LAZY_SYMBOLS);
+                crate::builtins::ensure(vm, crate::builtins::LAZY_FROM_ASYNC);
+            }
+            for &a in &program.globals {
+                crate::builtins::ensure_global(vm, program_atoms.atom_text(a));
+            }
+        });
+    }
+
+    /// Appends a program's tables to a boot image's, as `load_module` appends a module's. Returns its entry
+    /// prototype's index and where its global slots start. BigInt constants are made here, before the snapshot base.
+    pub(crate) fn append_program_after_boot(
+        &mut self,
+        program: &crate::bytecode::Program,
+        program_atoms: &crate::strings::Strings,
+    ) -> Result<(usize, usize), &'static str> {
+        let Some(bases) = self.check_module_capacity(program) else {
+            return Err("Program exceeds VM table capacity after boot modules.");
+        };
+        let mut pending_bigints = Vec::new();
+        if !self.append_rebased_module(
+            program,
+            program_atoms,
+            0,
+            bases,
+            false,
+            &mut pending_bigints,
+        ) {
+            return Err("Program bytecode rebasing overflowed after boot modules.");
+        }
+        for (const_idx, n) in pending_bigints {
+            self.consts[const_idx] = self.big_val(n);
+        }
+        let (gp, next) = (self.realm.generator_proto, self.names.next);
+        if let Value::Obj(f) = self.get_obj(gp, next) {
+            self.realm.generator_next = f;
+        }
+        Ok((bases.0 as usize, bases.2 as usize))
+    }
+
+    /// Points the boot image's first `count` global slots at what their names hold now that the runtime's host
+    /// globals are installed: one the boot modules left unset, or one a host global overrides.
+    pub(crate) fn sync_boot_globals(&mut self, count: usize) {
+        for i in 0..count.min(self.globals.len()) {
+            let a = self.global_names[i];
+            let stale = matches!(self.globals[i], Value::Uninit)
+                || crate::host::has_host_global(self, self.atoms.text(a));
+            if stale && let Some(&v) = self.global_map.get(&a) {
+                self.globals[i] = v;
+            }
+        }
+    }
+
+    /// Resolves the global slots from `from` on: the appended program's own, after its bindings and host globals.
+    pub(crate) fn resolve_global_slots(&mut self, from: usize) {
+        for i in from..self.globals.len() {
+            let a = self.global_names[i];
+            self.globals[i] = self.global_map.get(&a).copied().unwrap_or(Value::Uninit);
         }
     }
 
@@ -1369,6 +1482,11 @@ impl Vm {
         ))
     }
 
+    pub fn error(&mut self, msg: &str) -> Value {
+        let p = self.realm.error_proto;
+        self.failure(p, msg, DiagnosticKind::ExecutionFailure)
+    }
+
     pub fn type_error(&mut self, msg: &str) -> Value {
         let p = self.realm.type_error_proto;
         self.failure(p, msg, DiagnosticKind::ExecutionFailure)
@@ -1448,8 +1566,16 @@ impl Vm {
     fn budget_out(&mut self, check: bool) -> Result<(), Value> {
         let spent = self.host.meter.start - self.budget;
         self.settle_budget();
-        // A replay's fuel is given back when it ends (see `conversion.rs`): it starts nothing meanwhile.
+        // A replay's fuel is given back when it ends (see `conversion.rs`): its steps are not the run's, and it starts
+        // nothing meanwhile.
         let replaying = self.replay_meter.is_some();
+        if !replaying
+            && let Some(cap) = self.limits.max_steps
+            && self.host.meter.steps > cap
+        {
+            self.step_exceeded(cap);
+            return Err(Value::Undef);
+        }
         if self.host.meter.handover <= 0 {
             self.host.meter.handover = HANDOVER_FUEL;
             if !replaying {
@@ -1486,15 +1612,53 @@ impl Vm {
     }
 
     /// Charges what was spent since the budget was set to both counters.
-    fn settle_budget(&mut self) {
+    #[inline(never)]
+    pub(crate) fn settle_budget(&mut self) {
         let used = self.host.meter.start - self.budget;
         self.host.meter.handover -= used;
         self.host.meter.fuel -= used;
+        if self.replay_meter.is_none() && self.limits.max_steps.is_some() {
+            self.host.meter.steps = self.host.meter.steps.saturating_add(used.max(0) as u64);
+        }
         self.host.meter.start = self.budget;
     }
 
-    fn rebudget(&mut self) {
-        let b = self.host.meter.handover.min(self.host.meter.fuel).max(1);
+    /// Starts a call's step budget from now: the steps spent before it are forgotten, and its first check lands on the
+    /// cap rather than wherever the last call's budget was left.
+    pub(crate) fn start_step_budget(&mut self) {
+        if self.limits.max_steps.is_none() {
+            return;
+        }
+        self.settle_budget();
+        self.host.meter.steps = 0;
+        self.rebudget();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_exceeded(&mut self, cap: u64) {
+        self.fatal.get_or_insert_with(|| {
+            (
+                DiagnosticKind::StepExceeded,
+                format!("The program ran more than {cap} steps."),
+            )
+        });
+    }
+
+    /// Steps spent since the run, call or entry started, including the current unsettled batch.
+    pub(crate) fn steps_used(&self) -> u64 {
+        let pending = (self.host.meter.start - self.budget).max(0) as u64;
+        self.host.meter.steps.saturating_add(pending)
+    }
+
+    pub(crate) fn rebudget(&mut self) {
+        let mut b = self.host.meter.handover.min(self.host.meter.fuel).max(1);
+        // With a step budget, stop at the cap rather than the fuel's next check: `budget_out` then accounts exactly
+        // the steps left. A run without one takes the same path it always did.
+        if let Some(cap) = self.limits.max_steps {
+            let left = cap.saturating_sub(self.host.meter.steps);
+            b = b.min(i32::try_from(left).unwrap_or(i32::MAX).max(1));
+        }
         self.budget = b;
         self.host.meter.start = b;
     }
@@ -1524,14 +1688,30 @@ impl Vm {
         self.spend(n);
     }
 
+    /// Settles pending budget and accounts `extra` bulk steps against `Limits::max_steps`.
+    #[inline(never)]
+    fn settle_budget_plus(&mut self, extra: u64) {
+        self.settle_budget();
+        if self.replay_meter.is_none()
+            && let Some(cap) = self.limits.max_steps
+        {
+            let steps = self.host.meter.steps.saturating_add(extra);
+            self.host.meter.steps = steps;
+            if steps > cap {
+                self.step_exceeded(cap);
+                self.host.meter.fuel = 1;
+            }
+        }
+    }
+
     /// `n` back-edges at once, as one at a time would spend them, where no program code runs between them.
     pub(crate) fn fuel_steps(&mut self, n: usize) {
         if n == 0 {
             return;
         }
-        self.settle_budget();
-        let left = self.host.meter.handover as u64;
         let n = n as u64;
+        self.settle_budget_plus(n);
+        let left = self.host.meter.handover as u64;
         if n < left {
             self.host.meter.handover = (left - n) as i32;
         } else {
@@ -2976,8 +3156,11 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn launch_queued(&mut self) {
+        if self.fatal.is_some() || self.replay_meter.is_some() {
+            return;
+        }
         // The reference measures the heap here when that is due, where its driver takes the calls.
-        if self.heap_meter.is_some() && self.fatal.is_none() && self.replay_meter.is_none() {
+        if self.heap_meter.is_some() {
             self.heap_point(0);
             // Over the limit, the run ends before the calls start, as there.
             if self.fatal.is_some() {
@@ -7880,7 +8063,7 @@ mod string_ic_tests {
 
         let mut atoms = Strings::fresh();
         let Ok(program) =
-            crate::compiler::compile_module("return 'abc'.charCodeAt(1);", &mut atoms)
+            crate::compiler::compile_module("return 'abc'.charCodeAt(1);", false, &mut atoms)
         else {
             panic!("compile failed");
         };

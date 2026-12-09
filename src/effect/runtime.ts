@@ -2,7 +2,7 @@ export * as Runtime from "./runtime.js"
 
 import { type Context, Effect } from "effect"
 import { adapt } from "./work.js"
-import { type DurableFn, type Fn, Interrupted, type Namespace } from "../runtime/contract.js"
+import { type DurableFn, type Fn, type Getter, Interrupted, type Namespace } from "../runtime/contract.js"
 import type { Diagnostic } from "../runtime/model.js"
 import {
   checkMaxBytes,
@@ -26,6 +26,8 @@ import {
   type SessionBindingKind,
   type SessionOptions,
   type SessionStore,
+  type TrimOptions,
+  type TrimResult,
   type UnloadResult,
 } from "../runtime/session.js"
 import { type Snapshot, SnapshotError } from "../snapshot/snapshot.js"
@@ -41,6 +43,8 @@ export type {
   SessionOptions,
   SessionStore,
   Suspended,
+  TrimOptions,
+  TrimResult,
   UnloadResult,
 }
 export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "../runtime/options.js"
@@ -107,6 +111,11 @@ export type Session<R = never> = {
   readonly suspend: (options?: SuspendOptions) => Effect.Effect<Suspended, SuspendError>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
   readonly unload: (names?: ReadonlyArray<string>) => Effect.Effect<UnloadResult, SuspendError>
+  /**
+   * Unloads idle groups of bindings to the session's `store`: those unused in the latest `idleCells` cells (default 1)
+   * and about `minBytes` encoded bytes or more (default 16 KiB). Cheap when nothing went idle since the last call.
+   */
+  readonly trim: (options?: TrimOptions) => Effect.Effect<TrimResult, SuspendError>
   /** Saves the idle session to a snapshot. Fails with `SuspendError` while busy or over `options.maxBytes`. */
   readonly save: (options?: SuspendOptions) => Effect.Effect<Snapshot, SuspendError>
   /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
@@ -136,7 +145,7 @@ type EffectServices<A> = 0 extends 1 & A ? never : A extends Effect.Effect<infer
 
 type ServicesOf<T, Depth extends ReadonlyArray<unknown>> = Depth["length"] extends 8
   ? never
-  : T extends Fn<infer R> | DurableFn<infer R> | Namespace<infer R>
+  : T extends Fn<infer R> | DurableFn<infer R> | Getter<infer R> | Namespace<infer R>
     ? R
     : T extends (...args: never) => infer Out
       ? EffectServices<Out> | ServicesOf<T[keyof T], [...Depth, unknown]>
@@ -206,6 +215,7 @@ const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
     return fromPromise(() => session.suspend(suspendOptions)) as Effect.Effect<Suspended, SuspendError>
   },
   unload: (names) => fromPromise(() => session.unload(names)) as Effect.Effect<UnloadResult, SuspendError>,
+  trim: (trimOptions) => fromPromise(() => session.trim(trimOptions)) as Effect.Effect<TrimResult, SuspendError>,
   save: (suspendOptions) => {
     checkMaxBytes(suspendOptions?.maxBytes)
     return Effect.try({

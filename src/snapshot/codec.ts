@@ -74,6 +74,7 @@ export type Json = null | boolean | number | string | ReadonlyArray<Json> | { re
  * - `["i", name]` a built-in or host global, unchanged since the runtime was made;
  * - `["a", source, index]` an AST node (a call site, an error's location);
  * - `["x", data]` something the VM names itself (compiled code, by source and function index);
+ * - `["$", id]` an interned string from `strings` (property keys in `Obj.o` and `Object`/`Error.e` use a bare `id`);
  * - `["r", id]` another record.
  */
 export type Encoded = string | number | boolean | null | ReadonlyArray<Json>
@@ -143,6 +144,11 @@ export type HostBridge = {
   readonly decode: (owner: string, data: unknown) => object
   /** Makes `target`, a restored program function, call the host function `origin` leads to. */
   readonly rewrap: (target: Native, origin: HostOrigin) => void
+  /**
+   * What a program function stands for when it is live host state that blocks a suspend (see `StreamingResponse`):
+   * the label of the call that returned it.
+   */
+  readonly blocksSuspend?: (value: Native) => string | undefined
 }
 
 /** What the encoder asks of the runtime whose state it saves. */
@@ -156,6 +162,8 @@ export type EncodeEnv = {
   readonly nodeId: (node: AstNode) => readonly [source: string, index: number] | undefined
   /** Values with no data form are reported here; strict encoding throws on the first instead. */
   readonly lost: Array<string>
+  /** The labels of the live host values the state reaches that block a suspend (`HostBridge.blocksSuspend`). */
+  readonly blocking?: Array<string> | undefined
   readonly strict: boolean
   readonly hosts?: HostBridge | undefined
   /** More classes to save (the VM's frames and closures), after the built-in ones. */
@@ -195,6 +203,11 @@ export type ClassSpec = {
   readonly ctor: Function
   /** Saved fields, in the order a constructor makes them. */
   readonly fields: ReadonlyArray<string>
+  /**
+   * Saved fields holding a VM-internal record that many objects share as a value (an array's element attributes), so
+   * `walkGraph` doesn't treat it as an object they share.
+   */
+  readonly inert?: ReadonlyArray<string>
   /** Own fields that are not saved: caches and runtime configuration, set to `reset`'s values. */
   readonly skip?: ReadonlyArray<string>
   /** Own fields with the same value on every instance. */
@@ -216,7 +229,7 @@ const callable = { tag: "Function" }
 // Built on first use: the VM's modules and this one import each other, so the classes aren't there at load time.
 const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
   { name: "Obj", ctor: Obj, fields: [], obj: true, constants: { tag: "Object" } },
-  { name: "Arr", ctor: Arr, fields: ["items", "elements"], obj: true, constants: { tag: "Array" } },
+  { name: "Arr", ctor: Arr, fields: ["items", "elements"], inert: ["elements"], obj: true, constants: { tag: "Array" } },
   { name: "ErrorObj", ctor: ErrorObj, fields: ["failure"], obj: true, constants: { tag: "Error" } },
   { name: "Arguments", ctor: Arguments, fields: [], obj: true, constants: { tag: "Arguments" } },
   // Only named natives are saved (by name); an unnamed one is a host function, saved as `LostNative`.
@@ -417,9 +430,13 @@ const errorClasses = new Map<string, Function>([
 ])
 const errorNames = new Map([...errorClasses].map(([name, ctor]) => [ctor, name]))
 
-/** The names of every class with a codec: a build that saves a different set cannot read this one's snapshots. */
+/** What the codec's records look like: a build with a different shape cannot read this one's snapshots. */
 export const codecShape = (extra: ReadonlyArray<ClassSpec> = []): string =>
-  JSON.stringify([[...builtinSpecs(), ...extra].map((spec) => [spec.name, spec.fields]), [...symbols.keys()]])
+  JSON.stringify([
+    [...builtinSpecs(), ...extra].map((spec) => [spec.name, spec.fields, spec.obj === true, spec.anchor ?? null]),
+    [...symbols.keys()],
+    [...errorClasses.keys()],
+  ])
 
 const registry = (extra: ReadonlyArray<ClassSpec> | undefined) => {
   const { byCtor, byName } = builtinRegistry()
@@ -464,13 +481,16 @@ export const walkGraph = (
     if (options.enter?.(item) === false) continue
     options.visit?.(item)
     if (Array.isArray(item)) {
-      if (item.length > 1024) {
+      if (item.length > 1024 && isSparseSample(item)) {
         const keys = Object.keys(item)
         for (let i = 0; i < keys.length; i++) push((item as unknown as { [key: string]: unknown })[keys[i]!])
       } else {
-        for (let i = 0; i < item.length; i++) if (i in item) push(item[i])
-        if (Object.hasOwn(item, "raw")) push((item as { raw?: unknown }).raw)
+        for (let i = 0; i < item.length; i++) {
+          const entry = item[i]
+          if (entry !== undefined) push(entry)
+        }
       }
+      if (Object.hasOwn(item, "raw")) push((item as { raw?: unknown }).raw)
       continue
     }
     if (item instanceof Map) {
@@ -498,7 +518,9 @@ export const walkGraph = (
       if (spec.view !== undefined) {
         for (const v of spec.view(item as never)) push(v)
       } else {
-        for (const field of spec.fields) if (Object.hasOwn(item, field)) push(record[field])
+        for (const field of spec.fields) {
+          if (Object.hasOwn(item, field) && spec.inert?.includes(field) !== true) push(record[field])
+        }
       }
       if (item instanceof Obj) {
         if (item.proto !== null) push(item.proto)
@@ -543,19 +565,57 @@ export const walkGraph = (
   }
 }
 
-/** Encodes everything reachable from `roots`: the roots' values and the records they refer to. */
+// Minimum UTF-16 lengths for interning repeated strings:
+// property keys encode as a bare id (`0` = 1 B), values as `["$",0]` (7+ B).
+const MIN_INTERN_KEY = 2
+const MIN_INTERN_VALUE = 12
+const HOLE_TAG: Encoded = ["h"]
+const ABSENT_TAG: Encoded = ["-"]
+
+// Samples 64 evenly spaced slots (offset by `i & 1` to avoid even/odd aliasing) so huge sparse arrays
+// like `a[10_000_000] = 1` bail out in O(1) without scanning every index.
+const isSparseSample = (array: ReadonlyArray<unknown>): boolean => {
+  const stride = Math.floor(array.length / 64)
+  let holes = 0
+  for (let i = 0; i < 64; i++) {
+    const at = i * stride + (i & 1)
+    if (array[at] === undefined && !(at in array)) holes++
+  }
+  return holes >= 32
+}
+
+// Checks whether an array with `length > 1024` may be sparse without calling `Object.keys` on dense arrays.
+const isSparseArray = (array: ReadonlyArray<unknown>): boolean => {
+  if (isSparseSample(array)) return true
+  const len = array.length
+  const limit = len >>> 1
+  let holes = 0
+  for (let i = 0; i < len; i++) {
+    if (array[i] === undefined && !(i in array) && ++holes > limit) return true
+  }
+  return false
+}
+
+/** Encodes everything reachable from `roots`: the roots' values, the records they refer to, and any interned strings. */
 export const encode = (
   roots: ReadonlyArray<unknown>,
   env: EncodeEnv,
-): { readonly roots: Array<Encoded>; readonly records: Array<Record> } => {
+): { readonly roots: Array<Encoded>; readonly records: Array<Record>; readonly strings?: Array<string> } => {
   const encoder = new Encoder(env)
-  const encoded = roots.map((root) => encoder.value(root))
+  const encoded = new Array<Encoded>(roots.length)
+  for (let i = 0; i < roots.length; i++) encoder.writeValue(encoded, i, roots[i])
   encoder.drain()
-  return { roots: encoded, records: encoder.records as Array<Record> }
+  return encoder.strings.length === 0
+    ? { roots: encoded, records: encoder.records as Array<Record> }
+    : { roots: encoded, records: encoder.records as Array<Record>, strings: encoder.strings }
 }
 
 class Encoder {
   readonly records: Array<Record | undefined> = []
+  readonly strings: Array<string> = []
+  // Maps a string to its first output slot before promotion, or its assigned index in `strings` once repeated.
+  private readonly stringSeen = new Map<string, number | readonly [Array<Encoded>, number, boolean]>()
+  private readonly stringRefs: Array<Encoded> = []
   private readonly ids = new Map<object, number>()
   private readonly work: Array<object> = []
   // A URL's `searchParams` is the same host object its URLSearchParams wraps; it is encoded once every URL is known.
@@ -563,6 +623,8 @@ class Encoder {
   private readonly params: Array<readonly [number, URLSearchParams]> = []
   // One `HostValue` record per value a host function returned, however many of its functions the state holds.
   private readonly roots = new Map<object, Encoded>()
+  // Specs whose instances all have the same own fields, once one has passed `checkFields`.
+  private readonly checked = new Set<ClassSpec>()
   private readonly specs: { readonly byCtor: Map<Function, ClassSpec>; readonly byName: Map<string, ClassSpec> }
 
   constructor(private readonly env: EncodeEnv) {
@@ -604,8 +666,49 @@ class Encoder {
     return this.ref(object)
   }
 
+  writeValue(out: Array<Encoded>, at: number, value: unknown): void {
+    const encoded = this.value(value)
+    if (typeof encoded === "string" && encoded.length >= MIN_INTERN_VALUE) {
+      this.putString(out, at, encoded, false)
+      return
+    }
+    out[at] = encoded
+  }
+
+  private writeKey(out: Array<Encoded>, at: number, key: string): void {
+    if (key.length >= MIN_INTERN_KEY) {
+      this.putString(out, at, key, true)
+      return
+    }
+    out[at] = key
+  }
+
+  private stringRef(id: number): Encoded {
+    return (this.stringRefs[id] ??= ["$", id])
+  }
+
+  private putString(out: Array<Encoded>, at: number, value: string, isKey: boolean): void {
+    const prev = this.stringSeen.get(value)
+    if (prev === undefined) {
+      out[at] = value
+      this.stringSeen.set(value, [out, at, isKey])
+      return
+    }
+    let id: number
+    if (typeof prev === "number") {
+      id = prev
+    } else {
+      id = this.strings.length
+      this.strings.push(value)
+      this.stringSeen.set(value, id)
+      prev[0][prev[1]] = prev[2] ? id : this.stringRef(id)
+    }
+    out[at] = isKey ? id : this.stringRef(id)
+  }
+
   drain(): void {
-    for (let object = this.work.shift(); object !== undefined; object = this.work.shift()) {
+    for (let at = 0; at < this.work.length; at++) {
+      const object = this.work[at]!
       const id = this.ids.get(object)!
       this.records[id] = this.record(object, id)
     }
@@ -633,40 +736,55 @@ class Encoder {
       const name = this.env.nameOf(object)
       if (name !== undefined) {
         const spec = this.spec(object)
-        return { t: "@", n: name, c: spec.name, ...this.fields(object, spec) }
+        return this.fields(object, spec, { t: "@", n: name, c: spec.name })
       }
     }
     if (Array.isArray(object)) {
       // A host tag's strings keep their `raw` (see `toHost`), for a call that starts again on resume.
       const raw = Object.hasOwn(object, "raw") ? this.value((object as { raw?: unknown }).raw) : undefined
       // A sparse array (`length` can be ten million with nothing in it) saves only the indexes it has.
-      if (object.length > 1024) {
+      if (object.length > 1024 && isSparseArray(object)) {
         const present = Object.keys(object)
         if (present.length * 2 < object.length) {
           const entries: Array<Encoded> = []
-          for (const key of present) entries.push(Number(key), this.value(object[Number(key)]))
+          for (const key of present) {
+            const index = Number(key)
+            entries.push(index)
+            this.writeValue(entries, entries.length, object[index])
+          }
           return raw === undefined
             ? { t: "Array", l: object.length, s: entries }
             : { t: "Array", l: object.length, s: entries, r: raw }
         }
       }
-      const items: Array<Encoded> = []
-      for (let at = 0; at < object.length; at++) items.push(at in object ? this.value(object[at]) : ["h"])
+      const items = new Array<Encoded>(object.length)
+      for (let at = 0; at < object.length; at++) {
+        const item = object[at]
+        if (item === undefined && !(at in object)) items[at] = HOLE_TAG
+        else this.writeValue(items, at, item)
+      }
       return raw === undefined ? { t: "Array", v: items } : { t: "Array", v: items, r: raw }
     }
     if (object instanceof Map) {
       const entries: Array<Encoded> = []
-      for (const [key, item] of object) entries.push(this.value(key), this.value(item))
+      for (const [key, item] of object) {
+        this.writeValue(entries, entries.length, key)
+        this.writeValue(entries, entries.length, item)
+      }
       const anchor = this.env.anchorOf(object)
       return anchor === undefined ? { t: "Map", e: entries } : { t: "Map", e: entries, a: anchor }
     }
-    if (object instanceof Set) return { t: "Set", e: [...object].map((item) => this.value(item)) }
+    if (object instanceof Set) {
+      const entries: Array<Encoded> = []
+      for (const item of object) this.writeValue(entries, entries.length, item)
+      return { t: "Set", e: entries }
+    }
     const spec = this.specs.byCtor.get(object.constructor)
     if (spec !== undefined && spec.name !== "Native") {
       if (spec.anchor !== undefined && this.env.anchorOf(object) !== spec.anchor) {
         throw new SnapshotError(`Codec gap: a second ${spec.name} is reachable from the state.`)
       }
-      return { t: spec.name, ...this.fields(object, spec) }
+      return this.fields(object, spec, { t: spec.name })
     }
     if (object instanceof Native) {
       // A host function made while the program ran: inside a value a host function returned. That function saves the
@@ -674,16 +792,21 @@ class Encoder {
       const origin = this.env.hosts?.origin(object)
       if (origin !== undefined) {
         const root = this.hostValue(origin.owner, origin.root)
-        const fields = this.fields(object, hostFunction)
-        return { t: "HostFunction", e: origin.owner, h: root, k: [...origin.path], l: origin.label, ...fields }
+        const path = [...origin.path]
+        return this.fields(object, hostFunction, { t: "HostFunction", e: origin.owner, h: root, k: path, l: origin.label })
       }
+      const blocking = this.env.hosts?.blocksSuspend?.(object)
+      if (blocking !== undefined) this.env.blocking?.push(blocking)
       this.env.lost.push(`the function ${functionName(object)}`)
-      return { t: "LostNative", ...this.fields(object, hostFunction) }
+      return this.fields(object, hostFunction, { t: "LostNative" })
     }
     const proto = Object.getPrototypeOf(object)
     if (proto === Object.prototype || proto === null) {
       const entries: Array<Encoded> = []
-      for (const key of Object.keys(object)) entries.push(key, this.value((object as { [key: string]: unknown })[key]))
+      for (const key of Object.keys(object)) {
+        this.writeKey(entries, entries.length, key)
+        this.writeValue(entries, entries.length, (object as { [key: string]: unknown })[key])
+      }
       return proto === null ? { t: "Object", e: entries, n: 1 } : { t: "Object", e: entries }
     }
     if (object instanceof Error) return this.error(object)
@@ -736,33 +859,35 @@ class Encoder {
     return spec
   }
 
-  // A class instance's saved fields, positional, with its `Obj` header when it is one. Fields the spec does not know
-  // are a codec gap: they would be silently dropped.
-  private fields(object: object, spec: ClassSpec): { [field: string]: Json } {
+  // A class instance's saved fields, positional, with its `Obj` header when it is one, added to `out`.
+  private fields(object: object, spec: ClassSpec, out: { t: string; [field: string]: Json }): Record {
     const record = object as { [field: string]: unknown }
     const fields = spec.fields
-    for (const key of Object.keys(object)) {
-      if (fields.includes(key) || spec.skip?.includes(key) || (spec.constants !== undefined && key in spec.constants))
-        continue
-      if (spec.obj && (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard")) continue
-      throw new SnapshotError(`Codec gap: ${spec.name}.${key} is not saved.`)
+    if (!this.checked.has(spec)) this.checkFields(object, spec)
+    const rawValues = spec.view !== undefined ? spec.view(object as never) : undefined
+    const len = rawValues !== undefined ? rawValues.length : fields.length
+    const values = new Array<Encoded>(len)
+    if (rawValues !== undefined) {
+      for (let i = 0; i < len; i++) this.writeValue(values, i, rawValues[i])
+    } else {
+      for (let i = 0; i < len; i++) {
+        const field = fields[i]!
+        if (Object.hasOwn(object, field)) this.writeValue(values, i, record[field])
+        else values[i] = ABSENT_TAG
+      }
     }
-    const values =
-      spec.view !== undefined
-        ? spec.view(object as never).map((item) => this.value(item))
-        : fields.map((field) => (Object.hasOwn(object, field) ? this.value(record[field]) : ["-"]))
-    if (!(object instanceof Obj)) return { f: values }
+    out.f = values
+    if (!(object instanceof Obj)) return out
     const props: Array<Encoded> = []
     for (const [key, slot] of object.props) {
-      props.push(typeof key === "symbol" ? this.value(key) : key)
+      if (typeof key === "symbol") props.push(this.value(key))
+      else this.writeKey(props, props.length, key)
       // An error's `stack` not read yet stays unformatted: its header is the error's name and message when it is.
       if (slot instanceof StackSlot && slot.trace !== undefined) {
         props.push(slot.trace, 16 | (slot.writable ? 1 : 0) | (slot.enumerable ? 2 : 0) | (slot.configurable ? 4 : 0))
       } else if ("value" in slot) {
-        props.push(
-          this.value(slot.value),
-          (slot.writable ? 1 : 0) | (slot.enumerable ? 2 : 0) | (slot.configurable ? 4 : 0),
-        )
+        this.writeValue(props, props.length, slot.value)
+        props.push((slot.writable ? 1 : 0) | (slot.enumerable ? 2 : 0) | (slot.configurable ? 4 : 0))
       } else {
         props.push(
           [this.accessorHalf(slot.get, key), this.accessorHalf(slot.set, key)],
@@ -770,7 +895,22 @@ class Encoder {
         )
       }
     }
-    return { f: values, p: object.proto === null ? null : this.value(object.proto), x: object.extensible, o: props }
+    out.p = object.proto === null ? null : this.value(object.proto)
+    out.x = object.extensible
+    out.o = props
+    return out
+  }
+
+  // Own fields the spec does not know are a codec gap: they would be silently dropped. Plain objects and arrays, most of
+  // a state, only have the fields their constructors make, so the first of each is checked.
+  private checkFields(object: object, spec: ClassSpec): void {
+    for (const key of Object.keys(object)) {
+      if (spec.fields.includes(key) || spec.skip?.includes(key) || (spec.constants !== undefined && key in spec.constants))
+        continue
+      if (spec.obj && (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard")) continue
+      throw new SnapshotError(`Codec gap: ${spec.name}.${key} is not saved.`)
+    }
+    if (spec.ctor === Obj || spec.ctor === Arr) this.checked.add(spec)
   }
 
   // An accessor half: a program function as itself, a native one as its companion (a named intrinsic).
@@ -788,18 +928,14 @@ class Encoder {
     if (name === undefined) {
       // A failure only ever reaches the program when it is thrown, so it is saved as what throwing a lost value does.
       this.lose(`a host ${error.constructor.name}`)
-      return {
-        t: "PendingThrow",
-        ...this.fields(
-          lostError(`An error of class ${error.constructor.name}`),
-          this.specs.byName.get("PendingThrow")!,
-        ),
-      }
+      const lost = lostError(`An error of class ${error.constructor.name}`)
+      return this.fields(lost, this.specs.byName.get("PendingThrow")!, { t: "PendingThrow" })
     }
     const fields: Array<Encoded> = []
     for (const key of Object.keys(error)) {
       if (key === "message" || key === "stack") continue
-      fields.push(key, this.value((error as unknown as { [key: string]: unknown })[key]))
+      this.writeKey(fields, fields.length, key)
+      this.writeValue(fields, fields.length, (error as unknown as { [key: string]: unknown })[key])
     }
     return { t: "Error", c: name, m: error.message, e: fields }
   }
@@ -809,14 +945,26 @@ class Encoder {
 
 /** Rebuilds the graph `encode` saved, filling anchors in place: the decoded roots. */
 export const decode = (
-  saved: { readonly roots: ReadonlyArray<unknown>; readonly records: ReadonlyArray<unknown> },
+  saved: {
+    readonly roots: ReadonlyArray<unknown>
+    readonly records: ReadonlyArray<unknown>
+    readonly strings?: ReadonlyArray<unknown>
+  },
   env: DecodeEnv,
 ): Array<unknown> => {
-  const decoder = new Decoder(saved.records, env)
+  const decoder = new Decoder(saved.records, saved.strings, env)
   for (let id = 0; id < saved.records.length; id++) decoder.shell(id)
   for (let id = 0; id < saved.records.length; id++) decoder.fill(id)
   decoder.finish()
   return saved.roots.map((root) => decoder.value(root))
+}
+
+// A spec's constants as entries, so a decoded instance gets them by plain assignment rather than `Object.assign`.
+const constants = new WeakMap<ClassSpec, ReadonlyArray<readonly [string, unknown]>>()
+const constantsOf = (spec: ClassSpec): ReadonlyArray<readonly [string, unknown]> => {
+  let entries = constants.get(spec)
+  if (entries === undefined) constants.set(spec, (entries = Object.entries(spec.constants ?? {})))
+  return entries
 }
 
 const invalid = (message: string): never => {
@@ -865,14 +1013,26 @@ class Decoder {
   // Those values, given back once each by their owner's `snapshot.decode`, by `HostValue` record.
   private readonly hostValues = new Map<number, object>()
   private readonly specs: { readonly byCtor: Map<Function, ClassSpec>; readonly byName: Map<string, ClassSpec> }
+  private readonly strings: ReadonlyArray<string>
+  // Built-ins by name, looked up once each: nearly every object names its prototype.
+  private readonly named = new Map<string, Obj>()
 
   constructor(
     private readonly records: ReadonlyArray<unknown>,
+    strings: ReadonlyArray<unknown> | undefined,
     private readonly env: DecodeEnv,
   ) {
     this.specs = registry(env.specs)
+    this.strings =
+      strings === undefined ? [] : list(strings, "the string table").map((item) => text(item, "an interned string"))
     this.shells = new Array(records.length)
     this.filled = new Array(records.length).fill(false)
+  }
+
+  private interned(raw: unknown): string {
+    const id = count(raw, "a string id")
+    if (id >= this.strings.length) invalid(`string ${id} does not exist.`)
+    return this.strings[id]!
   }
 
   private at(id: number): { readonly t: string; readonly [field: string]: unknown } {
@@ -1015,7 +1175,8 @@ class Decoder {
       case "Error": {
         const entries = list(record.e, record.t === "Error" ? "an error" : "an object")
         for (let at = 0; at < entries.length; at += 2) {
-          const key = text(entries[at], "a key")
+          const rawKey = entries[at]
+          const key = typeof rawKey === "number" ? this.interned(rawKey) : text(rawKey, "a key")
           if (record.t === "Error" && forbidden.has(key)) invalid(`an error field is named ${key}.`)
           Object.defineProperty(target, key, {
             value: this.value(entries[at + 1]),
@@ -1094,15 +1255,12 @@ class Decoder {
     const values = list(record.f, `the fields of a ${spec.name}`)
     if (values.length !== fields.length) invalid(`a ${spec.name} has ${values.length} fields, not ${fields.length}.`)
     if (spec.obj || named) this.fillObj(target as unknown as Obj, record)
-    if (spec.constants !== undefined) Object.assign(target, spec.constants)
-    fields.forEach((field, at) => {
+    if (spec.constants !== undefined) for (const [key, value] of constantsOf(spec)) target[key] = value
+    for (let at = 0; at < fields.length; at++) {
       const value = values[at]
-      if (Array.isArray(value) && value[0] === "-") {
-        delete target[field]
-        return
-      }
-      target[field] = this.value(value)
-    })
+      if (Array.isArray(value) && value[0] === "-") delete target[fields[at]!]
+      else target[fields[at]!] = this.value(value)
+    }
     const reset = spec.reset
     if (reset !== undefined) this.resets.push(() => reset(target as never))
   }
@@ -1150,7 +1308,7 @@ class Decoder {
     let rescanAccessors = false
     for (let at = 0; at < entries.length; at += 3) {
       const raw = entries[at]
-      const key = typeof raw === "string" ? raw : this.value(raw)
+      const key = typeof raw === "string" ? raw : typeof raw === "number" ? this.interned(raw) : this.value(raw)
       if (typeof key !== "string" && typeof key !== "symbol") invalid("a property key is not a string or symbol.")
       // Encoders emit unique keys, but a forged record can overwrite a program accessor with another kind of slot.
       if (programAccessors && props.has(key as string | symbol)) rescanAccessors = true
@@ -1249,13 +1407,20 @@ class Decoder {
         return this.env.external?.(value[1] as Json) ?? invalid(`unknown external value ${JSON.stringify(value[1])}.`)
       case "i": {
         const name = text(value[1], "a built-in name")
-        return this.env.named(name) ?? invalid(`this runtime has no built-in or host global named ${name}.`)
+        let named = this.named.get(name)
+        if (named === undefined) {
+          named = this.env.named(name) ?? invalid(`this runtime has no built-in or host global named ${name}.`)
+          this.named.set(name, named)
+        }
+        return named
       }
       case "a":
         return (
           this.env.node(text(value[1], "a source"), count(value[2], "a node index")) ??
           invalid(`no node ${String(value[2])} in source ${String(value[1])}.`)
         )
+      case "$":
+        return this.interned(value[1])
       case "r": {
         const id = count(value[1], "a record id")
         if (id >= this.records.length) invalid(`record ${id} does not exist.`)

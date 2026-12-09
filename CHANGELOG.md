@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- Sessions (experimental): a session snapshot's `header.session.storeKeys` lists every `SessionStore` key it
+  references, and a suspended one's `header.session.runIds` the run ids of its cells. A host can keep the right blobs
+  and find a suspended cell's run without reading the records or calling `session.bindings()`. Snapshots keep their
+  format.
+
+- A snapshot's build id no longer includes the package version: it is only the hash of what restoring depends on (the
+  format, opcodes, frame modes, compiler version, prelude and helper bytecode, static intrinsic names, and the codec's
+  shape, which now also covers which classes save their properties, anchored classes and error classes). A release that
+  changes none of them restores the last one's snapshots instead of refusing them as another build. Ids from earlier
+  releases (`<version>+<hash>`) still don't match, so this release reads none of them.
+
+- Sessions (experimental): `session.trim(options?)` unloads the groups of bindings that sharing state ties together
+  when none of their bindings was used in the latest `idleCells` cells (default 1) and they're estimated at
+  `minBytes` encoded bytes or more (default 16 KiB); `all: true` unloads every group that can be. It returns the
+  groups it unloaded with their encoded bytes, the idle groups kept because a binding in use shares them, and how many
+  groups were loaded back since the last call. A call with no newly idle binding doesn't walk any value, and a group
+  kept for a binding in use isn't tried again until that binding is idle too. Also on `psychoscript/effect`.
+
+- Sessions (experimental): `session.bindings()` entries have `lastUsedCell`, the latest cell that read or wrote the
+  binding as it ran (`typeof` and closures made in earlier cells included), saved with the session; `lastCell` still
+  counts a cell that only names the binding. Snapshots keep their format.
+
+- **Breaking:** a suspend fails with a `SuspendError`, leaving the run running, while the state it would save still
+  reaches a `StreamingResponse`, its body, or a reader or iterator taken from it, and the body can still deliver data.
+  It used to save the response as lost, so the resumed run lost the body. Whether the program still holds the response
+  is what the snapshot reaches, not what the host's collector freed, so a response the program dropped never blocks;
+  nor does one whose body the program saw end: read with a body method, read to `done` with a reader or `for await`,
+  or cancelled. An idle `session.save()` still saves a held response as lost (using it after a restore throws): it is
+  a checkpoint of a session that goes on running with the live response, and failing it would keep an older snapshot.
+  Rust: the same, with the same message.
+
 - Runtimes share the built-ins runs hand on: a run of a new `Runtime` starts from the built-ins any earlier run in the
   process left as made, instead of making them again (about 0.12 ms of a 0.13 ms short run). It still gets its own
   runtime's limits, host globals and options, and sees nothing of the earlier run. The process keeps at most 8 idle

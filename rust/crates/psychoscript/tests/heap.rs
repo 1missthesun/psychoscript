@@ -257,6 +257,102 @@ fn huge_dynamic_property_keys_trip_memory_limit() {
 }
 
 #[test]
+fn strings_a_program_stores_on_built_ins_count() {
+    // The built-in objects are the runtime's own, but a string the program puts on one is the program's: a huge one
+    // is over the limit rather than invisible to the measurement.
+    let rt = capped(1_000_000);
+    for code in [
+        "Object.prototype.x = 'a'.repeat(5_000_000); return 1",
+        "Array.prototype.x = 'a'.repeat(5_000_000); return 1",
+        "Math.x = 'a'.repeat(5_000_000); return 1",
+    ] {
+        assert_eq!(
+            kind(&rt, code),
+            DiagnosticKind::MemoryLimitExceeded,
+            "{code}"
+        );
+    }
+    // Under the limit the same string is kept, and the built-in's own names and texts still count nothing.
+    assert_eq!(
+        capped(1_000_000)
+            .execute("Object.prototype.x = 'a'.repeat(100_000); return Object.prototype.x.length")
+            .result
+            .unwrap(),
+        json!(100000)
+    );
+}
+
+#[test]
+fn log_lines_are_counted_and_capped() {
+    // Logging forever under a heap limit stops the run: the lines the VM keeps count against it.
+    assert_eq!(
+        kind(
+            &capped(1_000_000),
+            "for (;;) console.log('x'.repeat(10_000))"
+        ),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+    // With an output limit, the VM keeps only the lines that fit, and the report still counts every line logged.
+    let rt = Runtime::make().limits(Limits {
+        max_output_bytes: Some(500),
+        ..Limits::default()
+    });
+    let o = rt.execute("for (let i = 0; i < 10; i++) console.log('x'.repeat(100))");
+    assert!(o.truncated);
+    assert_eq!(o.logs.len(), 5);
+    assert_eq!(o.logs[4], "[logs truncated: showing 4 of 10 lines]");
+    assert!(
+        o.logs[..4]
+            .iter()
+            .all(|l| l.as_str().is_some_and(|s| s.len() == 100))
+    );
+    // Capped, a log bomb stays well under a heap limit instead of growing the VM without bound.
+    let o = Runtime::make()
+        .limits(Limits {
+            max_output_bytes: Some(1000),
+            max_heap_bytes: Some(2_000_000),
+            ..Limits::default()
+        })
+        .execute("for (let i = 0; i < 10_000; i++) console.log('x'.repeat(100)); return 1");
+    assert_eq!(o.result.unwrap(), json!(1));
+    assert!(o.truncated);
+    assert!(o.logs.len() <= 10, "{:?}", o.logs.len());
+    assert!(
+        o.logs
+            .last()
+            .and_then(|l| l.as_str())
+            .is_some_and(|s| s.starts_with("[logs truncated: showing "))
+    );
+}
+
+#[test]
+fn storage_allocations_are_admitted_before_they_allocate() {
+    // A buffer far over the limit fails as a memory limit without the allocator seeing the bytes.
+    let rt = capped(1_000_000);
+    for code in [
+        "new ArrayBuffer(50_000_000); return 1",
+        "new Uint8Array(9_000_000); return 1",
+        "new Float64Array(10_000_000); return 1",
+        "Buffer.alloc(9_000_000); return 1",
+        "Buffer.allocUnsafe(9_000_000); return 1",
+    ] {
+        assert_eq!(
+            kind(&rt, code),
+            DiagnosticKind::MemoryLimitExceeded,
+            "{code}"
+        );
+    }
+    // What fits under the limit is allocated and measured as its bytes.
+    assert_eq!(
+        capped(1_000_000)
+            .execute("const b = new Uint8Array(400_000); b[1] = 7; return [b.length, b[1]]")
+            .result
+            .unwrap(),
+        json!([400000, 7])
+    );
+}
+
+#[test]
 fn run_heap_bytes_reports_last_measured_reachable_bytes_without_gc_stats() {
     use std::sync::{Mutex, OnceLock};
 
@@ -781,4 +877,118 @@ fn small_bigints_and_large_bigint_heap_bytes_across_snapshot_round_trip() {
         .unwrap();
     assert_eq!(resumed, throughout);
     assert_eq!(direct, throughout);
+}
+
+#[test]
+fn host_ctx_set_huge_key_trips_memory_limit() {
+    use psychoscript::{ProgramOptions, Val};
+
+    let mut session = capped(2 * 1024 * 1024)
+        .live_session("undefined;", &ProgramOptions::new())
+        .expect("live session");
+    let huge_key = "h".repeat(1_500_000); // 3 MB UTF-16 > 2 MiB limit
+    let err = session
+        .enter(|ctx| {
+            let obj = ctx.object();
+            ctx.set_global("HOST_HUGE", obj).unwrap();
+            let _ = ctx.set(obj, &huge_key, Val::num(1.0));
+        })
+        .expect_err("HostCtx::set with huge newly interned key should exceed memory limit");
+    assert_eq!(err.kind, DiagnosticKind::MemoryLimitExceeded);
+
+    // Re-setting an already-interned key must not double-charge or trip a tight cap.
+    let mut reuse = capped(64 * 1024)
+        .live_session("undefined;", &ProgramOptions::new())
+        .expect("live session");
+    let key = "k".repeat(20_000); // ~40 KiB UTF-16 < 64 KiB limit
+    reuse
+        .enter(|ctx| {
+            let obj = ctx.object();
+            ctx.set_global("HOST_OBJ", obj).unwrap();
+            for i in 0..10 {
+                ctx.set(obj, &key, Val::num(i as f64)).unwrap();
+            }
+        })
+        .expect("reusing an already-interned key should stay within limit");
+}
+
+#[test]
+fn json_stringify_flush_charges_heap_meter_debt() {
+    // Shared 80k-char ASCII string (~160 KiB live) repeated 6x flushes ~480 KiB into `J_OUT`
+    // (`Kind::Storage`) before `toJSON` runs (~640 KiB live > 512 KiB cap). Without charging
+    // `out.len()` in `convert::flush`, `toJSON`'s throw unwinds `J_OUT` before any `heap_measure`.
+    let code = r#"
+        const chunk = "a".repeat(80_000);
+        const stop = {
+            toJSON() {
+                let s = 0;
+                for (let i = 0; i < 12_000; i++) s += i;
+                throw new Error("aborted:" + s);
+            },
+        };
+        try {
+            JSON.stringify([chunk, chunk, chunk, chunk, chunk, chunk, stop]);
+        } catch {}
+        return "escaped";
+    "#;
+    assert_eq!(
+        kind(&capped(512 * 1024), code),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+}
+
+#[test]
+fn reused_string_slots_trip_memory_limit_without_arena_growth() {
+    use psychoscript::ProgramOptions;
+
+    // Pre-allocate `SLOTS` (12,000 * 16 B = 192 KiB live under a 320 KiB cap), churn dead strings
+    // behind a pinned tail string so GC sweeps them into `StrGc::free` without truncating `bufs`,
+    // settle `live`, then overwrite `SLOTS[i]` with distinct empty strings (`2 * len == 0`, 0 fuel).
+    // Each reused slot still costs `STRING_BYTES` (16 B), pushing live heap to ~384 KiB > 320 KiB.
+    let mut session = capped(320 * 1024)
+        .live_session("undefined;", &ProgramOptions::new())
+        .expect("live session");
+    session
+        .enter(|ctx| {
+            let v = ctx
+                .eval_module(
+                    r#"
+                    const slots = new Array(12_000).fill(null);
+                    for (let i = 0; i < 16_000; i++) {
+                        let tmp = "dead_" + i;
+                        if (tmp.length === 0) return tmp;
+                    }
+                    const pin = "tail_pin_" + 1;
+                    return { slots, pin };
+                    "#,
+                    "setup.js",
+                )
+                .unwrap();
+            ctx.set_global("STATE", v).unwrap();
+        })
+        .unwrap();
+    // Drive incremental GC to finish sweeping the dead strings and trigger a measurement to zero debt.
+    for r in 0..8 {
+        session
+            .enter(|ctx| {
+                let _ = ctx
+                    .eval_module(
+                        &format!("for (let i = 0; i < 500; i++) {{ let t = 'w{r}_' + i; }}"),
+                        "warm.js",
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+    }
+    let err = session
+        .enter(|ctx| {
+            let state = ctx.get_global("STATE").unwrap();
+            let slots = ctx.get(state, "slots").unwrap();
+            for i in 0..12_000u32 {
+                let empty = ctx.string("");
+                ctx.set_index(slots, i, empty).unwrap();
+            }
+        })
+        .expect_err("reused empty string slots should charge STRING_BYTES and trip memory limit");
+    assert_eq!(err.kind, DiagnosticKind::MemoryLimitExceeded);
 }

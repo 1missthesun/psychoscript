@@ -1,4 +1,3 @@
-import packageJson from "../package.json" with { type: "json" }
 import type { Interruption } from "./runtime/signals.js"
 import { staticNames, unchanged } from "./runtime/intrinsic-names.js"
 import { Arr, ClassInfo, Fn, Native, Obj } from "./runtime/objects.js"
@@ -40,6 +39,8 @@ export type SavedCellBinding = {
   readonly cell: Cell
   readonly cellId: string
   lastCell: number
+  /** As of the last save (`Cell.used` has later uses); absent in snapshots made before it was saved. */
+  lastUsedCell?: number
   summary?: BindingSummary
 }
 
@@ -65,6 +66,8 @@ export type CaptureOptions = {
     readonly sources: ReadonlyMap<string, SavedCellSource>
     readonly nextSource: number
     readonly pending?: Map<string, unknown>
+    /** The run ids of the cells in `pending`, written to the header. */
+    readonly runIds?: ReadonlyArray<string>
   }
 }
 
@@ -92,7 +95,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       ctor: Vm,
       anchor: "vm",
       fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome", "activeTag", "cellOutcomes"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner"],
+      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner", "currentCell"],
       reset: restoreStack,
     },
     {
@@ -143,7 +146,15 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
     { name: "VmInternalFn", ctor: VmInternalFn, fields: ["code", "boundArgs"] },
     { name: "FinallyTarget", ctor: FinallyTarget, fields: ["vm", "made", "site", "outcome"] },
     { name: "AsyncFromSyncCloseTarget", ctor: AsyncFromSyncCloseTarget, fields: ["made", "reason"] },
-    { name: "Cell", ctor: Cell, fields: ["v"] },
+    {
+      name: "Cell",
+      ctor: Cell,
+      fields: ["v"],
+      skip: ["used"],
+      reset: (cell: Cell) => {
+        cell.used = 0
+      },
+    },
     { name: "CustomIter", ctor: CustomIter, fields: ["done", "rawGen", "iterator", "next"] },
   ])
 
@@ -157,13 +168,23 @@ export const savedFrames = (snapshot: Snapshot): Array<string> => {
   const records = snapshot.records as ReadonlyArray<
     { t?: string; f?: ReadonlyArray<unknown>; o?: ReadonlyArray<unknown> } | undefined
   >
+  const strings = snapshot.strings
+  const resolveStr = (v: unknown): unknown =>
+    typeof v === "number" ? strings?.[v] : Array.isArray(v) && v[0] === "$" ? strings?.[v[1] as number] : v
   return records.flatMap((record) => {
     if (record?.t !== "Frame") return []
     const fn = record.f![fields.indexOf("fn")]
     const redo = record.f![fields.indexOf("mode")] === Mode.REDO ? " (redo)" : ""
     if (Array.isArray(fn) && fn[0] === "r") {
       const props = records[fn[1] as number]!.o!
-      return [`${String(props[props.indexOf("name") + 1])}${redo}`]
+      let name: unknown
+      for (let i = 0; i < props.length; i += 3) {
+        if (resolveStr(props[i]) === "name") {
+          name = resolveStr(props[i + 1])
+          break
+        }
+      }
+      return [`${String(name)}${redo}`]
     }
     const [, source, index] = (record.f![fields.indexOf("code")] as [string, [string, string, number]])[1]
     const codes = source === "@vm-internal" ? getInternalPrelude().codes : compiledPrelude().codes
@@ -174,12 +195,14 @@ export const savedFrames = (snapshot: Snapshot): Array<string> => {
 let build: string | undefined
 
 /**
- * The VM build a snapshot belongs to: the package version, and a hash of the format, the opcode table, the frame
+ * The VM build a snapshot belongs to: a hash of what restoring one depends on, the format, the opcode table, the frame
  * modes, the compiler version, the prelude's and the internal helpers' bytecode, the static intrinsic names, and the
- * codec's shape. A runtime must have been made first (the intrinsic names come from it).
+ * codec's shape. It leaves out the package version, so a release that changes none of them reads the last one's
+ * snapshots. A change to how the codec writes records that the shape doesn't show needs a `FORMAT` bump. A runtime
+ * must have been made first (the intrinsic names come from it).
  */
 export const buildId = (): string =>
-  (build ??= `${packageJson.version}+${hash(
+  (build ??= hash(
     [
       FORMAT,
       JSON.stringify(Object.entries(Op)),
@@ -190,16 +213,22 @@ export const buildId = (): string =>
       staticNames().join("\n"),
       codecShape(vmSpecs()),
     ].join("\n"),
-  )}`)
+  ))
 
 /** Saves a VM's state as it is now, with every built-in or host global the run changed. Changes nothing. */
 export const captureVm = (
   vm: Vm,
   options: CaptureOptions,
-): { readonly snapshot: Snapshot; readonly lost: ReadonlyArray<string> } => {
+): {
+  readonly snapshot: Snapshot
+  readonly lost: ReadonlyArray<string>
+  /** The labels of the live host values the state reaches (`HostBridge.blocksSuspend`), which a suspend must not save. */
+  readonly blocking: ReadonlyArray<string>
+} => {
   vm.compact()
   const ctx = vm.ctx
   const lost: Array<string> = []
+  const blocking: Array<string> = []
   const names = ctx.intrinsics
   const programs = [...ctx.sources.values()]
   const session = options.session
@@ -231,6 +260,7 @@ export const captureVm = (
       return [id.source, id.index]
     },
     lost,
+    blocking,
     strict: options.strict,
     hosts: ctx.hosts,
     specs: vmSpecs(),
@@ -282,14 +312,16 @@ export const captureVm = (
         : {
             session: {
               nextSource: session.nextSource,
-              ...(session.pending === undefined ? {} : { suspended: true as const }),
+              ...(session.pending === undefined ? {} : { suspended: true as const, runIds: session.runIds ?? [] }),
+              storeKeys: [...seenUnloaded!],
             },
           }),
     },
     roots: encoded.roots,
     records: encoded.records,
+    ...(encoded.strings === undefined ? {} : { strings: encoded.strings }),
   }
-  return { snapshot, lost }
+  return { snapshot, lost, blocking }
 }
 
 /**
@@ -442,6 +474,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
       ? [vm, ctx, ctx.globalScope, session.pending, ...[...session.bindings.values()].map((b) => b.cell.v)]
       : [...session.bindings.values()].map((b) => b.cell.v)
     rejectSessionCellsInFrameRegs(
+      snapshot.records,
       roots,
       session.bindings,
       session.orphans,
@@ -472,7 +505,9 @@ const checkSavedBinding = (entry: unknown): SavedCellBinding => {
     !(entry.cell instanceof Cell) ||
     typeof entry.cellId !== "string" ||
     !Number.isSafeInteger(entry.lastCell) ||
-    (entry.lastCell as number) < 0
+    (entry.lastCell as number) < 0 ||
+    (entry.lastUsedCell !== undefined &&
+      (!Number.isSafeInteger(entry.lastUsedCell) || (entry.lastUsedCell as number) < 0))
   ) {
     return invalid("invalid session binding entry.")
   }
@@ -571,6 +606,7 @@ const checkPendingCell = (
 }
 
 const rejectSessionCellsInFrameRegs = (
+  records: ReadonlyArray<unknown>,
   roots: ReadonlyArray<unknown>,
   bindings: ReadonlyMap<string, SavedCellBinding>,
   orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>,
@@ -582,6 +618,8 @@ const rejectSessionCellsInFrameRegs = (
   for (const map of orphans.values()) for (const cell of map.values()) topCells.add(cell)
   const forbidden = extraSessionCells === undefined ? topCells : new Set<object>([...topCells, ...extraSessionCells])
   if (forbidden.size === 0 && programCells === undefined) return
+  // Only a frame has registers, and an idle state rarely saves one: don't walk the whole graph for nothing.
+  if (!records.some((record) => (record as { readonly t: unknown }).t === "Frame")) return
   walkGraph(roots, {
     specs: vmSpecs(),
     enter: (item) => {
@@ -661,14 +699,19 @@ const checkSessionMaps = (
 /**
  * Partitions requested loaded binding names into disjoint connected islands safe to unload independently.
  * Bindings sharing an object/symbol with any non-target loaded binding, global scope entry, or mutated built-in
- * are returned in `skipped`. Top-level session `Cell`s are cut points so closures don't pin other bindings.
+ * are returned in `skipped`, and as groups in `pinned` with the non-target bindings that share them. Top-level
+ * session `Cell`s are cut points so closures don't pin other bindings.
  */
 export const planUnload = (
   vm: Vm,
   bindings: ReadonlyMap<string, SavedCellBinding>,
   orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>,
   requested: ReadonlyArray<string>,
-): { readonly islands: Array<Array<string>>; readonly skipped: Array<string> } => {
+): {
+  readonly islands: Array<Array<string>>
+  readonly skipped: Array<string>
+  readonly pinned: Array<{ readonly names: Array<string>; readonly by: Set<string> }>
+} => {
   const islands: Array<Array<string>> = []
   const skipped: Array<string> = []
   const objectTargets: Array<string> = []
@@ -686,7 +729,7 @@ export const planUnload = (
       objectTargets.push(name)
     }
   }
-  if (objectTargets.length === 0) return { islands, skipped }
+  if (objectTargets.length === 0) return { islands, skipped, pinned: [] }
 
   const ctx = vm.ctx
   const names = ctx.intrinsics
@@ -710,25 +753,32 @@ export const planUnload = (
     return false
   }
 
-  const pinned = new Set<object | symbol>(anchorObjects)
+  // What each pinned object is reachable from: a non-target binding's name, or undefined for everything else.
+  const pinned = new Map<object | symbol, string | undefined>([...anchorObjects].map((object) => [object, undefined]))
   const pinnedRoots: Array<unknown> = [...changedBuiltins, ...vm.templates.values(), ...ctx.modules.values(), ...ctx.namespaces.values()]
   for (const global of ctx.globalScope.values()) pinnedRoots.push(global.value)
-  for (const [name, entry] of bindings) {
-    if (targetSet.has(name)) continue
-    if (entry.cell.v !== HOLE && !(entry.cell.v instanceof UnloadedCell)) pinnedRoots.push(entry.cell.v)
-  }
   walkGraph(pinnedRoots, {
     specs,
     hosts: ctx.hosts,
     enter: (item) => !anchorObjects.has(item as object) && !isStopped(item, true),
     visit: (item) => {
-      if (!changedBuiltins.has(item as object)) pinned.add(item)
+      if (!changedBuiltins.has(item as object)) pinned.set(item, undefined)
     },
   })
+  for (const [name, entry] of bindings) {
+    if (targetSet.has(name) || entry.cell.v === HOLE || entry.cell.v instanceof UnloadedCell) continue
+    walkGraph([entry.cell.v], {
+      specs,
+      hosts: ctx.hosts,
+      enter: (item) => !pinned.has(item) && !isStopped(item, false),
+      visit: (item) => pinned.set(item, name),
+    })
+  }
 
   // Union-find across object targets that share any non-intrinsic object or unique symbol.
   const parent = new Map<string, string>(objectTargets.map((n) => [n, n]))
   const pinnedGroup = new Set<string>()
+  const pinners = new Map<string, Set<string>>()
   const find = (x: string): string => {
     let cur = x
     while (parent.get(cur) !== cur) cur = parent.get(cur)!
@@ -767,6 +817,8 @@ export const planUnload = (
         if (isStopped(item, false)) return false
         if (pinned.has(item)) {
           pinnedGroup.add(find(name))
+          const by = pinned.get(item)
+          if (by !== undefined) pinners.set(name, (pinners.get(name) ?? new Set()).add(by))
           return false
         }
         const prev = owner.get(item)
@@ -783,10 +835,15 @@ export const planUnload = (
   }
 
   const groups = new Map<string, Array<string>>()
+  const kept = new Map<string, { readonly names: Array<string>; readonly by: Set<string> }>()
   for (const name of objectTargets) {
     const root = find(name)
     if (pinnedGroup.has(root)) {
       skipped.push(name)
+      const group = kept.get(root) ?? { names: [], by: new Set<string>() }
+      group.names.push(name)
+      for (const by of pinners.get(name) ?? []) group.by.add(by)
+      kept.set(root, group)
       continue
     }
     const list = groups.get(root) ?? []
@@ -794,7 +851,7 @@ export const planUnload = (
     groups.set(root, list)
   }
   for (const list of groups.values()) islands.push(list)
-  return { islands, skipped }
+  return { islands, skipped, pinned: [...kept.values()] }
 }
 
 /** Returns every cell source id still reachable from currently loaded bindings or mutated built-ins. */
@@ -928,6 +985,7 @@ export const captureIsland = (
       sources: headerSources,
       roots: encoded.roots,
       records: encoded.records,
+      ...(encoded.strings === undefined ? {} : { strings: encoded.strings }),
     }),
   )
 }
@@ -971,8 +1029,12 @@ export const restoreIsland = (
   const rawSources = raw.sources
   const rawRoots = raw.roots
   const rawRecords = raw.records
+  const rawStrings = raw.strings
   if (!Array.isArray(rawSources) || !Array.isArray(rawRoots) || !Array.isArray(rawRecords)) {
     return invalid("island blob is missing sources, roots, or records.")
+  }
+  if (rawStrings !== undefined && (!Array.isArray(rawStrings) || rawStrings.some((s) => typeof s !== "string"))) {
+    return invalid("island string table is malformed.")
   }
   if (rawRoots.length !== options.expected.length) return invalid("island root count mismatch.")
   for (const rec of rawRecords) {
@@ -1036,7 +1098,7 @@ export const restoreIsland = (
   const sources = sourcesOf(vm)
   for (const [id, source] of stagedSources) sources.set(id, source)
   const values = decode(
-    { roots: rawRoots, records: rawRecords },
+    { roots: rawRoots, records: rawRecords, ...(rawStrings === undefined ? {} : { strings: rawStrings }) },
     {
       named: (name) => ctx.intrinsics.valueOf(name),
       anchor: () => undefined,
@@ -1079,7 +1141,7 @@ export const restoreIsland = (
   for (const v of values) {
     if (v === HOLE || v instanceof Cell || v instanceof UnloadedCell) return invalid("invalid island root value.")
   }
-  rejectSessionCellsInFrameRegs(values, options.bindings, options.orphans)
+  rejectSessionCellsInFrameRegs(rawRecords, values, options.bindings, options.orphans)
   for (const entry of staged) {
     ctx.sources.set(entry.id, entry.parsed)
     vm.sourceCodes.set(entry.id, entry.codes)

@@ -207,6 +207,8 @@ pub struct Strings {
     pub(crate) grow: Vec<String>,
     /// The `grow` buffer short strings are appended to, so making one allocates nothing of its own.
     pub(crate) arena: u32,
+    /// Whether `Vm::heap_meter` is active; gates `StrGc::reused` counting in `push_slow` (fits in padding after `arena`).
+    pub(crate) metered: bool,
     pub(crate) wtf: Vec<Box<[u16]>>,
     pub(crate) map: FxHashMap<Cow<'static, str>, Atom>,
     pub(crate) atom_str: Vec<StrId>,
@@ -242,6 +244,7 @@ impl Strings {
             bufs: Vec::with_capacity(448),
             grow: Vec::new(),
             arena: NO_GROW,
+            metered: false,
             wtf: Vec::new(),
             map: FxHashMap::with_capacity_and_hasher(448, Default::default()),
             atom_str: Vec::with_capacity(320),
@@ -298,6 +301,7 @@ impl Strings {
             bufs: roomy(&image.bufs, 64),
             grow: image.grow.clone(),
             arena: image.arena,
+            metered: false,
             wtf: image.wtf.clone(),
             map: image.map.clone(),
             atom_str: roomy(&image.atom_str, 32),

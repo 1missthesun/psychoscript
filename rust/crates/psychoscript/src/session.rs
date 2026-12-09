@@ -34,7 +34,7 @@ pub struct Session {
 impl Session {
     pub(crate) fn start(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> (Self, Outcome) {
         let mut program = Program::session(rt, code, options);
-        let outcome = program.drive_session(|_| {});
+        let outcome = program.drive_session_guarded(|_| {});
         if let (Err(failed), Some(vm)) = (&outcome.result, program.session_vm()) {
             vm.fatal
                 .get_or_insert_with(|| (failed.kind.clone(), failed.message.to_run_text()));
@@ -50,7 +50,8 @@ impl Session {
     /// returned as `this`, and runs until its value, awaited if a promise, has crossed back: its outcome, with what the
     /// run logged since the last outcome. Jobs and host calls the call leaves pending go on in later calls.
     pub fn call(&mut self, name: &str, args: &[Data]) -> Outcome {
-        self.program.drive_session(|vm| call(vm, name, args))
+        self.program
+            .drive_session_guarded(|vm| call(vm, name, args))
     }
 
     /// Merges a precompiled [`CompiledModule`] into this session and executes it through the session
@@ -61,7 +62,7 @@ impl Session {
     /// cache module exports per specifier rather than repeatedly re-evaluating the same module.
     pub fn eval_compiled(&mut self, module: &CompiledModule) -> Outcome {
         self.program
-            .drive_session(|vm| eval_compiled_in_session(vm, module))
+            .drive_session_guarded(|vm| eval_compiled_in_session(vm, module))
     }
 
     /// Compiles `source` as a synchronous named module (respecting
@@ -76,7 +77,8 @@ impl Session {
         }
         let limit = vm.limits.source_limit();
         let metadata = vm.host.run.metadata();
-        match crate::run::compile_module(source, name, limit) {
+        let budget = self.program.compile_stack_bytes();
+        match crate::run::compile_module_guarded(source, name, false, limit, budget) {
             Ok(compiled) => self.eval_compiled(&compiled),
             Err(diag) => Outcome {
                 result: Err(diag),
@@ -89,8 +91,9 @@ impl Session {
     }
 
     /// The session's state as of its last call, which [`Runtime::restore_session`] continues. Fails while a host call
-    /// that can't be saved is in flight (as [`Suspender::suspend`](crate::Suspender::suspend) does), or once the
-    /// session failed. The session goes on either way.
+    /// that can't be saved is in flight, while the session reaches an active [`SuspendGuard`](crate::SuspendGuard) or
+    /// live [`StreamingResponse`](crate::StreamingResponse) (as [`Suspender::suspend`](crate::Suspender::suspend)
+    /// does), or once the session failed. The session goes on either way.
     pub fn save(&self) -> Result<Snapshot, SuspendError> {
         self.program.save_session()
     }
@@ -382,13 +385,19 @@ impl<'a> HostCtx<'a> {
     }
 
     fn key(&mut self, name: &str) -> crate::strings::Atom {
-        match crate::strings::has_mark(name) {
-            false => self.vm.atoms.intern(name),
-            true => self
-                .vm
-                .atoms
-                .intern(&crate::strings::external_text(name.to_owned())),
+        let text = match crate::strings::has_mark(name) {
+            false => Cow::Borrowed(name),
+            true => Cow::Owned(crate::strings::external_text(name.to_owned())),
+        };
+        if self.vm.heap_meter.is_none() {
+            return self.vm.atoms.intern(&text);
         }
+        let before = self.vm.atoms.map.len();
+        let atom = self.vm.atoms.intern(&text);
+        if self.vm.atoms.map.len() > before {
+            self.vm.charge_heap(2 * text.len() as u64);
+        }
+        atom
     }
 
     /// `typeof v`.
@@ -659,7 +668,7 @@ impl<'a> HostCtx<'a> {
         }
         let limit = self.vm.limits.source_limit();
         let budget = self.vm.stack_remaining();
-        let compiled = crate::run::compile_module_with_budget(source, name, limit, budget);
+        let compiled = crate::run::compile_module_with_budget(source, name, false, limit, budget);
         let compiled = match compiled {
             Ok(c) => c,
             Err(e) => {

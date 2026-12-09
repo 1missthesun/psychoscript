@@ -336,8 +336,20 @@ fn resolve_fields(request: &Request, resolved: &mut DateOptions) -> Result<(), D
 /// time zone `resolve` didn't check (with a host's `IcuLocale`).
 #[cfg(feature = "locale")]
 pub(crate) fn format(t: f64, tags: &[String], options: &DateOptions) -> Result<String, String> {
+    format_with_clock(t, tags, options, None)
+}
+
+/// `format`, but in the zone of `clock`'s UTC offset when the options name no `timeZone`: the run clock's zone
+/// rather than the host's ambient one.
+#[cfg(feature = "locale")]
+pub(crate) fn format_with_clock(
+    t: f64,
+    tags: &[String],
+    options: &DateOptions,
+    clock: Option<&dyn crate::providers::ClockProvider>,
+) -> Result<String, String> {
     let prefs = preferences(tags, options);
-    let zone = zone_at(options.time_zone.as_deref(), t)?;
+    let zone = zone_at(options.time_zone.as_deref(), t, clock)?;
     // The instant as ICU4X sees it, projected into the requested (or host) zone. The displayed year picks the year
     // style below; the zone fields only matter when a time zone name is in the pattern.
     let secs = (t / 1000.0).floor().clamp(-8.64e12, 8.64e12) as i64;
@@ -627,7 +639,11 @@ fn local_zone() -> &'static tz::TimeZone {
 }
 
 #[cfg(feature = "locale")]
-fn zone_at(name: Option<&str>, t: f64) -> Result<Zone, String> {
+fn zone_at(
+    name: Option<&str>,
+    t: f64,
+    clock: Option<&dyn crate::providers::ClockProvider>,
+) -> Result<Zone, String> {
     let secs = (t / 1000.0).floor().clamp(-8.64e12, 8.64e12) as i64;
     match name {
         Some(name) => {
@@ -641,8 +657,16 @@ fn zone_at(name: Option<&str>, t: f64) -> Result<Zone, String> {
             })
         }
         None => {
-            // The host's own zone. When it is UTC the reference reads `UTC` as the zone's name.
-            let offset = offset_of(local_zone(), secs);
+            // The run clock's offset when there is one, else the host's own zone. When the offset is UTC the
+            // reference reads `UTC` as the zone's name.
+            let offset = match clock {
+                Some(clock) => {
+                    let (offset_ms, _) = super::date::clock_utc_offset_ms(t, clock);
+                    let offset_secs = (offset_ms / 1000.0).round() as i32;
+                    UtcOffset::try_from_seconds(offset_secs).unwrap_or(UtcOffset::zero())
+                }
+                None => offset_of(local_zone(), secs),
+            };
             let time_zone = if offset == UtcOffset::zero() {
                 TimeZone::from_iana_id("UTC")
             } else {

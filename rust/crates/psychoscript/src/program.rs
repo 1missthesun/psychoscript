@@ -28,6 +28,11 @@ enum State {
 pub(crate) struct Running {
     pub vm: Vm,
     pub code: Arc<str>,
+    /// The prototype of the program's body: `0` for a fresh run, past the boot modules' protos when the runtime
+    /// has them.
+    pub entry_proto: usize,
+    /// Whether the program was compiled in erasable TypeScript mode.
+    pub typescript: bool,
     started: bool,
     timer_armed: bool,
     /// Active time earlier runs of the same execution used, before a resume.
@@ -359,6 +364,8 @@ impl Program {
                 r.vm.start = Instant::now();
                 r.vm.start_cpu_meter();
                 r.vm.slice = None;
+                // Each call gets the whole step budget, as it gets the whole timeout.
+                r.vm.start_step_budget();
                 r.vm.stack_base = &probe as *const u8 as usize;
                 r.vm.stack_budget = run::RUN_STACK_BUDGET;
                 if r.vm.fatal.is_none() {
@@ -388,6 +395,41 @@ impl Program {
         outcome
     }
 
+    /// Drives a session's run, turning a panic in host or interpreter code into an `ExecutionFailure` that leaves the
+    /// session failed: it can't go on in a torn state, and saving it is refused.
+    pub(crate) fn drive_session_guarded(&mut self, start: impl FnOnce(&mut Vm)) -> Outcome {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drive_session(start))) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                const MESSAGE: &str = "The host panicked during a session call.";
+                let metadata = match self.session_vm() {
+                    Some(vm) => {
+                        vm.fatal.get_or_insert_with(|| {
+                            (crate::DiagnosticKind::ExecutionFailure, MESSAGE.into())
+                        });
+                        vm.host.run.metadata()
+                    }
+                    None => crate::Data::Null,
+                };
+                Outcome {
+                    result: Err(crate::run::diagnostic(
+                        crate::DiagnosticKind::ExecutionFailure,
+                        MESSAGE.into(),
+                    )),
+                    warnings: Vec::new(),
+                    logs: Vec::new(),
+                    truncated: false,
+                    metadata,
+                }
+            }
+        }
+    }
+
+    /// The native stack this program's runtime gives compiling a module in place.
+    pub(crate) fn compile_stack_bytes(&self) -> usize {
+        self.rt.setup().compile_stack_bytes
+    }
+
     /// A session's state between its calls, which [`Program::restore_session`] continues.
     pub(crate) fn save_session(&self) -> Result<Snapshot, SuspendError> {
         let State::Running(r) = &self.state else {
@@ -402,9 +444,11 @@ impl Program {
         }
         let capture = snapshot::Capture {
             code: &r.code,
+            typescript: r.typescript,
             active: Duration::ZERO,
             carried: Default::default(),
         };
+        check_suspend_blockers(&r.vm)?;
         snapshot::capture(&r.vm, &capture).map_err(|refusal| refused(&r.vm, refusal))
     }
 
@@ -546,7 +590,7 @@ impl Program {
                     snapshot::restart_calls(&mut r.vm);
                     if r.vm.frames.is_empty() && !r.resumed() {
                         r.vm.cooperative_block = true;
-                        run::call_main(&mut r.vm);
+                        run::call_main(&mut r.vm, r.entry_proto);
                         r.vm.cooperative_block = false;
                     }
                 }
@@ -769,9 +813,18 @@ impl Program {
         // The reference hands queued calls to its driver at every stop, before anyone can suspend the run.
         crate::host::launch(&mut r.vm);
         let request = self.shared.take_request();
-        if request.is_none() && r.skip > 0 {
-            r.skip -= 1;
-            return None;
+        if request.is_none() {
+            if r.skip > 0 {
+                r.skip -= 1;
+                return None;
+            }
+            // Transparent round-trip mode skips points holding un-restorable live host calls,
+            // active suspend guards, or streaming-response accessors (which become Lost on resume).
+            if r.vm.host.calls.iter().any(|c| c.path.is_none()) || r.vm.host.has_roundtrip_blocker()
+            {
+                r.round_trip_every = r.round_trip_every.saturating_mul(2).min(ROUNDTRIP_MAX);
+                return None;
+            }
         }
         let (used, carried) = r.vm.budget_used();
         let active = used.max(r.active_before);
@@ -779,6 +832,7 @@ impl Program {
             &r.vm,
             &snapshot::Capture {
                 code: &r.code,
+                typescript: r.typescript,
                 active,
                 carried,
             },
@@ -788,6 +842,8 @@ impl Program {
                 let result = captured
                     .map_err(|refusal| refused(&r.vm, refusal))
                     .and_then(|state| {
+                        // A live response body or an active guard the state still reaches would resume without it.
+                        check_suspend_blockers(&r.vm)?;
                         let size = snapshot::to_bytes(&state).len();
                         match max_bytes {
                             Some(max) if size > max => Err(SuspendError::other(format!(
@@ -815,11 +871,7 @@ impl Program {
                 let Ok(state) = captured else {
                     return None;
                 };
-                // A call whose function can't be found again holds live host values: as the reference does, the
-                // round trip waits until it completes.
-                if r.vm.host.calls.iter().any(|c| c.path.is_none()) {
-                    return None;
-                }
+                // Already checked before capture when `request.is_none()`.
                 let bytes = snapshot::to_bytes(&state);
                 // A large state skips the next round trips in proportion to its size, as the reference's round-trip
                 // mode does (at a quarter of its rate, to keep more points): a deep or heavy run still round-trips
@@ -917,6 +969,25 @@ impl Drop for Program {
 const CANNOT_WAIT: &str = "The run waits for asynchronous host work, which a synchronous run can't wait for on \
                            wasm32: drive it as a future, with `execute_async` or `run_async`.";
 
+/// Refuses a suspend (or a save) when the run still reaches a live response body or an active guard: the state
+/// would resume without the data or the resource.
+fn check_suspend_blockers(vm: &Vm) -> Result<(), SuspendError> {
+    let blockers = crate::host::suspend_blockers(vm);
+    if !blockers.responses.is_empty() {
+        return Err(SuspendError::other(format!(
+            "The run can't be suspended while it holds a response from {} whose body is still live.",
+            blockers.responses.join(", ")
+        )));
+    }
+    if !blockers.guards.is_empty() {
+        return Err(SuspendError::other(format!(
+            "The run can't be suspended while it holds an active resource: {}.",
+            blockers.guards.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// Why the run's state couldn't be saved.
 fn refused(vm: &Vm, refusal: Refusal) -> SuspendError {
     match refusal {
@@ -965,6 +1036,7 @@ impl Program {
         };
         let c = snapshot::Capture {
             code: &r.code,
+            typescript: r.typescript,
             active: Duration::ZERO,
             carried: Default::default(),
         };
@@ -977,6 +1049,7 @@ fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::Sna
     let (active, carried) = (restored.active, restored.carried);
     let mut started = run::start_for_resume(rt, restored)?;
     snapshot::restore(&mut started.running.vm, state, &started.bytecode)?;
+    started.running.vm.rebudget();
     let mut r = started.running;
     r.active_before = active;
     r.carried = carried;
@@ -986,10 +1059,17 @@ fn restore(rt: &Runtime, state: &Snapshot) -> Result<Box<Running>, snapshot::Sna
 }
 
 impl Running {
-    pub fn new(vm: Vm, code: Arc<str>) -> Self {
+    pub fn new(vm: Vm, code: Arc<str>, typescript: bool) -> Self {
+        Self::new_with_entry(vm, code, 0, typescript)
+    }
+
+    /// A run whose body is prototype `entry_proto` of the VM's tables.
+    pub fn new_with_entry(vm: Vm, code: Arc<str>, entry_proto: usize, typescript: bool) -> Self {
         Self {
             vm,
             code,
+            entry_proto,
+            typescript,
             started: false,
             timer_armed: false,
             active_before: Duration::ZERO,

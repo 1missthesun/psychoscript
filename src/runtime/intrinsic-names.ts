@@ -50,7 +50,13 @@ export class IntrinsicNames {
       for (; next < this.hostValues.length; next++) {
         const item = this.hostValues[next]!
         const base = this.hostNames[next]!
-        for (const [key, slot] of item.props) if ("value" in slot) visit(slot.value, () => member(base, key))
+        for (const [key, slot] of item.props) {
+          if ("value" in slot) visit(slot.value, () => member(base, key))
+          else {
+            visit(accessorFunction(slot.get), () => `${member(base, key)}[[Get]]`)
+            visit(accessorFunction(slot.set), () => `${member(base, key)}[[Set]]`)
+          }
+        }
         if (item.proto !== null) visit(item.proto, () => member(base, prototypeKey))
       }
     }

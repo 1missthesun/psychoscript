@@ -1,6 +1,7 @@
 //! The runtime a host makes, the counterpart of the reference's `Runtime.make`: the host globals every run gets, its
 //! modules, limits and translation, and the outcome of a run.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -180,16 +181,47 @@ pub enum TranslatePromises {
     Await,
 }
 
+/// Options for compiling source code with [`Runtime::compile_with`] or [`Runtime::compile_module_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    pub(crate) typescript: bool,
+}
+
+impl CompileOptions {
+    /// Default compile options (plain JavaScript).
+    pub const fn new() -> Self {
+        Self { typescript: false }
+    }
+
+    /// Enables or disables erasable TypeScript mode (default `false`).
+    pub const fn typescript(mut self, enabled: bool) -> Self {
+        self.typescript = enabled;
+        self
+    }
+
+    /// Whether erasable TypeScript mode is enabled.
+    pub const fn is_typescript(&self) -> bool {
+        self.typescript
+    }
+}
+
 /// Options for one program: [`Runtime::program`], [`Runtime::execute_with`], the reference's `ProgramOptions`.
 #[derive(Clone, Debug, Default)]
 pub struct ProgramOptions {
     pub(crate) bindings: Vec<(HostString, Data)>,
     pub(crate) run_id: Option<String>,
+    pub(crate) typescript: bool,
 }
 
 impl ProgramOptions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables or disables erasable TypeScript mode (default `false`).
+    pub fn typescript(mut self, enabled: bool) -> Self {
+        self.typescript = enabled;
+        self
     }
 
     /// Read-only JSON values bound in the program's outer scope, shadowable by top-level declarations. A host
@@ -215,41 +247,128 @@ impl ProgramOptions {
 
 type GlobalsFn = dyn Fn(&Run) -> Vec<(String, HostValue)> + Send + Sync;
 
+/// Where a runtime's globals come from, one entry per registration, in the order they were added.
+#[derive(Clone)]
+enum GlobalsSource {
+    Direct(Arc<GlobalsFn>),
+    Extension(Arc<dyn crate::Extension>),
+}
+
+/// Where a runtime's module aliases come from, one entry per registration, in the order they were added.
+#[derive(Clone)]
+enum ModuleSource {
+    Direct(Vec<(String, String)>),
+    Extension(Vec<(String, String)>),
+}
+
+/// The boot image a runtime's boot modules made, once something needs it.
+type BootCache = Arc<std::sync::OnceLock<Result<Arc<crate::extension::BootImage>, Diagnostic>>>;
+
 /// What a runtime shares with every run it starts.
 #[derive(Clone)]
 pub(crate) struct Setup {
-    pub globals: Option<Arc<GlobalsFn>>,
+    globals_sources: Vec<GlobalsSource>,
+    module_sources: Vec<ModuleSource>,
     pub modules: Arc<[(String, String)]>,
+    pub boot_modules: Vec<CompiledModule>,
+    boot_cache: BootCache,
+    pub scope_ids: Arc<[String]>,
     pub limits: Limits,
     pub translate: Translate,
     pub program_lines: Option<(u32, u32)>,
     pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
+    pub clock: Option<Arc<dyn crate::providers::ClockProvider>>,
+    pub random: Option<Arc<dyn crate::providers::RandomProvider>>,
     pub measure_heap: bool,
     pub offload: bool,
+    /// Native stack given to compiling a program or module in place; below the run budget, deeper programs move to a
+    /// helper thread with the stack they need.
+    pub compile_stack_bytes: usize,
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Self {
-            globals: None,
+            globals_sources: Vec::new(),
+            module_sources: Vec::new(),
             modules: Arc::from([]),
+            boot_modules: Vec::new(),
+            boot_cache: Arc::new(std::sync::OnceLock::new()),
+            scope_ids: Arc::from([]),
             limits: Limits::default(),
             translate: Translate::default(),
             program_lines: None,
             locale: None,
+            clock: None,
+            random: None,
             measure_heap: false,
             offload: true,
+            compile_stack_bytes: crate::run::RUN_STACK_BUDGET,
         }
     }
 }
 
 impl Setup {
-    /// The host globals for a run, made when it starts or resumes.
+    /// The host globals for a run, made when it starts or resumes, in registration order: a later source's entry
+    /// with the same name wins.
     pub(crate) fn globals_for(&self, run: &Run) -> crate::host::Globals {
-        match &self.globals {
-            Some(globals) => globals(run).into(),
-            None => std::sync::Arc::from([]),
+        match self.globals_sources.as_slice() {
+            [] => std::sync::Arc::from([]),
+            // The fast path a runtime without extensions has always taken.
+            [GlobalsSource::Direct(globals)] => globals(run).into(),
+            [GlobalsSource::Extension(ext)] => ext.globals(run).into(),
+            sources => {
+                let mut out: Vec<(String, HostValue)> = Vec::new();
+                for source in sources {
+                    let made = match source {
+                        GlobalsSource::Direct(globals) => globals(run),
+                        GlobalsSource::Extension(ext) => ext.globals(run),
+                    };
+                    for (k, v) in made {
+                        match out.iter_mut().find(|(name, _)| *name == k) {
+                            Some(entry) => {
+                                let old = std::mem::replace(&mut entry.1, v);
+                                old.discard();
+                            }
+                            None => out.push((k, v)),
+                        }
+                    }
+                }
+                out.into()
+            }
         }
+    }
+
+    /// Merges the module alias sources in registration order: a later entry with the same specifier overwrites the
+    /// earlier one's target.
+    fn rebuild_modules(&mut self) {
+        let mut merged: Vec<(String, String)> = Vec::new();
+        for source in &self.module_sources {
+            let entries = match source {
+                ModuleSource::Direct(entries) | ModuleSource::Extension(entries) => entries,
+            };
+            for (k, v) in entries {
+                match merged.iter_mut().find(|(name, _)| name == k) {
+                    Some(entry) => entry.1 = v.clone(),
+                    None => merged.push((k.clone(), v.clone())),
+                }
+            }
+        }
+        self.modules = merged.into();
+    }
+
+    /// The state the boot modules left, made once and cached; none without boot modules.
+    pub(crate) fn boot_image(
+        &self,
+    ) -> Option<Result<Arc<crate::extension::BootImage>, Diagnostic>> {
+        if self.boot_modules.is_empty() {
+            return None;
+        }
+        Some(
+            self.boot_cache
+                .get_or_init(|| crate::extension::BootImage::build(&self.boot_modules))
+                .clone(),
+        )
     }
 }
 
@@ -277,25 +396,87 @@ impl Runtime {
         K: Into<String>,
         V: Into<HostValue>,
     {
-        Arc::make_mut(&mut self.setup).globals = Some(Arc::new(move |run| {
-            globals(run)
-                .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect()
-        }));
+        // A later `.globals` replaces an earlier one, while extensions keep their place in the order.
+        let setup = Arc::make_mut(&mut self.setup);
+        setup
+            .globals_sources
+            .retain(|source| !matches!(source, GlobalsSource::Direct(_)));
+        setup
+            .globals_sources
+            .push(GlobalsSource::Direct(Arc::new(move |run| {
+                globals(run)
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect()
+            })));
         self
     }
 
     /// Module names that load a global, beyond its own name: `("bun", "Bun")` makes `import "bun"` load `Bun`.
+    /// A later `modules` replaces an earlier one; an extension's aliases compose with it.
     pub fn modules<K: Into<String>, V: Into<String>>(
         mut self,
         modules: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        Arc::make_mut(&mut self.setup).modules = modules
-            .into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect::<Vec<_>>()
-            .into();
+        let setup = Arc::make_mut(&mut self.setup);
+        setup
+            .module_sources
+            .retain(|source| !matches!(source, ModuleSource::Direct(_)));
+        setup.module_sources.push(ModuleSource::Direct(
+            modules
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        ));
+        setup.rebuild_modules();
+        self
+    }
+
+    /// Adds an [`Extension`](crate::Extension): host globals, module aliases, boot modules and a capability scope,
+    /// in addition to what this runtime already has. Extensions compose in the order they are added.
+    pub fn extension(mut self, ext: impl crate::Extension + 'static) -> Self {
+        let mods = ext.modules();
+        let boots = ext.boot_modules();
+        let scope = ext.scope_id();
+        let setup = Arc::make_mut(&mut self.setup);
+        setup
+            .globals_sources
+            .push(GlobalsSource::Extension(Arc::new(ext)));
+        if !mods.is_empty() {
+            setup.module_sources.push(ModuleSource::Extension(mods));
+            setup.rebuild_modules();
+        }
+        if !boots.is_empty() {
+            setup.boot_modules.extend(boots);
+            setup.boot_cache = Arc::new(std::sync::OnceLock::new());
+        }
+        if let Some(scope) = scope {
+            let mut ids = setup.scope_ids.to_vec();
+            ids.push(scope);
+            setup.scope_ids = ids.into();
+        }
+        self
+    }
+
+    /// Runs `modules` synchronously once per runtime, before any program, and caches the state they leave for every
+    /// run to start from.
+    pub fn boot_modules(mut self, modules: impl IntoIterator<Item = CompiledModule>) -> Self {
+        let setup = Arc::make_mut(&mut self.setup);
+        let before = setup.boot_modules.len();
+        setup.boot_modules.extend(modules);
+        if setup.boot_modules.len() != before {
+            setup.boot_cache = Arc::new(std::sync::OnceLock::new());
+        }
+        self
+    }
+
+    /// Folds a canonical capability scope digest into snapshot `hosts_id`, so a state saved by a runtime with this
+    /// scope resumes only under the same one.
+    pub fn scope_id(mut self, scope: impl Into<String>) -> Self {
+        let setup = Arc::make_mut(&mut self.setup);
+        let mut ids = setup.scope_ids.to_vec();
+        ids.push(scope.into());
+        setup.scope_ids = ids.into();
         self
     }
 
@@ -303,29 +484,13 @@ impl Runtime {
     ///
     /// # Panics
     ///
-    /// When `timeout_ms`, `max_heap_bytes` or `max_source_bytes` is `Some(0)`, or `max_value_depth` is `Some(0)` or
+    /// When `timeout_ms`, `max_heap_bytes`, `max_source_bytes` or `max_steps` is `Some(0)`, or `max_value_depth` is `Some(0)` or
     /// more than [`MAX_VALUE_DEPTH_LIMIT`](crate::MAX_VALUE_DEPTH_LIMIT), which the reference refuses with a
     /// `RangeError`.
     pub fn limits(mut self, limits: Limits) -> Self {
-        assert!(
-            limits.timeout_ms != Some(0),
-            "timeoutMs must be a safe integer greater than or equal to 1."
-        );
-        assert!(
-            limits.max_heap_bytes != Some(0),
-            "maxHeapBytes must be a safe integer greater than or equal to 1."
-        );
-        assert!(
-            limits
-                .max_value_depth
-                .is_none_or(|d| (1..=crate::MAX_VALUE_DEPTH_LIMIT).contains(&d)),
-            "maxValueDepth must be an integer from 1 to {}.",
-            crate::MAX_VALUE_DEPTH_LIMIT
-        );
-        assert!(
-            limits.max_source_bytes != Some(0),
-            "max_source_bytes must be at least 1."
-        );
+        if let Err(message) = limits.validate() {
+            panic!("{message}");
+        }
         Arc::make_mut(&mut self.setup).limits = limits;
         self
     }
@@ -365,11 +530,40 @@ impl Runtime {
         self
     }
 
+    /// The native stack a run compiling a program or module in place may use, in bytes; 512 KiB by default. A program
+    /// nested too deeply for it compiles on a helper thread with the stack its nesting needs, which the thread the
+    /// host drives the run on may not have; on wasm32, where no helper thread can be spawned, such a program fails with
+    /// an `ExecutionFailure` instead. Raise it for a host thread with more stack (or a wasm32 stack that can take more), and
+    /// lower it for a thread with less, so its compiles move to a helper thread.
+    pub fn compile_stack_bytes(mut self, bytes: usize) -> Self {
+        Arc::make_mut(&mut self.setup).compile_stack_bytes = bytes;
+        self
+    }
+
     /// What formats dates and numbers and compares strings for the locale-sensitive built-ins, instead of the default
     /// ([`IcuLocale`](crate::locale::IcuLocale) with the `locale` feature, else
     /// [`FallbackLocale`](crate::locale::FallbackLocale)); see [`LocaleProvider`](crate::locale::LocaleProvider).
     pub fn locale(mut self, provider: impl crate::locale::LocaleProvider + 'static) -> Self {
         Arc::make_mut(&mut self.setup).locale = Some(Arc::new(provider));
+        self
+    }
+
+    /// What supplies the current wall-clock time and local time zone for `Date` (and `console.time`), instead of
+    /// the host OS clock; see [`ClockProvider`](crate::providers::ClockProvider). With the default ICU locale
+    /// provider, `Date.prototype.toLocale*String` also uses the clock's offset when no `timeZone` option is given
+    /// (a custom [`Runtime::locale`] provider controls `toLocale*String` itself). Not saved in snapshots: a resumed
+    /// run uses the resuming runtime's clock.
+    pub fn clock(mut self, provider: impl crate::providers::ClockProvider + 'static) -> Self {
+        Arc::make_mut(&mut self.setup).clock = Some(Arc::new(provider));
+        self
+    }
+
+    /// What supplies randomness for `Math.random`, `crypto.randomUUID` and `crypto.getRandomValues`, instead of
+    /// the default generator; see [`RandomProvider`](crate::providers::RandomProvider). Shared across runs started
+    /// from this runtime (and its clones), and not saved in snapshots: a resumed run uses the resuming runtime's
+    /// provider.
+    pub fn random(mut self, provider: impl crate::providers::RandomProvider + 'static) -> Self {
+        Arc::make_mut(&mut self.setup).random = Some(Arc::new(provider));
         self
     }
 
@@ -433,7 +627,24 @@ impl Runtime {
     /// without doing it again; or the diagnostic a run of it would fail with first (an empty program, a syntax
     /// error). Unsupported syntax still fails where it runs, as from source. A compiled program runs in any runtime.
     pub fn compile(&self, code: &str) -> Result<Compiled, Diagnostic> {
-        crate::run::compile_program(code, self.setup.limits.source_limit())
+        self.compile_with(code, &CompileOptions::default())
+    }
+
+    /// [`Runtime::compile`] with [`CompileOptions`]: erasable TypeScript mode.
+    pub fn compile_with(
+        &self,
+        code: &str,
+        options: &CompileOptions,
+    ) -> Result<Compiled, Diagnostic> {
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            crate::run::compile_program(
+                code,
+                options.typescript,
+                self.setup.limits.source_limit(),
+                self.setup.compile_stack_bytes,
+            )
+        }))
+        .unwrap_or_else(|_| Err(crate::run::internal_diagnostic()))
     }
 
     /// [`Runtime::compile`] for a program whose first `prelude_bytes` bytes are the host's own code, such as a
@@ -446,11 +657,16 @@ impl Runtime {
         code: &str,
         prelude_bytes: usize,
     ) -> Result<Compiled, Diagnostic> {
-        crate::run::compile_program_after_prelude(
-            code,
-            prelude_bytes,
-            self.setup.limits.source_limit(),
-        )
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            crate::run::compile_program_after_prelude(
+                code,
+                false,
+                prelude_bytes,
+                self.setup.limits.source_limit(),
+                self.setup.compile_stack_bytes,
+            )
+        }))
+        .unwrap_or_else(|_| Err(crate::run::internal_diagnostic()))
     }
 
     /// Parses and compiles a synchronous named module once into an immutable, `Send + Sync`
@@ -459,7 +675,23 @@ impl Runtime {
     /// [`HostCtx::eval_compiled`](crate::HostCtx::eval_compiled). Respects
     /// [`Limits::max_source_bytes`](crate::Limits::max_source_bytes).
     pub fn compile_module(&self, source: &str, name: &str) -> Result<CompiledModule, Diagnostic> {
-        crate::run::compile_module(source, name, self.setup.limits.source_limit())
+        self.compile_module_with(source, name, &CompileOptions::default())
+    }
+
+    /// [`Runtime::compile_module`] with [`CompileOptions`]: erasable TypeScript mode.
+    pub fn compile_module_with(
+        &self,
+        source: &str,
+        name: &str,
+        options: &CompileOptions,
+    ) -> Result<CompiledModule, Diagnostic> {
+        crate::run::compile_module_guarded(
+            source,
+            name,
+            options.typescript,
+            self.setup.limits.source_limit(),
+            self.setup.compile_stack_bytes,
+        )
     }
 
     /// A program continuing a suspended run, from its state. It keeps the limits it was saved with, and its globals

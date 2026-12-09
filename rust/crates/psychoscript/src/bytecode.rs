@@ -368,6 +368,7 @@ pub const CLASS_DERIVED: u8 = 2;
 pub struct ModuleSource {
     pub name: Arc<str>,
     pub code: Arc<str>,
+    pub typescript: bool,
 }
 
 /// Source tag for `Vm::code` (`source == 0`), stored as `1` so `Option<CallSite>` uses niche `0`

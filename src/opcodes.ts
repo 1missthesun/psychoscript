@@ -6,7 +6,14 @@ export const HOLE: unique symbol = Symbol("psychoscript.hole")
 
 /** Mutable box for a binding captured by a closure. */
 export class Cell {
-  constructor(public v: unknown) {}
+  declare v: unknown
+  /** The session cell that last read or wrote this box (`SessionBinding.lastUsedCell`). */
+  declare used: number
+  // Assigned in this order, which restore keeps too (`v`, then the spec's `reset`), so every cell has one shape.
+  constructor(v: unknown) {
+    this.v = v
+    this.used = 0
+  }
 }
 
 /** Placeholder stored in a session `Cell.v` while its binding group is unloaded to a host `SessionStore`. */

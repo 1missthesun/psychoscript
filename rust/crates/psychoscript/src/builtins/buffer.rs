@@ -487,7 +487,7 @@ fn fill_with(vm: &mut Vm, data: &mut [u8], value: &Value, enc: Option<Enc>) -> R
 
 fn buffer_alloc(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let n = size(vm, &arg(args, 0))?;
-    let mut data = vec![0; n];
+    let mut data = crate::heap::storage_zeroed(vm, n)?;
     let fill = arg(args, 1);
     if !matches!(fill, Value::Undef) {
         let enc = if let Value::Str(_) = fill {
@@ -502,7 +502,8 @@ fn buffer_alloc(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 
 fn buffer_alloc_unsafe(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let n = size(vm, &arg(args, 0))?;
-    Ok(wrap(vm, vec![0; n]))
+    let data = crate::heap::storage_zeroed(vm, n)?;
+    Ok(wrap(vm, data))
 }
 
 fn buffer_byte_length(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {

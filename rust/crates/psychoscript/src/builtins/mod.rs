@@ -254,75 +254,34 @@ pub fn ensure_globals(vm: &mut Vm, globals: &[Atom]) {
     }
 }
 
-/// Global names a program cannot assign to.
-pub const GLOBAL_NAMES: &[&str] = &[
-    "Object",
-    "Function",
-    "Array",
-    "String",
-    "Number",
-    "Boolean",
-    "BigInt",
-    "Symbol",
-    "Math",
-    "JSON",
-    "Promise",
-    "Map",
-    "Set",
-    "Error",
-    "TypeError",
-    "RangeError",
-    "SyntaxError",
-    "ReferenceError",
-    "EvalError",
-    "URIError",
-    "AggregateError",
-    "RegExp",
-    "Date",
-    "Uint8Array",
-    "Buffer",
-    "ArrayBuffer",
-    "DataView",
-    "Uint16Array",
-    "Uint32Array",
-    "Int32Array",
-    "Float32Array",
-    "Float64Array",
-    "Int8Array",
-    "Uint8ClampedArray",
-    "Int16Array",
-    "Float16Array",
-    "BigInt64Array",
-    "BigUint64Array",
-    "WeakMap",
-    "WeakSet",
-    "Iterator",
-    "URL",
-    "URLSearchParams",
-    "Headers",
-    "crypto",
-    "structuredClone",
-    "encodeURI",
-    "encodeURIComponent",
-    "decodeURI",
-    "decodeURIComponent",
-    "TextEncoder",
-    "TextDecoder",
-    "atob",
-    "btoa",
-    "console",
-    "parseInt",
-    "parseFloat",
-    "isNaN",
-    "isFinite",
-    "NaN",
-    "Infinity",
-    "globalThis",
-];
-
 #[inline]
 pub fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or_default()
+}
+
+/// A safe point in a long native loop: every `mask + 1` iterations it checks the run's time and slice limits, and its
+/// heap limit when the run meters the heap, so a built-in that stays in Rust for a long time still respects them. A
+/// short loop pays one bit test an iteration.
+#[inline(always)]
+pub(crate) fn budget_point(vm: &mut Vm, iter: usize, mask: usize) -> Res {
+    if (iter & mask) != mask {
+        return Ok(Value::Undef);
+    }
+    budget_point_slow(vm)
+}
+
+#[cold]
+#[inline(never)]
+fn budget_point_slow(vm: &mut Vm) -> Res {
+    vm.check_time()?;
+    if vm.heap_meter.is_some() && vm.replay_meter.is_none() {
+        vm.heap_point(0);
+        // Over the limit, the run ends at this point, as at any other.
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+    }
+    Ok(Value::Undef)
 }
 
 impl Vm {

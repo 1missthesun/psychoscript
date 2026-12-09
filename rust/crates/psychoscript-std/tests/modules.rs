@@ -1,0 +1,2895 @@
+#![cfg(feature = "modules")]
+//! The ES module system end to end: static and dynamic import, exports of every shape, live read-only bindings,
+//! cycles, erasable TypeScript, top-level await (including across a suspend), custom loaders, `.psbc` modules and
+//! `std:*` fallthrough, the file system loader's confinement and cache, parallel graph compilation, line-number
+//! preservation, and session interop.
+//!
+//! Everything here runs under `--no-default-features --features modules` too: the only standard library parts used
+//! are `std:fs` (always present), `url` and `node:buffer`, which come from the language's own built-ins.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use psychoscript::{
+    CompiledModule, Data, Diagnostic, DiagnosticKind, HostFunction, HostValue, Limits, Outcome,
+    Program, ProgramOptions, RunOutcome, Runtime, Snapshot, Suspender,
+};
+use psychoscript_std::modules::{
+    FsLoader, LoadedModule, MemoryLoader, ModuleLoader, Modules, PreparedEntry,
+};
+use psychoscript_std::{Host, Std};
+use serde_json::{Value, json};
+
+// ---- temporary directories ---------------------------------------------------------------------------------------
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+/// A directory that removes itself, whatever the test did.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "psychoscript-std-modules-{}-{}-{tag}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&path).expect("a temporary directory");
+        TempDir(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn join(&self, relative: &str) -> PathBuf {
+        self.0.join(relative)
+    }
+
+    fn write(&self, relative: &str, code: &str) -> PathBuf {
+        let path = self.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("the parent directory");
+        }
+        std::fs::write(&path, code).expect("the file");
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+// ---- a module bench ----------------------------------------------------------------------------------------------
+
+/// A module system, and the standard library a run reaches `std:fs` and friends through.
+struct Bench {
+    modules: Modules,
+    std: Std,
+}
+
+fn module_bench(modules: Modules, cwd: &Path) -> Bench {
+    let std = Std::new(Host::new(cwd)).expect("the standard library builds");
+    Bench { modules, std }
+}
+
+fn base_runtime(bench: &Bench) -> Runtime {
+    Runtime::make()
+        .clock(bench.std.clock_provider())
+        .extension(bench.std.clone())
+        .extension(bench.modules.clone())
+}
+
+fn limited(bench: &Bench) -> Runtime {
+    base_runtime(bench).limits(Limits {
+        timeout_ms: Some(30_000),
+        ..Limits::default()
+    })
+}
+
+impl Bench {
+    fn run(&self, code: &str) -> Outcome {
+        self.modules.run_with(
+            &limited(self),
+            code,
+            "entry.js",
+            false,
+            &ProgramOptions::new(),
+        )
+    }
+
+    fn run_ts(&self, code: &str) -> Outcome {
+        self.modules.run_with(
+            &limited(self),
+            code,
+            "entry.ts",
+            true,
+            &ProgramOptions::new(),
+        )
+    }
+
+    fn ok(&self, code: &str) -> Value {
+        ok_json(self.run(code))
+    }
+
+    fn ok_ts(&self, code: &str) -> Value {
+        ok_json(self.run_ts(code))
+    }
+
+    fn failed(&self, code: &str) -> Diagnostic {
+        err_json(self.run(code))
+    }
+
+    fn failed_ts(&self, code: &str) -> Diagnostic {
+        err_json(self.run_ts(code))
+    }
+
+    fn prepare(&self, code: &str, name: &str, typescript: bool) -> PreparedEntry {
+        self.modules
+            .prepare_entry(code, name, typescript)
+            .unwrap_or_else(|error| panic!("cannot prepare {name}: {error}"))
+    }
+}
+
+fn ok_json(outcome: Outcome) -> Value {
+    match outcome.result {
+        Ok(data) => data.to_json(),
+        Err(error) => panic!("expected a value, got: {}", error.message_lossy()),
+    }
+}
+
+fn err_json(outcome: Outcome) -> Diagnostic {
+    match outcome.result {
+        Ok(data) => panic!("expected a failure, got: {}", data.to_json()),
+        Err(error) => error,
+    }
+}
+
+// ---- a tracking loader -------------------------------------------------------------------------------------------
+
+/// A memory loader that records every `load`, so a test can prove what was and was not asked for.
+struct TrackingLoader {
+    inner: MemoryLoader,
+    calls: Mutex<Vec<(Option<String>, String)>>,
+}
+
+impl TrackingLoader {
+    fn new(inner: MemoryLoader) -> Self {
+        Self {
+            inner,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<(Option<String>, String)> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn specifiers(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .map(|(_, specifier)| specifier)
+            .collect()
+    }
+}
+
+impl ModuleLoader for TrackingLoader {
+    fn load(
+        &self,
+        referrer: Option<&str>,
+        specifier: &str,
+    ) -> Result<Option<LoadedModule>, String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((referrer.map(str::to_owned), specifier.to_owned()));
+        self.inner.load(referrer, specifier)
+    }
+
+    fn scope_id(&self) -> Option<String> {
+        self.inner.scope_id()
+    }
+
+    fn on_compiled(&self, id: &str, module: &CompiledModule, has_tla: bool) {
+        self.inner.on_compiled(id, module, has_tla);
+    }
+}
+
+fn tracking(loader: TrackingLoader) -> (Arc<TrackingLoader>, Modules) {
+    let loader = Arc::new(loader);
+    let shared: Arc<dyn ModuleLoader> = loader.clone();
+    (loader, Modules::from_arc(shared))
+}
+
+/// What a scripted loader answers for one specifier.
+enum Scripted {
+    Source {
+        id: &'static str,
+        code: &'static str,
+        typescript: bool,
+    },
+    Compiled {
+        id: &'static str,
+        module: CompiledModule,
+        has_tla: bool,
+    },
+    Value {
+        id: &'static str,
+        value: HostValue,
+    },
+    Fallthrough,
+    Fail(&'static str),
+}
+
+/// A loader that answers with each kind of LoadedModule itself: it proves the trait's shapes, not just the
+/// shipped loaders.
+struct ScriptedLoader {
+    routes: Vec<(&'static str, Scripted)>,
+    calls: Mutex<Vec<(Option<String>, String)>>,
+}
+
+impl ScriptedLoader {
+    fn new(routes: Vec<(&'static str, Scripted)>) -> Self {
+        Self {
+            routes,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<(Option<String>, String)> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl ModuleLoader for ScriptedLoader {
+    fn load(
+        &self,
+        referrer: Option<&str>,
+        specifier: &str,
+    ) -> Result<Option<LoadedModule>, String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((referrer.map(str::to_owned), specifier.to_owned()));
+        let Some((_, route)) = self.routes.iter().find(|(name, _)| *name == specifier) else {
+            return Ok(None);
+        };
+        match route {
+            Scripted::Source {
+                id,
+                code,
+                typescript,
+            } => Ok(Some(LoadedModule::Source {
+                id: (*id).to_owned(),
+                code: (*code).to_owned(),
+                typescript: *typescript,
+            })),
+            Scripted::Compiled {
+                id,
+                module,
+                has_tla,
+            } => Ok(Some(LoadedModule::Compiled {
+                id: (*id).to_owned(),
+                module: module.clone(),
+                has_tla: *has_tla,
+            })),
+            Scripted::Value { id, value } => Ok(Some(LoadedModule::Value {
+                id: (*id).to_owned(),
+                value: value.clone(),
+            })),
+            Scripted::Fallthrough => Ok(None),
+            Scripted::Fail(message) => Err((*message).to_owned()),
+        }
+    }
+}
+
+// ---- suspending a run from another thread ------------------------------------------------------------------------
+
+/// A one-shot latch a host call marks, so a test thread knows the run reached the point it wants to suspend at.
+#[derive(Clone, Default)]
+struct Gate {
+    inner: Arc<(Mutex<GateState>, Condvar)>,
+}
+
+#[derive(Default)]
+struct GateState {
+    entered: usize,
+}
+
+impl Gate {
+    fn mark(&self) {
+        let (lock, ready) = &*self.inner;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).entered += 1;
+        ready.notify_all();
+    }
+
+    fn wait_entered(&self, count: usize) {
+        let (lock, ready) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.entered < count {
+            state = ready
+                .wait_timeout(state, Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+/// Runs `program` on this thread while `during` drives its suspender on another.
+fn drive<T: Send>(program: Program, during: impl FnOnce(Suspender) -> T + Send) -> (RunOutcome, T) {
+    let suspender = program.suspender();
+    thread::scope(|scope| {
+        let handle = scope.spawn(move || during(suspender));
+        let outcome = program.run_resumable().expect("not interrupted");
+        (outcome, handle.join().expect("the suspender's thread"))
+    })
+}
+
+/// Runs `program` until it is suspended, with `during` deciding when: the saved state.
+fn suspend_to_snapshot(program: Program, gate: &Gate) -> Snapshot {
+    let (outcome, _state) = drive(program, {
+        let gate = gate.clone();
+        move |suspender| {
+            gate.wait_entered(1);
+            for _ in 0..2_000 {
+                match suspender.suspend(None) {
+                    Ok(RunOutcome::Suspended(suspended)) => return suspended.state,
+                    Ok(RunOutcome::Done(done)) => {
+                        panic!("the run ended before it suspended: {:?}", done.result)
+                    }
+                    // The run was momentarily inside a host call: ask again once it is back at a safe point.
+                    Err(_) => thread::sleep(Duration::from_millis(2)),
+                }
+            }
+            panic!("the run never reached a safe point");
+        }
+    });
+    match outcome {
+        RunOutcome::Suspended(suspended) => suspended.state,
+        RunOutcome::Done(done) => panic!("expected a suspended run, got {:?}", done.result),
+    }
+}
+
+/// Resumes a state through `to_bytes`/`from_bytes` and runs it to its end.
+fn resume_json(runtime: &Runtime, state: &Snapshot) -> Value {
+    let decoded =
+        psychoscript::from_bytes(&psychoscript::to_bytes(state)).expect("the state reads back");
+    let outcome = runtime
+        .resume(&decoded)
+        .unwrap_or_else(|error| panic!("the state resumes: {error}"))
+        .run_resumable()
+        .expect("not interrupted");
+    match outcome {
+        RunOutcome::Done(done) => ok_json(done),
+        RunOutcome::Suspended(_) => panic!("the resumed run suspended again"),
+    }
+}
+
+// ---- host globals ------------------------------------------------------------------------------------------------
+
+/// `hostAsync(n)`: an idempotent async host call that resolves with `n`.
+fn host_async(n: f64) -> HostValue {
+    HostValue::from(
+        HostFunction::new_async(move |_, _| async move { Ok(HostValue::Number(n)) }).idempotent(),
+    )
+}
+
+fn counters() -> Arc<AtomicU32> {
+    Arc::new(AtomicU32::new(0))
+}
+
+fn bump_once(counter: &Arc<AtomicU32>) -> HostValue {
+    let counter = counter.clone();
+    HostValue::from(HostFunction::new(move |_, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        HostValue::Undefined
+    }))
+}
+
+// =================================================================================================================
+// 1. Static import and export forms
+// =================================================================================================================
+
+#[test]
+fn import_default_named_combined_and_namespace_forms() {
+    let dir = TempDir::new("static-forms");
+    let loader = MemoryLoader::new()
+        .with_source("def.js", "export default \"default-value\";")
+        .with_source("named.js", "export const a = 1;\nexport const b = 2;")
+        .with_source(
+            "combo.js",
+            "export default \"D\";\nexport const a = \"A\";\nexport const b = \"B\";",
+        );
+    loader.insert_source("unused.js", "export const unused = 0;");
+    let bench = module_bench(Modules::new(loader), dir.path());
+
+    assert_eq!(
+        bench.ok(
+            r#"
+            import d from "./def.js";
+            import { a, b } from "./named.js";
+            import comboDefault, { a as ca, b as cb } from "./combo.js";
+            import * as ns from "./named.js";
+            return [d, a, b, comboDefault, ca, cb, ns.a, ns.b, typeof ns.default, Object.keys(ns).sort()];
+            "#
+        ),
+        json!(["default-value", 1, 2, "D", "A", "B", 1, 2, "undefined", ["a", "b"]])
+    );
+}
+
+#[test]
+fn import_side_effect_runs_the_module_exactly_once() {
+    let dir = TempDir::new("side-effect");
+    let side = counters();
+    let loader = MemoryLoader::new()
+        .with_source("side.js", "bumpSide();")
+        .with_source(
+            "redundant.js",
+            "import \"./side.js\";\nexport const seen = 1;",
+        );
+    let bench = module_bench(Modules::new(loader), dir.path());
+    let runtime = base_runtime(&bench)
+        .globals({
+            let side = side.clone();
+            move |_| vec![("bumpSide".to_owned(), bump_once(&side))]
+        })
+        .limits(Limits {
+            timeout_ms: Some(30_000),
+            ..Limits::default()
+        });
+    let outcome = bench.modules.run_with(
+        &runtime,
+        r#"
+        import "./side.js";
+        import "./side.js";
+        import { seen } from "./redundant.js";
+        return seen;
+        "#,
+        "entry.js",
+        false,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok_json(outcome), json!(1));
+    assert_eq!(side.load(Ordering::SeqCst), 1, "the side effect ran once");
+}
+
+#[test]
+fn export_variables_and_destructuring_bind_every_name() {
+    let dir = TempDir::new("export-vars");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "vars.js",
+            r#"
+            export const c = 1;
+            export let l = 2;
+            export var v = 3;
+            export const { x, y: z } = { x: 4, y: 5 };
+            export const [first, ...rest] = [6, 7, 8];
+            export let { p = 10, q: [q0, q1] } = { q: [11, 12] };
+            "#,
+        )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { c, l, v, x, z, first, rest, p, q0, q1 } from "./vars.js";
+            return [c, l, v, x, z, first, rest, p, q0, q1];
+            "#),
+        json!([1, 2, 3, 4, 5, 6, [7, 8], 10, 11, 12])
+    );
+}
+
+#[test]
+fn export_functions_generators_async_functions_and_classes() {
+    let dir = TempDir::new("export-fns");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "fns.js",
+            r#"
+            export function add(a, b) { return a + b; }
+            export async function later(x) { return (await Promise.resolve(x)) + 1; }
+            export function* count(n) { for (let i = 0; i < n; i++) yield i; }
+            export class Point {
+                constructor(x, y) { this.x = x; this.y = y; }
+                sum() { return this.x + this.y; }
+            }
+            "#,
+        )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(
+            r#"
+            import { add, later, count, Point } from "./fns.js";
+            const point = new Point(2, 3);
+            return [add(1, 2), await later(9), [...count(4)], point.sum(), point instanceof Point, Point.name];
+            "#
+        ),
+        json!([3, 10, [0, 1, 2, 3], 5, true, "Point"])
+    );
+}
+
+#[test]
+fn export_default_of_every_kind() {
+    let dir = TempDir::new("export-default");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new()
+            .with_source("default_expr.js", "export default 40 + 2;")
+            .with_source(
+                "default_named_fn.js",
+                "export default function namedFn(x) { return x * 2; }",
+            )
+            .with_source(
+                "default_named_class.js",
+                "export default class NamedThing { constructor(v) { this.v = v; } value() { return this.v; } }",
+            )
+            .with_source("default_anon_fn.js", "export default function (x) { return x + 1; }")
+            .with_source(
+                "default_anon_class.js",
+                "export default class { constructor(v) { this.v = v; } }",
+            )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import expr from "./default_expr.js";
+            import namedFn from "./default_named_fn.js";
+            import NamedThing from "./default_named_class.js";
+            import anonFn from "./default_anon_fn.js";
+            import AnonClass from "./default_anon_class.js";
+            return [expr, namedFn(4), new NamedThing(5).value(), anonFn(1), new AnonClass(9).v,
+                    namedFn.name, typeof anonFn, typeof NamedThing, typeof AnonClass];
+            "#),
+        json!([
+            42, 8, 5, 2, 9, "namedFn", "function", "function", "function"
+        ])
+    );
+}
+
+#[test]
+fn export_named_lists_and_string_literal_export_names() {
+    let dir = TempDir::new("export-list");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "list.js",
+            r#"
+            const a = "A";
+            const b = "B";
+            const x = "X";
+            export { a, b as c, x as "kebab-name" };
+            "#,
+        )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { a, c, "kebab-name" as kebab } from "./list.js";
+            import * as ns from "./list.js";
+            return [a, c, kebab, ns["kebab-name"], ns.a, Object.keys(ns).sort()];
+            "#),
+        json!(["A", "B", "X", "X", "A", ["a", "c", "kebab-name"]])
+    );
+}
+
+#[test]
+fn export_from_named_star_and_namespace_forms() {
+    let dir = TempDir::new("export-from");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source(
+                    "other.js",
+                    "export const a = 1;\nexport const b = 2;\nexport default 3;",
+                )
+                .with_source(
+                    "reexport.js",
+                    r#"
+                export { a, b as c } from "./other.js";
+                export * from "./other.js";
+                export * as sub from "./other.js";
+                export { a as "renamed-a" } from "./other.js";
+                "#,
+                ),
+        ),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { a, b, c, sub, "renamed-a" as renamed } from "./reexport.js";
+            return [a, b, c, renamed, sub.a, sub.b, sub.default, Object.keys(sub).sort()];
+            "#),
+        json!([1, 2, 2, 1, 1, 2, 3, ["a", "b", "default"]])
+    );
+}
+
+#[test]
+fn importer_references_keep_this_and_local_shadowing() {
+    let dir = TempDir::new("rewrites");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "rewrite.js",
+            r#"
+            export let count = 7;
+            export function inc() { count++; return count; }
+            export function whoAmI() { return this === undefined; }
+            export function tag(strings, value) { return [this === undefined, strings.raw[0], value]; }
+            "#,
+        )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { count, inc, whoAmI, tag } from "./rewrite.js";
+            import * as ns from "./rewrite.js";
+            const before = { count };
+            function shadow(count) { return count; }
+            const direct = whoAmI();
+            const asMethod = ns.whoAmI();
+            const tagged = tag`x${1}`;
+            const incremented = inc();
+            return [before.count, count, shadow(3), direct, asMethod, tagged, incremented];
+            "#),
+        json!([7, 8, 3, true, false, [true, "x", 1], 8])
+    );
+}
+
+#[test]
+fn reexporting_an_imported_binding_stays_live() {
+    let dir = TempDir::new("reexport-live");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new()
+            .with_source("c.js", "export let count = 1;\nexport function inc() { count++; }")
+            .with_source(
+                "total.js",
+                "import { count, inc } from \"./c.js\";\nexport { count as total };\nexport function bump() { inc(); }",
+            )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { total, bump } from "./total.js";
+            const first = total;
+            bump();
+            return [first, total];
+            "#),
+        json!([1, 2])
+    );
+}
+
+// =================================================================================================================
+// 2. Live, read-only ESM bindings
+// =================================================================================================================
+
+#[test]
+fn live_binding_updates_through_a_direct_named_import() {
+    let dir = TempDir::new("live-direct");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "live.js",
+            "export let count = 0;\nexport function inc() { count++; }",
+        )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { count, inc } from "./live.js";
+            const before = count;
+            inc();
+            inc();
+            return [before, count];
+            "#),
+        json!([0, 2])
+    );
+}
+
+#[test]
+fn live_binding_updates_through_export_from() {
+    let dir = TempDir::new("live-export-from");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source(
+                    "live.js",
+                    "export let count = 0;\nexport function inc() { count++; }",
+                )
+                .with_source("via_export.js", "export { count, inc } from \"./live.js\";"),
+        ),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { count, inc } from "./via_export.js";
+            inc();
+            return count;
+            "#),
+        json!(1)
+    );
+}
+
+#[test]
+fn live_binding_updates_through_export_star() {
+    let dir = TempDir::new("live-export-star");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source(
+                    "live.js",
+                    "export let count = 0;\nexport function inc() { count++; }",
+                )
+                .with_source("via_star.js", "export * from \"./live.js\";"),
+        ),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { count, inc } from "./via_star.js";
+            inc();
+            inc();
+            inc();
+            return count;
+            "#),
+        json!(3)
+    );
+}
+
+#[test]
+fn imported_bindings_are_read_only() {
+    let dir = TempDir::new("read-only");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "live.js",
+            "export let count = 0;\nexport function inc() { count++; }",
+        )),
+        dir.path(),
+    );
+
+    // Assignment to a named import.
+    assert_eq!(
+        bench.ok(r#"
+            import { count } from "./live.js";
+            try { count = 99; return "no-throw"; } catch (e) { return [e.name, count]; }
+            "#),
+        json!(["TypeError", 0])
+    );
+
+    // Increment of a named import.
+    assert_eq!(
+        bench.ok(r#"
+            import { count } from "./live.js";
+            try { count++; return "no-throw"; } catch (e) { return [e.name, count]; }
+            "#),
+        json!(["TypeError", 0])
+    );
+
+    // Assignment through a namespace object.
+    assert_eq!(
+        bench.ok(r#"
+            import * as ns from "./live.js";
+            try { ns.count = 99; return "no-throw"; } catch (e) { return [e.name, ns.count]; }
+            "#),
+        json!(["TypeError", 0])
+    );
+
+    // Destructuring into a named import.
+    assert_eq!(
+        bench.ok(
+            r#"
+            import { count } from "./live.js";
+            try { ({ count } = { count: 5 }); return "no-throw"; } catch (e) { return [e.name, count]; }
+            "#
+        ),
+        json!(["TypeError", 0])
+    );
+}
+
+// =================================================================================================================
+// 3. Circular imports
+// =================================================================================================================
+
+#[test]
+fn a_hoisted_export_function_is_callable_from_a_cycle_while_it_evaluates() {
+    let dir = TempDir::new("cycle-hoisted");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source(
+                    "a.js",
+                    r#"
+                import { calledDuringB } from "./b.js";
+                export function aFn(x) { return "a:" + x; }
+                export let seen = null;
+                export function record() { seen = calledDuringB; }
+                export function during() { return calledDuringB; }
+                "#,
+                )
+                .with_source(
+                    "b.js",
+                    "import { aFn } from \"./a.js\";\nexport const calledDuringB = aFn(\"b\");",
+                ),
+        ),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { during, aFn, seen, record } from "./a.js";
+            record();
+            return [during(), seen, aFn("x")];
+            "#),
+        json!(["a:b", "a:b", "a:x"])
+    );
+}
+
+#[test]
+fn live_bindings_update_cleanly_across_a_cycle() {
+    let dir = TempDir::new("cycle-live");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source(
+                    "a.js",
+                    r#"
+                import { bumpFromB } from "./b.js";
+                export let count = 0;
+                export function inc() { count++; }
+                export function callB() { bumpFromB(); }
+                "#,
+                )
+                .with_source(
+                    "b.js",
+                    r#"
+                import { count, inc } from "./a.js";
+                export function bumpFromB() { inc(); }
+                export { count } from "./a.js";
+                "#,
+                ),
+        ),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { count, inc } from "./a.js";
+            import { count as viaB, bumpFromB } from "./b.js";
+            inc();
+            bumpFromB();
+            return [count, viaB];
+            "#),
+        json!([2, 2])
+    );
+}
+
+#[test]
+fn a_module_importing_itself_completes_without_recursion() {
+    let dir = TempDir::new("cycle-self");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "self.js",
+            r#"
+            import * as self from "./self.js";
+            export const value = 7;
+            export const doubled = value * 2;
+            export const viaSelf = () => self.value;
+            "#,
+        )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { value, doubled, viaSelf } from "./self.js";
+            return [value, doubled, viaSelf()];
+            "#),
+        json!([7, 14, 7])
+    );
+}
+
+// =================================================================================================================
+// 4. Erasable TypeScript modules
+// =================================================================================================================
+
+#[test]
+fn erasable_typescript_modules_erase_types_and_never_load_type_only_specifiers() {
+    let dir = TempDir::new("typescript");
+    let loader = TrackingLoader::new(
+        MemoryLoader::new()
+            .with_ts(
+                "types.ts",
+                r#"
+                import type { T } from "./missing-types.ts";
+                import { type U } from "./never-loaded.ts";
+
+                export interface Box { value: T }
+                export type Alias = U;
+
+                export function ident<T>(x: T): T { return x; }
+
+                export const config: { n: number } = { n: 1 };
+                export const narrowed = (config as { n: number }).n;
+                export const checked = { ok: true } satisfies { ok: boolean };
+
+                export function firstLength(value: string | null): number {
+                  return value!.length;
+                }
+                "#,
+            )
+            .with_ts(
+                "math.ts",
+                r#"
+                export function add(a: number, b: number): number { return a + b; }
+                export type Adder = (a: number, b: number) => number;
+                "#,
+            )
+            .with_ts(
+                "mixed.ts",
+                r#"
+                import { type Adder, add } from "./math.ts";
+                export const sum: Adder = add;
+                "#,
+            ),
+    );
+    let (tracker, modules) = tracking(loader);
+    let bench = module_bench(modules, dir.path());
+
+    assert_eq!(
+        bench.ok(r#"
+            import { ident, config, narrowed, checked, firstLength } from "./types.ts";
+            import { sum } from "./mixed.ts";
+            return [ident(7), config.n, narrowed, checked.ok, firstLength("abcd"), sum(2, 3)];
+            "#),
+        json!([7, 1, 1, true, 4, 5])
+    );
+
+    // A TypeScript entry itself.
+    let entry = bench
+        .modules
+        .prepare_entry(
+            r#"
+            import { add } from "./math.ts";
+            const total: number = add(20, 21);
+            return total;
+            "#,
+            "entry.ts",
+            true,
+        )
+        .expect("a TypeScript entry prepares");
+    assert!(entry.is_typescript());
+    let outcome = bench.modules.run_with(
+        &limited(&bench),
+        entry.code(),
+        "entry.ts",
+        true,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok_json(outcome), json!(41));
+
+    let calls = tracker.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, specifier)| specifier == "./missing-types.ts"),
+        "a type-only import must not be loaded: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, specifier)| specifier == "./never-loaded.ts"),
+        "a partial type-only import must not be loaded: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(
+            |(referrer, specifier)| referrer.as_deref() == Some("mixed.ts")
+                && specifier == "./math.ts"
+        ),
+        "the value half of a mixed import must be loaded: {calls:?}"
+    );
+}
+
+#[test]
+fn typescript_reexports_and_ambient_declarations_are_erased() {
+    let dir = TempDir::new("typescript-reexports");
+    let loader = TrackingLoader::new(MemoryLoader::new().with_ts(
+        "ambient.ts",
+        r#"
+        export type { Missing } from "./never-exported.ts";
+        export interface Shape { size: number }
+        export type { Shape as Form };
+        export declare const ghost: number;
+        export const real = 5;
+        "#,
+    ));
+    let (tracker, modules) = tracking(loader);
+    let bench = module_bench(modules, dir.path());
+
+    assert_eq!(
+        bench.ok("import { real } from \"./ambient.ts\"; return [real, typeof ghost];"),
+        json!([5, "undefined"])
+    );
+    assert!(
+        !tracker
+            .specifiers()
+            .iter()
+            .any(|specifier| specifier == "./never-exported.ts"),
+        "an erased type re-export must not be loaded: {:?}",
+        tracker.calls()
+    );
+}
+
+#[test]
+fn a_non_erasable_enum_reports_unsupported_syntax_at_its_exact_location() {
+    let dir = TempDir::new("typescript-enum");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new().with_ts("enums.ts", "// one\n// two\nexport enum Color { Red }\n"),
+        ),
+        dir.path(),
+    );
+    let diagnostic = bench.failed("import { Color } from \"./enums.ts\"; return Color.Red;");
+    assert_eq!(diagnostic.kind, DiagnosticKind::UnsupportedSyntax);
+    assert_eq!(diagnostic.location, Some((3, 8)));
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.contains("TypeScript enums are not supported"),
+        "message: {message}"
+    );
+    assert!(
+        message.contains("at enums.ts:3:8"),
+        "the frame names the module and location: {message}"
+    );
+}
+
+// =================================================================================================================
+// 5. Top-level await
+// =================================================================================================================
+
+#[test]
+fn top_level_await_in_a_directly_imported_module() {
+    let dir = TempDir::new("tla-direct");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "tla.js",
+            "const v = await hostAsync(21);\nexport const result = v * 2;",
+        )),
+        dir.path(),
+    );
+    let runtime = base_runtime(&bench)
+        .globals(|_| vec![("hostAsync".to_owned(), host_async(21.0))])
+        .limits(Limits {
+            timeout_ms: Some(30_000),
+            ..Limits::default()
+        });
+    let entry = bench
+        .modules
+        .prepare_entry(
+            "import { result } from \"./tla.js\"; return result;",
+            "entry.js",
+            false,
+        )
+        .expect("prepares");
+    assert!(entry.has_tla());
+    let outcome = bench.modules.run_with(
+        &runtime,
+        entry.code(),
+        "entry.js",
+        false,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok_json(outcome), json!(42));
+}
+
+#[test]
+fn top_level_await_propagates_transitively_through_a_sync_middle_module() {
+    let dir = TempDir::new("tla-transitive");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source("leaf_tla.js", "export const value = await hostAsync(5);")
+                .with_source(
+                    "mid.js",
+                    "import { value } from \"./leaf_tla.js\";\nexport const doubled = value * 2;",
+                ),
+        ),
+        dir.path(),
+    );
+    let runtime = base_runtime(&bench)
+        .globals(|_| vec![("hostAsync".to_owned(), host_async(5.0))])
+        .limits(Limits {
+            timeout_ms: Some(30_000),
+            ..Limits::default()
+        });
+    let entry = bench
+        .modules
+        .prepare_entry(
+            "import { doubled } from \"./mid.js\"; return doubled;",
+            "entry.js",
+            false,
+        )
+        .expect("prepares");
+    assert_eq!(entry.static_imports, vec!["./mid.js".to_owned()]);
+    assert!(entry.has_tla(), "top-level await propagates to the entry");
+    assert!(
+        entry.code().contains("await __ps_mod.async"),
+        "the entry awaits its async import: {}",
+        entry.code()
+    );
+    let outcome = bench.modules.run_with(
+        &runtime,
+        entry.code(),
+        "entry.js",
+        false,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok_json(outcome), json!(10));
+}
+
+#[test]
+fn a_diamond_of_top_level_await_modules_evaluates_its_leaf_once() {
+    let dir = TempDir::new("tla-diamond");
+    let leaf_runs = counters();
+    let loader = MemoryLoader::new()
+        .with_source(
+            "leaf_tla.js",
+            "bumpLeaf();\nexport const value = await hostAsync(4);",
+        )
+        .with_source(
+            "a.js",
+            "import { value } from \"./leaf_tla.js\";\nexport const a = value + 1;",
+        )
+        .with_source(
+            "b.js",
+            "import { value } from \"./leaf_tla.js\";\nexport const b = value + 2;",
+        );
+    let bench = module_bench(Modules::new(loader), dir.path());
+    let runtime = base_runtime(&bench)
+        .globals({
+            let leaf_runs = leaf_runs.clone();
+            move |_| {
+                vec![
+                    ("hostAsync".to_owned(), host_async(4.0)),
+                    ("bumpLeaf".to_owned(), bump_once(&leaf_runs)),
+                ]
+            }
+        })
+        .limits(Limits {
+            timeout_ms: Some(30_000),
+            ..Limits::default()
+        });
+    let outcome = bench.modules.run_with(
+        &runtime,
+        r#"
+        import { a } from "./a.js";
+        import { b } from "./b.js";
+        return [a, b];
+        "#,
+        "entry.js",
+        false,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok_json(outcome), json!([5, 6]));
+    assert_eq!(
+        leaf_runs.load(Ordering::SeqCst),
+        1,
+        "the shared async leaf evaluates exactly once"
+    );
+}
+
+#[test]
+fn top_level_for_await_over_promises() {
+    let dir = TempDir::new("tla-for-await");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "for_await.js",
+            r#"
+            const seen = [];
+            for await (const x of [Promise.resolve(1), 2, Promise.resolve(3)]) { seen.push(x); }
+            export const sum = seen[0] + seen[1] + seen[2];
+            export const length = seen.length;
+            "#,
+        )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import { sum, length } from "./for_await.js";
+            return [sum, length];
+            "#),
+        json!([6, 3])
+    );
+}
+
+#[test]
+fn a_top_level_await_cycle_completes_without_deadlock() {
+    let dir = TempDir::new("tla-cycle");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source(
+                    "a.js",
+                    r#"
+                import { b, readA } from "./b.js";
+                export const a = await Promise.resolve("A");
+                export function readB() { return b; }
+                "#,
+                )
+                .with_source(
+                    "b.js",
+                    r#"
+                import { a } from "./a.js";
+                export const b = await Promise.resolve("B");
+                export function readA_() { return a; }
+                "#,
+                ),
+        ),
+        dir.path(),
+    );
+    let runtime = base_runtime(&bench).limits(Limits {
+        timeout_ms: Some(10_000),
+        ..Limits::default()
+    });
+    let outcome = bench.modules.run_with(
+        &runtime,
+        r#"
+        import { a, readB } from "./a.js";
+        import { b, readA_ } from "./b.js";
+        return [a, b, readB(), readA_()];
+        "#,
+        "entry.js",
+        false,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok_json(outcome), json!(["A", "B", "B", "A"]));
+}
+
+#[test]
+fn a_synchronous_prepare_refuses_a_module_with_top_level_await() {
+    let dir = TempDir::new("tla-sync");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new().with_source("tla.js", "export const v = await Promise.resolve(1);"),
+        ),
+        dir.path(),
+    );
+    let error = bench
+        .modules
+        .prepare_module(
+            "import { v } from \"./tla.js\"; return v;",
+            "sync-entry.js",
+            false,
+        )
+        .expect_err("a synchronous module cannot import top-level await");
+    let message = error.to_string();
+    assert!(
+        message.contains("top-level await"),
+        "the refusal says why: {message}"
+    );
+    assert!(
+        message.contains("synchronous evaluation"),
+        "the refusal says what it needs: {message}"
+    );
+}
+
+#[test]
+fn a_synchronous_precompiled_module_cannot_import_top_level_await_at_run_time() {
+    let dir = TempDir::new("tla-precompiled-sync");
+    let loader = MemoryLoader::new()
+        .with_source("tla.js", "export const result = await Promise.resolve(3);");
+    let pre = Modules::precompile(
+        "import { result } from \"./tla.js\";\nexport const wrapped = result + 1;",
+        "pre_sync.js",
+        false,
+    )
+    .expect("precompiles");
+    assert!(!pre.has_tla, "the module itself does not await");
+    let module = CompiledModule::from_bytes(&pre.bytes).expect("its bytes decode");
+    loader.insert_compiled("pre_sync.js", module, pre.has_tla);
+    let bench = module_bench(Modules::new(loader), dir.path());
+
+    let diagnostic = bench.failed("import { wrapped } from \"./pre_sync.js\"; return wrapped;");
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.contains("Cannot synchronously import async module"),
+        "message: {message}"
+    );
+    assert!(
+        message.contains("./tla.js"),
+        "message names the import: {message}"
+    );
+    assert!(
+        message.contains("pre_sync.js"),
+        "message names the importer: {message}"
+    );
+}
+
+/// Prepares and suspends a run whose entry awaits a top-level-await module, that module pending in an idempotent
+/// async host call until it is resumed.
+fn suspend_a_top_level_await_run(
+    bench: &Bench,
+    gate: &Gate,
+    attempts: &Arc<AtomicU32>,
+) -> (Runtime, Snapshot) {
+    let runtime = base_runtime(bench)
+        .globals({
+            let gate = gate.clone();
+            let attempts = attempts.clone();
+            move |_| {
+                let gate = gate.clone();
+                let attempts = attempts.clone();
+                let host_double = HostFunction::new_async(move |args, _| {
+                    gate.mark();
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    let value = args.first().and_then(HostValue::as_f64).unwrap_or(0.0);
+                    async move {
+                        if attempt == 0 {
+                            // The first attempt never settles: the run has to be suspended and resumed.
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(HostValue::Number(value * 2.0))
+                    }
+                })
+                .idempotent();
+                vec![("hostDouble".to_owned(), HostValue::from(host_double))]
+            }
+        })
+        .limits(Limits {
+            timeout_ms: Some(30_000),
+            ..Limits::default()
+        });
+    let entry = bench
+        .modules
+        .prepare_entry(
+            "import { result } from \"./tla_suspend.js\"; return result;",
+            "entry.js",
+            false,
+        )
+        .expect("prepares");
+    let compiled = entry.compile(&runtime).expect("compiles");
+    let program = runtime.program(&compiled, &ProgramOptions::new().run_id("tla-suspend"));
+    let state = suspend_to_snapshot(program, gate);
+    (runtime, state)
+}
+
+#[test]
+fn a_top_level_await_run_suspends_mid_initialization_and_resumes_to_its_result() {
+    let dir = TempDir::new("tla-suspend");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "tla_suspend.js",
+            "const v = await hostDouble(21);\nexport const result = v * 2;",
+        )),
+        dir.path(),
+    );
+    let gate = Gate::default();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let (runtime, state) = suspend_a_top_level_await_run(&bench, &gate, &attempts);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "the first host call started"
+    );
+    assert_eq!(resume_json(&runtime, &state), json!(84));
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "the idempotent host call ran again on resume"
+    );
+}
+
+#[test]
+fn resuming_against_a_different_memory_loader_scope_is_rejected() {
+    let dir = TempDir::new("tla-scope-memory");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "tla_suspend.js",
+            "const v = await hostDouble(21);\nexport const result = v * 2;",
+        )),
+        dir.path(),
+    );
+    let gate = Gate::default();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let (_, state) = suspend_a_top_level_await_run(&bench, &gate, &attempts);
+
+    let other = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source(
+                    "tla_suspend.js",
+                    "const v = await hostDouble(21);\nexport const result = v * 2;",
+                )
+                .with_source("extra.js", "export const extra = 1;"),
+        ),
+        dir.path(),
+    );
+    let gate2 = Gate::default();
+    let attempts2 = Arc::new(AtomicU32::new(0));
+    let runtime2 = base_runtime(&other).globals({
+        let gate2 = gate2.clone();
+        let attempts2 = attempts2.clone();
+        move |_| {
+            let gate = gate2.clone();
+            let attempts = attempts2.clone();
+            let host_double = HostFunction::new_async(move |args, _| {
+                gate.mark();
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let value = args.first().and_then(HostValue::as_f64).unwrap_or(0.0);
+                async move {
+                    if attempt == 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(HostValue::Number(value * 2.0))
+                }
+            })
+            .idempotent();
+            vec![("hostDouble".to_owned(), HostValue::from(host_double))]
+        }
+    });
+    let decoded = psychoscript::from_bytes(&psychoscript::to_bytes(&state)).expect("reads back");
+    let error = match runtime2.resume(&decoded) {
+        Ok(_) => panic!("a different loader scope must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("other host globals"),
+        "the refusal says why: {error}"
+    );
+}
+
+#[test]
+fn resuming_against_a_different_file_loader_root_is_rejected() {
+    let dir = TempDir::new("tla-scope-fs");
+    let root = dir.join("root");
+    std::fs::create_dir_all(&root).expect("the root");
+    dir.write(
+        "root/tla_suspend.js",
+        "const v = await hostDouble(21);\nexport const result = v * 2;",
+    );
+    let bench = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+    let gate = Gate::default();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let (_, state) = suspend_a_top_level_await_run(&bench, &gate, &attempts);
+
+    // The same files under another root: a different scope, so a different host identity.
+    let other_root = dir.join("other-root");
+    std::fs::create_dir_all(&other_root).expect("the other root");
+    dir.write(
+        "other-root/tla_suspend.js",
+        "const v = await hostDouble(21);\nexport const result = v * 2;",
+    );
+    let other = module_bench(Modules::new(FsLoader::in_root(&other_root)), &other_root);
+    let gate2 = Gate::default();
+    let attempts2 = Arc::new(AtomicU32::new(0));
+    let runtime2 = base_runtime(&other).globals({
+        let gate2 = gate2.clone();
+        let attempts2 = attempts2.clone();
+        move |_| {
+            let gate = gate2.clone();
+            let attempts = attempts2.clone();
+            let host_double = HostFunction::new_async(move |args, _| {
+                gate.mark();
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let value = args.first().and_then(HostValue::as_f64).unwrap_or(0.0);
+                async move {
+                    if attempt == 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(HostValue::Number(value * 2.0))
+                }
+            })
+            .idempotent();
+            vec![("hostDouble".to_owned(), HostValue::from(host_double))]
+        }
+    });
+    let decoded = psychoscript::from_bytes(&psychoscript::to_bytes(&state)).expect("reads back");
+    let error = match runtime2.resume(&decoded) {
+        Ok(_) => panic!("a different file root must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("other host globals"),
+        "the refusal says why: {error}"
+    );
+}
+
+// =================================================================================================================
+// 6. Dynamic import
+// =================================================================================================================
+
+#[test]
+fn dynamic_import_of_a_literal_and_a_computed_specifier() {
+    let dir = TempDir::new("dynamic-computed");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "dyn.js",
+            "export const name = \"dyn\";\nexport default \"dyn-default\";",
+        )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            const one = await import("./dyn.js");
+            const part = "dyn";
+            const two = await import("./" + part + ".js");
+            return [one.name, one.default, two.name, Object.keys(one).sort(), one === two];
+            "#),
+        json!(["dyn", "dyn-default", "dyn", ["default", "name"], true])
+    );
+}
+
+#[test]
+fn dynamic_import_coerces_its_specifier_with_to_string() {
+    let dir = TempDir::new("dynamic-to-string");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("dyn.js", "export const name = \"dyn\";")),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            const fromToString = await import({ toString() { return "./dyn.js"; } });
+            const fromMethod = await import({ toString: () => "./dyn.js" });
+            return [fromToString.name, fromMethod.name];
+            "#),
+        json!(["dyn", "dyn"])
+    );
+}
+
+#[test]
+fn dynamic_import_of_a_sync_a_tla_and_a_transitively_tla_module() {
+    let dir = TempDir::new("dynamic-tla");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source("dyn.js", "export const name = \"dyn\";")
+                .with_source(
+                    "dyn_leaf_tla.js",
+                    "export const leafValue = await Promise.resolve(10);",
+                )
+                .with_source(
+                    "dyn_tla.js",
+                    r#"
+                import { leafValue } from "./dyn_leaf_tla.js";
+                export const doubled = (await Promise.resolve(leafValue)) * 2;
+                "#,
+                ),
+        ),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            const sync = await import("./dyn.js");
+            const asyncModule = await import("./dyn_tla.js");
+            const again = await import("./dyn_tla.js");
+            return [sync.name, asyncModule.doubled, asyncModule === again];
+            "#),
+        json!(["dyn", 20, true])
+    );
+}
+
+#[test]
+fn dynamic_import_of_a_virtual_value_and_of_std_fallthroughs() {
+    let dir = TempDir::new("dynamic-virtual");
+    let loader = MemoryLoader::new().with_value("@rune/ui", rune_ui());
+    let bench = module_bench(Modules::new(loader), dir.path());
+    assert_eq!(
+        bench.ok(r#"
+            const ui = await import("@rune/ui");
+            const fs = await import("std:fs");
+            const url = await import("url");
+            const buffer = await import("node:buffer");
+            return [ui.version, typeof ui.createButton, typeof ui.default, typeof fs.read,
+                    typeof url.URL, typeof buffer.Buffer];
+            "#),
+        json!([
+            "1.0", "function", "object", "function", "function", "function"
+        ])
+    );
+}
+
+#[test]
+fn dynamic_import_of_a_missing_module_rejects_catchably() {
+    let dir = TempDir::new("dynamic-missing");
+    let bench = module_bench(Modules::new(MemoryLoader::new()), dir.path());
+    assert_eq!(
+        bench.ok(r#"
+            try {
+              await import("./missing.js");
+              return "resolved";
+            } catch (e) {
+              return [e.name, e.message.indexOf("Module not found") >= 0];
+            }
+            "#),
+        json!(["Error", true])
+    );
+}
+
+// =================================================================================================================
+// 7. Custom loaders: virtual values, `.psbc`, and `std:*` fallthrough
+// =================================================================================================================
+
+/// A virtual host module with a function carrying its own properties.
+fn rune_ui() -> HostValue {
+    HostValue::object([
+        ("version", HostValue::from("1.0")),
+        (
+            "createButton",
+            HostValue::from(
+                HostFunction::new(|args, _| {
+                    let label = args
+                        .first()
+                        .and_then(HostValue::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    HostValue::from(format!("button:{label}"))
+                })
+                .properties([("kind", HostValue::from("button"))]),
+            ),
+        ),
+    ])
+}
+
+fn opencode_host() -> HostValue {
+    HostValue::object([
+        ("name", HostValue::from("opencode")),
+        (
+            "agent",
+            HostValue::from(
+                HostFunction::new(|args, _| {
+                    let prompt = args
+                        .first()
+                        .and_then(HostValue::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    HostValue::from(format!("agent:{prompt}"))
+                })
+                .properties([(
+                    "start",
+                    HostValue::from(HostFunction::new(|_, _| HostValue::from("started"))),
+                )]),
+            ),
+        ),
+    ])
+}
+
+#[test]
+fn virtual_value_modules_work_with_default_named_and_namespace_imports() {
+    let dir = TempDir::new("virtual-values");
+    let loader = MemoryLoader::new()
+        .with_value("@rune/ui", rune_ui())
+        .with_value("opencode:host", opencode_host());
+    let bench = module_bench(Modules::new(loader), dir.path());
+    assert_eq!(
+        bench.ok(r#"
+            import ui, { createButton, version } from "@rune/ui";
+            import * as rune from "@rune/ui";
+            import host, { agent } from "opencode:host";
+            return [
+              ui.version, version, typeof createButton, createButton("go"),
+              rune.createButton.kind, createButton.kind, ui === rune.default,
+              host.name, agent("x"), agent.start(), agent.name
+            ];
+            "#),
+        json!([
+            "1.0",
+            "1.0",
+            "function",
+            "button:go",
+            "button",
+            "button",
+            true,
+            "opencode",
+            "agent:x",
+            "started",
+            "agent"
+        ])
+    );
+}
+
+#[test]
+fn precompiled_psbc_modules_run_for_both_sync_and_tla_modules() {
+    let dir = TempDir::new("psbc");
+    let loader = MemoryLoader::new();
+
+    let sync = Modules::precompile(
+        "export const value = 40;\nexport default function add(a, b) { return a + b; }",
+        "pre.js",
+        false,
+    )
+    .expect("precompiles");
+    assert_eq!(sync.id, "pre.js");
+    assert!(!sync.bytes.is_empty());
+    assert!(!sync.has_tla);
+    let module = CompiledModule::from_bytes(&sync.bytes).expect("the bytes decode");
+    assert_eq!(module.name(), "pre.js");
+    loader.insert_compiled("pre.js", module, sync.has_tla);
+
+    let tla = Modules::precompile(
+        "export const x = await Promise.resolve(6);",
+        "pre_tla.js",
+        false,
+    )
+    .expect("precompiles");
+    assert!(tla.has_tla, "the precompiled module awaits");
+    let module = CompiledModule::from_bytes(&tla.bytes).expect("the bytes decode");
+    loader.insert_compiled("pre_tla.js", module, tla.has_tla);
+
+    let bench = module_bench(Modules::new(loader), dir.path());
+    assert_eq!(
+        bench.ok(r#"
+            import add, { value } from "./pre.js";
+            import { x } from "./pre_tla.js";
+            return [value, add(1, 2), x];
+            "#),
+        json!([40, 3, 6])
+    );
+
+    let entry = bench.prepare(
+        "import { x } from \"./pre_tla.js\"; return x;",
+        "entry.js",
+        false,
+    );
+    assert!(entry.has_tla());
+    assert_eq!(entry.loaded_count, 1);
+}
+
+#[test]
+fn a_custom_loader_falls_through_to_std_core_modules_and_url_and_buffer() {
+    let dir = TempDir::new("fallthrough");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_ts(
+            "helper.ts",
+            "export function helper(): string { return \"local\"; }",
+        )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"
+            import fs from "std:fs";
+            import { URL } from "url";
+            import { Buffer } from "node:buffer";
+            import { helper } from "./helper.ts";
+            return [
+              typeof fs.read, typeof fs.write,
+              new URL("https://example.com/a/b?c=1").pathname,
+              Buffer.from("hi").toString("hex"),
+              helper()
+            ];
+            "#),
+        json!(["function", "function", "/a/b", "6869", "local"])
+    );
+}
+
+#[test]
+fn the_loader_sees_no_referrer_for_an_entry_and_the_module_id_for_a_sub_module() {
+    let dir = TempDir::new("referrer");
+    let loader = TrackingLoader::new(
+        MemoryLoader::new()
+            .with_source(
+                "a.js",
+                "import { b } from \"./b.ts\";\nexport const a = b + 1;",
+            )
+            .with_ts("b.ts", "export const b: number = 2;"),
+    );
+    let (tracker, modules) = tracking(loader);
+    let bench = module_bench(modules, dir.path());
+    assert_eq!(
+        bench.ok("import { a } from \"./a.js\"; return a;"),
+        json!(3)
+    );
+
+    let calls = tracker.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|(referrer, specifier)| referrer.is_none() && specifier == "./a.js"),
+        "the entry import has no referrer: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(referrer, specifier)| referrer.as_deref() == Some("a.js")
+                && specifier == "./b.ts"),
+        "a sub-module import names its module as the referrer: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(referrer, _)| referrer.as_deref() == Some("")),
+        "the entry referrer is None, never an empty string: {calls:?}"
+    );
+}
+
+#[test]
+fn a_scripted_custom_loader_serves_every_loaded_module_shape() {
+    let dir = TempDir::new("scripted-loader");
+    let pre = Modules::precompile(
+        "export const preValue = 5;\nexport default \"pre\";",
+        "scripted_pre.js",
+        false,
+    )
+    .expect("precompiles");
+    let compiled = CompiledModule::from_bytes(&pre.bytes).expect("decodes");
+    let loader = ScriptedLoader::new(vec![
+        (
+            "./local.js",
+            Scripted::Source {
+                id: "local.js",
+                code: "import { shared } from \"./shared.ts\";\nexport const local = shared + 1;",
+                typescript: false,
+            },
+        ),
+        (
+            "./shared.ts",
+            Scripted::Source {
+                id: "shared.ts",
+                code: "export const shared: number = 41;",
+                typescript: true,
+            },
+        ),
+        (
+            "./compiled.js",
+            Scripted::Compiled {
+                id: "scripted_pre.js",
+                module: compiled,
+                has_tla: false,
+            },
+        ),
+        (
+            "@virtual/ns",
+            Scripted::Value {
+                id: "virtual:ns",
+                value: HostValue::object([
+                    ("answer", HostValue::from(42.0)),
+                    (
+                        "double",
+                        HostValue::from(HostFunction::new(|args, _| {
+                            let n = args.first().and_then(HostValue::as_f64).unwrap_or(0.0);
+                            HostValue::from(n * 2.0)
+                        })),
+                    ),
+                ]),
+            },
+        ),
+        ("std:fs", Scripted::Fallthrough),
+        ("./broken.js", Scripted::Fail("the loader refused it")),
+    ]);
+    let loader = Arc::new(loader);
+    let shared: Arc<dyn ModuleLoader> = loader.clone();
+    let bench = module_bench(Modules::from_arc(shared), dir.path());
+
+    assert_eq!(
+        bench.ok(r#"
+            import { local } from "./local.js";
+            import preDefault, { preValue } from "./compiled.js";
+            import { answer, double } from "@virtual/ns";
+            import fs from "std:fs";
+            return [local, preValue, preDefault, answer, double(21), typeof fs.read];
+            "#),
+        json!([42, 5, "pre", 42, 42, "function"])
+    );
+
+    let calls = loader.calls();
+    for expected in [
+        (None, "./local.js"),
+        (Some("local.js"), "./shared.ts"),
+        (None, "./compiled.js"),
+        (None, "@virtual/ns"),
+        (None, "std:fs"),
+    ] {
+        assert!(
+            calls.iter().any(|(referrer, specifier)| {
+                referrer.as_deref() == expected.0 && specifier == expected.1
+            }),
+            "missing call {expected:?} in {calls:?}"
+        );
+    }
+
+    let diagnostic = bench.failed("import \"./broken.js\"; return 1;");
+    assert!(
+        diagnostic.message_lossy().contains("the loader refused it"),
+        "the loader failure surfaces: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+// =================================================================================================================
+// 8. FsLoader security and caching
+// =================================================================================================================
+
+fn fs_fixture(dir: &TempDir) {
+    dir.write("root/lib.js", "export const lib = \"lib\";");
+    dir.write("root/esm.mjs", "export const esm = \"mjs\";");
+    dir.write("root/typed.ts", "export const typed: string = \"ts\";");
+    dir.write("root/extless", "export const extless = \"extless\";");
+    dir.write("root/pkg/index.js", "export const pkg = \"pkg\";");
+    dir.write(
+        "root/pkgts/index.ts",
+        "export const pkgts: string = \"pkgts\";",
+    );
+    dir.write(
+        "root/sub/deep.js",
+        "import { lib } from \"../lib.js\";\nexport const deep = \"deep-\" + lib;",
+    );
+    dir.write("outside/secret.js", "export const secret = \"secret\";");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(dir.join("outside/secret.js"), dir.join("root/link.js")).expect("a file symlink");
+        symlink(dir.join("outside"), dir.join("root/linkdir")).expect("a directory symlink");
+    }
+}
+
+#[test]
+fn fs_loader_allows_every_import_shape_inside_its_root() {
+    let dir = TempDir::new("fs-allowed");
+    fs_fixture(&dir);
+    let root = dir.join("root");
+    let bench = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+
+    assert_eq!(
+        bench.ok(r#"
+            import { lib } from "./lib.js";
+            import { esm } from "./esm.mjs";
+            import { typed } from "./typed.ts";
+            import { extless } from "./extless";
+            import { pkg } from "./pkg";
+            import { pkgts } from "./pkgts";
+            import { deep } from "./sub/deep.js";
+            return [lib, esm, typed, extless, pkg, pkgts, deep];
+            "#),
+        json!(["lib", "mjs", "ts", "extless", "pkg", "pkgts", "deep-lib"])
+    );
+}
+
+#[test]
+fn fs_loader_blocks_a_parent_directory_escape() {
+    let dir = TempDir::new("fs-parent");
+    fs_fixture(&dir);
+    let root = dir.join("root");
+    let bench = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+    let diagnostic = bench.failed("import { secret } from \"./../outside.js\"; return secret;");
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.contains("outside the run's file system scope"),
+        "message: {message}"
+    );
+}
+
+#[test]
+fn fs_loader_blocks_absolute_paths_and_file_urls() {
+    let dir = TempDir::new("fs-absolute");
+    fs_fixture(&dir);
+    let root = dir.join("root");
+    let bench = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+
+    let literal = bench.failed("import { secret } from \"/outside/secret.js\"; return secret;");
+    assert!(
+        literal
+            .message_lossy()
+            .contains("outside the run's file system scope"),
+        "literal absolute path: {}",
+        literal.message_lossy()
+    );
+
+    let absolute = dir.join("outside/secret.js");
+    let code = format!(
+        "import {{ secret }} from \"{}\"; return secret;",
+        absolute.display()
+    );
+    let real = bench.failed(&code);
+    assert!(
+        real.message_lossy()
+            .contains("outside the run's file system scope"),
+        "a real absolute path: {}",
+        real.message_lossy()
+    );
+
+    let url = bench.failed("import { secret } from \"file:///etc/passwd\"; return secret;");
+    assert!(
+        url.message_lossy().contains("file: URLs are not allowed"),
+        "file URL: {}",
+        url.message_lossy()
+    );
+}
+
+#[test]
+fn fs_loader_blocks_a_nul_byte_in_a_specifier() {
+    let dir = TempDir::new("fs-nul");
+    fs_fixture(&dir);
+    let root = dir.join("root");
+    let bench = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+    let diagnostic = bench.failed(r#"import { lib } from "./li\u0000b.js"; return lib;"#);
+    assert!(
+        diagnostic.message_lossy().contains("NUL byte"),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_loader_blocks_symlinks_that_lead_outside_the_root() {
+    let dir = TempDir::new("fs-symlink");
+    fs_fixture(&dir);
+    let root = dir.join("root");
+    let bench = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+
+    let file = bench.failed("import { secret } from \"./link.js\"; return secret;");
+    assert!(
+        file.message_lossy()
+            .contains("outside the run's file system scope"),
+        "a file symlink: {}",
+        file.message_lossy()
+    );
+
+    let directory = bench.failed("import { secret } from \"./linkdir/secret.js\"; return secret;");
+    assert!(
+        directory
+            .message_lossy()
+            .contains("outside the run's file system scope"),
+        "a directory symlink: {}",
+        directory.message_lossy()
+    );
+}
+
+#[test]
+fn fs_loader_cache_hits_and_invalidates_on_a_changed_file() {
+    let dir = TempDir::new("fs-cache");
+    let root = dir.join("root");
+    dir.write("root/direct.js", "export const direct = \"direct-1\";");
+    dir.write(
+        "root/mid.js",
+        "import { leaf } from \"./leaf.js\";\nexport const combo = () => \"mid:\" + leaf;",
+    );
+    dir.write("root/leaf.js", "export const leaf = \"leaf-1\";");
+
+    let loader = FsLoader::in_root(&root);
+    let bench = module_bench(Modules::new(loader.clone()), &root);
+    let entry = r#"
+        import { direct } from "./direct.js";
+        import { combo } from "./mid.js";
+        return [direct, combo()];
+    "#;
+
+    // Run 1: everything is read and compiled.
+    assert_eq!(bench.ok(entry), json!(["direct-1", "mid:leaf-1"]));
+    let misses_after_first = loader.cache_misses();
+    let hits_after_first = loader.cache_hits();
+    assert!(misses_after_first > 0, "the first run compiles the files");
+    assert_eq!(hits_after_first, 0, "nothing was cached yet");
+
+    // Run 2: no edit, so every import is a hit and nothing is read again.
+    assert_eq!(bench.ok(entry), json!(["direct-1", "mid:leaf-1"]));
+    assert!(
+        loader.cache_hits() > hits_after_first,
+        "an unchanged run hits the cache: {} -> {}",
+        hits_after_first,
+        loader.cache_hits()
+    );
+    assert_eq!(
+        loader.cache_misses(),
+        misses_after_first,
+        "an unchanged run reads nothing again"
+    );
+
+    // Run 3: a direct dependency and a two-hop transitive leaf both changed, with new lengths.
+    dir.write("root/direct.js", "export const direct = \"direct-2222\";");
+    dir.write("root/leaf.js", "export const leaf = \"leaf-3333\";");
+    assert_eq!(bench.ok(entry), json!(["direct-2222", "mid:leaf-3333"]));
+    assert!(
+        loader.cache_misses() > misses_after_first,
+        "an edited file is read again: {} -> {}",
+        misses_after_first,
+        loader.cache_misses()
+    );
+}
+
+// =================================================================================================================
+// 9. Parallel graph compilation
+// =================================================================================================================
+
+/// Which extension module `i` uses: a mix of JavaScript and TypeScript.
+fn module_extension(i: usize) -> &'static str {
+    if i.is_multiple_of(2) { "js" } else { "ts" }
+}
+
+const GRAPH_MODULES: usize = 24;
+
+/// One module of a 24-module diamond/chain: it imports the next module (so the chain reaches a deep leaf) and,
+/// for the first half, the one after that (so the graph has diamonds to deduplicate).
+fn graph_module(i: usize, tla: bool) -> String {
+    let mut code = String::new();
+    if i + 1 < GRAPH_MODULES {
+        code.push_str(&format!(
+            "import {{ step as n1, boom as b1 }} from \"./m{:02}.{}\";\n",
+            i + 1,
+            module_extension(i + 1)
+        ));
+        if i < 12 {
+            code.push_str(&format!(
+                "import {{ step as n2 }} from \"./m{:02}.{}\";\n",
+                i + 2,
+                module_extension(i + 2)
+            ));
+        }
+    }
+    code.push_str(&format!("export const value = {i};\n"));
+    if i + 1 == GRAPH_MODULES {
+        if tla {
+            code.push_str("export const ready = await Promise.resolve(1);\n");
+        }
+        code.push_str("export function step() { return value; }\n");
+        code.push_str("export function boom() {\n  throw new Error(\"deep boom\");\n}\n");
+    } else {
+        let second = if i < 12 { " + n2()" } else { "" };
+        code.push_str(&format!(
+            "export function step() {{ return value + n1(){second}; }}\n"
+        ));
+        code.push_str("export function boom() {\n  return b1();\n}\n");
+    }
+    code
+}
+
+fn expected_graph_total() -> u64 {
+    fn step(i: usize, memo: &mut [Option<u64>; GRAPH_MODULES]) -> u64 {
+        if let Some(value) = memo[i] {
+            return value;
+        }
+        let mut value = i as u64;
+        if i + 1 < GRAPH_MODULES {
+            value += step(i + 1, memo);
+        }
+        if i < 12 {
+            value += step(i + 2, memo);
+        }
+        memo[i] = Some(value);
+        value
+    }
+    let mut memo = [None; GRAPH_MODULES];
+    step(0, &mut memo)
+}
+
+fn assert_deep_graph(bench: &Bench, tla: bool) {
+    let total = bench.prepare(
+        "import { step } from \"./m00.js\"; return step();",
+        "entry.js",
+        false,
+    );
+    assert_eq!(total.has_tla(), tla, "graph top-level await propagation");
+    let outcome = bench.modules.run_with(
+        &limited(bench),
+        total.code(),
+        "entry.js",
+        false,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok_json(outcome), json!(expected_graph_total()));
+    // Deterministic across a second run, which is served from the loader's compiled cache.
+    let again = bench.modules.run_with(
+        &limited(bench),
+        total.code(),
+        "entry.js",
+        false,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok_json(again), json!(expected_graph_total()));
+
+    let diagnostic = bench.failed("import { boom } from \"./m00.js\"; return boom();");
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.contains("at boom (m23.ts:4:9)"),
+        "the deep leaf frame is exact: {message}"
+    );
+    assert!(
+        message.contains("at boom (m22.js:5:10)"),
+        "the caller frame is exact: {message}"
+    );
+    // A stack shows the innermost ten frames (the reference's V8-shaped limit), and every one of them is a module
+    // frame of the chain at its exact line and column.
+    assert_eq!(
+        message.matches("at boom (").count(),
+        10,
+        "the ten innermost frames are module frames: {message}"
+    );
+    assert!(
+        message.contains("at boom (m14.js:5:10)"),
+        "the tenth frame is the tenth module of the chain: {message}"
+    );
+}
+
+#[test]
+fn a_twenty_four_module_graph_compiles_in_parallel_on_memory() {
+    let dir = TempDir::new("graph-memory");
+    let loader = MemoryLoader::new();
+    for i in 0..GRAPH_MODULES {
+        let code = graph_module(i, false);
+        let id = format!("m{i:02}.{}", module_extension(i));
+        if i.is_multiple_of(2) {
+            loader.insert_source(id, code);
+        } else {
+            loader.insert_ts(id, code);
+        }
+    }
+    let bench = module_bench(Modules::new(loader), dir.path());
+    assert_deep_graph(&bench, false);
+}
+
+#[test]
+fn a_twenty_four_module_graph_compiles_in_parallel_on_disk() {
+    let dir = TempDir::new("graph-fs");
+    let root = dir.join("root");
+    for i in 0..GRAPH_MODULES {
+        dir.write(
+            &format!("root/m{i:02}.{}", module_extension(i)),
+            &graph_module(i, false),
+        );
+    }
+    let bench = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+    assert_deep_graph(&bench, false);
+}
+
+#[test]
+fn a_twenty_four_module_graph_with_top_level_await_still_aggregates_exactly() {
+    let dir = TempDir::new("graph-tla");
+    let loader = MemoryLoader::new();
+    for i in 0..GRAPH_MODULES {
+        let code = graph_module(i, true);
+        let id = format!("m{i:02}.{}", module_extension(i));
+        if i.is_multiple_of(2) {
+            loader.insert_source(id, code);
+        } else {
+            loader.insert_ts(id, code);
+        }
+    }
+    let bench = module_bench(Modules::new(loader), dir.path());
+    let entry = bench.prepare(
+        "import { step } from \"./m00.js\"; return step();",
+        "entry.js",
+        false,
+    );
+    assert!(entry.has_tla());
+    let outcome = bench.modules.run_with(
+        &limited(&bench),
+        entry.code(),
+        "entry.js",
+        false,
+        &ProgramOptions::new(),
+    );
+    assert_eq!(ok_json(outcome), json!(expected_graph_total()));
+}
+
+// =================================================================================================================
+// 10. Line-number preservation
+// =================================================================================================================
+
+#[test]
+fn multi_line_imports_keep_the_lines_of_what_follows() {
+    let dir = TempDir::new("lines-import");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "dep.js",
+            r#"export const a = 1;
+export const b = 2;
+export function fail() {
+  throw new Error("dep boom");
+}
+"#,
+        )),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok(r#"import {
+  a,
+  b,
+} from "./dep.js";
+return [a, b];
+"#),
+        json!([1, 2])
+    );
+
+    let diagnostic = bench.failed(
+        r#"import {
+  a,
+  b,
+  fail,
+} from "./dep.js";
+return [a, b, fail()];
+"#,
+    );
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.contains("at fail (dep.js:4:9)"),
+        "the multi-line import did not move the frame: {message}"
+    );
+    assert_eq!(diagnostic.location, Some((4, 9)));
+}
+
+#[test]
+fn multi_line_type_imports_keep_the_lines_of_what_follows() {
+    let dir = TempDir::new("lines-type-import");
+    let loader = TrackingLoader::new(MemoryLoader::new().with_ts(
+        "uses_types.ts",
+        r#"import type {
+  Foo,
+  Bar,
+} from "./types.ts";
+export function pair(foo: Foo, bar: Bar): [Foo, Bar] {
+  return [foo, bar];
+}
+"#,
+    ));
+    let (tracker, modules) = tracking(loader);
+    let bench = module_bench(modules, dir.path());
+    assert_eq!(
+        bench.ok(r#"
+            import { pair } from "./uses_types.ts";
+            return pair({ n: 1 }, { s: "b" });
+            "#),
+        json!([{ "n": 1 }, { "s": "b" }])
+    );
+    assert!(
+        !tracker
+            .calls()
+            .iter()
+            .any(
+                |(referrer, specifier)| referrer.as_deref() == Some("uses_types.ts")
+                    && specifier == "./types.ts"
+            ),
+        "a multi-line type-only import is erased: {:?}",
+        tracker.calls()
+    );
+}
+
+#[test]
+fn a_thrown_error_names_the_exact_javascript_module_frame() {
+    let dir = TempDir::new("lines-js");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new()
+            .with_source(
+                "boom.js",
+                "export function boom() {\n  throw new Error(\"boom\");\n}\n",
+            )
+            .with_source(
+                "caller.js",
+                "import { boom } from \"./boom.js\";\nexport function call() {\n  return boom();\n}\n",
+            )),
+        dir.path(),
+    );
+    let stack = bench.ok(r#"
+        import { call } from "./caller.js";
+        try { call(); } catch (e) { return [e.stack, e.message]; }
+        "#);
+    let stack = stack.as_array().expect("two strings");
+    let stack = stack[0].as_str().expect("the stack");
+    assert!(stack.contains("at boom (boom.js:2:9)"), "stack: {stack}");
+    assert!(stack.contains("at call (caller.js:3:10)"), "stack: {stack}");
+
+    let diagnostic = bench.failed("import { call } from \"./caller.js\"; return call();");
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.contains("at boom (boom.js:2:9)"),
+        "message: {message}"
+    );
+    assert_eq!(diagnostic.location, Some((2, 9)));
+}
+
+#[test]
+fn a_thrown_error_names_the_exact_typescript_module_frame() {
+    let dir = TempDir::new("lines-ts");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_ts(
+            "boom.ts",
+            "export function boom(cause: string): never {\n  throw new Error(cause);\n}\n",
+        )),
+        dir.path(),
+    );
+    let stack = bench.ok_ts(
+        r#"
+        import { boom } from "./boom.ts";
+        try { boom("ts boom"); } catch (e) { return e.stack; }
+        "#,
+    );
+    let stack = stack.as_str().expect("a stack").to_owned();
+    assert!(stack.contains("at boom (boom.ts:2:9)"), "stack: {stack}");
+
+    let diagnostic =
+        bench.failed_ts("import { boom } from \"./boom.ts\"; return boom(\"ts boom\");");
+    assert_eq!(diagnostic.location, Some((2, 9)));
+    assert!(
+        diagnostic.message_lossy().contains("at boom (boom.ts:2:9)"),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+// =================================================================================================================
+// 11. Session and LiveSession interop
+// =================================================================================================================
+
+#[test]
+fn a_session_calls_a_prepared_entry_and_restores_from_its_saved_state() {
+    let dir = TempDir::new("session");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "counter.js",
+            "export let total = 0;\nexport function bump(n) { total += n; return total; }",
+        )),
+        dir.path(),
+    );
+    let entry = bench.prepare(
+        r#"
+        import { bump } from "./counter.js";
+        function step(n) { return bump(n); }
+        return { step };
+        "#,
+        "entry.js",
+        false,
+    );
+    assert_eq!(entry.static_imports, vec!["./counter.js".to_owned()]);
+    let runtime = limited(&bench);
+    let compiled = entry.compile(&runtime).expect("compiles");
+    let (mut session, start) = runtime.session(&compiled, &ProgramOptions::new());
+    assert!(start.result.is_ok(), "the session's top level runs");
+
+    let call = |session: &mut psychoscript::Session, n: i32| {
+        let outcome = session.call("step", &[Data::from_json(&json!(n))]);
+        ok_json(outcome)
+    };
+    assert_eq!(call(&mut session, 1), json!(1));
+    assert_eq!(call(&mut session, 2), json!(3));
+    assert_eq!(call(&mut session, 3), json!(6));
+
+    let saved = session.save().expect("the session saves");
+    let decoded = psychoscript::from_bytes(&psychoscript::to_bytes(&saved)).expect("reads back");
+    let mut restored = runtime
+        .restore_session(&decoded)
+        .expect("the session restores");
+    assert_eq!(call(&mut restored, 4), json!(10));
+    assert_eq!(call(&mut restored, 10), json!(20));
+}
+
+#[test]
+fn prepared_modules_run_in_a_session_and_in_a_live_session() {
+    let dir = TempDir::new("eval-compiled");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_ts(
+            "helper.ts",
+            "export function helper(n: number): number { return n * 10; }",
+        )),
+        dir.path(),
+    );
+    let module = bench
+        .modules
+        .prepare_module(
+            "import { helper } from \"./helper.ts\";\nreturn helper(2) + 1;",
+            "eval_entry.js",
+            false,
+        )
+        .expect("a synchronous module prepares");
+
+    let runtime = limited(&bench);
+    let (mut session, start) = runtime.session("return 0", &ProgramOptions::new());
+    assert!(start.result.is_ok());
+    assert_eq!(ok_json(session.eval_compiled(&module)), json!(21));
+
+    let mut live = runtime
+        .live_session("return 0", &ProgramOptions::new())
+        .expect("a live session starts");
+    assert_eq!(ok_json(live.eval_compiled(&module)), json!(21));
+}
+
+// ---- adversarial review regressions -----------------------------------------------------------------------------
+
+#[test]
+fn concurrent_tla_cycle_through_promise_cache_does_not_deadlock() {
+    let loader = MemoryLoader::new()
+        .with_source("x.js", "export const x = await slowCall();")
+        .with_source(
+            "l.js",
+            r#"
+import "./x.js";
+import * as c from "./c.js";
+export const done = true;
+export const hasC = typeof c === "object";
+"#,
+        )
+        .with_source(
+            "c.js",
+            r#"
+import * as l from "./l.js";
+export const fromL = typeof l === "object";
+"#,
+        );
+    let modules = Modules::new(loader);
+    let rt = Runtime::make()
+        .extension(modules.clone())
+        .globals(|_| {
+            vec![(
+                "slowCall",
+                HostValue::from(HostFunction::new_async(|_, _| async {
+                    thread::sleep(Duration::from_millis(10));
+                    Ok(HostValue::from(42.0))
+                })),
+            )]
+        })
+        .limits(Limits {
+            timeout_ms: Some(5_000),
+            ..Limits::default()
+        });
+    let out = modules
+        .run(
+            &rt,
+            r#"
+const [l, c] = await Promise.all([import("./l.js"), import("./c.js")]);
+return { done: l.done, hasC: l.hasC, fromL: c.fromL };
+"#,
+            "entry.js",
+            false,
+        )
+        .json()
+        .expect("concurrent TLA cycle must settle without deadlock");
+    assert_eq!(out, json!({ "done": true, "hasC": true, "fromL": true }));
+}
+
+#[test]
+fn failed_sync_module_caches_its_error_and_evaluates_once() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let calls_ref = calls.clone();
+    let loader = MemoryLoader::new().with_source(
+        "boom.js",
+        r#"
+bump();
+throw new Error("boom-once");
+"#,
+    );
+    let modules = Modules::new(loader);
+    let rt = Runtime::make()
+        .extension(modules.clone())
+        .globals(move |_| {
+            let c = calls_ref.clone();
+            vec![(
+                "bump",
+                HostValue::from(HostFunction::new(move |_, _| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(HostValue::Undefined)
+                })),
+            )]
+        });
+    let out = modules
+        .run(
+            &rt,
+            r#"
+const errs = [];
+for (let i = 0; i < 2; i++) {
+  try {
+    await import("./boom.js");
+  } catch (e) {
+    errs.push(e.message);
+  }
+}
+return errs;
+"#,
+            "entry.js",
+            false,
+        )
+        .json()
+        .expect("failed sync module should reject both times");
+    assert_eq!(out, json!(["boom-once", "boom-once"]));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn dynamic_import_during_tla_sync_prefix_waits_for_evaluation() {
+    let loader = MemoryLoader::new().with_source(
+        "self_tla.js",
+        r#"
+const selfPromise = import("./self_tla.js").then(() => "resolved");
+const winner = await Promise.race([
+  selfPromise,
+  delay().then(() => "pending"),
+]);
+export const seen = winner;
+"#,
+    );
+    let modules = Modules::new(loader);
+    let rt = Runtime::make()
+        .extension(modules.clone())
+        .globals(|_| {
+            vec![(
+                "delay",
+                HostValue::from(HostFunction::new_async(|_, _| async {
+                    thread::sleep(Duration::from_millis(15));
+                    Ok(HostValue::Undefined)
+                })),
+            )]
+        })
+        .limits(Limits {
+            timeout_ms: Some(5_000),
+            ..Limits::default()
+        });
+    let out = modules
+        .run(
+            &rt,
+            r#"
+import { seen } from "./self_tla.js";
+return seen;
+"#,
+            "entry.js",
+            false,
+        )
+        .json()
+        .expect("self dynamic import should stay pending until evaluation finishes");
+    assert_eq!(out, json!("pending"));
+}
+
+#[test]
+fn module_namespace_is_sealed_and_tagged_as_module() {
+    let loader = MemoryLoader::new().with_source(
+        "m.js",
+        r#"
+export let count = 1;
+export function inc() { count++; }
+"#,
+    );
+    let modules = Modules::new(loader);
+    let rt = Runtime::make().extension(modules.clone());
+    let out = modules
+        .run(
+            &rt,
+            r#"
+import * as ns from "./m.js";
+const sealed = Object.isSealed(ns);
+const tag = Object.prototype.toString.call(ns);
+let delThrew = false;
+try { delete ns.count; } catch (e) { delThrew = e instanceof TypeError; }
+let addThrew = false;
+try { ns.extra = 1; } catch (e) { addThrew = e instanceof TypeError; }
+let redefThrew = false;
+try { Object.defineProperty(ns, "count", { value: 999 }); } catch (e) { redefThrew = e instanceof TypeError; }
+ns.inc();
+return { sealed, tag, delThrew, addThrew, redefThrew, count: ns.count };
+"#,
+            "entry.js",
+            false,
+        )
+        .json()
+        .expect("namespace immutability check");
+    assert_eq!(
+        out,
+        json!({
+            "sealed": true,
+            "tag": "[object Module]",
+            "delThrew": true,
+            "addThrew": true,
+            "redefThrew": true,
+            "count": 2,
+        })
+    );
+}
+
+#[test]
+fn ambiguous_export_star_excludes_colliding_names_and_keeps_explicit_overrides() {
+    let loader = MemoryLoader::new()
+        .with_source(
+            "a.js",
+            "export const shared = 'a'; export const onlyA = 1; export const overridden = 'a';",
+        )
+        .with_source(
+            "b.js",
+            "export const shared = 'b'; export const onlyB = 2; export const overridden = 'b';",
+        )
+        .with_source(
+            "barrel.js",
+            r#"
+export * from "./a.js";
+export * from "./b.js";
+export const overridden = "explicit";
+"#,
+        );
+    let modules = Modules::new(loader);
+    let rt = Runtime::make().extension(modules.clone());
+    let out = modules
+        .run(
+            &rt,
+            r#"
+import * as b from "./barrel.js";
+return {
+  hasShared: "shared" in b,
+  onlyA: b.onlyA,
+  onlyB: b.onlyB,
+  overridden: b.overridden,
+  keys: Object.keys(b).sort(),
+};
+"#,
+            "entry.js",
+            false,
+        )
+        .json()
+        .expect("export * ambiguity resolution");
+    assert_eq!(
+        out,
+        json!({
+            "hasShared": false,
+            "onlyA": 1,
+            "onlyB": 2,
+            "overridden": "explicit",
+            "keys": ["onlyA", "onlyB", "overridden"],
+        })
+    );
+}
+
+#[test]
+fn parenthesized_and_ts_wrapped_imported_calls_keep_undefined_this() {
+    let loader = MemoryLoader::new().with_ts(
+        "callee.ts",
+        r#"
+export function whoAmI(this: unknown): boolean {
+  return this === undefined;
+}
+export function tag(this: unknown, parts: TemplateStringsArray): boolean {
+  return this === undefined && parts[0] === "ok";
+}
+"#,
+    );
+    let modules = Modules::new(loader);
+    let rt = Runtime::make().extension(modules.clone());
+    let out = modules
+        .run(
+            &rt,
+            r#"
+import { whoAmI, tag } from "./callee.ts";
+type Fn = () => boolean;
+return {
+  plain: whoAmI(),
+  parens: (whoAmI)(),
+  tsAs: (whoAmI as Fn)(),
+  tsNonNull: (whoAmI!)(),
+  taggedParens: (tag)`ok`,
+};
+"#,
+            "entry.ts",
+            true,
+        )
+        .json()
+        .expect("wrapped calls");
+    assert_eq!(
+        out,
+        json!({
+            "plain": true,
+            "parens": true,
+            "tsAs": true,
+            "tsNonNull": true,
+            "taggedParens": true,
+        })
+    );
+}
+
+#[test]
+fn exporting_undeclared_local_fails_at_prepare_time() {
+    let loader = MemoryLoader::new().with_source("bad.js", "export { globalThis };");
+    let modules = Modules::new(loader);
+    let err = modules
+        .prepare_entry(
+            "import { globalThis } from './bad.js'; return 1;",
+            "entry.js",
+            false,
+        )
+        .expect_err("exporting undeclared binding must fail");
+    let diag = err.into_diagnostic();
+    assert_eq!(diag.kind, DiagnosticKind::ParseError);
+    assert!(
+        diag.message_lossy().contains("is not defined"),
+        "unexpected diagnostic: {}",
+        diag.message_lossy()
+    );
+}
+
+#[test]
+fn dynamic_import_rejects_symbol_and_throwing_to_string_asynchronously() {
+    let loader = MemoryLoader::new();
+    let modules = Modules::new(loader);
+    let rt = Runtime::make().extension(modules.clone());
+    let out = modules
+        .run(
+            &rt,
+            r#"
+let syncThrew = false;
+let symRejected = false;
+let objRejected = false;
+let p1, p2;
+try {
+  p1 = import(Symbol.iterator);
+  p2 = import({ toString() { throw new Error("bad-str"); } });
+} catch {
+  syncThrew = true;
+}
+try { await p1; } catch (e) { symRejected = e instanceof TypeError; }
+try { await p2; } catch (e) { objRejected = e.message === "bad-str"; }
+return { syncThrew, symRejected, objRejected };
+"#,
+            "entry.js",
+            false,
+        )
+        .json()
+        .expect("dynamic import rejection checks");
+    assert_eq!(
+        out,
+        json!({
+            "syncThrew": false,
+            "symRejected": true,
+            "objRejected": true,
+        })
+    );
+}
+
+#[test]
+fn hashbang_module_and_entry_lower_cleanly_preserving_line_numbers() {
+    let loader = MemoryLoader::new().with_source(
+        "cli.js",
+        "#!/usr/bin/env node\nexport function boom() {\n  throw new Error('hb');\n}\n",
+    );
+    let modules = Modules::new(loader);
+    let rt = Runtime::make().extension(modules.clone());
+    let stack = modules
+        .run(
+            &rt,
+            "#!/usr/bin/env node\nimport { boom } from './cli.js';\ntry { boom(); } catch (e) { return e.stack; }\n",
+            "entry.js",
+            false,
+        )
+        .json()
+        .expect("hashbang run")
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        stack.contains("at boom (cli.js:3:9)"),
+        "expected exact cli.js:3:9 frame, got: {stack}"
+    );
+}
+
+#[test]
+fn return_await_entry_reports_has_tla() {
+    let modules = Modules::new(MemoryLoader::new());
+    let entry = modules
+        .prepare_entry("return await Promise.resolve(7);", "entry.js", false)
+        .expect("prepare_entry");
+    assert!(entry.has_tla());
+}
+
+#[test]
+fn fs_loader_invalidates_mid_module_when_leaf_becomes_tla() {
+    let dir = TempDir::new("fs-tla-inval");
+    dir.write("leaf.js", "export const v = 10;");
+    dir.write(
+        "mid.js",
+        "import { v } from './leaf.js';\nexport const doubled = v * 2;\n",
+    );
+    let loader = FsLoader::in_root(dir.path());
+    let modules = Modules::new(loader.clone());
+    let rt = Runtime::make().extension(modules.clone());
+
+    let r1 = modules
+        .run(
+            &rt,
+            "import { doubled } from './mid.js'; return doubled;",
+            "entry.js",
+            false,
+        )
+        .json()
+        .expect("sync run");
+    assert_eq!(r1, json!(20));
+
+    // Edit leaf.js so it now uses top-level await (different length + mtime).
+    dir.write("leaf.js", "export const v = await Promise.resolve(21);\n");
+
+    let r2 = modules
+        .run(
+            &rt,
+            "import { doubled } from './mid.js'; return doubled;",
+            "entry.js",
+            false,
+        )
+        .json()
+        .expect("tla run after leaf edit");
+    assert_eq!(r2, json!(42));
+}

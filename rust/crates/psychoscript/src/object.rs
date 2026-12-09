@@ -418,6 +418,7 @@ pub struct Thrown {
     pub trace: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Closure {
     pub proto: Arc<FuncProto>,
     pub upvals: Arc<[u32]>,
@@ -429,6 +430,7 @@ pub struct Closure {
     pub fields: Value,
 }
 
+#[derive(Clone)]
 pub enum PromiseState {
     Pending,
     Fulfilled(Value),
@@ -478,7 +480,7 @@ impl std::hash::Hash for MapKey {
 /// Insertion-ordered hash map. Each entry has a logical position, numbered in insertion order and never reused, and
 /// iterators hold logical positions, so they stay valid across deletes, inserts, `clear()` and compaction.
 /// A delete leaves a tombstone (`None`); once tombstones outnumber live entries they are dropped.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct OrderedMap {
     entries: Vec<Option<(Value, Value)>>,
     /// While `sparse` is `None`, entry `i` is at logical position `base + i`.
@@ -491,6 +493,7 @@ pub struct OrderedMap {
 }
 
 /// The logical positions of a map whose compaction left gaps between them.
+#[derive(Clone)]
 struct Sparse {
     /// One per entry, increasing.
     positions: Vec<u64>,
@@ -916,6 +919,7 @@ pub enum Kind {
     BigInt(crate::builtins::bigint::BigNum),
 }
 
+#[derive(Clone)]
 pub struct Combinator {
     pub kind: CombKind,
     pub promise: Id,
@@ -1016,6 +1020,123 @@ impl Obj {
             contained: true,
             visit: 0,
         }
+    }
+
+    /// Clones an object from a cached `BootImage` into a fresh VM's heap.
+    /// Preserves `Items::Shared` for untouched built-in properties and clones `Items::Own`
+    /// for boot-created objects. Returns `Err` only for live runtime-only kinds (like `Cross`
+    /// or active coroutines/generators) that cannot exist in a finished synchronous boot image.
+    pub(crate) fn clone_boot(&self) -> Result<Obj, &'static str> {
+        let kind = match &self.kind {
+            Kind::Ordinary => Kind::Ordinary,
+            Kind::Array(items) => Kind::Array(items.clone()),
+            Kind::Arguments(items) => Kind::Arguments(items.clone()),
+            Kind::Closure(c) => Kind::Closure(c.clone()),
+            Kind::Native {
+                f,
+                data,
+                name,
+                length,
+                ctor,
+                fast,
+            } => Kind::Native {
+                f: *f,
+                data: *data,
+                name: *name,
+                length: *length,
+                ctor: *ctor,
+                fast: *fast,
+            },
+            Kind::Bound(b) => Kind::Bound(b.clone()),
+            Kind::Error(e) => Kind::Error(e.clone()),
+            Kind::Promise(p) => {
+                // `vm::Reaction` is not `Clone`, so settled promises clone cleanly while promises with
+                // pending reactions cannot be cached in a boot image.
+                if !p.reactions.is_empty() {
+                    return Err("boot module left pending promise reactions");
+                }
+                Kind::Promise(Box::new(PromiseData {
+                    state: p.state.clone(),
+                    reactions: Vec::new(),
+                    site: p.site,
+                    thrown: p.thrown.clone(),
+                }))
+            }
+            Kind::Map(m) => Kind::Map(m.clone()),
+            Kind::Set(m) => Kind::Set(m.clone()),
+            Kind::WeakMap(m) => Kind::WeakMap(m.clone()),
+            Kind::WeakSet(m) => Kind::WeakSet(m.clone()),
+            Kind::Generator(g) => match g {
+                GenState::Done => Kind::Generator(GenState::Done),
+                GenState::Suspended(_) | GenState::Running(_) => {
+                    return Err("boot module left an active generator or host crossing");
+                }
+            },
+            Kind::ArrayIter { target, pos, kind } => Kind::ArrayIter {
+                target: *target,
+                pos: *pos,
+                kind: *kind,
+            },
+            Kind::MapIter { target, pos, kind } => Kind::MapIter {
+                target: *target,
+                pos: *pos,
+                kind: *kind,
+            },
+            Kind::StrIter { s, pos } => Kind::StrIter { s: *s, pos: *pos },
+            Kind::ListIter { items, pos } => Kind::ListIter {
+                items: items.clone(),
+                pos: *pos,
+            },
+            Kind::Namespace(n) => Kind::Namespace(*n),
+            Kind::Resolvers { promise, done } => Kind::Resolvers {
+                promise: *promise,
+                done: *done,
+            },
+            Kind::Combinator(c) => Kind::Combinator(c.clone()),
+            Kind::RegExp(r) => Kind::RegExp(r.clone()),
+            Kind::Date(t) => Kind::Date(*t),
+            Kind::Bytes(b) => Kind::Bytes(b.clone()),
+            Kind::Storage(v) => Kind::Storage(v.clone()),
+            Kind::TextDecoder(d) => Kind::TextDecoder(d.clone()),
+            Kind::IterHelper(h) => Kind::IterHelper(h.clone()),
+            // Cloned field by field so `builtins/web.rs` needs no extra derives.
+            Kind::Url(u) => Kind::Url(Box::new(crate::builtins::web::UrlData {
+                url: u.url.clone(),
+                params: u.params,
+            })),
+            Kind::SearchParams(p) => Kind::SearchParams(Box::new(crate::builtins::web::Params {
+                list: p.list.clone(),
+                url: p.url,
+            })),
+            Kind::Headers(h) => Kind::Headers(Box::new(crate::builtins::web::HeaderList {
+                list: h.list.clone(),
+            })),
+            Kind::Cross(_) => {
+                return Err("boot module left an active generator or host crossing");
+            }
+            Kind::ExoticIter { target, pos, kind } => Kind::ExoticIter {
+                target: *target,
+                pos: *pos,
+                kind: *kind,
+            },
+            Kind::AsyncGenerator(_) => {
+                return Err("boot module left an active generator or host crossing");
+            }
+            Kind::AsyncFromSync { sync, next } => Kind::AsyncFromSync {
+                sync: *sync,
+                next: *next,
+            },
+            Kind::Accessor(a) => Kind::Accessor(a.clone()),
+            Kind::BigInt(n) => Kind::BigInt(n.clone()),
+        };
+        Ok(Obj {
+            proto: self.proto,
+            props: self.props.clone(),
+            kind,
+            flags: self.flags,
+            contained: self.contained,
+            visit: 0,
+        })
     }
 
     pub fn is_callable(&self) -> bool {

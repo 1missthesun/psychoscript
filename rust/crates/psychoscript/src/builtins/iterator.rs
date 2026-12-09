@@ -71,6 +71,7 @@ fn iter_next(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
 
 // ---------- Iterator and its helpers ----------
 
+#[derive(Clone)]
 pub enum HelperOp {
     Wrap,
     Map(Value),
@@ -89,6 +90,7 @@ pub(crate) enum HelperState {
 }
 
 /// An iterator helper: a lazy step over an iterator record, as the reference's prelude generators behave.
+#[derive(Clone)]
 pub struct Helper {
     pub(crate) iter: Value,
     pub(crate) next: Value,

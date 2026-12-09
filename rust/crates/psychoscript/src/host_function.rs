@@ -949,6 +949,63 @@ pub enum CallType {
     SyncThenable,
 }
 
+/// A handle that prevents a run from suspending (or a session from saving) while active and
+/// attached to any reachable [`HostFunction`] via [`HostFunction::blocks_suspend`].
+///
+/// Cheap to clone (`Arc`-backed) and `Send + Sync`. Once [`SuspendGuard::release`] is called —
+/// or once every host function carrying this guard becomes unreachable from the VM's roots —
+/// suspending succeeds cleanly.
+#[derive(Clone, Debug)]
+pub struct SuspendGuard(Arc<SuspendGuardInner>);
+
+#[derive(Debug)]
+struct SuspendGuardInner {
+    active: AtomicBool,
+    reason: String,
+    /// True when created internally for a `StreamingResponse`, preserving its exact refusal message.
+    streaming_response: bool,
+}
+
+impl SuspendGuard {
+    /// Creates an active guard that blocks suspension with `reason` until
+    /// [`SuspendGuard::release`] is called or all guarded functions become unreachable.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self(Arc::new(SuspendGuardInner {
+            active: AtomicBool::new(true),
+            reason: reason.into(),
+            streaming_response: false,
+        }))
+    }
+
+    /// Internal guard for `StreamingResponse`, preserving the conformance error message format.
+    pub(crate) fn streaming(label: String) -> Self {
+        Self(Arc::new(SuspendGuardInner {
+            active: AtomicBool::new(true),
+            reason: label,
+            streaming_response: true,
+        }))
+    }
+
+    /// Marks the guarded resource as closed/finished so it no longer blocks suspension.
+    pub fn release(&self) {
+        self.0.active.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` while this guard still blocks suspension.
+    pub fn is_active(&self) -> bool {
+        self.0.active.load(Ordering::Acquire)
+    }
+
+    /// The reason (or streaming call label) associated with this guard.
+    pub fn reason(&self) -> &str {
+        &self.0.reason
+    }
+
+    pub(crate) fn is_streaming(&self) -> bool {
+        self.0.streaming_response
+    }
+}
+
 /// A host function, the reference's `Host.fn`: it gets the program's arguments, as they crossed, and the call.
 ///
 /// A synchronous function returns before the next statement, like `fs.readFileSync`, and may block the thread to do
@@ -974,6 +1031,9 @@ pub struct HostFunction {
     pub(crate) plain_json: Option<
         Arc<dyn Fn(&mut dyn FnMut() -> Option<String>, &Call) -> Option<HostResult> + Send + Sync>,
     >,
+    /// The guard of the resource it was made for, which blocks a suspend while it is active and the run still
+    /// reaches the function (see [`HostFunction::blocks_suspend`]).
+    pub(crate) suspend_guard: Option<SuspendGuard>,
 }
 
 /// A host function's own properties in the program (see [`HostFunction::properties`]).
@@ -1062,6 +1122,7 @@ impl HostFunction {
             own_name: false,
             properties: Arc::new([]),
             plain_json: None,
+            suspend_guard: None,
         }
     }
 
@@ -1078,6 +1139,21 @@ impl HostFunction {
         if matches!(self.body, Body::Sync(_)) {
             self.plain_json = Some(Arc::new(f));
         }
+        self
+    }
+
+    /// Ties it to the suspend guard of the resource it was made for (see
+    /// [`crate::streaming::StreamingResponse`]).
+    pub(crate) fn holding(mut self, guard: &Option<SuspendGuard>) -> Self {
+        self.suspend_guard = guard.clone();
+        self
+    }
+
+    /// Prevents [`Suspender::suspend`](crate::Suspender::suspend) and
+    /// [`Session::save`](crate::Session::save) while `guard.is_active()` and this function
+    /// remains reachable from the VM's roots.
+    pub fn blocks_suspend(mut self, guard: &SuspendGuard) -> Self {
+        self.suspend_guard = Some(guard.clone());
         self
     }
 

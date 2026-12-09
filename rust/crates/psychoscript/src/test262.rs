@@ -59,7 +59,7 @@ fn run_here(code: &str, timeout_ms: u64) -> Run {
     let probe = 0u8;
     DONE.with(|d| *d.borrow_mut() = None);
     let mut atoms = Strings::fresh();
-    let program = match compiler::compile(code, &mut atoms) {
+    let program = match compiler::compile(code, false, &mut atoms) {
         Ok(p) => p,
         Err(e) => {
             return Run {

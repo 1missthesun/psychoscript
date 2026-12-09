@@ -1841,6 +1841,13 @@ fn hypot(xs: &[f64]) -> f64 {
 }
 
 fn m_random(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> Res {
+    if let Some(random) = vm.host.random() {
+        let res = random.next_f64();
+        return match res {
+            Ok(n) => Ok(Value::Num(n)),
+            Err(msg) => Err(vm.error(&msg)),
+        };
+    }
     let mut x = vm.rng;
     x ^= x << 13;
     x ^= x >> 7;

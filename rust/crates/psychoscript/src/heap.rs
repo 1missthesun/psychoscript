@@ -12,7 +12,10 @@
 //!   nothing, though the objects the program stored on it do.
 //! - A string value or dynamically interned property key: `STRING_BYTES` plus two per UTF-16 code unit, once per
 //!   live string allocation (`StrId`). Compile-time/built-in property keys count as part of their property, an error's
-//!   `stack` text as part of the error, and a built-in's own texts nothing.
+//!   `stack` text as part of the error, a built-in's own texts nothing, and a string the program stores on a built-in
+//!   like any other string it made.
+//! - A `console` line the run logged and still keeps: its UTF-8 bytes plus one, once per line; `max_output_bytes`
+//!   bounds what it keeps.
 //! - A BigInt wider than 128 bits: `BIGINT_BYTES` plus one per magnitude byte (`bits.div_ceil(8)`), once per
 //!   distinct value (BigInts are interned). Smaller BigInts count nothing.
 //!
@@ -83,6 +86,16 @@ impl HeapMeter {
         }
     }
 
+    /// Sets the debt at which the next measurement is due from the limit and the last measurement: at once when there
+    /// is none, never without a limit. For a limit a `LiveSession::enter_with` call changes, or a meter it pauses.
+    fn rearm(&mut self) {
+        self.due_at = match (self.limit, self.live) {
+            (None, _) => u64::MAX,
+            (Some(_), None) => 0,
+            (Some(limit), Some(live)) => limit.saturating_sub(live).max(limit / 16),
+        };
+    }
+
     /// The collector finished a cycle.
     pub(crate) fn collected(&mut self) {
         self.uncollected = 0;
@@ -103,12 +116,33 @@ impl HeapMeter {
     }
 }
 
+/// Previous `Vm::heap_meter` state saved across a scoped limit override (`LiveSession::enter_with`).
+pub(crate) enum SavedHeapMeter {
+    /// Limit did not change; nothing to restore.
+    Unchanged,
+    /// `Vm::heap_meter` was `None` before; drop the temporary meter and clear `atoms.metered`.
+    WasNone,
+    /// `Vm::heap_meter` was temporarily removed (`Some(a) -> None` without `measure_heap`); put it back.
+    Paused {
+        meter: Box<HeapMeter>,
+        atoms_metered: bool,
+    },
+    /// `Vm::heap_meter` stayed `Some` and only its `limit` changed; restore `limit` and `atoms.metered`.
+    Limit {
+        limit: Option<u64>,
+        atoms_metered: bool,
+    },
+}
+
 impl Vm {
     /// Starts pacing measurements once the run is set up, if it has a heap limit or measures at its waits; a restored
     /// run measures at its first safe point under a limit, else at its first wait.
     pub(crate) fn start_heap_meter(&mut self, restored: bool, waits: bool) {
         let limit = self.limits.max_heap_bytes;
-        self.heap_meter = (limit.is_some() || waits).then(|| {
+        let metered = limit.is_some() || waits;
+        self.atoms.metered = metered;
+        self.atoms.take_reused();
+        self.heap_meter = metered.then(|| {
             Box::new(HeapMeter {
                 limit,
                 waits,
@@ -124,6 +158,101 @@ impl Vm {
                 uncollected: 0,
             })
         });
+    }
+
+    /// Applies a scoped `max_heap_bytes` override for a `LiveSession::enter_with` call, returning the previous
+    /// meter state to be passed to [`Vm::restore_heap_limit`].
+    pub(crate) fn enter_heap_limit(&mut self, new_limit: Option<u64>) -> SavedHeapMeter {
+        let prev_limit = self.heap_meter.as_deref().and_then(|m| m.limit);
+        if prev_limit == new_limit {
+            return SavedHeapMeter::Unchanged;
+        }
+        let Some(m) = self.heap_meter.as_deref() else {
+            // `prev_limit` was `None` and `new_limit` is `Some`: attach a temporary meter with unknown `live`
+            // so the first safe point, storage admission, or entry exit measures the live heap accurately.
+            self.atoms.metered = true;
+            self.atoms.take_reused();
+            self.heap_meter = Some(Box::new(HeapMeter {
+                limit: new_limit,
+                waits: false,
+                debt: 0,
+                live: None,
+                objects: self.heap.len(),
+                strings: self.atoms.bufs.len(),
+                due_at: 0,
+                uncollected: 0,
+            }));
+            return SavedHeapMeter::WasNone;
+        };
+        let waits = m.waits;
+        let atoms_metered = self.atoms.metered;
+        if new_limit.is_none() && !waits {
+            let meter = self.heap_meter.take().expect("heap_meter");
+            self.atoms.metered = false;
+            self.atoms.take_reused();
+            return SavedHeapMeter::Paused {
+                meter,
+                atoms_metered,
+            };
+        }
+        self.heap_charge(0);
+        let m = self.heap_meter.as_deref_mut().expect("heap_meter");
+        m.limit = new_limit;
+        if let Some(cap) = new_limit
+            && m.live.is_some_and(|live| live.saturating_add(m.debt) > cap)
+        {
+            // Tightened below current estimate: force re-measurement rather than waiting for hysteresis debt.
+            m.live = None;
+            m.debt = 0;
+        }
+        m.rearm();
+        SavedHeapMeter::Limit {
+            limit: prev_limit,
+            atoms_metered,
+        }
+    }
+
+    /// Restores the heap meter state saved by [`Vm::enter_heap_limit`].
+    pub(crate) fn restore_heap_limit(&mut self, saved: SavedHeapMeter) {
+        match saved {
+            SavedHeapMeter::Unchanged => {}
+            SavedHeapMeter::WasNone => {
+                self.heap_meter = None;
+                self.atoms.metered = false;
+                self.atoms.take_reused();
+            }
+            SavedHeapMeter::Paused {
+                mut meter,
+                atoms_metered,
+            } => {
+                // Arena growth during the unmetered entry was uncounted; force re-measurement on next check.
+                meter.live = None;
+                meter.debt = 0;
+                meter.objects = self.heap.len();
+                meter.strings = self.atoms.bufs.len();
+                meter.rearm();
+                self.heap_meter = Some(meter);
+                self.atoms.metered = atoms_metered;
+                self.atoms.take_reused();
+            }
+            SavedHeapMeter::Limit {
+                limit,
+                atoms_metered,
+            } => {
+                self.heap_charge(0);
+                if let Some(m) = self.heap_meter.as_deref_mut() {
+                    m.limit = limit;
+                    if let Some(cap) = limit
+                        && m.live.is_some_and(|live| live.saturating_add(m.debt) > cap)
+                    {
+                        m.live = None;
+                        m.debt = 0;
+                    }
+                    m.rearm();
+                }
+                self.atoms.metered = atoms_metered;
+            }
+        }
     }
 
     /// Runs `setup`, a lazy group's, noting the objects and strings it makes as built-ins, meter or not: a state saved
@@ -177,20 +306,98 @@ impl Vm {
         self.charge_heap(n as u64 * ELEMENT_BYTES);
     }
 
+    /// Adds a `console` line: once `max_output_bytes` worth of lines is kept, the rest are only counted, as
+    /// `bound_output` would drop them; what is kept is charged to the heap meter as it is logged.
+    pub(crate) fn push_log_line(&mut self, line: String) {
+        let bytes = log_line_bytes(&line);
+        if let Some(max) = self.limits.max_output_bytes
+            && (self.log_dropped > 0 || self.log_bytes.saturating_add(bytes) > max as u64)
+        {
+            self.log_dropped += 1;
+            return;
+        }
+        self.log_bytes += bytes;
+        self.charge_heap(bytes);
+        self.logs.push(line);
+    }
+
+    /// Takes the `console` lines logged and how many were past `max_output_bytes`, resetting both.
+    pub(crate) fn take_logs(&mut self) -> (Vec<String>, usize) {
+        self.log_bytes = 0;
+        (
+            std::mem::take(&mut self.logs),
+            std::mem::take(&mut self.log_dropped),
+        )
+    }
+
+    /// Recounts what restored `logs` keeps: a run saved and resumed continues within the output limit it had.
+    /// The lines counted but not kept before the save are not saved with it, so the final report counts the ones
+    /// this segment logged.
+    pub(crate) fn recount_logs(&mut self) {
+        self.log_bytes = self.logs.iter().map(|l| log_line_bytes(l)).sum();
+        self.log_dropped = 0;
+    }
+
+    /// Admits `bytes` of storage about to be allocated: under a heap limit, what cannot fit is refused before the
+    /// allocator sees it, and the limit's error ends the run instead.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn heap_admit(&mut self, bytes: usize) -> bool {
+        let Some((limit, needs_measure)) = self.heap_meter.as_deref().and_then(|m| {
+            let limit = m.limit?;
+            let bytes = bytes as u64;
+            let needs_measure = m
+                .live
+                .is_none_or(|live| live.saturating_add(m.debt).saturating_add(bytes) > limit);
+            Some((limit, needs_measure))
+        }) else {
+            return true;
+        };
+        if self.fatal.is_some() {
+            return false;
+        }
+        let bytes = bytes as u64;
+        if !needs_measure {
+            return true;
+        }
+        // The rough count includes garbage the last measurement didn't see: measure what is reachable first.
+        self.heap_measure();
+        if self.fatal.is_some() {
+            return false;
+        }
+        let live = self.heap_meter.as_deref().and_then(|m| m.live).unwrap_or(0);
+        if live.saturating_add(bytes) <= limit {
+            return true;
+        }
+        self.heap_over(limit);
+        false
+    }
+
+    /// Ends the run with the limit's `MemoryLimitExceeded`, as a measurement over it does.
+    fn heap_over(&mut self, limit: u64) {
+        let message = format!("Execution exceeded its memory limit of {limit} bytes.");
+        self.fatal = Some((DiagnosticKind::MemoryLimitExceeded, message));
+        self.stop_soon();
+    }
+
     /// Charges the heap meter with the own properties `id` gained since it had `before`.
     pub(crate) fn charge_props(&mut self, id: Id, before: usize) {
         let now = self.heap[id as usize].props.len();
         self.charge_heap(now.saturating_sub(before) as u64 * PROPERTY_BYTES);
     }
 
-    /// Charges what the arenas grew by, and `fuel` units of the reference's fuel.
+    /// Charges what the arenas grew by (including reused string slots), and `fuel` units of the reference's fuel.
     fn heap_charge(&mut self, fuel: u64) {
-        let (objects, strings) = (self.heap.len(), self.atoms.bufs.len());
         let Some(m) = self.heap_meter.as_deref_mut() else {
             return;
         };
+        let (objects, strings, reused) = (
+            self.heap.len(),
+            self.atoms.bufs.len(),
+            self.atoms.take_reused(),
+        );
         m.debt += objects.saturating_sub(m.objects) as u64 * OBJECT_BYTES
-            + strings.saturating_sub(m.strings) as u64 * STRING_BYTES
+            + (strings.saturating_sub(m.strings) as u64 + reused as u64) * STRING_BYTES
             + fuel * FUEL_BYTES;
         m.objects = objects;
         m.strings = strings;
@@ -298,10 +505,29 @@ impl Vm {
             }
             return;
         }
-        let message = format!("Execution exceeded its memory limit of {limit} bytes.");
-        self.fatal = Some((DiagnosticKind::MemoryLimitExceeded, message));
-        self.stop_soon();
+        self.heap_over(limit);
     }
+}
+
+/// What one `console` line counts as once it crosses to the host, as `bound_output` measures it: its UTF-8 bytes,
+/// with U+FFFD's three for each unpaired surrogate, plus one for the line itself.
+fn log_line_bytes(line: &str) -> u64 {
+    crate::strings::host_text(line).len() as u64 + 1
+}
+
+/// A zero-filled storage buffer of `len` bytes: the heap limit admits it before it is allocated, and reserving it
+/// fails into `ExecutionFailure` rather than aborting the process when the allocator cannot provide it.
+pub(crate) fn storage_zeroed(vm: &mut Vm, len: usize) -> Result<Vec<u8>, Value> {
+    if !vm.heap_admit(len) {
+        return Err(Value::Undef);
+    }
+    let mut data = Vec::new();
+    if data.try_reserve_exact(len).is_err() {
+        vm.out_of_memory();
+        return Err(Value::Undef);
+    }
+    data.resize(len, 0);
+    Ok(data)
 }
 
 /// Size of a heap BigInt in the shared model, independent of internal storage: `BIGINT_BYTES` plus its
@@ -331,6 +557,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
     let stack = vm.atoms.map.get("stack");
     let named = [Some(&vm.names.name), Some(&vm.names.length)];
     let base = vm.snapshot_base.heap;
+    let base_strings = vm.snapshot_base.bufs;
     let own = lazy_builtin_bitset(vm, base);
     // O(N + E) ephemeron fixpoint: each reachable `WeakMap` is scanned once, parking values whose keys are not yet
     // visited in `waiting` and releasing them as soon as their key is popped.
@@ -351,9 +578,14 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                 continue;
             }
             if (id as usize) < base || own.get(id as usize - base) {
-                // A built-in: what the program stored on it counts, its own names and texts do not.
+                // A built-in: what the program stored on it counts, its own names and texts do not. A string is the
+                // runtime's own when it is a base one or its lazy setup marked it, and the program's otherwise.
                 crate::reach::children(o, &mut |r| {
-                    if !matches!(r, Ref::Str(_)) {
+                    let builtin = match r {
+                        Ref::Str(s) => (s as usize) < base_strings || vm.atoms.is_builtin(s),
+                        _ => false,
+                    };
+                    if !builtin {
                         w.see(r)
                     }
                 });
@@ -422,7 +654,8 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             w.bytes += ENTRY_BYTES * live as u64;
         }
     }
-    w.bytes
+    // The console lines the run keeps live in the VM, outside the heap, and count as they are logged.
+    w.bytes + vm.log_bytes
 }
 
 fn object_bytes(vm: &Vm, o: &Obj) -> u64 {

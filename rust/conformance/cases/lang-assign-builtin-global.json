@@ -8,6 +8,11 @@
     "TypeError: Cannot assign to constant 'undefined'.",
     "TypeError: Cannot assign to constant 'NaN'.",
     "TypeError: Cannot assign to constant 'Math'.",
+    "TypeError: Cannot assign to constant 'BigInt'.",
+    "TypeError: Cannot assign to constant 'require'.",
+    "ReferenceError: Unknown identifier 'globalThis'.",
+    "ReferenceError: Unknown identifier 'globalThis'.",
+    "TypeError: Cannot assign to constant 'tools'.",
     "ReferenceError: Unknown identifier 'unknownName'.",
     4
   ],

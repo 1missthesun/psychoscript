@@ -1729,7 +1729,7 @@ fn push_log(vm: &mut Vm, prefix: &str, message: &str) -> Res {
             }
         }
     }
-    vm.logs.push(line);
+    vm.push_log_line(line);
     Ok(Value::Undef)
 }
 
@@ -1855,7 +1855,7 @@ fn console_trace(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
 
 fn console_time(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     let name = console_label(vm, args)?;
-    let now = super::date::now();
+    let now = super::date::now_ms(vm)?;
     let timers = &mut console_state(vm).timers;
     if timers.iter().any(|(k, _)| *k == name) {
         let message = format!("Label '{name}' already exists for console.time()");
@@ -1880,7 +1880,7 @@ fn console_elapsed(vm: &mut Vm, name: &str, method: &str) -> Result<Option<Strin
         )?;
         return Ok(None);
     };
-    let ms = super::date::now() - start;
+    let ms = super::date::now_ms(vm)? - start;
     Ok(Some(if ms < 1000.0 {
         format!("{}ms", crate::value::num_to_fixed(ms, 3))
     } else {

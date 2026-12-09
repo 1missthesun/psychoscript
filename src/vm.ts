@@ -324,6 +324,8 @@ export class Vm {
   sessionCells: ReadonlyMap<string, { readonly cell: Cell }> | undefined = undefined
   /** Number of session binding cells currently holding an `UnloadedCell` placeholder. */
   unloadedCount = 0
+  /** The session cell running now, which every binding read or write stamps on its `Cell` (`Cell.used`). */
+  currentCell = 0
   /** Pending cell fault when `exec()` paused before an upvalue op. */
   fault: UnloadedCell | undefined = undefined
   /**
@@ -418,19 +420,24 @@ export class Vm {
 
   /** Cancels and clears only state belonging to session cell `tag`, leaving sibling active cells untouched. */
   cancelCell(tag: number): void {
-    if (this.frames.length > 0 && this.activeTag === tag) {
+    const previousTag = this.activeTag
+    if (this.frames.length > 0 && previousTag === tag) {
       this.frames.length = 0
       this.depth = 0
       this.redo = undefined
       this.fault = undefined
       this.sliced = false
-      this.setActiveTag(undefined)
-    } else if (this.activeTag === tag) {
-      this.setActiveTag(undefined)
     }
-    this.hosts.cancelTag(tag, () =>
-      createErrorValue(this.ctx.builtins.Error, "Host call was cancelled when the previous cell ended."),
-    )
+    // Attribute cancelled host-call rejections to `tag` so `scheduler.cancelTag(tag)` reaps them instead of leaving
+    // them untagged in `unhandled` or misattributing them to a sibling cell.
+    this.setActiveTag(tag)
+    try {
+      this.hosts.cancelTag(tag, () =>
+        createErrorValue(this.ctx.builtins.Error, "Host call was cancelled when the previous cell ended."),
+      )
+    } finally {
+      this.setActiveTag(previousTag === tag ? undefined : previousTag)
+    }
     this.scheduler.cancelTag(tag)
     this.cellOutcomes.delete(tag)
   }
@@ -883,7 +890,8 @@ export class Vm {
           case 17: {
             // Op.GET_UPVAL
             const idx = w >>> 16
-            const v = cells[idx]!.v
+            const cell = cells[idx]!
+            const v = cell.v
             if (v === hole) this.failTdz(frame, fcode.upvalNames[idx]!, pc, sp)
             if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
               frame.pc = pc
@@ -891,6 +899,7 @@ export class Vm {
               this.fault = v
               return EXEC_FAULT
             }
+            if (cell.used < this.currentCell) cell.used = this.currentCell
             regs[sp++] = v
             pc++
             continue
@@ -907,6 +916,7 @@ export class Vm {
             if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell && this.faultOnPut(frame, cell.v, pc, sp)) {
               return EXEC_FAULT
             }
+            if (cell.used < this.currentCell) cell.used = this.currentCell
             cell.v = v
             pc++
             continue
@@ -1892,6 +1902,7 @@ export class Vm {
       frame.sp = sp
       throw cell.v
     }
+    if (cell.used < this.currentCell) cell.used = this.currentCell
     return mode === 1 ? typeofValue(cell.v as Value) : (cell.v as Value)
   }
 
@@ -3569,6 +3580,7 @@ export class Vm {
           }
           this.unloadedCount--
         }
+        if (op === Op.PUT_UPVAL && cell.used < this.currentCell) cell.used = this.currentCell
         cell.v = v
         return pc + 1
       }
@@ -3582,13 +3594,15 @@ export class Vm {
         regs[bx] = new Cell((regs[bx] as Cell).v)
         return pc + 1
       case Op.GET_UPVAL: {
-        const v = cells[bx]!.v
+        const cell = cells[bx]!
+        const v = cell.v
         if (v === HOLE) this.failTdz(frame, fcode.upvalNames[bx]!, pc, sp)
         if (this.unloadedCount > 0 && v instanceof UnloadedCell) {
           frame.pc = instructionStart(fcode.code, pc)
           frame.sp = sp
           throw v
         }
+        if (cell.used < this.currentCell) cell.used = this.currentCell
         regs[sp++] = v
         frame.sp = sp
         return pc + 1

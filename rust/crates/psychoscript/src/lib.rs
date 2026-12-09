@@ -23,6 +23,7 @@ mod cross;
 mod data;
 mod diagnostic;
 mod exec;
+mod extension;
 #[cfg(feature = "gc-stats")]
 mod gc;
 mod heap;
@@ -39,6 +40,7 @@ mod offload;
 mod ops;
 mod program;
 mod promise;
+pub mod providers;
 mod reach;
 mod run;
 mod runtime;
@@ -61,19 +63,26 @@ pub use convert::MAX_VALUE_DEPTH_LIMIT;
 pub use data::Data;
 pub use diagnostic::{Clock, Diagnostic, DiagnosticKind, Interrupted, Limits};
 pub use exec::BoxFuture;
+pub use extension::Extension;
 #[cfg(feature = "gc-stats")]
 #[doc(hidden)]
 pub use gc::HeapStats;
 pub use host_function::{
     Call, CallType, DurableCall, DurableFunction, Failure, HostError, HostFunction, HostResult,
-    HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, TypedArray, TypedKind,
+    HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, SuspendGuard, TypedArray,
+    TypedKind,
 };
 pub use live_session::{LiveSession, Root};
 pub use module_bytes::DecodeError;
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
+pub use providers::{
+    ClockProvider, DisabledClock, DisabledRandom, FixedClock, RandomProvider, SeededRandom,
+    SystemClock,
+};
 pub use run::{Code, Compiled, CompiledModule, prelude_bytes};
 pub use runtime::{
-    Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions, TranslatePromises,
+    CompileOptions, Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions,
+    TranslatePromises,
 };
 pub use serde_json::Value as Json;
 pub use session::{Args, HostCtx, Session, Val};

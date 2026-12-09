@@ -25,11 +25,13 @@ const core = new Set(
   ),
 )
 
-/** Whether a specifier names a module a runtime provides, as Node's and Bun's own modules are, rather than a package. */
+/** Whether a specifier names a module a runtime provides, as Node's, Bun's, and `std:*` modules are, rather than a package. */
 export const isRuntimeModule = (specifier: string) =>
   specifier.startsWith("node:") ||
   specifier === "bun" ||
   specifier.startsWith("bun:") ||
+  // "std:" alone names no module, so it falls through as a package.
+  (specifier.startsWith("std:") && specifier.length > 4) ||
   core.has(specifier.split("/")[0]!)
 
 /** `hosted` names the global a host's own module names load (`{ bun: "Bun" }`). */

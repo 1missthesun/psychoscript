@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
@@ -261,9 +261,33 @@ fn streaming_responses_match_the_reference() {
     );
 }
 
-/// Set once the program called `wait`, which answers only after the run resumed.
+/// Set once the program called `wait`, which answers only after the run resumed, or once released after a refused
+/// suspend.
 #[derive(Clone, Default)]
-struct Waiting(Arc<(Mutex<bool>, Condvar, AtomicBool)>);
+struct Waiting(Arc<(Mutex<bool>, Condvar, AtomicBool)>, Arc<Mutex<Release>>);
+
+/// Whether the calls waiting were let go, and who to wake when they are.
+#[derive(Default)]
+struct Release {
+    done: bool,
+    wakers: Vec<Waker>,
+}
+
+/// A `wait` call before the resume: it settles once the calls waiting are let go.
+struct Held(Arc<Mutex<Release>>);
+
+impl std::future::Future for Held {
+    type Output = ();
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut release = self.0.lock().unwrap();
+        if release.done {
+            return Poll::Ready(());
+        }
+        release.wakers.push(cx.waker().clone());
+        Poll::Pending
+    }
+}
 
 impl Waiting {
     /// The generator's `wait`: async and idempotent, settling with `1` only once called after the resume.
@@ -274,15 +298,28 @@ impl Waiting {
             if !resumed {
                 this.enter();
             }
+            let held = (!resumed).then(|| Held(this.1.clone()));
             async move {
-                if !resumed {
-                    std::future::pending::<()>().await;
+                if let Some(held) = held {
+                    held.await;
                 }
                 Ok(HostValue::Number(1.0))
             }
         })
         .idempotent()
         .length(1)
+    }
+
+    /// Lets the calls waiting now settle with `1`, as the generator does once a suspend is refused.
+    fn release(&self) {
+        let wakers = {
+            let mut release = self.1.lock().unwrap();
+            release.done = true;
+            std::mem::take(&mut release.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
     }
 
     fn enter(&self) {
@@ -337,6 +374,11 @@ fn suspending_a_run_that_holds_a_streaming_response_matches_the_reference() {
             loop {
                 match s.suspend(None) {
                     Err(e) if !e.running.is_empty() => thread::sleep(Duration::from_millis(1)),
+                    // A refused suspend leaves the run running: its waits settle, so it goes on to its end.
+                    Err(e) => {
+                        waiting.release();
+                        return Err(e.message);
+                    }
                     other => return other.map_err(|e| e.message),
                 }
             }
@@ -347,6 +389,12 @@ fn suspending_a_run_that_holds_a_streaming_response_matches_the_reference() {
             Ok(_) => json!({ "suspend": { "ok": true } }),
             Err(message) => json!({ "suspend": { "ok": false, "message": message } }),
         };
+        if suspend.is_err() {
+            actual["outcome"] = match &run {
+                RunOutcome::Done(o) => outcome(o),
+                RunOutcome::Suspended(_) => json!("suspended"),
+            };
+        }
         if let RunOutcome::Suspended(s) = run {
             waiting.0.2.store(true, Ordering::SeqCst);
             let bytes = psychoscript::to_bytes(&s.state);
@@ -360,6 +408,9 @@ fn suspending_a_run_that_holds_a_streaming_response_matches_the_reference() {
         }
         actual["log"] = Json::Array(log.lock().unwrap().clone());
         let mut expected = json!({ "suspend": case["suspend"] });
+        if let Some(ended) = case.get("outcome") {
+            expected["outcome"] = ended.clone();
+        }
         if let Some(resume) = case.get("resume") {
             expected["resume"] = resume.clone();
         }

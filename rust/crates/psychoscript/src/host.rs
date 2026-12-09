@@ -36,6 +36,7 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "Symbol",
     "Iterator",
     "Number",
+    "BigInt",
     "String",
     "Boolean",
     "parseInt",
@@ -51,11 +52,11 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "URL",
     "URLSearchParams",
     "Headers",
+    "ArrayBuffer",
+    "DataView",
     "Uint8Array",
     "Buffer",
     // Rust only: the typed arrays besides Uint8Array.
-    "ArrayBuffer",
-    "DataView",
     "Uint16Array",
     "Uint32Array",
     "Int32Array",
@@ -384,6 +385,25 @@ pub struct RunHost {
     pub(crate) epoch: crate::streaming::Epoch,
     /// The VM's fuel counters, which it checks only when its step budget runs out.
     pub(crate) meter: Meter,
+    /// The host's clock and random providers (`Runtime::clock`, `Runtime::random`), boxed so the default path
+    /// keeps `RunHost` compact and allocates nothing. Not saved with the run.
+    pub(crate) providers: Option<Box<HostProviders>>,
+    /// What only an extension-made runtime has: its capability scopes and cached boot image. Boxed and `None` for a
+    /// runtime without extensions, so a default run pays nothing for it.
+    pub(crate) extra: Option<Box<HostExtra>>,
+}
+
+pub(crate) struct HostProviders {
+    pub(crate) clock: Option<Arc<dyn crate::providers::ClockProvider>>,
+    pub(crate) random: Option<Arc<dyn crate::providers::RandomProvider>>,
+}
+
+/// The extra state a runtime built from extensions hands every run: its capability scope digests and the boot image
+/// its boot modules made, which a snapshot folds into `hosts_id` and a suspend needs to know about.
+#[derive(Clone, Default)]
+pub(crate) struct HostExtra {
+    pub scope_ids: Arc<[String]>,
+    pub boot: Option<Arc<crate::extension::BootImage>>,
 }
 
 /// A call in flight a resumed run starts again: its promise, id, label, path, arguments, owner, site, and how.
@@ -438,6 +458,9 @@ pub(crate) struct Meter {
     /// Whether the native called last stands for a call of the reference's bytecode, which spends fifty on it: see
     /// `fuel::Conversions`.
     pub counted: bool,
+    /// The steps spent against `Limits::max_steps` since the run, call or entry started: counted on the cold path
+    /// (`Vm::budget_out`), so a run without the limit pays nothing for it.
+    pub steps: u64,
 }
 
 impl RunHost {
@@ -484,8 +507,73 @@ impl RunHost {
                 fuel: crate::vm::FUEL,
                 bytecode: false,
                 counted: false,
+                steps: 0,
             },
+            providers: None,
+            extra: None,
         }
+    }
+
+    pub(crate) fn set_providers(
+        &mut self,
+        clock: Option<Arc<dyn crate::providers::ClockProvider>>,
+        random: Option<Arc<dyn crate::providers::RandomProvider>>,
+    ) {
+        self.providers = if clock.is_some() || random.is_some() {
+            Some(Box::new(HostProviders { clock, random }))
+        } else {
+            None
+        };
+    }
+
+    #[inline]
+    pub(crate) fn clock(&self) -> Option<&dyn crate::providers::ClockProvider> {
+        self.providers.as_deref().and_then(|p| p.clock.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn random(&self) -> Option<&dyn crate::providers::RandomProvider> {
+        self.providers.as_deref().and_then(|p| p.random.as_deref())
+    }
+
+    /// Sets what only an extension-made runtime has, or leaves none for a default run: nothing is boxed unless there
+    /// is a scope or a boot image.
+    pub(crate) fn set_extra(
+        &mut self,
+        scope_ids: Arc<[String]>,
+        boot: Option<Arc<crate::extension::BootImage>>,
+    ) {
+        if scope_ids.is_empty() && boot.is_none() {
+            return;
+        }
+        self.extra = Some(Box::new(HostExtra { scope_ids, boot }));
+    }
+
+    /// The capability scope digests folded into this run's snapshot `hosts_id`.
+    pub(crate) fn scope_ids(&self) -> &[String] {
+        self.extra.as_deref().map_or(&[], |extra| &extra.scope_ids)
+    }
+
+    /// The boot image this run started from, when its runtime has boot modules.
+    pub(crate) fn boot(&self) -> Option<&Arc<crate::extension::BootImage>> {
+        self.extra.as_deref().and_then(|extra| extra.boot.as_ref())
+    }
+
+    /// The digest of the boot image this run started from, for snapshot `hosts_id`.
+    pub(crate) fn boot_digest(&self) -> Option<&str> {
+        self.boot().map(|boot| boot.digest.as_str())
+    }
+
+    /// Whether transparent round-trip test mode should skip checkpointing right now: an active
+    /// `SuspendGuard` or a `StreamingResponse` whose host accessors cannot survive a transparent
+    /// round-trip.
+    pub(crate) fn has_roundtrip_blocker(&self) -> bool {
+        self.functions.iter().any(|entry| {
+            matches!(
+                &entry.f,
+                Callee::Fn(hf) if hf.suspend_guard.as_ref().is_some_and(|g| g.is_active() || g.is_streaming())
+            )
+        })
     }
 
     /// A run with no host globals, for what the snapshot's tables need.
@@ -1810,6 +1898,89 @@ fn hosted(vm: &Vm, id: Id) -> Option<HostFunction> {
     }
 }
 
+/// What a suspend would lose: the streaming response calls whose body can still deliver data, and the active guards
+/// of host functions the run still reaches, in the order a walk from its roots meets them.
+#[derive(Default)]
+pub(crate) struct SuspendBlockers {
+    pub responses: Vec<String>,
+    pub guards: Vec<String>,
+}
+
+/// The host functions the run still reaches that block a suspend: a streaming response's body, which would resume
+/// without its data, or an active [`SuspendGuard`](crate::SuspendGuard), which would lose its resource.
+pub(crate) fn suspend_blockers(vm: &Vm) -> SuspendBlockers {
+    use crate::reach::Ref;
+    // A run with no active guard anywhere pays nothing: no bitmaps, no walk of the heap.
+    if !vm.host.functions.iter().any(|entry| {
+        matches!(&entry.f, Callee::Fn(hf) if hf.suspend_guard.as_ref().is_some_and(|g| g.is_active()))
+    }) {
+        return SuspendBlockers::default();
+    }
+    let mut out = SuspendBlockers::default();
+    let mut objects = vec![false; vm.heap.len()];
+    let mut cells = vec![false; vm.cells.len()];
+    let mut work: Vec<Id> = Vec::new();
+    let mut see = |r: Ref, work: &mut Vec<Id>| match r {
+        Ref::Obj(id) => {
+            if let Some(seen) = objects.get_mut(id as usize)
+                && !*seen
+            {
+                *seen = true;
+                work.push(id);
+            }
+        }
+        // A stack slot that only looks like a cell's index may name no cell.
+        Ref::Cell(c) => {
+            if let Some(seen) = cells.get_mut(c as usize)
+                && !*seen
+            {
+                *seen = true;
+                if let Value::Obj(id) = vm.cells[c as usize].get()
+                    && let Some(seen) = objects.get_mut(id as usize)
+                    && !*seen
+                {
+                    *seen = true;
+                    work.push(id);
+                }
+            }
+        }
+        Ref::Str(_) | Ref::Atom(_) => {}
+    };
+    crate::reach::roots(vm, &mut |r| see(r, &mut work));
+    while let Some(id) = work.pop() {
+        let o = &vm.heap[id as usize];
+        if let Kind::Native {
+            f,
+            data: Value::Num(index),
+            ..
+        } = &o.kind
+            && std::ptr::fn_addr_eq(*f, host_native as crate::vm::NativeFn)
+            && let Some(FnEntry {
+                f: Callee::Fn(hf), ..
+            }) = vm.host.functions.get(*index as usize)
+            && let Some(guard) = &hf.suspend_guard
+            && guard.is_active()
+        {
+            let target = if guard.is_streaming() {
+                &mut out.responses
+            } else {
+                &mut out.guards
+            };
+            let reason = guard.reason();
+            if !target.iter().any(|seen| seen == reason) {
+                target.push(reason.to_owned());
+            }
+        }
+        let mut found = Vec::new();
+        crate::reach::head(o, &mut |r| found.push(r));
+        crate::reach::bulk_of::<false>(o, 0, usize::MAX, &mut |r| found.push(r));
+        for r in found {
+            see(r, &mut work);
+        }
+    }
+    out
+}
+
 /// How the reference describes a value that cannot be passed to the host.
 pub(crate) fn describe(vm: &Vm, v: &Value) -> &'static str {
     match v {
@@ -3008,7 +3179,8 @@ fn response_from_host(
     depth: usize,
     max: usize,
 ) -> Result<Value, Value> {
-    let surface = crate::streaming::surface(response, &vm.host.epoch);
+    let surface = crate::streaming::surface(response, &vm.host.epoch, label);
+    let held = surface.held.clone();
     let proto = vm.realm.object_proto;
     let result = vm.alloc(Obj::new(Some(proto), Kind::Ordinary));
     let body = match surface.body {
@@ -3021,13 +3193,14 @@ fn response_from_host(
                 b.locked,
                 &format!("{label}.body.locked"),
                 place,
+                &held,
             );
             let [tee, pipe_through, pipe_to] = b.unsupported;
             let methods = [
                 (vm.atoms.intern_static("cancel"), b.cancel, "cancel"),
                 (
                     vm.atoms.intern_static("getReader"),
-                    get_reader(b.attach, label, place),
+                    get_reader(b.attach, label, place).holding(&held),
                     "getReader",
                 ),
                 (vm.atoms.intern_static(tee.0), tee.1, tee.0),
@@ -3090,6 +3263,7 @@ fn response_from_host(
         surface.body_used,
         &format!("{label}.bodyUsed"),
         place,
+        &held,
     );
     for (key, f) in surface.methods {
         let f = response_fn(vm, f, &format!("{label}.{key}"), place);
@@ -3183,9 +3357,10 @@ fn live_accessor(
     g: crate::streaming::Getter,
     label: &str,
     place: &Place,
+    held: &Option<crate::SuspendGuard>,
 ) {
     let name = format!("get {key}");
-    let f = HostFunction::live_getter(&name, g);
+    let f = HostFunction::live_getter(&name, g).holding(held);
     let f = wrap(vm, Callee::Fn(f), label, &place.child(None), None);
     let k = vm.atoms.intern_static(key);
     vm.define_accessor_half(id, k, false, f, false);
@@ -3510,6 +3685,9 @@ fn is_runtime_module(specifier: &str) -> bool {
     specifier.starts_with("node:")
         || specifier == "bun"
         || specifier.starts_with("bun:")
+        || specifier
+            .strip_prefix("std:")
+            .is_some_and(|rest| !rest.is_empty())
         || CORE_MODULES.contains(&specifier.split('/').next().unwrap_or_default())
 }
 

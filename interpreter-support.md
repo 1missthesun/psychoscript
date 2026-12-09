@@ -743,13 +743,16 @@ method works on it, and its text conversions default to UTF-8.
 
 ## Host functions
 
-Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.namespace`, given to `Runtime.make` as
-`globals` (plain objects of them nest). Nothing is exposed unless a host provides it.
+Host functions a host opts in through `Host.fn`, `Host.getter`, `Host.durableFn`, and `Host.namespace`, given to
+`Runtime.make` as `globals` (plain objects of them nest). Nothing is exposed unless a host provides it.
 
 - [x] Each host function is callable, run with `this` undefined, and constructible only when marked `constructible`.
       Host functions may carry own properties (`properties` on `Host.fn` and `Host.durableFn`, or own enumerable
       properties on plain host functions) so one global or returned handle can be both callable and expose members.
       The program sees the function's own `name` and `length`, or those of `source` when given.
+- [x] `Host.getter(f, options)` attaches a lazy, getter-only property on a host object or `properties` record; `f(call)`
+      runs only when read and may return a plain value, a Promise, or an Effect (blocking the property read until it
+      settles). Results cross through the normal host boundary, and getters on host globals survive suspend/resume.
 - [x] `Host.namespace` is a lazy tree: `keys(path)` answers `Object.keys` and `for...in`, and `resolve(path)` gives
       the function a call reaches or a failure the call throws.
 - [x] A call's `type`: `sync` blocks the program until the function (or the Promise it returns) completes; `async`
@@ -759,7 +762,7 @@ Host functions a host opts in through `Host.fn`, `Host.durableFn`, and `Host.nam
       is queued and kept in the saved call; otherwise a suspend fails while a call is running. `Host.durableFn` keeps
       its work running across a suspend through `start`, `wait`, and `cancel`.
 - [x] `Host.observe(value, { before, after })` (Promise and Effect APIs) hooks a `Host.Fn`, `Host.DurableFn`,
-      `Host.Namespace` or plain JS function: `before` runs before each attempt and its failure stops the call, and
+      `Host.Getter`, `Host.Namespace` or plain JS function: `before` runs before each attempt and its failure stops the call, and
       `after` runs once when the value, Promise, Effect or `HostWork` the function gave has ended (`success`,
       `failure`, `interrupted`), but not while a suspend detaches the call. A durable function's `before` runs once,
       before `start`, and never on a resume; `after` runs when `wait` ends, or when `cancel` ends a real abort that

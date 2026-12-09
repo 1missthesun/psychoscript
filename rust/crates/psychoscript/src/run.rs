@@ -3,6 +3,8 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use rustc_hash::FxHashSet;
+
 use crate::bytecode::{ModuleSource, Program};
 use crate::compiler::{self, CompileError};
 use crate::convert;
@@ -11,10 +13,10 @@ use crate::nesting;
 use crate::object::{Closure, Kind, Obj};
 use crate::program::Running;
 use crate::runtime::{ProgramOptions, Run};
-use crate::strings::{ModuleStrings, Strings};
+use crate::strings::{ModuleStrings, StrTable, Strings};
 use crate::value::Value;
 use crate::vm::Vm;
-use crate::{Data, Diagnostic, DiagnosticKind, HostString, Outcome, Runtime};
+use crate::{Data, Diagnostic, DiagnosticKind, HostString, Limits, Outcome, Runtime};
 
 /// Native stack that parsing and compiling may use per unit of [`nesting::bound`], measured with
 /// `bench/examples/stack_probe.rs`, with headroom. The costliest form per unit is a chain of prefix operators: 819 B a
@@ -45,6 +47,7 @@ struct CompiledProgram {
     code: Arc<str>,
     program: Program,
     atoms: Strings,
+    typescript: bool,
 }
 
 impl Compiled {
@@ -61,6 +64,9 @@ impl Compiled {
     ///
     /// Host-trusted bytes, like [`CompiledModule::to_bytes`]'s: kept by the host, read back by this build.
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
+        if self.0.typescript {
+            return None;
+        }
         compiler::program_bytes::encode_tail(&self.0.code, &self.0.program, &self.0.atoms)
     }
 
@@ -73,7 +79,13 @@ impl Compiled {
             code: Arc::from(code),
             program,
             atoms,
+            typescript: false,
         })))
+    }
+
+    /// Whether the program was compiled in erasable TypeScript mode.
+    pub fn is_typescript(&self) -> bool {
+        self.0.typescript
     }
 }
 
@@ -154,6 +166,11 @@ impl CompiledModule {
         &self.0.source.code
     }
 
+    /// Whether the module was compiled in erasable TypeScript mode.
+    pub fn is_typescript(&self) -> bool {
+        self.0.source.typescript
+    }
+
     pub(crate) fn source_arc(&self) -> Arc<ModuleSource> {
         self.0.source.clone()
     }
@@ -205,9 +222,15 @@ impl std::fmt::Debug for CompiledModule {
     }
 }
 
-/// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything.
-pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, Diagnostic> {
-    compile_program_after_prelude(code, 0, max_source_bytes)
+/// Parses and compiles a program, or the diagnostic a run of it would fail with before running anything, using at most
+/// `stack_budget` bytes of native stack in place.
+pub fn compile_program(
+    code: &str,
+    typescript: bool,
+    max_source_bytes: usize,
+    stack_budget: usize,
+) -> Result<Compiled, Diagnostic> {
+    compile_program_after_prelude(code, typescript, 0, max_source_bytes, stack_budget)
 }
 
 /// [`compile_program`] for a program whose first `prelude_bytes` bytes are the host's own code (a runtime it puts
@@ -217,8 +240,10 @@ pub fn compile_program(code: &str, max_source_bytes: usize) -> Result<Compiled, 
 /// so it is parsed once per process rather than once a program.
 pub fn compile_program_after_prelude(
     code: &str,
+    typescript: bool,
     prelude_bytes: usize,
     max_source_bytes: usize,
+    stack_budget: usize,
 ) -> Result<Compiled, Diagnostic> {
     let own = code.len() - prelude_bytes.min(code.len());
     if prelude_bytes > 0 && own > max_source_bytes {
@@ -233,23 +258,52 @@ pub fn compile_program_after_prelude(
     }
     let cap = max_source_bytes.saturating_add(prelude_bytes.min(code.len()));
     let mut atoms = Strings::fresh();
-    let program = compile(code, &mut atoms, cap).map_err(|e| compile_diagnostic(code, None, e))?;
+    let program = compile_with_budget(code, typescript, &mut atoms, cap, stack_budget, false)
+        .map_err(|e| compile_diagnostic(code, None, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
         code: Arc::from(code),
         program,
         atoms,
+        typescript,
     })))
 }
 
 /// Parses and compiles a synchronous named module once, tagging it with `name` for per-module
 /// `file:line:col` stack traces and `Function.prototype.toString`.
+#[cfg(test)]
 pub fn compile_module(
     code: &str,
     name: &str,
+    typescript: bool,
     max_source_bytes: usize,
 ) -> Result<CompiledModule, Diagnostic> {
-    compile_module_with_budget(code, name, max_source_bytes, RUN_STACK_BUDGET)
+    compile_module_in(code, name, typescript, max_source_bytes, RUN_STACK_BUDGET)
+}
+
+/// [`compile_module`] with the native stack it may use compiling in place before it moves to a helper thread.
+pub(crate) fn compile_module_in(
+    code: &str,
+    name: &str,
+    typescript: bool,
+    max_source_bytes: usize,
+    stack_budget: usize,
+) -> Result<CompiledModule, Diagnostic> {
+    compile_module_with_budget(code, name, typescript, max_source_bytes, stack_budget)
         .map_err(|e| compile_diagnostic(code, Some(name), e))
+}
+
+/// [`compile_module_in`] with a panic in the compiler turned into a diagnostic instead of unwinding into the host.
+pub(crate) fn compile_module_guarded(
+    code: &str,
+    name: &str,
+    typescript: bool,
+    max_source_bytes: usize,
+    stack_budget: usize,
+) -> Result<CompiledModule, Diagnostic> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        compile_module_in(code, name, typescript, max_source_bytes, stack_budget)
+    }))
+    .unwrap_or_else(|_| Err(internal_diagnostic()))
 }
 
 /// Compiles a synchronous named module using `budget` bytes of native stack before moving to a
@@ -257,14 +311,17 @@ pub fn compile_module(
 pub(crate) fn compile_module_with_budget(
     code: &str,
     name: &str,
+    typescript: bool,
     max_source_bytes: usize,
     budget: usize,
 ) -> Result<CompiledModule, CompileError> {
     let mut atoms = Strings::fresh();
-    let program = compile_with_budget(code, &mut atoms, max_source_bytes, budget, true)?;
+    let program =
+        compile_with_budget(code, typescript, &mut atoms, max_source_bytes, budget, true)?;
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
         code: Arc::from(code),
+        typescript,
     });
     let atoms = ModuleStrings::from_strings(&atoms);
     Ok(CompiledModule(Arc::new(CompiledModuleInner {
@@ -276,10 +333,18 @@ pub(crate) fn compile_module_with_budget(
 
 pub(crate) fn compile_module_program(
     code: &str,
+    typescript: bool,
     atoms: &mut Strings,
     max_source_bytes: usize,
 ) -> Result<Program, CompileError> {
-    compile_with_budget(code, atoms, max_source_bytes, RUN_STACK_BUDGET, true)
+    compile_with_budget(
+        code,
+        typescript,
+        atoms,
+        max_source_bytes,
+        RUN_STACK_BUDGET,
+        true,
+    )
 }
 
 fn compile_diagnostic(code: &str, name: Option<&str>, e: CompileError) -> Diagnostic {
@@ -312,14 +377,23 @@ const COMPILE_NESTED_BASE: usize = 64 << 10;
 
 pub fn compile(
     code: &str,
+    typescript: bool,
     atoms: &mut Strings,
     max_source_bytes: usize,
 ) -> Result<Program, CompileError> {
-    compile_with_budget(code, atoms, max_source_bytes, RUN_STACK_BUDGET, false)
+    compile_with_budget(
+        code,
+        typescript,
+        atoms,
+        max_source_bytes,
+        RUN_STACK_BUDGET,
+        false,
+    )
 }
 
 fn compile_with_budget(
     code: &str,
+    typescript: bool,
     atoms: &mut Strings,
     max_source_bytes: usize,
     budget: usize,
@@ -334,9 +408,9 @@ fn compile_with_budget(
     }
     let run_compile = |code: &str, atoms: &mut Strings| {
         if sync_module {
-            compiler::compile_module(code, atoms)
+            compiler::compile_module(code, typescript, atoms)
         } else {
-            compiler::compile(code, atoms)
+            compiler::compile(code, typescript, atoms)
         }
     };
     let headroom = if budget < RUN_STACK_BUDGET {
@@ -351,16 +425,17 @@ fn compile_with_budget(
         true => 0,
         false => {
             let levels = if !sync_module
+                && !typescript
                 && let Some((prefix_len, prefix_levels)) = compiler::cached_prefix_nesting(code)
             {
-                let fast = prefix_levels.saturating_add(nesting::bound(&code[prefix_len..]));
+                let fast = prefix_levels.saturating_add(nesting::bound(&code[prefix_len..], false));
                 if fits(fast) {
                     fast
                 } else {
-                    nesting::bound(code)
+                    nesting::bound(code, false)
                 }
             } else {
-                nesting::bound(code)
+                nesting::bound(code, typescript)
             };
             levels.saturating_mul(COMPILE_STACK_PER_LEVEL)
         }
@@ -411,15 +486,20 @@ fn settled(run: Result<Outcome, crate::Interrupted>) -> Outcome {
 
 /// A defect in the interpreter, reported instead of unwinding into the host.
 fn internal_error() -> Outcome {
-    failed(Diagnostic {
+    failed(internal_diagnostic())
+}
+
+/// The diagnostic a defect in the interpreter reports, instead of unwinding into the host.
+pub(crate) fn internal_diagnostic() -> Diagnostic {
+    Diagnostic {
         kind: DiagnosticKind::ExecutionFailure,
         message: "Internal interpreter error.".into(),
         location: None,
         suggestions: Vec::new(),
-    })
+    }
 }
 
-fn failed(error: Diagnostic) -> Outcome {
+pub(crate) fn failed(error: Diagnostic) -> Outcome {
     Outcome {
         result: Err(error),
         warnings: Vec::new(),
@@ -429,18 +509,62 @@ fn failed(error: Diagnostic) -> Outcome {
     }
 }
 
+/// Builds a run's VM from the runtime's boot image: the state its boot modules left, the program's own tables
+/// appended after them. Returns its entry prototype's index and where its global slots start.
+pub(crate) fn init_boot_vm(
+    host: RunHost,
+    limits: Limits,
+    boot: &Arc<crate::extension::BootImage>,
+    program: &crate::bytecode::Program,
+    program_atoms: &Strings,
+) -> Result<(Vm, usize, usize), &'static str> {
+    let mut vm = Vm::from_boot(host, limits, boot)?;
+    vm.start_cpu_meter();
+    vm.ensure_program_atoms(program, program_atoms);
+    // The boot image's own globals and the program's, each defined once: the boot image's atoms are this VM's.
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    for &a in &boot.global_names {
+        let name = vm.atoms.text(a).to_owned();
+        if seen.insert(name.clone()) {
+            host::define_host_global_by_name(&mut vm, &name);
+        }
+    }
+    for &a in &program.globals {
+        let name = program_atoms.atom_text(a).to_owned();
+        if seen.insert(name.clone()) {
+            host::define_host_global_by_name(&mut vm, &name);
+        }
+    }
+    vm.sync_boot_globals(boot.globals.len());
+    let (entry_proto, global_base) = vm.append_program_after_boot(program, program_atoms)?;
+    Ok((vm, entry_proto, global_base))
+}
+
 /// Compiles a program and sets up its run, or the outcome when it does not compile.
 pub fn start(
     rt: &Runtime,
     code: Code<'_>,
     options: &ProgramOptions,
 ) -> Result<Box<Running>, Box<Outcome>> {
-    let (code, mut program, atoms) = match code {
-        Code::Compiled(c) => (c.0.code.clone(), c.0.program.clone(), c.0.atoms.clone()),
+    let (code, mut program, atoms, typescript) = match code {
+        Code::Compiled(c) => (
+            c.0.code.clone(),
+            c.0.program.clone(),
+            c.0.atoms.clone(),
+            c.0.typescript,
+        ),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
-            match compile(code, &mut atoms, rt.setup().limits.source_limit()) {
-                Ok(p) => (Arc::from(code), p, atoms),
+            let budget = rt.setup().compile_stack_bytes;
+            match compile_with_budget(
+                code,
+                options.typescript,
+                &mut atoms,
+                rt.setup().limits.source_limit(),
+                budget,
+                false,
+            ) {
+                Ok(p) => (Arc::from(code), p, atoms, options.typescript),
                 Err(e) => return Err(Box::new(failed(compile_diagnostic(code, None, e)))),
             }
         }
@@ -448,7 +572,49 @@ pub fn start(
     let setup = rt.setup();
     let run = Run::new(options.run_id.clone(), Data::Null);
     let globals = setup.globals_for(&run);
-    let host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    if let Some(boot) = setup.boot_image() {
+        let boot = match boot {
+            Ok(boot) => boot,
+            Err(d) => return Err(Box::new(failed(d))),
+        };
+        let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+        host.set_providers(setup.clock.clone(), setup.random.clone());
+        host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
+        let (mut vm, entry_proto, global_base) =
+            match init_boot_vm(host, setup.limits, &boot, &program, &atoms) {
+                Ok(made) => made,
+                Err(m) => {
+                    return Err(Box::new(failed(diagnostic(
+                        DiagnosticKind::ExecutionFailure,
+                        m.into(),
+                    ))));
+                }
+            };
+        vm.snapshot_base = crate::snapshot::Base::of(&vm);
+        vm.start_heap_meter(false, setup.measure_heap);
+        for (k, v) in &options.bindings {
+            // Host globals of the same name win, as in the reference.
+            if k.as_str().is_some_and(|k| host::has_host_global(&vm, k)) {
+                continue;
+            }
+            let val = convert::from_data(&mut vm, v);
+            let a = vm.atoms.intern(&k.to_run_text());
+            vm.global_map.insert(a, val);
+        }
+        vm.resolve_global_slots(global_base);
+        vm.code = code.clone();
+        vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+        vm.locale = setup.locale.clone();
+        return Ok(Box::new(Running::new_with_entry(
+            vm,
+            code,
+            entry_proto,
+            typescript,
+        )));
+    }
+    let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    host.set_providers(setup.clock.clone(), setup.random.clone());
+    host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, setup.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
@@ -470,7 +636,7 @@ pub fn start(
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.locale = setup.locale.clone();
     vm.load(program);
-    Ok(Box::new(Running::new(vm, code)))
+    Ok(Box::new(Running::new(vm, code, typescript)))
 }
 
 /// A fresh run for a saved program: compiled and set up with the saved limits and no bindings, ready to be filled in.
@@ -483,25 +649,68 @@ pub fn start_for_resume(
     rt: &Runtime,
     restored: crate::snapshot::Restored,
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
+    let typescript = restored.typescript;
     let code = restored.code;
     let mut atoms = Strings::fresh();
     // The run that saved the state accepted its source: it compiles again whatever its size.
-    let mut program = compile(&code, &mut atoms, code.len()).map_err(|_| {
-        crate::snapshot::SnapshotError::new(
-            "Source main does not compile in this build, so it can't resume.",
-        )
-    })?;
+    let budget = rt.setup().compile_stack_bytes;
+    let mut program = compile_with_budget(&code, typescript, &mut atoms, code.len(), budget, false)
+        .map_err(|_| {
+            crate::snapshot::SnapshotError::new(
+                "Source main does not compile in this build, so it can't resume.",
+            )
+        })?;
     let bytecode = crate::snapshot::bytecode_hash(&program);
     let setup = rt.setup();
+    let boot = match setup.boot_image() {
+        Some(Ok(boot)) => Some(boot),
+        Some(Err(d)) => {
+            return Err(crate::snapshot::SnapshotError::new(format!(
+                "Boot module failed: {}",
+                d.message
+            )));
+        }
+        None => None,
+    };
     let run = Run::new(restored.run_id, restored.metadata);
     let globals = setup.globals_for(&run);
-    if crate::snapshot::hosts_id(&globals) != restored.hosts {
+    if crate::snapshot::hosts_id_with(
+        &globals,
+        &setup.scope_ids,
+        boot.as_deref().map(|boot| boot.digest.as_str()),
+    ) != restored.hosts
+    {
         return Err(crate::snapshot::SnapshotError::new(
             "This state was saved by a runtime with other host globals; resume it with the same ones.",
         ));
     }
-    let host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    if let Some(boot) = boot {
+        let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+        host.set_providers(setup.clock.clone(), setup.random.clone());
+        host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
+        let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
+            .map_err(crate::snapshot::SnapshotError::new)?;
+        // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
+        vm.host.meter.steps = restored.steps;
+        vm.rebudget();
+        vm.snapshot_base = crate::snapshot::Base::of(&vm);
+        vm.start_heap_meter(true, setup.measure_heap);
+        let code: Arc<str> = Arc::from(code);
+        vm.code = code.clone();
+        vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
+        vm.locale = setup.locale.clone();
+        return Ok(Resumed {
+            running: Box::new(Running::new_with_entry(vm, code, entry_proto, typescript)),
+            bytecode,
+        });
+    }
+    let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
+    host.set_providers(setup.clock.clone(), setup.random.clone());
+    host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, restored.limits, atoms);
+    // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
+    vm.host.meter.steps = restored.steps;
+    vm.rebudget();
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
@@ -515,7 +724,7 @@ pub fn start_for_resume(
     vm.locale = setup.locale.clone();
     vm.load(program);
     Ok(Resumed {
-        running: Box::new(Running::new(vm, code)),
+        running: Box::new(Running::new(vm, code, typescript)),
         bytecode,
     })
 }
@@ -537,8 +746,8 @@ pub fn failed_suspended() -> Outcome {
 }
 
 /// Runs the program's body to its first suspension.
-pub fn call_main(vm: &mut Vm) {
-    let proto = vm.protos[0].clone();
+pub fn call_main(vm: &mut Vm, entry: usize) {
+    let proto = vm.protos[entry].clone();
     let fp = vm.realm.function_proto;
     let main = Value::Obj(vm.alloc(Obj::new(
         Some(fp),
@@ -597,7 +806,8 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
     } else {
         Vec::new()
     };
-    let logs = std::mem::take(&mut vm.logs)
+    let (logged, dropped) = vm.take_logs();
+    let logs = logged
         .iter()
         .map(|l| HostString::from_run_text(l))
         .collect();
@@ -611,6 +821,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
             metadata,
         },
         vm.limits.max_output_bytes,
+        dropped,
     )
 }
 
@@ -673,7 +884,7 @@ pub(crate) fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
 }
 
 /// The diagnostic for an uncaught value.
-fn diagnose(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
+pub(crate) fn diagnose(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
     diagnose_with(vm, e, code, "")
 }
 
@@ -864,8 +1075,9 @@ pub(crate) fn line_col(code: &str, offset: u32) -> (u32, u32) {
     (line, col)
 }
 
-/// Keeps the result and logs within `max_output_bytes`, the way the reference does.
-fn bound_output(mut outcome: Outcome, max: Option<usize>) -> Outcome {
+/// Keeps the result and logs within `max_output_bytes`, the way the reference does. `dropped` counts the log
+/// lines the VM no longer kept once they passed the limit, so the report still names how many there were.
+fn bound_output(mut outcome: Outcome, max: Option<usize>, dropped: usize) -> Outcome {
     let Some(max) = max else { return outcome };
     let mut value_bytes = 0;
     if let Ok(v) = &outcome.result {
@@ -913,8 +1125,8 @@ fn bound_output(mut outcome: Outcome, max: Option<usize>) -> Outcome {
         }
         kept += 1;
     }
-    if kept < outcome.logs.len() {
-        let total = outcome.logs.len();
+    let total = outcome.logs.len() + dropped;
+    if kept < total {
         outcome.logs.truncate(kept);
         outcome
             .logs

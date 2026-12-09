@@ -15,12 +15,18 @@ type Saved = { readonly t?: string; readonly f?: ReadonlyArray<unknown>; readonl
 
 const frames = (snapshot: Snapshot): Array<string> => {
   const records = snapshot.records as ReadonlyArray<Saved | undefined>
+  const strings = snapshot.strings
+  const resolveStr = (v: unknown): unknown =>
+    typeof v === "number" ? strings?.[v] : Array.isArray(v) && v[0] === "$" ? strings?.[v[1] as number] : v
   return records.flatMap((record) => {
     if (record?.t !== "Frame") return []
     const [fn, code] = record.f as [unknown, [string, [string, string, number]], ...Array<unknown>]
     if (Array.isArray(fn) && fn[0] === "r") {
       const props = records[fn[1] as number]!.o!
-      return [String(props[props.indexOf("name") + 1])]
+      for (let i = 0; i < props.length; i += 3) {
+        if (resolveStr(props[i]) === "name") return [String(resolveStr(props[i + 1]))]
+      }
+      return ["undefined"]
     }
     const [, source, index] = code[1]
     const codes = source === "@vm-internal" ? getInternalPrelude().codes : compiledPrelude().codes

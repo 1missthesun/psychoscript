@@ -329,8 +329,14 @@ fn hex(h: u64) -> String {
 }
 
 /// The shape of a run's host globals: their names, the functions among them by label (with whether they have
-/// `snapshot` hooks or are durable), and their namespaces, the reference's `hosts` shape.
-pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
+/// `snapshot` hooks or are durable), and their namespaces, the reference's `hosts` shape, optionally folding in
+/// capability scope digests and a boot-modules digest. When `scopes` is empty and `boot_digest` is `None`, the
+/// hashed string and digest are identical to the plain globals shape.
+pub(crate) fn hosts_id_with(
+    globals: &[(String, HostValue)],
+    scopes: &[String],
+    boot_digest: Option<&str>,
+) -> String {
     fn shape(v: &HostValue, label: &str, text: &mut String) {
         match v {
             HostValue::Function(f) => {
@@ -365,6 +371,16 @@ pub(crate) fn hosts_id(globals: &[(String, HostValue)]) -> String {
         text.push(',');
         shape(value, name, &mut text);
         text.push('\n');
+    }
+    if !scopes.is_empty() {
+        text.push_str("\0scope:");
+        for scope in scopes {
+            text.push_str(&format!("{}:{scope};", scope.len()));
+        }
+    }
+    if let Some(boot) = boot_digest {
+        text.push_str("\0boot:");
+        text.push_str(boot);
     }
     hex(hash(text.as_bytes()))
 }
@@ -529,6 +545,8 @@ fn cross(c: &crate::cross::Cross) -> J {
 /// What a capture needs to know beyond the VM.
 pub struct Capture<'c> {
     pub code: &'c str,
+    /// Whether the program was compiled in erasable TypeScript mode.
+    pub typescript: bool,
     pub active: std::time::Duration,
     pub carried: crate::cpu::Carried,
 }
@@ -580,8 +598,8 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     let base = vm.snapshot_base;
     // The run accepted its source when it started: it compiles again whatever its size.
     let fresh = &mut crate::strings::Strings::fresh();
-    let program =
-        crate::run::compile(c.code, fresh, c.code.len()).map_err(|e| Refusal::Other(e.message))?;
+    let program = crate::run::compile(c.code, c.typescript, fresh, c.code.len())
+        .map_err(|e| Refusal::Other(e.message))?;
     let limits = *vm.limits;
     // Deep metadata is saved flat: as plain JSON, it would pass the nesting limit of the JSON reader in `from_bytes`.
     let (metadata, metadata_data) = vm.host.run.update_metadata(|m| {
@@ -591,7 +609,11 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     });
     let mut header = json!({
         "build": build_id(),
-        "hosts": hosts_id(&vm.host.globals),
+        "hosts": hosts_id_with(
+            &vm.host.globals,
+            vm.host.scope_ids(),
+            vm.host.boot_digest(),
+        ),
         "runId": vm.host.run.id.get().cloned(),
         "metadata": metadata,
         "metadataData": metadata_data,
@@ -611,6 +633,10 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
         "base": base.json(),
         "state": state_hash(&state),
     });
+    // Omitted in plain JavaScript mode, so JavaScript snapshots stay byte-for-byte as they were.
+    if c.typescript {
+        header["source"]["typescript"] = json!(true);
+    }
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
@@ -633,6 +659,12 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     if let Some(n) = limits.max_value_depth {
         header["limits"]["maxValueDepth"] = json!(n);
     }
+    // A run with a step budget goes on from the steps it took: saved with it, so a resume doesn't hand it a fresh one.
+    // Without the limit nothing is written, so an ordinary state is byte for byte what it always was.
+    if let Some(n) = limits.max_steps {
+        header["limits"]["maxSteps"] = json!(n);
+        header["budget"]["stepsUsed"] = json!(vm.steps_used());
+    }
     Ok(Snapshot(
         json!({ "format": FORMAT, "header": header, "state": state }),
     ))
@@ -643,7 +675,7 @@ impl Enc<'_> {
         let vm = self.vm;
         let base = vm.snapshot_base;
         let (texts, atoms) = vm.atoms.save_from(base.bufs, base.atoms);
-        let baseline = baseline(vm, c.code)?;
+        let baseline = baseline(vm, c.code, c.typescript)?;
         let mut changed = Vec::new();
         for (id, o) in vm.heap.iter().enumerate().take(base.heap) {
             let now = self.obj(o)?;
@@ -703,15 +735,32 @@ impl Enc<'_> {
         if let Some(s) = &vm.session {
             state["session"] = json!({ "exports": s.exports.as_ref().map(val) });
         }
-        // Only runs that loaded named modules emit `modules`, keeping single-file snapshots unchanged.
+        // The boot image's own cells, which a boot run's base covers and a resumed run rebuilds from the image.
+        if base.cells > 0 {
+            state["bootCells"] = json!(
+                vm.cells[..base.cells.min(vm.cells.len())]
+                    .iter()
+                    .map(slot)
+                    .collect::<Vec<_>>()
+            );
+        }
+        // Only runs that loaded named modules emit `modules`, keeping single-file snapshots unchanged. A boot run's
+        // loaded sources start with the boot image's, which a resumed run rebuilds rather than saves.
+        let boot_sources = vm.host.boot().map_or(0, |boot| boot.loaded_sources.len());
         if let Some(loaded) = vm.loaded_code.as_deref()
-            && !loaded.sources.is_empty()
+            && (loaded.sources.len() > boot_sources
+                || (boot_sources > 0 && !loaded.loads.is_empty()))
         {
             state["modules"] = json!({
-                "sources": loaded
-                    .sources
+                "sources": loaded.sources[boot_sources..]
                     .iter()
-                    .map(|s| json!([&*s.name, &*s.code]))
+                    .map(|s| {
+                        if s.typescript {
+                            json!([&*s.name, &*s.code, true])
+                        } else {
+                            json!([&*s.name, &*s.code])
+                        }
+                    })
                     .collect::<Vec<_>>(),
                 "loads": loaded.loads,
             });
@@ -1208,17 +1257,34 @@ fn hex_bytes(s: &str) -> R<Vec<u8>> {
 }
 
 /// Each object of a fresh run's base, encoded, to see which ones the run changed.
-fn baseline(vm: &Vm, code: &str) -> R<Vec<J>> {
+fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
     let mut atoms = crate::strings::Strings::fresh();
-    let program = crate::run::compile(code, &mut atoms, code.len())
+    let program = crate::run::compile(code, typescript, &mut atoms, code.len())
         .map_err(|e| SnapshotError::new(e.message))?;
     let h = &vm.host;
-    let host = host::RunHost::new(
+    let mut host = host::RunHost::new(
         h.globals.clone(),
         h.modules.clone(),
         h.translate,
         h.run.clone(),
     );
+    host.extra = h.extra.clone();
+    // A boot run's base starts from the boot image, as the run did.
+    if let Some(boot) = vm.host.boot() {
+        let (fresh, _, _) = crate::run::init_boot_vm(host, *vm.limits, boot, &program, &atoms)
+            .map_err(SnapshotError::new)?;
+        let mut enc = Enc {
+            protos: fresh
+                .protos
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (Arc::as_ptr(p) as usize, i))
+                .collect(),
+            vm: &fresh,
+            natives: natives(),
+        };
+        return fresh.heap.iter().map(|o| enc.obj(o)).collect::<R<Vec<_>>>();
+    }
     let mut fresh = Vm::new(host, *vm.limits, atoms);
     fresh.setup();
     crate::builtins::ensure_program(&mut fresh, &program);
@@ -2619,11 +2685,14 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
 /// A saved state, checked against this runtime and ready to resume.
 pub struct Restored {
     pub code: String,
+    pub typescript: bool,
     pub run_id: Option<String>,
     pub metadata: crate::Data,
     /// The shape of the host globals it was saved with (`hosts_id`).
     pub hosts: String,
     pub limits: Limits,
+    /// Steps the run had spent against `Limits::max_steps`, 0 when it has none.
+    pub steps: u64,
     pub active: std::time::Duration,
     pub carried: crate::cpu::Carried,
 }
@@ -2648,6 +2717,12 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     if field(source, "hash")?.as_str() != Some(hex(hash(code.as_bytes())).as_str()) {
         return Err(SnapshotError::new("Source main does not match its hash."));
     }
+    let typescript = match source.get("typescript") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("the source's typescript flag is invalid."))?,
+    };
     if field(header, "state")?.as_str() != Some(state_hash(field(s, "state")?).as_str()) {
         return Err(invalid("its state does not match its hash."));
     }
@@ -2660,6 +2735,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     };
     Ok(Restored {
         code,
+        typescript,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
             Some(saved) if !saved.is_null() => data_from(saved)?,
@@ -2687,7 +2763,9 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             },
             // Not saved: it bounds the source a run starts from, and a state brings its own.
             max_source_bytes: None,
+            max_steps: limits.get("maxSteps").and_then(J::as_u64),
         },
+        steps: budget.get("stepsUsed").and_then(J::as_u64).unwrap_or(0),
         active: {
             let active_ms = field(budget, "activeMs")?.as_u64().unwrap_or(0);
             match budget.get("activeUs").and_then(J::as_u64) {
@@ -2761,13 +2839,30 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .map(usize_)
         .transpose()?
         .unwrap_or(vm.protos.len());
-    let mut restored_sources: Vec<Arc<crate::bytecode::ModuleSource>> = Vec::new();
+    // A boot run's VM starts with the boot image's own sources, which the saved sources follow.
+    let mut restored_sources: Vec<Arc<crate::bytecode::ModuleSource>> =
+        vm.module_sources().to_vec();
     let mut pending_bigints: Vec<(usize, num_bigint::BigInt)> = Vec::new();
     if let Some(mods) = st.get("modules") {
         for pair in field_list(mods, "sources")? {
+            let arr = pair
+                .as_array()
+                .ok_or_else(|| invalid("a module source is not a list."))?;
+            let typescript = match arr.len() {
+                2 => false,
+                3 => arr[2]
+                    .as_bool()
+                    .ok_or_else(|| invalid("a module source's typescript flag is invalid."))?,
+                _ => {
+                    return Err(invalid(
+                        "a module source is not a list of two or three items.",
+                    ));
+                }
+            };
             restored_sources.push(Arc::new(crate::bytecode::ModuleSource {
                 name: Arc::from(string(at(pair, 0)?)?),
                 code: Arc::from(string(at(pair, 1)?)?),
+                typescript,
             }));
         }
         let loads: Vec<Option<u32>> = field_list(mods, "loads")?
@@ -2800,6 +2895,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                     let mut mod_atoms = crate::strings::Strings::fresh();
                     let program = crate::run::compile_module_program(
                         &src.code,
+                        src.typescript,
                         &mut mod_atoms,
                         src.code.len(),
                     )
@@ -2865,6 +2961,16 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     // The restored state may hold what this runtime made anew for the run, a host global's value.
     vm.heap.mark_all_contained();
 
+    // A boot run's cells start from the boot image's, saved as they are now rather than rebuilt from the image.
+    if base.cells > 0 {
+        let boot_cells = field_list(st, "bootCells")?;
+        if boot_cells.len() != base.cells || vm.cells.len() < base.cells {
+            return Err(invalid("boot cells do not match."));
+        }
+        for (i, c) in boot_cells.iter().enumerate() {
+            vm.cells[i] = dec.slot(c)?;
+        }
+    }
     let cells = field_list(st, "cells")?;
     vm.cells.truncate(base.cells);
     for c in cells {
@@ -2913,6 +3019,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .iter()
         .map(string)
         .collect::<R<_>>()?;
+    vm.recount_logs();
     vm.console = match st.get("console") {
         None | Some(J::Null) => None,
         Some(c) => {
@@ -3174,6 +3281,7 @@ fn restore_host(vm: &mut Vm, dec: &Dec, j: &J, base: Base) -> R<()> {
         };
         vm.host.restarts.push(restart);
     }
+    vm.rebudget();
     Ok(())
 }
 

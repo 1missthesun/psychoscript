@@ -123,9 +123,9 @@ console.log(JSON.stringify(result))
 
 The aborted call to `fetchNumber(2)` runs again on resume with the same `call.key`, which is why it is marked
 `idempotent` (a predicate could decide that from the arguments, per call). Without that, `suspend()` rejects with a
-`SuspendError` while the call is in progress, and the run goes on. A snapshot records the build that wrote it (package
-version plus a hash of the opcodes, prelude, codecs and built-ins); resuming it in another build, or from malformed
-bytes, rejects with a `SnapshotError`.
+`SuspendError` while the call is in progress, and the run goes on. A snapshot records the build that wrote it (a hash of
+the format, opcodes, prelude, codecs and built-ins, not the package version); resuming it in another build, or from
+malformed bytes, rejects with a `SnapshotError`.
 `suspend({ maxBytes })` caps the snapshot size.
 
 ### Experimental: persistent sessions
@@ -140,9 +140,16 @@ added or unused ones removed while still rejecting missing referenced/mutated ho
 (or `program.suspend(options?)`) snapshots all active cells together into one snapshot; `runtime.experimental.resume(state, options?)`
 returns `{ session, program, programs }` and still requires identical host globals. Passing a pluggable `store: { put, get }` (sync or
 async) enables `session.unload(names?)` to move cold top-level bindings (grouping shared objects into islands) out of
-memory and fault them back in lazily on access. `session.bindings()` returns a shallow summary (`lastCell`, `loaded`,
-`storeKey`) without running getters or reading `store`. Available on both `psychoscript`
-and `psychoscript/effect`; may change without compatibility guarantees.
+memory and fault them back in lazily on access. `session.trim({ idleCells?, minBytes?, all? })` picks them itself: every
+group no cell used in the latest `idleCells` cells (default 1) and estimated at `minBytes` encoded bytes or more
+(default 16 KiB), or every group with `all: true`. It returns the groups it unloaded with their bytes, the idle groups
+it kept because a binding in use shares them, and how many groups were loaded back since the last `trim()`. A call
+with nothing newly idle costs about as much as listing the binding names. `session.bindings()` returns a summary (`lastCell`, `lastUsedCell`,
+`loaded`, `storeKey`, and a `sizeHint` counted a bounded way into nested values) without running getters or reading
+`store`; `lastUsedCell` is the latest cell that read or wrote a binding as it ran, through earlier cells' closures too.
+A session snapshot's `header.session.storeKeys` lists every store key it references, and a suspended one's
+`header.session.runIds` the run ids of its cells.
+Available on both `psychoscript` and `psychoscript/effect`; may change without compatibility guarantees.
 
 ## Host functions
 
@@ -165,8 +172,12 @@ template's host tag receives both the cooked strings and their original `raw` st
   functions inside its results across a resume; `properties` attaches own members
   (methods, nested objects, constants) so one global or returned function can be both callable and have properties
   (plain functions' own enumerable properties cross the same way).
+- **`Host.getter(f, options)`**: a lazy, getter-only property on a host object (or `properties`). `f(call)` runs only
+  when the program reads the property, and may return a plain value, a Promise, or (in the Effect API) an Effect —
+  suspending the read until it settles and converting the result through the host boundary. `options.enumerable`
+  defaults to `true`; `options.snapshot` keeps functions inside its results across a resume.
 - **`Host.observe(value, { before, after })`** (Promise and Effect APIs): wraps a `Host.fn`, a
-  `Host.durableFn`, a `Host.namespace` or a plain JS function with hooks around every call: `before` runs before the
+  `Host.durableFn`, a `Host.getter`, a `Host.namespace` or a plain JS function with hooks around every call: `before` runs before the
   work (returning a Promise or Effect in the respective API), and `after` runs once when the call really ends, with
   `success`, `failure` or `interrupted` (a suspend fires it not at all). For a durable function `before` runs once,
   before `start` and never on a resume, and `after` runs when `wait` ends, or when `cancel` ends a real abort that
@@ -187,7 +198,10 @@ template's host tag receives both the cooked strings and their original `raw` st
   `ns.a.b(...)`, or `Host.missing(message, suggestions)`.
 - **`Host.fail(kind, message, suggestions)`**: throw it to give the program an error with your own `kind`.
 - **`StreamingResponse`**: return `new StreamingResponse(response)` to give the program a `Response`-like object whose
-  body streams (`text()`, `json()`, `bytes()`, `clone()`, `body` readers, `for await`).
+  body streams (`text()`, `json()`, `bytes()`, `clone()`, `body` readers, `for await`). A suspend fails with a
+  `SuspendError`, leaving the run running, while the state it would save still reaches the response, its body, or a
+  reader or iterator taken from it, and the body can still deliver data. A response the program dropped, or whose
+  body it read to the end or cancelled, never blocks. An idle `session.save()` still saves a held response as lost: using it after a restore throws.
 - **`translate`** (runtime option): what happens to a program function or promise inside an argument. By default both
   fail the call; `{ functions: "drop", promises: "await" }` drops functions (as `JSON.stringify` does) and awaits
   promises. `functions: "mark"` puts `Host.functionMarker` where each function was, in arguments and in the run's
