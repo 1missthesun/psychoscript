@@ -9,7 +9,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use psychoscript::{CompileOptions, CompiledModule, HostValue, Runtime};
+use psychoscript::{
+    CompileOptions, CompiledModule, DEFAULT_MAX_SOURCE_BYTES, Diagnostic, DiagnosticKind,
+    HostValue, Limits, Runtime,
+};
 
 use super::lower::{self, LowerKind, LoweredCode};
 use super::{LoadedModule, ModuleError, ModuleLoader};
@@ -18,6 +21,111 @@ use super::{LoadedModule, ModuleError, ModuleLoader};
 const AUTO_PARALLEL_MODULES: usize = 4;
 /// How many bytes of source need lowering and compiling before threads pay for the threads.
 const AUTO_PARALLEL_BYTES: usize = 16 * 1024;
+
+/// How a graph's modules are compiled: the runtime that carries the compile stack budget and limits, and what is
+/// known about the raw source limit to enforce before parsing.
+///
+/// Cloning is cheap and shares nothing mutable, so a wave can hand one to each of its threads.
+#[derive(Clone)]
+pub(crate) struct CompileConfig {
+    /// Base runtime used for `compile_module_with`; it carries `compile_stack_bytes` and `limits`.
+    base: Runtime,
+    /// Known raw-source byte limit enforced before parsing.
+    ///
+    /// `Some(limit)` when limits were configured on the module system, or when there is no caller-supplied
+    /// runtime whose own limit is the authority. `None` for a caller-supplied runtime without configured limits:
+    /// it may have a raised or lowered `max_source_bytes`, which `base.compile_module_with` enforces directly,
+    /// so no source is refused before parsing on a guess.
+    pre_oxc_source_limit: Option<usize>,
+    /// The limits to compile under, when they are known: adding the lowering overhead to them keeps a module right
+    /// at the limit accepted. `None` alongside `pre_oxc_source_limit` being `None`, for the reason above.
+    known_limits: Option<Limits>,
+}
+
+impl CompileConfig {
+    /// The config for a graph compiled on behalf of a module system, optionally configured, and optionally with the
+    /// embedder's runtime whose limits and stack budget then apply.
+    pub(crate) fn for_modules(
+        limits: Option<Limits>,
+        compile_stack_bytes: Option<usize>,
+        runtime: Option<&Runtime>,
+    ) -> Self {
+        let mut base = runtime.cloned().unwrap_or_else(Runtime::make);
+        if let Some(bytes) = compile_stack_bytes {
+            base = base.compile_stack_bytes(bytes);
+        }
+        match limits {
+            Some(limits) => {
+                let source_limit = limits.max_source_bytes.unwrap_or(DEFAULT_MAX_SOURCE_BYTES);
+                Self {
+                    base: base.limits(limits),
+                    pre_oxc_source_limit: Some(source_limit),
+                    known_limits: Some(limits),
+                }
+            }
+            // The default runtime's own limit is what `compile_module_with` would enforce anyway, so it is known
+            // here and can refuse a huge source before parsing it.
+            None if runtime.is_none() => Self {
+                base,
+                pre_oxc_source_limit: Some(DEFAULT_MAX_SOURCE_BYTES),
+                known_limits: Some(Limits::default()),
+            },
+            None => Self {
+                base,
+                pre_oxc_source_limit: None,
+                known_limits: None,
+            },
+        }
+    }
+
+    /// Refuses a source over the known raw-source limit before it is parsed, as `Runtime::compile` would after:
+    /// parsing costs memory and time by a source's size, so an oversized one should not reach the parser at all.
+    fn check_source_limit(&self, code: &str, name: &str) -> Result<(), ModuleError> {
+        let Some(limit) = self.pre_oxc_source_limit else {
+            return Ok(());
+        };
+        if code.len() <= limit {
+            return Ok(());
+        }
+        Err(ModuleError::Parse {
+            name: name.to_owned(),
+            diagnostic: Diagnostic {
+                kind: DiagnosticKind::ParseError,
+                message: format!("Program is larger than {limit} bytes.").into(),
+                location: None,
+                suggestions: Vec::new(),
+            },
+        })
+    }
+
+    /// Compiles lowered code whose raw source already passed `check_source_limit`.
+    ///
+    /// Lowering wraps a module in a factory, so its output is larger than its source: a module right at the limit
+    /// would then be refused for bytes lowering added, not for its own size. The limit handed to the compiler
+    /// carries exactly that overhead, so the boundary stays where the raw source put it.
+    pub(crate) fn compile_lowered(
+        &self,
+        lowered: &str,
+        raw_len: usize,
+        name: &str,
+        typescript: bool,
+    ) -> Result<CompiledModule, ModuleError> {
+        let compiler = match (self.pre_oxc_source_limit, self.known_limits) {
+            (Some(limit), Some(mut limits)) => {
+                let overhead = lowered.len().saturating_sub(raw_len);
+                limits.max_source_bytes = Some(limit.saturating_add(overhead));
+                self.base.clone().limits(limits)
+            }
+            _ => self.base.clone(),
+        };
+        compiler
+            .compile_module_with(lowered, name, &CompileOptions::new().typescript(typescript))
+            .map_err(|diagnostic| ModuleError::Compile {
+                name: name.to_owned(),
+                diagnostic,
+            })
+    }
+}
 
 /// A compiled module of the graph, with its effective top-level await.
 #[derive(Clone)]
@@ -93,30 +201,41 @@ struct Discovery {
 /// Discovers, propagates top-level await through, and compiles the graph of an entry program.
 pub(crate) fn prepare_entry_graph(
     loader: &dyn ModuleLoader,
+    config: &CompileConfig,
     entry_code: &str,
     entry_name: &str,
     entry_typescript: bool,
 ) -> Result<ResolvedGraph, ModuleError> {
-    build(loader, entry_name, entry_code, entry_typescript, false)
+    build(
+        loader,
+        config,
+        entry_name,
+        entry_code,
+        entry_typescript,
+        false,
+    )
 }
 
 /// Discovers, propagates top-level await through, and compiles the graph of a module loaded at run time.
 pub(crate) fn prepare_dynamic_root(
     loader: &dyn ModuleLoader,
+    config: &CompileConfig,
     id: String,
     code: String,
     typescript: bool,
 ) -> Result<ResolvedGraph, ModuleError> {
-    build(loader, &id, &code, typescript, true)
+    build(loader, config, &id, &code, typescript, true)
 }
 
 fn build(
     loader: &dyn ModuleLoader,
+    config: &CompileConfig,
     root_name: &str,
     root_code: &str,
     root_typescript: bool,
     root_compiled: bool,
 ) -> Result<ResolvedGraph, ModuleError> {
+    config.check_source_limit(root_code, root_name)?;
     let analysis = lower::analyze_module(root_code, root_name, root_typescript)?;
     let root_local_tla = analysis.local_has_tla;
 
@@ -156,7 +275,7 @@ fn build(
             continue;
         }
 
-        let loaded = load_wave(loader, &pairs)?;
+        let loaded = load_wave(loader, config, &pairs)?;
         let mut next: Vec<(String, String)> = Vec::new();
         for ((referrer, specifier), loaded) in pairs.into_iter().zip(loaded) {
             let LoadedEdge {
@@ -233,7 +352,7 @@ fn build(
         .collect();
     work.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let compiled = lower_and_compile(loader, &state.edges, &work)?;
+    let compiled = lower_and_compile(loader, config, &state.edges, &work)?;
     for (id, module) in compiled {
         let has_tla = effective.get(&id).copied().unwrap_or(false);
         state
@@ -329,6 +448,7 @@ fn dep_tla(
 /// Returns one `(id, module)` per work item, in order.
 fn lower_and_compile(
     loader: &dyn ModuleLoader,
+    config: &CompileConfig,
     edges: &HashMap<(String, String), ResolvedEdge>,
     work: &[(String, SourceSpec, bool)],
 ) -> Result<Vec<(String, CompiledModule)>, ModuleError> {
@@ -342,7 +462,7 @@ fn lower_and_compile(
     if !parallel || parallelism <= 1 {
         let mut compiled = Vec::with_capacity(work.len());
         for (id, source, has_tla) in work {
-            let module = compile_source(id, source, *has_tla, edges)?;
+            let module = compile_source(config, id, source, *has_tla, edges)?;
             loader.on_compiled(id, &module, *has_tla);
             compiled.push((id.clone(), module));
         }
@@ -364,7 +484,7 @@ fn lower_and_compile(
                     let Some((id, source, has_tla)) = work.get(index) else {
                         break;
                     };
-                    let result = compile_source(id, source, *has_tla, edges);
+                    let result = compile_source(config, id, source, *has_tla, edges);
                     if let Ok(module) = &result {
                         loader.on_compiled(id, module, *has_tla);
                     }
@@ -404,6 +524,7 @@ fn lower_and_compile(
 }
 
 fn compile_source(
+    config: &CompileConfig,
     id: &str,
     source: &SourceSpec,
     has_tla: bool,
@@ -417,21 +538,13 @@ fn compile_source(
         LowerKind::Module { has_tla },
         is_tla,
     )?;
-    Runtime::make()
-        .compile_module_with(
-            &lowered.code,
-            id,
-            &CompileOptions::new().typescript(source.typescript),
-        )
-        .map_err(|diagnostic| ModuleError::Compile {
-            name: id.to_owned(),
-            diagnostic,
-        })
+    config.compile_lowered(&lowered.code, source.code.len(), id, source.typescript)
 }
 
 /// Loads one edge: the loader's answer, and for source, its static imports and local top-level await.
 fn load_edge(
     loader: &dyn ModuleLoader,
+    config: &CompileConfig,
     referrer: &str,
     specifier: &str,
 ) -> Result<LoadedEdge, ModuleError> {
@@ -468,6 +581,7 @@ fn load_edge(
             code,
             typescript,
         })) => {
+            config.check_source_limit(&code, &id)?;
             let analysis = lower::analyze_module(&code, &id, typescript)?;
             Ok(LoadedEdge {
                 id: Some(id),
@@ -487,13 +601,14 @@ fn load_edge(
 /// Loads and analyzes a wave of edges, on threads when the wave is big enough to pay for them.
 fn load_wave(
     loader: &dyn ModuleLoader,
+    config: &CompileConfig,
     pairs: &[(String, String)],
 ) -> Result<Vec<LoadedEdge>, ModuleError> {
     let parallelism = available_parallelism();
     if pairs.len() < AUTO_PARALLEL_MODULES || cfg!(target_arch = "wasm32") || parallelism <= 1 {
         return pairs
             .iter()
-            .map(|(referrer, specifier)| load_edge(loader, referrer, specifier))
+            .map(|(referrer, specifier)| load_edge(loader, config, referrer, specifier))
             .collect();
     }
 
@@ -511,7 +626,7 @@ fn load_wave(
                     let Some((referrer, specifier)) = pairs.get(index) else {
                         break;
                     };
-                    loaded.push((index, load_edge(loader, referrer, specifier)));
+                    loaded.push((index, load_edge(loader, config, referrer, specifier)));
                 }
                 loaded
             }));

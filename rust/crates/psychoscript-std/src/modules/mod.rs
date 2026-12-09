@@ -19,12 +19,12 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use psychoscript::{
     CompileOptions, Compiled, CompiledModule, Data, Diagnostic, DiagnosticKind, HostError,
-    HostFunction, HostValue, Outcome, ProgramOptions, Run, Runtime, Val,
+    HostFunction, HostValue, Limits, Outcome, ProgramOptions, Run, Runtime, Val,
 };
 
 pub use loaders::{FsLoader, MemoryLoader};
 
-use graph::{CachedCompiled, ResolvedEdge, ResolvedGraph};
+use graph::{CachedCompiled, CompileConfig, ResolvedEdge, ResolvedGraph};
 
 /// What a [`ModuleLoader`] found for one import specifier.
 #[derive(Debug, Clone)]
@@ -220,6 +220,11 @@ pub struct Modules {
 struct ModulesInner {
     loader: Arc<dyn ModuleLoader>,
     cache: RwLock<Cache>,
+    /// Limits this module system's graphs compile under, when it was given its own; `None` takes them from the
+    /// runtime an entry is prepared with, or from a default runtime.
+    limits: Option<Limits>,
+    /// The compile stack budget this module system's graphs compile under, when it was given its own.
+    compile_stack_bytes: Option<usize>,
 }
 
 #[derive(Default)]
@@ -266,11 +271,69 @@ impl Modules {
 
     /// A module system over a loader the embedder already shares.
     pub fn from_arc(loader: Arc<dyn ModuleLoader>) -> Self {
+        Self::with_inner(loader, None, None)
+    }
+
+    fn with_inner(
+        loader: Arc<dyn ModuleLoader>,
+        limits: Option<Limits>,
+        compile_stack_bytes: Option<usize>,
+    ) -> Self {
         Self {
             inner: Arc::new(ModulesInner {
                 loader,
                 cache: RwLock::new(Cache::default()),
+                limits,
+                compile_stack_bytes,
             }),
+        }
+    }
+
+    /// Sets the limits this module system's modules are compiled under, including
+    /// [`Limits::max_source_bytes`](psychoscript::Limits::max_source_bytes), which then bounds each module's raw
+    /// source before it is parsed, as it bounds an entry.
+    ///
+    /// # Panics
+    ///
+    /// Under the same conditions as [`Runtime::limits`](psychoscript::Runtime::limits), which it validates
+    /// against.
+    pub fn with_limits(self, limits: Limits) -> Self {
+        let _ = Runtime::make().limits(limits);
+        self.configure(|inner| inner.limits = Some(limits))
+    }
+
+    /// Sets the native stack this module system's modules are compiled with, in bytes; see
+    /// [`Runtime::compile_stack_bytes`](psychoscript::Runtime::compile_stack_bytes). A module nested deeper than
+    /// it compiles on a helper thread with the stack it needs, rather than on the thread the host drives.
+    pub fn with_compile_stack_bytes(self, bytes: usize) -> Self {
+        self.configure(|inner| inner.compile_stack_bytes = Some(bytes))
+    }
+
+    /// Returns the module system with `change` applied to its configuration, reusing its allocation when it is
+    /// the only owner.
+    ///
+    /// A clone keeps compiling its graphs the way it did: only this value's configuration changes, and it starts
+    /// with an empty cache rather than sharing compiled modules made under another configuration.
+    fn configure(self, change: impl FnOnce(&mut ModulesInner)) -> Self {
+        match Arc::try_unwrap(self.inner) {
+            Ok(mut inner) => {
+                change(&mut inner);
+                Self {
+                    inner: Arc::new(inner),
+                }
+            }
+            Err(shared) => {
+                let mut inner = ModulesInner {
+                    loader: shared.loader.clone(),
+                    cache: RwLock::new(Cache::default()),
+                    limits: shared.limits,
+                    compile_stack_bytes: shared.compile_stack_bytes,
+                };
+                change(&mut inner);
+                Self {
+                    inner: Arc::new(inner),
+                }
+            }
         }
     }
 
@@ -321,15 +384,52 @@ impl Modules {
         })
     }
 
-    /// Discovers, compiles and caches everything an entry imports, and lowers the entry itself.
+    /// Discovers, compiles and caches everything an entry imports, and lowers the entry itself, under this module
+    /// system's own limits and compile stack budget; see [`Modules::prepare_entry_with`] to take them from a
+    /// runtime.
     pub fn prepare_entry(
         &self,
         code: &str,
         name: &str,
         typescript: bool,
     ) -> Result<PreparedEntry, ModuleError> {
-        let mut resolved =
-            graph::prepare_entry_graph(self.inner.loader.as_ref(), code, name, typescript)?;
+        self.prepare_entry_inner(None, code, name, typescript)
+    }
+
+    /// As [`Modules::prepare_entry`], compiling every module with `runtime`, so its
+    /// [`Limits::max_source_bytes`](psychoscript::Limits::max_source_bytes) and
+    /// [`Runtime::compile_stack_bytes`](psychoscript::Runtime::compile_stack_bytes) bound each module's
+    /// source and compile stack as they bound the entry's.
+    ///
+    /// A limit or compile stack budget set on this module system
+    /// ([`Modules::with_limits`], [`Modules::with_compile_stack_bytes`]) takes precedence over
+    /// `runtime`'s: it is the module system's own configuration.
+    pub fn prepare_entry_with(
+        &self,
+        runtime: &Runtime,
+        code: &str,
+        name: &str,
+        typescript: bool,
+    ) -> Result<PreparedEntry, ModuleError> {
+        self.prepare_entry_inner(Some(runtime), code, name, typescript)
+    }
+
+    fn prepare_entry_inner(
+        &self,
+        runtime: Option<&Runtime>,
+        code: &str,
+        name: &str,
+        typescript: bool,
+    ) -> Result<PreparedEntry, ModuleError> {
+        let config =
+            CompileConfig::for_modules(self.inner.limits, self.inner.compile_stack_bytes, runtime);
+        let mut resolved = graph::prepare_entry_graph(
+            self.inner.loader.as_ref(),
+            &config,
+            code,
+            name,
+            typescript,
+        )?;
         let entry = resolved.entry_lowered.take().ok_or_else(|| {
             ModuleError::Internal(format!(
                 "the module graph of \"{name}\" has no lowered entry"
@@ -364,16 +464,9 @@ impl Modules {
                 "module \"{name}\" uses top-level await and cannot be prepared for a synchronous evaluation"
             )));
         }
-        Runtime::make()
-            .compile_module_with(
-                &entry.code,
-                name,
-                &CompileOptions::new().typescript(typescript),
-            )
-            .map_err(|diagnostic| ModuleError::Compile {
-                name: name.to_owned(),
-                diagnostic,
-            })
+        let config =
+            CompileConfig::for_modules(self.inner.limits, self.inner.compile_stack_bytes, None);
+        config.compile_lowered(&entry.code, code.len(), name, typescript)
     }
 
     /// Prepares and compiles an entry program.
@@ -384,7 +477,7 @@ impl Modules {
         name: &str,
         typescript: bool,
     ) -> Result<Compiled, Diagnostic> {
-        self.prepare_entry(code, name, typescript)
+        self.prepare_entry_with(runtime, code, name, typescript)
             .map_err(ModuleError::into_diagnostic)?
             .compile(runtime)
     }
@@ -403,7 +496,7 @@ impl Modules {
         typescript: bool,
         options: &ProgramOptions,
     ) -> Outcome {
-        let entry = match self.prepare_entry(code, name, typescript) {
+        let entry = match self.prepare_entry_with(runtime, code, name, typescript) {
             Ok(entry) => entry,
             Err(error) => return failed(error.into_diagnostic()),
         };
@@ -589,9 +682,15 @@ fn resolve_edge(
             code,
             typescript,
         }) => {
-            let resolved =
-                graph::prepare_dynamic_root(inner.loader.as_ref(), id.clone(), code, typescript)
-                    .map_err(|error| error.to_string())?;
+            let config = CompileConfig::for_modules(inner.limits, inner.compile_stack_bytes, None);
+            let resolved = graph::prepare_dynamic_root(
+                inner.loader.as_ref(),
+                &config,
+                id.clone(),
+                code,
+                typescript,
+            )
+            .map_err(|error| error.to_string())?;
             let root_has_tla = resolved.root_has_tla;
             let root_id = resolved.root_id.clone().unwrap_or(id);
             inner.merge(resolved, None, false);

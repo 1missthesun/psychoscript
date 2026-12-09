@@ -2893,3 +2893,234 @@ fn fs_loader_invalidates_mid_module_when_leaf_becomes_tla() {
         .expect("tla run after leaf edit");
     assert_eq!(r2, json!(42));
 }
+
+// ---- compile limits & stack budget ---------------------------------------------------------------------------------
+
+/// A module whose source is exactly `limit` bytes: it exports `v` and pads the rest with a comment.
+fn padded_module(limit: usize) -> String {
+    let head = "export const v = 1; //";
+    assert!(limit >= head.len(), "the padding needs {head:?} to fit");
+    format!("{head}{}", "x".repeat(limit - head.len()))
+}
+
+fn small_limits(max_source_bytes: usize) -> Limits {
+    Limits {
+        max_source_bytes: Some(max_source_bytes),
+        ..Limits::default()
+    }
+}
+
+/// Runs an importing entry on a thread with a small stack of its own, which a module nested too deeply to compile
+/// in place would exhaust.
+fn run_on_a_small_stack(modules: Modules, runtime: Runtime) -> Value {
+    thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            ok_json(modules.run(
+                &runtime,
+                "import { v } from \"./deep.js\"; return v;",
+                "entry.js",
+                false,
+            ))
+        })
+        .expect("the small-stack thread")
+        .join()
+        .expect("a nested module must not exhaust the driving thread's stack")
+}
+
+#[test]
+fn a_module_over_a_small_max_source_bytes_is_refused_like_a_large_entry() {
+    let dir = TempDir::new("limits-module");
+    let limit = 512;
+    let loader = MemoryLoader::new()
+        .with_source("big.js", padded_module(limit + 1))
+        .with_source("small.js", "export const v = 1;");
+    let bench = module_bench(
+        Modules::new(loader).with_limits(small_limits(limit)),
+        dir.path(),
+    );
+
+    let module_error = bench.failed("import { v } from \"./big.js\"; return v;");
+    assert_eq!(module_error.kind, DiagnosticKind::ParseError);
+    assert_eq!(
+        module_error.message_lossy(),
+        format!("Program is larger than {limit} bytes.")
+    );
+    assert_eq!(
+        module_error.location, None,
+        "a source too large to parse has no location in it"
+    );
+
+    // The same limit refuses an entry with the same message: a module is not treated more gently.
+    let entry_error = bench.failed(&format!("return 1;{}", " ".repeat(limit)));
+    assert_eq!(entry_error.kind, DiagnosticKind::ParseError);
+    assert_eq!(entry_error.message_lossy(), module_error.message_lossy());
+    assert_eq!(entry_error.location, None);
+
+    // A module that fits is still prepared, and runs.
+    assert_eq!(
+        bench.ok("import { v } from \"./small.js\"; return v;"),
+        json!(1)
+    );
+}
+
+#[test]
+fn a_module_exactly_at_max_source_bytes_compiles_despite_lowering_overhead() {
+    let dir = TempDir::new("limits-boundary");
+    let limit = 512;
+    let code = padded_module(limit);
+    assert_eq!(code.len(), limit, "the module sits on the boundary");
+    let loader = MemoryLoader::new().with_source("exact.js", code);
+    let bench = module_bench(
+        Modules::new(loader).with_limits(small_limits(limit)),
+        dir.path(),
+    );
+    assert_eq!(
+        bench.ok("import { v } from \"./exact.js\"; return v;"),
+        json!(1),
+        "lowering wraps the module, and the wrapper must not push it over its own limit"
+    );
+}
+
+#[test]
+fn the_embedders_runtime_bounds_modules_without_limits_on_the_module_system() {
+    let dir = TempDir::new("limits-runtime");
+    let limit = 512;
+    let loader = MemoryLoader::new().with_source("big.js", padded_module(limit + 1));
+    let modules = Modules::new(loader);
+    let std = Std::new(Host::new(dir.path())).expect("the standard library builds");
+    let rt = Runtime::make()
+        .extension(std)
+        .extension(modules.clone())
+        .limits(small_limits(limit));
+
+    let diagnostic = err_json(modules.run(
+        &rt,
+        "import { v } from \"./big.js\"; return v;",
+        "entry.js",
+        false,
+    ));
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(
+        diagnostic.message_lossy(),
+        format!("Program is larger than {limit} bytes.")
+    );
+    assert_eq!(diagnostic.location, None);
+
+    let compile_error = modules
+        .compile_entry(
+            &rt,
+            "import { v } from \"./big.js\"; return v;",
+            "entry.js",
+            false,
+        )
+        .expect_err("compiling the entry must refuse the module");
+    assert_eq!(compile_error.kind, DiagnosticKind::ParseError);
+    assert_eq!(
+        compile_error.message_lossy(),
+        format!("Program is larger than {limit} bytes.")
+    );
+
+    let prepare_error = modules
+        .prepare_entry_with(
+            &rt,
+            "import { v } from \"./big.js\"; return v;",
+            "entry.js",
+            false,
+        )
+        .expect_err("preparing the entry must refuse the module");
+    let prepare_diagnostic = prepare_error
+        .diagnostic()
+        .expect("a parse refusal keeps its diagnostic");
+    assert_eq!(prepare_diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(
+        prepare_diagnostic.message_lossy(),
+        format!("Program is larger than {limit} bytes.")
+    );
+    assert_eq!(prepare_diagnostic.location, None);
+}
+
+#[test]
+fn a_raised_max_source_bytes_admits_a_module_over_the_default() {
+    let dir = TempDir::new("limits-raised");
+    // Comfortably over the 256 KiB default, and still only a comment to parse.
+    let big = format!("export const v = 7; //{}", "x".repeat(300 * 1024));
+    let raised = 512 * 1024;
+    let entry = "import { v } from \"./big.js\"; return v;";
+
+    // Through the embedder's runtime alone.
+    let modules = Modules::new(MemoryLoader::new().with_source("big.js", big.clone()));
+    let rt = Runtime::make()
+        .extension(modules.clone())
+        .limits(small_limits(raised));
+    assert_eq!(
+        ok_json(modules.run(&rt, entry, "entry.js", false)),
+        json!(7)
+    );
+
+    // And through the module system's own limits, on a runtime with the default.
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("big.js", big))
+            .with_limits(small_limits(raised)),
+        dir.path(),
+    );
+    assert_eq!(bench.ok(entry), json!(7));
+}
+
+#[test]
+fn a_dynamic_import_enforces_the_module_systems_limits() {
+    let dir = TempDir::new("limits-dynamic");
+    let limit = 512;
+    let loader = MemoryLoader::new().with_source("big.js", padded_module(limit + 1));
+    let bench = module_bench(
+        Modules::new(loader).with_limits(small_limits(limit)),
+        dir.path(),
+    );
+    let diagnostic = bench.failed("const m = await import(\"./big.js\"); return m.v;");
+    assert!(
+        diagnostic
+            .message_lossy()
+            .contains(&format!("Program is larger than {limit} bytes.")),
+        "the dynamic root is refused for its size: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+#[test]
+fn compile_stack_bytes_is_honoured_for_deeply_nested_modules() {
+    let code = format!("export const v = {}1{};", "(".repeat(200), ")".repeat(200));
+    let budget = 64 << 10;
+
+    // The module system's own compile stack budget.
+    let modules = Modules::new(MemoryLoader::new().with_source("deep.js", code.clone()))
+        .with_compile_stack_bytes(budget);
+    let rt = Runtime::make().extension(modules.clone());
+    assert_eq!(run_on_a_small_stack(modules, rt), json!(1));
+
+    // And the embedder's runtime alone.
+    let modules = Modules::new(MemoryLoader::new().with_source("deep.js", code));
+    let rt = Runtime::make()
+        .extension(modules.clone())
+        .compile_stack_bytes(budget);
+    assert_eq!(run_on_a_small_stack(modules, rt), json!(1));
+}
+
+#[test]
+fn with_limits_refuses_invalid_limits_as_the_runtime_does() {
+    let modules = Modules::new(MemoryLoader::new());
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        modules.with_limits(Limits {
+            max_source_bytes: Some(0),
+            ..Limits::default()
+        })
+    }));
+    let payload = match caught {
+        Ok(_) => panic!("max_source_bytes = 0 must be refused"),
+        Err(payload) => payload,
+    };
+    assert_eq!(
+        payload.downcast_ref::<String>().map(String::as_str),
+        Some("max_source_bytes must be at least 1."),
+        "the refusal is the runtime's own"
+    );
+}
