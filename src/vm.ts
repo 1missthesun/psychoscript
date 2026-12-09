@@ -899,7 +899,7 @@ export class Vm {
               this.fault = v
               return EXEC_FAULT
             }
-            cell.used = this.currentCell
+            if (cell.used < this.currentCell) cell.used = this.currentCell
             regs[sp++] = v
             pc++
             continue
@@ -916,7 +916,7 @@ export class Vm {
             if (this.unloadedCount > 0 && cell.v instanceof UnloadedCell && this.faultOnPut(frame, cell.v, pc, sp)) {
               return EXEC_FAULT
             }
-            cell.used = this.currentCell
+            if (cell.used < this.currentCell) cell.used = this.currentCell
             cell.v = v
             pc++
             continue
@@ -1902,7 +1902,7 @@ export class Vm {
       frame.sp = sp
       throw cell.v
     }
-    cell.used = this.currentCell
+    if (cell.used < this.currentCell) cell.used = this.currentCell
     return mode === 1 ? typeofValue(cell.v as Value) : (cell.v as Value)
   }
 
@@ -3580,7 +3580,7 @@ export class Vm {
           }
           this.unloadedCount--
         }
-        if (op === Op.PUT_UPVAL) cell.used = this.currentCell
+        if (op === Op.PUT_UPVAL && cell.used < this.currentCell) cell.used = this.currentCell
         cell.v = v
         return pc + 1
       }
@@ -3602,7 +3602,7 @@ export class Vm {
           frame.sp = sp
           throw v
         }
-        cell.used = this.currentCell
+        if (cell.used < this.currentCell) cell.used = this.currentCell
         regs[sp++] = v
         frame.sp = sp
         return pc + 1

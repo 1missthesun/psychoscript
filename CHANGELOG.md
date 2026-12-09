@@ -13,7 +13,7 @@
   changes none of them restores the last one's snapshots instead of refusing them as another build. Ids from earlier
   releases (`<version>+<hash>`) still don't match, so this release reads none of them.
 
-- Sessions (experimental): `session.bindings()` entries have `lastUsedCell`, the last cell that read or wrote the
+- Sessions (experimental): `session.bindings()` entries have `lastUsedCell`, the latest cell that read or wrote the
   binding as it ran (`typeof` and closures made in earlier cells included), saved with the session; `lastCell` still
   counts a cell that only names the binding. Snapshots keep their format.
 

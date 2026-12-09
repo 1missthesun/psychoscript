@@ -83,8 +83,9 @@ export type SessionBinding = {
   /** Monotonic cell number when this binding was last created, referenced, or loaded. */
   readonly lastCell: number
   /**
-   * The last cell that read or wrote this binding as it ran: its declaration, any read (`typeof x` too) or assignment,
-   * including through closures made in earlier cells. A cell that only names it in code that didn't run doesn't count.
+   * The latest cell that read or wrote this binding as it ran, even when an earlier cell still running uses it after: its
+   * declaration, any read (`typeof x` too) or assignment, including through closures made in earlier cells. A cell that
+   * only names it in code that didn't run doesn't count.
    */
   readonly lastUsedCell: number
   /** Whether the binding's value is currently resident in memory (`false` while unloaded to `store`). */
@@ -945,7 +946,7 @@ export class CellSession<R = never> {
         this.ctx.vm.unloadedCount--
         entry.cell.v = values[i]
         delete entry.summary
-        entry.lastCell = currentCell
+        entry.lastCell = Math.max(entry.lastCell, currentCell)
       }
     }
     const result = this.store!.get(unloaded.key)

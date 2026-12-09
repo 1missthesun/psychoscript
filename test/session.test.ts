@@ -492,6 +492,29 @@ test("bindings report the last cell that read or wrote each one, through closure
   expect(used(Runtime.make().experimental.restore(session.save()))).toEqual({ a: 2, b: 3, c: 1, readA: 2 })
 })
 
+test("lastUsedCell keeps a later cell's use when an earlier cell reads the binding after it", async () => {
+  const started = Promise.withResolvers<void>()
+  const gate = Promise.withResolvers<number>()
+  const session = Runtime.make({
+    globals: () => ({
+      wait: Host.fn(
+        () => {
+          started.resolve()
+          return gate.promise
+        },
+        { type: "async" },
+      ),
+    }),
+  }).experimental.session()
+  await evalOk(session, "let x = 1")
+  const older = session.program("await wait(); x").run()
+  await started.promise
+  await evalOk(session, "x")
+  gate.resolve(0)
+  expect(await older).toMatchObject({ ok: true, value: 1 })
+  expect(session.bindings().find((item) => item.name === "x")?.lastUsedCell).toBe(3)
+})
+
 test("psychoscript/effect supports experimental.session and experimental.restore", async () => {
   const runtime = EffectRuntime.make({
     globals: () => ({ getNumber: EffectHost.fn(() => Effect.succeed(3), { type: "async" }) }),
