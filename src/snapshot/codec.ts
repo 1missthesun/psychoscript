@@ -959,6 +959,14 @@ export const decode = (
   return saved.roots.map((root) => decoder.value(root))
 }
 
+// A spec's constants as entries, so a decoded instance gets them by plain assignment rather than `Object.assign`.
+const constants = new WeakMap<ClassSpec, ReadonlyArray<readonly [string, unknown]>>()
+const constantsOf = (spec: ClassSpec): ReadonlyArray<readonly [string, unknown]> => {
+  let entries = constants.get(spec)
+  if (entries === undefined) constants.set(spec, (entries = Object.entries(spec.constants ?? {})))
+  return entries
+}
+
 const invalid = (message: string): never => {
   throw new SnapshotError(`Invalid snapshot: ${message}`)
 }
@@ -1006,6 +1014,8 @@ class Decoder {
   private readonly hostValues = new Map<number, object>()
   private readonly specs: { readonly byCtor: Map<Function, ClassSpec>; readonly byName: Map<string, ClassSpec> }
   private readonly strings: ReadonlyArray<string>
+  // Built-ins by name, looked up once each: nearly every object names its prototype.
+  private readonly named = new Map<string, Obj>()
 
   constructor(
     private readonly records: ReadonlyArray<unknown>,
@@ -1245,15 +1255,12 @@ class Decoder {
     const values = list(record.f, `the fields of a ${spec.name}`)
     if (values.length !== fields.length) invalid(`a ${spec.name} has ${values.length} fields, not ${fields.length}.`)
     if (spec.obj || named) this.fillObj(target as unknown as Obj, record)
-    if (spec.constants !== undefined) Object.assign(target, spec.constants)
-    fields.forEach((field, at) => {
+    if (spec.constants !== undefined) for (const [key, value] of constantsOf(spec)) target[key] = value
+    for (let at = 0; at < fields.length; at++) {
       const value = values[at]
-      if (Array.isArray(value) && value[0] === "-") {
-        delete target[field]
-        return
-      }
-      target[field] = this.value(value)
-    })
+      if (Array.isArray(value) && value[0] === "-") delete target[fields[at]!]
+      else target[fields[at]!] = this.value(value)
+    }
     const reset = spec.reset
     if (reset !== undefined) this.resets.push(() => reset(target as never))
   }
@@ -1400,7 +1407,12 @@ class Decoder {
         return this.env.external?.(value[1] as Json) ?? invalid(`unknown external value ${JSON.stringify(value[1])}.`)
       case "i": {
         const name = text(value[1], "a built-in name")
-        return this.env.named(name) ?? invalid(`this runtime has no built-in or host global named ${name}.`)
+        let named = this.named.get(name)
+        if (named === undefined) {
+          named = this.env.named(name) ?? invalid(`this runtime has no built-in or host global named ${name}.`)
+          this.named.set(name, named)
+        }
+        return named
       }
       case "a":
         return (
