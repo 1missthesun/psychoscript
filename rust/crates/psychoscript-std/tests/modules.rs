@@ -3719,3 +3719,1158 @@ fn lines_from_two_on_keep_their_exact_columns() {
         diagnostic.message_lossy()
     );
 }
+// =================================================================================================================
+// 12. Import attributes and JSON modules
+// =================================================================================================================
+
+#[test]
+fn a_json_attribute_never_runs_a_javascript_module_as_javascript() {
+    let dir = TempDir::new("json-js-as-json");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("a.js", "export default 'loaded-as-js';")),
+        dir.path(),
+    );
+
+    let diagnostic = bench.failed("import x from './a.js' with { type: 'json' };\nreturn x;");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(diagnostic.location, Some((1, 1)));
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.starts_with("SyntaxError: Invalid JSON in \"a.js\""),
+        "message: {message}"
+    );
+    assert!(
+        !message.contains("loaded-as-js"),
+        "the JavaScript text must never have run: {message}"
+    );
+}
+
+#[test]
+fn a_static_unsupported_type_attribute_reports_its_exact_location() {
+    let dir = TempDir::new("json-static-css");
+    let (loader, modules) = tracking(TrackingLoader::new(
+        MemoryLoader::new().with_source("a.js", "export default 'loaded-as-js';"),
+    ));
+    let bench = module_bench(modules, dir.path());
+
+    let diagnostic = bench.failed("import y from './a.js' with { type: 'css' };");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(diagnostic.location, Some((1, 31)));
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.contains("Unsupported import attribute 'type: css' on './a.js'."),
+        "message: {message}"
+    );
+    assert!(
+        loader.calls().is_empty(),
+        "a refused attribute must be rejected before anything is loaded"
+    );
+}
+
+#[test]
+fn a_static_unknown_attribute_reports_its_exact_location() {
+    let dir = TempDir::new("json-static-foo");
+    let (loader, modules) = tracking(TrackingLoader::new(
+        MemoryLoader::new().with_source("a.js", "export default 'loaded-as-js';"),
+    ));
+    let bench = module_bench(modules, dir.path());
+
+    let diagnostic = bench.failed("import z from './a.js' with { foo: 'bar' };");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(diagnostic.location, Some((1, 31)));
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.contains("Unsupported import attribute 'foo' on './a.js'."),
+        "message: {message}"
+    );
+    assert!(
+        loader.calls().is_empty(),
+        "a refused attribute must be rejected before anything is loaded"
+    );
+}
+
+#[test]
+fn a_dynamic_json_attribute_on_a_javascript_module_rejects_without_running_it() {
+    let dir = TempDir::new("json-dynamic-js");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source(
+                    "counter.js",
+                    "export let count = 0;\nexport function bump() { count++; }",
+                )
+                .with_source(
+                    "a.js",
+                    "import { bump } from './counter.js';\nbump();\nexport default 'loaded-as-js';",
+                ),
+        ),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok(r#"
+            import { count } from "./counter.js";
+            let name = "resolved";
+            try {
+              await import("./a.js", { with: { type: "json" } });
+            } catch (e) {
+              name = e.name;
+            }
+            return [name, count];
+            "#),
+        json!(["SyntaxError", 0])
+    );
+}
+
+#[test]
+fn a_dynamic_unsupported_type_attribute_rejects_without_loading() {
+    let dir = TempDir::new("json-dynamic-css");
+    let (loader, modules) = tracking(TrackingLoader::new(
+        MemoryLoader::new().with_source("a.js", "export default 'loaded-as-js';"),
+    ));
+    let bench = module_bench(modules, dir.path());
+
+    assert_eq!(
+        bench.ok(r#"
+            let result = "resolved";
+            try {
+              await import("./a.js", { with: { type: "css" } });
+            } catch (e) {
+              result = [e.name, e.message];
+            }
+            return result;
+            "#),
+        json!([
+            "TypeError",
+            "Unsupported import attribute 'type: css' on './a.js'."
+        ])
+    );
+    assert!(
+        loader.calls().is_empty(),
+        "the loader must never see a specifier whose attributes were refused"
+    );
+}
+
+#[test]
+fn a_dynamic_unknown_attribute_rejects_without_loading() {
+    let dir = TempDir::new("json-dynamic-foo");
+    let (loader, modules) = tracking(TrackingLoader::new(
+        MemoryLoader::new().with_source("a.js", "export default 'loaded-as-js';"),
+    ));
+    let bench = module_bench(modules, dir.path());
+
+    assert_eq!(
+        bench.ok(r#"
+            let result = "resolved";
+            try {
+              await import("./a.js", { with: { foo: "bar" } });
+            } catch (e) {
+              result = [e.name, e.message];
+            }
+            return result;
+            "#),
+        json!([
+            "TypeError",
+            "Unsupported import attribute 'foo' on './a.js'."
+        ])
+    );
+    assert!(
+        loader.calls().is_empty(),
+        "the loader must never see a specifier whose attributes were refused"
+    );
+}
+
+// ---- static forms and their edge cases --------------------------------------------------------------------------
+
+#[test]
+fn json_reexports_cover_default_namespace_and_star_forms() {
+    let dir = TempDir::new("json-reexports");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source("data.json", "{\"a\":1,\"b\":[2,3]}")
+                .with_source(
+                    "re_default.js",
+                    "export { default as cfg } from \"./data.json\" with { type: \"json\" };",
+                )
+                .with_source(
+                    "re_ns.js",
+                    "export * as cfgNs from \"./data.json\" with { type: \"json\" };",
+                )
+                .with_source(
+                    "re_star.js",
+                    "export * from \"./data.json\" with { type: \"json\" };",
+                ),
+        ),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok(r#"
+            import { cfg } from "./re_default.js";
+            import { cfgNs } from "./re_ns.js";
+            import * as star from "./re_star.js";
+            return [
+              cfg,
+              Object.keys(star),
+              cfgNs.default,
+              Object.prototype.toString.call(cfgNs),
+              Object.isSealed(cfgNs)
+            ];
+            "#),
+        json!([
+            {"a": 1, "b": [2, 3]},
+            [],
+            {"a": 1, "b": [2, 3]},
+            "[object Module]",
+            true
+        ])
+    );
+}
+
+#[test]
+fn json_reexport_errors_report_exact_locations_and_names() {
+    let dir = TempDir::new("json-reexport-errors");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source("a.js", "export const a = 1;")
+                .with_source("data.json", "{\"a\":1}"),
+        ),
+        dir.path(),
+    );
+
+    let unknown = bench.failed("export * from './a.js' with { foo: 'bar' };");
+    assert_eq!(unknown.kind, DiagnosticKind::ParseError);
+    assert_eq!(unknown.location, Some((1, 31)));
+    assert!(
+        unknown
+            .message_lossy()
+            .contains("Unsupported import attribute 'foo' on './a.js'."),
+        "message: {}",
+        unknown.message_lossy()
+    );
+
+    let bad_type = bench.failed("export { a } from './a.js' with { type: 'css' };");
+    assert_eq!(bad_type.kind, DiagnosticKind::ParseError);
+    assert_eq!(bad_type.location, Some((1, 35)));
+    assert!(
+        bad_type
+            .message_lossy()
+            .contains("Unsupported import attribute 'type: css' on './a.js'."),
+        "message: {}",
+        bad_type.message_lossy()
+    );
+
+    let bad_export = bench.failed("export { a } from './data.json' with { type: 'json' };");
+    assert_eq!(bad_export.kind, DiagnosticKind::ParseError);
+    assert_eq!(bad_export.location, Some((1, 10)));
+    assert!(
+        bad_export
+            .message_lossy()
+            .contains("JSON module './data.json' does not provide an export named 'a'."),
+        "message: {}",
+        bad_export.message_lossy()
+    );
+}
+
+#[test]
+fn json_imports_allow_default_side_effect_and_string_literal_keys() {
+    let dir = TempDir::new("json-import-forms");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source("data.json", "{\"value\":7}")
+                .with_source("bad.json", "{\"value\":}"),
+        ),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok(r#"
+            import { default as cfg } from "./data.json" with { type: "json" };
+            import "./data.json" with { type: "json" };
+            import strKey from "./data.json" with { "type": "json" };
+            return [cfg.value, strKey.value];
+            "#),
+        json!([7, 7])
+    );
+
+    let diagnostic = bench.failed("import './bad.json' with { type: 'json' };");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert!(
+        diagnostic
+            .message_lossy()
+            .contains("Invalid JSON in \"bad.json\""),
+        "a side-effect JSON import still validates its text: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+#[test]
+fn a_json_import_naming_a_non_default_export_is_rejected() {
+    let dir = TempDir::new("json-named-import");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("data.json", "{\"a\":1}")),
+        dir.path(),
+    );
+
+    let diagnostic = bench.failed("import { a } from './data.json' with { type: 'json' };");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(diagnostic.location, Some((1, 10)));
+    assert!(
+        diagnostic
+            .message_lossy()
+            .contains("JSON module './data.json' does not provide an export named 'a'."),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+#[test]
+fn duplicate_import_attribute_keys_are_rejected_at_the_first_occurrence() {
+    let dir = TempDir::new("json-duplicates");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("a.js", "export default 1;")),
+        dir.path(),
+    );
+
+    // The parser reports the repeated key at the first place the key appeared, and names it exactly.
+    let plain = bench.failed("import x from './a.js' with { type: 'json', type: 'json' };");
+    assert_eq!(plain.kind, DiagnosticKind::ParseError);
+    assert_eq!(plain.location, Some((1, 31)));
+    assert!(
+        plain
+            .message_lossy()
+            .contains("Duplicate import attribute key `type`"),
+        "message: {}",
+        plain.message_lossy()
+    );
+
+    let quoted = bench.failed("import x from './a.js' with { \"type\": 'json', type: 'json' };");
+    assert_eq!(quoted.kind, DiagnosticKind::ParseError);
+    assert_eq!(quoted.location, Some((1, 31)));
+    assert!(
+        quoted
+            .message_lossy()
+            .contains("Duplicate import attribute key `type`"),
+        "message: {}",
+        quoted.message_lossy()
+    );
+}
+
+#[test]
+fn the_legacy_assert_clause_is_rejected() {
+    let dir = TempDir::new("json-assert");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("a.js", "export default 1;")),
+        dir.path(),
+    );
+
+    let diagnostic = bench.failed("import x from './a.js' assert { type: 'json' };");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert!(
+        diagnostic
+            .message_lossy()
+            .contains("Import assertions (`assert`)"),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+#[test]
+fn an_empty_with_clause_keeps_a_javascript_import() {
+    let dir = TempDir::new("json-empty-with");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("a.js", "export default 'loaded-as-js';")),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok("import x from './a.js' with {};\nreturn x;"),
+        json!("loaded-as-js")
+    );
+}
+
+#[test]
+fn typescript_erases_type_only_imports_with_attributes_without_loading() {
+    let dir = TempDir::new("json-ts-erased");
+    let (loader, modules) = tracking(TrackingLoader::new(MemoryLoader::new()));
+    let bench = module_bench(modules, dir.path());
+
+    assert_eq!(
+        bench.ok_ts(
+            r#"
+            import type x from "./data.json" with { type: "json" };
+            import type { T } from "./a.ts" with { "resolution-mode": "import" };
+            return "erased";
+            "#
+        ),
+        json!("erased")
+    );
+    assert!(
+        loader.calls().is_empty(),
+        "a type-only import must never reach the loader"
+    );
+}
+
+#[test]
+fn typescript_mixes_type_and_default_specifiers_on_a_json_import() {
+    let dir = TempDir::new("json-ts-mixed");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("data.json", "{\"value\":5}")),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok_ts(
+            "import { type T, default as cfg } from \"./data.json\" with { type: \"json\" };\nreturn cfg.value;"
+        ),
+        json!(5)
+    );
+}
+
+// ---- dynamic forms and options edge cases -----------------------------------------------------------------------
+
+#[test]
+fn dynamic_import_accepts_undefined_and_empty_options() {
+    let dir = TempDir::new("json-dynamic-options");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("a.js", "export default 'loaded-as-js';")),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok(r#"
+            const one = await import("./a.js", undefined);
+            const two = await import("./a.js", {});
+            const three = await import("./a.js", { with: undefined });
+            const four = await import("./a.js", { with: {} });
+            const five = await import("./a.js", { with: {} },);
+            return [one.default, two.default, three.default, four.default, five.default];
+            "#),
+        json!([
+            "loaded-as-js",
+            "loaded-as-js",
+            "loaded-as-js",
+            "loaded-as-js",
+            "loaded-as-js"
+        ])
+    );
+}
+
+#[test]
+fn dynamic_import_bad_options_reject_as_promises_with_type_errors() {
+    let dir = TempDir::new("json-dynamic-bad-options");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("a.js", "export default 'loaded-as-js';")),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok(r#"
+            const results = [];
+            let syncThrew = false;
+            try {
+              results.push(import("./a.js", 42));
+              results.push(import("./a.js", null));
+              results.push(import("./a.js", true));
+              results.push(import("./a.js", "json"));
+              results.push(import("./a.js", { with: 42 }));
+              results.push(import("./a.js", { with: null }));
+              results.push(import("./a.js", { with: { type: 123 } }));
+              results.push(import("./a.js", { with: { foo: "bar", baz: 123 } }));
+            } catch (e) {
+              syncThrew = true;
+            }
+            const allPromises = results.every((p) => p instanceof Promise);
+            let allTypeErrors = true;
+            for (const p of results) {
+              try {
+                await p;
+                allTypeErrors = false;
+              } catch (e) {
+                if (!(e instanceof TypeError)) allTypeErrors = false;
+              }
+            }
+            return [syncThrew, allPromises, allTypeErrors, results.length];
+            "#),
+        json!([false, true, true, 8])
+    );
+}
+
+#[test]
+fn dynamic_import_throwing_getters_and_symbols_reject_as_promises() {
+    let dir = TempDir::new("json-dynamic-getters");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("a.js", "export default 'loaded-as-js';")),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok(r#"
+            const results = [];
+            let syncThrew = false;
+            try {
+              results.push(import("./a.js", { get with() { throw new Error("with-getter"); } }));
+              results.push(import("./a.js", { with: { get type() { throw new Error("type-getter"); } } }));
+              results.push(import(Symbol.iterator, { with: { type: "json" } }));
+              results.push(import(Symbol.iterator, {}));
+            } catch (e) {
+              syncThrew = true;
+            }
+            const allPromises = results.every((p) => p instanceof Promise);
+            const failures = [];
+            for (const p of results) {
+              try {
+                await p;
+                failures.push("resolved");
+              } catch (e) {
+                failures.push(e.name + ":" + e.message);
+              }
+            }
+            return [syncThrew, allPromises, failures];
+            "#),
+        json!([
+            false,
+            true,
+            [
+                "Error:with-getter",
+                "Error:type-getter",
+                "TypeError:Cannot convert a Symbol value to a string",
+                "TypeError:Cannot convert a Symbol value to a string"
+            ]
+        ])
+    );
+}
+
+#[test]
+fn a_dynamic_json_namespace_is_sealed_and_only_exposes_default() {
+    let dir = TempDir::new("json-dynamic-namespace");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("data.json", "{\"a\":1}")),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok(r#"
+            const ns = await import("./data.json", { with: { type: "json" } });
+            let writeThrew = false;
+            try { ns.default = 1; } catch (e) { writeThrew = e instanceof TypeError; }
+            return [
+              Object.keys(ns),
+              ns.default,
+              Object.isSealed(ns),
+              Object.prototype.toString.call(ns),
+              writeThrew,
+              Symbol.toStringTag in ns
+            ];
+            "#),
+        json!([
+            ["default"],
+            {"a": 1},
+            true,
+            "[object Module]",
+            true,
+            true
+        ])
+    );
+}
+
+#[test]
+fn dynamic_json_parsing_ignores_a_tampered_global_json_parse() {
+    let dir = TempDir::new("json-parse-tamper");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("data.json", "{\"a\":1,\"b\":2}")),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok(r#"
+            const saved = JSON.parse;
+            JSON.parse = () => "hijacked";
+            try {
+              const ns = await import("./data.json", { with: { type: "json" } });
+              return [ns.default.a, ns.default.b, JSON.parse("0")];
+            } finally {
+              JSON.parse = saved;
+            }
+            "#),
+        json!([1, 2, "hijacked"])
+    );
+}
+
+// ---- valid JSON values through both loaders ---------------------------------------------------------------------
+
+/// Every JSON value shape a JSON module must carry, by file name.
+fn json_shape_files() -> Vec<(&'static str, String)> {
+    vec![
+        ("obj.json", String::from(r#"{"a":1,"b":[2,{"c":3}]}"#)),
+        ("arr.json", String::from("[1,2,{\"n\":3}]")),
+        ("str.json", String::from("\"hello\"")),
+        ("num.json", String::from("42")),
+        ("yes.json", String::from("true")),
+        ("no.json", String::from("false")),
+        ("nil.json", String::from("null")),
+        ("uni.json", String::from(r#""caf\u00e9 \ud83d\ude80""#)),
+        ("big.json", String::from("1e500")),
+        (
+            "proto.json",
+            String::from(r#"{"__proto__":{"polluted":true},"safe":1}"#),
+        ),
+        ("sep.json", String::from("\"a\u{2028}b\u{2029}c\"")),
+    ]
+}
+
+/// The entry that reads every JSON shape statically and two of them dynamically.
+fn json_shape_entry() -> &'static str {
+    r#"
+    import obj from "./obj.json" with { type: "json" };
+    import arr from "./arr.json" with { type: "json" };
+    import str from "./str.json" with { type: "json" };
+    import num from "./num.json" with { type: "json" };
+    import yes from "./yes.json" with { type: "json" };
+    import no from "./no.json" with { type: "json" };
+    import nil from "./nil.json" with { type: "json" };
+    import uni from "./uni.json" with { type: "json" };
+    import big from "./big.json" with { type: "json" };
+    import proto from "./proto.json" with { type: "json" };
+    import sep from "./sep.json" with { type: "json" };
+    const dynObj = (await import("./obj.json", { with: { type: "json" } })).default;
+    const dynStr = (await import("./str.json", { with: { type: "json" } })).default;
+    return [
+      obj.a, obj.b[1].c, arr.length, arr[2].n, str, num === 42, yes, no, nil === null,
+      uni, big === Infinity,
+      Object.prototype.hasOwnProperty.call(proto, "__proto__"), proto.safe,
+      Object.prototype.polluted === undefined,
+      Object.getPrototypeOf(proto) === Object.prototype,
+      sep, dynObj === obj, dynStr === str
+    ];
+    "#
+}
+
+fn json_shape_expected() -> Value {
+    json!([
+        1,
+        3,
+        3,
+        3,
+        "hello",
+        true,
+        true,
+        false,
+        true,
+        "café 🚀",
+        true,
+        true,
+        1,
+        true,
+        true,
+        "a\u{2028}b\u{2029}c",
+        true,
+        true
+    ])
+}
+
+#[test]
+fn json_modules_parse_every_value_shape_on_memory() {
+    let dir = TempDir::new("json-shapes-memory");
+    let loader = MemoryLoader::new();
+    for (name, code) in json_shape_files() {
+        loader.insert_source(name, code);
+    }
+    let bench = module_bench(Modules::new(loader), dir.path());
+
+    assert_eq!(bench.ok(json_shape_entry()), json_shape_expected());
+}
+
+#[test]
+fn json_modules_parse_every_value_shape_on_disk() {
+    let dir = TempDir::new("json-shapes-disk");
+    let root = dir.join("root");
+    for (name, code) in json_shape_files() {
+        dir.write(&format!("root/{name}"), &code);
+    }
+    let bench = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+
+    assert_eq!(bench.ok(json_shape_entry()), json_shape_expected());
+}
+
+#[test]
+fn a_static_json_namespace_is_sealed_read_only_and_tagged() {
+    let dir = TempDir::new("json-static-namespace");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("data.json", "{\"a\":1}")),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok(r#"
+            import * as ns from "./data.json" with { type: "json" };
+            let writeThrew = false;
+            try { ns.default = 1; } catch (e) { writeThrew = e instanceof TypeError; }
+            return [
+              ns.default,
+              Object.isSealed(ns),
+              Object.prototype.toString.call(ns),
+              writeThrew,
+              Object.keys(ns)
+            ];
+            "#),
+        json!([
+            {"a": 1},
+            true,
+            "[object Module]",
+            true,
+            ["default"]
+        ])
+    );
+}
+
+#[test]
+fn json_modules_share_identity_within_a_run_and_isolate_across_runs() {
+    let dir = TempDir::new("json-identity");
+    let read = r#"
+        import * as staticA from "./data.json" with { type: "json" };
+        import * as staticB from "./data.json" with { type: "json" };
+        const dynC = await import("./data.json", { with: { type: "json" } });
+        const same = staticA === staticB && staticB === dynC;
+        return [same, staticA.default.count];
+    "#;
+    let mutate = r#"
+        import * as staticA from "./data.json" with { type: "json" };
+        import * as staticB from "./data.json" with { type: "json" };
+        const dynC = await import("./data.json", { with: { type: "json" } });
+        const same = staticA === staticB && staticB === dynC;
+        staticA.default.count = 999;
+        return [same, staticA.default.count];
+    "#;
+
+    let memory = module_bench(
+        Modules::new(MemoryLoader::new().with_source("data.json", "{\"count\":1}")),
+        dir.path(),
+    );
+    assert_eq!(memory.ok(mutate), json!([true, 999]));
+    assert_eq!(memory.ok(read), json!([true, 1]));
+
+    let root = dir.join("root");
+    dir.write("root/data.json", "{\"count\":1}");
+    let disk = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+    assert_eq!(disk.ok(mutate), json!([true, 999]));
+    assert_eq!(disk.ok(read), json!([true, 1]));
+}
+
+#[test]
+fn json_text_without_an_attribute_is_not_a_javascript_module() {
+    let dir = TempDir::new("json-without-attribute");
+    let static_entry = "import cfg from \"./data.json\"; return cfg;";
+    let dynamic_entry =
+        "try { await import(\"./data.json\"); return \"resolved\"; } catch (e) { return e.name; }";
+
+    let memory = module_bench(
+        Modules::new(MemoryLoader::new().with_source("data.json", "{\"a\": 1}")),
+        dir.path(),
+    );
+    let diagnostic = memory.failed(static_entry);
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(memory.ok(dynamic_entry), json!("SyntaxError"));
+
+    let root = dir.join("root");
+    dir.write("root/data.json", "{\"a\": 1}");
+    let disk = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+    let diagnostic = disk.failed(static_entry);
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(disk.ok(dynamic_entry), json!("SyntaxError"));
+}
+
+#[test]
+fn a_leading_byte_order_mark_is_invalid_json_like_json_parse() {
+    let dir = TempDir::new("json-bom");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("data.json", "\u{feff}{\"a\": 1}")),
+        dir.path(),
+    );
+
+    let diagnostic =
+        bench.failed("import cfg from \"./data.json\" with { type: \"json\" }; return cfg;");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(diagnostic.location, Some((1, 1)));
+    assert!(
+        diagnostic
+            .message_lossy()
+            .contains("Invalid JSON in \"data.json\""),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+
+    assert_eq!(
+        bench.ok(
+            "try { await import(\"./data.json\", { with: { type: \"json\" } }); return \"resolved\"; } catch (e) { return e.name; }"
+        ),
+        json!("SyntaxError")
+    );
+
+    assert_eq!(
+        bench.ok(r#"try { JSON.parse("\uFEFF{\"a\": 1}"); return "parsed"; } catch (e) { return e.name; }"#),
+        json!("SyntaxError")
+    );
+}
+
+// ---- cache isolation and loaders --------------------------------------------------------------------------------
+
+#[test]
+fn a_javascript_module_imported_first_as_json_does_not_collide_in_the_cache() {
+    let dir = TempDir::new("json-cache-isolation");
+    let entry = r#"
+        import a from "./a.js";
+        let name = "resolved";
+        try {
+          await import("./a.js", { with: { type: "json" } });
+        } catch (e) {
+          name = e.name;
+        }
+        return [a, name];
+    "#;
+
+    let memory = module_bench(
+        Modules::new(MemoryLoader::new().with_source("a.js", "export default \"js-value\";")),
+        dir.path(),
+    );
+    assert_eq!(memory.ok(entry), json!(["js-value", "SyntaxError"]));
+
+    let root = dir.join("root");
+    dir.write("root/a.js", "export default \"js-value\";");
+    let disk = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+    assert_eq!(disk.ok(entry), json!(["js-value", "SyntaxError"]));
+}
+
+#[test]
+fn a_dual_valid_file_keeps_separate_javascript_and_json_caches() {
+    let dir = TempDir::new("json-dual-valid");
+    let entry = r#"
+        import * as jsNs from "./val.json";
+        import jsonVal from "./val.json" with { type: "json" };
+        return [Object.keys(jsNs), jsonVal];
+    "#;
+
+    let memory = module_bench(
+        Modules::new(MemoryLoader::new().with_source("val.json", "\"hello\"")),
+        dir.path(),
+    );
+    assert_eq!(memory.ok(entry), json!([[], "hello"]));
+
+    let root = dir.join("root");
+    dir.write("root/val.json", "\"hello\"");
+    let disk = module_bench(Modules::new(FsLoader::in_root(&root)), &root);
+    assert_eq!(disk.ok(entry), json!([[], "hello"]));
+}
+
+#[test]
+fn fs_loader_json_cache_hits_and_invalidates_on_a_changed_file() {
+    let dir = TempDir::new("json-fs-cache");
+    let entry = "import cfg from \"./data.json\" with { type: \"json\" }; return cfg.value;";
+
+    // A direct JSON import: read once, hit while unchanged, read again after an edit.
+    let direct_root = dir.join("direct");
+    dir.write("direct/data.json", "{\"value\":1}");
+    let loader = FsLoader::in_root(&direct_root);
+    let bench = module_bench(Modules::new(loader.clone()), &direct_root);
+    assert_eq!(bench.ok(entry), json!(1));
+    let misses = loader.cache_misses();
+    let hits = loader.cache_hits();
+    assert!(misses >= 1, "the first run reads the JSON file");
+    assert_eq!(hits, 0, "nothing was cached yet");
+
+    assert_eq!(bench.ok(entry), json!(1));
+    assert!(
+        loader.cache_hits() > hits,
+        "an unchanged JSON file is a cache hit"
+    );
+    assert_eq!(
+        loader.cache_misses(),
+        misses,
+        "an unchanged JSON file is not read again"
+    );
+
+    dir.write("direct/data.json", "{\"value\":2222}");
+    assert_eq!(bench.ok(entry), json!(2222));
+    assert!(
+        loader.cache_misses() > misses,
+        "an edited JSON file is read again"
+    );
+
+    // A JSON file reached through a JavaScript module: editing it invalidates both.
+    let transitive_root = dir.join("transitive");
+    dir.write("transitive/data.json", "{\"value\":1}");
+    dir.write(
+        "transitive/b.js",
+        "import cfg from \"./data.json\" with { type: \"json\" };\nexport const value = cfg.value;",
+    );
+    let loader = FsLoader::in_root(&transitive_root);
+    let bench = module_bench(Modules::new(loader.clone()), &transitive_root);
+    let entry = "import { value } from \"./b.js\"; return value;";
+    assert_eq!(bench.ok(entry), json!(1));
+    let misses = loader.cache_misses();
+    let hits = loader.cache_hits();
+    assert!(misses >= 2, "the JavaScript module and its JSON both load");
+
+    assert_eq!(bench.ok(entry), json!(1));
+    assert!(loader.cache_hits() > hits);
+    assert_eq!(loader.cache_misses(), misses);
+
+    dir.write("transitive/data.json", "{\"value\":3333}");
+    assert_eq!(bench.ok(entry), json!(3333));
+    assert!(
+        loader.cache_misses() > misses,
+        "an edited transitive JSON file invalidates its importer too"
+    );
+}
+
+#[test]
+fn memory_loader_json_invalidates_on_a_new_source() {
+    let dir = TempDir::new("json-memory-invalidate");
+    let loader = MemoryLoader::new().with_source("data.json", "{\"value\":1}");
+    let bench = module_bench(Modules::new(loader.clone()), dir.path());
+    let static_entry = "import cfg from \"./data.json\" with { type: \"json\" }; return cfg.value;";
+    let dynamic_entry = "const m = await import(\"./data.json\", { with: { type: \"json\" } }); return m.default.value;";
+
+    assert_eq!(bench.ok(static_entry), json!(1));
+    loader.insert_source("data.json", "{\"value\":2}");
+    assert_eq!(bench.ok(static_entry), json!(2));
+
+    assert_eq!(bench.ok(dynamic_entry), json!(2));
+    loader.insert_source("data.json", "{\"value\":3}");
+    assert_eq!(bench.ok(dynamic_entry), json!(3));
+}
+
+#[test]
+fn json_modules_enforce_max_source_bytes_statically_and_dynamically() {
+    let dir = TempDir::new("json-limits");
+    let limit = 512;
+    let head = "{\"v\":1}";
+    let exact = format!("{head}{}", " ".repeat(limit - head.len()));
+    let over = format!("{head}{}", " ".repeat(limit + 1 - head.len()));
+    assert_eq!(exact.len(), limit);
+    assert_eq!(over.len(), limit + 1);
+
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source("exact.json", exact)
+                .with_source("over.json", over),
+        )
+        .with_limits(small_limits(limit)),
+        dir.path(),
+    );
+
+    assert_eq!(
+        bench.ok("import cfg from \"./exact.json\" with { type: \"json\" }; return cfg.v;"),
+        json!(1)
+    );
+    assert_eq!(
+        bench.ok(
+            "const m = await import(\"./exact.json\", { with: { type: \"json\" } }); return m.default.v;"
+        ),
+        json!(1)
+    );
+
+    let diagnostic =
+        bench.failed("import cfg from \"./over.json\" with { type: \"json\" }; return cfg.v;");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(
+        diagnostic.message_lossy(),
+        format!("Program is larger than {limit} bytes.")
+    );
+    assert_eq!(diagnostic.location, None);
+
+    assert_eq!(
+        bench.ok(
+            "try { await import(\"./over.json\", { with: { type: \"json\" } }); return \"resolved\"; } catch (e) { return [e.name, e.message.includes(\"larger than 512 bytes\")]; }"
+        ),
+        json!(["Error", true])
+    );
+}
+
+#[test]
+fn json_imports_of_host_modules_fail_cleanly() {
+    let dir = TempDir::new("json-host-module");
+    let bench = module_bench(Modules::new(MemoryLoader::new()), dir.path());
+
+    let diagnostic =
+        bench.failed("import fs from 'std:fs' with { type: 'json' }; return typeof fs.write;");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ExecutionFailure);
+    assert!(
+        diagnostic
+            .message_lossy()
+            .contains("Cannot import host module \"std:fs\" as JSON."),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+
+    assert_eq!(
+        bench.ok(
+            "try { await import('std:fs', { with: { type: 'json' } }); return 'resolved'; } catch (e) { return [e.name, e.message]; }"
+        ),
+        json!(["Error", "Cannot import host module \"std:fs\" as JSON."])
+    );
+}
+
+#[test]
+fn json_imports_of_precompiled_modules_and_host_values_fail_cleanly() {
+    let dir = TempDir::new("json-precompiled-value");
+    let pre = Modules::precompile("export default 1;", "pre.js", false).expect("precompiles");
+    let module = CompiledModule::from_bytes(&pre.bytes).expect("the bytes decode");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_compiled("pre.js", module, pre.has_tla)),
+        dir.path(),
+    );
+
+    let diagnostic =
+        bench.failed("import pre from \"./pre.js\" with { type: \"json\" }; return pre;");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ExecutionFailure);
+    assert!(
+        diagnostic
+            .message_lossy()
+            .contains("Cannot import precompiled module \"pre.js\" as JSON."),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+    assert_eq!(
+        bench.ok(
+            "try { await import(\"./pre.js\", { with: { type: \"json\" } }); return 'resolved'; } catch (e) { return [e.name, e.message]; }"
+        ),
+        json!(["Error", "Cannot import precompiled module \"pre.js\" as JSON."])
+    );
+
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_value("@host/value", HostValue::from("held"))),
+        dir.path(),
+    );
+    let diagnostic = bench.failed("import v from '@host/value' with { type: 'json' }; return v;");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ExecutionFailure);
+    assert!(
+        diagnostic
+            .message_lossy()
+            .contains("Cannot import host value module \"@host/value\" as JSON."),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+    assert_eq!(
+        bench.ok(
+            "try { await import('@host/value', { with: { type: 'json' } }); return 'resolved'; } catch (e) { return [e.name, e.message]; }"
+        ),
+        json!(["Error", "Cannot import host value module \"@host/value\" as JSON."])
+    );
+}
+
+// ---- durability -------------------------------------------------------------------------------------------------
+
+/// Runs a top-level-await module that imports JSON until `hostDouble` is pending, and saves the state.
+fn suspend_json_tla_run(
+    bench: &Bench,
+    gate: &Gate,
+    attempts: &Arc<AtomicU32>,
+) -> (Runtime, Snapshot) {
+    let runtime = base_runtime(bench)
+        .globals({
+            let gate = gate.clone();
+            let attempts = attempts.clone();
+            move |_| {
+                let gate = gate.clone();
+                let attempts = attempts.clone();
+                let host_double = HostFunction::new_async(move |args, _| {
+                    gate.mark();
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    let value = args.first().and_then(HostValue::as_f64).unwrap_or(0.0);
+                    async move {
+                        if attempt == 0 {
+                            // The first attempt never settles: the run has to be suspended and resumed.
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(HostValue::Number(value * 2.0))
+                    }
+                })
+                .idempotent();
+                vec![("hostDouble".to_owned(), HostValue::from(host_double))]
+            }
+        })
+        .limits(Limits {
+            timeout_ms: Some(30_000),
+            ..Limits::default()
+        });
+    let entry = bench
+        .modules
+        .prepare_entry(
+            "import { cfg, result, again } from \"./tla_json.js\"; return [result, cfg === again, cfg.v];",
+            "entry.js",
+            false,
+        )
+        .expect("prepares");
+    let compiled = entry.compile(&runtime).expect("compiles");
+    let program = runtime.program(&compiled, &ProgramOptions::new().run_id("json-tla-suspend"));
+    let state = suspend_to_snapshot(program, gate);
+    (runtime, state)
+}
+
+#[test]
+fn a_json_import_suspends_and_resumes_with_identity_intact() {
+    let dir = TempDir::new("json-tla-suspend");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source("data.json", "{\"v\":7}")
+                .with_source(
+                    "tla_json.js",
+                    "import cfg from \"./data.json\" with { type: \"json\" };\n\
+                     import again from \"./data.json\" with { type: \"json\" };\n\
+                     export const result = await hostDouble(cfg.v);\n\
+                     export { cfg, again };",
+                ),
+        ),
+        dir.path(),
+    );
+
+    let gate = Gate::default();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let (runtime, state) = suspend_json_tla_run(&bench, &gate, &attempts);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "the host call started");
+    assert_eq!(resume_json(&runtime, &state), json!([14, true, 7]));
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "the idempotent host call ran again on resume"
+    );
+}
+
+#[test]
+fn a_session_round_trips_a_json_import() {
+    let dir = TempDir::new("json-session");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new().with_source("data.json", "{\"value\":41,\"items\":[1,2]}"),
+        ),
+        dir.path(),
+    );
+    let entry = bench.prepare(
+        "import cfg from \"./data.json\" with { type: \"json\" };\n\
+         export function read() { return [cfg.value, cfg.items.length]; }",
+        "entry.js",
+        false,
+    );
+    assert_eq!(entry.static_imports, vec!["./data.json".to_owned()]);
+
+    let runtime = limited(&bench);
+    let compiled = entry.compile(&runtime).expect("compiles");
+    let (mut session, start) = runtime.session(&compiled, &ProgramOptions::new());
+    assert!(start.result.is_ok(), "the session's top level runs");
+
+    let call = |session: &mut psychoscript::Session| ok_json(session.call("read", &[]));
+    assert_eq!(call(&mut session), json!([41, 2]));
+
+    let saved = session.save().expect("the session saves");
+    let decoded = psychoscript::from_bytes(&psychoscript::to_bytes(&saved)).expect("reads back");
+    let mut restored = runtime
+        .restore_session(&decoded)
+        .expect("the session restores");
+    assert_eq!(call(&mut restored), json!([41, 2]));
+}

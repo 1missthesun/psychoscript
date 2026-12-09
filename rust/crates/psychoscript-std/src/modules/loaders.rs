@@ -17,7 +17,9 @@ use std::time::SystemTime;
 
 use psychoscript::{CompiledModule, HostValue};
 
-use super::{LoadedModule, ModuleLoader};
+use super::{
+    ImportKind, LoadedModule, ModuleLoader, current_import_kind, mark_cached_json, mark_kind_aware,
+};
 use crate::scope::{Digest, FsScope, canonicalize_loose, normalize};
 
 /// The modules a run's loader has in memory.
@@ -36,15 +38,18 @@ struct MemoryState {
 
 /// One module in a [`MemoryLoader`].
 enum MemoryEntry {
-    /// Text, and what it last compiled to: `None` until a run compiles it, and cleared whenever new text
-    /// arrives, so the cache never outlives the source it was made from.
+    /// Text, and what it last compiled to as each kind of module: `None` until a run compiles it, and cleared
+    /// whenever new text arrives, so the cache never outlives the source it was made from.
     Source {
         code: String,
         typescript: bool,
         compiled: Option<(CompiledModule, bool)>,
-        /// True only after `load` handed out this exact source; cleared on any mutation so a stale
-        /// `on_compiled` from an earlier concurrent compilation cannot overwrite newer source.
+        /// True only after `load` handed out this exact source as JavaScript; cleared on any mutation so a
+        /// stale `on_compiled` from an earlier concurrent compilation cannot overwrite newer source.
         compiled_allowed: bool,
+        compiled_json: Option<CompiledModule>,
+        /// True only after `load` handed out this exact source as JSON, on the same terms.
+        compiled_json_allowed: bool,
     },
     /// A module the embedder compiled itself.
     Compiled {
@@ -100,6 +105,8 @@ impl MemoryLoader {
                 typescript: false,
                 compiled: None,
                 compiled_allowed: false,
+                compiled_json: None,
+                compiled_json_allowed: false,
             },
             true,
         );
@@ -115,6 +122,8 @@ impl MemoryLoader {
                 typescript: true,
                 compiled: None,
                 compiled_allowed: false,
+                compiled_json: None,
+                compiled_json_allowed: false,
             },
             true,
         );
@@ -140,11 +149,15 @@ impl MemoryLoader {
                 if let MemoryEntry::Source {
                     compiled,
                     compiled_allowed,
+                    compiled_json,
+                    compiled_json_allowed,
                     ..
                 } = stored
                 {
                     *compiled = None;
                     *compiled_allowed = false;
+                    *compiled_json = None;
+                    *compiled_json_allowed = false;
                 }
             }
         }
@@ -170,6 +183,8 @@ impl ModuleLoader for MemoryLoader {
         referrer: Option<&str>,
         specifier: &str,
     ) -> Result<Option<LoadedModule>, String> {
+        mark_kind_aware();
+        let kind = current_import_kind();
         let relative = is_relative(specifier);
         let base = if relative {
             resolve_relative(referrer, specifier)?
@@ -179,15 +194,7 @@ impl ModuleLoader for MemoryLoader {
         let mut state = self.state_mut();
         for candidate in key_candidates(&base) {
             if let Some(entry) = state.entries.get_mut(&candidate) {
-                if let MemoryEntry::Source {
-                    compiled: None,
-                    compiled_allowed,
-                    ..
-                } = entry
-                {
-                    *compiled_allowed = true;
-                }
-                return Ok(Some(loaded(&candidate, entry)));
+                return Ok(Some(loaded(&candidate, entry, kind)));
             }
         }
         drop(state);
@@ -200,14 +207,27 @@ impl ModuleLoader for MemoryLoader {
 
     fn on_compiled(&self, id: &str, module: &CompiledModule, has_tla: bool) {
         let mut state = self.state_mut();
-        if let Some(MemoryEntry::Source {
+        let Some(MemoryEntry::Source {
             compiled,
             compiled_allowed,
+            compiled_json,
+            compiled_json_allowed,
             ..
         }) = state.entries.get_mut(id)
-            && *compiled_allowed
-        {
-            *compiled = Some((module.clone(), has_tla));
+        else {
+            return;
+        };
+        match current_import_kind() {
+            ImportKind::Js => {
+                if *compiled_allowed {
+                    *compiled = Some((module.clone(), has_tla));
+                }
+            }
+            ImportKind::Json => {
+                if *compiled_json_allowed {
+                    *compiled_json = Some(module.clone());
+                }
+            }
         }
     }
 
@@ -275,10 +295,11 @@ struct FsLoaderInner {
     cache_misses: AtomicU64,
 }
 
-/// A file as the cache knew it.
+/// A file as the cache knew it, with what it compiled to as each kind of module.
 struct FsCacheEntry {
     stamp: FileStamp,
     compiled: Option<(CompiledModule, bool)>,
+    compiled_json: Option<CompiledModule>,
 }
 
 /// What tells a changed file from an unchanged one without reading it.
@@ -683,22 +704,42 @@ impl FsLoader {
         }
         self.ids_mut().insert(id.clone(), canonical_path.clone());
         let pre_stamp = FileStamp::of(&meta);
-        let cached = match self.cache().get(&canonical_path) {
-            Some(entry) if entry.stamp == pre_stamp => entry
-                .compiled
-                .as_ref()
-                .map(|(module, has_tla)| (module.clone(), *has_tla)),
-            _ => None,
-        };
-        if let Some((module, has_tla)) = cached
-            && self.deps_unchanged(&canonical_path)
-        {
-            self.inner.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(LoadedModule::Compiled {
-                id,
-                module,
-                has_tla,
-            });
+        let kind = current_import_kind();
+        match kind {
+            ImportKind::Json => {
+                let cached = match self.cache().get(&canonical_path) {
+                    Some(entry) if entry.stamp == pre_stamp => entry.compiled_json.clone(),
+                    _ => None,
+                };
+                if let Some(module) = cached {
+                    self.inner.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    mark_cached_json();
+                    return Ok(LoadedModule::Compiled {
+                        id,
+                        module,
+                        has_tla: false,
+                    });
+                }
+            }
+            ImportKind::Js => {
+                let cached = match self.cache().get(&canonical_path) {
+                    Some(entry) if entry.stamp == pre_stamp => entry
+                        .compiled
+                        .as_ref()
+                        .map(|(module, has_tla)| (module.clone(), *has_tla)),
+                    _ => None,
+                };
+                if let Some((module, has_tla)) = cached
+                    && self.deps_unchanged(&canonical_path)
+                {
+                    self.inner.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(LoadedModule::Compiled {
+                        id,
+                        module,
+                        has_tla,
+                    });
+                }
+            }
         }
         self.inner.cache_misses.fetch_add(1, Ordering::Relaxed);
         let code = std::fs::read_to_string(&canonical_path).map_err(|error| error.to_string())?;
@@ -708,13 +749,24 @@ impl FsLoader {
         {
             let mut cache = self.cache_mut();
             if post_stamp == Some(pre_stamp) {
-                cache.insert(
-                    canonical_path.clone(),
-                    FsCacheEntry {
-                        stamp: pre_stamp,
-                        compiled: None,
-                    },
-                );
+                // A compilation of another kind for these same bytes stays: only the kind that missed is cleared.
+                if let Some(entry) = cache.get_mut(&canonical_path)
+                    && entry.stamp == pre_stamp
+                {
+                    match kind {
+                        ImportKind::Json => entry.compiled_json = None,
+                        ImportKind::Js => entry.compiled = None,
+                    }
+                } else {
+                    cache.insert(
+                        canonical_path.clone(),
+                        FsCacheEntry {
+                            stamp: pre_stamp,
+                            compiled: None,
+                            compiled_json: None,
+                        },
+                    );
+                }
             } else {
                 // File changed while reading: do not cache these bytes under either stamp.
                 cache.remove(&canonical_path);
@@ -740,6 +792,7 @@ impl ModuleLoader for FsLoader {
         referrer: Option<&str>,
         specifier: &str,
     ) -> Result<Option<LoadedModule>, String> {
+        mark_kind_aware();
         if specifier.contains('\0') {
             return Err(format!(
                 "Cannot import \"{specifier}\": the path contains a NUL byte"
@@ -801,7 +854,10 @@ impl ModuleLoader for FsLoader {
             && entry.stamp == current_stamp
         {
             // Store only when the file on disk still matches the stamp recorded for the bytes that compiled.
-            entry.compiled = Some((module.clone(), has_tla));
+            match current_import_kind() {
+                ImportKind::Js => entry.compiled = Some((module.clone(), has_tla)),
+                ImportKind::Json => entry.compiled_json = Some(module.clone()),
+            }
         }
     }
 
@@ -851,24 +907,52 @@ impl ModuleLoader for FsLoader {
     }
 }
 
-/// A module entry as the loader hands it to a run: its text, its compiled form or its value, as it was stored.
-fn loaded(id: &str, entry: &MemoryEntry) -> LoadedModule {
+/// A module entry as the loader hands it to a run: its text, its compiled form or its value, as it was stored,
+/// and as the kind of import it was asked for.
+fn loaded(id: &str, entry: &mut MemoryEntry, kind: ImportKind) -> LoadedModule {
     match entry {
         MemoryEntry::Source {
             code,
             typescript,
             compiled,
-            ..
-        } => match compiled {
-            Some((module, has_tla)) => LoadedModule::Compiled {
-                id: id.to_owned(),
-                module: module.clone(),
-                has_tla: *has_tla,
-            },
-            None => LoadedModule::Source {
-                id: id.to_owned(),
-                code: code.clone(),
-                typescript: *typescript,
+            compiled_allowed,
+            compiled_json,
+            compiled_json_allowed,
+        } => match kind {
+            ImportKind::Js => {
+                if compiled.is_none() {
+                    *compiled_allowed = true;
+                }
+                match compiled {
+                    Some((module, has_tla)) => LoadedModule::Compiled {
+                        id: id.to_owned(),
+                        module: module.clone(),
+                        has_tla: *has_tla,
+                    },
+                    None => LoadedModule::Source {
+                        id: id.to_owned(),
+                        code: code.clone(),
+                        typescript: *typescript,
+                    },
+                }
+            }
+            ImportKind::Json => match compiled_json {
+                Some(module) => {
+                    mark_cached_json();
+                    LoadedModule::Compiled {
+                        id: id.to_owned(),
+                        module: module.clone(),
+                        has_tla: false,
+                    }
+                }
+                None => {
+                    *compiled_json_allowed = true;
+                    LoadedModule::Source {
+                        id: id.to_owned(),
+                        code: code.clone(),
+                        typescript: *typescript,
+                    }
+                }
             },
         },
         MemoryEntry::Compiled { module, has_tla } => LoadedModule::Compiled {
@@ -937,7 +1021,7 @@ fn has_known_extension(specifier: &str) -> bool {
         Path::new(specifier)
             .extension()
             .and_then(|extension| extension.to_str()),
-        Some("js" | "mjs" | "ts" | "mts")
+        Some("js" | "mjs" | "ts" | "mts" | "json")
     )
 }
 
