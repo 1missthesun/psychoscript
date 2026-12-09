@@ -1072,7 +1072,7 @@ mod tests {
 
         let baseline = session.allocated_bytes();
 
-        // Allocate > 20,000 transient objects (5+ 320 KiB chunks) plus strings and map payloads.
+        // Allocate > 20,000 transient objects (20+ 80 KiB chunks) plus strings and map payloads.
         session
             .enter(|ctx| {
                 ctx.eval_module(
@@ -1091,8 +1091,8 @@ mod tests {
 
         let spiked = session.allocated_bytes();
         assert!(
-            spiked.heap_chunks >= 5 * 4096 * size_of::<Obj>(),
-            "expected multi-chunk spike (>= 5 chunks), got {}",
+            spiked.heap_chunks >= 20 * crate::collector::HEAP_CHUNK * size_of::<Obj>(),
+            "expected multi-chunk spike (>= 20 chunks), got {}",
             spiked.heap_chunks
         );
         assert!(spiked.heap_chunks > baseline.heap_chunks);
@@ -1111,7 +1111,7 @@ mod tests {
             spiked.heap_chunks
         );
         assert!(
-            after_gc.heap_chunks <= 2 * 4096 * size_of::<Obj>(),
+            after_gc.heap_chunks <= 2 * crate::collector::HEAP_CHUNK * size_of::<Obj>(),
             "expected at most 2 chunks after full GC, got {}",
             after_gc.heap_chunks
         );
