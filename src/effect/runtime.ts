@@ -26,6 +26,8 @@ import {
   type SessionBindingKind,
   type SessionOptions,
   type SessionStore,
+  type TrimOptions,
+  type TrimResult,
   type UnloadResult,
 } from "../runtime/session.js"
 import { type Snapshot, SnapshotError } from "../snapshot/snapshot.js"
@@ -41,6 +43,8 @@ export type {
   SessionOptions,
   SessionStore,
   Suspended,
+  TrimOptions,
+  TrimResult,
   UnloadResult,
 }
 export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "../runtime/options.js"
@@ -107,6 +111,11 @@ export type Session<R = never> = {
   readonly suspend: (options?: SuspendOptions) => Effect.Effect<Suspended, SuspendError>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
   readonly unload: (names?: ReadonlyArray<string>) => Effect.Effect<UnloadResult, SuspendError>
+  /**
+   * Unloads idle groups of bindings to the session's `store`: those unused in the latest `idleCells` cells (default 1)
+   * and about `minBytes` encoded bytes or more (default 16 KiB). Cheap when nothing went idle since the last call.
+   */
+  readonly trim: (options?: TrimOptions) => Effect.Effect<TrimResult, SuspendError>
   /** Saves the idle session to a snapshot. Fails with `SuspendError` while busy or over `options.maxBytes`. */
   readonly save: (options?: SuspendOptions) => Effect.Effect<Snapshot, SuspendError>
   /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
@@ -206,6 +215,7 @@ const wrapSession = <R>(session: CellSession<R>): Session<R> => ({
     return fromPromise(() => session.suspend(suspendOptions)) as Effect.Effect<Suspended, SuspendError>
   },
   unload: (names) => fromPromise(() => session.unload(names)) as Effect.Effect<UnloadResult, SuspendError>,
+  trim: (trimOptions) => fromPromise(() => session.trim(trimOptions)) as Effect.Effect<TrimResult, SuspendError>,
   save: (suspendOptions) => {
     checkMaxBytes(suspendOptions?.maxBytes)
     return Effect.try({

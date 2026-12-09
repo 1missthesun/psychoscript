@@ -695,14 +695,19 @@ const checkSessionMaps = (
 /**
  * Partitions requested loaded binding names into disjoint connected islands safe to unload independently.
  * Bindings sharing an object/symbol with any non-target loaded binding, global scope entry, or mutated built-in
- * are returned in `skipped`. Top-level session `Cell`s are cut points so closures don't pin other bindings.
+ * are returned in `skipped`, and as groups in `pinned` with the non-target bindings that share them. Top-level
+ * session `Cell`s are cut points so closures don't pin other bindings.
  */
 export const planUnload = (
   vm: Vm,
   bindings: ReadonlyMap<string, SavedCellBinding>,
   orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>,
   requested: ReadonlyArray<string>,
-): { readonly islands: Array<Array<string>>; readonly skipped: Array<string> } => {
+): {
+  readonly islands: Array<Array<string>>
+  readonly skipped: Array<string>
+  readonly pinned: Array<{ readonly names: Array<string>; readonly by: Set<string> }>
+} => {
   const islands: Array<Array<string>> = []
   const skipped: Array<string> = []
   const objectTargets: Array<string> = []
@@ -720,7 +725,7 @@ export const planUnload = (
       objectTargets.push(name)
     }
   }
-  if (objectTargets.length === 0) return { islands, skipped }
+  if (objectTargets.length === 0) return { islands, skipped, pinned: [] }
 
   const ctx = vm.ctx
   const names = ctx.intrinsics
@@ -744,25 +749,32 @@ export const planUnload = (
     return false
   }
 
-  const pinned = new Set<object | symbol>(anchorObjects)
+  // What each pinned object is reachable from: a non-target binding's name, or undefined for everything else.
+  const pinned = new Map<object | symbol, string | undefined>([...anchorObjects].map((object) => [object, undefined]))
   const pinnedRoots: Array<unknown> = [...changedBuiltins, ...vm.templates.values(), ...ctx.modules.values(), ...ctx.namespaces.values()]
   for (const global of ctx.globalScope.values()) pinnedRoots.push(global.value)
-  for (const [name, entry] of bindings) {
-    if (targetSet.has(name)) continue
-    if (entry.cell.v !== HOLE && !(entry.cell.v instanceof UnloadedCell)) pinnedRoots.push(entry.cell.v)
-  }
   walkGraph(pinnedRoots, {
     specs,
     hosts: ctx.hosts,
     enter: (item) => !anchorObjects.has(item as object) && !isStopped(item, true),
     visit: (item) => {
-      if (!changedBuiltins.has(item as object)) pinned.add(item)
+      if (!changedBuiltins.has(item as object)) pinned.set(item, undefined)
     },
   })
+  for (const [name, entry] of bindings) {
+    if (targetSet.has(name) || entry.cell.v === HOLE || entry.cell.v instanceof UnloadedCell) continue
+    walkGraph([entry.cell.v], {
+      specs,
+      hosts: ctx.hosts,
+      enter: (item) => !pinned.has(item) && !isStopped(item, false),
+      visit: (item) => pinned.set(item, name),
+    })
+  }
 
   // Union-find across object targets that share any non-intrinsic object or unique symbol.
   const parent = new Map<string, string>(objectTargets.map((n) => [n, n]))
   const pinnedGroup = new Set<string>()
+  const pinners = new Map<string, Set<string>>()
   const find = (x: string): string => {
     let cur = x
     while (parent.get(cur) !== cur) cur = parent.get(cur)!
@@ -801,6 +813,8 @@ export const planUnload = (
         if (isStopped(item, false)) return false
         if (pinned.has(item)) {
           pinnedGroup.add(find(name))
+          const by = pinned.get(item)
+          if (by !== undefined) pinners.set(name, (pinners.get(name) ?? new Set()).add(by))
           return false
         }
         const prev = owner.get(item)
@@ -817,10 +831,15 @@ export const planUnload = (
   }
 
   const groups = new Map<string, Array<string>>()
+  const kept = new Map<string, { readonly names: Array<string>; readonly by: Set<string> }>()
   for (const name of objectTargets) {
     const root = find(name)
     if (pinnedGroup.has(root)) {
       skipped.push(name)
+      const group = kept.get(root) ?? { names: [], by: new Set<string>() }
+      group.names.push(name)
+      for (const by of pinners.get(name) ?? []) group.by.add(by)
+      kept.set(root, group)
       continue
     }
     const list = groups.get(root) ?? []
@@ -828,7 +847,7 @@ export const planUnload = (
     groups.set(root, list)
   }
   for (const list of groups.values()) islands.push(list)
-  return { islands, skipped }
+  return { islands, skipped, pinned: [...kept.values()] }
 }
 
 /** Returns every cell source id still reachable from currently loaded bindings or mutated built-ins. */

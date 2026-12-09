@@ -140,7 +140,11 @@ added or unused ones removed while still rejecting missing referenced/mutated ho
 (or `program.suspend(options?)`) snapshots all active cells together into one snapshot; `runtime.experimental.resume(state, options?)`
 returns `{ session, program, programs }` and still requires identical host globals. Passing a pluggable `store: { put, get }` (sync or
 async) enables `session.unload(names?)` to move cold top-level bindings (grouping shared objects into islands) out of
-memory and fault them back in lazily on access. `session.bindings()` returns a summary (`lastCell`, `lastUsedCell`,
+memory and fault them back in lazily on access. `session.trim({ idleCells?, minBytes?, all? })` picks them itself: every
+group no cell used in the latest `idleCells` cells (default 1) and estimated at `minBytes` encoded bytes or more
+(default 16 KiB), or every group with `all: true`. It returns the groups it unloaded with their bytes, the idle groups
+it kept because a binding in use shares them, and how many groups were loaded back since the last `trim()`. A call
+with nothing newly idle costs about as much as listing the binding names. `session.bindings()` returns a summary (`lastCell`, `lastUsedCell`,
 `loaded`, `storeKey`, and a `sizeHint` counted a bounded way into nested values) without running getters or reading
 `store`; `lastUsedCell` is the latest cell that read or wrote a binding as it ran, through earlier cells' closures too.
 A session snapshot's `header.session.storeKeys` lists every store key it references, and a suspended one's

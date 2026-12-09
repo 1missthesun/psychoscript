@@ -5,6 +5,7 @@ import { Cell, HOLE, UnloadedCell } from "../opcodes.js"
 import {
   type BindingSummary,
   captureIsland,
+  type IslandIndex,
   islandIndex,
   liveSourceIds,
   planUnload,
@@ -65,6 +66,24 @@ export type UnloadResult = {
   readonly skipped: ReadonlyArray<string>
   /** Store keys written during this unload call. */
   readonly keys: ReadonlyArray<string>
+}
+
+export type TrimOptions = {
+  /** Unload a group only when none of its bindings was used in this many of the latest cells. Default 1. */
+  readonly idleCells?: number
+  /** Keep groups estimated at fewer encoded bytes than this. Default 16 KiB. */
+  readonly minBytes?: number
+  /** Unload every group that can be, ignoring `idleCells` and `minBytes`, for example before releasing the session. */
+  readonly all?: boolean
+}
+
+export type TrimResult = {
+  /** Groups of bindings written to `store` and cleared from memory, with their encoded size. */
+  readonly unloaded: ReadonlyArray<{ readonly names: ReadonlyArray<string>; readonly bytes: number }>
+  /** Idle groups kept in memory because they share state with `sharedWith`, bindings used in the latest cells. */
+  readonly skipped: ReadonlyArray<{ readonly names: ReadonlyArray<string>; readonly sharedWith: ReadonlyArray<string> }>
+  /** How many unloaded groups were loaded back from `store` since the last `trim()`. */
+  readonly reloads: number
 }
 
 /** A summary of one initialized top-level binding in a session. */
@@ -129,6 +148,10 @@ export class CellSession<R = never> {
   private unloading = false
   private suspended = false
   private faultEpoch = 0
+  private reloads = 0
+  // `trim()`'s memory of each binding's last use when it last considered it, and of the bindings that kept groups in.
+  private readonly trimmed = new Map<string, number>()
+  private trimPinners = new Set<string>()
 
   private constructor(
     setup: Setup<R>,
@@ -766,6 +789,76 @@ export class CellSession<R = never> {
    * loaded bindings. Also drops live cell source ASTs/bytecode no longer reachable from remaining loaded bindings.
    */
   async unload(names?: ReadonlyArray<string>): Promise<UnloadResult> {
+    return this.whileUnloading(async () => {
+      const plan = planUnload(this.ctx.vm, this.bindingsMap, this.orphans, names ?? [...this.bindingsMap.keys()])
+      const skipped = [...plan.skipped]
+      const unloaded: Array<string> = []
+      const keys: Array<string> = []
+      const index = plan.islands.length > 0 ? islandIndex(this.ctx.vm, this.bindingsMap, this.orphans) : undefined
+      for (const island of plan.islands) {
+        const stored = await this.storeIsland(island, index!)
+        if (stored === undefined) {
+          skipped.push(...island)
+          continue
+        }
+        unloaded.push(...island)
+        keys.push(stored.key)
+      }
+      this.dropUnusedSources(liveSourceIds(this.ctx.vm, this.bindingsMap))
+      return { unloaded, skipped, keys }
+    })
+  }
+
+  /**
+   * Moves idle groups of bindings that share state to `store`: those no cell used in the latest `idleCells` cells,
+   * estimated at `minBytes` or more. Skips the work when no binding went idle since the last call, and retries a
+   * group kept for sharing state with a used binding only once that binding goes idle too.
+   */
+  async trim(options?: TrimOptions): Promise<TrimResult> {
+    return this.whileUnloading(async () => {
+      const all = options?.all === true
+      const idleCells = options?.idleCells ?? 1
+      const minBytes = options?.minBytes ?? 16 * 1024
+      const idle: Array<string> = []
+      const fresh: Array<string> = []
+      for (const [name, binding] of this.bindingsMap) {
+        if (binding.cell.v === HOLE || binding.cell.v instanceof UnloadedCell) continue
+        const used = lastUsed(binding)
+        if (!all && used > this.nextSource - idleCells) continue
+        idle.push(name)
+        if (this.trimmed.get(name) !== used) fresh.push(name)
+        this.trimmed.set(name, used)
+      }
+      const sizes = new Map<string, number>()
+      const sizeOfGroup = (names: ReadonlyArray<string>) =>
+        names.reduce((sum, name) => {
+          const size = sizes.get(name) ?? bytesOf(this.bindingsMap.get(name)!.cell.v as Value)
+          sizes.set(name, size)
+          return sum + size
+        }, 0)
+      const reloads = this.reloads
+      this.reloads = 0
+      const due =
+        all || fresh.some((name) => this.trimPinners.has(name)) || (fresh.length > 0 && sizeOfGroup(fresh) >= minBytes)
+      if (!due) return { unloaded: [], skipped: [], reloads }
+      const plan = planUnload(this.ctx.vm, this.bindingsMap, this.orphans, idle)
+      this.trimPinners = new Set(plan.pinned.flatMap((group) => [...group.by]))
+      const islands = all ? plan.islands : plan.islands.filter((island) => sizeOfGroup(island) >= minBytes)
+      const index = islands.length > 0 ? islandIndex(this.ctx.vm, this.bindingsMap, this.orphans) : undefined
+      const unloaded: Array<{ readonly names: ReadonlyArray<string>; readonly bytes: number }> = []
+      for (const names of islands) {
+        const stored = await this.storeIsland(names, index!)
+        if (stored !== undefined) unloaded.push({ names, bytes: stored.bytes })
+      }
+      if (unloaded.length > 0) this.dropUnusedSources(liveSourceIds(this.ctx.vm, this.bindingsMap))
+      const skipped = plan.pinned
+        .filter((group) => group.by.size > 0)
+        .map((group) => ({ names: group.names, sharedWith: [...group.by] }))
+      return { unloaded, skipped, reloads }
+    })
+  }
+
+  private async whileUnloading<A>(work: () => Promise<A>): Promise<A> {
     if (this.store === undefined) {
       throw new SuspendError({ message: "The session has no store configured for unloading bindings.", running: [] })
     }
@@ -780,40 +873,7 @@ export class CellSession<R = never> {
     }
     this.unloading = true
     try {
-      const plan = planUnload(this.ctx.vm, this.bindingsMap, this.orphans, names ?? [...this.bindingsMap.keys()])
-      const skipped = [...plan.skipped]
-      const unloaded: Array<string> = []
-      const keys: Array<string> = []
-      const index = plan.islands.length > 0 ? islandIndex(this.ctx.vm, this.bindingsMap, this.orphans) : undefined
-      for (const island of plan.islands) {
-        const bytes = captureIsland(this.ctx.vm, {
-          island,
-          bindings: this.bindingsMap,
-          orphans: this.orphans,
-          sources: this.sources,
-          index,
-        })
-        if (bytes === undefined) {
-          skipped.push(...island)
-          continue
-        }
-        const putResult = this.store.put(bytes)
-        const key = putResult instanceof Promise ? await putResult : putResult
-        if (typeof key !== "string" || key.length === 0) {
-          throw new SuspendError({ message: "SessionStore.put() must return a non-empty string key.", running: [] })
-        }
-        const token = new UnloadedCell(key, [...island])
-        for (const name of island) {
-          const entry = this.bindingsMap.get(name)!
-          entry.summary = summarize(entry.cell.v as Value)
-          entry.cell.v = token
-          unloaded.push(name)
-        }
-        this.ctx.vm.unloadedCount += island.length
-        keys.push(key)
-      }
-      this.dropUnusedSources(liveSourceIds(this.ctx.vm, this.bindingsMap))
-      return { unloaded, skipped, keys }
+      return await work()
     } catch (error) {
       if (error instanceof SuspendError) throw error
       throw new SuspendError({
@@ -823,6 +883,33 @@ export class CellSession<R = never> {
     } finally {
       this.unloading = false
     }
+  }
+
+  private async storeIsland(
+    island: ReadonlyArray<string>,
+    index: IslandIndex,
+  ): Promise<{ readonly key: string; readonly bytes: number } | undefined> {
+    const bytes = captureIsland(this.ctx.vm, {
+      island,
+      bindings: this.bindingsMap,
+      orphans: this.orphans,
+      sources: this.sources,
+      index,
+    })
+    if (bytes === undefined) return undefined
+    const putResult = this.store!.put(bytes)
+    const key = putResult instanceof Promise ? await putResult : putResult
+    if (typeof key !== "string" || key.length === 0) {
+      throw new SuspendError({ message: "SessionStore.put() must return a non-empty string key.", running: [] })
+    }
+    const token = new UnloadedCell(key, [...island])
+    for (const name of island) {
+      const entry = this.bindingsMap.get(name)!
+      entry.summary = summarize(entry.cell.v as Value)
+      entry.cell.v = token
+    }
+    this.ctx.vm.unloadedCount += island.length
+    return { key, bytes: bytes.byteLength }
   }
 
   /** Serializes this session's idle state to a snapshot. Fails with `SuspendError` while busy or over `maxBytes`. */
@@ -940,6 +1027,7 @@ export class CellSession<R = never> {
         parse: parseSavedSource,
         interruption: () => new Interruption(),
       })
+      this.reloads++
       for (let i = 0; i < unloaded.names.length; i++) {
         const entry = this.bindingsMap.get(unloaded.names[i]!)!
         if (entry.cell.v !== unloaded) continue
@@ -1113,25 +1201,46 @@ const summarize = (value: Value): BindingSummary => {
   return { type, sizeHint: sizeOf(value), preview: previewOf(value, type) }
 }
 
-// How many values `sizeOf` counts per binding, and how many entries of each object, so a huge graph costs no more
+// How many values `measure` counts per binding, and how many entries of each object, so a huge graph costs no more
 // than a small one.
 const SIZE_BUDGET = 4096
 const SIZE_SAMPLE = 64
 
-// Sums `ownSize` over the value and what its elements, entries and data properties reach, breadth first, without
+const sizeOf = (value: Value): number => measure(value, (item, size) => (typeof item === "string" ? item.length : size))
+
+// About what `value` takes in an unloaded group's encoded bytes: within 0.84-1.14x for 80 real bindings of 4 KB to
+// 9 MB, lower for long numbers past an array's first entries and for non-ASCII text.
+const bytesOf = (value: Value): number => measure(value, encodedBytes)
+
+// What one value adds to its encoded record, given `ownSize` for an object, not counting the values it refers to.
+const encodedBytes = (item: Value, size: number): number => {
+  if (typeof item === "string") return item.length + 3
+  if (typeof item === "number") return String(item).length + 1
+  if (!(item instanceof Obj)) return 5
+  if (item instanceof Arr) return 120 + size
+  if (item instanceof MapObj) return 200 + 2 * size
+  if (item instanceof SetObj) return 200 + size
+  if (item instanceof ArrayBufferObj || item instanceof DataViewObj || item instanceof Bytes) return 100 + (size * 4) / 3
+  return 70 + 4 * size
+}
+
+// Sums `cost` over the value and what its elements, entries and data properties reach, breadth first, without
 // following prototypes or running getters. An object's first `SIZE_SAMPLE` entries stand for all of them, and counting
 // stops after `SIZE_BUDGET` values, so for a big graph the result is an estimate.
-const sizeOf = (value: Value): number => {
+const measure = (value: Value, cost: (item: Value, size: number) => number): number => {
   const seen = new Set<Obj>()
   const queue: Array<readonly [Value, number]> = [[value, 1]]
   let total = 0
   for (let at = 0; at < queue.length && at < SIZE_BUDGET; at++) {
     const [item, weight] = queue[at]!
-    if (typeof item === "string") total += item.length * weight
-    if (!(item instanceof Obj) || seen.has(item)) continue
+    if (!(item instanceof Obj)) {
+      total += cost(item, 0) * weight
+      continue
+    }
+    if (seen.has(item)) continue
     seen.add(item)
     const size = ownSize(item)
-    total += size * weight
+    total += cost(item, size) * weight
     const sample = entries(item).take(SIZE_SAMPLE).toArray()
     const scale = sample.length < SIZE_SAMPLE ? weight : (weight * size) / SIZE_SAMPLE
     for (const entry of sample) for (const child of entry) if (queue.length < SIZE_BUDGET) queue.push([child, scale])

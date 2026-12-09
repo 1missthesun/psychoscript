@@ -756,6 +756,47 @@ test("psychoscript/effect supports unload and async store restore", async () => 
   expect(await Effect.runPromise(restored.eval("data[1]"))).toMatchObject({ ok: true, value: 20 })
 })
 
+test("trim unloads an idle big group and keeps the one the last cell used", async () => {
+  const session = Runtime.make().experimental.session({ store: makeMemoryStore().store })
+  await evalOk(session, "const old = 'a'.repeat(20000)")
+  await evalOk(session, "const fresh = 'b'.repeat(20000)")
+  expect((await session.trim()).unloaded.map((group) => group.names)).toEqual([["old"]])
+})
+
+test("trim keeps an idle group smaller than minBytes", async () => {
+  const session = Runtime.make().experimental.session({ store: makeMemoryStore().store })
+  await evalOk(session, "const small = 'a'.repeat(1000)")
+  await evalOk(session, "null")
+  expect((await session.trim()).unloaded).toEqual([])
+})
+
+test("trim with all unloads small and just-used groups too", async () => {
+  const session = EffectRuntime.make().experimental.session({ store: makeMemoryStore().store })
+  await Effect.runPromise(session.eval("const small = 1; const big = 'b'.repeat(20000)"))
+  const result = await Effect.runPromise(session.trim({ all: true }))
+  expect(result.unloaded.map((group) => group.names)).toEqual([["small"], ["big"]])
+})
+
+test("trim keeps a group shared with a just-used binding until that binding is idle too", async () => {
+  const session = Runtime.make().experimental.session({ store: makeMemoryStore().store })
+  await evalOk(session, "const rows = Array.from({ length: 2000 }, (_, i) => ({ i }))")
+  await evalOk(session, "const first = rows[0]")
+  await evalOk(session, "first")
+  expect(await session.trim()).toMatchObject({ unloaded: [], skipped: [{ names: ["rows"], sharedWith: ["first"] }] })
+  expect((await session.trim()).skipped).toEqual([])
+  await evalOk(session, "null")
+  expect((await session.trim()).unloaded.map((group) => group.names)).toEqual([["rows", "first"]])
+})
+
+test("trim reports unloaded bytes and the reloads since the last trim", async () => {
+  const session = Runtime.make().experimental.session({ store: makeMemoryStore().store })
+  await evalOk(session, "const big = 'b'.repeat(20000)")
+  await evalOk(session, "null")
+  expect((await session.trim()).unloaded[0]!.bytes).toBeGreaterThan(20000)
+  await evalOk(session, "big.length")
+  expect(await session.trim()).toMatchObject({ unloaded: [], reloads: 1 })
+})
+
 test("unload throws SuspendError when no store is configured", async () => {
   const session = Runtime.make().experimental.session()
   await evalOk(session, "const x = 1")

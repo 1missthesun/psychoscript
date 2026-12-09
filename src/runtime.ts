@@ -24,6 +24,8 @@ import {
   type SessionBindingKind,
   type SessionOptions,
   type SessionStore,
+  type TrimOptions,
+  type TrimResult,
   type UnloadResult,
 } from "./runtime/session.js"
 import type { Snapshot } from "./snapshot/snapshot.js"
@@ -39,6 +41,8 @@ export type {
   SessionOptions,
   SessionStore,
   Suspended,
+  TrimOptions,
+  TrimResult,
   UnloadResult,
 }
 export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "./runtime/options.js"
@@ -110,6 +114,11 @@ export type Session = {
   readonly suspend: (options?: SuspendOptions) => Promise<Suspended>
   /** Unloads cold top-level bindings to the session's `store`, freeing memory. Omit `names` to unload all eligible. */
   readonly unload: (names?: ReadonlyArray<string>) => Promise<UnloadResult>
+  /**
+   * Unloads idle groups of bindings to the session's `store`: those unused in the latest `idleCells` cells (default 1)
+   * and about `minBytes` encoded bytes or more (default 16 KiB). Cheap when nothing went idle since the last call.
+   */
+  readonly trim: (options?: TrimOptions) => Promise<TrimResult>
   /** Saves the idle session to a snapshot. Throws `SuspendError` while busy or over `options.maxBytes`. */
   readonly save: (options?: SuspendOptions) => Snapshot
   /** Shallow summary of initialized top-level bindings. Never invokes getters, traverses values, or reads `store`. */
@@ -166,6 +175,7 @@ const wrapSession = (session: CellSession<never>): Session => ({
     return session.suspend(suspendOptions)
   },
   unload: (names) => session.unload(names),
+  trim: (trimOptions) => session.trim(trimOptions),
   save: (suspendOptions) => session.save(suspendOptions),
   bindings: () => session.bindings(),
 })

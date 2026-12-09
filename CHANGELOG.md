@@ -13,6 +13,13 @@
   changes none of them restores the last one's snapshots instead of refusing them as another build. Ids from earlier
   releases (`<version>+<hash>`) still don't match, so this release reads none of them.
 
+- Sessions (experimental): `session.trim(options?)` unloads the groups of bindings that sharing state ties together
+  when none of their bindings was used in the latest `idleCells` cells (default 1) and they're estimated at
+  `minBytes` encoded bytes or more (default 16 KiB); `all: true` unloads every group that can be. It returns the
+  groups it unloaded with their encoded bytes, the idle groups kept because a binding in use shares them, and how many
+  groups were loaded back since the last call. A call with no newly idle binding doesn't walk any value, and a group
+  kept for a binding in use isn't tried again until that binding is idle too. Also on `psychoscript/effect`.
+
 - Sessions (experimental): `session.bindings()` entries have `lastUsedCell`, the latest cell that read or wrote the
   binding as it ran (`typeof` and closures made in earlier cells included), saved with the session; `lastCell` still
   counts a cell that only names the binding. Snapshots keep their format.
