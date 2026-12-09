@@ -329,27 +329,60 @@ class ReadableStream {
   }
   tee() {
     const reader = this.getReader()
-    const controllers = []
-    let reading = false
+    const branches = [
+      { controller: null, cancelled: false, reason: undefined },
+      { controller: null, cancelled: false, reason: undefined },
+    ]
+    let reading = null
+    let closed = false
+    const fail = (error) => {
+      closed = true
+      for (const branch of branches) {
+        if (!branch.cancelled) branch.controller.error(error)
+      }
+    }
     const pump = () => {
-      if (reading) return
-      reading = true
-      reader.read().then(
+      if (reading !== null) return reading
+      if (closed || (branches[0].cancelled && branches[1].cancelled)) return undefined
+      reading = reader.read().then(
         ({ value, done }) => {
-          reading = false
-          for (const controller of controllers) {
-            if (done) controller.close()
-            else controller.enqueue(value)
+          reading = null
+          if (closed) return
+          if (done) {
+            closed = true
+            for (const branch of branches) {
+              if (!branch.cancelled) branch.controller.close()
+            }
+            return
+          }
+          for (const branch of branches) {
+            if (!branch.cancelled) branch.controller.enqueue(value)
           }
         },
         (error) => {
-          reading = false
-          for (const controller of controllers) controller.error(error)
+          reading = null
+          fail(error)
         },
       )
+      return reading
     }
-    const branch = () => new ReadableStream({ start: (controller) => { controllers.push(controller) }, pull: pump })
-    return [branch(), branch()]
+    // The first branch's cancel resolves right away so sequential "await a.cancel(); await b.text()" cannot deadlock.
+    const make = (branch) => new ReadableStream({
+      start: (controller) => { branch.controller = controller },
+      pull: pump,
+      cancel: (reason) => {
+        branch.cancelled = true
+        branch.reason = reason
+        if (branches[0].cancelled && branches[1].cancelled && !closed) {
+          closed = true
+          return reader.cancel([branches[0].reason, branches[1].reason])
+        }
+        return undefined
+      },
+    })
+    const pair = [make(branches[0]), make(branches[1])]
+    reader.closed.catch(fail)
+    return pair
   }
   values() {
     const reader = this.getReader()

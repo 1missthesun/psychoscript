@@ -1092,6 +1092,261 @@ fn transform_stream_propagates_errors_to_both_sides() {
     );
 }
 
+#[test]
+fn readable_stream_tee_handles_branch_cancellation_and_errors() {
+    let bench = bench(&[]);
+    let outcome = bench.runtime().execute(
+        "const drain = async (stream) => {
+          const out = []
+          for await (const chunk of stream) out.push(chunk)
+          return out
+        }
+        let pulls1 = 0
+        let cancel1 = null
+        const s1 = new ReadableStream({
+          pull(controller) {
+            pulls1 += 1
+            if (pulls1 <= 3) controller.enqueue('c' + pulls1)
+            else controller.close()
+          },
+          cancel(reason) { cancel1 = reason },
+        })
+        const [a1, b1] = s1.tee()
+        await a1.cancel('drop-a')
+        const out1 = await drain(b1)
+
+        let pulls2 = 0
+        const s2 = new ReadableStream({
+          pull(controller) {
+            pulls2 += 1
+            if (pulls2 <= 4) controller.enqueue(pulls2)
+            else controller.close()
+          },
+        })
+        const [a2, b2] = s2.tee()
+        let first2
+        for await (const chunk of a2) { first2 = chunk; break }
+        const out2 = await drain(b2)
+
+        let cancelOrder1 = null
+        const s3 = new ReadableStream({
+          pull(controller) { controller.enqueue('x') },
+          cancel(reason) { cancelOrder1 = reason },
+        })
+        const [a3, b3] = s3.tee()
+        await a3.cancel('r1')
+        const midCancel3 = cancelOrder1
+        await b3.cancel('r2')
+
+        let cancelOrder2 = null
+        const s4 = new ReadableStream({
+          pull(controller) { controller.enqueue('x') },
+          cancel(reason) { cancelOrder2 = reason },
+        })
+        const [a4, b4] = s4.tee()
+        await b4.cancel('r2')
+        await a4.cancel('r1')
+
+        const s5 = new ReadableStream({
+          cancel() { throw new Error('src-cancel-boom') },
+        })
+        const [a5, b5] = s5.tee()
+        await a5.cancel('r1')
+        const cancelErr5 = await b5.cancel('r2').then(() => 'ok', (error) => error.message)
+
+        let asyncPulls = 0
+        const s6 = new ReadableStream({
+          async pull(controller) {
+            asyncPulls += 1
+            await time.sleep(1)
+            if (asyncPulls <= 2) controller.enqueue('tick' + asyncPulls)
+            else controller.close()
+          },
+        })
+        const [a6, b6] = s6.tee()
+        const out6a = await drain(a6)
+        const out6b = await drain(b6)
+
+        let midPulls = 0
+        let releasePull
+        const s6b = new ReadableStream({
+          pull(controller) {
+            midPulls += 1
+            if (midPulls === 1) {
+              return new Promise((resolve) => {
+                releasePull = () => {
+                  controller.enqueue('delayed')
+                  controller.close()
+                  resolve()
+                }
+              })
+            }
+            controller.close()
+          },
+        })
+        const [a6b, b6b] = s6b.tee()
+        const r6b = b6b.getReader()
+        const pendingRead6 = r6b.read()
+        await Promise.resolve()
+        await a6b.cancel('mid-pull')
+        releasePull()
+        const delayed6 = await pendingRead6
+        const done6 = await r6b.read()
+
+        let errCtrl
+        const s7 = new ReadableStream({
+          start(controller) {
+            errCtrl = controller
+            controller.enqueue('first')
+          },
+        })
+        const [a7, b7] = s7.tee()
+        await a7.cancel('done-with-a')
+        await Promise.resolve()
+        errCtrl.error(new Error('upstream-boom'))
+        await Promise.resolve()
+        const err7 = await b7.getReader().read().then(() => 'ok', (error) => error.message)
+
+        return {
+          pulls1,
+          cancel1,
+          out1,
+          pulls2,
+          first2,
+          out2,
+          midCancel3,
+          cancelOrder1,
+          cancelOrder2,
+          cancelErr5,
+          asyncPulls,
+          out6a,
+          out6b,
+          delayed6,
+          done6,
+          err7,
+        }",
+    );
+    assert!(
+        outcome.warnings.is_empty(),
+        "unexpected unhandled rejections/warnings: {:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        json_of(&outcome),
+        json!({
+            "pulls1": 4,
+            "cancel1": null,
+            "out1": ["c1", "c2", "c3"],
+            "pulls2": 5,
+            "first2": 1,
+            "out2": [1, 2, 3, 4],
+            "midCancel3": null,
+            "cancelOrder1": ["r1", "r2"],
+            "cancelOrder2": ["r1", "r2"],
+            "cancelErr5": "src-cancel-boom",
+            "asyncPulls": 3,
+            "out6a": ["tick1", "tick2"],
+            "out6b": ["tick1", "tick2"],
+            "delayed6": { "value": "delayed", "done": false },
+            "done6": { "done": true },
+            "err7": "upstream-boom",
+        })
+    );
+}
+
+#[cfg(feature = "fetch")]
+#[test]
+fn response_clone_survives_cancelling_one_copy_and_drains_cleanly() {
+    let (base, _log) = serve_with(|_seen, stream| {
+        stream.write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello world",
+        )?;
+        stream.flush()
+    });
+    let bindings = json!({ "base": base });
+    let bench = bench(&[]);
+    let runtime = bench.runtime();
+    let (mut session, started) = runtime.session(
+        r#"
+        let res = null
+        let copy = null
+        return {
+          cancelOneAndReadClone: async () => {
+            res = await fetch(base + '/body')
+            copy = res.clone()
+            await res.body.cancel()
+            return await copy.text()
+          },
+          readBothClones: async () => {
+            res = await fetch(base + '/body')
+            copy = res.clone()
+            return [await res.text(), await copy.text()]
+          },
+        }
+        "#,
+        &ProgramOptions::new().bindings(bindings.as_object().unwrap().clone()),
+    );
+    assert_ok(&started);
+
+    assert_eq!(
+        json_of(&session.call("cancelOneAndReadClone", &[])),
+        "hello world"
+    );
+    session
+        .save()
+        .expect("reading the surviving clone releases the response body");
+
+    assert_eq!(
+        json_of(&session.call("readBothClones", &[])),
+        json!(["hello world", "hello world"])
+    );
+    session
+        .save()
+        .expect("reading both clones releases the response body");
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn tee_cancels_underlying_compression_stream_only_when_both_branches_cancel() {
+    let bench = bench(&[]);
+    let runtime = bench.runtime();
+    let (mut session, started) = runtime.session(
+        r#"
+        // Keep the stream and both branches reachable across session.save() to prove SuspendGuard release.
+        let cs = null
+        let a = null
+        let b = null
+        return {
+          open: () => {
+            cs = new CompressionStream('gzip')
+            ;[a, b] = cs.readable.tee()
+          },
+          cancelFirst: async () => { await a.cancel('r1') },
+          cancelSecond: async () => { await b.cancel('r2') },
+        }
+        "#,
+        &ProgramOptions::new(),
+    );
+    assert_ok(&started);
+
+    assert_ok(&session.call("open", &[]));
+    let err = session
+        .save()
+        .expect_err("an open teed compression stream blocks save");
+    assert!(err.message.contains("active resource"), "{}", err.message);
+
+    assert_ok(&session.call("cancelFirst", &[]));
+    let err = session
+        .save()
+        .expect_err("cancelling only one branch keeps the compression stream live");
+    assert!(err.message.contains("active resource"), "{}", err.message);
+
+    assert_ok(&session.call("cancelSecond", &[]));
+    session
+        .save()
+        .expect("cancelling both branches closes the compression stream and releases its guard");
+}
+
 // ---- compression -------------------------------------------------------------------------------------------------
 
 #[cfg(feature = "compression")]
