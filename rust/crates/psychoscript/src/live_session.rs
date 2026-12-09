@@ -264,6 +264,47 @@ fn store_with_data_mut<T: 'static, R>(live_id: u64, f: impl FnOnce(&mut T) -> R)
     Some(f(val))
 }
 
+/// Heap bytes owned by the thread-local `LiveStore` for `live_id` (local closures and typed data).
+pub(crate) fn live_store_bytes(live_id: u64) -> usize {
+    LIVE_STORES
+        .try_with(|cell| {
+            let Ok(stores) = cell.try_borrow() else {
+                return 0;
+            };
+            let store = stores
+                .last
+                .as_ref()
+                .filter(|(id, _)| *id == live_id)
+                .map(|(_, s)| s)
+                .or_else(|| stores.map.get(&live_id));
+            let Some(store) = store else {
+                return 0;
+            };
+            let Ok(s) = store.try_borrow() else {
+                return 0;
+            };
+            let mut bytes = crate::mem_stats::arc_overhead()
+                .saturating_add(std::mem::size_of::<RefCell<LiveStore>>())
+                .saturating_add(crate::mem_stats::vec_bytes(&s.fns))
+                .saturating_add(crate::mem_stats::vec_bytes(&s.fn_free))
+                .saturating_add(
+                    crate::mem_stats::hash_table_bytes::<(TypeId, Box<dyn Any>)>(s.data.capacity()),
+                );
+            for slot in &s.fns {
+                if let Some(func) = &slot.func {
+                    bytes = bytes
+                        .saturating_add(crate::mem_stats::arc_overhead())
+                        .saturating_add(std::mem::size_of_val(&**func));
+                }
+            }
+            for val in s.data.values() {
+                bytes = bytes.saturating_add(std::mem::size_of_val(&**val));
+            }
+            bytes
+        })
+        .unwrap_or(0)
+}
+
 // ---------- VM-side cold tables (Send, boxed on Vm) ----------
 
 /// A pinned handle to a JavaScript value held by a [`LiveSession`].
@@ -356,6 +397,13 @@ impl LiveRoots {
             self.free.push(root.slot);
         }
     }
+
+    pub(crate) fn table_bytes(&self) -> usize {
+        std::mem::size_of::<LiveRoots>()
+            .saturating_add(crate::mem_stats::vec_bytes(&self.pinned))
+            .saturating_add(crate::mem_stats::vec_bytes(&self.free))
+            .saturating_add(crate::mem_stats::vec_bytes(&self.fn_free))
+    }
 }
 
 impl Drop for LiveRoots {
@@ -393,6 +441,12 @@ impl ObjIds {
     #[inline]
     pub(crate) fn forget(&mut self, id: Id) {
         self.map.remove(&id);
+    }
+
+    pub(crate) fn table_bytes(&self) -> usize {
+        std::mem::size_of::<ObjIds>().saturating_add(
+            crate::mem_stats::hash_table_bytes::<(Id, u64)>(self.map.capacity()),
+        )
     }
 }
 
@@ -696,6 +750,25 @@ impl LiveSession {
         let bytes = crate::heap::measure(vm);
         vm.host.run.set_heap_bytes(bytes);
         bytes as usize
+    }
+
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
+    /// session. See [`AllocatedBytes`](crate::AllocatedBytes) for what is included and excluded.
+    pub fn allocated_bytes(&self) -> crate::AllocatedBytes {
+        self.vm().allocated_bytes()
+    }
+
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
+    /// session, deduplicating shared `Arc` allocations (`ProtoMeta`, `FuncProto`, module sources,
+    /// shared host globals/buffers) against `seen_shared` across multiple sessions.
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured sessions
+    /// alive until the pass finishes so freed heap addresses are never reused mid-pass.
+    pub fn allocated_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> crate::AllocatedBytes {
+        self.vm().allocated_bytes_dedup(seen_shared)
     }
 
     /// Runs one bounded incremental GC step when a cycle is running or due and the VM is not busy.

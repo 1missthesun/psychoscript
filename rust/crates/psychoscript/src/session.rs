@@ -97,6 +97,33 @@ impl Session {
     pub fn save(&self) -> Result<Snapshot, SuspendError> {
         self.program.save_session()
     }
+
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
+    /// session, or [`AllocatedBytes::default()`](crate::AllocatedBytes::default) if the session
+    /// has no active VM (for example, after a startup failure). See
+    /// [`AllocatedBytes`](crate::AllocatedBytes) for what is included and excluded.
+    pub fn allocated_bytes(&self) -> crate::AllocatedBytes {
+        let mut seen = std::collections::HashSet::new();
+        self.allocated_bytes_dedup(&mut seen)
+    }
+
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
+    /// session, deduplicating shared `Arc` allocations (`ProtoMeta`, `FuncProto`, module sources,
+    /// shared host globals/buffers) against `seen_shared` across multiple sessions.
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured sessions
+    /// alive until the pass finishes so freed heap addresses are never reused mid-pass. Returns
+    /// [`AllocatedBytes::default()`](crate::AllocatedBytes::default) if the session has no active
+    /// VM.
+    pub fn allocated_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> crate::AllocatedBytes {
+        match self.program.session_vm_ref() {
+            Some(vm) => vm.allocated_bytes_dedup(seen_shared),
+            None => crate::AllocatedBytes::default(),
+        }
+    }
 }
 
 /// Sets up the call: a frame that calls the function and settles a promise with how it ended (as `Promise.try`

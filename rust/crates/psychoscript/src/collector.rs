@@ -422,6 +422,20 @@ enum AuxTrim {
     Shrink(u8),
 }
 
+impl AuxTrim {
+    fn heap_bytes(&self) -> usize {
+        let inner = match self {
+            AuxTrim::DropGrow { .. } | AuxTrim::Shrink(_) => 0,
+            AuxTrim::Grow(t) => crate::mem_stats::vec_bytes(&t.old),
+            AuxTrim::Bufs(t) => crate::mem_stats::vec_bytes(&t.old),
+            AuxTrim::Atoms(t) => crate::mem_stats::vec_bytes(&t.old),
+            AuxTrim::Cells(t) => crate::mem_stats::vec_bytes(&t.old),
+            AuxTrim::Wtf(t) => crate::mem_stats::vec_bytes(&t.old),
+        };
+        std::mem::size_of::<AuxTrim>().saturating_add(inner)
+    }
+}
+
 /// Temporarily paused string free-slot reuse while `Vm::making_builtins` installs lazy built-ins.
 pub(crate) struct PausedStrFree(Option<Vec<StrId>>, Option<Box<AuxTrim>>);
 
@@ -603,6 +617,34 @@ impl Heap {
     /// The objects in id order.
     pub fn iter(&self) -> impl Iterator<Item = &Obj> {
         self.base.get().iter().chain(self.chunks.iter().flatten())
+    }
+
+    /// Bytes reserved across owned heap chunk slabs and an owned `Base::Own` slab.
+    pub(crate) fn chunk_slab_bytes(&self) -> usize {
+        let mut bytes = crate::mem_stats::vec_bytes(&self.chunks);
+        for chunk in &self.chunks {
+            bytes = bytes.saturating_add(crate::mem_stats::vec_bytes(chunk));
+        }
+        if let Base::Own(base) = &self.base {
+            bytes = bytes.saturating_add(crate::mem_stats::vec_bytes(base));
+        }
+        bytes
+    }
+
+    /// Objects owned by this VM's heap (excluding static `&'static [Obj]` in `Base::Shared`).
+    pub(crate) fn owned_objs(&self) -> impl Iterator<Item = &Obj> {
+        let base = match &self.base {
+            Base::Shared(_) => &[][..],
+            Base::Own(v) => v.as_slice(),
+        };
+        base.iter().chain(self.chunks.iter().flatten())
+    }
+
+    /// Bytes reserved by the heap's GC mark vectors (`color`, `grey`, `pending`).
+    pub(crate) fn marks_bytes(&self) -> usize {
+        crate::mem_stats::vec_bytes(&self.marks.color)
+            .saturating_add(crate::mem_stats::vec_bytes(&self.marks.grey))
+            .saturating_add(crate::mem_stats::vec_bytes(&self.marks.pending))
     }
 
     #[inline(always)]
@@ -922,6 +964,30 @@ impl Trim {
 }
 
 impl Gc {
+    /// Bytes reserved by GC free lists, cell colours, and active trim/weak scratch tables.
+    pub(crate) fn table_bytes(&self) -> usize {
+        let mut bytes = crate::mem_stats::vec_bytes(&self.free)
+            .saturating_add(crate::mem_stats::vec_bytes(&self.cell_free))
+            .saturating_add(crate::mem_stats::vec_bytes(&self.cell_color));
+        if let Some(t) = self.trim.as_deref() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<Trim>())
+                .saturating_add(crate::mem_stats::vec_bytes(&t.old));
+        }
+        if let Some(w) = self.weak.as_deref() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<Weak>())
+                .saturating_add(crate::mem_stats::vec_bytes(&w.tables))
+                .saturating_add(crate::mem_stats::vec_bytes(&w.waiting))
+                .saturating_add(crate::mem_stats::vec_bytes(&w.parked))
+                .saturating_add(crate::mem_stats::vec_bytes(&w.released));
+        }
+        if let Some(m) = &self.made {
+            bytes = bytes.saturating_add(crate::mem_stats::vec_bytes(m));
+        }
+        bytes
+    }
+
     pub fn new() -> Gc {
         Gc {
             phase: Phase::Idle,
@@ -984,6 +1050,25 @@ impl LazyStrGc {
     #[inline(always)]
     pub(crate) fn get_mut(&mut self) -> Option<&mut StrGc> {
         self.0.as_deref_mut()
+    }
+
+    /// Bytes reserved by boxed `StrGc` mark/free/trim vectors, or `0` when uninitialized.
+    pub(crate) fn table_bytes(&self) -> usize {
+        let Some(g) = self.0.as_deref() else {
+            return 0;
+        };
+        let mut bytes = std::mem::size_of::<StrGc>()
+            .saturating_add(crate::mem_stats::vec_bytes(&g.free))
+            .saturating_add(crate::mem_stats::vec_bytes(&g.color))
+            .saturating_add(crate::mem_stats::vec_bytes(&g.atom_free))
+            .saturating_add(crate::mem_stats::vec_bytes(&g.grow_live))
+            .saturating_add(crate::mem_stats::vec_bytes(&g.retired))
+            .saturating_add(crate::mem_stats::vec_bytes(&g.grow_free))
+            .saturating_add(crate::mem_stats::vec_bytes(&g.wtf_free));
+        if let Some(at) = g.aux_trim.as_deref() {
+            bytes = bytes.saturating_add(at.heap_bytes());
+        }
+        bytes
     }
 }
 

@@ -181,6 +181,16 @@ impl Failed {
             suggestions,
         })
     }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Failed>()
+            .saturating_add(self.message.heap_bytes())
+            .saturating_add(crate::mem_stats::vec_bytes(&self.suggestions));
+        for s in &self.suggestions {
+            bytes = bytes.saturating_add(s.heap_bytes());
+        }
+        bytes
+    }
 }
 
 /// What a program function made from the host calls: a host function, a durable one, or a

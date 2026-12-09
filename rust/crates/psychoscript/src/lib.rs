@@ -32,6 +32,7 @@ mod host_function;
 mod iteration;
 mod live_session;
 pub mod locale;
+mod mem_stats;
 mod module_bytes;
 mod native;
 mod nesting;
@@ -73,6 +74,7 @@ pub use host_function::{
     TypedKind,
 };
 pub use live_session::{LiveSession, Root};
+pub use mem_stats::AllocatedBytes;
 pub use module_bytes::DecodeError;
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
 pub use providers::{

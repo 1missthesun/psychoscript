@@ -274,25 +274,25 @@ pub struct Vm {
     #[allow(clippy::vec_box)]
     pub frames: Vec<Box<Frame>>,
     #[allow(clippy::vec_box)]
-    spare_frames: Vec<Box<Frame>>,
+    pub(crate) spare_frames: Vec<Box<Frame>>,
     /// The exception handlers of all frames, innermost last.
-    handlers: Vec<Handler>,
+    pub(crate) handlers: Vec<Handler>,
     pub realm: Realm,
     pub names: Names,
     pub globals: Vec<Value>,
     pub global_names: Vec<Atom>,
     pub global_map: FxHashMap<Atom, Value>,
     pub consts: Vec<Value>,
-    templates: Vec<TemplateSite>,
+    pub(crate) templates: Vec<TemplateSite>,
     /// Each tagged template site's strings array, once made.
-    template_objs: Vec<Option<Id>>,
+    pub(crate) template_objs: Vec<Option<Id>>,
     pub protos: Vec<Arc<FuncProto>>,
     pub jobs: VecDeque<Job>,
     pub inbox: VecDeque<(Id, crate::host::Settlement)>,
     pub coroutines: Vec<Coroutine>,
     /// Coroutines whose async function finished, for the next calls to reuse: nothing refers to them any more, and
     /// kept they would keep their promises reachable for the rest of the run.
-    free_coroutines: Vec<u32>,
+    pub(crate) free_coroutines: Vec<u32>,
     pub logs: Vec<String>,
     pub host: crate::host::RunHost,
     /// Boxed: it sits among the fields the dispatch loop never reads, and a larger one moved `stack` out of the
@@ -429,6 +429,21 @@ pub(crate) struct LoadedCodeState {
 }
 
 impl Vm {
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this VM.
+    pub(crate) fn allocated_bytes(&self) -> crate::mem_stats::AllocatedBytes {
+        let mut seen = std::collections::HashSet::new();
+        self.allocated_bytes_dedup(&mut seen)
+    }
+
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this VM,
+    /// deduplicating shared `Arc` allocations against `seen_shared`.
+    pub(crate) fn allocated_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> crate::mem_stats::AllocatedBytes {
+        crate::mem_stats::measure_allocated(self, seen_shared)
+    }
+
     /// A VM with the fresh runtime's built-ins in it. One whose strings start as the image's (`Strings::fresh`, which
     /// every compile starts from) copies the image, made once for the process; any other is set up from scratch by
     /// `setup`, as the image itself is.

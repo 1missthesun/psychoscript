@@ -274,6 +274,20 @@ impl Props {
     pub fn prop(&self, key: Atom) -> Option<&Prop> {
         self.find(key).map(|i| &self.items[i])
     }
+
+    /// Owned heap bytes backing these properties (`Items::Own` vector plus optional hash index).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let items_bytes = match &self.items {
+            Items::Shared(_) => 0,
+            Items::Own(items) => crate::mem_stats::vec_bytes(items),
+        };
+        let index_bytes = self.index.as_deref().map_or(0, |map| {
+            std::mem::size_of::<FxHashMap<Atom, u32>>().saturating_add(
+                crate::mem_stats::hash_table_bytes::<(Atom, u32)>(map.capacity()),
+            )
+        });
+        items_bytes.saturating_add(index_bytes)
+    }
 }
 
 /// An accessor property's halves: a function, or undefined for a missing half. A native half is the companion of a
@@ -711,6 +725,19 @@ impl OrderedMap {
                 })
             }
         }
+    }
+
+    /// Heap bytes backing this ordered map's entries, optional sparse positions, and hash index.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        crate::mem_stats::vec_bytes(&self.entries)
+            .saturating_add(
+                self.sparse
+                    .as_ref()
+                    .map_or(0, |s| crate::mem_stats::vec_bytes(&s.positions)),
+            )
+            .saturating_add(crate::mem_stats::hash_table_bytes::<(MapKey, u32)>(
+                self.index.capacity(),
+            ))
     }
 }
 
