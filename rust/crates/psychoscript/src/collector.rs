@@ -2554,6 +2554,13 @@ impl Vm {
             }
             return;
         }
+        // A whole collection the heap meter asked for (`gc_whole_soon`) runs here, at the exit, rather than turning
+        // into an incremental step that drops the request.
+        if self.gc.requested && self.gc.whole {
+            self.gc.shrink_mode.upgrade(GcShrinkMode::Idle);
+            self.gc_point();
+            return;
+        }
         let used = self.gc_used();
         let near_cap = |vm: &Vm| {
             (vm.heap.len() >= MAX_OBJECTS * 3 / 4
