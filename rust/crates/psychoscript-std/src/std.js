@@ -195,7 +195,11 @@ function streamCancel(stream, reason) {
   stream._queue.length = 0
   streamFinish(stream)
   if (typeof stream._source.cancel !== "function") return Promise.resolve(undefined)
-  return Promise.resolve(stream._source.cancel(reason)).then(() => undefined)
+  try {
+    return Promise.resolve(stream._source.cancel(reason)).then(() => undefined)
+  } catch (error) {
+    return Promise.reject(error)
+  }
 }
 
 function streamRead(stream) {
@@ -422,6 +426,7 @@ class WritableStreamDefaultWriter {
     })
     return closed.then(
       () => {
+        if (stream._state === "errored") throw stream._error
         stream._state = "closed"
         stream._closed.resolve(undefined)
       },
@@ -435,7 +440,12 @@ class WritableStreamDefaultWriter {
     const stream = this._stream
     if (stream._state === "closed" || stream._state === "errored") return Promise.resolve(undefined)
     writableError(stream, reason)
-    return Promise.resolve(typeof stream._sink.abort === "function" ? stream._sink.abort(reason) : undefined).then(() => undefined)
+    if (typeof stream._sink.abort !== "function") return Promise.resolve(undefined)
+    try {
+      return Promise.resolve(stream._sink.abort(reason)).then(() => undefined)
+    } catch (error) {
+      return Promise.reject(error)
+    }
   }
   releaseLock() {
     this._stream._locked = false
@@ -485,32 +495,98 @@ class WritableStream {
 class TransformStream {
   constructor(transformer = {}) {
     let readable
+    let writable
+    let phase = "active"
+    let cancelling = null
+    const fail = (error) => {
+      phase = "done"
+      readable.error(error)
+      writable.error(error)
+    }
+    // Any callback failure must error both sides: once writable is errored, pipeTo's abort is a no-op.
+    const run = (fn) => {
+      try {
+        return Promise.resolve(fn()).catch((error) => {
+          fail(error)
+          throw error
+        })
+      } catch (error) {
+        fail(error)
+        return Promise.reject(error)
+      }
+    }
+    const cancelOnce = (reason, onSettled) => {
+      if (phase === "cancelling") return cancelling.then(onSettled)
+      if (phase !== "active") {
+        onSettled()
+        return undefined
+      }
+      if (typeof transformer.cancel !== "function") {
+        phase = "done"
+        onSettled()
+        return undefined
+      }
+      phase = "cancelling"
+      cancelling = run(() => transformer.cancel(reason)).then(() => {
+        phase = "done"
+        onSettled()
+      })
+      return cancelling
+    }
     this.readable = new ReadableStream({
       start: (controller) => { readable = controller },
       // A transformed stream that is let go of must let go of what it holds: a compression handle, a request.
-      cancel: (reason) => {
-        if (typeof transformer.cancel === "function") return transformer.cancel(reason)
-      },
+      cancel: (reason) =>
+        cancelOnce(reason, () => {
+          if (phase !== "flushing") writable.error(reason)
+        }),
     })
     const controller = {
       get desiredSize() {
         return readable.desiredSize
       },
       enqueue: (chunk) => readable.enqueue(chunk),
-      error: (error) => readable.error(error),
-      terminate: () => readable.close(),
+      error: (error) => fail(error),
+      terminate: () => {
+        readable.close()
+        // Calling terminate() inside flush() closes readable without making writer.close() reject.
+        if (phase !== "flushing") {
+          phase = "done"
+          writable.error(new TypeError("The stream is closed."))
+        }
+      },
     }
     this.writable = new WritableStream({
-      start: () => (typeof transformer.start === "function" ? transformer.start(controller) : undefined),
-      write: (chunk) => (typeof transformer.transform === "function" ? transformer.transform(chunk, controller) : controller.enqueue(chunk)),
+      start: (sink) => {
+        writable = sink
+        if (typeof transformer.start === "function") return run(() => transformer.start(controller))
+      },
+      write: (chunk) => {
+        if (phase === "cancelling") {
+          return cancelling.then(() => {
+            throw this.writable._error ?? new TypeError("The stream is closed.")
+          })
+        }
+        if (phase !== "active") {
+          return Promise.reject(this.writable._error ?? new TypeError("The stream is closed."))
+        }
+        return run(() =>
+          typeof transformer.transform === "function"
+            ? transformer.transform(chunk, controller)
+            : controller.enqueue(chunk),
+        )
+      },
       close: async () => {
-        if (typeof transformer.flush === "function") await transformer.flush(controller)
+        if (phase === "cancelling") {
+          await cancelling
+          throw this.writable._error ?? new TypeError("The stream is closed.")
+        }
+        if (phase !== "active") return
+        phase = "flushing"
+        if (typeof transformer.flush === "function") await run(() => transformer.flush(controller))
         readable.close()
       },
-      abort: (reason) => {
-        readable.error(reason)
-        if (typeof transformer.cancel === "function") return transformer.cancel(reason)
-      },
+      abort: (reason) => cancelOnce(reason, () => readable.error(reason)),
     })
   }
 }
@@ -732,8 +808,14 @@ function codec(format, direction) {
   const handle = call(__std.compress.open, String(format), direction)
   return {
     transform: (chunk, controller) => {
-      const out = call(handle.write, chunkBytes(chunk))
-      if (out.length > 0) controller.enqueue(out)
+      try {
+        const out = call(handle.write, chunkBytes(chunk))
+        if (out.length > 0) controller.enqueue(out)
+      } catch (error) {
+        // Close the handle if chunkBytes throws before the host sees the error.
+        handle.close()
+        throw error
+      }
     },
     flush: (controller) => {
       const out = call(handle.finish)
