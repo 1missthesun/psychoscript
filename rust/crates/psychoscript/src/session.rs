@@ -485,11 +485,32 @@ impl<'a> HostCtx<'a> {
     /// with the key and the value (without `set`, a write makes an own property as usual). A symbol key is never
     /// the host's. Keyed or indexed access to a host's collections: `items["name"]`, `items[0]`. `get` and `set`
     /// are host functions (a program function is called the same way, inline).
+    ///
+    /// There is no `delete` hook here, so deleting a missing non-symbol key fails deletion and throws `TypeError`
+    /// (PsychoScript is always strict mode). To take deletes, use
+    /// [`host_items_with_delete`](Self::host_items_with_delete). An own property or a symbol key still deletes
+    /// normally.
     pub fn host_items(
         &mut self,
         proto: Val<'a>,
         get: Val<'a>,
         set: Val<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        self.host_items_with_delete(proto, get, set, Val::undefined())
+    }
+
+    /// [`host_items`](Self::host_items) with a host `delete`: deleting a key that neither the object nor its
+    /// prototypes have calls `delete(key)` with the object as `this`; a truthy return deletes (the program sees
+    /// `true`), a falsy one throws `TypeError`, and an error `delete` throws propagates unchanged. Own properties
+    /// and symbol keys delete normally without the hook.
+    ///
+    /// `set` and `delete` may each be undefined or null for none; otherwise they must be functions.
+    pub fn host_items_with_delete(
+        &mut self,
+        proto: Val<'a>,
+        get: Val<'a>,
+        set: Val<'a>,
+        delete: Val<'a>,
     ) -> Result<Val<'a>, Val<'a>> {
         let proto = match proto.v {
             Value::Obj(id) => Some(id),
@@ -499,10 +520,19 @@ impl<'a> HostCtx<'a> {
         if !self.vm.is_callable(&get.v) {
             return Err(self.error("host_items: get must be a function"));
         }
-        let set = if set.is_undefined() {
+        let set = if set.is_undefined() || set.is_null() {
             Value::Undef
-        } else {
+        } else if self.vm.is_callable(&set.v) {
             set.v
+        } else {
+            return Err(self.type_error("host_items: set must be a function"));
+        };
+        let delete = if delete.is_undefined() || delete.is_null() {
+            Value::Undef
+        } else if self.vm.is_callable(&delete.v) {
+            delete.v
+        } else {
+            return Err(self.type_error("host_items: delete must be a function"));
         };
         if self.vm.heap.marking {
             if let Some(pid) = proto {
@@ -510,8 +540,9 @@ impl<'a> HostCtx<'a> {
             }
             self.vm.gc_shade_value(get.v);
             self.vm.gc_shade_value(set);
+            self.vm.gc_shade_value(delete);
         }
-        let obj = crate::object::Obj::new(proto, Kind::HostItems(Box::new([get.v, set])));
+        let obj = crate::object::Obj::new(proto, Kind::HostItems(Box::new([get.v, set, delete])));
         Ok(Val::of(Value::Obj(self.vm.alloc(obj))))
     }
 

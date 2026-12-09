@@ -396,6 +396,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             Kind::HostItems(hooks) => {
                 self.val(&hooks[0]);
                 self.val(&hooks[1]);
+                self.val(&hooks[2]);
             }
             Kind::Namespace(ns) => {
                 self.atom(ns.name);

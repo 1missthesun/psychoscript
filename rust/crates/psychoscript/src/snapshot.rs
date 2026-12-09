@@ -952,7 +952,10 @@ impl Enc<'_> {
             Kind::Cross(c) => cross(c),
             Kind::ListIter { items, pos } => json!(["li", vals(items), pos]),
             Kind::Namespace(ns) => json!(["t", (!ns.is_root()).then_some(ns.parent), ns.name]),
-            Kind::HostItems(hooks) => json!(["hi", val(&hooks[0]), val(&hooks[1])]),
+            Kind::HostItems(hooks) => match hooks[2] {
+                Value::Undef => json!(["hi", val(&hooks[0]), val(&hooks[1])]),
+                del => json!(["hi", val(&hooks[0]), val(&hooks[1]), val(&del)]),
+            },
             Kind::Resolvers { promise, done } => json!(["r", promise, done]),
             Kind::Combinator(c) => {
                 let kind = match c.kind {
@@ -2517,7 +2520,13 @@ impl Dec<'_> {
                 items: self.vals(f(1)?)?.into(),
                 pos: u32_(f(2)?)?,
             },
-            "hi" => Kind::HostItems(Box::new([self.val(f(1)?)?, self.val(f(2)?)?])),
+            "hi" => {
+                let del = match j.as_array().and_then(|a| a.get(3)) {
+                    Some(v) => self.val(v)?,
+                    None => Value::Undef,
+                };
+                Kind::HostItems(Box::new([self.val(f(1)?)?, self.val(f(2)?)?, del]))
+            }
             "t" => Kind::Namespace(NsPath {
                 parent: match f(1)? {
                     J::Null => NsPath::ROOT,

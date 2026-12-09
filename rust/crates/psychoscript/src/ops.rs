@@ -295,6 +295,22 @@ impl Vm {
         Some(r)
     }
 
+    /// A host-items object's delete of a key that neither it nor its prototypes have: the host's `delete` is
+    /// called with the object as `this` and the key's text. `false` when there is no hook.
+    #[cold]
+    #[inline(never)]
+    fn host_item_delete(&mut self, id: Id, del: Value, key: Atom) -> Result<bool, Value> {
+        if !self.is_callable(&del) {
+            return Ok(false);
+        }
+        let k = Value::Str(self.atoms.atom_str(key));
+        let outer = self.op_access;
+        self.op_access = false;
+        let r = self.call(&del, Value::Obj(id), &[k]);
+        self.op_access = outer;
+        r.map(|ret| self.truthy(&ret))
+    }
+
     /// The accessor property `key` a primitive's wrapper prototype chain has first, if any.
     pub(crate) fn primitive_accessor(&self, v: &Value, key: Atom) -> Option<Value> {
         let proto = match v {
@@ -1231,6 +1247,17 @@ impl Vm {
             && let Some(r) = exotic::delete(self, id, key)
         {
             return r;
+        }
+        if let Kind::HostItems(hooks) = &self.heap[id as usize].kind
+            && key > SYM_LAST
+            && !self.has_key(id, key)
+        {
+            let del = hooks[2];
+            if self.host_item_delete(id, del, key)? {
+                return Ok(true);
+            }
+            let k = self.key_text(key);
+            return Err(self.type_error(&format!("Cannot delete property '{k}'.")));
         }
         let flags = self.heap[id as usize].flags;
         let index = self.atoms.index(key);
