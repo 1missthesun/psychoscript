@@ -130,6 +130,14 @@ impl HostString {
         !matches!(self.0, Text::Utf16(_))
     }
 
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            Text::Inline { .. } => 0,
+            Text::Utf8(s) => s.len(),
+            Text::Utf16(units) => units.len().saturating_mul(std::mem::size_of::<u16>()),
+        }
+    }
+
     /// The string as UTF-8, with U+FFFD for each unpaired surrogate.
     pub fn to_string_lossy(&self) -> std::borrow::Cow<'_, str> {
         if let Some(s) = self.as_str() {
@@ -266,6 +274,23 @@ impl SharedBytes {
 
     pub(crate) fn same(&self, other: &SharedBytes) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn addr(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as usize
+    }
+
+    pub(crate) fn is_unique(&self) -> bool {
+        std::sync::Arc::strong_count(&self.0) == 1
+    }
+
+    /// Returns the backing `Vec<u8>` capacity without blocking, or `0` if currently locked.
+    pub(crate) fn try_capacity(&self) -> usize {
+        match self.0.try_lock() {
+            Ok(guard) => guard.capacity(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().capacity(),
+            Err(std::sync::TryLockError::WouldBlock) => 0,
+        }
     }
 }
 
@@ -846,8 +871,8 @@ pub struct Call {
     run_id: RunId,
     call: u64,
     suspending: Arc<AtomicBool>,
-    /// The call's site, and the source it is in.
-    site: Option<(u32, Arc<str>)>,
+    /// The call's site, its line offset, and the source it is in.
+    site: Option<(u32, u32, Arc<str>)>,
     raw: Option<Vec<HostString>>,
 }
 
@@ -856,7 +881,7 @@ impl Call {
         run_id: RunId,
         call: u64,
         suspending: Arc<AtomicBool>,
-        site: Option<(u32, Arc<str>)>,
+        site: Option<(u32, u32, Arc<str>)>,
     ) -> Self {
         Self {
             run_id,
@@ -881,8 +906,12 @@ impl Call {
     /// The 1-based line and column of the call in the program, or with
     /// [`Runtime::program_lines`](crate::Runtime::program_lines) of the nearest frame of the program when it was made.
     pub fn location(&self) -> Option<(u32, u32)> {
-        let (offset, code) = self.site.as_ref()?;
-        Some(crate::run::line_col(code, *offset))
+        let (offset, line_offset, code) = self.site.as_ref()?;
+        Some(crate::run::line_col_with_offset(
+            code,
+            *offset,
+            *line_offset,
+        ))
     }
 
     /// The call's key, `<runId>:<callId>`: the same across a suspended run's resumes.
@@ -1006,6 +1035,10 @@ impl SuspendGuard {
     }
 }
 
+/// The callback a host function answers plain-JSON calls with (`HostFunction::plain_json`).
+pub(crate) type PlainJson =
+    Arc<dyn Fn(&mut dyn FnMut() -> Option<String>, &Call) -> Option<HostResult> + Send + Sync>;
+
 /// A host function, the reference's `Host.fn`: it gets the program's arguments, as they crossed, and the call.
 ///
 /// A synchronous function returns before the next statement, like `fs.readFileSync`, and may block the thread to do
@@ -1028,9 +1061,7 @@ pub struct HostFunction {
     /// Runs only for `Body::Sync` when `args.len() <= 1`, and only once the argument has encoded: a value the
     /// encoder declines (an exotic one) takes the ordinary `Body::Sync` path before the call takes an id. The
     /// callback gets the text from the supplied encoder inside its own host-accounting scope and answers the call.
-    pub(crate) plain_json: Option<
-        Arc<dyn Fn(&mut dyn FnMut() -> Option<String>, &Call) -> Option<HostResult> + Send + Sync>,
-    >,
+    pub(crate) plain_json: Option<PlainJson>,
     /// The guard of the resource it was made for, which blocks a suspend while it is active and the run still
     /// reaches the function (see [`HostFunction::blocks_suspend`]).
     pub(crate) suspend_guard: Option<SuspendGuard>,

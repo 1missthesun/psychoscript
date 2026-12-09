@@ -149,14 +149,14 @@ pub enum Step {
 /// The code of every native frame, which never runs: one instruction for each place it continues from.
 pub fn proto() -> FuncProto {
     FuncProto {
-        ic: crate::bytecode::Ic::new(4),
+        ic: crate::bytecode::Ic::default(),
+        code: vec![Op::Nop; 4].into_boxed_slice(),
+        meta: crate::bytecode::ProtoMeta::empty(),
         name: 0,
-        code: vec![Op::Nop; 4],
-        pos: Vec::new(),
         nparams: 0,
         length: 0,
         nlocals: 0,
-        captures: Vec::new(),
+        source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
         is_async: false,
         is_generator: false,
         is_arrow: false,
@@ -166,10 +166,6 @@ pub fn proto() -> FuncProto {
         home: false,
         needs_extra: false,
         implicit: false,
-        callees: Vec::new(),
-        sites: Vec::new(),
-        text: None,
-        source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
     }
 }
 

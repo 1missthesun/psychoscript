@@ -55,6 +55,13 @@ pub struct Interned {
     collided: Vec<(u64, Id)>,
 }
 
+impl Interned {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        crate::mem_stats::hash_table_bytes::<(u64, Id)>(self.by_hash.capacity())
+            .saturating_add(crate::mem_stats::vec_bytes(&self.collided))
+    }
+}
+
 /// Set in the id of a `Value::Big` that holds its integer, of under 31 bits, in its other bits. Heap ids stay far
 /// below it (`MAX_OBJECTS`).
 pub const INLINE: Id = 1 << 31;

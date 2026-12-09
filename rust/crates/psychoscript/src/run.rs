@@ -48,6 +48,7 @@ struct CompiledProgram {
     program: Program,
     atoms: Strings,
     typescript: bool,
+    line_offset: u32,
 }
 
 impl Compiled {
@@ -67,25 +68,36 @@ impl Compiled {
         if self.0.typescript {
             return None;
         }
-        compiler::program_bytes::encode_tail(&self.0.code, &self.0.program, &self.0.atoms)
+        compiler::program_bytes::encode_tail(
+            &self.0.code,
+            &self.0.program,
+            &self.0.atoms,
+            self.0.line_offset,
+        )
     }
 
     /// The program [`Compiled::to_bytes`] gave for the source `code`, which must be the same source. Fails when the
     /// bytes are another build's, another program's, damaged, or need a prelude this process hasn't cached; the host
     /// then compiles `code` instead.
     pub fn from_bytes(code: &str, bytes: &[u8]) -> Result<Compiled, crate::DecodeError> {
-        let (program, atoms) = compiler::program_bytes::decode_tail(code, bytes)?;
+        let (program, atoms, line_offset) = compiler::program_bytes::decode_tail(code, bytes)?;
         Ok(Compiled(Arc::new(CompiledProgram {
             code: Arc::from(code),
             program,
             atoms,
             typescript: false,
+            line_offset,
         })))
     }
 
     /// Whether the program was compiled in erasable TypeScript mode.
     pub fn is_typescript(&self) -> bool {
         self.0.typescript
+    }
+
+    /// Number of wrapper lines prepended before the body, subtracted when reporting a position.
+    pub fn line_offset(&self) -> u32 {
+        self.0.line_offset
     }
 }
 
@@ -105,8 +117,9 @@ pub mod prelude_bytes {
     }
 
     /// This build's bytecode id: bytes from a build with another id are refused, so a host may key its cache on it.
+    /// It covers the bytecode format and the layout of these bytes.
     pub fn build_id() -> u64 {
-        crate::module_bytes::bytecode_format_id()
+        crate::compiler::program_bytes::build_id()
     }
 }
 
@@ -171,6 +184,11 @@ impl CompiledModule {
         self.0.source.typescript
     }
 
+    /// Number of wrapper lines prepended before the body, subtracted when reporting a position.
+    pub fn line_offset(&self) -> u32 {
+        self.0.source.line_offset
+    }
+
     pub(crate) fn source_arc(&self) -> Arc<ModuleSource> {
         self.0.source.clone()
     }
@@ -227,10 +245,18 @@ impl std::fmt::Debug for CompiledModule {
 pub fn compile_program(
     code: &str,
     typescript: bool,
+    line_offset: u32,
     max_source_bytes: usize,
     stack_budget: usize,
 ) -> Result<Compiled, Diagnostic> {
-    compile_program_after_prelude(code, typescript, 0, max_source_bytes, stack_budget)
+    compile_program_after_prelude(
+        code,
+        typescript,
+        line_offset,
+        0,
+        max_source_bytes,
+        stack_budget,
+    )
 }
 
 /// [`compile_program`] for a program whose first `prelude_bytes` bytes are the host's own code (a runtime it puts
@@ -241,6 +267,7 @@ pub fn compile_program(
 pub fn compile_program_after_prelude(
     code: &str,
     typescript: bool,
+    line_offset: u32,
     prelude_bytes: usize,
     max_source_bytes: usize,
     stack_budget: usize,
@@ -254,17 +281,18 @@ pub fn compile_program_after_prelude(
             ),
             offset: None,
         };
-        return Err(compile_diagnostic(code, None, e));
+        return Err(compile_diagnostic(code, None, line_offset, e));
     }
     let cap = max_source_bytes.saturating_add(prelude_bytes.min(code.len()));
     let mut atoms = Strings::fresh();
     let program = compile_with_budget(code, typescript, &mut atoms, cap, stack_budget, false)
-        .map_err(|e| compile_diagnostic(code, None, e))?;
+        .map_err(|e| compile_diagnostic(code, None, line_offset, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
         code: Arc::from(code),
         program,
         atoms,
         typescript,
+        line_offset,
     })))
 }
 
@@ -275,9 +303,17 @@ pub fn compile_module(
     code: &str,
     name: &str,
     typescript: bool,
+    line_offset: u32,
     max_source_bytes: usize,
 ) -> Result<CompiledModule, Diagnostic> {
-    compile_module_in(code, name, typescript, max_source_bytes, RUN_STACK_BUDGET)
+    compile_module_in(
+        code,
+        name,
+        typescript,
+        line_offset,
+        max_source_bytes,
+        RUN_STACK_BUDGET,
+    )
 }
 
 /// [`compile_module`] with the native stack it may use compiling in place before it moves to a helper thread.
@@ -285,11 +321,19 @@ pub(crate) fn compile_module_in(
     code: &str,
     name: &str,
     typescript: bool,
+    line_offset: u32,
     max_source_bytes: usize,
     stack_budget: usize,
 ) -> Result<CompiledModule, Diagnostic> {
-    compile_module_with_budget(code, name, typescript, max_source_bytes, stack_budget)
-        .map_err(|e| compile_diagnostic(code, Some(name), e))
+    compile_module_with_budget(
+        code,
+        name,
+        typescript,
+        line_offset,
+        max_source_bytes,
+        stack_budget,
+    )
+    .map_err(|e| compile_diagnostic(code, Some(name), line_offset, e))
 }
 
 /// [`compile_module_in`] with a panic in the compiler turned into a diagnostic instead of unwinding into the host.
@@ -297,11 +341,19 @@ pub(crate) fn compile_module_guarded(
     code: &str,
     name: &str,
     typescript: bool,
+    line_offset: u32,
     max_source_bytes: usize,
     stack_budget: usize,
 ) -> Result<CompiledModule, Diagnostic> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_module_in(code, name, typescript, max_source_bytes, stack_budget)
+        compile_module_in(
+            code,
+            name,
+            typescript,
+            line_offset,
+            max_source_bytes,
+            stack_budget,
+        )
     }))
     .unwrap_or_else(|_| Err(internal_diagnostic()))
 }
@@ -312,6 +364,7 @@ pub(crate) fn compile_module_with_budget(
     code: &str,
     name: &str,
     typescript: bool,
+    line_offset: u32,
     max_source_bytes: usize,
     budget: usize,
 ) -> Result<CompiledModule, CompileError> {
@@ -322,6 +375,7 @@ pub(crate) fn compile_module_with_budget(
         name: Arc::from(name),
         code: Arc::from(code),
         typescript,
+        line_offset,
     });
     let atoms = ModuleStrings::from_strings(&atoms);
     Ok(CompiledModule(Arc::new(CompiledModuleInner {
@@ -347,8 +401,13 @@ pub(crate) fn compile_module_program(
     )
 }
 
-fn compile_diagnostic(code: &str, name: Option<&str>, e: CompileError) -> Diagnostic {
-    let location = e.offset.map(|o| line_col(code, o));
+fn compile_diagnostic(
+    code: &str,
+    name: Option<&str>,
+    line_offset: u32,
+    e: CompileError,
+) -> Diagnostic {
+    let location = e.offset.map(|o| line_col_with_offset(code, o, line_offset));
     let message = format!(
         "{}{}",
         e.message,
@@ -546,12 +605,13 @@ pub fn start(
     code: Code<'_>,
     options: &ProgramOptions,
 ) -> Result<Box<Running>, Box<Outcome>> {
-    let (code, mut program, atoms, typescript) = match code {
+    let (code, mut program, atoms, typescript, line_offset) = match code {
         Code::Compiled(c) => (
             c.0.code.clone(),
             c.0.program.clone(),
             c.0.atoms.clone(),
             c.0.typescript,
+            c.0.line_offset,
         ),
         Code::Source(code) => {
             let mut atoms = Strings::fresh();
@@ -564,8 +624,10 @@ pub fn start(
                 budget,
                 false,
             ) {
-                Ok(p) => (Arc::from(code), p, atoms, options.typescript),
-                Err(e) => return Err(Box::new(failed(compile_diagnostic(code, None, e)))),
+                Ok(p) => (Arc::from(code), p, atoms, options.typescript, 0),
+                Err(e) => {
+                    return Err(Box::new(failed(compile_diagnostic(code, None, 0, e))));
+                }
             }
         }
     };
@@ -602,6 +664,7 @@ pub fn start(
             vm.global_map.insert(a, val);
         }
         vm.resolve_global_slots(global_base);
+        vm.line_offset = line_offset;
         vm.code = code.clone();
         vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
         vm.locale = setup.locale.clone();
@@ -632,6 +695,7 @@ pub fn start(
         let a = vm.atoms.intern(&k.to_run_text());
         vm.global_map.insert(a, val);
     }
+    vm.line_offset = line_offset;
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.locale = setup.locale.clone();
@@ -650,6 +714,7 @@ pub fn start_for_resume(
     restored: crate::snapshot::Restored,
 ) -> Result<Resumed, crate::snapshot::SnapshotError> {
     let typescript = restored.typescript;
+    let line_offset = restored.line_offset;
     let code = restored.code;
     let mut atoms = Strings::fresh();
     // The run that saved the state accepted its source: it compiles again whatever its size.
@@ -696,6 +761,7 @@ pub fn start_for_resume(
         vm.snapshot_base = crate::snapshot::Base::of(&vm);
         vm.start_heap_meter(true, setup.measure_heap);
         let code: Arc<str> = Arc::from(code);
+        vm.line_offset = line_offset;
         vm.code = code.clone();
         vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
         vm.locale = setup.locale.clone();
@@ -719,6 +785,7 @@ pub fn start_for_resume(
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(true, setup.measure_heap);
     let code: Arc<str> = Arc::from(code);
+    vm.line_offset = line_offset;
     vm.code = code.clone();
     vm.program = setup.program_lines.map(|lines| program_range(&code, lines));
     vm.locale = setup.locale.clone();
@@ -753,7 +820,7 @@ pub fn call_main(vm: &mut Vm, entry: usize) {
         Some(fp),
         Kind::Closure(Box::new(Closure {
             proto,
-            upvals: Arc::from(Vec::new()),
+            upvals: vm.no_upvals.clone(),
             this: Value::Undef,
             home: Value::Undef,
             fields: Value::Undef,
@@ -916,12 +983,14 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
     {
         let id = *id;
         if let Some(f) = failure.clone() {
-            let (file, src_code) = if f.source == 0 {
-                ("<program>", code)
+            let (file, src_code, line_offset) = if f.source == 0 {
+                ("<program>", code, vm.line_offset)
             } else {
                 vm.source_info(f.source)
             };
-            let location = f.offset.map(|o| line_col(src_code, o));
+            let location = f
+                .offset
+                .map(|o| line_col_with_offset(src_code, o, line_offset));
             let trace = f
                 .trace
                 .clone()
@@ -959,12 +1028,14 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
         return match first_frame(&text, vm.module_sources()) {
             Some(location) => (DiagnosticKind::ExecutionFailure, text, location, Vec::new()),
             None => {
-                let (file, src_code) = if thrown.source == 0 {
-                    ("<program>", code)
+                let (file, src_code, line_offset) = if thrown.source == 0 {
+                    ("<program>", code, vm.line_offset)
                 } else {
                     vm.source_info(thrown.source)
                 };
-                let location = thrown.offset.map(|o| line_col(src_code, o));
+                let location = thrown
+                    .offset
+                    .map(|o| line_col_with_offset(src_code, o, line_offset));
                 let message = format!("{text}{}", frame_line_for(file, location));
                 (
                     DiagnosticKind::ExecutionFailure,
@@ -991,12 +1062,14 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
         }
         text
     };
-    let (file, src_code) = if thrown.source == 0 {
-        ("<program>", code)
+    let (file, src_code, line_offset) = if thrown.source == 0 {
+        ("<program>", code, vm.line_offset)
     } else {
         vm.source_info(thrown.source)
     };
-    let location = thrown.offset.map(|o| line_col(src_code, o));
+    let location = thrown
+        .offset
+        .map(|o| line_col_with_offset(src_code, o, line_offset));
     let trace = thrown
         .trace
         .unwrap_or_else(|| frame_line_for(file, location));
@@ -1073,6 +1146,12 @@ pub(crate) fn line_col(code: &str, offset: u32) -> (u32, u32) {
     let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
     let col = before[line_start..].encode_utf16().count() as u32 + 1;
     (line, col)
+}
+
+/// `line_col` with the wrapper lines a lowered source was prepended with removed from the line.
+pub(crate) fn line_col_with_offset(code: &str, offset: u32, line_offset: u32) -> (u32, u32) {
+    let (line, col) = line_col(code, offset);
+    (line.saturating_sub(line_offset).max(1), col)
 }
 
 /// Keeps the result and logs within `max_output_bytes`, the way the reference does. `dropped` counts the log

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use psychoscript::{
-    Clock, CompiledModule, Data, DiagnosticKind, HostError, HostFunction, HostValue, Limits,
-    ProgramOptions, RunOutcome, Runtime, from_bytes, to_bytes,
+    Clock, CompileOptions, CompiledModule, Data, DiagnosticKind, HostError, HostFunction,
+    HostValue, Limits, ProgramOptions, RunOutcome, Runtime, from_bytes, to_bytes,
 };
 
 #[test]
@@ -2053,4 +2053,302 @@ fn compiled_module_from_bytes_rejects_untrusted_and_corrupted_input() {
             let _ = CompiledModule::from_bytes(&re_signed);
         }
     }
+}
+
+// ---------- Line offsets ----------
+
+#[test]
+fn compile_options_line_offset_shifts_errors_stacks_calls_and_locations() {
+    let options = CompileOptions::new().line_offset(1);
+    assert_eq!(options.get_line_offset(), 1);
+
+    let rt = Runtime::make();
+    let compile_error = rt
+        .compile_with("\nconst = ;", &options)
+        .expect_err("a compile error is reported");
+    assert_eq!(compile_error.kind, DiagnosticKind::ParseError);
+    assert_eq!(compile_error.location, Some((1, 7)));
+    assert!(
+        compile_error.message_lossy().contains("<program>:1:7"),
+        "message: {}",
+        compile_error.message_lossy()
+    );
+
+    let compiled = rt
+        .compile_with(
+            "\nfunction f() { return null.x; }\nfunction describe() { return f.toString(); }\nreturn { f, describe };",
+            &options,
+        )
+        .expect("compile");
+    assert_eq!(compiled.line_offset(), 1);
+
+    let (mut session, init) = rt.session(&compiled, &ProgramOptions::new());
+    init.json().expect("session init");
+    assert_eq!(
+        session.call("describe", &[]).json().expect("describe"),
+        serde_json::json!("function f() { return null.x; }")
+    );
+    let diagnosis = session
+        .call("f", &[])
+        .result
+        .expect_err("uncaught TypeError");
+    assert_eq!(diagnosis.location, Some((1, 23)));
+    assert!(
+        diagnosis.message_lossy().contains("<program>:1:23"),
+        "message: {}",
+        diagnosis.message_lossy()
+    );
+
+    let seen: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
+    let rt = Runtime::make().globals({
+        let seen = seen.clone();
+        move |_| {
+            let seen = seen.clone();
+            vec![(
+                "hostCall",
+                HostValue::Function(HostFunction::new(move |_args, call| {
+                    *seen.lock().unwrap() = call.location();
+                    HostValue::Undefined
+                })),
+            )]
+        }
+    });
+    let compiled = rt.compile_with("\nhostCall();", &options).expect("compile");
+    rt.execute_with(&compiled, &ProgramOptions::new())
+        .json()
+        .expect("run");
+    assert_eq!(*seen.lock().unwrap(), Some((1, 1)));
+}
+
+#[test]
+fn compiled_module_bytes_round_trip_preserves_line_offset() {
+    let rt = Runtime::make();
+    let module = rt
+        .compile_module_with(
+            "\nfunction f() { return null.x; }\nf();\nreturn 1;",
+            "offset.js",
+            &CompileOptions::new().line_offset(1),
+        )
+        .expect("compile module");
+    assert_eq!(module.line_offset(), 1);
+    let bytes = module.to_bytes();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("decode");
+    assert_eq!(decoded.line_offset(), 1);
+    assert_eq!(decoded.to_bytes(), bytes);
+
+    let (mut session, init) = rt.session("return 0;", &ProgramOptions::new());
+    init.json().expect("session init");
+    let diagnosis = session
+        .eval_compiled(&decoded)
+        .result
+        .expect_err("the module throws on its first line");
+    assert_eq!(diagnosis.location, Some((1, 23)));
+
+    // A flagged byte beyond the two known bits is refused before it can be read as an offset.
+    let plain = rt
+        .compile_module("return 1;", "flags.js")
+        .expect("compile")
+        .to_bytes();
+    for flags in [0x04u8, 0x08, 0x80] {
+        let payload = [0u8, 0u8, flags];
+        let signed = psbc_with_checksum(&plain[..16], &payload);
+        let error = CompiledModule::from_bytes(&signed).expect_err("unknown flags are refused");
+        assert!(
+            error.message().contains("unknown module source flags"),
+            "message: {}",
+            error.message()
+        );
+    }
+}
+
+#[test]
+fn default_snapshots_omit_line_offset_and_keep_module_source_arrays() {
+    let rt = Runtime::make();
+    let plain = rt
+        .compile_module("return { value: 1 };", "plain.js")
+        .expect("compile plain.js");
+    let typed = rt
+        .compile_module_with(
+            "return { value: 1 as number };",
+            "typed.ts",
+            &CompileOptions::new().typescript(true),
+        )
+        .expect("compile typed.ts");
+    let (mut session, init) = rt.session("return {};", &ProgramOptions::new());
+    init.json().expect("session init");
+    session.eval_compiled(&plain).json().expect("plain module");
+    session.eval_compiled(&typed).json().expect("typed module");
+    let saved = session.save().expect("save").0;
+    assert!(
+        saved["header"]["source"].get("lineOffset").is_none(),
+        "an ordinary entry writes no line offset"
+    );
+    let sources = saved["state"]["modules"]["sources"]
+        .as_array()
+        .expect("module sources");
+    let plain = sources[0].as_array().expect("a module source list");
+    assert_eq!(plain.len(), 2);
+    assert_eq!(plain[0], serde_json::json!("plain.js"));
+    let typed = sources[1].as_array().expect("a module source list");
+    assert_eq!(typed.len(), 3);
+    assert_eq!(typed[2], serde_json::json!(true));
+}
+
+#[test]
+fn session_save_restore_preserves_line_offset_for_modules_and_entries() {
+    let module = Runtime::make()
+        .compile_module_with(
+            "\nfunction broken() { return null.x; }\nreturn { broken };",
+            "offset.js",
+            &CompileOptions::new().line_offset(1),
+        )
+        .expect("compile module");
+    let entry = Runtime::make()
+        .compile_with(
+            "\nfunction entryBroken() { return null.x; }\nconst m = loadOffset();\nreturn { broken: m.broken, entryBroken };",
+            &CompileOptions::new().line_offset(1),
+        )
+        .expect("compile entry");
+
+    let make_rt = || {
+        let module = module.clone();
+        Runtime::make().globals(move |_| {
+            let module = module.clone();
+            vec![(
+                "loadOffset",
+                HostValue::Function(HostFunction::direct(move |ctx, _| {
+                    ctx.eval_compiled(&module)
+                })),
+            )]
+        })
+    };
+
+    let rt = make_rt();
+    let (session, init) = rt.session(&entry, &ProgramOptions::new());
+    init.json().expect("session init");
+    let saved = session.save().expect("save");
+    assert_eq!(
+        saved.0["header"]["source"]["lineOffset"],
+        serde_json::json!(1)
+    );
+    let sources = saved.0["state"]["modules"]["sources"]
+        .as_array()
+        .expect("module sources");
+    let module_source = sources[0].as_array().expect("a module source list");
+    assert_eq!(module_source.len(), 4);
+    assert_eq!(module_source[3], serde_json::json!(1));
+
+    let bytes = to_bytes(&saved);
+    let restored = from_bytes(&bytes).expect("from_bytes");
+    let mut restored = make_rt()
+        .restore_session(&restored)
+        .expect("restore session");
+    let module_diagnosis = restored
+        .call("broken", &[])
+        .result
+        .expect_err("the module throws on line 1");
+    assert_eq!(module_diagnosis.location, Some((1, 28)));
+    let entry_diagnosis = restored
+        .call("entryBroken", &[])
+        .result
+        .expect_err("the entry throws on line 1");
+    assert_eq!(entry_diagnosis.location, Some((1, 33)));
+}
+
+#[test]
+fn suspended_program_resume_preserves_line_offset() {
+    let module = Runtime::make()
+        .compile_module_with(
+            "\nfunction boom() { return null.x; }\nreturn { boom };",
+            "offset.js",
+            &CompileOptions::new().line_offset(1),
+        )
+        .expect("compile module");
+    let entry = Runtime::make()
+        .compile_with(
+            "\nconst w = loadOffset(); await wait(); return w.boom();",
+            &CompileOptions::new().line_offset(1),
+        )
+        .expect("compile entry");
+
+    let (started, ready) = std::sync::mpsc::channel();
+    let rt1 = Runtime::make().globals({
+        let module = module.clone();
+        move |_| {
+            let module = module.clone();
+            let started = started.clone();
+            vec![
+                (
+                    "loadOffset",
+                    HostValue::Function(HostFunction::direct(move |ctx, _| {
+                        ctx.eval_compiled(&module)
+                    })),
+                ),
+                (
+                    "wait",
+                    HostValue::Function(
+                        HostFunction::new_async(move |_, _| {
+                            let _ = started.send(());
+                            std::future::pending()
+                        })
+                        .idempotent(),
+                    ),
+                ),
+            ]
+        }
+    });
+
+    let program = rt1.program(&entry, &ProgramOptions::new());
+    let suspender = program.suspender();
+    let suspended = std::thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            ready.recv().expect("wait started");
+            suspender.suspend(None).expect("suspend")
+        });
+        let _ = program.run_resumable().expect("first run");
+        match handle.join().unwrap() {
+            RunOutcome::Suspended(suspended) => suspended,
+            RunOutcome::Done(outcome) => panic!(
+                "the run did not suspend: {:?}",
+                outcome.result.map(|value| value.to_json())
+            ),
+        }
+    });
+
+    let rt2 = Runtime::make().globals(move |_| {
+        let module = module.clone();
+        vec![
+            (
+                "loadOffset",
+                HostValue::Function(HostFunction::direct(move |ctx, _| {
+                    ctx.eval_compiled(&module)
+                })),
+            ),
+            (
+                "wait",
+                HostValue::Function(
+                    HostFunction::new_async(|_, _| async { Ok(HostValue::Undefined) }).idempotent(),
+                ),
+            ),
+        ]
+    });
+
+    let bytes = to_bytes(&suspended.state);
+    let resumed = rt2
+        .resume_bytes(&bytes)
+        .expect("resume")
+        .run_resumable()
+        .expect("resumed run");
+    let outcome = match resumed {
+        RunOutcome::Done(outcome) => outcome,
+        RunOutcome::Suspended(_) => panic!("the resumed run suspended again"),
+    };
+    let diagnosis = outcome.result.expect_err("the resumed run throws");
+    assert_eq!(diagnosis.location, Some((1, 26)));
+    let message = diagnosis.message_lossy();
+    assert!(
+        message.contains("at boom (offset.js:1:26)"),
+        "module frame: {message}"
+    );
+    assert!(message.contains("<program>:1:46"), "entry frame: {message}");
 }

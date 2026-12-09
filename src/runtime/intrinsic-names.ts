@@ -57,6 +57,8 @@ export class IntrinsicNames {
             visit(accessorFunction(slot.set), () => `${member(base, key)}[[Set]]`)
           }
         }
+        // A host array's elements are named too, so a write inside one marks what it changed.
+        if (item instanceof Arr) item.items.forEach((element, at) => visit(element, () => member(base, String(at))))
         if (item.proto !== null) visit(item.proto, () => member(base, prototypeKey))
       }
     }

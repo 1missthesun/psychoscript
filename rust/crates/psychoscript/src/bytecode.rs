@@ -58,10 +58,13 @@ pub enum Op {
     Arguments,
     Rest(u32),
 
-    GetProp(Atom),
+    /// Property read: `(atom, ic_slot)` where `ic_slot` indexes `FuncProto::ic`.
+    GetProp(Atom, u32),
     /// `GetLocal(i)` followed by `GetProp(a)`: reads property `a` of local `i` without pushing the receiver.
+    /// Packed as `(local | (ic_slot << 16), atom)` (`local <= 65_535`, dense `ic_slot` saturating at `65_535`).
     GetPropLocal(u32, Atom),
-    SetProp(Atom),
+    /// Property write: `(atom, ic_slot)` where `ic_slot` indexes `FuncProto::ic`.
+    SetProp(Atom, u32),
     GetElem,
     /// `local_arr[local_idx]` (`off == 0`) or `local_arr[local_idx + off]` (`off >= 1`): `(off, arr, idx)`.
     GetElemLocalOff(u8, u32, u32),
@@ -82,8 +85,8 @@ pub enum Op {
     GetPropW(Atom),
     /// `obj key` -> `obj key`: a computed member's key as a write target (`Vm::write_key`).
     WriteKey,
-    /// `obj` -> `f obj`
-    GetMethod(Atom),
+    /// `obj` -> `f obj`: `(atom, ic_slot)` where `ic_slot` indexes `FuncProto::ic`.
+    GetMethod(Atom, u32),
     DelProp(Atom),
     DelElem,
     In,
@@ -369,6 +372,8 @@ pub struct ModuleSource {
     pub name: Arc<str>,
     pub code: Arc<str>,
     pub typescript: bool,
+    /// Wrapper lines prepended before the body, subtracted when reporting a position.
+    pub line_offset: u32,
 }
 
 /// Source tag for `Vm::code` (`source == 0`), stored as `1` so `Option<CallSite>` uses niche `0`
@@ -466,12 +471,12 @@ pub(crate) fn rebase_op(
         | Op::GetUpvalChk(_, a)
         | Op::ThrowConst(a)
         | Op::ThrowRef(a)
-        | Op::GetProp(a)
+        | Op::GetProp(a, _)
         | Op::GetPropLocal(_, a)
-        | Op::SetProp(a)
+        | Op::SetProp(a, _)
         | Op::DestructProp(a)
         | Op::GetPropW(a)
-        | Op::GetMethod(a)
+        | Op::GetMethod(a, _)
         | Op::DelProp(a)
         | Op::DefineField(a)
         | Op::DefineAccessor(a, _)
@@ -633,8 +638,38 @@ pub(crate) fn rebase_op(
 
 const _: () = assert!(std::mem::size_of::<Op>() == 12);
 
-/// One inline-cache word per instruction: where a member instruction last found its key in the holder's
-/// properties. A hint only, checked on every use, so a stale or shared one is never wrong.
+/// Assigns dense inline-cache slot indices to all property-access instructions (`GetProp`,
+/// `GetPropLocal`, `SetProp`, `GetMethod`) and returns the number of IC slots required (`0` when
+/// the function has no property-access instructions).
+///
+/// For `GetPropLocal(packed, atom)`, the low 16 bits hold the local index (`<= 65_535`) and the
+/// high 16 bits hold the dense IC slot (saturating at `u16::MAX` if a single function exceeds
+/// 65,535 property sites; IC entries are checked hints so sharing the last slot is always sound).
+pub(crate) fn assign_ic_slots(code: &mut [Op]) -> u32 {
+    let mut next: u32 = 0;
+    for op in code.iter_mut() {
+        match op {
+            Op::GetProp(_, slot) | Op::SetProp(_, slot) | Op::GetMethod(_, slot) => {
+                *slot = next.min(u32::MAX - 1);
+                next = next.saturating_add(1);
+            }
+            Op::GetPropLocal(packed, _) => {
+                let local = *packed & 0xffff;
+                let slot = next.min(u16::MAX as u32);
+                *packed = local | (slot << 16);
+                if slot == next {
+                    next += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    next
+}
+
+/// One inline-cache word per property-access instruction: where a member instruction last found its
+/// key in the holder's properties. A hint only, checked on every use, so a stale or shared one is
+/// never wrong.
 #[derive(Debug, Default)]
 pub(crate) struct Ic(pub(crate) Box<[std::sync::atomic::AtomicU32]>);
 
@@ -652,17 +687,44 @@ impl Clone for Ic {
     }
 }
 
+/// Cold, immutable metadata of a compiled [`FuncProto`], shared via [`Arc`] across
+/// [`CompiledModule`](crate::CompiledModule) and all VMs that load it.
+#[derive(Clone, Debug, Default)]
+pub struct ProtoMeta {
+    /// Source offset of each instruction, for diagnostics.
+    pub pos: Box<[u32]>,
+    pub captures: Box<[Capture]>,
+    /// How each call or `new` names its callee in errors (`o.f`, `f(...)`), by the instruction's index, ascending.
+    /// A callee that cannot be named is not listed.
+    pub callees: Box<[(u32, Box<str>)]>,
+    /// The source offsets of the object and the key of each member instruction whose errors may point at them
+    /// instead of at the member, by the instruction's index, ascending.
+    pub sites: Box<[(u32, [u32; 2])]>,
+    /// Where the function's source text starts and ends in the program, as `Function.prototype.toString` returns
+    /// it; `None` for built-in or compiler-made code.
+    pub text: Option<[u32; 2]>,
+    /// Number of dense inline-cache slots referenced by property-access instructions in `code`.
+    pub(crate) ic_len: u32,
+}
+
+impl ProtoMeta {
+    pub(crate) fn empty() -> Arc<ProtoMeta> {
+        static EMPTY: std::sync::OnceLock<Arc<ProtoMeta>> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(|| Arc::new(ProtoMeta::default())).clone()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FuncProto {
     pub(crate) ic: Ic,
+    pub code: Box<[Op]>,
+    pub meta: Arc<ProtoMeta>,
     pub name: Atom,
-    pub code: Vec<Op>,
-    /// Source offset of each instruction, for diagnostics.
-    pub pos: Vec<u32>,
     pub nparams: u32,
     pub length: u32,
     pub nlocals: u32,
-    pub captures: Vec<Capture>,
+    /// Loaded module source tag (`1` = `Vm::code`, `source + 1` for a loaded module).
+    pub(crate) source_tag: std::num::NonZeroU32,
     pub is_async: bool,
     pub is_generator: bool,
     pub is_arrow: bool,
@@ -678,17 +740,6 @@ pub struct FuncProto {
     /// A class's implicit constructor, which the program didn't write: its frame never shows in a stack, as in the
     /// reference.
     pub implicit: bool,
-    /// How each call or `new` names its callee in errors (`o.f`, `f(...)`), by the instruction's index, ascending.
-    /// A callee that cannot be named is not listed.
-    pub callees: Vec<(u32, Box<str>)>,
-    /// The source offsets of the object and the key of each member instruction whose errors may point at them
-    /// instead of at the member, by the instruction's index, ascending.
-    pub sites: Vec<(u32, [u32; 2])>,
-    /// Where the function's source text starts and ends in the program, as `Function.prototype.toString` returns
-    /// it; `None` for built-in or compiler-made code.
-    pub text: Option<[u32; 2]>,
-    /// Loaded module source tag (`1` = `Vm::code`, `source + 1` for a loaded module).
-    pub(crate) source_tag: std::num::NonZeroU32,
 }
 
 impl FuncProto {
@@ -705,12 +756,12 @@ impl FuncProto {
             | Op::GetUpvalChk(_, a)
             | Op::ThrowConst(a)
             | Op::ThrowRef(a)
-            | Op::GetProp(a)
+            | Op::GetProp(a, _)
             | Op::GetPropLocal(_, a)
-            | Op::SetProp(a)
+            | Op::SetProp(a, _)
             | Op::DestructProp(a)
             | Op::GetPropW(a)
-            | Op::GetMethod(a)
+            | Op::GetMethod(a, _)
             | Op::DelProp(a)
             | Op::DefineField(a)
             | Op::DefineAccessor(a, _)
@@ -725,23 +776,25 @@ impl FuncProto {
     /// The name of the callee of the call or `new` instruction at `at`.
     pub fn callee(&self, at: usize) -> Option<&str> {
         let i = self
+            .meta
             .callees
             .binary_search_by_key(&(at as u32), |(pc, _)| *pc)
             .ok()?;
-        Some(&self.callees[i].1)
+        Some(&self.meta.callees[i].1)
     }
 
     /// Where an error the instruction at `at` raised points, for an error that names the part `site` of its member
     /// expression; `None` when the instruction has no member site.
     pub fn site(&self, at: usize, site: Site) -> Option<u32> {
         let i = self
+            .meta
             .sites
             .binary_search_by_key(&(at as u32), |(pc, _)| *pc)
             .ok()?;
         match site {
             Site::Instruction => None,
-            Site::Object => Some(self.sites[i].1[0]),
-            Site::Key => Some(self.sites[i].1[1]),
+            Site::Object => Some(self.meta.sites[i].1[0]),
+            Site::Key => Some(self.meta.sites[i].1[1]),
         }
     }
 }

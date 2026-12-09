@@ -867,6 +867,486 @@ fn a_secret_given_to_a_command_reaches_it_and_does_not_come_back() {
     );
 }
 
+// ---- streams -----------------------------------------------------------------------------------------------------
+
+#[test]
+fn transform_stream_propagates_errors_to_both_sides() {
+    let bench = bench(&[]);
+    let outcome = bench.runtime().execute(
+        "const drain = async (stream) => {
+          const out = []
+          try {
+            for await (const chunk of stream) out.push(chunk)
+            return { ok: true, out }
+          } catch (error) {
+            return { ok: false, name: error.name, message: error.message }
+          }
+        }
+        const syncTransform = await drain(
+          ReadableStream.from(['a']).pipeThrough(new TransformStream({
+            transform() { throw new Error('boom') },
+          })),
+        )
+        const asyncTransform = await drain(
+          ReadableStream.from(['a']).pipeThrough(new TransformStream({
+            async transform() { throw new Error('async-boom') },
+          })),
+        )
+        const syncFlush = await drain(
+          ReadableStream.from(['a']).pipeThrough(new TransformStream({
+            transform(chunk, controller) { controller.enqueue(chunk) },
+            flush() { throw new Error('flush-boom') },
+          })),
+        )
+        const asyncFlush = await drain(
+          ReadableStream.from(['a']).pipeThrough(new TransformStream({
+            async flush() { throw new Error('async-flush-boom') },
+          })),
+        )
+        const syncStart = await drain(
+          ReadableStream.from(['a']).pipeThrough(new TransformStream({
+            start() { throw new Error('start-boom') },
+          })),
+        )
+        const asyncStart = await drain(
+          ReadableStream.from(['a']).pipeThrough(new TransformStream({
+            async start() { throw new Error('async-start-boom') },
+          })),
+        )
+        const ctrlErrStream = new TransformStream({
+          transform(_chunk, controller) { controller.error(new Error('ctrl-err')) },
+        })
+        const cw = ctrlErrStream.writable.getWriter()
+        const cr = ctrlErrStream.readable.getReader()
+        await cw.write('a')
+        const ctrlReadErr = await cr.read().then(() => 'ok', (error) => error.message)
+        const ctrlWriteErr = await cw.write('b').then(() => 'ok', (error) => error.message)
+        const flushCtrlErrStream = new TransformStream({
+          flush(controller) { controller.error(new Error('flush-ctrl-err')) },
+        })
+        const fcw = flushCtrlErrStream.writable.getWriter()
+        const fcr = flushCtrlErrStream.readable.getReader()
+        const flushCloseErr = await fcw.close().then(() => 'ok', (error) => error.message)
+        const flushReadErr = await fcr.read().then(() => 'ok', (error) => error.message)
+        let unawaitedTransformCalls = 0
+        let unawaitedCancelCalls = 0
+        const cancelWithCb = new TransformStream({
+          transform(chunk, controller) {
+            unawaitedTransformCalls += 1
+            controller.enqueue(chunk)
+          },
+          cancel() { unawaitedCancelCalls += 1 },
+        })
+        const kcw = cancelWithCb.writable.getWriter()
+        const cancelPending = cancelWithCb.readable.cancel(new Error('reader-stopped'))
+        const afterUnawaitedCancelWrite = await kcw.write('a').then(() => 'ok', (error) => error.message)
+        await cancelPending
+        const throwingCancel = new TransformStream({
+          cancel() { throw new Error('cancel-boom') },
+        })
+        const tkw = throwingCancel.writable.getWriter()
+        const cancelErr = await throwingCancel.readable.cancel('ignored').then(() => 'ok', (error) => error.message)
+        const afterThrowingCancelWrite = await tkw.write('a').then(() => 'ok', (error) => error.message)
+        const abortThrowing = new TransformStream({
+          cancel() { throw new Error('abort-cancel-boom') },
+        })
+        const abortErr = await abortThrowing.writable.abort('ignored').then(() => 'ok', (error) => error.message)
+        const abortUnlocked = !abortThrowing.writable.locked
+        const abortReadableErr = await abortThrowing.readable.getReader().read().then(() => 'ok', (error) => error.message)
+        const pipeAbortStream = new TransformStream({
+          cancel() { throw new Error('abort-cancel-boom') },
+        })
+        const failingSource = new ReadableStream({
+          pull() { throw new Error('upstream-err') },
+        })
+        const pipeUpstreamErr = await failingSource.pipeTo(pipeAbortStream.writable).then(() => 'ok', (error) => error.message)
+        let flushed = false
+        let cancelAfterFlushCalls = 0
+        const flushThenBreak = new TransformStream({
+          transform(chunk, controller) { controller.enqueue(chunk) },
+          flush(controller) {
+            flushed = true
+            controller.enqueue('footer')
+          },
+          cancel() { cancelAfterFlushCalls += 1 },
+        })
+        await ReadableStream.from(['a']).pipeTo(flushThenBreak.writable)
+        for await (const _chunk of flushThenBreak.readable) break
+        let concurrentCancelCalls = 0
+        const concurrentCancel = new TransformStream({
+          async cancel() {
+            concurrentCancelCalls += 1
+            await Promise.resolve()
+          },
+        })
+        await Promise.all([
+          concurrentCancel.readable.cancel('r1'),
+          concurrentCancel.writable.abort('r2'),
+        ])
+        let transformCalls = 0
+        const termStream = new TransformStream({
+          transform(chunk, controller) {
+            transformCalls += 1
+            controller.enqueue(chunk)
+            controller.terminate()
+          },
+        })
+        const tw = termStream.writable.getWriter()
+        await tw.write('kept')
+        const afterTermWrite = await tw.write('dropped').then(() => 'ok', (error) => error.name)
+        const termRead = await drain(termStream.readable)
+        const termInFlush = new TransformStream({
+          transform(chunk, controller) { controller.enqueue(chunk) },
+          flush(controller) {
+            controller.enqueue('tail')
+            controller.terminate()
+          },
+        })
+        const tfw = termInFlush.writable.getWriter()
+        await tfw.write('head')
+        const termInFlushClose = await tfw.close().then(() => 'ok', (error) => error.message)
+        const termInFlushClosed = await tfw.closed.then(() => 'ok', (error) => error.message)
+        const termInFlushRead = await drain(termInFlush.readable)
+        const termInFlushPipe = new TransformStream({
+          flush(controller) {
+            controller.enqueue('end')
+            controller.terminate()
+          },
+        })
+        const termInFlushPipeTo = await ReadableStream.from(['a'])
+          .pipeTo(termInFlushPipe.writable)
+          .then(() => 'ok', (error) => error.message)
+        const termInFlushPipeRead = await drain(termInFlushPipe.readable)
+        return {
+          syncTransform,
+          asyncTransform,
+          syncFlush,
+          asyncFlush,
+          syncStart,
+          asyncStart,
+          ctrlReadErr,
+          ctrlWriteErr,
+          flushCloseErr,
+          flushReadErr,
+          unawaitedTransformCalls,
+          unawaitedCancelCalls,
+          afterUnawaitedCancelWrite,
+          cancelErr,
+          afterThrowingCancelWrite,
+          abortErr,
+          abortUnlocked,
+          abortReadableErr,
+          pipeUpstreamErr,
+          flushed,
+          cancelAfterFlushCalls,
+          concurrentCancelCalls,
+          afterTermWrite,
+          transformCalls,
+          termRead,
+          termInFlushClose,
+          termInFlushClosed,
+          termInFlushRead,
+          termInFlushPipeTo,
+          termInFlushPipeRead,
+        }",
+    );
+    assert!(
+        outcome.warnings.is_empty(),
+        "unexpected unhandled rejections/warnings: {:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        json_of(&outcome),
+        json!({
+            "syncTransform": { "ok": false, "name": "Error", "message": "boom" },
+            "asyncTransform": { "ok": false, "name": "Error", "message": "async-boom" },
+            "syncFlush": { "ok": false, "name": "Error", "message": "flush-boom" },
+            "asyncFlush": { "ok": false, "name": "Error", "message": "async-flush-boom" },
+            "syncStart": { "ok": false, "name": "Error", "message": "start-boom" },
+            "asyncStart": { "ok": false, "name": "Error", "message": "async-start-boom" },
+            "ctrlReadErr": "ctrl-err",
+            "ctrlWriteErr": "ctrl-err",
+            "flushCloseErr": "flush-ctrl-err",
+            "flushReadErr": "flush-ctrl-err",
+            "unawaitedTransformCalls": 0,
+            "unawaitedCancelCalls": 1,
+            "afterUnawaitedCancelWrite": "reader-stopped",
+            "cancelErr": "cancel-boom",
+            "afterThrowingCancelWrite": "cancel-boom",
+            "abortErr": "abort-cancel-boom",
+            "abortUnlocked": true,
+            "abortReadableErr": "abort-cancel-boom",
+            "pipeUpstreamErr": "upstream-err",
+            "flushed": true,
+            "cancelAfterFlushCalls": 0,
+            "concurrentCancelCalls": 1,
+            "afterTermWrite": "TypeError",
+            "transformCalls": 1,
+            "termRead": { "ok": true, "out": ["kept"] },
+            "termInFlushClose": "ok",
+            "termInFlushClosed": "ok",
+            "termInFlushRead": { "ok": true, "out": ["head", "tail"] },
+            "termInFlushPipeTo": "ok",
+            "termInFlushPipeRead": { "ok": true, "out": ["a", "end"] },
+        })
+    );
+}
+
+#[test]
+fn readable_stream_tee_handles_branch_cancellation_and_errors() {
+    let bench = bench(&[]);
+    let outcome = bench.runtime().execute(
+        "const drain = async (stream) => {
+          const out = []
+          for await (const chunk of stream) out.push(chunk)
+          return out
+        }
+        let pulls1 = 0
+        let cancel1 = null
+        const s1 = new ReadableStream({
+          pull(controller) {
+            pulls1 += 1
+            if (pulls1 <= 3) controller.enqueue('c' + pulls1)
+            else controller.close()
+          },
+          cancel(reason) { cancel1 = reason },
+        })
+        const [a1, b1] = s1.tee()
+        await a1.cancel('drop-a')
+        const out1 = await drain(b1)
+
+        let pulls2 = 0
+        const s2 = new ReadableStream({
+          pull(controller) {
+            pulls2 += 1
+            if (pulls2 <= 4) controller.enqueue(pulls2)
+            else controller.close()
+          },
+        })
+        const [a2, b2] = s2.tee()
+        let first2
+        for await (const chunk of a2) { first2 = chunk; break }
+        const out2 = await drain(b2)
+
+        let cancelOrder1 = null
+        const s3 = new ReadableStream({
+          pull(controller) { controller.enqueue('x') },
+          cancel(reason) { cancelOrder1 = reason },
+        })
+        const [a3, b3] = s3.tee()
+        await a3.cancel('r1')
+        const midCancel3 = cancelOrder1
+        await b3.cancel('r2')
+
+        let cancelOrder2 = null
+        const s4 = new ReadableStream({
+          pull(controller) { controller.enqueue('x') },
+          cancel(reason) { cancelOrder2 = reason },
+        })
+        const [a4, b4] = s4.tee()
+        await b4.cancel('r2')
+        await a4.cancel('r1')
+
+        const s5 = new ReadableStream({
+          cancel() { throw new Error('src-cancel-boom') },
+        })
+        const [a5, b5] = s5.tee()
+        await a5.cancel('r1')
+        const cancelErr5 = await b5.cancel('r2').then(() => 'ok', (error) => error.message)
+
+        let asyncPulls = 0
+        const s6 = new ReadableStream({
+          async pull(controller) {
+            asyncPulls += 1
+            await time.sleep(1)
+            if (asyncPulls <= 2) controller.enqueue('tick' + asyncPulls)
+            else controller.close()
+          },
+        })
+        const [a6, b6] = s6.tee()
+        const out6a = await drain(a6)
+        const out6b = await drain(b6)
+
+        let midPulls = 0
+        let releasePull
+        const s6b = new ReadableStream({
+          pull(controller) {
+            midPulls += 1
+            if (midPulls === 1) {
+              return new Promise((resolve) => {
+                releasePull = () => {
+                  controller.enqueue('delayed')
+                  controller.close()
+                  resolve()
+                }
+              })
+            }
+            controller.close()
+          },
+        })
+        const [a6b, b6b] = s6b.tee()
+        const r6b = b6b.getReader()
+        const pendingRead6 = r6b.read()
+        await Promise.resolve()
+        await a6b.cancel('mid-pull')
+        releasePull()
+        const delayed6 = await pendingRead6
+        const done6 = await r6b.read()
+
+        let errCtrl
+        const s7 = new ReadableStream({
+          start(controller) {
+            errCtrl = controller
+            controller.enqueue('first')
+          },
+        })
+        const [a7, b7] = s7.tee()
+        await a7.cancel('done-with-a')
+        await Promise.resolve()
+        errCtrl.error(new Error('upstream-boom'))
+        await Promise.resolve()
+        const err7 = await b7.getReader().read().then(() => 'ok', (error) => error.message)
+
+        return {
+          pulls1,
+          cancel1,
+          out1,
+          pulls2,
+          first2,
+          out2,
+          midCancel3,
+          cancelOrder1,
+          cancelOrder2,
+          cancelErr5,
+          asyncPulls,
+          out6a,
+          out6b,
+          delayed6,
+          done6,
+          err7,
+        }",
+    );
+    assert!(
+        outcome.warnings.is_empty(),
+        "unexpected unhandled rejections/warnings: {:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        json_of(&outcome),
+        json!({
+            "pulls1": 4,
+            "cancel1": null,
+            "out1": ["c1", "c2", "c3"],
+            "pulls2": 5,
+            "first2": 1,
+            "out2": [1, 2, 3, 4],
+            "midCancel3": null,
+            "cancelOrder1": ["r1", "r2"],
+            "cancelOrder2": ["r1", "r2"],
+            "cancelErr5": "src-cancel-boom",
+            "asyncPulls": 3,
+            "out6a": ["tick1", "tick2"],
+            "out6b": ["tick1", "tick2"],
+            "delayed6": { "value": "delayed", "done": false },
+            "done6": { "done": true },
+            "err7": "upstream-boom",
+        })
+    );
+}
+
+#[cfg(feature = "fetch")]
+#[test]
+fn response_clone_survives_cancelling_one_copy_and_drains_cleanly() {
+    let (base, _log) = serve_with(|_seen, stream| {
+        stream.write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\nhello world",
+        )?;
+        stream.flush()
+    });
+    let bindings = json!({ "base": base });
+    let bench = bench(&[]);
+    let runtime = bench.runtime();
+    let (mut session, started) = runtime.session(
+        r#"
+        let res = null
+        let copy = null
+        return {
+          cancelOneAndReadClone: async () => {
+            res = await fetch(base + '/body')
+            copy = res.clone()
+            await res.body.cancel()
+            return await copy.text()
+          },
+          readBothClones: async () => {
+            res = await fetch(base + '/body')
+            copy = res.clone()
+            return [await res.text(), await copy.text()]
+          },
+        }
+        "#,
+        &ProgramOptions::new().bindings(bindings.as_object().unwrap().clone()),
+    );
+    assert_ok(&started);
+
+    assert_eq!(
+        json_of(&session.call("cancelOneAndReadClone", &[])),
+        "hello world"
+    );
+    session
+        .save()
+        .expect("reading the surviving clone releases the response body");
+
+    assert_eq!(
+        json_of(&session.call("readBothClones", &[])),
+        json!(["hello world", "hello world"])
+    );
+    session
+        .save()
+        .expect("reading both clones releases the response body");
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn tee_cancels_underlying_compression_stream_only_when_both_branches_cancel() {
+    let bench = bench(&[]);
+    let runtime = bench.runtime();
+    let (mut session, started) = runtime.session(
+        r#"
+        // Keep the stream and both branches reachable across session.save() to prove SuspendGuard release.
+        let cs = null
+        let a = null
+        let b = null
+        return {
+          open: () => {
+            cs = new CompressionStream('gzip')
+            ;[a, b] = cs.readable.tee()
+          },
+          cancelFirst: async () => { await a.cancel('r1') },
+          cancelSecond: async () => { await b.cancel('r2') },
+        }
+        "#,
+        &ProgramOptions::new(),
+    );
+    assert_ok(&started);
+
+    assert_ok(&session.call("open", &[]));
+    let err = session
+        .save()
+        .expect_err("an open teed compression stream blocks save");
+    assert!(err.message.contains("active resource"), "{}", err.message);
+
+    assert_ok(&session.call("cancelFirst", &[]));
+    let err = session
+        .save()
+        .expect_err("cancelling only one branch keeps the compression stream live");
+    assert!(err.message.contains("active resource"), "{}", err.message);
+
+    assert_ok(&session.call("cancelSecond", &[]));
+    session
+        .save()
+        .expect("cancelling both branches closes the compression stream and releases its guard");
+}
+
 // ---- compression -------------------------------------------------------------------------------------------------
 
 #[cfg(feature = "compression")]
@@ -899,6 +1379,93 @@ fn compression_streams_round_trip_and_a_zip_reads_back() {
             "TypeError"
         ])
     );
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn decompression_stream_errors_surface_through_pipe_through() {
+    let bench = bench(&[]);
+    let runtime = bench.runtime();
+    let code = r#"
+      // Keep the stream reachable across session.save() so saving proves its SuspendGuard was released.
+      let held = null
+      const readAll = async (stream) => {
+        try {
+          for await (const _ of stream) {}
+          return { ok: true }
+        } catch (error) {
+          return { ok: false, name: error.name, message: error.message }
+        }
+      }
+      return {
+        corrupt: async () => {
+          held = new DecompressionStream('gzip')
+          return readAll(ReadableStream.from([new Uint8Array(16)]).pipeThrough(held))
+        },
+        badChunk: async () => {
+          held = new DecompressionStream('gzip')
+          return readAll(ReadableStream.from([42]).pipeThrough(held))
+        },
+        truncated: async () => {
+          const packed = []
+          for await (const chunk of ReadableStream.from(['hello world '.repeat(20)])
+            .pipeThrough(new TextEncoderStream())
+            .pipeThrough(new CompressionStream('gzip'))) {
+            packed.push(chunk)
+          }
+          const total = packed.reduce((sum, chunk) => sum + chunk.length, 0)
+          const full = new Uint8Array(total)
+          let at = 0
+          for (const chunk of packed) {
+            full.set(chunk, at)
+            at += chunk.length
+          }
+          held = new DecompressionStream('gzip')
+          return readAll(
+            ReadableStream.from([full.slice(0, full.length - 4)])
+              .pipeThrough(held)
+              .pipeThrough(new TextDecoderStream()),
+          )
+        },
+      }
+    "#;
+    let (mut session, started) = runtime.session(code, &ProgramOptions::new());
+    assert_ok(&started);
+
+    let corrupt = json_of(&session.call("corrupt", &[]));
+    assert_eq!(corrupt["ok"], false);
+    assert_eq!(corrupt["name"], "TypeError");
+    assert!(
+        corrupt["message"]
+            .as_str()
+            .unwrap()
+            .contains("not valid for the format"),
+        "{corrupt}"
+    );
+    session
+        .save()
+        .expect("corrupt stream releases its suspend guard even while reachable");
+
+    let bad_chunk = json_of(&session.call("badChunk", &[]));
+    assert_eq!(bad_chunk["ok"], false);
+    assert_eq!(bad_chunk["name"], "TypeError");
+    session
+        .save()
+        .expect("non-byte chunk error releases its suspend guard even while reachable");
+
+    let truncated = json_of(&session.call("truncated", &[]));
+    assert_eq!(truncated["ok"], false);
+    assert_eq!(truncated["name"], "TypeError");
+    assert!(
+        truncated["message"]
+            .as_str()
+            .unwrap()
+            .contains("ends before the format does"),
+        "{truncated}"
+    );
+    session
+        .save()
+        .expect("truncated stream releases its suspend guard even while reachable");
 }
 
 // ---- fetch -------------------------------------------------------------------------------------------------------

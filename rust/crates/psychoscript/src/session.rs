@@ -78,7 +78,7 @@ impl Session {
         let limit = vm.limits.source_limit();
         let metadata = vm.host.run.metadata();
         let budget = self.program.compile_stack_bytes();
-        match crate::run::compile_module_guarded(source, name, false, limit, budget) {
+        match crate::run::compile_module_guarded(source, name, false, 0, limit, budget) {
             Ok(compiled) => self.eval_compiled(&compiled),
             Err(diag) => Outcome {
                 result: Err(diag),
@@ -96,6 +96,33 @@ impl Session {
     /// does), or once the session failed. The session goes on either way.
     pub fn save(&self) -> Result<Snapshot, SuspendError> {
         self.program.save_session()
+    }
+
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
+    /// session, or [`AllocatedBytes::default()`](crate::AllocatedBytes::default) if the session
+    /// has no active VM (for example, after a startup failure). See
+    /// [`AllocatedBytes`](crate::AllocatedBytes) for what is included and excluded.
+    pub fn allocated_bytes(&self) -> crate::AllocatedBytes {
+        let mut seen = std::collections::HashSet::new();
+        self.allocated_bytes_dedup(&mut seen)
+    }
+
+    /// Returns a detailed breakdown of approximate heap and VM-table bytes allocated by this
+    /// session, deduplicating shared `Arc` allocations (`ProtoMeta`, `FuncProto`, module sources,
+    /// shared host globals/buffers) against `seen_shared` across multiple sessions.
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured sessions
+    /// alive until the pass finishes so freed heap addresses are never reused mid-pass. Returns
+    /// [`AllocatedBytes::default()`](crate::AllocatedBytes::default) if the session has no active
+    /// VM.
+    pub fn allocated_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> crate::AllocatedBytes {
+        match self.program.session_vm_ref() {
+            Some(vm) => vm.allocated_bytes_dedup(seen_shared),
+            None => crate::AllocatedBytes::default(),
+        }
     }
 }
 
@@ -216,7 +243,7 @@ fn make_module_entry(vm: &mut Vm, entry_idx: usize) -> Value {
         Some(fp),
         Kind::Closure(Box::new(crate::object::Closure {
             proto,
-            upvals: Arc::from(Vec::new()),
+            upvals: vm.no_upvals.clone(),
             this: Value::Undef,
             home: Value::Undef,
             fields: Value::Undef,
@@ -480,6 +507,75 @@ impl<'a> HostCtx<'a> {
         Val::of(Value::Obj(self.vm.new_object()))
     }
 
+    /// A new object with prototype `proto` (an object, or null) whose keys missing from it and its prototypes are
+    /// the host's: reading one calls `get` with the object as `this`, the key's text and `computed`, writing one
+    /// calls `set` with the key, the value and `computed` (without `set`, a write makes an own property as usual).
+    /// `computed` is `false` for a static name (`items.name`) and `true` for a bracket key (`items["name"]`,
+    /// `items[0]`, `items[expr]`), so a host can tell the two apart. A symbol key is never the host's. Keyed or
+    /// indexed access to a host's collections: `items["name"]`, `items[0]`. `get` and `set` are host functions (a
+    /// program function is called the same way, inline).
+    ///
+    /// There is no `delete` hook here, so deleting a missing non-symbol key fails deletion and throws `TypeError`
+    /// (PsychoScript is always strict mode). To take deletes, use
+    /// [`host_items_with_delete`](Self::host_items_with_delete). An own property or a symbol key still deletes
+    /// normally.
+    pub fn host_items(
+        &mut self,
+        proto: Val<'a>,
+        get: Val<'a>,
+        set: Val<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        self.host_items_with_delete(proto, get, set, Val::undefined())
+    }
+
+    /// [`host_items`](Self::host_items) with a host `delete`: deleting a key that neither the object nor its
+    /// prototypes have calls `delete(key, computed)` with the object as `this`; `computed` is `false` for
+    /// `delete items.name` and `true` for `delete items["name"]`. A truthy return deletes (the program sees
+    /// `true`), a falsy one throws `TypeError`, and an error `delete` throws propagates unchanged. Own properties
+    /// and symbol keys delete normally without the hook.
+    ///
+    /// `set` and `delete` may each be undefined or null for none; otherwise they must be functions.
+    pub fn host_items_with_delete(
+        &mut self,
+        proto: Val<'a>,
+        get: Val<'a>,
+        set: Val<'a>,
+        delete: Val<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let proto = match proto.v {
+            Value::Obj(id) => Some(id),
+            Value::Null => None,
+            _ => return Err(self.error("host_items: the prototype must be an object or null")),
+        };
+        if !self.vm.is_callable(&get.v) {
+            return Err(self.error("host_items: get must be a function"));
+        }
+        let set = if set.is_undefined() || set.is_null() {
+            Value::Undef
+        } else if self.vm.is_callable(&set.v) {
+            set.v
+        } else {
+            return Err(self.type_error("host_items: set must be a function"));
+        };
+        let delete = if delete.is_undefined() || delete.is_null() {
+            Value::Undef
+        } else if self.vm.is_callable(&delete.v) {
+            delete.v
+        } else {
+            return Err(self.type_error("host_items: delete must be a function"));
+        };
+        if self.vm.heap.marking {
+            if let Some(pid) = proto {
+                self.vm.gc_shade_value(Value::Obj(pid));
+            }
+            self.vm.gc_shade_value(get.v);
+            self.vm.gc_shade_value(set);
+            self.vm.gc_shade_value(delete);
+        }
+        let obj = crate::object::Obj::new(proto, Kind::HostItems(Box::new([get.v, set, delete])));
+        Ok(Val::of(Value::Obj(self.vm.alloc(obj))))
+    }
+
     /// A new array of `items`.
     pub fn array(&mut self, items: &[Val<'a>]) -> Val<'a> {
         Val::of(self.vm.new_array(items.iter().map(|v| v.v).collect()))
@@ -668,7 +764,8 @@ impl<'a> HostCtx<'a> {
         }
         let limit = self.vm.limits.source_limit();
         let budget = self.vm.stack_remaining();
-        let compiled = crate::run::compile_module_with_budget(source, name, false, limit, budget);
+        let compiled =
+            crate::run::compile_module_with_budget(source, name, false, 0, limit, budget);
         let compiled = match compiled {
             Ok(c) => c,
             Err(e) => {
@@ -1095,7 +1192,7 @@ fn format_readonly_inner(
                 }
                 Kind::WeakMap(_) => out.push_str("WeakMap { <items unknown> }"),
                 Kind::WeakSet(_) => out.push_str("WeakSet { <items unknown> }"),
-                Kind::Ordinary | Kind::Arguments(_) => {
+                Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
                     out.push('{');
                     let mut first = true;
                     for p in obj.props.items.iter() {

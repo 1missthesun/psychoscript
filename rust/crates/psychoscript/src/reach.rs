@@ -61,7 +61,7 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         for p in vm
             .protos
             .iter()
-            .filter(|p| p.pos.is_empty() || p.source() != 0)
+            .filter(|p| p.meta.pos.is_empty() || p.source() != 0)
         {
             for a in p.atoms() {
                 t.atom(a);
@@ -394,6 +394,11 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             Kind::Bytes(b) => self.id(b.store),
             // Its prototype slot, traced above, is its `ArrayBuffer`.
             Kind::Storage(_) => {}
+            Kind::HostItems(hooks) => {
+                self.val(&hooks[0]);
+                self.val(&hooks[1]);
+                self.val(&hooks[2]);
+            }
             Kind::Namespace(ns) => {
                 self.atom(ns.name);
                 if !ns.is_root() {

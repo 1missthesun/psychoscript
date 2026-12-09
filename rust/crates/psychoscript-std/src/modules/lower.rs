@@ -1,8 +1,8 @@
 //! Lowering an ES module into what the module runtime evaluates: a factory over (exports, runtime, id).
 //!
-//! The work is textual, over the spans oxc gives, so every line of the original source keeps its line number: a
-//! prologue with no newline sits on line 1, edits keep the number of newlines they remove, and a module body is
-//! wrapped in a factory. Imports become calls on the runtime, exports become live getters, and references to
+//! The work is textual, over the spans oxc gives, so every line and column of the original source stays in place:
+//! a single-line prologue ends with a newline (reported via `prologue_lines` / `CompileOptions::line_offset`),
+//! edits preserve newlines and UTF-16 column widths, and a module body is wrapped in a factory. Imports become calls on the runtime, exports become live getters, and references to
 //! imported bindings become property reads on the namespace of the module that declares them.
 
 use std::collections::{HashMap, HashSet};
@@ -15,13 +15,20 @@ use oxc_semantic::{ScopeFlags, Scoping, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
 use psychoscript::{Diagnostic, DiagnosticKind};
 
-use super::ModuleError;
+use super::{ImportKind, ModuleError};
+
+/// One static import of a module: the specifier and what the module asks for it to be.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct StaticImport {
+    pub specifier: String,
+    pub kind: ImportKind,
+}
 
 /// What a module declares before anything is lowered: its runtime imports, whether it awaits at the top level,
 /// and whether it exports anything.
 #[derive(Debug, Clone)]
 pub(crate) struct StaticAnalysis {
-    pub static_imports: Vec<String>,
+    pub static_imports: Vec<StaticImport>,
     pub local_has_tla: bool,
     /// Kept for a caller that inspects a module before lowering it.
     #[allow(dead_code)]
@@ -39,6 +46,8 @@ pub(crate) enum LowerKind {
 #[derive(Debug, Clone)]
 pub(crate) struct LoweredCode {
     pub code: String,
+    /// Wrapper lines prepended before the body, subtracted when reporting a position.
+    pub prologue_lines: u32,
     pub static_imports: Vec<String>,
     /// Kept for a caller that inspects lowered code without compiling it.
     #[allow(dead_code)]
@@ -64,10 +73,34 @@ pub(crate) fn analyze_module(
     for statement in &parsed.program.body {
         match statement {
             Statement::ImportDeclaration(declaration) => {
+                if declaration.phase.is_some() {
+                    return Err(parse_failure(
+                        name,
+                        code,
+                        "This form of `import` is not supported.",
+                        declaration.span.start,
+                    ));
+                }
                 if typescript && is_type_only_import(declaration) {
                     continue;
                 }
-                static_imports.push(string_literal_value(&declaration.source));
+                let specifier = string_literal_value(&declaration.source);
+                let kind = validate_import_attributes(
+                    name,
+                    code,
+                    &specifier,
+                    declaration.with_clause.as_deref(),
+                )?;
+                if kind == ImportKind::Json {
+                    validate_json_import_specifiers(
+                        name,
+                        code,
+                        &specifier,
+                        typescript,
+                        declaration.specifiers.as_ref().map(|list| &list[..]),
+                    )?;
+                }
+                static_imports.push(StaticImport { specifier, kind });
             }
             Statement::ExportDeclaration(declaration) => {
                 if typescript && is_erased_declaration(&declaration.declaration) {
@@ -110,7 +143,23 @@ pub(crate) fn analyze_module(
                 {
                     continue;
                 }
-                static_imports.push(string_literal_value(&declaration.source));
+                let specifier = string_literal_value(&declaration.source);
+                let kind = validate_import_attributes(
+                    name,
+                    code,
+                    &specifier,
+                    declaration.with_clause.as_deref(),
+                )?;
+                if kind == ImportKind::Json {
+                    validate_json_export_from_specifiers(
+                        name,
+                        code,
+                        &specifier,
+                        typescript,
+                        &declaration.specifiers,
+                    )?;
+                }
+                static_imports.push(StaticImport { specifier, kind });
                 if declaration
                     .specifiers
                     .iter()
@@ -123,7 +172,14 @@ pub(crate) fn analyze_module(
                 if typescript && declaration.export_kind.is_type() {
                     continue;
                 }
-                static_imports.push(string_literal_value(&declaration.source));
+                let specifier = string_literal_value(&declaration.source);
+                let kind = validate_import_attributes(
+                    name,
+                    code,
+                    &specifier,
+                    declaration.with_clause.as_deref(),
+                )?;
+                static_imports.push(StaticImport { specifier, kind });
                 has_exports = true;
             }
             _ => {}
@@ -156,6 +212,7 @@ where
     if kind == LowerKind::Entry && !entry_has_work(&parsed.program, typescript) {
         return Ok(LoweredCode {
             code: code.to_owned(),
+            prologue_lines: 0,
             static_imports: Vec::new(),
             local_has_tla: top.has_await,
             has_exports: false,
@@ -215,7 +272,7 @@ fn parse_failure(name: &str, code: &str, reason: &str, offset: u32) -> ModuleErr
 }
 
 /// The 1-based line and UTF-16 column of a byte offset.
-fn line_column(code: &str, offset: u32) -> (u32, u32) {
+pub(crate) fn line_column(code: &str, offset: u32) -> (u32, u32) {
     let at = boundary(code, offset as usize);
     let before = &code[..at];
     let line = before.bytes().filter(|byte| *byte == b'\n').count() as u32 + 1;
@@ -409,6 +466,123 @@ fn module_export_name(name: &ModuleExportName<'_>) -> String {
         ModuleExportName::IdentifierReference(reference) => reference.name.as_str().to_owned(),
         ModuleExportName::StringLiteral(literal) => string_literal_value(literal),
     }
+}
+
+/// The key of one import attribute, as written in the source.
+fn import_attribute_key(key: &ImportAttributeKey<'_>) -> String {
+    match key {
+        ImportAttributeKey::Identifier(identifier) => identifier.name.as_str().to_owned(),
+        ImportAttributeKey::StringLiteral(literal) => string_literal_value(literal),
+    }
+}
+
+/// What a `with` clause asks a specifier to be imported as, rejecting everything but `type: "json"`.
+fn validate_import_attributes(
+    name: &str,
+    code: &str,
+    specifier: &str,
+    with_clause: Option<&WithClause<'_>>,
+) -> Result<ImportKind, ModuleError> {
+    let Some(clause) = with_clause else {
+        return Ok(ImportKind::Js);
+    };
+    if clause.keyword == WithClauseKeyword::Assert {
+        return Err(parse_failure(
+            name,
+            code,
+            "Import assertions (`assert`) are not supported; use `with` for import attributes.",
+            clause.span.start,
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut kind = ImportKind::Js;
+    for attr in &clause.with_entries {
+        let key = import_attribute_key(&attr.key);
+        if !seen.insert(key.clone()) {
+            return Err(parse_failure(
+                name,
+                code,
+                &format!("Duplicate import attribute '{key}' on '{specifier}'."),
+                attr.key.span().start,
+            ));
+        }
+        let value = string_literal_value(&attr.value);
+        if key != "type" {
+            return Err(parse_failure(
+                name,
+                code,
+                &format!("Unsupported import attribute '{key}' on '{specifier}'."),
+                attr.span.start,
+            ));
+        }
+        if value != "json" {
+            return Err(parse_failure(
+                name,
+                code,
+                &format!("Unsupported import attribute 'type: {value}' on '{specifier}'."),
+                attr.span.start,
+            ));
+        }
+        kind = ImportKind::Json;
+    }
+    Ok(kind)
+}
+
+/// Rejects a JSON module import that names anything but its `default` export.
+fn validate_json_import_specifiers(
+    name: &str,
+    code: &str,
+    specifier: &str,
+    typescript: bool,
+    specifiers: Option<&[ImportDeclarationSpecifier<'_>]>,
+) -> Result<(), ModuleError> {
+    for spec in specifiers.unwrap_or(&[]) {
+        let ImportDeclarationSpecifier::ImportSpecifier(import) = spec else {
+            continue;
+        };
+        if typescript && import.import_kind.is_type() {
+            continue;
+        }
+        let imported = module_export_name(&import.imported);
+        if imported != "default" {
+            return Err(parse_failure(
+                name,
+                code,
+                &format!(
+                    "JSON module '{specifier}' does not provide an export named '{imported}'."
+                ),
+                import.span.start,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects a JSON module re-export from that names anything but its `default` export.
+fn validate_json_export_from_specifiers(
+    name: &str,
+    code: &str,
+    specifier: &str,
+    typescript: bool,
+    specifiers: &[ExportSpecifier<'_>],
+) -> Result<(), ModuleError> {
+    for entry in specifiers {
+        if typescript && entry.export_kind.is_type() {
+            continue;
+        }
+        let imported = module_export_name(&entry.local);
+        if imported != "default" {
+            return Err(parse_failure(
+                name,
+                code,
+                &format!(
+                    "JSON module '{specifier}' does not provide an export named '{imported}'."
+                ),
+                entry.span.start,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a name can follow a dot in JavaScript source.
@@ -656,23 +830,17 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         });
     }
 
-    /// Blanks a span, keeping its newlines and the columns after it.
+    /// Blanks a span, keeping its newlines and the UTF-16 columns after it.
     fn blank(&mut self, start: u32, end: u32) {
         let mut text = String::new();
         for character in self.slice(start, end).chars() {
-            text.push(if character == '\n' { '\n' } else { ' ' });
+            if character == '\n' {
+                text.push('\n');
+            } else {
+                text.extend(std::iter::repeat_n(' ', character.len_utf16()));
+            }
         }
         self.edits.push(Edit { start, end, text });
-    }
-
-    /// Replaces a span with a prefix, keeping only the newlines it held.
-    fn replace_keeping_lines(&mut self, start: u32, end: u32, prefix: &str) {
-        let newlines = newline_count(self.slice(start, end));
-        self.edits.push(Edit {
-            start,
-            end,
-            text: format!("{prefix}{}", "\n".repeat(newlines)),
-        });
     }
 
     fn getter(&mut self, name: &str, value: &str) {
@@ -684,9 +852,16 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         self.has_exports = true;
     }
 
-    fn load_statement(&self, module_var: Option<&str>, specifier: &str) -> String {
+    fn load_statement(
+        &self,
+        module_var: Option<&str>,
+        specifier: &str,
+        kind: ImportKind,
+    ) -> String {
         let literal = quote(specifier);
-        let call = if (self.dep_is_tla)(specifier) {
+        let call = if kind == ImportKind::Json {
+            format!("{}.sync({},{},\"json\")", self.runtime, self.id, literal)
+        } else if (self.dep_is_tla)(specifier) {
             format!("await {}.async({},{})", self.runtime, self.id, literal)
         } else {
             format!("{}.sync({},{})", self.runtime, self.id, literal)
@@ -731,10 +906,10 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                     self.collect_export_named(declaration)?;
                 }
                 Statement::ExportFromDeclaration(declaration) => {
-                    self.collect_export_from(declaration);
+                    self.collect_export_from(declaration)?;
                 }
                 Statement::ExportAllDeclaration(declaration) => {
-                    self.collect_export_all(declaration);
+                    self.collect_export_all(declaration)?;
                 }
                 other => self.collect_erased(other),
             }
@@ -752,10 +927,25 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             ));
         }
         if self.typescript && is_type_only_import(declaration) {
-            self.erase(declaration.span);
+            self.blank(declaration.span.start, declaration.span.end);
             return Ok(());
         }
         let specifier = string_literal_value(&declaration.source);
+        let kind = validate_import_attributes(
+            self.name,
+            self.code,
+            &specifier,
+            declaration.with_clause.as_deref(),
+        )?;
+        if kind == ImportKind::Json {
+            validate_json_import_specifiers(
+                self.name,
+                self.code,
+                &specifier,
+                self.typescript,
+                declaration.specifiers.as_ref().map(|list| &list[..]),
+            )?;
+        }
         let has_value_bindings = declaration.specifiers.as_ref().is_some_and(|specifiers| {
             specifiers.iter().any(|s| match s {
                 ImportDeclarationSpecifier::ImportSpecifier(import) => {
@@ -765,7 +955,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             })
         });
         let module_var = has_value_bindings.then(|| self.next_module_var());
-        let load = self.load_statement(module_var.as_deref(), &specifier);
+        let load = self.load_statement(module_var.as_deref(), &specifier, kind);
         self.static_imports.push(specifier);
         self.loads.push(load);
         if let (Some(module_var), Some(specifiers)) = (module_var, &declaration.specifiers) {
@@ -803,13 +993,13 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                 }
             }
         }
-        self.erase(declaration.span);
+        self.blank(declaration.span.start, declaration.span.end);
         Ok(())
     }
 
     fn collect_export_declaration(&mut self, declaration: &ExportDeclaration<'_>) {
         if self.typescript && is_erased_declaration(&declaration.declaration) {
-            self.erase(declaration.span);
+            self.blank(declaration.span.start, declaration.span.end);
             return;
         }
         self.blank(declaration.span.start, declaration.declaration.span().start);
@@ -896,12 +1086,30 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         }
     }
 
-    /// export default <expression> becomes __ps_d=<expression> behind a getter.
+    /// export default <expression> becomes __ps_d=<expression> behind a getter, the prefix padded so the
+    /// expression keeps its original column.
     fn lower_default_expression(&mut self, start: u32, expression_start: u32) {
         let default = self.default.clone();
         self.default_declaration = true;
         self.getter("default", &default);
-        self.replace_keeping_lines(start, expression_start, &format!("{default}="));
+        let prefix = format!("{default}=");
+        let prefix_width = prefix.encode_utf16().count();
+        let replaced = self.slice(start, expression_start);
+        let newlines = newline_count(replaced);
+        let text = if newlines == 0 {
+            let width = replaced.encode_utf16().count();
+            format!("{prefix}{}", " ".repeat(width.saturating_sub(prefix_width)))
+        } else {
+            // Keep the span's newlines and pad the line the expression starts on to its column.
+            let last_line_start = replaced.rfind('\n').map_or(0, |index| index + 1);
+            let width = replaced[last_line_start..].encode_utf16().count();
+            format!("{prefix}{}{}", "\n".repeat(newlines), " ".repeat(width))
+        };
+        self.edits.push(Edit {
+            start,
+            end: expression_start,
+            text,
+        });
     }
 
     fn collect_export_named(
@@ -912,10 +1120,10 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             && (declaration.export_kind.is_type()
                 || is_type_only_export_specifiers(&declaration.specifiers))
         {
-            self.erase(declaration.span);
+            self.blank(declaration.span.start, declaration.span.end);
             return Ok(());
         }
-        self.erase(declaration.span);
+        self.blank(declaration.span.start, declaration.span.end);
         for specifier in &declaration.specifiers {
             if specifier.export_kind.is_type() {
                 continue;
@@ -956,18 +1164,36 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         }
     }
 
-    fn collect_export_from(&mut self, declaration: &ExportFromDeclaration<'_>) {
+    fn collect_export_from(
+        &mut self,
+        declaration: &ExportFromDeclaration<'_>,
+    ) -> Result<(), ModuleError> {
         if self.typescript
             && (declaration.export_kind.is_type()
                 || is_type_only_export_specifiers(&declaration.specifiers))
         {
-            self.erase(declaration.span);
-            return;
+            self.blank(declaration.span.start, declaration.span.end);
+            return Ok(());
         }
-        self.erase(declaration.span);
+        self.blank(declaration.span.start, declaration.span.end);
         let specifier = string_literal_value(&declaration.source);
+        let kind = validate_import_attributes(
+            self.name,
+            self.code,
+            &specifier,
+            declaration.with_clause.as_deref(),
+        )?;
+        if kind == ImportKind::Json {
+            validate_json_export_from_specifiers(
+                self.name,
+                self.code,
+                &specifier,
+                self.typescript,
+                &declaration.specifiers,
+            )?;
+        }
         let module_var = self.next_module_var();
-        let load = self.load_statement(Some(&module_var), &specifier);
+        let load = self.load_statement(Some(&module_var), &specifier, kind);
         self.static_imports.push(specifier);
         self.loads.push(load);
         for entry in &declaration.specifiers {
@@ -979,17 +1205,27 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             let value = property_access(&module_var, &imported);
             self.getter(&exported, &value);
         }
+        Ok(())
     }
 
-    fn collect_export_all(&mut self, declaration: &ExportAllDeclaration<'_>) {
+    fn collect_export_all(
+        &mut self,
+        declaration: &ExportAllDeclaration<'_>,
+    ) -> Result<(), ModuleError> {
         if self.typescript && declaration.export_kind.is_type() {
-            self.erase(declaration.span);
-            return;
+            self.blank(declaration.span.start, declaration.span.end);
+            return Ok(());
         }
-        self.erase(declaration.span);
+        self.blank(declaration.span.start, declaration.span.end);
         let specifier = string_literal_value(&declaration.source);
+        let kind = validate_import_attributes(
+            self.name,
+            self.code,
+            &specifier,
+            declaration.with_clause.as_deref(),
+        )?;
         let module_var = self.next_module_var();
-        let load = self.load_statement(Some(&module_var), &specifier);
+        let load = self.load_statement(Some(&module_var), &specifier, kind);
         self.static_imports.push(specifier);
         match &declaration.exported {
             Some(exported) => {
@@ -1003,6 +1239,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                 self.has_exports = true;
             }
         }
+        Ok(())
     }
 
     fn collect_erased(&mut self, statement: &Statement<'_>) {
@@ -1010,13 +1247,13 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             return;
         }
         if matches!(statement, Statement::TSNamespaceExportDeclaration(_)) {
-            self.erase(statement.span());
+            self.blank(statement.span().start, statement.span().end);
             return;
         }
         if let Some(declaration) = statement.as_declaration()
             && is_erased_declaration(declaration)
         {
-            self.erase(statement.span());
+            self.blank(statement.span().start, statement.span().end);
         }
     }
 
@@ -1069,6 +1306,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                     code.push_str(&self.star_reexports.join(","));
                     code.push_str("]);");
                 }
+                code.push('\n');
                 code.push_str(&body);
                 code.push_str("\n});");
             }
@@ -1102,6 +1340,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                     code.push_str(&self.star_reexports.join(","));
                     code.push_str("]);");
                 }
+                code.push('\n');
                 code.push_str(&body);
                 if self.has_exports && !has_return {
                     code.push_str("\nreturn ");
@@ -1112,6 +1351,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         }
         LoweredCode {
             code,
+            prologue_lines: 1,
             static_imports: self.static_imports,
             local_has_tla,
             has_exports: self.has_exports,

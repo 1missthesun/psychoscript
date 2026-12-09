@@ -447,7 +447,7 @@ fn array_from_async(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
         Some(fp),
         Kind::Closure(Box::new(Closure {
             proto,
-            upvals: std::sync::Arc::from(Vec::new()),
+            upvals: vm.no_upvals.clone(),
             this: Value::Undef,
             home: Value::Undef,
             fields: origin,
@@ -507,8 +507,9 @@ pub(crate) fn from_async_code(vm: &mut Vm, live: bool) -> Option<usize> {
                 _ => {}
             }
         }
-        p.pos.clear();
-        p.sites.clear();
+        let meta = std::sync::Arc::make_mut(&mut p.meta);
+        meta.pos = Box::new([]);
+        meta.sites = Box::new([]);
         if p.is_async && !p.is_program {
             at = Some(protos as usize + i);
         }

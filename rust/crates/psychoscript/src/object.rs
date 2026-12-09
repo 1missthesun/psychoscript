@@ -332,6 +332,20 @@ impl Props {
     pub fn prop(&self, key: Atom) -> Option<&Prop> {
         self.find(key).map(|i| &self.items[i])
     }
+
+    /// Owned heap bytes backing these properties (`Items::Own` vector plus optional hash index).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let items_bytes = match &self.items {
+            Items::Shared(_) => 0,
+            Items::Own(items) => crate::mem_stats::vec_bytes(items),
+        };
+        let index_bytes = self.index.as_deref().map_or(0, |map| {
+            std::mem::size_of::<FxHashMap<Atom, u32>>().saturating_add(
+                crate::mem_stats::hash_table_bytes::<(Atom, u32)>(map.capacity()),
+            )
+        });
+        items_bytes.saturating_add(index_bytes)
+    }
 }
 
 /// An accessor property's halves: a function, or undefined for a missing half. A native half is the companion of a
@@ -770,6 +784,19 @@ impl OrderedMap {
             }
         }
     }
+
+    /// Heap bytes backing this ordered map's entries, optional sparse positions, and hash index.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        crate::mem_stats::vec_bytes(&self.entries)
+            .saturating_add(
+                self.sparse
+                    .as_ref()
+                    .map_or(0, |s| crate::mem_stats::vec_bytes(&s.positions)),
+            )
+            .saturating_add(crate::mem_stats::hash_table_bytes::<(MapKey, u32)>(
+                self.index.capacity(),
+            ))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -877,6 +904,13 @@ pub enum Kind {
     },
     /// A path into a host namespace among the globals, the reference's `HostNamespace`.
     Namespace(NsPath),
+    /// An ordinary object whose keys missing from it and its prototypes are the host's. The three slots are
+    /// `get`, `set` and `delete`: a read calls `get` (this, key, computed), a write calls `set` (this, key, value,
+    /// computed) when it is a function, and a delete calls `delete` (this, key, computed) when it is a function.
+    /// `computed` is `false` for a static name (`ob.k`) and `true` for a bracket key (`ob['k']`, `ob[expr]`,
+    /// `ob[0]`). Made only by [`HostCtx::host_items`](crate::HostCtx::host_items) and its sibling
+    /// [`HostCtx::host_items_with_delete`](crate::HostCtx::host_items_with_delete).
+    HostItems(Box<[Value; 3]>),
     /// Shared state of a promise's resolve/reject pair: the promise, and whether either already ran.
     Resolvers {
         promise: Id,
@@ -1088,6 +1122,7 @@ impl Obj {
                 pos: *pos,
             },
             Kind::Namespace(n) => Kind::Namespace(*n),
+            Kind::HostItems(hooks) => Kind::HostItems(hooks.clone()),
             Kind::Resolvers { promise, done } => Kind::Resolvers {
                 promise: *promise,
                 done: *done,

@@ -249,7 +249,7 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
         h.val(&v);
     }
     for p in &vm.protos {
-        let _ = write!(h, "{:?}|{};", p.code, p.nlocals);
+        let _ = write!(h, "{:?}|{};", LogicalCode(&p.code), p.nlocals);
     }
     h.0
 }
@@ -385,11 +385,47 @@ pub(crate) fn hosts_id_with(
     hex(hash(text.as_bytes()))
 }
 
+/// Formats an instruction identically to its logical wire form (omitting ephemeral dense IC slot
+/// operands) so `build_id()` and `bytecode_hash()` remain stable across IC compaction.
+struct LogicalOp(crate::bytecode::Op);
+
+impl fmt::Debug for LogicalOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::bytecode::Op;
+        match self.0 {
+            Op::GetProp(a, _) => f.debug_tuple("GetProp").field(&a).finish(),
+            Op::SetProp(a, _) => f.debug_tuple("SetProp").field(&a).finish(),
+            Op::GetMethod(a, _) => f.debug_tuple("GetMethod").field(&a).finish(),
+            Op::GetPropLocal(packed, a) => f
+                .debug_tuple("GetPropLocal")
+                .field(&(packed & 0xffff))
+                .field(&a)
+                .finish(),
+            other => fmt::Debug::fmt(&other, f),
+        }
+    }
+}
+
+struct LogicalCode<'a>(&'a [crate::bytecode::Op]);
+
+impl fmt::Debug for LogicalCode<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().copied().map(LogicalOp))
+            .finish()
+    }
+}
+
 /// The bytecode of a compiled program, for checking a restore compiles the same instructions.
 pub fn bytecode_hash(program: &crate::bytecode::Program) -> String {
     let mut text = String::new();
     for p in &program.protos {
-        text.push_str(&format!("{:?}|{:?}|{}\n", p.code, p.pos, p.nlocals));
+        text.push_str(&format!(
+            "{:?}|{:?}|{}\n",
+            LogicalCode(&p.code),
+            p.meta.pos,
+            p.nlocals
+        ));
     }
     text.push_str(&format!("{}", program.consts.len()));
     hex(hash(text.as_bytes()))
@@ -637,6 +673,10 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     if c.typescript {
         header["source"]["typescript"] = json!(true);
     }
+    // Omitted for a source with no wrapper lines, so ordinary snapshots stay byte-for-byte as they were.
+    if vm.line_offset > 0 {
+        header["source"]["lineOffset"] = json!(vm.line_offset);
+    }
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
@@ -755,7 +795,9 @@ impl Enc<'_> {
                 "sources": loaded.sources[boot_sources..]
                     .iter()
                     .map(|s| {
-                        if s.typescript {
+                        if s.line_offset > 0 {
+                            json!([&*s.name, &*s.code, s.typescript, s.line_offset])
+                        } else if s.typescript {
                             json!([&*s.name, &*s.code, true])
                         } else {
                             json!([&*s.name, &*s.code])
@@ -946,6 +988,10 @@ impl Enc<'_> {
             Kind::Cross(c) => cross(c),
             Kind::ListIter { items, pos } => json!(["li", vals(items), pos]),
             Kind::Namespace(ns) => json!(["t", (!ns.is_root()).then_some(ns.parent), ns.name]),
+            Kind::HostItems(hooks) => match hooks[2] {
+                Value::Undef => json!(["hi", val(&hooks[0]), val(&hooks[1])]),
+                del => json!(["hi", val(&hooks[0]), val(&hooks[1]), val(&del)]),
+            },
             Kind::Resolvers { promise, done } => json!(["r", promise, done]),
             Kind::Combinator(c) => {
                 let kind = match c.kind {
@@ -2203,17 +2249,22 @@ impl Dec<'_> {
             }
             _ => return Err(invalid("a frame's mode is unknown.")),
         };
+        let upvals: Vec<u32> = at(j, 3)?
+            .as_array()
+            .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
+            .iter()
+            .map(u32_)
+            .collect::<R<_>>()?;
+        let upvals = if upvals.is_empty() {
+            vm.no_upvals.clone()
+        } else {
+            upvals.into()
+        };
         Ok(Box::new(Frame {
             func,
             pc,
             base: usize_(at(j, 2)?)?,
-            upvals: at(j, 3)?
-                .as_array()
-                .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
-                .iter()
-                .map(u32_)
-                .collect::<R<Vec<u32>>>()?
-                .into(),
+            upvals,
             hbase: u32_(at(j, 4)?)?,
             extra: self.vals(at(j, 5)?)?.into(),
             argc: u32_(at(j, 6)?)?,
@@ -2399,12 +2450,17 @@ impl Dec<'_> {
                     .map(u32_)
                     .collect::<R<_>>()?;
                 let p = vm.protos[proto].clone();
-                if upvals.len() != p.captures.len() {
+                if upvals.len() != p.meta.captures.len() {
                     return Err(invalid("a closure's cells do not match its captures."));
                 }
+                let upvals = if upvals.is_empty() {
+                    vm.no_upvals.clone()
+                } else {
+                    upvals.into()
+                };
                 Kind::Closure(Box::new(Closure {
                     proto: p,
-                    upvals: upvals.into(),
+                    upvals,
                     this: self.val(f(3)?)?,
                     home: self.val(f(4)?)?,
                     fields: self.val(f(5)?)?,
@@ -2510,6 +2566,13 @@ impl Dec<'_> {
                 items: self.vals(f(1)?)?.into(),
                 pos: u32_(f(2)?)?,
             },
+            "hi" => {
+                let del = match j.as_array().and_then(|a| a.get(3)) {
+                    Some(v) => self.val(v)?,
+                    None => Value::Undef,
+                };
+                Kind::HostItems(Box::new([self.val(f(1)?)?, self.val(f(2)?)?, del]))
+            }
             "t" => Kind::Namespace(NsPath {
                 parent: match f(1)? {
                     J::Null => NsPath::ROOT,
@@ -2686,6 +2749,8 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
 pub struct Restored {
     pub code: String,
     pub typescript: bool,
+    /// Wrapper lines prepended before the body, subtracted when reporting a position.
+    pub line_offset: u32,
     pub run_id: Option<String>,
     pub metadata: crate::Data,
     /// The shape of the host globals it was saved with (`hosts_id`).
@@ -2723,6 +2788,10 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             .as_bool()
             .ok_or_else(|| invalid("the source's typescript flag is invalid."))?,
     };
+    let line_offset = match source.get("lineOffset") {
+        None | Some(J::Null) => 0,
+        Some(v) => u32_(v)?,
+    };
     if field(header, "state")?.as_str() != Some(state_hash(field(s, "state")?).as_str()) {
         return Err(invalid("its state does not match its hash."));
     }
@@ -2736,6 +2805,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     Ok(Restored {
         code,
         typescript,
+        line_offset,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
             Some(saved) if !saved.is_null() => data_from(saved)?,
@@ -2848,14 +2918,23 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             let arr = pair
                 .as_array()
                 .ok_or_else(|| invalid("a module source is not a list."))?;
-            let typescript = match arr.len() {
-                2 => false,
-                3 => arr[2]
-                    .as_bool()
-                    .ok_or_else(|| invalid("a module source's typescript flag is invalid."))?,
+            let (typescript, line_offset) = match arr.len() {
+                2 => (false, 0),
+                3 => (
+                    arr[2]
+                        .as_bool()
+                        .ok_or_else(|| invalid("a module source's typescript flag is invalid."))?,
+                    0,
+                ),
+                4 => (
+                    arr[2]
+                        .as_bool()
+                        .ok_or_else(|| invalid("a module source's typescript flag is invalid."))?,
+                    u32_(at(pair, 3)?)?,
+                ),
                 _ => {
                     return Err(invalid(
-                        "a module source is not a list of two or three items.",
+                        "a module source is not a list of two, three or four items.",
                     ));
                 }
             };
@@ -2863,6 +2942,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 name: Arc::from(string(at(pair, 0)?)?),
                 code: Arc::from(string(at(pair, 1)?)?),
                 typescript,
+                line_offset,
             }));
         }
         let loads: Vec<Option<u32>> = field_list(mods, "loads")?

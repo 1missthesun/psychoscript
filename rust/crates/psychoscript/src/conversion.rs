@@ -610,7 +610,7 @@ impl Vm {
             GET_ELEM => {
                 let k = self.key_of(&b)?;
                 self.op_access = true;
-                let v = self.get(&a, k);
+                let v = self.get_computed(&a, k, true);
                 self.op_access = false;
                 v?
             }
@@ -630,7 +630,7 @@ impl Vm {
                 let k = self.key_of(&b)?;
                 self.check_assignment_at(&a, k, &c)?;
                 self.op_access = true;
-                let r = self.set(&a, k, c);
+                let r = self.set_computed(&a, k, c, true);
                 self.op_access = false;
                 r?;
                 c
@@ -661,7 +661,7 @@ impl Vm {
                 let key = self.key_of(&k)?;
                 self.check_assignment_at(&a, key, &c)?;
                 self.op_access = true;
-                let r = self.set(&a, key, c);
+                let r = self.set_computed(&a, key, c, true);
                 self.op_access = false;
                 r?;
                 c
@@ -678,7 +678,7 @@ impl Vm {
             }
             DEL_ELEM => {
                 let k = self.key_of(&b)?;
-                Value::Bool(self.delete(&a, k)?)
+                Value::Bool(self.delete_computed(&a, k, true)?)
             }
             DEFINE_ELEM => {
                 let k = self.key_of(&a)?;

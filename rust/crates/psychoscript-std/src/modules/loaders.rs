@@ -1,8 +1,9 @@
 //! Where modules come from: the loaders an embedder gets out of the box.
 //!
 //! [`MemoryLoader`] keeps a program's modules in memory: tests, generated code, and hosts that hand a run its
-//! files instead of a directory use it. [`FsLoader`] reads them from a directory, confined to an [`FsScope`], and
-//! remembers what each file compiled to for as long as its length and modification time stay the same.
+//! files instead of a directory use it. [`FsLoader`] reads them from one or more ordered directories, confined to
+//! an [`FsScope`], and remembers what each file compiled to for as long as its length and modification time stay
+//! the same. A loader may also be given a hook of its own for the specifiers the default rules do not describe.
 //!
 //! Both leave the rest of the runtime alone: a bare specifier neither knows (`"std:fs"`, `"node:url"`, `"url"`)
 //! answers [`Ok(None)`](ModuleLoader::load), so the built-in globals and aliases answer it instead.
@@ -16,7 +17,9 @@ use std::time::SystemTime;
 
 use psychoscript::{CompiledModule, HostValue};
 
-use super::{LoadedModule, ModuleLoader};
+use super::{
+    ImportKind, LoadedModule, ModuleLoader, current_import_kind, mark_cached_json, mark_kind_aware,
+};
 use crate::scope::{Digest, FsScope, canonicalize_loose, normalize};
 
 /// The modules a run's loader has in memory.
@@ -35,15 +38,18 @@ struct MemoryState {
 
 /// One module in a [`MemoryLoader`].
 enum MemoryEntry {
-    /// Text, and what it last compiled to: `None` until a run compiles it, and cleared whenever new text
-    /// arrives, so the cache never outlives the source it was made from.
+    /// Text, and what it last compiled to as each kind of module: `None` until a run compiles it, and cleared
+    /// whenever new text arrives, so the cache never outlives the source it was made from.
     Source {
         code: String,
         typescript: bool,
         compiled: Option<(CompiledModule, bool)>,
-        /// True only after `load` handed out this exact source; cleared on any mutation so a stale
-        /// `on_compiled` from an earlier concurrent compilation cannot overwrite newer source.
+        /// True only after `load` handed out this exact source as JavaScript; cleared on any mutation so a
+        /// stale `on_compiled` from an earlier concurrent compilation cannot overwrite newer source.
         compiled_allowed: bool,
+        compiled_json: Option<CompiledModule>,
+        /// True only after `load` handed out this exact source as JSON, on the same terms.
+        compiled_json_allowed: bool,
     },
     /// A module the embedder compiled itself.
     Compiled {
@@ -99,6 +105,8 @@ impl MemoryLoader {
                 typescript: false,
                 compiled: None,
                 compiled_allowed: false,
+                compiled_json: None,
+                compiled_json_allowed: false,
             },
             true,
         );
@@ -114,6 +122,8 @@ impl MemoryLoader {
                 typescript: true,
                 compiled: None,
                 compiled_allowed: false,
+                compiled_json: None,
+                compiled_json_allowed: false,
             },
             true,
         );
@@ -139,11 +149,15 @@ impl MemoryLoader {
                 if let MemoryEntry::Source {
                     compiled,
                     compiled_allowed,
+                    compiled_json,
+                    compiled_json_allowed,
                     ..
                 } = stored
                 {
                     *compiled = None;
                     *compiled_allowed = false;
+                    *compiled_json = None;
+                    *compiled_json_allowed = false;
                 }
             }
         }
@@ -169,6 +183,8 @@ impl ModuleLoader for MemoryLoader {
         referrer: Option<&str>,
         specifier: &str,
     ) -> Result<Option<LoadedModule>, String> {
+        mark_kind_aware();
+        let kind = current_import_kind();
         let relative = is_relative(specifier);
         let base = if relative {
             resolve_relative(referrer, specifier)?
@@ -178,15 +194,7 @@ impl ModuleLoader for MemoryLoader {
         let mut state = self.state_mut();
         for candidate in key_candidates(&base) {
             if let Some(entry) = state.entries.get_mut(&candidate) {
-                if let MemoryEntry::Source {
-                    compiled: None,
-                    compiled_allowed,
-                    ..
-                } = entry
-                {
-                    *compiled_allowed = true;
-                }
-                return Ok(Some(loaded(&candidate, entry)));
+                return Ok(Some(loaded(&candidate, entry, kind)));
             }
         }
         drop(state);
@@ -199,14 +207,27 @@ impl ModuleLoader for MemoryLoader {
 
     fn on_compiled(&self, id: &str, module: &CompiledModule, has_tla: bool) {
         let mut state = self.state_mut();
-        if let Some(MemoryEntry::Source {
+        let Some(MemoryEntry::Source {
             compiled,
             compiled_allowed,
+            compiled_json,
+            compiled_json_allowed,
             ..
         }) = state.entries.get_mut(id)
-            && *compiled_allowed
-        {
-            *compiled = Some((module.clone(), has_tla));
+        else {
+            return;
+        };
+        match current_import_kind() {
+            ImportKind::Js => {
+                if *compiled_allowed {
+                    *compiled = Some((module.clone(), has_tla));
+                }
+            }
+            ImportKind::Json => {
+                if *compiled_json_allowed {
+                    *compiled_json = Some(module.clone());
+                }
+            }
         }
     }
 
@@ -238,19 +259,31 @@ impl ModuleLoader for MemoryLoader {
     }
 }
 
-/// A module's text read from a directory, confined to a [`FsScope`].
+/// A module's text read from directories, confined to a [`FsScope`].
 ///
 /// A file's compilation is kept until the file's length or modification time changes, so importing the same
-/// module twice compiles it once. Cloning one is cheap: every clone shares the same directory, the same scope
-/// and the same cache.
+/// module twice compiles it once. Cloning one is cheap: every clone shares the same roots, the same scope and
+/// the same cache. [`FsLoader::in_roots`] gives several ordered roots, and [`FsLoader::with_resolver`] a hook of
+/// the embedder's own, without giving up that confinement or that cache.
 #[derive(Clone)]
 pub struct FsLoader {
     inner: Arc<FsLoaderInner>,
 }
 
+/// Turns a specifier into the candidate path an embedder's own layout names.
+type PathResolver =
+    dyn Fn(Option<&Path>, &str, &[PathBuf]) -> Result<Option<PathBuf>, String> + Send + Sync;
+
 struct FsLoaderInner {
     base_dir: PathBuf,
+    /// The directories specifiers are looked up in, in the order they shadow each other. [`FsLoader::new`] and
+    /// [`FsLoader::in_root`] give one; [`FsLoader::in_roots`] gives the caller's.
+    roots: Vec<PathBuf>,
     scope: FsScope,
+    /// Whether a bare specifier is looked up in the roots instead of falling through to the host's modules.
+    bare_in_roots: bool,
+    /// An embedder's hook for specifiers the default rules do not describe.
+    resolver: Option<Arc<PathResolver>>,
     /// What each canonical file last compiled to, keyed by its canonical path.
     cache: RwLock<HashMap<PathBuf, FsCacheEntry>>,
     /// Where each module id a run knows came from, so a relative import inside it resolves against it.
@@ -262,10 +295,11 @@ struct FsLoaderInner {
     cache_misses: AtomicU64,
 }
 
-/// A file as the cache knew it.
+/// A file as the cache knew it, with what it compiled to as each kind of module.
 struct FsCacheEntry {
     stamp: FileStamp,
     compiled: Option<(CompiledModule, bool)>,
+    compiled_json: Option<CompiledModule>,
 }
 
 /// What tells a changed file from an unchanged one without reading it.
@@ -287,10 +321,14 @@ impl FileStamp {
 impl FsLoader {
     /// Modules read from "base_dir", with every path confined to "scope".
     pub fn new(base_dir: impl Into<PathBuf>, scope: FsScope) -> Self {
+        let base_dir = base_dir.into();
         Self {
             inner: Arc::new(FsLoaderInner {
-                base_dir: base_dir.into(),
+                roots: vec![base_dir.clone()],
+                base_dir,
                 scope,
+                bare_in_roots: false,
+                resolver: None,
                 cache: RwLock::default(),
                 id_to_path: RwLock::default(),
                 deps_of: RwLock::default(),
@@ -304,6 +342,83 @@ impl FsLoader {
     pub fn in_root(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         Self::new(root.clone(), FsScope::roots([root]))
+    }
+
+    /// Modules read from several ordered roots, every one of them confined by the same scope: the first is the
+    /// base directory, and an earlier root shadows a later one.
+    ///
+    /// A relative specifier an entry program imports is looked up under each root in order; a bare specifier
+    /// starts being looked up that way only once [`with_bare_in_roots`](Self::with_bare_in_roots) turns that on.
+    pub fn in_roots(roots: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
+        let roots: Vec<PathBuf> = roots.into_iter().map(Into::into).collect();
+        let base_dir = roots.first().cloned().unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            inner: Arc::new(FsLoaderInner {
+                base_dir,
+                scope: FsScope::roots(roots.clone()),
+                roots,
+                bare_in_roots: false,
+                resolver: None,
+                cache: RwLock::default(),
+                id_to_path: RwLock::default(),
+                deps_of: RwLock::default(),
+                cache_hits: AtomicU64::new(0),
+                cache_misses: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// The ordered roots a specifier is looked up in.
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.inner.roots
+    }
+
+    /// Whether a bare specifier (`"lib/util.js"`) is looked up in the roots instead of falling through to the
+    /// host's own modules. Off unless turned on, so a bare specifier keeps reaching host globals and aliases.
+    pub fn with_bare_in_roots(self, enabled: bool) -> Self {
+        self.reconfigure(move |inner| inner.bare_in_roots = enabled)
+    }
+
+    /// Installs a hook that may name the candidate path for a specifier the default rules do not describe.
+    ///
+    /// The hook is given the referrer's path (`None` for an entry), the specifier and the ordered roots. It
+    /// answers `Ok(Some(path))` for a candidate, `Ok(None)` to fall through to the default rules, or `Err` to
+    /// refuse the import. Whatever it names is still confined to the loader's scope.
+    pub fn with_resolver<F>(self, resolver: F) -> Self
+    where
+        F: Fn(Option<&Path>, &str, &[PathBuf]) -> Result<Option<PathBuf>, String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.reconfigure(move |inner| inner.resolver = Some(Arc::new(resolver)))
+    }
+
+    /// Applies a configuration change: in place when this is the only owner of the loader, and on a fresh copy of
+    /// the configuration, with an empty cache, when the loader is shared.
+    fn reconfigure(self, apply: impl FnOnce(&mut FsLoaderInner)) -> Self {
+        let mut loader = self;
+        if let Some(inner) = Arc::get_mut(&mut loader.inner) {
+            apply(inner);
+            return loader;
+        }
+        let source = &loader.inner;
+        let mut inner = FsLoaderInner {
+            base_dir: source.base_dir.clone(),
+            roots: source.roots.clone(),
+            scope: source.scope.clone(),
+            bare_in_roots: source.bare_in_roots,
+            resolver: source.resolver.clone(),
+            cache: RwLock::default(),
+            id_to_path: RwLock::default(),
+            deps_of: RwLock::default(),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+        };
+        apply(&mut inner);
+        Self {
+            inner: Arc::new(inner),
+        }
     }
 
     /// How many imports a file's unchanged compilation answered.
@@ -332,35 +447,46 @@ impl FsLoader {
         &self.inner.base_dir
     }
 
-    /// The directory a relative specifier is resolved against: the referrer's own, or the base directory for an
-    /// entry script the loader never handed out.
-    fn referrer_dir(&self, referrer: Option<&str>) -> PathBuf {
+    /// The directories a relative specifier is resolved against, in the order they are tried: the referrer's
+    /// own directory, or, for a referrer the loader never handed out (the entry program), that referrer's
+    /// position under each root.
+    fn referrer_dirs(&self, referrer: Option<&str>) -> Vec<PathBuf> {
         let Some(referrer) = referrer else {
-            return self.inner.base_dir.clone();
+            return self.inner.roots.clone();
         };
-        let known = self.ids().get(referrer).cloned();
-        let path = known.unwrap_or_else(|| self.inner.base_dir.join(referrer));
-        match path.parent() {
-            Some(parent) => parent.to_path_buf(),
-            None => self.inner.base_dir.clone(),
+        if let Some(path) = self.ids().get(referrer).cloned() {
+            let dir = match path.parent() {
+                Some(parent) => parent.to_path_buf(),
+                None => self.inner.base_dir.clone(),
+            };
+            return vec![dir];
         }
+        self.inner
+            .roots
+            .iter()
+            .map(|root| {
+                let path = root.join(referrer);
+                match path.parent() {
+                    Some(parent) => parent.to_path_buf(),
+                    None => root.clone(),
+                }
+            })
+            .collect()
     }
 
-    /// The first candidate that names a readable file, by its canonical path and metadata.
-    fn find_file(
+    /// The first candidate under "dir" that names a readable file, by its canonical path and metadata.
+    fn find_in(
         &self,
-        referrer: Option<&str>,
+        dir: &Path,
         specifier: &str,
-    ) -> Result<(PathBuf, std::fs::Metadata), String> {
-        let cwd = self.referrer_dir(referrer);
-        let mut found = None;
+    ) -> Result<Option<(PathBuf, std::fs::Metadata)>, String> {
         for candidate in path_candidates(specifier) {
             // A scope violation is not a missing file: the run reached for a path it may not read, and calling
             // that "not found" would hide it.
             let resolved = self
                 .inner
                 .scope
-                .resolve_read(&cwd, &candidate)
+                .resolve_read(dir, &candidate)
                 .map_err(|error| error.to_string())?;
             let meta = match std::fs::metadata(&resolved) {
                 Ok(meta) => meta,
@@ -380,12 +506,79 @@ impl FsLoader {
             // path ends up must still be inside the scope.
             self.inner
                 .scope
-                .resolve_read(&cwd, canonical_str)
+                .resolve_read(dir, canonical_str)
                 .map_err(|error| error.to_string())?;
-            found = Some((canonical, meta));
-            break;
+            return Ok(Some((canonical, meta)));
         }
-        found.ok_or_else(|| format!("Module not found: \"{specifier}\""))
+        Ok(None)
+    }
+
+    /// The first candidate that names a readable file across the directories a relative specifier is tried in.
+    fn find_file(
+        &self,
+        referrer: Option<&str>,
+        specifier: &str,
+    ) -> Result<(PathBuf, std::fs::Metadata), String> {
+        for dir in self.referrer_dirs(referrer) {
+            if let Some(found) = self.find_in(&dir, specifier)? {
+                return Ok(found);
+            }
+        }
+        Err(format!("Module not found: \"{specifier}\""))
+    }
+
+    /// The first candidate that names a readable file across the ordered roots.
+    fn find_in_roots(
+        &self,
+        specifier: &str,
+    ) -> Result<Option<(PathBuf, std::fs::Metadata)>, String> {
+        for root in &self.inner.roots {
+            if let Some(found) = self.find_in(root, specifier)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Confines and checks a candidate a resolver named, so a custom specifier reaches no further than a default
+    /// one: the scope refuses `..`, an absolute path outside the roots and a link that leads out of them.
+    fn resolve_confined_file(
+        &self,
+        cwd: &Path,
+        candidate: &Path,
+        specifier: &str,
+    ) -> Result<(PathBuf, std::fs::Metadata), String> {
+        let Some(candidate_str) = candidate.to_str() else {
+            return Err(format!(
+                "Cannot import \"{specifier}\": resolved path is not valid UTF-8"
+            ));
+        };
+        let resolved = self
+            .inner
+            .scope
+            .resolve_read(cwd, candidate_str)
+            .map_err(|error| error.to_string())?;
+        let meta = match std::fs::metadata(&resolved) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(format!("Module not found: \"{specifier}\""));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        if !meta.is_file() {
+            return Err(format!("Module not found: \"{specifier}\""));
+        }
+        let canonical = std::fs::canonicalize(&resolved).map_err(|error| error.to_string())?;
+        let Some(canonical_str) = canonical.to_str() else {
+            return Err(format!(
+                "Cannot import \"{specifier}\": resolved path is not valid UTF-8"
+            ));
+        };
+        self.inner
+            .scope
+            .resolve_read(cwd, canonical_str)
+            .map_err(|error| error.to_string())?;
+        Ok((canonical, meta))
     }
 
     /// The id a run knows a file by: its path relative to the base directory when it is under it, and its
@@ -491,28 +684,15 @@ impl FsLoader {
             .write()
             .unwrap_or_else(|poison| poison.into_inner())
     }
-}
 
-impl ModuleLoader for FsLoader {
-    fn load(
+    /// Takes a file the resolution settled on through the id it is known by, its dependency record, the cache
+    /// and, when nothing unchanged answers it, the read that starts a compilation.
+    fn load_at(
         &self,
         referrer: Option<&str>,
-        specifier: &str,
-    ) -> Result<Option<LoadedModule>, String> {
-        if specifier.contains('\0') {
-            return Err(format!(
-                "Cannot import \"{specifier}\": the path contains a NUL byte"
-            ));
-        }
-        if specifier.starts_with("file:") {
-            return Err(format!(
-                "Cannot import \"{specifier}\": file: URLs are not allowed"
-            ));
-        }
-        if is_bare(specifier) {
-            return Ok(None);
-        }
-        let (canonical_path, meta) = self.find_file(referrer, specifier)?;
+        canonical_path: PathBuf,
+        meta: std::fs::Metadata,
+    ) -> Result<LoadedModule, String> {
         let id = self.id_of(&canonical_path);
         if let Some(ref_id) = referrer
             && let Some(ref_path) = self.ids().get(ref_id).cloned()
@@ -524,22 +704,42 @@ impl ModuleLoader for FsLoader {
         }
         self.ids_mut().insert(id.clone(), canonical_path.clone());
         let pre_stamp = FileStamp::of(&meta);
-        let cached = match self.cache().get(&canonical_path) {
-            Some(entry) if entry.stamp == pre_stamp => entry
-                .compiled
-                .as_ref()
-                .map(|(module, has_tla)| (module.clone(), *has_tla)),
-            _ => None,
-        };
-        if let Some((module, has_tla)) = cached
-            && self.deps_unchanged(&canonical_path)
-        {
-            self.inner.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(LoadedModule::Compiled {
-                id,
-                module,
-                has_tla,
-            }));
+        let kind = current_import_kind();
+        match kind {
+            ImportKind::Json => {
+                let cached = match self.cache().get(&canonical_path) {
+                    Some(entry) if entry.stamp == pre_stamp => entry.compiled_json.clone(),
+                    _ => None,
+                };
+                if let Some(module) = cached {
+                    self.inner.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    mark_cached_json();
+                    return Ok(LoadedModule::Compiled {
+                        id,
+                        module,
+                        has_tla: false,
+                    });
+                }
+            }
+            ImportKind::Js => {
+                let cached = match self.cache().get(&canonical_path) {
+                    Some(entry) if entry.stamp == pre_stamp => entry
+                        .compiled
+                        .as_ref()
+                        .map(|(module, has_tla)| (module.clone(), *has_tla)),
+                    _ => None,
+                };
+                if let Some((module, has_tla)) = cached
+                    && self.deps_unchanged(&canonical_path)
+                {
+                    self.inner.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(LoadedModule::Compiled {
+                        id,
+                        module,
+                        has_tla,
+                    });
+                }
+            }
         }
         self.inner.cache_misses.fetch_add(1, Ordering::Relaxed);
         let code = std::fs::read_to_string(&canonical_path).map_err(|error| error.to_string())?;
@@ -549,13 +749,24 @@ impl ModuleLoader for FsLoader {
         {
             let mut cache = self.cache_mut();
             if post_stamp == Some(pre_stamp) {
-                cache.insert(
-                    canonical_path.clone(),
-                    FsCacheEntry {
-                        stamp: pre_stamp,
-                        compiled: None,
-                    },
-                );
+                // A compilation of another kind for these same bytes stays: only the kind that missed is cleared.
+                if let Some(entry) = cache.get_mut(&canonical_path)
+                    && entry.stamp == pre_stamp
+                {
+                    match kind {
+                        ImportKind::Json => entry.compiled_json = None,
+                        ImportKind::Js => entry.compiled = None,
+                    }
+                } else {
+                    cache.insert(
+                        canonical_path.clone(),
+                        FsCacheEntry {
+                            stamp: pre_stamp,
+                            compiled: None,
+                            compiled_json: None,
+                        },
+                    );
+                }
             } else {
                 // File changed while reading: do not cache these bytes under either stamp.
                 cache.remove(&canonical_path);
@@ -567,11 +778,67 @@ impl ModuleLoader for FsLoader {
                 .and_then(|extension| extension.to_str()),
             Some("ts" | "mts")
         );
-        Ok(Some(LoadedModule::Source {
+        Ok(LoadedModule::Source {
             id,
             code,
             typescript,
-        }))
+        })
+    }
+}
+
+impl ModuleLoader for FsLoader {
+    fn load(
+        &self,
+        referrer: Option<&str>,
+        specifier: &str,
+    ) -> Result<Option<LoadedModule>, String> {
+        mark_kind_aware();
+        if specifier.contains('\0') {
+            return Err(format!(
+                "Cannot import \"{specifier}\": the path contains a NUL byte"
+            ));
+        }
+        if specifier.starts_with("file:") {
+            return Err(format!(
+                "Cannot import \"{specifier}\": file: URLs are not allowed"
+            ));
+        }
+        if let Some(resolver) = &self.inner.resolver {
+            let referrer_path = referrer.map(|referrer| {
+                self.ids()
+                    .get(referrer)
+                    .cloned()
+                    .unwrap_or_else(|| self.inner.base_dir.join(referrer))
+            });
+            let cwd = referrer_path
+                .as_deref()
+                .and_then(Path::parent)
+                .unwrap_or(&self.inner.base_dir);
+            if let Some(candidate) =
+                resolver(referrer_path.as_deref(), specifier, &self.inner.roots)?
+            {
+                let (canonical_path, meta) =
+                    self.resolve_confined_file(cwd, &candidate, specifier)?;
+                return self.load_at(referrer, canonical_path, meta).map(Some);
+            }
+        }
+        if is_bare(specifier) {
+            // A built-in namespace is never a file, however the roots are named.
+            if specifier.starts_with("std:") || specifier.starts_with("node:") {
+                return Ok(None);
+            }
+            if !self.inner.bare_in_roots {
+                return Ok(None);
+            }
+            return match self.find_in_roots(specifier)? {
+                Some((canonical_path, meta)) => {
+                    self.load_at(referrer, canonical_path, meta).map(Some)
+                }
+                None => Ok(None),
+            };
+        }
+        let (canonical_path, meta) = self.find_file(referrer, specifier)?;
+        self.load_at(referrer, canonical_path, meta).map(Some)
     }
 
     fn on_compiled(&self, id: &str, module: &CompiledModule, has_tla: bool) {
@@ -587,7 +854,10 @@ impl ModuleLoader for FsLoader {
             && entry.stamp == current_stamp
         {
             // Store only when the file on disk still matches the stamp recorded for the bytes that compiled.
-            entry.compiled = Some((module.clone(), has_tla));
+            match current_import_kind() {
+                ImportKind::Js => entry.compiled = Some((module.clone(), has_tla)),
+                ImportKind::Json => entry.compiled_json = Some(module.clone()),
+            }
         }
     }
 
@@ -614,28 +884,75 @@ impl ModuleLoader for FsLoader {
             }
         }
         digest.text(&self.canonical_base().to_string_lossy());
+        // More than the base directory, a bare specifier that resolves in the roots and a custom resolver each
+        // change what a loader answers, so each is part of its identity. A loader of the default shape hashes
+        // exactly as it did before they existed, so its snapshots still resume.
+        if self.inner.bare_in_roots
+            || self.inner.resolver.is_some()
+            || self.inner.roots.len() != 1
+            || self.inner.roots.first() != Some(&self.inner.base_dir)
+        {
+            digest.text("fs-loader:configuration");
+            digest.count(self.inner.roots.len());
+            for root in &self.inner.roots {
+                let canonical = canonicalize_loose(root).unwrap_or_else(|| normalize(root));
+                digest.text(&canonical.to_string_lossy());
+            }
+            digest.bytes(&[
+                u8::from(self.inner.bare_in_roots),
+                u8::from(self.inner.resolver.is_some()),
+            ]);
+        }
         Some(digest.finish_with("fs-loader:v1"))
     }
 }
 
-/// A module entry as the loader hands it to a run: its text, its compiled form or its value, as it was stored.
-fn loaded(id: &str, entry: &MemoryEntry) -> LoadedModule {
+/// A module entry as the loader hands it to a run: its text, its compiled form or its value, as it was stored,
+/// and as the kind of import it was asked for.
+fn loaded(id: &str, entry: &mut MemoryEntry, kind: ImportKind) -> LoadedModule {
     match entry {
         MemoryEntry::Source {
             code,
             typescript,
             compiled,
-            ..
-        } => match compiled {
-            Some((module, has_tla)) => LoadedModule::Compiled {
-                id: id.to_owned(),
-                module: module.clone(),
-                has_tla: *has_tla,
-            },
-            None => LoadedModule::Source {
-                id: id.to_owned(),
-                code: code.clone(),
-                typescript: *typescript,
+            compiled_allowed,
+            compiled_json,
+            compiled_json_allowed,
+        } => match kind {
+            ImportKind::Js => {
+                if compiled.is_none() {
+                    *compiled_allowed = true;
+                }
+                match compiled {
+                    Some((module, has_tla)) => LoadedModule::Compiled {
+                        id: id.to_owned(),
+                        module: module.clone(),
+                        has_tla: *has_tla,
+                    },
+                    None => LoadedModule::Source {
+                        id: id.to_owned(),
+                        code: code.clone(),
+                        typescript: *typescript,
+                    },
+                }
+            }
+            ImportKind::Json => match compiled_json {
+                Some(module) => {
+                    mark_cached_json();
+                    LoadedModule::Compiled {
+                        id: id.to_owned(),
+                        module: module.clone(),
+                        has_tla: false,
+                    }
+                }
+                None => {
+                    *compiled_json_allowed = true;
+                    LoadedModule::Source {
+                        id: id.to_owned(),
+                        code: code.clone(),
+                        typescript: *typescript,
+                    }
+                }
             },
         },
         MemoryEntry::Compiled { module, has_tla } => LoadedModule::Compiled {
@@ -704,7 +1021,7 @@ fn has_known_extension(specifier: &str) -> bool {
         Path::new(specifier)
             .extension()
             .and_then(|extension| extension.to_str()),
-        Some("js" | "mjs" | "ts" | "mts")
+        Some("js" | "mjs" | "ts" | "mts" | "json")
     )
 }
 

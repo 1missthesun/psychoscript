@@ -82,7 +82,7 @@ impl Vm {
                 if let (Some(top), Some(c)) = (top, self.awaiter(p))
                     && let Some((func, pc, callee)) = self.parked_frame(c)
                     && func.source() == top_source
-                    && func.pos.get(pc.wrapping_sub(2)) == Some(&top)
+                    && func.meta.pos.get(pc.wrapping_sub(2)) == Some(&top)
                 {
                     if func.source() != 0 || self.in_program(top) {
                         let name = self.name_of(&func, callee);
@@ -109,7 +109,7 @@ impl Vm {
             let Some((func, pc, callee)) = root.and_then(|c| self.parked_frame(c)) else {
                 break;
             };
-            if let Some(&site) = func.pos.get(pc.wrapping_sub(1))
+            if let Some(&site) = func.meta.pos.get(pc.wrapping_sub(1))
                 && (func.source() != 0 || self.in_program(site))
             {
                 let name = self.name_of(&func, callee);
@@ -129,7 +129,7 @@ impl Vm {
         if matches!(f.kind, FrameKind::Native(..)) || f.func.implicit {
             return None;
         }
-        let site = f.func.pos.get(f.pc.saturating_sub(1)).copied()?;
+        let site = f.func.meta.pos.get(f.pc.saturating_sub(1)).copied()?;
         (f.func.source() != 0 || self.in_program(site)).then_some(site)
     }
 
@@ -138,13 +138,13 @@ impl Vm {
     fn frame_encloses(&self, i: usize, top: u32) -> bool {
         let f = &self.frames[i];
         let at = f.pc.saturating_sub(1);
-        f.func.pos.get(at) == Some(&top)
+        f.func.meta.pos.get(at) == Some(&top)
             || [crate::bytecode::Site::Object, crate::bytecode::Site::Key]
                 .into_iter()
                 .any(|s| f.func.site(at, s) == Some(top))
             || (matches!(f.func.code.get(at), Some(crate::bytecode::Op::Await))
                 && at > 0
-                && f.func.pos.get(at - 1) == Some(&top))
+                && f.func.meta.pos.get(at - 1) == Some(&top))
     }
 
     /// The name frame `i` shows: none for the program's own or a module's top-level entry.
@@ -222,8 +222,8 @@ impl Vm {
         awaiting: bool,
         source: u32,
     ) -> String {
-        let (file, code) = self.source_info(source);
-        let (line, column) = crate::run::line_col(code, offset);
+        let (file, code, line_offset) = self.source_info(source);
+        let (line, column) = crate::run::line_col_with_offset(code, offset, line_offset);
         let at = if awaiting { "async " } else { "" };
         match name {
             Some(n) => {
@@ -376,7 +376,7 @@ impl Vm {
         let source = f.func.source();
         let offset = match f.kind {
             FrameKind::Native(..) => None,
-            _ => f.func.pos.get(f.pc.saturating_sub(1)).copied(),
+            _ => f.func.meta.pos.get(f.pc.saturating_sub(1)).copied(),
         };
         let line = offset
             .map(|o| self.stack_line(o, None, source))

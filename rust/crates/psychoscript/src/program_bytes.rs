@@ -21,7 +21,10 @@ use num_bigint::{BigInt, Sign};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{CachedPrefix, PREFIX_MIN_BYTES, PrefixBinding, match_cached_prefix, store_cached_prefix};
-use crate::bytecode::{CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, Ic, Op, PROGRAM_SOURCE_TAG, Program, TemplateSite};
+use crate::bytecode::{
+    CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, Ic, Op, PROGRAM_SOURCE_TAG, Program, ProtoMeta, TemplateSite,
+    assign_ic_slots,
+};
 use crate::module_bytes::{
     DecodeError, Reader, bytecode_format_id, decode_op, encode_op, fnv64, validate_protos, write_bool, write_len,
     write_str, write_u8, write_var_i32, write_var_u32,
@@ -34,7 +37,9 @@ type D<T> = Result<T, DecodeError>;
 const PREFIX_MAGIC: [u8; 4] = *b"PSPX";
 const TAIL_MAGIC: [u8; 4] = *b"PSTL";
 /// This file's own layout; `bytecode_format_id` covers the instructions, the base strings and the crate version.
-const VERSION: u32 = 1;
+/// 2: functions keep their metadata in a shared `ProtoMeta` and their inline-cache slots are dense (given again on
+/// decode), and a program's bytes carry its `line_offset`.
+const VERSION: u32 = 2;
 const HEADER_LEN: usize = 24;
 const MAX_LOCALS: u32 = 65_535;
 const MAX_PREALLOC: usize = 4096;
@@ -74,6 +79,16 @@ fn open(bytes: &[u8], magic: [u8; 4]) -> D<Reader<'_>> {
         return Err(bad("payload checksum mismatch"));
     }
     Ok(r)
+}
+
+/// The id a host keys its cache of these bytes on: the bytecode format and this file's layout, so bytes written
+/// under either an older format or an older layout are turned away (and compiled again), never misread.
+pub(crate) fn build_id() -> u64 {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&bytecode_format_id().to_le_bytes());
+    bytes[8..12].copy_from_slice(&PREFIX_MAGIC);
+    bytes[12..].copy_from_slice(&VERSION.to_le_bytes());
+    fnv64(&bytes)
 }
 
 fn prefix_hash(entry: &CachedPrefix) -> u64 {
@@ -366,7 +381,7 @@ fn write_proto(out: &mut Vec<u8>, p: &FuncProto) {
         | (u8::from(p.implicit) << 5);
     write_u8(out, flags);
     write_u8(out, p.class);
-    match p.text {
+    match p.meta.text {
         None => write_u8(out, 0),
         Some([start, end]) => {
             write_u8(out, 1);
@@ -374,8 +389,8 @@ fn write_proto(out: &mut Vec<u8>, p: &FuncProto) {
             write_var_u32(out, end);
         }
     }
-    write_len(out, p.captures.len());
-    for cap in &p.captures {
+    write_len(out, p.meta.captures.len());
+    for cap in &p.meta.captures {
         match *cap {
             Capture::Cell(i) => {
                 write_u8(out, 0);
@@ -387,9 +402,9 @@ fn write_proto(out: &mut Vec<u8>, p: &FuncProto) {
             }
         }
     }
-    write_code(out, &p.code, &p.pos);
-    write_callees(out, &p.callees);
-    write_sites(out, &p.sites);
+    write_code(out, &p.code, &p.meta.pos);
+    write_callees(out, &p.meta.callees);
+    write_sites(out, &p.meta.sites);
 }
 
 fn read_proto(r: &mut Reader<'_>, ok: &impl Fn(Atom) -> bool, code_text: &str) -> D<FuncProto> {
@@ -441,15 +456,24 @@ fn read_proto(r: &mut Reader<'_>, ok: &impl Fn(Atom) -> bool, code_text: &str) -
     read_callees(r, code.len(), &mut callees)?;
     let mut sites = Vec::new();
     read_sites(r, code.len(), &mut sites)?;
+    // The bytes keep no inline-cache slots: they are given again as the compiler gave them.
+    let ic_len = assign_ic_slots(&mut code);
     Ok(FuncProto {
-        ic: Ic::new(code.len()),
+        ic: Ic::new(ic_len as usize),
+        code: code.into_boxed_slice(),
+        meta: Arc::new(ProtoMeta {
+            pos: pos.into_boxed_slice(),
+            captures: captures.into_boxed_slice(),
+            callees: callees.into_boxed_slice(),
+            sites: sites.into_boxed_slice(),
+            text,
+            ic_len,
+        }),
         name,
-        code,
-        pos,
         nparams,
         length,
         nlocals,
-        captures,
+        source_tag: PROGRAM_SOURCE_TAG,
         is_async: flags & 1 != 0,
         is_generator: flags & (1 << 1) != 0,
         is_arrow: flags & (1 << 2) != 0,
@@ -459,10 +483,6 @@ fn read_proto(r: &mut Reader<'_>, ok: &impl Fn(Atom) -> bool, code_text: &str) -
         home: flags & (1 << 3) != 0,
         needs_extra: flags & (1 << 4) != 0,
         implicit: flags & (1 << 5) != 0,
-        callees,
-        sites,
-        text,
-        source_tag: PROGRAM_SOURCE_TAG,
     })
 }
 
@@ -656,21 +676,29 @@ pub(crate) fn import_prefix(bytes: &[u8], code: &str) -> D<usize> {
 /// The program's top-level function as `compile_tail` makes it.
 fn top_proto(
     atoms: &Strings,
-    code: Vec<Op>,
+    mut code: Vec<Op>,
     pos: Vec<u32>,
     nlocals: u32,
     callees: Vec<(u32, Box<str>)>,
     sites: Vec<(u32, [u32; 2])>,
 ) -> FuncProto {
+    let ic_len = assign_ic_slots(&mut code);
     FuncProto {
-        ic: Ic::new(code.len()),
+        ic: Ic::new(ic_len as usize),
+        code: code.into_boxed_slice(),
+        meta: Arc::new(ProtoMeta {
+            pos: pos.into_boxed_slice(),
+            captures: Box::new([]),
+            callees: callees.into_boxed_slice(),
+            sites: sites.into_boxed_slice(),
+            text: None,
+            ic_len,
+        }),
         name: atoms.lookup("").unwrap_or(0),
-        code,
-        pos,
         nparams: 0,
         length: 0,
         nlocals,
-        captures: Vec::new(),
+        source_tag: PROGRAM_SOURCE_TAG,
         is_async: true,
         is_generator: false,
         is_arrow: false,
@@ -680,10 +708,6 @@ fn top_proto(
         home: false,
         needs_extra: false,
         implicit: false,
-        callees,
-        sites,
-        text: None,
-        source_tag: PROGRAM_SOURCE_TAG,
     }
 }
 
@@ -691,7 +715,7 @@ fn top_proto(
 
 /// What a program compiled after the cached prefix `code` starts with added to it, as bytes; `None` unless it was
 /// compiled through that prefix (it shares the prefix's functions).
-pub(crate) fn encode_tail(code: &str, program: &Program, atoms: &Strings) -> Option<Vec<u8>> {
+pub(crate) fn encode_tail(code: &str, program: &Program, atoms: &Strings, line_offset: u32) -> Option<Vec<u8>> {
     let e = match_cached_prefix(code)?;
     let n = e.protos.len();
     let top = program.protos.first()?;
@@ -701,8 +725,8 @@ pub(crate) fn encode_tail(code: &str, program: &Program, atoms: &Strings) -> Opt
         || !program.protos[1..=n].iter().zip(e.protos.iter()).all(|(a, b)| Arc::ptr_eq(a, b))
         || !top.is_program
         || top.code.len() < e.top_code.len()
-        || top.callees.len() < e.top_callees.len()
-        || top.sites.len() < e.top_sites.len()
+        || top.meta.callees.len() < e.top_callees.len()
+        || top.meta.sites.len() < e.top_sites.len()
         || program.consts.len() < e.consts.len()
         || program.bigints.len() < e.bigints.len()
         || program.globals.len() < e.globals.len()
@@ -718,6 +742,7 @@ pub(crate) fn encode_tail(code: &str, program: &Program, atoms: &Strings) -> Opt
     out.extend_from_slice(&prefix_hash(&e).to_le_bytes());
     write_len(&mut out, tail.len());
     out.extend_from_slice(&fnv64(tail.as_bytes()).to_le_bytes());
+    write_var_u32(&mut out, line_offset);
     write_strings(&mut out, atoms, e.atoms.bufs.len(), e.atoms.atom_str.len());
     write_bool(&mut out, program.names_constructor);
     write_consts(&mut out, &program.consts[e.consts.len()..]);
@@ -727,9 +752,9 @@ pub(crate) fn encode_tail(code: &str, program: &Program, atoms: &Strings) -> Opt
     write_var_u32(&mut out, top.name);
     write_var_u32(&mut out, top.nlocals);
     let at = e.top_code.len();
-    write_code(&mut out, &top.code[at..], &top.pos[at..]);
-    write_callees(&mut out, &top.callees[e.top_callees.len()..]);
-    write_sites(&mut out, &top.sites[e.top_sites.len()..]);
+    write_code(&mut out, &top.code[at..], &top.meta.pos[at..]);
+    write_callees(&mut out, &top.meta.callees[e.top_callees.len()..]);
+    write_sites(&mut out, &top.meta.sites[e.top_sites.len()..]);
     write_len(&mut out, program.protos.len() - 1 - n);
     for p in &program.protos[1 + n..] {
         write_proto(&mut out, p);
@@ -738,7 +763,8 @@ pub(crate) fn encode_tail(code: &str, program: &Program, atoms: &Strings) -> Opt
 }
 
 /// The program [`encode_tail`] wrote for `code`, on the prefix this process has cached for it (`Err` without one).
-pub(crate) fn decode_tail(code: &str, bytes: &[u8]) -> D<(Program, Strings)> {
+/// Returns the program, its strings and its `line_offset`.
+pub(crate) fn decode_tail(code: &str, bytes: &[u8]) -> D<(Program, Strings, u32)> {
     let mut r = open(bytes, TAIL_MAGIC)?;
     let len = r.read_var_u32()? as usize;
     let hash = r.read_u64_le()?;
@@ -751,6 +777,7 @@ pub(crate) fn decode_tail(code: &str, bytes: &[u8]) -> D<(Program, Strings)> {
     if tail.len() != tail_len || fnv64(tail.as_bytes()) != tail_hash {
         return Err(bad("they are another program's"));
     }
+    let line_offset = r.read_var_u32()?;
     let mut atoms = e.atoms.clone();
     read_strings(&mut r, &mut atoms)?;
     let bufs = atoms.bufs.len();
@@ -791,5 +818,5 @@ pub(crate) fn decode_tail(code: &str, bytes: &[u8]) -> D<(Program, Strings)> {
     let first_own = 1 + e.protos.len();
     validate_protos(&program, &ok, code.len(), |i| i == 0 || i >= first_own)?;
     drop(ok);
-    Ok((program, atoms))
+    Ok((program, atoms, line_offset))
 }

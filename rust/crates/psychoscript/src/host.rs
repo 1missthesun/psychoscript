@@ -181,6 +181,16 @@ impl Failed {
             suggestions,
         })
     }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Failed>()
+            .saturating_add(self.message.heap_bytes())
+            .saturating_add(crate::mem_stats::vec_bytes(&self.suggestions));
+        for s in &self.suggestions {
+            bytes = bytes.saturating_add(s.heap_bytes());
+        }
+        bytes
+    }
 }
 
 /// What a program function made from the host calls: a host function, a durable one, or a
@@ -606,7 +616,7 @@ impl RunHost {
     pub(crate) fn call(
         &self,
         call: u64,
-        site: Option<(u32, std::sync::Arc<str>)>,
+        site: Option<(u32, u32, std::sync::Arc<str>)>,
     ) -> crate::host_function::Call {
         crate::host_function::Call::new(self.run.id.clone(), call, self.suspending.clone(), site)
     }

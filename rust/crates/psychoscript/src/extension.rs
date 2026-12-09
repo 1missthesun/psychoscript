@@ -198,7 +198,7 @@ fn module_entry(vm: &mut Vm, entry_idx: usize) -> Value {
         Some(fp),
         crate::object::Kind::Closure(Box::new(crate::object::Closure {
             proto,
-            upvals: Arc::from(Vec::new()),
+            upvals: vm.no_upvals.clone(),
             this: Value::Undef,
             home: Value::Undef,
             fields: Value::Undef,
@@ -239,7 +239,7 @@ mod tests {
     use super::*;
 
     fn module(code: &str, name: &str) -> CompiledModule {
-        crate::run::compile_module(code, name, false, 1 << 20).unwrap()
+        crate::run::compile_module(code, name, false, 0, 1 << 20).unwrap()
     }
 
     #[test]

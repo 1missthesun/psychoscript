@@ -185,12 +185,16 @@ pub enum TranslatePromises {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompileOptions {
     pub(crate) typescript: bool,
+    pub(crate) line_offset: u32,
 }
 
 impl CompileOptions {
     /// Default compile options (plain JavaScript).
     pub const fn new() -> Self {
-        Self { typescript: false }
+        Self {
+            typescript: false,
+            line_offset: 0,
+        }
     }
 
     /// Enables or disables erasable TypeScript mode (default `false`).
@@ -202,6 +206,17 @@ impl CompileOptions {
     /// Whether erasable TypeScript mode is enabled.
     pub const fn is_typescript(&self) -> bool {
         self.typescript
+    }
+
+    /// Number of wrapper lines prepended before the body, so diagnostics report the body's own line numbers.
+    pub const fn line_offset(mut self, lines: u32) -> Self {
+        self.line_offset = lines;
+        self
+    }
+
+    /// The line offset applied to diagnostics of this source.
+    pub const fn get_line_offset(&self) -> u32 {
+        self.line_offset
     }
 }
 
@@ -640,6 +655,7 @@ impl Runtime {
             crate::run::compile_program(
                 code,
                 options.typescript,
+                options.line_offset,
                 self.setup.limits.source_limit(),
                 self.setup.compile_stack_bytes,
             )
@@ -657,10 +673,22 @@ impl Runtime {
         code: &str,
         prelude_bytes: usize,
     ) -> Result<Compiled, Diagnostic> {
+        self.compile_after_prelude_with(code, prelude_bytes, &CompileOptions::default())
+    }
+
+    /// [`Runtime::compile_after_prelude`] with [`CompileOptions`]: erasable TypeScript mode (a TypeScript program
+    /// has no [`Compiled::to_bytes`]) and the wrapper lines before the body.
+    pub fn compile_after_prelude_with(
+        &self,
+        code: &str,
+        prelude_bytes: usize,
+        options: &CompileOptions,
+    ) -> Result<Compiled, Diagnostic> {
         std::panic::catch_unwind(AssertUnwindSafe(|| {
             crate::run::compile_program_after_prelude(
                 code,
-                false,
+                options.typescript,
+                options.line_offset,
                 prelude_bytes,
                 self.setup.limits.source_limit(),
                 self.setup.compile_stack_bytes,
@@ -689,6 +717,7 @@ impl Runtime {
             source,
             name,
             options.typescript,
+            options.line_offset,
             self.setup.limits.source_limit(),
             self.setup.compile_stack_bytes,
         )
