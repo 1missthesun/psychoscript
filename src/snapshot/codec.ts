@@ -623,6 +623,8 @@ class Encoder {
   private readonly params: Array<readonly [number, URLSearchParams]> = []
   // One `HostValue` record per value a host function returned, however many of its functions the state holds.
   private readonly roots = new Map<object, Encoded>()
+  // Specs whose instances all have the same own fields, once one has passed `checkFields`.
+  private readonly checked = new Set<ClassSpec>()
   private readonly specs: { readonly byCtor: Map<Function, ClassSpec>; readonly byName: Map<string, ClassSpec> }
 
   constructor(private readonly env: EncodeEnv) {
@@ -705,7 +707,8 @@ class Encoder {
   }
 
   drain(): void {
-    for (let object = this.work.shift(); object !== undefined; object = this.work.shift()) {
+    for (let at = 0; at < this.work.length; at++) {
+      const object = this.work[at]!
       const id = this.ids.get(object)!
       this.records[id] = this.record(object, id)
     }
@@ -733,7 +736,7 @@ class Encoder {
       const name = this.env.nameOf(object)
       if (name !== undefined) {
         const spec = this.spec(object)
-        return { t: "@", n: name, c: spec.name, ...this.fields(object, spec) }
+        return this.fields(object, spec, { t: "@", n: name, c: spec.name })
       }
     }
     if (Array.isArray(object)) {
@@ -781,7 +784,7 @@ class Encoder {
       if (spec.anchor !== undefined && this.env.anchorOf(object) !== spec.anchor) {
         throw new SnapshotError(`Codec gap: a second ${spec.name} is reachable from the state.`)
       }
-      return { t: spec.name, ...this.fields(object, spec) }
+      return this.fields(object, spec, { t: spec.name })
     }
     if (object instanceof Native) {
       // A host function made while the program ran: inside a value a host function returned. That function saves the
@@ -789,13 +792,13 @@ class Encoder {
       const origin = this.env.hosts?.origin(object)
       if (origin !== undefined) {
         const root = this.hostValue(origin.owner, origin.root)
-        const fields = this.fields(object, hostFunction)
-        return { t: "HostFunction", e: origin.owner, h: root, k: [...origin.path], l: origin.label, ...fields }
+        const path = [...origin.path]
+        return this.fields(object, hostFunction, { t: "HostFunction", e: origin.owner, h: root, k: path, l: origin.label })
       }
       const blocking = this.env.hosts?.blocksSuspend?.(object)
       if (blocking !== undefined) this.env.blocking?.push(blocking)
       this.env.lost.push(`the function ${functionName(object)}`)
-      return { t: "LostNative", ...this.fields(object, hostFunction) }
+      return this.fields(object, hostFunction, { t: "LostNative" })
     }
     const proto = Object.getPrototypeOf(object)
     if (proto === Object.prototype || proto === null) {
@@ -856,17 +859,11 @@ class Encoder {
     return spec
   }
 
-  // A class instance's saved fields, positional, with its `Obj` header when it is one. Fields the spec does not know
-  // are a codec gap: they would be silently dropped.
-  private fields(object: object, spec: ClassSpec): { [field: string]: Json } {
+  // A class instance's saved fields, positional, with its `Obj` header when it is one, added to `out`.
+  private fields(object: object, spec: ClassSpec, out: { t: string; [field: string]: Json }): Record {
     const record = object as { [field: string]: unknown }
     const fields = spec.fields
-    for (const key of Object.keys(object)) {
-      if (fields.includes(key) || spec.skip?.includes(key) || (spec.constants !== undefined && key in spec.constants))
-        continue
-      if (spec.obj && (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard")) continue
-      throw new SnapshotError(`Codec gap: ${spec.name}.${key} is not saved.`)
-    }
+    if (!this.checked.has(spec)) this.checkFields(object, spec)
     const rawValues = spec.view !== undefined ? spec.view(object as never) : undefined
     const len = rawValues !== undefined ? rawValues.length : fields.length
     const values = new Array<Encoded>(len)
@@ -879,7 +876,8 @@ class Encoder {
         else values[i] = ABSENT_TAG
       }
     }
-    if (!(object instanceof Obj)) return { f: values }
+    out.f = values
+    if (!(object instanceof Obj)) return out
     const props: Array<Encoded> = []
     for (const [key, slot] of object.props) {
       if (typeof key === "symbol") props.push(this.value(key))
@@ -897,7 +895,22 @@ class Encoder {
         )
       }
     }
-    return { f: values, p: object.proto === null ? null : this.value(object.proto), x: object.extensible, o: props }
+    out.p = object.proto === null ? null : this.value(object.proto)
+    out.x = object.extensible
+    out.o = props
+    return out
+  }
+
+  // Own fields the spec does not know are a codec gap: they would be silently dropped. Plain objects and arrays, most of
+  // a state, only have the fields their constructors make, so the first of each is checked.
+  private checkFields(object: object, spec: ClassSpec): void {
+    for (const key of Object.keys(object)) {
+      if (spec.fields.includes(key) || spec.skip?.includes(key) || (spec.constants !== undefined && key in spec.constants))
+        continue
+      if (spec.obj && (objFields.includes(key) || key === "tag" || key === "hasProgramAccessors" || key === "guard")) continue
+      throw new SnapshotError(`Codec gap: ${spec.name}.${key} is not saved.`)
+    }
+    if (spec.ctor === Obj || spec.ctor === Arr) this.checked.add(spec)
   }
 
   // An accessor half: a program function as itself, a native one as its companion (a named intrinsic).
@@ -915,13 +928,8 @@ class Encoder {
     if (name === undefined) {
       // A failure only ever reaches the program when it is thrown, so it is saved as what throwing a lost value does.
       this.lose(`a host ${error.constructor.name}`)
-      return {
-        t: "PendingThrow",
-        ...this.fields(
-          lostError(`An error of class ${error.constructor.name}`),
-          this.specs.byName.get("PendingThrow")!,
-        ),
-      }
+      const lost = lostError(`An error of class ${error.constructor.name}`)
+      return this.fields(lost, this.specs.byName.get("PendingThrow")!, { t: "PendingThrow" })
     }
     const fields: Array<Encoded> = []
     for (const key of Object.keys(error)) {
