@@ -480,6 +480,41 @@ impl<'a> HostCtx<'a> {
         Val::of(Value::Obj(self.vm.new_object()))
     }
 
+    /// A new object with prototype `proto` (an object, or null) whose keys missing from it and its prototypes are
+    /// the host's: reading one calls `get` with the object as `this` and the key's text, writing one calls `set`
+    /// with the key and the value (without `set`, a write makes an own property as usual). A symbol key is never
+    /// the host's. Keyed or indexed access to a host's collections: `items["name"]`, `items[0]`. `get` and `set`
+    /// are host functions (a program function is called the same way, inline).
+    pub fn host_items(
+        &mut self,
+        proto: Val<'a>,
+        get: Val<'a>,
+        set: Val<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let proto = match proto.v {
+            Value::Obj(id) => Some(id),
+            Value::Null => None,
+            _ => return Err(self.error("host_items: the prototype must be an object or null")),
+        };
+        if !self.vm.is_callable(&get.v) {
+            return Err(self.error("host_items: get must be a function"));
+        }
+        let set = if set.is_undefined() {
+            Value::Undef
+        } else {
+            set.v
+        };
+        if self.vm.heap.marking {
+            if let Some(pid) = proto {
+                self.vm.gc_shade_value(Value::Obj(pid));
+            }
+            self.vm.gc_shade_value(get.v);
+            self.vm.gc_shade_value(set);
+        }
+        let obj = crate::object::Obj::new(proto, Kind::HostItems(Box::new([get.v, set])));
+        Ok(Val::of(Value::Obj(self.vm.alloc(obj))))
+    }
+
     /// A new array of `items`.
     pub fn array(&mut self, items: &[Val<'a>]) -> Val<'a> {
         Val::of(self.vm.new_array(items.iter().map(|v| v.v).collect()))
@@ -1094,7 +1129,7 @@ fn format_readonly_inner(
                 }
                 Kind::WeakMap(_) => out.push_str("WeakMap { <items unknown> }"),
                 Kind::WeakSet(_) => out.push_str("WeakSet { <items unknown> }"),
-                Kind::Ordinary | Kind::Arguments(_) => {
+                Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
                     out.push('{');
                     let mut first = true;
                     for p in obj.props.items.iter() {

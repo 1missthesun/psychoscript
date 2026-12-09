@@ -39,17 +39,30 @@ impl Vm {
         match v {
             Value::Obj(id) => {
                 if key == self.names.stack {
-                    return Ok(self.get_stack(*id));
+                    let v = self.get_stack(*id);
+                    if matches!(v, Value::Undef)
+                        && let Kind::HostItems(hooks) = &self.heap[*id as usize].kind
+                    {
+                        let get = hooks[0];
+                        return self.host_item_get(*id, get, key);
+                    }
+                    return Ok(v);
                 }
                 let v = self.get_obj(*id, key);
                 if let Value::Uninit = v {
                     return crate::builtins::accessor_read(self, *id, key);
                 }
-                if matches!(v, Value::Undef)
-                    && matches!(self.heap[*id as usize].kind, Kind::Promise(_))
-                    && !self.has_key(*id, key)
-                {
-                    return Err(self.unawaited());
+                if matches!(v, Value::Undef) {
+                    match &self.heap[*id as usize].kind {
+                        Kind::HostItems(hooks) => {
+                            let get = hooks[0];
+                            return self.host_item_get(*id, get, key);
+                        }
+                        Kind::Promise(_) if !self.has_key(*id, key) => {
+                            return Err(self.unawaited());
+                        }
+                        _ => {}
+                    }
                 }
                 Ok(v)
             }
@@ -242,6 +255,44 @@ impl Vm {
                 None => return Value::Undef,
             }
         }
+    }
+
+    /// A host-items object's key that neither it nor its prototypes have: the host's read (`Kind::HostItems`). A
+    /// symbol is never the host's.
+    #[cold]
+    #[inline(never)]
+    fn host_item_get(&mut self, id: Id, get: Value, key: Atom) -> Res {
+        if key <= SYM_LAST || self.has_key(id, key) || !self.is_callable(&get) {
+            return Ok(Value::Undef);
+        }
+        let k = Value::Str(self.atoms.atom_str(key));
+        let outer = self.op_access;
+        self.op_access = false;
+        let r = self.call(&get, Value::Obj(id), &[k]);
+        self.op_access = outer;
+        r
+    }
+
+    /// A host-items object's write of a key that neither it nor its prototypes have, when the host takes writes;
+    /// `None` for an ordinary write.
+    #[cold]
+    #[inline(never)]
+    fn host_item_set(
+        &mut self,
+        id: Id,
+        set: Value,
+        key: Atom,
+        val: Value,
+    ) -> Option<Result<(), Value>> {
+        if key <= SYM_LAST || !self.is_callable(&set) || self.has_key(id, key) {
+            return None;
+        }
+        let k = Value::Str(self.atoms.atom_str(key));
+        let outer = self.op_access;
+        self.op_access = false;
+        let r = self.call(&set, Value::Obj(id), &[k, val]).map(drop);
+        self.op_access = outer;
+        Some(r)
     }
 
     /// The accessor property `key` a primitive's wrapper prototype chain has first, if any.
@@ -549,7 +600,11 @@ impl Vm {
         const INLINE: usize = 8;
         if !matches!(
             self.heap[start as usize].kind,
-            Kind::Array(_) | Kind::Arguments(_) | Kind::Ordinary | Kind::Error(_)
+            Kind::Array(_)
+                | Kind::Arguments(_)
+                | Kind::Ordinary
+                | Kind::HostItems(_)
+                | Kind::Error(_)
         ) {
             return false;
         }
@@ -588,7 +643,7 @@ impl Vm {
                         p_len += 1;
                     }
                 }
-            } else if !matches!(o.kind, Kind::Ordinary | Kind::Error(_)) {
+            } else if !matches!(o.kind, Kind::Ordinary | Kind::HostItems(_) | Kind::Error(_)) {
                 continue;
             }
             if !spill {
@@ -644,7 +699,7 @@ impl Vm {
             let o = &self.heap[id as usize];
             if let Kind::Array(items) | Kind::Arguments(items) = &o.kind {
                 pending.extend(items.iter().filter_map(Value::as_obj));
-            } else if !matches!(o.kind, Kind::Ordinary | Kind::Error(_)) {
+            } else if !matches!(o.kind, Kind::Ordinary | Kind::HostItems(_) | Kind::Error(_)) {
                 continue;
             }
             pending.extend(
@@ -710,7 +765,10 @@ impl Vm {
         let r = self.check_assignment(o, v);
         if r.is_err()
             && let Value::Obj(id) = o
-            && self.accessor_on_chain(*id, key).is_some()
+            && (self.accessor_on_chain(*id, key).is_some()
+                || (key > SYM_LAST
+                    && matches!(&self.heap[*id as usize].kind, Kind::HostItems(hooks) if self.is_callable(&hooks[1]))
+                    && !self.has_key(*id, key)))
         {
             return Ok(());
         }
@@ -831,8 +889,15 @@ impl Vm {
 
     #[inline(never)]
     pub fn set_obj(&mut self, id: Id, key: Atom, val: Value) -> Result<(), Value> {
-        if matches!(self.heap[id as usize].kind, Kind::Promise(_)) && !self.has_key(id, key) {
-            return Err(self.unawaited());
+        match &self.heap[id as usize].kind {
+            Kind::Promise(_) if !self.has_key(id, key) => return Err(self.unawaited()),
+            Kind::HostItems(hooks) => {
+                let set = hooks[1];
+                if let Some(r) = self.host_item_set(id, set, key, val) {
+                    return r;
+                }
+            }
+            _ => {}
         }
         self.heap.mark_contained(val);
         let flags = self.heap[id as usize].flags;

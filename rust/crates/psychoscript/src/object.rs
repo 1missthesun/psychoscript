@@ -819,6 +819,10 @@ pub enum Kind {
     },
     /// A path into a host namespace among the globals, the reference's `HostNamespace`.
     Namespace(NsPath),
+    /// An ordinary object whose keys missing from it and its prototypes are the host's: a read of one calls the
+    /// first function (this, key), a write the second (this, key, value) when it is a function. Made only by
+    /// [`HostCtx::host_items`](crate::HostCtx::host_items).
+    HostItems(Box<[Value; 2]>),
     /// Shared state of a promise's resolve/reject pair: the promise, and whether either already ran.
     Resolvers {
         promise: Id,
@@ -1030,6 +1034,7 @@ impl Obj {
                 pos: *pos,
             },
             Kind::Namespace(n) => Kind::Namespace(*n),
+            Kind::HostItems(hooks) => Kind::HostItems(hooks.clone()),
             Kind::Resolvers { promise, done } => Kind::Resolvers {
                 promise: *promise,
                 done: *done,
