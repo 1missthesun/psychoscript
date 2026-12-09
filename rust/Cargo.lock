@@ -1640,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "psychoscript-std"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "flate2",
  "oxc_allocator",
