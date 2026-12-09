@@ -415,6 +415,8 @@ pub struct Vm {
     /// The `console` lines past `max_output_bytes` that `logs` no longer keeps, for the final truncation report.
     /// Derived from `logs`, not saved with the run.
     pub(crate) log_dropped: usize,
+    /// Wrapper lines a lowered program (or loaded source) was prepended with, subtracted when reporting a position.
+    pub(crate) line_offset: u32,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -614,6 +616,7 @@ impl Vm {
             cooperative_block: false,
             log_bytes: 0,
             log_dropped: 0,
+            line_offset: 0,
         }
     }
 
@@ -720,19 +723,19 @@ impl Vm {
         }
     }
 
-    /// Source name and text for `source` (`0` = `Vm::code`, `1..` = loaded module).
+    /// Source name, text and line offset for `source` (`0` = `Vm::code`, `1..` = loaded module).
     #[inline]
-    pub(crate) fn source_info(&self, source: u32) -> (&str, &str) {
+    pub(crate) fn source_info(&self, source: u32) -> (&str, &str, u32) {
         if source == 0 {
-            return ("<program>", &self.code);
+            return ("<program>", &self.code, self.line_offset);
         }
         match self
             .loaded_code
             .as_deref()
             .and_then(|m| m.sources.get(source as usize - 1))
         {
-            Some(src) => (&src.name, &src.code),
-            None => ("<program>", &self.code),
+            Some(src) => (&src.name, &src.code, src.line_offset),
+            None => ("<program>", &self.code, self.line_offset),
         }
     }
 
@@ -742,31 +745,31 @@ impl Vm {
         self.source_info(source).1
     }
 
-    /// Cloned `Arc<str>` of source text for a `CallSite`.
+    /// Cloned `Arc<str>` of source text and line offset for a `CallSite`.
     #[inline(always)]
     pub(crate) fn call_site_code(
         &self,
         site: Option<crate::bytecode::CallSite>,
-    ) -> Option<(u32, Arc<str>)> {
+    ) -> Option<(u32, u32, Arc<str>)> {
         let s = site?;
-        let code = if s.is_program() {
-            self.code.clone()
+        let (code, line_offset) = if s.is_program() {
+            (self.code.clone(), self.line_offset)
         } else {
             self.module_source_code_arc(s.source())
         };
-        Some((s.offset(), code))
+        Some((s.offset(), line_offset, code))
     }
 
     #[cold]
     #[inline(never)]
-    fn module_source_code_arc(&self, source: u32) -> Arc<str> {
+    fn module_source_code_arc(&self, source: u32) -> (Arc<str>, u32) {
         match self
             .loaded_code
             .as_deref()
             .and_then(|m| m.sources.get(source as usize - 1))
         {
-            Some(src) => src.code.clone(),
-            None => self.code.clone(),
+            Some(src) => (src.code.clone(), src.line_offset),
+            None => (self.code.clone(), self.line_offset),
         }
     }
 

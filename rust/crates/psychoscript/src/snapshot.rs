@@ -637,6 +637,10 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     if c.typescript {
         header["source"]["typescript"] = json!(true);
     }
+    // Omitted for a source with no wrapper lines, so ordinary snapshots stay byte-for-byte as they were.
+    if vm.line_offset > 0 {
+        header["source"]["lineOffset"] = json!(vm.line_offset);
+    }
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
@@ -755,7 +759,9 @@ impl Enc<'_> {
                 "sources": loaded.sources[boot_sources..]
                     .iter()
                     .map(|s| {
-                        if s.typescript {
+                        if s.line_offset > 0 {
+                            json!([&*s.name, &*s.code, s.typescript, s.line_offset])
+                        } else if s.typescript {
                             json!([&*s.name, &*s.code, true])
                         } else {
                             json!([&*s.name, &*s.code])
@@ -2688,6 +2694,8 @@ fn pairs(j: &J) -> R<Vec<(String, String)>> {
 pub struct Restored {
     pub code: String,
     pub typescript: bool,
+    /// Wrapper lines prepended before the body, subtracted when reporting a position.
+    pub line_offset: u32,
     pub run_id: Option<String>,
     pub metadata: crate::Data,
     /// The shape of the host globals it was saved with (`hosts_id`).
@@ -2725,6 +2733,10 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             .as_bool()
             .ok_or_else(|| invalid("the source's typescript flag is invalid."))?,
     };
+    let line_offset = match source.get("lineOffset") {
+        None | Some(J::Null) => 0,
+        Some(v) => u32_(v)?,
+    };
     if field(header, "state")?.as_str() != Some(state_hash(field(s, "state")?).as_str()) {
         return Err(invalid("its state does not match its hash."));
     }
@@ -2738,6 +2750,7 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     Ok(Restored {
         code,
         typescript,
+        line_offset,
         run_id: field(header, "runId")?.as_str().map(str::to_owned),
         metadata: match header.get("metadataData") {
             Some(saved) if !saved.is_null() => data_from(saved)?,
@@ -2850,14 +2863,23 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             let arr = pair
                 .as_array()
                 .ok_or_else(|| invalid("a module source is not a list."))?;
-            let typescript = match arr.len() {
-                2 => false,
-                3 => arr[2]
-                    .as_bool()
-                    .ok_or_else(|| invalid("a module source's typescript flag is invalid."))?,
+            let (typescript, line_offset) = match arr.len() {
+                2 => (false, 0),
+                3 => (
+                    arr[2]
+                        .as_bool()
+                        .ok_or_else(|| invalid("a module source's typescript flag is invalid."))?,
+                    0,
+                ),
+                4 => (
+                    arr[2]
+                        .as_bool()
+                        .ok_or_else(|| invalid("a module source's typescript flag is invalid."))?,
+                    u32_(at(pair, 3)?)?,
+                ),
                 _ => {
                     return Err(invalid(
-                        "a module source is not a list of two or three items.",
+                        "a module source is not a list of two, three or four items.",
                     ));
                 }
             };
@@ -2865,6 +2887,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 name: Arc::from(string(at(pair, 0)?)?),
                 code: Arc::from(string(at(pair, 1)?)?),
                 typescript,
+                line_offset,
             }));
         }
         let loads: Vec<Option<u32>> = field_list(mods, "loads")?

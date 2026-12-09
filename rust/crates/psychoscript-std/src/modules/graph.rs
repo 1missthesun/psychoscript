@@ -109,6 +109,7 @@ impl CompileConfig {
         raw_len: usize,
         name: &str,
         typescript: bool,
+        line_offset: u32,
     ) -> Result<CompiledModule, ModuleError> {
         let compiler = match (self.pre_oxc_source_limit, self.known_limits) {
             (Some(limit), Some(mut limits)) => {
@@ -119,7 +120,13 @@ impl CompileConfig {
             _ => self.base.clone(),
         };
         compiler
-            .compile_module_with(lowered, name, &CompileOptions::new().typescript(typescript))
+            .compile_module_with(
+                lowered,
+                name,
+                &CompileOptions::new()
+                    .typescript(typescript)
+                    .line_offset(line_offset),
+            )
             .map_err(|diagnostic| ModuleError::Compile {
                 name: name.to_owned(),
                 diagnostic,
@@ -538,7 +545,13 @@ fn compile_source(
         LowerKind::Module { has_tla },
         is_tla,
     )?;
-    config.compile_lowered(&lowered.code, source.code.len(), id, source.typescript)
+    config.compile_lowered(
+        &lowered.code,
+        source.code.len(),
+        id,
+        source.typescript,
+        lowered.prologue_lines,
+    )
 }
 
 /// Loads one edge: the loader's answer, and for source, its static imports and local top-level await.

@@ -369,6 +369,8 @@ pub struct ModuleSource {
     pub name: Arc<str>,
     pub code: Arc<str>,
     pub typescript: bool,
+    /// Wrapper lines prepended before the body, subtracted when reporting a position.
+    pub line_offset: u32,
 }
 
 /// Source tag for `Vm::code` (`source == 0`), stored as `1` so `Option<CallSite>` uses niche `0`

@@ -166,6 +166,8 @@ pub struct PreparedEntry {
     pub name: String,
     /// The lowered entry: plain JavaScript that calls the module runtime for its imports.
     pub code: String,
+    /// Wrapper lines prepended before the body, subtracted when reporting a position.
+    pub(crate) line_offset: u32,
     pub typescript: bool,
     /// Whether the entry has top-level await, directly or through an import.
     pub has_tla: bool,
@@ -193,11 +195,18 @@ impl PreparedEntry {
         self.has_tla
     }
 
+    /// Wrapper lines prepended before the entry's body, subtracted when reporting a position.
+    pub fn line_offset(&self) -> u32 {
+        self.line_offset
+    }
+
     /// Compiles the lowered entry once, for `Runtime::execute_with` or a repeated run.
     pub fn compile(&self, runtime: &Runtime) -> Result<Compiled, Diagnostic> {
         runtime.compile_with(
             &self.code,
-            &CompileOptions::new().typescript(self.typescript),
+            &CompileOptions::new()
+                .typescript(self.typescript)
+                .line_offset(self.line_offset),
         )
     }
 
@@ -368,7 +377,9 @@ impl Modules {
             .compile_module_with(
                 &lowered.code,
                 name,
-                &CompileOptions::new().typescript(typescript),
+                &CompileOptions::new()
+                    .typescript(typescript)
+                    .line_offset(lowered.prologue_lines),
             )
             .map_err(|diagnostic| ModuleError::Compile {
                 name: name.to_owned(),
@@ -441,6 +452,7 @@ impl Modules {
         Ok(PreparedEntry {
             name: name.to_owned(),
             code: entry.code,
+            line_offset: entry.prologue_lines,
             typescript,
             has_tla,
             static_imports: entry.static_imports,
@@ -466,7 +478,7 @@ impl Modules {
         }
         let config =
             CompileConfig::for_modules(self.inner.limits, self.inner.compile_stack_bytes, None);
-        config.compile_lowered(&entry.code, code.len(), name, typescript)
+        config.compile_lowered(&entry.code, code.len(), name, typescript, entry.line_offset)
     }
 
     /// Prepares and compiles an entry program.

@@ -3547,3 +3547,175 @@ fn with_limits_refuses_invalid_limits_as_the_runtime_does() {
         "the refusal is the runtime's own"
     );
 }
+
+#[test]
+fn line_one_exported_function_reports_the_exact_column() {
+    let dir = TempDir::new("lines-line1-export");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new().with_source("line1.js", "export function f() { return null.x; }\n"),
+        ),
+        dir.path(),
+    );
+
+    let diagnostic = bench.failed("import { f } from \"./line1.js\"; return f();");
+    assert_eq!(diagnostic.location, Some((1, 30)));
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.contains("at f (line1.js:1:30)"),
+        "the exported function's frame is exact: {message}"
+    );
+
+    assert_eq!(
+        bench.ok("import { f } from \"./line1.js\"; return f.toString();"),
+        json!("function f() { return null.x; }")
+    );
+}
+
+#[test]
+fn line_one_parse_error_names_the_exact_module_column() {
+    let dir = TempDir::new("lines-line1-parse");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("bad.js", "const = ;\n")),
+        dir.path(),
+    );
+    let diagnostic = bench.failed("import \"./bad.js\";");
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(diagnostic.location, Some((1, 7)));
+    assert!(
+        diagnostic.message_lossy().contains("bad.js:1:7"),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+#[test]
+fn line_one_lowering_and_compiler_errors_name_the_exact_column() {
+    let dir = TempDir::new("lines-line1-compile");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_ts("enums.ts", "export enum Color { Red }\n")
+                .with_source(
+                    "duplicated.js",
+                    "export function f() {} export function f() {}\n",
+                ),
+        ),
+        dir.path(),
+    );
+
+    let unsupported = bench.failed_ts("import { Color } from \"./enums.ts\"; return Color.Red;");
+    assert_eq!(unsupported.kind, DiagnosticKind::UnsupportedSyntax);
+    assert_eq!(unsupported.location, Some((1, 8)));
+    assert!(
+        unsupported.message_lossy().contains("enums.ts:1:8"),
+        "message: {}",
+        unsupported.message_lossy()
+    );
+
+    let duplicated = bench.failed("import { f } from \"./duplicated.js\"; return f();");
+    assert_eq!(duplicated.kind, DiagnosticKind::ParseError);
+    assert_eq!(duplicated.location, Some((1, 17)));
+    assert!(
+        duplicated.message_lossy().contains("duplicated.js:1:17"),
+        "message: {}",
+        duplicated.message_lossy()
+    );
+}
+
+#[test]
+fn line_one_stack_frames_are_exact_across_two_modules() {
+    let dir = TempDir::new("lines-line1-stack");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source("b.js", "export function boom() { return null.x; }\n")
+                .with_source(
+                    "a.js",
+                    "import { boom } from \"./b.js\"; export function a() { return boom(); }\n",
+                ),
+        ),
+        dir.path(),
+    );
+    let diagnostic = bench.failed("import { a } from \"./a.js\"; return a();");
+    assert_eq!(diagnostic.location, Some((1, 33)));
+    let message = diagnostic.message_lossy();
+    assert!(
+        message.contains("at boom (b.js:1:33)"),
+        "the leaf frame is exact: {message}"
+    );
+    assert!(
+        message.contains("at a (a.js:1:61)"),
+        "the caller frame is exact: {message}"
+    );
+}
+
+#[test]
+fn line_one_export_default_and_import_columns_are_exact() {
+    let dir = TempDir::new("lines-line1-default");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source("default.js", "export default null.x;\n")
+                .with_source("leaf.js", "export const a = 1;\n")
+                .with_source(
+                    "mixed.js",
+                    "import { a } from \"./leaf.js\"; export function f() { return null.x; }\n",
+                ),
+        ),
+        dir.path(),
+    );
+
+    let default = bench.failed("import d from \"./default.js\"; return d;");
+    assert_eq!(default.location, Some((1, 16)));
+    assert!(
+        default.message_lossy().contains("default.js:1:16"),
+        "message: {}",
+        default.message_lossy()
+    );
+
+    let mixed = bench.failed("import { f } from \"./mixed.js\"; return f();");
+    assert_eq!(mixed.location, Some((1, 61)));
+    assert!(
+        mixed.message_lossy().contains("mixed.js:1:61"),
+        "message: {}",
+        mixed.message_lossy()
+    );
+}
+
+#[test]
+fn line_one_lowered_entry_reports_its_exact_column() {
+    let dir = TempDir::new("lines-line1-entry");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("leaf.js", "export const a = 1;\n")),
+        dir.path(),
+    );
+    let diagnostic = bench.failed("import { a } from \"./leaf.js\"; return null.x;");
+    assert_eq!(diagnostic.location, Some((1, 39)));
+    assert!(
+        diagnostic.message_lossy().contains("<program>:1:39"),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+}
+
+#[test]
+fn lines_from_two_on_keep_their_exact_columns() {
+    let dir = TempDir::new("lines-line1-later");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "later.js",
+            "export function boom() {\n  return null.x;\n}\n",
+        )),
+        dir.path(),
+    );
+    let diagnostic = bench.failed("import { boom } from \"./later.js\"; return boom();");
+    assert_eq!(diagnostic.location, Some((2, 10)));
+    assert!(
+        diagnostic
+            .message_lossy()
+            .contains("at boom (later.js:2:10)"),
+        "message: {}",
+        diagnostic.message_lossy()
+    );
+}

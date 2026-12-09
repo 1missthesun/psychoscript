@@ -1,8 +1,8 @@
 //! Lowering an ES module into what the module runtime evaluates: a factory over (exports, runtime, id).
 //!
-//! The work is textual, over the spans oxc gives, so every line of the original source keeps its line number: a
-//! prologue with no newline sits on line 1, edits keep the number of newlines they remove, and a module body is
-//! wrapped in a factory. Imports become calls on the runtime, exports become live getters, and references to
+//! The work is textual, over the spans oxc gives, so every line and column of the original source stays in place:
+//! a single-line prologue ends with a newline (reported via `prologue_lines` / `CompileOptions::line_offset`),
+//! edits preserve newlines and UTF-16 column widths, and a module body is wrapped in a factory. Imports become calls on the runtime, exports become live getters, and references to
 //! imported bindings become property reads on the namespace of the module that declares them.
 
 use std::collections::{HashMap, HashSet};
@@ -39,6 +39,8 @@ pub(crate) enum LowerKind {
 #[derive(Debug, Clone)]
 pub(crate) struct LoweredCode {
     pub code: String,
+    /// Wrapper lines prepended before the body, subtracted when reporting a position.
+    pub prologue_lines: u32,
     pub static_imports: Vec<String>,
     /// Kept for a caller that inspects lowered code without compiling it.
     #[allow(dead_code)]
@@ -156,6 +158,7 @@ where
     if kind == LowerKind::Entry && !entry_has_work(&parsed.program, typescript) {
         return Ok(LoweredCode {
             code: code.to_owned(),
+            prologue_lines: 0,
             static_imports: Vec::new(),
             local_has_tla: top.has_await,
             has_exports: false,
@@ -656,23 +659,17 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         });
     }
 
-    /// Blanks a span, keeping its newlines and the columns after it.
+    /// Blanks a span, keeping its newlines and the UTF-16 columns after it.
     fn blank(&mut self, start: u32, end: u32) {
         let mut text = String::new();
         for character in self.slice(start, end).chars() {
-            text.push(if character == '\n' { '\n' } else { ' ' });
+            if character == '\n' {
+                text.push('\n');
+            } else {
+                text.extend(std::iter::repeat_n(' ', character.len_utf16()));
+            }
         }
         self.edits.push(Edit { start, end, text });
-    }
-
-    /// Replaces a span with a prefix, keeping only the newlines it held.
-    fn replace_keeping_lines(&mut self, start: u32, end: u32, prefix: &str) {
-        let newlines = newline_count(self.slice(start, end));
-        self.edits.push(Edit {
-            start,
-            end,
-            text: format!("{prefix}{}", "\n".repeat(newlines)),
-        });
     }
 
     fn getter(&mut self, name: &str, value: &str) {
@@ -752,7 +749,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             ));
         }
         if self.typescript && is_type_only_import(declaration) {
-            self.erase(declaration.span);
+            self.blank(declaration.span.start, declaration.span.end);
             return Ok(());
         }
         let specifier = string_literal_value(&declaration.source);
@@ -803,13 +800,13 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                 }
             }
         }
-        self.erase(declaration.span);
+        self.blank(declaration.span.start, declaration.span.end);
         Ok(())
     }
 
     fn collect_export_declaration(&mut self, declaration: &ExportDeclaration<'_>) {
         if self.typescript && is_erased_declaration(&declaration.declaration) {
-            self.erase(declaration.span);
+            self.blank(declaration.span.start, declaration.span.end);
             return;
         }
         self.blank(declaration.span.start, declaration.declaration.span().start);
@@ -896,12 +893,30 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         }
     }
 
-    /// export default <expression> becomes __ps_d=<expression> behind a getter.
+    /// export default <expression> becomes __ps_d=<expression> behind a getter, the prefix padded so the
+    /// expression keeps its original column.
     fn lower_default_expression(&mut self, start: u32, expression_start: u32) {
         let default = self.default.clone();
         self.default_declaration = true;
         self.getter("default", &default);
-        self.replace_keeping_lines(start, expression_start, &format!("{default}="));
+        let prefix = format!("{default}=");
+        let prefix_width = prefix.encode_utf16().count();
+        let replaced = self.slice(start, expression_start);
+        let newlines = newline_count(replaced);
+        let text = if newlines == 0 {
+            let width = replaced.encode_utf16().count();
+            format!("{prefix}{}", " ".repeat(width.saturating_sub(prefix_width)))
+        } else {
+            // Keep the span's newlines and pad the line the expression starts on to its column.
+            let last_line_start = replaced.rfind('\n').map_or(0, |index| index + 1);
+            let width = replaced[last_line_start..].encode_utf16().count();
+            format!("{prefix}{}{}", "\n".repeat(newlines), " ".repeat(width))
+        };
+        self.edits.push(Edit {
+            start,
+            end: expression_start,
+            text,
+        });
     }
 
     fn collect_export_named(
@@ -912,10 +927,10 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             && (declaration.export_kind.is_type()
                 || is_type_only_export_specifiers(&declaration.specifiers))
         {
-            self.erase(declaration.span);
+            self.blank(declaration.span.start, declaration.span.end);
             return Ok(());
         }
-        self.erase(declaration.span);
+        self.blank(declaration.span.start, declaration.span.end);
         for specifier in &declaration.specifiers {
             if specifier.export_kind.is_type() {
                 continue;
@@ -961,10 +976,10 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             && (declaration.export_kind.is_type()
                 || is_type_only_export_specifiers(&declaration.specifiers))
         {
-            self.erase(declaration.span);
+            self.blank(declaration.span.start, declaration.span.end);
             return;
         }
-        self.erase(declaration.span);
+        self.blank(declaration.span.start, declaration.span.end);
         let specifier = string_literal_value(&declaration.source);
         let module_var = self.next_module_var();
         let load = self.load_statement(Some(&module_var), &specifier);
@@ -983,10 +998,10 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
 
     fn collect_export_all(&mut self, declaration: &ExportAllDeclaration<'_>) {
         if self.typescript && declaration.export_kind.is_type() {
-            self.erase(declaration.span);
+            self.blank(declaration.span.start, declaration.span.end);
             return;
         }
-        self.erase(declaration.span);
+        self.blank(declaration.span.start, declaration.span.end);
         let specifier = string_literal_value(&declaration.source);
         let module_var = self.next_module_var();
         let load = self.load_statement(Some(&module_var), &specifier);
@@ -1010,13 +1025,13 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             return;
         }
         if matches!(statement, Statement::TSNamespaceExportDeclaration(_)) {
-            self.erase(statement.span());
+            self.blank(statement.span().start, statement.span().end);
             return;
         }
         if let Some(declaration) = statement.as_declaration()
             && is_erased_declaration(declaration)
         {
-            self.erase(statement.span());
+            self.blank(statement.span().start, statement.span().end);
         }
     }
 
@@ -1069,6 +1084,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                     code.push_str(&self.star_reexports.join(","));
                     code.push_str("]);");
                 }
+                code.push('\n');
                 code.push_str(&body);
                 code.push_str("\n});");
             }
@@ -1102,6 +1118,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                     code.push_str(&self.star_reexports.join(","));
                     code.push_str("]);");
                 }
+                code.push('\n');
                 code.push_str(&body);
                 if self.has_exports && !has_return {
                     code.push_str("\nreturn ");
@@ -1112,6 +1129,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         }
         LoweredCode {
             code,
+            prologue_lines: 1,
             static_imports: self.static_imports,
             local_has_tla,
             has_exports: self.has_exports,

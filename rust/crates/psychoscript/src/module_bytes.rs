@@ -9,14 +9,14 @@
 //! must only load host-trusted artifacts and always compile untrusted JavaScript from source via
 //! [`Runtime::compile_module`](crate::Runtime::compile_module).
 //!
-//! Format (`PSBC` v2):
+//! Format (`PSBC` v3):
 //! - Header (24 bytes): 4-byte magic (`"PSBC"`), `u32` LE version, `u64` LE `bytecode_format_id()`
 //!   (hashes `snapshot::build_id()`, `builtins::image().atoms`, and the exhaustive `Op`/`Arith`
 //!   codec schema; never includes `Runtime::locale`), and `u64` LE FNV-1a checksum over the
 //!   entire payload following the header.
-//! - `ModuleSource`: module name, source text (UTF-8) and an erasable TypeScript flag, preserved
-//!   intact so stack traces, `Function.prototype.toString`, and portable session snapshots work
-//!   identically after decoding.
+//! - `ModuleSource`: module name, source text (UTF-8), an erasable TypeScript flag and an optional
+//!   wrapper line offset, preserved intact so stack traces, `Function.prototype.toString`, and
+//!   portable session snapshots work identically after decoding.
 //! - Delta `ModuleStrings`: only the strings and interned atoms beyond `builtins::image().atoms`.
 //! - `Program`: `names_constructor`, `consts`, `bigints`, `globals`, `templates`, `protos`.
 
@@ -36,7 +36,7 @@ use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
 use crate::value::Value;
 
 const MAGIC: [u8; 4] = *b"PSBC";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 /// Header length in bytes: magic (4) + version (4) + format_id (8) + payload_checksum (8).
 const HEADER_LEN: usize = 24;
 /// Maximum locals allowed in a single decoded prototype.
@@ -699,10 +699,20 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
     out.extend_from_slice(&0u64.to_le_bytes());
     debug_assert_eq!(out.len(), HEADER_LEN);
 
-    // ModuleSource
+    // ModuleSource: a flags byte, then the wrapper line offset when it is not zero.
     write_str(&mut out, &source.name);
     write_str(&mut out, &source.code);
-    write_bool(&mut out, source.typescript);
+    let mut flags = 0u8;
+    if source.typescript {
+        flags |= 0x01;
+    }
+    if source.line_offset > 0 {
+        flags |= 0x02;
+    }
+    out.push(flags);
+    if source.line_offset > 0 {
+        write_var_u32(&mut out, source.line_offset);
+    }
 
     // Delta Strings (relative to builtins::image().atoms):
     // one contiguous UTF-8 text blob, followed by per-string lengths and delta atom StrIds.
@@ -901,14 +911,26 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         ));
     }
 
-    // ModuleSource
+    // ModuleSource: a flags byte, then the wrapper line offset when it is flagged.
     let name = r.read_str()?;
     let code = r.read_str()?;
-    let typescript = r.read_bool()?;
+    let flags = r.read_u8()?;
+    if flags & !0x03 != 0 {
+        return Err(DecodeError::new(
+            "Invalid module bytes: unknown module source flags.",
+        ));
+    }
+    let typescript = (flags & 0x01) != 0;
+    let line_offset = if (flags & 0x02) != 0 {
+        r.read_var_u32()?
+    } else {
+        0
+    };
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
         code: Arc::from(code),
         typescript,
+        line_offset,
     });
 
     // Delta Strings (contiguous UTF-8 blob + cumulative end offsets + delta atom StrIds)
@@ -1785,6 +1807,7 @@ mod tests {
             "const sum = (a, b) => a + b; return { sum };",
             "test.js",
             false,
+            0,
             1024,
         )
         .expect("compile_module");
