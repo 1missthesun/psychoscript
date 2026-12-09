@@ -29,7 +29,8 @@ use crate::bytecode::{
     Arith, CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE,
     ITER_FOR_AWAIT, ITER_FOR_OF, ITER_SPREAD, Ic, LOCAL_OP_ADD, LOCAL_OP_ADD_I, LOCAL_OP_DIV,
     LOCAL_OP_DIV_I, LOCAL_OP_GET_ELEM, LOCAL_OP_MUL, LOCAL_OP_MUL_I, LOCAL_OP_SUB, LOCAL_OP_SUB_I,
-    LOCAL_OP_SUB_IMM, ModuleSource, Op, PROGRAM_SOURCE_TAG, Program, TemplateSite,
+    LOCAL_OP_SUB_IMM, ModuleSource, Op, PROGRAM_SOURCE_TAG, Program, ProtoMeta, TemplateSite,
+    assign_ic_slots,
 };
 use crate::run::CompiledModule;
 use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
@@ -41,6 +42,7 @@ const FORMAT_VERSION: u32 = 3;
 const HEADER_LEN: usize = 24;
 /// Maximum locals allowed in a single decoded prototype.
 const MAX_LOCALS: u32 = 65_535;
+const _: () = assert!(MAX_LOCALS <= u16::MAX as u32);
 /// Maximum upfront `Vec::with_capacity` reservation while decoding untrusted counts.
 const MAX_PREALLOC: usize = 4096;
 /// Maximum literal property reservation accepted on `Op::NewObject(n)`.
@@ -451,10 +453,14 @@ macro_rules! define_op_codec {
             $(
                 h.u64($tag as u64);
                 h.str(stringify!($variant));
-                h.str(stringify!($shape));
+                h.str(define_op_codec!(@wire_shape $shape));
             )*
         }
     };
+
+    (@wire_shape u32_ic) => { "u32" };
+    (@wire_shape local_ic_u32) => { "u32_u32" };
+    (@wire_shape $other:ident) => { stringify!($other) };
 
     (@pat $v:ident unit, $a:ident, $b:ident, $c:ident) => { Op::$v };
     (@pat $v:ident u32, $a:ident, $b:ident, $c:ident) => { Op::$v($a) };
@@ -471,6 +477,8 @@ macro_rules! define_op_codec {
     (@pat $v:ident arith_u32, $a:ident, $b:ident, $c:ident) => { Op::$v($a, $b) };
     (@pat $v:ident arith_u32_u32, $a:ident, $b:ident, $c:ident) => { Op::$v($a, $b, $c) };
     (@pat $v:ident arith_i32_u32, $a:ident, $b:ident, $c:ident) => { Op::$v($a, $b, $c) };
+    (@pat $v:ident u32_ic, $a:ident, $b:ident, $c:ident) => { Op::$v($a, _) };
+    (@pat $v:ident local_ic_u32, $a:ident, $b:ident, $c:ident) => { Op::$v($a, $b) };
 
     (@enc $out:ident unit, $a:ident, $b:ident, $c:ident) => {};
     (@enc $out:ident u32, $a:ident, $b:ident, $c:ident) => { write_var_u32($out, $a); };
@@ -487,6 +495,8 @@ macro_rules! define_op_codec {
     (@enc $out:ident arith_u32, $a:ident, $b:ident, $c:ident) => { encode_arith($out, $a); write_var_u32($out, $b); };
     (@enc $out:ident arith_u32_u32, $a:ident, $b:ident, $c:ident) => { encode_arith($out, $a); write_var_u32($out, $b); write_var_u32($out, $c); };
     (@enc $out:ident arith_i32_u32, $a:ident, $b:ident, $c:ident) => { encode_arith($out, $a); write_var_i32($out, $b); write_var_u32($out, $c); };
+    (@enc $out:ident u32_ic, $a:ident, $b:ident, $c:ident) => { write_var_u32($out, $a); };
+    (@enc $out:ident local_ic_u32, $a:ident, $b:ident, $c:ident) => { write_var_u32($out, $a & 0xffff); write_var_u32($out, $b); };
 
     (@dec $r:ident $v:ident unit) => { Ok(Op::$v) };
     (@dec $r:ident $v:ident u32) => { Ok(Op::$v($r.read_var_u32()?)) };
@@ -503,6 +513,16 @@ macro_rules! define_op_codec {
     (@dec $r:ident $v:ident arith_u32) => { Ok(Op::$v(decode_arith($r)?, $r.read_var_u32()?)) };
     (@dec $r:ident $v:ident arith_u32_u32) => { Ok(Op::$v(decode_arith($r)?, $r.read_var_u32()?, $r.read_var_u32()?)) };
     (@dec $r:ident $v:ident arith_i32_u32) => { Ok(Op::$v(decode_arith($r)?, $r.read_var_i32()?, $r.read_var_u32()?)) };
+    (@dec $r:ident $v:ident u32_ic) => { Ok(Op::$v($r.read_var_u32()?, 0)) };
+    (@dec $r:ident $v:ident local_ic_u32) => {{
+        let l = $r.read_var_u32()?;
+        if l > MAX_LOCALS {
+            return Err(DecodeError::new(format!(
+                "Invalid module bytes: local slot {l} out of bounds."
+            )));
+        }
+        Ok(Op::$v(l, $r.read_var_u32()?))
+    }};
 }
 
 define_op_codec! {
@@ -543,8 +563,8 @@ define_op_codec! {
     34 => Callee unit,
     35 => Arguments unit,
     36 => Rest u32,
-    37 => GetProp u32,
-    38 => SetProp u32,
+    37 => GetProp u32_ic,
+    38 => SetProp u32_ic,
     39 => GetElem unit,
     40 => GetElemLocalOff u8_u32_u32,
     41 => SetElem unit,
@@ -555,7 +575,7 @@ define_op_codec! {
     46 => DestructElem unit,
     47 => GetPropW u32,
     48 => WriteKey unit,
-    49 => GetMethod u32,
+    49 => GetMethod u32_ic,
     50 => DelProp u32,
     51 => DelElem unit,
     52 => In unit,
@@ -669,7 +689,7 @@ define_op_codec! {
     160 => IterCloseQuiet u32,
     161 => ForIn u32,
     162 => LocalStore u8_u32_u32,
-    163 => GetPropLocal u32_u32,
+    163 => GetPropLocal local_ic_u32,
     164 => AddI i32,
     165 => SubI i32,
     166 => MulI i32,
@@ -820,7 +840,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
             | (u8::from(p.implicit) << 7);
         write_u8(&mut out, flags);
         write_u8(&mut out, p.class);
-        match p.text {
+        match p.meta.text {
             None => write_u8(&mut out, 0),
             Some([start, end]) => {
                 write_u8(&mut out, 1);
@@ -830,8 +850,8 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
         }
 
         // Captures
-        write_len(&mut out, p.captures.len());
-        for cap in &p.captures {
+        write_len(&mut out, p.meta.captures.len());
+        for cap in &p.meta.captures {
             match *cap {
                 Capture::Cell(i) => {
                     write_u8(&mut out, 0);
@@ -845,27 +865,27 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
         }
 
         // Code + delta-encoded pos (same length)
-        debug_assert_eq!(p.code.len(), p.pos.len());
+        debug_assert_eq!(p.code.len(), p.meta.pos.len());
         write_len(&mut out, p.code.len());
         for &op in &p.code {
             encode_op(&mut out, op);
         }
         let mut prev_pos: u32 = 0;
-        for &pos in &p.pos {
+        for &pos in &p.meta.pos {
             write_var_i32(&mut out, pos.wrapping_sub(prev_pos) as i32);
             prev_pos = pos;
         }
 
         // Callees
-        write_len(&mut out, p.callees.len());
-        for (pc, name) in &p.callees {
+        write_len(&mut out, p.meta.callees.len());
+        for (pc, name) in &p.meta.callees {
             write_var_u32(&mut out, *pc);
             write_str(&mut out, name);
         }
 
         // Member sites
-        write_len(&mut out, p.sites.len());
-        for &(pc, [obj_off, key_off]) in &p.sites {
+        write_len(&mut out, p.meta.sites.len());
+        for &(pc, [obj_off, key_off]) in &p.meta.sites {
             write_var_u32(&mut out, pc);
             write_var_u32(&mut out, obj_off);
             write_var_u32(&mut out, key_off);
@@ -1265,15 +1285,23 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
             sites.push((pc, [obj_off, key_off]));
         }
 
+        let ic_len = assign_ic_slots(&mut code_ops);
         protos.push(Arc::new(FuncProto {
             ic: Ic::default(),
+            code: code_ops.into_boxed_slice(),
+            meta: Arc::new(ProtoMeta {
+                pos: pos.into_boxed_slice(),
+                captures: captures.into_boxed_slice(),
+                callees: callees.into_boxed_slice(),
+                sites: sites.into_boxed_slice(),
+                text,
+                ic_len,
+            }),
             name,
-            code: code_ops,
-            pos,
             nparams,
             length,
             nlocals,
-            captures,
+            source_tag: PROGRAM_SOURCE_TAG,
             is_async,
             is_generator,
             is_arrow,
@@ -1283,10 +1311,6 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
             needs_extra,
             implicit,
             class,
-            callees,
-            sites,
-            text,
-            source_tag: PROGRAM_SOURCE_TAG,
         }));
     }
 
@@ -1363,7 +1387,7 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
     for proto in &program.protos {
         let code_len = proto.code.len();
         let nlocals = proto.nlocals;
-        let nupvals = proto.captures.len() as u32;
+        let nupvals = proto.meta.captures.len() as u32;
         if !matches!(proto.code.last(), Some(Op::Return | Op::Throw)) {
             return Err(DecodeError::new(
                 "Invalid module bytes: function bytecode does not terminate with Return/Throw.",
@@ -1418,7 +1442,7 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
                             "Invalid module bytes: closure proto {i} out of bounds."
                         )));
                     };
-                    for &cap in &child.captures {
+                    for &cap in &child.meta.captures {
                         match cap {
                             Capture::Cell(slot) => {
                                 check_local(slot)?;
@@ -1481,8 +1505,8 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
                     check_local(arr)?;
                     check_local(idx)?;
                 }
-                Op::GetPropLocal(l, a) => {
-                    check_local(l)?;
+                Op::GetPropLocal(packed, a) => {
+                    check_local(packed & 0xffff)?;
                     check_atom(a)?;
                 }
                 Op::AddMulLocals(a, b, c)
@@ -1525,11 +1549,11 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
 
                 Op::ThrowConst(a)
                 | Op::ThrowRef(a)
-                | Op::GetProp(a)
-                | Op::SetProp(a)
+                | Op::GetProp(a, _)
+                | Op::SetProp(a, _)
                 | Op::DestructProp(a)
                 | Op::GetPropW(a)
-                | Op::GetMethod(a)
+                | Op::GetMethod(a, _)
                 | Op::DelProp(a)
                 | Op::DefineField(a)
                 | Op::DefineAccessor(a, _)

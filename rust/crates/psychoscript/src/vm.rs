@@ -340,7 +340,7 @@ pub struct Vm {
     json_walks: u32,
     /// The code of every native frame (see `native.rs`).
     pub(crate) native_proto: Arc<FuncProto>,
-    no_upvals: Arc<[u32]>,
+    pub(crate) no_upvals: Arc<[u32]>,
     /// Set by a built-in that pushed a native frame instead of returning its result (`enter_native`).
     pub(crate) entered: bool,
     /// The array-iteration protector: true until a program changes `Array.prototype[Symbol.iterator]` or the built-in
@@ -1097,8 +1097,9 @@ impl Vm {
         self.protos.reserve(program.protos.len());
         for proto in &program.protos {
             let mut p = (**proto).clone();
-            if p.ic.0.len() != p.code.len() {
-                p.ic = crate::bytecode::Ic::new(p.code.len());
+            let ic_len = p.meta.ic_len as usize;
+            if p.ic.0.len() != ic_len {
+                p.ic = crate::bytecode::Ic::new(ic_len);
             }
             p.name = remap_atom(self, p.name);
             p.source_tag = source_tag;
@@ -2972,7 +2973,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| !matches!(f.kind, FrameKind::Native(..)))?;
-        let offset = frame.func.pos.get(frame.pc.wrapping_sub(1)).copied()?;
+        let offset = frame.func.meta.pos.get(frame.pc.wrapping_sub(1)).copied()?;
         if self.program.is_none() {
             return Some(crate::bytecode::CallSite::from_tag(
                 frame.func.source_tag,
@@ -3005,7 +3006,7 @@ impl Vm {
             .iter()
             .rev()
             .filter(|f| !matches!(f.kind, FrameKind::Native(..)) && f.func.source() == 0)
-            .filter_map(|f| f.func.pos.get(f.pc.wrapping_sub(1)).copied())
+            .filter_map(|f| f.func.meta.pos.get(f.pc.wrapping_sub(1)).copied())
             .find(|&o| self.in_program(o))
     }
 
@@ -3162,7 +3163,7 @@ impl Vm {
             && func.source() == 0
             && let Value::Obj(id) = *e
             && matches!(self.heap[id as usize].kind, Kind::Error(None))
-            && (func.pos.get(pc.saturating_sub(1))).is_some_and(|&o| !self.in_program(o))
+            && (func.meta.pos.get(pc.saturating_sub(1))).is_some_and(|&o| !self.in_program(o))
             && let Some(p) = self.program_site()
         {
             let (_, message) = crate::convert::error_parts(self, id);
@@ -3190,13 +3191,15 @@ impl Vm {
             )
         {
             let at = pc.saturating_sub(1);
-            f.offset = func.site(at, f.site).or_else(|| func.pos.get(at).copied());
+            f.offset = func
+                .site(at, f.site)
+                .or_else(|| func.meta.pos.get(at).copied());
             if f.offset.is_some() {
                 f.source = func.source();
             }
             // Built-in code has no positions (see `builtins::array::from_async_code`): it fails at the program's call
             // of it, which its function keeps.
-            if func.pos.is_empty()
+            if func.meta.pos.is_empty()
                 && let Some(fr) = self
                     .frames
                     .iter()
@@ -4235,7 +4238,7 @@ impl Vm {
 
     /// An instruction's read of a data property of `id` or of its prototype, through the site's hint.
     #[inline(never)]
-    fn ic_read(&mut self, func: &FuncProto, pc: usize, id: Id, key: Atom) -> Option<Slot> {
+    fn ic_read(&mut self, func: &FuncProto, slot: usize, id: Id, key: Atom) -> Option<Slot> {
         use std::sync::atomic::Ordering::Relaxed;
         let o = &self.heap[id as usize];
         if matches!(o.kind, Kind::Namespace(_)) && key != self.names.stack {
@@ -4251,7 +4254,7 @@ impl Vm {
         if !self.ic_plain(o, key) {
             return None;
         }
-        let ic = &func.ic.0[pc - 1];
+        let ic = &func.ic.0[slot];
         let hint = ic.load(Relaxed) as usize;
         if let Some(p) = o.props.items.get(hint)
             && p.key == key
@@ -4288,7 +4291,7 @@ impl Vm {
     /// An instruction's write to an existing writable own data property of `id`, through the site's
     /// hint. The caller ensures `val` is not a heap object (so circular-reference checking is a no-op).
     #[inline(never)]
-    fn ic_write(&mut self, func: &FuncProto, pc: usize, id: Id, key: Atom, val: Slot) -> bool {
+    fn ic_write(&mut self, func: &FuncProto, slot: usize, id: Id, key: Atom, val: Slot) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let o = &self.heap[id as usize];
         if o.flags & (FROZEN | SPARSE) != 0
@@ -4297,7 +4300,7 @@ impl Vm {
         {
             return false;
         }
-        let ic = &func.ic.0[pc - 1];
+        let ic = &func.ic.0[slot];
         let hint = ic.load(Relaxed) as usize;
         let (idx, missed) = if let Some(p) = o.props.items.get(hint)
             && p.key == key
@@ -4386,14 +4389,19 @@ impl Vm {
     fn make_closure(&mut self, idx: u32) -> Value {
         let proto = self.protos[idx as usize].clone();
         let f = self.frames.last().expect("frame");
-        let upvals: Arc<[u32]> = proto
-            .captures
-            .iter()
-            .map(|c| match c {
-                Capture::Cell(i) => self.stack[f.base + *i as usize].0 as u32,
-                Capture::Upval(i) => f.upvals[*i as usize],
-            })
-            .collect();
+        let upvals: Arc<[u32]> = if proto.meta.captures.is_empty() {
+            self.no_upvals.clone()
+        } else {
+            proto
+                .meta
+                .captures
+                .iter()
+                .map(|c| match c {
+                    Capture::Cell(i) => self.stack[f.base + *i as usize].0 as u32,
+                    Capture::Upval(i) => f.upvals[*i as usize],
+                })
+                .collect()
+        };
         let this = if proto.is_arrow {
             self.stack[f.base - 1].get()
         } else {
@@ -5080,7 +5088,7 @@ impl Vm {
                         self.push(a);
                     }
 
-                    Op::GetProp(a) => {
+                    Op::GetProp(a, slot) => {
                         let n = self.stack.len();
                         let os = self.stack[n - 1];
                         if a == self.names.length {
@@ -5099,7 +5107,7 @@ impl Vm {
                             }
                         }
                         if let Some(id) = os.obj()
-                            && let Some(v) = self.ic_read(func, pc, id, a)
+                            && let Some(v) = self.ic_read(func, slot as usize, id, a)
                         {
                             self.stack[n - 1] = v;
                             continue;
@@ -5109,8 +5117,8 @@ impl Vm {
                             continue 'outer;
                         }
                     }
-                    Op::GetPropLocal(i, a) => {
-                        let os = self.stack[base + i as usize];
+                    Op::GetPropLocal(packed, a) => {
+                        let os = self.stack[base + (packed & 0xffff) as usize];
                         if a == self.names.length {
                             if let Some(id) = os.obj() {
                                 let o = &self.heap[id as usize];
@@ -5127,7 +5135,7 @@ impl Vm {
                             }
                         }
                         if let Some(id) = os.obj()
-                            && let Some(v) = self.ic_read(func, pc, id, a)
+                            && let Some(v) = self.ic_read(func, (packed >> 16) as usize, id, a)
                         {
                             self.stack.push(v);
                             continue;
@@ -5203,12 +5211,12 @@ impl Vm {
                             }
                         }
                     }
-                    Op::SetProp(a) => {
+                    Op::SetProp(a, slot) => {
                         let n = self.stack.len();
                         let (os, vs) = (self.stack[n - 2], self.stack[n - 1]);
                         if let Some(id) = os.obj()
                             && vs.obj().is_none()
-                            && self.ic_write(func, pc, id, a, vs)
+                            && self.ic_write(func, slot as usize, id, a, vs)
                         {
                             self.stack[n - 2] = vs;
                             self.stack.pop();
@@ -5494,7 +5502,7 @@ impl Vm {
                             }
                         }
                     }
-                    Op::GetMethod(a) => {
+                    Op::GetMethod(a, slot) => {
                         let n = self.stack.len();
                         let os = self.stack[n - 1];
                         let target = if let Some(id) = os.obj() {
@@ -5508,7 +5516,7 @@ impl Vm {
                             None
                         };
                         if let Some(id) = target
-                            && let Some(f) = self.ic_read(func, pc, id, a)
+                            && let Some(f) = self.ic_read(func, slot as usize, id, a)
                         {
                             let o = self.stack[n - 1];
                             self.stack[n - 1] = f;
@@ -7790,26 +7798,33 @@ mod string_ic_tests {
         assert!(fast == FastMath::StrCharCodeAt);
         assert!(crate::builtins::string::fast_math_of(f) == FastMath::StrCharCodeAt);
 
-        let mut atoms = Strings::fresh();
-        let Ok(program) =
-            crate::compiler::compile_module("return 'abc'.charCodeAt(1);", false, &mut atoms)
-        else {
-            panic!("compile failed");
-        };
-        let entry = program.protos[0].clone();
-        let site = entry
+        let compiled = crate::run::compile_module(
+            "return 'abc'.charCodeAt(1);",
+            "string_ic.js",
+            false,
+            0,
+            1024,
+        )
+        .expect("compile failed");
+        let mut run_vm = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        run_vm.setup();
+        let entry_idx = run_vm.load_module(&compiled).expect("load_module");
+        let entry = run_vm.protos[entry_idx].clone();
+        let ic_slot = entry
             .code
             .iter()
-            .position(|op| matches!(op, Op::GetMethod(_)))
+            .find_map(|op| match *op {
+                Op::GetMethod(_, slot) => Some(slot as usize),
+                _ => None,
+            })
             .expect("Op::GetMethod emitted for 'abc'.charCodeAt(1)");
-        assert_ne!(entry.ic.0[site].load(Relaxed) as usize, expected_slot);
-        let mut run_vm = super::Vm::new(RunHost::bare(), Limits::default(), atoms);
-        run_vm.load(program);
+        assert_eq!(entry.ic.0.len(), 1);
+        assert_ne!(entry.ic.0[ic_slot].load(Relaxed) as usize, expected_slot);
         let main = Value::Obj(run_vm.alloc(Obj::new(
             Some(run_vm.realm.function_proto),
             Kind::Closure(Box::new(Closure {
                 proto: entry.clone(),
-                upvals: Arc::from(Vec::new()),
+                upvals: run_vm.no_upvals.clone(),
                 this: Value::Undef,
                 home: Value::Undef,
                 fields: Value::Undef,
@@ -7817,6 +7832,299 @@ mod string_ic_tests {
         )));
         let out = run_vm.call(&main, Value::Undef, &[]).expect("call");
         assert!(matches!(out, Value::Num(n) if n == 98.0));
-        assert_eq!(entry.ic.0[site].load(Relaxed) as usize, expected_slot);
+        assert_eq!(entry.ic.0[ic_slot].load(Relaxed) as usize, expected_slot);
+    }
+
+    #[test]
+    fn proto_meta_shared_across_vms_compact_ic_and_no_upvals_reuse() {
+        let src = r#"
+            function pureMath(a, b) {
+                let acc = 0;
+                for (let i = 0; i < b; i++) {
+                    acc = acc + a + i;
+                }
+                return acc;
+            }
+            function propOps(o, s) {
+                const x = o.x;
+                const y = (0, o).y;
+                o.z = x + y;
+                return o.z + s.charCodeAt(0);
+            }
+            function makeZeroCapture() {
+                return (n) => n * 2;
+            }
+            function makeWithCapture(k) {
+                return (n) => n + k;
+            }
+            return { pureMath, propOps, makeZeroCapture, makeWithCapture };
+        "#;
+
+        let compiled =
+            crate::run::compile_module(src, "shared_meta.js", false, 0, 1 << 20).expect("compile");
+        let psbc = compiled.to_bytes();
+        let decoded = crate::CompiledModule::from_bytes(&psbc).expect("from_bytes");
+        assert_eq!(decoded.to_bytes(), psbc);
+        assert_eq!(
+            crate::snapshot::bytecode_hash(compiled.parts().0),
+            crate::snapshot::bytecode_hash(decoded.parts().0),
+        );
+
+        // CompiledModule template protos carry zero per-VM IC allocations (both source & .psbc).
+        for m in [&compiled, &decoded] {
+            for proto in &m.parts().0.protos {
+                assert_eq!(proto.ic.0.len(), 0);
+            }
+        }
+
+        // Load the same CompiledModule into two independent VMs and verify ProtoMeta Arc sharing.
+        let mut vm_a = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        vm_a.setup();
+        let entry_a = vm_a.load_module(&decoded).expect("load vm_a");
+
+        let mut vm_b = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        vm_b.setup();
+        let entry_b = vm_b.load_module(&decoded).expect("load vm_b");
+
+        let mod_protos = &decoded.parts().0.protos;
+        assert_eq!(vm_a.protos.len() - entry_a, mod_protos.len());
+        assert_eq!(vm_b.protos.len() - entry_b, mod_protos.len());
+
+        let mut saw_pure_math = false;
+        let mut saw_prop_ops = false;
+        for (i, mod_p) in mod_protos.iter().enumerate() {
+            let pa = &vm_a.protos[entry_a + i];
+            let pb = &vm_b.protos[entry_b + i];
+            assert!(Arc::ptr_eq(&mod_p.meta, &pa.meta));
+            assert!(Arc::ptr_eq(&pa.meta, &pb.meta));
+            assert_eq!(pa.ic.0.len(), pa.meta.ic_len as usize);
+            assert_eq!(pb.ic.0.len(), pb.meta.ic_len as usize);
+
+            let prop_ops = pa
+                .code
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        Op::GetProp(_, _)
+                            | Op::GetPropLocal(_, _)
+                            | Op::SetProp(_, _)
+                            | Op::GetMethod(_, _)
+                    )
+                })
+                .count();
+            assert_eq!(pa.ic.0.len(), prop_ops);
+            assert!(pa.ic.0.len() <= pa.code.len());
+
+            match vm_a.atoms.text(pa.name) {
+                "pureMath" => {
+                    saw_pure_math = true;
+                    assert_eq!(pa.ic.0.len(), 0);
+                    assert_eq!(pa.meta.ic_len, 0);
+                }
+                "propOps" => {
+                    saw_prop_ops = true;
+                    assert!(pa.ic.0.len() >= 4);
+                    assert!(pa.ic.0.len() < pa.code.len());
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_pure_math && saw_prop_ops);
+
+        // Native proto uses zero-length IC and shared empty ProtoMeta.
+        assert_eq!(vm_a.native_proto.ic.0.len(), 0);
+        assert!(Arc::ptr_eq(
+            &vm_a.native_proto.meta,
+            &vm_b.native_proto.meta
+        ));
+
+        // Execute module entry in vm_a and verify compact IC hints & no_upvals Arc sharing.
+        let main = Value::Obj(vm_a.alloc(Obj::new(
+            Some(vm_a.realm.function_proto),
+            Kind::Closure(Box::new(Closure {
+                proto: vm_a.protos[entry_a].clone(),
+                upvals: vm_a.no_upvals.clone(),
+                this: Value::Undef,
+                home: Value::Undef,
+                fields: Value::Undef,
+            })),
+        )));
+        let exports = vm_a.call(&main, Value::Undef, &[]).expect("run entry");
+        let Value::Obj(exports_id) = exports else {
+            panic!("expected exports object");
+        };
+
+        // 0-capture closures created by make_closure reuse vm.no_upvals.
+        let k_zero = vm_a.atoms.intern("makeZeroCapture");
+        let make_zero = vm_a.get_obj(exports_id, k_zero);
+        let c1 = vm_a.call(&make_zero, Value::Undef, &[]).expect("c1");
+        let c2 = vm_a.call(&make_zero, Value::Undef, &[]).expect("c2");
+        let (Value::Obj(id1), Value::Obj(id2)) = (c1, c2) else {
+            panic!("expected closure objects");
+        };
+        let Kind::Closure(cl1) = &vm_a.heap[id1 as usize].kind else {
+            panic!("expected Closure");
+        };
+        let Kind::Closure(cl2) = &vm_a.heap[id2 as usize].kind else {
+            panic!("expected Closure");
+        };
+        assert!(Arc::ptr_eq(&cl1.upvals, &vm_a.no_upvals));
+        assert!(Arc::ptr_eq(&cl1.upvals, &cl2.upvals));
+
+        // Capturing closure allocates its own non-empty upvals slice.
+        let k_cap = vm_a.atoms.intern("makeWithCapture");
+        let make_cap = vm_a.get_obj(exports_id, k_cap);
+        let c3 = vm_a
+            .call(&make_cap, Value::Undef, &[Value::Num(5.0)])
+            .expect("c3");
+        let Value::Obj(id3) = c3 else {
+            panic!("expected closure object");
+        };
+        let Kind::Closure(cl3) = &vm_a.heap[id3 as usize].kind else {
+            panic!("expected Closure");
+        };
+        assert_eq!(cl3.upvals.len(), 1);
+        assert!(!Arc::ptr_eq(&cl3.upvals, &vm_a.no_upvals));
+
+        // Property operations populate dense IC hints and return exact results.
+        let k_prop = vm_a.atoms.intern("propOps");
+        let prop_fn = vm_a.get_obj(exports_id, k_prop);
+        let obj_id = vm_a.alloc(Obj::new(Some(vm_a.realm.object_proto), Kind::Ordinary));
+        let kx = vm_a.atoms.intern("x");
+        let ky = vm_a.atoms.intern("y");
+        let kz = vm_a.atoms.intern("z");
+        vm_a.set_obj(obj_id, kx, Value::Num(10.0)).expect("set x");
+        vm_a.set_obj(obj_id, ky, Value::Num(20.0)).expect("set y");
+        vm_a.set_obj(obj_id, kz, Value::Num(0.0)).expect("set z");
+        let s = vm_a.string_val("A".into());
+        let res = vm_a
+            .call(&prop_fn, Value::Undef, &[Value::Obj(obj_id), s])
+            .expect("propOps");
+        assert!(matches!(res, Value::Num(n) if n == 95.0));
+        // Second call exercises warmed dense IC slots.
+        let res2 = vm_a
+            .call(&prop_fn, Value::Undef, &[Value::Obj(obj_id), s])
+            .expect("propOps 2");
+        assert!(matches!(res2, Value::Num(n) if n == 95.0));
+        assert!(std::mem::size_of::<crate::bytecode::FuncProto>() <= 72);
+    }
+
+    #[test]
+    fn psbc_and_snapshot_round_trip_preserves_meta_and_ic() {
+        let src = r#"
+            function compute(obj) {
+                obj.total = obj.a + obj.b;
+                return obj.total;
+            }
+            function failCall(x) {
+                return x();
+            }
+            return { compute, failCall };
+        "#;
+        let compiled = crate::Runtime::make()
+            .compile_module(src, "rt_mod.js")
+            .expect("compile_module");
+        let psbc = compiled.to_bytes();
+        let decoded = crate::CompiledModule::from_bytes(&psbc).expect("from_bytes");
+
+        let make_rt = || {
+            let m = decoded.clone();
+            crate::Runtime::make().globals(move |_| {
+                let m = m.clone();
+                vec![(
+                    "loadMod",
+                    crate::HostValue::Function(crate::HostFunction::direct(move |ctx, _| {
+                        ctx.eval_compiled(&m)
+                    })),
+                )]
+            })
+        };
+
+        let rt1 = make_rt();
+        let (mut s1, init) = rt1.session(
+            r#"
+            const m = loadMod();
+            return {
+                compute: (o) => m.compute(o),
+                failCall: (x) => m.failCall(x),
+                src: () => m.compute.toString(),
+            };
+            "#,
+            &crate::ProgramOptions::new(),
+        );
+        init.json().expect("init");
+        assert_eq!(
+            s1.call(
+                "compute",
+                &[crate::Data::from(
+                    serde_json::json!({ "a": 17, "b": 25, "total": 0 })
+                )]
+            )
+            .json()
+            .expect("compute"),
+            serde_json::json!(42)
+        );
+
+        // Verify callee/pos metadata survives .psbc decode for diagnostics.
+        let err = s1
+            .call("failCall", &[crate::Data::from(serde_json::json!(1))])
+            .result
+            .expect_err("expected TypeError");
+        assert!(err.message_lossy().contains("x is not a function"));
+        assert!(err.message_lossy().contains("rt_mod.js"));
+
+        // Save/restore session snapshot across a fresh Runtime.
+        let snap = s1.save().expect("save");
+        let snap_bytes = crate::to_bytes(&snap);
+        let restored_snap = crate::from_bytes(&snap_bytes).expect("from_bytes");
+        let rt2 = make_rt();
+        let mut s2 = rt2.restore_session(&restored_snap).expect("restore");
+        assert_eq!(
+            s2.call(
+                "compute",
+                &[crate::Data::from(
+                    serde_json::json!({ "a": 3, "b": 4, "total": 0 })
+                )]
+            )
+            .json()
+            .expect("compute after restore"),
+            serde_json::json!(7)
+        );
+        assert!(
+            s2.call("src", &[])
+                .json()
+                .expect("src")
+                .as_str()
+                .unwrap_or("")
+                .contains("obj.total = obj.a + obj.b")
+        );
+    }
+
+    #[test]
+    fn assign_ic_slots_saturates_get_prop_local_and_keeps_slot_in_bounds() {
+        let mut code = Vec::with_capacity(65_541);
+        for i in 0..65_538u32 {
+            code.push(Op::GetPropLocal(i % 1024, 7));
+        }
+        code.push(Op::GetProp(8, 0));
+        code.push(Op::SetProp(9, 0));
+        code.push(Op::GetMethod(10, 0));
+
+        let ic_len = crate::bytecode::assign_ic_slots(&mut code);
+        assert_eq!(ic_len, 65_539);
+        for (i, &op) in code[..65_538].iter().enumerate() {
+            let Op::GetPropLocal(packed, atom) = op else {
+                panic!("expected GetPropLocal");
+            };
+            assert_eq!(atom, 7);
+            assert_eq!(packed & 0xffff, (i as u32) % 1024);
+            let slot = packed >> 16;
+            assert_eq!(slot, (i as u32).min(u16::MAX as u32));
+            assert!(slot < ic_len);
+        }
+        assert_eq!(code[65_538], Op::GetProp(8, 65_536));
+        assert_eq!(code[65_539], Op::SetProp(9, 65_537));
+        assert_eq!(code[65_540], Op::GetMethod(10, 65_538));
     }
 }

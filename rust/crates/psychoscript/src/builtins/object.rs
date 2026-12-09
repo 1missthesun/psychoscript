@@ -1064,7 +1064,7 @@ fn function_to_string(vm: &mut Vm, this: Value, _: &[Value], _: Id) -> Res {
 /// NativeFunction form. `Function.prototype.toString` and conversions such as `String(fn)` give it.
 pub(crate) fn function_text(vm: &mut Vm, id: Id) -> String {
     let (span, source) = match &vm.heap[id as usize].kind {
-        Kind::Closure(c) => (c.proto.text, c.proto.source()),
+        Kind::Closure(c) => (c.proto.meta.text, c.proto.source()),
         _ => (None, 0),
     };
     if let Some(text) =

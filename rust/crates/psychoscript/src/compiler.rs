@@ -18,7 +18,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::DiagnosticKind;
 use crate::bytecode::{
     Arith, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT, ITER_FOR_OF, Op,
-    Program, TemplateSite,
+    Program, ProtoMeta, TemplateSite, assign_ic_slots,
 };
 use crate::bytecode::{CLASS_BASE, CLASS_DERIVED};
 use crate::strings::{Atom, Strings};
@@ -1552,7 +1552,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 }),
                 (Op::GetLocal(a), Op::GetLocal(b)) => Some(Op::GetLocal2(a, b)),
                 // The member read raises any error, so the fused instruction is at the member expression.
-                (Op::GetLocal(i), Op::GetProp(a)) => {
+                (Op::GetLocal(i), Op::GetProp(a, _)) if i <= u16::MAX as u32 => {
                     if let Some(p) = f.pos.last_mut() {
                         *p = pos;
                     }
@@ -1586,7 +1586,9 @@ impl<'a, 's> Compiler<'a, 's> {
             }
             // Split `GetLocal2(a, b) + GetProp(k)` into `GetLocal(a) + GetPropLocal(b, k)` so
             // `i < arr.length`, `sum += o.x`, `f(a, b.c)`, and `x * o.y` skip pushing `b`.
-            if let (Op::GetLocal2(a, b), Op::GetProp(k)) = (*prev, op) {
+            if let (Op::GetLocal2(a, b), Op::GetProp(k, _)) = (*prev, op)
+                && b <= u16::MAX as u32
+            {
                 *prev = Op::GetLocal(a);
                 f.code.push(Op::GetPropLocal(b, k));
                 f.pos.push(pos);
@@ -3130,18 +3132,31 @@ impl<'a, 's> Compiler<'a, 's> {
         }
         self.emit(Op::Undef);
         self.emit(Op::Return);
-        let f = self.fns.pop().expect("program state");
+        let mut f = self.fns.pop().expect("program state");
+        let ic_len = assign_ic_slots(&mut f.code);
+        let ic = if self.sync_module {
+            crate::bytecode::Ic::default()
+        } else {
+            crate::bytecode::Ic::new(ic_len as usize)
+        };
         self.protos.insert(
             0,
             FuncProto {
-                ic: crate::bytecode::Ic::new(f.code.len()),
+                ic,
+                code: f.code.into_boxed_slice(),
+                meta: std::sync::Arc::new(ProtoMeta {
+                    pos: f.pos.into_boxed_slice(),
+                    captures: Box::new([]),
+                    callees: f.callees.into_boxed_slice(),
+                    sites: f.sites.into_boxed_slice(),
+                    text: None,
+                    ic_len,
+                }),
                 name,
-                code: f.code,
-                pos: f.pos,
                 nparams: 0,
                 length: 0,
                 nlocals: f.nlocals,
-                captures: Vec::new(),
+                source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
                 is_async: !self.sync_module,
                 is_generator: false,
                 is_arrow: false,
@@ -3151,10 +3166,6 @@ impl<'a, 's> Compiler<'a, 's> {
                 home: false,
                 needs_extra: false,
                 implicit: false,
-                callees: f.callees,
-                sites: f.sites,
-                text: None,
-                source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
             },
         );
         // Closure instructions index `protos` assuming the program is not in the list; shift them.
@@ -3398,20 +3409,34 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit(Op::Return);
             }
         }
-        let f = self.fns.pop().expect("function state");
+        let mut f = self.fns.pop().expect("function state");
         self.last_home = f.home;
         self.chains = saved_chains;
         self.pos = saved_pos;
         let name = self.atom(spec.name);
+        let ic_len = assign_ic_slots(&mut f.code);
+        let ic = if self.sync_module {
+            crate::bytecode::Ic::default()
+        } else {
+            crate::bytecode::Ic::new(ic_len as usize)
+        };
         self.protos.push(FuncProto {
-            ic: crate::bytecode::Ic::new(f.code.len()),
+            ic,
+            code: f.code.into_boxed_slice(),
+            meta: std::sync::Arc::new(ProtoMeta {
+                pos: f.pos.into_boxed_slice(),
+                captures: f.captures.into_boxed_slice(),
+                callees: f.callees.into_boxed_slice(),
+                sites: f.sites.into_boxed_slice(),
+                // A prelude built-in's offsets are in its own source, not the program's.
+                text: spec.text.filter(|_| !self.internal),
+                ic_len,
+            }),
             name,
-            code: f.code,
-            pos: f.pos,
             nparams,
             length,
             nlocals: f.nlocals,
-            captures: f.captures,
+            source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
             is_async: spec.is_async,
             is_generator: spec.is_generator,
             is_arrow: spec.is_arrow,
@@ -3421,11 +3446,6 @@ impl<'a, 's> Compiler<'a, 's> {
             home: spec.is_arrow && f.home,
             needs_extra: f.needs_extra,
             implicit,
-            callees: f.callees,
-            sites: f.sites,
-            // A prelude built-in's offsets are in its own source, not the program's.
-            text: spec.text.filter(|_| !self.internal),
-            source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
         });
         Ok(self.protos.len() as u32 - 1)
     }
@@ -4612,7 +4632,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.expr(&m.object)?;
                 self.emit(Op::Swap);
                 let a = self.atom(m.property.name.as_str());
-                self.emit_member(Op::SetProp(a), &m.object, None);
+                self.emit_member(Op::SetProp(a, 0), &m.object, None);
                 self.emit(Op::Pop);
                 Ok(())
             }
@@ -4790,7 +4810,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.opt_chain();
                 }
                 let a = self.atom(m.property.name.as_str());
-                self.emit_member(Op::GetProp(a), &m.object, None);
+                self.emit_member(Op::GetProp(a, 0), &m.object, None);
             }
             Expression::ComputedMemberExpression(m) => {
                 if !m.optional
@@ -4955,7 +4975,7 @@ impl<'a, 's> Compiler<'a, 's> {
             Expression::StaticMemberExpression(m) => {
                 self.expr(&m.object)?;
                 let a = self.atom(m.property.name.as_str());
-                self.emit_member(Op::GetMethod(a), &m.object, None);
+                self.emit_member(Op::GetMethod(a, 0), &m.object, None);
             }
             Expression::ComputedMemberExpression(m) => {
                 self.expr(&m.object)?;
@@ -5262,7 +5282,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.opt_chain();
                 }
                 let a = self.atom(m.property.name.as_str());
-                self.emit_member(Op::GetMethod(a), &m.object, None);
+                self.emit_member(Op::GetMethod(a, 0), &m.object, None);
             }
             Expression::ComputedMemberExpression(m) => {
                 self.expr(&m.object)?;
@@ -5386,7 +5406,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.expr(&m.object)?;
                     self.expr(&a.right)?;
                     let at = self.atom(m.property.name.as_str());
-                    self.emit_member(Op::SetProp(at), &m.object, None);
+                    self.emit_member(Op::SetProp(at, 0), &m.object, None);
                     Ok(())
                 }
                 Some(UnwrappedTarget::Member(MemberExpression::ComputedMemberExpression(m))) => {
@@ -5431,7 +5451,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 if let Some(jop) = logical {
                     let j = self.emit(jop);
                     self.expr(&a.right)?;
-                    self.emit_member(Op::SetProp(at), &m.object, None);
+                    self.emit_member(Op::SetProp(at, 0), &m.object, None);
                     let end = self.emit(Op::Jump(0));
                     self.patch(j);
                     self.emit(Op::Swap);
@@ -5441,7 +5461,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 }
                 self.expr(&a.right)?;
                 self.emit(compound_op(op));
-                self.emit_member(Op::SetProp(at), &m.object, None);
+                self.emit_member(Op::SetProp(at, 0), &m.object, None);
                 Ok(())
             }
             Some(UnwrappedTarget::Member(MemberExpression::ComputedMemberExpression(m))) => {
@@ -5500,13 +5520,13 @@ impl<'a, 's> Compiler<'a, 's> {
                 self.emit_member(Op::GetPropW(at), &m.object, None);
                 if u.prefix {
                     self.emit(step);
-                    self.emit_member(Op::SetProp(at), &m.object, None);
+                    self.emit_member(Op::SetProp(at, 0), &m.object, None);
                 } else {
                     self.emit(Op::ToNumeric);
                     self.emit(Op::Dup);
                     self.emit(Op::Rot3);
                     self.emit(step);
-                    self.emit_member(Op::SetProp(at), &m.object, None);
+                    self.emit_member(Op::SetProp(at, 0), &m.object, None);
                     self.emit(Op::Pop);
                 }
                 Ok(())
@@ -6811,7 +6831,7 @@ mod tests {
             }
         }
         // `update` only captures `buf`, not `SIM_W`/`SIM_H`/`PERTURBANCE`.
-        assert_eq!(update.captures.len(), 1);
+        assert_eq!(update.meta.captures.len(), 1);
         assert!(
             update
                 .code

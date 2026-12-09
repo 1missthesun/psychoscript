@@ -249,7 +249,7 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
         h.val(&v);
     }
     for p in &vm.protos {
-        let _ = write!(h, "{:?}|{};", p.code, p.nlocals);
+        let _ = write!(h, "{:?}|{};", LogicalCode(&p.code), p.nlocals);
     }
     h.0
 }
@@ -385,11 +385,47 @@ pub(crate) fn hosts_id_with(
     hex(hash(text.as_bytes()))
 }
 
+/// Formats an instruction identically to its logical wire form (omitting ephemeral dense IC slot
+/// operands) so `build_id()` and `bytecode_hash()` remain stable across IC compaction.
+struct LogicalOp(crate::bytecode::Op);
+
+impl fmt::Debug for LogicalOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::bytecode::Op;
+        match self.0 {
+            Op::GetProp(a, _) => f.debug_tuple("GetProp").field(&a).finish(),
+            Op::SetProp(a, _) => f.debug_tuple("SetProp").field(&a).finish(),
+            Op::GetMethod(a, _) => f.debug_tuple("GetMethod").field(&a).finish(),
+            Op::GetPropLocal(packed, a) => f
+                .debug_tuple("GetPropLocal")
+                .field(&(packed & 0xffff))
+                .field(&a)
+                .finish(),
+            other => fmt::Debug::fmt(&other, f),
+        }
+    }
+}
+
+struct LogicalCode<'a>(&'a [crate::bytecode::Op]);
+
+impl fmt::Debug for LogicalCode<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().copied().map(LogicalOp))
+            .finish()
+    }
+}
+
 /// The bytecode of a compiled program, for checking a restore compiles the same instructions.
 pub fn bytecode_hash(program: &crate::bytecode::Program) -> String {
     let mut text = String::new();
     for p in &program.protos {
-        text.push_str(&format!("{:?}|{:?}|{}\n", p.code, p.pos, p.nlocals));
+        text.push_str(&format!(
+            "{:?}|{:?}|{}\n",
+            LogicalCode(&p.code),
+            p.meta.pos,
+            p.nlocals
+        ));
     }
     text.push_str(&format!("{}", program.consts.len()));
     hex(hash(text.as_bytes()))
@@ -2213,17 +2249,22 @@ impl Dec<'_> {
             }
             _ => return Err(invalid("a frame's mode is unknown.")),
         };
+        let upvals: Vec<u32> = at(j, 3)?
+            .as_array()
+            .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
+            .iter()
+            .map(u32_)
+            .collect::<R<_>>()?;
+        let upvals = if upvals.is_empty() {
+            vm.no_upvals.clone()
+        } else {
+            upvals.into()
+        };
         Ok(Box::new(Frame {
             func,
             pc,
             base: usize_(at(j, 2)?)?,
-            upvals: at(j, 3)?
-                .as_array()
-                .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
-                .iter()
-                .map(u32_)
-                .collect::<R<Vec<u32>>>()?
-                .into(),
+            upvals,
             hbase: u32_(at(j, 4)?)?,
             extra: self.vals(at(j, 5)?)?.into(),
             argc: u32_(at(j, 6)?)?,
@@ -2409,12 +2450,17 @@ impl Dec<'_> {
                     .map(u32_)
                     .collect::<R<_>>()?;
                 let p = vm.protos[proto].clone();
-                if upvals.len() != p.captures.len() {
+                if upvals.len() != p.meta.captures.len() {
                     return Err(invalid("a closure's cells do not match its captures."));
                 }
+                let upvals = if upvals.is_empty() {
+                    vm.no_upvals.clone()
+                } else {
+                    upvals.into()
+                };
                 Kind::Closure(Box::new(Closure {
                     proto: p,
-                    upvals: upvals.into(),
+                    upvals,
                     this: self.val(f(3)?)?,
                     home: self.val(f(4)?)?,
                     fields: self.val(f(5)?)?,

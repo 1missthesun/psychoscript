@@ -216,7 +216,7 @@ fn make_module_entry(vm: &mut Vm, entry_idx: usize) -> Value {
         Some(fp),
         Kind::Closure(Box::new(crate::object::Closure {
             proto,
-            upvals: Arc::from(Vec::new()),
+            upvals: vm.no_upvals.clone(),
             this: Value::Undef,
             home: Value::Undef,
             fields: Value::Undef,

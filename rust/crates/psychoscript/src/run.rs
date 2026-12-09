@@ -722,7 +722,7 @@ pub fn call_main(vm: &mut Vm, entry: usize) {
         Some(fp),
         Kind::Closure(Box::new(Closure {
             proto,
-            upvals: Arc::from(Vec::new()),
+            upvals: vm.no_upvals.clone(),
             this: Value::Undef,
             home: Value::Undef,
             fields: Value::Undef,

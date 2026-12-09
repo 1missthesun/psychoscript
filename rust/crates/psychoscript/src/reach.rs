@@ -61,7 +61,7 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         for p in vm
             .protos
             .iter()
-            .filter(|p| p.pos.is_empty() || p.source() != 0)
+            .filter(|p| p.meta.pos.is_empty() || p.source() != 0)
         {
             for a in p.atoms() {
                 t.atom(a);
