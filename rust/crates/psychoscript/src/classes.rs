@@ -90,7 +90,7 @@ impl Vm {
         };
         let proto = self.alloc(Obj::new(proto_of_proto, Kind::Ordinary));
         if let Some(p) = parent {
-            self.heap[ctor as usize].proto = Some(p);
+            self.heap[ctor as usize].set_proto(Some(p));
         }
         if let Kind::Closure(c) = &mut self.heap[ctor as usize].kind {
             c.home = Slot::pack(Value::Obj(proto));
@@ -142,14 +142,9 @@ impl Vm {
     /// Sets a property's value and attributes, replacing whatever was there (the reference's `define`).
     pub(crate) fn define_flags(&mut self, id: Id, key: Atom, val: Value, flags: u8) {
         self.heap.mark_contained(val);
-        let o = &mut self.heap[id as usize];
-        match o.props.find(key) {
-            Some(i) => {
-                o.props.items[i].set_value(val);
-                o.props.items[i].flags = flags;
-            }
-            None => o.props.push_new(key, val, flags),
-        }
+        self.heap[id as usize]
+            .props
+            .define_with_flags(key, val, flags, &mut self.shapes);
     }
 
     /// `Op::DefineMethod`.
@@ -226,7 +221,7 @@ impl Vm {
         }
         self.heap[fid as usize]
             .props
-            .prop(self.names.name)
+            .prop(self.names.name, &self.shapes)
             .is_some_and(|p| p.flags & ACCESSOR != 0 || !matches!(p.value(), Value::Str(_)))
     }
 
@@ -298,7 +293,7 @@ impl Vm {
         };
         let new_target = self.stack[base + nt as usize].get().as_obj().unwrap_or(0);
         let callee = self.stack[base - 2].get().as_obj().unwrap_or(0);
-        let parent = self.heap[callee as usize].proto;
+        let parent = self.heap[callee as usize].proto();
         let fpos = self.stack.len();
         self.push(Value::Undef);
         self.push(Value::Undef);
@@ -339,7 +334,7 @@ impl Vm {
     fn super_base(&mut self, home: Value) -> Result<Id, Value> {
         match home {
             Value::Obj(h) => {
-                match self.heap[h as usize].proto {
+                match self.heap[h as usize].proto() {
                     Some(p) => Ok(p),
                     None => Err(self
                         .type_error("Cannot use 'super' here: the home object has no prototype.")),
@@ -398,7 +393,7 @@ impl Vm {
     fn read_with_receiver(&mut self, proto: Id, key: Atom, receiver: Value) -> Value {
         let mut cur = Some(proto);
         while let Some(c) = cur {
-            if let Some(p) = self.heap[c as usize].props.prop(key) {
+            if let Some(p) = self.heap[c as usize].props.prop(key, &self.shapes) {
                 if p.flags & ACCESSOR == 0 {
                     if let Value::Uninit = p.value() {
                         // A built-in accessor serves the receiver if it is of its kind.
@@ -415,7 +410,7 @@ impl Vm {
             if self.has_own(c, key) {
                 return self.get_obj(c, key);
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         Value::Undef
     }
@@ -476,7 +471,7 @@ impl Vm {
     fn slot_on_chain(&self, id: Id, key: Atom) -> Option<(Value, bool)> {
         let mut cur = Some(id);
         while let Some(c) = cur {
-            if let Some(p) = self.heap[c as usize].props.prop(key) {
+            if let Some(p) = self.heap[c as usize].props.prop(key, &self.shapes) {
                 if p.flags & ACCESSOR != 0 {
                     return Some((p.value(), false));
                 }
@@ -485,7 +480,7 @@ impl Vm {
             if self.has_own(c, key) {
                 return None;
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         None
     }
@@ -572,7 +567,7 @@ impl Vm {
             n if n.is_empty() => "(anonymous)".to_owned(),
             n => n,
         };
-        let parent = match self.heap[id as usize].proto {
+        let parent = match self.heap[id as usize].proto() {
             Some(p)
                 if self.class_of(&Value::Obj(id)) == CLASS_DERIVED
                     && self.heap[p as usize].is_callable() =>
@@ -590,11 +585,11 @@ impl Vm {
 
     /// The class an instance was made by, from its prototype's own `constructor`, without running program code.
     pub(crate) fn instance_class_name(&mut self, id: Id) -> Option<String> {
-        let proto = self.heap[id as usize].proto?;
+        let proto = self.heap[id as usize].proto()?;
         let ck = self.names.constructor;
         let ctor = self.heap[proto as usize]
             .props
-            .prop(ck)
+            .prop(ck, &self.shapes)
             .filter(|p| p.flags & ACCESSOR == 0)
             .map(|p| p.value())?;
         if self.class_of(&ctor) == 0 {

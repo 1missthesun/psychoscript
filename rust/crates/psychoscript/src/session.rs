@@ -745,7 +745,7 @@ impl<'a> HostCtx<'a> {
             .map_err(|e| self.failure(e))?;
         let before = match o.v {
             Value::Obj(id) if self.vm.heap_meter.is_some() => {
-                Some((id, self.vm.heap[id as usize].props.len()))
+                Some((id, self.vm.heap[id as usize].props.len(&self.vm.shapes)))
             }
             _ => None,
         };
@@ -1120,7 +1120,7 @@ impl<'a> HostCtx<'a> {
         let fast = {
             let obj = &self.vm.heap[id as usize];
             matches!(obj.kind, Kind::Ordinary | Kind::Error(_))
-                && obj.props.items.iter().all(|p| {
+                && obj.props.iter(&self.vm.shapes).all(|p| {
                     p.flags & crate::object::ENUMERABLE == 0
                         || p.key <= crate::object::SYM_LAST
                         || (p.flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK) == 0
@@ -1128,8 +1128,8 @@ impl<'a> HostCtx<'a> {
                 })
         };
         if fast {
-            let props = &self.vm.heap[id as usize].props.items;
-            for p in props.iter() {
+            let props = &self.vm.heap[id as usize].props;
+            for p in props.iter(&self.vm.shapes) {
                 if p.flags & crate::object::ENUMERABLE == 0 || p.key <= crate::object::SYM_LAST {
                     continue;
                 }
@@ -1394,7 +1394,7 @@ fn format_readonly_inner(
                 Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
                     out.push('{');
                     let mut first = true;
-                    for p in obj.props.items.iter() {
+                    for p in obj.props.iter(&vm.shapes) {
                         if p.flags & crate::object::ENUMERABLE == 0
                             || p.key <= crate::object::SYM_LAST
                         {
@@ -1449,7 +1449,7 @@ fn peek_str_prop(
 ) -> Option<String> {
     for _ in 0..64 {
         let obj = &vm.heap[id as usize];
-        if let Some(p) = obj.props.prop(key) {
+        if let Some(p) = obj.props.prop(key, &vm.shapes) {
             if p.flags & crate::object::ACCESSOR != 0 {
                 return None;
             }
@@ -1467,7 +1467,7 @@ fn peek_str_prop(
                 }
             };
         }
-        id = obj.proto?;
+        id = obj.proto()?;
     }
     None
 }

@@ -683,7 +683,7 @@ impl Vm {
         let ck = self.names.constructor;
         self.heap[agp as usize]
             .props
-            .push_new(ck, Value::Obj(agfp), 0);
+            .push_new(ck, Value::Obj(agfp), 0, &mut self.shapes);
         self.method(agp, "next", 1, async_gen_next);
         self.method(agp, "return", 1, async_gen_return);
         self.method(agp, "throw", 1, async_gen_throw);
@@ -696,14 +696,16 @@ impl Vm {
             self.realm.generator_function_proto,
             self.realm.generator_proto,
         );
-        self.heap[gfp as usize].props.insert(pk, Value::Obj(gp), 0);
+        self.heap[gfp as usize]
+            .props
+            .insert(pk, Value::Obj(gp), 0, &mut self.shapes);
         let (agfp, agp) = (
             self.realm.async_generator_function_proto,
             self.realm.async_generator_proto,
         );
         self.heap[agfp as usize]
             .props
-            .insert(pk, Value::Obj(agp), 0);
+            .insert(pk, Value::Obj(agp), 0, &mut self.shapes);
     }
 
     fn async_gen(&mut self, g: Id) -> Option<&mut AsyncGen> {

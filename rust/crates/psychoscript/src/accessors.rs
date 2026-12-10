@@ -185,10 +185,14 @@ impl Vm {
             if c == self.realm.symbol_proto {
                 return true;
             }
-            if self.heap[c as usize].props.find(key).is_some() {
+            if self.heap[c as usize]
+                .props
+                .find(key, &self.shapes)
+                .is_some()
+            {
                 return false;
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         false
     }
@@ -285,7 +289,7 @@ impl Vm {
     ) {
         let current = self.heap[id as usize]
             .props
-            .prop(key)
+            .prop(key, &self.shapes)
             .filter(|p| p.flags & ACCESSOR != 0)
             .map(|p| self.pair(p.value()));
         let mut a = current.unwrap_or(Accessor {
@@ -301,13 +305,8 @@ impl Vm {
         let flags = ACCESSOR | if enumerable { ENUMERABLE } else { 0 };
         let o = &mut self.heap[id as usize];
         o.flags |= ACCESSORS;
-        match o.props.find(key) {
-            Some(i) => {
-                o.props.items[i].set_value(pair);
-                o.props.items[i].flags = flags;
-            }
-            None => o.props.push_new(key, pair, flags),
-        }
+        o.props
+            .define_with_flags(key, pair, flags, &mut self.shapes);
         self.guard(id, key);
     }
 
@@ -319,7 +318,7 @@ impl Vm {
             if o.flags & ACCESSORS != 0 {
                 return true;
             }
-            cur = o.proto;
+            cur = o.proto();
         }
         false
     }
@@ -329,13 +328,13 @@ impl Vm {
         let mut cur = Some(id);
         while let Some(c) = cur {
             let o = &self.heap[c as usize];
-            if let Some(p) = o.props.prop(key) {
+            if let Some(p) = o.props.prop(key, &self.shapes) {
                 return (p.flags & ACCESSOR != 0).then(|| self.pair(p.value()));
             }
             if self.has_own(c, key) {
                 return None;
             }
-            cur = o.proto;
+            cur = o.proto();
         }
         None
     }
@@ -370,7 +369,7 @@ impl Vm {
             .map(|k| {
                 let label = self.heap[id as usize]
                     .props
-                    .prop(k)
+                    .prop(k, &self.shapes)
                     .filter(|p| p.flags & ACCESSOR != 0)
                     .map(|p| p.value())
                     .filter(|pair| self.is_program_accessor(*pair))
@@ -387,7 +386,7 @@ impl Vm {
     pub(crate) fn shown_property(&mut self, id: Id, key: Atom) -> Result<Value, &'static str> {
         let mut cur = Some(id);
         while let Some(c) = cur {
-            if let Some(p) = self.heap[c as usize].props.prop(key) {
+            if let Some(p) = self.heap[c as usize].props.prop(key, &self.shapes) {
                 if p.flags & ACCESSOR != 0 && self.is_program_accessor(p.value()) {
                     return Err(self.accessor_label(p.value()));
                 }
@@ -396,7 +395,7 @@ impl Vm {
             if self.has_own(c, key) {
                 break;
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         Ok(self.peek(id, key))
     }
@@ -831,13 +830,13 @@ impl Vm {
         let mut cur = Some(id);
         while let Some(c) = cur {
             let o = &self.heap[c as usize];
-            if let Some(p) = o.props.prop(key) {
+            if let Some(p) = o.props.prop(key, &self.shapes) {
                 return p.flags & ACCESSOR != 0 && self.is_program_half(&self.pair(p.value()).get);
             }
             if self.has_own(c, key) {
                 return false;
             }
-            cur = o.proto;
+            cur = o.proto();
         }
         false
     }
@@ -955,12 +954,12 @@ pub(crate) fn companion_set(vm: &mut Vm, this: Value, args: &[Value], callee: Id
 /// Whether `owner` is on `v`'s prototype chain: the kind of receiver a built-in accessor of `owner` serves.
 fn inherits(vm: &Vm, v: &Value, owner: Id) -> bool {
     let Value::Obj(id) = v else { return false };
-    let mut cur = vm.heap[*id as usize].proto;
+    let mut cur = vm.heap[*id as usize].proto();
     while let Some(p) = cur {
         if p == owner {
             return true;
         }
-        cur = vm.heap[p as usize].proto;
+        cur = vm.heap[p as usize].proto();
     }
     false
 }
@@ -1047,7 +1046,10 @@ impl Vm {
                 }
             }
             Kind::Closure(_) | Kind::Native { .. }
-                if self.heap[id as usize].props.find(key).is_none()
+                if self.heap[id as usize]
+                    .props
+                    .find(key, &self.shapes)
+                    .is_none()
                     && ((key == self.names.name && flags & NAME_DELETED == 0)
                         || (key == self.names.length && flags & LENGTH_DELETED == 0)) =>
             {
@@ -1070,18 +1072,25 @@ impl Vm {
             }
             _ => {}
         }
-        let i = self.heap[id as usize].props.find(key)?;
-        if self.heap[id as usize].props.items[i].flags & PENDING_STACK != 0 {
+        let i = self.heap[id as usize].props.find(key, &self.shapes)?;
+        if self.heap[id as usize]
+            .props
+            .get_at(i, &self.shapes)
+            .is_some_and(|p| p.flags & PENDING_STACK != 0)
+        {
             self.fix_stack(id, key);
         }
-        let p = self.heap[id as usize].props.items[i].clone();
+        let p = self.heap[id as usize]
+            .props
+            .get_at(i, &self.shapes)
+            .unwrap();
         if let Value::Uninit = p.value() {
             // A built-in accessor: from now on its halves are its companions.
             let (get, set) = self.companions(id, key);
             let pair = self.new_pair(get, set);
-            let o = &mut self.heap[id as usize];
-            o.props.items[i].set_value(pair);
-            o.props.items[i].flags = ACCESSOR;
+            self.heap[id as usize]
+                .props
+                .set_value_and_flags_at(i, pair, ACCESSOR, &self.shapes);
             return Some(OwnSlot {
                 value: SlotValue::Accessor(get, set),
                 writable: false,
@@ -1169,10 +1178,10 @@ impl Vm {
             }
             Kind::Closure(_) | Kind::Native { .. } => {
                 let props = &self.heap[id as usize].props;
-                if flags & LENGTH_DELETED == 0 || props.find(length).is_some() {
+                if flags & LENGTH_DELETED == 0 || props.find(length, &self.shapes).is_some() {
                     leading.push(length);
                 }
-                if flags & NAME_DELETED == 0 || props.find(name).is_some() {
+                if flags & NAME_DELETED == 0 || props.find(name, &self.shapes).is_some() {
                     leading.push(name);
                 }
             }
@@ -1193,7 +1202,7 @@ impl Vm {
         let mut ints = Vec::new();
         let mut strs = Vec::new();
         let mut syms = Vec::new();
-        for p in &props.items {
+        for p in props.iter(&self.shapes) {
             if leading.contains(&p.key) {
                 continue;
             }
@@ -1502,14 +1511,9 @@ impl Vm {
         if flags & ACCESSOR == 0 {
             self.heap.mark_contained(value);
         }
-        let o = &mut self.heap[id as usize];
-        match o.props.find(key) {
-            Some(i) => {
-                o.props.items[i].set_value(value);
-                o.props.items[i].flags = flags;
-            }
-            None => o.props.push_new(key, value, flags),
-        }
+        self.heap[id as usize]
+            .props
+            .define_with_flags(key, value, flags, &mut self.shapes);
         self.guard(id, key);
     }
 

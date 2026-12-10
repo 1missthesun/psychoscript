@@ -159,7 +159,7 @@ fn harness(vm: &mut Vm) {
     ));
     vm.heap[ctor as usize]
         .props
-        .insert(pk, Value::Obj(proto), 0);
+        .insert(pk, Value::Obj(proto), 0, &mut vm.shapes);
     vm.define_hidden(proto, ck, Value::Obj(ctor));
     let thrower = vm.native_fn("thrower", 1, test262_thrower, Value::Obj(proto));
     let key = vm.atoms.intern_static("thrower");

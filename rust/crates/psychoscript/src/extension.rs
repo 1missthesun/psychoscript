@@ -159,12 +159,15 @@ impl BootImage {
             });
         }
 
-        let heap_objs = vm.heap.flatten_for_boot().map_err(|msg| Diagnostic {
-            kind: DiagnosticKind::ExecutionFailure,
-            message: msg.into(),
-            location: None,
-            suggestions: Vec::new(),
-        })?;
+        let heap_objs = vm
+            .heap
+            .flatten_for_boot(&vm.shapes)
+            .map_err(|msg| Diagnostic {
+                kind: DiagnosticKind::ExecutionFailure,
+                message: msg.into(),
+                location: None,
+                suggestions: Vec::new(),
+            })?;
         let heap_weak = vm.heap.weak;
         let loaded_sources = vm.loaded_code.take().map(|s| s.sources).unwrap_or_default();
         Ok(Arc::new(BootImage {
@@ -319,10 +322,10 @@ mod tests {
             panic!("expected untouched object");
         };
 
-        // Frozen boot objects store non-empty properties as Items::Boot + Arc Props::index.
+        // Frozen boot objects store non-empty (2+ prop) properties as Props::Boot(Arc<BootProps>).
         assert!(matches!(
-            img.heap_objs[big_id as usize].props.items,
-            crate::object::Items::Boot(_)
+            img.heap_objs[big_id as usize].props,
+            crate::object::Props::Boot(_)
         ));
         let boot_big_idx = img.heap_objs[big_id as usize]
             .props
@@ -332,9 +335,9 @@ mod tests {
             .props
             .index_ptr()
             .expect("untouched has hash index");
-        let boot_unt_items = match &img.heap_objs[unt_id as usize].props.items {
-            crate::object::Items::Boot(arc) => Arc::clone(arc),
-            _ => panic!("expected Items::Boot on untouched"),
+        let boot_unt_props = match &img.heap_objs[unt_id as usize].props {
+            crate::object::Props::Boot(arc) => Arc::clone(arc),
+            _ => panic!("expected Props::Boot on untouched"),
         };
 
         // Two heaps share the exact same Arc<[Obj]> until one calls slot_mut(i < base).
@@ -349,17 +352,19 @@ mod tests {
             &img.heap_objs
         ));
 
+        let mut shapes = crate::shape::ShapeTable::default();
         // Immutable reads keep Base::Boot shared.
-        assert_eq!(one[big_id as usize].props.len(), 20);
+        assert_eq!(one[big_id as usize].props.len(&shapes), 20);
         assert!(one.boot_base().is_some());
 
         // Writing to a base object materializes Base::Own on `one` only, while `untouched`
-        // keeps sharing Items::Boot and Props::index via Arc and `two` stays Base::Boot.
+        // keeps sharing Props::Boot via Arc and `two` stays Base::Boot.
         let extra_atom = img.atoms.lookup("joined").expect("joined atom");
         one[big_id as usize].props.insert(
             extra_atom,
             Value::Num(999.0),
             crate::object::DEFAULT_FLAGS,
+            &mut shapes,
         );
         assert!(one.boot_base().is_none());
         assert!(Arc::ptr_eq(
@@ -367,16 +372,16 @@ mod tests {
             &img.heap_objs
         ));
         assert!(matches!(
-            one[big_id as usize].props.items,
-            crate::object::Items::Own(_)
+            one[big_id as usize].props,
+            crate::object::Props::Dict(_)
         ));
         assert_ne!(one[big_id as usize].props.index_ptr(), Some(boot_big_idx));
-        assert_eq!(one[big_id as usize].props.len(), 21);
-        assert_eq!(two[big_id as usize].props.len(), 20);
-        assert_eq!(img.heap_objs[big_id as usize].props.len(), 20);
-        match &one[unt_id as usize].props.items {
-            crate::object::Items::Boot(arc) => assert!(Arc::ptr_eq(arc, &boot_unt_items)),
-            _ => panic!("untouched should still share Items::Boot after own_base"),
+        assert_eq!(one[big_id as usize].props.len(&shapes), 21);
+        assert_eq!(two[big_id as usize].props.len(&shapes), 20);
+        assert_eq!(img.heap_objs[big_id as usize].props.len(&shapes), 20);
+        match &one[unt_id as usize].props {
+            crate::object::Props::Boot(arc) => assert!(Arc::ptr_eq(arc, &boot_unt_props)),
+            _ => panic!("untouched should still share Props::Boot after own_base"),
         }
         assert_eq!(one[unt_id as usize].props.index_ptr(), Some(boot_unt_idx));
 

@@ -110,7 +110,7 @@ fn tail_elem(vm: &Vm, id: Id, i: usize) -> Option<Value> {
         return None;
     }
     let key = vm.atoms.lookup(&i.to_string())?;
-    vm.heap[id as usize].props.get(key)
+    vm.heap[id as usize].props.get(key, &vm.shapes)
 }
 
 /// Element `i` as the array holds it, with a hole read as `undefined` and not looked up on the prototypes.
@@ -364,8 +364,7 @@ fn array_from(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     let n = n as usize;
     let has_indexes = vm.heap[id as usize]
         .props
-        .items
-        .iter()
+        .iter(&vm.shapes)
         .any(|p| vm.atoms.index(p.key).is_some());
     // With a mapper, the reference's `arrayFromLike`.
     if let Some(f) = mapper {
@@ -686,8 +685,9 @@ fn a_pop(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
         let v = item(vm, id, n - 1);
         let lk = vm.names.length;
         let o = &mut vm.heap[id as usize];
-        o.props.remove(last);
-        o.props.insert(lk, Value::Num((n - 1) as f64), 0);
+        o.props.remove(last, &vm.shapes);
+        o.props
+            .insert(lk, Value::Num((n - 1) as f64), 0, &mut vm.shapes);
         return Ok(v);
     }
     Ok(undef_slot(

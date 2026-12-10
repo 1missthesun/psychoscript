@@ -997,7 +997,7 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
         // Read as display reads it: its header formatted if not yet, a program getter not run.
         let pending = vm.heap[id as usize]
             .props
-            .prop(sk)
+            .prop(sk, &vm.shapes)
             .is_some_and(|p| p.flags & crate::object::PENDING_STACK != 0);
         let stack = match pending {
             true => vm.fix_stack(id, sk),

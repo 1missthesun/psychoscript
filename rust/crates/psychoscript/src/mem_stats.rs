@@ -909,6 +909,7 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
         .saturating_add(vm.gc.table_bytes())
         .saturating_add(vm.atoms.gc.table_bytes())
         .saturating_add(vm.bigints.heap_bytes())
+        .saturating_add(vm.shapes.heap_bytes())
         .saturating_add(vec_bytes(&vm.lazy_builtins))
         .saturating_add(vec_bytes(&vm.lends));
 
@@ -1386,7 +1387,7 @@ mod tests {
 
         let baseline = session.allocated_bytes();
 
-        // Allocate > 20,000 transient objects (20+ 80 KiB chunks) plus strings and map payloads.
+        // Allocate > 20,000 transient objects (20+ 64 KiB chunks) plus strings and map payloads.
         session
             .enter(|ctx| {
                 ctx.eval_module(
@@ -2045,7 +2046,7 @@ mod tests {
             .live_session("undefined;", &ProgramOptions::new())
             .expect("vm2");
         // vm3 mutates cfgA (triggering own_base + Props::index Arc::make_mut) while leaving
-        // cfgB sharing Items::Boot and Props::index via Arc with BootImage.
+        // cfgB sharing Props::Boot(Arc<BootProps>) with BootImage.
         let vm3 = rt
             .live_session("cfgA.extra = 42;", &ProgramOptions::new())
             .expect("vm3");
@@ -2102,7 +2103,7 @@ mod tests {
         assert!(vm1_b.atoms > 0);
         assert_eq!(vm2_b.atoms, 0);
 
-        // Untouched cfgB Items::Boot + Props::index on vm3 dedup against Runtime.
+        // Untouched cfgB Props::Boot(Arc<BootProps>) on vm3 dedup against Runtime.
         let vm3_solo = vm3.allocated_bytes();
         assert!(
             vm3_a.heap_payload < vm3_solo.heap_payload,
@@ -2488,5 +2489,77 @@ mod tests {
         );
 
         session.unroot(&[r_host_arr, r_arr, r_map, r_set, r_closures]);
+    }
+
+    #[test]
+    fn obj64_inline1_and_shaped_props_report_compact_heap_bytes() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<Obj>(), 64);
+        assert_eq!(size_of::<crate::object::Props>(), 16);
+
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        // 1. 256 single-property Inline1 objects add ZERO per-object property heap bytes
+        //    (only the holding array's 256 * 8 B slots).
+        let before_inline = session.allocated_bytes();
+        let r_inline = session
+            .enter(|ctx| {
+                let arr = ctx
+                    .eval_module(
+                        "const a = []; for (let i = 0; i < 256; i++) a.push({ v: i }); return a;",
+                        "inline1.js",
+                    )
+                    .expect("inline1");
+                ctx.root(arr).expect("root inline1")
+            })
+            .expect("enter inline1");
+        let after_inline = session.allocated_bytes();
+        let inline_payload_delta = after_inline
+            .heap_payload
+            .saturating_sub(before_inline.heap_payload);
+        // Only the 256-slot array (<= 512 * 8 B) + 1 module closure (<= 56 B); zero prop buffers!
+        assert!(
+            inline_payload_delta <= 512 * size_of::<crate::value::Slot>() + 256,
+            "expected 256 Inline1 objects to allocate 0 prop heap bytes, got delta {inline_payload_delta}"
+        );
+
+        // 2. 256 4-property Shaped4 objects share one ShapeId and use 32 B/object (8 B/slot),
+        //    half the old 64 B/object Vec<Prop> storage.
+        let before_shaped = session.allocated_bytes();
+        let r_shaped = session
+            .enter(|ctx| {
+                let arr = ctx
+                    .eval_module(
+                        "const a = []; for (let i = 0; i < 256; i++) a.push({ a: i, b: i + 1, c: i + 2, d: i + 3 }); return a;",
+                        "shaped4.js",
+                    )
+                    .expect("shaped4");
+                ctx.root(arr).expect("root shaped4")
+            })
+            .expect("enter shaped4");
+        let after_shaped = session.allocated_bytes();
+        let shaped_payload_delta = after_shaped
+            .heap_payload
+            .saturating_sub(before_shaped.heap_payload);
+        // 256 * 32 B (Shaped4) = 8,192 B + array (<= 4,096 B) + closure (<= 56 B) < 13,000 B
+        // (vs old 256 * 64 B = 16,384 B + array > 20,000 B).
+        assert!(
+            shaped_payload_delta >= 256 * 32,
+            "expected >= 256 * 32 B for 256 Shaped4 objects, got {shaped_payload_delta}"
+        );
+        assert!(
+            shaped_payload_delta <= 256 * 32 + 512 * size_of::<crate::value::Slot>() + 256,
+            "expected compact Shaped4 payload <= ~12.5 KiB, got {shaped_payload_delta}"
+        );
+        assert!(
+            session.vm().shapes.heap_bytes() > 0,
+            "ShapeTable must report non-zero heap bytes once shapes are created"
+        );
+        assert!(after_shaped.vm_tables >= session.vm().shapes.heap_bytes());
+
+        session.unroot(&[r_inline, r_shaped]);
     }
 }

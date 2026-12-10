@@ -429,6 +429,8 @@ pub struct Vm {
     pub(crate) log_dropped: usize,
     /// Wrapper lines a lowered program (or loaded source) was prepended with, subtracted when reporting a position.
     pub(crate) line_offset: u32,
+    /// Per-VM hidden-class (`Shape`) table for `Props::Shaped*` objects and O(1) slot-index ICs.
+    pub(crate) shapes: crate::shape::ShapeTable,
     /// With labels on (`Runtime::labels`), their state (see `label_vm.rs`); `None` otherwise. Last, with the cold
     /// fields.
     #[cfg(feature = "labels")]
@@ -653,6 +655,7 @@ impl Vm {
             log_bytes: 0,
             log_dropped: 0,
             line_offset: 0,
+            shapes: crate::shape::ShapeTable::default(),
             #[cfg(feature = "labels")]
             labels,
         }
@@ -1470,7 +1473,9 @@ impl Vm {
         let id = self.alloc(Obj::new(Some(proto), Kind::Error(None)));
         let m = self.names.message;
         let text = self.str_val(msg);
-        self.heap[id as usize].props.push_new(m, text, HIDDEN);
+        self.heap[id as usize]
+            .props
+            .push_new(m, text, HIDDEN, &mut self.shapes);
         self.add_stack(id, String::new());
         Value::Obj(id)
     }
@@ -4434,12 +4439,115 @@ impl Vm {
     }
 
     /// A data property's value, unless it is an accessor, a pending stack or a built-in accessor's slot.
-    #[inline]
-    fn ic_data(p: &crate::object::Prop) -> Option<Slot> {
-        let s = p.slot();
-        (p.flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK) == 0
-            && s != Slot::UNINIT)
+    #[inline(always)]
+    fn ic_slot_data(s: Slot, flags: u8) -> Option<Slot> {
+        (flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK) == 0 && s != Slot::UNINIT)
             .then_some(s)
+    }
+
+    #[inline(always)]
+    fn ic_data(p: &crate::object::Prop) -> Option<Slot> {
+        Self::ic_slot_data(p.slot(), p.flags)
+    }
+
+    // Inline-cache words (`FuncProto::ic`) may be shared across VMs via `CompiledModule`/`BootImage`
+    // (and saturate at `u16::MAX` for `GetPropLocal`), so each `AtomicU32` stores a plain checked
+    // slot-index hint rather than a VM-local `ShapeId`. Every hit verifies `key` (and flags) directly
+    // against the receiver's own `Shape`/`Prop` in O(1), so cold slot-0 accesses hit immediately and
+    // polymorphic `Shaped`/`Dict` sites at the same offset never thrash `ic.store`.
+
+    #[inline(always)]
+    fn ic_read_shaped(
+        &self,
+        shape: crate::shape::ShapeId,
+        values: &[Slot],
+        key: Atom,
+        hint: usize,
+        ic: &std::sync::atomic::AtomicU32,
+    ) -> Option<Option<Slot>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if shape.is_empty() {
+            return None;
+        }
+        let desc = self.shapes.get(shape);
+        if let Some(&(k, _)) = desc.slots.get(hint)
+            && k == key
+        {
+            return Some(Some(values[hint]));
+        }
+        let i = desc.find(key)?;
+        ic.store(i as u32, Relaxed);
+        Some(Some(values[i]))
+    }
+
+    #[inline(always)]
+    fn ic_read_slice(
+        items: &[crate::object::Prop],
+        index: Option<&FxHashMap<Atom, u32>>,
+        key: Atom,
+        hint: usize,
+        ic: &std::sync::atomic::AtomicU32,
+    ) -> Option<Option<Slot>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(p) = items.get(hint)
+            && p.key == key
+        {
+            return Some(Self::ic_data(p));
+        }
+        let i = match index {
+            Some(map) => *map.get(&key)? as usize,
+            None => items.iter().position(|p| p.key == key)?,
+        };
+        let s = Self::ic_data(&items[i]);
+        if s.is_some() {
+            ic.store(i as u32, Relaxed);
+        }
+        Some(s)
+    }
+
+    #[inline(always)]
+    fn ic_read_props(
+        &self,
+        props: &crate::object::Props,
+        key: Atom,
+        hint: usize,
+        ic: &std::sync::atomic::AtomicU32,
+    ) -> Option<Option<Slot>> {
+        match props {
+            crate::object::Props::Empty => None,
+            crate::object::Props::Inline1 {
+                value,
+                key: k,
+                flags,
+            } => {
+                if *k == key {
+                    Some(Self::ic_slot_data(*value, *flags))
+                } else {
+                    None
+                }
+            }
+            crate::object::Props::Shaped2 { shape, values } => {
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+            }
+            crate::object::Props::Shaped4 { shape, values } => {
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+            }
+            crate::object::Props::Shaped8 { shape, values } => {
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+            }
+            crate::object::Props::ShapedVec { shape, values } => {
+                self.ic_read_shaped(*shape, values, key, hint, ic)
+            }
+            crate::object::Props::Shared(d) => {
+                Self::ic_read_slice(&d.items, d.index.as_ref(), key, hint, ic)
+            }
+            crate::object::Props::Boot(b) => {
+                Self::ic_read_slice(&b.items, b.index.as_ref(), key, hint, ic)
+            }
+            crate::object::Props::Dict(d) => {
+                Self::ic_read_slice(&d.items, d.index.as_ref(), key, hint, ic)
+            }
+        }
     }
 
     /// An instruction's read of a data property of `id` or of its prototype, through the site's hint.
@@ -4462,36 +4570,50 @@ impl Vm {
         }
         let ic = &func.ic_slots()[slot];
         let hint = ic.load(Relaxed) as usize;
-        if let Some(p) = o.props.items.get(hint)
+        if let Some(found) = self.ic_read_props(&o.props, key, hint, ic) {
+            return found;
+        }
+        let Some(pid) = o.proto() else {
+            return Some(Slot::UNDEF);
+        };
+        let proto = &self.heap[pid as usize];
+        if !self.ic_plain(proto, key) {
+            return None;
+        }
+        if let Some(found) = self.ic_read_props(&proto.props, key, hint, ic) {
+            return found;
+        }
+        proto.proto().is_none().then_some(Slot::UNDEF)
+    }
+
+    #[inline(always)]
+    fn ic_write_find_slice(
+        items: &[crate::object::Prop],
+        index: Option<&FxHashMap<Atom, u32>>,
+        key: Atom,
+        hint: usize,
+        ic: &std::sync::atomic::AtomicU32,
+    ) -> Option<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (idx, missed) = if let Some(p) = items.get(hint)
             && p.key == key
         {
-            return Self::ic_data(p);
-        }
-        let (holder, i) = match o.props.find(key) {
-            Some(i) => (o, i),
-            None => {
-                let Some(pid) = o.proto else {
-                    return Some(Slot::UNDEF);
-                };
-                let proto = &self.heap[pid as usize];
-                if !self.ic_plain(proto, key) {
-                    return None;
-                }
-                if let Some(p) = proto.props.items.get(hint)
-                    && p.key == key
-                {
-                    return Self::ic_data(p);
-                }
-                match proto.props.find(key) {
-                    Some(i) => (proto, i),
-                    None if proto.proto.is_none() => return Some(Slot::UNDEF),
-                    None => return None,
-                }
-            }
+            (hint, false)
+        } else {
+            let i = match index {
+                Some(map) => *map.get(&key)? as usize,
+                None => items.iter().position(|p| p.key == key)?,
+            };
+            (i, true)
         };
-        let s = Self::ic_data(&holder.props.items[i])?;
-        ic.store(i as u32, Relaxed);
-        Some(s)
+        let p = &items[idx];
+        if p.flags & (WRITABLE | ACCESSOR | PENDING_STACK) != WRITABLE || p.slot() == Slot::UNINIT {
+            return None;
+        }
+        if missed {
+            ic.store(idx as u32, Relaxed);
+        }
+        Some(idx)
     }
 
     /// An instruction's write to an existing writable own data property of `id`, through the site's
@@ -4499,6 +4621,9 @@ impl Vm {
     #[inline(never)]
     fn ic_write(&mut self, func: &FuncProto, slot: usize, id: Id, key: Atom, val: Slot) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
+        if val.is_uninit() {
+            return false;
+        }
         let o = &self.heap[id as usize];
         if o.flags & (FROZEN | SPARSE) != 0
             || !(matches!(o.kind, Kind::Ordinary)
@@ -4508,28 +4633,100 @@ impl Vm {
         }
         let ic = &func.ic_slots()[slot];
         let hint = ic.load(Relaxed) as usize;
-        let (idx, missed) = if let Some(p) = o.props.items.get(hint)
-            && p.key == key
-        {
-            (hint, false)
-        } else {
-            let Some(i) = o.props.find(key) else {
-                return false;
-            };
-            (i, true)
-        };
-        let p = &o.props.items[idx];
-        if p.flags & (WRITABLE | ACCESSOR | PENDING_STACK) != WRITABLE || p.slot() == Slot::UNINIT {
-            return false;
+        match &o.props {
+            crate::object::Props::Empty => false,
+            crate::object::Props::Inline1 {
+                value,
+                key: k,
+                flags,
+            } => {
+                if *k != key
+                    || *flags & (WRITABLE | ACCESSOR | PENDING_STACK) != WRITABLE
+                    || *value == Slot::UNINIT
+                {
+                    return false;
+                }
+                self.guard(id, key);
+                self.heap[id as usize]
+                    .props
+                    .set_slot_at(0, val, &self.shapes);
+                true
+            }
+            crate::object::Props::Shaped2 { shape, .. }
+            | crate::object::Props::Shaped4 { shape, .. }
+            | crate::object::Props::Shaped8 { shape, .. }
+            | crate::object::Props::ShapedVec { shape, .. } => {
+                let shape = *shape;
+                if shape.is_empty() {
+                    return false;
+                }
+                let desc = self.shapes.get(shape);
+                let (idx, flags, missed) = if let Some(&(k, f)) = desc.slots.get(hint)
+                    && k == key
+                {
+                    (hint, f, false)
+                } else {
+                    let Some(i) = desc.find(key) else {
+                        return false;
+                    };
+                    (i, desc.slots[i].1, true)
+                };
+                if flags & WRITABLE == 0 {
+                    return false;
+                }
+                if missed {
+                    ic.store(idx as u32, Relaxed);
+                }
+                self.guard(id, key);
+                match &mut self.heap[id as usize].props {
+                    crate::object::Props::Shaped2 { values, .. } => values[idx] = val,
+                    crate::object::Props::Shaped4 { values, .. } => values[idx] = val,
+                    crate::object::Props::Shaped8 { values, .. } => values[idx] = val,
+                    crate::object::Props::ShapedVec { values, .. } => values[idx] = val,
+                    _ => unreachable!("shape did not change"),
+                }
+                true
+            }
+            crate::object::Props::Shared(d) => {
+                let Some(idx) =
+                    Self::ic_write_find_slice(&d.items, d.index.as_ref(), key, hint, ic)
+                else {
+                    return false;
+                };
+                self.guard(id, key);
+                self.heap[id as usize]
+                    .props
+                    .set_slot_at(idx, val, &self.shapes);
+                true
+            }
+            crate::object::Props::Boot(b) => {
+                let Some(idx) =
+                    Self::ic_write_find_slice(&b.items, b.index.as_ref(), key, hint, ic)
+                else {
+                    return false;
+                };
+                self.guard(id, key);
+                self.heap[id as usize]
+                    .props
+                    .set_slot_at(idx, val, &self.shapes);
+                true
+            }
+            crate::object::Props::Dict(d) => {
+                let Some(idx) =
+                    Self::ic_write_find_slice(&d.items, d.index.as_ref(), key, hint, ic)
+                else {
+                    return false;
+                };
+                self.guard(id, key);
+                // Mutating `self.heap[id]` may materialize `Base::Shared` via `Obj::clone_base`,
+                // turning an image `Props::Dict` into `Props::Shared`, so always write through
+                // `set_slot_at` rather than matching only `Props::Dict`.
+                self.heap[id as usize]
+                    .props
+                    .set_slot_at(idx, val, &self.shapes);
+                true
+            }
         }
-        if missed {
-            ic.store(idx as u32, Relaxed);
-        }
-        self.guard(id, key);
-        if let Some(p) = self.heap[id as usize].props.items.get_mut(idx) {
-            p.set_slot(val);
-        }
-        true
     }
 
     /// Out-of-line slow path for `Op::GetProp` and `Op::GetPropLocal` on an IC miss or non-object receiver.
@@ -4582,7 +4779,9 @@ impl Vm {
         if let Value::Obj(id) = strings {
             let rk = self.atoms.intern_static("raw");
             self.heap.mark_contained(raw);
-            self.heap[id as usize].props.push_new(rk, raw, FIXED);
+            self.heap[id as usize]
+                .props
+                .push_new(rk, raw, FIXED, &mut self.shapes);
             if let Some(slot) = self.template_objs.get_mut(i) {
                 *slot = Some(id);
             }
@@ -4646,7 +4845,7 @@ impl Vm {
             let pk = self.names.prototype;
             self.heap[id as usize]
                 .props
-                .push_new(pk, Value::Obj(p), WRITABLE);
+                .push_new(pk, Value::Obj(p), WRITABLE, &mut self.shapes);
         }
         Value::Obj(id)
     }
@@ -5865,7 +6064,9 @@ impl Vm {
                             let name = format!("{} {shown}", if setter { "set" } else { "get" });
                             let nv = self.str_val(&name);
                             let nk = self.names.name;
-                            self.heap[fid as usize].props.insert(nk, nv, 0);
+                            self.heap[fid as usize]
+                                .props
+                                .insert(nk, nv, 0, &mut self.shapes);
                         }
                         if let Value::Obj(id) = self.top() {
                             self.define_accessor_half(id, a, setter, f, true);
@@ -8180,6 +8381,13 @@ mod layout {
     fn op_is_small() {
         assert_eq!(std::mem::size_of::<crate::bytecode::Op>(), 12);
     }
+
+    #[test]
+    fn obj_is_one_cache_line() {
+        assert_eq!(std::mem::size_of::<crate::object::Props>(), 16);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<crate::object::Obj>(), 64);
+    }
 }
 
 #[cfg(test)]
@@ -8303,9 +8511,14 @@ mod string_ic_tests {
         assert!(vm.ic_plain(proto, key));
         let expected_slot = proto
             .props
-            .find(key)
+            .find(key, &vm.shapes)
             .expect("charCodeAt on String.prototype");
-        let Value::Obj(fn_id) = proto.props.items[expected_slot].value() else {
+        let Value::Obj(fn_id) = proto
+            .props
+            .get_at(expected_slot, &vm.shapes)
+            .unwrap()
+            .value()
+        else {
             panic!("charCodeAt must be a function object");
         };
         let Kind::Native { f, fast, .. } = vm.heap[fn_id as usize].kind else {
@@ -8664,5 +8877,87 @@ mod string_ic_tests {
         assert_eq!(code[65_538], Op::GetProp(8, 65_536));
         assert_eq!(code[65_539], Op::SetProp(9, 65_537));
         assert_eq!(code[65_540], Op::GetMethod(10, 65_538));
+    }
+
+    #[test]
+    fn shape_id_ic_hit_miss_and_invalidation() {
+        let src = r#"
+            function sumAndBump(o) {
+                const total = o.x + o.y;
+                o.x = total;
+                return o.x;
+            }
+            const a = { x: 10, y: 20 };
+            const b = { x: 3, y: 4 };
+            const r1 = sumAndBump(a);
+            const r2 = sumAndBump(b);
+
+            // Different property order -> different ShapeId -> IC miss updates cleanly.
+            const c = { y: 100, x: 5 };
+            const r3 = sumAndBump(c);
+
+            // Delete transitions Shaped -> Dict; IC invalidates and rebinds cleanly.
+            delete a.y;
+            a.y = 7;
+            const r4 = sumAndBump(a);
+
+            // Non-writable property via Object.defineProperty -> write must throw TypeError.
+            const ro = { x: 1, y: 2 };
+            Object.defineProperty(ro, "x", { writable: false });
+            let threwReadOnly = false;
+            try {
+                sumAndBump(ro);
+            } catch (e) {
+                threwReadOnly = e instanceof TypeError;
+            }
+
+            // Getter/setter via Object.defineProperty -> IC bails to accessor slow path.
+            let backing = 50;
+            const acc = { y: 5 };
+            Object.defineProperty(acc, "x", {
+                get() { return backing; },
+                set(v) { backing = v * 2; },
+                enumerable: true,
+                configurable: true,
+            });
+            const r5 = sumAndBump(acc);
+
+            // Single-property Inline1 object read/write + missing prop -> NaN.
+            const one = { x: 41 };
+            one.x = one.x + 1;
+
+            return [r1, r2, r3, r4, threwReadOnly, r5, backing, one.x];
+        "#;
+        let out = crate::Runtime::make().execute(src).json().expect("run");
+        assert_eq!(out, serde_json::json!([30, 7, 105, 37, true, 110, 110, 42]));
+    }
+
+    #[test]
+    fn cow_builtin_prototype_first_write_via_ic_write_persists() {
+        // Direct first write to a built-in prototype in a fresh VM (`Base::Shared` image holds
+        // `Props::Dict`, which `own_base` clones into `Props::Shared` on the first mutable index).
+        let out = crate::Runtime::make()
+            .execute(r#"Error.prototype.message = "changed"; return Error.prototype.message;"#)
+            .json()
+            .expect("first write to Error.prototype.message");
+        assert_eq!(out, serde_json::json!("changed"));
+
+        // Also test via a looped function so `Op::SetProp` hits `ic_write` on both the initial
+        // CoW transition and subsequent warmed writes.
+        let out2 = crate::Runtime::make()
+            .execute(
+                r#"
+                function setMsg(p, v) {
+                    p.message = v;
+                    return p.message;
+                }
+                const first = setMsg(Error.prototype, "changed");
+                const second = setMsg(Error.prototype, "again");
+                return [first, second, Error.prototype.message];
+                "#,
+            )
+            .json()
+            .expect("looped write to Error.prototype.message");
+        assert_eq!(out2, serde_json::json!(["changed", "again", "again"]));
     }
 }

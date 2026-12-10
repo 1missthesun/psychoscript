@@ -175,7 +175,7 @@ pub fn setup(vm: &mut Vm) {
     // Buffer's statics inherit Uint8Array's (fromHex, fromBase64, BYTES_PER_ELEMENT), made first.
     let ck = vm.names.constructor;
     if let Value::Obj(uint8) = vm.get_obj(up, ck) {
-        vm.heap[ctor as usize].proto = Some(uint8);
+        vm.heap[ctor as usize].set_proto(Some(uint8));
     }
     vm.methods(
         ctor,

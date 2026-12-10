@@ -1338,7 +1338,7 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
                 let m = vm.string_val(m);
                 vm.define_hidden(copy, mk, m);
             }
-            if vm.heap[id as usize].props.find(ck).is_some() {
+            if vm.heap[id as usize].props.find(ck, &vm.shapes).is_some() {
                 let c = vm.get_obj(id, ck);
                 let c = clone_value(vm, &c, memo)?;
                 vm.define_hidden(copy, ck, c);
@@ -1358,7 +1358,7 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
                 let (n, lk) = (vm.array_len(id), vm.names.length);
                 let o = &mut vm.heap[cid as usize];
                 o.flags |= SPARSE;
-                o.props.insert(lk, Value::Num(n as f64), 0);
+                o.props.insert(lk, Value::Num(n as f64), 0, &mut vm.shapes);
             }
             Ok(copy)
         }

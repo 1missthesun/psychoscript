@@ -274,7 +274,7 @@ fn inherits_iterator(vm: &Vm, v: &Value) -> bool {
         return false;
     };
     let ip = vm.realm.iter_proto;
-    while let Some(p) = vm.heap[cur as usize].proto {
+    while let Some(p) = vm.heap[cur as usize].proto() {
         if p == ip {
             return true;
         }

@@ -614,7 +614,7 @@ pub fn new_typed(vm: &mut Vm, data: Vec<u8>, elem: Elem) -> Value {
     let b = Bytes::whole(store, bytes, elem, false);
     let id = vm.alloc(Obj::new(Some(proto), Kind::Bytes(Box::new(b))));
     if elem == Elem::ArrayBuffer {
-        vm.heap[store as usize].proto = Some(id);
+        vm.heap[store as usize].set_proto(Some(id));
     }
     Value::Obj(id)
 }
@@ -739,7 +739,7 @@ pub fn group_of(elem: Elem) -> u16 {
 /// The `ArrayBuffer` object of a typed array's buffer, made the first time it is needed.
 pub fn array_buffer_of(vm: &mut Vm, id: Id) -> Id {
     let store = bytes_ref(vm, id).store;
-    if let Some(owner) = vm.heap[store as usize].proto {
+    if let Some(owner) = vm.heap[store as usize].proto() {
         return owner;
     }
     super::ensure(vm, super::LAZY_TYPED);
@@ -747,7 +747,7 @@ pub fn array_buffer_of(vm: &mut Vm, id: Id) -> Id {
     let proto = vm.realm.std.array_buffer;
     let b = Bytes::whole(store, len, Elem::ArrayBuffer, false);
     let owner = vm.alloc(Obj::new(Some(proto), Kind::Bytes(Box::new(b))));
-    vm.heap[store as usize].proto = Some(owner);
+    vm.heap[store as usize].set_proto(Some(owner));
     owner
 }
 

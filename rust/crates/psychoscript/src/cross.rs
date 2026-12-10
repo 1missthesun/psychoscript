@@ -113,16 +113,16 @@ fn flat(vm: &Vm, v: &Value) -> Option<Data> {
     let Value::Obj(id) = v else { return None };
     let o = &vm.heap[*id as usize];
     if !matches!(o.kind, Kind::Ordinary)
-        || o.proto != Some(vm.realm.object_proto)
-        || o.props.items.len() > 4
-        || o.props.find(vm.names.to_json).is_some()
+        || o.proto() != Some(vm.realm.object_proto)
+        || o.props.len(&vm.shapes) > 4
+        || o.props.find(vm.names.to_json, &vm.shapes).is_some()
         || o.flags & ACCESSORS != 0
-        || o.props.items.iter().any(|p| p.flags & ACCESSOR != 0)
+        || o.props.iter(&vm.shapes).any(|p| p.flags & ACCESSOR != 0)
     {
         return None;
     }
     let mut out = Vec::new();
-    for p in &o.props.items {
+    for p in o.props.iter(&vm.shapes) {
         if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
             continue;
         }
@@ -233,7 +233,7 @@ impl FastWalk {
         }
         let plain = is_plain(vm, id);
         let tj = vm.names.to_json;
-        let to_json = if plain && vm.heap[id as usize].props.find(tj).is_none() {
+        let to_json = if plain && vm.heap[id as usize].props.find(tj, &vm.shapes).is_none() {
             Value::Undef
         } else {
             vm.get(cur, tj)?
@@ -336,7 +336,7 @@ pub(crate) fn marked(vm: &Vm) -> Option<Data> {
 /// An object `{}` makes: an ordinary object whose prototype is `Object.prototype`.
 fn is_plain(vm: &Vm, id: Id) -> bool {
     let o = &vm.heap[id as usize];
-    matches!(o.kind, Kind::Ordinary) && o.proto == Some(vm.realm.object_proto)
+    matches!(o.kind, Kind::Ordinary) && o.proto() == Some(vm.realm.object_proto)
 }
 
 /// The JSON of a Date or URL `id` whose `toJSON` `f` is its prototype's, which the fast path makes itself without
@@ -383,7 +383,7 @@ fn plain_json(vm: &Vm, v: &Value) -> Option<Data> {
         _ if vm.heap[id as usize].is_callable() => Data::FunctionMarker,
         _ => {
             let mut out = Vec::new();
-            for p in &vm.heap[id as usize].props.items {
+            for p in vm.heap[id as usize].props.iter(&vm.shapes) {
                 if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
                     continue;
                 }

@@ -684,3 +684,102 @@ fn slot_packed_containers_preserve_tokens_across_gc() {
 
     session.unroot(&[root]);
 }
+
+#[test]
+fn inline1_shaped_and_dict_props_survive_gc_and_snapshot_roundtrip() {
+    let code = r#"
+        // 1. Inline1 objects holding dynamic string keys and nested heap references.
+        const inline1List = [];
+        for (let i = 0; i < 64; i++) {
+            inline1List.push({ [`k_${i}`]: { val: "s_" + i } });
+        }
+
+        // 2. Shaped2, Shaped4, Shaped8, ShapedVec objects sharing hidden classes + IC hot reads/writes.
+        const s2 = [];
+        const s4 = [];
+        const s8 = [];
+        const s16 = [];
+        for (let i = 0; i < 40; i++) {
+            s2.push({ value: "v" + i, done: i % 2 === 0 });
+            s4.push({ a: i, b: i + 1, c: "c" + i, d: { n: i } });
+            s8.push({ f0: i, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: "end" + i });
+            const o16 = {};
+            for (let j = 0; j < 16; j++) o16["p" + j] = i * 100 + j;
+            s16.push(o16);
+        }
+
+        // 3. Delete + re-insert (Shaped -> Dict), defineProperty flag changes, and accessors.
+        const mutated = { x: 1, y: 2, z: 3 };
+        delete mutated.y;
+        mutated.y = 20;
+        Object.defineProperty(mutated, "x", { writable: false });
+
+        let accBacking = 10;
+        const withAcc = { a: 1, b: 2 };
+        Object.defineProperty(withAcc, "c", {
+            get() { return accBacking; },
+            set(v) { accBacking = v + 1; },
+            enumerable: true,
+            configurable: true,
+        });
+        withAcc.c = 41;
+
+        // 4. Adversarial dynamic-key objects exceeding shape caps fall back cleanly to Dict.
+        const wide = {};
+        for (let i = 0; i < 80; i++) wide["w_" + i] = i;
+
+        // Churn transient garbage to force GC cycles while live objects are mutated (SATB barrier).
+        for (let i = 0; i < 2000; i++) {
+            const tmp = { t0: i, t1: "tmp_" + i, t2: [i] };
+            tmp.t0 = i + 1;
+            if (i % 10 === 0) {
+                s4[i % s4.length].a += 1;
+                s2[i % s2.length].value = "u" + i;
+            }
+        }
+
+        return {
+            verify() {
+                let s4Sum = 0;
+                for (let i = 0; i < s4.length; i++) s4Sum += s4[i].a + s4[i].d.n;
+                return {
+                    inline0: inline1List[0].k_0.val,
+                    inline63: inline1List[63].k_63.val,
+                    s2Done: s2[0].done,
+                    s2LastVal: s2[39].value,
+                    s4Sum,
+                    s8Last: s8[39].f7,
+                    s16Check: s16[10].p15,
+                    mutatedKeys: Object.keys(mutated),
+                    mutatedDescWritable: Object.getOwnPropertyDescriptor(mutated, "x").writable,
+                    accVal: withAcc.c,
+                    wideLen: Object.keys(wide).length,
+                    wide79: wide.w_79,
+                };
+            }
+        };
+    "#;
+
+    let rt = Runtime::make();
+    let (mut session, init) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(init.result.is_ok(), "init failed: {:?}", init.result);
+
+    let before = session.call("verify", &[]).json().expect("verify before");
+    let saved = session.save().expect("save session");
+    let bytes = psychoscript::to_bytes(&saved);
+    let decoded = psychoscript::from_bytes(&bytes).expect("decode snapshot");
+    let mut restored = rt.restore_session(&decoded).expect("restore session");
+    let after = restored.call("verify", &[]).json().expect("verify after");
+
+    assert_eq!(before, after);
+    assert_eq!(after["inline0"], serde_json::json!("s_0"));
+    assert_eq!(after["inline63"], serde_json::json!("s_63"));
+    assert_eq!(after["s2Done"], serde_json::json!(true));
+    assert_eq!(after["s8Last"], serde_json::json!("end39"));
+    assert_eq!(after["s16Check"], serde_json::json!(1015));
+    assert_eq!(after["mutatedKeys"], serde_json::json!(["x", "z", "y"]));
+    assert_eq!(after["mutatedDescWritable"], serde_json::json!(false));
+    assert_eq!(after["accVal"], serde_json::json!(42));
+    assert_eq!(after["wideLen"], serde_json::json!(80));
+    assert_eq!(after["wide79"], serde_json::json!(79));
+}

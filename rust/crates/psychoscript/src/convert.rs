@@ -807,11 +807,14 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
         }
         Kind::Ordinary | Kind::HostItems(_) => {
             // Without index keys, the own keys are the enumerable string-keyed properties in their order.
-            let props = &vm.heap[id as usize].props.items;
-            if props.iter().all(|p| vm.atoms.index(p.key).is_none()) {
+            let props = &vm.heap[id as usize].props;
+            if props
+                .iter(&vm.shapes)
+                .all(|p| vm.atoms.index(p.key).is_none())
+            {
                 vm.stack.extend(
                     props
-                        .iter()
+                        .iter(&vm.shapes)
                         .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
                         .map(|p| key_slot(&vm.atoms, p.key)),
                 );
@@ -1200,7 +1203,9 @@ fn plain_prop(
     if depth == 0 || !matches!(o.kind, Kind::Ordinary) {
         return None;
     }
-    let p = o.props.items.get(fr.index(vm, top(vm, fr) + L_I))?;
+    let p = o
+        .props
+        .get_at(fr.index(vm, top(vm, fr) + L_I), &vm.shapes)?;
     (p.key == atom && p.flags & ACCESSOR == 0 && !matches!(p.value(), Value::Uninit))
         .then_some(p.value())
 }
@@ -2071,8 +2076,7 @@ pub fn holds_runtime_reference(vm: &Vm, v: &Value) -> bool {
         }
         pending.extend(
             o.props
-                .items
-                .iter()
+                .iter(&vm.shapes)
                 .filter(|p| p.flags & ACCESSOR == 0)
                 .map(|p| p.value()),
         );

@@ -334,7 +334,7 @@ impl Vm {
 
     /// Charges the heap meter with the own properties `id` gained since it had `before`.
     pub(crate) fn charge_props(&mut self, id: Id, before: usize) {
-        let now = self.heap[id as usize].props.len();
+        let now = self.heap[id as usize].props.len(&self.shapes);
         self.charge_heap(now.saturating_sub(before) as u64 * PROPERTY_BYTES);
     }
 
@@ -524,7 +524,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             if (id as usize) < base || own.get(id as usize - base) {
                 // A built-in: what the program stored on it counts, its own names and texts do not. A string is the
                 // runtime's own when it is a base one or its lazy setup marked it, and the program's otherwise.
-                crate::reach::children(o, &mut |r| {
+                crate::reach::children(o, &vm.shapes, &mut |r| {
                     let builtin = match r {
                         Ref::Str(s) => (s as usize) < base_strings || vm.atoms.is_builtin(s),
                         _ => false,
@@ -550,11 +550,11 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                 _ => &[],
             };
             if skip.is_empty() {
-                crate::reach::children(o, &mut |r| w.see(r));
+                crate::reach::children(o, &vm.shapes, &mut |r| w.see(r));
                 continue;
             }
             crate::reach::head(o, &mut |r| w.see(r));
-            for p in &o.props.items {
+            for p in o.props.iter(&vm.shapes) {
                 if !skip.contains(&Some(p.key)) {
                     w.see(Ref::Atom(p.key));
                     w.value(p.value());
@@ -625,11 +625,10 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
         // A function's own `name` and `length` count as part of it.
         Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_) => o
             .props
-            .items
-            .iter()
+            .iter(&vm.shapes)
             .filter(|p| p.key != vm.names.name && p.key != vm.names.length)
             .count(),
-        _ => o.props.len(),
+        _ => o.props.len(&vm.shapes),
     };
     let own = OBJECT_BYTES + PROPERTY_BYTES * props as u64;
     match &o.kind {
@@ -746,6 +745,7 @@ impl Walk<'_> {
                 }
             }
             Ref::Atom(a) => self.atom(a),
+            Ref::Shape(_) => {}
         }
     }
 

@@ -64,6 +64,7 @@ pub(crate) fn image() -> &'static Image {
             atoms,
         );
         vm.setup();
+        vm.heap.freeze_for_image(&vm.shapes);
         Image {
             atoms: std::mem::replace(&mut vm.atoms, crate::strings::Strings::new()).into_base(),
             heap: std::mem::replace(&mut vm.heap, crate::collector::Heap::with_capacity(0)),
@@ -364,7 +365,9 @@ impl Vm {
     pub(crate) fn constant(&mut self, target: Id, name: &'static str, v: Value) {
         let key = self.atoms.intern_static(name);
         self.heap.mark_contained(v);
-        self.heap[target as usize].props.insert(key, v, FIXED);
+        self.heap[target as usize]
+            .props
+            .insert(key, v, FIXED, &mut self.shapes);
     }
 
     /// A constructor whose `prototype` is `proto`; `data` reaches the native as its callee data.
@@ -385,7 +388,7 @@ impl Vm {
         let (pk, ck) = (self.names.prototype, self.names.constructor);
         self.heap[c as usize]
             .props
-            .insert(pk, Value::Obj(proto), FIXED);
+            .insert(pk, Value::Obj(proto), FIXED, &mut self.shapes);
         self.define_hidden(proto, ck, Value::Obj(c));
         self.global(name, Value::Obj(c));
         c
@@ -412,9 +415,19 @@ impl Vm {
         let id = self.new_object();
         let (vk, dk) = (self.names.value, self.names.done);
         self.heap.mark_contained(value);
-        let props = &mut self.heap[id as usize].props;
-        props.push_new(vk, value, DEFAULT_FLAGS);
-        props.push_new(dk, Value::Bool(done), DEFAULT_FLAGS);
+        let slot = Slot::pack(value);
+        if !slot.is_uninit()
+            && let Some(shape) = self.shapes.iter_result_shape(vk, dk)
+        {
+            self.heap[id as usize].props = Props::Shaped2 {
+                values: Box::new([slot, Slot::pack(Value::Bool(done))]),
+                shape,
+            };
+        } else {
+            let props = &mut self.heap[id as usize].props;
+            props.push_new(vk, value, DEFAULT_FLAGS, &mut self.shapes);
+            props.push_new(dk, Value::Bool(done), DEFAULT_FLAGS, &mut self.shapes);
+        }
         Value::Obj(id)
     }
 
@@ -465,7 +478,7 @@ impl Vm {
         let (gp, ck) = (self.realm.generator_proto, self.names.constructor);
         self.heap[gp as usize]
             .props
-            .push_new(ck, Value::Obj(gfp), 0);
+            .push_new(ck, Value::Obj(gfp), 0, &mut self.shapes);
         let values = self.native_fn("argumentsValues", 0, arguments_values, Value::Undef);
         self.realm.arguments_values = values.as_obj().unwrap_or(0);
 
@@ -689,7 +702,9 @@ pub fn unsupported_callable(vm: &mut Vm, name: &str, role: &str, example: &str) 
 fn accessors(vm: &mut Vm, proto: Id, names: &[&'static str]) {
     for name in names {
         let k = vm.atoms.intern_static(name);
-        vm.heap[proto as usize].props.insert(k, Value::Uninit, 0);
+        vm.heap[proto as usize]
+            .props
+            .insert(k, Value::Uninit, 0, &mut vm.shapes);
     }
 }
 
@@ -725,10 +740,13 @@ pub fn accessor_error(vm: &mut Vm, this: Id, key: Atom) -> Value {
     let (pk, nk) = (vm.names.constructor, vm.names.name);
     let mut owner = Some(this);
     while let Some(o) = owner {
-        if matches!(vm.heap[o as usize].props.get(key), Some(Value::Uninit)) {
+        if matches!(
+            vm.heap[o as usize].props.get(key, &vm.shapes),
+            Some(Value::Uninit)
+        ) {
             break;
         }
-        owner = vm.heap[o as usize].proto;
+        owner = vm.heap[o as usize].proto();
     }
     let ctor = match owner.map(|o| vm.get_obj(o, pk)) {
         Some(Value::Obj(c)) => match vm.get_obj(c, nk) {

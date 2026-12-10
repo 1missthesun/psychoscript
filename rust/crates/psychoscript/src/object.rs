@@ -26,7 +26,7 @@ pub const ACCESSOR: u8 = 8;
 pub const PENDING_STACK: u8 = 16;
 
 /// One property: 16 bytes, its value packed in a word as on the stack.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct Prop {
     value: Slot,
     pub key: Atom,
@@ -44,6 +44,11 @@ impl Prop {
     }
 
     #[inline(always)]
+    pub fn from_slot(key: Atom, value: Slot, flags: u8) -> Prop {
+        Prop { value, key, flags }
+    }
+
+    #[inline(always)]
     pub fn value(&self) -> Value {
         self.value.get()
     }
@@ -54,216 +59,72 @@ impl Prop {
     }
 
     #[inline(always)]
-    pub fn set_value(&mut self, value: Value) {
-        self.value = Slot::pack(value);
-    }
-
-    #[inline(always)]
     pub fn set_slot(&mut self, value: Slot) {
         self.value = value;
     }
 }
 
-/// An object's properties in insertion order: its own vector, a static slice of the fresh
-/// runtime's image (`builtins::image`), or an `Arc<[Prop]>` frozen into a cached `BootImage`.
-/// Shared variants are read in place until the first write (`DerefMut`, `own`) copies them, so
-/// a run pays only for the built-ins or boot objects it changes.
-#[derive(Clone)]
-pub enum Items {
-    Shared(&'static [Prop]),
-    Boot(Arc<[Prop]>),
-    Own(Vec<Prop>),
-}
-
-impl Default for Items {
-    fn default() -> Self {
-        Items::Own(Vec::new())
-    }
-}
-
-impl Items {
-    /// The properties as the object's own vector, copied from shared storage first if needed.
-    #[inline]
-    pub fn own(&mut self) -> &mut Vec<Prop> {
-        match self {
-            Items::Own(_) => {}
-            Items::Shared(shared) => *self = Items::Own(shared.to_vec()),
-            Items::Boot(boot) => *self = Items::Own(boot.to_vec()),
-        }
-        match self {
-            Items::Own(items) => items,
-            Items::Shared(_) | Items::Boot(_) => unreachable!("made its own above"),
-        }
-    }
-
-    /// Materializes `Items::Own` with room for at least `extra` additional properties in a single
-    /// allocation when copying from `Items::Shared` or `Items::Boot`.
-    #[inline]
-    fn own_with_extra(&mut self, extra: usize) {
-        let shared = match self {
-            Items::Own(items) => {
-                if items.capacity() == 0 {
-                    items.reserve_exact(extra);
-                }
-                return;
-            }
-            Items::Shared(shared) => *shared,
-            Items::Boot(boot) => &boot[..],
-        };
-        let mut owned = Vec::with_capacity(shared.len() + extra);
-        owned.extend_from_slice(shared);
-        *self = Items::Own(owned);
-    }
-
-    fn capacity(&self) -> usize {
-        match self {
-            Items::Own(items) => items.capacity(),
-            Items::Shared(_) | Items::Boot(_) => 0,
-        }
-    }
-}
-
-impl std::ops::Deref for Items {
-    type Target = [Prop];
-
-    #[inline(always)]
-    fn deref(&self) -> &[Prop] {
-        match self {
-            Items::Own(items) => items,
-            Items::Shared(items) => items,
-            Items::Boot(items) => items,
-        }
-    }
-}
-
-impl std::ops::DerefMut for Items {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [Prop] {
-        self.own()
-    }
-}
-
-impl<'a> IntoIterator for &'a Items {
-    type Item = &'a Prop;
-    type IntoIter = std::slice::Iter<'a, Prop>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-/// Insertion-ordered properties; small objects scan linearly, larger ones keep a hash index.
-#[derive(Default, Clone)]
-pub struct Props {
-    pub items: Items,
-    index: Option<Arc<FxHashMap<Atom, u32>>>,
-}
-
 const INDEX_THRESHOLD: usize = 12;
 
-impl Props {
-    pub fn from_items(items: Vec<Prop>) -> Self {
-        let mut props = Props::default();
-        for p in items {
-            props.push_new(p.key, p.value(), p.flags);
-        }
-        props
-    }
+/// Heap-backed insertion-ordered dictionary property storage: thin 8 B pointer inside
+/// [`Props::Dict`] and `&'static DictProps` inside [`Props::Shared`] for built-in objects.
+#[derive(Clone, Default)]
+pub struct DictProps {
+    pub items: Vec<Prop>,
+    pub index: Option<FxHashMap<Atom, u32>>,
+}
 
-    /// Room for exactly `n` properties, for an object whose count is known as it is made.
+impl DictProps {
     #[inline]
-    pub fn reserve_exact(&mut self, n: usize) {
-        self.items.own().reserve_exact(n);
-    }
-
-    /// Fast path for defining a default-flags property on small pre-sized objects.
-    #[cfg_attr(debug_assertions, inline(never))]
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    pub fn define_field(&mut self, key: Atom, value: Value) {
-        if self.index.is_none()
-            && let Items::Own(items) = &mut self.items
-            && items.len() < INDEX_THRESHOLD
-            && items.len() < items.capacity()
-        {
-            for p in items.iter_mut() {
-                if p.key == key {
-                    p.set_value(value);
-                    p.flags = DEFAULT_FLAGS;
-                    return;
-                }
-            }
-            items.push(Prop::new(key, value, DEFAULT_FLAGS));
-            return;
-        }
-        match self.find(key) {
-            Some(i) => {
-                self.items[i].set_value(value);
-                self.items[i].flags = DEFAULT_FLAGS;
-            }
-            None => self.push_new(key, value, DEFAULT_FLAGS),
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(cap),
+            index: None,
         }
     }
 
-    /// These properties, read in place from the image's object they are of.
-    pub(crate) fn shared(&'static self) -> Props {
-        Props {
-            items: Items::Shared(&self.items),
-            index: self.index.clone(),
+    fn from_shaped_extra(
+        shape: crate::shape::ShapeId,
+        values: &[Slot],
+        extra: usize,
+        shapes: &crate::shape::ShapeTable,
+    ) -> Self {
+        let meta = shapes.slots(shape);
+        let mut items = Vec::with_capacity(meta.len().saturating_add(extra).max(2));
+        for (&(k, f), &v) in meta.iter().zip(values.iter()) {
+            items.push(Prop::from_slot(k, v, f));
         }
-    }
-
-    /// Freezes owned property storage into an immutable `Arc<[Prop]>` for copy-on-write sharing
-    /// in a cached `BootImage`, leaving empty lists as `Items::Own(Vec::new())` and preserving
-    /// `Items::Shared` for untouched built-in properties.
-    pub(crate) fn freeze_boot(&self) -> Props {
-        let items = match &self.items {
-            Items::Shared(shared) => Items::Shared(shared),
-            Items::Boot(boot) => Items::Boot(boot.clone()),
-            Items::Own(items) if items.is_empty() => Items::Own(Vec::new()),
-            Items::Own(items) => Items::Boot(Arc::from(items.as_slice())),
+        let index = if items.len() > INDEX_THRESHOLD {
+            Some(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.key, i as u32))
+                    .collect(),
+            )
+        } else {
+            None
         };
-        Props {
-            items,
-            index: self.index.clone(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn index_ptr(&self) -> Option<usize> {
-        self.index.as_ref().map(|m| Arc::as_ptr(m) as usize)
+        Self { items, index }
     }
 
     #[inline]
     pub fn find(&self, key: Atom) -> Option<usize> {
         if let Some(idx) = &self.index {
-            return idx.get(&key).map(|i| *i as usize);
+            return idx.get(&key).map(|&i| i as usize);
         }
         self.items.iter().position(|p| p.key == key)
     }
 
     #[inline]
-    pub fn get(&self, key: Atom) -> Option<Value> {
-        self.find(key).map(|i| self.items[i].value())
-    }
-
-    pub fn insert(&mut self, key: Atom, value: Value, flags: u8) {
-        if let Some(i) = self.find(key) {
-            self.items[i].set_value(value);
-            return;
-        }
-        self.push_new(key, value, flags);
-    }
-
-    /// Appends a key known to be absent.
-    pub fn push_new(&mut self, key: Atom, value: Value, flags: u8) {
+    fn push_new_slot(&mut self, key: Atom, slot: Slot, flags: u8) {
         let i = self.items.len();
-        // The first allocation holds two properties, not the four a vector starts with: most objects are small.
         if self.items.capacity() == 0 {
-            self.items.own_with_extra(i.max(2));
+            self.items.reserve_exact(2);
         }
-        self.items.own().push(Prop::new(key, value, flags));
+        self.items.push(Prop::from_slot(key, slot, flags));
         if let Some(idx) = &mut self.index {
-            Arc::make_mut(idx).insert(key, i as u32);
+            idx.insert(key, i as u32);
         } else if self.items.len() > INDEX_THRESHOLD {
             let map = self
                 .items
@@ -271,16 +132,11 @@ impl Props {
                 .enumerate()
                 .map(|(i, p)| (p.key, i as u32))
                 .collect();
-            self.index = Some(Arc::new(map));
+            self.index = Some(map);
         }
     }
 
-    /// Puts a key known to be absent just before `before`, or last without it.
-    pub fn insert_before(&mut self, before: Atom, key: Atom, value: Value, flags: u8) {
-        let Some(i) = self.find(before) else {
-            return self.push_new(key, value, flags);
-        };
-        self.items.own().insert(i, Prop::new(key, value, flags));
+    fn rebuild_index(&mut self) {
         if self.index.is_some() || self.items.len() > INDEX_THRESHOLD {
             let map = self
                 .items
@@ -288,61 +144,1069 @@ impl Props {
                 .enumerate()
                 .map(|(i, p)| (p.key, i as u32))
                 .collect();
-            self.index = Some(Arc::new(map));
+            self.index = Some(map);
         }
     }
 
-    pub fn remove(&mut self, key: Atom) -> bool {
+    fn remove(&mut self, key: Atom) -> bool {
         let Some(i) = self.find(key) else {
             return false;
         };
-        self.items.own().remove(i);
+        self.items.remove(i);
         if self.index.is_some() {
-            let map = self
-                .items
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p.key, i as u32))
-                .collect();
-            self.index = Some(Arc::new(map));
+            self.rebuild_index();
         }
         true
     }
+}
 
-    pub fn len(&self) -> usize {
-        self.items.len()
+/// Immutable frozen property storage shared copy-on-write across runs via [`Props::Boot`].
+pub struct BootProps {
+    pub items: Box<[Prop]>,
+    pub index: Option<FxHashMap<Atom, u32>>,
+}
+
+impl BootProps {
+    fn from_shaped(
+        shape: crate::shape::ShapeId,
+        values: &[Slot],
+        shapes: &crate::shape::ShapeTable,
+    ) -> Self {
+        let meta = shapes.slots(shape);
+        let items: Box<[Prop]> = meta
+            .iter()
+            .zip(values.iter())
+            .map(|(&(k, f), &v)| Prop::from_slot(k, v, f))
+            .collect();
+        let index = if items.len() > INDEX_THRESHOLD {
+            Some(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.key, i as u32))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        Self { items, index }
     }
 
-    #[cfg(test)]
-    pub(crate) fn capacity(&self) -> usize {
-        self.items.capacity()
+    #[inline]
+    pub fn find(&self, key: Atom) -> Option<usize> {
+        if let Some(idx) = &self.index {
+            return idx.get(&key).map(|&i| i as usize);
+        }
+        self.items.iter().position(|p| p.key == key)
+    }
+}
+
+/// Insertion-ordered object properties packed into 16 bytes (zero `unsafe`).
+///
+/// - `Empty`: 0 B heap for property-less objects (arrays, closures, maps, sets, promises, `{}`).
+/// - `Inline1`: 0 B heap for single-property objects stored inline in the 16 B enum.
+/// - `Shaped2` / `Shaped4` / `Shaped8` / `ShapedVec`: hidden-class `8 B/slot` value storage paired
+///   with a [`ShapeId`](crate::shape::ShapeId) in `Vm::shapes`.
+/// - `Shared`: thin 8 B `&'static DictProps` pointing into `builtins::image()`.
+/// - `Boot`: thin 8 B `Arc<BootProps>` shared copy-on-write across `BootImage` runs.
+/// - `Dict`: thin 8 B `Box<DictProps>` fallback for deleted, reconfigured, accessor, or
+///   polymorphic/large-dictionary objects.
+#[derive(Clone, Default)]
+pub enum Props {
+    #[default]
+    Empty,
+    Inline1 {
+        value: Slot,
+        key: Atom,
+        flags: u8,
+    },
+    Shaped2 {
+        values: Box<[Slot; 2]>,
+        shape: crate::shape::ShapeId,
+    },
+    Shaped4 {
+        values: Box<[Slot; 4]>,
+        shape: crate::shape::ShapeId,
+    },
+    Shaped8 {
+        values: Box<[Slot; 8]>,
+        shape: crate::shape::ShapeId,
+    },
+    ShapedVec {
+        #[allow(clippy::box_collection)]
+        values: Box<Vec<Slot>>,
+        shape: crate::shape::ShapeId,
+    },
+    Shared(&'static DictProps),
+    Boot(Arc<BootProps>),
+    Dict(Box<DictProps>),
+}
+
+const _: () = assert!(std::mem::size_of::<Props>() == 16);
+
+/// Iterator over an object's own properties in insertion order.
+pub enum PropsIter<'a> {
+    Empty,
+    Inline1(Option<Prop>),
+    Shaped {
+        meta: std::slice::Iter<'a, (Atom, u8)>,
+        values: std::slice::Iter<'a, Slot>,
+    },
+    Slice(std::slice::Iter<'a, Prop>),
+}
+
+impl Iterator for PropsIter<'_> {
+    type Item = Prop;
+
+    #[inline]
+    fn next(&mut self) -> Option<Prop> {
+        match self {
+            PropsIter::Empty => None,
+            PropsIter::Inline1(opt) => opt.take(),
+            PropsIter::Shaped { meta, values } => {
+                let &(key, flags) = meta.next()?;
+                let value = *values.next()?;
+                Some(Prop::from_slot(key, value, flags))
+            }
+            PropsIter::Slice(iter) => iter.next().copied(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.len();
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for PropsIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            PropsIter::Empty => 0,
+            PropsIter::Inline1(opt) => usize::from(opt.is_some()),
+            PropsIter::Shaped { meta, .. } => meta.len(),
+            PropsIter::Slice(iter) => iter.len(),
+        }
+    }
+}
+
+impl Props {
+    pub fn from_items(items: Vec<Prop>, shapes: &mut crate::shape::ShapeTable) -> Self {
+        let mut props = Props::Empty;
+        if items.len() >= 2 {
+            props.reserve_exact(items.len());
+        }
+        for p in items {
+            // Route through `define_with_flags` so malformed snapshots with duplicate keys update
+            // in place rather than inserting duplicate `Atom` slots into `ShapeTable`.
+            props.define_with_flags(p.key, p.value(), p.flags, shapes);
+        }
+        props
+    }
+
+    /// Room for exactly `n` properties, for an object whose count is known as it is made.
+    #[inline]
+    pub fn reserve_exact(&mut self, n: usize) {
+        match self {
+            Props::Empty => match n {
+                0 | 1 => {}
+                2 => {
+                    *self = Props::Shaped2 {
+                        values: Box::new([Slot::UNDEF; 2]),
+                        shape: crate::shape::ShapeId::EMPTY,
+                    };
+                }
+                3 | 4 => {
+                    *self = Props::Shaped4 {
+                        values: Box::new([Slot::UNDEF; 4]),
+                        shape: crate::shape::ShapeId::EMPTY,
+                    };
+                }
+                5..=8 => {
+                    *self = Props::Shaped8 {
+                        values: Box::new([Slot::UNDEF; 8]),
+                        shape: crate::shape::ShapeId::EMPTY,
+                    };
+                }
+                9..=crate::shape::MAX_SHAPE_LEN => {
+                    *self = Props::ShapedVec {
+                        values: Box::new(Vec::with_capacity(n)),
+                        shape: crate::shape::ShapeId::EMPTY,
+                    };
+                }
+                _ => {
+                    *self = Props::Dict(Box::new(DictProps::with_capacity(n)));
+                }
+            },
+            Props::ShapedVec { values, .. } => values.reserve_exact(n),
+            Props::Dict(d) => d.items.reserve_exact(n),
+            _ => {}
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Props::Empty => true,
+            Props::Inline1 { .. } => false,
+            Props::Shaped2 { shape, .. }
+            | Props::Shaped4 { shape, .. }
+            | Props::Shaped8 { shape, .. }
+            | Props::ShapedVec { shape, .. } => shape.is_empty(),
+            Props::Shared(d) => d.items.is_empty(),
+            Props::Boot(b) => b.items.is_empty(),
+            Props::Dict(d) => d.items.is_empty(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self, shapes: &crate::shape::ShapeTable) -> usize {
+        match self {
+            Props::Empty => 0,
+            Props::Inline1 { .. } => 1,
+            Props::Shaped2 { shape, .. }
+            | Props::Shaped4 { shape, .. }
+            | Props::Shaped8 { shape, .. } => shapes.len_of(*shape),
+            Props::ShapedVec { values, .. } => values.len(),
+            Props::Shared(d) => d.items.len(),
+            Props::Boot(b) => b.items.len(),
+            Props::Dict(d) => d.items.len(),
+        }
+    }
+
+    #[inline]
+    pub fn iter<'a>(&'a self, shapes: &'a crate::shape::ShapeTable) -> PropsIter<'a> {
+        match self {
+            Props::Empty => PropsIter::Empty,
+            Props::Inline1 { value, key, flags } => {
+                PropsIter::Inline1(Some(Prop::from_slot(*key, *value, *flags)))
+            }
+            Props::Shaped2 { shape, values } => {
+                let meta = shapes.slots(*shape);
+                PropsIter::Shaped {
+                    meta: meta.iter(),
+                    values: values[..meta.len()].iter(),
+                }
+            }
+            Props::Shaped4 { shape, values } => {
+                let meta = shapes.slots(*shape);
+                PropsIter::Shaped {
+                    meta: meta.iter(),
+                    values: values[..meta.len()].iter(),
+                }
+            }
+            Props::Shaped8 { shape, values } => {
+                let meta = shapes.slots(*shape);
+                PropsIter::Shaped {
+                    meta: meta.iter(),
+                    values: values[..meta.len()].iter(),
+                }
+            }
+            Props::ShapedVec { shape, values } => {
+                let meta = shapes.slots(*shape);
+                PropsIter::Shaped {
+                    meta: meta.iter(),
+                    values: values[..meta.len()].iter(),
+                }
+            }
+            Props::Shared(d) => PropsIter::Slice(d.items.iter()),
+            Props::Boot(b) => PropsIter::Slice(b.items.iter()),
+            Props::Dict(d) => PropsIter::Slice(d.items.iter()),
+        }
+    }
+
+    /// Visits `(key, slot)` for property indices `from..to` (clamped to `len`).
+    #[inline]
+    pub fn trace_range(
+        &self,
+        shapes: &crate::shape::ShapeTable,
+        from: usize,
+        to: usize,
+        f: &mut impl FnMut(Atom, Slot),
+    ) {
+        match self {
+            Props::Empty => {}
+            Props::Inline1 { value, key, .. } => {
+                if from == 0 && to > 0 {
+                    f(*key, *value);
+                }
+            }
+            Props::Shaped2 { shape, values } => {
+                let meta = shapes.slots(*shape);
+                let start = from.min(meta.len());
+                let end = to.min(meta.len());
+                for (&(k, _), &v) in meta[start..end].iter().zip(&values[start..end]) {
+                    f(k, v);
+                }
+            }
+            Props::Shaped4 { shape, values } => {
+                let meta = shapes.slots(*shape);
+                let start = from.min(meta.len());
+                let end = to.min(meta.len());
+                for (&(k, _), &v) in meta[start..end].iter().zip(&values[start..end]) {
+                    f(k, v);
+                }
+            }
+            Props::Shaped8 { shape, values } => {
+                let meta = shapes.slots(*shape);
+                let start = from.min(meta.len());
+                let end = to.min(meta.len());
+                for (&(k, _), &v) in meta[start..end].iter().zip(&values[start..end]) {
+                    f(k, v);
+                }
+            }
+            Props::ShapedVec { shape, values } => {
+                let meta = shapes.slots(*shape);
+                let start = from.min(meta.len());
+                let end = to.min(meta.len());
+                for (&(k, _), &v) in meta[start..end].iter().zip(&values[start..end]) {
+                    f(k, v);
+                }
+            }
+            Props::Shared(d) => {
+                let start = from.min(d.items.len());
+                let end = to.min(d.items.len());
+                for p in &d.items[start..end] {
+                    f(p.key, p.slot());
+                }
+            }
+            Props::Boot(b) => {
+                let start = from.min(b.items.len());
+                let end = to.min(b.items.len());
+                for p in &b.items[start..end] {
+                    f(p.key, p.slot());
+                }
+            }
+            Props::Dict(d) => {
+                let start = from.min(d.items.len());
+                let end = to.min(d.items.len());
+                for p in &d.items[start..end] {
+                    f(p.key, p.slot());
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn find(&self, key: Atom, shapes: &crate::shape::ShapeTable) -> Option<usize> {
+        match self {
+            Props::Empty => None,
+            Props::Inline1 { key: k, .. } => (*k == key).then_some(0),
+            Props::Shaped2 { shape, .. }
+            | Props::Shaped4 { shape, .. }
+            | Props::Shaped8 { shape, .. }
+            | Props::ShapedVec { shape, .. } => shapes.find(*shape, key),
+            Props::Shared(d) => d.find(key),
+            Props::Boot(b) => b.find(key),
+            Props::Dict(d) => d.find(key),
+        }
+    }
+
+    #[inline]
+    pub fn get_at(&self, i: usize, shapes: &crate::shape::ShapeTable) -> Option<Prop> {
+        match self {
+            Props::Empty => None,
+            Props::Inline1 { value, key, flags } => {
+                (i == 0).then_some(Prop::from_slot(*key, *value, *flags))
+            }
+            Props::Shaped2 { shape, values } => {
+                let (k, f) = shapes.slot(*shape, i)?;
+                Some(Prop::from_slot(k, values[i], f))
+            }
+            Props::Shaped4 { shape, values } => {
+                let (k, f) = shapes.slot(*shape, i)?;
+                Some(Prop::from_slot(k, values[i], f))
+            }
+            Props::Shaped8 { shape, values } => {
+                let (k, f) = shapes.slot(*shape, i)?;
+                Some(Prop::from_slot(k, values[i], f))
+            }
+            Props::ShapedVec { shape, values } => {
+                let (k, f) = shapes.slot(*shape, i)?;
+                Some(Prop::from_slot(k, values[i], f))
+            }
+            Props::Shared(d) => d.items.get(i).copied(),
+            Props::Boot(b) => b.items.get(i).copied(),
+            Props::Dict(d) => d.items.get(i).copied(),
+        }
     }
 
     /// The property `key`, data or accessor.
     #[inline]
-    pub fn prop(&self, key: Atom) -> Option<&Prop> {
-        self.find(key).map(|i| &self.items[i])
+    pub fn prop(&self, key: Atom, shapes: &crate::shape::ShapeTable) -> Option<Prop> {
+        match self {
+            Props::Empty => None,
+            Props::Inline1 {
+                value,
+                key: k,
+                flags,
+            } => (*k == key).then_some(Prop::from_slot(*k, *value, *flags)),
+            Props::Shaped2 { shape, values } => {
+                let i = shapes.find(*shape, key)?;
+                let (k, f) = shapes.slot(*shape, i)?;
+                Some(Prop::from_slot(k, values[i], f))
+            }
+            Props::Shaped4 { shape, values } => {
+                let i = shapes.find(*shape, key)?;
+                let (k, f) = shapes.slot(*shape, i)?;
+                Some(Prop::from_slot(k, values[i], f))
+            }
+            Props::Shaped8 { shape, values } => {
+                let i = shapes.find(*shape, key)?;
+                let (k, f) = shapes.slot(*shape, i)?;
+                Some(Prop::from_slot(k, values[i], f))
+            }
+            Props::ShapedVec { shape, values } => {
+                let i = shapes.find(*shape, key)?;
+                let (k, f) = shapes.slot(*shape, i)?;
+                Some(Prop::from_slot(k, values[i], f))
+            }
+            Props::Shared(d) => d.find(key).map(|i| d.items[i]),
+            Props::Boot(b) => b.find(key).map(|i| b.items[i]),
+            Props::Dict(d) => d.find(key).map(|i| d.items[i]),
+        }
     }
 
-    /// Heap bytes backing these properties (`Items::Own`, deduplicated `Items::Boot`, and
-    /// deduplicated `Props::index`).
-    pub(crate) fn heap_bytes(&self, seen_shared: &mut std::collections::HashSet<usize>) -> usize {
-        let items_bytes = match &self.items {
-            Items::Shared(_) => 0,
-            Items::Boot(items) => crate::mem_stats::arc_slice_bytes(items, seen_shared, true),
-            Items::Own(items) => crate::mem_stats::vec_bytes(items),
-        };
-        let index_bytes = self.index.as_ref().map_or(0, |map| {
-            if Arc::strong_count(map) == 1 || seen_shared.insert(Arc::as_ptr(map) as usize) {
-                let table = crate::mem_stats::hash_table_bytes::<(Atom, u32)>(map.capacity());
-                crate::mem_stats::arc_overhead()
-                    .saturating_add(std::mem::size_of::<FxHashMap<Atom, u32>>())
-                    .saturating_add(table)
-            } else {
-                0
+    #[inline]
+    pub fn get(&self, key: Atom, shapes: &crate::shape::ShapeTable) -> Option<Value> {
+        self.prop(key, shapes).map(|p| p.value())
+    }
+
+    /// Converts non-`Dict` storage losslessly into `Props::Dict` with room for `extra` new entries.
+    fn make_dict_with_extra(
+        &mut self,
+        extra: usize,
+        shapes: &crate::shape::ShapeTable,
+    ) -> &mut DictProps {
+        if !matches!(self, Props::Dict(_)) {
+            let dict = match self {
+                Props::Empty => DictProps::with_capacity(extra.max(2)),
+                Props::Inline1 { value, key, flags } => {
+                    let mut d = DictProps::with_capacity(1 + extra);
+                    d.items.push(Prop::from_slot(*key, *value, *flags));
+                    d
+                }
+                Props::Shaped2 { shape, values } => {
+                    DictProps::from_shaped_extra(*shape, &values[..], extra, shapes)
+                }
+                Props::Shaped4 { shape, values } => {
+                    DictProps::from_shaped_extra(*shape, &values[..], extra, shapes)
+                }
+                Props::Shaped8 { shape, values } => {
+                    DictProps::from_shaped_extra(*shape, &values[..], extra, shapes)
+                }
+                Props::ShapedVec { shape, values } => {
+                    DictProps::from_shaped_extra(*shape, values, extra, shapes)
+                }
+                Props::Shared(d) => {
+                    let mut items = Vec::with_capacity(d.items.len() + extra);
+                    items.extend_from_slice(&d.items);
+                    DictProps {
+                        items,
+                        index: d.index.clone(),
+                    }
+                }
+                Props::Boot(b) => {
+                    let mut items = Vec::with_capacity(b.items.len() + extra);
+                    items.extend_from_slice(&b.items);
+                    DictProps {
+                        items,
+                        index: b.index.clone(),
+                    }
+                }
+                Props::Dict(_) => unreachable!(),
+            };
+            *self = Props::Dict(Box::new(dict));
+        }
+        match self {
+            Props::Dict(d) => d,
+            _ => unreachable!("converted to Dict above"),
+        }
+    }
+
+    /// Fast path for defining a default-flags property on object literals and spreads.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn define_field(&mut self, key: Atom, value: Value, shapes: &mut crate::shape::ShapeTable) {
+        let slot = Slot::pack(value);
+        match self {
+            Props::Empty => {
+                *self = Props::Inline1 {
+                    value: slot,
+                    key,
+                    flags: DEFAULT_FLAGS,
+                };
+                return;
             }
-        });
-        items_bytes.saturating_add(index_bytes)
+            Props::Inline1 {
+                value: v0,
+                key: k0,
+                flags: f0,
+            } => {
+                if *k0 == key {
+                    *v0 = slot;
+                    *f0 = DEFAULT_FLAGS;
+                    return;
+                }
+            }
+            Props::Shaped2 { shape, values } => {
+                if let Some(i) = shapes.find(*shape, key) {
+                    if !slot.is_uninit()
+                        && shapes
+                            .slot(*shape, i)
+                            .is_some_and(|(_, f)| f == DEFAULT_FLAGS)
+                    {
+                        values[i] = slot;
+                        return;
+                    }
+                    let d = self.make_dict_with_extra(0, shapes);
+                    d.items[i].set_slot(slot);
+                    d.items[i].flags = DEFAULT_FLAGS;
+                    return;
+                }
+            }
+            Props::Shaped4 { shape, values } => {
+                if let Some(i) = shapes.find(*shape, key) {
+                    if !slot.is_uninit()
+                        && shapes
+                            .slot(*shape, i)
+                            .is_some_and(|(_, f)| f == DEFAULT_FLAGS)
+                    {
+                        values[i] = slot;
+                        return;
+                    }
+                    let d = self.make_dict_with_extra(0, shapes);
+                    d.items[i].set_slot(slot);
+                    d.items[i].flags = DEFAULT_FLAGS;
+                    return;
+                }
+            }
+            Props::Shaped8 { shape, values } => {
+                if let Some(i) = shapes.find(*shape, key) {
+                    if !slot.is_uninit()
+                        && shapes
+                            .slot(*shape, i)
+                            .is_some_and(|(_, f)| f == DEFAULT_FLAGS)
+                    {
+                        values[i] = slot;
+                        return;
+                    }
+                    let d = self.make_dict_with_extra(0, shapes);
+                    d.items[i].set_slot(slot);
+                    d.items[i].flags = DEFAULT_FLAGS;
+                    return;
+                }
+            }
+            Props::ShapedVec { shape, values } => {
+                if let Some(i) = shapes.find(*shape, key) {
+                    if !slot.is_uninit()
+                        && shapes
+                            .slot(*shape, i)
+                            .is_some_and(|(_, f)| f == DEFAULT_FLAGS)
+                    {
+                        values[i] = slot;
+                        return;
+                    }
+                    let d = self.make_dict_with_extra(0, shapes);
+                    d.items[i].set_slot(slot);
+                    d.items[i].flags = DEFAULT_FLAGS;
+                    return;
+                }
+            }
+            Props::Shared(_) | Props::Boot(_) | Props::Dict(_) => {
+                if let Some(i) = self.find(key, shapes) {
+                    let d = self.make_dict_with_extra(0, shapes);
+                    d.items[i].set_slot(slot);
+                    d.items[i].flags = DEFAULT_FLAGS;
+                    return;
+                }
+            }
+        }
+        self.push_new(key, value, DEFAULT_FLAGS, shapes);
+    }
+
+    /// Sets `key` to `(value, flags)`, replacing any existing value and flags.
+    pub fn define_with_flags(
+        &mut self,
+        key: Atom,
+        value: Value,
+        flags: u8,
+        shapes: &mut crate::shape::ShapeTable,
+    ) {
+        if let Some(i) = self.find(key, shapes) {
+            self.set_value_and_flags_at(i, value, flags, shapes);
+            return;
+        }
+        self.push_new(key, value, flags, shapes);
+    }
+
+    /// Sets `key`'s value if present (preserving its flags), or appends `(key, value, flags)`.
+    pub fn insert(
+        &mut self,
+        key: Atom,
+        value: Value,
+        flags: u8,
+        shapes: &mut crate::shape::ShapeTable,
+    ) {
+        if let Some(i) = self.find(key, shapes) {
+            self.set_value_at(i, value, shapes);
+            return;
+        }
+        self.push_new(key, value, flags, shapes);
+    }
+
+    /// Appends a key known to be absent.
+    pub fn push_new(
+        &mut self,
+        key: Atom,
+        value: Value,
+        flags: u8,
+        shapes: &mut crate::shape::ShapeTable,
+    ) {
+        let slot = Slot::pack(value);
+        let shapeable = flags & (ACCESSOR | PENDING_STACK) == 0 && !slot.is_uninit();
+        match self {
+            Props::Empty => {
+                *self = Props::Inline1 {
+                    value: slot,
+                    key,
+                    flags,
+                };
+            }
+            Props::Inline1 {
+                value: v0,
+                key: k0,
+                flags: f0,
+            } => {
+                let (v0, k0, f0) = (*v0, *k0, *f0);
+                if shapeable
+                    && f0 & (ACCESSOR | PENDING_STACK) == 0
+                    && !v0.is_uninit()
+                    && let Some(s1) = shapes.transition(crate::shape::ShapeId::EMPTY, k0, f0)
+                    && let Some(s2) = shapes.transition(s1, key, flags)
+                {
+                    *self = Props::Shaped2 {
+                        values: Box::new([v0, slot]),
+                        shape: s2,
+                    };
+                    return;
+                }
+                let mut d = DictProps::with_capacity(2);
+                d.push_new_slot(k0, v0, f0);
+                d.push_new_slot(key, slot, flags);
+                *self = Props::Dict(Box::new(d));
+            }
+            Props::Shaped2 { shape, values } => {
+                let cur_len = shapes.len_of(*shape);
+                if shapeable && let Some(next) = shapes.transition(*shape, key, flags) {
+                    if cur_len < 2 {
+                        values[cur_len] = slot;
+                        *shape = next;
+                        return;
+                    }
+                    let [v0, v1] = **values;
+                    *self = Props::Shaped4 {
+                        values: Box::new([v0, v1, slot, Slot::UNDEF]),
+                        shape: next,
+                    };
+                    return;
+                }
+                self.make_dict_with_extra(2, shapes)
+                    .push_new_slot(key, slot, flags);
+            }
+            Props::Shaped4 { shape, values } => {
+                let cur_len = shapes.len_of(*shape);
+                if shapeable && let Some(next) = shapes.transition(*shape, key, flags) {
+                    if cur_len < 4 {
+                        values[cur_len] = slot;
+                        *shape = next;
+                        return;
+                    }
+                    let [v0, v1, v2, v3] = **values;
+                    *self = Props::Shaped8 {
+                        values: Box::new([
+                            v0,
+                            v1,
+                            v2,
+                            v3,
+                            slot,
+                            Slot::UNDEF,
+                            Slot::UNDEF,
+                            Slot::UNDEF,
+                        ]),
+                        shape: next,
+                    };
+                    return;
+                }
+                self.make_dict_with_extra(2, shapes)
+                    .push_new_slot(key, slot, flags);
+            }
+            Props::Shaped8 { shape, values } => {
+                let cur_len = shapes.len_of(*shape);
+                if shapeable && let Some(next) = shapes.transition(*shape, key, flags) {
+                    if cur_len < 8 {
+                        values[cur_len] = slot;
+                        *shape = next;
+                        return;
+                    }
+                    let mut vec = Vec::with_capacity(12);
+                    vec.extend_from_slice(&values[..]);
+                    vec.push(slot);
+                    *self = Props::ShapedVec {
+                        values: Box::new(vec),
+                        shape: next,
+                    };
+                    return;
+                }
+                self.make_dict_with_extra(4, shapes)
+                    .push_new_slot(key, slot, flags);
+            }
+            Props::ShapedVec { shape, values } => {
+                if shapeable && let Some(next) = shapes.transition(*shape, key, flags) {
+                    values.push(slot);
+                    *shape = next;
+                    return;
+                }
+                self.make_dict_with_extra(4, shapes)
+                    .push_new_slot(key, slot, flags);
+            }
+            Props::Shared(d) => {
+                let extra = d.items.len().max(2);
+                self.make_dict_with_extra(extra, shapes)
+                    .push_new_slot(key, slot, flags);
+            }
+            Props::Boot(b) => {
+                let extra = b.items.len().max(2);
+                self.make_dict_with_extra(extra, shapes)
+                    .push_new_slot(key, slot, flags);
+            }
+            Props::Dict(d) => d.push_new_slot(key, slot, flags),
+        }
+    }
+
+    /// Updates the slot value at index `i` (preserving flags).
+    #[inline]
+    pub fn set_slot_at(&mut self, i: usize, slot: Slot, shapes: &crate::shape::ShapeTable) {
+        match self {
+            Props::Empty => unreachable!("set_slot_at on Empty"),
+            Props::Inline1 { value, .. } => *value = slot,
+            Props::Shaped2 { values, .. } if !slot.is_uninit() => values[i] = slot,
+            Props::Shaped4 { values, .. } if !slot.is_uninit() => values[i] = slot,
+            Props::Shaped8 { values, .. } if !slot.is_uninit() => values[i] = slot,
+            Props::ShapedVec { values, .. } if !slot.is_uninit() => values[i] = slot,
+            Props::Dict(d) => d.items[i].set_slot(slot),
+            _ => {
+                self.make_dict_with_extra(0, shapes).items[i].set_slot(slot);
+            }
+        }
+    }
+
+    /// Updates the value at index `i` (preserving flags).
+    #[inline]
+    pub fn set_value_at(&mut self, i: usize, value: Value, shapes: &crate::shape::ShapeTable) {
+        self.set_slot_at(i, Slot::pack(value), shapes);
+    }
+
+    /// Updates the value at index `i` and clears `PENDING_STACK`.
+    #[inline]
+    pub fn set_value_clear_pending_at(
+        &mut self,
+        i: usize,
+        value: Value,
+        shapes: &crate::shape::ShapeTable,
+    ) {
+        let slot = Slot::pack(value);
+        match self {
+            Props::Empty => unreachable!("set_value_clear_pending_at on Empty"),
+            Props::Inline1 {
+                value: v, flags, ..
+            } => {
+                *v = slot;
+                *flags &= !PENDING_STACK;
+            }
+            // Shaped properties never carry PENDING_STACK.
+            Props::Shaped2 { values, .. } if !slot.is_uninit() => values[i] = slot,
+            Props::Shaped4 { values, .. } if !slot.is_uninit() => values[i] = slot,
+            Props::Shaped8 { values, .. } if !slot.is_uninit() => values[i] = slot,
+            Props::ShapedVec { values, .. } if !slot.is_uninit() => values[i] = slot,
+            Props::Dict(d) => {
+                let p = &mut d.items[i];
+                p.set_slot(slot);
+                p.flags &= !PENDING_STACK;
+            }
+            _ => {
+                let p = &mut self.make_dict_with_extra(0, shapes).items[i];
+                p.set_slot(slot);
+                p.flags &= !PENDING_STACK;
+            }
+        }
+    }
+
+    /// Updates both value and flags at index `i`, demoting `Shaped` to `Dict` if flags change or
+    /// the new entry is not shape-eligible.
+    pub fn set_value_and_flags_at(
+        &mut self,
+        i: usize,
+        value: Value,
+        flags: u8,
+        shapes: &crate::shape::ShapeTable,
+    ) {
+        let slot = Slot::pack(value);
+        match self {
+            Props::Empty => unreachable!("set_value_and_flags_at on Empty"),
+            Props::Inline1 {
+                value: v, flags: f, ..
+            } => {
+                *v = slot;
+                *f = flags;
+            }
+            Props::Shaped2 { shape, values }
+                if !slot.is_uninit() && shapes.slot(*shape, i).is_some_and(|(_, f)| f == flags) =>
+            {
+                values[i] = slot;
+            }
+            Props::Shaped4 { shape, values }
+                if !slot.is_uninit() && shapes.slot(*shape, i).is_some_and(|(_, f)| f == flags) =>
+            {
+                values[i] = slot;
+            }
+            Props::Shaped8 { shape, values }
+                if !slot.is_uninit() && shapes.slot(*shape, i).is_some_and(|(_, f)| f == flags) =>
+            {
+                values[i] = slot;
+            }
+            Props::ShapedVec { shape, values }
+                if !slot.is_uninit() && shapes.slot(*shape, i).is_some_and(|(_, f)| f == flags) =>
+            {
+                values[i] = slot;
+            }
+            Props::Dict(d) => {
+                d.items[i].set_slot(slot);
+                d.items[i].flags = flags;
+            }
+            _ => {
+                let p = &mut self.make_dict_with_extra(0, shapes).items[i];
+                p.set_slot(slot);
+                p.flags = flags;
+            }
+        }
+    }
+
+    /// Puts a key known to be absent just before `before`, or last without it.
+    pub fn insert_before(
+        &mut self,
+        before: Atom,
+        key: Atom,
+        value: Value,
+        flags: u8,
+        shapes: &mut crate::shape::ShapeTable,
+    ) {
+        let Some(i) = self.find(before, shapes) else {
+            return self.push_new(key, value, flags, shapes);
+        };
+        let d = self.make_dict_with_extra(1, shapes);
+        d.items.insert(i, Prop::new(key, value, flags));
+        d.rebuild_index();
+    }
+
+    pub fn remove(&mut self, key: Atom, shapes: &crate::shape::ShapeTable) -> bool {
+        match self {
+            Props::Empty => false,
+            Props::Inline1 { key: k, .. } => {
+                if *k == key {
+                    *self = Props::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            Props::Shaped2 { shape, .. }
+            | Props::Shaped4 { shape, .. }
+            | Props::Shaped8 { shape, .. }
+            | Props::ShapedVec { shape, .. } => {
+                if shapes.find(*shape, key).is_none() {
+                    return false;
+                }
+                self.make_dict_with_extra(0, shapes).remove(key)
+            }
+            Props::Shared(d) => {
+                if d.find(key).is_none() {
+                    return false;
+                }
+                self.make_dict_with_extra(0, shapes).remove(key)
+            }
+            Props::Boot(b) => {
+                if b.find(key).is_none() {
+                    return false;
+                }
+                self.make_dict_with_extra(0, shapes).remove(key)
+            }
+            Props::Dict(d) => d.remove(key),
+        }
+    }
+
+    /// Normalizes a fresh `builtins::image()` object's properties so `Image` needs no `ShapeTable`
+    /// and [`Props::shared`] borrows `&'static DictProps` directly.
+    pub(crate) fn freeze_for_image(&mut self, shapes: &crate::shape::ShapeTable) {
+        let len = self.len(shapes);
+        if len == 0 {
+            *self = Props::Empty;
+            return;
+        }
+        if len == 1
+            && let Some(p) = self.get_at(0, shapes)
+        {
+            *self = Props::Inline1 {
+                value: p.slot(),
+                key: p.key,
+                flags: p.flags,
+            };
+            return;
+        }
+        if matches!(
+            self,
+            Props::Shaped2 { .. }
+                | Props::Shaped4 { .. }
+                | Props::Shaped8 { .. }
+                | Props::ShapedVec { .. }
+        ) {
+            self.make_dict_with_extra(0, shapes);
+        }
+    }
+
+    /// These properties, read in place from the image's object they are of.
+    pub(crate) fn shared(&'static self) -> Props {
+        match self {
+            Props::Empty => Props::Empty,
+            Props::Inline1 { value, key, flags } => Props::Inline1 {
+                value: *value,
+                key: *key,
+                flags: *flags,
+            },
+            Props::Shared(d) => Props::Shared(d),
+            Props::Boot(b) => Props::Boot(Arc::clone(b)),
+            Props::Dict(d) => Props::Shared(d),
+            Props::Shaped2 { .. }
+            | Props::Shaped4 { .. }
+            | Props::Shaped8 { .. }
+            | Props::ShapedVec { .. } => {
+                unreachable!("builtins::image freezes shaped props before sharing")
+            }
+        }
+    }
+
+    /// Freezes owned property storage into an immutable `Arc<BootProps>` for copy-on-write sharing
+    /// in a cached `BootImage`, leaving empty/1-prop objects inline and preserving `Props::Shared`
+    /// for untouched built-in properties.
+    pub(crate) fn freeze_boot(&self, shapes: &crate::shape::ShapeTable) -> Props {
+        match self {
+            Props::Empty => Props::Empty,
+            Props::Inline1 { value, key, flags } => Props::Inline1 {
+                value: *value,
+                key: *key,
+                flags: *flags,
+            },
+            Props::Shared(d) => Props::Shared(d),
+            Props::Boot(b) => Props::Boot(Arc::clone(b)),
+            Props::Shaped2 { shape, values } => {
+                Self::freeze_boot_shaped(*shape, &values[..], shapes)
+            }
+            Props::Shaped4 { shape, values } => {
+                Self::freeze_boot_shaped(*shape, &values[..], shapes)
+            }
+            Props::Shaped8 { shape, values } => {
+                Self::freeze_boot_shaped(*shape, &values[..], shapes)
+            }
+            Props::ShapedVec { shape, values } => {
+                Self::freeze_boot_shaped(*shape, values.as_slice(), shapes)
+            }
+            Props::Dict(d) => match d.items.as_slice() {
+                [] => Props::Empty,
+                [p] => Props::Inline1 {
+                    value: p.slot(),
+                    key: p.key,
+                    flags: p.flags,
+                },
+                items => Props::Boot(Arc::new(BootProps {
+                    items: items.into(),
+                    index: d.index.clone(),
+                })),
+            },
+        }
+    }
+
+    fn freeze_boot_shaped(
+        shape: crate::shape::ShapeId,
+        values: &[Slot],
+        shapes: &crate::shape::ShapeTable,
+    ) -> Props {
+        match shapes.len_of(shape) {
+            0 => Props::Empty,
+            1 => {
+                let (k, f) = shapes.slot(shape, 0).expect("len 1 shape has slot 0");
+                Props::Inline1 {
+                    value: values[0],
+                    key: k,
+                    flags: f,
+                }
+            }
+            _ => Props::Boot(Arc::new(BootProps::from_shaped(shape, values, shapes))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index_ptr(&self) -> Option<usize> {
+        match self {
+            Props::Boot(b) => b.index.as_ref().map(|m| std::ptr::from_ref(m) as usize),
+            Props::Dict(d) => d.index.as_ref().map(|m| std::ptr::from_ref(m) as usize),
+            Props::Shared(d) => d.index.as_ref().map(|m| std::ptr::from_ref(m) as usize),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            Props::Empty | Props::Shared(_) | Props::Boot(_) => 0,
+            Props::Inline1 { .. } => 1,
+            Props::Shaped2 { .. } => 2,
+            Props::Shaped4 { .. } => 4,
+            Props::Shaped8 { .. } => 8,
+            Props::ShapedVec { values, .. } => values.capacity(),
+            Props::Dict(d) => d.items.capacity(),
+        }
+    }
+
+    /// Heap bytes backing these properties (zero for `Empty`, `Inline1`, `Shared`; exact slot
+    /// buffers for `Shaped*`; deduplicated `Arc<BootProps>` for `Boot`; `DictProps` for `Dict`).
+    pub(crate) fn heap_bytes(&self, seen_shared: &mut std::collections::HashSet<usize>) -> usize {
+        match self {
+            Props::Empty | Props::Inline1 { .. } | Props::Shared(_) => 0,
+            Props::Shaped2 { .. } => std::mem::size_of::<[Slot; 2]>(),
+            Props::Shaped4 { .. } => std::mem::size_of::<[Slot; 4]>(),
+            Props::Shaped8 { .. } => std::mem::size_of::<[Slot; 8]>(),
+            Props::ShapedVec { values, .. } => {
+                std::mem::size_of::<Vec<Slot>>().saturating_add(crate::mem_stats::vec_bytes(values))
+            }
+            Props::Boot(b) => {
+                if Arc::strong_count(b) == 1 || seen_shared.insert(Arc::as_ptr(b) as usize) {
+                    crate::mem_stats::arc_overhead()
+                        .saturating_add(std::mem::size_of::<BootProps>())
+                        .saturating_add(b.items.len().saturating_mul(std::mem::size_of::<Prop>()))
+                        .saturating_add(b.index.as_ref().map_or(0, |map| {
+                            crate::mem_stats::hash_table_bytes::<(Atom, u32)>(map.capacity())
+                        }))
+                } else {
+                    0
+                }
+            }
+            Props::Dict(d) => std::mem::size_of::<DictProps>()
+                .saturating_add(crate::mem_stats::vec_bytes(&d.items))
+                .saturating_add(d.index.as_ref().map_or(0, |map| {
+                    crate::mem_stats::hash_table_bytes::<(Atom, u32)>(map.capacity())
+                })),
+        }
     }
 }
 
@@ -1459,38 +2323,66 @@ pub const NOT_CALLBACK: u8 = 64;
 /// take their slow paths.
 pub const ACCESSORS: u8 = 128;
 
+/// Sentinel stored in `Obj::proto` for objects with a `null` prototype.
+/// (`Id(0)` is a valid heap object id, so `Option<NonZeroU32>` must not be used.)
+pub const NO_PROTO: u32 = u32::MAX;
+
 pub struct Obj {
-    pub proto: Option<Id>,
-    pub props: Props,
     pub kind: Kind,
+    pub props: Props,
+    proto: u32,
+    /// The native `JSON.stringify` walk that last visited it (`Vm::json_walk`).
+    pub visit: u32,
     pub flags: u8,
     /// Set once a reference to this object has been stored in a data container (array, arguments, or object property).
     /// An uncontained object can only form a cycle with itself.
     pub contained: bool,
-    /// The native `JSON.stringify` walk that last visited it (`Vm::json_walk`); it fits in the padding.
-    pub visit: u32,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Obj>() == 64);
+
 impl Obj {
+    #[inline(always)]
+    pub fn proto(&self) -> Option<Id> {
+        (self.proto != NO_PROTO).then_some(self.proto)
+    }
+
+    #[inline(always)]
+    pub fn set_proto(&mut self, proto: Option<Id>) {
+        self.proto = proto.unwrap_or(NO_PROTO);
+    }
+
     pub fn new(proto: Option<Id>, kind: Kind) -> Obj {
         Obj {
-            proto,
-            props: Props::default(),
             kind,
+            props: Props::default(),
+            proto: proto.unwrap_or(NO_PROTO),
+            visit: 0,
             flags: 0,
             contained: false,
-            visit: 0,
         }
     }
 
     pub fn new_contained(proto: Option<Id>, kind: Kind, contained: bool) -> Obj {
         Obj {
-            proto,
-            props: Props::default(),
             kind,
+            props: Props::default(),
+            proto: proto.unwrap_or(NO_PROTO),
+            visit: 0,
             flags: 0,
             contained,
+        }
+    }
+
+    pub(crate) fn from_snapshot(proto: Option<Id>, props: Props, kind: Kind, flags: u8) -> Obj {
+        Obj {
+            kind,
+            props,
+            proto: proto.unwrap_or(NO_PROTO),
             visit: 0,
+            flags,
+            contained: true,
         }
     }
 
@@ -1522,25 +2414,28 @@ impl Obj {
             _ => unreachable!("a fresh runtime makes no object of this kind"),
         };
         Obj {
-            proto: self.proto,
-            props: self.props.shared(),
             kind,
+            props: self.props.shared(),
+            proto: self.proto,
+            visit: 0,
             flags: self.flags,
             contained: true,
-            visit: 0,
         }
     }
 
     /// Freezes an object from a finished boot VM into an immutable `BootImage` entry:
-    /// converts non-empty `Items::Own` into `Items::Boot(Arc<[Prop]>)` while keeping
-    /// `Items::Shared` and sharing `Props::index` via `Arc`.
-    pub(crate) fn freeze_boot(&self) -> Result<Obj, &'static str> {
-        self.clone_boot_with(self.props.freeze_boot())
+    /// converts non-empty `Shaped`/`Dict` properties into `Props::Boot(Arc<BootProps>)` while
+    /// keeping `Props::Empty`, `Props::Inline1`, and `Props::Shared` intact.
+    pub(crate) fn freeze_boot(
+        &self,
+        shapes: &crate::shape::ShapeTable,
+    ) -> Result<Obj, &'static str> {
+        self.clone_boot_with(self.props.freeze_boot(shapes))
     }
 
     /// Clones an object from a cached `BootImage` into a VM's owned base heap (materializing
-    /// `Base::Own` on first mutation). Preserves `Items::Shared`, `Items::Boot`, and
-    /// `Props::index` `Arc`s so untouched objects remain copy-on-write.
+    /// `Base::Own` on first mutation). Preserves `Props::Shared` and `Props::Boot` `Arc`s so
+    /// untouched objects remain copy-on-write.
     pub(crate) fn clone_boot(&self) -> Result<Obj, &'static str> {
         self.clone_boot_with(self.props.clone())
     }
@@ -2021,5 +2916,191 @@ mod tests {
             (0..256u64).map(|i| (i, Value::Num(i as f64))).collect();
         let restored_set = OrderedSet::restore(256, set_entries, map_keys).unwrap();
         assert_eq!(restored_set.entries.capacity(), 256);
+    }
+
+    #[test]
+    fn obj_and_props_packed_sizes() {
+        assert_eq!(std::mem::size_of::<Props>(), 16);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<Obj>(), 64);
+
+        // `Id(0)` is a valid prototype id and must round-trip cleanly alongside `None`.
+        let mut o = Obj::new(Some(0), Kind::Ordinary);
+        assert_eq!(o.proto(), Some(0));
+        o.set_proto(None);
+        assert_eq!(o.proto(), None);
+        o.set_proto(Some(42));
+        assert_eq!(o.proto(), Some(42));
+    }
+
+    #[test]
+    fn props_transitions_inline1_shaped_dict_delete_reinsert_and_flags() {
+        let mut shapes = crate::shape::ShapeTable::default();
+        let mut p = Props::default();
+        assert!(matches!(p, Props::Empty));
+        assert!(p.is_empty());
+        assert_eq!(p.len(&shapes), 0);
+
+        // Empty -> Inline1 (0 B heap)
+        p.define_field(10, Value::Num(1.0), &mut shapes);
+        assert!(matches!(p, Props::Inline1 { .. }));
+        assert_eq!(p.len(&shapes), 1);
+        assert_eq!(p.get(10, &shapes).map(num), Some(1.0));
+        assert_eq!(p.heap_bytes(&mut std::collections::HashSet::new()), 0);
+
+        // Inline1 delete returns to Empty (0 B heap)
+        assert!(p.remove(10, &shapes));
+        assert!(matches!(p, Props::Empty));
+        assert!(!p.remove(10, &shapes));
+
+        // Empty -> Inline1 -> Shaped2 -> Shaped4 -> Shaped8 -> ShapedVec
+        for i in 0..16u32 {
+            p.define_field(100 + i, Value::Num(i as f64), &mut shapes);
+            assert_eq!(p.len(&shapes), (i + 1) as usize);
+            match i {
+                0 => assert!(matches!(p, Props::Inline1 { .. })),
+                1 => assert!(matches!(p, Props::Shaped2 { .. })),
+                2..=3 => assert!(matches!(p, Props::Shaped4 { .. })),
+                4..=7 => assert!(matches!(p, Props::Shaped8 { .. })),
+                _ => assert!(matches!(p, Props::ShapedVec { .. })),
+            }
+        }
+
+        // Second object with identical key sequence shares the exact same ShapeId.
+        let mut p2 = Props::default();
+        for i in 0..16u32 {
+            p2.define_field(100 + i, Value::Num((i * 10) as f64), &mut shapes);
+        }
+        match (&p, &p2) {
+            (Props::ShapedVec { shape: s1, .. }, Props::ShapedVec { shape: s2, .. }) => {
+                assert_eq!(s1, s2);
+            }
+            _ => panic!("expected both objects to be ShapedVec"),
+        }
+
+        // Deleting a non-existent key keeps Shaped intact.
+        assert!(!p.remove(9999, &shapes));
+        assert!(matches!(p, Props::ShapedVec { .. }));
+
+        // Deleting an existing key demotes Shaped -> Dict and preserves insertion order.
+        assert!(p.remove(105, &shapes));
+        assert!(matches!(p, Props::Dict(_)));
+        assert_eq!(p.len(&shapes), 15);
+        assert!(p.get(105, &shapes).is_none());
+        // Re-inserting appends at the end.
+        p.define_field(105, Value::Num(555.0), &mut shapes);
+        let keys: Vec<u32> = p.iter(&shapes).map(|prop| prop.key).collect();
+        let mut expected: Vec<u32> = (100..116).filter(|&k| k != 105).collect();
+        expected.push(105);
+        assert_eq!(keys, expected);
+        assert_eq!(p.get(105, &shapes).map(num), Some(555.0));
+
+        // Changing flags on a Shaped object demotes cleanly to Dict.
+        let mut p3 = Props::default();
+        p3.define_field(1, Value::Num(10.0), &mut shapes);
+        p3.define_field(2, Value::Num(20.0), &mut shapes);
+        assert!(matches!(p3, Props::Shaped2 { .. }));
+        p3.define_with_flags(1, Value::Num(11.0), FIXED, &mut shapes);
+        assert!(matches!(p3, Props::Dict(_)));
+        let prop1 = p3.prop(1, &shapes).unwrap();
+        assert_eq!(num(prop1.value()), 11.0);
+        assert_eq!(prop1.flags, FIXED);
+
+        // Adding an ACCESSOR property on a Shaped object demotes cleanly to Dict.
+        let mut p4 = Props::default();
+        p4.define_field(1, Value::Num(1.0), &mut shapes);
+        p4.define_field(2, Value::Num(2.0), &mut shapes);
+        assert!(matches!(p4, Props::Shaped2 { .. }));
+        p4.push_new(3, Value::Obj(7), ACCESSOR | ENUMERABLE, &mut shapes);
+        assert!(matches!(p4, Props::Dict(_)));
+        assert_eq!(p4.prop(3, &shapes).unwrap().flags, ACCESSOR | ENUMERABLE);
+    }
+
+    #[test]
+    fn shape_table_caps_fall_back_cleanly_to_dict() {
+        let mut shapes = crate::shape::ShapeTable::default();
+
+        // Exceeding MAX_SHAPE_LEN falls back to Dict without losing any property.
+        let mut wide = Props::default();
+        for i in 0..(crate::shape::MAX_SHAPE_LEN as u32 + 10) {
+            wide.define_field(i + 1, Value::Num(i as f64), &mut shapes);
+        }
+        assert!(matches!(wide, Props::Dict(_)));
+        assert_eq!(wide.len(&shapes), crate::shape::MAX_SHAPE_LEN + 10);
+        for i in 0..(crate::shape::MAX_SHAPE_LEN as u32 + 10) {
+            assert_eq!(wide.get(i + 1, &shapes).map(num), Some(i as f64));
+        }
+
+        // Exceeding MAX_TRANSITIONS on a non-root shape falls back cleanly to Dict.
+        let mut shapes2 = crate::shape::ShapeTable::default();
+        let mut fell_back = 0usize;
+        for i in 0..(crate::shape::MAX_TRANSITIONS as u32 + 5) {
+            let mut o = Props::default();
+            o.define_field(1, Value::Num(0.0), &mut shapes2);
+            o.define_field(100 + i, Value::Num(i as f64), &mut shapes2);
+            assert_eq!(o.get(100 + i, &shapes2).map(num), Some(i as f64));
+            if matches!(o, Props::Dict(_)) {
+                fell_back += 1;
+            }
+        }
+        assert_eq!(fell_back, 5);
+
+        // Exceeding MAX_ROOT_TRANSITIONS falls back cleanly and bounds ShapeTable::len().
+        let mut shapes3 = crate::shape::ShapeTable::default();
+        for i in 0..(crate::shape::MAX_ROOT_TRANSITIONS as u32 + 20) {
+            let mut o = Props::default();
+            o.define_field(10_000 + i, Value::Num(1.0), &mut shapes3);
+            o.define_field(20_000 + i, Value::Num(2.0), &mut shapes3);
+            assert_eq!(o.len(&shapes3), 2);
+            assert_eq!(o.get(20_000 + i, &shapes3).map(num), Some(2.0));
+        }
+        assert!(shapes3.count() <= crate::shape::MAX_SHAPES);
+        assert_eq!(shapes3.heap_bytes(), shapes3.recompute_heap_bytes());
+
+        // Exceeding MAX_SHAPE_BYTES with deep indexed shapes bounds table bytes and falls back to Dict.
+        let mut shapes4 = crate::shape::ShapeTable::default();
+        let mut hit_byte_cap = false;
+        'outer: for root in 0..300u32 {
+            for branch in 0..16u32 {
+                let mut o = Props::default();
+                o.define_field(100_000 + root, Value::Num(0.0), &mut shapes4);
+                for slot in 0..40u32 {
+                    o.define_field(
+                        200_000 + branch * 64 + slot,
+                        Value::Num(slot as f64),
+                        &mut shapes4,
+                    );
+                }
+                assert_eq!(o.len(&shapes4), 41);
+                if matches!(o, Props::Dict(_)) {
+                    hit_byte_cap = true;
+                    break 'outer;
+                }
+            }
+        }
+        assert!(
+            hit_byte_cap,
+            "expected deep-shape stress to hit MAX_SHAPE_BYTES and fall back to Dict"
+        );
+        assert!(
+            shapes4.heap_bytes() <= crate::shape::MAX_SHAPE_BYTES + 16 * 1024,
+            "ShapeTable bytes must stay bounded near MAX_SHAPE_BYTES, got {}",
+            shapes4.heap_bytes()
+        );
+        assert_eq!(shapes4.heap_bytes(), shapes4.recompute_heap_bytes());
+
+        // Duplicate keys in Props::from_items (e.g. malformed snapshot) never duplicate Shape slots.
+        let mut shapes5 = crate::shape::ShapeTable::default();
+        let dup = Props::from_items(
+            vec![
+                Prop::new(1, Value::Num(10.0), DEFAULT_FLAGS),
+                Prop::new(2, Value::Num(20.0), DEFAULT_FLAGS),
+                Prop::new(1, Value::Num(99.0), DEFAULT_FLAGS),
+            ],
+            &mut shapes5,
+        );
+        assert_eq!(dup.len(&shapes5), 2);
+        assert_eq!(dup.get(1, &shapes5).map(num), Some(99.0));
+        assert_eq!(dup.get(2, &shapes5).map(num), Some(20.0));
     }
 }

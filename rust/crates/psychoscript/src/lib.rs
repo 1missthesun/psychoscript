@@ -74,6 +74,7 @@ mod reach;
 mod run;
 mod runtime;
 mod session;
+mod shape;
 mod snapshot;
 mod stack;
 mod streaming;

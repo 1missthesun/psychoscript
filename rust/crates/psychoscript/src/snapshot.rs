@@ -253,10 +253,10 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
         scrub_dead: std::cell::Cell::new(false),
     };
     for o in vm.heap.iter() {
-        h.n(o.proto.map_or(u64::MAX, u64::from));
+        h.n(o.proto().map_or(u64::MAX, u64::from));
         h.n(o.flags as u64);
-        h.n(o.props.items.len() as u64);
-        for p in o.props.items.iter() {
+        h.n(o.props.len(&vm.shapes) as u64);
+        for p in o.props.iter(&vm.shapes) {
             h.n(p.key as u64);
             h.val(&p.value());
             h.n(p.flags as u64);
@@ -1147,12 +1147,11 @@ impl Enc<'_> {
     fn obj(&mut self, o: &Obj) -> R<J> {
         let props: Vec<J> = o
             .props
-            .items
-            .iter()
+            .iter(&self.vm.shapes)
             .map(|p| json!([p.key, self.val(&p.value()), p.flags]))
             .collect();
         Ok(json!([
-            opt_id(o.proto),
+            opt_id(o.proto()),
             o.flags,
             props,
             self.kind(&o.kind)?
@@ -1582,14 +1581,14 @@ fn reachable_masks(vm: &Vm) -> (Vec<bool>, Vec<bool>) {
                 }
             }
         }
-        Ref::Str(_) | Ref::Atom(_) => {}
+        Ref::Str(_) | Ref::Atom(_) | Ref::Shape(_) => {}
     };
     crate::reach::roots(vm, &mut |r| see(r, &mut work));
     while let Some(id) = work.pop() {
         let o = &vm.heap[id as usize];
         let mut found = Vec::new();
         crate::reach::head(o, &mut |r| found.push(r));
-        crate::reach::bulk_of::<false>(o, 0, usize::MAX, &mut |r| found.push(r));
+        crate::reach::bulk_of::<false>(o, &vm.shapes, 0, usize::MAX, &mut |r| found.push(r));
         for r in found {
             see(r, &mut work);
         }
@@ -2884,14 +2883,12 @@ impl Dec<'_> {
             ));
         }
         let kind = self.kind(vm, at(j, 3)?)?;
-        Ok(Obj {
+        Ok(Obj::from_snapshot(
             proto,
-            props: Props::from_items(items),
+            Props::from_items(items, &mut vm.shapes),
             kind,
             flags,
-            contained: true,
-            visit: 0,
-        })
+        ))
     }
 
     fn cross<'j>(&self, f: impl Fn(usize) -> R<&'j J>) -> R<Kind> {
@@ -4326,13 +4323,19 @@ mod tests {
     fn swap_boolean_methods(vm: &mut Vm) {
         let proto = vm.realm.boolean_proto as usize;
         let keys = [vm.atoms.lookup("toString"), vm.atoms.lookup("valueOf")].map(Option::unwrap);
-        let at = keys.map(|k| vm.heap[proto].props.find(k).unwrap());
-        let ids = at.map(|i| match vm.heap[proto].props.items[i].value() {
-            Value::Obj(id) => id,
-            _ => unreachable!(),
-        });
-        vm.heap[proto].props.items[at[0]].set_value(Value::Obj(ids[1]));
-        vm.heap[proto].props.items[at[1]].set_value(Value::Obj(ids[0]));
+        let at = keys.map(|k| vm.heap[proto].props.find(k, &vm.shapes).unwrap());
+        let ids = at.map(
+            |i| match vm.heap[proto].props.get_at(i, &vm.shapes).unwrap().value() {
+                Value::Obj(id) => id,
+                _ => unreachable!(),
+            },
+        );
+        vm.heap[proto]
+            .props
+            .set_value_at(at[0], Value::Obj(ids[1]), &vm.shapes);
+        vm.heap[proto]
+            .props
+            .set_value_at(at[1], Value::Obj(ids[0]), &vm.shapes);
         let first = std::mem::replace(
             &mut vm.heap[ids[0] as usize],
             Obj::new(None, Kind::Ordinary),

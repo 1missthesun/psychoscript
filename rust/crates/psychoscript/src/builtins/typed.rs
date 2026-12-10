@@ -954,8 +954,8 @@ pub fn from_host(vm: &mut Vm, t: &crate::TypedArray, label: &str) -> Res {
     }
     let proto = vm.realm.std.typed_proto(t.kind);
     let id = vm.alloc(Obj::new(Some(proto), Kind::Bytes(Box::new(view))));
-    if t.kind == Elem::ArrayBuffer && vm.heap[store as usize].proto.is_none() {
-        vm.heap[store as usize].proto = Some(id);
+    if t.kind == Elem::ArrayBuffer && vm.heap[store as usize].proto().is_none() {
+        vm.heap[store as usize].set_proto(Some(id));
     }
     Ok(Value::Obj(id))
 }

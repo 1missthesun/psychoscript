@@ -1988,7 +1988,7 @@ mod tests {
 
         {
             let vm = session.vm();
-            assert_eq!(vm.heap[obj_id as usize].props.len(), 8);
+            assert_eq!(vm.heap[obj_id as usize].props.len(&vm.shapes), 8);
             assert_eq!(vm.heap[obj_id as usize].props.capacity(), obj_cap);
             let Kind::Array(items) = &vm.heap[arr_id as usize].kind else {
                 panic!("expected Array");

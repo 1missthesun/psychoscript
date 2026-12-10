@@ -74,7 +74,9 @@ pub fn setup(vm: &mut Vm) {
         let s = vm.native_fn(set, 1, restricted, Value::Undef);
         let pair = vm.new_pair(g, s);
         let k = vm.atoms.intern_static(key);
-        vm.heap[fp as usize].props.push_new(k, pair, ACCESSOR);
+        vm.heap[fp as usize]
+            .props
+            .push_new(k, pair, ACCESSOR, &mut vm.shapes);
     }
     // So a write to a function's `caller` or `arguments` finds the accessor (see `Vm::inherited_accessor`).
     vm.heap[fp as usize].flags |= ACCESSORS;
@@ -105,7 +107,7 @@ pub fn setup(vm: &mut Vm) {
             error_ctor_id = c;
             vm.method(c, "isError", 1, error_is_error);
         } else {
-            vm.heap[c as usize].proto = Some(error_ctor_id);
+            vm.heap[c as usize].set_proto(Some(error_ctor_id));
         }
     }
     for name in ["EvalError", "URIError"] {
@@ -115,7 +117,7 @@ pub fn setup(vm: &mut Vm) {
         vm.define_hidden(proto, nk, n);
         vm.define_hidden(proto, mk, m);
         let c = vm.ctor(name, 1, error_ctor, proto, Value::Obj(proto));
-        vm.heap[c as usize].proto = Some(error_ctor_id);
+        vm.heap[c as usize].set_proto(Some(error_ctor_id));
         if name == "URIError" {
             vm.realm.std.uri_error = proto;
         }
@@ -142,7 +144,7 @@ pub fn setup(vm: &mut Vm) {
     let (pk, ck) = (vm.names.prototype, vm.names.constructor);
     vm.heap[symbol as usize]
         .props
-        .insert(pk, Value::Obj(sp), FIXED);
+        .insert(pk, Value::Obj(sp), FIXED, &mut vm.shapes);
     vm.define_hidden(sp, ck, Value::Obj(symbol));
     vm.global("Symbol", Value::Obj(symbol));
     vm.heap[symbol as usize].flags |= NOT_CALLBACK;
@@ -332,7 +334,7 @@ fn object_assign(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         let sources = args.iter().skip(1).copied().collect();
         return vm.copy_by_frame(crate::accessors::COPY_ASSIGN, target, sources, &[]);
     }
-    let before = vm.heap[t as usize].props.len();
+    let before = vm.heap[t as usize].props.len(&vm.shapes);
     let copied = assign_sources(vm, t, args);
     vm.charge_props(t, before);
     copied?;
@@ -800,7 +802,7 @@ fn object_get_own_property_symbols(vm: &mut Vm, _this: Value, args: &[Value], _:
 fn object_get_prototype_of(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     Ok(match arg(args, 0) {
         Value::Obj(id) if !vm.is_namespace(id) => vm.heap[id as usize]
-            .proto
+            .proto()
             .map(Value::Obj)
             .unwrap_or(Value::Null),
         Value::Str(_) => Value::Obj(vm.realm.string_proto),
@@ -957,7 +959,7 @@ pub fn class_tag(vm: &Vm, v: &Value) -> &'static str {
         if let Some((_, tag)) = tags.iter().find(|(t, _)| *t == Some(c)) {
             return tag;
         }
-        cur = vm.heap[c as usize].proto;
+        cur = vm.heap[c as usize].proto();
     }
     match &vm.heap[id as usize].kind {
         Kind::Error(_) => "Error",
@@ -1015,7 +1017,7 @@ fn proto_value_of(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
 fn proto_is_prototype_of(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = object_receiver(vm, &this, "isPrototypeOf")?;
     let mut cur = match arg(args, 0) {
-        Value::Obj(id) => vm.heap[id as usize].proto,
+        Value::Obj(id) => vm.heap[id as usize].proto(),
         Value::Token(_) => Some(vm.realm.object_proto),
         _ => None,
     };
@@ -1023,7 +1025,7 @@ fn proto_is_prototype_of(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res
         if next == p {
             return Ok(Value::Bool(true));
         }
-        cur = vm.heap[next as usize].proto;
+        cur = vm.heap[next as usize].proto();
     }
     Ok(Value::Bool(false))
 }
@@ -1042,8 +1044,8 @@ fn proto_property_is_enumerable(vm: &mut Vm, this: Value, args: &[Value], _: Id)
             return true;
         }
         o.props
-            .find(k)
-            .is_some_and(|i| o.props.items[i].flags & ENUMERABLE != 0)
+            .prop(k, &vm.shapes)
+            .is_some_and(|p| p.flags & ENUMERABLE != 0)
     })
 }
 
@@ -1208,8 +1210,12 @@ fn function_bind(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         Kind::Bound(Box::new((this, arg(args, 0), rest))),
     ));
     let name = vm.string_val(name);
-    vm.heap[id as usize].props.insert(lk, Value::Num(length), 0);
-    vm.heap[id as usize].props.insert(nk, name, 0);
+    vm.heap[id as usize]
+        .props
+        .insert(lk, Value::Num(length), 0, &mut vm.shapes);
+    vm.heap[id as usize]
+        .props
+        .insert(nk, name, 0, &mut vm.shapes);
     Ok(Value::Obj(id))
 }
 
@@ -1248,7 +1254,10 @@ fn error_proto(vm: &mut Vm, callee: Id, fallback: Id) -> Id {
     let Some(nt) = vm.new_target.take() else {
         return proto;
     };
-    match vm.heap[nt as usize].props.prop(vm.names.prototype) {
+    match vm.heap[nt as usize]
+        .props
+        .prop(vm.names.prototype, &vm.shapes)
+    {
         Some(p) if p.flags & ACCESSOR == 0 => p.value().as_obj().unwrap_or(proto),
         _ => proto,
     }
@@ -1444,7 +1453,9 @@ pub(crate) fn setup_symbols(vm: &mut Vm) {
     let to_primitive = vm.native_fn("[Symbol.toPrimitive]", 1, symbol_to_primitive, Value::Undef);
     vm.define_flags(sp, SYM_TO_PRIMITIVE, to_primitive, 0);
     let tag = vm.static_str("Symbol");
-    vm.heap[sp as usize].props.insert(SYM_TO_STRING_TAG, tag, 0);
+    vm.heap[sp as usize]
+        .props
+        .insert(SYM_TO_STRING_TAG, tag, 0, &mut vm.shapes);
     // `Object.getOwnPropertySymbols` in its place, before `getOwnPropertyNames`, as the reference orders them.
     let op = vm.realm.object_proto;
     if let Value::Obj(object) = vm.get_obj(op, ck) {
@@ -1460,7 +1471,7 @@ pub(crate) fn setup_symbols(vm: &mut Vm) {
         );
         vm.heap[object as usize]
             .props
-            .insert_before(before, key, f, HIDDEN);
+            .insert_before(before, key, f, HIDDEN, &mut vm.shapes);
     }
 }
 
@@ -1649,7 +1660,10 @@ pub(crate) fn revive_step(
             let child = match snapshot {
                 Value::Obj(children) => {
                     let a = vm.key_of(&k)?;
-                    vm.heap[children as usize].props.get(a).unwrap_or_default()
+                    vm.heap[children as usize]
+                        .props
+                        .get(a, &vm.shapes)
+                        .unwrap_or_default()
                 }
                 _ => Value::Undef,
             };

@@ -16,6 +16,7 @@ pub enum Ref {
     Str(StrId),
     Cell(u32),
     Atom(Atom),
+    Shape(crate::shape::ShapeId),
 }
 
 /// Every reference the VM holds outside its heap objects and cells: stacks, frames, globals, constants, the realm's
@@ -214,42 +215,102 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
 }
 
 /// Every reference an object holds: its prototype, its properties, and what its kind keeps.
-pub fn children(o: &Obj, visit: &mut impl FnMut(Ref)) {
+pub fn children(o: &Obj, shapes: &crate::shape::ShapeTable, visit: &mut impl FnMut(Ref)) {
     head(o, visit);
-    bulk(o, 0, usize::MAX, visit);
+    bulk_of::<true>(o, shapes, 0, usize::MAX, visit);
 }
 
-/// What `o` holds apart from its [`bulk`]: a bounded number of references, unless its kind keeps a list (a bound
+/// Every reference an object holds, for the GC write barrier (`Heap::barrier`) which has no
+/// `&ShapeTable`: emits `Ref::Shape(shape)` for shaped objects so `Marker::propagate` marks their
+/// property key atoms, and traces all property value slots and kind entries immediately.
+pub fn barrier_children(o: &Obj, visit: &mut impl FnMut(Ref)) {
+    head(o, visit);
+    let mut t = Tracer(visit);
+    match &o.props {
+        Props::Empty => {}
+        Props::Inline1 { value, key, .. } => {
+            t.atom(*key);
+            t.slot_val(*value);
+        }
+        Props::Shaped2 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::Shaped4 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::Shaped8 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::ShapedVec { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(values);
+            }
+        }
+        Props::Shared(d) => {
+            for p in &d.items {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+        }
+        Props::Boot(b) => {
+            for p in &b.items {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+        }
+        Props::Dict(d) => {
+            for p in &d.items {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+        }
+    }
+    bulk_kind::<true>(&mut t, &o.kind, 0, usize::MAX);
+}
+
+/// What `o` holds apart from its [`bulk_of`]: a bounded number of references, unless its kind keeps a list (a bound
 /// function's arguments, a promise's reactions, a generator's saved stack).
 pub fn head(o: &Obj, visit: &mut impl FnMut(Ref)) {
     Tracer(visit).head(o);
 }
 
-/// The slots of `o` from `from` to `to`, of the [`bulk_len_of::<true>`] there are: its properties (key and value), then its
-/// elements or entries. These are what may be long, which the collector traces a range at a time.
-pub fn bulk(o: &Obj, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
-    bulk_of::<true>(o, from, to, visit)
-}
-
-/// [`bulk`], with `WeakMap` and `WeakSet` entries traced as a Map's unless `EPHEMERONS`: the collector's marking
-/// traces so in a run that has made no weak table, where it is the same thing, at what tracing cost before weak tables.
+/// The slots of `o` from `from` to `to`, with `WeakMap` and `WeakSet` entries traced as a Map's unless `EPHEMERONS`:
+/// the collector's marking traces so in a run that has made no weak table, where it is the same thing, at what
+/// tracing cost before weak tables.
 pub fn bulk_of<const EPHEMERONS: bool>(
     o: &Obj,
+    shapes: &crate::shape::ShapeTable,
     from: usize,
     to: usize,
     visit: &mut impl FnMut(Ref),
 ) {
     let mut t = Tracer(visit);
-    let props = &o.props.items;
-    for p in range(props, from, to) {
-        t.atom(p.key);
-        t.val(&p.value());
-    }
-    let (from, to) = (
-        from.saturating_sub(props.len()),
-        to.saturating_sub(props.len()),
-    );
-    match &o.kind {
+    o.props.trace_range(shapes, from, to, &mut |k, v| {
+        t.atom(k);
+        t.slot_val(v);
+    });
+    let plen = o.props.len(shapes);
+    let (from, to) = (from.saturating_sub(plen), to.saturating_sub(plen));
+    bulk_kind::<EPHEMERONS>(&mut t, &o.kind, from, to);
+}
+
+fn bulk_kind<const EPHEMERONS: bool>(
+    t: &mut Tracer<'_, impl FnMut(Ref)>,
+    kind: &Kind,
+    from: usize,
+    to: usize,
+) {
+    match kind {
         Kind::Array(items) | Kind::Arguments(items) => t.slot_vals(range(items, from, to)),
         Kind::ListIter { items, .. } => t.vals(range(items, from, to)),
         Kind::Map(m) => {
@@ -288,8 +349,8 @@ pub fn bulk_of<const EPHEMERONS: bool>(
 }
 
 /// How many slots [`bulk_of`] has for `o`.
-pub fn bulk_len_of<const EPHEMERONS: bool>(o: &Obj) -> usize {
-    o.props.items.len()
+pub fn bulk_len_of<const EPHEMERONS: bool>(o: &Obj, shapes: &crate::shape::ShapeTable) -> usize {
+    o.props.len(shapes)
         + match &o.kind {
             Kind::Array(items) | Kind::Arguments(items) => items.len(),
             Kind::ListIter { items, .. } => items.len(),
@@ -428,7 +489,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
     }
 
     fn head(&mut self, o: &Obj) {
-        if let Some(p) = o.proto {
+        if let Some(p) = o.proto() {
             self.id(p);
         }
         match &o.kind {

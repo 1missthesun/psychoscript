@@ -1091,7 +1091,7 @@ fn template_raw(vm: &mut Vm, args: &[Value]) -> Option<Vec<HostString>> {
     }
     let key = vm.atoms.intern_static("raw");
     let props = &vm.heap[*id as usize].props;
-    let Value::Obj(raw) = props.items[props.find(key)?].value() else {
+    let Value::Obj(raw) = props.get(key, &vm.shapes)? else {
         return None;
     };
     let Kind::Array(items) = &vm.heap[raw as usize].kind else {
@@ -1725,10 +1725,10 @@ pub fn restart(vm: &mut Vm, r: Restart) {
 fn promise_like(vm: &mut Vm, v: Value) -> Value {
     if let Value::Obj(id) = v
         && matches!(vm.heap[id as usize].kind, Kind::Ordinary)
-        && vm.heap[id as usize].proto == Some(vm.realm.object_proto)
+        && vm.heap[id as usize].proto() == Some(vm.realm.object_proto)
     {
         let proto = promise_like_proto(vm);
-        vm.heap[id as usize].proto = Some(proto);
+        vm.heap[id as usize].set_proto(Some(proto));
     }
     v
 }
@@ -1953,7 +1953,7 @@ pub(crate) fn suspend_blockers(vm: &Vm) -> SuspendBlockers {
                 }
             }
         }
-        Ref::Str(_) | Ref::Atom(_) => {}
+        Ref::Str(_) | Ref::Atom(_) | Ref::Shape(_) => {}
     };
     crate::reach::roots(vm, &mut |r| see(r, &mut work));
     while let Some(id) = work.pop() {
@@ -1979,7 +1979,7 @@ pub(crate) fn suspend_blockers(vm: &Vm) -> SuspendBlockers {
         }
         let mut found = Vec::new();
         crate::reach::head(o, &mut |r| found.push(r));
-        crate::reach::bulk_of::<false>(o, 0, usize::MAX, &mut |r| found.push(r));
+        crate::reach::bulk_of::<false>(o, &vm.shapes, 0, usize::MAX, &mut |r| found.push(r));
         for r in found {
             see(r, &mut work);
         }

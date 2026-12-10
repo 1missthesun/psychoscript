@@ -208,13 +208,13 @@ impl Vm {
         let key = self.names.stack;
         let mut cur = Some(id);
         while let Some(c) = cur {
-            if let Some(p) = self.heap[c as usize].props.prop(key) {
+            if let Some(p) = self.heap[c as usize].props.prop(key, &self.shapes) {
                 if p.flags & PENDING_STACK != 0 {
                     return self.fix_stack(c, key);
                 }
                 break;
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         self.get_obj(id, key)
     }
@@ -247,7 +247,7 @@ impl Vm {
                         return s.get();
                     }
                 }
-                Kind::Closure(c) if o.props.find(key).is_none() => {
+                Kind::Closure(c) if o.props.find(key, &self.shapes).is_none() => {
                     if key == self.names.name && o.flags & NAME_DELETED == 0 {
                         return Value::Str(self.atoms.atom_str(c.proto.name));
                     }
@@ -255,7 +255,7 @@ impl Vm {
                         return Value::Num(c.proto.meta.length as f64);
                     }
                 }
-                Kind::Native { name, length, .. } if o.props.find(key).is_none() => {
+                Kind::Native { name, length, .. } if o.props.find(key, &self.shapes).is_none() => {
                     if key == self.names.name && o.flags & NAME_DELETED == 0 {
                         return Value::Str(self.atoms.atom_str(*name));
                     }
@@ -289,14 +289,14 @@ impl Vm {
                 _ => {}
             }
             let o = &self.heap[cur as usize];
-            if let Some(p) = o.props.prop(key) {
+            if let Some(p) = o.props.prop(key, &self.shapes) {
                 if p.flags & ACCESSOR == 0 {
                     return p.value();
                 }
                 let pair = p.value();
                 return self.accessor_read(pair, Value::Obj(id), key);
             }
-            match o.proto {
+            match o.proto() {
                 Some(p) => cur = p,
                 None => return Value::Undef,
             }
@@ -396,18 +396,18 @@ impl Vm {
             if self.has_own(c, key) {
                 return self.heap[c as usize]
                     .props
-                    .prop(key)
+                    .prop(key, &self.shapes)
                     .filter(|p| p.flags & ACCESSOR != 0)
                     .map(|p| p.value());
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         None
     }
 
     /// The accessor property `key` on the chain above `id`, when the first property found there is one.
     pub(crate) fn inherited_accessor(&self, id: Id, key: Atom) -> Option<Value> {
-        let proto = self.heap[id as usize].proto?;
+        let proto = self.heap[id as usize].proto()?;
         if !self.accessors_on_chain(proto) {
             return None;
         }
@@ -416,11 +416,11 @@ impl Vm {
             if self.has_own(c, key) {
                 return self.heap[c as usize]
                     .props
-                    .prop(key)
+                    .prop(key, &self.shapes)
                     .filter(|p| p.flags & ACCESSOR != 0)
                     .map(|p| p.value());
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         None
     }
@@ -471,7 +471,7 @@ impl Vm {
             return None;
         }
         let key = self.atoms.lookup(&i.to_string())?;
-        self.heap[id as usize].props.get(key)
+        self.heap[id as usize].props.get(key, &self.shapes)
     }
 
     /// Element `i` of `id`'s prototypes, if one has it. An index never used as a key can still sit in an array
@@ -480,11 +480,11 @@ impl Vm {
     pub(crate) fn inherited_elem(&mut self, id: Id, i: usize) -> Option<Value> {
         if self.heap[id as usize].flags & SPARSE != 0
             && let Some(key) = self.atoms.lookup(&i.to_string())
-            && let Some(v) = self.heap[id as usize].props.get(key)
+            && let Some(v) = self.heap[id as usize].props.get(key, &self.shapes)
         {
             return Some(v);
         }
-        let proto = self.heap[id as usize].proto?;
+        let proto = self.heap[id as usize].proto()?;
         if let Some(key) = self.atoms.lookup(&i.to_string()) {
             return self.has_key(proto, key).then(|| self.get_obj(proto, key));
         }
@@ -497,7 +497,7 @@ impl Vm {
             {
                 return Some(s.get());
             }
-            cur = o.proto;
+            cur = o.proto();
         }
         None
     }
@@ -742,7 +742,7 @@ impl Vm {
                 continue;
             }
             if !spill {
-                for p in &o.props.items {
+                for p in o.props.iter(&self.shapes) {
                     #[cfg(feature = "labels")]
                     let pv = self.see_through(p.value());
                     #[cfg(not(feature = "labels"))]
@@ -813,8 +813,7 @@ impl Vm {
             }
             pending.extend(
                 o.props
-                    .items
-                    .iter()
+                    .iter(&self.shapes)
                     .filter(|p| p.flags & ACCESSOR == 0)
                     .filter_map(|p| obj(p.value())),
             );
@@ -1154,9 +1153,9 @@ impl Vm {
             _ => {}
         }
         let o = &self.heap[id as usize];
-        match o.props.find(key) {
+        match o.props.find(key, &self.shapes) {
             Some(i) => {
-                let p = &o.props.items[i];
+                let p = o.props.get_at(i, &self.shapes).unwrap();
                 if p.flags & ACCESSOR != 0 {
                     let pair = p.value();
                     return self.accessor_write(pair, Value::Obj(id), key, val);
@@ -1177,9 +1176,9 @@ impl Vm {
                     return Err(self.read_only(key));
                 }
                 self.guard(id, key);
-                let p = &mut self.heap[id as usize].props.items[i];
-                p.set_value(val);
-                p.flags &= !PENDING_STACK;
+                self.heap[id as usize]
+                    .props
+                    .set_value_clear_pending_at(i, val, &self.shapes);
             }
             None => {
                 if let Some(pair) = self.inherited_accessor(id, key) {
@@ -1194,7 +1193,7 @@ impl Vm {
                 self.guard(id, key);
                 self.heap[id as usize]
                     .props
-                    .push_new(key, val, DEFAULT_FLAGS);
+                    .push_new(key, val, DEFAULT_FLAGS, &mut self.shapes);
             }
         }
         Ok(())
@@ -1217,8 +1216,8 @@ impl Vm {
     pub(crate) fn array_walked(&self, id: Id) -> bool {
         let o = &self.heap[id as usize];
         self.arrays_walked
-            && o.proto == Some(self.realm.array_proto)
-            && (o.props.len() == 0 || o.props.find(SYM_ITERATOR).is_none())
+            && o.proto() == Some(self.realm.array_proto)
+            && (o.props.is_empty() || o.props.find(SYM_ITERATOR, &self.shapes).is_none())
     }
 
     /// The error for a write a built-in accessor with no setter refuses, as the reference's `failedAssignment` words it.
@@ -1233,9 +1232,9 @@ impl Vm {
     /// A write that reaches a built-in accessor (an `Uninit` slot) on the chain above `id` before any other property:
     /// a URL field's setter refuses a receiver of another kind, and an accessor with no setter refuses the write.
     fn builtin_accessor_write(&mut self, id: Id, key: Atom) -> Option<Value> {
-        let mut cur = self.heap[id as usize].proto;
+        let mut cur = self.heap[id as usize].proto();
         while let Some(c) = cur {
-            if let Some(p) = self.heap[c as usize].props.prop(key) {
+            if let Some(p) = self.heap[c as usize].props.prop(key, &self.shapes) {
                 if !matches!(p.value(), Value::Uninit) {
                     return None;
                 }
@@ -1252,7 +1251,7 @@ impl Vm {
             if self.has_own(c, key) {
                 return None;
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         None
     }
@@ -1340,7 +1339,7 @@ impl Vm {
         self.heap.mark_contained(val);
         let o = &mut self.heap[id as usize];
         if matches!(o.kind, Kind::Ordinary) {
-            o.props.define_field(key, val);
+            o.props.define_field(key, val, &mut self.shapes);
             self.guard(id, key);
             return;
         }
@@ -1352,7 +1351,7 @@ impl Vm {
     pub(crate) fn define_marked(&mut self, id: Id, key: Atom, val: Value) {
         let o = &mut self.heap[id as usize];
         if matches!(o.kind, Kind::Ordinary) {
-            o.props.define_field(key, val);
+            o.props.define_field(key, val, &mut self.shapes);
             self.guard(id, key);
             return;
         }
@@ -1378,13 +1377,15 @@ impl Vm {
             }
             return;
         }
-        o.props.define_field(key, val);
+        o.props.define_field(key, val, &mut self.shapes);
         self.guard(id, key);
     }
 
     pub fn define_hidden(&mut self, id: Id, key: Atom, val: Value) {
         self.heap.mark_contained(val);
-        self.heap[id as usize].props.insert(key, val, HIDDEN);
+        self.heap[id as usize]
+            .props
+            .insert(key, val, HIDDEN, &mut self.shapes);
     }
 
     /// A member delete through a static key (`delete ob.k`), with `computed` false.
@@ -1442,7 +1443,7 @@ impl Vm {
                 match items.get_mut(index.unwrap_or_default() as usize) {
                     Some(s) if s.is_uninit() => false,
                     // A sparse array's far element is a property.
-                    None => fixed && o.props.find(key).is_some(),
+                    None => fixed && o.props.find(key, &self.shapes).is_some(),
                     Some(_) if fixed => true,
                     Some(slot) => {
                         *slot = Slot::UNINIT;
@@ -1450,7 +1451,9 @@ impl Vm {
                     }
                 }
             }
-            Kind::Closure(_) | Kind::Native { .. } if own_fn_key && o.props.find(key).is_none() => {
+            Kind::Closure(_) | Kind::Native { .. }
+                if own_fn_key && o.props.find(key, &self.shapes).is_none() =>
+            {
                 if !fixed {
                     o.flags |= if key == name {
                         NAME_DELETED
@@ -1463,14 +1466,14 @@ impl Vm {
             }
             _ => o
                 .props
-                .find(key)
-                .is_some_and(|i| fixed || o.props.items[i].flags & FIXED != 0),
+                .prop(key, &self.shapes)
+                .is_some_and(|p| fixed || p.flags & FIXED != 0),
         };
         if refused {
             let k = self.key_text(key);
             return Err(self.type_error(&format!("Cannot delete property '{k}'.")));
         }
-        if self.heap[id as usize].props.remove(key) {
+        if self.heap[id as usize].props.remove(key, &self.shapes) {
             self.guard(id, key);
         }
         Ok(true)
@@ -1557,10 +1560,10 @@ impl Vm {
                 k if exotic::is_exotic(k) && exotic::has_own(self, cur, key) => return true,
                 _ => {}
             }
-            if o.props.find(key).is_some() {
+            if o.props.find(key, &self.shapes).is_some() {
                 return true;
             }
-            match o.proto {
+            match o.proto() {
                 Some(p) => cur = p,
                 None => return false,
             }
@@ -1592,7 +1595,7 @@ impl Vm {
             k if exotic::is_exotic(k) && exotic::has_own(self, id, key) => return true,
             _ => {}
         }
-        o.props.find(key).is_some()
+        o.props.find(key, &self.shapes).is_some()
     }
 
     #[inline(never)]
@@ -1624,7 +1627,7 @@ impl Vm {
                     if cur == proto {
                         return Ok(true);
                     }
-                    match self.heap[cur as usize].proto {
+                    match self.heap[cur as usize].proto() {
                         Some(p) => cur = p,
                         None => return Ok(false),
                     }
@@ -1632,7 +1635,7 @@ impl Vm {
             }
             _ => return Ok(false),
         };
-        while let Some(p) = self.heap[cur as usize].proto {
+        while let Some(p) = self.heap[cur as usize].proto() {
             if p == proto {
                 return Ok(true);
             }
@@ -1646,10 +1649,12 @@ impl Vm {
     pub fn array_len(&self, id: Id) -> usize {
         let o = &self.heap[id as usize];
         match &o.kind {
-            Kind::Array(_) if o.flags & SPARSE != 0 => match o.props.get(self.names.length) {
-                Some(Value::Num(n)) => n as usize,
-                _ => 0,
-            },
+            Kind::Array(_) if o.flags & SPARSE != 0 => {
+                match o.props.get(self.names.length, &self.shapes) {
+                    Some(Value::Num(n)) => n as usize,
+                    _ => 0,
+                }
+            }
             Kind::Array(items) => items.len(),
             _ => 0,
         }
@@ -1664,9 +1669,10 @@ impl Vm {
         let lk = self.names.length;
         let o = &mut self.heap[id as usize];
         o.flags |= SPARSE;
-        o.props.insert(key, val, DEFAULT_FLAGS);
+        o.props.insert(key, val, DEFAULT_FLAGS, &mut self.shapes);
         if i >= len {
-            o.props.insert(lk, Value::Num((i + 1) as f64), 0);
+            o.props
+                .insert(lk, Value::Num((i + 1) as f64), 0, &mut self.shapes);
         }
     }
 
@@ -1675,8 +1681,7 @@ impl Vm {
         let o = &self.heap[id as usize];
         let mut tail: Vec<(usize, Value)> = o
             .props
-            .items
-            .iter()
+            .iter(&self.shapes)
             .filter_map(|p| Some((self.atoms.index(p.key)? as usize, p.value())))
             .collect();
         tail.sort_unstable_by_key(|(i, _)| *i);
@@ -1692,13 +1697,12 @@ impl Vm {
         let o = &mut self.heap[id as usize];
         let keys: Vec<Atom> = o
             .props
-            .items
-            .iter()
+            .iter(&self.shapes)
             .filter(|p| p.key == lk || self.atoms.index(p.key).is_some())
             .map(|p| p.key)
             .collect();
         for k in keys {
-            o.props.remove(k);
+            o.props.remove(k, &self.shapes);
         }
         o.flags &= !SPARSE;
         if let Kind::Array(items) = &mut o.kind {
@@ -1755,7 +1759,7 @@ impl Vm {
         let props = &self.heap[id as usize].props;
         let mut ints = Vec::new();
         let mut strs = Vec::new();
-        for p in &props.items {
+        for p in props.iter(&self.shapes) {
             if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
                 continue;
             }
@@ -1787,14 +1791,13 @@ impl Vm {
         if let Kind::Ordinary | Kind::Error(_) = self.heap[id as usize].kind {
             let props = &self.heap[id as usize].props;
             let simple = props
-                .items
-                .iter()
+                .iter(&self.shapes)
                 .all(|p| self.atoms.index(p.key).is_none() && p.flags & ACCESSOR == 0);
             // With labels a property's value has a case more, which the iterator's loop pays for on each one.
             #[cfg(feature = "labels")]
             if simple {
-                let mut out = Vec::with_capacity(props.items.len());
-                for p in &props.items {
+                let mut out = Vec::with_capacity(props.len(&self.shapes));
+                for p in props.iter(&self.shapes) {
                     if p.flags & ENUMERABLE != 0 && p.key > SYM_LAST {
                         out.push((p.key, p.value()));
                     }
@@ -1804,8 +1807,7 @@ impl Vm {
             #[cfg(not(feature = "labels"))]
             if simple {
                 return props
-                    .items
-                    .iter()
+                    .iter(&self.shapes)
                     .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
                     .map(|p| (p.key, p.value()))
                     .collect();
@@ -1819,8 +1821,7 @@ impl Vm {
     pub fn own_symbol_entries(&mut self, id: Id) -> Vec<(Atom, Value)> {
         let keys: Vec<Atom> = self.heap[id as usize]
             .props
-            .items
-            .iter()
+            .iter(&self.shapes)
             .filter(|p| p.key <= SYM_LAST && p.flags & ENUMERABLE != 0)
             .map(|p| p.key)
             .collect();
@@ -1930,7 +1931,7 @@ impl Vm {
                 )
                 .map(|_| ());
         }
-        let before = self.heap[target as usize].props.len();
+        let before = self.heap[target as usize].props.len(&self.shapes);
         self.copy_props(target, v, &[])?;
         self.charge_props(target, before);
         Ok(())
@@ -2010,7 +2011,7 @@ impl Vm {
             Value::Obj(id) => {
                 if let Kind::Map(_) | Kind::Set(_) | Kind::Closure(_) | Kind::Native { .. } =
                     self.heap[*id as usize].kind
-                    && self.heap[*id as usize].props.len() == 0
+                    && self.heap[*id as usize].props.is_empty()
                 {
                     return Ok(());
                 }
@@ -2050,10 +2051,10 @@ impl Vm {
             Value::Obj(id) => {
                 // Each level's own enumerable keys that no nearer level has as an own key of any kind.
                 let mut chain = vec![*id];
-                let mut cur = self.heap[*id as usize].proto;
+                let mut cur = self.heap[*id as usize].proto();
                 while let Some(p) = cur {
                     chain.push(p);
-                    cur = self.heap[p as usize].proto;
+                    cur = self.heap[p as usize].proto();
                 }
                 let mut out: Vec<Atom> = Vec::new();
                 for (depth, level) in chain.iter().enumerate() {
