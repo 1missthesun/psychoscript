@@ -198,6 +198,24 @@ pub fn proto() -> FuncProto {
     }
 }
 
+/// Process-wide shared native frame prototype (`0` per-VM heap allocations).
+pub(crate) fn shared_proto() -> std::sync::Arc<FuncProto> {
+    static PROTO: std::sync::OnceLock<std::sync::Arc<FuncProto>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(PROTO.get_or_init(|| std::sync::Arc::new(proto())))
+}
+
+/// Process-wide shared empty upvalue slice (`0` per-VM heap allocations).
+pub(crate) fn empty_upvals() -> std::sync::Arc<[u32]> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<[u32]>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::from([])))
+}
+
+/// Process-wide shared empty source string (`0` per-VM heap allocations).
+pub(crate) fn empty_code() -> std::sync::Arc<str> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::from("")))
+}
+
 pub fn step(vm: &mut Vm, op: NativeOp, sub: u16, base: usize, input: Input) -> Result<Step, Value> {
     let frame = Frame(base);
     match op {

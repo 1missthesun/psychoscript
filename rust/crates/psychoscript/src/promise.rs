@@ -139,11 +139,8 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
         (FINALLY, Ok(r)) => {
             // As the spec chains `then(valueThunk)` onto the cleanup's promise, the reference passes its outcome
             // through one more promise, a job later.
-            let value = fr.get(vm, SETTLE_B);
-            let restored = match fr.index(vm, SETTLE_A) {
-                0 => Ok(value),
-                _ => Err(value),
-            };
+            let value = fr.slot(vm, SETTLE_B);
+            let ok = fr.index(vm, SETTLE_A) == 0;
             let q = vm.promise_resolve(r);
             let cleaned = vm.new_promise();
             vm.perform_then(q, Reaction::Resolve(cleaned));
@@ -151,7 +148,8 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
                 cleaned,
                 Reaction::Restore {
                     derived: p,
-                    outcome: restored,
+                    value,
+                    ok,
                 },
             );
         }
@@ -185,8 +183,7 @@ impl Vm {
         self.alloc(Obj::new(
             Some(proto),
             Kind::Promise(Box::new(PromiseData {
-                state: PromiseState::Pending,
-                reactions: Vec::new(),
+                reactions: PromiseState::PendingNone,
                 site,
                 thrown: None,
             })),
@@ -201,21 +198,26 @@ impl Vm {
     }
 
     pub fn is_pending(&self, p: Id) -> bool {
-        matches!(&self.heap[p as usize].kind, Kind::Promise(d) if matches!(d.state, PromiseState::Pending))
+        matches!(&self.heap[p as usize].kind, Kind::Promise(d) if d.reactions.is_pending())
     }
 
     pub fn settle(&mut self, p: Id, outcome: Result<Value, Value>) {
         let Kind::Promise(d) = &mut self.heap[p as usize].kind else {
             return;
         };
-        if !matches!(d.state, PromiseState::Pending) {
+        if !d.reactions.is_pending() {
             return;
         }
-        d.state = match &outcome {
-            Ok(v) => PromiseState::Fulfilled(*v),
-            Err(e) => PromiseState::Rejected(*e),
+        let (ok, val_slot) = match &outcome {
+            Ok(v) => (true, Slot::pack(*v)),
+            Err(e) => (false, Slot::pack(*e)),
         };
-        let reactions = std::mem::take(&mut d.reactions);
+        let next_state = if ok {
+            PromiseState::Fulfilled(val_slot)
+        } else {
+            PromiseState::Rejected(val_slot)
+        };
+        let prev = std::mem::replace(&mut d.reactions, next_state);
         let site = d.site;
         let thrown = match &outcome {
             Ok(_) => None,
@@ -225,13 +227,31 @@ impl Vm {
             d.thrown = thrown.clone();
         }
         if let Err(e) = outcome
-            && reactions.is_empty()
+            && !prev.has_reactions()
         {
             crate::host::unhandled(self, p, e);
         }
-        for r in reactions {
-            self.jobs
-                .push_back(Job::Reaction(r, outcome, thrown.clone()));
+        match prev {
+            PromiseState::PendingNone => {}
+            PromiseState::PendingOne(r) => {
+                self.jobs.push_back(Job::Reaction {
+                    reaction: *r,
+                    value: val_slot,
+                    thrown,
+                    ok,
+                });
+            }
+            PromiseState::PendingMany(list) => {
+                for r in list.0 {
+                    self.jobs.push_back(Job::Reaction {
+                        reaction: r,
+                        value: val_slot,
+                        thrown: thrown.clone(),
+                        ok,
+                    });
+                }
+            }
+            PromiseState::Fulfilled(_) | PromiseState::Rejected(_) => unreachable!(),
         }
     }
 
@@ -247,20 +267,26 @@ impl Vm {
         let Kind::Promise(d) = &mut self.heap[p as usize].kind else {
             return;
         };
-        let outcome = match &d.state {
-            PromiseState::Pending => {
+        let (ok, val_slot) = match &d.reactions {
+            PromiseState::PendingNone
+            | PromiseState::PendingOne(_)
+            | PromiseState::PendingMany(_) => {
                 d.reactions.push(reaction);
                 return;
             }
-            PromiseState::Fulfilled(v) => Ok(*v),
-            PromiseState::Rejected(e) => Err(*e),
+            PromiseState::Fulfilled(v) => (true, *v),
+            PromiseState::Rejected(e) => (false, *e),
         };
         let thrown = d.thrown.clone();
-        if outcome.is_err() {
+        if !ok {
             crate::host::handled(self, p);
         }
-        self.jobs
-            .push_back(Job::Reaction(reaction, outcome, thrown));
+        self.jobs.push_back(Job::Reaction {
+            reaction,
+            value: val_slot,
+            thrown,
+            ok,
+        });
     }
 
     /// A promise's resolve function: adopts thenables through a job, fulfills with anything else.
@@ -284,8 +310,8 @@ impl Vm {
             if !namespace && self.has_program_getter(id, then_key) {
                 self.jobs.push_back(Job::Thenable {
                     promise: p,
-                    thenable: v,
-                    then: Value::Undef,
+                    thenable: Slot::pack(v),
+                    then: Slot::UNDEF,
                 });
                 return;
             }
@@ -297,8 +323,8 @@ impl Vm {
             if self.callable_through(&then) {
                 self.jobs.push_back(Job::Thenable {
                     promise: p,
-                    thenable: v,
-                    then,
+                    thenable: Slot::pack(v),
+                    then: Slot::pack(then),
                 });
                 return;
             }
@@ -366,6 +392,8 @@ impl Vm {
                 thenable,
                 then,
             } => {
+                let thenable = thenable.get();
+                let then = then.get();
                 if let Value::Undef = then {
                     // A program `then` getter (see `resolve_promise`).
                     let (res, rej) = self.create_resolvers(promise);
@@ -412,7 +440,17 @@ impl Vm {
                 )?;
                 self.run_job_frame()
             }
-            Job::Reaction(reaction, outcome, thrown) => {
+            Job::Reaction {
+                reaction,
+                value,
+                thrown,
+                ok,
+            } => {
+                let outcome = if ok {
+                    Ok(value.get())
+                } else {
+                    Err(value.get())
+                };
                 // A rejection goes on as thrown where it was first thrown.
                 if let (Err(e), Some(t)) = (&outcome, thrown) {
                     self.thrown = Some(Box::new((*e, *t)));
@@ -434,8 +472,8 @@ impl Vm {
                 derived,
             } => {
                 let (handler, arg, ok) = match outcome {
-                    Ok(v) => (on_ful, v, true),
-                    Err(e) => (on_rej, e, false),
+                    Ok(v) => (on_ful.get(), v, true),
+                    Err(e) => (on_rej.get(), e, false),
                 };
                 if self.is_callable(&handler) {
                     // A program's rejection handler receives the reason; a promise adopting another passes it on.
@@ -489,18 +527,22 @@ impl Vm {
                     d,
                     Value::Num(failed),
                     value,
-                    cleanup,
+                    cleanup.get(),
                     Value::Undef,
                     &[],
                 )?;
                 self.run_job_frame()
             }
-            Reaction::Restore {
-                derived,
-                outcome: original,
-            } => {
+            Reaction::Restore { derived, value, ok } => {
                 match outcome {
-                    Ok(_) => self.settle(derived, original),
+                    Ok(_) => {
+                        let original = if ok {
+                            Ok(value.get())
+                        } else {
+                            Err(value.get())
+                        };
+                        self.settle(derived, original);
+                    }
                     Err(e) => self.reject(derived, e),
                 }
                 Ok(())

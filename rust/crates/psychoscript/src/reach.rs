@@ -38,7 +38,9 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         t.vals(s.exports.iter());
     }
     if let Some(live) = &vm.live {
-        t.vals(live.values());
+        for s in live.slots() {
+            t.slot_val(s);
+        }
     }
     for &(store, _) in &vm.lends {
         t.id(store);
@@ -59,8 +61,11 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         // Built-in code (`Array.fromAsync`, no positions) and dynamically loaded named modules
         // (`p.source != 0`): their atoms were made after the permanent ones, so they live by their
         // code, without billing the run's heap limit.
-        for p in vm
+        let protos_slice = vm
             .protos
+            .get(vm.boot_protos_len as usize..)
+            .unwrap_or_default();
+        for p in protos_slice
             .iter()
             .filter(|p| p.meta.pos.is_empty() || p.source() != 0)
         {
@@ -68,7 +73,11 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
                 t.atom(a);
             }
         }
-        t.slot_vals(&vm.consts);
+        let consts_slice = vm
+            .consts
+            .get(vm.boot_consts_len as usize..)
+            .unwrap_or_default();
+        t.slot_vals(consts_slice);
         for site in vm.templates_ref() {
             t.vals(site.cooked.iter().flatten());
             t.vals(site.raw.iter());
@@ -104,9 +113,11 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     }
     for j in &vm.jobs {
         match j {
-            Job::Reaction(r, o, _) => {
-                t.reaction(r);
-                t.outcome(o);
+            Job::Reaction {
+                reaction, value, ..
+            } => {
+                t.reaction(reaction);
+                t.slot_val(*value);
             }
             Job::Thenable {
                 promise,
@@ -114,8 +125,8 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
                 then,
             } => {
                 t.id(*promise);
-                t.val(thenable);
-                t.val(then);
+                t.slot_val(*thenable);
+                t.slot_val(*then);
             }
         }
     }
@@ -250,10 +261,22 @@ pub fn barrier_children(o: &Obj, visit: &mut impl FnMut(Ref)) {
                 t.slot_vals(&values[..]);
             }
         }
-        Props::ShapedVec { shape, values } => {
+        Props::Shaped16 { shape, values } => {
             if !shape.is_empty() {
                 (t.0)(Ref::Shape(*shape));
-                t.slot_vals(values);
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::Shaped32 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::Shaped64 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
             }
         }
         Props::Shared(d) => {
@@ -460,8 +483,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 on_rej,
                 derived,
             } => {
-                self.val(on_ful);
-                self.val(on_rej);
+                self.slot_val(*on_ful);
+                self.slot_val(*on_rej);
                 self.id(*derived);
             }
             Reaction::Await(_) | Reaction::Program => {}
@@ -469,12 +492,12 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             Reaction::Resolve(t) => self.id(*t),
             Reaction::Comb { comb, .. } => self.id(*comb),
             Reaction::Finally { cleanup, derived } => {
-                self.val(cleanup);
+                self.slot_val(*cleanup);
                 self.id(*derived);
             }
-            Reaction::Restore { derived, outcome } => {
+            Reaction::Restore { derived, value, .. } => {
                 self.id(*derived);
-                self.outcome(outcome);
+                self.slot_val(*value);
             }
             Reaction::AwaitGen(g) | Reaction::GenReturn(g) => self.id(*g),
             Reaction::FromSync { made, close, .. } => {
@@ -539,15 +562,16 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 self.val(&b.1);
                 self.vals(b.2.iter());
             }
-            Kind::Promise(p) => {
-                match &p.state {
-                    PromiseState::Pending => {}
-                    PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => self.val(v),
+            Kind::Promise(p) => match &p.reactions {
+                PromiseState::PendingNone => {}
+                PromiseState::PendingOne(r) => self.reaction(r),
+                PromiseState::PendingMany(list) => {
+                    for r in &list.0 {
+                        self.reaction(r);
+                    }
                 }
-                for r in &p.reactions {
-                    self.reaction(r);
-                }
-            }
+                PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => self.slot_val(*v),
+            },
             Kind::Generator(g) => self.gen_state(g),
             Kind::ArrayIter { target, .. }
             | Kind::MapIter { target, .. }
@@ -594,8 +618,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 }
             }
             Kind::Accessor(a) => {
-                self.val(&a.get);
-                self.val(&a.set);
+                self.slot_val(a.get);
+                self.slot_val(a.set);
             }
             Kind::AsyncFromSync { sync, next } => {
                 self.id(*sync);

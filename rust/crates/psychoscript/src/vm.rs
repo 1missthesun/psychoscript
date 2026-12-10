@@ -158,8 +158,8 @@ pub struct Coroutine {
 
 pub enum Reaction {
     Then {
-        on_ful: Value,
-        on_rej: Value,
+        on_ful: Slot,
+        on_rej: Slot,
         derived: Id,
     },
     Await(u32),
@@ -170,12 +170,13 @@ pub enum Reaction {
         index: u32,
     },
     Finally {
-        cleanup: Value,
+        cleanup: Slot,
         derived: Id,
     },
     Restore {
         derived: Id,
-        outcome: Result<Value, Value>,
+        value: Slot,
+        ok: bool,
     },
     Program,
     /// Resume the crossing to the host (`cross`) that awaited.
@@ -199,19 +200,24 @@ pub enum Reaction {
     },
 }
 
+const _: () = assert!(std::mem::size_of::<Reaction>() <= 24);
+
 pub enum Job {
     /// A reaction to a settled promise, with where a rejection's reason was thrown.
-    Reaction(
-        Reaction,
-        Result<Value, Value>,
-        Option<Box<crate::object::Thrown>>,
-    ),
+    Reaction {
+        reaction: Reaction,
+        value: Slot,
+        thrown: Option<Box<crate::object::Thrown>>,
+        ok: bool,
+    },
     Thenable {
         promise: Id,
-        thenable: Value,
-        then: Value,
+        thenable: Slot,
+        then: Slot,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<Job>() <= 48);
 
 #[derive(Clone)]
 pub struct Names {
@@ -325,7 +331,7 @@ pub struct Vm {
     pub(crate) arg_pool: Vec<Vec<Value>>,
     /// The parts of a `Concat` instruction, kept between them so joining allocates no list.
     pub(crate) concat_parts: Vec<StrId>,
-    pub char_strs: Vec<StrId>,
+    pub char_strs: std::borrow::Cow<'static, [StrId]>,
     pub rng: u64,
     /// A suspend (or a round trip) asks the run to stop at its next safe point.
     pub suspend_wanted: bool,
@@ -429,6 +435,10 @@ pub struct Vm {
     pub(crate) log_dropped: usize,
     /// Wrapper lines a lowered program (or loaded source) was prepended with, subtracted when reporting a position.
     pub(crate) line_offset: u32,
+    /// Immutable `BootImage` prefix lengths in `protos` and `consts`, skipped by `reach::roots_but`
+    /// because all boot atoms, strings, and heap objects live in the permanent boot prefix.
+    pub(crate) boot_protos_len: u32,
+    pub(crate) boot_consts_len: u32,
     /// Per-VM hidden-class (`Shape`) table for `Props::Shaped*` objects and O(1) slot-index ICs.
     pub(crate) shapes: crate::shape::ShapeTable,
     /// With labels on (`Runtime::labels`), their state (see `label_vm.rs`); `None` otherwise. Last, with the cold
@@ -473,11 +483,11 @@ impl Vm {
         let mut vm = Self::bare(
             host,
             limits,
+            image.heap.clone_base(),
             atoms,
             image.names.clone(),
-            image.char_strs.clone(),
+            std::borrow::Cow::Borrowed(image.char_strs.as_slice()),
         );
-        vm.heap = image.heap.clone_base();
         vm.realm = image.realm.clone();
         vm.global_map = image.global_map.clone();
         vm
@@ -512,10 +522,18 @@ impl Vm {
         };
         // Static text, as the built-in names are: a copy of the image's strings then allocates none of them.
         const ASCII: &str = "\0\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7f";
-        let char_strs = (0..128)
+        let char_strs: Vec<StrId> = (0..128)
             .map(|c| atoms.alloc_static(&ASCII[c..c + 1]))
             .collect();
-        Self::bare(host, limits, atoms, names, char_strs)
+        // Room for what a fresh runtime makes (about 290 objects) and a small program's own.
+        Self::bare(
+            host,
+            limits,
+            Heap::with_capacity(320),
+            atoms,
+            names,
+            std::borrow::Cow::Owned(char_strs),
+        )
     }
 
     /// A VM that starts from a runtime's cached boot image: the state its boot modules left, ready for a program.
@@ -527,16 +545,18 @@ impl Vm {
         let mut vm = Self::bare(
             host,
             limits,
+            crate::collector::Heap::from_boot(&boot.heap_objs, boot.heap_weak),
             Strings::from_base(boot.atoms.clone()),
             boot.names.clone(),
             boot.char_strs.clone(),
         );
-        vm.heap = crate::collector::Heap::from_boot(&boot.heap_objs, boot.heap_weak);
         vm.cells = boot.cells.clone();
         vm.realm = boot.realm.clone();
         vm.global_map = boot.global_map.clone();
         vm.protos = boot.protos.clone();
         vm.consts = boot.consts.clone();
+        vm.boot_protos_len = boot.protos.len() as u32;
+        vm.boot_consts_len = boot.consts.len() as u32;
         vm.templates = boot.templates.clone();
         vm.template_objs = boot.template_objs.clone();
         vm.globals = boot.globals.clone();
@@ -555,9 +575,10 @@ impl Vm {
     fn bare(
         host: crate::host::RunHost,
         limits: Limits,
+        heap: Heap,
         atoms: Strings,
         names: Names,
-        char_strs: Vec<StrId>,
+        char_strs: std::borrow::Cow<'static, [StrId]>,
     ) -> Self {
         let seed = crate::time::SystemTime::now()
             .duration_since(crate::time::UNIX_EPOCH)
@@ -568,9 +589,7 @@ impl Vm {
             .label_hook()
             .map(|hook| Box::new(crate::label_vm::LabelState::new(hook, host.derivations())));
         Vm {
-            // Room for what a fresh runtime makes (about 290 objects) and a small program's own: a waiting run keeps
-            // this, so it is not sized for a large one, which grows it.
-            heap: Heap::with_capacity(320),
+            heap,
             cells: Vec::new(),
             atoms,
             stack: Vec::with_capacity(128),
@@ -617,11 +636,11 @@ impl Vm {
             resumable_run: false,
             snapshot_base: crate::snapshot::Base::default(),
             resumed: false,
-            native_proto: Arc::new(crate::native::proto()),
-            no_upvals: Arc::from([]),
+            native_proto: crate::native::shared_proto(),
+            no_upvals: crate::native::empty_upvals(),
             entered: false,
             arrays_walked: true,
-            code: std::sync::Arc::from(""),
+            code: crate::native::empty_code(),
             program: None,
             locale: None,
             convert_ok: false,
@@ -655,10 +674,35 @@ impl Vm {
             log_bytes: 0,
             log_dropped: 0,
             line_offset: 0,
+            boot_protos_len: 0,
+            boot_consts_len: 0,
             shapes: crate::shape::ShapeTable::default(),
             #[cfg(feature = "labels")]
             labels,
         }
+    }
+
+    /// Reclaims hidden-class shapes unreachable from any live heap object, pruning dead transition
+    /// edges and freeing dead shape allocations so long-lived sessions do not stay cap-saturated.
+    pub(crate) fn reclaim_dead_shapes(&mut self) {
+        if self.shapes.is_empty() || self.heap.marking {
+            return;
+        }
+        let mut live = vec![false; self.shapes.slot_count()];
+        for o in self.heap.owned_objs() {
+            if let Some(mut sid) = o.props.shape_id() {
+                while !sid.is_empty() {
+                    let idx = sid.0 as usize - 1;
+                    if live[idx] {
+                        break;
+                    }
+                    live[idx] = true;
+                    sid = self.shapes.parent_of(sid);
+                }
+            }
+        }
+        let gc_cycles = self.gc_cycles();
+        self.shapes.sweep_dead(&live, gc_cycles);
     }
 
     #[inline]
@@ -681,6 +725,8 @@ impl Vm {
         self.templates = program.templates;
         self.consts = program.consts;
         self.protos = program.protos;
+        self.boot_protos_len = 0;
+        self.boot_consts_len = 0;
         self.globals = program
             .globals
             .iter()
@@ -1394,7 +1440,7 @@ impl Vm {
         if let Some(m) = self.heap_meter.as_deref_mut() {
             m.debt += 2 * s.len() as u64;
         }
-        Value::Str(self.atoms.alloc_str(s))
+        Value::Str(self.atoms.alloc_inline_str(s))
     }
 
     /// The interned string for a fixed text, without allocating a new one each time.
@@ -2861,6 +2907,19 @@ impl Vm {
             self.stack.truncate(fpos);
             return self.call_native_op(f, id, this, &[]);
         }
+        if argc == 1 {
+            let a0 = self.stack[fpos + 2].get();
+            let this = self.stack[fpos + 1].get();
+            self.stack.truncate(fpos);
+            return self.call_native_op(f, id, this, &[a0]);
+        }
+        if argc == 2 {
+            let a0 = self.stack[fpos + 2].get();
+            let a1 = self.stack[fpos + 3].get();
+            let this = self.stack[fpos + 1].get();
+            self.stack.truncate(fpos);
+            return self.call_native_op(f, id, this, &[a0, a1]);
+        }
         if argc <= 8 {
             let mut buf = [Value::Undef; 8];
             for (dst, slot) in buf[..argc].iter_mut().zip(&self.stack[fpos + 2..]) {
@@ -2880,9 +2939,24 @@ impl Vm {
         res
     }
 
-    /// Fast native dispatch for `Generator.prototype.next`, `String.prototype.charCodeAt`, and
-    /// pure-numeric 1-arg/2-arg `Math.*` directly on stack `Slot`s, falling back to
-    /// `call_native_dispatch` otherwise. Outlined with the same 4-arg register signature as
+    #[inline(always)]
+    fn lookup_map_key_slot(&self, s: Slot) -> Option<crate::object::MapKey> {
+        if s.is_num() {
+            let n = s.f();
+            let n = if n == 0.0 { 0.0 } else { n };
+            return Some(crate::object::MapKey::Num(if n.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                n.to_bits()
+            }));
+        }
+        self.lookup_map_key(&s.get())
+    }
+
+    /// Fast native dispatch for `Generator.prototype.next`, `String.prototype.charCodeAt`,
+    /// pure-numeric 1-arg/2-arg `Math.*`, `Array.isArray`, `Array.prototype.{push,pop}`,
+    /// `Map.prototype.{get,has}`, and `Set.prototype.has` directly on stack `Slot`s, falling back
+    /// to `call_native_dispatch` otherwise. Outlined with the same 4-arg register signature as
     /// `call_native_dispatch` so `call_op` stays small and tail-calls both paths without spilling
     /// `argc`.
     #[inline(never)]
@@ -2907,6 +2981,115 @@ impl Vm {
                     self.stack.push(sent);
                 }
                 return Ok(true);
+            }
+        } else if fast == FastMath::ArrayIsArray {
+            let is_arr = argc >= 1
+                && self.stack[fpos + 2]
+                    .obj()
+                    .is_some_and(|oid| matches!(self.heap[oid as usize].kind, Kind::Array(_)));
+            self.stack[fpos] = Slot::bool(is_arr);
+            self.stack.truncate(fpos + 1);
+            self.spend(NATIVE_FUEL);
+            return Ok(false);
+        } else if fast == FastMath::ArrayPush {
+            if argc == 1
+                && !self.heap.marking
+                && self.heap_meter.is_none()
+                && let Some(oid) = self.stack[fpos + 1].obj()
+                && self.heap[oid as usize].flags == 0
+            {
+                let val = self.stack[fpos + 2];
+                if val.obj().is_none()
+                    && !val.is_lbl()
+                    && let Kind::Array(items) = &mut self.heap[oid as usize].kind
+                    && items.len() < crate::ops::MAX_ARRAY_LEN
+                {
+                    items.push(val);
+                    let len = items.len() as f64;
+                    self.stack[fpos] = Slot::num(len);
+                    self.stack.truncate(fpos + 1);
+                    self.spend(NATIVE_FUEL);
+                    return Ok(false);
+                }
+            }
+        } else if fast == FastMath::ArrayPop {
+            if !self.heap.marking
+                && self.heap_meter.is_none()
+                && let Some(oid) = self.stack[fpos + 1].obj()
+                && self.heap[oid as usize].flags == 0
+                && let Kind::Array(items) = &mut self.heap[oid as usize].kind
+            {
+                let popped = match items.pop() {
+                    Some(s) if !s.is_uninit() => s,
+                    _ => Slot::UNDEF,
+                };
+                self.stack[fpos] = popped;
+                self.stack.truncate(fpos + 1);
+                self.spend(NATIVE_FUEL);
+                return Ok(false);
+            }
+        } else if fast == FastMath::MapGet {
+            if let Some(oid) = self.stack[fpos + 1].obj()
+                && matches!(self.heap[oid as usize].kind, Kind::Map(_))
+            {
+                let key_slot = if argc >= 1 {
+                    self.stack[fpos + 2]
+                } else {
+                    Slot::UNDEF
+                };
+                let out = match self.lookup_map_key_slot(key_slot) {
+                    Some(key) => {
+                        let Kind::Map(m) = &self.heap[oid as usize].kind else {
+                            unreachable!();
+                        };
+                        m.get_slot(key).unwrap_or(Slot::UNDEF)
+                    }
+                    None => Slot::UNDEF,
+                };
+                self.stack[fpos] = out;
+                self.stack.truncate(fpos + 1);
+                self.spend(NATIVE_FUEL);
+                return Ok(false);
+            }
+        } else if fast == FastMath::MapHas {
+            if let Some(oid) = self.stack[fpos + 1].obj()
+                && matches!(self.heap[oid as usize].kind, Kind::Map(_))
+            {
+                let key_slot = if argc >= 1 {
+                    self.stack[fpos + 2]
+                } else {
+                    Slot::UNDEF
+                };
+                let found = self.lookup_map_key_slot(key_slot).is_some_and(|key| {
+                    let Kind::Map(m) = &self.heap[oid as usize].kind else {
+                        unreachable!();
+                    };
+                    m.has(key)
+                });
+                self.stack[fpos] = Slot::bool(found);
+                self.stack.truncate(fpos + 1);
+                self.spend(NATIVE_FUEL);
+                return Ok(false);
+            }
+        } else if fast == FastMath::SetHas {
+            if let Some(oid) = self.stack[fpos + 1].obj()
+                && matches!(self.heap[oid as usize].kind, Kind::Set(_))
+            {
+                let key_slot = if argc >= 1 {
+                    self.stack[fpos + 2]
+                } else {
+                    Slot::UNDEF
+                };
+                let found = self.lookup_map_key_slot(key_slot).is_some_and(|key| {
+                    let Kind::Set(s) = &self.heap[oid as usize].kind else {
+                        unreachable!();
+                    };
+                    s.has(key)
+                });
+                self.stack[fpos] = Slot::bool(found);
+                self.stack.truncate(fpos + 1);
+                self.spend(NATIVE_FUEL);
+                return Ok(false);
             }
         } else {
             let res = if argc == 1 {
@@ -4470,9 +4653,7 @@ impl Vm {
             return None;
         }
         let desc = self.shapes.get(shape);
-        if let Some(&(k, _)) = desc.slots.get(hint)
-            && k == key
-        {
+        if desc.key_at(hint) == Some(key) {
             return Some(Some(values[hint]));
         }
         let i = desc.find(key)?;
@@ -4535,8 +4716,14 @@ impl Vm {
             crate::object::Props::Shaped8 { shape, values } => {
                 self.ic_read_shaped(*shape, &values[..], key, hint, ic)
             }
-            crate::object::Props::ShapedVec { shape, values } => {
-                self.ic_read_shaped(*shape, values, key, hint, ic)
+            crate::object::Props::Shaped16 { shape, values } => {
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+            }
+            crate::object::Props::Shaped32 { shape, values } => {
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+            }
+            crate::object::Props::Shaped64 { shape, values } => {
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
             }
             crate::object::Props::Shared(d) => {
                 Self::ic_read_slice(&d.items, d.index.as_ref(), key, hint, ic)
@@ -4655,13 +4842,15 @@ impl Vm {
             crate::object::Props::Shaped2 { shape, .. }
             | crate::object::Props::Shaped4 { shape, .. }
             | crate::object::Props::Shaped8 { shape, .. }
-            | crate::object::Props::ShapedVec { shape, .. } => {
+            | crate::object::Props::Shaped16 { shape, .. }
+            | crate::object::Props::Shaped32 { shape, .. }
+            | crate::object::Props::Shaped64 { shape, .. } => {
                 let shape = *shape;
                 if shape.is_empty() {
                     return false;
                 }
                 let desc = self.shapes.get(shape);
-                let (idx, flags, missed) = if let Some(&(k, f)) = desc.slots.get(hint)
+                let (idx, flags, missed) = if let Some((k, f)) = desc.slot_at(hint)
                     && k == key
                 {
                     (hint, f, false)
@@ -4669,7 +4858,7 @@ impl Vm {
                     let Some(i) = desc.find(key) else {
                         return false;
                     };
-                    (i, desc.slots[i].1, true)
+                    (i, desc.flags_at(i), true)
                 };
                 if flags & WRITABLE == 0 {
                     return false;
@@ -4682,7 +4871,9 @@ impl Vm {
                     crate::object::Props::Shaped2 { values, .. } => values[idx] = val,
                     crate::object::Props::Shaped4 { values, .. } => values[idx] = val,
                     crate::object::Props::Shaped8 { values, .. } => values[idx] = val,
-                    crate::object::Props::ShapedVec { values, .. } => values[idx] = val,
+                    crate::object::Props::Shaped16 { values, .. } => values[idx] = val,
+                    crate::object::Props::Shaped32 { values, .. } => values[idx] = val,
+                    crate::object::Props::Shaped64 { values, .. } => values[idx] = val,
                     _ => unreachable!("shape did not change"),
                 }
                 true
@@ -8385,8 +8576,17 @@ mod layout {
     #[test]
     fn obj_is_one_cache_line() {
         assert_eq!(std::mem::size_of::<crate::object::Props>(), 16);
+        assert_eq!(std::mem::size_of::<crate::shape::ShapeSlot>(), 4);
+        assert!(std::mem::size_of::<super::Reaction>() <= 24);
+        assert!(std::mem::size_of::<super::Job>() <= 48);
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(std::mem::size_of::<crate::object::Obj>(), 64);
+        {
+            assert_eq!(std::mem::size_of::<crate::object::Obj>(), 64);
+            assert_eq!(std::mem::size_of::<crate::strings::StrBuf>(), 24);
+            assert!(std::mem::size_of::<crate::object::PromiseData>() <= 32);
+        }
+        #[cfg(target_pointer_width = "32")]
+        assert!(std::mem::size_of::<crate::strings::StrBuf>() <= 16);
     }
 }
 
@@ -8959,5 +9159,244 @@ mod string_ic_tests {
             .json()
             .expect("looped write to Error.prototype.message");
         assert_eq!(out2, serde_json::json!(["changed", "again", "again"]));
+    }
+
+    #[test]
+    fn vm_boot_shares_static_native_proto_upvals_code_and_char_strs() {
+        let vm_a = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        let vm_b = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        assert!(Arc::ptr_eq(&vm_a.native_proto, &vm_b.native_proto));
+        assert!(Arc::ptr_eq(&vm_a.no_upvals, &vm_b.no_upvals));
+        assert!(Arc::ptr_eq(&vm_a.code, &vm_b.code));
+        assert!(matches!(vm_a.char_strs, std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(vm_b.char_strs, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn live_session_reclaims_saturated_shapes_on_gc_and_trim_idle() {
+        let rt = crate::Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &crate::ProgramOptions::new())
+            .expect("live session");
+
+        // Create the retained 2-property object BEFORE saturating root transitions so it genuinely
+        // holds a `Props::Shaped2` hidden class that must survive reclamation.
+        let r_live = session
+            .enter(|ctx| {
+                let kept = ctx
+                    .eval_module(
+                        r#"
+                        const kept = { keepA: 10, keepB: 20 };
+                        for (let i = 0; i < 600; i++) {
+                            const o = {};
+                            o["k_" + i] = i;
+                            o["v_" + i] = i * 2;
+                        }
+                        return kept;
+                        "#,
+                        "saturate_shapes.js",
+                    )
+                    .expect("saturate");
+                ctx.root(kept).expect("root kept")
+            })
+            .expect("enter saturate");
+
+        let has_shaped_kept = |vm: &super::Vm| {
+            vm.heap.owned_objs().any(|o| {
+                matches!(
+                    o.props,
+                    crate::object::Props::Shaped2 { shape, .. }
+                        if vm.shapes.slot(shape, 0).is_some_and(|(k, _)| vm.atoms.text(k) == "keepA")
+                            && vm.shapes.slot(shape, 1).is_some_and(|(k, _)| vm.atoms.text(k) == "keepB")
+                )
+            })
+        };
+        assert!(
+            has_shaped_kept(session.vm()),
+            "kept object must be Shaped2 before reclamation"
+        );
+
+        session.collect_garbage();
+        assert!(
+            has_shaped_kept(session.vm()),
+            "kept object must stay Shaped2 after reclamation"
+        );
+        assert_eq!(
+            session.vm().shapes.heap_bytes(),
+            session.vm().shapes.recompute_heap_bytes()
+        );
+        assert!(
+            session.vm().shapes.live_count() <= 8,
+            "expected dead ephemeral shapes to be reclaimed, got {}",
+            session.vm().shapes.live_count()
+        );
+
+        // Kept object stays intact and newly created shapes work again after reclamation.
+        let vals = session
+            .enter(|ctx| {
+                let obj = ctx.get_root(r_live).expect("kept root");
+                let a = ctx.get(obj, "keepA").expect("keepA").as_f64();
+                let b = ctx.get(obj, "keepB").expect("keepB").as_f64();
+                let fresh = ctx
+                    .eval_module(
+                        "const x = { fresh1: 1, fresh2: 2, fresh3: 3 }; return x.fresh1 + x.fresh2 + x.fresh3;",
+                        "after_reclaim.js",
+                    )
+                    .expect("after reclaim")
+                    .as_f64();
+                (a, b, fresh)
+            })
+            .expect("enter verify");
+        assert_eq!(vals, (Some(10.0), Some(20.0), Some(6.0)));
+
+        session.unroot(&[r_live]);
+        session.trim_idle();
+        assert_eq!(
+            session.vm().shapes.heap_bytes(),
+            session.vm().shapes.recompute_heap_bytes()
+        );
+    }
+
+    #[test]
+    fn fast_math_array_map_set_parity_and_bailouts() {
+        let src = r#"
+            // Array.isArray
+            const isArr = [
+                Array.isArray([]),
+                Array.isArray([1, 2]),
+                Array.isArray({}),
+                Array.isArray("abc"),
+                Array.isArray(42),
+                Array.isArray(null),
+                Array.isArray(undefined),
+                Array.isArray(),
+            ];
+
+            // Array.prototype.push / pop fast paths (primitives) & slow paths (objects, multi-arg,
+            // holes, frozen, sealed, non-extensible, empty pop).
+            const a = [];
+            const l1 = a.push(1);
+            const l2 = a.push("hi");
+            const l3 = a.push(true);
+            const obj = { x: 9 };
+            const l4 = a.push(obj);
+            const l5 = a.push(10, 20);
+            const p1 = a.pop();
+            const p2 = a.pop();
+            const p3 = a.pop();
+            const p4 = a.pop();
+            const p5 = a.pop();
+            const p6 = a.pop();
+            const pEmpty = a.pop();
+
+            // Hole pop yields undefined.
+            const holey = new Array(2);
+            holey[0] = 1;
+            const holePop = holey.pop();
+
+            // Frozen / non-extensible bailout throws TypeError.
+            const frozen = Object.freeze([1, 2]);
+            let frozenPushThrew = false;
+            try { frozen.push(3); } catch (e) { frozenPushThrew = e instanceof TypeError; }
+            let frozenPopThrew = false;
+            try { frozen.pop(); } catch (e) { frozenPopThrew = e instanceof TypeError; }
+
+            // Map.prototype.get / has & Set.prototype.has (numbers, -0/+0, NaN, strings, objects, missing).
+            const m = new Map();
+            const kObj = { id: 1 };
+            m.set(0, "zero");
+            m.set(NaN, "nan");
+            m.set("hello", 77);
+            m.set(kObj, "obj");
+            m.set(undefined, "undef");
+            const mapRes = [
+                m.get(-0),
+                m.get(NaN),
+                m.get("hello"),
+                m.get(kObj),
+                m.get(undefined),
+                m.get(),
+                m.get("missing"),
+                m.has(-0),
+                m.has(NaN),
+                m.has("hello"),
+                m.has(kObj),
+                m.has("missing"),
+                m.has(),
+            ];
+            let mapRecvThrew = false;
+            try { Map.prototype.get.call({}, "a"); } catch (e) { mapRecvThrew = e instanceof TypeError; }
+
+            const s = new Set([0, NaN, "alpha", kObj, null]);
+            const setRes = [
+                s.has(-0),
+                s.has(NaN),
+                s.has("alpha"),
+                s.has(kObj),
+                s.has(null),
+                s.has("beta"),
+                s.has(),
+            ];
+            let setRecvThrew = false;
+            try { Set.prototype.has.call({}, "a"); } catch (e) { setRecvThrew = e instanceof TypeError; }
+
+            return {
+                isArr,
+                lens: [l1, l2, l3, l4, l5],
+                pops: [p1, p2, p3 === obj, p4, p5, p6, pEmpty === undefined, holePop === undefined],
+                frozenPushThrew,
+                frozenPopThrew,
+                mapRes,
+                mapRecvThrew,
+                setRes,
+                setRecvThrew,
+            };
+        "#;
+        let out = crate::Runtime::make()
+            .execute(src)
+            .json()
+            .expect("fast_math");
+        assert_eq!(
+            out,
+            serde_json::json!({
+                "isArr": [true, true, false, false, false, false, false, false],
+                "lens": [1, 2, 3, 4, 6],
+                "pops": [20, 10, true, true, "hi", 1, true, true],
+                "frozenPushThrew": true,
+                "frozenPopThrew": true,
+                "mapRes": ["zero", "nan", 77, "obj", "undef", "undef", null, true, true, true, true, false, true],
+                "mapRecvThrew": true,
+                "setRes": [true, true, true, true, true, false, false],
+                "setRecvThrew": true,
+            })
+        );
+
+        // Verify fast_math_of restores all 6 new tags accurately (used on snapshot restore).
+        let vm = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        let check_tag = |holder: crate::value::Id, name: &str, expected: FastMath| {
+            let key = vm.atoms.lookup(name).expect("key");
+            let Value::Obj(fn_id) = vm.heap[holder as usize]
+                .props
+                .get(key, &vm.shapes)
+                .expect("method")
+            else {
+                panic!("expected native fn");
+            };
+            let Kind::Native { f, fast, .. } = vm.heap[fn_id as usize].kind else {
+                panic!("expected Kind::Native");
+            };
+            assert!(fast == expected);
+            assert!(crate::builtins::fast_math_of(f) == expected);
+        };
+        let array_ctor = match vm.global_map.get(&vm.atoms.lookup("Array").expect("Array")) {
+            Some(&Value::Obj(id)) => id,
+            _ => panic!("expected Array ctor"),
+        };
+        check_tag(array_ctor, "isArray", FastMath::ArrayIsArray);
+        check_tag(vm.realm.array_proto, "push", FastMath::ArrayPush);
+        check_tag(vm.realm.array_proto, "pop", FastMath::ArrayPop);
+        check_tag(vm.realm.map_proto, "get", FastMath::MapGet);
+        check_tag(vm.realm.map_proto, "has", FastMath::MapHas);
+        check_tag(vm.realm.set_proto, "has", FastMath::SetHas);
     }
 }

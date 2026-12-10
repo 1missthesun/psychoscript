@@ -1431,6 +1431,8 @@ pub struct Gc {
     weak: Option<Box<Weak>>,
     /// The freed slots allocations reuse while `Vm::making_builtins` records them.
     made: Option<Vec<Id>>,
+    /// Number of completed GC cycles (incremented each time a sweep returns to `Phase::Idle`).
+    cycles: u64,
 }
 
 /// The cycle's last stage when the sweep left the heap much larger than the run needs (`Vm::gc_sparse`): it frees
@@ -1525,6 +1527,7 @@ impl Gc {
             trim: None,
             weak: None,
             made: None,
+            cycles: 0,
         }
     }
 
@@ -3936,6 +3939,12 @@ impl Vm {
         self.gc.phase == Phase::Idle
     }
 
+    /// Number of completed GC cycles for this VM.
+    #[inline(always)]
+    pub(crate) fn gc_cycles(&self) -> u64 {
+        self.gc.cycles
+    }
+
     fn gc_finish_cycle(&mut self) {
         loop {
             self.gc.debt = MAX_WORK;
@@ -4267,6 +4276,7 @@ impl Vm {
         let finished_mode = self.gc.shrink_mode;
         self.atoms.gc.phase = Phase::Idle;
         self.gc.phase = Phase::Idle;
+        self.gc.cycles = self.gc.cycles.wrapping_add(1);
         self.gc.shrink_mode = GcShrinkMode::Compute;
         self.gc.trigger = if stress() {
             0

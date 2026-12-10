@@ -1773,17 +1773,17 @@ fn promise_like_method(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> 
     let (first, second) = (crate::builtins::arg(args, 0), crate::builtins::arg(args, 1));
     let reaction = match vm.text(name) {
         "then" => crate::vm::Reaction::Then {
-            on_ful: first,
-            on_rej: second,
+            on_ful: Slot::pack(first),
+            on_rej: Slot::pack(second),
             derived,
         },
         "catch" => crate::vm::Reaction::Then {
-            on_ful: Value::Undef,
-            on_rej: first,
+            on_ful: Slot::UNDEF,
+            on_rej: Slot::pack(first),
             derived,
         },
         _ if vm.is_callable(&first) => crate::vm::Reaction::Finally {
-            cleanup: first,
+            cleanup: Slot::pack(first),
             derived,
         },
         _ => crate::vm::Reaction::Resolve(derived),
@@ -2145,11 +2145,11 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
     if vm.host.translate.promises == TranslatePromises::Await
         && let Kind::Promise(p) = &vm.heap[id as usize].kind
     {
-        let PromiseState::Fulfilled(result) = p.state else {
+        let PromiseState::Fulfilled(result) = p.reactions else {
             cx.waiting.push(*v);
             return Ok(Visit::Done(Some(HostValue::Undefined)));
         };
-        return Ok(Visit::Await(id, result));
+        return Ok(Visit::Await(id, result.get()));
     }
     if vm.heap[id as usize].is_callable() || crate::cross::opaque(&vm.heap[id as usize].kind) {
         let what = describe(vm, v);

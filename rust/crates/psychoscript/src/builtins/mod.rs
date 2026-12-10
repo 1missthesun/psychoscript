@@ -36,6 +36,9 @@ pub(crate) struct Image {
     pub names: crate::vm::Names,
     pub global_map: rustc_hash::FxHashMap<Atom, Value>,
     pub char_strs: Vec<crate::strings::StrId>,
+    /// Native function pointers for `Array.isArray`, `Array.prototype.push`, `Array.prototype.pop`
+    /// so `fast_math_of` can restore their `FastMath` tags without touching `builtins/array.rs`.
+    pub array_fast: Option<(NativeFn, NativeFn, NativeFn)>,
 }
 
 impl Image {
@@ -65,6 +68,7 @@ pub(crate) fn image() -> &'static Image {
         );
         vm.disable_gc();
         vm.setup();
+        let array_fast = extract_array_fast_fns(&vm);
         vm.heap.freeze_for_image(&vm.shapes);
         Image {
             atoms: std::mem::replace(&mut vm.atoms, crate::strings::Strings::new()).into_base(),
@@ -72,9 +76,85 @@ pub(crate) fn image() -> &'static Image {
             realm: vm.realm.clone(),
             names: vm.names.clone(),
             global_map: std::mem::take(&mut vm.global_map),
-            char_strs: std::mem::take(&mut vm.char_strs),
+            char_strs: std::mem::replace(&mut vm.char_strs, std::borrow::Cow::Borrowed(&[]))
+                .into_owned(),
+            array_fast,
         }
     })
+}
+
+fn tag_native_prop(vm: &mut Vm, holder: Id, name: &str, tag: FastMath) {
+    let Some(key) = vm.atoms.lookup(name) else {
+        return;
+    };
+    if let Some(Value::Obj(id)) = vm.heap[holder as usize].props.get(key, &vm.shapes)
+        && let Kind::Native { fast, .. } = &mut vm.heap[id as usize].kind
+    {
+        *fast = tag;
+    }
+}
+
+fn tag_array_fast_methods(vm: &mut Vm) {
+    if let Some(array_key) = vm.atoms.lookup("Array")
+        && let Some(&Value::Obj(array_ctor)) = vm.global_map.get(&array_key)
+    {
+        tag_native_prop(vm, array_ctor, "isArray", FastMath::ArrayIsArray);
+    }
+    let ap = vm.realm.array_proto;
+    tag_native_prop(vm, ap, "push", FastMath::ArrayPush);
+    tag_native_prop(vm, ap, "pop", FastMath::ArrayPop);
+}
+
+fn native_fn_prop(vm: &Vm, holder: Id, name: &str) -> Option<NativeFn> {
+    let key = vm.atoms.lookup(name)?;
+    let Value::Obj(id) = vm.heap[holder as usize].props.get(key, &vm.shapes)? else {
+        return None;
+    };
+    match &vm.heap[id as usize].kind {
+        Kind::Native { f, .. } => Some(*f),
+        _ => None,
+    }
+}
+
+fn extract_array_fast_fns(vm: &Vm) -> Option<(NativeFn, NativeFn, NativeFn)> {
+    let array_key = vm.atoms.lookup("Array")?;
+    let &Value::Obj(array_ctor) = vm.global_map.get(&array_key)? else {
+        return None;
+    };
+    let is_array = native_fn_prop(vm, array_ctor, "isArray")?;
+    let ap = vm.realm.array_proto;
+    let push = native_fn_prop(vm, ap, "push")?;
+    let pop = native_fn_prop(vm, ap, "pop")?;
+    Some((is_array, push, pop))
+}
+
+/// Restores the `FastMath` tag for any built-in native function (used on snapshot restore).
+pub(crate) fn fast_math_of(f: NativeFn) -> FastMath {
+    let fast = string::fast_math_of(f);
+    if fast != FastMath::None {
+        return fast;
+    }
+    if std::ptr::fn_addr_eq(f, collections::MAP_GET) {
+        return FastMath::MapGet;
+    }
+    if std::ptr::fn_addr_eq(f, collections::MAP_HAS) {
+        return FastMath::MapHas;
+    }
+    if std::ptr::fn_addr_eq(f, collections::SET_HAS) {
+        return FastMath::SetHas;
+    }
+    if let Some((is_array, push, pop)) = image().array_fast {
+        if std::ptr::fn_addr_eq(f, is_array) {
+            return FastMath::ArrayIsArray;
+        }
+        if std::ptr::fn_addr_eq(f, push) {
+            return FastMath::ArrayPush;
+        }
+        if std::ptr::fn_addr_eq(f, pop) {
+            return FastMath::ArrayPop;
+        }
+    }
+    FastMath::None
 }
 
 /// Prototypes of the standard-library kinds beyond the core ones in `Realm`.
@@ -485,6 +565,7 @@ impl Vm {
 
         object::setup(self);
         array::setup(self);
+        tag_array_fast_methods(self);
         string::setup(self);
         collections::setup(self);
         iterator::setup(self);

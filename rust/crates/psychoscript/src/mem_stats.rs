@@ -38,7 +38,7 @@ use crate::host::{
 };
 use crate::host_function::{HostError, HostValue, SharedBytes};
 use crate::object::{
-    Accessor, AsyncGen, Closure, Combinator, Failure, GenState, Kind, Obj, OrderedMap, OrderedSet,
+    AsyncGen, Closure, Combinator, Failure, GenState, Kind, Obj, OrderedMap, OrderedSet,
     PromiseData, Thrown,
 };
 use crate::strings::{BaseStrings, StrBuf, StrId, Strings};
@@ -482,7 +482,7 @@ fn obj_payload_bytes(
                 .saturating_add(f.trace.as_ref().map_or(0, String::capacity))
         }),
         Kind::Promise(p) => size_of::<PromiseData>()
-            .saturating_add(vec_bytes(&p.reactions))
+            .saturating_add(p.reactions.heap_bytes())
             .saturating_add(p.thrown.as_deref().map_or(0, thrown_bytes)),
         Kind::Map(m) | Kind::WeakMap(m) => size_of::<OrderedMap>().saturating_add(m.heap_bytes()),
         Kind::Set(s) | Kind::WeakSet(s) => size_of::<OrderedSet>().saturating_add(s.heap_bytes()),
@@ -545,7 +545,7 @@ fn obj_payload_bytes(
                 .saturating_add(gen_state_bytes(&ag.state, seen_shared))
                 .saturating_add(deque_bytes(&ag.queue))
         }
-        Kind::Accessor(_) => size_of::<Accessor>(),
+        Kind::Accessor(_) => 0,
         Kind::BigInt(n) => match n {
             crate::builtins::bigint::BigNum::Small(_) => 0,
             crate::builtins::bigint::BigNum::Large(b) => {
@@ -634,7 +634,7 @@ fn atoms_bytes(atoms: &Strings, seen_shared: &mut HashSet<usize>) -> usize {
 
 fn job_bytes(job: &Job) -> usize {
     match job {
-        Job::Reaction(_, _, thrown) => thrown.as_deref().map_or(0, thrown_bytes),
+        Job::Reaction { thrown, .. } => thrown.as_deref().map_or(0, thrown_bytes),
         Job::Thenable { .. } => 0,
     }
 }
@@ -899,7 +899,10 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
         .saturating_add(size_of::<crate::Limits>())
         .saturating_add(vec_bytes(&vm.arg_pool))
         .saturating_add(vec_bytes(&vm.concat_parts))
-        .saturating_add(vec_bytes(&vm.char_strs))
+        .saturating_add(match &vm.char_strs {
+            std::borrow::Cow::Borrowed(_) => 0,
+            std::borrow::Cow::Owned(v) => vec_bytes(v),
+        })
         .saturating_add(arc_slice_bytes(&vm.no_upvals, seen_shared, true))
         .saturating_add(arc_str_bytes(&vm.code, seen_shared))
         .saturating_add(deque_bytes(&vm.replay))
@@ -1208,7 +1211,10 @@ pub(crate) fn boot_image_retained_bytes(
         .saturating_add(hash_table_bytes::<(crate::strings::Atom, Value)>(
             boot.global_map.capacity(),
         ))
-        .saturating_add(vec_bytes(&boot.char_strs))
+        .saturating_add(match &boot.char_strs {
+            std::borrow::Cow::Borrowed(_) => 0,
+            std::borrow::Cow::Owned(v) => vec_bytes(v),
+        })
         .saturating_add(vec_bytes(&boot.protos))
         .saturating_add(vec_bytes(&boot.consts))
         .saturating_add(vec_bytes(&boot.templates))
@@ -2210,11 +2216,14 @@ mod tests {
         let b2_b = vm2.allocated_bytes_dedup(&mut seen_b);
         let mod_b = module.retained_bytes_dedup(&mut seen_b);
 
-        // After `module` populates `seen_shared`, vm1 only counts the static `ProtoMeta::empty()`
-        // shared by `native_proto`; all module `Arc<[Op]>` and `Arc<ProtoMeta>` bytes dedup to 0.
+        // After `module` populates `seen_shared`, vm1 only counts the shared process-wide
+        // `native_proto` (`FuncProto` + `code` + `ProtoMeta::empty()`); all module `Arc<[Op]>` and
+        // `Arc<ProtoMeta>` bytes dedup to 0.
         assert_eq!(
             b1_a.protos_shared,
-            proto_meta_bytes(&vm1.vm().native_proto.meta)
+            proto_struct_bytes(&vm1.vm().native_proto)
+                + proto_code_bytes(&vm1.vm().native_proto.code)
+                + proto_meta_bytes(&vm1.vm().native_proto.meta)
         );
         assert_eq!(b2_a.protos_shared, 0);
         assert!(
@@ -2307,13 +2316,22 @@ mod tests {
         let mut seen = HashSet::new();
         assert_eq!(atoms_bytes(&atoms, &mut seen), 0);
 
-        // Owned(Box<str>) trims slack capacity from input String and accounts for exact byte len.
+        // Short string (<= INLINE_CAP) fits inline in StrBuf with 0 B owned heap text.
+        let inline_id = atoms.alloc("inline_short".to_owned());
+        assert_eq!(atoms.buf(inline_id).owned_heap_bytes(), 0);
+        assert_eq!(
+            atoms_bytes(&atoms, &mut HashSet::new()),
+            vec_bytes(&atoms.bufs)
+        );
+
+        // Owned(Box<str>) (> INLINE_CAP) trims slack capacity from input String and accounts for
+        // exact byte len.
         let mut slack = String::with_capacity(256);
-        slack.push_str("owned_twelve");
+        slack.push_str("owned_string_over_twenty_one");
         let owned_id = atoms.alloc(slack);
-        assert_eq!(atoms.buf(owned_id).owned_heap_bytes(), 12);
+        assert_eq!(atoms.buf(owned_id).owned_heap_bytes(), 28);
         let after_owned = atoms_bytes(&atoms, &mut HashSet::new());
-        assert_eq!(after_owned, vec_bytes(&atoms.bufs) + 12);
+        assert_eq!(after_owned, vec_bytes(&atoms.bufs) + 28);
 
         // Static string owns 0 heap text bytes.
         let static_id = atoms.alloc_static("static_tail");

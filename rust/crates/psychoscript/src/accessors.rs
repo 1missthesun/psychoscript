@@ -78,7 +78,10 @@ impl Vm {
     pub(crate) fn pair(&self, v: Value) -> Accessor {
         match v {
             Value::Obj(id) => match &self.heap[id as usize].kind {
-                Kind::Accessor(a) => **a,
+                Kind::Accessor(a) => Accessor {
+                    get: a.get.get(),
+                    set: a.set.get(),
+                },
                 _ => Accessor {
                     get: Value::Undef,
                     set: Value::Undef,
@@ -94,7 +97,10 @@ impl Vm {
     pub(crate) fn new_pair(&mut self, get: Value, set: Value) -> Value {
         Value::Obj(self.alloc(Obj::new(
             None,
-            Kind::Accessor(Box::new(Accessor { get, set })),
+            Kind::Accessor(AccessorSlots {
+                get: Slot::pack(get),
+                set: Slot::pack(set),
+            }),
         )))
     }
 

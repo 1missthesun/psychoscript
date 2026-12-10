@@ -818,18 +818,22 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
                 Props::Shaped2 { shape, .. }
                 | Props::Shaped4 { shape, .. }
                 | Props::Shaped8 { shape, .. }
-                | Props::ShapedVec { shape, .. } => {
-                    let meta = vm.shapes.slots(*shape);
-                    vm.stack.reserve(meta.len());
-                    for &(k, f) in meta {
-                        if f & ENUMERABLE == 0 || k <= SYM_LAST {
-                            continue;
+                | Props::Shaped16 { shape, .. }
+                | Props::Shaped32 { shape, .. }
+                | Props::Shaped64 { shape, .. } => {
+                    if !shape.is_empty() {
+                        let desc = vm.shapes.get(*shape);
+                        vm.stack.reserve(desc.len());
+                        for (i, &(k, ())) in desc.keys.iter().enumerate() {
+                            if desc.flags_at(i) & ENUMERABLE == 0 || k <= SYM_LAST {
+                                continue;
+                            }
+                            if vm.atoms.index(k).is_some() {
+                                has_int = true;
+                                break;
+                            }
+                            vm.stack.push(key_slot(&vm.atoms, k));
                         }
-                        if vm.atoms.index(k).is_some() {
-                            has_int = true;
-                            break;
-                        }
-                        vm.stack.push(key_slot(&vm.atoms, k));
                     }
                 }
                 props => {

@@ -12,11 +12,11 @@ pub fn setup(vm: &mut Vm) {
     let mp = vm.realm.map_proto;
     vm.ctor("Map", 0, map_ctor, mp, Value::Undef);
     super::accessors(vm, mp, &["size"]);
+    vm.fast_method(mp, "get", 1, map_get, FastMath::MapGet);
+    vm.fast_method(mp, "has", 1, map_has::<false>, FastMath::MapHas);
     vm.methods(
         mp,
         &[
-            ("get", 1, map_get),
-            ("has", 1, map_has::<false>),
             ("set", 2, map_set),
             ("getOrInsert", 2, super::sets::map_get_or_insert),
             (
@@ -39,10 +39,10 @@ pub fn setup(vm: &mut Vm) {
     let sp = vm.realm.set_proto;
     vm.ctor("Set", 0, set_ctor, sp, Value::Undef);
     super::accessors(vm, sp, &["size"]);
+    vm.fast_method(sp, "has", 1, map_has::<true>, FastMath::SetHas);
     vm.methods(
         sp,
         &[
-            ("has", 1, map_has::<true>),
             ("add", 1, set_add),
             ("delete", 1, map_delete::<true>),
             ("clear", 0, map_clear::<true>),
@@ -271,9 +271,10 @@ fn set_add(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     Ok(this)
 }
 
-/// `Set.prototype.has` and `Map.prototype.has`, which the Set methods may call directly (see `sets::builtin_has`).
+/// `Set.prototype.has`, `Map.prototype.has`, and `Map.prototype.get` (used by `sets::builtin_has` and `fast_math_of`).
 pub(crate) const SET_HAS: crate::vm::NativeFn = map_has::<true>;
 pub(crate) const MAP_HAS: crate::vm::NativeFn = map_has::<false>;
+pub(crate) const MAP_GET: crate::vm::NativeFn = map_get;
 
 fn map_has<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<SET>(vm, &this, "has")?;
@@ -754,8 +755,8 @@ fn promise_then(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     vm.perform_then(
         p,
         Reaction::Then {
-            on_ful,
-            on_rej,
+            on_ful: Slot::pack(on_ful),
+            on_rej: Slot::pack(on_rej),
             derived,
         },
     );
@@ -771,8 +772,8 @@ fn promise_catch(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     vm.perform_then(
         p,
         Reaction::Then {
-            on_ful: Value::Undef,
-            on_rej,
+            on_ful: Slot::UNDEF,
+            on_rej: Slot::pack(on_rej),
             derived,
         },
     );
@@ -804,7 +805,13 @@ fn promise_finally(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let cleanup = reaction_handler(vm, arg(args, 0), "finally")?;
     let derived = vm.new_promise();
     if vm.is_callable(&cleanup) {
-        vm.perform_then(p, Reaction::Finally { cleanup, derived });
+        vm.perform_then(
+            p,
+            Reaction::Finally {
+                cleanup: Slot::pack(cleanup),
+                derived,
+            },
+        );
     } else {
         vm.perform_then(p, Reaction::Resolve(derived));
     }

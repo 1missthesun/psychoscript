@@ -89,10 +89,13 @@ impl DictProps {
         extra: usize,
         shapes: &crate::shape::ShapeTable,
     ) -> Self {
-        let meta = shapes.slots(shape);
-        let mut items = Vec::with_capacity(meta.len().saturating_add(extra).max(2));
-        for (&(k, f), &v) in meta.iter().zip(values.iter()) {
-            items.push(Prop::from_slot(k, v, f));
+        let len = shapes.len_of(shape);
+        let mut items = Vec::with_capacity(len.saturating_add(extra).max(2));
+        if !shape.is_empty() {
+            let desc = shapes.get(shape);
+            for (i, &(k, ())) in desc.keys.iter().enumerate() {
+                items.push(Prop::from_slot(k, values[i], desc.flags_at(i)));
+            }
         }
         let index = if items.len() > INDEX_THRESHOLD {
             Some(
@@ -172,12 +175,16 @@ impl BootProps {
         values: &[Slot],
         shapes: &crate::shape::ShapeTable,
     ) -> Self {
-        let meta = shapes.slots(shape);
-        let items: Box<[Prop]> = meta
-            .iter()
-            .zip(values.iter())
-            .map(|(&(k, f), &v)| Prop::from_slot(k, v, f))
-            .collect();
+        let items: Box<[Prop]> = if shape.is_empty() {
+            Box::default()
+        } else {
+            let desc = shapes.get(shape);
+            desc.keys
+                .iter()
+                .enumerate()
+                .map(|(i, &(k, ()))| Prop::from_slot(k, values[i], desc.flags_at(i)))
+                .collect()
+        };
         let index = if items.len() > INDEX_THRESHOLD {
             Some(
                 items
@@ -205,8 +212,9 @@ impl BootProps {
 ///
 /// - `Empty`: 0 B heap for property-less objects (arrays, closures, maps, sets, promises, `{}`).
 /// - `Inline1`: 0 B heap for single-property objects stored inline in the 16 B enum.
-/// - `Shaped2` / `Shaped4` / `Shaped8` / `ShapedVec`: hidden-class `8 B/slot` value storage paired
-///   with a [`ShapeId`](crate::shape::ShapeId) in `Vm::shapes`.
+/// - `Shaped2` / `Shaped4` / `Shaped8` / `Shaped16` / `Shaped32` / `Shaped64`: single-allocation
+///   hidden-class `8 B/slot` value storage paired with a [`ShapeId`](crate::shape::ShapeId) in
+///   `Vm::shapes` (covering all `MAX_SHAPE_LEN == 64` with zero double indirection).
 /// - `Shared`: thin 8 B `&'static DictProps` pointing into `builtins::image()`.
 /// - `Boot`: thin 8 B `Arc<BootProps>` shared copy-on-write across `BootImage` runs.
 /// - `Dict`: thin 8 B `Box<DictProps>` fallback for deleted, reconfigured, accessor, or
@@ -232,9 +240,16 @@ pub enum Props {
         values: Box<[Slot; 8]>,
         shape: crate::shape::ShapeId,
     },
-    ShapedVec {
-        #[allow(clippy::box_collection)]
-        values: Box<Vec<Slot>>,
+    Shaped16 {
+        values: Box<[Slot; 16]>,
+        shape: crate::shape::ShapeId,
+    },
+    Shaped32 {
+        values: Box<[Slot; 32]>,
+        shape: crate::shape::ShapeId,
+    },
+    Shaped64 {
+        values: Box<[Slot; 64]>,
         shape: crate::shape::ShapeId,
     },
     Shared(&'static DictProps),
@@ -249,8 +264,9 @@ pub enum PropsIter<'a> {
     Empty,
     Inline1(Option<Prop>),
     Shaped {
-        meta: std::slice::Iter<'a, (Atom, u8)>,
-        values: std::slice::Iter<'a, Slot>,
+        shape: &'a crate::shape::Shape,
+        values: &'a [Slot],
+        idx: usize,
     },
     Slice(std::slice::Iter<'a, Prop>),
 }
@@ -263,10 +279,11 @@ impl Iterator for PropsIter<'_> {
         match self {
             PropsIter::Empty => None,
             PropsIter::Inline1(opt) => opt.take(),
-            PropsIter::Shaped { meta, values } => {
-                let &(key, flags) = meta.next()?;
-                let value = *values.next()?;
-                Some(Prop::from_slot(key, value, flags))
+            PropsIter::Shaped { shape, values, idx } => {
+                let i = *idx;
+                let (key, flags) = shape.slot_at(i)?;
+                *idx = i + 1;
+                Some(Prop::from_slot(key, values[i], flags))
             }
             PropsIter::Slice(iter) => iter.next().copied(),
         }
@@ -285,7 +302,7 @@ impl ExactSizeIterator for PropsIter<'_> {
         match self {
             PropsIter::Empty => 0,
             PropsIter::Inline1(opt) => usize::from(opt.is_some()),
-            PropsIter::Shaped { meta, .. } => meta.len(),
+            PropsIter::Shaped { shape, idx, .. } => shape.len().saturating_sub(*idx),
             PropsIter::Slice(iter) => iter.len(),
         }
     }
@@ -329,9 +346,21 @@ impl Props {
                         shape: crate::shape::ShapeId::EMPTY,
                     };
                 }
-                9..=crate::shape::MAX_SHAPE_LEN => {
-                    *self = Props::ShapedVec {
-                        values: Box::new(Vec::with_capacity(n)),
+                9..=16 => {
+                    *self = Props::Shaped16 {
+                        values: Box::new([Slot::UNDEF; 16]),
+                        shape: crate::shape::ShapeId::EMPTY,
+                    };
+                }
+                17..=32 => {
+                    *self = Props::Shaped32 {
+                        values: Box::new([Slot::UNDEF; 32]),
+                        shape: crate::shape::ShapeId::EMPTY,
+                    };
+                }
+                33..=crate::shape::MAX_SHAPE_LEN => {
+                    *self = Props::Shaped64 {
+                        values: Box::new([Slot::UNDEF; 64]),
                         shape: crate::shape::ShapeId::EMPTY,
                     };
                 }
@@ -339,9 +368,52 @@ impl Props {
                     *self = Props::Dict(Box::new(DictProps::with_capacity(n)));
                 }
             },
-            Props::ShapedVec { values, .. } => values.reserve_exact(n),
             Props::Dict(d) => d.items.reserve_exact(n),
             _ => {}
+        }
+    }
+
+    /// Returns the non-empty `ShapeId` if these properties are hidden-class backed.
+    #[inline(always)]
+    pub(crate) fn shape_id(&self) -> Option<crate::shape::ShapeId> {
+        match self {
+            Props::Shaped2 { shape, .. }
+            | Props::Shaped4 { shape, .. }
+            | Props::Shaped8 { shape, .. }
+            | Props::Shaped16 { shape, .. }
+            | Props::Shaped32 { shape, .. }
+            | Props::Shaped64 { shape, .. }
+                if !shape.is_empty() =>
+            {
+                Some(*shape)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn shaped_parts(&self) -> Option<(crate::shape::ShapeId, &[Slot])> {
+        match self {
+            Props::Shaped2 { shape, values } => Some((*shape, &values[..])),
+            Props::Shaped4 { shape, values } => Some((*shape, &values[..])),
+            Props::Shaped8 { shape, values } => Some((*shape, &values[..])),
+            Props::Shaped16 { shape, values } => Some((*shape, &values[..])),
+            Props::Shaped32 { shape, values } => Some((*shape, &values[..])),
+            Props::Shaped64 { shape, values } => Some((*shape, &values[..])),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn shaped_parts_mut(&mut self) -> Option<(crate::shape::ShapeId, &mut [Slot])> {
+        match self {
+            Props::Shaped2 { shape, values } => Some((*shape, &mut values[..])),
+            Props::Shaped4 { shape, values } => Some((*shape, &mut values[..])),
+            Props::Shaped8 { shape, values } => Some((*shape, &mut values[..])),
+            Props::Shaped16 { shape, values } => Some((*shape, &mut values[..])),
+            Props::Shaped32 { shape, values } => Some((*shape, &mut values[..])),
+            Props::Shaped64 { shape, values } => Some((*shape, &mut values[..])),
+            _ => None,
         }
     }
 
@@ -353,7 +425,9 @@ impl Props {
             Props::Shaped2 { shape, .. }
             | Props::Shaped4 { shape, .. }
             | Props::Shaped8 { shape, .. }
-            | Props::ShapedVec { shape, .. } => shape.is_empty(),
+            | Props::Shaped16 { shape, .. }
+            | Props::Shaped32 { shape, .. }
+            | Props::Shaped64 { shape, .. } => shape.is_empty(),
             Props::Shared(d) => d.items.is_empty(),
             Props::Boot(b) => b.items.is_empty(),
             Props::Dict(d) => d.items.is_empty(),
@@ -367,8 +441,10 @@ impl Props {
             Props::Inline1 { .. } => 1,
             Props::Shaped2 { shape, .. }
             | Props::Shaped4 { shape, .. }
-            | Props::Shaped8 { shape, .. } => shapes.len_of(*shape),
-            Props::ShapedVec { values, .. } => values.len(),
+            | Props::Shaped8 { shape, .. }
+            | Props::Shaped16 { shape, .. }
+            | Props::Shaped32 { shape, .. }
+            | Props::Shaped64 { shape, .. } => shapes.len_of(*shape),
             Props::Shared(d) => d.items.len(),
             Props::Boot(b) => b.items.len(),
             Props::Dict(d) => d.items.len(),
@@ -377,42 +453,31 @@ impl Props {
 
     #[inline]
     pub fn iter<'a>(&'a self, shapes: &'a crate::shape::ShapeTable) -> PropsIter<'a> {
+        if let Some((shape, values)) = self.shaped_parts() {
+            if shape.is_empty() {
+                return PropsIter::Empty;
+            }
+            let desc = shapes.get(shape);
+            return PropsIter::Shaped {
+                shape: desc,
+                values: &values[..desc.len()],
+                idx: 0,
+            };
+        }
         match self {
             Props::Empty => PropsIter::Empty,
             Props::Inline1 { value, key, flags } => {
                 PropsIter::Inline1(Some(Prop::from_slot(*key, *value, *flags)))
             }
-            Props::Shaped2 { shape, values } => {
-                let meta = shapes.slots(*shape);
-                PropsIter::Shaped {
-                    meta: meta.iter(),
-                    values: values[..meta.len()].iter(),
-                }
-            }
-            Props::Shaped4 { shape, values } => {
-                let meta = shapes.slots(*shape);
-                PropsIter::Shaped {
-                    meta: meta.iter(),
-                    values: values[..meta.len()].iter(),
-                }
-            }
-            Props::Shaped8 { shape, values } => {
-                let meta = shapes.slots(*shape);
-                PropsIter::Shaped {
-                    meta: meta.iter(),
-                    values: values[..meta.len()].iter(),
-                }
-            }
-            Props::ShapedVec { shape, values } => {
-                let meta = shapes.slots(*shape);
-                PropsIter::Shaped {
-                    meta: meta.iter(),
-                    values: values[..meta.len()].iter(),
-                }
-            }
             Props::Shared(d) => PropsIter::Slice(d.items.iter()),
             Props::Boot(b) => PropsIter::Slice(b.items.iter()),
             Props::Dict(d) => PropsIter::Slice(d.items.iter()),
+            Props::Shaped2 { .. }
+            | Props::Shaped4 { .. }
+            | Props::Shaped8 { .. }
+            | Props::Shaped16 { .. }
+            | Props::Shaped32 { .. }
+            | Props::Shaped64 { .. } => unreachable!(),
         }
     }
 
@@ -425,43 +490,20 @@ impl Props {
         to: usize,
         f: &mut impl FnMut(Atom, Slot),
     ) {
+        if let Some((shape, values)) = self.shaped_parts() {
+            let meta = shapes.slots(shape);
+            let start = from.min(meta.len());
+            let end = to.min(meta.len());
+            for (&(k, ()), &v) in meta[start..end].iter().zip(&values[start..end]) {
+                f(k, v);
+            }
+            return;
+        }
         match self {
             Props::Empty => {}
             Props::Inline1 { value, key, .. } => {
                 if from == 0 && to > 0 {
                     f(*key, *value);
-                }
-            }
-            Props::Shaped2 { shape, values } => {
-                let meta = shapes.slots(*shape);
-                let start = from.min(meta.len());
-                let end = to.min(meta.len());
-                for (&(k, _), &v) in meta[start..end].iter().zip(&values[start..end]) {
-                    f(k, v);
-                }
-            }
-            Props::Shaped4 { shape, values } => {
-                let meta = shapes.slots(*shape);
-                let start = from.min(meta.len());
-                let end = to.min(meta.len());
-                for (&(k, _), &v) in meta[start..end].iter().zip(&values[start..end]) {
-                    f(k, v);
-                }
-            }
-            Props::Shaped8 { shape, values } => {
-                let meta = shapes.slots(*shape);
-                let start = from.min(meta.len());
-                let end = to.min(meta.len());
-                for (&(k, _), &v) in meta[start..end].iter().zip(&values[start..end]) {
-                    f(k, v);
-                }
-            }
-            Props::ShapedVec { shape, values } => {
-                let meta = shapes.slots(*shape);
-                let start = from.min(meta.len());
-                let end = to.min(meta.len());
-                for (&(k, _), &v) in meta[start..end].iter().zip(&values[start..end]) {
-                    f(k, v);
                 }
             }
             Props::Shared(d) => {
@@ -485,6 +527,12 @@ impl Props {
                     f(p.key, p.slot());
                 }
             }
+            Props::Shaped2 { .. }
+            | Props::Shaped4 { .. }
+            | Props::Shaped8 { .. }
+            | Props::Shaped16 { .. }
+            | Props::Shaped32 { .. }
+            | Props::Shaped64 { .. } => unreachable!(),
         }
     }
 
@@ -496,7 +544,9 @@ impl Props {
             Props::Shaped2 { shape, .. }
             | Props::Shaped4 { shape, .. }
             | Props::Shaped8 { shape, .. }
-            | Props::ShapedVec { shape, .. } => shapes.find(*shape, key),
+            | Props::Shaped16 { shape, .. }
+            | Props::Shaped32 { shape, .. }
+            | Props::Shaped64 { shape, .. } => shapes.find(*shape, key),
             Props::Shared(d) => d.find(key),
             Props::Boot(b) => b.find(key),
             Props::Dict(d) => d.find(key),
@@ -505,36 +555,35 @@ impl Props {
 
     #[inline]
     pub fn get_at(&self, i: usize, shapes: &crate::shape::ShapeTable) -> Option<Prop> {
+        if let Some((shape, values)) = self.shaped_parts() {
+            let (k, f) = shapes.slot(shape, i)?;
+            return Some(Prop::from_slot(k, values[i], f));
+        }
         match self {
             Props::Empty => None,
             Props::Inline1 { value, key, flags } => {
                 (i == 0).then_some(Prop::from_slot(*key, *value, *flags))
             }
-            Props::Shaped2 { shape, values } => {
-                let (k, f) = shapes.slot(*shape, i)?;
-                Some(Prop::from_slot(k, values[i], f))
-            }
-            Props::Shaped4 { shape, values } => {
-                let (k, f) = shapes.slot(*shape, i)?;
-                Some(Prop::from_slot(k, values[i], f))
-            }
-            Props::Shaped8 { shape, values } => {
-                let (k, f) = shapes.slot(*shape, i)?;
-                Some(Prop::from_slot(k, values[i], f))
-            }
-            Props::ShapedVec { shape, values } => {
-                let (k, f) = shapes.slot(*shape, i)?;
-                Some(Prop::from_slot(k, values[i], f))
-            }
             Props::Shared(d) => d.items.get(i).copied(),
             Props::Boot(b) => b.items.get(i).copied(),
             Props::Dict(d) => d.items.get(i).copied(),
+            Props::Shaped2 { .. }
+            | Props::Shaped4 { .. }
+            | Props::Shaped8 { .. }
+            | Props::Shaped16 { .. }
+            | Props::Shaped32 { .. }
+            | Props::Shaped64 { .. } => unreachable!(),
         }
     }
 
     /// The property `key`, data or accessor.
     #[inline]
     pub fn prop(&self, key: Atom, shapes: &crate::shape::ShapeTable) -> Option<Prop> {
+        if let Some((shape, values)) = self.shaped_parts() {
+            let i = shapes.find(shape, key)?;
+            let (k, f) = shapes.slot(shape, i)?;
+            return Some(Prop::from_slot(k, values[i], f));
+        }
         match self {
             Props::Empty => None,
             Props::Inline1 {
@@ -542,29 +591,15 @@ impl Props {
                 key: k,
                 flags,
             } => (*k == key).then_some(Prop::from_slot(*k, *value, *flags)),
-            Props::Shaped2 { shape, values } => {
-                let i = shapes.find(*shape, key)?;
-                let (k, f) = shapes.slot(*shape, i)?;
-                Some(Prop::from_slot(k, values[i], f))
-            }
-            Props::Shaped4 { shape, values } => {
-                let i = shapes.find(*shape, key)?;
-                let (k, f) = shapes.slot(*shape, i)?;
-                Some(Prop::from_slot(k, values[i], f))
-            }
-            Props::Shaped8 { shape, values } => {
-                let i = shapes.find(*shape, key)?;
-                let (k, f) = shapes.slot(*shape, i)?;
-                Some(Prop::from_slot(k, values[i], f))
-            }
-            Props::ShapedVec { shape, values } => {
-                let i = shapes.find(*shape, key)?;
-                let (k, f) = shapes.slot(*shape, i)?;
-                Some(Prop::from_slot(k, values[i], f))
-            }
             Props::Shared(d) => d.find(key).map(|i| d.items[i]),
             Props::Boot(b) => b.find(key).map(|i| b.items[i]),
             Props::Dict(d) => d.find(key).map(|i| d.items[i]),
+            Props::Shaped2 { .. }
+            | Props::Shaped4 { .. }
+            | Props::Shaped8 { .. }
+            | Props::Shaped16 { .. }
+            | Props::Shaped32 { .. }
+            | Props::Shaped64 { .. } => unreachable!(),
         }
     }
 
@@ -580,42 +615,40 @@ impl Props {
         shapes: &crate::shape::ShapeTable,
     ) -> &mut DictProps {
         if !matches!(self, Props::Dict(_)) {
-            let dict = match self {
-                Props::Empty => DictProps::with_capacity(extra.max(2)),
-                Props::Inline1 { value, key, flags } => {
-                    let mut d = DictProps::with_capacity(1 + extra);
-                    d.items.push(Prop::from_slot(*key, *value, *flags));
-                    d
-                }
-                Props::Shaped2 { shape, values } => {
-                    DictProps::from_shaped_extra(*shape, &values[..], extra, shapes)
-                }
-                Props::Shaped4 { shape, values } => {
-                    DictProps::from_shaped_extra(*shape, &values[..], extra, shapes)
-                }
-                Props::Shaped8 { shape, values } => {
-                    DictProps::from_shaped_extra(*shape, &values[..], extra, shapes)
-                }
-                Props::ShapedVec { shape, values } => {
-                    DictProps::from_shaped_extra(*shape, values, extra, shapes)
-                }
-                Props::Shared(d) => {
-                    let mut items = Vec::with_capacity(d.items.len() + extra);
-                    items.extend_from_slice(&d.items);
-                    DictProps {
-                        items,
-                        index: d.index.clone(),
+            let dict = if let Some((shape, values)) = self.shaped_parts() {
+                DictProps::from_shaped_extra(shape, values, extra, shapes)
+            } else {
+                match self {
+                    Props::Empty => DictProps::with_capacity(extra.max(2)),
+                    Props::Inline1 { value, key, flags } => {
+                        let mut d = DictProps::with_capacity(1 + extra);
+                        d.items.push(Prop::from_slot(*key, *value, *flags));
+                        d
                     }
-                }
-                Props::Boot(b) => {
-                    let mut items = Vec::with_capacity(b.items.len() + extra);
-                    items.extend_from_slice(&b.items);
-                    DictProps {
-                        items,
-                        index: b.index.clone(),
+                    Props::Shared(d) => {
+                        let mut items = Vec::with_capacity(d.items.len() + extra);
+                        items.extend_from_slice(&d.items);
+                        DictProps {
+                            items,
+                            index: d.index.clone(),
+                        }
                     }
+                    Props::Boot(b) => {
+                        let mut items = Vec::with_capacity(b.items.len() + extra);
+                        items.extend_from_slice(&b.items);
+                        DictProps {
+                            items,
+                            index: b.index.clone(),
+                        }
+                    }
+                    Props::Dict(_)
+                    | Props::Shaped2 { .. }
+                    | Props::Shaped4 { .. }
+                    | Props::Shaped8 { .. }
+                    | Props::Shaped16 { .. }
+                    | Props::Shaped32 { .. }
+                    | Props::Shaped64 { .. } => unreachable!(),
                 }
-                Props::Dict(_) => unreachable!(),
             };
             *self = Props::Dict(Box::new(dict));
         }
@@ -630,6 +663,24 @@ impl Props {
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn define_field(&mut self, key: Atom, value: Value, shapes: &mut crate::shape::ShapeTable) {
         let slot = Slot::pack(value);
+        if let Some((shape, values)) = self.shaped_parts_mut() {
+            if let Some(i) = shapes.find(shape, key) {
+                if !slot.is_uninit()
+                    && shapes
+                        .slot(shape, i)
+                        .is_some_and(|(_, f)| f == DEFAULT_FLAGS)
+                {
+                    values[i] = slot;
+                    return;
+                }
+                let d = self.make_dict_with_extra(0, shapes);
+                d.items[i].set_slot(slot);
+                d.items[i].flags = DEFAULT_FLAGS;
+                return;
+            }
+            self.push_new(key, value, DEFAULT_FLAGS, shapes);
+            return;
+        }
         match self {
             Props::Empty => {
                 *self = Props::Inline1 {
@@ -650,70 +701,6 @@ impl Props {
                     return;
                 }
             }
-            Props::Shaped2 { shape, values } => {
-                if let Some(i) = shapes.find(*shape, key) {
-                    if !slot.is_uninit()
-                        && shapes
-                            .slot(*shape, i)
-                            .is_some_and(|(_, f)| f == DEFAULT_FLAGS)
-                    {
-                        values[i] = slot;
-                        return;
-                    }
-                    let d = self.make_dict_with_extra(0, shapes);
-                    d.items[i].set_slot(slot);
-                    d.items[i].flags = DEFAULT_FLAGS;
-                    return;
-                }
-            }
-            Props::Shaped4 { shape, values } => {
-                if let Some(i) = shapes.find(*shape, key) {
-                    if !slot.is_uninit()
-                        && shapes
-                            .slot(*shape, i)
-                            .is_some_and(|(_, f)| f == DEFAULT_FLAGS)
-                    {
-                        values[i] = slot;
-                        return;
-                    }
-                    let d = self.make_dict_with_extra(0, shapes);
-                    d.items[i].set_slot(slot);
-                    d.items[i].flags = DEFAULT_FLAGS;
-                    return;
-                }
-            }
-            Props::Shaped8 { shape, values } => {
-                if let Some(i) = shapes.find(*shape, key) {
-                    if !slot.is_uninit()
-                        && shapes
-                            .slot(*shape, i)
-                            .is_some_and(|(_, f)| f == DEFAULT_FLAGS)
-                    {
-                        values[i] = slot;
-                        return;
-                    }
-                    let d = self.make_dict_with_extra(0, shapes);
-                    d.items[i].set_slot(slot);
-                    d.items[i].flags = DEFAULT_FLAGS;
-                    return;
-                }
-            }
-            Props::ShapedVec { shape, values } => {
-                if let Some(i) = shapes.find(*shape, key) {
-                    if !slot.is_uninit()
-                        && shapes
-                            .slot(*shape, i)
-                            .is_some_and(|(_, f)| f == DEFAULT_FLAGS)
-                    {
-                        values[i] = slot;
-                        return;
-                    }
-                    let d = self.make_dict_with_extra(0, shapes);
-                    d.items[i].set_slot(slot);
-                    d.items[i].flags = DEFAULT_FLAGS;
-                    return;
-                }
-            }
             Props::Shared(_) | Props::Boot(_) | Props::Dict(_) => {
                 if let Some(i) = self.find(key, shapes) {
                     let d = self.make_dict_with_extra(0, shapes);
@@ -722,6 +709,12 @@ impl Props {
                     return;
                 }
             }
+            Props::Shaped2 { .. }
+            | Props::Shaped4 { .. }
+            | Props::Shaped8 { .. }
+            | Props::Shaped16 { .. }
+            | Props::Shaped32 { .. }
+            | Props::Shaped64 { .. } => unreachable!(),
         }
         self.push_new(key, value, DEFAULT_FLAGS, shapes);
     }
@@ -850,11 +843,11 @@ impl Props {
                         *shape = next;
                         return;
                     }
-                    let mut vec = Vec::with_capacity(12);
-                    vec.extend_from_slice(&values[..]);
-                    vec.push(slot);
-                    *self = Props::ShapedVec {
-                        values: Box::new(vec),
+                    let mut grown = Box::new([Slot::UNDEF; 16]);
+                    grown[..8].copy_from_slice(&values[..]);
+                    grown[8] = slot;
+                    *self = Props::Shaped16 {
+                        values: grown,
                         shape: next,
                     };
                     return;
@@ -862,9 +855,53 @@ impl Props {
                 self.make_dict_with_extra(4, shapes)
                     .push_new_slot(key, slot, flags);
             }
-            Props::ShapedVec { shape, values } => {
+            Props::Shaped16 { shape, values } => {
+                let cur_len = shapes.len_of(*shape);
                 if shapeable && let Some(next) = shapes.transition(*shape, key, flags) {
-                    values.push(slot);
+                    if cur_len < 16 {
+                        values[cur_len] = slot;
+                        *shape = next;
+                        return;
+                    }
+                    let mut grown = Box::new([Slot::UNDEF; 32]);
+                    grown[..16].copy_from_slice(&values[..]);
+                    grown[16] = slot;
+                    *self = Props::Shaped32 {
+                        values: grown,
+                        shape: next,
+                    };
+                    return;
+                }
+                self.make_dict_with_extra(4, shapes)
+                    .push_new_slot(key, slot, flags);
+            }
+            Props::Shaped32 { shape, values } => {
+                let cur_len = shapes.len_of(*shape);
+                if shapeable && let Some(next) = shapes.transition(*shape, key, flags) {
+                    if cur_len < 32 {
+                        values[cur_len] = slot;
+                        *shape = next;
+                        return;
+                    }
+                    let mut grown = Box::new([Slot::UNDEF; 64]);
+                    grown[..32].copy_from_slice(&values[..]);
+                    grown[32] = slot;
+                    *self = Props::Shaped64 {
+                        values: grown,
+                        shape: next,
+                    };
+                    return;
+                }
+                self.make_dict_with_extra(4, shapes)
+                    .push_new_slot(key, slot, flags);
+            }
+            Props::Shaped64 { shape, values } => {
+                let cur_len = shapes.len_of(*shape);
+                if shapeable
+                    && cur_len < 64
+                    && let Some(next) = shapes.transition(*shape, key, flags)
+                {
+                    values[cur_len] = slot;
                     *shape = next;
                     return;
                 }
@@ -888,13 +925,15 @@ impl Props {
     /// Updates the slot value at index `i` (preserving flags).
     #[inline]
     pub fn set_slot_at(&mut self, i: usize, slot: Slot, shapes: &crate::shape::ShapeTable) {
+        if !slot.is_uninit()
+            && let Some((_, values)) = self.shaped_parts_mut()
+        {
+            values[i] = slot;
+            return;
+        }
         match self {
             Props::Empty => unreachable!("set_slot_at on Empty"),
             Props::Inline1 { value, .. } => *value = slot,
-            Props::Shaped2 { values, .. } if !slot.is_uninit() => values[i] = slot,
-            Props::Shaped4 { values, .. } if !slot.is_uninit() => values[i] = slot,
-            Props::Shaped8 { values, .. } if !slot.is_uninit() => values[i] = slot,
-            Props::ShapedVec { values, .. } if !slot.is_uninit() => values[i] = slot,
             Props::Dict(d) => d.items[i].set_slot(slot),
             _ => {
                 self.make_dict_with_extra(0, shapes).items[i].set_slot(slot);
@@ -917,6 +956,13 @@ impl Props {
         shapes: &crate::shape::ShapeTable,
     ) {
         let slot = Slot::pack(value);
+        // Shaped properties never carry PENDING_STACK.
+        if !slot.is_uninit()
+            && let Some((_, values)) = self.shaped_parts_mut()
+        {
+            values[i] = slot;
+            return;
+        }
         match self {
             Props::Empty => unreachable!("set_value_clear_pending_at on Empty"),
             Props::Inline1 {
@@ -925,11 +971,6 @@ impl Props {
                 *v = slot;
                 *flags &= !PENDING_STACK;
             }
-            // Shaped properties never carry PENDING_STACK.
-            Props::Shaped2 { values, .. } if !slot.is_uninit() => values[i] = slot,
-            Props::Shaped4 { values, .. } if !slot.is_uninit() => values[i] = slot,
-            Props::Shaped8 { values, .. } if !slot.is_uninit() => values[i] = slot,
-            Props::ShapedVec { values, .. } if !slot.is_uninit() => values[i] = slot,
             Props::Dict(d) => {
                 let p = &mut d.items[i];
                 p.set_slot(slot);
@@ -953,6 +994,13 @@ impl Props {
         shapes: &crate::shape::ShapeTable,
     ) {
         let slot = Slot::pack(value);
+        if !slot.is_uninit()
+            && let Some((shape, values)) = self.shaped_parts_mut()
+            && shapes.slot(shape, i).is_some_and(|(_, f)| f == flags)
+        {
+            values[i] = slot;
+            return;
+        }
         match self {
             Props::Empty => unreachable!("set_value_and_flags_at on Empty"),
             Props::Inline1 {
@@ -960,26 +1008,6 @@ impl Props {
             } => {
                 *v = slot;
                 *f = flags;
-            }
-            Props::Shaped2 { shape, values }
-                if !slot.is_uninit() && shapes.slot(*shape, i).is_some_and(|(_, f)| f == flags) =>
-            {
-                values[i] = slot;
-            }
-            Props::Shaped4 { shape, values }
-                if !slot.is_uninit() && shapes.slot(*shape, i).is_some_and(|(_, f)| f == flags) =>
-            {
-                values[i] = slot;
-            }
-            Props::Shaped8 { shape, values }
-                if !slot.is_uninit() && shapes.slot(*shape, i).is_some_and(|(_, f)| f == flags) =>
-            {
-                values[i] = slot;
-            }
-            Props::ShapedVec { shape, values }
-                if !slot.is_uninit() && shapes.slot(*shape, i).is_some_and(|(_, f)| f == flags) =>
-            {
-                values[i] = slot;
             }
             Props::Dict(d) => {
                 d.items[i].set_slot(slot);
@@ -1024,7 +1052,9 @@ impl Props {
             Props::Shaped2 { shape, .. }
             | Props::Shaped4 { shape, .. }
             | Props::Shaped8 { shape, .. }
-            | Props::ShapedVec { shape, .. } => {
+            | Props::Shaped16 { shape, .. }
+            | Props::Shaped32 { shape, .. }
+            | Props::Shaped64 { shape, .. } => {
                 if shapes.find(*shape, key).is_none() {
                     return false;
                 }
@@ -1064,13 +1094,7 @@ impl Props {
             };
             return;
         }
-        if matches!(
-            self,
-            Props::Shaped2 { .. }
-                | Props::Shaped4 { .. }
-                | Props::Shaped8 { .. }
-                | Props::ShapedVec { .. }
-        ) {
+        if self.shaped_parts().is_some() {
             self.make_dict_with_extra(0, shapes);
         }
     }
@@ -1090,7 +1114,9 @@ impl Props {
             Props::Shaped2 { .. }
             | Props::Shaped4 { .. }
             | Props::Shaped8 { .. }
-            | Props::ShapedVec { .. } => {
+            | Props::Shaped16 { .. }
+            | Props::Shaped32 { .. }
+            | Props::Shaped64 { .. } => {
                 unreachable!("builtins::image freezes shaped props before sharing")
             }
         }
@@ -1100,6 +1126,9 @@ impl Props {
     /// in a cached `BootImage`, leaving empty/1-prop objects inline and preserving `Props::Shared`
     /// for untouched built-in properties.
     pub(crate) fn freeze_boot(&self, shapes: &crate::shape::ShapeTable) -> Props {
+        if let Some((shape, values)) = self.shaped_parts() {
+            return Self::freeze_boot_shaped(shape, values, shapes);
+        }
         match self {
             Props::Empty => Props::Empty,
             Props::Inline1 { value, key, flags } => Props::Inline1 {
@@ -1109,18 +1138,6 @@ impl Props {
             },
             Props::Shared(d) => Props::Shared(d),
             Props::Boot(b) => Props::Boot(Arc::clone(b)),
-            Props::Shaped2 { shape, values } => {
-                Self::freeze_boot_shaped(*shape, &values[..], shapes)
-            }
-            Props::Shaped4 { shape, values } => {
-                Self::freeze_boot_shaped(*shape, &values[..], shapes)
-            }
-            Props::Shaped8 { shape, values } => {
-                Self::freeze_boot_shaped(*shape, &values[..], shapes)
-            }
-            Props::ShapedVec { shape, values } => {
-                Self::freeze_boot_shaped(*shape, values.as_slice(), shapes)
-            }
             Props::Dict(d) => match d.items.as_slice() {
                 [] => Props::Empty,
                 [p] => Props::Inline1 {
@@ -1133,6 +1150,12 @@ impl Props {
                     index: d.index.clone(),
                 })),
             },
+            Props::Shaped2 { .. }
+            | Props::Shaped4 { .. }
+            | Props::Shaped8 { .. }
+            | Props::Shaped16 { .. }
+            | Props::Shaped32 { .. }
+            | Props::Shaped64 { .. } => unreachable!(),
         }
     }
 
@@ -1173,7 +1196,9 @@ impl Props {
             Props::Shaped2 { .. } => 2,
             Props::Shaped4 { .. } => 4,
             Props::Shaped8 { .. } => 8,
-            Props::ShapedVec { values, .. } => values.capacity(),
+            Props::Shaped16 { .. } => 16,
+            Props::Shaped32 { .. } => 32,
+            Props::Shaped64 { .. } => 64,
             Props::Dict(d) => d.items.capacity(),
         }
     }
@@ -1186,9 +1211,9 @@ impl Props {
             Props::Shaped2 { .. } => std::mem::size_of::<[Slot; 2]>(),
             Props::Shaped4 { .. } => std::mem::size_of::<[Slot; 4]>(),
             Props::Shaped8 { .. } => std::mem::size_of::<[Slot; 8]>(),
-            Props::ShapedVec { values, .. } => {
-                std::mem::size_of::<Vec<Slot>>().saturating_add(crate::mem_stats::vec_bytes(values))
-            }
+            Props::Shaped16 { .. } => std::mem::size_of::<[Slot; 16]>(),
+            Props::Shaped32 { .. } => std::mem::size_of::<[Slot; 32]>(),
+            Props::Shaped64 { .. } => std::mem::size_of::<[Slot; 64]>(),
             Props::Boot(b) => {
                 if Arc::strong_count(b) == 1 || seen_shared.insert(Arc::as_ptr(b) as usize) {
                     crate::mem_stats::arc_overhead()
@@ -1218,6 +1243,15 @@ pub struct Accessor {
     pub get: Value,
     pub set: Value,
 }
+
+/// Inline 16-byte accessor pair stored directly in `Kind::Accessor` (`0 B` heap allocation).
+#[derive(Clone, Copy)]
+pub struct AccessorSlots {
+    pub get: Slot,
+    pub set: Slot,
+}
+
+const _: () = assert!(std::mem::size_of::<AccessorSlots>() == 16);
 
 /// A path into a host namespace among the globals, as a small heap object: the path it was read from (`parent`) and
 /// the name read (`name`); a namespace global itself has no parent, and its name is the global's label. Each read makes
@@ -1309,22 +1343,94 @@ pub struct Closure {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Closure>() <= 56);
 
-#[derive(Clone)]
+/// Heap-allocated reaction list for promises with 2+ pending reactions (thin 8 B box in `PromiseState`).
+pub struct ReactionList(pub Vec<crate::vm::Reaction>);
+
+/// Merged promise state and pending reactions (`16 B` inline inside `32 B` `PromiseData`).
 pub enum PromiseState {
-    Pending,
-    Fulfilled(Value),
-    Rejected(Value),
+    PendingNone,
+    PendingOne(Box<crate::vm::Reaction>),
+    PendingMany(Box<ReactionList>),
+    Fulfilled(Slot),
+    Rejected(Slot),
+}
+
+const _: () = assert!(std::mem::size_of::<PromiseState>() <= 16);
+
+impl PromiseState {
+    #[inline(always)]
+    pub fn is_pending(&self) -> bool {
+        matches!(
+            self,
+            PromiseState::PendingNone | PromiseState::PendingOne(_) | PromiseState::PendingMany(_)
+        )
+    }
+
+    #[inline(always)]
+    pub fn has_reactions(&self) -> bool {
+        matches!(
+            self,
+            PromiseState::PendingOne(_) | PromiseState::PendingMany(_)
+        )
+    }
+
+    #[inline]
+    pub fn reactions(&self) -> &[crate::vm::Reaction] {
+        match self {
+            PromiseState::PendingOne(r) => std::slice::from_ref(r),
+            PromiseState::PendingMany(rs) => &rs.0,
+            PromiseState::PendingNone | PromiseState::Fulfilled(_) | PromiseState::Rejected(_) => {
+                &[]
+            }
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, crate::vm::Reaction> {
+        self.reactions().iter()
+    }
+
+    #[inline]
+    pub fn push(&mut self, reaction: crate::vm::Reaction) {
+        let prev = std::mem::replace(self, PromiseState::PendingNone);
+        *self = match prev {
+            PromiseState::PendingNone => PromiseState::PendingOne(Box::new(reaction)),
+            PromiseState::PendingOne(first) => {
+                PromiseState::PendingMany(Box::new(ReactionList(vec![*first, reaction])))
+            }
+            PromiseState::PendingMany(mut list) => {
+                list.0.push(reaction);
+                PromiseState::PendingMany(list)
+            }
+            settled => settled,
+        };
+    }
+
+    /// Heap bytes owned by pending reaction storage (`0` for `PendingNone` / settled).
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            PromiseState::PendingOne(_) => std::mem::size_of::<crate::vm::Reaction>(),
+            PromiseState::PendingMany(list) => std::mem::size_of::<ReactionList>()
+                .saturating_add(crate::mem_stats::vec_bytes(&list.0)),
+            PromiseState::PendingNone | PromiseState::Fulfilled(_) | PromiseState::Rejected(_) => 0,
+        }
+    }
 }
 
 pub struct PromiseData {
-    pub state: PromiseState,
-    pub reactions: Vec<crate::vm::Reaction>,
+    /// Merged promise state and pending reactions (field named `reactions` so `stack.rs`'s
+    /// `d.reactions.iter()` works directly).
+    pub reactions: PromiseState,
     /// Where the program made it (the call of the built-in, the `new Promise`): a reason it rejects with, not located
     /// yet, is thrown there (the reference's `Resolving.site`).
     pub site: Option<crate::bytecode::CallSite>,
     /// Where its rejection reason was thrown, once it is rejected.
     pub thrown: Option<Box<Thrown>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<PromiseData>() <= 32);
 
 /// Key for Map and Set under SameValueZero; strings compare by their interned atom.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1484,9 +1590,14 @@ impl OrderedMap {
 
     #[inline]
     pub fn get(&self, key: MapKey) -> Option<Value> {
+        self.get_slot(key).map(Slot::get)
+    }
+
+    #[inline]
+    pub fn get_slot(&self, key: MapKey) -> Option<Slot> {
         let i = self.index.get(&key)?.wrapping_sub(self.shift);
         let (k, v) = self.entries[i as usize];
-        (!k.is_tombstone()).then(|| v.get())
+        (!k.is_tombstone()).then_some(v)
     }
 
     #[inline]
@@ -2059,14 +2170,29 @@ pub enum FastMath {
     /// `Array.prototype.join` and `String.prototype.concat`, which keep where labeled parts are in what they join.
     #[cfg(feature = "labels")]
     LabelJoin,
+    /// Fast-path native built-ins placed strictly after `LabelJoin` (`>= 32`) so saved snapshot
+    /// label-class codes `16..=28` never shift.
+    ArrayIsArray = 32,
+    ArrayPush,
+    ArrayPop,
+    MapGet,
+    MapHas,
+    SetHas,
 }
+
+#[cfg(feature = "labels")]
+const _: () = {
+    assert!(FastMath::LabelPure as u8 == 16);
+    assert!(FastMath::LabelJoin as u8 == 28);
+    assert!(FastMath::ArrayIsArray as u8 == 32);
+};
 
 #[cfg(feature = "labels")]
 impl FastMath {
     /// Whether it is a label class (see above).
     #[inline(always)]
     pub fn is_label(self) -> bool {
-        self as u8 >= FastMath::LabelPure as u8
+        (FastMath::LabelPure as u8..=FastMath::LabelJoin as u8).contains(&(self as u8))
     }
 
     /// The label class of a code (`as u8`), as a snapshot saves it.
@@ -2176,7 +2302,7 @@ pub enum Kind {
     },
     /// An object with accessors the host answers, such as a streaming response.
     /// The getter and setter of an accessor property (see `ACCESSOR`), never reachable as a value.
-    Accessor(Box<Accessor>),
+    Accessor(AccessorSlots),
     /// The integer of a `Value::Big`, immutable and never reachable as an object: in place up to 128 bits, boxed beyond (`BigNum`).
     BigInt(crate::builtins::bigint::BigNum),
     /// The value and label set of a `Value::Lbl` (see `labels.rs`), immutable and never reachable as an object. The
@@ -2407,7 +2533,7 @@ impl Obj {
                 ctor: *ctor,
                 fast: *fast,
             },
-            Kind::Accessor(a) => Kind::Accessor(a.clone()),
+            Kind::Accessor(a) => Kind::Accessor(*a),
             Kind::Namespace(n) => Kind::Namespace(*n),
             Kind::Error(None) => Kind::Error(None),
             Kind::Date(t) => Kind::Date(*t),
@@ -2464,14 +2590,18 @@ impl Obj {
             Kind::Bound(b) => Kind::Bound(b.clone()),
             Kind::Error(e) => Kind::Error(e.clone()),
             Kind::Promise(p) => {
-                // `vm::Reaction` is not `Clone`, so settled promises clone cleanly while promises with
-                // pending reactions cannot be cached in a boot image.
-                if !p.reactions.is_empty() {
-                    return Err("boot module left pending promise reactions");
-                }
+                // `vm::Reaction` is not `Clone`, so settled/empty-pending promises clone cleanly
+                // while promises with pending reactions cannot be cached in a boot image.
+                let reactions = match &p.reactions {
+                    PromiseState::PendingNone => PromiseState::PendingNone,
+                    PromiseState::Fulfilled(v) => PromiseState::Fulfilled(*v),
+                    PromiseState::Rejected(e) => PromiseState::Rejected(*e),
+                    PromiseState::PendingOne(_) | PromiseState::PendingMany(_) => {
+                        return Err("boot module left pending promise reactions");
+                    }
+                };
                 Kind::Promise(Box::new(PromiseData {
-                    state: p.state.clone(),
-                    reactions: Vec::new(),
+                    reactions,
                     site: p.site,
                     thrown: p.thrown.clone(),
                 }))
@@ -2541,7 +2671,7 @@ impl Obj {
                 sync: *sync,
                 next: *next,
             },
-            Kind::Accessor(a) => Kind::Accessor(a.clone()),
+            Kind::Accessor(a) => Kind::Accessor(*a),
             Kind::BigInt(n) => Kind::BigInt(n.clone()),
             #[cfg(feature = "labels")]
             Kind::Labeled { value, set } => Kind::Labeled {
@@ -2921,8 +3051,14 @@ mod tests {
     #[test]
     fn obj_and_props_packed_sizes() {
         assert_eq!(std::mem::size_of::<Props>(), 16);
+        assert_eq!(std::mem::size_of::<Kind>(), 32);
+        assert_eq!(std::mem::size_of::<AccessorSlots>(), 16);
+        assert!(std::mem::size_of::<PromiseState>() <= 16);
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(std::mem::size_of::<Obj>(), 64);
+        {
+            assert_eq!(std::mem::size_of::<Obj>(), 64);
+            assert!(std::mem::size_of::<PromiseData>() <= 32);
+        }
 
         // `Id(0)` is a valid prototype id and must round-trip cleanly alongside `None`.
         let mut o = Obj::new(Some(0), Kind::Ordinary);
@@ -2953,8 +3089,8 @@ mod tests {
         assert!(matches!(p, Props::Empty));
         assert!(!p.remove(10, &shapes));
 
-        // Empty -> Inline1 -> Shaped2 -> Shaped4 -> Shaped8 -> ShapedVec
-        for i in 0..16u32 {
+        // Empty -> Inline1 -> Shaped2 -> Shaped4 -> Shaped8 -> Shaped16 -> Shaped32 -> Shaped64
+        for i in 0..40u32 {
             p.define_field(100 + i, Value::Num(i as f64), &mut shapes);
             assert_eq!(p.len(&shapes), (i + 1) as usize);
             match i {
@@ -2962,35 +3098,37 @@ mod tests {
                 1 => assert!(matches!(p, Props::Shaped2 { .. })),
                 2..=3 => assert!(matches!(p, Props::Shaped4 { .. })),
                 4..=7 => assert!(matches!(p, Props::Shaped8 { .. })),
-                _ => assert!(matches!(p, Props::ShapedVec { .. })),
+                8..=15 => assert!(matches!(p, Props::Shaped16 { .. })),
+                16..=31 => assert!(matches!(p, Props::Shaped32 { .. })),
+                _ => assert!(matches!(p, Props::Shaped64 { .. })),
             }
         }
 
         // Second object with identical key sequence shares the exact same ShapeId.
         let mut p2 = Props::default();
-        for i in 0..16u32 {
+        for i in 0..40u32 {
             p2.define_field(100 + i, Value::Num((i * 10) as f64), &mut shapes);
         }
         match (&p, &p2) {
-            (Props::ShapedVec { shape: s1, .. }, Props::ShapedVec { shape: s2, .. }) => {
+            (Props::Shaped64 { shape: s1, .. }, Props::Shaped64 { shape: s2, .. }) => {
                 assert_eq!(s1, s2);
             }
-            _ => panic!("expected both objects to be ShapedVec"),
+            _ => panic!("expected both objects to be Shaped64"),
         }
 
         // Deleting a non-existent key keeps Shaped intact.
         assert!(!p.remove(9999, &shapes));
-        assert!(matches!(p, Props::ShapedVec { .. }));
+        assert!(matches!(p, Props::Shaped64 { .. }));
 
         // Deleting an existing key demotes Shaped -> Dict and preserves insertion order.
         assert!(p.remove(105, &shapes));
         assert!(matches!(p, Props::Dict(_)));
-        assert_eq!(p.len(&shapes), 15);
+        assert_eq!(p.len(&shapes), 39);
         assert!(p.get(105, &shapes).is_none());
         // Re-inserting appends at the end.
         p.define_field(105, Value::Num(555.0), &mut shapes);
         let keys: Vec<u32> = p.iter(&shapes).map(|prop| prop.key).collect();
-        let mut expected: Vec<u32> = (100..116).filter(|&k| k != 105).collect();
+        let mut expected: Vec<u32> = (100..140).filter(|&k| k != 105).collect();
         expected.push(105);
         assert_eq!(keys, expected);
         assert_eq!(p.get(105, &shapes).map(num), Some(555.0));

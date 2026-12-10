@@ -165,7 +165,7 @@ fn holds_labels(vm: &Vm) -> bool {
     }) || vm
         .jobs
         .iter()
-        .any(|j| matches!(j, Job::Reaction(r, ..) if relabels(r)))
+        .any(|j| matches!(j, Job::Reaction { reaction, .. } if relabels(reaction)))
         || vm.frames.iter().any(|f| labeled_frame(&f.kind))
         || vm
             .coroutines
@@ -839,17 +839,26 @@ impl Enc<'_> {
                 on_ful,
                 on_rej,
                 derived,
-            } => json!(["then", self.val(on_ful), self.val(on_rej), derived]),
+            } => json!([
+                "then",
+                self.val(&on_ful.get()),
+                self.val(&on_rej.get()),
+                derived
+            ]),
             Reaction::Await(c) => json!(["await", c]),
             Reaction::Resolve(t) => json!(["resolve", t]),
             Reaction::Comb { comb, index } => json!(["comb", comb, index]),
             Reaction::Finally { cleanup, derived } => {
-                json!(["finally", self.val(cleanup), derived])
+                json!(["finally", self.val(&cleanup.get()), derived])
             }
-            Reaction::Restore {
-                derived,
-                outcome: o,
-            } => json!(["restore", derived, self.outcome(o)]),
+            Reaction::Restore { derived, value, ok } => {
+                let o = if *ok {
+                    Ok(value.get())
+                } else {
+                    Err(value.get())
+                };
+                json!(["restore", derived, self.outcome(&o)])
+            }
             Reaction::Program => json!(["program"]),
             Reaction::Cross(id) => json!(["cross", id]),
             Reaction::AwaitGen(g) => json!(["awaitgen", g]),
@@ -1209,10 +1218,12 @@ impl Enc<'_> {
                 ]),
             },
             Kind::Promise(d) => {
-                let state = match &d.state {
-                    PromiseState::Pending => json!(["pending"]),
-                    PromiseState::Fulfilled(v) => json!(["ok", self.val(v)]),
-                    PromiseState::Rejected(e) => json!(["err", self.val(e)]),
+                let state = match &d.reactions {
+                    PromiseState::PendingNone
+                    | PromiseState::PendingOne(_)
+                    | PromiseState::PendingMany(_) => json!(["pending"]),
+                    PromiseState::Fulfilled(v) => json!(["ok", self.val(&v.get())]),
+                    PromiseState::Rejected(e) => json!(["err", self.val(&e.get())]),
                 };
                 let reactions: Vec<J> = d.reactions.iter().map(|r| self.reaction(r)).collect();
                 json!(["p", state, reactions, call_site(&d.site), thrown(&d.thrown)])
@@ -1329,7 +1340,9 @@ impl Enc<'_> {
                 json!(["ag", self.gen_state(&a.state)?, phase, queue])
             }
             Kind::AsyncFromSync { sync, next } => json!(["afs", sync, self.slot(next)]),
-            Kind::Accessor(a) => json!(["acc", self.val(&a.get), self.val(&a.set)]),
+            Kind::Accessor(a) => {
+                json!(["acc", self.val(&a.get.get()), self.val(&a.set.get())])
+            }
         })
     }
 
@@ -1425,12 +1438,29 @@ impl Enc<'_> {
 
     fn job(&self, j: &Job) -> J {
         match j {
-            Job::Reaction(r, o, t) => json!(["r", self.reaction(r), self.outcome(o), thrown(t)]),
+            Job::Reaction {
+                reaction,
+                value,
+                thrown: t,
+                ok,
+            } => {
+                let o = if *ok {
+                    Ok(value.get())
+                } else {
+                    Err(value.get())
+                };
+                json!(["r", self.reaction(reaction), self.outcome(&o), thrown(t)])
+            }
             Job::Thenable {
                 promise,
                 thenable,
                 then,
-            } => json!(["t", promise, self.val(thenable), self.val(then)]),
+            } => json!([
+                "t",
+                promise,
+                self.val(&thenable.get()),
+                self.val(&then.get())
+            ]),
         }
     }
 
@@ -2643,8 +2673,8 @@ impl Dec<'_> {
         let tag = at(j, 0)?.as_str().unwrap_or("");
         Ok(match tag {
             "then" => Reaction::Then {
-                on_ful: self.val(at(j, 1)?)?,
-                on_rej: self.val(at(j, 2)?)?,
+                on_ful: Slot::pack(self.val(at(j, 1)?)?),
+                on_rej: Slot::pack(self.val(at(j, 2)?)?),
                 derived: self.id(at(j, 3)?)?,
             },
             "await" => Reaction::Await(u32_(at(j, 1)?)?),
@@ -2654,13 +2684,17 @@ impl Dec<'_> {
                 index: u32_(at(j, 2)?)?,
             },
             "finally" => Reaction::Finally {
-                cleanup: self.val(at(j, 1)?)?,
+                cleanup: Slot::pack(self.val(at(j, 1)?)?),
                 derived: self.id(at(j, 2)?)?,
             },
-            "restore" => Reaction::Restore {
-                derived: self.id(at(j, 1)?)?,
-                outcome: self.outcome(at(j, 2)?)?,
-            },
+            "restore" => {
+                let derived = self.id(at(j, 1)?)?;
+                let (ok, value) = match self.outcome(at(j, 2)?)? {
+                    Ok(v) => (true, Slot::pack(v)),
+                    Err(e) => (false, Slot::pack(e)),
+                };
+                Reaction::Restore { derived, value, ok }
+            }
             "program" => Reaction::Program,
             "cross" => Reaction::Cross(self.id(at(j, 1)?)?),
             "awaitgen" => Reaction::AwaitGen(self.id(at(j, 1)?)?),
@@ -2991,7 +3025,7 @@ impl Dec<'_> {
                     name: u32_(f(3)?)?,
                     length: u32_(f(4)?)? as u8,
                     ctor: boolean(f(5)?)?,
-                    fast: crate::builtins::string::fast_math_of(*native),
+                    fast: crate::builtins::fast_math_of(*native),
                 }
             }
             "b" => Kind::Bound(Box::new((
@@ -3013,22 +3047,36 @@ impl Dec<'_> {
             }),
             "p" => {
                 let s = f(1)?;
-                let state = match at(s, 0)?.as_str() {
-                    Some("pending") => PromiseState::Pending,
-                    Some("ok") => PromiseState::Fulfilled(self.val(at(s, 1)?)?),
-                    Some("err") => PromiseState::Rejected(self.val(at(s, 1)?)?),
-                    _ => return Err(invalid("a promise state is unknown.")),
-                };
-                let reactions = f(2)?
+                let reactions_list: Vec<Reaction> = f(2)?
                     .as_array()
                     .ok_or_else(|| invalid("reactions are not a list."))?
                     .iter()
                     .map(|r| self.reaction(r))
                     .collect::<R<_>>()?;
+                let reactions = match at(s, 0)?.as_str() {
+                    Some("pending") => {
+                        let mut iter = reactions_list.into_iter();
+                        match iter.next() {
+                            None => PromiseState::PendingNone,
+                            Some(first) => match iter.next() {
+                                None => PromiseState::PendingOne(Box::new(first)),
+                                Some(second) => {
+                                    let mut all = Vec::with_capacity(2 + iter.len());
+                                    all.push(first);
+                                    all.push(second);
+                                    all.extend(iter);
+                                    PromiseState::PendingMany(Box::new(ReactionList(all)))
+                                }
+                            },
+                        }
+                    }
+                    Some("ok") => PromiseState::Fulfilled(Slot::pack(self.val(at(s, 1)?)?)),
+                    Some("err") => PromiseState::Rejected(Slot::pack(self.val(at(s, 1)?)?)),
+                    _ => return Err(invalid("a promise state is unknown.")),
+                };
                 let site = self.call_site(f(3).ok())?;
                 let thrown = self.thrown_from(f(4).ok())?;
                 Kind::Promise(Box::new(PromiseData {
-                    state,
                     reactions,
                     site,
                     thrown,
@@ -3283,10 +3331,10 @@ impl Dec<'_> {
                     queue,
                 }))
             }
-            "acc" => Kind::Accessor(Box::new(Accessor {
-                get: self.val(f(1)?)?,
-                set: self.val(f(2)?)?,
-            })),
+            "acc" => Kind::Accessor(AccessorSlots {
+                get: Slot::pack(self.val(f(1)?)?),
+                set: Slot::pack(self.val(f(2)?)?),
+            }),
             "afs" => Kind::AsyncFromSync {
                 sync: self.id(f(1)?)?,
                 next: self.slot(f(2)?)?,
@@ -3297,15 +3345,23 @@ impl Dec<'_> {
 
     fn job(&self, j: &J) -> R<Job> {
         Ok(match at(j, 0)?.as_str() {
-            Some("r") => Job::Reaction(
-                self.reaction(at(j, 1)?)?,
-                self.outcome(at(j, 2)?)?,
-                self.thrown_from(j.get(3))?,
-            ),
+            Some("r") => {
+                let reaction = self.reaction(at(j, 1)?)?;
+                let (ok, value) = match self.outcome(at(j, 2)?)? {
+                    Ok(v) => (true, Slot::pack(v)),
+                    Err(e) => (false, Slot::pack(e)),
+                };
+                Job::Reaction {
+                    reaction,
+                    value,
+                    thrown: self.thrown_from(j.get(3))?,
+                    ok,
+                }
+            }
             Some("t") => Job::Thenable {
                 promise: self.id(at(j, 1)?)?,
-                thenable: self.val(at(j, 2)?)?,
-                then: self.val(at(j, 3)?)?,
+                thenable: Slot::pack(self.val(at(j, 2)?)?),
+                then: Slot::pack(self.val(at(j, 3)?)?),
             },
             _ => return Err(invalid("a job is unknown.")),
         })
@@ -3869,7 +3925,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 }
             }
             for job in &vm.jobs {
-                if let Job::Reaction(r, ..) = job
+                if let Job::Reaction { reaction: r, .. } = job
                     && relabels(r) as usize >= count
                 {
                     return Err(invalid("a label set is out of range."));

@@ -1756,15 +1756,17 @@ impl Vm {
                 Props::Shaped2 { shape, .. }
                 | Props::Shaped4 { shape, .. }
                 | Props::Shaped8 { shape, .. }
-                | Props::ShapedVec { shape, .. } => {
-                    let meta = self.shapes.slots(*shape);
-                    if meta.is_empty() {
+                | Props::Shaped16 { shape, .. }
+                | Props::Shaped32 { shape, .. }
+                | Props::Shaped64 { shape, .. } => {
+                    if shape.is_empty() {
                         return Vec::new();
                     }
-                    let mut out = Vec::with_capacity(meta.len());
+                    let desc = self.shapes.get(*shape);
+                    let mut out = Vec::with_capacity(desc.len());
                     let mut has_int = false;
-                    for &(k, f) in meta {
-                        if f & ENUMERABLE == 0 || k <= SYM_LAST {
+                    for (i, &(k, ())) in desc.keys.iter().enumerate() {
+                        if desc.flags_at(i) & ENUMERABLE == 0 || k <= SYM_LAST {
                             continue;
                         }
                         if self.atoms.index(k).is_some() {
@@ -1835,13 +1837,13 @@ impl Vm {
         shape: crate::shape::ShapeId,
         values: &[Slot],
     ) -> Option<Vec<(Atom, Value)>> {
-        let meta = self.shapes.slots(shape);
-        if meta.is_empty() {
+        if shape.is_empty() {
             return Some(Vec::new());
         }
-        let mut out = Vec::with_capacity(meta.len());
-        for (&(k, f), &v) in meta.iter().zip(values.iter()) {
-            if f & ENUMERABLE == 0 || k <= SYM_LAST {
+        let desc = self.shapes.get(shape);
+        let mut out = Vec::with_capacity(desc.len());
+        for (i, (&(k, ()), &v)) in desc.keys.iter().zip(values.iter()).enumerate() {
+            if desc.flags_at(i) & ENUMERABLE == 0 || k <= SYM_LAST {
                 continue;
             }
             if self.atoms.index(k).is_some() {
@@ -1880,8 +1882,18 @@ impl Vm {
                         return out;
                     }
                 }
-                Props::ShapedVec { shape, values } => {
-                    if let Some(out) = self.shaped_own_entries(*shape, values.as_slice()) {
+                Props::Shaped16 { shape, values } => {
+                    if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
+                        return out;
+                    }
+                }
+                Props::Shaped32 { shape, values } => {
+                    if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
+                        return out;
+                    }
+                }
+                Props::Shaped64 { shape, values } => {
+                    if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
                         return out;
                     }
                 }
@@ -2110,14 +2122,16 @@ impl Vm {
             Props::Shaped2 { shape, .. }
             | Props::Shaped4 { shape, .. }
             | Props::Shaped8 { shape, .. } => (*shape, true),
-            Props::ShapedVec { shape, .. } => (*shape, false),
+            Props::Shaped16 { shape, .. }
+            | Props::Shaped32 { shape, .. }
+            | Props::Shaped64 { shape, .. } => (*shape, false),
             _ => return false,
         };
-        let meta = self.shapes.slots(shape);
-        let n = meta.len();
-        if n == 0 {
+        if shape.is_empty() {
             return true;
         }
+        let desc = self.shapes.get(shape);
+        let n = desc.len();
         // Empty ordinary target with no exclusions: clone the shaped `Props` directly (same
         // `ShapeId`, zero transitions, zero temporary `Vec`s) when every slot is a plain
         // default-flags non-index string property.
@@ -2127,9 +2141,9 @@ impl Vm {
             && target != self.realm.iter_proto
             && matches!(self.heap[target as usize].kind, Kind::Ordinary)
             && self.heap[target as usize].props.is_empty()
-            && meta
-                .iter()
-                .all(|&(k, f)| f == DEFAULT_FLAGS && k > SYM_LAST && self.atoms.index(k).is_none())
+            && desc.keys.iter().enumerate().all(|(i, &(k, ()))| {
+                desc.flags_at(i) == DEFAULT_FLAGS && k > SYM_LAST && self.atoms.index(k).is_none()
+            })
         {
             let cloned = match &self.heap[src_id as usize].props {
                 Props::Shaped2 { shape, values } => Props::Shaped2 {
@@ -2144,7 +2158,15 @@ impl Vm {
                     shape: *shape,
                     values: values.clone(),
                 },
-                Props::ShapedVec { shape, values } => Props::ShapedVec {
+                Props::Shaped16 { shape, values } => Props::Shaped16 {
+                    shape: *shape,
+                    values: values.clone(),
+                },
+                Props::Shaped32 { shape, values } => Props::Shaped32 {
+                    shape: *shape,
+                    values: values.clone(),
+                },
+                Props::Shaped64 { shape, values } => Props::Shaped64 {
                     shape: *shape,
                     values: values.clone(),
                 },
@@ -2154,7 +2176,9 @@ impl Vm {
                 Props::Shaped2 { values, .. } => self.heap.mark_contained_slots(&values[..n]),
                 Props::Shaped4 { values, .. } => self.heap.mark_contained_slots(&values[..n]),
                 Props::Shaped8 { values, .. } => self.heap.mark_contained_slots(&values[..n]),
-                Props::ShapedVec { values, .. } => self.heap.mark_contained_slots(&values[..n]),
+                Props::Shaped16 { values, .. } => self.heap.mark_contained_slots(&values[..n]),
+                Props::Shaped32 { values, .. } => self.heap.mark_contained_slots(&values[..n]),
+                Props::Shaped64 { values, .. } => self.heap.mark_contained_slots(&values[..n]),
                 _ => {}
             }
             self.heap[target as usize].props = cloned;
@@ -2173,8 +2197,8 @@ impl Vm {
             Props::Shaped8 { values, .. } => &values[..],
             _ => return false,
         };
-        for (&(k, f), &v) in meta.iter().zip(values.iter()) {
-            if f & ENUMERABLE == 0 {
+        for (i, (&(k, ()), &v)) in desc.keys.iter().zip(values.iter()).enumerate() {
+            if desc.flags_at(i) & ENUMERABLE == 0 {
                 continue;
             }
             if k <= SYM_LAST || self.atoms.index(k).is_some() {
@@ -2228,7 +2252,9 @@ impl Vm {
                         Props::Shaped2 { .. }
                         | Props::Shaped4 { .. }
                         | Props::Shaped8 { .. }
-                        | Props::ShapedVec { .. } => is_shaped = true,
+                        | Props::Shaped16 { .. }
+                        | Props::Shaped32 { .. }
+                        | Props::Shaped64 { .. } => is_shaped = true,
                         _ => {}
                     },
                     _ => {}

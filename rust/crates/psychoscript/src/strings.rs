@@ -44,10 +44,23 @@ const FLAG_BUILDER: u8 = 1 << 1;
 const FLAG_BUILTIN: u8 = 1 << 2;
 const FLAG_WTF: u8 = 1 << 3;
 
+/// Maximum UTF-8 byte length stored inline inside `StrBuf` without heap allocation.
+#[cfg(target_pointer_width = "64")]
+pub(crate) const INLINE_CAP: usize = 21;
+#[cfg(not(target_pointer_width = "64"))]
+pub(crate) const INLINE_CAP: usize = 13;
+
 #[derive(Clone)]
 enum StrRepr {
     /// Static text (`""` for empty/freed slots, or built-in names from `alloc_static`).
     Static { flags: u8, s: &'static str },
+    /// Inline small-string storage (`<= INLINE_CAP` bytes, `0 B` heap). Never stores a carrier
+    /// containing `MARK` so lone-surrogate `LazyWtf` entries always stay `Owned`.
+    Inline {
+        flags: u8,
+        len: u8,
+        bytes: [u8; INLINE_CAP],
+    },
     /// Heap-owned immutable text (`Box<str>`). When `wtf != NO_WTF` (`FLAG_WTF` set), the text is
     /// a carrier and `Strings::wtf[wtf]` (or `BaseStrings::wtf[wtf]`) holds the UTF-16 code units.
     Owned { flags: u8, wtf: u32, s: Box<str> },
@@ -68,7 +81,7 @@ pub struct StrBuf {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<StrBuf>() == 24);
-#[cfg(target_pointer_width = "32")]
+#[cfg(not(target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<StrBuf>() <= 16);
 
 pub(crate) const NO_GROW: u32 = u32::MAX;
@@ -96,13 +109,47 @@ impl StrBuf {
     }
 
     #[inline(always)]
+    fn from_inline(s: &str, flags: u8) -> StrBuf {
+        debug_assert_eq!(flags & FLAG_WTF, 0);
+        debug_assert!(s.len() <= INLINE_CAP);
+        debug_assert!((flags & FLAG_ASCII) != 0 || !has_mark(s));
+        let mut bytes = [0u8; INLINE_CAP];
+        bytes[..s.len()].copy_from_slice(s.as_bytes());
+        StrBuf {
+            repr: StrRepr::Inline {
+                flags,
+                len: s.len() as u8,
+                bytes,
+            },
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn from_owned(s: Box<str>, flags: u8) -> StrBuf {
         debug_assert_eq!(flags & FLAG_WTF, 0);
+        if s.len() <= INLINE_CAP && ((flags & FLAG_ASCII) != 0 || !has_mark(&s)) {
+            return Self::from_inline(&s, flags);
+        }
         StrBuf {
             repr: StrRepr::Owned {
                 flags,
                 wtf: NO_WTF,
                 s,
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn from_str_or_owned(s: &str, flags: u8) -> StrBuf {
+        debug_assert_eq!(flags & FLAG_WTF, 0);
+        if s.len() <= INLINE_CAP && ((flags & FLAG_ASCII) != 0 || !has_mark(s)) {
+            return Self::from_inline(s, flags);
+        }
+        StrBuf {
+            repr: StrRepr::Owned {
+                flags,
+                wtf: NO_WTF,
+                s: s.into(),
             },
         }
     }
@@ -124,6 +171,7 @@ impl StrBuf {
     pub(crate) fn flags(&self) -> u8 {
         match &self.repr {
             StrRepr::Static { flags, .. }
+            | StrRepr::Inline { flags, .. }
             | StrRepr::Owned { flags, .. }
             | StrRepr::Grow { flags, .. } => *flags,
         }
@@ -133,6 +181,7 @@ impl StrBuf {
     fn flags_mut(&mut self) -> &mut u8 {
         match &mut self.repr {
             StrRepr::Static { flags, .. }
+            | StrRepr::Inline { flags, .. }
             | StrRepr::Owned { flags, .. }
             | StrRepr::Grow { flags, .. } => flags,
         }
@@ -193,7 +242,7 @@ impl StrBuf {
     pub(crate) fn grow_index(&self) -> Option<usize> {
         match &self.repr {
             StrRepr::Grow { grow, .. } => Some(*grow as usize),
-            StrRepr::Static { .. } | StrRepr::Owned { .. } => None,
+            StrRepr::Static { .. } | StrRepr::Inline { .. } | StrRepr::Owned { .. } => None,
         }
     }
 
@@ -202,15 +251,18 @@ impl StrBuf {
     pub(crate) fn grow_raw(&self) -> u32 {
         match &self.repr {
             StrRepr::Grow { grow, .. } => *grow,
-            StrRepr::Static { .. } | StrRepr::Owned { .. } => NO_GROW,
+            StrRepr::Static { .. } | StrRepr::Inline { .. } | StrRepr::Owned { .. } => NO_GROW,
         }
     }
 
-    /// Text of a `Static` or `Owned` entry (used for `BaseStrings`, where `Grow` never occurs).
+    /// Text of a `Static`, `Inline`, or `Owned` entry (used for `BaseStrings`, where `Grow` never occurs).
     #[inline(always)]
     pub(crate) fn as_own_str(&self) -> &str {
         match &self.repr {
             StrRepr::Static { s, .. } => s,
+            StrRepr::Inline { len, bytes, .. } => {
+                std::str::from_utf8(&bytes[..*len as usize]).unwrap_or_default()
+            }
             StrRepr::Owned { s, .. } => s,
             StrRepr::Grow { .. } => {
                 debug_assert!(false, "BaseStrings entry cannot be Grow");
@@ -225,7 +277,7 @@ impl StrBuf {
     pub(crate) fn owned_heap_bytes(&self) -> usize {
         match &self.repr {
             StrRepr::Owned { s, .. } => s.len(),
-            StrRepr::Static { .. } | StrRepr::Grow { .. } => 0,
+            StrRepr::Static { .. } | StrRepr::Inline { .. } | StrRepr::Grow { .. } => 0,
         }
     }
 }
@@ -341,6 +393,38 @@ pub fn external_text(s: String) -> String {
 /// Concatenations shorter than this copy into a plain string.
 const GROW_MIN: usize = 64;
 
+/// Formats common JS numbers (`NaN`, `0`, `±Infinity`, safe integers) into a stack buffer with
+/// zero heap allocation, matching `crate::value::write_num` bit-for-bit.
+#[inline]
+fn format_simple_num(x: f64, buf: &mut [u8; 24]) -> Option<&str> {
+    if x.is_nan() {
+        return Some("NaN");
+    }
+    if x == 0.0 {
+        return Some("0");
+    }
+    if x.is_infinite() {
+        return Some(if x > 0.0 { "Infinity" } else { "-Infinity" });
+    }
+    if x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 {
+        let n = x as i64;
+        let neg = n < 0;
+        let mut v = n.unsigned_abs();
+        let mut i = buf.len();
+        while v > 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        if neg {
+            i -= 1;
+            buf[i] = b'-';
+        }
+        return std::str::from_utf8(&buf[i..]).ok();
+    }
+    None
+}
+
 #[inline(always)]
 pub(crate) fn hash_str(s: &str) -> u64 {
     FxBuildHasher.hash_one(s)
@@ -359,6 +443,9 @@ fn str_from_parts<'a>(
     }
     match &bufs[(id - base_bufs) as usize].repr {
         StrRepr::Static { s, .. } => s,
+        StrRepr::Inline { len, bytes, .. } => {
+            std::str::from_utf8(&bytes[..*len as usize]).unwrap_or_default()
+        }
         StrRepr::Owned { s, .. } => s,
         StrRepr::Grow {
             grow: g, off, len, ..
@@ -650,15 +737,14 @@ impl Strings {
                     off,
                     len,
                 } => Some((*flags, *g, *off, *len)),
-                StrRepr::Static { .. } | StrRepr::Owned { .. } => None,
+                StrRepr::Static { .. } | StrRepr::Inline { .. } | StrRepr::Owned { .. } => None,
             };
             if let Some((flags, g, off, len)) = grown {
                 let off = off as usize;
-                let text: Box<str> = self.grow[g as usize]
+                let slice = self.grow[g as usize]
                     .get(off..off + len as usize)
-                    .unwrap_or_default()
-                    .into();
-                bufs.push(StrBuf::from_owned(text, flags & !FLAG_BUILDER));
+                    .unwrap_or_default();
+                bufs.push(StrBuf::from_str_or_owned(slice, flags & !FLAG_BUILDER));
             } else {
                 entry.clear_builder();
                 if let Some(w) = entry.wtf_index() {
@@ -780,8 +866,24 @@ impl Strings {
         }
     }
 
-    /// A string of text borrowed from elsewhere, a piece of another string as a rule. A short one goes at the end of
-    /// the buffer short strings share, so it allocates nothing of its own.
+    /// A string of text borrowed from elsewhere, routing non-carrier strings `<= INLINE_CAP`
+    /// directly into inline `StrBuf` storage (`0 B` heap, without touching `arena`), and longer
+    /// short ASCII strings into `alloc_str`.
+    pub fn alloc_inline_str(&mut self, s: &str) -> StrId {
+        if s.len() <= INLINE_CAP {
+            if s.is_ascii() {
+                return self.push_entry(StrBuf::from_inline(s, FLAG_ASCII));
+            }
+            if !has_mark(s) {
+                return self.push_entry(StrBuf::from_inline(s, 0));
+            }
+            return self.alloc(s.to_owned());
+        }
+        self.alloc_str(s)
+    }
+
+    /// A string of text borrowed from elsewhere, a piece of another string as a rule. A short ASCII
+    /// one goes at the end of the shared short-strings `arena` so it allocates nothing of its own.
     pub fn alloc_str(&mut self, s: &str) -> StrId {
         if s.len() >= GROW_MIN || !s.is_ascii() {
             return self.alloc(s.to_owned());
@@ -805,6 +907,9 @@ impl Strings {
         if !ascii {
             return self.alloc_wide(s);
         }
+        if s.len() <= INLINE_CAP {
+            return self.push_entry(StrBuf::from_inline(&s, FLAG_ASCII));
+        }
         self.push_owned(s.into_boxed_str(), true)
     }
 
@@ -813,6 +918,9 @@ impl Strings {
     fn alloc_wide(&mut self, s: String) -> StrId {
         if has_mark(&s) {
             return self.alloc_units(&units_of(&s));
+        }
+        if s.len() <= INLINE_CAP {
+            return self.push_entry(StrBuf::from_inline(&s, 0));
         }
         self.push_owned(s.into_boxed_str(), false)
     }
@@ -899,11 +1007,56 @@ impl Strings {
     /// A short ASCII string joined with a number's text (`"k" + i`, `i + "k"`): one new string, the number written
     /// straight into it. `None` for a string this does not take, which `concat` joins instead.
     pub fn concat_num(&mut self, s: StrId, n: f64, num_first: bool) -> Option<StrId> {
-        if self.is_wtf(s) || self.get(s).len() + 24 >= GROW_MIN {
+        if self.is_wtf(s) || self.byte_len(s) + 24 >= GROW_MIN {
             return None;
         }
         let ascii = self.is_ascii(s);
-        let g = self.arena();
+        let mut num_buf = [0u8; 24];
+        if let Some(num_s) = format_simple_num(n, &mut num_buf) {
+            let s_len = self.byte_len(s);
+            let total = s_len + num_s.len();
+            if total <= INLINE_CAP {
+                let mut bytes = [0u8; INLINE_CAP];
+                let s_bytes = self.get(s).as_bytes();
+                if num_first {
+                    bytes[..num_s.len()].copy_from_slice(num_s.as_bytes());
+                    bytes[num_s.len()..total].copy_from_slice(s_bytes);
+                } else {
+                    bytes[..s_len].copy_from_slice(s_bytes);
+                    bytes[s_len..total].copy_from_slice(num_s.as_bytes());
+                }
+                if ascii || std::str::from_utf8(&bytes[..total]).is_ok_and(|t| !has_mark(t)) {
+                    let flags = if ascii { FLAG_ASCII } else { 0 };
+                    return Some(self.push_entry(StrBuf {
+                        repr: StrRepr::Inline {
+                            flags,
+                            len: total as u8,
+                            bytes,
+                        },
+                    }));
+                }
+            }
+        }
+        if self.arena == NO_GROW {
+            let mut tmp = String::with_capacity(self.byte_len(s) + 24);
+            if !num_first {
+                tmp.push_str(self.get(s));
+            }
+            crate::value::write_num(&mut tmp, n);
+            if num_first {
+                tmp.push_str(self.get(s));
+            }
+            if tmp.len() <= INLINE_CAP && (ascii || !has_mark(&tmp)) {
+                let flags = if ascii { FLAG_ASCII } else { 0 };
+                return Some(self.push_entry(StrBuf::from_inline(&tmp, flags)));
+            }
+            let g = self.arena();
+            let mut buf = std::mem::take(&mut self.grow[g]);
+            let start = buf.len();
+            buf.push_str(&tmp);
+            return Some(self.push_grown(buf, g, start, ascii));
+        }
+        let g = self.arena as usize;
         let mut buf = std::mem::take(&mut self.grow[g]);
         let start = buf.len();
         if !num_first {
@@ -913,15 +1066,45 @@ impl Strings {
         if num_first {
             self.append_to(&mut buf, g, s);
         }
+        if buf.len() - start <= INLINE_CAP {
+            let slice = &buf[start..];
+            if ascii || !has_mark(slice) {
+                let flags = if ascii { FLAG_ASCII } else { 0 };
+                let entry = StrBuf::from_inline(slice, flags);
+                buf.truncate(start);
+                self.grow[g] = buf;
+                return Some(self.push_entry(entry));
+            }
+        }
         Some(self.push_grown(buf, g, start, ascii))
     }
 
-    /// A number's text, written at the end of the short strings' buffer.
+    /// A number's text, stored inline in `StrBuf` when `<= INLINE_CAP` or else in the short arena.
     pub fn alloc_num(&mut self, n: f64) -> StrId {
-        let g = self.arena();
+        let mut num_buf = [0u8; 24];
+        if let Some(s) = format_simple_num(n, &mut num_buf)
+            && s.len() <= INLINE_CAP
+        {
+            return self.push_entry(StrBuf::from_inline(s, FLAG_ASCII));
+        }
+        if self.arena == NO_GROW {
+            let mut tmp = String::with_capacity(24);
+            crate::value::write_num(&mut tmp, n);
+            if tmp.len() <= INLINE_CAP {
+                return self.push_entry(StrBuf::from_inline(&tmp, FLAG_ASCII));
+            }
+            return self.push_owned(tmp.into_boxed_str(), true);
+        }
+        let g = self.arena as usize;
         let mut buf = std::mem::take(&mut self.grow[g]);
         let start = buf.len();
         crate::value::write_num(&mut buf, n);
+        if buf.len() - start <= INLINE_CAP {
+            let entry = StrBuf::from_inline(&buf[start..], FLAG_ASCII);
+            buf.truncate(start);
+            self.grow[g] = buf;
+            return self.push_entry(entry);
+        }
         self.push_grown(buf, g, start, true)
     }
 
@@ -950,7 +1133,7 @@ impl Strings {
             StrRepr::Grow { grow, off, len, .. } => {
                 self.grow[*grow as usize].len() == (*off + *len) as usize
             }
-            StrRepr::Static { .. } | StrRepr::Owned { .. } => false,
+            StrRepr::Static { .. } | StrRepr::Inline { .. } | StrRepr::Owned { .. } => false,
         }
     }
 
@@ -958,6 +1141,7 @@ impl Strings {
     pub(crate) fn byte_len(&self, id: StrId) -> usize {
         match &self.buf(id).repr {
             StrRepr::Static { s, .. } => s.len(),
+            StrRepr::Inline { len, .. } => *len as usize,
             StrRepr::Owned { s, .. } => s.len(),
             StrRepr::Grow { len, .. } => *len as usize,
         }
@@ -967,11 +1151,30 @@ impl Strings {
         let Some((&first, rest)) = parts.split_first() else {
             return self.alloc_static("");
         };
-        let total: usize = parts.iter().map(|p| self.get(*p).len()).sum();
+        let total: usize = parts.iter().map(|p| self.byte_len(*p)).sum();
         let ascii = parts.iter().all(|p| self.is_ascii(*p));
         // A carrier is never ASCII.
         if !ascii && parts.iter().any(|p| self.is_wtf(*p)) {
             return self.concat_wtf(parts, total);
+        }
+        if total <= INLINE_CAP {
+            let mut bytes = [0u8; INLINE_CAP];
+            let mut pos = 0;
+            for &p in parts {
+                let b = self.get(p).as_bytes();
+                bytes[pos..pos + b.len()].copy_from_slice(b);
+                pos += b.len();
+            }
+            if ascii || std::str::from_utf8(&bytes[..total]).is_ok_and(|t| !has_mark(t)) {
+                let flags = if ascii { FLAG_ASCII } else { 0 };
+                return self.push_entry(StrBuf {
+                    repr: StrRepr::Inline {
+                        flags,
+                        len: total as u8,
+                        bytes,
+                    },
+                });
+            }
         }
         // The first part ends its buffer: the result extends it. Otherwise a long result starts a buffer of its own,
         // and a short one goes at the end of the short strings' buffer.
@@ -1122,6 +1325,11 @@ impl Strings {
                     ascii: (*flags & FLAG_ASCII) != 0,
                     units: None,
                 },
+                StrRepr::Inline { flags, len, bytes } => StrRef {
+                    s: std::str::from_utf8(&bytes[..*len as usize]).unwrap_or_default(),
+                    ascii: (*flags & FLAG_ASCII) != 0,
+                    units: None,
+                },
                 StrRepr::Owned { flags, wtf, s } => StrRef {
                     s,
                     ascii: (*flags & FLAG_ASCII) != 0,
@@ -1140,6 +1348,11 @@ impl Strings {
         match &self.bufs[(id - self.base_bufs) as usize].repr {
             StrRepr::Static { flags, s } => StrRef {
                 s,
+                ascii: (*flags & FLAG_ASCII) != 0,
+                units: None,
+            },
+            StrRepr::Inline { flags, len, bytes } => StrRef {
+                s: std::str::from_utf8(&bytes[..*len as usize]).unwrap_or_default(),
                 ascii: (*flags & FLAG_ASCII) != 0,
                 units: None,
             },
@@ -1176,7 +1389,12 @@ impl Strings {
             let id = self.alloc(s.to_owned());
             return self.intern_id(id);
         }
-        let id = self.alloc(s.to_owned());
+        let id = if s.len() <= INLINE_CAP {
+            let flags = if s.is_ascii() { FLAG_ASCII } else { 0 };
+            self.push_entry(StrBuf::from_inline(s, flags))
+        } else {
+            self.alloc(s.to_owned())
+        };
         self.insert_atom(id)
     }
 
@@ -1234,11 +1452,11 @@ impl Strings {
         let i = (id - self.base_bufs) as usize;
         let grow_flags = match &self.bufs[i].repr {
             StrRepr::Grow { flags, .. } => Some(*flags),
-            StrRepr::Static { .. } | StrRepr::Owned { .. } => None,
+            StrRepr::Static { .. } | StrRepr::Inline { .. } | StrRepr::Owned { .. } => None,
         };
         if let Some(flags) = grow_flags {
-            let text: Box<str> = self.get(id).into();
-            self.bufs[i] = StrBuf::from_owned(text, flags | FLAG_BUILTIN);
+            let entry = StrBuf::from_str_or_owned(self.get(id), flags | FLAG_BUILTIN);
+            self.bufs[i] = entry;
         } else {
             *self.bufs[i].flags_mut() |= FLAG_BUILTIN;
         }
@@ -1905,7 +2123,7 @@ mod tests {
         let a_own = s1.intern("delta_owned_key");
         let a_static = s1.intern_static("delta_static_key");
 
-        let id_grow = s1.alloc_str("delta_grow_key");
+        let id_grow = s1.alloc_str("delta_grow_key_exceeds_inline_cap");
         assert_ne!(s1.buf(id_grow).grow_raw(), NO_GROW);
         let a_grow = s1.intern_id(id_grow);
 
@@ -1932,7 +2150,7 @@ mod tests {
         assert_eq!(s1.map.len(), 7);
         assert_eq!(s1.lookup("delta_owned_key"), Some(a_own));
         assert_eq!(s1.lookup("delta_static_key"), Some(a_static));
-        assert_eq!(s1.lookup("delta_grow_key"), Some(a_grow));
+        assert_eq!(s1.lookup("delta_grow_key_exceeds_inline_cap"), Some(a_grow));
         assert_eq!(s1.lookup("delta_builder_key"), Some(a_builder));
         assert_eq!(s1.lookup("item_42"), Some(a_concat));
         assert_eq!(s1.lookup("123"), Some(a_num));
@@ -1952,7 +2170,7 @@ mod tests {
         assert_eq!(s2.map.len(), 7);
         assert_eq!(s2.lookup("delta_owned_key"), Some(a_own));
         assert_eq!(s2.lookup("delta_static_key"), Some(a_static));
-        assert_eq!(s2.lookup("delta_grow_key"), Some(a_grow));
+        assert_eq!(s2.lookup("delta_grow_key_exceeds_inline_cap"), Some(a_grow));
         assert_eq!(s2.lookup("delta_builder_key"), Some(a_builder));
         assert_eq!(s2.lookup("item_42"), Some(a_concat));
         assert_eq!(s2.lookup("123"), Some(a_num));
@@ -1962,7 +2180,10 @@ mod tests {
         // Freezing into BaseStrings merges base + delta into HashTable<Atom>.
         let frozen = s2.into_base();
         assert_eq!(frozen.lookup("length"), Some(base_len));
-        assert_eq!(frozen.lookup("delta_grow_key"), Some(a_grow));
+        assert_eq!(
+            frozen.lookup("delta_grow_key_exceeds_inline_cap"),
+            Some(a_grow)
+        );
         assert_eq!(frozen.lookup("item_42"), Some(a_concat));
         assert_eq!(frozen.lookup(&wtf_text), Some(a_wtf));
 
@@ -1977,7 +2198,7 @@ mod tests {
         s1.shrink_map(0);
         assert!(s1.map.capacity() < cap_before);
         assert_eq!(s1.lookup("delta_static_key"), Some(a_static));
-        assert_eq!(s1.lookup("delta_grow_key"), Some(a_grow));
+        assert_eq!(s1.lookup("delta_grow_key_exceeds_inline_cap"), Some(a_grow));
         assert_eq!(s1.lookup("delta_builder_key"), Some(a_builder));
         assert_eq!(s1.lookup("item_42"), Some(a_concat));
         assert_eq!(s1.lookup("123"), Some(a_num));
@@ -2163,5 +2384,99 @@ mod tests {
                 b'l' as u16
             ]
         );
+    }
+
+    #[test]
+    fn inline_sso_zero_heap_and_excludes_lone_surrogates() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<StrBuf>(), 24);
+        #[cfg(target_pointer_width = "32")]
+        assert!(std::mem::size_of::<StrBuf>() <= 16);
+
+        let mut s = Strings::fresh();
+        s.gc_limit = usize::MAX;
+
+        // Exact INLINE_CAP boundary stays Inline (0 B heap) across alloc, alloc_str, alloc_num,
+        // concat_num, concat, intern, from_owned, and into_base.
+        let exact = "a".repeat(INLINE_CAP);
+        let over = "b".repeat(INLINE_CAP + 1);
+        let id_exact = s.alloc(exact.clone());
+        let id_over = s.alloc(over.clone());
+        assert_eq!(s.get(id_exact), exact);
+        assert_eq!(s.buf(id_exact).owned_heap_bytes(), 0);
+        assert!(matches!(s.buf(id_exact).repr, StrRepr::Inline { .. }));
+        assert_eq!(s.get(id_over), over);
+        assert_eq!(s.buf(id_over).owned_heap_bytes(), INLINE_CAP + 1);
+        assert!(matches!(s.buf(id_over).repr, StrRepr::Owned { .. }));
+
+        let id_str = s.alloc_inline_str("caf\u{00e9}");
+        assert_eq!(s.get(id_str), "caf\u{00e9}");
+        assert!(!s.is_ascii(id_str));
+        assert_eq!(s.buf(id_str).owned_heap_bytes(), 0);
+        assert!(matches!(s.buf(id_str).repr, StrRepr::Inline { .. }));
+
+        let id_num = s.alloc_num(-42.0);
+        assert_eq!(s.get(id_num), "-42");
+        assert_eq!(s.buf(id_num).owned_heap_bytes(), 0);
+        assert!(matches!(s.buf(id_num).repr, StrRepr::Inline { .. }));
+        assert_eq!(s.arena, NO_GROW);
+
+        let id_k = s.alloc_inline_str("k_");
+        let id_cn = s.concat_num(id_k, 123.0, false).expect("inline concat_num");
+        assert_eq!(s.get(id_cn), "k_123");
+        assert_eq!(s.buf(id_cn).owned_heap_bytes(), 0);
+        assert!(matches!(s.buf(id_cn).repr, StrRepr::Inline { .. }));
+        assert_eq!(s.arena, NO_GROW);
+
+        // Non-integer float concat_num also stays Inline without allocating the 1 KiB arena.
+        let id_cnf = s
+            .concat_num(id_k, 1.5, false)
+            .expect("inline float concat_num");
+        assert_eq!(s.get(id_cnf), "k_1.5");
+        assert_eq!(s.buf(id_cnf).owned_heap_bytes(), 0);
+        assert!(matches!(s.buf(id_cnf).repr, StrRepr::Inline { .. }));
+        assert_eq!(s.arena, NO_GROW);
+
+        let id_cc = s.concat(&[id_k, id_str]);
+        assert_eq!(s.get(id_cc), "k_caf\u{00e9}");
+        assert!(!s.is_ascii(id_cc));
+        assert_eq!(s.buf(id_cc).owned_heap_bytes(), 0);
+        assert!(matches!(s.buf(id_cc).repr, StrRepr::Inline { .. }));
+
+        let atom = s.intern("short_key");
+        let atom_id = s.atom_str(atom);
+        assert_eq!(s.buf(atom_id).owned_heap_bytes(), 0);
+        assert!(matches!(s.buf(atom_id).repr, StrRepr::Inline { .. }));
+
+        // Short Box<str> through StrBuf::from_owned routes to Inline (0 B heap).
+        let buf_inline = StrBuf::from_owned("tiny".into(), FLAG_ASCII);
+        assert_eq!(buf_inline.owned_heap_bytes(), 0);
+        assert!(matches!(buf_inline.repr, StrRepr::Inline { .. }));
+
+        // Lone-surrogate carriers and real MARK carriers (even <= INLINE_CAP bytes!) MUST NEVER
+        // become Inline so LazyWtf stays Owned.
+        let lone = s.alloc_units(&[0xD800]);
+        assert!(s.is_wtf(lone));
+        assert!(s.buf(lone).wtf_index().is_some());
+        assert!(s.buf(lone).owned_heap_bytes() > 0);
+        assert!(matches!(s.buf(lone).repr, StrRepr::Owned { .. }));
+
+        let mark = s.alloc(external_text("\u{10FFFF}".to_owned()));
+        assert!(s.is_wtf(mark));
+        assert!(s.buf(mark).wtf_index().is_some());
+        assert!(s.buf(mark).owned_heap_bytes() > 0);
+        assert!(matches!(s.buf(mark).repr, StrRepr::Owned { .. }));
+        assert_eq!(host_text(s.get(mark)), "\u{10FFFF}");
+
+        let buf_mark = StrBuf::from_owned(from_units(&[0xD800]).into_boxed_str(), 0);
+        assert!(matches!(buf_mark.repr, StrRepr::Owned { .. }));
+
+        // Freezing into BaseStrings keeps Inline entries at 0 B heap and preserves WTF carriers.
+        let frozen = s.into_base();
+        assert_eq!(frozen.bufs[id_exact as usize].owned_heap_bytes(), 0);
+        assert_eq!(frozen.bufs[id_str as usize].owned_heap_bytes(), 0);
+        assert_eq!(frozen.bufs[id_num as usize].owned_heap_bytes(), 0);
+        assert!(frozen.bufs[lone as usize].is_wtf());
+        assert!(frozen.bufs[lone as usize].wtf_index().is_some());
     }
 }

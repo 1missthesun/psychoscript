@@ -2034,8 +2034,8 @@ impl Vm {
         let q = self.new_promise();
         self.jobs.push_back(crate::vm::Job::Thenable {
             promise: q,
-            thenable: v,
-            then,
+            thenable: Slot::pack(v),
+            then: Slot::pack(then),
         });
         self.perform_then(q, crate::vm::Reaction::Relabel { target: p, set });
     }

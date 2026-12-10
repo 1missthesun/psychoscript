@@ -19,7 +19,7 @@ use rustc_hash::FxHashMap;
 use crate::host::{Callee, FnEntry};
 use crate::program::Program;
 use crate::time::Instant;
-use crate::value::{Id, Value};
+use crate::value::{Id, Slot, Value};
 use crate::vm::Vm;
 use crate::{
     Args, Code, CompiledModule, Diagnostic, HostCtx, Limits, Outcome, ProgramOptions, Runtime, Val,
@@ -490,8 +490,11 @@ pub struct Root {
 struct RootSlot {
     /// Non-zero generation of this slot (starts at 1, skips 0 on wrap).
     generation: u32,
-    val: Option<Value>,
+    /// Packed `Value`, or `Slot::TOMBSTONE` when freed.
+    val: Slot,
 }
+
+const _: () = assert!(std::mem::size_of::<RootSlot>() <= 16);
 
 /// Cold per-`LiveSession` root table stored in `Vm::live: Option<Box<LiveRoots>>`.
 /// Remains `Send` so `Vm: Send` is preserved.
@@ -526,14 +529,17 @@ impl LiveRoots {
         }
     }
 
-    pub(crate) fn values(&self) -> impl Iterator<Item = &Value> {
-        self.pinned.iter().filter_map(|s| s.val.as_ref())
+    pub(crate) fn slots(&self) -> impl Iterator<Item = Slot> + '_ {
+        self.pinned
+            .iter()
+            .filter_map(|s| (!s.val.is_tombstone()).then_some(s.val))
     }
 
     fn insert(&mut self, v: Value) -> Option<Root> {
+        let packed = Slot::pack(v);
         if let Some(slot) = self.free.pop() {
             let entry = &mut self.pinned[slot as usize];
-            entry.val = Some(v);
+            entry.val = packed;
             return Some(Root {
                 live_id: self.live_id,
                 slot,
@@ -544,7 +550,7 @@ impl LiveRoots {
         let generation = self.min_gen;
         self.pinned.push(RootSlot {
             generation,
-            val: Some(v),
+            val: packed,
         });
         Some(Root {
             live_id: self.live_id,
@@ -558,10 +564,10 @@ impl LiveRoots {
             return None;
         }
         let entry = self.pinned.get(root.slot as usize)?;
-        if entry.generation != root.generation {
+        if entry.generation != root.generation || entry.val.is_tombstone() {
             return None;
         }
-        entry.val
+        Some(entry.val.get())
     }
 
     fn remove(&mut self, root: Root) {
@@ -571,8 +577,8 @@ impl LiveRoots {
         let Some(entry) = self.pinned.get_mut(root.slot as usize) else {
             return;
         };
-        if entry.generation == root.generation && entry.val.is_some() {
-            entry.val = None;
+        if entry.generation == root.generation && !entry.val.is_tombstone() {
+            entry.val = Slot::TOMBSTONE;
             let (next, wrapped) = next_gen(entry.generation);
             entry.generation = next;
             if wrapped {
@@ -585,7 +591,7 @@ impl LiveRoots {
 
     fn needs_pinned_tail_trim(&self) -> bool {
         !self.gen_wrapped
-            && matches!(self.pinned.last(), Some(s) if s.val.is_none() && s.generation > 1)
+            && matches!(self.pinned.last(), Some(s) if s.val.is_tombstone() && s.generation > 1)
     }
 
     fn trim_pinned_tail(&mut self) -> usize {
@@ -594,7 +600,7 @@ impl LiveRoots {
         }
         let before = self.pinned.len();
         while let Some(slot) = self.pinned.last()
-            && slot.val.is_none()
+            && slot.val.is_tombstone()
             && slot.generation > 1
         {
             self.min_gen = self.min_gen.max(slot.generation);
@@ -996,6 +1002,11 @@ impl LiveSession {
         if guard.vm.fatal.is_none() {
             guard.vm.gc_live_exit(used_before);
             guard.vm.heap_enter_end();
+            if !guard.vm.heap.marking
+                && guard.vm.shapes.should_reclaim_on_exit(guard.vm.gc_cycles())
+            {
+                guard.vm.reclaim_dead_shapes();
+            }
         }
         #[cfg(feature = "gc-stats")]
         guard.vm.publish_stats();
@@ -1097,7 +1108,9 @@ impl LiveSession {
     /// `Idle -> Mark -> SweepWeak -> Sweep -> Trim -> Idle` collection cycle, reclaiming dead JS
     /// objects and their associated [`HostCtx::local_fn`] closures.
     pub fn collect_garbage(&mut self) {
-        self.vm_mut().gc_collect_full();
+        let vm = self.vm_mut();
+        vm.gc_collect_full();
+        vm.reclaim_dead_shapes();
     }
 
     /// Reclaims idle memory down to full-collection floors (heap chunks, auxiliary arenas, VM
@@ -1109,7 +1122,9 @@ impl LiveSession {
     /// and zero unroots require [`LiveSession::collect_garbage`]. No-op if the VM is currently
     /// busy inside a conversion replay or native JSON walk.
     pub fn trim_idle(&mut self) {
-        self.vm_mut().gc_trim_idle();
+        let vm = self.vm_mut();
+        vm.gc_trim_idle();
+        vm.reclaim_dead_shapes();
     }
 
     /// Merges a precompiled [`CompiledModule`] into this session and executes it synchronously.
