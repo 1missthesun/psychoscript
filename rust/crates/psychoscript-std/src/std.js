@@ -305,8 +305,18 @@ class ReadableStream {
     return streamCancel(this, reason)
   }
   async pipeTo(destination, options = {}) {
-    const reader = this.getReader()
+    if (this._locked) throw new TypeError("The stream is locked to another reader.")
+    if (destination === null || typeof destination !== "object" || typeof destination.getWriter !== "function") {
+      throw new TypeError("The destination is not a WritableStream.")
+    }
     const writer = destination.getWriter()
+    let reader
+    try {
+      reader = this.getReader()
+    } catch (error) {
+      writer.releaseLock()
+      throw error
+    }
     try {
       for (;;) {
         const { value, done } = await reader.read()
@@ -324,8 +334,23 @@ class ReadableStream {
     }
   }
   pipeThrough(transform, options) {
-    this.pipeTo(transform.writable, options).catch(() => undefined)
-    return transform.readable
+    if (this._locked) throw new TypeError("The stream is locked to another reader.")
+    if (transform === null || typeof transform !== "object") {
+      throw new TypeError("A transform has a readable and a writable stream.")
+    }
+    const { writable, readable } = transform
+    if (
+      writable === null
+      || typeof writable !== "object"
+      || typeof writable.getWriter !== "function"
+      || readable === null
+      || typeof readable !== "object"
+    ) {
+      throw new TypeError("A transform has a readable and a writable stream.")
+    }
+    if (writable.locked) throw new TypeError("The stream is locked to another writer.")
+    this.pipeTo(writable, options).catch(() => undefined)
+    return readable
   }
   tee() {
     const reader = this.getReader()

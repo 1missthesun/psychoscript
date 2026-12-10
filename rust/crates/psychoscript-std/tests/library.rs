@@ -1254,6 +1254,127 @@ fn readable_stream_tee_handles_branch_cancellation_and_errors() {
     );
 }
 
+#[test]
+fn pipe_to_and_pipe_through_do_not_leak_locks_on_locked_or_invalid_endpoints() {
+    let bench = bench(&[]);
+    let outcome = bench.runtime().execute(
+        r#"
+        // 1. pipeTo into an already-locked destination must not lock the source.
+        const src1 = ReadableStream.from(['a', 'b'])
+        const dst1 = new WritableStream()
+        const heldWriter = dst1.getWriter()
+        const lockedDstErr = await src1.pipeTo(dst1).then(() => 'ok', (error) => error.name)
+        const src1StillUnlocked = !src1.locked
+        const dst1StillLocked = dst1.locked
+        const src1Read = []
+        for await (const chunk of src1) src1Read.push(chunk)
+        heldWriter.releaseLock()
+
+        // 2. pipeTo into a non-WritableStream must not lock the source.
+        const src2 = ReadableStream.from(['x'])
+        const badDstErr = await src2.pipeTo(null).then(() => 'ok', (error) => error.name)
+        const src2StillUnlocked = !src2.locked
+
+        // 3. pipeTo from an already-locked source must not lock the destination.
+        const src3 = ReadableStream.from(['c'])
+        const dst3 = new WritableStream()
+        const heldReader = src3.getReader()
+        const lockedSrcErr = await src3.pipeTo(dst3).then(() => 'ok', (error) => error.name)
+        const dst3StillUnlocked = !dst3.locked
+        heldReader.releaseLock()
+
+        // 4. Re-entrant getWriter() locking the source must release the writer lock on failure.
+        const src4 = ReadableStream.from(['d'])
+        const dst4 = new WritableStream()
+        const reentrant = {
+          getWriter() {
+            const writer = dst4.getWriter()
+            src4.getReader()
+            return writer
+          },
+        }
+        const reentrantErr = await src4.pipeTo(reentrant).then(() => 'ok', (error) => error.name)
+        const dst4UnlockedAfterReentrant = !dst4.locked
+
+        // 5. pipeThrough throws synchronously on locked source or locked writable without leaking locks.
+        const src5 = ReadableStream.from(['e'])
+        const tf5 = new TransformStream()
+        const tfWriter = tf5.writable.getWriter()
+        let throughLockedDstErr = 'ok'
+        try { src5.pipeThrough(tf5) } catch (error) { throughLockedDstErr = error.name }
+        const src5Unlocked = !src5.locked
+        const tf5StillLocked = tf5.writable.locked
+        tfWriter.releaseLock()
+
+        const src6 = ReadableStream.from(['f'])
+        const tf6 = new TransformStream()
+        const src6Reader = src6.getReader()
+        let throughLockedSrcErr = 'ok'
+        try { src6.pipeThrough(tf6) } catch (error) { throughLockedSrcErr = error.name }
+        const tf6WritableUnlocked = !tf6.writable.locked
+        const src6StillLocked = src6.locked
+        src6Reader.releaseLock()
+
+        let throughBadErr = 'ok'
+        try { src5.pipeThrough(null) } catch (error) { throughBadErr = error.name }
+        let throughMissingReadableErr = 'ok'
+        try { src5.pipeThrough({ writable: new WritableStream() }) } catch (error) { throughMissingReadableErr = error.name }
+        const src5StillUnlocked = !src5.locked
+
+        return {
+          lockedDstErr,
+          src1StillUnlocked,
+          dst1StillLocked,
+          src1Read,
+          badDstErr,
+          src2StillUnlocked,
+          lockedSrcErr,
+          dst3StillUnlocked,
+          reentrantErr,
+          dst4UnlockedAfterReentrant,
+          throughLockedDstErr,
+          src5Unlocked,
+          tf5StillLocked,
+          throughLockedSrcErr,
+          tf6WritableUnlocked,
+          src6StillLocked,
+          throughBadErr,
+          throughMissingReadableErr,
+          src5StillUnlocked,
+        }
+        "#,
+    );
+    assert!(
+        outcome.warnings.is_empty(),
+        "unexpected unhandled rejections/warnings: {:?}",
+        outcome.warnings
+    );
+    assert_eq!(
+        json_of(&outcome),
+        json!({
+            "lockedDstErr": "TypeError",
+            "src1StillUnlocked": true,
+            "dst1StillLocked": true,
+            "src1Read": ["a", "b"],
+            "badDstErr": "TypeError",
+            "src2StillUnlocked": true,
+            "lockedSrcErr": "TypeError",
+            "dst3StillUnlocked": true,
+            "reentrantErr": "TypeError",
+            "dst4UnlockedAfterReentrant": true,
+            "throughLockedDstErr": "TypeError",
+            "src5Unlocked": true,
+            "tf5StillLocked": true,
+            "throughLockedSrcErr": "TypeError",
+            "tf6WritableUnlocked": true,
+            "src6StillLocked": true,
+            "throughBadErr": "TypeError",
+            "throughMissingReadableErr": "TypeError",
+            "src5StillUnlocked": true,
+        })
+    );
+}
+
 #[cfg(feature = "fetch")]
 #[test]
 fn response_clone_survives_cancelling_one_copy_and_drains_cleanly() {
