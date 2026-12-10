@@ -18,7 +18,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::DiagnosticKind;
 use crate::bytecode::{
     Arith, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT, ITER_FOR_OF, Op,
-    Program, ProtoMeta, TemplateSite, assign_ic_slots,
+    PosTable, Program, ProtoMeta, TemplateSite, assign_ic_slots,
 };
 use crate::bytecode::{CLASS_BASE, CLASS_DERIVED};
 use crate::strings::{Atom, Strings};
@@ -3162,7 +3162,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 ic: crate::bytecode::Ic::default(),
                 code: std::sync::Arc::from(f.code),
                 meta: std::sync::Arc::new(ProtoMeta {
-                    pos: f.pos.into_boxed_slice(),
+                    pos: PosTable::from_dense(f.pos),
                     captures: Box::new([]),
                     callees: f.callees.into_boxed_slice(),
                     sites: f.sites.into_boxed_slice(),
@@ -3445,7 +3445,7 @@ impl<'a, 's> Compiler<'a, 's> {
             ic: crate::bytecode::Ic::default(),
             code: std::sync::Arc::from(f.code),
             meta: std::sync::Arc::new(ProtoMeta {
-                pos: f.pos.into_boxed_slice(),
+                pos: PosTable::from_dense(f.pos),
                 captures: f.captures.into_boxed_slice(),
                 callees: f.callees.into_boxed_slice(),
                 sites: f.sites.into_boxed_slice(),

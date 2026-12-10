@@ -717,12 +717,185 @@ impl Clone for Ic {
     }
 }
 
+/// Run-length encoded per-instruction source-offset table.
+///
+/// Consecutive identical offsets are stored as `[end_pc_0, offset_0, end_pc_1, offset_1, ...]`
+/// where each `end_pc` is an exclusive instruction index (`dense == false`). Whenever RLE would
+/// not strictly shrink the table (`runs * 2 >= pos.len()`), the raw 1:1 per-`pc` slice is kept
+/// (`dense == true`), guaranteeing `words.len() <= pos.len()` in all cases.
+#[derive(Clone, Default)]
+pub struct PosTable {
+    words: Box<[u32]>,
+    dense: bool,
+}
+
+impl PosTable {
+    /// Compresses a dense per-`pc` offset vector into RLE pairs when strictly smaller, or keeps it
+    /// dense otherwise.
+    pub fn from_dense(pos: Vec<u32>) -> Self {
+        if pos.is_empty() {
+            return Self::default();
+        }
+        let mut runs: usize = 1;
+        let mut prev = pos[0];
+        for &p in &pos[1..] {
+            if p != prev {
+                runs += 1;
+                prev = p;
+            }
+        }
+        if runs.saturating_mul(2) >= pos.len() || u32::try_from(pos.len()).is_err() {
+            return Self {
+                words: pos.into_boxed_slice(),
+                dense: true,
+            };
+        }
+        let mut words = Vec::with_capacity(runs * 2);
+        let mut cur = pos[0];
+        for (i, &p) in pos.iter().enumerate().skip(1) {
+            if p != cur {
+                words.push(i as u32);
+                words.push(cur);
+                cur = p;
+            }
+        }
+        words.push(pos.len() as u32);
+        words.push(cur);
+        debug_assert_eq!(words.len(), runs * 2);
+        Self {
+            words: words.into_boxed_slice(),
+            dense: false,
+        }
+    }
+
+    /// Number of stored `u32` words in the backing buffer (distinct from [`Self::expanded_len`],
+    /// which returns the per-`pc` instruction count). Used by `mem_stats` for exact heap
+    /// accounting.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    /// Whether the table holds no positions at all.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Number of instructions represented by this table (the expanded per-`pc` length).
+    #[inline]
+    pub fn expanded_len(&self) -> usize {
+        if self.dense {
+            self.words.len()
+        } else if self.words.len() >= 2 {
+            self.words[self.words.len() - 2] as usize
+        } else {
+            0
+        }
+    }
+
+    /// Returns the source offset at instruction index `pc`, or `None` if out of bounds.
+    #[inline]
+    pub fn get(&self, pc: usize) -> Option<&u32> {
+        if self.dense {
+            return self.words.get(pc);
+        }
+        let Ok(pc) = u32::try_from(pc) else {
+            return None;
+        };
+        let n = self.words.len() / 2;
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.words[mid * 2] <= pc {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < n {
+            Some(&self.words[lo * 2 + 1])
+        } else {
+            None
+        }
+    }
+
+    /// Iterates over the expanded per-`pc` source offsets in instruction order.
+    #[inline]
+    pub fn iter(&self) -> PosTableIter<'_> {
+        PosTableIter {
+            words: &self.words,
+            dense: self.dense,
+            idx: 0,
+            pc: 0,
+            total: self.expanded_len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dense(&self) -> bool {
+        self.dense
+    }
+}
+
+/// Iterator over the expanded per-`pc` source offsets of a [`PosTable`].
+#[derive(Clone)]
+pub struct PosTableIter<'a> {
+    words: &'a [u32],
+    dense: bool,
+    idx: usize,
+    pc: u32,
+    total: usize,
+}
+
+impl Iterator for PosTableIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.dense {
+            let v = *self.words.get(self.idx)?;
+            self.idx += 1;
+            return Some(v);
+        }
+        while self.idx + 1 < self.words.len() {
+            let end_pc = self.words[self.idx];
+            if self.pc < end_pc {
+                let pos = self.words[self.idx + 1];
+                self.pc += 1;
+                return Some(pos);
+            }
+            self.idx += 2;
+        }
+        None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = if self.dense {
+            self.total - self.idx
+        } else {
+            self.total - self.pc as usize
+        };
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for PosTableIter<'_> {}
+
+impl std::fmt::Debug for PosTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
 /// Cold, immutable metadata of a compiled [`FuncProto`], shared via [`Arc`] across
 /// [`CompiledModule`](crate::CompiledModule) and all VMs that load it.
 #[derive(Clone, Debug, Default)]
 pub struct ProtoMeta {
     /// Source offset of each instruction, for diagnostics.
-    pub pos: Box<[u32]>,
+    pub pos: PosTable,
     pub captures: Box<[Capture]>,
     /// How each call or `new` names its callee in errors (`o.f`, `f(...)`), by the instruction's index, ascending.
     /// A callee that cannot be named is not listed.
@@ -876,7 +1049,7 @@ mod tests {
     use std::mem::size_of;
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-    use super::Ic;
+    use super::{Ic, PosTable};
 
     #[test]
     fn lazy_ic_starts_empty_initializes_once_and_clones_empty() {
@@ -897,5 +1070,81 @@ mod tests {
         assert!(!cloned.is_init());
         assert!(cloned.get().is_none());
         assert_eq!(cloned.heap_bytes(), 0);
+    }
+
+    fn assert_pos_table_parity(dense: &[u32], table: &PosTable) {
+        assert!(
+            table.len() <= dense.len(),
+            "PosTable ({} words) must never exceed dense length ({})",
+            table.len(),
+            dense.len()
+        );
+        assert_eq!(table.is_empty(), dense.is_empty());
+        assert_eq!(table.expanded_len(), dense.len());
+        for pc in 0..=dense.len() + 3 {
+            assert_eq!(
+                table.get(pc),
+                dense.get(pc),
+                "get({pc}) mismatch for {dense:?}"
+            );
+        }
+        assert_eq!(table.get(usize::MAX), None);
+        let iter = table.iter();
+        assert_eq!(iter.len(), dense.len());
+        assert_eq!(iter.collect::<Vec<_>>(), dense);
+        assert_eq!(format!("{table:?}"), format!("{dense:?}"));
+        assert_eq!(format!("{table:#?}"), format!("{dense:#?}"));
+    }
+
+    #[test]
+    fn pos_table_empty() {
+        let default = PosTable::default();
+        assert_pos_table_parity(&[], &default);
+        let from_empty = PosTable::from_dense(Vec::new());
+        assert_pos_table_parity(&[], &from_empty);
+    }
+
+    #[test]
+    fn pos_table_rle_compression_and_parity() {
+        let mut dense = Vec::new();
+        dense.extend(std::iter::repeat_n(10u32, 8));
+        dense.extend(std::iter::repeat_n(42u32, 5));
+        dense.extend(std::iter::repeat_n(100u32, 12));
+        // Non-monotonic offsets (compiler saves/restores spans across expressions).
+        dense.extend(std::iter::repeat_n(42u32, 4));
+        dense.extend(std::iter::repeat_n(u32::MAX, 20));
+
+        let table = PosTable::from_dense(dense.clone());
+        assert!(!table.is_dense(), "5 runs over 49 ops should use RLE");
+        assert_eq!(table.len(), 5 * 2);
+        assert!(table.len() * 4 < dense.len());
+        assert_pos_table_parity(&dense, &table);
+    }
+
+    #[test]
+    fn pos_table_dense_fallback_and_boundaries() {
+        // Strictly unique high-entropy sequence falls back to dense 1:1 storage.
+        let unique: Vec<u32> = (0..32).collect();
+        let unique_table = PosTable::from_dense(unique.clone());
+        assert!(unique_table.is_dense());
+        assert_eq!(unique_table.len(), unique.len());
+        assert_pos_table_parity(&unique, &unique_table);
+
+        // Exact RLE threshold boundaries: RLE only when `runs * 2 < pos.len()`.
+        let cases: &[(&[u32], bool, usize)] = &[
+            (&[7], true, 1),
+            (&[7, 7], true, 2),
+            (&[7, 7, 7], false, 2),
+            (&[10, 10, 20, 20], true, 4),
+            (&[10, 10, 20, 20, 20], false, 4),
+            (&[1, 2, 1, 2, 1, 2], true, 6),
+            (&[0, 0, 0, 1, 0, 0, 0], false, 6),
+        ];
+        for &(seq, expect_dense, expect_words) in cases {
+            let table = PosTable::from_dense(seq.to_vec());
+            assert_eq!(table.is_dense(), expect_dense, "dense flag for {seq:?}");
+            assert_eq!(table.len(), expect_words, "word len for {seq:?}");
+            assert_pos_table_parity(seq, &table);
+        }
     }
 }

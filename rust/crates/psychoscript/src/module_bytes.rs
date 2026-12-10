@@ -29,8 +29,8 @@ use crate::bytecode::{
     Arith, CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE,
     ITER_FOR_AWAIT, ITER_FOR_OF, ITER_SPREAD, Ic, LOCAL_OP_ADD, LOCAL_OP_ADD_I, LOCAL_OP_DIV,
     LOCAL_OP_DIV_I, LOCAL_OP_GET_ELEM, LOCAL_OP_MUL, LOCAL_OP_MUL_I, LOCAL_OP_SUB, LOCAL_OP_SUB_I,
-    LOCAL_OP_SUB_IMM, ModuleSource, Op, PROGRAM_SOURCE_TAG, Program, ProtoMeta, TemplateSite,
-    assign_ic_slots,
+    LOCAL_OP_SUB_IMM, ModuleSource, Op, PROGRAM_SOURCE_TAG, PosTable, Program, ProtoMeta,
+    TemplateSite, assign_ic_slots,
 };
 use crate::run::CompiledModule;
 use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
@@ -865,13 +865,13 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
         }
 
         // Code + delta-encoded pos (same length)
-        debug_assert_eq!(p.code.len(), p.meta.pos.len());
+        debug_assert_eq!(p.code.len(), p.meta.pos.expanded_len());
         write_len(&mut out, p.code.len());
         for &op in p.code.iter() {
             encode_op(&mut out, op);
         }
         let mut prev_pos: u32 = 0;
-        for &pos in &p.meta.pos {
+        for pos in p.meta.pos.iter() {
             write_var_i32(&mut out, pos.wrapping_sub(prev_pos) as i32);
             prev_pos = pos;
         }
@@ -1290,7 +1290,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
             ic: Ic::default(),
             code: Arc::from(code_ops),
             meta: Arc::new(ProtoMeta {
-                pos: pos.into_boxed_slice(),
+                pos: PosTable::from_dense(pos),
                 captures: captures.into_boxed_slice(),
                 callees: callees.into_boxed_slice(),
                 sites: sites.into_boxed_slice(),
