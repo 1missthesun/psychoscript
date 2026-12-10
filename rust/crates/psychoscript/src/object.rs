@@ -418,6 +418,19 @@ impl Props {
     }
 
     #[inline(always)]
+    fn shaped_slot_mut(&mut self) -> Option<(&mut crate::shape::ShapeId, &mut [Slot])> {
+        match self {
+            Props::Shaped2 { shape, values } => Some((shape, &mut values[..])),
+            Props::Shaped4 { shape, values } => Some((shape, &mut values[..])),
+            Props::Shaped8 { shape, values } => Some((shape, &mut values[..])),
+            Props::Shaped16 { shape, values } => Some((shape, &mut values[..])),
+            Props::Shaped32 { shape, values } => Some((shape, &mut values[..])),
+            Props::Shaped64 { shape, values } => Some((shape, &mut values[..])),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         match self {
             Props::Empty => true,
@@ -658,11 +671,46 @@ impl Props {
         }
     }
 
-    /// Fast path for defining a default-flags property on object literals and spreads.
+    /// Fast path for defining a default-flags property directly from a packed [`Slot`].
+    ///
+    /// On `Shaped*` receivers with remaining inline capacity, probes an existing default-flags
+    /// transition first: a hit proves `key` is absent without `shapes.find` or `push_new_slot`.
     #[cfg_attr(debug_assertions, inline(never))]
     #[cfg_attr(not(debug_assertions), inline(always))]
-    pub fn define_field(&mut self, key: Atom, value: Value, shapes: &mut crate::shape::ShapeTable) {
-        let slot = Slot::pack(value);
+    pub fn define_field_slot(
+        &mut self,
+        key: Atom,
+        slot: Slot,
+        shapes: &mut crate::shape::ShapeTable,
+    ) {
+        if !slot.is_uninit()
+            && let Some((shape, values)) = self.shaped_slot_mut()
+            && let Some((cur_len, next)) = shapes.peek_default_transition(*shape, key)
+            && cur_len < values.len()
+        {
+            values[cur_len] = slot;
+            *shape = next;
+            return;
+        }
+        if matches!(self, Props::Empty) {
+            *self = Props::Inline1 {
+                value: slot,
+                key,
+                flags: DEFAULT_FLAGS,
+            };
+            return;
+        }
+        self.define_field_slot_slow(key, slot, shapes);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn define_field_slot_slow(
+        &mut self,
+        key: Atom,
+        slot: Slot,
+        shapes: &mut crate::shape::ShapeTable,
+    ) {
         if let Some((shape, values)) = self.shaped_parts_mut() {
             if let Some(i) = shapes.find(shape, key) {
                 if !slot.is_uninit()
@@ -678,7 +726,7 @@ impl Props {
                 d.items[i].flags = DEFAULT_FLAGS;
                 return;
             }
-            self.push_new(key, value, DEFAULT_FLAGS, shapes);
+            self.push_new_slot(key, slot, DEFAULT_FLAGS, shapes);
             return;
         }
         match self {
@@ -716,7 +764,14 @@ impl Props {
             | Props::Shaped32 { .. }
             | Props::Shaped64 { .. } => unreachable!(),
         }
-        self.push_new(key, value, DEFAULT_FLAGS, shapes);
+        self.push_new_slot(key, slot, DEFAULT_FLAGS, shapes);
+    }
+
+    /// Fast path for defining a default-flags property on object literals and spreads.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn define_field(&mut self, key: Atom, value: Value, shapes: &mut crate::shape::ShapeTable) {
+        self.define_field_slot(key, Slot::pack(value), shapes);
     }
 
     /// Sets `key` to `(value, flags)`, replacing any existing value and flags.
@@ -757,7 +812,16 @@ impl Props {
         flags: u8,
         shapes: &mut crate::shape::ShapeTable,
     ) {
-        let slot = Slot::pack(value);
+        self.push_new_slot(key, Slot::pack(value), flags, shapes);
+    }
+
+    fn push_new_slot(
+        &mut self,
+        key: Atom,
+        slot: Slot,
+        flags: u8,
+        shapes: &mut crate::shape::ShapeTable,
+    ) {
         let shapeable = flags & (ACCESSOR | PENDING_STACK) == 0 && !slot.is_uninit();
         match self {
             Props::Empty => {
@@ -1096,6 +1160,20 @@ impl Props {
         }
         if self.shaped_parts().is_some() {
             self.make_dict_with_extra(0, shapes);
+        }
+        // Populate an O(1) hash index on static built-in image objects with >= 4 properties (such
+        // as `Object.prototype`) so prototype lookups avoid linear scans.
+        if let Props::Dict(d) = self
+            && d.index.is_none()
+            && d.items.len() >= 4
+        {
+            d.index = Some(
+                d.items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.key, i as u32))
+                    .collect(),
+            );
         }
     }
 

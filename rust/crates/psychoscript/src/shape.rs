@@ -337,6 +337,25 @@ impl ShapeTable {
         }
     }
 
+    /// Looks up an existing `(key, DEFAULT_FLAGS)` transition from `from` without allocating.
+    ///
+    /// Because transition edges are only ever created for keys absent from `from`, a hit proves
+    /// `key` is absent in O(1) and yields `(cur_len, child)`.
+    #[inline(always)]
+    pub fn peek_default_transition(&self, from: ShapeId, key: Atom) -> Option<(usize, ShapeId)> {
+        let edge = ShapeSlot::new(key, DEFAULT_FLAGS)?;
+        if from.0 == 0 {
+            return self.root_transitions.get(&edge).map(|&child| (0, child));
+        }
+        let parent = &self.shapes[from.0 as usize - 1];
+        for &(te, child) in &parent.transitions {
+            if te == edge {
+                return Some((parent.keys.len(), child));
+            }
+        }
+        None
+    }
+
     /// Conservative lower-bound marginal bytes needed to add a new shape with `new_len` slots.
     #[inline]
     fn estimate_new_shape_bytes(&self, new_len: usize, needs_flags: bool) -> usize {

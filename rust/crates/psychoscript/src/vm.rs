@@ -33,6 +33,10 @@ pub(crate) const FUEL: i32 = 20_000;
 /// count it the same way. A loop back-edge, a function call or a job costs one, a call of a native function fifty.
 pub(crate) const HANDOVER_FUEL: i32 = 10_000;
 pub(crate) const NATIVE_FUEL: i32 = 50;
+/// Tag bit in `FuncProto::ic` words indicating the cached slot index targets the receiver's
+/// immediate prototype rather than the receiver's own properties.
+const PROTO_HINT_BIT: u32 = 0x8000_0000;
+const HINT_MASK: u32 = 0x7fff_ffff;
 
 enum ElemOffRead {
     Value(Value),
@@ -2992,9 +2996,11 @@ impl Vm {
             self.spend(NATIVE_FUEL);
             return Ok(false);
         } else if fast == FastMath::ArrayPush {
+            // `a_push` with `argc == 1` relies solely on `NATIVE_FUEL * FUEL_BYTES` (100 B >=
+            // `ELEMENT_BYTES`) via `spend(NATIVE_FUEL)` (`charge_growth(vm, 1)` is a no-op), so
+            // this preserves exact `max_heap_bytes` enforcement when `heap_meter` is active.
             if argc == 1
                 && !self.heap.marking
-                && self.heap_meter.is_none()
                 && let Some(oid) = self.stack[fpos + 1].obj()
                 && self.heap[oid as usize].flags == 0
             {
@@ -3005,16 +3011,15 @@ impl Vm {
                     && items.len() < crate::ops::MAX_ARRAY_LEN
                 {
                     items.push(val);
-                    let len = items.len() as f64;
-                    self.stack[fpos] = Slot::num(len);
+                    self.stack[fpos] = Slot::index(items.len());
                     self.stack.truncate(fpos + 1);
                     self.spend(NATIVE_FUEL);
                     return Ok(false);
                 }
             }
         } else if fast == FastMath::ArrayPop {
+            // `a_pop` allocates nothing; `spend(NATIVE_FUEL)` preserves exact heap-meter pacing.
             if !self.heap.marking
-                && self.heap_meter.is_none()
                 && let Some(oid) = self.stack[fpos + 1].obj()
                 && self.heap[oid as usize].flags == 0
                 && let Kind::Array(items) = &mut self.heap[oid as usize].kind
@@ -4647,6 +4652,7 @@ impl Vm {
         key: Atom,
         hint: usize,
         ic: &std::sync::atomic::AtomicU32,
+        tag: u32,
     ) -> Option<Option<Slot>> {
         use std::sync::atomic::Ordering::Relaxed;
         if shape.is_empty() {
@@ -4657,7 +4663,7 @@ impl Vm {
             return Some(Some(values[hint]));
         }
         let i = desc.find(key)?;
-        ic.store(i as u32, Relaxed);
+        ic.store((i as u32) | tag, Relaxed);
         Some(Some(values[i]))
     }
 
@@ -4668,6 +4674,7 @@ impl Vm {
         key: Atom,
         hint: usize,
         ic: &std::sync::atomic::AtomicU32,
+        tag: u32,
     ) -> Option<Option<Slot>> {
         use std::sync::atomic::Ordering::Relaxed;
         if let Some(p) = items.get(hint)
@@ -4681,7 +4688,7 @@ impl Vm {
         };
         let s = Self::ic_data(&items[i]);
         if s.is_some() {
-            ic.store(i as u32, Relaxed);
+            ic.store((i as u32) | tag, Relaxed);
         }
         Some(s)
     }
@@ -4693,6 +4700,7 @@ impl Vm {
         key: Atom,
         hint: usize,
         ic: &std::sync::atomic::AtomicU32,
+        tag: u32,
     ) -> Option<Option<Slot>> {
         match props {
             crate::object::Props::Empty => None,
@@ -4708,31 +4716,31 @@ impl Vm {
                 }
             }
             crate::object::Props::Shaped2 { shape, values } => {
-                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic, tag)
             }
             crate::object::Props::Shaped4 { shape, values } => {
-                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic, tag)
             }
             crate::object::Props::Shaped8 { shape, values } => {
-                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic, tag)
             }
             crate::object::Props::Shaped16 { shape, values } => {
-                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic, tag)
             }
             crate::object::Props::Shaped32 { shape, values } => {
-                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic, tag)
             }
             crate::object::Props::Shaped64 { shape, values } => {
-                self.ic_read_shaped(*shape, &values[..], key, hint, ic)
+                self.ic_read_shaped(*shape, &values[..], key, hint, ic, tag)
             }
             crate::object::Props::Shared(d) => {
-                Self::ic_read_slice(&d.items, d.index.as_ref(), key, hint, ic)
+                Self::ic_read_slice(&d.items, d.index.as_ref(), key, hint, ic, tag)
             }
             crate::object::Props::Boot(b) => {
-                Self::ic_read_slice(&b.items, b.index.as_ref(), key, hint, ic)
+                Self::ic_read_slice(&b.items, b.index.as_ref(), key, hint, ic, tag)
             }
             crate::object::Props::Dict(d) => {
-                Self::ic_read_slice(&d.items, d.index.as_ref(), key, hint, ic)
+                Self::ic_read_slice(&d.items, d.index.as_ref(), key, hint, ic, tag)
             }
         }
     }
@@ -4756,8 +4764,10 @@ impl Vm {
             return None;
         }
         let ic = &func.ic_slots()[slot];
-        let hint = ic.load(Relaxed) as usize;
-        if let Some(found) = self.ic_read_props(&o.props, key, hint, ic) {
+        let raw = ic.load(Relaxed);
+        if !matches!(o.props, crate::object::Props::Empty)
+            && let Some(found) = self.ic_read_props(&o.props, key, raw as usize, ic, 0)
+        {
             return found;
         }
         let Some(pid) = o.proto() else {
@@ -4767,10 +4777,36 @@ impl Vm {
         if !self.ic_plain(proto, key) {
             return None;
         }
-        if let Some(found) = self.ic_read_props(&proto.props, key, hint, ic) {
+        // Static `Props::Shared` objects come exclusively from `builtins::image()`, whose atoms
+        // all precede `self.atoms.base_atoms`: any user atom `>= base_atoms` is guaranteed absent.
+        if matches!(proto.props, crate::object::Props::Shared(_))
+            && self.atoms.base_atoms > 0
+            && key >= self.atoms.base_atoms
+        {
+            return proto.proto().is_none().then_some(Slot::UNDEF);
+        }
+        let proto_hint = if raw & PROTO_HINT_BIT != 0 {
+            (raw & HINT_MASK) as usize
+        } else {
+            usize::MAX
+        };
+        if let Some(found) = self.ic_read_props(&proto.props, key, proto_hint, ic, PROTO_HINT_BIT) {
             return found;
         }
         proto.proto().is_none().then_some(Slot::UNDEF)
+    }
+
+    /// Defines an own enumerable data property directly from a packed [`Slot`] (`Op::DefineField`).
+    #[inline(never)]
+    fn define_slot(&mut self, id: Id, key: Atom, val: Slot) {
+        self.heap.mark_contained_slot(val);
+        let o = &mut self.heap[id as usize];
+        if matches!(o.kind, Kind::Ordinary) {
+            o.props.define_field_slot(key, val, &mut self.shapes);
+            self.guard(id, key);
+            return;
+        }
+        self.define(id, key, val.get());
     }
 
     #[inline(always)]
@@ -6114,6 +6150,10 @@ impl Vm {
                             && self.atoms.index(a).is_none()
                         {
                             Some(self.realm.string_proto)
+                        } else if os.is_num() {
+                            Some(self.realm.number_proto)
+                        } else if os == Slot::FALSE || os == Slot::TRUE {
+                            Some(self.realm.boolean_proto)
                         } else {
                             None
                         };
@@ -6340,9 +6380,9 @@ impl Vm {
                                 continue 'outer;
                             }
                         }
-                        let v = self.pop();
-                        if let Value::Obj(id) = self.top() {
-                            self.define(id, a, v);
+                        let v = self.stack.pop().unwrap_or(Slot::UNDEF);
+                        if let Some(id) = self.stack.last().and_then(|s| s.obj()) {
+                            self.define_slot(id, a, v);
                         }
                     }
                     Op::DefineElem => {
@@ -7489,14 +7529,72 @@ impl Vm {
                         self.stack[base + slot as usize + 1] = Slot::pack(next);
                     }
                     Op::IterNext(slot, exit) => {
-                        self.frames[fi].pc = pc;
                         let it = self.stack[base + slot as usize];
-                        if let Some(g) = self.suspended_generator(it) {
-                            if self.enter_generator(g, Resume::Iter, false) {
-                                self.stack.push(Slot::UNDEF);
+                        if let Some(id) = it.obj() {
+                            enum FastIter {
+                                Array(Id, u32),
+                                Gen,
+                                Slow,
                             }
-                            continue 'outer;
+                            let fast = match &self.heap[id as usize].kind {
+                                Kind::ArrayIter {
+                                    target,
+                                    pos,
+                                    kind: IterKind::Values,
+                                } if !self.heap.marking
+                                    && self.stack[base + slot as usize + 1] == Slot::UNDEF =>
+                                {
+                                    FastIter::Array(*target, *pos)
+                                }
+                                Kind::Generator(GenState::Suspended(_)) => FastIter::Gen,
+                                _ => FastIter::Slow,
+                            };
+                            match fast {
+                                FastIter::Array(target, pos) => {
+                                    let next_elem = {
+                                        let o = &self.heap[target as usize];
+                                        if o.flags & SPARSE == 0
+                                            && let Kind::Array(items) = &o.kind
+                                        {
+                                            Some(items.get(pos as usize).copied())
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    match next_elem {
+                                        Some(Some(s)) if !s.is_uninit() => {
+                                            if let Kind::ArrayIter { pos: p, .. } =
+                                                &mut self.heap[id as usize].kind
+                                            {
+                                                *p = pos.saturating_add(1);
+                                            }
+                                            self.stack.push(s);
+                                            continue;
+                                        }
+                                        Some(None) => {
+                                            if let Kind::ArrayIter { pos: p, .. } =
+                                                &mut self.heap[id as usize].kind
+                                            {
+                                                *p = u32::MAX;
+                                            }
+                                            self.stack[base + slot as usize] = Slot::UNDEF;
+                                            pc = exit as usize;
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                FastIter::Gen => {
+                                    self.frames[fi].pc = pc;
+                                    if self.enter_generator(id, Resume::Iter, false) {
+                                        self.stack.push(Slot::UNDEF);
+                                    }
+                                    continue 'outer;
+                                }
+                                FastIter::Slow => {}
+                            }
                         }
+                        self.frames[fi].pc = pc;
                         let next = self.stack[base + slot as usize + 1];
                         if self.steps_by_call(it, next) {
                             tri!(self.step_by_call(it, next, slot, Some(exit), false));
@@ -7504,10 +7602,7 @@ impl Vm {
                             continue 'outer;
                         }
                         let it = it.get();
-                        match step!(
-                            slot,
-                            self.iter_step_with(&it, self.stack[base + slot as usize + 1].get())
-                        ) {
+                        match step!(slot, self.iter_step_with(&it, next.get())) {
                             Some(v) => self.push(v),
                             None => {
                                 self.stack[base + slot as usize] = Slot::UNDEF;
