@@ -3156,16 +3156,11 @@ impl<'a, 's> Compiler<'a, 's> {
         self.emit(Op::Return);
         let mut f = self.fns.pop().expect("program state");
         let ic_len = assign_ic_slots(&mut f.code);
-        let ic = if self.sync_module {
-            crate::bytecode::Ic::default()
-        } else {
-            crate::bytecode::Ic::new(ic_len as usize)
-        };
         self.protos.insert(
             0,
             FuncProto {
-                ic,
-                code: f.code.into_boxed_slice(),
+                ic: crate::bytecode::Ic::default(),
+                code: std::sync::Arc::from(f.code),
                 meta: std::sync::Arc::new(ProtoMeta {
                     pos: f.pos.into_boxed_slice(),
                     captures: Box::new([]),
@@ -3173,29 +3168,38 @@ impl<'a, 's> Compiler<'a, 's> {
                     sites: f.sites.into_boxed_slice(),
                     text: None,
                     ic_len,
+                    length: 0,
+                    is_module_entry: self.sync_module,
+                    implicit: false,
                 }),
                 name,
                 nparams: 0,
-                length: 0,
                 nlocals: f.nlocals,
                 source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
                 is_async: !self.sync_module,
                 is_generator: false,
                 is_arrow: false,
                 is_program: !self.sync_module,
-                is_module_entry: self.sync_module,
                 class: 0,
                 home: false,
                 needs_extra: false,
-                implicit: false,
             },
         );
         // Closure instructions index `protos` assuming the program is not in the list; shift them.
-        for p in self.protos.iter_mut() {
-            for op in p.code.iter_mut() {
+        let shift_closures = |code: &mut [Op]| {
+            for op in code.iter_mut() {
                 if let Op::Closure(i) = op {
                     *i += 1;
                 }
+            }
+        };
+        for p in self.protos.iter_mut() {
+            if let Some(code) = std::sync::Arc::get_mut(&mut p.code) {
+                shift_closures(code);
+            } else {
+                let mut owned = p.code.to_vec();
+                shift_closures(&mut owned);
+                p.code = std::sync::Arc::from(owned);
             }
         }
         Ok(())
@@ -3437,14 +3441,9 @@ impl<'a, 's> Compiler<'a, 's> {
         self.pos = saved_pos;
         let name = self.atom(spec.name);
         let ic_len = assign_ic_slots(&mut f.code);
-        let ic = if self.sync_module {
-            crate::bytecode::Ic::default()
-        } else {
-            crate::bytecode::Ic::new(ic_len as usize)
-        };
         self.protos.push(FuncProto {
-            ic,
-            code: f.code.into_boxed_slice(),
+            ic: crate::bytecode::Ic::default(),
+            code: std::sync::Arc::from(f.code),
             meta: std::sync::Arc::new(ProtoMeta {
                 pos: f.pos.into_boxed_slice(),
                 captures: f.captures.into_boxed_slice(),
@@ -3453,21 +3452,21 @@ impl<'a, 's> Compiler<'a, 's> {
                 // A prelude built-in's offsets are in its own source, not the program's.
                 text: spec.text.filter(|_| !self.internal),
                 ic_len,
+                length,
+                is_module_entry: false,
+                implicit,
             }),
             name,
             nparams,
-            length,
             nlocals: f.nlocals,
             source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
             is_async: spec.is_async,
             is_generator: spec.is_generator,
             is_arrow: spec.is_arrow,
             is_program: false,
-            is_module_entry: false,
             class: spec.class,
             home: spec.is_arrow && f.home,
             needs_extra: f.needs_extra,
-            implicit,
         });
         Ok(self.protos.len() as u32 - 1)
     }
@@ -6841,7 +6840,7 @@ mod tests {
 
         // Neither `update` nor `paint` may emit `GetUpvalChk` for any folded numeric `const`.
         for proto in [update, paint] {
-            for op in &proto.code {
+            for op in proto.code.iter() {
                 if let Op::GetUpvalChk(_, name) = *op {
                     let text = atoms.text(name);
                     assert!(

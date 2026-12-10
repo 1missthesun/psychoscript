@@ -670,20 +670,50 @@ pub(crate) fn assign_ic_slots(code: &mut [Op]) -> u32 {
 /// One inline-cache word per property-access instruction: where a member instruction last found its
 /// key in the holder's properties. A hint only, checked on every use, so a stale or shared one is
 /// never wrong.
+///
+/// Allocated lazily on first property access inside the function so uncalled functions and
+/// compiled templates hold zero IC heap bytes. Shared `BootImage`/`Compiled` `Arc<FuncProto>`s
+/// initialize their lazy IC once on first use across sharing VMs (preserving prior sharing at
+/// zero idle bytes).
 #[derive(Debug, Default)]
-pub(crate) struct Ic(pub(crate) Box<[std::sync::atomic::AtomicU32]>);
+pub(crate) struct Ic(std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>>);
 
 impl Ic {
-    pub(crate) fn new(n: usize) -> Ic {
-        Ic((0..n)
-            .map(|_| std::sync::atomic::AtomicU32::new(0))
-            .collect())
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&[std::sync::atomic::AtomicU32]> {
+        self.0.get().map(Box::as_ref)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn init(&self, n: usize) -> &[std::sync::atomic::AtomicU32] {
+        self.0.get_or_init(|| {
+            (0..n)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect()
+        })
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn is_init(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// Heap bytes currently allocated by this inline cache (`0` until lazily initialized).
+    #[inline(always)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.0.get().map_or(0, |slots| {
+            slots
+                .len()
+                .saturating_mul(std::mem::size_of::<std::sync::atomic::AtomicU32>())
+        })
     }
 }
 
 impl Clone for Ic {
     fn clone(&self) -> Ic {
-        Ic::new(self.0.len())
+        Ic::default()
     }
 }
 
@@ -705,6 +735,13 @@ pub struct ProtoMeta {
     pub text: Option<[u32; 2]>,
     /// Number of dense inline-cache slots referenced by property-access instructions in `code`.
     pub(crate) ic_len: u32,
+    /// Function `length` property (number of formal parameters before the first default or rest).
+    pub length: u32,
+    /// Top-level entry prototype of a synchronous [`CompiledModule`](crate::CompiledModule).
+    pub(crate) is_module_entry: bool,
+    /// A class's implicit constructor, which the program didn't write: its frame never shows in a stack, as in the
+    /// reference.
+    pub implicit: bool,
 }
 
 impl ProtoMeta {
@@ -717,11 +754,10 @@ impl ProtoMeta {
 #[derive(Clone, Debug)]
 pub struct FuncProto {
     pub(crate) ic: Ic,
-    pub code: Box<[Op]>,
+    pub code: Arc<[Op]>,
     pub meta: Arc<ProtoMeta>,
     pub name: Atom,
     pub nparams: u32,
-    pub length: u32,
     pub nlocals: u32,
     /// Loaded module source tag (`1` = `Vm::code`, `source + 1` for a loaded module).
     pub(crate) source_tag: std::num::NonZeroU32,
@@ -729,20 +765,24 @@ pub struct FuncProto {
     pub is_generator: bool,
     pub is_arrow: bool,
     pub is_program: bool,
-    /// Top-level entry prototype of a synchronous [`CompiledModule`](crate::CompiledModule).
-    pub(crate) is_module_entry: bool,
     /// A class constructor: `CLASS_BASE` or `CLASS_DERIVED`, else 0. Only `new` may call it.
     pub class: u8,
     /// An arrow that reads its method's home object (`super`): it takes it when it is made.
     pub home: bool,
     /// Keeps arguments beyond `nparams` for rest parameters and `arguments`.
     pub needs_extra: bool,
-    /// A class's implicit constructor, which the program didn't write: its frame never shows in a stack, as in the
-    /// reference.
-    pub implicit: bool,
 }
 
 impl FuncProto {
+    /// Returns this function's inline-cache slots, allocating them lazily on first access.
+    #[inline(always)]
+    pub(crate) fn ic_slots(&self) -> &[std::sync::atomic::AtomicU32] {
+        if let Some(slots) = self.ic.get() {
+            return slots;
+        }
+        self.ic.init(self.meta.ic_len as usize)
+    }
+
     /// Loaded module source index (`0` = `Vm::code`, `1..` = 1-based index into `Vm::loaded_code`).
     #[inline(always)]
     pub(crate) fn source(&self) -> u32 {
@@ -829,4 +869,33 @@ pub struct Program {
 pub struct TemplateSite {
     pub cooked: Vec<Option<crate::value::Value>>,
     pub raw: Vec<crate::value::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    use super::Ic;
+
+    #[test]
+    fn lazy_ic_starts_empty_initializes_once_and_clones_empty() {
+        let ic = Ic::default();
+        assert!(!ic.is_init());
+        assert!(ic.get().is_none());
+        assert_eq!(ic.heap_bytes(), 0);
+
+        let slots = ic.init(4);
+        assert!(ic.is_init());
+        assert_eq!(slots.len(), 4);
+        assert_eq!(ic.heap_bytes(), 4 * size_of::<AtomicU32>());
+        slots[2].store(17, Relaxed);
+        assert_eq!(ic.get().expect("initialized")[2].load(Relaxed), 17);
+
+        // Cloning a populated IC yields a fresh uninitialized IC holding zero heap bytes.
+        let cloned = ic.clone();
+        assert!(!cloned.is_init());
+        assert!(cloned.get().is_none());
+        assert_eq!(cloned.heap_bytes(), 0);
+    }
 }

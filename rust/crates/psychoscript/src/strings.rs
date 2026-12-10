@@ -16,9 +16,11 @@
 //! `StrRef`; text that leaves the run goes through `host_text`, where lone surrogates become U+FFFD as in UTF-8.
 
 use std::borrow::Cow;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use hashbrown::HashTable;
+use rustc_hash::FxBuildHasher;
 
 use crate::value::index_of_key;
 
@@ -198,6 +200,47 @@ pub fn external_text(s: String) -> String {
 /// Concatenations shorter than this copy into a plain string.
 const GROW_MIN: usize = 64;
 
+#[inline(always)]
+pub(crate) fn hash_str(s: &str) -> u64 {
+    FxBuildHasher.hash_one(s)
+}
+
+#[inline(always)]
+fn str_from_parts<'a>(
+    base: Option<&'a BaseStrings>,
+    base_bufs: u32,
+    bufs: &'a [StrBuf],
+    grow: &'a [String],
+    id: StrId,
+) -> &'a str {
+    if id < base_bufs {
+        return &base.expect("base_len > 0 implies base").bufs[id as usize].s;
+    }
+    let b = &bufs[(id - base_bufs) as usize];
+    if b.grow == NO_GROW {
+        return &b.s;
+    }
+    let off = b.aux as usize;
+    grow[b.grow as usize]
+        .get(off..off + b.len as usize)
+        .unwrap_or_default()
+}
+
+#[inline(always)]
+fn delta_atom_text<'a>(
+    base: Option<&'a BaseStrings>,
+    base_bufs: u32,
+    base_atoms: u32,
+    bufs: &'a [StrBuf],
+    grow: &'a [String],
+    atom_str: &'a [StrId],
+    a: Atom,
+) -> &'a str {
+    debug_assert!(a >= base_atoms);
+    let id = atom_str[(a - base_atoms) as usize];
+    str_from_parts(base, base_bufs, bufs, grow, id)
+}
+
 /// Immutable string and atom prefix shared across VMs via `Arc<BaseStrings>` (`builtins::image()`
 /// and cached `BootImage`s).
 ///
@@ -207,7 +250,7 @@ const GROW_MIN: usize = 64;
 pub(crate) struct BaseStrings {
     pub(crate) bufs: Box<[StrBuf]>,
     pub(crate) wtf: Box<[Box<[u16]>]>,
-    pub(crate) map: FxHashMap<Cow<'static, str>, Atom>,
+    pub(crate) map: HashTable<Atom>,
     pub(crate) atom_str: Box<[StrId]>,
     pub(crate) atom_index: Box<[u32]>,
 }
@@ -228,10 +271,20 @@ impl BaseStrings {
         self.atom_str[a as usize]
     }
 
+    #[inline(always)]
+    pub(crate) fn text(&self, a: Atom) -> &str {
+        self.get(self.atom_str(a))
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup_hashed(&self, s: &str, hash: u64) -> Option<Atom> {
+        self.map.find(hash, |&a| self.text(a) == s).copied()
+    }
+
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn lookup(&self, s: &str) -> Option<Atom> {
-        self.map.get(s).copied()
+        self.lookup_hashed(s, hash_str(s))
     }
 }
 
@@ -337,8 +390,9 @@ pub struct Strings {
     /// Whether `Vm::heap_meter` is active; gates `StrGc::reused` counting in `push_slow` (fits in padding after `arena`).
     pub(crate) metered: bool,
     pub(crate) wtf: LazyWtf,
-    /// Mutable delta intern map (holds only atoms `>= base_atoms`).
-    pub(crate) map: FxHashMap<Cow<'static, str>, Atom>,
+    /// Mutable delta intern table (holds only atoms `>= base_atoms`), keyed by `FxHasher` of
+    /// `self.text(atom)` with zero duplicate key string allocations.
+    pub(crate) map: HashTable<Atom>,
     /// Mutable delta atom string IDs starting at `Atom == base_atoms`.
     pub(crate) atom_str: Vec<StrId>,
     /// Mutable delta atom array indices starting at `Atom == base_atoms`.
@@ -379,7 +433,7 @@ impl Strings {
             arena: NO_GROW,
             metered: false,
             wtf: LazyWtf::default(),
-            map: FxHashMap::with_capacity_and_hasher(448, Default::default()),
+            map: HashTable::with_capacity(448),
             atom_str: Vec::with_capacity(320),
             atom_index: Vec::with_capacity(320),
             gc_limit: crate::collector::first_limit(),
@@ -413,7 +467,7 @@ impl Strings {
             arena: NO_GROW,
             metered: false,
             wtf: LazyWtf::default(),
-            map: FxHashMap::default(),
+            map: HashTable::new(),
             atom_str: Vec::new(),
             atom_index: Vec::new(),
             gc_limit,
@@ -479,21 +533,22 @@ impl Strings {
         atom_str.extend_from_slice(&self.atom_str);
         atom_index.extend_from_slice(&self.atom_index);
 
-        let mut map = match self.base.take() {
-            Some(base) => {
-                let mut merged = FxHashMap::with_capacity_and_hasher(
-                    base.map.len() + self.map.len(),
-                    Default::default(),
-                );
-                for (k, &v) in &base.map {
-                    merged.insert(k.clone(), v);
-                }
-                merged.extend(self.map);
-                merged
+        let base_map_len = self.base.as_ref().map_or(0, |b| b.map.len());
+        let mut map = HashTable::with_capacity(base_map_len + self.map.len());
+        if let Some(base) = self.base.take() {
+            for &a in &base.map {
+                let h = hash_str(&bufs[atom_str[a as usize] as usize].s);
+                map.insert_unique(h, a, |&existing| {
+                    hash_str(&bufs[atom_str[existing as usize] as usize].s)
+                });
             }
-            None => self.map,
-        };
-        map.shrink_to_fit();
+        }
+        for &a in &self.map {
+            let h = hash_str(&bufs[atom_str[a as usize] as usize].s);
+            map.insert_unique(h, a, |&existing| {
+                hash_str(&bufs[atom_str[existing as usize] as usize].s)
+            });
+        }
 
         Arc::new(BaseStrings {
             bufs: bufs.into_boxed_slice(),
@@ -699,17 +754,13 @@ impl Strings {
 
     #[inline]
     pub fn get(&self, id: StrId) -> &str {
-        if id < self.base_bufs {
-            return &self.base_ref().bufs[id as usize].s;
-        }
-        let b = &self.bufs[(id - self.base_bufs) as usize];
-        if b.grow == NO_GROW {
-            return &b.s;
-        }
-        let off = b.aux as usize;
-        self.grow[b.grow as usize]
-            .get(off..off + b.len as usize)
-            .unwrap_or_default()
+        str_from_parts(
+            self.base.as_deref(),
+            self.base_bufs,
+            &self.bufs,
+            &self.grow,
+            id,
+        )
     }
 
     /// The concatenation of `parts`, which must not be empty. Extends the first part's buffer when it ends there.
@@ -941,18 +992,22 @@ impl Strings {
             return self.intern_id(id);
         }
         let id = self.alloc(s.to_owned());
-        self.insert_atom(Cow::Owned(s.to_owned()), id)
+        self.insert_atom(id)
     }
 
     /// The atom for `s` if one was ever made; no object can have a key that has no atom.
     #[inline]
     pub fn lookup(&self, s: &str) -> Option<Atom> {
+        let hash = hash_str(s);
         if let Some(base) = self.base.as_deref()
-            && let Some(&a) = base.map.get(s)
+            && let Some(a) = base.lookup_hashed(s, hash)
         {
             return Some(a);
         }
-        self.map.get(s).copied()
+        if self.map.is_empty() {
+            return None;
+        }
+        self.map.find(hash, |&a| self.text(a) == s).copied()
     }
 
     pub fn intern_static(&mut self, s: &'static str) -> Atom {
@@ -960,20 +1015,15 @@ impl Strings {
             return self.found(a);
         }
         let id = self.alloc_static(s);
-        self.insert_atom(Cow::Borrowed(s), id)
+        self.insert_atom(id)
     }
 
     pub fn intern_id(&mut self, id: StrId) -> Atom {
         if let Some(a) = self.lookup(self.get(id)) {
             return self.found(a);
         }
-        let b = self.buf(id);
-        let text = if b.grow == NO_GROW {
-            b.s.clone()
-        } else {
-            Cow::Owned(self.get(id).to_owned())
-        };
-        self.insert_atom(text, id)
+        self.clear_builder(id);
+        self.insert_atom(id)
     }
 
     /// Live string slots, excluding freed slots waiting on the collector's free list.
@@ -1065,28 +1115,106 @@ impl Strings {
             if id as usize >= self.bufs_len() {
                 return Err(format!("atom string {id} does not exist"));
             }
-            let text = self.get(id).to_owned();
-            if self.lookup(&text).is_some() {
+            let text = self.get(id);
+            if self.lookup(text).is_some() {
                 return Err(format!("atom {text:?} is saved twice"));
             }
+            let hash = hash_str(text);
+            let index = index_of_key(text).unwrap_or(u32::MAX);
+            // Clear any restored builder flag so the atom's backing text can never be mutated
+            // in place by `push_in_place` and invalidate its hash in `self.map`.
+            self.clear_builder(id);
             let a = self.atoms_len() as Atom;
             self.atom_str.push(id);
-            self.atom_index
-                .push(index_of_key(&text).unwrap_or(u32::MAX));
-            self.map.insert(Cow::Owned(text), a);
+            self.atom_index.push(index);
+            self.insert_map_atom(a, hash);
         }
         Ok(())
     }
 
-    fn insert_atom(&mut self, s: Cow<'static, str>, id: StrId) -> Atom {
+    fn insert_atom(&mut self, id: StrId) -> Atom {
         if self.gc_limit == 0 {
-            return self.insert_atom_slow(s, id);
+            return self.insert_atom_slow(id);
         }
+        let text = self.get(id);
+        let hash = hash_str(text);
+        let index = index_of_key(text).unwrap_or(u32::MAX);
         let a = self.atoms_len() as Atom;
         self.atom_str.push(id);
-        self.atom_index.push(index_of_key(&s).unwrap_or(u32::MAX));
-        self.map.insert(s, a);
+        self.atom_index.push(index);
+        self.insert_map_atom(a, hash);
         a
+    }
+
+    /// Inserts unique delta atom `a` (already recorded in `atom_str`) into `self.map`.
+    #[inline]
+    pub(crate) fn insert_map_atom(&mut self, a: Atom, hash: u64) {
+        let base = self.base.as_deref();
+        let base_bufs = self.base_bufs;
+        let base_atoms = self.base_atoms;
+        let bufs = self.bufs.as_slice();
+        let grow = self.grow.as_slice();
+        let atom_str = self.atom_str.as_slice();
+        self.map.insert_unique(hash, a, |&existing| {
+            hash_str(delta_atom_text(
+                base, base_bufs, base_atoms, bufs, grow, atom_str, existing,
+            ))
+        });
+    }
+
+    /// Removes delta atom `a` (whose text lives at string `id`) from the delta intern table.
+    pub(crate) fn remove_map_atom(&mut self, a: Atom, id: StrId) {
+        let hash = hash_str(self.get(id));
+        let removed = if let Ok(entry) = self.map.find_entry(hash, |&existing| existing == a) {
+            entry.remove();
+            true
+        } else {
+            false
+        };
+        debug_assert!(
+            removed || a <= SYM_LAST,
+            "delta atom {a} missing from intern table under hash of string {id}"
+        );
+        if !removed {
+            self.remove_map_atom_fallback(a);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_map_atom_fallback(&mut self, a: Atom) {
+        self.map.retain(|e| *e != a);
+    }
+
+    /// Shrinks the delta intern table to at least `min_capacity` entries, rehashing live delta
+    /// atoms from their backing string text.
+    pub(crate) fn shrink_map(&mut self, min_capacity: usize) {
+        let base = self.base.as_deref();
+        let base_bufs = self.base_bufs;
+        let base_atoms = self.base_atoms;
+        let bufs = self.bufs.as_slice();
+        let grow = self.grow.as_slice();
+        let atom_str = self.atom_str.as_slice();
+        self.map.shrink_to(min_capacity, |&existing| {
+            hash_str(delta_atom_text(
+                base, base_bufs, base_atoms, bufs, grow, atom_str, existing,
+            ))
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_map(&mut self, additional: usize) {
+        let base = self.base.as_deref();
+        let base_bufs = self.base_bufs;
+        let base_atoms = self.base_atoms;
+        let bufs = self.bufs.as_slice();
+        let grow = self.grow.as_slice();
+        let atom_str = self.atom_str.as_slice();
+        self.map.reserve(additional, |&existing| {
+            hash_str(delta_atom_text(
+                base, base_bufs, base_atoms, bufs, grow, atom_str, existing,
+            ))
+        });
     }
 
     /// An atom the interner gives out: while a cycle runs, it must survive it, as everything the program comes by
@@ -1571,5 +1699,144 @@ mod tests {
         assert!(!s3.is_builder(d_short));
         assert_eq!(s3.sref(d_wtf).utf16(), [0xD800, 0x0041]);
         assert_eq!(s3.lookup("delta_key"), Some(d_atom));
+    }
+
+    #[test]
+    fn delta_hash_table_intern_lookup_shrink_and_snapshot_roundtrip() {
+        let mut s1 = Strings::fresh();
+        s1.gc_limit = usize::MAX;
+        let (base_bufs, base_atoms) = crate::builtins::image().atoms.counts();
+
+        // Base atom lookup does not populate the delta hash table.
+        let base_len = s1.intern("length");
+        assert!((base_len as usize) < base_atoms);
+        assert_eq!(s1.map.len(), 0);
+        assert_eq!(s1.map.capacity(), 0);
+
+        // Intern via owned string, static string, grow-backed short string, builder string,
+        // concatenated grow string, numeric key, and lone-surrogate carrier.
+        let a_own = s1.intern("delta_owned_key");
+        let a_static = s1.intern_static("delta_static_key");
+
+        let id_grow = s1.alloc_str("delta_grow_key");
+        assert_ne!(s1.buf(id_grow).grow, NO_GROW);
+        let a_grow = s1.intern_id(id_grow);
+
+        let id_builder = s1.alloc("delta_builder_key".to_owned());
+        s1.set_builder(id_builder);
+        assert!(s1.is_builder(id_builder));
+        let a_builder = s1.intern_id(id_builder);
+        // Interning clears builder so the atom's backing text can never be mutated in place.
+        assert!(!s1.is_builder(id_builder));
+
+        let id_prefix = s1.alloc_str("item_");
+        let id_concat = s1
+            .concat_num(id_prefix, 42.0, false)
+            .expect("short ascii concat_num");
+        let a_concat = s1.intern_id(id_concat);
+
+        let a_num = s1.intern("123");
+        assert_eq!(s1.index(a_num), Some(123));
+
+        let id_wtf = s1.alloc_units(&[0xD800, 0x0061]);
+        let a_wtf = s1.intern_id(id_wtf);
+        let wtf_text = s1.get(id_wtf).to_owned();
+
+        assert_eq!(s1.map.len(), 7);
+        assert_eq!(s1.lookup("delta_owned_key"), Some(a_own));
+        assert_eq!(s1.lookup("delta_static_key"), Some(a_static));
+        assert_eq!(s1.lookup("delta_grow_key"), Some(a_grow));
+        assert_eq!(s1.lookup("delta_builder_key"), Some(a_builder));
+        assert_eq!(s1.lookup("item_42"), Some(a_concat));
+        assert_eq!(s1.lookup("123"), Some(a_num));
+        assert_eq!(s1.lookup(&wtf_text), Some(a_wtf));
+        // Duplicate intern calls return the exact existing atom without growing the table.
+        assert_eq!(s1.intern_id(id_grow), a_grow);
+        assert_eq!(s1.intern("item_42"), a_concat);
+        assert_eq!(s1.map.len(), 7);
+
+        // Snapshot save_from/restore into a fresh delta table reproduces every atom identically.
+        let (saved_strs, saved_atoms) = s1.save_from(base_bufs, base_atoms);
+        let mut s2 = Strings::fresh();
+        s2.gc_limit = usize::MAX;
+        s2.restore(saved_strs, saved_atoms)
+            .expect("restore delta hash table");
+        assert_eq!(s2.counts(), s1.counts());
+        assert_eq!(s2.map.len(), 7);
+        assert_eq!(s2.lookup("delta_owned_key"), Some(a_own));
+        assert_eq!(s2.lookup("delta_static_key"), Some(a_static));
+        assert_eq!(s2.lookup("delta_grow_key"), Some(a_grow));
+        assert_eq!(s2.lookup("delta_builder_key"), Some(a_builder));
+        assert_eq!(s2.lookup("item_42"), Some(a_concat));
+        assert_eq!(s2.lookup("123"), Some(a_num));
+        assert_eq!(s2.index(a_num), Some(123));
+        assert_eq!(s2.lookup(&wtf_text), Some(a_wtf));
+
+        // Freezing into BaseStrings merges base + delta into HashTable<Atom>.
+        let frozen = s2.into_base();
+        assert_eq!(frozen.lookup("length"), Some(base_len));
+        assert_eq!(frozen.lookup("delta_grow_key"), Some(a_grow));
+        assert_eq!(frozen.lookup("item_42"), Some(a_concat));
+        assert_eq!(frozen.lookup(&wtf_text), Some(a_wtf));
+
+        // Removal and shrink rehashing preserve all remaining delta atoms.
+        s1.reserve_map(256);
+        let cap_before = s1.map.capacity();
+        assert!(cap_before >= 256);
+        let own_str = s1.atom_str(a_own);
+        s1.remove_map_atom(a_own, own_str);
+        assert_eq!(s1.lookup("delta_owned_key"), None);
+        assert_eq!(s1.map.len(), 6);
+        s1.shrink_map(0);
+        assert!(s1.map.capacity() < cap_before);
+        assert_eq!(s1.lookup("delta_static_key"), Some(a_static));
+        assert_eq!(s1.lookup("delta_grow_key"), Some(a_grow));
+        assert_eq!(s1.lookup("delta_builder_key"), Some(a_builder));
+        assert_eq!(s1.lookup("item_42"), Some(a_concat));
+        assert_eq!(s1.lookup("123"), Some(a_num));
+        assert_eq!(s1.lookup(&wtf_text), Some(a_wtf));
+    }
+
+    #[test]
+    fn restore_clears_builder_flag_on_atom_backing_string() {
+        let mut s = Strings::fresh();
+        s.gc_limit = usize::MAX;
+        let (base_bufs, base_atoms) = crate::builtins::image().atoms.counts();
+        let atom_str_id = base_bufs as StrId;
+        let plain_builder_id = (base_bufs + 1) as StrId;
+
+        let texts = vec![
+            SavedStr {
+                text: "restored_atom_key".to_owned(),
+                builder: true,
+                builtin: false,
+            },
+            SavedStr {
+                text: "plain_builder".to_owned(),
+                builder: true,
+                builtin: false,
+            },
+        ];
+        let atoms = vec![Some(atom_str_id)];
+        s.restore(texts, atoms)
+            .expect("restore with builder atom string");
+
+        let restored_atom = base_atoms as Atom;
+        assert!(!s.is_builder(atom_str_id));
+        assert!(s.is_builder(plain_builder_id));
+        assert_eq!(s.lookup("restored_atom_key"), Some(restored_atom));
+        assert_eq!(s.text(restored_atom), "restored_atom_key");
+
+        // Subsequent concatenation on the non-atom builder and map growth/shrink keep the restored
+        // atom's hash and lookup intact.
+        let suffix = s.alloc_static("_tail");
+        s.push_in_place(plain_builder_id, suffix);
+        assert_eq!(s.get(plain_builder_id), "plain_builder_tail");
+        s.reserve_map(256);
+        let extra = s.intern("extra_after_restore");
+        s.shrink_map(0);
+        assert_eq!(s.lookup("restored_atom_key"), Some(restored_atom));
+        assert_eq!(s.lookup("extra_after_restore"), Some(extra));
+        assert_eq!(s.text(restored_atom), "restored_atom_key");
     }
 }

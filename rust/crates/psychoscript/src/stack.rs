@@ -127,7 +127,7 @@ impl Vm {
     /// A frame's site for `stack`: none for a native frame, built-in code, an implicit constructor, or the host's
     /// lines.
     fn frame_site(&self, f: &crate::vm::Frame) -> Option<u32> {
-        if matches!(f.kind, FrameKind::Native(..)) || f.func.implicit {
+        if matches!(f.kind, FrameKind::Native(..)) || f.func.meta.implicit {
             return None;
         }
         let site = f.func.meta.pos.get(f.pc.saturating_sub(1)).copied()?;
@@ -161,7 +161,7 @@ impl Vm {
         func: &crate::bytecode::FuncProto,
         callee: Option<Value>,
     ) -> Option<String> {
-        if func.is_program || func.is_module_entry {
+        if func.is_program || func.meta.is_module_entry {
             return None;
         }
         let name = match callee {

@@ -182,22 +182,19 @@ pub enum Step {
 pub fn proto() -> FuncProto {
     FuncProto {
         ic: crate::bytecode::Ic::default(),
-        code: vec![Op::Nop; 4].into_boxed_slice(),
+        code: std::sync::Arc::from(vec![Op::Nop; 4]),
         meta: crate::bytecode::ProtoMeta::empty(),
         name: 0,
         nparams: 0,
-        length: 0,
         nlocals: 0,
         source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
         is_async: false,
         is_generator: false,
         is_arrow: false,
         is_program: false,
-        is_module_entry: false,
         class: 0,
         home: false,
         needs_extra: false,
-        implicit: false,
     }
 }
 

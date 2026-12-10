@@ -26,7 +26,6 @@ use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::mem::size_of;
 use std::ops::AddAssign;
-use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -71,11 +70,11 @@ pub struct AllocatedBytes {
     /// Per-object `Props` and `Kind` dynamic heap allocations (arrays, maps, sets, closures,
     /// buffers, regexes, etc.).
     pub heap_payload: usize,
-    /// Per-VM owned bytecode prototypes (`FuncProto` struct, `code`, `ic`, VM-owned `ProtoMeta`,
-    /// and the `protos` vector capacity).
+    /// Per-VM owned bytecode prototypes (`FuncProto` struct, VM-owned `code`, initialized `ic`,
+    /// VM-owned `ProtoMeta`, and the `protos` vector capacity).
     pub protos_owned: usize,
-    /// Shared `Arc<ProtoMeta>` and shared `Arc<FuncProto>` allocations deduplicated across VMs via
-    /// `seen_shared`.
+    /// Shared `Arc<ProtoMeta>`, shared `Arc<[Op]>` bytecode, and shared `Arc<FuncProto>`
+    /// allocations deduplicated across VMs via `seen_shared`.
     pub protos_shared: usize,
     /// String and atom interner arenas (`bufs`, `grow`, `wtf`, `map`, `atom_str`, `atom_index`,
     /// and owned UTF-8/UTF-16 heap buffers).
@@ -542,11 +541,14 @@ fn bigint_limbs_bytes(b: &num_bigint::BigInt) -> usize {
     bits.div_ceil(32).saturating_mul(4)
 }
 
-fn proto_body_bytes(p: &FuncProto) -> usize {
+fn proto_struct_bytes(p: &FuncProto) -> usize {
     arc_overhead()
         .saturating_add(size_of::<FuncProto>())
-        .saturating_add(p.code.len().saturating_mul(size_of::<Op>()))
-        .saturating_add(p.ic.0.len().saturating_mul(size_of::<AtomicU32>()))
+        .saturating_add(p.ic.heap_bytes())
+}
+
+fn proto_code_bytes(code: &Arc<[Op]>) -> usize {
+    arc_overhead().saturating_add(code.len().saturating_mul(size_of::<Op>()))
 }
 
 fn proto_meta_bytes(m: &ProtoMeta) -> usize {
@@ -568,7 +570,7 @@ fn base_strings_bytes(base: &Arc<BaseStrings>, seen_shared: &mut HashSet<usize>)
     }
     let bufs_bytes = base.bufs.len().saturating_mul(size_of::<StrBuf>());
     let wtf_bytes = base.wtf.len().saturating_mul(size_of::<Box<[u16]>>());
-    let map_bytes = hash_table_bytes::<(Cow<'static, str>, u32)>(base.map.capacity());
+    let map_bytes = base.map.allocation_size();
     let atom_str_bytes = base.atom_str.len().saturating_mul(size_of::<StrId>());
     let atom_idx_bytes = base.atom_index.len().saturating_mul(size_of::<u32>());
     let mut bytes = arc_overhead()
@@ -587,11 +589,6 @@ fn base_strings_bytes(base: &Arc<BaseStrings>, seen_shared: &mut HashSet<usize>)
     for w in base.wtf.iter() {
         bytes = bytes.saturating_add(w.len().saturating_mul(size_of::<u16>()));
     }
-    for k in base.map.keys() {
-        if let Cow::Owned(s) = k {
-            bytes = bytes.saturating_add(s.capacity());
-        }
-    }
     bytes
 }
 
@@ -602,9 +599,7 @@ fn atoms_bytes(atoms: &Strings, seen_shared: &mut HashSet<usize>) -> usize {
         .saturating_add(vec_bytes(&atoms.bufs))
         .saturating_add(vec_bytes(&atoms.grow))
         .saturating_add(atoms.wtf.heap_bytes())
-        .saturating_add(hash_table_bytes::<(Cow<'static, str>, u32)>(
-            atoms.map.capacity(),
-        ))
+        .saturating_add(atoms.map.allocation_size())
         .saturating_add(vec_bytes(&atoms.atom_str))
         .saturating_add(vec_bytes(&atoms.atom_index));
 
@@ -615,11 +610,6 @@ fn atoms_bytes(atoms: &Strings, seen_shared: &mut HashSet<usize>) -> usize {
     }
     for g in &atoms.grow {
         bytes = bytes.saturating_add(g.capacity());
-    }
-    for k in atoms.map.keys() {
-        if let Cow::Owned(s) = k {
-            bytes = bytes.saturating_add(s.capacity());
-        }
     }
     bytes
 }
@@ -1013,8 +1003,10 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     }
     record_internal_proto(&vm.native_proto, &mut internal_protos);
 
-    // Pre-pass: count internal `Arc<ProtoMeta>` refs held by distinct VM-owned `FuncProto`s.
+    // Pre-pass: count internal `Arc<[Op]>` and `Arc<ProtoMeta>` refs held by distinct VM-owned
+    // `FuncProto`s.
     let mut seen_proto_pass: FxHashSet<usize> = FxHashSet::default();
+    let mut internal_codes: FxHashMap<usize, usize> = FxHashMap::default();
     let mut internal_metas: FxHashMap<usize, usize> = FxHashMap::default();
     for p in vm.protos.iter().chain(std::iter::once(&vm.native_proto)) {
         let p_addr = arc_addr(p);
@@ -1022,14 +1014,20 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
             continue;
         }
         let p_shared = Arc::strong_count(p) > internal_protos.get(&p_addr).copied().unwrap_or(1);
-        if !p_shared && Arc::strong_count(&p.meta) > 1 {
-            *internal_metas.entry(arc_addr(&p.meta)).or_insert(0) += 1;
+        if !p_shared {
+            if Arc::strong_count(&p.code) > 1 {
+                *internal_codes.entry(arc_slice_addr(&p.code)).or_insert(0) += 1;
+            }
+            if Arc::strong_count(&p.meta) > 1 {
+                *internal_metas.entry(arc_addr(&p.meta)).or_insert(0) += 1;
+            }
         }
     }
 
     let mut protos_owned = vec_bytes(&vm.protos);
     let mut protos_shared = 0usize;
     let mut seen_local_protos: FxHashSet<usize> = FxHashSet::default();
+    let mut seen_local_codes: FxHashSet<usize> = FxHashSet::default();
     let mut seen_local_metas: FxHashSet<usize> = FxHashSet::default();
 
     for p in vm.protos.iter().chain(std::iter::once(&vm.native_proto)) {
@@ -1037,14 +1035,28 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
         let p_shared = Arc::strong_count(p) > internal_protos.get(&p_addr).copied().unwrap_or(1);
         if p_shared {
             if seen_shared.insert(p_addr) {
-                protos_shared = protos_shared.saturating_add(proto_body_bytes(p));
+                protos_shared = protos_shared.saturating_add(proto_struct_bytes(p));
+                let c_addr = arc_slice_addr(&p.code);
+                if seen_shared.insert(c_addr) {
+                    protos_shared = protos_shared.saturating_add(proto_code_bytes(&p.code));
+                }
                 let m_addr = arc_addr(&p.meta);
                 if seen_shared.insert(m_addr) {
                     protos_shared = protos_shared.saturating_add(proto_meta_bytes(&p.meta));
                 }
             }
         } else if seen_local_protos.insert(p_addr) {
-            protos_owned = protos_owned.saturating_add(proto_body_bytes(p));
+            protos_owned = protos_owned.saturating_add(proto_struct_bytes(p));
+            let c_addr = arc_slice_addr(&p.code);
+            let c_shared =
+                Arc::strong_count(&p.code) > internal_codes.get(&c_addr).copied().unwrap_or(1);
+            if c_shared {
+                if seen_shared.insert(c_addr) {
+                    protos_shared = protos_shared.saturating_add(proto_code_bytes(&p.code));
+                }
+            } else if seen_local_codes.insert(c_addr) {
+                protos_owned = protos_owned.saturating_add(proto_code_bytes(&p.code));
+            }
             let m_addr = arc_addr(&p.meta);
             let m_shared =
                 Arc::strong_count(&p.meta) > internal_metas.get(&m_addr).copied().unwrap_or(1);
@@ -1079,7 +1091,10 @@ fn proto_dedup_bytes(p: &Arc<FuncProto>, seen_shared: &mut HashSet<usize>) -> us
     if !seen_shared.insert(arc_addr(p)) {
         return 0;
     }
-    let mut bytes = proto_body_bytes(p);
+    let mut bytes = proto_struct_bytes(p);
+    if seen_shared.insert(arc_slice_addr(&p.code)) {
+        bytes = bytes.saturating_add(proto_code_bytes(&p.code));
+    }
     if seen_shared.insert(arc_addr(&p.meta)) {
         bytes = bytes.saturating_add(proto_meta_bytes(&p.meta));
     }
@@ -1465,17 +1480,20 @@ mod tests {
             b2.protos_shared, 0,
             "vm2 must not double-count shared Arc<ProtoMeta>, got {b2:?}"
         );
-        // Both VMs still own their own rebased FuncProto code/ic, heap chunks, and atoms.
+        // Both VMs still own their own FuncProto structs, rebased code, initialized ICs, heap
+        // chunks, and atoms.
         assert!(b1.protos_owned > 0);
         assert!(b2.protos_owned > 0);
         assert!(b1.heap_chunks > 0);
         assert!(b2.heap_chunks > 0);
         assert!(b1.atoms > 0);
         assert!(b2.atoms > 0);
-        // Closures kept inside vm1 must NOT misclassify vm1's owned FuncProtos as shared.
+        // Closures kept inside vm1 must NOT misclassify vm1's owned FuncProtos as shared; vm1
+        // called `makeClosures` (`out.push` -> 1 lazy IC slot) while vm2 did not.
         assert_eq!(
-            b1.protos_owned, b2.protos_owned,
-            "both VMs rebased the same module and must have identical protos_owned"
+            b1.protos_owned,
+            b2.protos_owned + size_of::<std::sync::atomic::AtomicU32>(),
+            "vm1 differs from vm2 only by makeClosures's lazily initialized 1-slot IC"
         );
 
         // Without dedup, vm2 independently reports the same shared bytes as vm1.
@@ -2074,5 +2092,187 @@ mod tests {
             vm3_a.heap_payload,
             vm3_solo.heap_payload
         );
+    }
+
+    #[test]
+    fn cow_bytecode_arc_sharing_and_lazy_ic_dedup_across_vms() {
+        use crate::strings::StrTable;
+
+        let rt = Runtime::make();
+        let module = rt
+            .compile_module(
+                r#"
+                function pureSum(n) {
+                    let acc = 0;
+                    for (let i = 0; i < n; i++) {
+                        acc = acc + i;
+                    }
+                    return acc;
+                }
+                function readFields(o) {
+                    return o.a + o.b + o.c;
+                }
+                function unusedHelper(o) {
+                    return o.x + o.y;
+                }
+                return { pureSum, readFields, unusedHelper };
+                "#,
+                "cow_ic.js",
+            )
+            .expect("compile_module");
+
+        let mut vm1 = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("vm1");
+        let mut vm2 = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("vm2");
+
+        let r1 = vm1
+            .enter(|ctx| {
+                let api = ctx.eval_compiled(&module).expect("eval vm1");
+                ctx.root(api).expect("root1")
+            })
+            .expect("enter vm1");
+        let r2 = vm2
+            .enter(|ctx| {
+                let api = ctx.eval_compiled(&module).expect("eval vm2");
+                ctx.root(api).expect("root2")
+            })
+            .expect("enter vm2");
+
+        // Unrebased pureSum bytecode shares the exact `Arc<[Op]>` across CompiledModule, vm1, vm2.
+        let (mod_prog, mod_atoms) = module.parts();
+        let mod_pure = mod_prog
+            .protos
+            .iter()
+            .find(|p| mod_atoms.atom_text(p.name) == "pureSum")
+            .expect("mod pureSum");
+        let find_proto_idx = |s: &crate::LiveSession, name: &str| {
+            s.vm()
+                .protos
+                .iter()
+                .position(|p| s.vm().atoms.text(p.name) == name)
+                .expect("proto")
+        };
+        let vm1_pure_idx = find_proto_idx(&vm1, "pureSum");
+        let vm2_pure_idx = find_proto_idx(&vm2, "pureSum");
+        let vm1_read_idx = find_proto_idx(&vm1, "readFields");
+        let vm2_read_idx = find_proto_idx(&vm2, "readFields");
+        let vm1_unused_idx = find_proto_idx(&vm1, "unusedHelper");
+
+        assert!(Arc::ptr_eq(
+            &mod_pure.code,
+            &vm1.vm().protos[vm1_pure_idx].code
+        ));
+        assert!(Arc::ptr_eq(
+            &vm1.vm().protos[vm1_pure_idx].code,
+            &vm2.vm().protos[vm2_pure_idx].code
+        ));
+
+        // Uncalled functions hold zero IC heap bytes before first property access.
+        assert_eq!(vm1.vm().protos[vm1_read_idx].meta.ic_len, 3);
+        assert_eq!(vm1.vm().protos[vm1_unused_idx].meta.ic_len, 2);
+        assert!(!vm1.vm().protos[vm1_read_idx].ic.is_init());
+        assert_eq!(vm1.vm().protos[vm1_read_idx].ic.heap_bytes(), 0);
+        assert!(!vm2.vm().protos[vm2_read_idx].ic.is_init());
+        assert_eq!(vm2.vm().protos[vm2_read_idx].ic.heap_bytes(), 0);
+        assert!(!vm1.vm().protos[vm1_unused_idx].ic.is_init());
+        assert_eq!(vm1.vm().protos[vm1_unused_idx].ic.heap_bytes(), 0);
+
+        // Shared Arc<[Op]> and Arc<ProtoMeta> dedup order-independently across module + VMs.
+        let mut seen_a = HashSet::new();
+        let mod_a = module.retained_bytes_dedup(&mut seen_a);
+        let b1_a = vm1.allocated_bytes_dedup(&mut seen_a);
+        let b2_a = vm2.allocated_bytes_dedup(&mut seen_a);
+
+        let mut seen_b = HashSet::new();
+        let b1_b = vm1.allocated_bytes_dedup(&mut seen_b);
+        let b2_b = vm2.allocated_bytes_dedup(&mut seen_b);
+        let mod_b = module.retained_bytes_dedup(&mut seen_b);
+
+        // After `module` populates `seen_shared`, vm1 only counts the static `ProtoMeta::empty()`
+        // shared by `native_proto`; all module `Arc<[Op]>` and `Arc<ProtoMeta>` bytes dedup to 0.
+        assert_eq!(
+            b1_a.protos_shared,
+            proto_meta_bytes(&vm1.vm().native_proto.meta)
+        );
+        assert_eq!(b2_a.protos_shared, 0);
+        assert!(
+            b1_b.protos_shared
+                >= b1_a.protos_shared + proto_code_bytes(&vm1.vm().protos[vm1_pure_idx].code)
+        );
+        assert_eq!(b2_b.protos_shared, 0);
+        assert_eq!(
+            mod_a + b1_a.total() + b2_a.total(),
+            b1_b.total() + b2_b.total() + mod_b,
+            "shared Arc<[Op]> + Arc<ProtoMeta> accounting must be order-independent"
+        );
+
+        // Calling readFields in vm1 lazily initializes its 3-slot IC with exact protos_owned delta,
+        // while uncalled unusedHelper in vm1 and readFields in vm2 keep 0 IC heap bytes.
+        let before_call = vm1.allocated_bytes();
+        let (first_val, second_val) = vm1
+            .enter(|ctx| {
+                let api = ctx.get_root(r1).expect("root1");
+                let f = ctx.get(api, "readFields").expect("get readFields");
+                let obj = ctx.object();
+                ctx.set(obj, "a", Val::num(10.0)).expect("set a");
+                ctx.set(obj, "b", Val::num(20.0)).expect("set b");
+                ctx.set(obj, "c", Val::num(12.0)).expect("set c");
+                let v1 = ctx.call(f, api, &[obj]).expect("call 1").as_f64();
+                let v2 = ctx.call(f, api, &[obj]).expect("call 2").as_f64();
+                (v1, v2)
+            })
+            .expect("enter call");
+        assert_eq!(first_val, Some(42.0));
+        assert_eq!(second_val, Some(42.0));
+
+        let expected_ic = 3 * size_of::<std::sync::atomic::AtomicU32>();
+        assert!(vm1.vm().protos[vm1_read_idx].ic.is_init());
+        assert_eq!(vm1.vm().protos[vm1_read_idx].ic.heap_bytes(), expected_ic);
+        assert!(!vm1.vm().protos[vm1_unused_idx].ic.is_init());
+        assert_eq!(vm1.vm().protos[vm1_unused_idx].ic.heap_bytes(), 0);
+        assert!(!vm2.vm().protos[vm2_read_idx].ic.is_init());
+        assert_eq!(vm2.vm().protos[vm2_read_idx].ic.heap_bytes(), 0);
+        assert_eq!(
+            vm1.allocated_bytes().protos_owned,
+            before_call.protos_owned + expected_ic
+        );
+
+        // Compiled program and BootImage also share `Arc<[Op]>` across two VMs.
+        let compiled = rt
+            .compile("function sq(x) { return x * x; } return sq(7);")
+            .expect("compile");
+        let cvm1 = rt
+            .live_session(&compiled, &ProgramOptions::new())
+            .expect("cvm1");
+        let cvm2 = rt
+            .live_session(&compiled, &ProgramOptions::new())
+            .expect("cvm2");
+        let c1_sq = find_proto_idx(&cvm1, "sq");
+        let c2_sq = find_proto_idx(&cvm2, "sq");
+        assert!(Arc::ptr_eq(
+            &cvm1.vm().protos[c1_sq].code,
+            &cvm2.vm().protos[c2_sq].code
+        ));
+
+        let boot_rt = Runtime::make().extension(BootExt(vec![module.clone()]));
+        let bvm1 = boot_rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("bvm1");
+        let bvm2 = boot_rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("bvm2");
+        let b1_pure = find_proto_idx(&bvm1, "pureSum");
+        let b2_pure = find_proto_idx(&bvm2, "pureSum");
+        assert!(Arc::ptr_eq(
+            &bvm1.vm().protos[b1_pure].code,
+            &bvm2.vm().protos[b2_pure].code
+        ));
+        assert!(Arc::ptr_eq(&mod_pure.code, &bvm1.vm().protos[b1_pure].code));
+
+        vm1.unroot(&[r1]);
+        vm2.unroot(&[r2]);
     }
 }

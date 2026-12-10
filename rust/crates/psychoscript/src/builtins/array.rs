@@ -499,19 +499,28 @@ pub(crate) fn from_async_code(vm: &mut Vm, live: bool) -> Option<usize> {
     let mut at = None;
     for (i, p) in program.protos.into_iter().enumerate() {
         let mut p = std::sync::Arc::unwrap_or_clone(p);
-        for op in &mut p.code {
+        let rebase = |code: &mut [crate::bytecode::Op]| {
             use crate::bytecode::Op;
-            match op {
-                Op::Closure(i) => *i += protos,
-                Op::Const(i)
-                | Op::ThrowType(i)
-                | Op::ThrowUnsupported(i)
-                | Op::ThrowSyntax(i)
-                | Op::ThrowRange(i)
-                | Op::ThrowReference(i) => *i += consts,
-                Op::GetGlobal(i) | Op::TypeofGlobal(i) => *i += globals,
-                _ => {}
+            for op in code.iter_mut() {
+                match op {
+                    Op::Closure(i) => *i += protos,
+                    Op::Const(i)
+                    | Op::ThrowType(i)
+                    | Op::ThrowUnsupported(i)
+                    | Op::ThrowSyntax(i)
+                    | Op::ThrowRange(i)
+                    | Op::ThrowReference(i) => *i += consts,
+                    Op::GetGlobal(i) | Op::TypeofGlobal(i) => *i += globals,
+                    _ => {}
+                }
             }
+        };
+        if let Some(code) = std::sync::Arc::get_mut(&mut p.code) {
+            rebase(code);
+        } else {
+            let mut owned = p.code.to_vec();
+            rebase(&mut owned);
+            p.code = std::sync::Arc::from(owned);
         }
         let meta = std::sync::Arc::make_mut(&mut p.meta);
         meta.pos = Box::new([]);

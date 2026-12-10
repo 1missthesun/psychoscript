@@ -245,7 +245,7 @@ impl Vm {
                         return Value::Str(self.atoms.atom_str(c.proto.name));
                     }
                     if key == self.names.length && o.flags & LENGTH_DELETED == 0 {
-                        return Value::Num(c.proto.length as f64);
+                        return Value::Num(c.proto.meta.length as f64);
                     }
                 }
                 Kind::Native { name, length, .. } if o.props.find(key).is_none() => {

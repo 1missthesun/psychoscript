@@ -46,7 +46,6 @@
 //! - Snapshots save a freed object as an empty object, a freed string as "" and a freed cell as undefined, which a
 //!   resumed run collects again, and a freed atom as null, which it restores as a free id.
 
-use std::borrow::Cow;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::sync::Arc;
 
@@ -293,11 +292,7 @@ fn shrink_map_target(len: usize, min_cap: usize) -> usize {
 }
 
 #[inline]
-fn should_shrink_map(
-    map: &rustc_hash::FxHashMap<Cow<'static, str>, Atom>,
-    floor: usize,
-    min_cap: usize,
-) -> bool {
+fn should_shrink_map(map: &hashbrown::HashTable<Atom>, floor: usize, min_cap: usize) -> bool {
     let cap = map.capacity();
     let len = map.len();
     cap > floor && cap > shrink_map_target(len, min_cap) && len.saturating_mul(4) <= cap
@@ -369,22 +364,22 @@ fn try_shrink_deque<T>(
 /// Shrinks `Strings::map` toward `max(2 * len, min_cap)` under 4× hysteresis, sharing the
 /// single-shrink-per-step budget.
 fn try_shrink_map(
-    map: &mut rustc_hash::FxHashMap<Cow<'static, str>, Atom>,
+    atoms: &mut Strings,
     floor: usize,
     min_cap: usize,
     work: &mut usize,
     budget: usize,
     shrunk: &mut bool,
 ) -> bool {
-    if !should_shrink_map(map, floor, min_cap) {
+    if !should_shrink_map(&atoms.map, floor, min_cap) {
         return true;
     }
-    let cap = map.capacity();
-    let len = map.len();
+    let cap = atoms.map.capacity();
+    let len = atoms.map.len();
     if *shrunk || (*work > 0 && work.saturating_add(cap) >= budget) {
         return false;
     }
-    map.shrink_to(shrink_map_target(len, min_cap));
+    atoms.shrink_map(shrink_map_target(len, min_cap));
     *work = work.saturating_add(cap.max(1));
     *shrunk = true;
     true
@@ -1568,10 +1563,7 @@ impl Strings {
         if self.gc.color.get(ds) != Some(&WHITE) {
             return 1;
         }
-        // Out of the table for the lookup, which reads the text in it.
-        let mut map = std::mem::take(&mut self.map);
-        map.remove(self.get(s as StrId));
-        self.map = map;
+        self.remove_map_atom(a as Atom, s as StrId);
         self.atom_str[da] = NO_ATOM;
         self.atom_index[da] = u32::MAX;
         self.gc.atom_free.push(a as Atom);
@@ -1581,8 +1573,10 @@ impl Strings {
     /// `insert_atom` past the limit: at a freed atom's id if there is one, and surviving the cycle in progress.
     #[cold]
     #[inline(never)]
-    pub(crate) fn insert_atom_slow(&mut self, s: Cow<'static, str>, id: StrId) -> Atom {
-        let index = crate::value::index_of_key(&s).unwrap_or(u32::MAX);
+    pub(crate) fn insert_atom_slow(&mut self, id: StrId) -> Atom {
+        let text = self.get(id);
+        let hash = crate::strings::hash_str(text);
+        let index = crate::value::index_of_key(text).unwrap_or(u32::MAX);
         let base_atoms = self.base_atoms as usize;
         let popped = {
             let atom_str = &self.atom_str;
@@ -1607,7 +1601,7 @@ impl Strings {
                 (base_atoms + self.atom_str.len() - 1) as Atom
             }
         };
-        self.map.insert(s, a);
+        self.insert_map_atom(a, hash);
         self.shade_atom(a)
     }
 
@@ -2919,7 +2913,7 @@ impl Vm {
                                 let (map_floor, map_min) =
                                     mode.map_bounds(self.atoms.base.is_some());
                                 try_shrink_map(
-                                    &mut self.atoms.map,
+                                    &mut self.atoms,
                                     map_floor,
                                     map_min,
                                     work,
@@ -5773,16 +5767,21 @@ mod tests {
         assert_eq!(v.capacity(), vec_cap);
 
         // Map: len above MAP_SHRINK_MIN shrinks to >= 2x without immediate rehash or re-triggering.
-        let mut map: rustc_hash::FxHashMap<Cow<'static, str>, Atom> =
-            rustc_hash::FxHashMap::with_capacity_and_hasher(5_000, Default::default());
+        let mut atoms = Strings::new();
+        atoms.gc_limit = usize::MAX;
         for i in 0..1_200u32 {
-            map.insert(Cow::Owned(format!("k_{i}")), i);
+            atoms.intern(&format!("k_{i}"));
         }
-        let map_cap_before = map.capacity();
-        assert!(should_shrink_map(&map, MAP_SHRINK_FLOOR, MAP_SHRINK_MIN));
+        atoms.reserve_map(5_000);
+        let map_cap_before = atoms.map.capacity();
+        assert!(should_shrink_map(
+            &atoms.map,
+            MAP_SHRINK_FLOOR,
+            MAP_SHRINK_MIN,
+        ));
         let (mut work, mut shrunk) = (0, false);
         assert!(try_shrink_map(
-            &mut map,
+            &mut atoms,
             MAP_SHRINK_FLOOR,
             MAP_SHRINK_MIN,
             &mut work,
@@ -5790,26 +5789,34 @@ mod tests {
             &mut shrunk,
         ));
         assert!(shrunk);
-        let map_cap_after = map.capacity();
+        let map_cap_after = atoms.map.capacity();
         assert!(map_cap_after >= 2_400 && map_cap_after < map_cap_before);
-        assert!(!should_shrink_map(&map, MAP_SHRINK_FLOOR, MAP_SHRINK_MIN));
-        for i in 1_200..2_400u32 {
-            map.insert(Cow::Owned(format!("k_{i}")), i);
+        assert!(!should_shrink_map(
+            &atoms.map,
+            MAP_SHRINK_FLOOR,
+            MAP_SHRINK_MIN,
+        ));
+        for i in 0..1_200u32 {
+            assert!(atoms.lookup(&format!("k_{i}")).is_some());
         }
-        assert_eq!(map.capacity(), map_cap_after);
+        for i in 1_200..2_400u32 {
+            atoms.intern(&format!("k_{i}"));
+        }
+        assert_eq!(atoms.map.capacity(), map_cap_after);
 
         // Delta map (`Strings::base.is_some()`) shrinks down to `DELTA_MAP_SHRINK_MIN` (64)
         // without re-triggering once settled at <= `DELTA_MAP_SHRINK_FLOOR` (128).
-        let mut delta_map: rustc_hash::FxHashMap<Cow<'static, str>, Atom> =
-            rustc_hash::FxHashMap::with_capacity_and_hasher(1_024, Default::default());
+        let mut delta_atoms = Strings::fresh();
+        delta_atoms.gc_limit = usize::MAX;
+        delta_atoms.reserve_map(1_024);
         assert!(should_shrink_map(
-            &delta_map,
+            &delta_atoms.map,
             DELTA_MAP_SHRINK_FLOOR,
             DELTA_MAP_SHRINK_MIN,
         ));
         let (mut work, mut shrunk) = (0, false);
         assert!(try_shrink_map(
-            &mut delta_map,
+            &mut delta_atoms,
             DELTA_MAP_SHRINK_FLOOR,
             DELTA_MAP_SHRINK_MIN,
             &mut work,
@@ -5817,9 +5824,9 @@ mod tests {
             &mut shrunk,
         ));
         assert!(shrunk);
-        assert!(delta_map.capacity() <= DELTA_MAP_SHRINK_FLOOR);
+        assert!(delta_atoms.map.capacity() <= DELTA_MAP_SHRINK_FLOOR);
         assert!(!should_shrink_map(
-            &delta_map,
+            &delta_atoms.map,
             DELTA_MAP_SHRINK_FLOOR,
             DELTA_MAP_SHRINK_MIN,
         ));
@@ -6860,5 +6867,95 @@ mod tests {
             "standalone Program host-wait must keep ARENA_SHRINK_FLOOR ({ARENA_SHRINK_FLOOR}), got {}",
             vm.atoms.bufs.capacity()
         );
+    }
+
+    #[test]
+    fn delta_hash_table_gc_sweep_no_atom_holes_slot_reuse_and_shrink_rehash() {
+        let mut vm = test_vm();
+
+        // Root a low batch of live delta atoms (both owned and grow-backed).
+        let mut live_low = Vec::new();
+        for i in 0..32u32 {
+            let key = format!("live_low_{i}");
+            let id = vm.atoms.alloc_str(&key);
+            let a = vm.atoms.intern_id(id);
+            vm.global_map.insert(a, Value::Num(i as f64));
+            live_low.push((key, a));
+        }
+
+        // Intern a large transient spike of dead delta atoms (mix of owned & grow-backed).
+        let mut dead_keys = Vec::with_capacity(2_048);
+        for i in 0..2_048u32 {
+            let key = format!("dead_hole_{i}");
+            if i % 2 == 0 {
+                let id = vm.atoms.alloc_str(&key);
+                vm.atoms.intern_id(id);
+            } else {
+                vm.atoms.intern(&key);
+            }
+            dead_keys.push(key);
+        }
+
+        // Root a high sentinel atom AFTER the dead spike so interior NO_ATOM holes remain after
+        // tail trimming and must be skipped cleanly during HashTable::shrink_to rehashing.
+        let high_key = "live_high_sentinel".to_owned();
+        let high_atom = vm.atoms.intern(&high_key);
+        vm.global_map.insert(high_atom, Value::Num(999.0));
+
+        let peak_cap = vm.atoms.map.capacity();
+        assert!(peak_cap > MAP_SHRINK_FLOOR);
+
+        // Full GC sweeps dead atoms (leaving interior NO_ATOM holes) and shrinks HashTable<Atom>.
+        collect_full(&mut vm);
+
+        assert!(
+            vm.atoms.atom_str.contains(&NO_ATOM),
+            "expected interior NO_ATOM holes below high sentinel atom"
+        );
+        assert!(
+            !vm.atoms.gc.atom_free.is_empty(),
+            "expected swept dead atoms queued for slot reuse"
+        );
+        assert!(
+            vm.atoms.map.capacity() < peak_cap,
+            "expected HashTable<Atom> to shrink after sweeping spike: cap={}, peak={peak_cap}",
+            vm.atoms.map.capacity()
+        );
+
+        for (key, a) in &live_low {
+            assert_eq!(vm.atoms.lookup(key), Some(*a));
+            assert_eq!(vm.atoms.text(*a), key);
+        }
+        assert_eq!(vm.atoms.lookup(&high_key), Some(high_atom));
+        assert_eq!(vm.atoms.text(high_atom), high_key);
+        for key in &dead_keys {
+            assert_eq!(vm.atoms.lookup(key), None);
+        }
+
+        // Intern new atoms while freed slots exist (exercising `insert_atom_slow` slot reuse),
+        // root them, then trigger another grow + shrink_map rehash and full GC cycle.
+        let atoms_len_before_reuse = vm.atoms.atoms_len();
+        let mut reused = Vec::new();
+        for i in 0..64u32 {
+            let key = format!("reused_atom_{i}");
+            let a = vm.atoms.intern(&key);
+            assert!(
+                (a as usize) < atoms_len_before_reuse,
+                "expected new atom {key} ({a}) to reuse freed slot < {atoms_len_before_reuse}"
+            );
+            vm.global_map.insert(a, Value::Num(i as f64));
+            reused.push((key, a));
+        }
+
+        vm.atoms.reserve_map(2_048);
+        vm.atoms.shrink_map(0);
+        collect_full(&mut vm);
+
+        for (key, a) in live_low.iter().chain(reused.iter()) {
+            assert_eq!(vm.atoms.lookup(key), Some(*a));
+            assert_eq!(vm.atoms.text(*a), key);
+        }
+        assert_eq!(vm.atoms.lookup(&high_key), Some(high_atom));
+        assert_eq!(vm.atoms.text(high_atom), high_key);
     }
 }

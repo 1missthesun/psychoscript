@@ -828,16 +828,16 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
     for p in &program.protos {
         write_var_u32(&mut out, p.name);
         write_var_u32(&mut out, p.nparams);
-        write_var_u32(&mut out, p.length);
+        write_var_u32(&mut out, p.meta.length);
         write_var_u32(&mut out, p.nlocals);
         let flags: u8 = u8::from(p.is_async)
             | (u8::from(p.is_generator) << 1)
             | (u8::from(p.is_arrow) << 2)
             | (u8::from(p.is_program) << 3)
-            | (u8::from(p.is_module_entry) << 4)
+            | (u8::from(p.meta.is_module_entry) << 4)
             | (u8::from(p.home) << 5)
             | (u8::from(p.needs_extra) << 6)
-            | (u8::from(p.implicit) << 7);
+            | (u8::from(p.meta.implicit) << 7);
         write_u8(&mut out, flags);
         write_u8(&mut out, p.class);
         match p.meta.text {
@@ -867,7 +867,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
         // Code + delta-encoded pos (same length)
         debug_assert_eq!(p.code.len(), p.meta.pos.len());
         write_len(&mut out, p.code.len());
-        for &op in &p.code {
+        for &op in p.code.iter() {
             encode_op(&mut out, op);
         }
         let mut prev_pos: u32 = 0;
@@ -1288,7 +1288,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         let ic_len = assign_ic_slots(&mut code_ops);
         protos.push(Arc::new(FuncProto {
             ic: Ic::default(),
-            code: code_ops.into_boxed_slice(),
+            code: Arc::from(code_ops),
             meta: Arc::new(ProtoMeta {
                 pos: pos.into_boxed_slice(),
                 captures: captures.into_boxed_slice(),
@@ -1296,20 +1296,20 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
                 sites: sites.into_boxed_slice(),
                 text,
                 ic_len,
+                length,
+                is_module_entry,
+                implicit,
             }),
             name,
             nparams,
-            length,
             nlocals,
             source_tag: PROGRAM_SOURCE_TAG,
             is_async,
             is_generator,
             is_arrow,
             is_program,
-            is_module_entry,
             home,
             needs_extra,
-            implicit,
             class,
         }));
     }

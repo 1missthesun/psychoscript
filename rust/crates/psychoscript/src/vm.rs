@@ -1139,19 +1139,16 @@ impl Vm {
 
         let source_tag = std::num::NonZeroU32::new(source_id.saturating_add(1))
             .unwrap_or(crate::bytecode::PROGRAM_SOURCE_TAG);
-        // Clone and rebase every FuncProto with exhaustive checked opcode rebasing.
+        // Clone and rebase every FuncProto with exhaustive checked opcode rebasing, sharing
+        // `proto.code` copy-on-write via `Arc<[Op]>` whenever no instruction changes.
         self.protos.reserve(program.protos.len());
         for proto in &program.protos {
-            let mut p = (**proto).clone();
-            let ic_len = p.meta.ic_len as usize;
-            if p.ic.0.len() != ic_len {
-                p.ic = crate::bytecode::Ic::new(ic_len);
-            }
-            p.name = remap_atom(self, p.name);
-            p.source_tag = source_tag;
-            for op in &mut p.code {
+            let name = remap_atom(self, proto.name);
+            let mut owned_code: Option<Vec<Op>> = None;
+            for (idx, &orig) in proto.code.iter().enumerate() {
+                let mut rebased = orig;
                 if !crate::bytecode::rebase_op(
-                    op,
+                    &mut rebased,
                     proto_base,
                     const_base,
                     global_base,
@@ -1160,8 +1157,35 @@ impl Vm {
                 ) {
                     return false;
                 }
+                if let Some(buf) = owned_code.as_mut() {
+                    buf.push(rebased);
+                } else if rebased != orig {
+                    let mut buf = Vec::with_capacity(proto.code.len());
+                    buf.extend_from_slice(&proto.code[..idx]);
+                    buf.push(rebased);
+                    owned_code = Some(buf);
+                }
             }
-            self.protos.push(Arc::new(p));
+            let code = match owned_code {
+                Some(buf) => Arc::from(buf),
+                None => Arc::clone(&proto.code),
+            };
+            self.protos.push(Arc::new(FuncProto {
+                ic: crate::bytecode::Ic::default(),
+                code,
+                meta: Arc::clone(&proto.meta),
+                name,
+                nparams: proto.nparams,
+                nlocals: proto.nlocals,
+                source_tag,
+                is_async: proto.is_async,
+                is_generator: proto.is_generator,
+                is_arrow: proto.is_arrow,
+                is_program: proto.is_program,
+                class: proto.class,
+                home: proto.home,
+                needs_extra: proto.needs_extra,
+            }));
         }
         true
     }
@@ -4425,7 +4449,7 @@ impl Vm {
         if !self.ic_plain(o, key) {
             return None;
         }
-        let ic = &func.ic.0[slot];
+        let ic = &func.ic_slots()[slot];
         let hint = ic.load(Relaxed) as usize;
         if let Some(p) = o.props.items.get(hint)
             && p.key == key
@@ -4471,7 +4495,7 @@ impl Vm {
         {
             return false;
         }
-        let ic = &func.ic.0[slot];
+        let ic = &func.ic_slots()[slot];
         let hint = ic.load(Relaxed) as usize;
         let (idx, missed) = if let Some(p) = o.props.items.get(hint)
             && p.key == key
@@ -8241,8 +8265,9 @@ mod string_ic_tests {
                 _ => None,
             })
             .expect("Op::GetMethod emitted for 'abc'.charCodeAt(1)");
-        assert_eq!(entry.ic.0.len(), 1);
-        assert_ne!(entry.ic.0[ic_slot].load(Relaxed) as usize, expected_slot);
+        assert_eq!(entry.meta.ic_len, 1);
+        assert!(!entry.ic.is_init());
+        assert_eq!(entry.ic.heap_bytes(), 0);
         let main = Value::Obj(run_vm.alloc(Obj::new(
             Some(run_vm.realm.function_proto),
             Kind::Closure(Box::new(Closure {
@@ -8255,7 +8280,9 @@ mod string_ic_tests {
         )));
         let out = run_vm.call(&main, Value::Undef, &[]).expect("call");
         assert!(matches!(out, Value::Num(n) if n == 98.0));
-        assert_eq!(entry.ic.0[ic_slot].load(Relaxed) as usize, expected_slot);
+        let slots = entry.ic.get().expect("IC initialized on first call");
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[ic_slot].load(Relaxed) as usize, expected_slot);
     }
 
     #[test]
@@ -8296,11 +8323,13 @@ mod string_ic_tests {
         // CompiledModule template protos carry zero per-VM IC allocations (both source & .psbc).
         for m in [&compiled, &decoded] {
             for proto in &m.parts().0.protos {
-                assert_eq!(proto.ic.0.len(), 0);
+                assert!(!proto.ic.is_init());
+                assert_eq!(proto.ic.heap_bytes(), 0);
             }
         }
 
-        // Load the same CompiledModule into two independent VMs and verify ProtoMeta Arc sharing.
+        // Load the same CompiledModule into two independent VMs and verify ProtoMeta, CoW
+        // Arc<[Op]> code sharing, and lazy zero-allocation IC before first call.
         let mut vm_a = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
         vm_a.setup();
         let entry_a = vm_a.load_module(&decoded).expect("load vm_a");
@@ -8314,14 +8343,17 @@ mod string_ic_tests {
         assert_eq!(vm_b.protos.len() - entry_b, mod_protos.len());
 
         let mut saw_pure_math = false;
-        let mut saw_prop_ops = false;
+        let mut prop_ops_idx = None;
         for (i, mod_p) in mod_protos.iter().enumerate() {
             let pa = &vm_a.protos[entry_a + i];
             let pb = &vm_b.protos[entry_b + i];
             assert!(Arc::ptr_eq(&mod_p.meta, &pa.meta));
             assert!(Arc::ptr_eq(&pa.meta, &pb.meta));
-            assert_eq!(pa.ic.0.len(), pa.meta.ic_len as usize);
-            assert_eq!(pb.ic.0.len(), pb.meta.ic_len as usize);
+            // Lazy IC: zero heap bytes allocated until a function executes a property op.
+            assert!(!pa.ic.is_init());
+            assert!(!pb.ic.is_init());
+            assert_eq!(pa.ic.heap_bytes(), 0);
+            assert_eq!(pb.ic.heap_bytes(), 0);
 
             let prop_ops = pa
                 .code
@@ -8336,27 +8368,31 @@ mod string_ic_tests {
                     )
                 })
                 .count();
-            assert_eq!(pa.ic.0.len(), prop_ops);
-            assert!(pa.ic.0.len() <= pa.code.len());
+            assert_eq!(pa.meta.ic_len as usize, prop_ops);
+            assert!(pa.meta.ic_len as usize <= pa.code.len());
 
             match vm_a.atoms.text(pa.name) {
                 "pureMath" => {
                     saw_pure_math = true;
-                    assert_eq!(pa.ic.0.len(), 0);
                     assert_eq!(pa.meta.ic_len, 0);
+                    // Unrebased bytecode shares the exact `Arc<[Op]>` across module and VMs.
+                    assert!(Arc::ptr_eq(&mod_p.code, &pa.code));
+                    assert!(Arc::ptr_eq(&pa.code, &pb.code));
                 }
                 "propOps" => {
-                    saw_prop_ops = true;
-                    assert!(pa.ic.0.len() >= 4);
-                    assert!(pa.ic.0.len() < pa.code.len());
+                    prop_ops_idx = Some(i);
+                    assert!(pa.meta.ic_len >= 4);
+                    assert!((pa.meta.ic_len as usize) < pa.code.len());
                 }
                 _ => {}
             }
         }
-        assert!(saw_pure_math && saw_prop_ops);
+        let prop_ops_idx = prop_ops_idx.expect("propOps proto");
+        assert!(saw_pure_math);
 
-        // Native proto uses zero-length IC and shared empty ProtoMeta.
-        assert_eq!(vm_a.native_proto.ic.0.len(), 0);
+        // Native proto uses zero-length lazy IC and shared empty ProtoMeta.
+        assert!(!vm_a.native_proto.ic.is_init());
+        assert_eq!(vm_a.native_proto.ic.heap_bytes(), 0);
         assert!(Arc::ptr_eq(
             &vm_a.native_proto.meta,
             &vm_b.native_proto.meta
@@ -8425,6 +8461,16 @@ mod string_ic_tests {
             .call(&prop_fn, Value::Undef, &[Value::Obj(obj_id), s])
             .expect("propOps");
         assert!(matches!(res, Value::Num(n) if n == 95.0));
+        // First call lazily allocated propOps's IC in vm_a while vm_b's uncalled copy stays 0 B.
+        let prop_a = &vm_a.protos[entry_a + prop_ops_idx];
+        let prop_b = &vm_b.protos[entry_b + prop_ops_idx];
+        assert!(prop_a.ic.is_init());
+        assert_eq!(
+            prop_a.ic.heap_bytes(),
+            prop_a.meta.ic_len as usize * std::mem::size_of::<std::sync::atomic::AtomicU32>()
+        );
+        assert!(!prop_b.ic.is_init());
+        assert_eq!(prop_b.ic.heap_bytes(), 0);
         // Second call exercises warmed dense IC slots.
         let res2 = vm_a
             .call(&prop_fn, Value::Undef, &[Value::Obj(obj_id), s])

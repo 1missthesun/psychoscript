@@ -1572,6 +1572,7 @@ name = "psychoscript"
 version = "0.6.0"
 dependencies = [
  "fixed_decimal",
+ "hashbrown 0.17.1",
  "icu_calendar",
  "icu_collator",
  "icu_datetime",
