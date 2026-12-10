@@ -413,7 +413,7 @@ fn visit_bytes(v: &Visit) -> usize {
 fn obj_payload_bytes(
     o: &Obj,
     seen_shared: &mut HashSet<usize>,
-    internal_protos: &mut FxHashMap<usize, usize>,
+    internal_protos: Option<&mut FxHashMap<usize, usize>>,
 ) -> usize {
     let props_bytes = o.props.heap_bytes();
     let kind_bytes = match &o.kind {
@@ -431,7 +431,9 @@ fn obj_payload_bytes(
         | Kind::AsyncFromSync { .. } => 0,
         Kind::Array(items) | Kind::Arguments(items) => vec_bytes(items),
         Kind::Closure(c) => {
-            record_internal_proto(&c.proto, internal_protos);
+            if let Some(counts) = internal_protos {
+                record_internal_proto(&c.proto, counts);
+            }
             size_of::<Closure>().saturating_add(arc_slice_bytes(&c.upvals, seen_shared, false))
         }
         Kind::Bound(b) => size_of::<(Value, Value, Vec<Value>)>().saturating_add(vec_bytes(&b.2)),
@@ -447,8 +449,10 @@ fn obj_payload_bytes(
             size_of::<OrderedMap>().saturating_add(m.heap_bytes())
         }
         Kind::Generator(g) => {
-            if let GenState::Suspended(sf) | GenState::Running(sf) = g {
-                record_saved_frame_protos(sf, internal_protos);
+            if let Some(counts) = internal_protos
+                && let GenState::Suspended(sf) | GenState::Running(sf) = g
+            {
+                record_saved_frame_protos(sf, counts);
             }
             gen_state_bytes(g, seen_shared)
         }
@@ -495,8 +499,10 @@ fn obj_payload_bytes(
             b
         }
         Kind::AsyncGenerator(ag) => {
-            if let GenState::Suspended(sf) | GenState::Running(sf) = &ag.state {
-                record_saved_frame_protos(sf, internal_protos);
+            if let Some(counts) = internal_protos
+                && let GenState::Suspended(sf) | GenState::Running(sf) = &ag.state
+            {
+                record_saved_frame_protos(sf, counts);
             }
             size_of::<AsyncGen>()
                 .saturating_add(gen_state_bytes(&ag.state, seen_shared))
@@ -506,15 +512,18 @@ fn obj_payload_bytes(
         Kind::BigInt(n) => match n {
             crate::builtins::bigint::BigNum::Small(_) => 0,
             crate::builtins::bigint::BigNum::Large(b) => {
-                // `num_bigint::BigInt` stores magnitude in `Vec<BigDigit>` (`u32` limbs; 4 bytes
-                // per limb). Excess vector capacity is excluded.
-                let bits = usize::try_from(b.bits()).unwrap_or(usize::MAX);
-                let limbs = bits.div_ceil(32);
-                size_of::<num_bigint::BigInt>().saturating_add(limbs.saturating_mul(4))
+                size_of::<num_bigint::BigInt>().saturating_add(bigint_limbs_bytes(b))
             }
         },
     };
     props_bytes.saturating_add(kind_bytes)
+}
+
+/// `num_bigint::BigInt` stores magnitude in `Vec<BigDigit>` (`u32` limbs; 4 bytes per limb).
+/// Excess vector capacity is excluded.
+fn bigint_limbs_bytes(b: &num_bigint::BigInt) -> usize {
+    let bits = usize::try_from(b.bits()).unwrap_or(usize::MAX);
+    bits.div_ceil(32).saturating_mul(4)
 }
 
 fn proto_body_bytes(p: &FuncProto) -> usize {
@@ -573,18 +582,23 @@ fn job_bytes(job: &Job) -> usize {
     }
 }
 
+fn module_source_bytes(src: &Arc<ModuleSource>, seen_shared: &mut HashSet<usize>) -> usize {
+    if Arc::strong_count(src) == 1 || seen_shared.insert(arc_addr(src)) {
+        arc_overhead()
+            .saturating_add(size_of::<ModuleSource>())
+            .saturating_add(arc_str_bytes(&src.name, seen_shared))
+            .saturating_add(arc_str_bytes(&src.code, seen_shared))
+    } else {
+        0
+    }
+}
+
 fn loaded_code_bytes(lc: &LoadedCodeState, seen_shared: &mut HashSet<usize>) -> usize {
     let mut bytes = size_of::<LoadedCodeState>()
         .saturating_add(vec_bytes(&lc.sources))
         .saturating_add(vec_bytes(&lc.loads));
     for src in &lc.sources {
-        if Arc::strong_count(src) == 1 || seen_shared.insert(arc_addr(src)) {
-            bytes = bytes
-                .saturating_add(arc_overhead())
-                .saturating_add(size_of::<ModuleSource>())
-                .saturating_add(arc_str_bytes(&src.name, seen_shared))
-                .saturating_add(arc_str_bytes(&src.code, seen_shared));
-        }
+        bytes = bytes.saturating_add(module_source_bytes(src, seen_shared));
     }
     bytes
 }
@@ -790,8 +804,8 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     let mut internal_protos: FxHashMap<usize, usize> = FxHashMap::default();
     let mut heap_payload = 0usize;
     for obj in vm.heap.owned_objs() {
-        heap_payload =
-            heap_payload.saturating_add(obj_payload_bytes(obj, seen_shared, &mut internal_protos));
+        let bytes = obj_payload_bytes(obj, seen_shared, Some(&mut internal_protos));
+        heap_payload = heap_payload.saturating_add(bytes);
     }
 
     // 3. VM execution/global/GC tables (also records internal `Arc<FuncProto>` refs on frames
@@ -996,6 +1010,192 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
         vm_tables,
         host,
     }
+}
+
+fn proto_dedup_bytes(p: &Arc<FuncProto>, seen_shared: &mut HashSet<usize>) -> usize {
+    if !seen_shared.insert(arc_addr(p)) {
+        return 0;
+    }
+    let mut bytes = proto_body_bytes(p);
+    if seen_shared.insert(arc_addr(&p.meta)) {
+        bytes = bytes.saturating_add(proto_meta_bytes(&p.meta));
+    }
+    bytes
+}
+
+fn program_bytes(program: &crate::bytecode::Program, seen_shared: &mut HashSet<usize>) -> usize {
+    let mut bytes = vec_bytes(&program.protos)
+        .saturating_add(vec_bytes(&program.consts))
+        .saturating_add(vec_bytes(&program.bigints))
+        .saturating_add(vec_bytes(&program.globals))
+        .saturating_add(vec_bytes(&program.templates));
+    for p in &program.protos {
+        bytes = bytes.saturating_add(proto_dedup_bytes(p, seen_shared));
+    }
+    for (_, b) in &program.bigints {
+        bytes = bytes.saturating_add(bigint_limbs_bytes(b));
+    }
+    for t in &program.templates {
+        bytes = bytes
+            .saturating_add(vec_bytes(&t.cooked))
+            .saturating_add(vec_bytes(&t.raw));
+    }
+    bytes
+}
+
+fn diagnostic_heap_bytes(d: &crate::Diagnostic) -> usize {
+    let mut bytes = d
+        .message
+        .heap_bytes()
+        .saturating_add(vec_bytes(&d.suggestions));
+    if let crate::DiagnosticKind::Host(name) = &d.kind {
+        bytes = bytes.saturating_add(name.len());
+    }
+    for s in &d.suggestions {
+        bytes = bytes.saturating_add(s.heap_bytes());
+    }
+    bytes
+}
+
+pub(crate) fn compiled_retained_bytes(
+    compiled: &Arc<crate::run::CompiledProgram>,
+    seen_shared: &mut HashSet<usize>,
+) -> usize {
+    if !seen_shared.insert(arc_addr(compiled)) {
+        return 0;
+    }
+    arc_overhead()
+        .saturating_add(size_of::<crate::run::CompiledProgram>())
+        .saturating_add(arc_str_bytes(&compiled.code, seen_shared))
+        .saturating_add(program_bytes(&compiled.program, seen_shared))
+        .saturating_add(atoms_bytes(&compiled.atoms))
+        .saturating_add(compiled.atoms.gc.table_bytes())
+}
+
+pub(crate) fn compiled_module_retained_bytes(
+    module: &Arc<crate::run::CompiledModuleInner>,
+    seen_shared: &mut HashSet<usize>,
+) -> usize {
+    if !seen_shared.insert(arc_addr(module)) {
+        return 0;
+    }
+    let atoms = &module.atoms;
+    let ends_bytes = atoms.delta_ends().len().saturating_mul(size_of::<u32>());
+    let atom_str_bytes = atoms
+        .delta_atom_str()
+        .len()
+        .saturating_mul(size_of::<crate::strings::StrId>());
+    let delta_atoms_bytes = atoms
+        .delta_text()
+        .len()
+        .saturating_add(ends_bytes)
+        .saturating_add(atom_str_bytes);
+    arc_overhead()
+        .saturating_add(size_of::<crate::run::CompiledModuleInner>())
+        .saturating_add(module_source_bytes(&module.source, seen_shared))
+        .saturating_add(program_bytes(&module.program, seen_shared))
+        .saturating_add(delta_atoms_bytes)
+}
+
+pub(crate) fn boot_image_retained_bytes(
+    boot: &Arc<crate::extension::BootImage>,
+    seen_shared: &mut HashSet<usize>,
+) -> usize {
+    if !seen_shared.insert(arc_addr(boot)) {
+        return 0;
+    }
+    let mut bytes = arc_overhead()
+        .saturating_add(size_of::<crate::extension::BootImage>())
+        .saturating_add(atoms_bytes(&boot.atoms))
+        .saturating_add(boot.atoms.gc.table_bytes())
+        .saturating_add(vec_bytes(&boot.heap_objs))
+        .saturating_add(vec_bytes(&boot.cells))
+        .saturating_add(hash_table_bytes::<(crate::strings::Atom, Value)>(
+            boot.global_map.capacity(),
+        ))
+        .saturating_add(vec_bytes(&boot.char_strs))
+        .saturating_add(vec_bytes(&boot.protos))
+        .saturating_add(vec_bytes(&boot.consts))
+        .saturating_add(vec_bytes(&boot.templates))
+        .saturating_add(vec_bytes(&boot.template_objs))
+        .saturating_add(vec_bytes(&boot.globals))
+        .saturating_add(vec_bytes(&boot.global_names))
+        .saturating_add(vec_bytes(&boot.loaded_sources))
+        .saturating_add(boot.bigints.heap_bytes())
+        .saturating_add(boot.digest.capacity());
+
+    for obj in &boot.heap_objs {
+        bytes = bytes.saturating_add(obj_payload_bytes(obj, seen_shared, None));
+    }
+    for p in &boot.protos {
+        bytes = bytes.saturating_add(proto_dedup_bytes(p, seen_shared));
+    }
+    for t in &boot.templates {
+        bytes = bytes
+            .saturating_add(vec_bytes(&t.cooked))
+            .saturating_add(vec_bytes(&t.raw));
+    }
+    for src in &boot.loaded_sources {
+        bytes = bytes.saturating_add(module_source_bytes(src, seen_shared));
+    }
+    bytes
+}
+
+pub(crate) fn runtime_retained_bytes(
+    setup: &Arc<crate::runtime::Setup>,
+    seen_shared: &mut HashSet<usize>,
+) -> usize {
+    if !seen_shared.insert(arc_addr(setup)) {
+        return 0;
+    }
+    let mut bytes = arc_overhead()
+        .saturating_add(size_of::<crate::runtime::Setup>())
+        .saturating_add(setup.config_table_bytes(seen_shared))
+        .saturating_add(vec_bytes(&setup.boot_modules));
+
+    let mods = &setup.modules;
+    if !mods.is_empty()
+        && (Arc::strong_count(mods) == 1 || seen_shared.insert(arc_slice_addr(mods)))
+    {
+        bytes = bytes
+            .saturating_add(arc_overhead())
+            .saturating_add(mods.len().saturating_mul(size_of::<(String, String)>()));
+        for (spec, target) in mods.iter() {
+            bytes = bytes
+                .saturating_add(spec.capacity())
+                .saturating_add(target.capacity());
+        }
+    }
+    if !setup.scope_ids.is_empty()
+        && (Arc::strong_count(&setup.scope_ids) == 1
+            || seen_shared.insert(arc_slice_addr(&setup.scope_ids)))
+    {
+        bytes = bytes
+            .saturating_add(arc_overhead())
+            .saturating_add(setup.scope_ids.len().saturating_mul(size_of::<String>()));
+        for s in setup.scope_ids.iter() {
+            bytes = bytes.saturating_add(s.capacity());
+        }
+    }
+    for module in &setup.boot_modules {
+        bytes = bytes.saturating_add(module.retained_bytes_dedup(seen_shared));
+    }
+    if seen_shared.insert(setup.boot_cache_addr()) {
+        bytes = bytes
+            .saturating_add(arc_overhead())
+            .saturating_add(crate::runtime::Setup::boot_cache_slot_bytes());
+        if let Some(entry) = setup.boot_cache_entry() {
+            match entry {
+                Ok(boot) => {
+                    bytes = bytes.saturating_add(boot_image_retained_bytes(boot, seen_shared));
+                }
+                Err(diag) => {
+                    bytes = bytes.saturating_add(diagnostic_heap_bytes(diag));
+                }
+            }
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -1403,5 +1603,305 @@ mod tests {
         assert!(loaded.heap_payload > baseline.heap_payload + 2048);
         assert!(loaded.total() > baseline.total());
         session.unroot(&[root]);
+    }
+
+    #[test]
+    fn trim_thread_caches_releases_compiler_arena_and_recompiles_cleanly() {
+        let rt = Runtime::make();
+        let m1 = rt
+            .compile_module(
+                "function add(a, b) { return a + b; } return { add };",
+                "arena_probe.js",
+            )
+            .expect("compile_module");
+        assert!(
+            crate::compiler::arena_capacity() > 0,
+            "expected thread-local Oxc parse arena to retain capacity after compile"
+        );
+
+        crate::trim_thread_caches();
+        assert_eq!(
+            crate::compiler::arena_capacity(),
+            0,
+            "trim_thread_caches() must release the thread-local Oxc parse arena"
+        );
+
+        let m2 = rt
+            .compile_module("return 40 + 2;", "after_trim.js")
+            .expect("compile after trim");
+        assert!(crate::compiler::arena_capacity() > 0);
+        assert_eq!(m1.name(), "arena_probe.js");
+        assert_eq!(m2.name(), "after_trim.js");
+
+        crate::trim_thread_caches();
+        crate::trim_thread_caches();
+        assert_eq!(crate::compiler::arena_capacity(), 0);
+    }
+
+    #[test]
+    fn compiled_module_and_compiled_retained_bytes_dedup_against_allocated_bytes() {
+        let rt = Runtime::make();
+        let module = rt
+            .compile_module(
+                r#"
+                function calc(x, y) {
+                    const obj = { sum: x + y, prod: x * y };
+                    return obj.sum + obj.prod;
+                }
+                return { calc };
+                "#,
+                "dedup_mod.js",
+            )
+            .expect("compile_module");
+
+        // Cloned CompiledModule deduplicates to 0 with a shared pointer set.
+        let mut clone_seen = HashSet::new();
+        let first = module.retained_bytes_dedup(&mut clone_seen);
+        let second = module.clone().retained_bytes_dedup(&mut clone_seen);
+        assert!(first > 0);
+        assert_eq!(second, 0);
+
+        let mut vm1 = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("vm1");
+        let mut vm2 = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("vm2");
+        let r1 = vm1
+            .enter(|ctx| {
+                let api = ctx.eval_compiled(&module).expect("eval vm1");
+                ctx.root(api).expect("root1")
+            })
+            .expect("enter vm1");
+        let r2 = vm2
+            .enter(|ctx| {
+                let api = ctx.eval_compiled(&module).expect("eval vm2");
+                ctx.root(api).expect("root2")
+            })
+            .expect("enter vm2");
+
+        // Order A: CompiledModule first, then VMs.
+        let mut seen_a = HashSet::new();
+        let mod_a = module.retained_bytes_dedup(&mut seen_a);
+        let vm1_a = vm1.allocated_bytes_dedup(&mut seen_a);
+        let vm2_a = vm2.allocated_bytes_dedup(&mut seen_a);
+
+        // Order B: VMs first, then CompiledModule.
+        let mut seen_b = HashSet::new();
+        let vm1_b = vm1.allocated_bytes_dedup(&mut seen_b);
+        let vm2_b = vm2.allocated_bytes_dedup(&mut seen_b);
+        let mod_b = module.retained_bytes_dedup(&mut seen_b);
+
+        assert!(
+            mod_a > mod_b,
+            "shared ProtoMeta and ModuleSource must dedup"
+        );
+        assert!(vm1_a.protos_shared < vm1_b.protos_shared);
+        assert_eq!(vm2_a.protos_shared, 0);
+        assert_eq!(vm2_b.protos_shared, 0);
+        assert_eq!(
+            mod_a + vm1_a.total() + vm2_a.total(),
+            vm1_b.total() + vm2_b.total() + mod_b,
+            "combined retained + allocated total must be order-independent"
+        );
+        vm1.unroot(&[r1]);
+        vm2.unroot(&[r2]);
+
+        // Compiled program dedups Arc<FuncProto>, Arc<ProtoMeta>, and Arc<str> source with VM.
+        let compiled = rt
+            .compile(
+                r#"
+                function helper(a, b) { return a * b + 1; }
+                return helper(6, 7);
+                "#,
+            )
+            .expect("compile");
+        let mut c_clone_seen = HashSet::new();
+        let c1 = compiled.retained_bytes_dedup(&mut c_clone_seen);
+        let c2 = compiled.clone().retained_bytes_dedup(&mut c_clone_seen);
+        assert!(c1 > 0);
+        assert_eq!(c2, 0);
+
+        let vm_c = rt
+            .live_session(&compiled, &ProgramOptions::new())
+            .expect("live_session compiled");
+
+        let mut seen_ca = HashSet::new();
+        let comp_a = compiled.retained_bytes_dedup(&mut seen_ca);
+        let vmc_a = vm_c.allocated_bytes_dedup(&mut seen_ca);
+
+        let mut seen_cb = HashSet::new();
+        let vmc_b = vm_c.allocated_bytes_dedup(&mut seen_cb);
+        let comp_b = compiled.retained_bytes_dedup(&mut seen_cb);
+
+        assert!(
+            comp_a > comp_b,
+            "shared FuncProto/ProtoMeta/code must dedup"
+        );
+        assert!(vmc_a.protos_shared < vmc_b.protos_shared);
+        assert_eq!(
+            comp_a + vmc_a.total(),
+            vmc_b.total() + comp_b,
+            "Compiled + LiveSession combined total must be order-independent"
+        );
+    }
+
+    #[test]
+    fn runtime_retained_bytes_dedups_boot_image_without_initializing_lazily() {
+        let base_rt = Runtime::make();
+        let boot_mod = base_rt
+            .compile_module(
+                r#"
+                function preludeSum(arr) {
+                    let acc = 0;
+                    for (let i = 0; i < arr.length; i++) acc += arr[i];
+                    return acc;
+                }
+                return { preludeSum };
+                "#,
+                "prelude_dedup.js",
+            )
+            .expect("compile boot module");
+
+        let rt = Runtime::make()
+            .modules([("std:prelude", "preludeSum")])
+            .scope_id("scope-v1")
+            .extension(BootExt(vec![boot_mod.clone()]));
+
+        // Measuring before any session starts must stay read-only and NOT build the BootImage.
+        let mut cold_seen = HashSet::new();
+        let cold_bytes = rt.retained_bytes_dedup(&mut cold_seen);
+        assert!(cold_bytes > 0);
+        assert!(
+            rt.setup().boot_cache_entry().is_none(),
+            "Runtime::retained_bytes_dedup must not lazily initialize BootImage"
+        );
+        // Cloned Runtime sharing the same Arc<Setup> deduplicates to 0.
+        assert_eq!(rt.clone().retained_bytes_dedup(&mut cold_seen), 0);
+
+        // Create two LiveSessions from `rt`, initializing the shared BootImage.
+        let vm1 = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("boot vm1");
+        let vm2 = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("boot vm2");
+        assert!(rt.setup().boot_cache_entry().is_some());
+
+        let mut warm_seen = HashSet::new();
+        let warm_bytes = rt.retained_bytes_dedup(&mut warm_seen);
+        assert!(
+            warm_bytes > cold_bytes,
+            "initialized BootImage must be included in Runtime::retained_bytes_dedup"
+        );
+
+        // Order A: Runtime -> cached boot_mod clone -> vm1 -> vm2.
+        let mut seen_a = HashSet::new();
+        let rt_a = rt.retained_bytes_dedup(&mut seen_a);
+        let mod_a = boot_mod.retained_bytes_dedup(&mut seen_a);
+        let vm1_a = vm1.allocated_bytes_dedup(&mut seen_a);
+        let vm2_a = vm2.allocated_bytes_dedup(&mut seen_a);
+
+        // Order B: vm1 -> vm2 -> Runtime -> cached boot_mod clone.
+        let mut seen_b = HashSet::new();
+        let vm1_b = vm1.allocated_bytes_dedup(&mut seen_b);
+        let vm2_b = vm2.allocated_bytes_dedup(&mut seen_b);
+        let rt_b = rt.retained_bytes_dedup(&mut seen_b);
+        let mod_b = boot_mod.retained_bytes_dedup(&mut seen_b);
+
+        assert_eq!(mod_a, 0, "boot_mod already accounted inside Runtime");
+        assert_eq!(mod_b, 0, "boot_mod already accounted inside Runtime");
+        assert!(
+            rt_a > rt_b,
+            "BootImage shared protos/sources must dedup with VMs"
+        );
+        assert!(vm1_a.protos_shared < vm1_b.protos_shared);
+        assert_eq!(vm2_a.protos_shared, 0);
+        assert_eq!(vm2_b.protos_shared, 0);
+        assert_eq!(
+            rt_a + mod_a + vm1_a.total() + vm2_a.total(),
+            vm1_b.total() + vm2_b.total() + rt_b + mod_b,
+            "Runtime + BootImage + VMs combined total must be order-independent"
+        );
+
+        // Derived Runtime via `Arc::make_mut` owns a distinct `Arc<Setup>` but still shares
+        // `boot_cache`, `BootImage`, `boot_modules`, `modules`, and `scope_ids` with `rt`.
+        let rt_derived = rt.clone().limits(crate::Limits {
+            max_steps: Some(100_000),
+            ..crate::Limits::default()
+        });
+        let derived_after = rt_derived.retained_bytes_dedup(&mut seen_a);
+        assert!(derived_after > 0);
+        assert!(
+            derived_after < cold_bytes,
+            "derived Runtime must dedup shared state: derived={derived_after}, cold={cold_bytes}"
+        );
+
+        // Failing boot module populates `boot_cache` with `Err(Diagnostic)`, accounted safely.
+        let bad_boot = base_rt
+            .compile_module("throw new Error('boot failure details');", "bad_boot.js")
+            .expect("compile bad boot");
+        let rt_err = Runtime::make().boot_modules([bad_boot]);
+        assert!(
+            rt_err
+                .live_session("undefined;", &ProgramOptions::new())
+                .is_err()
+        );
+        let entry = rt_err.setup().boot_cache_entry();
+        assert!(entry.is_some_and(Result::is_err));
+        let mut err_seen = HashSet::new();
+        let err_bytes = rt_err.retained_bytes_dedup(&mut err_seen);
+        assert!(err_bytes > 0);
+        assert_eq!(rt_err.clone().retained_bytes_dedup(&mut err_seen), 0);
+    }
+
+    #[test]
+    fn trim_thread_caches_releases_stringify_scratch_and_is_reentrant_in_to_json() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        let ok = session
+            .enter(|ctx| {
+                let trim_fn = ctx
+                    .local_fn("__trim", |_, _| {
+                        crate::trim_thread_caches();
+                        Ok(Val::undefined())
+                    })
+                    .expect("local_fn");
+                ctx.set_global("__trim", trim_fn).expect("set_global");
+                let res = ctx
+                    .eval_module(
+                        r#"
+                        const s = JSON.stringify({
+                            pad: "x".repeat(4096),
+                            nested: {
+                                toJSON() {
+                                    __trim();
+                                    return { ok: 42 };
+                                },
+                            },
+                        });
+                        return s.endsWith('"nested":{"ok":42}}') && s.length > 4096;
+                        "#,
+                        "tojson_reentrant.js",
+                    )
+                    .expect("eval toJSON");
+                res.as_bool()
+            })
+            .expect("enter");
+        assert_eq!(ok, Some(true));
+
+        assert!(
+            crate::convert::scratch_capacity() > 0,
+            "expected JSON.stringify with toJSON to leave cached scratch buffer"
+        );
+        crate::trim_thread_caches();
+        assert_eq!(
+            crate::convert::scratch_capacity(),
+            0,
+            "trim_thread_caches() must release JSON.stringify scratch buffer"
+        );
     }
 }

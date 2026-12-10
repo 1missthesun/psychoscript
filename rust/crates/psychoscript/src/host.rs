@@ -2966,7 +2966,12 @@ pub(crate) fn host_native(vm: &mut Vm, this: Value, args: &[Value], callee: Id) 
     let Value::Num(index) = vm.native_data(callee) else {
         return Ok(Value::Undef);
     };
-    let entry = &vm.host.functions[index as usize];
+    let Some(entry) = (index >= 0.0)
+        .then(|| vm.host.functions.get(index as usize))
+        .flatten()
+    else {
+        return Err(vm.type_error("Local host function has been reclaimed."));
+    };
     match &entry.f {
         Callee::Local {
             live_id,

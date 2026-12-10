@@ -87,7 +87,7 @@ mod time;
 mod value;
 mod vm;
 
-pub use compiler::DEFAULT_MAX_SOURCE_BYTES;
+pub use compiler::{DEFAULT_MAX_SOURCE_BYTES, trim_thread_caches};
 pub use convert::MAX_VALUE_DEPTH_LIMIT;
 pub use data::Data;
 pub use diagnostic::{Clock, Diagnostic, DiagnosticKind, Interrupted, Limits};

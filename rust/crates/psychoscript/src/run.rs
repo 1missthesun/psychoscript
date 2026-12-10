@@ -43,12 +43,12 @@ pub const MAX_COMPILE_LEVELS: usize = 1 << 16;
 #[derive(Clone)]
 pub struct Compiled(Arc<CompiledProgram>);
 
-struct CompiledProgram {
-    code: Arc<str>,
-    program: Program,
-    atoms: Strings,
-    typescript: bool,
-    line_offset: u32,
+pub(crate) struct CompiledProgram {
+    pub(crate) code: Arc<str>,
+    pub(crate) program: Program,
+    pub(crate) atoms: Strings,
+    pub(crate) typescript: bool,
+    pub(crate) line_offset: u32,
 }
 
 impl Compiled {
@@ -65,6 +65,21 @@ impl Compiled {
     /// Number of wrapper lines prepended before the body, subtracted when reporting a position.
     pub fn line_offset(&self) -> u32 {
         self.0.line_offset
+    }
+
+    /// Approximate heap bytes retained by this compiled program (source text, bytecode
+    /// prototypes, metadata, constants, and interned atoms), deduplicating shared `Arc`
+    /// allocations against `seen_shared` using the same pointer keys as
+    /// [`LiveSession::allocated_bytes_dedup`](crate::LiveSession::allocated_bytes_dedup) and
+    /// [`Session::allocated_bytes_dedup`](crate::Session::allocated_bytes_dedup).
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured values alive
+    /// until the pass finishes so freed heap addresses are never reused mid-pass.
+    pub fn retained_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        crate::mem_stats::compiled_retained_bytes(&self.0, seen_shared)
     }
 }
 
@@ -107,10 +122,10 @@ impl<'a> From<&'a Compiled> for Code<'a> {
 #[derive(Clone)]
 pub struct CompiledModule(Arc<CompiledModuleInner>);
 
-struct CompiledModuleInner {
-    source: Arc<ModuleSource>,
-    program: Program,
-    atoms: ModuleStrings,
+pub(crate) struct CompiledModuleInner {
+    pub(crate) source: Arc<ModuleSource>,
+    pub(crate) program: Program,
+    pub(crate) atoms: ModuleStrings,
 }
 
 impl CompiledModule {
@@ -173,6 +188,21 @@ impl CompiledModule {
     /// compiled from source via [`Runtime::compile_module`](crate::Runtime::compile_module).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::DecodeError> {
         crate::module_bytes::decode(bytes)
+    }
+
+    /// Approximate heap bytes retained by this compiled module (module source, bytecode
+    /// prototypes, metadata, constants, and delta string table), deduplicating shared `Arc`
+    /// allocations against `seen_shared` using the same pointer keys as
+    /// [`LiveSession::allocated_bytes_dedup`](crate::LiveSession::allocated_bytes_dedup) and
+    /// [`Session::allocated_bytes_dedup`](crate::Session::allocated_bytes_dedup).
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured values alive
+    /// until the pass finishes so freed heap addresses are never reused mid-pass.
+    pub fn retained_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        crate::mem_stats::compiled_module_retained_bytes(&self.0, seen_shared)
     }
 }
 

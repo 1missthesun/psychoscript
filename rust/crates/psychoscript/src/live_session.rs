@@ -36,10 +36,12 @@ fn next_live_id() -> u64 {
     }
 }
 
+/// Advances a non-zero slot generation by 1, returning `(next, wrapped)` where `wrapped` is
+/// `true` when `u32::MAX` wrapped back to `1`.
 #[inline]
-fn next_gen(g: u32) -> u32 {
+fn next_gen(g: u32) -> (u32, bool) {
     let n = g.wrapping_add(1);
-    if n == 0 { 1 } else { n }
+    if n == 0 { (1, true) } else { (n, false) }
 }
 
 // ---------- thread-local store for non-Send closures & typed data ----------
@@ -53,11 +55,53 @@ struct LocalFnSlot {
     func: Option<Rc<LocalFn>>,
 }
 
-#[derive(Default)]
 struct LiveStore {
+    /// Minimum generation assigned to newly pushed slots after tail truncation (ABA guard).
+    min_gen: u32,
+    /// Set once any slot generation wraps `u32::MAX -> 1`; disables tail truncation so slots
+    /// keep their full per-slot `2^32 - 1` wrap distance.
+    gen_wrapped: bool,
     fns: Vec<LocalFnSlot>,
     fn_free: Vec<u32>,
     data: FxHashMap<TypeId, Box<dyn Any>>,
+}
+
+impl Default for LiveStore {
+    fn default() -> Self {
+        Self {
+            min_gen: 1,
+            gen_wrapped: false,
+            fns: Vec::new(),
+            fn_free: Vec::new(),
+            data: FxHashMap::default(),
+        }
+    }
+}
+
+impl LiveStore {
+    fn needs_fns_tail_trim(&self) -> bool {
+        !self.gen_wrapped
+            && matches!(self.fns.last(), Some(s) if s.func.is_none() && s.generation > 1)
+    }
+
+    fn trim_fns_tail(&mut self) -> usize {
+        if self.gen_wrapped {
+            return 0;
+        }
+        let before = self.fns.len();
+        while let Some(slot) = self.fns.last()
+            && slot.func.is_none()
+            && slot.generation > 1
+        {
+            self.min_gen = self.min_gen.max(slot.generation);
+            self.fns.pop();
+        }
+        let after = self.fns.len();
+        if after < before {
+            self.fn_free.retain(|&idx| (idx as usize) < after);
+        }
+        before - after
+    }
 }
 
 #[derive(Default)]
@@ -132,11 +176,12 @@ fn insert_local_fn(live_id: u64, func: Rc<LocalFn>) -> Option<(u32, u32)> {
         return Some((slot, entry.generation));
     }
     let slot = u32::try_from(s.fns.len()).ok()?;
+    let generation = s.min_gen;
     s.fns.push(LocalFnSlot {
-        generation: 1,
+        generation,
         func: Some(func),
     });
-    Some((slot, 1))
+    Some((slot, generation))
 }
 
 fn lookup_local_fn(live_id: u64, slot: u32, generation: u32) -> Option<Rc<LocalFn>> {
@@ -195,7 +240,11 @@ pub(crate) fn reclaim_local_fns(reclaimed: &[(u64, u32, u32)]) {
             && entry.generation == generation
             && let Some(func) = entry.func.take()
         {
-            entry.generation = next_gen(entry.generation);
+            let (next, wrapped) = next_gen(entry.generation);
+            entry.generation = next;
+            if wrapped {
+                s.gen_wrapped = true;
+            }
             s.fn_free.push(slot);
             to_drop.push(func);
         }
@@ -305,6 +354,125 @@ pub(crate) fn live_store_bytes(live_id: u64) -> usize {
         .unwrap_or(0)
 }
 
+fn find_live_store(stores: &LiveStores, live_id: u64) -> Option<&Rc<RefCell<LiveStore>>> {
+    if let Some((cached_id, store)) = &stores.last
+        && *cached_id == live_id
+    {
+        return Some(store);
+    }
+    stores.map.get(&live_id)
+}
+
+pub(crate) fn needs_live_store_trim(live_id: u64, floor: usize, trim_tail: bool) -> bool {
+    LIVE_STORES
+        .try_with(|cell| {
+            let Ok(stores) = cell.try_borrow() else {
+                return false;
+            };
+            let Some(store) = find_live_store(&stores, live_id) else {
+                return false;
+            };
+            let Ok(s) = store.try_borrow() else {
+                return false;
+            };
+            (trim_tail && s.needs_fns_tail_trim())
+                || crate::collector::should_shrink_vec(&s.fns, floor)
+                || crate::collector::should_shrink_vec(&s.fn_free, floor)
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn try_trim_live_store_fns(
+    live_id: u64,
+    floor: usize,
+    trim_tail: bool,
+    work: &mut usize,
+    budget: usize,
+    shrunk: &mut bool,
+) -> bool {
+    LIVE_STORES
+        .try_with(|cell| {
+            let Ok(stores) = cell.try_borrow() else {
+                return true;
+            };
+            let Some(store) = find_live_store(&stores, live_id) else {
+                return true;
+            };
+            let Ok(mut s) = store.try_borrow_mut() else {
+                return true;
+            };
+            if trim_tail {
+                *work = work.saturating_add(s.trim_fns_tail());
+            }
+            crate::collector::try_shrink_vec(&mut s.fns, floor, work, budget, shrunk)
+        })
+        .unwrap_or(true)
+}
+
+pub(crate) fn try_trim_live_store_fn_free(
+    live_id: u64,
+    floor: usize,
+    work: &mut usize,
+    budget: usize,
+    shrunk: &mut bool,
+) -> bool {
+    LIVE_STORES
+        .try_with(|cell| {
+            let Ok(stores) = cell.try_borrow() else {
+                return true;
+            };
+            let Some(store) = find_live_store(&stores, live_id) else {
+                return true;
+            };
+            let Ok(mut s) = store.try_borrow_mut() else {
+                return true;
+            };
+            crate::collector::try_shrink_vec(&mut s.fn_free, floor, work, budget, shrunk)
+        })
+        .unwrap_or(true)
+}
+
+pub(crate) fn trim_live_store_direct(live_id: u64, floor: usize) {
+    let _ = LIVE_STORES.try_with(|cell| {
+        let Ok(stores) = cell.try_borrow() else {
+            return;
+        };
+        let Some(store) = find_live_store(&stores, live_id) else {
+            return;
+        };
+        let Ok(mut s) = store.try_borrow_mut() else {
+            return;
+        };
+        s.trim_fns_tail();
+        if crate::collector::should_shrink_vec(&s.fns, floor) {
+            let target = crate::collector::shrink_vec_target(s.fns.len(), floor);
+            s.fns.shrink_to(target);
+        }
+        if crate::collector::should_shrink_vec(&s.fn_free, floor) {
+            let target = crate::collector::shrink_vec_target(s.fn_free.len(), floor);
+            s.fn_free.shrink_to(target);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn live_store_caps(live_id: u64) -> (usize, usize, usize) {
+    LIVE_STORES
+        .try_with(|cell| {
+            let Ok(stores) = cell.try_borrow() else {
+                return (0, 0, 0);
+            };
+            let Some(store) = find_live_store(&stores, live_id) else {
+                return (0, 0, 0);
+            };
+            let Ok(s) = store.try_borrow() else {
+                return (0, 0, 0);
+            };
+            (s.fns.len(), s.fns.capacity(), s.fn_free.capacity())
+        })
+        .unwrap_or((0, 0, 0))
+}
+
 // ---------- VM-side cold tables (Send, boxed on Vm) ----------
 
 /// A pinned handle to a JavaScript value held by a [`LiveSession`].
@@ -329,6 +497,14 @@ struct RootSlot {
 /// Remains `Send` so `Vm: Send` is preserved.
 pub(crate) struct LiveRoots {
     pub(crate) live_id: u64,
+    /// Minimum generation assigned to newly pushed root slots after tail truncation (ABA guard).
+    min_gen: u32,
+    /// Set once any root slot generation wraps `u32::MAX -> 1`; disables tail truncation so slots
+    /// keep their full per-slot `2^32 - 1` wrap distance.
+    gen_wrapped: bool,
+    /// Set whenever a live root is removed; cleared at `gc_start` so `trim_idle()` knows when
+    /// newly unrooted graphs need a Mark+Sweep pass even with zero new allocations.
+    pub(crate) roots_removed: bool,
     pinned: Vec<RootSlot>,
     free: Vec<u32>,
     /// Free indices in `vm.host.functions` reclaimed from GC-swept `local_fn` objects.
@@ -341,6 +517,9 @@ impl LiveRoots {
         register_live_store(live_id);
         Self {
             live_id,
+            min_gen: 1,
+            gen_wrapped: false,
+            roots_removed: false,
             pinned: Vec::new(),
             free: Vec::new(),
             fn_free: Vec::new(),
@@ -362,14 +541,15 @@ impl LiveRoots {
             });
         }
         let slot = u32::try_from(self.pinned.len()).ok()?;
+        let generation = self.min_gen;
         self.pinned.push(RootSlot {
-            generation: 1,
+            generation,
             val: Some(v),
         });
         Some(Root {
             live_id: self.live_id,
             slot,
-            generation: 1,
+            generation,
         })
     }
 
@@ -393,9 +573,105 @@ impl LiveRoots {
         };
         if entry.generation == root.generation && entry.val.is_some() {
             entry.val = None;
-            entry.generation = next_gen(entry.generation);
+            let (next, wrapped) = next_gen(entry.generation);
+            entry.generation = next;
+            if wrapped {
+                self.gen_wrapped = true;
+            }
             self.free.push(root.slot);
+            self.roots_removed = true;
         }
+    }
+
+    fn needs_pinned_tail_trim(&self) -> bool {
+        !self.gen_wrapped
+            && matches!(self.pinned.last(), Some(s) if s.val.is_none() && s.generation > 1)
+    }
+
+    fn trim_pinned_tail(&mut self) -> usize {
+        if self.gen_wrapped {
+            return 0;
+        }
+        let before = self.pinned.len();
+        while let Some(slot) = self.pinned.last()
+            && slot.val.is_none()
+            && slot.generation > 1
+        {
+            self.min_gen = self.min_gen.max(slot.generation);
+            self.pinned.pop();
+        }
+        let after = self.pinned.len();
+        if after < before {
+            self.free.retain(|&idx| (idx as usize) < after);
+        }
+        before - after
+    }
+
+    pub(crate) fn needs_shrink(&self, floor: usize, trim_tail: bool) -> bool {
+        (trim_tail && self.needs_pinned_tail_trim())
+            || crate::collector::should_shrink_vec(&self.pinned, floor)
+            || crate::collector::should_shrink_vec(&self.free, floor)
+            || crate::collector::should_shrink_vec(&self.fn_free, floor)
+    }
+
+    pub(crate) fn try_shrink_pinned(
+        &mut self,
+        floor: usize,
+        trim_tail: bool,
+        work: &mut usize,
+        budget: usize,
+        shrunk: &mut bool,
+    ) -> bool {
+        if trim_tail {
+            *work = work.saturating_add(self.trim_pinned_tail());
+        }
+        crate::collector::try_shrink_vec(&mut self.pinned, floor, work, budget, shrunk)
+    }
+
+    pub(crate) fn try_shrink_free(
+        &mut self,
+        floor: usize,
+        work: &mut usize,
+        budget: usize,
+        shrunk: &mut bool,
+    ) -> bool {
+        crate::collector::try_shrink_vec(&mut self.free, floor, work, budget, shrunk)
+    }
+
+    pub(crate) fn try_shrink_fn_free(
+        &mut self,
+        floor: usize,
+        work: &mut usize,
+        budget: usize,
+        shrunk: &mut bool,
+    ) -> bool {
+        crate::collector::try_shrink_vec(&mut self.fn_free, floor, work, budget, shrunk)
+    }
+
+    pub(crate) fn trim_direct(&mut self, floor: usize) {
+        self.trim_pinned_tail();
+        if crate::collector::should_shrink_vec(&self.pinned, floor) {
+            let target = crate::collector::shrink_vec_target(self.pinned.len(), floor);
+            self.pinned.shrink_to(target);
+        }
+        if crate::collector::should_shrink_vec(&self.free, floor) {
+            let target = crate::collector::shrink_vec_target(self.free.len(), floor);
+            self.free.shrink_to(target);
+        }
+        if crate::collector::should_shrink_vec(&self.fn_free, floor) {
+            let target = crate::collector::shrink_vec_target(self.fn_free.len(), floor);
+            self.fn_free.shrink_to(target);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn caps(&self) -> (usize, usize, usize, usize) {
+        (
+            self.pinned.len(),
+            self.pinned.capacity(),
+            self.free.capacity(),
+            self.fn_free.capacity(),
+        )
     }
 
     pub(crate) fn table_bytes(&self) -> usize {
@@ -441,6 +717,47 @@ impl ObjIds {
     #[inline]
     pub(crate) fn forget(&mut self, id: Id) {
         self.map.remove(&id);
+    }
+
+    pub(crate) fn needs_shrink(&self, floor: usize, min_cap: usize) -> bool {
+        let cap = self.map.capacity();
+        let len = self.map.len();
+        let target = len.saturating_mul(2).max(min_cap);
+        cap > floor && cap > target && len.saturating_mul(4) <= cap
+    }
+
+    pub(crate) fn try_shrink(
+        &mut self,
+        floor: usize,
+        min_cap: usize,
+        work: &mut usize,
+        budget: usize,
+        shrunk: &mut bool,
+    ) -> bool {
+        if !self.needs_shrink(floor, min_cap) {
+            return true;
+        }
+        let cap = self.map.capacity();
+        let len = self.map.len();
+        if *shrunk || (*work > 0 && work.saturating_add(cap) >= budget) {
+            return false;
+        }
+        self.map.shrink_to(len.saturating_mul(2).max(min_cap));
+        *work = work.saturating_add(cap.max(1));
+        *shrunk = true;
+        true
+    }
+
+    pub(crate) fn shrink_direct(&mut self, floor: usize, min_cap: usize) {
+        if self.needs_shrink(floor, min_cap) {
+            let target = self.map.len().saturating_mul(2).max(min_cap);
+            self.map.shrink_to(target);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.map.capacity()
     }
 
     pub(crate) fn table_bytes(&self) -> usize {
@@ -783,6 +1100,18 @@ impl LiveSession {
         self.vm_mut().gc_collect_full();
     }
 
+    /// Reclaims idle memory down to full-collection floors (heap chunks, auxiliary arenas, VM
+    /// execution tables, pinned-root tables, local-function stores, and object-ID maps) without
+    /// forcing a redundant double-pass GC cycle when live objects are already settled.
+    ///
+    /// Runs a Mark+Sweep pass when uncollected allocations, a retired short-string arena, or
+    /// newly unrooted [`Root`] handles exist; pure-JS reference drops with zero new allocations
+    /// and zero unroots require [`LiveSession::collect_garbage`]. No-op if the VM is currently
+    /// busy inside a conversion replay or native JSON walk.
+    pub fn trim_idle(&mut self) {
+        self.vm_mut().gc_trim_idle();
+    }
+
     /// Merges a precompiled [`CompiledModule`] into this session and executes it synchronously.
     pub fn eval_compiled(&mut self, module: &CompiledModule) -> Outcome {
         self.program
@@ -1085,5 +1414,354 @@ mod tests {
             "empty drain_jobs() must not consume a second GC step during enter()"
         );
         session.unroot(&[keep_root]);
+    }
+
+    #[test]
+    fn spare_frames_are_capped_and_clear_extra_on_return() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        session
+            .enter(|ctx| {
+                let res = ctx
+                    .eval_module(
+                        r#"
+                        let captured = 1;
+                        function deep(n, ...rest) {
+                            if (n <= 0) return captured + rest.length;
+                            captured += 1;
+                            return deep(n - 1, 1, 2, 3) + 1;
+                        }
+                        return deep(350, 10, 20, 30);
+                        "#,
+                        "deep_spare.js",
+                    )
+                    .expect("deep eval");
+                assert_eq!(res.as_f64(), Some(704.0));
+            })
+            .expect("enter");
+
+        let vm = session.vm();
+        assert!(
+            vm.spare_frames.len() <= crate::vm::MAX_SPARE_FRAMES,
+            "expected spare_frames <= {}, got {}",
+            crate::vm::MAX_SPARE_FRAMES,
+            vm.spare_frames.len()
+        );
+        assert!(
+            !vm.spare_frames.is_empty(),
+            "expected spare_frames to retain retired frames up to cap"
+        );
+        for frame in &vm.spare_frames {
+            assert!(
+                frame.extra.is_empty(),
+                "retired spare frame must release extra args on return"
+            );
+        }
+
+        // `trim_idle()` drops all cached spare frames (releasing any retained `upvals`).
+        session.trim_idle();
+        assert_eq!(session.vm().spare_frames.len(), 0);
+        assert_eq!(session.vm().spare_frames.capacity(), 0);
+    }
+
+    #[test]
+    fn trim_idle_reclaims_chunks_vm_tables_live_tables_and_preserves_aba_safety() {
+        let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        // 1. After `gc_live_exit` completes in `Idle` mode (keeping up to 9 chunks at
+        //    `IDLE_ROOM`), `trim_idle()` shrinks trailing chunks to 1 without double-pass GC.
+        if !stress {
+            let keep = session
+                .enter(|ctx| {
+                    let k = ctx.object();
+                    for _ in 0..8_500 {
+                        let _ = ctx.object();
+                    }
+                    ctx.root(k).expect("keep root")
+                })
+                .expect("enter idle burst");
+            for _ in 0..64 {
+                if session.vm().gc_is_idle() {
+                    break;
+                }
+                session.enter(|_| {}).expect("quiet enter");
+            }
+            assert!(session.vm().gc_is_idle());
+            assert!(
+                session.vm().heap.chunk_count() >= 2,
+                "Idle-mode gc_live_exit should keep multi-chunk headroom before trim_idle"
+            );
+            session.trim_idle();
+            assert_eq!(
+                session.vm().heap.chunk_count(),
+                1,
+                "trim_idle() must reclaim Idle-mode chunks down to 1 chunk"
+            );
+            session.unroot(&[keep]);
+        }
+
+        // 2. Grow VM execution tables (stack, frames, spare_frames, jobs, coroutines, arg_pool,
+        //    concat_parts) and verify `trim_idle()` shrinks every one cleanly.
+        session
+            .enter(|ctx| {
+                ctx.eval_module(
+                    r#"
+                    function rec(n) { return n <= 0 ? 0 : rec(n - 1) + 1; }
+                    rec(250);
+                    const nums = [];
+                    for (let i = 0; i < 200; i++) nums.push(i);
+                    Math.max(...nums);
+                    let s = "";
+                    for (let i = 0; i < 80; i++) s = `${s}${i}_`;
+                    async function step(i) { return (await Promise.resolve(i)) + 1; }
+                    const ps = [];
+                    for (let i = 0; i < 200; i++) ps.push(step(i));
+                    return Promise.all(ps);
+                    "#,
+                    "vm_tables_spike.js",
+                )
+                .expect("vm_tables_spike");
+            })
+            .expect("enter vm tables spike");
+
+        if !stress {
+            assert!(session.vm().coroutines.len() >= 200);
+        }
+        session.trim_idle();
+        {
+            let vm = session.vm();
+            assert_eq!(vm.spare_frames.capacity(), 0);
+            assert_eq!(vm.jobs.capacity(), 0);
+            assert!(vm.coroutines.len() <= 1);
+            assert!(vm.coroutines.capacity() <= 2);
+            assert_eq!(vm.free_coroutines.capacity(), 0);
+            assert_eq!(vm.arg_pool.capacity(), 0);
+            assert_eq!(vm.concat_parts.capacity(), 0);
+            assert!(vm.stack.capacity() <= 128);
+            assert!(vm.frames.capacity() <= 64);
+        }
+
+        // 3. Grow `LiveRoots`, `LiveStore`, `ObjIds`, and `vm.host.functions` via pure-Rust
+        //    `HostCtx` calls, verify `trim_idle()` reclaims all four, and verify ABA safety.
+        let (first_stale, last_stale) = session
+            .enter(|ctx| {
+                let mut roots = Vec::with_capacity(500);
+                for i in 0..500u32 {
+                    let o = ctx.object();
+                    assert!(ctx.object_id(o).is_some());
+                    roots.push(ctx.root(o).expect("root"));
+                    let _ = ctx
+                        .local_fn("tmp", move |_, _| Ok(Val::num(i as f64)))
+                        .expect("local_fn");
+                }
+                let first = roots[0];
+                let last = *roots.last().expect("last root");
+                for r in roots {
+                    ctx.unroot(r);
+                }
+                (first, last)
+            })
+            .expect("enter live tables spike");
+
+        if !stress {
+            assert!(
+                session.vm().host.functions.len() >= session.vm().snapshot_base.functions + 500
+            );
+            assert!(session.vm().live.as_deref().unwrap().caps().0 >= 500);
+            assert!(live_store_caps(session.live_id()).0 >= 500);
+        }
+
+        session.trim_idle();
+        assert_eq!(session.vm().heap.chunk_count(), 1);
+        assert_eq!(
+            session.vm().host.functions.len(),
+            session.vm().snapshot_base.functions
+        );
+        assert_eq!(session.vm().live.as_deref().unwrap().caps(), (0, 0, 0, 0));
+        assert_eq!(live_store_caps(session.live_id()), (0, 0, 0));
+        let oids = session.vm().object_ids.borrow();
+        assert_eq!(oids.as_deref().unwrap().capacity(), 0);
+        drop(oids);
+
+        // Stale roots from truncated slots must stay invalid even after slot 0 is reused, and
+        // fresh `local_fn` slots must work cleanly.
+        let fresh_root = session
+            .enter(|ctx| {
+                assert!(ctx.get_root(first_stale).is_none());
+                assert!(ctx.get_root(last_stale).is_none());
+                let fresh_obj = ctx.object();
+                let fresh_root = ctx.root(fresh_obj).expect("fresh root");
+                assert!(ctx.get_root(first_stale).is_none());
+                assert!(ctx.get_root(fresh_root).is_some());
+
+                let f = ctx
+                    .local_fn("fresh", |_, _| Ok(Val::num(7.0)))
+                    .expect("fresh local_fn");
+                let out = ctx.call(f, Val::undefined(), &[]).expect("call fresh");
+                assert_eq!(out.as_f64(), Some(7.0));
+                fresh_root
+            })
+            .expect("enter aba check");
+
+        session.unroot(&[fresh_root]);
+        session.trim_idle();
+        assert_eq!(session.vm().live.as_deref().unwrap().caps(), (0, 0, 0, 0));
+        assert_eq!(live_store_caps(session.live_id()), (0, 0, 0));
+    }
+
+    #[test]
+    fn trim_idle_collects_graph_unrooted_after_settled_gc() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        // Pin a 64 KiB Uint8Array + multi-chunk object graph, settle GC completely, then unroot
+        // with zero new allocations and verify `trim_idle()` collects the newly unreachable graph.
+        let root = session
+            .enter(|ctx| {
+                let payload = ctx
+                    .eval_module(
+                        r#"
+                        const items = [];
+                        for (let i = 0; i < 3000; i++) items.push({ i });
+                        return { buf: new Uint8Array(65536), items };
+                        "#,
+                        "unroot_graph.js",
+                    )
+                    .expect("eval graph");
+                ctx.root(payload).expect("root")
+            })
+            .expect("enter");
+
+        session.collect_garbage();
+        let before = session.allocated_bytes();
+        assert!(before.heap_payload >= 65536);
+        assert!(session.vm().heap.chunk_count() >= 2);
+
+        // Zero new allocations — only unroot and call `trim_idle()`.
+        session.unroot(&[root]);
+        session.trim_idle();
+
+        let after = session.allocated_bytes();
+        assert!(
+            after.heap_payload + 65536 <= before.heap_payload,
+            "trim_idle() must collect unrooted Uint8Array: before={before:?}, after={after:?}"
+        );
+        assert_eq!(session.vm().heap.chunk_count(), 1);
+        assert_eq!(session.vm().live.as_deref().unwrap().caps(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn trim_idle_invoked_mid_gc_cycle_reaches_full_floors_and_collects_mid_cycle_unroot() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        let pinned_buf = session
+            .enter(|ctx| {
+                let buf = ctx
+                    .eval_module("return new Uint8Array(65536);", "mid_buf.js")
+                    .expect("buf");
+                let r = ctx.root(buf).expect("root buf");
+                for _ in 0..2_000 {
+                    let _ = ctx.object();
+                }
+                for i in 0..4_000u32 {
+                    let _ = ctx.string(&format!("mid_str_{i}"));
+                }
+                r
+            })
+            .expect("enter mid spike");
+
+        // Start a `Compute` cycle so `pinned_buf` is marked in the cycle's snapshot, step partway
+        // into the cycle, unroot `pinned_buf` mid-cycle, then call `trim_idle()` once.
+        session.vm_mut().gc_start_for_test();
+        let _ = session.vm_mut().gc_step_one_for_test();
+        assert!(!session.vm().gc_is_idle());
+
+        let before = session.allocated_bytes();
+        session.unroot(&[pinned_buf]);
+        session.trim_idle();
+
+        let after = session.allocated_bytes();
+        assert!(session.vm().gc_is_idle());
+        assert_eq!(session.vm().heap.chunk_count(), 1);
+        assert_eq!(session.vm().spare_frames.capacity(), 0);
+        assert_eq!(session.vm().live.as_deref().unwrap().caps(), (0, 0, 0, 0));
+        assert!(
+            after.heap_payload + 65536 <= before.heap_payload,
+            "mid-cycle unroot must be collected by trim_idle(): before={before:?}, after={after:?}"
+        );
+        assert!(
+            session.vm().atoms.bufs.capacity() <= 2048,
+            "mid-cycle trim_idle() must lower string arena to Full floor, got {}",
+            session.vm().atoms.bufs.capacity()
+        );
+    }
+
+    #[test]
+    fn generation_wraparound_disables_tail_truncation_and_never_revives_stale_handles() {
+        let mut roots = LiveRoots::new();
+        roots.min_gen = u32::MAX - 1;
+
+        let r1 = roots.insert(Value::Num(1.0)).expect("r1");
+        assert_eq!(r1.slot, 0);
+        assert_eq!(r1.generation, u32::MAX - 1);
+
+        roots.remove(r1);
+        assert!(!roots.gen_wrapped);
+        roots.trim_direct(0);
+        assert_eq!(roots.pinned.len(), 0);
+        assert_eq!(roots.min_gen, u32::MAX);
+
+        let r2 = roots.insert(Value::Num(2.0)).expect("r2");
+        assert_eq!(r2.slot, 0);
+        assert_eq!(r2.generation, u32::MAX);
+        assert!(roots.get(r1).is_none());
+        assert!(roots.get(r2).is_some());
+
+        // Removing at `u32::MAX` wraps generation to `1` and sets `gen_wrapped = true`.
+        roots.remove(r2);
+        assert!(roots.gen_wrapped);
+        assert!(!roots.needs_pinned_tail_trim());
+        roots.trim_direct(0);
+        assert_eq!(
+            roots.pinned.len(),
+            1,
+            "tail truncation must stop once any generation wraps"
+        );
+
+        let r3 = roots.insert(Value::Num(3.0)).expect("r3");
+        assert_eq!(r3.slot, 0);
+        assert_eq!(r3.generation, 1);
+        assert!(roots.get(r1).is_none());
+        assert!(roots.get(r2).is_none());
+        assert!(roots.get(r3).is_some());
+
+        // Verify the same wrap guard on `LiveStore`.
+        let mut store = LiveStore {
+            min_gen: u32::MAX,
+            ..LiveStore::default()
+        };
+        store.fns.push(LocalFnSlot {
+            generation: u32::MAX,
+            func: None,
+        });
+        let (next, wrapped) = next_gen(store.fns[0].generation);
+        assert_eq!((next, wrapped), (1, true));
+        store.fns[0].generation = next;
+        store.gen_wrapped = wrapped;
+        assert!(!store.needs_fns_tail_trim());
+        assert_eq!(store.trim_fns_tail(), 0);
+        assert_eq!(store.fns.len(), 1);
     }
 }

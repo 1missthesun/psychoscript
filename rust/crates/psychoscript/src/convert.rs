@@ -956,6 +956,30 @@ fn call_to_json(
         .map(Some)
 }
 
+// The text a step writes before it keeps it in the frame's buffer; its capacity is reused by the next step, as a
+// replacer makes a step per value.
+thread_local! {
+    static SCRATCH: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+}
+
+pub(crate) fn trim_scratch() {
+    let _ = SCRATCH.try_with(|cell| {
+        drop(cell.take());
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn scratch_capacity() -> usize {
+    SCRATCH
+        .try_with(|cell| {
+            let s = cell.take();
+            let cap = s.capacity();
+            cell.set(s);
+            cap
+        })
+        .unwrap_or(0)
+}
+
 /// The step of the internal walk: it writes what it can, and keeps what it wrote in its slots before each call of a
 /// `toJSON` or the replacer. A key and its separator are written only once the value under it is known to be written,
 /// so nothing written has to be taken back.
@@ -964,11 +988,6 @@ pub(crate) fn stringify_step(
     fr: crate::native::Frame,
     input: crate::native::Input,
 ) -> Result<crate::native::Step, Value> {
-    // The text a step writes before it keeps it in the frame's buffer; its capacity is reused by the next step, as a
-    // replacer makes a step per value.
-    thread_local! {
-        static SCRATCH: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
-    }
     let mut out = SCRATCH.take();
     let r = stringify_walk(vm, fr, input, &mut out);
     out.clear();

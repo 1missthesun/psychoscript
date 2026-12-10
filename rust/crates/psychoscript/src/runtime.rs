@@ -277,7 +277,8 @@ enum ModuleSource {
 }
 
 /// The boot image a runtime's boot modules made, once something needs it.
-type BootCache = Arc<std::sync::OnceLock<Result<Arc<crate::extension::BootImage>, Diagnostic>>>;
+type BootCacheCell = std::sync::OnceLock<Result<Arc<crate::extension::BootImage>, Diagnostic>>;
+type BootCache = Arc<BootCacheCell>;
 
 /// What a runtime shares with every run it starts.
 #[derive(Clone)]
@@ -389,6 +390,84 @@ impl Setup {
                 .get_or_init(|| crate::extension::BootImage::build(&self.boot_modules))
                 .clone(),
         )
+    }
+
+    pub(crate) fn boot_cache_addr(&self) -> usize {
+        Arc::as_ptr(&self.boot_cache) as usize
+    }
+
+    pub(crate) fn boot_cache_entry(
+        &self,
+    ) -> Option<&Result<Arc<crate::extension::BootImage>, Diagnostic>> {
+        self.boot_cache.get()
+    }
+
+    pub(crate) fn boot_cache_slot_bytes() -> usize {
+        std::mem::size_of::<BootCacheCell>()
+    }
+
+    pub(crate) fn config_table_bytes(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        let mut bytes = crate::mem_stats::vec_bytes(&self.globals_sources)
+            .saturating_add(crate::mem_stats::vec_bytes(&self.module_sources));
+        for source in &self.globals_sources {
+            match source {
+                GlobalsSource::Direct(f) => {
+                    let addr = Arc::as_ptr(f).cast::<()>() as usize;
+                    if seen_shared.insert(addr) {
+                        bytes = bytes
+                            .saturating_add(crate::mem_stats::arc_overhead())
+                            .saturating_add(std::mem::size_of_val(&**f));
+                    }
+                }
+                GlobalsSource::Extension(ext) => {
+                    let addr = Arc::as_ptr(ext).cast::<()>() as usize;
+                    if seen_shared.insert(addr) {
+                        bytes = bytes
+                            .saturating_add(crate::mem_stats::arc_overhead())
+                            .saturating_add(std::mem::size_of_val(&**ext));
+                    }
+                }
+            }
+        }
+        for source in &self.module_sources {
+            let entries = match source {
+                ModuleSource::Direct(entries) | ModuleSource::Extension(entries) => entries,
+            };
+            bytes = bytes.saturating_add(crate::mem_stats::vec_bytes(entries));
+            for (k, v) in entries {
+                bytes = bytes
+                    .saturating_add(k.capacity())
+                    .saturating_add(v.capacity());
+            }
+        }
+        if let Some(locale) = &self.locale {
+            let addr = Arc::as_ptr(locale).cast::<()>() as usize;
+            if seen_shared.insert(addr) {
+                bytes = bytes
+                    .saturating_add(crate::mem_stats::arc_overhead())
+                    .saturating_add(std::mem::size_of_val(&**locale));
+            }
+        }
+        if let Some(clock) = &self.clock {
+            let addr = Arc::as_ptr(clock).cast::<()>() as usize;
+            if seen_shared.insert(addr) {
+                bytes = bytes
+                    .saturating_add(crate::mem_stats::arc_overhead())
+                    .saturating_add(std::mem::size_of_val(&**clock));
+            }
+        }
+        if let Some(random) = &self.random {
+            let addr = Arc::as_ptr(random).cast::<()>() as usize;
+            if seen_shared.insert(addr) {
+                bytes = bytes
+                    .saturating_add(crate::mem_stats::arc_overhead())
+                    .saturating_add(std::mem::size_of_val(&**random));
+            }
+        }
+        bytes
     }
 }
 
@@ -725,6 +804,24 @@ impl Runtime {
     pub fn resume_bytes(&self, bytes: &[u8]) -> Result<Program, SnapshotError> {
         let state = from_bytes(bytes)?;
         Program::resume(self, &state)
+    }
+
+    /// Approximate heap bytes retained by this runtime's shared setup, boot modules, and cached
+    /// boot image (when already initialized), deduplicating shared `Arc` allocations (`Setup`,
+    /// `BootImage`, `FuncProto`, `ProtoMeta`, `ModuleSource`, `Arc<str>`, module aliases, and
+    /// scope IDs) against `seen_shared` using the same pointer keys as
+    /// [`LiveSession::allocated_bytes_dedup`](crate::LiveSession::allocated_bytes_dedup) and
+    /// [`Session::allocated_bytes_dedup`](crate::Session::allocated_bytes_dedup).
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured values alive
+    /// until the pass finishes so freed heap addresses are never reused mid-pass.
+    ///
+    /// Read-only: never builds or initializes an uninitialized boot image cache.
+    pub fn retained_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        crate::mem_stats::runtime_retained_bytes(&self.setup, seen_shared)
     }
 
     pub(crate) fn setup(&self) -> &Setup {

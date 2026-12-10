@@ -99,6 +99,33 @@ fn skip_method_modifiers(source: &str, start: u32, key_start: u32) -> u32 {
 /// The most a thread's parse arena keeps between compiles: a larger one, grown by a large program, is let go.
 const ARENA_KEEP_BYTES: usize = 256 * 1024;
 
+thread_local! {
+    /// The arena the parser and the analysis allocate in, kept from one compile to the next on the thread:
+    /// a short program's compile then allocates no arena of its own.
+    static ARENA: std::cell::RefCell<Allocator> = std::cell::RefCell::new(Allocator::default());
+}
+
+/// Releases thread-local scratch caches held by PsychoScript on the calling thread, including the
+/// cached Oxc parser/analysis bump arena (up to 256 KiB) and the JSON stringifier scratch buffer.
+///
+/// Subsequent compiles or stringifications transparently re-allocate on demand. Safe to call at
+/// any time, including during thread teardown or on `wasm32`.
+pub fn trim_thread_caches() {
+    let _ = ARENA.try_with(|arena| {
+        if let Ok(mut arena) = arena.try_borrow_mut() {
+            *arena = Allocator::default();
+        }
+    });
+    crate::convert::trim_scratch();
+}
+
+#[cfg(test)]
+pub(crate) fn arena_capacity() -> usize {
+    ARENA
+        .try_with(|arena| arena.try_borrow().map_or(0, |a| a.capacity()))
+        .unwrap_or(0)
+}
+
 fn compile_as(
     source: &str,
     typescript: bool,
@@ -106,11 +133,6 @@ fn compile_as(
     internal: bool,
     sync_module: bool,
 ) -> R<Program> {
-    thread_local! {
-        /// The arena the parser and the analysis allocate in, kept from one compile to the next on the thread:
-        /// a short program's compile then allocates no arena of its own.
-        static ARENA: std::cell::RefCell<Allocator> = std::cell::RefCell::new(Allocator::default());
-    }
     ARENA.with(|arena| match arena.try_borrow_mut() {
         Ok(mut arena) => {
             let r = compile_in(&arena, source, typescript, atoms, internal, sync_module);
