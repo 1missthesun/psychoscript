@@ -226,11 +226,17 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 // ---- the response body, from the socket to the program ---------------------------------------------------------
 
+enum QueueEnd {
+    Eof,
+    Error(String),
+    Aborted,
+}
+
 #[derive(Default)]
 struct QueueState {
     chunks: VecDeque<Vec<u8>>,
-    /// Set when the body ended: cleanly, or with what went wrong.
-    ended: Option<Result<(), String>>,
+    /// Set when the body ended: cleanly, with a transport error, or by abort.
+    ended: Option<QueueEnd>,
     waker: Option<Waker>,
     /// The program no longer wants the body.
     closed: bool,
@@ -265,14 +271,37 @@ impl Queue {
 
     fn end(&self, how: Result<(), String>) {
         let mut state = lock(&self.state);
-        state.ended = Some(how);
+        if state.closed || state.ended.is_some() {
+            return;
+        }
+        state.ended = Some(match how {
+            Ok(()) => QueueEnd::Eof,
+            Err(message) => QueueEnd::Error(message),
+        });
         if let Some(waker) = state.waker.take() {
             waker.wake();
         }
     }
 
+    fn abort(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.chunks.clear();
+        state.ended = Some(QueueEnd::Aborted);
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+        self.room.notify_all();
+    }
+
     fn close(&self) {
-        lock(&self.state).closed = true;
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.chunks.clear();
+        state.ended = None;
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
         self.room.notify_all();
     }
 }
@@ -288,15 +317,20 @@ impl HttpBody for ResponseBody {
             return Poll::Ready(Some(Ok(chunk)));
         }
         match state.ended.take() {
-            Some(Ok(())) => {
-                state.ended = Some(Ok(()));
+            Some(QueueEnd::Eof) => {
+                state.ended = Some(QueueEnd::Eof);
                 Poll::Ready(None)
             }
-            Some(Err(message)) => {
+            Some(QueueEnd::Error(message)) => {
                 // The failure is the read's error once. After it the body is over.
-                state.ended = Some(Ok(()));
+                state.ended = Some(QueueEnd::Eof);
                 Poll::Ready(Some(Err(type_error(message))))
             }
+            Some(QueueEnd::Aborted) => {
+                state.ended = Some(QueueEnd::Eof);
+                Poll::Ready(Some(Err(thrown("AbortError", "the request was aborted"))))
+            }
+            None if state.closed => Poll::Ready(None),
             None => {
                 state.waker = Some(cx.waker().clone());
                 Poll::Pending
@@ -554,12 +588,17 @@ fn header_host(raw: &str) -> &str {
 
 /// Runs one request through every redirect it follows, to the end of its response's body. It is the whole life of
 /// the exchange's thread.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pieces of one exchange are its arguments"
+)]
 fn exchange(
     agent: &Agent,
     request: Request,
     body: Body,
     secrets: &dyn Secrets,
     head: Resolver<Head>,
+    queue: Arc<Queue>,
     cancelled: &AtomicBool,
     scope: &HttpScope,
 ) {
@@ -677,6 +716,7 @@ fn exchange(
                             &request.seal,
                             secrets,
                             head,
+                            queue,
                             cancelled,
                         );
                     };
@@ -745,6 +785,7 @@ fn exchange(
             &request.seal,
             secrets,
             head,
+            queue,
             cancelled,
         );
     }
@@ -763,12 +804,12 @@ fn answer(
     seal: &[Vec<Step>],
     secrets: &dyn Secrets,
     head: Resolver<Head>,
+    queue: Arc<Queue>,
     cancelled: &AtomicBool,
 ) {
     let (parts, incoming) = response.into_parts();
     let status = parts.status.as_u16();
     let sealing = !seal.is_empty();
-    let queue = Arc::new(Queue::default());
     let body: Option<Box<dyn HttpBody>> = if bodiless(method, status) {
         None
     } else {
@@ -789,7 +830,7 @@ fn answer(
     head.resolve(Ok(answer));
     // The response now belongs to the program. Dropping this end lets the body go when the program lets go of it.
     drop(head);
-    if !has_body {
+    if !has_body || cancelled.load(Ordering::SeqCst) {
         return;
     }
     let mut reader = incoming.into_reader();
@@ -846,6 +887,7 @@ struct ExchangeHandle {
     body: Option<SyncSender<Piece>>,
     head: Option<Promise<Head>>,
     abort: Resolver<Head>,
+    queue: Arc<Queue>,
     cancelled: Arc<AtomicBool>,
     head_done: bool,
     body_done: bool,
@@ -863,7 +905,10 @@ impl ExchangeHandle {
 
 impl Drop for ExchangeHandle {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        // Once headers arrive, ResponseBody owns the body lifetime; GC dropping the handle must not stall reads.
+        if !self.head_done {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -958,6 +1003,7 @@ pub(crate) fn namespace(agent: &Agent, secrets: &Arc<dyn Secrets>, scope: &HttpS
                 }
             };
             let (resolver, promise) = promise();
+            let queue = Arc::new(Queue::default());
             let cancelled = Arc::new(AtomicBool::new(false));
             let guard = SuspendGuard::new("open fetch request");
             // The body is done from the start unless the program streams it: then close(), abort() or a failed
@@ -967,16 +1013,18 @@ pub(crate) fn namespace(agent: &Agent, secrets: &Arc<dyn Secrets>, scope: &HttpS
                 body: sender,
                 head: Some(promise),
                 abort: resolver.clone(),
+                queue: queue.clone(),
                 cancelled: cancelled.clone(),
                 head_done: false,
                 body_done,
                 guard: guard.clone(),
             }));
             {
-                let (agent, secrets, resolver, cancelled, scope) = (
+                let (agent, secrets, resolver, queue, cancelled, scope) = (
                     agent.clone(),
                     secrets.clone(),
                     resolver.clone(),
+                    queue.clone(),
                     cancelled.clone(),
                     scope.clone(),
                 );
@@ -987,6 +1035,7 @@ pub(crate) fn namespace(agent: &Agent, secrets: &Arc<dyn Secrets>, scope: &HttpS
                         body,
                         secrets.as_ref(),
                         resolver,
+                        queue,
                         &cancelled,
                         &scope,
                     );
@@ -1068,15 +1117,16 @@ pub(crate) fn namespace(agent: &Agent, secrets: &Arc<dyn Secrets>, scope: &HttpS
             let abort = {
                 let state = state.clone();
                 HostFunction::new(move |_, _| -> HostResult {
-                    let resolver = {
+                    let (resolver, queue) = {
                         let mut exchange = lock(&state);
                         exchange.cancelled.store(true, Ordering::SeqCst);
                         exchange.body = None;
                         exchange.body_done = true;
                         exchange.head_done = true;
                         exchange.guard.release();
-                        exchange.abort.clone()
+                        (exchange.abort.clone(), exchange.queue.clone())
                     };
+                    queue.abort();
                     resolver.resolve(Err(Failed::Aborted));
                     Ok(HostValue::Undefined)
                 })
@@ -1138,5 +1188,125 @@ mod tests {
             .reveal(document["secret"].as_str().unwrap().as_bytes())
             .unwrap();
         assert_eq!(revealed.bytes.as_slice(), b"whsec_abc");
+    }
+
+    #[test]
+    fn cancel_wakes_a_pending_poll_chunk_and_ends_the_body() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::Wake;
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let queue = Arc::new(Queue::default());
+        let mut body = ResponseBody(queue);
+        assert!(matches!(body.poll_chunk(&mut cx), Poll::Pending));
+        body.cancel(HostValue::Undefined);
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            1,
+            "cancel must wake pending reader"
+        );
+        assert!(matches!(body.poll_chunk(&mut cx), Poll::Ready(None)));
+
+        // Cancelling after a queued producer error also ends cleanly as None.
+        let queue = Arc::new(Queue::default());
+        queue.end(Err("connection reset".to_owned()));
+        let mut body = ResponseBody(queue);
+        body.cancel(HostValue::Undefined);
+        assert!(matches!(body.poll_chunk(&mut cx), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn dropping_exchange_handle_cancels_only_before_headers_arrive() {
+        let make = |head_done: bool| {
+            let (resolver, promise) = promise();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let queue = Arc::new(Queue::default());
+            let handle = ExchangeHandle {
+                body: None,
+                head: Some(promise),
+                abort: resolver,
+                queue: queue.clone(),
+                cancelled: cancelled.clone(),
+                head_done,
+                body_done: true,
+                guard: SuspendGuard::new("test fetch"),
+            };
+            (handle, cancelled, queue)
+        };
+
+        let (pre_head, cancelled, _) = make(false);
+        drop(pre_head);
+        assert!(cancelled.load(Ordering::SeqCst));
+
+        let (post_head, cancelled, queue) = make(true);
+        drop(post_head);
+        assert!(!cancelled.load(Ordering::SeqCst));
+        assert!(queue.push(b"still active".to_vec(), &cancelled));
+    }
+
+    #[test]
+    fn abort_wakes_pending_reader_discards_buffered_chunks_and_reports_abort_error() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::Wake;
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        // Stalled reader wakes with AbortError and subsequent polls finish cleanly.
+        let queue = Arc::new(Queue::default());
+        let mut body = ResponseBody(queue.clone());
+        assert!(matches!(body.poll_chunk(&mut cx), Poll::Pending));
+        queue.abort();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        match body.poll_chunk(&mut cx) {
+            Poll::Ready(Some(Err(HostValue::Error(error)))) => {
+                assert_eq!(error.message, "the request was aborted");
+                assert!(error.fields.iter().any(|(key, value)| {
+                    key.as_str() == Some("kind")
+                        && text(Some(value)).as_deref() == Some("AbortError")
+                }));
+            }
+            other => panic!("expected AbortError, got {other:?}"),
+        }
+        assert!(matches!(body.poll_chunk(&mut cx), Poll::Ready(None)));
+
+        // Buffered chunks and EOF already queued before abort are discarded.
+        let queue = Arc::new(Queue::default());
+        let cancelled = AtomicBool::new(false);
+        assert!(queue.push(b"buffered".to_vec(), &cancelled));
+        queue.end(Ok(()));
+        queue.abort();
+        // A late producer end() after abort must not overwrite the Aborted state.
+        queue.end(Ok(()));
+        let mut body = ResponseBody(queue);
+        match body.poll_chunk(&mut cx) {
+            Poll::Ready(Some(Err(HostValue::Error(error)))) => {
+                assert_eq!(error.message, "the request was aborted");
+                assert!(error.fields.iter().any(|(key, value)| {
+                    key.as_str() == Some("kind")
+                        && text(Some(value)).as_deref() == Some("AbortError")
+                }));
+            }
+            other => panic!("expected AbortError, got {other:?}"),
+        }
+        assert!(matches!(body.poll_chunk(&mut cx), Poll::Ready(None)));
     }
 }

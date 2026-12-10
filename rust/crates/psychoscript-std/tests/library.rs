@@ -1839,6 +1839,333 @@ fn a_request_is_aborted_by_its_signal_and_a_refused_connection_is_a_type_error()
     drop(release);
 }
 
+#[cfg(feature = "fetch")]
+#[test]
+fn abort_signal_cancels_a_response_body_after_headers_arrive() {
+    let hold = Gate::default();
+    let (base, _) = serve_with({
+        let hold = hold.clone();
+        move |seen, stream| match seen.path.as_str() {
+            "/paused" => {
+                stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n01234",
+                )?;
+                stream.flush()?;
+                hold.wait_released();
+                let _ = stream.write_all(b"56789");
+                Ok(())
+            }
+            "/fast" => {
+                stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello",
+                )?;
+                stream.flush()
+            }
+            "/empty" => {
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")?;
+                stream.flush()
+            }
+            "/truncated" => {
+                stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n01234",
+                )?;
+                stream.flush()
+            }
+            _ => {
+                stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )?;
+                stream.flush()
+            }
+        }
+    });
+
+    let bench = bench(&[]);
+    let runtime = Runtime::make()
+        .clock(bench.std.clock_provider())
+        .extension(bench.std.clone())
+        .limits(Limits {
+            timeout_ms: Some(3_000),
+            ..Limits::default()
+        });
+    let bindings = json!({ "base": base });
+    let (mut session, started) = runtime.session(
+        r#"
+        let keptController = null
+        let keptRes = null
+        let keptCopy = null
+        let keptReader = null
+        const catchInfo = async (promise) => {
+          try {
+            const value = await promise
+            return { ok: true, value }
+          } catch (error) {
+            return error instanceof Error
+              ? { ok: false, name: error.name, message: error.message }
+              : { ok: false, reason: error }
+          }
+        }
+        return {
+          abortDuringText: async () => {
+            keptCopy = null
+            keptReader = null
+            keptController = new AbortController()
+            keptRes = await fetch(base + '/paused', { signal: keptController.signal })
+            const reading = keptRes.text()
+            keptController.abort(new Error('body stop'))
+            const err = await catchInfo(reading)
+            return { err, listeners: keptController.signal._listeners.length }
+          },
+          abortDuringStreamRead: async () => {
+            keptCopy = null
+            keptController = new AbortController()
+            keptRes = await fetch(base + '/paused', { signal: keptController.signal })
+            keptReader = keptRes.body.getReader()
+            const first = new TextDecoder().decode((await keptReader.read()).value)
+            const next = keptReader.read()
+            keptController.abort(new Error('stream stop'))
+            const err = await catchInfo(next)
+            const closedErr = await catchInfo(keptReader.closed)
+            return { first, err, closedErr, listeners: keptController.signal._listeners.length }
+          },
+          abortBeforeReadFalsyReason: async () => {
+            keptCopy = null
+            keptReader = null
+            keptController = new AbortController()
+            keptRes = await fetch(base + '/fast', { signal: keptController.signal })
+            keptController.abort(0)
+            const err = await catchInfo(keptRes.text())
+            return { err, listeners: keptController.signal._listeners.length }
+          },
+          abortBufferedClone: async () => {
+            keptController = new AbortController()
+            keptRes = await fetch(base + '/paused', { signal: keptController.signal })
+            keptCopy = keptRes.clone()
+            // Pull chunk 1 through copy so it is buffered in keptRes's tee branch queue.
+            keptReader = keptCopy.body.getReader()
+            const first = new TextDecoder().decode((await keptReader.read()).value)
+            keptController.abort(new Error('clone stop'))
+            const resErr = await catchInfo(keptRes.body.getReader().read())
+            const copyErr = await catchInfo(keptReader.read())
+            return { first, resErr, copyErr, listeners: keptController.signal._listeners.length }
+          },
+          dropUnreadWithLiveSignal: async () => {
+            keptRes = null
+            keptCopy = null
+            keptReader = null
+            keptController = new AbortController()
+            const res = await fetch(base + '/paused', { signal: keptController.signal })
+            return res.status
+          },
+          transportErrorOnStream: async () => {
+            keptCopy = null
+            keptController = new AbortController()
+            keptRes = await fetch(base + '/truncated', { signal: keptController.signal })
+            keptReader = keptRes.body.getReader()
+            const chunks = []
+            let err = null
+            try {
+              for (;;) {
+                const { value, done } = await keptReader.read()
+                if (done) break
+                chunks.push(new TextDecoder().decode(value))
+              }
+            } catch (error) {
+              err = error.name
+            }
+            return { chunks, err, listeners: keptController.signal._listeners.length }
+          },
+          drainWithSignal: async () => {
+            keptCopy = null
+            keptReader = null
+            keptController = new AbortController()
+            keptRes = await fetch(base + '/fast', { signal: keptController.signal })
+            const text = await keptRes.text()
+            const listeners = keptController.signal._listeners.length
+            keptController.abort()
+            return { text, listeners }
+          },
+          emptyWithSignal: async () => {
+            keptCopy = null
+            keptReader = null
+            keptController = new AbortController()
+            keptRes = await fetch(base + '/empty', { signal: keptController.signal })
+            const hasBody = keptRes.body !== null
+            const listeners = keptController.signal._listeners.length
+            const text = await keptRes.text()
+            keptController.abort()
+            return { hasBody, text, listeners }
+          },
+          cancelStalledRead: async () => {
+            keptController = new AbortController()
+            keptCopy = null
+            keptRes = await fetch(base + '/paused', { signal: keptController.signal })
+            keptReader = keptRes.body.getReader()
+            const first = new TextDecoder().decode((await keptReader.read()).value)
+            const stalled = keptReader.read()
+            await keptReader.cancel('done')
+            const after = await stalled
+            return { first, done: after.done, listeners: keptController.signal._listeners.length }
+          },
+          abortStreamedUpload: async () => {
+            let cancelReason = null
+            let preCancelReason = null
+            keptController = new AbortController()
+            keptRes = null
+            keptCopy = null
+            keptReader = null
+            const body = new ReadableStream({
+              pull() { return new Promise(() => {}) },
+              cancel(reason) { cancelReason = reason.message },
+            })
+            const pending = fetch(base + '/paused', { method: 'POST', body, signal: keptController.signal })
+            keptController.abort(new Error('upload stop'))
+            const err = await catchInfo(pending)
+            const preBody = new ReadableStream({
+              pull() { return new Promise(() => {}) },
+              cancel(reason) { preCancelReason = reason.message },
+            })
+            const preErr = await catchInfo(fetch(base + '/paused', {
+              method: 'POST',
+              body: preBody,
+              signal: AbortSignal.abort(new Error('pre-aborted')),
+            }))
+            return { err, cancelReason, preErr, preCancelReason }
+          },
+        }
+        "#,
+        &ProgramOptions::new().bindings(bindings.as_object().unwrap().clone()),
+    );
+    assert_ok(&started);
+
+    let during_text = json_of(&session.call("abortDuringText", &[]));
+    assert_eq!(
+        during_text,
+        json!({ "err": { "ok": false, "name": "Error", "message": "body stop" }, "listeners": 0 })
+    );
+    session
+        .save()
+        .expect("abort during text releases suspend guard");
+
+    let during_read = json_of(&session.call("abortDuringStreamRead", &[]));
+    assert_eq!(
+        during_read,
+        json!({
+            "first": "01234",
+            "err": { "ok": false, "name": "Error", "message": "stream stop" },
+            "closedErr": { "ok": false, "name": "Error", "message": "stream stop" },
+            "listeners": 0
+        })
+    );
+    session
+        .save()
+        .expect("abort during stream read releases suspend guard");
+
+    let before_read = json_of(&session.call("abortBeforeReadFalsyReason", &[]));
+    assert_eq!(
+        before_read,
+        json!({ "err": { "ok": false, "reason": 0 }, "listeners": 0 })
+    );
+    session
+        .save()
+        .expect("abort before read releases suspend guard");
+
+    let clone = json_of(&session.call("abortBufferedClone", &[]));
+    assert_eq!(
+        clone,
+        json!({
+            "first": "01234",
+            "resErr": { "ok": false, "name": "Error", "message": "clone stop" },
+            "copyErr": { "ok": false, "name": "Error", "message": "clone stop" },
+            "listeners": 0
+        })
+    );
+    session
+        .save()
+        .expect("abort with buffered clone releases suspend guard");
+
+    let dropped_unread = json_of(&session.call("dropUnreadWithLiveSignal", &[]));
+    assert_eq!(dropped_unread, json!(200));
+    session
+        .save()
+        .expect("dropped unread response with live signal saves cleanly");
+
+    let transport_err = json_of(&session.call("transportErrorOnStream", &[]));
+    assert_eq!(transport_err["err"], json!("TypeError"));
+    assert_eq!(transport_err["listeners"], json!(0));
+    session
+        .save()
+        .expect("transport error on stream releases suspend guard");
+
+    let drained = json_of(&session.call("drainWithSignal", &[]));
+    assert_eq!(drained, json!({ "text": "hello", "listeners": 0 }));
+    session
+        .save()
+        .expect("drained response with signal saves cleanly");
+
+    let empty = json_of(&session.call("emptyWithSignal", &[]));
+    assert_eq!(
+        empty,
+        json!({ "hasBody": false, "text": "", "listeners": 0 })
+    );
+    session
+        .save()
+        .expect("204 response with signal saves cleanly");
+
+    let cancelled = json_of(&session.call("cancelStalledRead", &[]));
+    assert_eq!(
+        cancelled,
+        json!({ "first": "01234", "done": true, "listeners": 0 })
+    );
+    session
+        .save()
+        .expect("cancelled stalled read saves cleanly");
+
+    let upload = json_of(&session.call("abortStreamedUpload", &[]));
+    assert_eq!(
+        upload,
+        json!({
+            "err": { "ok": false, "name": "Error", "message": "upload stop" },
+            "cancelReason": "upload stop",
+            "preErr": { "ok": false, "name": "Error", "message": "pre-aborted" },
+            "preCancelReason": "pre-aborted"
+        })
+    );
+    session
+        .save()
+        .expect("aborted streamed upload saves cleanly");
+
+    // AbortSignal.timeout with the real clock must abort a stalled body after headers arrive.
+    let real_std = Std::new(Host {
+        clock: Clock::system(),
+        user_agent: "psychoscript-std-test".to_owned(),
+        ..Host::default()
+    })
+    .unwrap();
+    let real_rt = Runtime::make()
+        .clock(real_std.clock_provider())
+        .extension(real_std)
+        .limits(Limits {
+            timeout_ms: Some(3_000),
+            ..Limits::default()
+        });
+    let outcome = real_rt.execute_with(
+        r#"
+        const res = await fetch(base + '/paused', { signal: AbortSignal.timeout(300) })
+        try {
+          await res.text()
+          return 'unexpected'
+        } catch (error) {
+          return error.name
+        }
+        "#,
+        &ProgramOptions::new().bindings(bindings.as_object().unwrap().clone()),
+    );
+    assert_eq!(outcome.result.unwrap().to_json(), json!("TimeoutError"));
+
+    hold.release();
+}
+
 #[cfg(all(feature = "fetch", feature = "compression"))]
 #[test]
 fn a_gzipped_response_is_decoded_and_a_body_can_be_piped_through_a_stream() {
