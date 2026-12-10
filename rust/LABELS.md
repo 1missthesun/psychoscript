@@ -177,7 +177,8 @@ the operands.
 | Storing a labeled value (in an object, an array, a Map or Set, as a key too, a closure) | kept with its labels |
 | `delete o.k` through a labeled object, `delete o[k]` with `k` labeled | labeled boolean |
 | Destructuring (`const { a } = o`, `const [x, y] = arr`) | each binding labeled |
-| Object spread and rest (`{ ...o }`, `{ ...s }` of a labeled string), `Object.assign` from a labeled source | each copied value labeled |
+| Object spread and rest (`{ ...o }`, `{ ...s }` of a labeled string, `const { a, ...rest } = o`) | the object it makes and each copied value labeled, also when nothing is copied |
+| `Object.assign` from a labeled source | each copied value labeled |
 | `await` of a labeled promise or thenable, `then`, `catch` and `finally` on one | the value or reason, labeled |
 | `yield*`, `for await` over a labeled iterable | each value labeled |
 | An error whose `name` or `message` is labeled | its text (`String(e)`, `e.stack`, `JSON.stringify`) and the `HostValue::Error` a host gets carry the labels |

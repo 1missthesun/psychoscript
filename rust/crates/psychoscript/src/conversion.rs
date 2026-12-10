@@ -1418,7 +1418,11 @@ fn finish_op(
         }
         code::DEFINE_ELEM => {
             let (k, val) = (v.as_num() as u32, fr.get(vm, B));
-            if let Some(id) = vm.stack[fr.base() - 3].obj() {
+            let target = vm.stack[fr.base() - 3].get();
+            // A literal a labeled spread labeled defines on its object (`Vm::label_literal`).
+            #[cfg(feature = "labels")]
+            let target = vm.see_through(target);
+            if let Value::Obj(id) = target {
                 vm.define(id, k, val);
             }
             Ok(Step::DoneEmpty)

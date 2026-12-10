@@ -1811,6 +1811,135 @@ impl Vm {
         Ok(())
     }
 
+    /// An object literal spread a labeled value into the object on top (`{ ...v }`): what it makes is made of the
+    /// value, so it carries its labels, as `Object.keys` labels the array it makes. The object is the literal's only, so
+    /// the rest of the literal defines on it through its labels (`Vm::define_target`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn label_literal(&mut self, src: &Value) {
+        let set = self.set_of(src);
+        let v = self.relabel(self.top(), set);
+        if let Some(top) = self.stack.last_mut() {
+            *top = Slot::pack(v);
+        }
+    }
+
+    /// The object of a literal a labeled spread labeled (`label_literal`), on top.
+    #[inline(always)]
+    pub(crate) fn literal_target(&self) -> Option<Id> {
+        match self.top() {
+            Value::Lbl(id) => self.literal_object(id),
+            _ => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn literal_object(&self, id: Id) -> Option<Id> {
+        self.lbl(id).0.as_obj()
+    }
+
+    /// `{ ...v }` of a labeled value, or into a literal a labeled spread labeled before.
+    fn spread_labeled_into_literal(&mut self, src: &Value) -> Result<(), Value> {
+        let id = match self.top() {
+            Value::Obj(id) => id,
+            _ => match self.literal_target() {
+                Some(id) => id,
+                None => return Ok(()),
+            },
+        };
+        self.spread_props(id, src)?;
+        // Its getters are called from a frame, which leaves the object where it is.
+        if !std::mem::take(&mut self.entered) && src.is_lbl() {
+            self.label_literal(src);
+        }
+        Ok(())
+    }
+
+    /// An op of an object literal a labeled spread labeled, or one that spreads or takes apart a labeled value
+    /// (`label_instruction`): as `Vm::run_frames` runs it, on the literal's object, its result labeled.
+    fn labeled_literal_op(&mut self, op: crate::bytecode::Op) -> Result<(), Value> {
+        use crate::bytecode::Op;
+        match op {
+            Op::DefineField(a) => {
+                let v = self.pop();
+                if let Some(id) = self.literal_target() {
+                    self.define(id, a, v);
+                }
+            }
+            Op::DefineElem => {
+                let v = self.pop();
+                let k = self.pop();
+                let a = self.key_of(&k)?;
+                if let Some(id) = self.literal_target() {
+                    self.define(id, a, v);
+                }
+            }
+            Op::DefineAccessor(a, setter) => {
+                let f = self.pop();
+                if let Some(id) = self.literal_target() {
+                    self.define_accessor_half(id, a, setter, f, true);
+                }
+            }
+            Op::DefineAccessorElem(setter) => {
+                let f = self.pop();
+                let k = self.pop();
+                let a = self.key_of(&k)?;
+                // A computed key names the function when the literal runs, as `run_frames` names it.
+                if let Value::Obj(fid) = f {
+                    let shown = match a {
+                        0..=crate::strings::SYM_LAST => crate::ops::symbol_shown(a).to_owned(),
+                        _ => self.key_text(a),
+                    };
+                    let name = format!("{} {shown}", if setter { "set" } else { "get" });
+                    let nv = self.str_val(&name);
+                    let nk = self.names.name;
+                    self.heap[fid as usize].props.insert(nk, nv, 0);
+                }
+                if let Some(id) = self.literal_target() {
+                    self.define_accessor_half(id, a, setter, f, true);
+                }
+            }
+            // The literal is the method's home object itself.
+            Op::SetHome(depth) => {
+                let n = self.stack.len();
+                let f = self.stack[n - 1];
+                let home = Slot::pack(self.see_through(self.stack[n - 1 - depth as usize].get()));
+                if let Some(fid) = f.obj()
+                    && let Kind::Closure(c) = &mut self.heap[fid as usize].kind
+                {
+                    c.home = home;
+                }
+            }
+            Op::ObjectSpread => {
+                let src = self.pop();
+                self.spread_labeled_into_literal(&src)?;
+            }
+            // The rest of a labeled value is made of it: it carries its labels.
+            Op::ObjRest(n) => {
+                let keys: Vec<Value> = self
+                    .stack
+                    .drain(self.stack.len() - n as usize..)
+                    .map(Slot::get)
+                    .collect();
+                let src = self.pop();
+                let mut excluded = Vec::with_capacity(keys.len());
+                for k in &keys {
+                    excluded.push(self.key_of(k)?);
+                }
+                let id = self.new_object();
+                self.rest_props(id, &src, &excluded)?;
+                // Its getters are called from a frame, which pushes the object.
+                if !std::mem::take(&mut self.entered) {
+                    let rest = self.relabel(Value::Obj(id), self.set_of(&src));
+                    self.push(rest);
+                }
+            }
+            _ => return Err(self.label_unsupported("This operation")),
+        }
+        Ok(())
+    }
+
     /// Calling a labeled function: the hook decides (`DecisionKind::Callee`), then its value is called.
     #[cold]
     #[inline(never)]
@@ -2182,6 +2311,13 @@ impl Vm {
                 }
             }
             Op::ArraySpread => self.spread_labeled(&v)?,
+            Op::DefineField(_)
+            | Op::DefineElem
+            | Op::DefineAccessor(..)
+            | Op::DefineAccessorElem(_)
+            | Op::SetHome(_)
+            | Op::ObjectSpread
+            | Op::ObjRest(_) => self.labeled_literal_op(op)?,
             Op::TypeofGlobal(_) | Op::Typeof => {
                 let t = self.typeof_labeled(v)?;
                 self.push(t);

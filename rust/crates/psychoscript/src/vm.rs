@@ -5828,12 +5828,31 @@ impl Vm {
                         self.push(Value::Bool(r));
                     }
                     Op::DefineAccessor(a, setter) => {
+                        // A literal a labeled spread labeled (`label_vm.rs`), apart, as all of its ops are.
+                        if_labels! {
+                            let n = self.stack.len();
+                            if self.stack[n - 2].is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let f = self.pop();
                         if let Value::Obj(id) = self.top() {
                             self.define_accessor_half(id, a, setter, f, true);
                         }
                     }
                     Op::DefineAccessorElem(setter) => {
+                        if_labels! {
+                            let n = self.stack.len();
+                            if self.stack[n - 3].is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let f = self.pop();
                         let k = self.pop();
                         let a = tri!(self.key_of(&k));
@@ -5896,6 +5915,15 @@ impl Vm {
                         }
                     }
                     Op::SetHome(depth) => {
+                        if_labels! {
+                            let n = self.stack.len();
+                            if self.stack[n - 1 - depth as usize].is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let n = self.stack.len();
                         let (f, home) = (self.stack[n - 1], self.stack[n - 1 - depth as usize]);
                         if let Some(fid) = f.obj()
@@ -5911,12 +5939,32 @@ impl Vm {
                     Op::CtorReturn(derived) => tri!(self.ctor_return(derived)),
                     Op::DefineClassField(a, computed) => tri!(self.define_class_field(a, computed)),
                     Op::DefineField(a) => {
+                        if_labels! {
+                            let n = self.stack.len();
+                            if self.stack[n - 2].is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let v = self.pop();
                         if let Value::Obj(id) = self.top() {
                             self.define(id, a, v);
                         }
                     }
                     Op::DefineElem => {
+                        // A key that converts by calling the program goes through its convert frame, which defines on
+                        // the literal's object (`code::DEFINE_ELEM`).
+                        if_labels! {
+                            let n = self.stack.len();
+                            if self.stack[n - 3].is_lbl() && !self.operand_calls(&self.stack[n - 2].get()) {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let v = self.pop();
                         let k = self.pop();
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
@@ -5990,6 +6038,16 @@ impl Vm {
                         }
                     }
                     Op::ObjectSpread => {
+                        // A labeled value spread, or a literal a labeled spread labeled before (`label_vm.rs`).
+                        if_labels! {
+                            let n = self.stack.len();
+                            if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         self.frames[fi].pc = pc;
                         let src = self.pop();
                         if let Value::Obj(id) = self.top() {
@@ -6001,6 +6059,16 @@ impl Vm {
                         }
                     }
                     Op::ObjRest(n) => {
+                        // The rest of a labeled value (`label_vm.rs`).
+                        if_labels! {
+                            let at = self.stack.len() - 1 - n as usize;
+                            if self.stack[at].is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let keys: Vec<Value> = self
                             .stack
                             .drain(self.stack.len() - n as usize..)

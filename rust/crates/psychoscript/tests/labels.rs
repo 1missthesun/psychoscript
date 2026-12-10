@@ -3046,3 +3046,104 @@ fn a_state_s_derived_value_has_labels() {
     let e = rt.restore_session(&forged).err().unwrap();
     assert!(e.message.contains("no labels"), "{}", e.message);
 }
+
+/// What a host function got: its own labels (not those of what it holds) and the value without labels, as JSON.
+fn own(code: &str) -> Vec<(Vec<String>, serde_json::Value)> {
+    let (rt, seen, sunk) = runtime(&[]);
+    let out = rt.execute(code);
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    sunk.lock()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let own = v
+                .labels()
+                .map(|l| l.iter().map(|l| l.as_str().to_owned()).collect())
+                .unwrap_or_default();
+            let plain = v.clone().declassify(|_| true);
+            (own, plain.to_json().unwrap_or(serde_json::Value::Null))
+        })
+        .collect()
+}
+
+/// An object spread of a labeled value makes an object of it: the object carries the value's labels, as
+/// `Object.keys` labels the array it makes, also when the value has nothing to copy (a labeled object without own
+/// properties, a host-items object whose names are the host's, null). So does the rest of a destructuring.
+#[test]
+fn a_spread_of_a_labeled_value_makes_a_labeled_object() {
+    let r = || vec!["from:r".to_owned()];
+    assert_eq!(
+        own(
+            r#"sink({ ...known("r", { a: 1 }) }); sink({ ...known("r", {}) }); sink({ ...known("r", null) })"#
+        ),
+        [(r(), json!({ "a": 1 })), (r(), json!({})), (r(), json!({}))]
+    );
+    assert_eq!(
+        own(r#"sink({ ...secret("ab") })"#),
+        [(vec!["secret:ab".to_owned()], json!({ "0": "a", "1": "b" }))]
+    );
+    assert_eq!(
+        own(
+            r#"const { a, ...rest } = known("r", { a: 1, b: 2 }); sink(rest); const { ...none } = known("r", {}); sink(none)"#
+        ),
+        [(r(), json!({ "b": 2 })), (r(), json!({}))]
+    );
+    // Spreads of two values carry the labels of both; a plain spread after a labeled one keeps them.
+    assert_eq!(
+        own(r#"sink({ ...known("r", { a: 1 }), ...known("s", { b: 2 }), ...{ c: 3 } })"#),
+        [(
+            vec!["from:r".to_owned(), "from:s".to_owned()],
+            json!({ "a": 1, "b": 2, "c": 3 })
+        )]
+    );
+    // The rest of a literal defines on the object as it would: fields, computed keys, accessors, methods whose
+    // `super` is the object's prototype, a key a program `toString` converts. A data member read of it carries its
+    // labels (a getter gives what it returns), so the list does, and calling a method of it asks first, as for any
+    // labeled object.
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"const k = "e"
+        const o = {
+          ...known("r", {}),
+          b: 2,
+          [k]: 5,
+          get c() { return 3 },
+          set c(v) {},
+          get [k + "g"]() { return 6 },
+          m() { return super.hasOwnProperty("b") },
+          [{ toString() { return "t" } }]: 7,
+        }
+        sink([o.b, o.c, o.e, o.eg, o.m(), o.t, Object.keys(o)])"#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk,
+        [(
+            json!([2, 3, 5, 6, true, 7, ["b", "e", "c", "eg", "m", "t"]]),
+            r()
+        )]
+    );
+    assert_eq!(seen, [(DecisionKind::Callee, r())]);
+}
+
+/// A spread of a labeled value that isn't the first in its literal, and one whose result decides, still asks as a
+/// labeled object does; spreading a plain value makes a plain object, as before.
+#[test]
+fn a_labeled_spread_s_object_decides_as_a_labeled_value() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"const o = { a: 0, ...known("r", { b: 1 }) }; if (o) sink(o); sink({ ...{ x: 1 } })"#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(seen, [(DecisionKind::Branch, vec!["from:r".to_owned()])]);
+    assert_eq!(
+        sunk[0],
+        (json!({ "a": 0, "b": 1 }), vec!["from:r".to_owned()])
+    );
+    assert_eq!(sunk[1], (json!({ "x": 1 }), vec![]));
+}
