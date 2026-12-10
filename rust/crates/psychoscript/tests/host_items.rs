@@ -1155,3 +1155,84 @@ fn super_writes_report_whether_the_key_was_computed() {
         [w("x", "1", false), w("y", "2", true)]
     );
 }
+
+// ---------- where a read is ----------
+
+/// `make(proto, get, set)` and `at()`, a host function that gives the line and column of its call
+/// (`Call::location`).
+fn located_runtime() -> Runtime {
+    Runtime::make().globals(|_| {
+        let make =
+            HostFunction::direct(|ctx, args| ctx.host_items(args.get(0), args.get(1), args.get(2)));
+        let at = HostFunction::new(|_, call| {
+            let (line, col) = call.location().unwrap_or_default();
+            HostValue::from(format!("{line}:{col}"))
+        });
+        [
+            ("make", HostValue::Function(make)),
+            ("at", HostValue::Function(at)),
+        ]
+    })
+}
+
+/// A host-items object's `get` is called from the read of the missing key, so a host function as `get` is located
+/// at the read (`Call::location`), in every read form, and not at the call the reading frame made before it.
+#[test]
+fn a_host_items_read_is_located_at_the_read() {
+    let rt = located_runtime();
+    let out = result(
+        &rt,
+        r#"const ob = make(null, at, undefined);
+const k = "x";
+String(1); const a = ob.x;
+String(2); const b = ob["x"];
+String(3); const c = ob[k];
+String(4); const d = ((o, key) => { String(0); return o[key] })(ob, k);
+String(5); const e = ob?.x;
+String(6); const { x: f } = ob;
+String(7); const g = `${ob.x}`;
+String(8); const h = [ob.x]; h.push(ob.y);
+String(9); const i = ((o) => { let r = ""; r = o[k]; return r })(ob);
+return [a, b, c, d, e, f, g, h, i];"#,
+    );
+    assert_eq!(
+        out,
+        json!([
+            "3:22",
+            "4:22",
+            "5:22",
+            "6:55",
+            "7:22",
+            "8:20",
+            "9:25",
+            ["10:23", "10:37"],
+            "11:48"
+        ])
+    );
+}
+
+/// A program function as `get` sees the read as its caller's place in `new Error().stack`: a member read, a computed
+/// one, a method call's and a compound assignment's.
+#[test]
+fn a_host_items_read_is_the_get_s_caller_in_its_stack() {
+    let rt = located_runtime();
+    let out = result(
+        &rt,
+        r#"const seen = [];
+const ob = make(null, (key) => { seen.push(new Error().stack.split("\n")[2].trim()); return key === "z" ? () => 1 : 1 }, undefined);
+String(1); ob.x;
+String(2); ob["y"];
+String(3); ob.z();
+String(4); ob.v += 1;
+return seen;"#,
+    );
+    assert_eq!(
+        out,
+        json!([
+            "at <program>:3:12",
+            "at <program>:4:12",
+            "at <program>:5:12",
+            "at <program>:6:12"
+        ])
+    );
+}

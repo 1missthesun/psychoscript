@@ -4529,15 +4529,14 @@ impl Vm {
             self.atoms.clear_builder(os.payload());
         }
         let o = os.get();
+        // A getter, or a host-items object's `get`, is called from the read: where it is is the read's place.
+        self.frames[fi].pc = pc;
         match self.op_read(&o, a)? {
             Read::Value(v) => {
                 self.push(v);
                 Ok(false)
             }
-            Read::Getter(g) => {
-                self.frames[fi].pc = pc;
-                self.enter_getter(g, o)
-            }
+            Read::Getter(g) => self.enter_getter(g, o),
         }
     }
 
@@ -5352,10 +5351,10 @@ impl Vm {
                         if self.write_checked(&o) {
                             tri!(self.check_writable(&o, a));
                         }
+                        self.frames[fi].pc = pc;
                         match tri!(self.op_read(&o, a)) {
                             Read::Value(v) => self.push(v),
                             Read::Getter(g) => {
-                                self.frames[fi].pc = pc;
                                 if tri!(self.enter_getter(g, o)) {
                                     continue 'outer;
                                 }
@@ -5383,6 +5382,7 @@ impl Vm {
                     }
                     Op::DestructProp(a) => {
                         let o = self.pop();
+                        self.frames[fi].pc = pc;
                         self.op_access = true;
                         let r = self.get_destructured(&o, a);
                         self.op_access = false;
@@ -5390,7 +5390,6 @@ impl Vm {
                         match self.getter_hit.take() {
                             None => self.push(v),
                             Some(g) => {
-                                self.frames[fi].pc = pc;
                                 if tri!(self.enter_getter(g, o)) {
                                     continue 'outer;
                                 }
@@ -5400,6 +5399,7 @@ impl Vm {
                     Op::DestructElem => {
                         let k = self.pop();
                         let o = self.pop();
+                        self.frames[fi].pc = pc;
                         self.op_access = true;
                         let r = self.get_elem_destructured(&o, &k);
                         self.op_access = false;
@@ -5407,7 +5407,6 @@ impl Vm {
                         match self.getter_hit.take() {
                             None => self.push(v),
                             Some(g) => {
-                                self.frames[fi].pc = pc;
                                 if tri!(self.enter_getter(g, o)) {
                                     continue 'outer;
                                 }
@@ -5467,10 +5466,10 @@ impl Vm {
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
                             conv_op!(code::GET_ELEM, o, k, Value::Undef, 0, 0);
                         }
+                        self.frames[fi].pc = pc;
                         match tri!(self.op_read_elem(&o, &k)) {
                             Read::Value(v) => self.push(v),
                             Read::Getter(g) => {
-                                self.frames[fi].pc = pc;
                                 if tri!(self.enter_getter(g, o)) {
                                     continue 'outer;
                                 }
@@ -5506,10 +5505,10 @@ impl Vm {
                                 }
                             }
                         }
+                        self.frames[fi].pc = pc;
                         match tri!(self.get_elem_local_off_slow(arr_s, idx_s, off)) {
                             ElemOffRead::Value(v) => self.push(v),
                             ElemOffRead::Getter(g, o) => {
-                                self.frames[fi].pc = pc;
                                 if tri!(self.enter_getter(g, o)) {
                                     continue 'outer;
                                 }
@@ -5740,13 +5739,13 @@ impl Vm {
                                 continue 'outer;
                             }
                         }
+                        self.frames[fi].pc = pc;
                         match tri!(self.op_read(&o, a)) {
                             Read::Value(f) => {
                                 self.push(f);
                                 self.push(o);
                             }
                             Read::Getter(g) => {
-                                self.frames[fi].pc = pc;
                                 tri!(self.enter_getter_method(g, o));
                                 continue 'outer;
                             }
