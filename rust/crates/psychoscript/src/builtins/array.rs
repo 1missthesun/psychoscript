@@ -87,7 +87,7 @@ fn not_an_array(vm: &mut Vm, this: &Value, callee: Id) -> Value {
     super::incompatible(vm, &format!("Array.prototype.{name}"), this)
 }
 
-fn items(vm: &Vm, id: Id) -> &[Value] {
+fn items(vm: &Vm, id: Id) -> &[Slot] {
     match &vm.heap[id as usize].kind {
         Kind::Array(items) => items,
         _ => &[],
@@ -116,7 +116,7 @@ fn tail_elem(vm: &Vm, id: Id, i: usize) -> Option<Value> {
 /// Element `i` as the array holds it, with a hole read as `undefined` and not looked up on the prototypes.
 fn item(vm: &Vm, id: Id, i: usize) -> Value {
     match items(vm, id).get(i) {
-        Some(v) => undef(*v),
+        Some(&s) => undef_slot(s),
         None => tail_elem(vm, id, i).unwrap_or_default(),
     }
 }
@@ -152,18 +152,16 @@ fn dense_id(vm: &mut Vm, this: &Value, callee: Id) -> Result<Id, Value> {
     Ok(id)
 }
 
-fn undef(v: Value) -> Value {
-    match v {
-        Value::Uninit => Value::Undef,
-        v => v,
-    }
+#[inline(always)]
+fn undef_slot(s: Slot) -> Value {
+    if s.is_uninit() { Value::Undef } else { s.get() }
 }
 
 /// Element `i` as `array[i]` reads it: a hole or an index past the end may be inherited.
 #[inline]
 fn read(vm: &mut Vm, id: Id, i: usize) -> Value {
     match items(vm, id).get(i) {
-        Some(v) if !matches!(v, Value::Uninit) => *v,
+        Some(&s) if !s.is_uninit() => s.get(),
         _ => vm.missing_elem(id, i),
     }
 }
@@ -173,7 +171,7 @@ fn read(vm: &mut Vm, id: Id, i: usize) -> Value {
 #[inline]
 fn present(vm: &mut Vm, id: Id, i: usize) -> Option<Value> {
     match items(vm, id).get(i) {
-        Some(v) if !matches!(v, Value::Uninit) => Some(*v),
+        Some(&s) if !s.is_uninit() => Some(s.get()),
         _ => vm.own_far_elem(id, i),
     }
 }
@@ -182,7 +180,7 @@ fn present(vm: &mut Vm, id: Id, i: usize) -> Option<Value> {
 #[inline]
 fn present_inherited(vm: &mut Vm, id: Id, i: usize) -> Option<Value> {
     match items(vm, id).get(i) {
-        Some(v) if !matches!(v, Value::Uninit) => Some(*v),
+        Some(&s) if !s.is_uninit() => Some(s.get()),
         _ => inherited(vm, id, i),
     }
 }
@@ -193,7 +191,7 @@ fn inherited(vm: &mut Vm, id: Id, i: usize) -> Option<Value> {
 }
 
 /// The array's items for a mutating method, after `check_mutable`.
-fn items_mut(vm: &mut Vm, id: Id, growth: Option<i64>) -> Result<&mut Vec<Value>, Value> {
+fn items_mut(vm: &mut Vm, id: Id, growth: Option<i64>) -> Result<&mut Vec<Slot>, Value> {
     check_mutable(vm, id, growth)?;
     array_items(vm, id)
 }
@@ -231,7 +229,7 @@ fn check_mutable(vm: &mut Vm, id: Id, growth: Option<i64>) -> Result<(), Value> 
     Ok(())
 }
 
-fn array_items(vm: &mut Vm, id: Id) -> Result<&mut Vec<Value>, Value> {
+fn array_items(vm: &mut Vm, id: Id) -> Result<&mut Vec<Slot>, Value> {
     if !matches!(vm.heap[id as usize].kind, Kind::Array(_)) {
         return Err(vm.type_error("not an array"));
     }
@@ -252,7 +250,7 @@ fn array_ctor(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         if n < 0.0 || n.fract() != 0.0 || n > MAX_ARRAY_LEN as f64 {
             return Err(vm.range_error("Invalid array length."));
         }
-        return Ok(vm.new_array_marked(vec![Value::Uninit; n as usize]));
+        return Ok(vm.new_array_marked_slots(vec![Slot::UNINIT; n as usize]));
     }
     Ok(vm.new_array(args.to_vec()))
 }
@@ -286,7 +284,7 @@ impl ForOf for ArrayFromIterable {
         let mapper = fr.slot(vm, FROM_MAPPER);
         if mapper == Slot::UNDEF {
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                items.push(x);
+                items.push(Slot::pack(x));
                 vm.heap.mark_contained(x);
             }
             return Ok(Flow::Next);
@@ -302,16 +300,9 @@ impl ForOf for ArrayFromIterable {
 
     fn returned(vm: &mut Vm, fr: Frame, r: Slot) -> Result<Flow, Value> {
         let out = fr.slot(vm, FROM_OUT).obj().unwrap_or(0);
-        if let Some(oid) = r.obj() {
-            vm.heap.mark_contained_id(oid);
-        }
-        #[cfg(feature = "labels")]
-        if r.is_lbl() {
-            vm.heap.mark_contained(r.get());
-        }
-        let v = r.get();
+        vm.heap.mark_contained_slot(r);
         if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-            items.push(v);
+            items.push(r);
         }
         Ok(Flow::Next)
     }
@@ -379,7 +370,7 @@ fn array_from(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     // With a mapper, the reference's `arrayFromLike`.
     if let Some(f) = mapper {
         fuel::handoff(vm);
-        let out = vm.new_array(Vec::with_capacity(n));
+        let out = vm.new_array_marked_slots(Vec::with_capacity(n));
         let op = crate::native::NativeOp::ArrayFromLike;
         let slots = [
             f,
@@ -437,7 +428,7 @@ fn array_from_async(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
                 return Err(vm.type_error("Array.fromAsync is not available."));
             };
             if let Kind::Native { data, .. } = &mut vm.heap[callee as usize].kind {
-                *data = Value::Num(at as f64);
+                *data = Slot::index(at);
             }
             at
         }
@@ -448,14 +439,14 @@ fn array_from_async(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
     let origin = vm
         .call_location()
         .filter(|s| s.is_program())
-        .map_or(Value::Undef, |s| Value::Num(s.offset() as f64));
+        .map_or(Slot::UNDEF, |s| Slot::finite(s.offset() as f64));
     let f = vm.alloc(Obj::new(
         Some(fp),
         Kind::Closure(Box::new(Closure {
             proto,
             upvals: vm.no_upvals.clone(),
-            this: Value::Undef,
-            home: Value::Undef,
+            this: Slot::UNDEF,
+            home: Slot::UNDEF,
             fields: origin,
         })),
     ));
@@ -576,16 +567,9 @@ pub(crate) fn from_like_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Ste
     let mut i = fr.index(vm, 4);
     match input {
         Input::Returned(r) => {
-            if let Some(oid) = r.obj() {
-                vm.heap.mark_contained_id(oid);
-            }
-            #[cfg(feature = "labels")]
-            if r.is_lbl() {
-                vm.heap.mark_contained(r.get());
-            }
-            let v = r.get();
+            vm.heap.mark_contained_slot(r);
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                items.push(v);
+                items.push(r);
             }
             fuel::step(vm);
             i += 1;
@@ -625,7 +609,7 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             if items.len() >= MAX_ARRAY_LEN {
                 return Err(vm.range_error("Invalid array length."));
             }
-            items.push(val);
+            items.push(Slot::pack(val));
             return Ok(Value::Num(items.len() as f64));
         }
     }
@@ -645,7 +629,7 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     if items.len() + args.len() > MAX_ARRAY_LEN {
         return Err(vm.range_error("Invalid array length."));
     }
-    items.extend_from_slice(args);
+    items.extend(args.iter().copied().map(Slot::pack));
     Ok(Value::Num(items.len() as f64))
 }
 
@@ -671,7 +655,7 @@ pub(crate) fn push_slow(vm: &mut Vm, id: Id, val: Value) -> Res {
     if items.len() >= MAX_ARRAY_LEN {
         return Err(vm.range_error("Invalid array length."));
     }
-    items.push(val);
+    items.push(Slot::pack(val));
     Ok(Value::Num(items.len() as f64))
 }
 
@@ -706,7 +690,7 @@ fn a_pop(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
         o.props.insert(lk, Value::Num((n - 1) as f64), 0);
         return Ok(v);
     }
-    Ok(undef(
+    Ok(undef_slot(
         items_mut(vm, id, Some(-1))?.pop().unwrap_or_default(),
     ))
 }
@@ -717,7 +701,7 @@ fn a_shift(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     if items.is_empty() {
         return Ok(Value::Undef);
     }
-    Ok(undef(items.remove(0)))
+    Ok(undef_slot(items.remove(0)))
 }
 
 fn a_unshift(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -731,7 +715,7 @@ fn a_unshift(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         }
     }
     let items = array_items(vm, id)?;
-    items.splice(0..0, args.iter().cloned());
+    items.splice(0..0, args.iter().copied().map(Slot::pack));
     Ok(Value::Num(items.len() as f64))
 }
 
@@ -748,7 +732,7 @@ fn a_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             return slice_sparse(vm, id, s, e);
         }
         let out = items(vm, id)[s..e].to_vec();
-        Ok(vm.new_array_marked(out))
+        Ok(vm.new_array_marked_slots(out))
     })
 }
 
@@ -757,17 +741,17 @@ fn slice_sparse(vm: &mut Vm, id: Id, s: usize, e: usize) -> Res {
     if e - s > MAX_ARRAY_LEN {
         return Err(vm.range_error("Invalid array length."));
     }
-    let mut out = vec![Value::Uninit; e - s];
+    let mut out = vec![Slot::UNINIT; e - s];
     let dense = items(vm, id);
-    for (i, v) in dense.iter().enumerate().take(e).skip(s) {
-        out[i - s] = *v;
+    for (i, &v) in dense.iter().enumerate().take(e).skip(s) {
+        out[i - s] = v;
     }
     for (i, v) in vm.sparse_tail(id) {
         if (s..e).contains(&i) {
-            out[i - s] = v;
+            out[i - s] = Slot::pack(v);
         }
     }
-    Ok(vm.new_array_marked(out))
+    Ok(vm.new_array_marked_slots(out))
 }
 
 fn splice_args(vm: &mut Vm, args: &[Value], n: usize) -> Result<(usize, usize), Value> {
@@ -795,8 +779,10 @@ fn a_splice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let growth = insert.len() as i64 - count as i64;
         charge_growth(vm, growth);
         let items = items_mut(vm, id, Some(growth))?;
-        let removed: Vec<Value> = items.splice(start..start + count, insert).collect();
-        Ok(vm.new_array_marked(removed))
+        let removed: Vec<Slot> = items
+            .splice(start..start + count, insert.into_iter().map(Slot::pack))
+            .collect();
+        Ok(vm.new_array_marked_slots(removed))
     })
 }
 
@@ -805,12 +791,15 @@ fn a_to_spliced(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     integers(vm, args, &[0, 1], |vm, args| {
         let n = len(vm, id);
         let (start, count) = splice_args(vm, args, n)?;
-        let mut out = without_holes(items(vm, id));
+        let mut out = crate::ops::without_holes_slots(items(vm, id));
         if args.len() > 2 {
             vm.heap.mark_contained_slice(&args[2..]);
         }
-        out.splice(start..start + count, args.iter().skip(2).cloned());
-        Ok(vm.new_array_marked(out))
+        out.splice(
+            start..start + count,
+            args.iter().skip(2).copied().map(Slot::pack),
+        );
+        Ok(vm.new_array_marked_slots(out))
     })
 }
 
@@ -825,14 +814,14 @@ fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             }
             v => {
                 vm.heap.mark_contained(*v);
-                out.push(*v);
+                out.push(Slot::pack(*v));
             }
         }
         if out.len() > MAX_ARRAY_LEN {
             return Err(vm.range_error("Invalid array length."));
         }
     }
-    Ok(vm.new_array_marked(out))
+    Ok(vm.new_array_marked_slots(out))
 }
 
 pub fn join(vm: &mut Vm, id: Id, sep: &str, seen: &mut Vec<Id>) -> Result<String, Value> {
@@ -848,7 +837,7 @@ pub fn join(vm: &mut Vm, id: Id, sep: &str, seen: &mut Vec<Id>) -> Result<String
         if i > 0 {
             out.push_str(sep);
         }
-        match items(vm, id).get(i).cloned().unwrap_or_default() {
+        match items(vm, id).get(i).copied().unwrap_or_default().get() {
             Value::Undef | Value::Null | Value::Uninit => {}
             Value::Str(s) => out.push_str(vm.text(s)),
             Value::Num(x) => crate::value::write_num(&mut out, x),
@@ -941,8 +930,9 @@ pub(crate) fn is_builtin_to_string(vm: &Vm, f: &Value) -> bool {
 /// array converts through its own `toString`, as any object does.
 fn joined(vm: &mut Vm, id: Id, sep: Option<Value>) -> Res {
     vm.densify(id)?;
-    let is_obj = |v: &Value| matches!(v, Value::Obj(_));
-    if !sep.as_ref().is_some_and(is_obj) && !items(vm, id).iter().any(is_obj) {
+    if !sep.as_ref().is_some_and(|v| matches!(v, Value::Obj(_)))
+        && !items(vm, id).iter().any(|s| s.obj().is_some())
+    {
         let sep = match sep {
             Some(v) => {
                 let t = vm.string_of(&v)?;
@@ -950,17 +940,22 @@ fn joined(vm: &mut Vm, id: Id, sep: Option<Value>) -> Res {
             }
             None => ",".to_owned(),
         };
-        let list = items(vm, id).to_vec();
-        check_join_length(vm, &list, &sep)?;
+        if items(vm, id).iter().any(|s| s.is_big()) {
+            let list: Vec<Value> = items(vm, id).iter().map(|s| s.get()).collect();
+            check_join_length(vm, &list, &sep)?;
+        }
         let s = join(vm, id, &sep, &mut Vec::new())?;
         return Ok(vm.string_val(s));
     }
     let empty = vm.static_str("");
     let mut list: Vec<Value> = sep.into_iter().collect();
     let parts = list.len();
-    list.extend(items(vm, id).iter().map(|v| match v {
-        Value::Undef | Value::Null | Value::Uninit => empty,
-        v => *v,
+    list.extend(items(vm, id).iter().map(|&s| {
+        if s.is_nullish() || s.is_uninit() {
+            empty
+        } else {
+            s.get()
+        }
     }));
     let mut c = fuel::Conversions::default();
     c.convert(vm, &[Hint::String], &mut list, false)?;
@@ -1122,9 +1117,9 @@ fn a_reverse(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 
 fn a_to_reversed(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     let id = dense_id(vm, &this, callee)?;
-    let mut out = without_holes(items(vm, id));
+    let mut out = crate::ops::without_holes_slots(items(vm, id));
     out.reverse();
-    Ok(vm.new_array_marked(out))
+    Ok(vm.new_array_marked_slots(out))
 }
 
 fn a_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -1142,7 +1137,7 @@ fn a_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             .iter()
             .enumerate()
             .skip(from)
-            .find(|(_, v)| !matches!(v, Value::Uninit) && vm.strict_eq(v, &x))
+            .find(|(_, s)| !s.is_uninit() && vm.strict_eq(&s.get(), &x))
             .map(|(i, _)| i);
         // A sparse array's far elements come after its items.
         let r = r.or_else(|| {
@@ -1191,7 +1186,7 @@ fn a_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res 
                 .find(|i| {
                     items
                         .get(*i)
-                        .is_some_and(|v| !matches!(v, Value::Uninit) && vm.strict_eq(v, &x))
+                        .is_some_and(|s| !s.is_uninit() && vm.strict_eq(&s.get(), &x))
                 })
         });
         Ok(Value::Num(r.map(|i| i as f64).unwrap_or(-1.0)))
@@ -1215,7 +1210,7 @@ fn a_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             items(vm, id)
                 .iter()
                 .skip(from)
-                .any(|v| vm.same_value_zero(&undef(*v), &x)),
+                .any(|&s| vm.same_value_zero(&undef_slot(s), &x)),
         ))
     })
 }
@@ -1225,11 +1220,11 @@ fn includes_sparse(vm: &Vm, id: Id, x: &Value, from: usize, n: usize) -> bool {
     let dense = items(vm, id);
     let tail = vm.sparse_tail(id);
     let mut held = 0;
-    for v in dense.iter().skip(from) {
-        if !matches!(v, Value::Uninit) {
+    for &s in dense.iter().skip(from) {
+        if !s.is_uninit() {
             held += 1;
         }
-        if vm.same_value_zero(&undef(*v), x) {
+        if vm.same_value_zero(&undef_slot(s), x) {
             return true;
         }
     }
@@ -1422,14 +1417,7 @@ fn each_call(
 fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<Value> {
     match mode {
         MAP => {
-            if let Some(oid) = r.obj() {
-                vm.heap.mark_contained_id(oid);
-            }
-            #[cfg(feature = "labels")]
-            if r.is_lbl() {
-                vm.heap.mark_contained(r.get());
-            }
-            let r = r.get();
+            vm.heap.mark_contained_slot(r);
             if let Some(Kind::Array(out)) = fr
                 .slot(vm, EACH_OUT)
                 .obj()
@@ -1441,7 +1429,7 @@ fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<
         }
         FILTER => {
             let r = r.get();
-            let v = fr.get(vm, EACH_V);
+            let v = fr.slot(vm, EACH_V);
             if vm.truthy(&r)
                 && let Some(Kind::Array(out)) = fr
                     .slot(vm, EACH_OUT)
@@ -1547,7 +1535,7 @@ fn a_map(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         return Err(vm.range_error("Invalid array length."));
     }
     // Skipped indexes stay holes.
-    let out = vm.new_array_marked(vec![Value::Uninit; len(vm, id)]);
+    let out = vm.new_array_marked_slots(vec![Slot::UNINIT; len(vm, id)]);
     each_start(vm, id, callee, args, MAP, "Array.map", out)
 }
 
@@ -2073,11 +2061,14 @@ pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
             Ok(Step::Done(this))
         }
         _ => {
-            sorted.resize(sorted.len() + fr.index(vm, SORT_HOLES), Value::Uninit);
+            let holes = fr.index(vm, SORT_HOLES);
+            let mut packed = Vec::with_capacity(sorted.len() + holes);
+            packed.extend(sorted.into_iter().map(Slot::pack));
+            packed.resize(packed.len() + holes, Slot::UNINIT);
             if let Some(id) = this.as_obj()
                 && let Kind::Array(items) = &mut vm.heap[id as usize].kind
             {
-                *items = sorted;
+                *items = packed;
             }
             Ok(Step::Done(this))
         }
@@ -2151,18 +2142,21 @@ fn a_sort(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let cmp = arg(args, 0);
     let list = items_mut(vm, id, None)?.clone();
     sort_comparator(vm, &cmp, "Array.sort")?;
-    let holes = list.iter().filter(|v| matches!(v, Value::Uninit)).count();
+    let holes = list.iter().filter(|s| s.is_uninit()).count();
     let list: Vec<Value> = list
         .into_iter()
-        .filter(|v| !matches!(v, Value::Uninit))
+        .filter(|s| !s.is_uninit())
+        .map(Slot::get)
         .collect();
     if !matches!(cmp, Value::Undef) {
         return sort_with(vm, callee, this, list, cmp, holes, SORT_IN_PLACE);
     }
-    let mut sorted = sort_default(vm, list, "sort")?;
-    sorted.resize(sorted.len() + holes, Value::Uninit);
+    let sorted = sort_default(vm, list, "sort")?;
+    let mut packed = Vec::with_capacity(sorted.len() + holes);
+    packed.extend(sorted.into_iter().map(Slot::pack));
+    packed.resize(packed.len() + holes, Slot::UNINIT);
     if let Kind::Array(items) = &mut vm.heap[id as usize].kind {
-        *items = sorted;
+        *items = packed;
     }
     Ok(this)
 }
@@ -2180,33 +2174,38 @@ fn a_to_sorted(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 }
 
 /// Flattens `list` into `out`, dropping holes at every level.
-fn flatten(vm: &Vm, out: &mut Vec<Value>, list: &[Value], depth: f64) {
-    for v in list {
-        if let Value::Uninit = v {
+fn flatten(vm: &Vm, out: &mut Vec<Slot>, list: &[Slot], depth: f64) {
+    for &s in list {
+        if s.is_uninit() {
             continue;
         }
         // A labeled array is flattened too: what the result holds then depends on it, so its labels are met.
         #[cfg(feature = "labels")]
         if depth >= 1.0
-            && let (Value::Obj(o), set) = vm.unlabel(v)
+            && s.is_lbl()
+            && let (Value::Obj(o), set) = vm.unlabel(&s.get())
             && set != 0
             && let Kind::Array(_) = &vm.heap[o as usize].kind
         {
             vm.label_seen(set);
-            flatten(vm, out, &[Value::Obj(o)], depth);
+            flatten(vm, out, &[Slot::pack(Value::Obj(o))], depth);
             continue;
         }
         if depth >= 1.0
-            && let Value::Obj(o) = v
-            && let Kind::Array(inner) = &vm.heap[*o as usize].kind
+            && let Some(o) = s.obj()
+            && let Kind::Array(inner) = &vm.heap[o as usize].kind
         {
             flatten(vm, out, inner, depth - 1.0);
             // A sparse array's far elements follow its items; its holes are dropped anyway.
-            let tail: Vec<Value> = vm.sparse_tail(*o).into_iter().map(|(_, v)| v).collect();
+            let tail: Vec<Slot> = vm
+                .sparse_tail(o)
+                .into_iter()
+                .map(|(_, v)| Slot::pack(v))
+                .collect();
             flatten(vm, out, &tail, depth - 1.0);
             continue;
         }
-        out.push(*v);
+        out.push(s);
     }
 }
 
@@ -2220,7 +2219,7 @@ fn a_flat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let list = items(vm, id).to_vec();
         let mut out = Vec::new();
         flatten(vm, &mut out, &list, depth.min(64.0));
-        Ok(vm.new_array_marked(out))
+        Ok(vm.new_array_marked_slots(out))
     })
 }
 
@@ -2303,7 +2302,7 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
             }
             vm.heap.mark_contained_slice(&flat);
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                items.extend(flat);
+                items.extend(flat.into_iter().map(Slot::pack));
             }
             fuel::step(vm);
             walked = fr.index(vm, 7) + 1;
@@ -2347,8 +2346,9 @@ fn a_fill(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             vm.densify(id)?;
         }
         let items = array_items(vm, id)?;
+        let packed = Slot::pack(v);
         for slot in items.iter_mut().take(e).skip(s) {
-            *slot = v;
+            *slot = packed;
         }
         if s < e {
             vm.heap.mark_contained(v);
@@ -2381,11 +2381,10 @@ fn a_copy_within(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             && len(vm, id) == n
             && !items(vm, id)[start..start + count]
                 .iter()
-                .any(|v| matches!(v, Value::Uninit))
+                .any(|s| s.is_uninit())
         {
-            let copy: Vec<Value> = items(vm, id)[start..start + count].to_vec();
             let out = array_items(vm, id)?;
-            out[target..target + count].copy_from_slice(&copy);
+            out.copy_within(start..start + count, target);
             return Ok(this);
         }
         let (mut from, mut to, direction): (i64, i64, i64) =
@@ -2442,11 +2441,11 @@ fn a_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let Some(i) = rel_index(vm, &arg(args, 0), n)? else {
             return Err(vm.range_error("Array.with index is out of range."));
         };
-        let mut out = without_holes(items(vm, id));
+        let mut out = crate::ops::without_holes_slots(items(vm, id));
         let v = arg(args, 1);
         vm.heap.mark_contained(v);
-        out[i] = v;
-        Ok(vm.new_array_marked(out))
+        out[i] = Slot::pack(v);
+        Ok(vm.new_array_marked_slots(out))
     })
 }
 

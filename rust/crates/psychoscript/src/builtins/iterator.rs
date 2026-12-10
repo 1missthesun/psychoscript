@@ -1216,7 +1216,7 @@ impl ForOf for Consume {
                     if items.len() >= crate::ops::MAX_ARRAY_LEN {
                         return Err(vm.range_error("Invalid array length"));
                     }
-                    items.push(x);
+                    items.push(Slot::pack(x));
                     vm.heap.mark_contained(x);
                 }
                 Ok(Flow::Next)

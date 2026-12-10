@@ -291,7 +291,7 @@ pub struct Vm {
     pub globals: Vec<Value>,
     pub global_names: Vec<Atom>,
     pub global_map: FxHashMap<Atom, Value>,
-    pub consts: Vec<Value>,
+    pub consts: Vec<Slot>,
     pub(crate) templates: Vec<TemplateSite>,
     /// Each tagged template site's strings array, once made.
     pub(crate) template_objs: Vec<Option<Id>>,
@@ -667,7 +667,7 @@ impl Vm {
     /// run; `load` makes any left.
     pub fn load_bigints(&mut self, program: &mut Program) {
         for (i, n) in std::mem::take(&mut program.bigints) {
-            program.consts[i as usize] = self.big_val(n);
+            program.consts[i as usize] = Slot::pack(self.big_val(n));
         }
     }
 
@@ -731,7 +731,7 @@ impl Vm {
             return Err("Program bytecode rebasing overflowed after boot modules.");
         }
         for (const_idx, n) in pending_bigints {
-            self.consts[const_idx] = self.big_val(n);
+            self.consts[const_idx] = Slot::pack(self.big_val(n));
         }
         self.atoms.seal_arena();
         let (gp, next) = (self.realm.generator_proto, self.names.next);
@@ -963,7 +963,7 @@ impl Vm {
             if self.heap.marking {
                 self.gc_shade_value(bv);
             }
-            self.consts[const_idx] = bv;
+            self.consts[const_idx] = Slot::pack(bv);
         }
         if self.fatal.is_some() {
             return Err(Value::Undef);
@@ -1059,15 +1059,14 @@ impl Vm {
         // restore materializes after heap + BigInt intern table are restored).
         self.consts.reserve(program.consts.len());
         for &v in &program.consts {
-            let mapped = match v {
-                Value::Str(s) => {
-                    let sv = self.string_of_str(module_atoms.get_str(s));
-                    if live && self.heap.marking {
-                        self.gc_shade_value(sv);
-                    }
-                    sv
+            let mapped = if let Some(s) = v.str_id() {
+                let sv = self.string_of_str(module_atoms.get_str(s));
+                if live && self.heap.marking {
+                    self.gc_shade_value(sv);
                 }
-                other => other,
+                Slot::pack(sv)
+            } else {
+                v
             };
             self.consts.push(mapped);
         }
@@ -1267,7 +1266,7 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn new_array_inner(&mut self, items: Vec<Value>, contained: bool) -> Value {
+    fn new_array_slots_inner(&mut self, items: Vec<Slot>, contained: bool) -> Value {
         if let Some(m) = self.heap_meter.as_deref_mut() {
             m.debt += crate::heap::ELEMENT_BYTES * items.len() as u64;
         }
@@ -1285,23 +1284,34 @@ impl Vm {
         if !items.is_empty() {
             self.heap.mark_contained_slice(&items);
         }
-        self.new_array_inner(items, false)
+        let mut slots = Vec::with_capacity(items.len());
+        slots.extend(items.into_iter().map(Slot::pack));
+        self.new_array_slots_inner(slots, false)
     }
 
     /// Creates a new array whose object elements are already marked `contained`.
     #[inline(never)]
     pub(crate) fn new_array_marked(&mut self, items: Vec<Value>) -> Value {
-        self.new_array_inner(items, false)
+        let mut slots = Vec::with_capacity(items.len());
+        slots.extend(items.into_iter().map(Slot::pack));
+        self.new_array_slots_inner(slots, false)
     }
 
-    /// Creates a new array whose object elements are already marked `contained`, with its own `contained` flag set.
+    /// Creates a new array directly from packed `Slot`s whose object elements are already marked `contained`.
     #[inline(never)]
-    pub(crate) fn new_array_marked_contained(
+    pub(crate) fn new_array_marked_slots(&mut self, items: Vec<Slot>) -> Value {
+        self.new_array_slots_inner(items, false)
+    }
+
+    /// Creates a new array directly from packed `Slot`s whose object elements are already marked
+    /// `contained`, with its own `contained` flag set.
+    #[inline(never)]
+    pub(crate) fn new_array_marked_contained_slots(
         &mut self,
-        items: Vec<Value>,
+        items: Vec<Slot>,
         contained: bool,
     ) -> Value {
-        self.new_array_inner(items, contained)
+        self.new_array_slots_inner(items, contained)
     }
 
     /// Builds a new array directly from the top `n` stack slots, marking any objects contained in one pass.
@@ -1309,21 +1319,20 @@ impl Vm {
     fn new_array_from_stack(&mut self, n: usize) -> Value {
         let start = self.stack.len() - n;
         let Vm { stack, heap, .. } = self;
-        let items: Vec<Value> = stack
-            .drain(start..)
-            .map(|s| {
-                if let Some(id) = s.obj() {
-                    heap.mark_contained_id(id);
-                }
-                s.get()
-            })
-            .collect();
+        let mut items = Vec::with_capacity(n);
+        items.extend_from_slice(&stack[start..]);
+        stack.truncate(start);
+        for &s in &items {
+            if let Some(id) = s.obj() {
+                heap.mark_contained_id(id);
+            }
+        }
         // A labeled value it holds is stored as `Heap::mark_contained` stores one.
         #[cfg(feature = "labels")]
         if self.labels_live() {
-            self.heap.mark_contained_slice(&items);
+            self.heap.mark_contained_slots(&items);
         }
-        self.new_array_inner(items, false)
+        self.new_array_slots_inner(items, false)
     }
 
     pub fn char_str(&mut self, c: u16) -> Value {
@@ -1419,9 +1428,8 @@ impl Vm {
         if i >= crate::ops::MAX_ARRAY_LEN || self.accessors_on_chain(id) {
             return false;
         }
-        let v = vs.get();
         if let Kind::Array(items) = &mut self.heap[id as usize].kind {
-            items.push(v);
+            items.push(vs);
         }
         true
     }
@@ -1501,8 +1509,10 @@ impl Vm {
     pub(crate) fn is_resolver(&self, f: &Value) -> bool {
         matches!(f, Value::Obj(id) if matches!(
             &self.heap[*id as usize].kind,
-            Kind::Native { data: Value::Obj(state), .. }
-                if matches!(self.heap[*state as usize].kind, Kind::Resolvers { .. })
+            Kind::Native { data, .. }
+                if data
+                    .obj()
+                    .is_some_and(|state| matches!(self.heap[state as usize].kind, Kind::Resolvers { .. }))
         ))
     }
 
@@ -2600,7 +2610,7 @@ impl Vm {
             self.budget -= 1;
             let base = fpos + 2;
             if c.proto.is_arrow {
-                self.stack[fpos + 1] = Slot::pack(c.this);
+                self.stack[fpos + 1] = c.this;
             }
             let np = c.proto.nparams as usize;
             let nlocals = c.proto.nlocals as usize;
@@ -2667,7 +2677,7 @@ impl Vm {
             return self.push_closure_frame_out(id, fpos, argc, is_base);
         }
         if c.proto.is_arrow {
-            self.stack[fpos + 1] = Slot::pack(c.this);
+            self.stack[fpos + 1] = c.this;
         }
         let base = fpos + 2;
         let np = c.proto.nparams as usize;
@@ -3358,7 +3368,7 @@ impl Vm {
                 && let Some(Value::Obj(c)) =
                     self.stack.get(fr.base.wrapping_sub(2)).map(|s| s.get())
                 && let Kind::Closure(c) = &self.heap[c as usize].kind
-                && let Value::Num(o) = c.fields
+                && let Value::Num(o) = c.fields.get()
                 && let Kind::Error(Some(f)) = &mut self.heap[*id as usize].kind
             {
                 f.offset = Some(o as u32);
@@ -3616,10 +3626,11 @@ impl Vm {
                 self.budget += 1;
                 self.call_op(argc)
             }
-            Kind::Native {
-                data: Value::Obj(state),
-                ..
-            } if matches!(self.heap[*state as usize].kind, Kind::Resolvers { .. }) => {
+            Kind::Native { data, .. }
+                if data.obj().is_some_and(|state| {
+                    matches!(self.heap[state as usize].kind, Kind::Resolvers { .. })
+                }) =>
+            {
                 self.call_op_uncounted(argc)
             }
             _ => self.call_op(argc),
@@ -4363,7 +4374,7 @@ impl Vm {
         }
         self.run()?;
         Ok(match &mut self.heap[arr as usize].kind {
-            Kind::Array(items) => std::mem::take(items),
+            Kind::Array(items) => std::mem::take(items).into_iter().map(Slot::get).collect(),
             _ => Vec::new(),
         })
     }
@@ -4597,15 +4608,15 @@ impl Vm {
                 .collect()
         };
         let this = if proto.is_arrow {
-            self.stack[f.base - 1].get()
+            self.stack[f.base - 1]
         } else {
-            Value::Undef
+            Slot::UNDEF
         };
         // An arrow that uses `super` takes its method's home object.
         let home = if proto.home {
-            self.home_of(self.stack[f.base - 2].get())
+            Slot::pack(self.home_of(self.stack[f.base - 2].get()))
         } else {
-            Value::Undef
+            Slot::UNDEF
         };
         let fp = match (proto.is_generator, proto.is_async) {
             (true, true) => self.realm.async_generator_function_proto,
@@ -4621,7 +4632,7 @@ impl Vm {
                 upvals,
                 this,
                 home,
-                fields: Value::Undef,
+                fields: Slot::UNDEF,
             })),
         ));
         // A generator function has its own `prototype`, which its generators inherit from.
@@ -4903,10 +4914,7 @@ impl Vm {
                     Op::False => self.stack.push(Slot::FALSE),
                     Op::Uninit => self.stack.push(Slot::UNINIT),
                     Op::Int(i) => self.stack.push(Slot::finite(i as f64)),
-                    Op::Const(i) => {
-                        let v = self.consts[i as usize];
-                        self.push(v);
-                    }
+                    Op::Const(i) => self.stack.push(self.consts[i as usize]),
                     Op::GetLocal(i) => {
                         let v = self.stack[base + i as usize];
                         if v.is_str() {
@@ -5221,38 +5229,38 @@ impl Vm {
                         throw!(self.reference_error(&format!("Unknown identifier '{n}'.")));
                     }
                     Op::ThrowType(msg) => {
-                        let m = match self.consts[msg as usize] {
-                            Value::Str(s) => self.text(s).to_owned(),
-                            _ => String::new(),
-                        };
+                        let m = self.consts[msg as usize]
+                            .str_id()
+                            .map(|s| self.text(s).to_owned())
+                            .unwrap_or_default();
                         throw!(self.type_error(&m));
                     }
                     Op::ThrowReference(msg) => {
-                        let m = match self.consts[msg as usize] {
-                            Value::Str(s) => self.text(s).to_owned(),
-                            _ => String::new(),
-                        };
+                        let m = self.consts[msg as usize]
+                            .str_id()
+                            .map(|s| self.text(s).to_owned())
+                            .unwrap_or_default();
                         throw!(self.reference_error(&m));
                     }
                     Op::ThrowUnsupported(kind) => {
-                        let kind = match self.consts[kind as usize] {
-                            Value::Str(s) => self.text(s).to_owned(),
-                            _ => String::new(),
-                        };
+                        let kind = self.consts[kind as usize]
+                            .str_id()
+                            .map(|s| self.text(s).to_owned())
+                            .unwrap_or_default();
                         throw!(self.unsupported_syntax(&kind));
                     }
                     Op::ThrowRange(msg) => {
-                        let m = match self.consts[msg as usize] {
-                            Value::Str(s) => self.text(s).to_owned(),
-                            _ => String::new(),
-                        };
+                        let m = self.consts[msg as usize]
+                            .str_id()
+                            .map(|s| self.text(s).to_owned())
+                            .unwrap_or_default();
                         throw!(self.range_error(&m));
                     }
                     Op::ThrowSyntax(msg) => {
-                        let m = match self.consts[msg as usize] {
-                            Value::Str(s) => self.text(s).to_owned(),
-                            _ => String::new(),
-                        };
+                        let m = self.consts[msg as usize]
+                            .str_id()
+                            .map(|s| self.text(s).to_owned())
+                            .unwrap_or_default();
                         throw!(self.syntax_error(&m));
                     }
                     Op::This => {
@@ -5266,17 +5274,17 @@ impl Vm {
                     Op::Arguments => {
                         let f = &self.frames[fi];
                         let n = (f.argc as usize).min(func.nparams as usize);
-                        let mut items: Vec<Value> =
-                            self.stack[base..base + n].iter().map(|s| s.get()).collect();
-                        for v in &items {
-                            if let Value::Str(id) = v {
-                                self.atoms.clear_builder(*id);
+                        let mut items: Vec<Slot> = Vec::with_capacity(n + f.extra.len());
+                        items.extend_from_slice(&self.stack[base..base + n]);
+                        for &s in &items {
+                            if let Some(id) = s.str_id() {
+                                self.atoms.clear_builder(id);
                             }
                         }
-                        items.extend(f.extra.iter().cloned());
+                        items.extend(f.extra.iter().copied().map(Slot::pack));
                         let proto = self.realm.object_proto;
                         let len = Value::Num(items.len() as f64);
-                        self.heap.mark_contained_slice(&items);
+                        self.heap.mark_contained_slots(&items);
                         let id = self.alloc(Obj::new(Some(proto), Kind::Arguments(items)));
                         let lk = self.names.length;
                         self.define_hidden(id, lk, len);
@@ -5444,10 +5452,10 @@ impl Vm {
                         {
                             match &self.heap[id as usize].kind {
                                 Kind::Array(items) => {
-                                    if let Some(v) = items.get(i)
-                                        && !matches!(v, Value::Uninit)
+                                    if let Some(&s) = items.get(i)
+                                        && !s.is_uninit()
                                     {
-                                        self.stack[n - 2] = Slot::pack(*v);
+                                        self.stack[n - 2] = s;
                                         self.stack.pop();
                                         continue;
                                     }
@@ -5495,9 +5503,9 @@ impl Vm {
                                         continue;
                                     }
                                     Kind::Array(items) if i < items.len() => {
-                                        let v = items[i];
-                                        if !matches!(v, Value::Uninit) {
-                                            self.stack.push(Slot::pack(v));
+                                        let s = items[i];
+                                        if !s.is_uninit() {
+                                            self.stack.push(s);
                                             continue;
                                         }
                                     }
@@ -5541,12 +5549,11 @@ impl Vm {
                                     if vs.obj().is_none() && !vs.is_lbl() && o.flags == 0 =>
                                 {
                                     if i < items.len() {
-                                        if !matches!(items[i], Value::Uninit) {
-                                            let v = vs.get();
+                                        if !items[i].is_uninit() {
                                             if let Kind::Array(items) =
                                                 &mut self.heap[id as usize].kind
                                             {
-                                                items[i] = v;
+                                                items[i] = vs;
                                             }
                                             self.stack[n - 3] = vs;
                                             self.stack.truncate(n - 2);
@@ -5602,11 +5609,10 @@ impl Vm {
                                         && vs.obj().is_none()
                                         && !vs.is_lbl()
                                         && i < items.len()
-                                        && !matches!(items[i], Value::Uninit) =>
+                                        && !items[i].is_uninit() =>
                                 {
-                                    let v = vs.get();
                                     if let Kind::Array(items) = &mut self.heap[id as usize].kind {
-                                        items[i] = v;
+                                        items[i] = vs;
                                     }
                                     continue;
                                 }
@@ -5684,12 +5690,11 @@ impl Vm {
                                             && vs.obj().is_none()
                                             && !vs.is_lbl()
                                             && i < items.len()
-                                            && !matches!(items[i], Value::Uninit) =>
+                                            && !items[i].is_uninit() =>
                                     {
-                                        let v = vs.get();
                                         if let Kind::Array(items) = &mut self.heap[id as usize].kind
                                         {
-                                            items[i] = v;
+                                            items[i] = vs;
                                         }
                                         continue;
                                     }
@@ -5892,11 +5897,8 @@ impl Vm {
                     }
                     Op::SetHome(depth) => {
                         let n = self.stack.len();
-                        let (f, home) = (
-                            self.stack[n - 1].get(),
-                            self.stack[n - 1 - depth as usize].get(),
-                        );
-                        if let Value::Obj(fid) = f
+                        let (f, home) = (self.stack[n - 1], self.stack[n - 1 - depth as usize]);
+                        if let Some(fid) = f.obj()
                             && let Kind::Closure(c) = &mut self.heap[fid as usize].kind
                         {
                             c.home = home;
@@ -5937,12 +5939,12 @@ impl Vm {
                         self.push(a);
                     }
                     Op::ArrayPush => {
-                        let v = self.pop();
-                        if let Value::Obj(id) = self.top()
+                        let v = self.stack.pop().unwrap_or(Slot::UNDEF);
+                        if let Some(id) = self.stack.last().and_then(|s| s.obj())
                             && let Kind::Array(items) = &mut self.heap[id as usize].kind
                         {
                             items.push(v);
-                            self.heap.mark_contained(v);
+                            self.heap.mark_contained_slot(v);
                         }
                     }
                     Op::ArraySpread => {
@@ -5983,7 +5985,7 @@ impl Vm {
                         if let Value::Obj(id) = self.top() {
                             self.heap.mark_contained_slice(&items);
                             if let Kind::Array(arr) = &mut self.heap[id as usize].kind {
-                                arr.extend(items);
+                                arr.extend(items.into_iter().map(Slot::pack));
                             }
                         }
                     }
@@ -6928,7 +6930,7 @@ impl Vm {
                                 if items.len() >= crate::ops::MAX_ARRAY_LEN {
                                     throw!(self.range_error("Invalid array length."));
                                 }
-                                items.push(v);
+                                items.push(Slot::pack(v));
                                 self.heap.mark_contained(v);
                             }
                             if pushes {
@@ -7763,10 +7765,10 @@ impl Vm {
                         return Ok(true);
                     }
                     Kind::Array(items) => {
-                        if let Some(v) = items.get(i)
-                            && !matches!(v, Value::Uninit)
+                        if let Some(&s) = items.get(i)
+                            && !s.is_uninit()
                         {
-                            self.stack[base + dst as usize] = Slot::pack(*v);
+                            self.stack[base + dst as usize] = s;
                             return Ok(true);
                         }
                     }
@@ -8221,7 +8223,7 @@ mod string_ic_tests {
 
     use crate::object::{Closure, FastMath, Kind, Obj};
     use crate::strings::Strings;
-    use crate::value::Value;
+    use crate::value::{Slot, Value};
 
     #[test]
     fn string_proto_char_code_at_uses_fast_math_and_method_ic() {
@@ -8272,9 +8274,9 @@ mod string_ic_tests {
             Kind::Closure(Box::new(Closure {
                 proto: entry.clone(),
                 upvals: run_vm.no_upvals.clone(),
-                this: Value::Undef,
-                home: Value::Undef,
-                fields: Value::Undef,
+                this: Slot::UNDEF,
+                home: Slot::UNDEF,
+                fields: Slot::UNDEF,
             })),
         )));
         let out = run_vm.call(&main, Value::Undef, &[]).expect("call");
@@ -8403,9 +8405,9 @@ mod string_ic_tests {
             Kind::Closure(Box::new(Closure {
                 proto: vm_a.protos[entry_a].clone(),
                 upvals: vm_a.no_upvals.clone(),
-                this: Value::Undef,
-                home: Value::Undef,
-                fields: Value::Undef,
+                this: Slot::UNDEF,
+                home: Slot::UNDEF,
+                fields: Slot::UNDEF,
             })),
         )));
         let exports = vm_a.call(&main, Value::Undef, &[]).expect("run entry");

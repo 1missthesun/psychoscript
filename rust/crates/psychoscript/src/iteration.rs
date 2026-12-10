@@ -778,9 +778,7 @@ impl Vm {
 /// The value and done flag of a `RESULT` frame that read both.
 pub(crate) fn parts_of(vm: &Vm, r: Slot) -> (Value, bool) {
     match r.obj().map(|id| &vm.heap[id as usize].kind) {
-        Some(Kind::Array(items)) if items.len() == 2 => {
-            (items[0], matches!(items[1], Value::Bool(true)))
-        }
+        Some(Kind::Array(items)) if items.len() == 2 => (items[0].get(), items[1] == Slot::TRUE),
         _ => (Value::Undef, true),
     }
 }
@@ -866,7 +864,7 @@ fn next_step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Val
         (REST, Some(v)) => {
             let out = fr.slot(vm, OUT).obj().unwrap_or(0);
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                items.push(v);
+                items.push(Slot::pack(v));
                 vm.heap.mark_contained(v);
             }
             call_next(vm, fr, it, next)
@@ -971,7 +969,7 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
                     if items.len() >= crate::ops::MAX_ARRAY_LEN {
                         return Err(vm.range_error("Invalid array length"));
                     }
-                    items.push(v);
+                    items.push(Slot::pack(v));
                     vm.heap.mark_contained(v);
                 }
             }
@@ -990,7 +988,7 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
                 if items.len() >= crate::ops::MAX_ARRAY_LEN {
                     return Err(vm.range_error("Invalid array length"));
                 }
-                items.push(v);
+                items.push(Slot::pack(v));
                 vm.heap.mark_contained(v);
             }
         }
@@ -1371,7 +1369,10 @@ fn async_open_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
         let proto = vm.realm.async_from_sync_proto;
         Value::Obj(vm.alloc(Obj::new(
             Some(proto),
-            Kind::AsyncFromSync { sync: id, next },
+            Kind::AsyncFromSync {
+                sync: id,
+                next: Slot::pack(next),
+            },
         )))
     } else {
         // The reference calls the method as bytecode calls it.

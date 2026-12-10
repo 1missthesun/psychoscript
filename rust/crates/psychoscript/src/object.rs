@@ -434,13 +434,16 @@ pub struct Thrown {
 pub struct Closure {
     pub proto: Arc<FuncProto>,
     pub upvals: Arc<[u32]>,
-    pub this: Value,
+    pub this: Slot,
     /// [[HomeObject]]: the object a method was defined on, which `super` reads from; undefined for others.
-    pub home: Value,
+    pub home: Slot,
     /// A class constructor's instance field initializer, once its class has one; for a function of built-in code
     /// (`Array.fromAsync`'s), the source offset of the program's call of it.
-    pub fields: Value,
+    pub fields: Slot,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Closure>() <= 56);
 
 #[derive(Clone)]
 pub enum PromiseState {
@@ -491,12 +494,15 @@ impl std::hash::Hash for MapKey {
     }
 }
 
+const _: () = assert!(std::mem::size_of::<(Slot, Slot)>() == 16);
+
 /// Insertion-ordered hash map. Each entry has a logical position, numbered in insertion order and never reused, and
 /// iterators hold logical positions, so they stay valid across deletes, inserts, `clear()` and compaction.
-/// A delete leaves a tombstone (`None`); once tombstones outnumber live entries they are dropped.
+/// Entries are packed into 16-byte `(Slot, Slot)` pairs; a delete writes `Slot::TOMBSTONE` in the key slot, and
+/// once tombstones outnumber live entries they are dropped.
 #[derive(Clone, Default)]
 pub struct OrderedMap {
-    entries: Vec<Option<(Value, Value)>>,
+    entries: Vec<(Slot, Slot)>,
     /// While `sparse` is `None`, entry `i` is at logical position `base + i`.
     base: u64,
     sparse: Option<Sparse>,
@@ -506,7 +512,7 @@ pub struct OrderedMap {
     pub live: usize,
 }
 
-/// The logical positions of a map whose compaction left gaps between them.
+/// The logical positions of a map or set whose compaction left gaps between them.
 #[derive(Clone)]
 struct Sparse {
     /// One per entry, increasing.
@@ -525,10 +531,16 @@ impl OrderedMap {
             return None;
         }
         let positions = entries.iter().map(|e| e.0).collect();
+        let mut packed = Vec::with_capacity(entries.len());
+        packed.extend(
+            entries
+                .iter()
+                .map(|&(_, k, v)| (Slot::pack(k), Slot::pack(v))),
+        );
         let mut map = OrderedMap {
             index: keys.into_iter().zip(0..).collect(),
-            live: entries.len(),
-            entries: entries.into_iter().map(|e| Some((e.1, e.2))).collect(),
+            live: packed.len(),
+            entries: packed,
             ..OrderedMap::default()
         };
         map.place(positions, end);
@@ -537,13 +549,16 @@ impl OrderedMap {
 
     /// The storage, deleted entries included, for tracing it a range at a time. A delete may compact it; the collector
     /// traces a map whole before any write to it, so a range never shifts under it.
-    pub fn slots(&self) -> &[Option<(Value, Value)>] {
+    pub fn slots(&self) -> &[(Slot, Slot)] {
         &self.entries
     }
 
     /// The live entries in insertion order.
-    pub fn iter(&self) -> impl Iterator<Item = &(Value, Value)> {
-        self.entries.iter().flatten()
+    pub fn iter(&self) -> impl Iterator<Item = (Value, Value)> + '_ {
+        self.entries
+            .iter()
+            .filter(|&&(k, _)| !k.is_tombstone())
+            .map(|&(k, v)| (k.get(), v.get()))
     }
 
     /// The live entries in insertion order, with their logical positions.
@@ -551,7 +566,8 @@ impl OrderedMap {
         self.entries
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| e.map(|(k, v)| (self.position(i), k, v)))
+            .filter(|&(_, &(k, _))| !k.is_tombstone())
+            .map(|(i, &(k, v))| (self.position(i), k.get(), v.get()))
     }
 
     /// The logical position the next inserted entry gets.
@@ -567,12 +583,13 @@ impl OrderedMap {
     pub fn next_entry(&self, at: &mut u64) -> Option<(Value, Value)> {
         // An iterator's next entry is usually the one right after its last.
         if self.sparse.is_none()
-            && let Some(&Some(e)) = at
+            && let Some(&(k, v)) = at
                 .checked_sub(self.base)
                 .and_then(|i| self.entries.get(usize::try_from(i).ok()?))
+            && !k.is_tombstone()
         {
             *at += 1;
-            return Some(e);
+            return Some((k.get(), v.get()));
         }
         self.seek(at)
     }
@@ -584,10 +601,10 @@ impl OrderedMap {
             Some(s) => s.positions.partition_point(|&q| q < *at),
             None => usize::try_from(at.saturating_sub(self.base)).unwrap_or(usize::MAX),
         };
-        while let Some(e) = self.entries.get(i) {
-            if let Some(e) = *e {
+        while let Some(&(k, v)) = self.entries.get(i) {
+            if !k.is_tombstone() {
                 *at = self.position(i) + 1;
-                return Some(e);
+                return Some((k.get(), v.get()));
             }
             i += 1;
         }
@@ -604,7 +621,8 @@ impl OrderedMap {
     #[inline]
     pub fn get(&self, key: MapKey) -> Option<Value> {
         let i = self.index.get(&key)?.wrapping_sub(self.shift);
-        self.entries[i as usize].as_ref().map(|e| e.1)
+        let (k, v) = self.entries[i as usize];
+        (!k.is_tombstone()).then(|| v.get())
     }
 
     #[inline]
@@ -616,8 +634,9 @@ impl OrderedMap {
         let next = (self.entries.len() as u32).wrapping_add(self.shift);
         match self.index.entry(key) {
             std::collections::hash_map::Entry::Occupied(i) => {
-                if let Some(e) = &mut self.entries[i.get().wrapping_sub(self.shift) as usize] {
-                    e.1 = v;
+                let e = &mut self.entries[i.get().wrapping_sub(self.shift) as usize];
+                if !e.0.is_tombstone() {
+                    e.1 = Slot::pack(v);
                 }
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -627,7 +646,7 @@ impl OrderedMap {
                 } else {
                     k
                 };
-                self.entries.push(Some((k, v)));
+                self.entries.push((Slot::pack(k), Slot::pack(v)));
                 if let Some(s) = &mut self.sparse {
                     s.positions.push(s.next);
                     s.next += 1;
@@ -641,7 +660,7 @@ impl OrderedMap {
         let Some(i) = self.index.remove(&key) else {
             return false;
         };
-        self.entries[i.wrapping_sub(self.shift) as usize] = None;
+        self.entries[i.wrapping_sub(self.shift) as usize] = (Slot::TOMBSTONE, Slot::UNDEF);
         self.live -= 1;
         if self.entries.len() - self.live > self.live.max(32) {
             self.compact();
@@ -664,8 +683,10 @@ impl OrderedMap {
     pub fn scan(&self, at: &mut u64, max: usize, mut f: impl FnMut(Value, Value)) -> usize {
         let from = self.slot_at(*at);
         let to = from.saturating_add(max).min(self.entries.len());
-        for (k, v) in self.entries[from..to].iter().flatten() {
-            f(*k, *v);
+        for &(k, v) in &self.entries[from..to] {
+            if !k.is_tombstone() {
+                f(k.get(), v.get());
+            }
         }
         if to > from {
             *at = self.position(to - 1) + 1;
@@ -680,11 +701,11 @@ impl OrderedMap {
         let from = self.slot_at(*at);
         let to = from.saturating_add(max).min(self.entries.len());
         for e in &mut self.entries[from..to] {
-            if let Some((Value::Obj(id), _)) = *e
+            if let Some(id) = e.0.obj()
                 && !live(id)
             {
                 self.index.remove(&MapKey::Obj(id));
-                *e = None;
+                *e = (Slot::TOMBSTONE, Slot::UNDEF);
                 self.live -= 1;
             }
         }
@@ -729,7 +750,11 @@ impl OrderedMap {
     #[inline(never)]
     fn compact(&mut self) {
         let end = self.end();
-        let front = self.entries.iter().take_while(|e| e.is_none()).count();
+        let front = self
+            .entries
+            .iter()
+            .take_while(|e| e.0.is_tombstone())
+            .count();
         if self.entries.len() - self.live - front <= self.live.max(32) / 2 {
             self.entries.drain(..front);
             self.shift = self.shift.wrapping_add(front as u32);
@@ -748,8 +773,9 @@ impl OrderedMap {
         let mut kept = 0;
         for (i, slot) in slots.iter_mut().enumerate() {
             *slot = kept as u32;
-            if let Some(e) = self.entries[i] {
-                self.entries[kept] = Some(e);
+            let e = self.entries[i];
+            if !e.0.is_tombstone() {
+                self.entries[kept] = e;
                 positions.push(match &old {
                     Some(old) => old.positions[i],
                     None => self.base + i as u64,
@@ -786,6 +812,284 @@ impl OrderedMap {
     }
 
     /// Heap bytes backing this ordered map's entries, optional sparse positions, and hash index.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        crate::mem_stats::vec_bytes(&self.entries)
+            .saturating_add(
+                self.sparse
+                    .as_ref()
+                    .map_or(0, |s| crate::mem_stats::vec_bytes(&s.positions)),
+            )
+            .saturating_add(crate::mem_stats::hash_table_bytes::<(MapKey, u32)>(
+                self.index.capacity(),
+            ))
+    }
+}
+
+/// Insertion-ordered hash set for `Set` and `WeakSet`. Like [`OrderedMap`], each entry has a
+/// monotonic logical position so live iterators survive deletes, inserts, `clear()` and
+/// compaction, while storing a single 8-byte [`Slot`] per entry with [`Slot::TOMBSTONE`] for
+/// deleted slots.
+#[derive(Clone, Default)]
+pub struct OrderedSet {
+    entries: Vec<Slot>,
+    /// While `sparse` is `None`, entry `i` is at logical position `base + i`.
+    base: u64,
+    sparse: Option<Sparse>,
+    /// Key to slot in `entries`, plus `shift` (wrapping), so dropping entries off the front leaves it as it is.
+    index: FxHashMap<MapKey, u32>,
+    shift: u32,
+    pub live: usize,
+}
+
+impl OrderedSet {
+    /// A set with these live entries at these logical positions and the position the next insert gets, as a
+    /// snapshot saved it, or `None` if the positions don't increase below `end`.
+    pub fn restore(end: u64, entries: Vec<(u64, Value)>, keys: Vec<MapKey>) -> Option<Self> {
+        if !entries.windows(2).all(|w| w[0].0 < w[1].0)
+            || entries.last().is_some_and(|e| e.0 >= end)
+        {
+            return None;
+        }
+        let positions = entries.iter().map(|e| e.0).collect();
+        let mut packed = Vec::with_capacity(entries.len());
+        packed.extend(entries.iter().map(|&(_, k)| Slot::pack(k)));
+        let mut set = OrderedSet {
+            index: keys.into_iter().zip(0..).collect(),
+            live: packed.len(),
+            entries: packed,
+            ..OrderedSet::default()
+        };
+        set.place(positions, end);
+        Some(set)
+    }
+
+    /// The storage, deleted entries included, for tracing it a range at a time.
+    pub fn slots(&self) -> &[Slot] {
+        &self.entries
+    }
+
+    /// The live entries in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = Value> + '_ {
+        self.entries
+            .iter()
+            .filter(|&&k| !k.is_tombstone())
+            .map(|&k| k.get())
+    }
+
+    /// The live entries in insertion order, with their logical positions.
+    pub fn positioned(&self) -> impl Iterator<Item = (u64, Value)> + '_ {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|&(_, &k)| !k.is_tombstone())
+            .map(|(i, &k)| (self.position(i), k.get()))
+    }
+
+    /// The logical position the next inserted entry gets.
+    pub fn end(&self) -> u64 {
+        match &self.sparse {
+            Some(s) => s.next,
+            None => self.base + self.entries.len() as u64,
+        }
+    }
+
+    /// The first live entry at logical position `*at` or after; moves `*at` just past it.
+    #[inline(always)]
+    pub fn next_entry(&self, at: &mut u64) -> Option<Value> {
+        if self.sparse.is_none()
+            && let Some(&k) = at
+                .checked_sub(self.base)
+                .and_then(|i| self.entries.get(usize::try_from(i).ok()?))
+            && !k.is_tombstone()
+        {
+            *at += 1;
+            return Some(k.get());
+        }
+        self.seek(at)
+    }
+
+    /// Out of line, so iterators inline only the common case of `next_entry`.
+    #[inline(never)]
+    fn seek(&self, at: &mut u64) -> Option<Value> {
+        let mut i = match &self.sparse {
+            Some(s) => s.positions.partition_point(|&q| q < *at),
+            None => usize::try_from(at.saturating_sub(self.base)).unwrap_or(usize::MAX),
+        };
+        while let Some(&k) = self.entries.get(i) {
+            if !k.is_tombstone() {
+                *at = self.position(i) + 1;
+                return Some(k.get());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn position(&self, i: usize) -> u64 {
+        match &self.sparse {
+            Some(s) => s.positions[i],
+            None => self.base + i as u64,
+        }
+    }
+
+    #[inline]
+    pub fn has(&self, key: MapKey) -> bool {
+        self.index.contains_key(&key)
+    }
+
+    pub fn add(&mut self, key: MapKey, k: Value) {
+        let next = (self.entries.len() as u32).wrapping_add(self.shift);
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(key) {
+            slot.insert(next);
+            let k = if let Value::Num(n) = k {
+                Value::Num(if n == 0.0 { 0.0 } else { n })
+            } else {
+                k
+            };
+            self.entries.push(Slot::pack(k));
+            if let Some(s) = &mut self.sparse {
+                s.positions.push(s.next);
+                s.next += 1;
+            }
+            self.live += 1;
+        }
+    }
+
+    pub fn delete(&mut self, key: MapKey) -> bool {
+        let Some(i) = self.index.remove(&key) else {
+            return false;
+        };
+        self.entries[i.wrapping_sub(self.shift) as usize] = Slot::TOMBSTONE;
+        self.live -= 1;
+        if self.entries.len() - self.live > self.live.max(32) {
+            self.compact();
+        }
+        true
+    }
+
+    /// The index in the storage of the first slot at logical position `at` or after.
+    fn slot_at(&self, at: u64) -> usize {
+        match &self.sparse {
+            Some(s) => s.positions.partition_point(|&q| q < at),
+            None => usize::try_from(at.saturating_sub(self.base)).unwrap_or(usize::MAX),
+        }
+        .min(self.entries.len())
+    }
+
+    /// Collector's weak sweep: deletes each entry whose object key is not `live`, leaving
+    /// tombstones to `compact_within`, or to a later insert (`compact_before_growing`) or delete.
+    /// Returns how many slots it looked at, 0 at the end.
+    pub fn sweep_weak(&mut self, at: &mut u64, max: usize, live: impl Fn(Id) -> bool) -> usize {
+        let from = self.slot_at(*at);
+        let to = from.saturating_add(max).min(self.entries.len());
+        for e in &mut self.entries[from..to] {
+            if let Some(id) = e.obj()
+                && !live(id)
+            {
+                self.index.remove(&MapKey::Obj(id));
+                *e = Slot::TOMBSTONE;
+                self.live -= 1;
+            }
+        }
+        if to > from {
+            *at = self.position(to - 1) + 1;
+        }
+        to - from
+    }
+
+    /// Before an insert into a weak table: if the storage is full and tombstones the collector left are most of it,
+    /// compacts it rather than let it grow.
+    pub fn compact_before_growing(&mut self) {
+        if self.entries.len() == self.entries.capacity()
+            && self.entries.len() - self.live > self.live.max(32)
+        {
+            self.compact();
+        }
+    }
+
+    /// Compacts the storage if tombstones are most of it, as a delete would, when that touches at most `max` slots;
+    /// returns how many it touched.
+    pub fn compact_within(&mut self, max: usize) -> usize {
+        let len = self.entries.len();
+        if len - self.live <= self.live.max(32) || len > max {
+            return 0;
+        }
+        self.compact();
+        len
+    }
+
+    /// Entries added after a `clear()` follow every position handed out before it, so iterators continue with them.
+    pub fn clear(&mut self) {
+        let end = self.end();
+        self.entries.clear();
+        self.index.clear();
+        self.live = 0;
+        self.place(Vec::new(), end);
+    }
+
+    /// Drops the tombstones, keeping each survivor's logical position: those in front alone if few are left behind
+    /// them, which moves the rest down without touching the index.
+    #[inline(never)]
+    fn compact(&mut self) {
+        let end = self.end();
+        let front = self.entries.iter().take_while(|e| e.is_tombstone()).count();
+        if self.entries.len() - self.live - front <= self.live.max(32) / 2 {
+            self.entries.drain(..front);
+            self.shift = self.shift.wrapping_add(front as u32);
+            match self.sparse.take() {
+                Some(mut s) => {
+                    s.positions.drain(..front);
+                    self.place(s.positions, end);
+                }
+                None => self.base += front as u64,
+            }
+            return;
+        }
+        let old = self.sparse.take();
+        let mut slots = vec![0; self.entries.len()];
+        let mut positions = Vec::with_capacity(self.live);
+        let mut kept = 0;
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = kept as u32;
+            let e = self.entries[i];
+            if !e.is_tombstone() {
+                self.entries[kept] = e;
+                positions.push(match &old {
+                    Some(old) => old.positions[i],
+                    None => self.base + i as u64,
+                });
+                kept += 1;
+            }
+        }
+        self.entries.truncate(kept);
+        for i in self.index.values_mut() {
+            *i = slots[i.wrapping_sub(self.shift) as usize];
+        }
+        self.shift = 0;
+        self.place(positions, end);
+    }
+
+    /// Gives the entries these increasing logical positions, below `end`, the position the next insert gets.
+    fn place(&mut self, positions: Vec<u64>, end: u64) {
+        match positions.first() {
+            None => {
+                self.base = end;
+                self.sparse = None;
+            }
+            Some(&first) if first + positions.len() as u64 == end => {
+                self.base = first;
+                self.sparse = None;
+            }
+            Some(_) => {
+                self.sparse = Some(Sparse {
+                    positions,
+                    next: end,
+                })
+            }
+        }
+    }
+
+    /// Heap bytes backing this ordered set's entries, optional sparse positions, and hash index.
     pub(crate) fn heap_bytes(&self) -> usize {
         crate::mem_stats::vec_bytes(&self.entries)
             .saturating_add(
@@ -926,12 +1230,12 @@ impl FastMath {
 
 pub enum Kind {
     Ordinary,
-    Array(Vec<Value>),
-    Arguments(Vec<Value>),
+    Array(Vec<Slot>),
+    Arguments(Vec<Slot>),
     Closure(Box<Closure>),
     Native {
         f: NativeFn,
-        data: Value,
+        data: Slot,
         name: Atom,
         length: u8,
         ctor: bool,
@@ -941,7 +1245,7 @@ pub enum Kind {
     Error(Option<Box<Failure>>),
     Promise(Box<PromiseData>),
     Map(Box<OrderedMap>),
-    Set(Box<OrderedMap>),
+    Set(Box<OrderedSet>),
     Generator(GenState),
     ArrayIter {
         target: Id,
@@ -987,7 +1291,7 @@ pub enum Kind {
     Storage(Vec<u8>),
     TextDecoder(Box<crate::builtins::bytes::Decoder>),
     WeakMap(Box<OrderedMap>),
-    WeakSet(Box<OrderedMap>),
+    WeakSet(Box<OrderedSet>),
     IterHelper(Box<crate::builtins::iterator::Helper>),
     Url(Box<crate::builtins::web::UrlData>),
     SearchParams(Box<crate::builtins::web::Params>),
@@ -1004,7 +1308,7 @@ pub enum Kind {
     /// An async iterator over a sync one, for `for await` and an async generator's `yield*`.
     AsyncFromSync {
         sync: Id,
-        next: Value,
+        next: Slot,
     },
     /// An object with accessors the host answers, such as a streaming response.
     /// The getter and setter of an accessor property (see `ACCESSOR`), never reachable as a value.
@@ -1337,7 +1641,11 @@ mod tests {
     }
 
     fn keys(m: &OrderedMap) -> Vec<f64> {
-        m.iter().map(|(k, _)| num(*k)).collect()
+        m.iter().map(|(k, _)| num(k)).collect()
+    }
+
+    fn set_keys(s: &OrderedSet) -> Vec<f64> {
+        s.iter().map(num).collect()
     }
 
     /// A small deterministic generator.
@@ -1357,16 +1665,25 @@ mod tests {
         );
     }
 
+    fn assert_set_bounded(s: &OrderedSet) {
+        assert!(
+            s.entries.len() <= s.live + s.live.max(32),
+            "{} slots for {} entries",
+            s.entries.len(),
+            s.live
+        );
+    }
+
     #[test]
     fn churn_around_two_thousand_entries_stays_within_twice_the_live_ones() {
         // A Map deleting random keys, and a Set deleting its oldest: 400k operations each around 2,000 entries.
-        let (mut map, mut set) = (OrderedMap::default(), OrderedMap::default());
+        let (mut map, mut set) = (OrderedMap::default(), OrderedSet::default());
         let (mut live, mut order) = (Vec::new(), std::collections::VecDeque::new());
         let mut rng = 7;
         for n in 0..200_000u64 {
             let (k, v) = key(n);
             map.set(k, v, v);
-            set.set(k, v, Value::Undef);
+            set.add(k, v);
             live.push(n);
             order.push_back(n);
             if live.len() > 2000 {
@@ -1375,17 +1692,18 @@ mod tests {
                 assert!(set.delete(key(order.pop_front().unwrap()).0));
             }
             assert_bounded(&map);
-            assert_bounded(&set);
+            assert_set_bounded(&set);
         }
         live.sort_unstable();
         let mut got = keys(&map);
         got.sort_by(f64::total_cmp);
         assert_eq!(got, live.iter().map(|&n| n as f64).collect::<Vec<_>>());
         assert_eq!(
-            keys(&set),
+            set_keys(&set),
             order.iter().map(|&n| n as f64).collect::<Vec<_>>()
         );
         assert_eq!(map.get(key(199_999).0).map(num), Some(199_999.0));
+        assert!(set.has(key(199_999).0));
     }
 
     #[test]
@@ -1473,7 +1791,7 @@ mod tests {
             while m.sweep_weak(&mut at, 3, |n| n % 2 == 0 || n >= born) > 0 {
                 churn(&mut m, &mut present, &mut next, &mut rng);
             }
-            let mut left: Vec<u32> = m.iter().map(|(k, _)| id(k)).collect();
+            let mut left: Vec<u32> = m.iter().map(|(k, _)| id(&k)).collect();
             left.sort_unstable();
             let mut want: Vec<u32> = present
                 .iter()
@@ -1535,5 +1853,121 @@ mod tests {
             }
             assert_bounded(&m);
         }
+    }
+
+    #[test]
+    fn closure_and_slot_entry_sizes() {
+        #[cfg(target_pointer_width = "64")]
+        assert!(std::mem::size_of::<Closure>() <= 56);
+        assert_eq!(std::mem::size_of::<(Slot, Slot)>(), 16);
+        assert_eq!(std::mem::size_of::<Slot>(), 8);
+    }
+
+    #[test]
+    fn ordered_map_and_set_tombstone_reinsert_special_keys_and_tokens() {
+        let nan_key = MapKey::Num(f64::NAN.to_bits());
+        let zero_key = MapKey::Num(0.0f64.to_bits());
+        let tok_a = MapKey::Token(0x0000_1234_5678_9abc);
+        let tok_b = MapKey::Token(crate::value::TOKEN_MASK);
+
+        let mut map = OrderedMap::default();
+        map.set(zero_key, Value::Num(-0.0), Value::Num(10.0));
+        map.set(nan_key, Value::Num(f64::NAN), Value::Num(20.0));
+        map.set(tok_a, Value::Token(0x0000_1234_5678_9abc), Value::Num(30.0));
+        map.set(
+            tok_b,
+            Value::Token(crate::value::TOKEN_MASK),
+            Value::Num(40.0),
+        );
+
+        // Update existing key in place preserves insertion order; -0.0 was normalized to +0.0.
+        map.set(zero_key, Value::Num(0.0), Value::Num(11.0));
+        assert_eq!(map.live, 4);
+        assert_eq!(map.get(zero_key).map(num), Some(11.0));
+        assert_eq!(map.get(nan_key).map(num), Some(20.0));
+        assert_eq!(map.get(tok_a).map(num), Some(30.0));
+        assert_eq!(map.get(tok_b).map(num), Some(40.0));
+
+        // Delete middle key -> tombstone; re-insert appends at the end.
+        assert!(map.delete(nan_key));
+        assert!(!map.has(nan_key));
+        assert!(map.get(nan_key).is_none());
+        assert!(map.slots()[1].0.is_tombstone());
+        map.set(nan_key, Value::Num(f64::NAN), Value::Num(21.0));
+        assert_eq!(map.live, 4);
+        let order: Vec<f64> = map.iter().map(|(_, v)| num(v)).collect();
+        assert_eq!(order, vec![11.0, 30.0, 40.0, 21.0]);
+        let first_key = map.iter().next().unwrap().0;
+        assert!(matches!(first_key, Value::Num(x) if x == 0.0 && x.is_sign_positive()));
+
+        // Same invariants for dedicated OrderedSet (8 B/entry).
+        let mut set = OrderedSet::default();
+        set.add(zero_key, Value::Num(-0.0));
+        set.add(nan_key, Value::Num(f64::NAN));
+        set.add(tok_a, Value::Token(0x0000_1234_5678_9abc));
+        set.add(tok_b, Value::Token(crate::value::TOKEN_MASK));
+        // Duplicate add is a no-op and preserves insertion position.
+        set.add(zero_key, Value::Num(0.0));
+        assert_eq!(set.live, 4);
+
+        assert!(set.delete(nan_key));
+        assert!(!set.has(nan_key));
+        assert!(set.slots()[1].is_tombstone());
+        set.add(nan_key, Value::Num(f64::NAN));
+        assert_eq!(set.live, 4);
+
+        let items: Vec<Value> = set.iter().collect();
+        assert!(matches!(items[0], Value::Num(x) if x == 0.0 && x.is_sign_positive()));
+        assert!(matches!(items[1], Value::Token(0x0000_1234_5678_9abc)));
+        assert!(matches!(items[2], Value::Token(crate::value::TOKEN_MASK)));
+        assert!(matches!(items[3], Value::Num(x) if x.is_nan()));
+    }
+
+    #[test]
+    fn ordered_set_weak_sweep_and_cursors_survive_compaction() {
+        let mut s = OrderedSet::default();
+        for id in 0..200u32 {
+            s.add(MapKey::Obj(id), Value::Obj(id));
+        }
+        let mut at = 0u64;
+        // Advance cursor partway, sweep 3/4 of objects (leaving 50 live / 150 tombstones) so
+        // `compact_within` genuinely compacts before resuming the cursor.
+        let mut seen = Vec::new();
+        for _ in 0..50 {
+            if let Some(Value::Obj(id)) = s.next_entry(&mut at) {
+                seen.push(id);
+            }
+        }
+        assert_eq!(seen, (0..50u32).collect::<Vec<_>>());
+        let mut sweep_at = 0u64;
+        while s.sweep_weak(&mut sweep_at, 7, |id| id.is_multiple_of(4)) > 0 {}
+        assert_eq!(s.live, 50);
+        assert_eq!(s.slots().len(), 200);
+        let compacted = s.compact_within(usize::MAX);
+        assert_eq!(compacted, 200);
+        assert_eq!(s.slots().len(), 50);
+        assert!(s.sparse.is_some());
+        while let Some(Value::Obj(id)) = s.next_entry(&mut at) {
+            seen.push(id);
+        }
+        let mut expected: Vec<u32> = (0..50).collect();
+        expected.extend((50..200u32).filter(|id| id.is_multiple_of(4)));
+        assert_eq!(seen, expected);
+
+        // Restoring from snapshot entries allocates exact Slot capacity (never retaining oversized
+        // source Vec buffers via stdlib in-place collect).
+        let map_entries: Vec<(u64, Value, Value)> = (0..256u64)
+            .map(|i| (i, Value::Num(i as f64), Value::Num(i as f64)))
+            .collect();
+        let map_keys: Vec<MapKey> = (0..256u64)
+            .map(|i| MapKey::Num((i as f64).to_bits()))
+            .collect();
+        let restored_map = OrderedMap::restore(256, map_entries, map_keys.clone()).unwrap();
+        assert_eq!(restored_map.entries.capacity(), 256);
+
+        let set_entries: Vec<(u64, Value)> =
+            (0..256u64).map(|i| (i, Value::Num(i as f64))).collect();
+        let restored_set = OrderedSet::restore(256, set_entries, map_keys).unwrap();
+        assert_eq!(restored_set.entries.capacity(), 256);
     }
 }

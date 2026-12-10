@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 
 use super::{arg, builtin_string, incompatible, require_callback};
 use crate::object::*;
-use crate::value::{Id, Value};
+use crate::value::{Id, Slot, Value};
 use crate::vm::{Res, Vm};
 
 pub struct UrlData {
@@ -531,7 +531,7 @@ impl crate::native::ForOf for Pairs {
     ) -> Result<crate::native::Flow, Value> {
         let rows = fr.get(vm, PAIRS_ROWS).as_obj().unwrap_or(0);
         if let Kind::Array(items) = &mut vm.heap[rows as usize].kind {
-            items.push(r.get());
+            items.push(r);
         }
         Ok(crate::native::Flow::Next)
     }
@@ -542,8 +542,8 @@ impl crate::native::ForOf for Pairs {
         let rows: Vec<Vec<Value>> = match &vm.heap[rows as usize].kind {
             Kind::Array(rows) => rows
                 .iter()
-                .map(|r| match r.as_obj().map(|r| &vm.heap[r as usize].kind) {
-                    Some(Kind::Array(parts)) => parts.clone(),
+                .map(|r| match r.obj().map(|r| &vm.heap[r as usize].kind) {
+                    Some(Kind::Array(parts)) => parts.iter().map(|s| s.get()).collect(),
                     _ => Vec::new(),
                 })
                 .collect(),
@@ -629,7 +629,7 @@ fn push_part(
         .as_obj()
         .unwrap_or(0);
     if let Kind::Array(items) = &mut vm.heap[parts as usize].kind {
-        items.push(Value::Str(s));
+        items.push(Slot::pack(Value::Str(s)));
     }
     Ok(crate::native::Flow::Next)
 }
@@ -1269,15 +1269,29 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
             Ok(b)
         }
         Plan::Map(is_set) => {
-            let (proto, kind) = if is_set {
-                (vm.realm.set_proto, Kind::Set(Box::default()))
-            } else {
-                (vm.realm.map_proto, Kind::Map(Box::default()))
-            };
-            let copy = vm.alloc(Obj::new(Some(proto), kind));
+            if is_set {
+                let proto = vm.realm.set_proto;
+                let copy = vm.alloc(Obj::new(Some(proto), Kind::Set(Box::default())));
+                remember(vm, memo, copy);
+                let entries: Vec<Value> = match &vm.heap[id as usize].kind {
+                    Kind::Set(s) => s.iter().collect(),
+                    _ => Vec::new(),
+                };
+                for k in entries {
+                    let k = clone_value(vm, &k, memo)?;
+                    let key = vm.map_key(&k);
+                    let entry_key = vm.map_entry_key(key, k);
+                    if let Kind::Set(s) = &mut vm.heap[copy as usize].kind {
+                        s.add(key, entry_key);
+                    }
+                }
+                return Ok(Value::Obj(copy));
+            }
+            let proto = vm.realm.map_proto;
+            let copy = vm.alloc(Obj::new(Some(proto), Kind::Map(Box::default())));
             remember(vm, memo, copy);
             let entries: Vec<(Value, Value)> = match &vm.heap[id as usize].kind {
-                Kind::Map(m) | Kind::Set(m) => m.iter().copied().collect(),
+                Kind::Map(m) => m.iter().collect(),
                 _ => Vec::new(),
             };
             for (k, val) in entries {
@@ -1285,7 +1299,7 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
                 let val = clone_value(vm, &val, memo)?;
                 let key = vm.map_key(&k);
                 let entry_key = vm.map_entry_key(key, k);
-                if let Kind::Map(m) | Kind::Set(m) = &mut vm.heap[copy as usize].kind {
+                if let Kind::Map(m) = &mut vm.heap[copy as usize].kind {
                     m.set(key, entry_key, val);
                 }
             }
@@ -1332,7 +1346,7 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
             Ok(Value::Obj(copy))
         }
         Plan::Array(len) => {
-            let copy = vm.new_array_marked(vec![Value::Uninit; len]);
+            let copy = vm.new_array_marked_slots(vec![Slot::UNINIT; len]);
             let cid = copy.as_obj().unwrap_or(0);
             remember(vm, memo, cid);
             for (k, val) in vm.own_entries(id) {

@@ -346,14 +346,10 @@ impl Vm {
 
     /// Marks a resolver pair used; returns its promise if this is the first use.
     pub(crate) fn take_resolver(&mut self, callee: Id) -> Option<Id> {
-        let Kind::Native {
-            data: Value::Obj(state),
-            ..
-        } = &self.heap[callee as usize].kind
-        else {
+        let Kind::Native { data, .. } = &self.heap[callee as usize].kind else {
             return None;
         };
-        let state = *state;
+        let state = data.obj()?;
         match &mut self.heap[state as usize].kind {
             Kind::Resolvers { promise, done } if !*done => {
                 *done = true;

@@ -22,7 +22,7 @@ use crate::bytecode::{
 };
 use crate::bytecode::{CLASS_BASE, CLASS_DERIVED};
 use crate::strings::{Atom, Strings};
-use crate::value::{Value, num_to_string};
+use crate::value::{Slot, Value, num_to_string};
 use crate::vm::{REQ_NEXT, REQ_RETURN, REQ_THROW};
 
 pub struct CompileError {
@@ -1360,7 +1360,7 @@ struct Compiler<'a, 's> {
     const_vals: FxHashMap<SymbolId, ConstPrim>,
     captured: FxHashSet<SymbolId>,
     protos: Vec<FuncProto>,
-    consts: Vec<Value>,
+    consts: Vec<Slot>,
     str_consts: FxHashMap<String, u32>,
     num_consts: FxHashMap<u64, u32>,
     /// BigInt literals' constants, by decimal text, made when the program loads (see `Program::bigints`).
@@ -1735,7 +1735,7 @@ impl<'a, 's> Compiler<'a, 's> {
         }
         let i = self.consts.len() as u32;
         let id = self.atoms.alloc(s.to_owned());
-        self.consts.push(Value::Str(id));
+        self.consts.push(Slot::pack(Value::Str(id)));
         self.str_consts.insert(s.to_owned(), i);
         i
     }
@@ -1750,7 +1750,7 @@ impl<'a, 's> Compiler<'a, 's> {
             Some(i) => *i,
             None => {
                 let i = self.consts.len() as u32;
-                self.consts.push(Value::Num(n));
+                self.consts.push(Slot::num(n));
                 self.num_consts.insert(bits, i);
                 i
             }
@@ -1786,7 +1786,7 @@ impl<'a, 's> Compiler<'a, 's> {
             return;
         }
         let i = self.consts.len() as u32;
-        self.consts.push(Value::Undef);
+        self.consts.push(Slot::UNDEF);
         self.bigints.push((i, n));
         self.big_consts.insert(digits.to_owned(), i);
         self.emit(Op::Const(i));
@@ -5015,7 +5015,7 @@ impl<'a, 's> Compiler<'a, 's> {
             .map(|q| {
                 q.value.cooked.as_ref().map(|c| {
                     let i = self.str_const(&js_str(c));
-                    self.consts[i as usize]
+                    self.consts[i as usize].get()
                 })
             })
             .collect();
@@ -5025,7 +5025,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 let i = self.str_const(&crate::strings::external_text(
                     q.value.raw.as_str().to_owned(),
                 ));
-                self.consts[i as usize]
+                self.consts[i as usize].get()
             })
             .collect();
         self.templates.push(TemplateSite { cooked, raw });
@@ -6903,7 +6903,7 @@ mod tests {
         assert!(
             prog.consts
                 .iter()
-                .any(|v| matches!(v, Value::Num(n) if n.to_bits() == expected_bits))
+                .any(|v| matches!(v.get(), Value::Num(n) if n.to_bits() == expected_bits))
         );
     }
 
@@ -6932,7 +6932,7 @@ mod tests {
         assert!(
             prog.consts
                 .iter()
-                .any(|v| matches!(v, Value::Num(n) if n.to_bits() == f64::NAN.to_bits()))
+                .any(|v| matches!(v.get(), Value::Num(n) if n.is_nan()))
         );
     }
 

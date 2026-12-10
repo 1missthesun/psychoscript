@@ -14,7 +14,7 @@ use crate::object::{Closure, Kind, Obj};
 use crate::program::Running;
 use crate::runtime::{ProgramOptions, Run};
 use crate::strings::{ModuleStrings, StrTable, Strings};
-use crate::value::Value;
+use crate::value::{Slot, Value};
 use crate::vm::Vm;
 use crate::{Data, Diagnostic, DiagnosticKind, HostString, Limits, Outcome, Runtime};
 
@@ -770,9 +770,9 @@ pub fn call_main(vm: &mut Vm, entry: usize) {
         Kind::Closure(Box::new(Closure {
             proto,
             upvals: vm.no_upvals.clone(),
-            this: Value::Undef,
-            home: Value::Undef,
-            fields: Value::Undef,
+            this: Slot::UNDEF,
+            home: Slot::UNDEF,
+            fields: Slot::UNDEF,
         })),
     )));
     vm.resumable_run = true;

@@ -852,7 +852,7 @@ pub enum Site {
 #[derive(Clone)]
 pub struct Program {
     pub protos: Vec<Arc<FuncProto>>,
-    pub consts: Vec<crate::value::Value>,
+    pub consts: Vec<crate::value::Slot>,
     /// The BigInt constants, by their index in `consts`, which holds them once the program loads (`Vm::load_bigints`).
     pub bigints: Vec<(u32, num_bigint::BigInt)>,
     /// Global names referenced by `GetGlobal`, by slot.

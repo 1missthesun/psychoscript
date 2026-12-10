@@ -942,6 +942,17 @@ impl Heap {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn mark_contained_slot(&mut self, s: Slot) {
+        if let Some(id) = s.obj() {
+            self.mark_contained_id(id);
+        }
+        #[cfg(feature = "labels")]
+        if s.is_lbl() {
+            self.mark_contained_labeled(s.payload());
+        }
+    }
+
     #[inline(never)]
     pub(crate) fn mark_contained_slice(&mut self, vals: &[Value]) {
         let base_len = self.base.get().len();
@@ -952,6 +963,28 @@ impl Heap {
                 continue;
             }
             if let Value::Obj(id) = *v
+                && (id as usize) >= base_len
+            {
+                let i = id as usize - base_len;
+                if let Some(chunk) = self.chunks.get_mut(i >> HEAP_CHUNK_BITS)
+                    && let Some(obj) = chunk.get_mut(i & HEAP_CHUNK_MASK)
+                {
+                    obj.contained = true;
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn mark_contained_slots(&mut self, slots: &[Slot]) {
+        let base_len = self.base.get().len();
+        for &s in slots {
+            #[cfg(feature = "labels")]
+            if s.is_lbl() {
+                self.mark_contained_labeled(s.payload());
+                continue;
+            }
+            if let Some(id) = s.obj()
                 && (id as usize) >= base_len
             {
                 let i = id as usize - base_len;
@@ -1038,7 +1071,7 @@ impl Heap {
                 continue;
             }
             let n = match &mut self.slot_mut(i).kind {
-                Kind::WeakMap(m) | Kind::WeakSet(m) if color.get(i) == Some(&BLACK) => {
+                Kind::WeakMap(m) if color.get(i) == Some(&BLACK) => {
                     let live = m.live;
                     let n = m.sweep_weak(&mut pos, chunk.min(budget - work), |k| {
                         color.get(k as usize) == Some(&BLACK)
@@ -1047,6 +1080,18 @@ impl Heap {
                     work += (live - m.live) * WEAK_DELETE;
                     if n == 0 {
                         work += m.compact_within(chunk);
+                    }
+                    n
+                }
+                Kind::WeakSet(s) if color.get(i) == Some(&BLACK) => {
+                    let live = s.live;
+                    let n = s.sweep_weak(&mut pos, chunk.min(budget - work), |k| {
+                        color.get(k as usize) == Some(&BLACK)
+                    });
+                    // A delete is a lookup in the table's index, far from the slot.
+                    work += (live - s.live) * WEAK_DELETE;
+                    if n == 0 {
+                        work += s.compact_within(chunk);
                     }
                     n
                 }
@@ -3755,17 +3800,16 @@ impl Vm {
                         Kind::BigInt(n) => {
                             self.bigints.forget(at as Id, n);
                         }
-                        Kind::Native {
-                            f,
-                            data: Value::Num(index),
-                            ..
-                        } if std::ptr::fn_addr_eq(
-                            *f,
-                            crate::host::host_native as crate::vm::NativeFn,
-                        ) =>
+                        Kind::Native { f, data, .. }
+                            if data.is_num()
+                                && std::ptr::fn_addr_eq(
+                                    *f,
+                                    crate::host::host_native as crate::vm::NativeFn,
+                                ) =>
                         {
-                            let idx = *index as usize;
-                            if *index >= 0.0
+                            let index = data.f();
+                            let idx = index as usize;
+                            if index >= 0.0
                                 && let Some(entry) = self.host.functions.get_mut(idx)
                                 && entry.reclaimable
                             {
@@ -4036,7 +4080,7 @@ mod tests {
         for i in 0..HEAP_CHUNK * 3 {
             let id = vm.alloc(Obj::new(None, Kind::Ordinary));
             if i % 2 == 0 {
-                keep.push(Value::Obj(id));
+                keep.push(Slot::pack(Value::Obj(id)));
             }
         }
         let holder = vm.alloc(Obj::new(None, Kind::Array(keep)));
@@ -4107,7 +4151,9 @@ mod tests {
             let user_live = target_live.saturating_sub(chunk_base + 1);
             let mut keep = Vec::with_capacity(user_live);
             for _ in 0..user_live {
-                keep.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+                keep.push(Slot::pack(Value::Obj(
+                    vm.alloc(Obj::new(None, Kind::Ordinary)),
+                )));
             }
             vm.alloc(Obj::new(None, Kind::Array(keep)))
         };
@@ -4166,7 +4212,9 @@ mod tests {
         // 3. Object chunk trimming is independent of live string count (`gc.live`).
         let mut strs = Vec::with_capacity(10_000);
         for i in 0..10_000 {
-            strs.push(Value::Str(vm.atoms.alloc(format!("live_str_{i}"))));
+            strs.push(Slot::pack(Value::Str(
+                vm.atoms.alloc(format!("live_str_{i}")),
+            )));
         }
         let str_holder = vm.alloc(Obj::new(None, Kind::Array(strs)));
         vm.push(Value::Obj(str_holder));
@@ -4525,7 +4573,9 @@ mod tests {
                 .saturating_sub(vm.heap.base.get().len());
             let mut fill = Vec::with_capacity(target_live.saturating_sub(base_live + 1));
             for _ in 0..target_live.saturating_sub(base_live + 1) {
-                fill.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+                fill.push(Slot::pack(Value::Obj(
+                    vm.alloc(Obj::new(None, Kind::Ordinary)),
+                )));
             }
             let holder = vm.alloc(Obj::new(None, Kind::Array(fill)));
             vm.push(Value::Obj(holder));
@@ -4670,7 +4720,7 @@ mod tests {
         let pb = vm.atoms.alloc("b".repeat(40));
         let mut grows = Vec::with_capacity(GROW_SHRINK_FLOOR + 8);
         for _ in 0..(GROW_SHRINK_FLOOR + 8) {
-            grows.push(Value::Str(vm.atoms.concat(&[pa, pb])));
+            grows.push(Slot::pack(Value::Str(vm.atoms.concat(&[pa, pb]))));
         }
         let grow_holder = vm.alloc(Obj::new(None, Kind::Array(grows)));
         vm.push(Value::Obj(grow_holder));
@@ -4745,10 +4795,14 @@ mod tests {
 
         let mut keep = Vec::with_capacity(live_objs.saturating_sub(base_live + 1) + aux_strs);
         for _ in 0..live_objs.saturating_sub(base_live + 1) {
-            keep.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+            keep.push(Slot::pack(Value::Obj(
+                vm.alloc(Obj::new(None, Kind::Ordinary)),
+            )));
         }
         for i in 0..aux_strs {
-            keep.push(Value::Str(vm.atoms.alloc(format!("aux_live_{i}"))));
+            keep.push(Slot::pack(Value::Str(
+                vm.atoms.alloc(format!("aux_live_{i}")),
+            )));
         }
         let holder = vm.alloc(Obj::new(None, Kind::Array(keep)));
         vm.push(Value::Obj(holder));
@@ -5044,7 +5098,11 @@ mod tests {
     fn trimming() -> (Vm, String) {
         let (mut vm, hash) = program_vm();
         let items = (0..100)
-            .map(|i| Value::Obj(vm.alloc(Obj::new(None, Kind::Array(vec![Value::Num(i as f64)])))))
+            .map(|i| {
+                Slot::pack(Value::Obj(
+                    vm.alloc(Obj::new(None, Kind::Array(vec![Slot::num(i as f64)]))),
+                ))
+            })
             .collect();
         let holder = vm.alloc(Obj::new(None, Kind::Array(items)));
         vm.push(Value::Obj(holder));
@@ -5069,10 +5127,10 @@ mod tests {
             return false;
         };
         items.len() == 100
-            && items.iter().enumerate().all(|(i, v)| match v {
+            && items.iter().enumerate().all(|(i, v)| match v.get() {
                 Value::Obj(id) => matches!(
-                    &vm.heap[*id as usize].kind,
-                    Kind::Array(n) if matches!(n[..], [Value::Num(x)] if x == i as f64)
+                    &vm.heap[id as usize].kind,
+                    Kind::Array(n) if n.len() == 1 && matches!(n[0].get(), Value::Num(x) if x == i as f64)
                 ),
                 _ => false,
             })
@@ -5084,7 +5142,7 @@ mod tests {
         let mut made = std::collections::HashSet::new();
         while vm.gc.trim.is_some() {
             for _ in 0..STEP {
-                let id = vm.alloc(Obj::new(None, Kind::Array(vec![Value::Num(-1.0)])));
+                let id = vm.alloc(Obj::new(None, Kind::Array(vec![Slot::num(-1.0)])));
                 assert!(made.insert(id), "slot {id} given out twice");
                 vm.push(Value::Obj(id));
             }
@@ -5165,7 +5223,9 @@ mod tests {
         // After truncation resets `HeapMeter::objects`, live allocations past the cap are charged and caught.
         let mut items = Vec::with_capacity(10_000);
         for _ in 0..10_000 {
-            items.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+            items.push(Slot::pack(Value::Obj(
+                vm.alloc(Obj::new(None, Kind::Ordinary)),
+            )));
         }
         let holder = vm.alloc(Obj::new(None, Kind::Array(items)));
         vm.push(Value::Obj(holder));
@@ -5580,7 +5640,7 @@ mod tests {
         let mut items = Vec::with_capacity(5_000);
         for i in 0..5_000 {
             let s = vm.atoms.alloc(format!("live_str_{i:05}"));
-            items.push(Value::Str(s));
+            items.push(Slot::pack(Value::Str(s)));
         }
         assert!(vm.atoms.bufs_len() < base_bufs + 20_000);
         let holder = vm.alloc(Obj::new(None, Kind::Array(items)));
@@ -6543,7 +6603,9 @@ mod tests {
         let dead_count = 50_000usize;
         let mut keep = Vec::with_capacity(live_count);
         for _ in 0..live_count {
-            keep.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+            keep.push(Slot::pack(Value::Obj(
+                vm.alloc(Obj::new(None, Kind::Ordinary)),
+            )));
         }
         let holder = vm.alloc(Obj::new(None, Kind::Array(keep)));
         vm.push(Value::Obj(holder));
@@ -6644,7 +6706,9 @@ mod tests {
         // Above `IDLE_MAX` but below `trigger` with no request: early return leaves GC idle.
         let mut big = Vec::with_capacity(IDLE_MAX - live_count + 1_024);
         for _ in 0..(IDLE_MAX - live_count + 1_024) {
-            big.push(Value::Obj(vm.alloc(Obj::new(None, Kind::Ordinary))));
+            big.push(Slot::pack(Value::Obj(
+                vm.alloc(Obj::new(None, Kind::Ordinary)),
+            )));
         }
         let big_holder = vm.alloc(Obj::new(None, Kind::Array(big)));
         vm.push(Value::Obj(big_holder));

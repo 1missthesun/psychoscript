@@ -289,8 +289,8 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
         if let Kind::Array(items) = &vm.heap[id as usize].kind {
             let items = items.clone();
             let mut out = Vec::with_capacity(items.len());
-            for v in items {
-                out.push(to_u8(vm.number_of(&v)?));
+            for s in items {
+                out.push(to_u8(vm.number_of(&s.get())?));
             }
             return Ok(out);
         }
@@ -311,8 +311,8 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
             if let Kind::Array(items) = &vm.heap[did as usize].kind {
                 let items = items.clone();
                 let mut out = Vec::with_capacity(items.len());
-                for v in items {
-                    out.push(to_u8(vm.number_of(&v)?));
+                for s in items {
+                    out.push(to_u8(vm.number_of(&s.get())?));
                 }
                 return Ok(out);
             }
@@ -550,11 +550,12 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     // Only the views here: copying each part before the total is checked would let one buffer listed many times
     // fill the host's memory.
     let mut parts = Vec::with_capacity(items.len());
-    for item in &items {
-        match as_bytes(vm, item) {
+    for &item in &items {
+        let item = item.get();
+        match as_bytes(vm, &item) {
             Some(b) => parts.push(b),
             None => {
-                let d = describe_value(vm, item);
+                let d = describe_value(vm, &item);
                 return Err(vm.type_error(&format!(
                     "Buffer.concat expects an array of Buffers, received {d} in it."
                 )));

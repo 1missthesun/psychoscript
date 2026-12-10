@@ -93,7 +93,7 @@ impl Vm {
             self.heap[ctor as usize].proto = Some(p);
         }
         if let Kind::Closure(c) = &mut self.heap[ctor as usize].kind {
-            c.home = Value::Obj(proto);
+            c.home = Slot::pack(Value::Obj(proto));
         }
         let (pk, ck) = (self.names.prototype, self.names.constructor);
         self.define_flags(ctor, pk, Value::Obj(proto), FIXED);
@@ -166,7 +166,7 @@ impl Vm {
         let home = self.stack[at].get().as_obj().unwrap_or(0);
         let Value::Obj(fid) = f else { return Ok(()) };
         if let Kind::Closure(c) = &mut self.heap[fid as usize].kind {
-            c.home = Value::Obj(home);
+            c.home = Slot::pack(Value::Obj(home));
         }
         if key == self.names.prototype && self.class_of(&Value::Obj(home)) != 0 {
             return Err(
@@ -232,15 +232,15 @@ impl Vm {
 
     /// `Op::SetFields`.
     pub(crate) fn set_fields(&mut self) {
-        let f = self.pop();
+        let f = self.stack.pop().unwrap_or(Slot::UNDEF);
         let n = self.stack.len();
-        let (ctor, proto) = (self.stack[n - 2].get(), self.stack[n - 1].get());
-        if let Value::Obj(fid) = f
+        let (ctor, proto) = (self.stack[n - 2], self.stack[n - 1]);
+        if let Some(fid) = f.obj()
             && let Kind::Closure(c) = &mut self.heap[fid as usize].kind
         {
             c.home = proto;
         }
-        if let Value::Obj(cid) = ctor
+        if let Some(cid) = ctor.obj()
             && let Kind::Closure(c) = &mut self.heap[cid as usize].kind
         {
             c.fields = f;
@@ -250,20 +250,20 @@ impl Vm {
     /// `Op::InitFields` in the frame whose callee is at `callee`: calls the class's field initializer on `this` (on
     /// top), or gives undefined when it has none. Whether a frame was pushed.
     pub(crate) fn init_fields(&mut self, callee: Value) -> Result<bool, Value> {
-        let this = self.pop();
+        let this = self.stack.pop().unwrap_or(Slot::UNDEF);
         let fields = match callee {
             Value::Obj(id) => match &self.heap[id as usize].kind {
                 Kind::Closure(c) => c.fields,
-                _ => Value::Undef,
+                _ => Slot::UNDEF,
             },
-            _ => Value::Undef,
+            _ => Slot::UNDEF,
         };
-        if let Value::Undef = fields {
-            self.push(Value::Undef);
+        if fields.is_undef() {
+            self.stack.push(Slot::UNDEF);
             return Ok(false);
         }
-        self.push(fields);
-        self.push(this);
+        self.stack.push(fields);
+        self.stack.push(this);
         self.call_op(0)
     }
 
@@ -274,7 +274,7 @@ impl Vm {
         if let Value::Obj(fid) = f
             && let Kind::Closure(c) = &mut self.heap[fid as usize].kind
         {
-            c.home = ctor;
+            c.home = Slot::pack(ctor);
         }
         self.push(f);
         self.push(ctor);
@@ -547,7 +547,7 @@ impl Vm {
     pub(crate) fn home_of(&self, callee: Value) -> Value {
         match callee {
             Value::Obj(id) => match &self.heap[id as usize].kind {
-                Kind::Closure(c) => c.home,
+                Kind::Closure(c) => c.home.get(),
                 _ => Value::Undef,
             },
             _ => Value::Undef,

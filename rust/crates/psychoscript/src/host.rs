@@ -16,7 +16,7 @@ use crate::host_function::{
 use crate::object::*;
 use crate::runtime::{Run, Translate, TranslateFunctions, TranslatePromises};
 use crate::strings::Atom;
-use crate::value::{Id, Value};
+use crate::value::{Id, Slot, Value};
 use crate::vm::{NativeFn, Res, Vm};
 use crate::{Data, DiagnosticKind};
 
@@ -850,7 +850,7 @@ pub(crate) fn native(vm: &mut Vm, name: &str, length: u8, f: NativeFn, data: Val
         Some(proto),
         Kind::Native {
             f,
-            data,
+            data: Slot::pack(data),
             name,
             length,
             ctor: false,
@@ -1099,10 +1099,7 @@ fn template_raw(vm: &mut Vm, args: &[Value]) -> Option<Vec<HostString>> {
     };
     items
         .iter()
-        .map(|v| match v {
-            Value::Str(s) => Some(HostString::from_run_text(vm.text(*s))),
-            _ => None,
-        })
+        .map(|s| s.str_id().map(|id| HostString::from_run_text(vm.text(id))))
         .collect()
 }
 
@@ -1897,18 +1894,13 @@ impl ToHost<'_> {
 /// function that takes functions. The functions among the globals don't: what the host runs around their calls runs
 /// only when the program calls them.
 fn hosted(vm: &Vm, id: Id) -> Option<HostFunction> {
-    let Kind::Native {
-        f,
-        data: Value::Num(index),
-        ..
-    } = &vm.heap[id as usize].kind
-    else {
+    let Kind::Native { f, data, .. } = &vm.heap[id as usize].kind else {
         return None;
     };
-    if !std::ptr::fn_addr_eq(*f, host_native as crate::vm::NativeFn) {
+    if !data.is_num() || !std::ptr::fn_addr_eq(*f, host_native as crate::vm::NativeFn) {
         return None;
     }
-    let entry = vm.host.functions.get(*index as usize)?;
+    let entry = vm.host.functions.get(data.f() as usize)?;
     match &entry.f {
         Callee::Fn(f) if !entry.installed => Some(f.clone()),
         _ => None,
@@ -1966,15 +1958,12 @@ pub(crate) fn suspend_blockers(vm: &Vm) -> SuspendBlockers {
     crate::reach::roots(vm, &mut |r| see(r, &mut work));
     while let Some(id) = work.pop() {
         let o = &vm.heap[id as usize];
-        if let Kind::Native {
-            f,
-            data: Value::Num(index),
-            ..
-        } = &o.kind
+        if let Kind::Native { f, data, .. } = &o.kind
+            && data.is_num()
             && std::ptr::fn_addr_eq(*f, host_native as crate::vm::NativeFn)
             && let Some(FnEntry {
                 f: Callee::Fn(hf), ..
-            }) = vm.host.functions.get(*index as usize)
+            }) = vm.host.functions.get(data.f() as usize)
             && let Some(guard) = &hf.suspend_guard
             && guard.is_active()
         {
@@ -2221,12 +2210,12 @@ fn array_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<H
         _ => Vec::new(),
     };
     let mut out = Vec::with_capacity(items.len());
-    for item in &items {
-        if matches!(item, Value::Uninit) {
+    for &item in &items {
+        if item.is_uninit() {
             out.push(None);
             continue;
         }
-        match to_host(vm, item, depth + 1, cx) {
+        match to_host(vm, &item.get(), depth + 1, cx) {
             Ok(item) => out.push(Some(item.unwrap_or(HostValue::Null))),
             Err(e) => return Err(e),
         }
@@ -2259,8 +2248,8 @@ fn collection_to_host(
     cx: &mut ToHost,
 ) -> Result<HostValue, Value> {
     let (is_map, entries): (bool, Vec<(Value, Value)>) = match &vm.heap[id as usize].kind {
-        Kind::Map(m) => (true, m.iter().copied().collect()),
-        Kind::Set(m) => (false, m.iter().copied().collect()),
+        Kind::Map(m) => (true, m.iter().collect()),
+        Kind::Set(s) => (false, s.iter().map(|k| (k, Value::Undef)).collect()),
         _ => (false, Vec::new()),
     };
     let mut kept =
@@ -2507,8 +2496,8 @@ fn collection_from_host(
                 let k = from_host(vm, item, label, &place.child(None), depth + 1)?;
                 let mk = vm.map_key(&k);
                 let entry_key = vm.map_entry_key(mk, k);
-                if let Kind::Set(m) = &mut vm.heap[id as usize].kind {
-                    m.set(mk, entry_key, Value::Undef);
+                if let Kind::Set(s) = &mut vm.heap[id as usize].kind {
+                    s.add(mk, entry_key);
                 }
             }
             Value::Obj(id)
@@ -2826,7 +2815,7 @@ fn reader_closed(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res 
         return Ok(Value::Undef);
     };
     let (watch, cached) = match &vm.heap[data as usize].kind {
-        Kind::Array(items) if items.len() == 2 => (items[0], items[1]),
+        Kind::Array(items) if items.len() == 2 => (items[0].get(), items[1].get()),
         _ => return Ok(Value::Undef),
     };
     if let Value::Obj(_) = cached {
@@ -2840,7 +2829,7 @@ fn reader_closed(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res 
         && vm.is_promise(p)
         && let Kind::Array(items) = &mut vm.heap[data as usize].kind
     {
-        items[1] = got;
+        items[1] = Slot::pack(got);
     }
     Ok(got)
 }

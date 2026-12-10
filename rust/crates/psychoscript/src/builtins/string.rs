@@ -1042,8 +1042,7 @@ pub(crate) fn replace_with_step(
     };
     let f = fr.slot(vm, REP_F);
     vm.stack.extend_from_slice(&[f, crate::value::Slot::UNDEF]);
-    vm.stack
-        .extend(args.iter().map(|v| crate::value::Slot::pack(*v)));
+    vm.stack.extend_from_slice(&args);
     vm.native_call(args.len())
 }
 
@@ -1717,7 +1716,7 @@ impl crate::native::ForOf for SumPrecise {
         if items.len() >= crate::ops::MAX_ARRAY_LEN {
             return Err(vm.range_error("Invalid array length"));
         }
-        items.push(x);
+        items.push(crate::value::Slot::pack(x));
         Ok(crate::native::Flow::Next)
     }
 
@@ -1727,7 +1726,7 @@ impl crate::native::ForOf for SumPrecise {
             .as_obj()
             .unwrap_or(0);
         let values: Vec<f64> = match &vm.heap[values as usize].kind {
-            Kind::Array(items) => items.iter().map(Value::as_num).collect(),
+            Kind::Array(items) => items.iter().map(|s| s.as_num()).collect(),
             _ => Vec::new(),
         };
         super::fuel::native(vm);

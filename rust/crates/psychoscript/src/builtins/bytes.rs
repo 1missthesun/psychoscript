@@ -1365,13 +1365,16 @@ impl ForOf for Collect {
             .obj()
             .map(|o| &mut vm.heap[o as usize].kind)
         {
-            values.push(x);
+            values.push(Slot::pack(x));
         }
         Ok(Flow::Next)
     }
 
     fn finish(vm: &mut Vm, fr: Frame) -> Res {
-        let values = values_of(vm, fr.slot(vm, COL_VALUES)).to_vec();
+        let values: Vec<Value> = values_of(vm, fr.slot(vm, COL_VALUES))
+            .iter()
+            .map(|s| s.get())
+            .collect();
         let into = match fr.get(vm, COL_TARGET) {
             Value::Obj(target) => Sink::Set {
                 target,
@@ -1401,7 +1404,7 @@ impl ForOf for Collect {
                     .map(|o| &mut vm.heap[o as usize].kind)
                     && let Some(v) = values.get_mut(k)
                 {
-                    *v = r.get();
+                    *v = r;
                 }
                 fuel::step(vm);
                 collect_map(vm, fr, k + 1)
@@ -1419,10 +1422,10 @@ fn collect_map(vm: &mut Vm, fr: Frame, k: usize) -> Result<Step, Value> {
     };
     fr.set_index(vm, COL_K, k);
     let (f, this_arg) = (fr.slot(vm, COL_MAPPER), fr.slot(vm, COL_THIS));
-    fr.call_slots(vm, f, this_arg, [Slot::pack(v), Slot::index(k)])
+    fr.call_slots(vm, f, this_arg, [v, Slot::index(k)])
 }
 
-fn values_of(vm: &Vm, s: Slot) -> &[Value] {
+fn values_of(vm: &Vm, s: Slot) -> &[Slot] {
     match s.obj().map(|o| &vm.heap[o as usize].kind) {
         Some(Kind::Array(values)) => values,
         _ => &[],
@@ -2335,7 +2338,7 @@ fn push_out(vm: &mut Vm, fr: Frame, v: Value) {
         .obj()
         .map(|o| &mut vm.heap[o as usize].kind)
     {
-        out.push(v);
+        out.push(Slot::pack(v));
     }
 }
 
@@ -2354,8 +2357,8 @@ fn walk_end(vm: &mut Vm, fr: Frame, mode: usize) -> Result<Step, Value> {
                 return Err(vm.range_error("Invalid array length"));
             }
             let mut data = Vec::with_capacity(values.len() * size);
-            for v in &values {
-                data.extend_from_slice(&element_bytes(vm, source.elem, v)?[..size]);
+            for &s in &values {
+                data.extend_from_slice(&element_bytes(vm, source.elem, &s.get())?[..size]);
             }
             fuel::native(vm);
             Some(match source.elem {

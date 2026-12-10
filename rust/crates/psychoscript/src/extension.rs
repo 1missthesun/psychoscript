@@ -58,7 +58,7 @@ pub(crate) struct BootImage {
     pub global_map: FxHashMap<Atom, Value>,
     pub char_strs: Vec<StrId>,
     pub protos: Vec<Arc<FuncProto>>,
-    pub consts: Vec<Value>,
+    pub consts: Vec<Slot>,
     pub templates: Vec<TemplateSite>,
     pub template_objs: Vec<Option<Id>>,
     pub globals: Vec<Value>,
@@ -199,9 +199,9 @@ fn module_entry(vm: &mut Vm, entry_idx: usize) -> Value {
         crate::object::Kind::Closure(Box::new(crate::object::Closure {
             proto,
             upvals: vm.no_upvals.clone(),
-            this: Value::Undef,
-            home: Value::Undef,
-            fields: Value::Undef,
+            this: Slot::UNDEF,
+            home: Slot::UNDEF,
+            fields: Slot::UNDEF,
         })),
     )))
 }

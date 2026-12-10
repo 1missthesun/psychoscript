@@ -1247,18 +1247,16 @@ impl Vm {
                 }
                 if let Kind::Array(items) = &o.kind {
                     let mut out = Vec::new();
-                    for v in items.iter() {
+                    for &s in items {
                         if *left == 0 {
                             break;
                         }
-                        out.push(match v {
+                        out.push(if s.is_uninit() {
                             // A hole counts as the slot it takes.
-                            Value::Uninit => {
-                                *left =
-                                    left.saturating_sub(std::mem::size_of::<Option<HostValue>>());
-                                None
-                            }
-                            v => Some(self.derived_copy(v, depth + 1, left)),
+                            *left = left.saturating_sub(std::mem::size_of::<Option<HostValue>>());
+                            None
+                        } else {
+                            Some(self.derived_copy(&s.get(), depth + 1, left))
                         });
                     }
                     return HostValue::Array(out);
@@ -2056,7 +2054,7 @@ impl Vm {
         if let Value::Obj(id) = self.top() {
             self.heap.mark_contained_slice(&items);
             if let Kind::Array(arr) = &mut self.heap[id as usize].kind {
-                arr.extend(items);
+                arr.extend(items.into_iter().map(Slot::pack));
             }
         }
         Ok(())
@@ -2793,9 +2791,9 @@ impl Vm {
                 if let Value::Obj(a) = inner
                     && let Kind::Array(items) = &self.heap[a as usize].kind
                 {
-                    let items: Vec<Value> = items.clone();
-                    for v in &items {
-                        all = self.union(all, self.set_of(v));
+                    let items: Vec<Slot> = items.clone();
+                    for &s in &items {
+                        all = self.union(all, self.set_of(&s.get()));
                     }
                 }
                 self.decide(DecisionKind::Sort, all, None)?;

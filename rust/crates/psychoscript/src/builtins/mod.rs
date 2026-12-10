@@ -22,7 +22,7 @@ mod uri;
 pub mod web;
 
 use crate::object::*;
-use crate::value::{Id, Value};
+use crate::value::{Id, Slot, Value};
 use crate::vm::{NativeFn, Res, Vm};
 
 /// The fresh runtime, made once for the process: what `Vm::new_scratch` and `Vm::setup` make before any program or
@@ -319,7 +319,7 @@ impl Vm {
             Some(proto),
             Kind::Native {
                 f,
-                data,
+                data: Slot::pack(data),
                 name,
                 length,
                 ctor: false,
@@ -375,7 +375,7 @@ impl Vm {
             Some(fp),
             Kind::Native {
                 f,
-                data,
+                data: Slot::pack(data),
                 name: name_atom,
                 length,
                 ctor: true,
@@ -402,7 +402,7 @@ impl Vm {
 
     pub fn native_data(&self, callee: Id) -> Value {
         match &self.heap[callee as usize].kind {
-            Kind::Native { data, .. } => *data,
+            Kind::Native { data, .. } => data.get(),
             _ => Value::Undef,
         }
     }
@@ -431,7 +431,7 @@ impl Vm {
             Some(object_proto),
             Kind::Native {
                 f: function_proto_call,
-                data: Value::Undef,
+                data: Slot::UNDEF,
                 name,
                 length: 0,
                 ctor: false,
@@ -537,12 +537,12 @@ pub fn builtin_string(vm: &mut Vm, v: &Value) -> Result<String, Value> {
         Kind::Array(items) => {
             let items = items.clone();
             let mut out = String::new();
-            for (i, item) in items.iter().enumerate() {
+            for (i, &item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                if !matches!(item, Value::Undef | Value::Null | Value::Uninit) {
-                    out.push_str(&builtin_string(vm, item)?);
+                if !item.is_nullish() && !item.is_uninit() {
+                    out.push_str(&builtin_string(vm, &item.get())?);
                 }
                 if out.len() > crate::ops::MAX_STRING_LEN {
                     return Err(vm.range_error("Invalid string length"));

@@ -183,15 +183,16 @@ fn to_data_inner(
                 Kind::Array(items) => {
                     let items = items.clone();
                     let mut out = Vec::with_capacity(items.len());
-                    for (i, item) in items.iter().enumerate() {
+                    for (i, &item) in items.iter().enumerate() {
                         out.push(
-                            to_data_inner(vm, item, Key::Index(i), stack)?.unwrap_or(Data::Null),
+                            to_data_inner(vm, &item.get(), Key::Index(i), stack)?
+                                .unwrap_or(Data::Null),
                         );
                     }
                     Data::Array(out)
                 }
-                Kind::Set(m) => {
-                    let items: Vec<Value> = m.iter().map(|(k, _)| *k).collect();
+                Kind::Set(s) => {
+                    let items: Vec<Value> = s.iter().collect();
                     let mut out = Vec::with_capacity(items.len());
                     for (i, item) in items.iter().enumerate() {
                         out.push(
@@ -749,8 +750,8 @@ fn digits(buf: &mut [u8; 20], n: u64) -> &str {
 fn array_item(vm: &Vm, id: Id, i: usize) -> Value {
     match &vm.heap[id as usize].kind {
         Kind::Array(items) => match items.get(i) {
-            Some(Value::Uninit) | None => Value::Undef,
-            Some(v) => *v,
+            Some(&s) if !s.is_uninit() => s.get(),
+            _ => Value::Undef,
         },
         _ => Value::Undef,
     }
@@ -831,12 +832,8 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
     if let Some(allow) = allow {
         let own = vm.stack.split_off(start);
         if let Kind::Array(listed) = &vm.heap[allow as usize].kind {
-            vm.stack.extend(
-                listed
-                    .iter()
-                    .map(|k| Slot::pack(*k))
-                    .filter(|k| own.contains(k)),
-            );
+            vm.stack
+                .extend(listed.iter().copied().filter(|k| own.contains(k)));
         }
     }
     vm.stack.len() - start
@@ -1394,10 +1391,7 @@ fn allow_list(vm: &mut Vm, fr: crate::native::Frame) -> Option<Vec<Atom>> {
     };
     Some(
         keys.iter()
-            .filter_map(|k| match k {
-                Value::Str(s) => Some(vm.atoms.intern_id(*s)),
-                _ => None,
-            })
+            .filter_map(|k| k.str_id().map(|s| vm.atoms.intern_id(s)))
             .collect(),
     )
 }
@@ -1721,19 +1715,19 @@ impl<'s> Parser<'s> {
             return Err(vm.range_error("Maximum call stack size exceeded"));
         }
         self.i += 1;
-        let mut items = Vec::new();
+        let mut items: Vec<Slot> = Vec::new();
         let children = self.children(vm);
         self.ws();
         if self.s.get(self.i) == Some(&b']') {
             self.i += 1;
             let nested = self.depth > 1;
             self.depth -= 1;
-            let a = vm.new_array_marked_contained(items, nested);
+            let a = vm.new_array_marked_contained_slots(items, nested);
             return Ok(self.snapshot_of(vm, a, children));
         }
         loop {
             self.ws();
-            items.push(self.value(vm)?);
+            items.push(Slot::pack(self.value(vm)?));
             if let Some(c) = children {
                 let a = vm.atoms.intern(&(items.len() - 1).to_string());
                 vm.define(c, a, self.snapshot);
@@ -1745,7 +1739,7 @@ impl<'s> Parser<'s> {
                     self.i += 1;
                     let nested = self.depth > 1;
                     self.depth -= 1;
-                    let a = vm.new_array_marked_contained(items, nested);
+                    let a = vm.new_array_marked_contained_slots(items, nested);
                     return Ok(self.snapshot_of(vm, a, children));
                 }
                 _ => return Err(self.error(vm)),
@@ -1972,13 +1966,13 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                         _ => items,
                     };
                     out.push('[');
-                    for (i, item) in items.iter().enumerate() {
+                    for (i, &item) in items.iter().enumerate() {
                         if i > 0 {
                             out.push(',');
                         }
                         // A hole prints as nothing, as in an array literal.
-                        if !matches!(item, Value::Uninit) {
-                            format_inner(vm, out, item, seen);
+                        if !item.is_uninit() {
+                            format_inner(vm, out, &item.get(), seen);
                         }
                     }
                     // An array too long to lay out shows the elements it starts with.
@@ -2016,28 +2010,29 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                     let s = error_to_string(vm, id);
                     out.push_str(&s);
                 }
-                Kind::Map(m) | Kind::Set(m) => {
-                    let is_set = matches!(vm.heap[id as usize].kind, Kind::Set(_));
-                    let entries: Vec<(Value, Value)> = m.iter().cloned().collect();
-                    let _ = write!(
-                        out,
-                        "{}({}) [",
-                        if is_set { "Set" } else { "Map" },
-                        entries.len()
-                    );
+                Kind::Map(m) => {
+                    let entries: Vec<(Value, Value)> = m.iter().collect();
+                    let _ = write!(out, "Map({}) [", entries.len());
                     for (i, (k, val)) in entries.iter().enumerate() {
                         if i > 0 {
                             out.push(',');
                         }
-                        if is_set {
-                            format_inner(vm, out, k, seen);
-                        } else {
-                            out.push('[');
-                            format_inner(vm, out, k, seen);
+                        out.push('[');
+                        format_inner(vm, out, k, seen);
+                        out.push(',');
+                        format_inner(vm, out, val, seen);
+                        out.push(']');
+                    }
+                    out.push(']');
+                }
+                Kind::Set(s) => {
+                    let entries: Vec<Value> = s.iter().collect();
+                    let _ = write!(out, "Set({}) [", entries.len());
+                    for (i, k) in entries.iter().enumerate() {
+                        if i > 0 {
                             out.push(',');
-                            format_inner(vm, out, val, seen);
-                            out.push(']');
                         }
+                        format_inner(vm, out, k, seen);
                     }
                     out.push(']');
                 }
@@ -2069,7 +2064,9 @@ pub fn holds_runtime_reference(vm: &Vm, v: &Value) -> bool {
         let o = &vm.heap[id as usize];
         match &o.kind {
             Kind::Ordinary => {}
-            Kind::Array(items) | Kind::Arguments(items) => pending.extend(items.iter().copied()),
+            Kind::Array(items) | Kind::Arguments(items) => {
+                pending.extend(items.iter().map(|s| s.get()));
+            }
             _ => return true,
         }
         pending.extend(

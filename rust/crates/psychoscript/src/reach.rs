@@ -67,7 +67,7 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
                 t.atom(a);
             }
         }
-        t.vals(vm.consts.iter());
+        t.slot_vals(&vm.consts);
         for site in vm.templates_ref() {
             t.vals(site.cooked.iter().flatten());
             t.vals(site.raw.iter());
@@ -250,18 +250,36 @@ pub fn bulk_of<const EPHEMERONS: bool>(
         to.saturating_sub(props.len()),
     );
     match &o.kind {
-        Kind::Array(items) | Kind::Arguments(items) => t.vals(range(items, from, to)),
+        Kind::Array(items) | Kind::Arguments(items) => t.slot_vals(range(items, from, to)),
         Kind::ListIter { items, .. } => t.vals(range(items, from, to)),
-        Kind::Map(m) | Kind::Set(m) => {
-            for (k, v) in range(m.slots(), from, to).iter().flatten() {
-                t.val(k);
-                t.val(v);
+        Kind::Map(m) => {
+            for &(k, v) in range(m.slots(), from, to) {
+                if !k.is_tombstone() {
+                    t.slot_val(k);
+                    t.slot_val(v);
+                }
             }
         }
-        Kind::WeakMap(m) | Kind::WeakSet(m) if !EPHEMERONS => {
-            for (k, v) in range(m.slots(), from, to).iter().flatten() {
-                t.val(k);
-                t.val(v);
+        Kind::Set(s) => {
+            for &k in range(s.slots(), from, to) {
+                if !k.is_tombstone() {
+                    t.slot_val(k);
+                }
+            }
+        }
+        Kind::WeakMap(m) if !EPHEMERONS => {
+            for &(k, v) in range(m.slots(), from, to) {
+                if !k.is_tombstone() {
+                    t.slot_val(k);
+                    t.slot_val(v);
+                }
+            }
+        }
+        Kind::WeakSet(s) if !EPHEMERONS => {
+            for &k in range(s.slots(), from, to) {
+                if !k.is_tombstone() {
+                    t.slot_val(k);
+                }
             }
         }
         // WeakMap and WeakSet entries are ephemerons, traced by the collector and heap meter.
@@ -275,8 +293,10 @@ pub fn bulk_len_of<const EPHEMERONS: bool>(o: &Obj) -> usize {
         + match &o.kind {
             Kind::Array(items) | Kind::Arguments(items) => items.len(),
             Kind::ListIter { items, .. } => items.len(),
-            Kind::Map(m) | Kind::Set(m) => m.slots().len(),
-            Kind::WeakMap(m) | Kind::WeakSet(m) if !EPHEMERONS => m.slots().len(),
+            Kind::Map(m) => m.slots().len(),
+            Kind::Set(s) => s.slots().len(),
+            Kind::WeakMap(m) if !EPHEMERONS => m.slots().len(),
+            Kind::WeakSet(s) if !EPHEMERONS => s.slots().len(),
             _ => 0,
         }
 }
@@ -311,6 +331,19 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
     fn vals<'a>(&mut self, vs: impl IntoIterator<Item = &'a Value>) {
         for v in vs {
             self.val(v);
+        }
+    }
+
+    #[inline(always)]
+    fn slot_val(&mut self, s: Slot) {
+        if !s.is_num() {
+            self.val(&s.get());
+        }
+    }
+
+    fn slot_vals(&mut self, slots: &[Slot]) {
+        for &s in slots {
+            self.slot_val(s);
         }
     }
 
@@ -429,16 +462,16 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 }
             }
             Kind::Closure(c) => {
-                self.val(&c.this);
-                self.val(&c.home);
-                self.val(&c.fields);
+                self.slot_val(c.this);
+                self.slot_val(c.home);
+                self.slot_val(c.fields);
                 for cell in c.upvals.iter() {
                     (self.0)(Ref::Cell(*cell));
                 }
             }
             Kind::Native { data, name, .. } => {
                 self.atom(*name);
-                self.val(data);
+                self.slot_val(*data);
             }
             Kind::Bound(b) => {
                 self.val(&b.0);
@@ -505,7 +538,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             }
             Kind::AsyncFromSync { sync, next } => {
                 self.id(*sync);
-                self.val(next);
+                self.slot_val(*next);
             }
             #[cfg(feature = "labels")]
             Kind::Labeled { value, .. } => self.val(value),

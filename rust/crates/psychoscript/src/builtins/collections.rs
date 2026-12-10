@@ -138,17 +138,33 @@ fn map_of<const SET: bool>(vm: &mut Vm, this: &Value, what: &str) -> Result<Id, 
 }
 
 #[inline(always)]
-fn table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
+fn map_table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
     match &mut vm.heap[id as usize].kind {
-        Kind::Map(m) | Kind::Set(m) => m,
+        Kind::Map(m) => m,
         _ => unreachable!("checked by map_of"),
     }
 }
 
 #[inline(always)]
-fn table_ref(vm: &Vm, id: Id) -> &OrderedMap {
+fn map_table_ref(vm: &Vm, id: Id) -> &OrderedMap {
     match &vm.heap[id as usize].kind {
-        Kind::Map(m) | Kind::Set(m) => m,
+        Kind::Map(m) => m,
+        _ => unreachable!("checked by map_of"),
+    }
+}
+
+#[inline(always)]
+fn set_table(vm: &mut Vm, id: Id) -> &mut OrderedSet {
+    match &mut vm.heap[id as usize].kind {
+        Kind::Set(s) => s,
+        _ => unreachable!("checked by map_of"),
+    }
+}
+
+#[inline(always)]
+fn set_table_ref(vm: &Vm, id: Id) -> &OrderedSet {
+    match &vm.heap[id as usize].kind {
+        Kind::Set(s) => s,
         _ => unreachable!("checked by map_of"),
     }
 }
@@ -163,7 +179,7 @@ impl ForOf for FillCollection {
         if matches!(vm.heap[id as usize].kind, Kind::Set(_)) {
             let key = vm.map_key(&x);
             let entry_key = vm.map_entry_key(key, x);
-            table(vm, id).set(key, entry_key, Value::Undef);
+            set_table(vm, id).add(key, entry_key);
             fuel::native(vm);
             return Ok(Flow::Next);
         }
@@ -194,7 +210,7 @@ impl ForOf for FillCollection {
 fn map_entry(vm: &mut Vm, id: Id, k: Value, v: Value) -> Flow {
     let key = vm.map_key(&k);
     let entry_key = vm.map_entry_key(key, k);
-    table(vm, id).set(key, entry_key, v);
+    map_table(vm, id).set(key, entry_key, v);
     fuel::native(vm);
     Flow::Next
 }
@@ -236,14 +252,14 @@ fn map_get(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
         return Ok(Value::Undef);
     };
-    Ok(table_ref(vm, id).get(key).unwrap_or_default())
+    Ok(map_table_ref(vm, id).get(key).unwrap_or_default())
 }
 
 fn map_set(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<false>(vm, &this, "set")?;
     let key = vm.map_key(&arg(args, 0));
     let entry_key = vm.map_entry_key(key, arg(args, 0));
-    table(vm, id).set(key, entry_key, arg(args, 1));
+    map_table(vm, id).set(key, entry_key, arg(args, 1));
     Ok(this)
 }
 
@@ -251,7 +267,7 @@ fn set_add(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<true>(vm, &this, "add")?;
     let key = vm.map_key(&arg(args, 0));
     let entry_key = vm.map_entry_key(key, arg(args, 0));
-    table(vm, id).set(key, entry_key, Value::Undef);
+    set_table(vm, id).add(key, entry_key);
     Ok(this)
 }
 
@@ -264,7 +280,12 @@ fn map_has<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> 
     let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
         return Ok(Value::Bool(false));
     };
-    Ok(Value::Bool(table_ref(vm, id).has(key)))
+    let found = if SET {
+        set_table_ref(vm, id).has(key)
+    } else {
+        map_table_ref(vm, id).has(key)
+    };
+    Ok(Value::Bool(found))
 }
 
 fn map_delete<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
@@ -272,12 +293,21 @@ fn map_delete<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) 
     let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
         return Ok(Value::Bool(false));
     };
-    Ok(Value::Bool(table(vm, id).delete(key)))
+    let deleted = if SET {
+        set_table(vm, id).delete(key)
+    } else {
+        map_table(vm, id).delete(key)
+    };
+    Ok(Value::Bool(deleted))
 }
 
 fn map_clear<const SET: bool>(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let id = map_of::<SET>(vm, &this, "clear")?;
-    table(vm, id).clear();
+    if SET {
+        set_table(vm, id).clear();
+    } else {
+        map_table(vm, id).clear();
+    }
     Ok(Value::Undef)
 }
 
@@ -315,10 +345,13 @@ pub(crate) fn map_for_each_step(
         Input::Threw(e) => return Err(e),
         Input::Start | Input::Finished(_) => {}
     }
-    let is_set = matches!(vm.heap[id as usize].kind, Kind::Set(_));
-    if let Some((k, v)) = table(vm, id).next_entry(&mut at) {
+    let next = match &vm.heap[id as usize].kind {
+        Kind::Map(m) => m.next_entry(&mut at),
+        Kind::Set(s) => s.next_entry(&mut at).map(|k| (k, k)),
+        _ => None,
+    };
+    if let Some((k, v)) = next {
         fr.set_index(vm, 2, at as usize);
-        let v = if is_set { k } else { v };
         let (f, this_arg) = (fr.slot(vm, 0), fr.slot(vm, 1));
         return fr.call_slots(vm, f, this_arg, [Slot::pack(v), Slot::pack(k), this]);
     }
@@ -521,7 +554,9 @@ pub(crate) fn combine_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step,
         }
         Input::Returned(r) => {
             let list = match r.obj().map(|id| &mut vm.heap[id as usize].kind) {
-                Some(Kind::Array(items)) => std::mem::take(items),
+                Some(Kind::Array(items)) => {
+                    std::mem::take(items).into_iter().map(Slot::get).collect()
+                }
                 _ => Vec::new(),
             };
             vm.bytecode_builtin();
@@ -550,7 +585,7 @@ impl ForOf for Collect {
         if let Some(list) = fr.slot(vm, FOR_OF_SLOTS).obj()
             && let Kind::Array(items) = &mut vm.heap[list as usize].kind
         {
-            items.push(x);
+            items.push(Slot::pack(x));
         }
         Ok(Flow::Next)
     }

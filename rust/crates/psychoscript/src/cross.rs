@@ -273,12 +273,9 @@ impl FastWalk {
         let items: Vec<Value> = match &vm.heap[id as usize].kind {
             Kind::Array(items) => items
                 .iter()
-                .map(|v| match v {
-                    Value::Uninit => Value::Undef,
-                    v => *v,
-                })
+                .map(|&s| if s.is_uninit() { Value::Undef } else { s.get() })
                 .collect(),
-            Kind::Set(m) => m.iter().map(|(k, _)| *k).collect(),
+            Kind::Set(s) => s.iter().collect(),
             _ => Vec::new(),
         };
         let mut out = Vec::with_capacity(items.len());
@@ -378,8 +375,8 @@ fn plain_json(vm: &Vm, v: &Value) -> Option<Data> {
     Some(match &vm.heap[id as usize].kind {
         Kind::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
-            for i in items {
-                out.push(plain_json(vm, i).unwrap_or(Data::Null));
+            for &i in items {
+                out.push(plain_json(vm, &i.get()).unwrap_or(Data::Null));
             }
             Data::Array(out)
         }
@@ -635,13 +632,11 @@ fn call_to_json(vm: &mut Vm, fr: crate::native::Frame) -> Result<crate::native::
 /// snapshot names it with the host's natives (`host::snapshot_natives`): the heap may still hold one when the run
 /// suspends.
 pub(crate) fn park(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
-    if let Kind::Native {
-        data: Value::Num(c),
-        ..
-    } = vm.heap[callee as usize].kind
+    if let Kind::Native { data, .. } = vm.heap[callee as usize].kind
+        && data.is_num()
     {
         vm.park = true;
-        vm.park_coroutine = c as u32;
+        vm.park_coroutine = data.f() as u32;
     }
     vm.bytecode_builtin();
     Ok(Value::Undef)
@@ -821,7 +816,7 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                         let target = match val {
                             Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Set(_)) => {
                                 let items = match &vm.heap[id as usize].kind {
-                                    Kind::Set(m) => m.iter().map(|(k, _)| *k).collect(),
+                                    Kind::Set(s) => s.iter().collect(),
                                     _ => Vec::new(),
                                 };
                                 vm.new_array(items)
@@ -933,8 +928,8 @@ fn returned(vm: &mut Vm, c: &mut Cross, v: Value) -> Result<Act, Value> {
                 v
             };
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                items.resize(at, Value::Null);
-                items.push(v);
+                items.resize(at, Slot::NULL);
+                items.push(Slot::pack(v));
                 vm.heap.mark_contained(v);
             }
             *i += 1;
@@ -1163,7 +1158,7 @@ fn await_for(vm: &mut Vm, state: Id, v: Value) {
 /// The awaited promise of an `async` host function's wait settled.
 fn resume_wait(vm: &mut Vm, state: Id, outcome: Result<Value, Value>) -> Result<(), Value> {
     let item = |vm: &Vm, i: usize| match &vm.heap[state as usize].kind {
-        Kind::Array(items) => items.get(i).copied().unwrap_or(Value::Undef),
+        Kind::Array(items) => items.get(i).copied().unwrap_or_default().get(),
         _ => Value::Undef,
     };
     let Value::Obj(p) = item(vm, 4) else {
@@ -1182,7 +1177,7 @@ fn resume_wait(vm: &mut Vm, state: Id, outcome: Result<Value, Value>) -> Result<
     let promises = list(vm, item(vm, 0));
     if let Some(&awaited) = promises.get(next) {
         if let Kind::Array(items) = &mut vm.heap[state as usize].kind {
-            items[1] = Value::Num(next as f64);
+            items[1] = Slot::index(next);
         }
         await_for(vm, state, awaited);
         return Ok(());
@@ -1210,7 +1205,7 @@ fn resume_wait(vm: &mut Vm, state: Id, outcome: Result<Value, Value>) -> Result<
 fn list(vm: &Vm, v: Value) -> Vec<Value> {
     match v {
         Value::Obj(id) => match &vm.heap[id as usize].kind {
-            Kind::Array(items) => items.clone(),
+            Kind::Array(items) => items.iter().map(|s| s.get()).collect(),
             _ => Vec::new(),
         },
         _ => Vec::new(),

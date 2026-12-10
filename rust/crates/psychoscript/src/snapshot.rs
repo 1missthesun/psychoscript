@@ -271,7 +271,7 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
                 ..
             } => {
                 h.n(1);
-                h.val(data);
+                h.val(&data.get());
                 h.n(*name as u64);
                 h.n(*length as u64);
                 h.n(*ctor as u64);
@@ -294,7 +294,7 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
         .iter()
         .map(|s| s.get())
         .chain(vm.globals.iter().copied())
-        .chain(vm.consts.iter().copied())
+        .chain(vm.consts.iter().map(|s| s.get()))
     {
         h.val(&v);
     }
@@ -755,6 +755,10 @@ impl Enc<'_> {
         self.val(&s.get())
     }
 
+    fn slots(&self, items: &[Slot]) -> J {
+        J::Array(items.iter().map(|s| self.slot(s)).collect())
+    }
+
     fn vals(&self, items: &[Value]) -> J {
         J::Array(items.iter().map(|v| self.val(v)).collect())
     }
@@ -816,6 +820,16 @@ impl Enc<'_> {
             .map(|(p, k, v)| json!([p, self.val(&k), self.val(&v)]))
             .collect();
         json!([m.end(), entries])
+    }
+
+    /// The live set items with their logical positions (same wire shape as `map`, with `undefined` values).
+    fn set(&self, s: &OrderedSet) -> J {
+        let undef = self.val(&Value::Undef);
+        let entries: Vec<J> = s
+            .positioned()
+            .map(|(p, k)| json!([p, self.val(&k), undef]))
+            .collect();
+        json!([s.end(), entries])
     }
 
     fn reaction(&self, r: &Reaction) -> J {
@@ -1147,17 +1161,17 @@ impl Enc<'_> {
     fn kind(&mut self, k: &Kind) -> R<J> {
         Ok(match k {
             Kind::Ordinary => J::from("o"),
-            Kind::Array(items) => json!(["a", self.vals(items)]),
-            Kind::Arguments(items) => json!(["g", self.vals(items)]),
+            Kind::Array(items) => json!(["a", self.slots(items)]),
+            Kind::Arguments(items) => json!(["g", self.slots(items)]),
             Kind::Closure(c) => {
                 let proto = self.proto(&c.proto)?;
                 json!([
                     "c",
                     proto,
                     c.upvals.to_vec(),
-                    self.val(&c.this),
-                    self.val(&c.home),
-                    self.val(&c.fields)
+                    self.slot(&c.this),
+                    self.slot(&c.home),
+                    self.slot(&c.fields)
                 ])
             }
             Kind::Native {
@@ -1173,7 +1187,7 @@ impl Enc<'_> {
                         "The run can't be suspended: it holds a native function this build can't name.",
                     ));
                 };
-                json!(["n", i, self.val(data), name, length, ctor])
+                json!(["n", i, self.slot(data), name, length, ctor])
             }
             Kind::Bound(b) => json!(["b", self.val(&b.0), self.val(&b.1), self.vals(&b.2)]),
             Kind::Error(f) => match f {
@@ -1204,9 +1218,9 @@ impl Enc<'_> {
                 json!(["p", state, reactions, call_site(&d.site), thrown(&d.thrown)])
             }
             Kind::Map(m) => json!(["m", self.map(m)]),
-            Kind::Set(m) => json!(["s", self.map(m)]),
+            Kind::Set(s) => json!(["s", self.set(s)]),
             Kind::WeakMap(m) => json!(["wm", self.map(m)]),
-            Kind::WeakSet(m) => json!(["ws", self.map(m)]),
+            Kind::WeakSet(s) => json!(["ws", self.set(s)]),
             Kind::Generator(g) => json!(["gen", self.gen_state(g)?]),
             Kind::ArrayIter { target, pos, kind } => json!(["ai", target, pos, iter_kind(*kind)]),
             Kind::MapIter { target, pos, kind } => json!(["mi", target, pos, iter_kind(*kind)]),
@@ -1305,7 +1319,7 @@ impl Enc<'_> {
                     .collect();
                 json!(["ag", self.gen_state(&a.state)?, phase, queue])
             }
-            Kind::AsyncFromSync { sync, next } => json!(["afs", sync, self.val(next)]),
+            Kind::AsyncFromSync { sync, next } => json!(["afs", sync, self.slot(next)]),
             Kind::Accessor(a) => json!(["acc", self.val(&a.get), self.val(&a.set)]),
         })
     }
@@ -2584,6 +2598,14 @@ impl Dec<'_> {
             .collect()
     }
 
+    fn slot_vals(&self, j: &J) -> R<Vec<Slot>> {
+        j.as_array()
+            .ok_or_else(|| invalid("a value list is not a list."))?
+            .iter()
+            .map(|v| self.slot(v))
+            .collect()
+    }
+
     fn id(&self, j: &J) -> R<Id> {
         let id = u32_(j)?;
         if id as usize >= self.heap_len {
@@ -2771,7 +2793,7 @@ impl Dec<'_> {
         })
     }
 
-    fn map(&self, vm: &mut Vm, j: &J, weak: bool, unit_val: bool) -> R<Box<OrderedMap>> {
+    fn map(&self, vm: &mut Vm, j: &J, weak: bool) -> R<Box<OrderedMap>> {
         let mut entries = Vec::new();
         let mut keys = Vec::new();
         let mut seen = weak.then(rustc_hash::FxHashSet::default);
@@ -2784,9 +2806,6 @@ impl Dec<'_> {
                 return Err(invalid("a weak collection key is not an object."));
             }
             let v = self.val(at(e, 2)?)?;
-            if unit_val && !matches!(v, Value::Undef) {
-                return Err(invalid("a weak set entry value is not undefined."));
-            }
             let key = vm.map_key(&k);
             if let Some(seen) = &mut seen
                 && !seen.insert(key)
@@ -2799,6 +2818,36 @@ impl Dec<'_> {
         OrderedMap::restore(uint(at(j, 0)?)?, entries, keys)
             .map(Box::new)
             .ok_or_else(|| invalid("a map's positions are out of order."))
+    }
+
+    fn set(&self, vm: &mut Vm, j: &J, weak: bool) -> R<Box<OrderedSet>> {
+        let mut entries = Vec::new();
+        let mut keys = Vec::new();
+        let mut seen = weak.then(rustc_hash::FxHashSet::default);
+        for e in at(j, 1)?
+            .as_array()
+            .ok_or_else(|| invalid("a set is not a list."))?
+        {
+            let k = self.val(at(e, 1)?)?;
+            if weak && !matches!(k, Value::Obj(_)) {
+                return Err(invalid("a weak collection key is not an object."));
+            }
+            let v = self.val(at(e, 2)?)?;
+            if weak && !matches!(v, Value::Undef) {
+                return Err(invalid("a weak set entry value is not undefined."));
+            }
+            let key = vm.map_key(&k);
+            if let Some(seen) = &mut seen
+                && !seen.insert(key)
+            {
+                return Err(invalid("a weak collection contains a duplicate key."));
+            }
+            keys.push(key);
+            entries.push((uint(at(e, 0)?)?, vm.map_entry_key(key, k)));
+        }
+        OrderedSet::restore(uint(at(j, 0)?)?, entries, keys)
+            .map(Box::new)
+            .ok_or_else(|| invalid("a set's positions are out of order."))
     }
 
     fn iter_kind(j: &J) -> R<IterKind> {
@@ -2894,8 +2943,8 @@ impl Dec<'_> {
         let tag = at(j, 0)?.as_str().unwrap_or("").to_owned();
         let f = |i: usize| at(j, i);
         Ok(match tag.as_str() {
-            "a" => Kind::Array(self.vals(f(1)?)?),
-            "g" => Kind::Arguments(self.vals(f(1)?)?),
+            "a" => Kind::Array(self.slot_vals(f(1)?)?),
+            "g" => Kind::Arguments(self.slot_vals(f(1)?)?),
             "c" => {
                 let proto = usize_(f(1)?)?;
                 if proto >= self.protos {
@@ -2919,9 +2968,9 @@ impl Dec<'_> {
                 Kind::Closure(Box::new(Closure {
                     proto: p,
                     upvals,
-                    this: self.val(f(3)?)?,
-                    home: self.val(f(4)?)?,
-                    fields: self.val(f(5)?)?,
+                    this: self.slot(f(3)?)?,
+                    home: self.slot(f(4)?)?,
+                    fields: self.slot(f(5)?)?,
                 }))
             }
             "n" => {
@@ -2931,7 +2980,7 @@ impl Dec<'_> {
                 };
                 Kind::Native {
                     f: *native,
-                    data: self.val(f(2)?)?,
+                    data: self.slot(f(2)?)?,
                     name: u32_(f(3)?)?,
                     length: u32_(f(4)?)? as u8,
                     ctor: boolean(f(5)?)?,
@@ -2978,15 +3027,15 @@ impl Dec<'_> {
                     thrown,
                 }))
             }
-            "m" => Kind::Map(self.map(vm, f(1)?, false, false)?),
-            "s" => Kind::Set(self.map(vm, f(1)?, false, false)?),
+            "m" => Kind::Map(self.map(vm, f(1)?, false)?),
+            "s" => Kind::Set(self.set(vm, f(1)?, false)?),
             "wm" => {
                 vm.heap.weak = true;
-                Kind::WeakMap(self.map(vm, f(1)?, true, false)?)
+                Kind::WeakMap(self.map(vm, f(1)?, true)?)
             }
             "ws" => {
                 vm.heap.weak = true;
-                Kind::WeakSet(self.map(vm, f(1)?, true, true)?)
+                Kind::WeakSet(self.set(vm, f(1)?, true)?)
             }
             "gen" => Kind::Generator(self.gen_state(vm, f(1)?)?),
             "ai" | "mi" | "xi" => {
@@ -3215,7 +3264,7 @@ impl Dec<'_> {
             })),
             "afs" => Kind::AsyncFromSync {
                 sync: self.id(f(1)?)?,
-                next: self.val(f(2)?)?,
+                next: self.slot(f(2)?)?,
             },
             _ => return Err(invalid(format!("an object kind {tag} is unknown."))),
         })
@@ -3577,14 +3626,26 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     }
     // Every heap object is decoded; verify weak collection keys are not host namespaces (matching `weak_key`).
     for o in vm.heap.iter() {
-        if let Kind::WeakMap(m) | Kind::WeakSet(m) = &o.kind {
-            for &(k, _) in m.iter() {
-                if let Value::Obj(kid) = k
-                    && matches!(vm.heap[kid as usize].kind, Kind::Namespace(_))
-                {
-                    return Err(invalid("a weak collection key cannot be a namespace."));
+        match &o.kind {
+            Kind::WeakMap(m) => {
+                for (k, _) in m.iter() {
+                    if let Value::Obj(kid) = k
+                        && matches!(vm.heap[kid as usize].kind, Kind::Namespace(_))
+                    {
+                        return Err(invalid("a weak collection key cannot be a namespace."));
+                    }
                 }
             }
+            Kind::WeakSet(s) => {
+                for k in s.iter() {
+                    if let Value::Obj(kid) = k
+                        && matches!(vm.heap[kid as usize].kind, Kind::Namespace(_))
+                    {
+                        return Err(invalid("a weak collection key cannot be a namespace."));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     // The restored state may hold what this runtime made anew for the run, a host global's value.
@@ -3875,7 +3936,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         return Err(invalid("a BigInt is saved twice."));
     }
     for (const_idx, n) in pending_bigints {
-        vm.consts[const_idx] = vm.big_val(n);
+        vm.consts[const_idx] = Slot::pack(vm.big_val(n));
     }
 
     restore_host(vm, &dec, field(st, "host")?, base)?;

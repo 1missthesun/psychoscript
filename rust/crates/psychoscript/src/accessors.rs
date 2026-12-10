@@ -207,10 +207,12 @@ impl Vm {
             return Value::Uninit;
         };
         let kind = &self.heap[id as usize].kind;
-        if let Kind::Map(m) | Kind::Set(m) = kind
-            && key == self.names.size
-        {
-            return Value::Num(m.live as f64);
+        if key == self.names.size {
+            match kind {
+                Kind::Map(m) => return Value::Num(m.live as f64),
+                Kind::Set(s) => return Value::Num(s.live as f64),
+                _ => {}
+            }
         }
         if crate::builtins::exotic::is_exotic(kind)
             && let Some(v) = crate::builtins::exotic::get(self, id, key)
@@ -581,7 +583,7 @@ fn copy_value(vm: &mut Vm, fr: Frame, v: Value) -> Result<Option<Step>, Value> {
                 v
             };
             if let Kind::Array(items) = &mut vm.heap[t as usize].kind {
-                items.push(item);
+                items.push(Slot::pack(item));
                 vm.heap.mark_contained(item);
             }
         }
@@ -630,7 +632,7 @@ fn excluded(vm: &mut Vm, fr: Frame, k: Atom) -> Result<bool, Value> {
 
 fn internal_item(vm: &Vm, list: Value, i: usize) -> Option<Value> {
     match &vm.heap[list.as_obj()? as usize].kind {
-        Kind::Array(items) => items.get(i).copied(),
+        Kind::Array(items) => items.get(i).map(|s| s.get()),
         _ => None,
     }
 }
@@ -967,7 +969,7 @@ fn inherits(vm: &Vm, v: &Value, owner: Id) -> bool {
 fn companion_of(vm: &Vm, callee: Id) -> (Id, Atom) {
     match &vm.heap[callee as usize].kind {
         Kind::Native { data, name, .. } => {
-            let owner = data.as_obj().unwrap_or(0);
+            let owner = data.obj().unwrap_or(0);
             let text = vm.atoms.text(*name);
             let key = text.get(4..).and_then(|k| vm.atoms.lookup(k)).unwrap_or(0);
             (owner, key)
@@ -1008,12 +1010,12 @@ impl Vm {
             Kind::Array(items) => {
                 let (w, e, c) = self.element_attrs(id);
                 if let Some(i) = index {
-                    if let Some(v) = items.get(i as usize) {
-                        if matches!(v, Value::Uninit) {
+                    if let Some(&s) = items.get(i as usize) {
+                        if s.is_uninit() {
                             return None;
                         }
                         return Some(OwnSlot {
-                            value: SlotValue::Data(*v),
+                            value: SlotValue::Data(s.get()),
                             writable: w,
                             enumerable: e,
                             configurable: c,
@@ -1033,11 +1035,11 @@ impl Vm {
             }
             Kind::Arguments(items) => {
                 if let Some(i) = index
-                    && let Some(v) = items.get(i as usize)
-                    && !matches!(v, Value::Uninit)
+                    && let Some(&s) = items.get(i as usize)
+                    && !s.is_uninit()
                 {
                     return Some(OwnSlot {
-                        value: SlotValue::Data(*v),
+                        value: SlotValue::Data(s.get()),
                         writable: !frozen,
                         enumerable: true,
                         configurable: !fixed_all,
@@ -1120,7 +1122,7 @@ impl Vm {
                 Some(fp),
                 Kind::Native {
                     f,
-                    data: Value::Obj(owner),
+                    data: Slot::pack(Value::Obj(owner)),
                     name: n,
                     length,
                     ctor: false,
@@ -1152,9 +1154,7 @@ impl Vm {
         match &self.heap[id as usize].kind {
             Kind::Array(items) | Kind::Arguments(items) => {
                 let n = items.len();
-                let present: Vec<usize> = (0..n)
-                    .filter(|i| !matches!(items[*i], Value::Uninit))
-                    .collect();
+                let present: Vec<usize> = (0..n).filter(|i| !items[*i].is_uninit()).collect();
                 for i in present {
                     out.push(self.atoms.intern(&i.to_string()));
                 }
@@ -1365,11 +1365,7 @@ impl Vm {
                 return self.define_byte(id, index.unwrap_or_default() as usize, key, desc);
             }
             Kind::Arguments(items)
-                if index.is_some_and(|i| {
-                    items
-                        .get(i as usize)
-                        .is_some_and(|v| !matches!(v, Value::Uninit))
-                }) =>
+                if index.is_some_and(|i| items.get(i as usize).is_some_and(|s| !s.is_uninit())) =>
             {
                 // An argument with other attributes, or made an accessor, becomes an ordinary property.
                 let i = index.unwrap_or_default() as usize;
@@ -1381,12 +1377,12 @@ impl Vm {
                 if let (true, SlotValue::Data(v)) = (plain, slot.value)
                     && let Kind::Arguments(items) = &mut self.heap[id as usize].kind
                 {
-                    items[i] = v;
+                    items[i] = Slot::pack(v);
                     self.heap.mark_contained(v);
                     return Ok(true);
                 }
                 if let Kind::Arguments(items) = &mut self.heap[id as usize].kind {
-                    items[i] = Value::Uninit;
+                    items[i] = Slot::UNINIT;
                 }
                 self.write_slot(id, key, slot);
                 return Ok(true);

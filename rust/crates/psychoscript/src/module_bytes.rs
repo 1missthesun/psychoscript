@@ -34,7 +34,7 @@ use crate::bytecode::{
 };
 use crate::run::CompiledModule;
 use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
-use crate::value::Value;
+use crate::value::{Slot, Value};
 
 const MAGIC: [u8; 4] = *b"PSBC";
 const FORMAT_VERSION: u32 = 3;
@@ -755,8 +755,8 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
 
     // Consts
     write_len(&mut out, program.consts.len());
-    for &v in &program.consts {
-        match v {
+    for &s in &program.consts {
+        match s.get() {
             Value::Undef => write_u8(&mut out, 0),
             Value::Null => write_u8(&mut out, 1),
             Value::Bool(false) => write_u8(&mut out, 2),
@@ -1028,12 +1028,12 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     let mut consts = Vec::with_capacity(const_count.min(MAX_PREALLOC));
     for _ in 0..const_count {
         let v = match r.read_u8()? {
-            0 => Value::Undef,
-            1 => Value::Null,
-            2 => Value::Bool(false),
-            3 => Value::Bool(true),
-            4 => Value::Num(r.read_f64_le()?),
-            5 => Value::Str(check_str(r.read_var_u32()?)?),
+            0 => Slot::UNDEF,
+            1 => Slot::NULL,
+            2 => Slot::FALSE,
+            3 => Slot::TRUE,
+            4 => Slot::num(r.read_f64_le()?),
+            5 => Slot::pack(Value::Str(check_str(r.read_var_u32()?)?)),
             t => {
                 return Err(DecodeError::new(format!(
                     "Invalid module bytes: unknown const tag {t}."
@@ -1060,7 +1060,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
                 "Invalid module bytes: BigInt const index {idx} out of bounds."
             )));
         };
-        if !matches!(slot, Value::Undef) {
+        if !slot.is_undef() {
             return Err(DecodeError::new(format!(
                 "Invalid module bytes: BigInt const slot {idx} is not empty."
             )));

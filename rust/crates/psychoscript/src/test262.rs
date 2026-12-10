@@ -5,7 +5,7 @@
 use crate::builtins::arg;
 use crate::object::{Closure, FastMath, Kind, Obj};
 use crate::strings::Strings;
-use crate::value::{Id, Value};
+use crate::value::{Id, Slot, Value};
 use crate::vm::{NativeFn, Res, Vm};
 use crate::{Diagnostic, DiagnosticKind, Limits, compiler, convert};
 use std::cell::RefCell;
@@ -83,9 +83,9 @@ fn run_here(code: &str, timeout_ms: u64) -> Run {
         Kind::Closure(Box::new(Closure {
             proto,
             upvals: vm.no_upvals.clone(),
-            this: Value::Undef,
-            home: Value::Undef,
-            fields: Value::Undef,
+            this: Slot::UNDEF,
+            home: Slot::UNDEF,
+            fields: Slot::UNDEF,
         })),
     )));
     match vm.call(&main, Value::Undef, &[]) {
@@ -150,7 +150,7 @@ fn harness(vm: &mut Vm) {
         Some(fp),
         Kind::Native {
             f: test262_error,
-            data: Value::Obj(proto),
+            data: Slot::pack(Value::Obj(proto)),
             name: name_atom,
             length: 1,
             ctor: true,
@@ -243,16 +243,12 @@ fn arrays_equal(vm: &Vm, a: &Value, b: &Value) -> bool {
         // expected one reads as undefined.
         (Kind::Array(x), Kind::Array(y)) => {
             x.len() == y.len()
-                && x.iter().zip(y).all(|(x, y)| {
-                    matches!(x, Value::Uninit)
+                && x.iter().zip(y).all(|(&x, &y)| {
+                    x.is_uninit()
                         || same_value(
                             vm,
-                            x,
-                            if let Value::Uninit = y {
-                                &Value::Undef
-                            } else {
-                                y
-                            },
+                            &x.get(),
+                            &if y.is_uninit() { Value::Undef } else { y.get() },
                         )
                 })
         }
@@ -406,9 +402,12 @@ fn show(vm: &mut Vm, v: &Value) -> String {
                     let items = items.clone();
                     let parts: Vec<String> = items
                         .iter()
-                        .map(|item| match item {
-                            Value::Uninit => String::new(),
-                            item => show(vm, item),
+                        .map(|&item| {
+                            if item.is_uninit() {
+                                String::new()
+                            } else {
+                                show(vm, &item.get())
+                            }
                         })
                         .collect();
                     format!("[{}]", parts.join(", "))

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::accessors::Read;
 use crate::object::Kind;
 use crate::program::Program;
-use crate::value::Value;
+use crate::value::{Slot, Value};
 use crate::vm::Vm;
 use crate::{
     Code, CompiledModule, Data, Outcome, ProgramOptions, Runtime, Snapshot, SnapshotError,
@@ -260,9 +260,9 @@ fn make_module_entry(vm: &mut Vm, entry_idx: usize) -> Value {
         Kind::Closure(Box::new(crate::object::Closure {
             proto,
             upvals: vm.no_upvals.clone(),
-            this: Value::Undef,
-            home: Value::Undef,
-            fields: Value::Undef,
+            this: Slot::UNDEF,
+            home: Slot::UNDEF,
+            fields: Slot::UNDEF,
         })),
     )))
 }
@@ -683,7 +683,12 @@ impl<'a> HostCtx<'a> {
 
     /// A new array of `items`.
     pub fn array(&mut self, items: &[Val<'a>]) -> Val<'a> {
-        Val::of(self.vm.new_array(items.iter().map(|v| v.v).collect()))
+        let mut slots = Vec::with_capacity(items.len());
+        slots.extend(items.iter().map(|v| Slot::pack(v.v)));
+        if !slots.is_empty() {
+            self.vm.heap.mark_contained_slots(&slots);
+        }
+        Val::of(self.vm.new_array_marked_slots(slots))
     }
 
     /// A new empty array with pre-reserved backing capacity for up to `cap` elements (clamped to
@@ -691,7 +696,7 @@ impl<'a> HostCtx<'a> {
     pub fn array_with_capacity(&mut self, cap: usize) -> Val<'a> {
         Val::of(
             self.vm
-                .new_array(Vec::with_capacity(cap.min(MAX_PREALLOC_CAP))),
+                .new_array_marked_slots(Vec::with_capacity(cap.min(MAX_PREALLOC_CAP))),
         )
     }
 
@@ -846,7 +851,7 @@ impl<'a> HostCtx<'a> {
         self.vm.heap.mark_contained(val.v);
         // Indexing `&mut self.vm.heap[id as usize]` runs the SATB write barrier while marking.
         if let Kind::Array(items) = &mut self.vm.heap[id as usize].kind {
-            items.push(val.v);
+            items.push(Slot::pack(val.v));
         }
         Ok(true)
     }
@@ -1317,8 +1322,8 @@ fn format_readonly_inner(
                             out.push_str("...");
                             break;
                         }
-                        if !matches!(item, Value::Uninit) {
-                            format_readonly_inner(vm, item, out, seen, depth + 1, max_len);
+                        if !item.is_uninit() {
+                            format_readonly_inner(vm, item.get(), out, seen, depth + 1, max_len);
                         }
                     }
                     if obj.flags & crate::object::SPARSE != 0 {

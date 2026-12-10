@@ -568,7 +568,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             let id = w.weak[scanned_weak];
             scanned_weak += 1;
             if let Kind::WeakMap(m) = &vm.heap[id as usize].kind {
-                for &(k, v) in m.iter() {
+                for (k, v) in m.iter() {
                     let Value::Obj(kid) = k else {
                         w.value(k);
                         w.value(v);
@@ -587,15 +587,28 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
         }
     }
     for &id in &w.weak {
-        if let Kind::WeakMap(m) | Kind::WeakSet(m) = &vm.heap[id as usize].kind {
-            let live = m
-                .iter()
-                .filter(|(k, _)| match *k {
-                    Value::Obj(kid) => w.objects.get(kid as usize),
-                    _ => true,
-                })
-                .count();
-            w.bytes += ENTRY_BYTES * live as u64;
+        match &vm.heap[id as usize].kind {
+            Kind::WeakMap(m) => {
+                let live = m
+                    .iter()
+                    .filter(|(k, _)| match *k {
+                        Value::Obj(kid) => w.objects.get(kid as usize),
+                        _ => true,
+                    })
+                    .count();
+                w.bytes += ENTRY_BYTES * live as u64;
+            }
+            Kind::WeakSet(s) => {
+                let live = s
+                    .iter()
+                    .filter(|k| match *k {
+                        Value::Obj(kid) => w.objects.get(kid as usize),
+                        _ => true,
+                    })
+                    .count();
+                w.bytes += ENTRY_BYTES * live as u64;
+            }
+            _ => {}
         }
     }
     // The console lines the run keeps live in the VM, outside the heap, and count as they are logged; so do the run's
@@ -626,7 +639,8 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
         // The program's body, which the reference runs with no function object.
         Kind::Closure(c) if vm.protos.first().is_some_and(|p| Arc::ptr_eq(p, &c.proto)) => 0,
         Kind::Array(items) | Kind::Arguments(items) => own + ELEMENT_BYTES * items.len() as u64,
-        Kind::Map(m) | Kind::Set(m) => own + ENTRY_BYTES * m.live as u64,
+        Kind::Map(m) => own + ENTRY_BYTES * m.live as u64,
+        Kind::Set(s) => own + ENTRY_BYTES * s.live as u64,
         Kind::WeakMap(_) | Kind::WeakSet(_) => own,
         #[cfg(feature = "labels")]
         Kind::LabeledText(t) => own + ELEMENT_BYTES * t.parts.len() as u64,

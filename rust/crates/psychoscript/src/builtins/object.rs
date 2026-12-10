@@ -4,7 +4,7 @@ use super::{arg, fuel, this_obj};
 use crate::convert;
 use crate::object::*;
 use crate::ops::Hint;
-use crate::value::{Id, Value, parse_float_prefix, to_int32};
+use crate::value::{Id, Slot, Value, parse_float_prefix, to_int32};
 use crate::vm::{Res, Vm};
 
 pub fn setup(vm: &mut Vm) {
@@ -1037,9 +1037,7 @@ fn proto_property_is_enumerable(vm: &mut Vm, this: Value, args: &[Value], _: Id)
         // A sparse array's far elements are properties, read below.
         if let Kind::Array(items) = &o.kind
             && let Some(i) = vm.atoms.index(k)
-            && items
-                .get(i as usize)
-                .is_some_and(|v| !matches!(v, Value::Uninit))
+            && items.get(i as usize).is_some_and(|s| !s.is_uninit())
         {
             return true;
         }
@@ -1319,7 +1317,7 @@ impl crate::native::ForOf for Aggregate {
         if let Some(errors) = errors
             && let Kind::Array(items) = &mut vm.heap[errors as usize].kind
         {
-            items.push(x);
+            items.push(Slot::pack(x));
             vm.heap.mark_contained(x);
         }
         Ok(crate::native::Flow::Next)
@@ -1560,7 +1558,7 @@ fn push_level(vm: &mut Vm, holder: Value, key: Value, snapshot: Value) {
 /// The two items of a snapshot (an internal array).
 fn snapshot_items(vm: &Vm, snapshot: &Value) -> Option<(Value, Value)> {
     match &vm.heap[snapshot.as_obj()? as usize].kind {
-        Kind::Array(items) if items.len() == 2 => Some((items[0], items[1])),
+        Kind::Array(items) if items.len() == 2 => Some((items[0].get(), items[1].get())),
         _ => None,
     }
 }
@@ -1593,7 +1591,7 @@ pub(crate) fn revive_step(
             let keys = fr.get(vm, at(depth, L_KEYS)).as_obj().unwrap_or(0);
             let i = fr.index(vm, at(depth, L_I));
             let k = match &vm.heap[keys as usize].kind {
-                Kind::Array(items) => items.get(i).copied().unwrap_or_default(),
+                Kind::Array(items) => items.get(i).copied().unwrap_or_default().get(),
                 _ => Value::Undef,
             };
             let k = vm.key_of(&k)?;
@@ -1643,7 +1641,7 @@ pub(crate) fn revive_step(
             .as_obj()
             .map(|k| &vm.heap[k as usize].kind)
         {
-            Some(Kind::Array(items)) => items.get(fr.index(vm, at(depth, L_I))).copied(),
+            Some(Kind::Array(items)) => items.get(fr.index(vm, at(depth, L_I))).map(|s| s.get()),
             _ => None,
         };
         let snapshot = fr.get(vm, at(depth, L_SNAP));
@@ -1700,7 +1698,8 @@ fn json_stringify(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res 
     {
         let items = items.clone();
         let mut allow = Vec::new();
-        for i in items {
+        for s in items {
+            let i = s.get();
             // A labeled key picks a property: the text carries its labels (`label_vm.rs`).
             if_labels! {
                 let i = vm.seen(i);
@@ -2072,8 +2071,8 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             Kind::Array(items) => {
                 let items = items.clone();
                 let mut cols = Vec::with_capacity(items.len());
-                for i in items {
-                    cols.push(super::builtin_string(vm, &i)?);
+                for s in items {
+                    cols.push(super::builtin_string(vm, &s.get())?);
                 }
                 Some(cols)
             }
@@ -2089,7 +2088,7 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
                 items
                     .iter()
                     .enumerate()
-                    .map(|(i, item)| (i.to_string(), table_values(vm, item, &columns)))
+                    .map(|(i, &item)| (i.to_string(), table_values(vm, &item.get(), &columns)))
                     .collect()
             }
             _ => {
