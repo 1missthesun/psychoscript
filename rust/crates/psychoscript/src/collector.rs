@@ -59,6 +59,12 @@ const WHITE: u8 = 0;
 const GREY: u8 = 1;
 const BLACK: u8 = 2;
 const FREE: u8 = 3;
+/// Packed 2-bit colour slots per `u64` word in `ColorVec`.
+const SLOTS_PER_WORD: usize = 32;
+/// Word where all 32 2-bit slots hold `BLACK` (`0b10`).
+const ALL_BLACK_WORD: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+/// Word where all 32 2-bit slots hold `FREE` (`0b11`).
+const ALL_FREE_WORD: u64 = u64::MAX;
 
 /// Slots in use (objects, cells and strings) at which the first cycle starts while the program computes. A short
 /// program, which most are, stays below it and never collects: it ends first, and its whole heap goes at once.
@@ -138,8 +144,10 @@ enum GcShrinkMode {
     /// Explicit full collection (`gc_collect_full` / `LiveSession::collect_garbage` / `LiveSession::trim_idle`):
     /// retain `max(live / 2, FULL_ROOM)` headroom so `live <= 683` trims 2+ chunks down to 1 chunk (64 KiB),
     /// `live > 683` keeps 2 chunks without thrashing, and `live <= 1,365` trims 3+ chunks; auxiliary and heap
-    /// mark/free vectors lower their shrink floor to `FULL_AUX_SHRINK_FLOOR` (1k slots), small tables release empty
-    /// allocations (`0` floor), and `RegExpCache` / `spare_frames` / `arg_pool` are cleared.
+    /// mark/free vectors lower their shrink floor to `FULL_AUX_SHRINK_FLOOR` (64 slots), `grow`/`wtf` and small
+    /// tables release empty allocations (`0` floor), `stack`/`frames` tighten to `32`/`8`, the active short-string
+    /// arena is retired so survivors evacuate and dead buffer bytes drop, and `RegExpCache` / `spare_frames` /
+    /// `arg_pool` are cleared.
     Full,
 }
 
@@ -178,6 +186,36 @@ impl GcShrinkMode {
             Self::Compute | Self::Idle => GROW_SHRINK_FLOOR,
             Self::LiveExit => LIVE_EXIT_SMALL_FLOOR,
             Self::Full => 0,
+        }
+    }
+
+    /// Capacity floor for `Strings::grow`, `Strings::wtf`, and their auxiliary vectors:
+    /// `GROW_SHRINK_FLOOR` (64) during compute/idle/`LiveExit` cycles, and `0` on explicit `Full` / `trim_idle`.
+    #[inline]
+    fn grow_floor(self) -> usize {
+        match self {
+            Self::Compute | Self::Idle | Self::LiveExit => GROW_SHRINK_FLOOR,
+            Self::Full => 0,
+        }
+    }
+
+    /// Capacity floor for `Vm::stack`: `STACK_SHRINK_FLOOR` (128) during compute/idle/`LiveExit`,
+    /// `FULL_STACK_SHRINK_FLOOR` (32) on explicit `Full` / `trim_idle`.
+    #[inline]
+    fn stack_floor(self) -> usize {
+        match self {
+            Self::Compute | Self::Idle | Self::LiveExit => STACK_SHRINK_FLOOR,
+            Self::Full => FULL_STACK_SHRINK_FLOOR,
+        }
+    }
+
+    /// Capacity floor for `Vm::frames`: `FRAMES_SHRINK_FLOOR` (64) during compute/idle/`LiveExit`,
+    /// `FULL_FRAMES_SHRINK_FLOOR` (8) on explicit `Full` / `trim_idle`.
+    #[inline]
+    fn frames_floor(self) -> usize {
+        match self {
+            Self::Compute | Self::Idle | Self::LiveExit => FRAMES_SHRINK_FLOOR,
+            Self::Full => FULL_FRAMES_SHRINK_FLOOR,
         }
     }
 
@@ -248,7 +286,7 @@ const ARENA_SHRINK_FLOOR: usize = 4096;
 /// Tighter capacity floor for auxiliary arenas and heap mark/free vectors on `GcShrinkMode::LiveExit` cycles.
 const LIVE_EXIT_AUX_SHRINK_FLOOR: usize = 1024;
 /// Tighter capacity floor for auxiliary arenas and heap mark/free vectors on explicit `GcShrinkMode::Full` cycles.
-const FULL_AUX_SHRINK_FLOOR: usize = 1024;
+const FULL_AUX_SHRINK_FLOOR: usize = 64;
 const MAP_SHRINK_FLOOR: usize = 1024;
 /// Matches `Strings::new`'s initial interner map capacity (one 512-bucket table).
 const MAP_SHRINK_MIN: usize = 448;
@@ -259,7 +297,9 @@ const GROW_SHRINK_FLOOR: usize = 64;
 const LIVE_EXIT_SMALL_FLOOR: usize = 16;
 const LIVE_EXIT_ARG_INNER_FLOOR: usize = 32;
 const STACK_SHRINK_FLOOR: usize = 128;
+const FULL_STACK_SHRINK_FLOOR: usize = 32;
 const FRAMES_SHRINK_FLOOR: usize = 64;
+const FULL_FRAMES_SHRINK_FLOOR: usize = 8;
 const OBJ_IDS_SHRINK_FLOOR: usize = 128;
 const OBJ_IDS_SHRINK_MIN: usize = 56;
 const LIVE_EXIT_OBJ_IDS_SHRINK_FLOOR: usize = 64;
@@ -613,12 +653,227 @@ impl Base {
     }
 }
 
+/// Packed 2-bit GC mark-colour vector (32 slots per `u64` word): `WHITE` (0), `GREY` (1),
+/// `BLACK` (2), and `FREE` (3).
+///
+/// Invariant: `words.len() == len.div_ceil(SLOTS_PER_WORD)` and unused high bit-pairs in the final
+/// word (`len..words.len() * SLOTS_PER_WORD`) are always `0` (`WHITE`).
+#[derive(Clone, Default)]
+struct ColorVec {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl ColorVec {
+    const fn new() -> Self {
+        Self {
+            words: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Backing capacity in 2-bit slots (`words.capacity() * 32`).
+    #[cfg(test)]
+    #[inline(always)]
+    fn capacity(&self) -> usize {
+        self.words.capacity().saturating_mul(SLOTS_PER_WORD)
+    }
+
+    /// Real Rust heap allocation in bytes (`words.capacity() * 8`).
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        crate::mem_stats::vec_bytes(&self.words)
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> Option<u8> {
+        if i >= self.len {
+            return None;
+        }
+        Some(((self.words[i >> 5] >> ((i & 31) << 1)) & 3) as u8)
+    }
+
+    #[inline(always)]
+    fn get_at(&self, i: usize) -> u8 {
+        debug_assert!(i < self.len);
+        ((self.words[i >> 5] >> ((i & 31) << 1)) & 3) as u8
+    }
+
+    #[inline(always)]
+    fn set(&mut self, i: usize, c: u8) {
+        debug_assert!(i < self.len);
+        debug_assert!(c <= FREE);
+        let shift = (i & 31) << 1;
+        let w = &mut self.words[i >> 5];
+        *w = (*w & !(3u64 << shift)) | ((c as u64) << shift);
+    }
+
+    /// If slot `i` is in bounds and currently `WHITE`, sets it to `new_color` in one word access
+    /// and returns `true`.
+    #[inline(always)]
+    fn transition_white(&mut self, i: usize, new_color: u8) -> bool {
+        debug_assert!(new_color <= FREE);
+        if i >= self.len {
+            return false;
+        }
+        let shift = (i & 31) << 1;
+        let w = &mut self.words[i >> 5];
+        if ((*w >> shift) & 3) != WHITE as u64 {
+            return false;
+        }
+        *w |= (new_color as u64) << shift;
+        true
+    }
+
+    #[inline(always)]
+    fn push(&mut self, c: u8) {
+        debug_assert!(c <= FREE);
+        let i = self.len;
+        let shift = (i & 31) << 1;
+        if shift == 0 {
+            self.words.push(c as u64);
+        } else {
+            self.words[i >> 5] |= (c as u64) << shift;
+        }
+        self.len = i + 1;
+    }
+
+    fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.len {
+            return;
+        }
+        self.len = new_len;
+        let words_len = new_len.div_ceil(SLOTS_PER_WORD);
+        self.words.truncate(words_len);
+        let rem = new_len & 31;
+        if rem != 0 {
+            let mask = (1u64 << (rem << 1)) - 1;
+            self.words[words_len - 1] &= mask;
+        }
+    }
+
+    fn resize(&mut self, new_len: usize, c: u8) {
+        debug_assert!(c <= FREE);
+        if new_len <= self.len {
+            self.truncate(new_len);
+            return;
+        }
+        let old_len = self.len;
+        let new_words = new_len.div_ceil(SLOTS_PER_WORD);
+        if c == WHITE {
+            // Trailing padding bits in the existing last word are already `0` (`WHITE`).
+            self.words.resize(new_words, 0);
+            self.len = new_len;
+            return;
+        }
+        let fill_word = match c {
+            GREY => 0x5555_5555_5555_5555u64,
+            BLACK => ALL_BLACK_WORD,
+            FREE => ALL_FREE_WORD,
+            _ => 0,
+        };
+        let old_rem = old_len & 31;
+        if old_rem != 0 {
+            let keep_mask = (1u64 << (old_rem << 1)) - 1;
+            let last = self.words.len() - 1;
+            self.words[last] = (self.words[last] & keep_mask) | (fill_word & !keep_mask);
+        }
+        self.words.resize(new_words, fill_word);
+        let new_rem = new_len & 31;
+        if new_rem != 0 {
+            let mask = (1u64 << (new_rem << 1)) - 1;
+            self.words[new_words - 1] &= mask;
+        }
+        self.len = new_len;
+    }
+
+    /// Marks slots `0..n` (clamped to `self.len`) `BLACK` a `u64` word (32 slots) at a time.
+    fn mark_prefix_black(&mut self, n: usize) {
+        let n = n.min(self.len);
+        let full_words = n >> 5;
+        self.words[..full_words].fill(ALL_BLACK_WORD);
+        let rem = n & 31;
+        if rem != 0 {
+            let mask = (1u64 << (rem << 1)) - 1;
+            let w = &mut self.words[full_words];
+            *w = (*w & !mask) | (ALL_BLACK_WORD & mask);
+        }
+    }
+
+    /// Resets slots `0..n` (clamped to `self.len`) to `WHITE` a `u64` word (32 slots) at a time.
+    fn clear_prefix_white(&mut self, n: usize) {
+        let n = n.min(self.len);
+        let full_words = n >> 5;
+        self.words[..full_words].fill(0);
+        let rem = n & 31;
+        if rem != 0 {
+            let mask = (1u64 << (rem << 1)) - 1;
+            self.words[full_words] &= !mask;
+        }
+    }
+
+    /// If `at` is 32-slot word-aligned, `at + 32 <= end`, and all 32 slots in that word are
+    /// uniform `BLACK` (`0xAAAA_AAAA_AAAA_AAAA`) or `FREE` (`u64::MAX`), resets all-`BLACK` to
+    /// `WHITE` (`0`) in one `u64` store (leaving all-`FREE` untouched) and returns `true`.
+    #[inline(always)]
+    fn try_sweep_uniform_word(&mut self, at: usize, end: usize) -> bool {
+        if (at & 31) == 0
+            && end.saturating_sub(at) >= SLOTS_PER_WORD
+            && self.len.saturating_sub(at) >= SLOTS_PER_WORD
+        {
+            let w = &mut self.words[at >> 5];
+            if *w == ALL_BLACK_WORD {
+                *w = 0;
+                return true;
+            }
+            if *w == ALL_FREE_WORD {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn should_shrink(&self, slot_floor: usize) -> bool {
+        should_shrink_vec(&self.words, slot_floor.div_ceil(SLOTS_PER_WORD))
+    }
+
+    #[inline]
+    fn shrink_direct(&mut self, slot_floor: usize) {
+        shrink_vec_direct(&mut self.words, slot_floor.div_ceil(SLOTS_PER_WORD));
+    }
+
+    #[inline]
+    fn try_shrink(
+        &mut self,
+        slot_floor: usize,
+        work: &mut usize,
+        budget: usize,
+        shrunk: &mut bool,
+    ) -> bool {
+        try_shrink_vec(
+            &mut self.words,
+            slot_floor.div_ceil(SLOTS_PER_WORD),
+            work,
+            budget,
+            shrunk,
+        )
+    }
+}
+
 #[derive(Default)]
 struct Marks {
-    color: Vec<u8>,
+    color: ColorVec,
     grey: Vec<Id>,
-    /// A long object traced in part: its id and the first slot of its bulk (`reach::bulk`) not traced yet.
-    resume: Option<(Id, usize)>,
+    /// A long object traced in part: its id and the first slot of its bulk (`reach::bulk`) not
+    /// traced yet (`resume_from == 0` when none; `to` is always `>= STRESS_CHUNK > 0`).
+    resume_id: Id,
+    resume_from: u32,
     /// Strings, cells and atoms the barrier reached, which the next step marks: their colours are not the heap's.
     pending: Vec<Ref>,
 }
@@ -822,7 +1077,9 @@ impl Heap {
 
     /// Bytes reserved by the heap's GC mark vectors (`color`, `grey`, `pending`).
     pub(crate) fn marks_bytes(&self) -> usize {
-        crate::mem_stats::vec_bytes(&self.marks.color)
+        self.marks
+            .color
+            .heap_bytes()
             .saturating_add(crate::mem_stats::vec_bytes(&self.marks.grey))
             .saturating_add(crate::mem_stats::vec_bytes(&self.marks.pending))
     }
@@ -1034,14 +1291,17 @@ impl Heap {
     #[inline(never)]
     fn barrier(&mut self, i: usize) {
         let m = &mut self.marks;
-        if !matches!(m.color.get(i), Some(&WHITE | &GREY)) {
+        let Some(c) = m.color.get(i) else {
+            return;
+        };
+        if !matches!(c, WHITE | GREY) {
             return;
         }
         // In a run with weak tables, marking sees the object again: it may be a table, or a key values wait for.
-        if self.weak && m.color[i] == WHITE {
+        if self.weak && c == WHITE {
             m.grey.push(i as Id);
         }
-        m.color[i] = BLACK;
+        m.color.set(i, BLACK);
         // Objects are greyed here; strings, cells and atoms wait for the next step.
         let o = {
             let base = self.base.get();
@@ -1055,8 +1315,7 @@ impl Heap {
         };
         crate::reach::barrier_children(o, &mut |r| match r {
             Ref::Obj(id) => {
-                if m.color.get(id as usize) == Some(&WHITE) {
-                    m.color[id as usize] = GREY;
+                if m.color.transition_white(id as usize, GREY) {
                     m.grey.push(id);
                 }
             }
@@ -1086,10 +1345,10 @@ impl Heap {
                 continue;
             }
             let n = match &mut self.slot_mut(i).kind {
-                Kind::WeakMap(m) if color.get(i) == Some(&BLACK) => {
+                Kind::WeakMap(m) if color.get(i) == Some(BLACK) => {
                     let live = m.live;
                     let n = m.sweep_weak(&mut pos, chunk.min(budget - work), |k| {
-                        color.get(k as usize) == Some(&BLACK)
+                        color.get(k as usize) == Some(BLACK)
                     });
                     // A delete is a lookup in the table's index, far from the slot.
                     work += (live - m.live) * WEAK_DELETE;
@@ -1098,10 +1357,10 @@ impl Heap {
                     }
                     n
                 }
-                Kind::WeakSet(s) if color.get(i) == Some(&BLACK) => {
+                Kind::WeakSet(s) if color.get(i) == Some(BLACK) => {
                     let live = s.live;
                     let n = s.sweep_weak(&mut pos, chunk.min(budget - work), |k| {
-                        color.get(k as usize) == Some(&BLACK)
+                        color.get(k as usize) == Some(BLACK)
                     });
                     // A delete is a lookup in the table's index, far from the slot.
                     work += (live - s.live) * WEAK_DELETE;
@@ -1152,7 +1411,7 @@ pub struct Gc {
     pub(crate) cell_limit: usize,
     free: Vec<Id>,
     cell_free: Vec<u32>,
-    cell_color: Vec<u8>,
+    cell_color: ColorVec,
     /// Slots in use at which the next cycle starts.
     trigger: usize,
     /// Slots in use when marking ended, less what the sweep freed since: the live data the next threshold is set from.
@@ -1199,11 +1458,11 @@ struct Trim {
 impl Trim {
     /// A free slot for an allocation: from the sweep's list, then the rebuilt one, then the bottom of the run, which
     /// then stops growing. `old`'s entries below the run that are still free are the ones nobody took.
-    fn take(&mut self, free: &mut Vec<Id>, color: &[u8]) -> Option<Id> {
+    fn take(&mut self, free: &mut Vec<Id>, color: &ColorVec) -> Option<Id> {
         while self.front < self.back {
             let id = self.old[self.front];
             self.front += 1;
-            if (id as usize) < self.lo && color[id as usize] == FREE {
+            if (id as usize) < self.lo && color.get(id as usize) == Some(FREE) {
                 self.free -= 1;
                 return Some(id);
             }
@@ -1227,7 +1486,7 @@ impl Gc {
     pub(crate) fn table_bytes(&self) -> usize {
         let mut bytes = crate::mem_stats::vec_bytes(&self.free)
             .saturating_add(crate::mem_stats::vec_bytes(&self.cell_free))
-            .saturating_add(crate::mem_stats::vec_bytes(&self.cell_color));
+            .saturating_add(self.cell_color.heap_bytes());
         if let Some(t) = self.trim.as_deref() {
             bytes = bytes
                 .saturating_add(std::mem::size_of::<Trim>())
@@ -1255,7 +1514,7 @@ impl Gc {
             cell_limit: first_limit(),
             free: Vec::new(),
             cell_free: Vec::new(),
-            cell_color: Vec::new(),
+            cell_color: ColorVec::new(),
             trigger: first_limit(),
             live: 0,
             debt: 0,
@@ -1318,7 +1577,7 @@ impl LazyStrGc {
         };
         let mut bytes = std::mem::size_of::<StrGc>()
             .saturating_add(crate::mem_stats::vec_bytes(&g.free))
-            .saturating_add(crate::mem_stats::vec_bytes(&g.color))
+            .saturating_add(g.color.heap_bytes())
             .saturating_add(crate::mem_stats::vec_bytes(&g.atom_free))
             .saturating_add(crate::mem_stats::vec_bytes(&g.grow_live))
             .saturating_add(crate::mem_stats::vec_bytes(&g.retired))
@@ -1352,7 +1611,7 @@ impl DerefMut for LazyStrGc {
 pub struct StrGc {
     phase: Phase,
     pub(crate) free: Vec<StrId>,
-    color: Vec<u8>,
+    color: ColorVec,
     /// Allocations not yet paid for; the VM reads it, as strings cannot ask for a safe point themselves.
     debt: usize,
     /// Freed string slots reused since the last `heap_charge` (incremented only while `Strings::metered`).
@@ -1382,7 +1641,7 @@ impl StrGc {
         StrGc {
             phase: Phase::Idle,
             free: Vec::new(),
-            color: Vec::new(),
+            color: ColorVec::new(),
             debt: 0,
             reused: 0,
             wanted: false,
@@ -1548,7 +1807,7 @@ impl Strings {
             Some(AuxTrim::Bufs(t)) => {
                 let color = &gc.color;
                 t.take(&mut gc.free, |i| {
-                    i.checked_sub(base_bufs).and_then(|d| color.get(d)) == Some(&FREE)
+                    i.checked_sub(base_bufs).and_then(|d| color.get(d)) == Some(FREE)
                 })
             }
             _ => gc.free.pop(),
@@ -1556,16 +1815,17 @@ impl Strings {
         if self.metered {
             gc.reused = gc.reused.saturating_add(1);
         }
-        gc.color[id as usize - base_bufs] = reused_color(gc.phase, id as usize, gc.sweep.0, BLACK);
+        let color = reused_color(gc.phase, id as usize, gc.sweep.0, BLACK);
+        gc.color.set(id as usize - base_bufs, color);
         Some(id)
     }
 
     /// Frees string `i`, or keeps it for the next cycle, copying it out of a retired buffer. Returns the work done.
     fn sweep_str(&mut self, i: usize) -> usize {
         let d = i - self.base_bufs as usize;
-        match self.gc.color[d] {
+        match self.gc.color.get_at(d) {
             WHITE => {
-                self.gc.color[d] = FREE;
+                self.gc.color.set(d, FREE);
                 // Text in a shared buffer frees nothing.
                 let work = if self.bufs[d].grow_index().is_none() {
                     FREE_WORK
@@ -1577,7 +1837,7 @@ impl Strings {
                 1 + work
             }
             BLACK => {
-                self.gc.color[d] = WHITE;
+                self.gc.color.set(d, WHITE);
                 if let Some(g) = self.bufs[d].grow_index()
                     && self.gc.retired.get(g) == Some(&true)
                 {
@@ -1590,9 +1850,11 @@ impl Strings {
         }
     }
 
-    /// Starts a cycle: colours for what was made since the last one, and a fresh short-string buffer once it is large.
+    /// Starts a cycle: colours for what was made since the last one, and retires the active short-string buffer once
+    /// it reaches `ARENA_RETIRE` (or whenever it has backing capacity on explicit `GcShrinkMode::Full` cycles so
+    /// surviving short strings are evacuated and dead arena bytes are never pinned across turns).
     /// The fresh runtime's strings, below `base`, are never swept, so their buffers stay.
-    fn start_cycle(&mut self, base: usize) {
+    fn start_cycle(&mut self, base: usize, retire_any_arena: bool) {
         let base_bufs = self.base_bufs as usize;
         let gc = &mut self.gc;
         gc.phase = Phase::Mark;
@@ -1610,9 +1872,20 @@ impl Strings {
             }
         }
         let g = self.arena;
-        if g != NO_GROW && self.grow[g as usize].len() >= ARENA_RETIRE {
-            self.arena = NO_GROW;
-            self.gc.retired[g as usize] = true;
+        if g != NO_GROW {
+            let idx = g as usize;
+            if self.grow[idx].len() >= ARENA_RETIRE
+                || (retire_any_arena && self.grow[idx].capacity() > 0)
+            {
+                self.arena = NO_GROW;
+                if self.gc.grow_live[idx] {
+                    // Permanently pinned by a pre-snapshot string: release trailing slack without
+                    // detaching into an un-reclaimable retired copy loop.
+                    self.grow[idx].shrink_to_fit();
+                } else {
+                    self.gc.retired[idx] = true;
+                }
+            }
         }
     }
 
@@ -1623,7 +1896,7 @@ impl Strings {
         let Some(ds) = s.checked_sub(self.base_bufs as usize) else {
             return 1;
         };
-        if self.gc.color.get(ds) != Some(&WHITE) {
+        if self.gc.color.get(ds) != Some(WHITE) {
             return 1;
         }
         self.remove_map_atom(a as Atom, s as StrId);
@@ -1696,10 +1969,9 @@ impl Strings {
             Phase::Mark => true,
             Phase::Sweep => a as usize >= gc.atom_sweep.0 || id >= gc.sweep.0,
         };
-        if !unswept || gc.color.get(d) != Some(&WHITE) {
+        if !unswept || !gc.color.transition_white(d, BLACK) {
             return a;
         }
-        gc.color[d] = BLACK;
         if let Some(g) = self.bufs[d].grow_index()
             && gc.retired.get(g) != Some(&true)
             && let Some(l) = gc.grow_live.get_mut(g)
@@ -1715,10 +1987,9 @@ impl Strings {
             return;
         };
         let gc = &mut *self.gc;
-        if gc.color.get(d) != Some(&WHITE) {
+        if !gc.color.transition_white(d, BLACK) {
             return;
         }
-        gc.color[d] = BLACK;
         if let Some(g) = self.bufs[d].grow_index()
             && gc.retired.get(g) != Some(&true)
             && let Some(l) = gc.grow_live.get_mut(g)
@@ -1772,8 +2043,8 @@ fn reused_color(phase: Phase, id: usize, swept_to: usize, marked: u8) -> u8 {
 struct Marker<'v> {
     vm: &'v Vm,
     marks: Marks,
-    cells: Vec<u8>,
-    strs: Vec<u8>,
+    cells: ColorVec,
+    strs: ColorVec,
     grow_live: Vec<bool>,
     weak: Option<Box<Weak>>,
     work: usize,
@@ -1785,10 +2056,7 @@ impl Marker<'_> {
         match r {
             Ref::Obj(id) => {
                 let m = &mut self.marks;
-                if let Some(c) = m.color.get_mut(id as usize)
-                    && *c == WHITE
-                {
-                    *c = GREY;
+                if m.color.transition_white(id as usize, GREY) {
                     m.grey.push(id);
                 }
             }
@@ -1810,10 +2078,7 @@ impl Marker<'_> {
                 }
             }
             Ref::Cell(c) => {
-                if let Some(k) = self.cells.get_mut(c as usize)
-                    && *k == WHITE
-                {
-                    *k = BLACK;
+                if self.cells.transition_white(c as usize, BLACK) {
                     match self.vm.cells[c as usize].get() {
                         Value::Big(id) if !crate::builtins::bigint::on_heap(id) => {}
                         Value::Obj(id) | Value::Big(id) => self.mark(Ref::Obj(id)),
@@ -1831,17 +2096,13 @@ impl Marker<'_> {
         let Some(d) = (s as usize).checked_sub(self.vm.atoms.base_bufs as usize) else {
             return;
         };
-        if let Some(c) = self.strs.get_mut(d)
-            && *c == WHITE
+        // A retired buffer's strings are copied out at the sweep, so they do not keep it.
+        if self.strs.transition_white(d, BLACK)
+            && let Some(g) = self.vm.atoms.bufs[d].grow_index()
+            && self.vm.atoms.gc.retired.get(g) != Some(&true)
+            && let Some(l) = self.grow_live.get_mut(g)
         {
-            *c = BLACK;
-            // A retired buffer's strings are copied out at the sweep, so they do not keep it.
-            if let Some(g) = self.vm.atoms.bufs[d].grow_index()
-                && self.vm.atoms.gc.retired.get(g) != Some(&true)
-                && let Some(l) = self.grow_live.get_mut(g)
-            {
-                *l = true;
-            }
+            *l = true;
         }
     }
 
@@ -1864,11 +2125,12 @@ impl Marker<'_> {
     fn trace<const WEAK: bool>(&mut self, budget: usize) -> bool {
         let vm = self.vm;
         while self.work < budget {
-            let next = self
-                .marks
-                .resume
-                .take()
-                .or_else(|| self.marks.grey.pop().map(|id| (id, 0)));
+            let next = if self.marks.resume_from != 0 {
+                let from = std::mem::take(&mut self.marks.resume_from) as usize;
+                Some((self.marks.resume_id, from))
+            } else {
+                self.marks.grey.pop().map(|id| (id, 0))
+            };
             let Some((id, from)) = next else {
                 if self.ephemerons(budget) {
                     continue;
@@ -1876,7 +2138,7 @@ impl Marker<'_> {
                 return true;
             };
             // Black already when the barrier traced it, which in a run with weak tables queued it for this.
-            if self.marks.color[id as usize] != GREY {
+            if self.marks.color.get_at(id as usize) != GREY {
                 if WEAK && from == 0 {
                     self.traced(id, &vm.heap[id as usize]);
                 }
@@ -1895,14 +2157,16 @@ impl Marker<'_> {
             self.work += to.min(len).saturating_sub(from);
             crate::reach::bulk_of::<WEAK>(o, &vm.shapes, from, to, &mut |r| self.mark(r));
             if to < len {
-                self.marks.resume = Some((id, to));
+                debug_assert!(to <= u32::MAX as usize);
+                self.marks.resume_id = id;
+                self.marks.resume_from = to as u32;
                 continue;
             }
-            self.marks.color[id as usize] = BLACK;
+            self.marks.color.set(id as usize, BLACK);
         }
         let m = &self.marks;
         m.grey.is_empty()
-            && m.resume.is_none()
+            && m.resume_from == 0
             && m.pending.is_empty()
             && self.weak.as_deref().is_none_or(Weak::done)
     }
@@ -2006,7 +2270,7 @@ impl Marker<'_> {
             return self.mark_val(v);
         };
         let color = &self.marks.color;
-        let (Some(&WHITE), Some(w)) = (color.get(key as usize), self.weak.as_deref_mut()) else {
+        let (Some(WHITE), Some(w)) = (color.get(key as usize), self.weak.as_deref_mut()) else {
             return self.mark_val(v);
         };
         if w.waiting.is_empty() {
@@ -2049,8 +2313,8 @@ impl Vm {
         };
         match id {
             Some(id) => {
-                self.heap.marks.color[id as usize] =
-                    reused_color(phase, id as usize, self.gc.obj_sweep.0, BLACK);
+                let color = reused_color(phase, id as usize, self.gc.obj_sweep.0, BLACK);
+                self.heap.marks.color.set(id as usize, color);
                 if let Some(made) = &mut self.gc.made {
                     made.push(id);
                 }
@@ -2084,8 +2348,8 @@ impl Vm {
             Phase::Mark => true,
             Phase::Sweep => i >= self.gc.obj_sweep.0 && i < self.gc.obj_sweep.1,
         };
-        if unswept && self.heap.marks.color.get(i) == Some(&WHITE) {
-            self.heap.marks.color[i] = BLACK;
+        if unswept {
+            self.heap.marks.color.transition_white(i, BLACK);
         }
     }
 
@@ -2110,7 +2374,7 @@ impl Vm {
         {
             Some(AuxTrim::Cells(t)) => {
                 let color = &self.gc.cell_color;
-                t.take(&mut self.gc.cell_free, |i| color.get(i) == Some(&FREE))
+                t.take(&mut self.gc.cell_free, |i| color.get(i) == Some(FREE))
             }
             _ => self.gc.cell_free.pop(),
         };
@@ -2118,7 +2382,7 @@ impl Vm {
             Some(c) => {
                 self.cells[c as usize] = Slot::UNINIT;
                 let color = reused_color(self.gc.phase, c as usize, self.gc.cell_sweep.0, BLACK);
-                self.gc.cell_color[c as usize] = color;
+                self.gc.cell_color.set(c as usize, color);
                 c as u64
             }
             None => {
@@ -2148,8 +2412,7 @@ impl Vm {
         match v {
             Value::Big(id) if !crate::builtins::bigint::on_heap(id) => {}
             Value::Obj(id) | Value::Big(id) => {
-                if self.heap.marks.color.get(id as usize) == Some(&WHITE) {
-                    self.heap.marks.color[id as usize] = GREY;
+                if self.heap.marks.color.transition_white(id as usize, GREY) {
                     self.heap.marks.grey.push(id);
                 }
             }
@@ -2259,7 +2522,7 @@ impl Vm {
             t.scanning = false;
         }
         while t.scanning && *work < budget {
-            if t.lo > floor && color.get(t.lo - 1) == Some(&FREE) {
+            if t.lo > floor && color.get(t.lo - 1) == Some(FREE) {
                 t.lo -= 1;
                 *work += 1;
             } else {
@@ -2272,7 +2535,7 @@ impl Vm {
             while t.back > t.front && *work < budget {
                 t.back -= 1;
                 let id = t.old[t.back];
-                if (id as usize) < t.lo && color.get(id as usize) == Some(&FREE) {
+                if (id as usize) < t.lo && color.get(id as usize) == Some(FREE) {
                     free.push(id);
                     *work += MOVE_WORK;
                 }
@@ -2306,11 +2569,8 @@ impl Vm {
         }
         *trim = None;
         let vec_floor = shrink_mode.aux_floor();
-        let color = &mut self.heap.marks.color;
         // Shrink under the same 4× hysteresis toward `max(2 * len, vec_floor)` as `AuxTrim::Shrink`.
-        if should_shrink_vec(color, vec_floor) {
-            color.shrink_to(shrink_vec_target(color.len(), vec_floor));
-        }
+        self.heap.marks.color.shrink_direct(vec_floor);
         if should_shrink_vec(free, vec_floor) {
             free.shrink_to(shrink_vec_target(free.len(), vec_floor));
         }
@@ -2321,13 +2581,33 @@ impl Vm {
     fn needs_aux_trim(&self) -> bool {
         let base = self.snapshot_base;
         let arena_floor = self.gc.shrink_mode.aux_floor();
+        let grow_floor = self.gc.shrink_mode.grow_floor();
         let a = &self.atoms;
         let gc = &*a.gc;
+        let grow_len = a.grow.len();
+        let live_grow = grow_len.saturating_sub(gc.grow_free.len());
+        let grow_last_free = grow_len > 0
+            && gc.grow_live.get(grow_len - 1) == Some(&false)
+            && (grow_len - 1) != a.arena as usize
+            && a.grow[grow_len - 1].capacity() == 0;
+        let has_undropped_dead_grow = a.grow.capacity() > grow_floor
+            && gc.grow_live.len() <= GROW_SHRINK_FLOOR
+            && (0..gc.grow_live.len())
+                .any(|g| !gc.grow_live[g] && g != a.arena as usize && a.grow[g].capacity() > 0);
         if gc.grow_live.len() > GROW_SHRINK_FLOOR
-            || a.grow.capacity() > GROW_SHRINK_FLOOR
-            || should_shrink_vec(&gc.grow_live, GROW_SHRINK_FLOOR)
-            || should_shrink_vec(&gc.retired, GROW_SHRINK_FLOOR)
-            || should_shrink_vec(&gc.grow_free, GROW_SHRINK_FLOOR)
+            || has_undropped_dead_grow
+            || should_trim_tail(
+                a.grow.capacity(),
+                grow_len,
+                live_grow,
+                grow_floor,
+                0,
+                grow_last_free,
+            )
+            || should_shrink_vec(&a.grow, grow_floor)
+            || should_shrink_vec(&gc.grow_live, grow_floor)
+            || should_shrink_vec(&gc.retired, grow_floor)
+            || should_shrink_vec(&gc.grow_free, grow_floor)
         {
             return true;
         }
@@ -2341,9 +2621,9 @@ impl Vm {
             live_bufs,
             arena_floor,
             bufs_floor,
-            delta_bufs > 0 && gc.color.get(delta_bufs - 1) == Some(&FREE),
+            delta_bufs > 0 && gc.color.get(delta_bufs - 1) == Some(FREE),
         ) || should_shrink_vec(&a.bufs, arena_floor)
-            || should_shrink_vec(&gc.color, arena_floor)
+            || gc.color.should_shrink(arena_floor)
             || should_shrink_vec(&gc.free, arena_floor)
         {
             return true;
@@ -2375,15 +2655,15 @@ impl Vm {
             a.wtf.capacity(),
             wtf_len,
             live_wtf,
-            GROW_SHRINK_FLOOR,
+            grow_floor,
             0,
             a.wtf.last().is_some_and(|u| u.is_empty()),
-        ) || should_shrink_vec(&gc.wtf_free, GROW_SHRINK_FLOOR)
+        ) || should_shrink_vec(&gc.wtf_free, grow_floor)
         {
             return true;
         }
         if let Some(v) = a.wtf.as_vec()
-            && should_shrink_vec(v, GROW_SHRINK_FLOOR)
+            && should_shrink_vec(v, grow_floor)
         {
             return true;
         }
@@ -2395,19 +2675,28 @@ impl Vm {
             live_cells,
             arena_floor,
             base.cells,
-            cells_len > 0 && self.gc.cell_color.get(cells_len - 1) == Some(&FREE),
+            cells_len > 0 && self.gc.cell_color.get(cells_len - 1) == Some(FREE),
         ) || should_shrink_vec(&self.cells, arena_floor)
-            || should_shrink_vec(&self.gc.cell_color, arena_floor)
+            || self.gc.cell_color.should_shrink(arena_floor)
             || should_shrink_vec(&self.gc.cell_free, arena_floor)
             || (self.gc.trim.is_none()
-                && (should_shrink_vec(&self.heap.marks.color, arena_floor)
+                && (self.heap.marks.color.should_shrink(arena_floor)
                     || should_shrink_vec(&self.gc.free, arena_floor)))
             || self.needs_vm_table_shrink(self.gc.shrink_mode)
     }
 
     #[inline]
     fn grey_floor(&self, mode: GcShrinkMode) -> usize {
-        mode.aux_floor().max(self.snapshot_base.heap)
+        if self.heap.is_base_shared() {
+            match mode {
+                GcShrinkMode::Full => 0,
+                GcShrinkMode::Compute | GcShrinkMode::Idle | GcShrinkMode::LiveExit => mode
+                    .small_floor()
+                    .max(self.snapshot_base.heap.saturating_sub(self.heap.base_len())),
+            }
+        } else {
+            mode.aux_floor().max(self.snapshot_base.heap)
+        }
     }
 
     fn needs_spare_frames_trim(&self, mode: GcShrinkMode) -> bool {
@@ -2593,8 +2882,8 @@ impl Vm {
         let full = mode == GcShrinkMode::Full;
         if should_shrink_vec(&self.heap.marks.grey, self.grey_floor(mode))
             || should_shrink_vec(&self.heap.marks.pending, small_floor)
-            || should_shrink_vec(&self.stack, STACK_SHRINK_FLOOR)
-            || should_shrink_vec(&self.frames, FRAMES_SHRINK_FLOOR)
+            || should_shrink_vec(&self.stack, mode.stack_floor())
+            || should_shrink_vec(&self.frames, mode.frames_floor())
             || self.needs_spare_frames_trim(mode)
             || should_shrink_deque(&self.jobs, small_floor)
             || (full && self.needs_coroutine_trim())
@@ -2628,8 +2917,8 @@ impl Vm {
         let (oids_floor, oids_min) = mode.obj_ids_bounds();
         shrink_vec_direct(&mut self.heap.marks.grey, grey_floor);
         shrink_vec_direct(&mut self.heap.marks.pending, small_floor);
-        shrink_vec_direct(&mut self.stack, STACK_SHRINK_FLOOR);
-        shrink_vec_direct(&mut self.frames, FRAMES_SHRINK_FLOOR);
+        shrink_vec_direct(&mut self.stack, mode.stack_floor());
+        shrink_vec_direct(&mut self.frames, mode.frames_floor());
         if mode == GcShrinkMode::Full {
             self.spare_frames.clear();
             self.spare_frames.shrink_to(0);
@@ -2669,6 +2958,7 @@ impl Vm {
     fn next_aux_stage(&mut self, from: u8) -> AuxTrim {
         let base = self.snapshot_base;
         let arena_floor = self.gc.shrink_mode.aux_floor();
+        let grow_floor = self.gc.shrink_mode.grow_floor();
         if from == 0 {
             let a = &mut self.atoms;
             let base_bufs = a.base_bufs as usize;
@@ -2681,7 +2971,7 @@ impl Vm {
                 live,
                 arena_floor,
                 base.bufs.saturating_sub(base_bufs),
-                delta_len > 0 && a.gc.color.get(delta_len - 1) == Some(&FREE),
+                delta_len > 0 && a.gc.color.get(delta_len - 1) == Some(FREE),
             ) {
                 return AuxTrim::Bufs(ListTrim::start(&mut a.gc.free, total_len));
             }
@@ -2712,7 +3002,7 @@ impl Vm {
                 live,
                 arena_floor,
                 base.cells,
-                len > 0 && self.gc.cell_color.get(len - 1) == Some(&FREE),
+                len > 0 && self.gc.cell_color.get(len - 1) == Some(FREE),
             ) {
                 return AuxTrim::Cells(ListTrim::start(&mut self.gc.cell_free, len));
             }
@@ -2725,7 +3015,7 @@ impl Vm {
                 a.wtf.capacity(),
                 len,
                 live,
-                GROW_SHRINK_FLOOR,
+                grow_floor,
                 0,
                 a.wtf.last().is_some_and(|u| u.is_empty()),
             ) {
@@ -2791,11 +3081,12 @@ impl Vm {
                         && gc.grow_live.get(len - 1) == Some(&false)
                         && (len - 1) != arena
                         && a.grow[len - 1].capacity() == 0;
+                    let grow_floor = self.gc.shrink_mode.grow_floor();
                     *state = if should_trim_tail(
                         a.grow.capacity(),
                         len,
                         live_grow,
-                        GROW_SHRINK_FLOOR,
+                        grow_floor,
                         0,
                         last_free,
                     ) {
@@ -2842,7 +3133,7 @@ impl Vm {
                     let color = &gc.color;
                     // Strings pushed during the cycle extend past `gc.color` (`get(..) == None`), keeping them.
                     let done = t.advance(&mut gc.free, floor, total_len, work, budget, |i| {
-                        i.checked_sub(base_bufs).and_then(|d| color.get(d)) == Some(&FREE)
+                        i.checked_sub(base_bufs).and_then(|d| color.get(d)) == Some(FREE)
                     });
                     if !done {
                         break;
@@ -2900,7 +3191,7 @@ impl Vm {
                         self.cells.len(),
                         work,
                         budget,
-                        |i| color.get(i) == Some(&FREE),
+                        |i| color.get(i) == Some(FREE),
                     );
                     if !done {
                         break;
@@ -2943,6 +3234,9 @@ impl Vm {
                     let mode = self.gc.shrink_mode;
                     let full = mode == GcShrinkMode::Full;
                     let arena_floor = mode.aux_floor();
+                    let grow_floor = mode.grow_floor();
+                    let stack_floor = mode.stack_floor();
+                    let frames_floor = mode.frames_floor();
                     let grey_floor = self.grey_floor(mode);
                     let small_floor = mode.small_floor();
                     let (oids_floor, oids_min) = mode.obj_ids_bounds();
@@ -2955,8 +3249,7 @@ impl Vm {
                                 budget,
                                 &mut shrunk,
                             ),
-                            1 => try_shrink_vec(
-                                &mut self.atoms.gc.color,
+                            1 => self.atoms.gc.color.try_shrink(
                                 arena_floor,
                                 work,
                                 budget,
@@ -3004,41 +3297,39 @@ impl Vm {
                             }
                             7 => try_shrink_vec(
                                 &mut self.atoms.grow,
-                                GROW_SHRINK_FLOOR,
+                                grow_floor,
                                 work,
                                 budget,
                                 &mut shrunk,
                             ),
                             8 => try_shrink_vec(
                                 &mut self.atoms.gc.grow_live,
-                                GROW_SHRINK_FLOOR,
+                                grow_floor,
                                 work,
                                 budget,
                                 &mut shrunk,
                             ),
                             9 => try_shrink_vec(
                                 &mut self.atoms.gc.retired,
-                                GROW_SHRINK_FLOOR,
+                                grow_floor,
                                 work,
                                 budget,
                                 &mut shrunk,
                             ),
                             10 => try_shrink_vec(
                                 &mut self.atoms.gc.grow_free,
-                                GROW_SHRINK_FLOOR,
+                                grow_floor,
                                 work,
                                 budget,
                                 &mut shrunk,
                             ),
                             11 => match self.atoms.wtf.as_vec_mut() {
-                                Some(v) => {
-                                    try_shrink_vec(v, GROW_SHRINK_FLOOR, work, budget, &mut shrunk)
-                                }
+                                Some(v) => try_shrink_vec(v, grow_floor, work, budget, &mut shrunk),
                                 None => true,
                             },
                             12 => try_shrink_vec(
                                 &mut self.atoms.gc.wtf_free,
-                                GROW_SHRINK_FLOOR,
+                                grow_floor,
                                 work,
                                 budget,
                                 &mut shrunk,
@@ -3050,8 +3341,7 @@ impl Vm {
                                 budget,
                                 &mut shrunk,
                             ),
-                            14 => try_shrink_vec(
-                                &mut self.gc.cell_color,
+                            14 => self.gc.cell_color.try_shrink(
                                 arena_floor,
                                 work,
                                 budget,
@@ -3064,8 +3354,7 @@ impl Vm {
                                 budget,
                                 &mut shrunk,
                             ),
-                            16 => try_shrink_vec(
-                                &mut self.heap.marks.color,
+                            16 => self.heap.marks.color.try_shrink(
                                 arena_floor,
                                 work,
                                 budget,
@@ -3094,14 +3383,14 @@ impl Vm {
                             ),
                             20 => try_shrink_vec(
                                 &mut self.stack,
-                                STACK_SHRINK_FLOOR,
+                                stack_floor,
                                 work,
                                 budget,
                                 &mut shrunk,
                             ),
                             21 => try_shrink_vec(
                                 &mut self.frames,
-                                FRAMES_SHRINK_FLOOR,
+                                frames_floor,
                                 work,
                                 budget,
                                 &mut shrunk,
@@ -3296,8 +3585,8 @@ impl Vm {
             return false;
         }
         let floor = self.snapshot_base.heap.max(base);
-        let last_free = self.heap.len() > floor
-            && self.heap.marks.color.get(self.heap.len() - 1) == Some(&FREE);
+        let last_free =
+            self.heap.len() > floor && self.heap.marks.color.get(self.heap.len() - 1) == Some(FREE);
         let ascending_free =
             matches!((self.gc.free.first(), self.gc.free.last()), (Some(&a), Some(&b)) if a < b);
         last_free || ascending_free
@@ -3470,7 +3759,7 @@ impl Vm {
                 if i >= self.heap.len() {
                     return true;
                 }
-                let Some(&c) = self.heap.marks.color.get(i) else {
+                let Some(c) = self.heap.marks.color.get(i) else {
                     return false;
                 };
                 if c == FREE {
@@ -3495,7 +3784,7 @@ impl Vm {
                 let Some(d) = i.checked_sub(self.atoms.base_bufs as usize) else {
                     return false;
                 };
-                let Some(&c) = self.atoms.gc.color.get(d) else {
+                let Some(c) = self.atoms.gc.color.get(d) else {
                     return false;
                 };
                 if c == FREE {
@@ -3556,7 +3845,9 @@ impl Vm {
         if self.gc.phase != Phase::Idle {
             self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
             self.gc_finish_cycle();
-            if self.live.as_deref().is_some_and(|l| l.roots_removed) {
+            let has_active_arena = self.atoms.arena != NO_GROW
+                && self.atoms.grow[self.atoms.arena as usize].capacity() > 0;
+            if self.live.as_deref().is_some_and(|l| l.roots_removed) || has_active_arena {
                 self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
                 self.gc_finish_cycle();
             }
@@ -3568,10 +3859,10 @@ impl Vm {
                 self.snapshot_base.heap + self.snapshot_base.cells + self.snapshot_base.bufs;
             let used = self.gc_used();
             let baseline = self.gc.live.max(base_used);
-            let has_retired_arena = self.atoms.arena != NO_GROW
-                && self.atoms.grow[self.atoms.arena as usize].len() >= ARENA_RETIRE;
+            let has_active_arena = self.atoms.arena != NO_GROW
+                && self.atoms.grow[self.atoms.arena as usize].capacity() > 0;
             let roots_removed = self.live.as_deref().is_some_and(|l| l.roots_removed);
-            if used > baseline || has_retired_arena || roots_removed {
+            if used > baseline || has_active_arena || roots_removed {
                 self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
                 self.gc_finish_cycle();
                 self.trim_vm_tables_direct(GcShrinkMode::Full);
@@ -3703,14 +3994,43 @@ impl Vm {
         }
         self.heap.marks.color.resize(self.heap.len(), WHITE);
         self.gc.cell_color.resize(self.cells.len(), WHITE);
-        self.atoms.start_cycle(self.snapshot_base.bufs);
+        let base_cells = self.snapshot_base.cells.min(self.cells.len());
+        // Base cells (`0..base_cells`) sit below `cell_sweep.0`, so reset them to `WHITE` at
+        // every cycle start so mutated `BootImage` closure cells re-trace their current values.
+        self.gc.cell_color.clear_prefix_white(base_cells);
+        self.atoms.start_cycle(
+            self.snapshot_base.bufs,
+            self.gc.shrink_mode == GcShrinkMode::Full,
+        );
         self.heap.marking = true;
         let base = self.snapshot_base.heap.min(self.heap.len());
-        for id in 0..base {
-            self.heap.marks.color[id] = GREY;
-            self.heap.marks.grey.push(id as Id);
+        if self.heap.is_base_shared() {
+            // Immutable shared base objects (`Base::Shared` / `Base::Boot`) cannot point to newly
+            // allocated dynamic objects, labels, or cells past `snapshot_base.cells`. Mark them
+            // directly `BLACK` without pushing onto `marks.grey`: user `WeakMap`s keyed by base
+            // objects mark values immediately without parking, shared `BootImage` weak tables only
+            // hold base entries (and any mid-mark insert holds already-reachable/new values while
+            // triggering `own_base()` for the next cycle), and `Heap::barrier` stays a safe no-op
+            // if `own_base()` triggers mid-mark.
+            let shared = self.heap.base_len().min(base);
+            self.heap.marks.color.mark_prefix_black(shared);
+            for id in shared..base {
+                self.heap.marks.color.set(id, GREY);
+                self.heap.marks.grey.push(id as Id);
+            }
+            self.with_marker(|m| {
+                for c in 0..base_cells {
+                    m.mark(Ref::Cell(c as u32));
+                }
+                m.roots();
+            });
+        } else {
+            for id in 0..base {
+                self.heap.marks.color.set(id, GREY);
+                self.heap.marks.grey.push(id as Id);
+            }
+            self.with_marker(|m| m.roots());
         }
-        self.with_marker(|m| m.roots());
     }
 
     fn gc_mark(&mut self, budget: usize) {
@@ -3823,10 +4143,17 @@ impl Vm {
         let freed_objs = self.gc.free.len();
         let mut reclaimed_locals: Vec<(u64, u32, u32)> = Vec::new();
         while at < end && work < budget {
+            if work + SLOTS_PER_WORD <= budget
+                && self.heap.marks.color.try_sweep_uniform_word(at, end)
+            {
+                at += SLOTS_PER_WORD;
+                work += SLOTS_PER_WORD;
+                continue;
+            }
             work += 1;
-            match self.heap.marks.color[at] {
+            match self.heap.marks.color.get_at(at) {
                 WHITE => {
-                    self.heap.marks.color[at] = FREE;
+                    self.heap.marks.color.set(at, FREE);
                     if let Some(ids) = self.object_ids.get_mut().as_deref_mut() {
                         ids.forget(at as Id);
                     }
@@ -3870,7 +4197,7 @@ impl Vm {
                     self.gc.free.push(at as Id);
                     work += FREE_WORK;
                 }
-                BLACK => self.heap.marks.color[at] = WHITE,
+                BLACK => self.heap.marks.color.set(at, WHITE),
                 _ => {}
             }
             at += 1;
@@ -3879,18 +4206,24 @@ impl Vm {
         if self.gc.free.len() > freed_objs && !self.lazy_builtins.is_empty() {
             let color = &self.heap.marks.color;
             self.lazy_builtins
-                .retain(|&id| color.get(id as usize) != Some(&FREE));
+                .retain(|&id| color.get(id as usize) != Some(FREE));
         }
         let (mut at, end) = self.gc.cell_sweep;
         while at < end && work < budget {
+            if work + SLOTS_PER_WORD <= budget && self.gc.cell_color.try_sweep_uniform_word(at, end)
+            {
+                at += SLOTS_PER_WORD;
+                work += SLOTS_PER_WORD;
+                continue;
+            }
             work += 1;
-            match self.gc.cell_color[at] {
+            match self.gc.cell_color.get_at(at) {
                 WHITE => {
-                    self.gc.cell_color[at] = FREE;
+                    self.gc.cell_color.set(at, FREE);
                     self.cells[at] = Slot::UNDEF;
                     self.gc.cell_free.push(at as u32);
                 }
-                BLACK => self.gc.cell_color[at] = WHITE,
+                BLACK => self.gc.cell_color.set(at, WHITE),
                 _ => {}
             }
             at += 1;
@@ -3955,6 +4288,11 @@ mod tests {
 
     /// Objects enough that, once they die, the heap is larger than the next cycles need (`Vm::gc_sparse`).
     const SPIKE: usize = HEAP_CHUNK * 160;
+
+    fn shrink_color_target(len: usize, floor: usize) -> usize {
+        shrink_vec_target(len.div_ceil(SLOTS_PER_WORD), floor.div_ceil(SLOTS_PER_WORD))
+            * SLOTS_PER_WORD
+    }
 
     /// Steps until the collector is idle again.
     fn finish_cycle(vm: &mut Vm) {
@@ -4166,7 +4504,7 @@ mod tests {
         assert_eq!(vm.heap.len(), base_len);
         assert!(vm.gc.free.is_empty());
         assert!(
-            vm.heap.marks.color.capacity() <= shrink_vec_target(base_len, FULL_AUX_SHRINK_FLOOR)
+            vm.heap.marks.color.capacity() <= shrink_color_target(base_len, FULL_AUX_SHRINK_FLOOR)
         );
         assert!(vm.gc.free.capacity() <= FULL_AUX_SHRINK_FLOOR);
 
@@ -4960,11 +5298,13 @@ mod tests {
         );
 
         // Explicit `Full` GC directly at `chunks == 1` (no 2-chunk re-spike) lowers auxiliary arenas AND
-        // `heap.marks.color` / `gc.free` down to `FULL_AUX_SHRINK_FLOOR` (1,024).
+        // `heap.marks.color` / `gc.free` down to `FULL_AUX_SHRINK_FLOOR` (64).
         let bufs_target = shrink_vec_target(base.bufs, FULL_AUX_SHRINK_FLOOR);
         let atoms_target = shrink_vec_target(base.atoms, FULL_AUX_SHRINK_FLOOR);
         let cells_target = shrink_vec_target(base.cells, FULL_AUX_SHRINK_FLOOR);
-        let heap_target = shrink_vec_target(base.heap, FULL_AUX_SHRINK_FLOOR);
+        let cell_color_target = shrink_color_target(base.cells, FULL_AUX_SHRINK_FLOOR);
+        let buf_color_target = shrink_color_target(vm.atoms.bufs.len(), FULL_AUX_SHRINK_FLOOR);
+        let heap_target = shrink_color_target(base.heap, FULL_AUX_SHRINK_FLOOR);
         assert!(bufs_target < ARENA_SHRINK_FLOOR);
         assert!(atoms_target < ARENA_SHRINK_FLOOR);
         assert!(cells_target <= FULL_AUX_SHRINK_FLOOR);
@@ -4973,10 +5313,10 @@ mod tests {
         vm.gc_collect_full();
         assert_eq!(vm.heap.chunk_count(), 1);
         assert!(vm.cells.capacity() <= cells_target);
-        assert!(vm.gc.cell_color.capacity() <= cells_target);
+        assert!(vm.gc.cell_color.capacity() <= cell_color_target);
         assert!(vm.gc.cell_free.capacity() <= FULL_AUX_SHRINK_FLOOR);
         assert!(vm.atoms.bufs.capacity() <= bufs_target);
-        assert!(vm.atoms.gc.color.capacity() <= bufs_target);
+        assert!(vm.atoms.gc.color.capacity() <= buf_color_target);
         assert!(vm.atoms.gc.free.capacity() <= FULL_AUX_SHRINK_FLOOR);
         assert!(vm.atoms.atom_str.capacity() <= atoms_target);
         assert!(vm.atoms.atom_index.capacity() <= atoms_target);
@@ -5105,7 +5445,7 @@ mod tests {
         assert!(vm.cells.capacity() <= cells_target);
         assert!(
             vm.heap.marks.color.capacity()
-                <= shrink_vec_target(base.heap + 1, FULL_AUX_SHRINK_FLOOR)
+                <= shrink_color_target(base.heap + 1, FULL_AUX_SHRINK_FLOOR)
         );
         assert!(vm.gc.free.capacity() <= FULL_AUX_SHRINK_FLOOR);
         vm.pop(); // anchor
@@ -5294,7 +5634,7 @@ mod tests {
         vm.atoms.gc.color.resize(delta_target, WHITE);
         let free_start = base + 8;
         for i in free_start..cap_target {
-            vm.atoms.gc.color[i - base_bufs] = FREE;
+            vm.atoms.gc.color.set(i - base_bufs, FREE);
             vm.atoms.gc.free.push(i as StrId);
         }
         vm.atoms.gc_limit = 0;
@@ -6367,12 +6707,12 @@ mod tests {
         vm.gc_start();
         assert!(vm.heap.marking);
         let delta = sid as usize - vm.atoms.base_bufs as usize;
-        assert_eq!(vm.atoms.gc.color[delta], WHITE);
+        assert_eq!(vm.atoms.gc.color.get(delta), Some(WHITE));
         let pending_before = vm.heap.marks.pending.len();
         for _ in 0..10_000 {
             vm.gc_shade_value(s);
         }
-        assert_eq!(vm.atoms.gc.color[delta], BLACK);
+        assert_eq!(vm.atoms.gc.color.get(delta), Some(BLACK));
         assert_eq!(vm.heap.marks.pending.len(), pending_before);
     }
 
@@ -6840,10 +7180,16 @@ mod tests {
         let bufs_target = shrink_vec_target(vm.atoms.bufs.len(), LIVE_EXIT_AUX_SHRINK_FLOOR);
         let atoms_target = shrink_vec_target(vm.atoms.atom_str.len(), LIVE_EXIT_AUX_SHRINK_FLOOR);
         assert!(vm.cells.capacity() <= cells_target);
-        assert!(vm.gc.cell_color.capacity() <= cells_target);
+        assert!(
+            vm.gc.cell_color.capacity()
+                <= shrink_color_target(base.cells, LIVE_EXIT_AUX_SHRINK_FLOOR)
+        );
         assert!(vm.gc.cell_free.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
         assert!(vm.atoms.bufs.capacity() <= bufs_target);
-        assert!(vm.atoms.gc.color.capacity() <= bufs_target);
+        assert!(
+            vm.atoms.gc.color.capacity()
+                <= shrink_color_target(vm.atoms.bufs.len(), LIVE_EXIT_AUX_SHRINK_FLOOR)
+        );
         assert!(vm.atoms.gc.free.capacity() <= LIVE_EXIT_AUX_SHRINK_FLOOR);
         assert!(vm.atoms.atom_str.capacity() <= atoms_target);
         assert!(vm.atoms.atom_index.capacity() <= atoms_target);
@@ -6851,7 +7197,7 @@ mod tests {
         assert!(vm.atoms.map.capacity() <= DELTA_MAP_SHRINK_FLOOR);
         assert!(
             vm.heap.marks.color.capacity()
-                <= shrink_vec_target(vm.heap.len(), LIVE_EXIT_AUX_SHRINK_FLOOR)
+                <= shrink_color_target(vm.heap.len(), LIVE_EXIT_AUX_SHRINK_FLOOR)
         );
         assert!(
             vm.gc.free.capacity()
@@ -7202,5 +7548,503 @@ mod tests {
         assert!(!vm.gc.requested);
         let frozen = std::mem::replace(&mut vm.atoms, Strings::new()).into_base();
         assert!(frozen.counts().0 > 0);
+    }
+
+    #[test]
+    fn color_vec_bit_exact_ops_shrink_and_word_sweep() {
+        for len in [0usize, 1, 31, 32, 33, 100] {
+            let mut cv = ColorVec::new();
+            cv.resize(len, WHITE);
+            assert_eq!(cv.len(), len);
+            assert_eq!(cv.get(len), None);
+            for i in 0..len {
+                assert_eq!(cv.get(i), Some(WHITE));
+                let c = (i % 4) as u8;
+                cv.set(i, c);
+                assert_eq!(cv.get(i), Some(c));
+                assert_eq!(cv.get_at(i), c);
+            }
+            for i in 0..len {
+                assert_eq!(cv.get(i), Some((i % 4) as u8));
+            }
+            // Verify `push` matches a reference `Vec<u8>` across word boundaries.
+            let mut pushed = ColorVec::new();
+            let mut expected = Vec::with_capacity(len);
+            for i in 0..len {
+                let c = ((i * 3 + 1) % 4) as u8;
+                pushed.push(c);
+                expected.push(c);
+            }
+            assert_eq!(pushed.len(), len);
+            for (i, &c) in expected.iter().enumerate() {
+                assert_eq!(pushed.get(i), Some(c));
+            }
+        }
+
+        // Non-white `resize` and `truncate` preserve lower slots and zero padding bits.
+        let mut cv = ColorVec::new();
+        cv.resize(5, GREY);
+        cv.resize(10, FREE);
+        cv.resize(32, BLACK);
+        cv.resize(33, FREE);
+        cv.resize(100, GREY);
+        for i in 0..100 {
+            let expected = match i {
+                0..5 => GREY,
+                5..10 => FREE,
+                10..32 => BLACK,
+                32 => FREE,
+                _ => GREY,
+            };
+            assert_eq!(cv.get(i), Some(expected), "slot {i}");
+        }
+        for trunc in [33usize, 32, 31, 1, 0] {
+            cv.truncate(trunc);
+            assert_eq!(cv.len(), trunc);
+            assert_eq!(cv.get(trunc), None);
+            // Growing back with `WHITE` exposes zeroed trailing padding bits cleanly.
+            let mut probe = cv.clone();
+            probe.resize(trunc + 40, WHITE);
+            for i in trunc..(trunc + 40) {
+                assert_eq!(
+                    probe.get(i),
+                    Some(WHITE),
+                    "padding after truncate({trunc}) at {i}"
+                );
+            }
+        }
+
+        // `transition_white` transitions `WHITE` once and rejects non-white / OOB slots.
+        let mut tw = ColorVec::new();
+        tw.resize(40, WHITE);
+        assert!(tw.transition_white(0, GREY));
+        assert!(!tw.transition_white(0, BLACK));
+        assert_eq!(tw.get(0), Some(GREY));
+        assert!(tw.transition_white(31, BLACK));
+        assert!(tw.transition_white(32, GREY));
+        assert!(!tw.transition_white(40, BLACK));
+        tw.set(33, FREE);
+        assert!(!tw.transition_white(33, BLACK));
+
+        // `mark_prefix_black` / `clear_prefix_white` across partial and multi-word boundaries.
+        for prefix in [0usize, 1, 31, 32, 33, 64, 100] {
+            let mut pre = ColorVec::new();
+            pre.resize(100, GREY);
+            pre.mark_prefix_black(prefix);
+            for i in 0..100 {
+                let want = if i < prefix { BLACK } else { GREY };
+                assert_eq!(pre.get(i), Some(want), "mark_prefix_black({prefix}) at {i}");
+            }
+            pre.clear_prefix_white(prefix);
+            for i in 0..100 {
+                let want = if i < prefix { WHITE } else { GREY };
+                assert_eq!(
+                    pre.get(i),
+                    Some(want),
+                    "clear_prefix_white({prefix}) at {i}"
+                );
+            }
+        }
+
+        // Word-at-a-time sweep fast path (`ALL_BLACK_WORD -> 0`, `ALL_FREE_WORD` skip, mixed fallback).
+        let mut sw = ColorVec::new();
+        sw.resize(100, WHITE);
+        for i in 0..32 {
+            sw.set(i, BLACK);
+        }
+        for i in 32..64 {
+            sw.set(i, FREE);
+        }
+        for i in 64..96 {
+            sw.set(i, BLACK);
+        }
+        sw.set(80, WHITE); // mixed word: must not fast-path
+        assert!(!sw.try_sweep_uniform_word(1, 100)); // unaligned
+        assert!(!sw.try_sweep_uniform_word(0, 31)); // short end
+        assert!(sw.try_sweep_uniform_word(0, 100));
+        for i in 0..32 {
+            assert_eq!(sw.get(i), Some(WHITE));
+        }
+        assert!(sw.try_sweep_uniform_word(32, 100));
+        for i in 32..64 {
+            assert_eq!(sw.get(i), Some(FREE));
+        }
+        assert!(!sw.try_sweep_uniform_word(64, 100));
+        assert_eq!(sw.get(64), Some(BLACK));
+        assert_eq!(sw.get(80), Some(WHITE));
+
+        // 2-bit density (-75% RAM) and 4× hysteresis shrink down to `FULL_AUX_SHRINK_FLOOR`.
+        let mut big = ColorVec::new();
+        big.resize(4096, WHITE);
+        assert_eq!(big.heap_bytes(), big.capacity() / 4);
+        assert_eq!(big.heap_bytes(), 1024);
+        big.truncate(0);
+        assert!(big.should_shrink(FULL_AUX_SHRINK_FLOOR));
+        big.shrink_direct(FULL_AUX_SHRINK_FLOOR);
+        assert!(big.capacity() <= shrink_color_target(0, FULL_AUX_SHRINK_FLOOR));
+        assert_eq!(big.heap_bytes(), 16);
+        assert!(!big.should_shrink(FULL_AUX_SHRINK_FLOOR));
+    }
+
+    #[test]
+    fn shared_base_skip_preserves_weakmap_boot_cells_and_mid_mark_own_base() {
+        // 1. BootImage with a mutable closure cell + boot key object: shared base stays immutable
+        //    across full GC cycles while user WeakMaps keyed by `Object.prototype` / boot objects
+        //    and mutated boot closure cells retain dynamic objects across multiple cycles.
+        let boot_src = r#"
+            void Object;
+            void WeakMap;
+            const { setCell, getCell } = (() => {
+                let cellVal = null;
+                return {
+                    setCell(v) { cellVal = v; },
+                    getCell() { return cellVal; },
+                };
+            })();
+            const bootKey = { tag: "boot_key" };
+            return { bootKey, setCell, getCell };
+        "#;
+        let boot_mod =
+            crate::run::compile_module(boot_src, "shared_base_boot.js", false, 0, 1 << 20)
+                .expect("compile boot module");
+        let rt = crate::Runtime::make().boot_modules([boot_mod]);
+        let mut session = rt
+            .live_session("undefined;", &crate::ProgramOptions::new())
+            .expect("live session");
+
+        assert!(session.vm().heap.is_base_shared());
+        assert!(session.vm().snapshot_base.cells > 0);
+        assert_eq!(session.vm().grey_floor(GcShrinkMode::Full), 0);
+        assert_eq!(
+            session.vm().grey_floor(GcShrinkMode::LiveExit),
+            LIVE_EXIT_SMALL_FLOOR
+        );
+
+        // Verify `gc_start` marks `0..base_len()` directly `BLACK` without pushing them to `grey`.
+        let proto_id = session.vm().realm.object_proto;
+        session.vm_mut().gc_start_for_test();
+        assert!(session.vm().heap.is_base_shared());
+        assert_eq!(
+            session.vm().heap.marks.color.get(proto_id as usize),
+            Some(BLACK)
+        );
+        assert!(!session.vm().heap.marks.grey.contains(&proto_id));
+        session.collect_garbage();
+        assert!(session.vm().heap.is_base_shared());
+
+        // User WeakMap keyed by `Object.prototype` & `bootKey`, plus mutated boot closure cell.
+        let wm_root = session
+            .enter(|ctx| {
+                let wm = ctx
+                    .eval_module(
+                        r#"
+                        const wm = new WeakMap();
+                        wm.set(Object.prototype, { n: 101 });
+                        wm.set(bootKey, { n: 202 });
+                        setCell({ v: 11 });
+                        return wm;
+                        "#,
+                        "setup_wm_cell.js",
+                    )
+                    .expect("setup wm + cell");
+                ctx.root(wm).expect("root wm")
+            })
+            .expect("enter setup");
+
+        // Cycle 1: shared base remains immutable, WeakMap values and boot cell object survive.
+        session.collect_garbage();
+        assert!(
+            session.vm().heap.is_base_shared(),
+            "shared base must stay shared across WeakMap + boot-cell GC"
+        );
+        let check1 = session
+            .enter(|ctx| {
+                let wm = ctx.get_root(wm_root).expect("wm root");
+                ctx.set_global("__wm", wm).expect("set __wm");
+                let out = ctx
+                    .eval_module(
+                        r#"
+                        const sum = __wm.get(Object.prototype).n + __wm.get(bootKey).n + getCell().v;
+                        setCell({ v: 22 });
+                        return sum;
+                        "#,
+                        "check_cycle1.js",
+                    )
+                    .expect("check cycle 1");
+                out.as_f64()
+            })
+            .expect("enter cycle 1");
+        assert_eq!(check1, Some(314.0));
+
+        // Cycle 2: boot cell mutated again between cycles still re-traces its new dynamic value.
+        session.collect_garbage();
+        assert!(session.vm().heap.is_base_shared());
+        let check2 = session
+            .enter(|ctx| {
+                let out = ctx
+                    .eval_module(
+                        "return __wm.get(Object.prototype).n + __wm.get(bootKey).n + getCell().v;",
+                        "check_cycle2.js",
+                    )
+                    .expect("check cycle 2");
+                out.as_f64()
+            })
+            .expect("enter cycle 2");
+        assert_eq!(check2, Some(325.0));
+        session.unroot(&[wm_root]);
+
+        // 2. `own_base()` mid-mark SATB barrier: mutating a shared-base object mid-mark preserves
+        //    both a newly allocated dynamic object and a pre-existing `WHITE` child object across
+        //    the current cycle and subsequent full GC cycles.
+        let mut vm = test_vm();
+        assert!(vm.heap.is_base_shared());
+        let proto = vm.realm.object_proto;
+        let k_holder = vm.atoms.intern("holder_global");
+        let k_child = vm.atoms.intern("child");
+
+        let child = vm.alloc(Obj::new(Some(proto), Kind::Ordinary));
+        let holder = vm.alloc(Obj::new(Some(proto), Kind::Ordinary));
+        vm.heap[holder as usize]
+            .props
+            .push_new(k_child, Value::Obj(child), 0, &mut vm.shapes);
+        vm.global_map.insert(k_holder, Value::Obj(holder));
+
+        vm.gc_start_for_test();
+        assert!(vm.heap.marking);
+        assert!(vm.heap.is_base_shared());
+        assert_eq!(vm.heap.marks.color.get(proto as usize), Some(BLACK));
+        assert_eq!(vm.heap.marks.color.get(child as usize), Some(WHITE));
+
+        // Intern keys during marking (shading them via `shade_atom`), allocate `dyn_obj` (`BLACK`),
+        // and mutate `Object.prototype` (`own_base()`).
+        let k_new = vm.atoms.intern("mid_mark_new");
+        let k_white = vm.atoms.intern("mid_mark_white");
+        let dyn_obj = vm.alloc(Obj::new(Some(proto), Kind::Ordinary));
+        vm.heap[proto as usize]
+            .props
+            .push_new(k_new, Value::Obj(dyn_obj), 0, &mut vm.shapes);
+        vm.heap[proto as usize]
+            .props
+            .push_new(k_white, Value::Obj(child), 0, &mut vm.shapes);
+        assert!(!vm.heap.is_base_shared());
+        // Drop `holder` root so `child` is reachable only through `Object.prototype` next cycle.
+        vm.global_map.remove(&k_holder);
+
+        finish_cycle(&mut vm);
+        assert_eq!(vm.atoms.lookup("mid_mark_new"), Some(k_new));
+        assert_eq!(vm.atoms.lookup("mid_mark_white"), Some(k_white));
+        assert!(matches!(
+            vm.heap[proto as usize].props.get(k_new, &vm.shapes),
+            Some(Value::Obj(id)) if id == dyn_obj
+        ));
+        assert!(matches!(
+            vm.heap[proto as usize].props.get(k_white, &vm.shapes),
+            Some(Value::Obj(id)) if id == child
+        ));
+        assert_ne!(vm.heap.marks.color.get(dyn_obj as usize), Some(FREE));
+        assert_ne!(vm.heap.marks.color.get(child as usize), Some(FREE));
+
+        // Next full cycle traces `0..base` since `is_base_shared()` is now `false`.
+        vm.gc_collect_full();
+        assert_eq!(vm.atoms.lookup("mid_mark_new"), Some(k_new));
+        assert_eq!(vm.atoms.lookup("mid_mark_white"), Some(k_white));
+        assert!(matches!(
+            vm.heap[proto as usize].props.get(k_new, &vm.shapes),
+            Some(Value::Obj(id)) if id == dyn_obj
+        ));
+        assert!(matches!(
+            vm.heap[proto as usize].props.get(k_white, &vm.shapes),
+            Some(Value::Obj(id)) if id == child
+        ));
+        assert_ne!(vm.heap.marks.color.get(dyn_obj as usize), Some(FREE));
+        assert_ne!(vm.heap.marks.color.get(child as usize), Some(FREE));
+    }
+
+    #[test]
+    fn full_gc_tightens_floors_and_seals_short_string_arena() {
+        let mut vm = test_vm();
+        assert!(vm.heap.is_base_shared());
+
+        // 1. Spike auxiliary arenas, grow/wtf vectors, stack, frames, grey worklist, and a
+        //    sub-`ARENA_RETIRE` dead short-string arena.
+        for i in 0..2_000 {
+            vm.gc_new_cell();
+            vm.atoms.alloc(format!("tight_str_{i}"));
+            vm.atoms.intern(&format!("tight_atom_{i}"));
+        }
+        for i in 0..100u16 {
+            let _ = vm.atoms.alloc_units(&[0xD800, 0x0041 + (i % 26)]);
+        }
+        for _ in 0..100 {
+            let _ = vm.atoms.alloc_str("short_dead_piece");
+        }
+        vm.stack.reserve(512);
+        vm.frames.reserve(256);
+        vm.heap.marks.grey.reserve(1024);
+
+        let dead_arena = vm.atoms.arena;
+        assert_ne!(dead_arena, NO_GROW);
+        assert!(vm.atoms.grow[dead_arena as usize].len() < ARENA_RETIRE);
+
+        // `gc_collect_full()` seals the sub-64 KiB arena, drops it completely when dead, lowers
+        // auxiliary arenas to `FULL_AUX_SHRINK_FLOOR` (64), lowers `grow`/`wtf` to `0`, tightens
+        // `stack`/`frames` to `32`/`8`, and shrinks shared-base `marks.grey` to `0`.
+        vm.gc_collect_full();
+        assert_eq!(vm.atoms.arena, NO_GROW);
+        assert!(vm.cells.capacity() <= FULL_AUX_SHRINK_FLOOR);
+        assert!(
+            vm.gc.cell_color.capacity()
+                <= shrink_color_target(vm.cells.len(), FULL_AUX_SHRINK_FLOOR)
+        );
+        assert!(vm.gc.cell_free.capacity() <= FULL_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.bufs.capacity() <= FULL_AUX_SHRINK_FLOOR);
+        assert!(
+            vm.atoms.gc.color.capacity()
+                <= shrink_color_target(vm.atoms.bufs.len(), FULL_AUX_SHRINK_FLOOR)
+        );
+        assert!(vm.atoms.gc.free.capacity() <= FULL_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.atom_str.capacity() <= FULL_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.atom_index.capacity() <= FULL_AUX_SHRINK_FLOOR);
+        assert!(vm.atoms.gc.atom_free.capacity() <= FULL_AUX_SHRINK_FLOOR);
+        assert!(vm.gc.free.capacity() <= FULL_AUX_SHRINK_FLOOR);
+        assert_eq!(vm.atoms.grow.capacity(), 0);
+        assert_eq!(vm.atoms.gc.grow_live.capacity(), 0);
+        assert_eq!(vm.atoms.gc.retired.capacity(), 0);
+        assert_eq!(vm.atoms.gc.grow_free.capacity(), 0);
+        assert_eq!(vm.atoms.wtf.capacity(), 0);
+        assert_eq!(vm.atoms.gc.wtf_free.capacity(), 0);
+        assert!(vm.stack.capacity() <= FULL_STACK_SHRINK_FLOOR);
+        assert!(vm.frames.capacity() <= FULL_FRAMES_SHRINK_FLOOR);
+        assert_eq!(vm.heap.marks.grey.capacity(), 0);
+
+        // 2. Live short string inside a sub-`ARENA_RETIRE` arena with dead bytes and slack capacity:
+        //    `gc_trim_idle` retires the arena, evacuates the survivor to owned text, and drops the
+        //    entire arena buffer cleanly.
+        let kept = vm.atoms.alloc_str("live_short_piece");
+        vm.push(Value::Str(kept));
+        for _ in 0..80 {
+            let _ = vm.atoms.alloc_str("pad_short_piece");
+        }
+        let live_arena = vm.atoms.arena;
+        assert_ne!(live_arena, NO_GROW);
+        let arena_idx = live_arena as usize;
+        vm.atoms.grow[arena_idx].reserve(4096);
+        assert!(vm.atoms.grow[arena_idx].len() < ARENA_RETIRE);
+
+        vm.gc_trim_idle();
+        assert_eq!(vm.atoms.arena, NO_GROW);
+        assert_eq!(vm.atoms.grow.capacity(), 0);
+        assert_eq!(vm.atoms.get(kept), "live_short_piece");
+
+        // Zero oscillation on settled `Full` state.
+        vm.gc.shrink_mode.upgrade(GcShrinkMode::Full);
+        assert!(!vm.needs_aux_trim());
+        vm.gc.shrink_mode = GcShrinkMode::Compute;
+
+        // 3. `grey_floor` prevents shrink/regrow oscillation when `snapshot_base.heap > base_len()`
+        //    during Compute/Idle/LiveExit while still releasing to `0` on `Full`.
+        for _ in 0..100 {
+            vm.alloc(Obj::new(None, Kind::Ordinary));
+        }
+        vm.snapshot_base = Base::of(&vm);
+        let extra = vm.snapshot_base.heap - vm.heap.base_len();
+        assert!(extra >= 100);
+        assert!(vm.heap.is_base_shared());
+        assert_eq!(vm.grey_floor(GcShrinkMode::Compute), extra);
+        assert_eq!(vm.grey_floor(GcShrinkMode::Idle), extra);
+        assert_eq!(vm.grey_floor(GcShrinkMode::LiveExit), extra);
+        assert_eq!(vm.grey_floor(GcShrinkMode::Full), 0);
+
+        vm.pop();
+    }
+
+    #[test]
+    fn full_gc_and_trim_idle_retire_sub_64k_arenas_without_pinning_across_turns() {
+        // 1. 10 consecutive `gc_collect_full()` turns, each allocating ~40 KiB of temporary short
+        //    strings + retaining 1 live short string: survivors evacuate out of the retired arena
+        //    so total `grow` buffer bytes never accumulate (`10 * 40 KiB` would leak if detached
+        //    without retirement).
+        let mut vm = test_vm();
+        let mut kept_full = Vec::new();
+        for turn in 0..10usize {
+            let live_text = format!("turn_full_{turn}");
+            let s = vm.atoms.alloc_str(&live_text);
+            vm.push(Value::Str(s));
+            kept_full.push((s, live_text));
+            for _ in 0..2_560 {
+                let _ = vm.atoms.alloc_str("0123456789abcdef");
+            }
+            assert_ne!(vm.atoms.arena, NO_GROW);
+            assert!(vm.atoms.grow[vm.atoms.arena as usize].len() < ARENA_RETIRE);
+            vm.gc_collect_full();
+            assert_eq!(vm.atoms.arena, NO_GROW);
+        }
+        let grow_bytes_full: usize = vm.atoms.grow.iter().map(String::capacity).sum();
+        assert!(
+            grow_bytes_full < 8 * 1024,
+            "10 full-GC turns must not pin dead short-string arenas, got {grow_bytes_full} B"
+        );
+        assert_eq!(grow_bytes_full, 0);
+        for (id, text) in &kept_full {
+            assert_eq!(vm.atoms.get(*id), text.as_str());
+        }
+
+        // 2. 10 consecutive `gc_trim_idle()` turns under the same ~40 KiB/turn workload.
+        let mut kept_idle = Vec::new();
+        for turn in 0..10usize {
+            let live_text = format!("turn_idle_{turn}");
+            let s = vm.atoms.alloc_str(&live_text);
+            vm.push(Value::Str(s));
+            kept_idle.push((s, live_text));
+            for _ in 0..2_560 {
+                let _ = vm.atoms.alloc_str("fedcba9876543210");
+            }
+            assert_ne!(vm.atoms.arena, NO_GROW);
+            assert!(vm.atoms.grow[vm.atoms.arena as usize].len() < ARENA_RETIRE);
+            vm.gc_trim_idle();
+            assert_eq!(vm.atoms.arena, NO_GROW);
+        }
+        let grow_bytes_idle: usize = vm.atoms.grow.iter().map(String::capacity).sum();
+        assert!(
+            grow_bytes_idle < 8 * 1024,
+            "10 trim_idle turns must not pin dead short-string arenas, got {grow_bytes_idle} B"
+        );
+        assert_eq!(grow_bytes_idle, 0);
+        for (id, text) in &kept_idle {
+            assert_eq!(vm.atoms.get(*id), text.as_str());
+        }
+
+        // 3. Mid-cycle `gc_trim_idle()` with a `>= ARENA_RETIRE` arena and zero unroots must still
+        //    retire and drop the oversized arena in one call.
+        vm.gc_start_for_test();
+        let mid_keep = vm.atoms.alloc_str("mid_cycle_survivor");
+        vm.push(Value::Str(mid_keep));
+        for _ in 0..4_500 {
+            let _ = vm.atoms.alloc_str("0123456789abcdef");
+        }
+        assert_ne!(vm.atoms.arena, NO_GROW);
+        assert!(vm.atoms.grow[vm.atoms.arena as usize].len() >= ARENA_RETIRE);
+        vm.gc_trim_idle();
+        assert_eq!(vm.atoms.arena, NO_GROW);
+        let grow_bytes_mid: usize = vm.atoms.grow.iter().map(String::capacity).sum();
+        assert_eq!(grow_bytes_mid, 0);
+        assert_eq!(vm.atoms.get(mid_keep), "mid_cycle_survivor");
+
+        // 4. Empty (`len == 0`) active arena with backing capacity is retired and reclaimed with
+        //    zero leaked `grow` slots.
+        let empty_keep = vm.atoms.alloc_str("");
+        vm.push(Value::Str(empty_keep));
+        assert_ne!(vm.atoms.arena, NO_GROW);
+        assert_eq!(vm.atoms.grow[vm.atoms.arena as usize].len(), 0);
+        assert!(vm.atoms.grow[vm.atoms.arena as usize].capacity() > 0);
+        vm.gc_trim_idle();
+        assert_eq!(vm.atoms.arena, NO_GROW);
+        assert_eq!(vm.atoms.grow.len(), 0);
+        assert_eq!(vm.atoms.grow.capacity(), 0);
+        assert_eq!(vm.atoms.get(empty_keep), "");
+
+        for _ in 0..(kept_full.len() + kept_idle.len() + 2) {
+            vm.pop();
+        }
     }
 }
