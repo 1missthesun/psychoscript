@@ -128,7 +128,7 @@ impl Vm {
                 debt: 0,
                 live: if restored { None } else { Some(0) },
                 objects: self.heap.len(),
-                strings: self.atoms.bufs.len(),
+                strings: self.atoms.bufs_len(),
             })
         });
     }
@@ -151,7 +151,7 @@ impl Vm {
                 debt: 0,
                 live: None,
                 objects: self.heap.len(),
-                strings: self.atoms.bufs.len(),
+                strings: self.atoms.bufs_len(),
             }));
             return SavedHeapMeter::WasNone;
         };
@@ -199,7 +199,7 @@ impl Vm {
                 meter.live = None;
                 meter.debt = 0;
                 meter.objects = self.heap.len();
-                meter.strings = self.atoms.bufs.len();
+                meter.strings = self.atoms.bufs_len();
                 self.heap_meter = Some(meter);
                 self.atoms.metered = atoms_metered;
                 self.atoms.take_reused();
@@ -229,7 +229,7 @@ impl Vm {
         let len = self.heap.len();
         let outer = self.gc.record_made();
         // Its strings go at the end, as built-in names do, so they are the ones past `str_len`: freed slots wait.
-        let str_len = self.atoms.bufs.len();
+        let str_len = self.atoms.bufs_len();
         let str_free = self.atoms.pause_free();
         setup(self);
         // Only a collection step frees strings, and steps run only at safe points, never inside setup.
@@ -237,7 +237,7 @@ impl Vm {
         let made = self.gc.made(outer);
         self.lazy_builtins.extend(made);
         self.lazy_builtins.extend(len as Id..self.heap.len() as Id);
-        for id in str_len..self.atoms.bufs.len() {
+        for id in str_len..self.atoms.bufs_len() {
             self.atoms.set_builtin(id as StrId);
         }
     }
@@ -345,7 +345,7 @@ impl Vm {
         };
         let (objects, strings, reused) = (
             self.heap.len(),
-            self.atoms.bufs.len(),
+            self.atoms.bufs_len(),
             self.atoms.take_reused(),
         );
         m.debt += objects.saturating_sub(m.objects) as u64 * OBJECT_BYTES
@@ -491,15 +491,15 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
         vm,
         objects: BitSet::new(vm.heap.len()),
         cells: BitSet::new(vm.cells.len()),
-        strings: BitSet::new(vm.atoms.bufs.len()),
-        atoms: BitSet::new(vm.atoms.atom_str.len()),
+        strings: BitSet::new(vm.atoms.bufs_len()),
+        atoms: BitSet::new(vm.atoms.atoms_len()),
         work: Vec::new(),
         weak: Vec::new(),
         bytes: 0,
     };
     crate::reach::roots_but(vm, true, &mut |r| w.see(r));
-    let stack = vm.atoms.map.get("stack");
-    let named = [Some(&vm.names.name), Some(&vm.names.length)];
+    let stack = vm.atoms.lookup("stack");
+    let named = [Some(vm.names.name), Some(vm.names.length)];
     let base = vm.snapshot_base.heap;
     let base_strings = vm.snapshot_base.bufs;
     let own = lazy_builtin_bitset(vm, base);
@@ -544,7 +544,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                 w.bytes += data.len() as u64;
             }
             // An error's `stack` text counts as part of the error, a function's `name` and `length` as part of it.
-            let skip: &[Option<&Atom>] = match &o.kind {
+            let skip: &[Option<Atom>] = match &o.kind {
                 Kind::Error(_) => &[stack, stack],
                 Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_) => &named,
                 _ => &[],
@@ -555,7 +555,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             }
             crate::reach::head(o, &mut |r| w.see(r));
             for p in &o.props.items {
-                if !skip.contains(&Some(&p.key)) {
+                if !skip.contains(&Some(p.key)) {
                     w.see(Ref::Atom(p.key));
                     w.value(p.value());
                 }
@@ -735,13 +735,13 @@ impl Walk<'_> {
         if (a as usize) < self.vm.snapshot_base.atoms || !self.atoms.insert(a as usize) {
             return;
         }
-        let Some(&s) = self.vm.atoms.atom_str.get(a as usize) else {
+        let Some(s) = self.vm.atoms.atom_str_get(a) else {
             return;
         };
         if s == crate::strings::NO_ATOM {
             return;
         }
-        if s as usize >= self.vm.atoms.bufs.len() || self.vm.atoms.is_builtin(s) {
+        if s as usize >= self.vm.atoms.bufs_len() || self.vm.atoms.is_builtin(s) {
             return;
         }
         self.string(s);

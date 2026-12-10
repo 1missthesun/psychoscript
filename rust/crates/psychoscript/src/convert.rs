@@ -400,7 +400,9 @@ impl Mode {
     /// makes the walk give up anyway.
     #[inline(always)]
     fn revisited(&self, vm: &mut Vm, id: Id) -> bool {
-        let first = if self.stamp != 0 {
+        let first = if self.stamp != 0
+            && !((id as usize) < vm.heap.base_len() && vm.heap.is_base_shared())
+        {
             let o = &mut vm.heap[id as usize];
             std::mem::replace(&mut o.visit, self.stamp) != self.stamp
         } else {

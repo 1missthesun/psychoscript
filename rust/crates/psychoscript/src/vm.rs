@@ -12,7 +12,7 @@ use crate::bytecode::{Arith, Capture, FuncProto, Op, Program, TemplateSite};
 use crate::compiler::{DELEGATE_ASYNC, DELEGATE_NO_ARG};
 use crate::conversion::code;
 use crate::object::*;
-use crate::strings::{StrId, StrTable, Strings};
+use crate::strings::{StrId, Strings};
 use crate::value::{Id, Slot, Value};
 use crate::{DiagnosticKind, Limits};
 
@@ -346,7 +346,7 @@ pub struct Vm {
     /// The native `JSON.stringify` walk running now, which stamps the objects it visits (`Obj::visit`), or 0. One
     /// nested in it keeps a set instead.
     pub(crate) json_walk: u32,
-    json_walks: u32,
+    pub(crate) json_walks: u32,
     /// The code of every native frame (see `native.rs`).
     pub(crate) native_proto: Arc<FuncProto>,
     pub(crate) no_upvals: Arc<[u32]>,
@@ -518,15 +518,15 @@ impl Vm {
         host: crate::host::RunHost,
         limits: Limits,
         boot: &crate::extension::BootImage,
-    ) -> Result<Vm, &'static str> {
+    ) -> Vm {
         let mut vm = Self::bare(
             host,
             limits,
-            boot.atoms.clone(),
+            Strings::from_base(boot.atoms.clone()),
             boot.names.clone(),
             boot.char_strs.clone(),
         );
-        vm.heap = crate::collector::Heap::from_boot(&boot.heap_objs, boot.heap_weak)?;
+        vm.heap = crate::collector::Heap::from_boot(&boot.heap_objs, boot.heap_weak);
         vm.cells = boot.cells.clone();
         vm.realm = boot.realm.clone();
         vm.global_map = boot.global_map.clone();
@@ -544,7 +544,7 @@ impl Vm {
                 loads: Vec::new(),
             }));
         }
-        Ok(vm)
+        vm
     }
 
     fn bare(
@@ -691,7 +691,7 @@ impl Vm {
     pub(crate) fn ensure_program_atoms(
         &mut self,
         program: &crate::bytecode::Program,
-        program_atoms: &crate::strings::Strings,
+        program_atoms: &impl crate::strings::StrTable,
     ) {
         self.preserving_global_map(|vm| {
             if program.names_constructor {
@@ -710,7 +710,7 @@ impl Vm {
     pub(crate) fn append_program_after_boot(
         &mut self,
         program: &crate::bytecode::Program,
-        program_atoms: &crate::strings::Strings,
+        program_atoms: &impl crate::strings::StrTable,
     ) -> Result<(usize, usize), &'static str> {
         let Some(bases) = self.check_module_capacity(program) else {
             return Err("Program exceeds VM table capacity after boot modules.");
@@ -729,6 +729,7 @@ impl Vm {
         for (const_idx, n) in pending_bigints {
             self.consts[const_idx] = self.big_val(n);
         }
+        self.atoms.seal_arena();
         let (gp, next) = (self.realm.generator_proto, self.names.next);
         if let Value::Obj(f) = self.get_obj(gp, next) {
             self.realm.generator_next = f;
@@ -916,7 +917,7 @@ impl Vm {
         else {
             return Err(self.range_error("Module exceeds VM bytecode table capacity."));
         };
-        if self.atoms.bufs.len() >= MAX_STRINGS {
+        if self.atoms.bufs_len() >= MAX_STRINGS {
             self.out_of_memory();
             return Err(Value::Undef);
         }
@@ -1024,15 +1025,22 @@ impl Vm {
         live: bool,
         pending_bigints: &mut Vec<(usize, num_bigint::BigInt)>,
     ) -> bool {
+        let builtins = crate::builtins::image();
+        let shared_base_atoms = if builtins.seeds(&self.atoms) && module_atoms.has_builtins_prefix()
+        {
+            builtins.atoms.atom_str.len() as Atom
+        } else {
+            crate::strings::SYM_LAST + 1
+        };
         let mut atom_cache: FxHashMap<Atom, Atom> = FxHashMap::default();
         let mut remap_atom = |vm: &mut Vm, a: Atom| -> Atom {
-            if a <= crate::strings::SYM_LAST {
+            if a < shared_base_atoms {
                 return a;
             }
             if let Some(&mapped) = atom_cache.get(&a) {
                 return mapped;
             }
-            if live && vm.atoms.bufs.len() >= MAX_STRINGS {
+            if live && vm.atoms.bufs_len() >= MAX_STRINGS {
                 vm.out_of_memory();
             }
             let mapped = vm.atoms.intern(module_atoms.atom_text(a));
@@ -1049,7 +1057,7 @@ impl Vm {
         for &v in &program.consts {
             let mapped = match v {
                 Value::Str(s) => {
-                    let sv = self.string_val(module_atoms.get_str(s).to_owned());
+                    let sv = self.string_of_str(module_atoms.get_str(s));
                     if live && self.heap.marking {
                         self.gc_shade_value(sv);
                     }
@@ -1073,7 +1081,7 @@ impl Vm {
                 .map(|opt| {
                     opt.map(|v| match v {
                         Value::Str(s) => {
-                            let sv = self.string_val(module_atoms.get_str(s).to_owned());
+                            let sv = self.string_of_str(module_atoms.get_str(s));
                             if live && self.heap.marking {
                                 self.gc_shade_value(sv);
                             }
@@ -1088,7 +1096,7 @@ impl Vm {
                 .iter()
                 .map(|&v| match v {
                     Value::Str(s) => {
-                        let sv = self.string_val(module_atoms.get_str(s).to_owned());
+                        let sv = self.string_of_str(module_atoms.get_str(s));
                         if live && self.heap.marking {
                             self.gc_shade_value(sv);
                         }
@@ -1301,7 +1309,7 @@ impl Vm {
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
     pub fn concat_strs(&mut self, parts: &[StrId]) -> Value {
-        if self.atoms.bufs.len() >= MAX_STRINGS {
+        if self.atoms.bufs_len() >= MAX_STRINGS {
             self.strings_full();
         }
         if self.heap_meter.is_some() {
@@ -1329,7 +1337,7 @@ impl Vm {
 
     #[inline]
     pub fn string_val(&mut self, s: String) -> Value {
-        if self.atoms.bufs.len() >= MAX_STRINGS {
+        if self.atoms.bufs_len() >= MAX_STRINGS {
             self.strings_full();
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {
@@ -1340,7 +1348,7 @@ impl Vm {
 
     /// `string_val` of borrowed text (`Strings::alloc_str`).
     pub fn string_of_str(&mut self, s: &str) -> Value {
-        if self.atoms.bufs.len() >= MAX_STRINGS {
+        if self.atoms.bufs_len() >= MAX_STRINGS {
             self.strings_full();
         }
         if let Some(m) = self.heap_meter.as_deref_mut() {
@@ -1803,9 +1811,7 @@ impl Vm {
         }
         if self.json_walks == u32::MAX {
             self.json_walks = 0;
-            for i in 0..self.heap.len() {
-                self.heap[i].visit = 0;
-            }
+            self.heap.clear_visits();
         }
         self.json_walks += 1;
         self.json_walk = self.json_walks;
@@ -4491,7 +4497,7 @@ impl Vm {
     #[inline(never)]
     fn get_prop_slow(&mut self, fi: usize, pc: usize, os: Slot, a: Atom) -> Result<bool, Value> {
         if os.is_str() {
-            self.atoms.bufs[os.payload() as usize].builder = false;
+            self.atoms.clear_builder(os.payload());
         }
         let o = os.get();
         match self.op_read(&o, a)? {
@@ -4628,7 +4634,7 @@ impl Vm {
         } else {
             let iv_val = iv.get();
             if let Value::Str(s) = iv_val {
-                self.atoms.bufs[s as usize].builder = false;
+                self.atoms.clear_builder(s);
             }
             if self.operand_calls(&iv_val) {
                 let packed = (idx as u32) | ((lim as u32) << 8) | ((is_le as u32) << 16);
@@ -4658,7 +4664,7 @@ impl Vm {
         };
         let lv_val = self.stack[lim_slot].get();
         if let Value::Str(s) = lv_val {
-            self.atoms.bufs[s as usize].builder = false;
+            self.atoms.clear_builder(s);
         }
         let cmp = if is_le { Arith::Le } else { Arith::Lt };
         let ac = crate::conversion::arith_code(cmp);
@@ -4839,7 +4845,7 @@ impl Vm {
                     Op::Dup => {
                         let v = self.stack.last().copied().unwrap_or_default();
                         if v.is_str() {
-                            self.atoms.bufs[v.payload() as usize].builder = false;
+                            self.atoms.clear_builder(v.payload());
                         }
                         self.stack.push(v);
                     }
@@ -4876,7 +4882,7 @@ impl Vm {
                     Op::GetLocal(i) => {
                         let v = self.stack[base + i as usize];
                         if v.is_str() {
-                            self.atoms.bufs[v.payload() as usize].builder = false;
+                            self.atoms.clear_builder(v.payload());
                         }
                         self.stack.push(v);
                     }
@@ -4884,7 +4890,7 @@ impl Vm {
                         for i in [a, b] {
                             let v = self.stack[base + i as usize];
                             if v.is_str() {
-                                self.atoms.bufs[v.payload() as usize].builder = false;
+                                self.atoms.clear_builder(v.payload());
                             }
                             self.stack.push(v);
                         }
@@ -5100,7 +5106,7 @@ impl Vm {
                             throw!(self.tdz_error(name));
                         }
                         if v.is_str() {
-                            self.atoms.bufs[v.payload() as usize].builder = false;
+                            self.atoms.clear_builder(v.payload());
                         }
                         self.stack.push(v);
                     }
@@ -5236,7 +5242,7 @@ impl Vm {
                             self.stack[base..base + n].iter().map(|s| s.get()).collect();
                         for v in &items {
                             if let Value::Str(id) = v {
-                                self.atoms.bufs[*id as usize].builder = false;
+                                self.atoms.clear_builder(*id);
                             }
                         }
                         items.extend(f.extra.iter().cloned());
@@ -6316,7 +6322,7 @@ impl Vm {
                         let r = match (a, b) {
                             (Value::Num(x), Value::Num(y)) => Value::Num(x + y),
                             (Value::Str(sa), Value::Str(sb))
-                                if sa != sb && self.atoms.bufs[sa as usize].builder =>
+                                if sa != sb && self.atoms.is_builder(sa) =>
                             {
                                 let added = self.atoms.get(sb).len();
                                 if self.atoms.get(sa).len() + added > crate::ops::MAX_STRING_LEN {
@@ -6328,7 +6334,7 @@ impl Vm {
                             (a, b) => {
                                 let r = slow!(code::ADD_LOCAL, a, b, i, 0);
                                 if let Value::Str(id) = r {
-                                    self.atoms.bufs[id as usize].builder = true;
+                                    self.atoms.set_builder(id);
                                 }
                                 r
                             }
@@ -6343,7 +6349,7 @@ impl Vm {
                         } else {
                             let r = slow!(code::ADD_LOCAL, v.get(), Value::Num(d as f64), i, 0);
                             if let Value::Str(id) = r {
-                                self.atoms.bufs[id as usize].builder = true;
+                                self.atoms.set_builder(id);
                             }
                             self.stack[slot] = Slot::pack(r);
                         }
@@ -6501,10 +6507,10 @@ impl Vm {
                             va.f() < vb.f()
                         } else {
                             if va.is_str() {
-                                self.atoms.bufs[va.payload() as usize].builder = false;
+                                self.atoms.clear_builder(va.payload());
                             }
                             if vb.is_str() {
-                                self.atoms.bufs[vb.payload() as usize].builder = false;
+                                self.atoms.clear_builder(vb.payload());
                             }
                             let ac = crate::conversion::arith_code(Arith::Lt);
                             let r = slow!(code::JUMP_UNLESS, va.get(), vb.get(), ac, t);
@@ -6521,10 +6527,10 @@ impl Vm {
                             va.f() <= vb.f()
                         } else {
                             if va.is_str() {
-                                self.atoms.bufs[va.payload() as usize].builder = false;
+                                self.atoms.clear_builder(va.payload());
                             }
                             if vb.is_str() {
-                                self.atoms.bufs[vb.payload() as usize].builder = false;
+                                self.atoms.clear_builder(vb.payload());
                             }
                             let ac = crate::conversion::arith_code(Arith::Le);
                             let r = slow!(code::JUMP_UNLESS, va.get(), vb.get(), ac, t);
@@ -7280,10 +7286,10 @@ impl Vm {
     ) -> Result<ElemOffRead, Value> {
         use crate::conversion::code;
         if arr_s.is_str() {
-            self.atoms.bufs[arr_s.payload() as usize].builder = false;
+            self.atoms.clear_builder(arr_s.payload());
         }
         if idx_s.is_str() {
-            self.atoms.bufs[idx_s.payload() as usize].builder = false;
+            self.atoms.clear_builder(idx_s.payload());
         }
         let o = arr_s.get();
         let k = if off == 0 {
@@ -7327,10 +7333,10 @@ impl Vm {
         off: u8,
     ) -> Result<ElemOffWrite, Value> {
         if arr_s.is_str() {
-            self.atoms.bufs[arr_s.payload() as usize].builder = false;
+            self.atoms.clear_builder(arr_s.payload());
         }
         if idx_s.is_str() {
-            self.atoms.bufs[idx_s.payload() as usize].builder = false;
+            self.atoms.clear_builder(idx_s.payload());
         }
         let o = arr_s.get();
         let v = vs.get();
@@ -7376,10 +7382,10 @@ impl Vm {
         off: u8,
     ) -> Result<ElemOffPrep, Value> {
         if arr_s.is_str() {
-            self.atoms.bufs[arr_s.payload() as usize].builder = false;
+            self.atoms.clear_builder(arr_s.payload());
         }
         if idx_s.is_str() {
-            self.atoms.bufs[idx_s.payload() as usize].builder = false;
+            self.atoms.clear_builder(idx_s.payload());
         }
         let o = arr_s.get();
         let k = if off == 0 {
@@ -7470,7 +7476,7 @@ impl Vm {
     fn linear3_slow(&mut self, op_code: u8, va: Slot, vb: Slot, vc: Slot) -> Result<bool, Value> {
         for s in [va, vb, vc] {
             if s.is_str() {
-                self.atoms.bufs[s.payload() as usize].builder = false;
+                self.atoms.clear_builder(s.payload());
             }
         }
         let (a, b, c) = (va.get(), vb.get(), vc.get());
@@ -7488,7 +7494,7 @@ impl Vm {
     fn dot2_slow(&mut self, va: Slot, vb: Slot, vc: Slot, vd: Slot) -> Result<bool, Value> {
         for s in [va, vb, vc, vd] {
             if s.is_str() {
-                self.atoms.bufs[s.payload() as usize].builder = false;
+                self.atoms.clear_builder(s.payload());
             }
         }
         let (a, b, c, d) = (va.get(), vb.get(), vc.get(), vd.get());
@@ -7762,10 +7768,10 @@ impl Vm {
         op: Arith,
     ) -> Result<Option<Value>, Value> {
         if va.is_str() {
-            self.atoms.bufs[va.payload() as usize].builder = false;
+            self.atoms.clear_builder(va.payload());
         }
         if vb.is_str() {
-            self.atoms.bufs[vb.payload() as usize].builder = false;
+            self.atoms.clear_builder(vb.payload());
         }
         let ac = crate::conversion::arith_code(op);
         self.slow_op(code::ARITH_LOCAL, va.get(), vb.get(), dst as u32, ac)
@@ -7782,10 +7788,10 @@ impl Vm {
         off: u8,
     ) -> Result<Option<Value>, Value> {
         if arr_s.is_str() {
-            self.atoms.bufs[arr_s.payload() as usize].builder = false;
+            self.atoms.clear_builder(arr_s.payload());
         }
         if idx_s.is_str() {
-            self.atoms.bufs[idx_s.payload() as usize].builder = false;
+            self.atoms.clear_builder(idx_s.payload());
         }
         let o = arr_s.get();
         let k_raw = idx_s.get();
@@ -7891,10 +7897,10 @@ impl Vm {
             return Ok(Some(Value::Bool(eq == matches!(op, Arith::StrictEq))));
         }
         if let Value::Str(id) = va {
-            self.atoms.bufs[id as usize].builder = false;
+            self.atoms.clear_builder(id);
         }
         if let Value::Str(id) = vb {
-            self.atoms.bufs[id as usize].builder = false;
+            self.atoms.clear_builder(id);
         }
         if op == Arith::Add && !matches!((&va, &vb), (Value::Obj(_), _) | (_, Value::Obj(_))) {
             return self.add(va, vb).map(Some);

@@ -509,7 +509,7 @@ pub(crate) fn init_boot_vm(
     program: &crate::bytecode::Program,
     program_atoms: &Strings,
 ) -> Result<(Vm, usize, usize), &'static str> {
-    let mut vm = Vm::from_boot(host, limits, boot)?;
+    let mut vm = Vm::from_boot(host, limits, boot);
     vm.start_cpu_meter();
     vm.ensure_program_atoms(program, program_atoms);
     // The boot image's own globals and the program's, each defined once: the boot image's atoms are this VM's.

@@ -43,7 +43,7 @@ use crate::object::{
     Accessor, AsyncGen, Closure, Combinator, Failure, GenState, Kind, Obj, OrderedMap, PromiseData,
     Thrown,
 };
-use crate::strings::Strings;
+use crate::strings::{BaseStrings, StrBuf, StrId, Strings};
 use crate::value::{Id, Value};
 use crate::vm::{Frame, Job, LoadedCodeState, SavedFrame, Vm};
 
@@ -174,7 +174,7 @@ fn arc_str_bytes(s: &Arc<str>, seen_shared: &mut HashSet<usize>) -> usize {
 /// Accounts for an `Arc<[T]>` control block + slice payload, deduplicating via `seen_shared` when
 /// shared. Pass `count_empty = false` when skipping empty slices (e.g. shared `vm.no_upvals`
 /// references on closures/frames).
-fn arc_slice_bytes<T>(
+pub(crate) fn arc_slice_bytes<T>(
     slice: &Arc<[T]>,
     seen_shared: &mut HashSet<usize>,
     count_empty: bool,
@@ -415,7 +415,7 @@ fn obj_payload_bytes(
     seen_shared: &mut HashSet<usize>,
     internal_protos: Option<&mut FxHashMap<usize, usize>>,
 ) -> usize {
-    let props_bytes = o.props.heap_bytes();
+    let props_bytes = o.props.heap_bytes(seen_shared);
     let kind_bytes = match &o.kind {
         #[cfg(feature = "labels")]
         Kind::Labeled { .. } => 0,
@@ -546,10 +546,46 @@ fn proto_meta_bytes(m: &ProtoMeta) -> usize {
     bytes
 }
 
-fn atoms_bytes(atoms: &Strings) -> usize {
-    let mut bytes = vec_bytes(&atoms.bufs)
+fn base_strings_bytes(base: &Arc<BaseStrings>, seen_shared: &mut HashSet<usize>) -> usize {
+    if Arc::ptr_eq(base, &crate::builtins::image().atoms) || !seen_shared.insert(arc_addr(base)) {
+        return 0;
+    }
+    let bufs_bytes = base.bufs.len().saturating_mul(size_of::<StrBuf>());
+    let wtf_bytes = base.wtf.len().saturating_mul(size_of::<Box<[u16]>>());
+    let map_bytes = hash_table_bytes::<(Cow<'static, str>, u32)>(base.map.capacity());
+    let atom_str_bytes = base.atom_str.len().saturating_mul(size_of::<StrId>());
+    let atom_idx_bytes = base.atom_index.len().saturating_mul(size_of::<u32>());
+    let mut bytes = arc_overhead()
+        .saturating_add(size_of::<BaseStrings>())
+        .saturating_add(bufs_bytes)
+        .saturating_add(wtf_bytes)
+        .saturating_add(map_bytes)
+        .saturating_add(atom_str_bytes)
+        .saturating_add(atom_idx_bytes);
+
+    for buf in base.bufs.iter() {
+        if let Cow::Owned(s) = &buf.s {
+            bytes = bytes.saturating_add(s.capacity());
+        }
+    }
+    for w in base.wtf.iter() {
+        bytes = bytes.saturating_add(w.len().saturating_mul(size_of::<u16>()));
+    }
+    for k in base.map.keys() {
+        if let Cow::Owned(s) = k {
+            bytes = bytes.saturating_add(s.capacity());
+        }
+    }
+    bytes
+}
+
+fn atoms_bytes(atoms: &Strings, seen_shared: &mut HashSet<usize>) -> usize {
+    let mut bytes = atoms
+        .base()
+        .map_or(0, |base| base_strings_bytes(base, seen_shared))
+        .saturating_add(vec_bytes(&atoms.bufs))
         .saturating_add(vec_bytes(&atoms.grow))
-        .saturating_add(vec_bytes(&atoms.wtf))
+        .saturating_add(atoms.wtf.heap_bytes())
         .saturating_add(hash_table_bytes::<(Cow<'static, str>, u32)>(
             atoms.map.capacity(),
         ))
@@ -563,9 +599,6 @@ fn atoms_bytes(atoms: &Strings) -> usize {
     }
     for g in &atoms.grow {
         bytes = bytes.saturating_add(g.capacity());
-    }
-    for w in &atoms.wtf {
-        bytes = bytes.saturating_add(w.len().saturating_mul(size_of::<u16>()));
     }
     for k in atoms.map.keys() {
         if let Cow::Owned(s) = k {
@@ -796,8 +829,8 @@ fn restart_bytes(r: &Restart, seen_shared: &mut HashSet<usize>) -> usize {
 /// allocations (`Arc<ProtoMeta>`, `Arc<FuncProto>`, shared module sources, shared host
 /// globals/buffers, etc.) against `seen_shared`.
 pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> AllocatedBytes {
-    // 1. Heap chunk slabs (owned chunks + Base::Own).
-    let heap_chunks = vm.heap.chunk_slab_bytes();
+    // 1. Heap chunk slabs (owned chunks + Base::Own + deduplicated Base::Boot).
+    let mut heap_chunks = vm.heap.chunk_slab_bytes();
 
     // 2. Per-object Props + Kind payloads; simultaneously record internal `Arc<FuncProto>`
     //    references from closures and suspended/running generator frames.
@@ -806,6 +839,17 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     for obj in vm.heap.owned_objs() {
         let bytes = obj_payload_bytes(obj, seen_shared, Some(&mut internal_protos));
         heap_payload = heap_payload.saturating_add(bytes);
+    }
+    if let Some(boot_objs) = vm.heap.boot_base()
+        && seen_shared.insert(arc_slice_addr(boot_objs))
+    {
+        heap_chunks = heap_chunks
+            .saturating_add(arc_overhead())
+            .saturating_add(boot_objs.len().saturating_mul(size_of::<Obj>()));
+        for obj in boot_objs.iter() {
+            let bytes = obj_payload_bytes(obj, seen_shared, Some(&mut internal_protos));
+            heap_payload = heap_payload.saturating_add(bytes);
+        }
     }
 
     // 3. VM execution/global/GC tables (also records internal `Arc<FuncProto>` refs on frames
@@ -996,7 +1040,7 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
     }
 
     // 5. String and atom interner arenas.
-    let atoms = atoms_bytes(&vm.atoms);
+    let atoms = atoms_bytes(&vm.atoms, seen_shared);
 
     // 6. Host tables + shared host globals/modules + live-session roots and thread-local data.
     let host = host_bytes(vm, seen_shared);
@@ -1068,7 +1112,7 @@ pub(crate) fn compiled_retained_bytes(
         .saturating_add(size_of::<crate::run::CompiledProgram>())
         .saturating_add(arc_str_bytes(&compiled.code, seen_shared))
         .saturating_add(program_bytes(&compiled.program, seen_shared))
-        .saturating_add(atoms_bytes(&compiled.atoms))
+        .saturating_add(atoms_bytes(&compiled.atoms, seen_shared))
         .saturating_add(compiled.atoms.gc.table_bytes())
 }
 
@@ -1106,9 +1150,7 @@ pub(crate) fn boot_image_retained_bytes(
     }
     let mut bytes = arc_overhead()
         .saturating_add(size_of::<crate::extension::BootImage>())
-        .saturating_add(atoms_bytes(&boot.atoms))
-        .saturating_add(boot.atoms.gc.table_bytes())
-        .saturating_add(vec_bytes(&boot.heap_objs))
+        .saturating_add(base_strings_bytes(&boot.atoms, seen_shared))
         .saturating_add(vec_bytes(&boot.cells))
         .saturating_add(hash_table_bytes::<(crate::strings::Atom, Value)>(
             boot.global_map.capacity(),
@@ -1124,8 +1166,13 @@ pub(crate) fn boot_image_retained_bytes(
         .saturating_add(boot.bigints.heap_bytes())
         .saturating_add(boot.digest.capacity());
 
-    for obj in &boot.heap_objs {
-        bytes = bytes.saturating_add(obj_payload_bytes(obj, seen_shared, None));
+    if seen_shared.insert(arc_slice_addr(&boot.heap_objs)) {
+        bytes = bytes
+            .saturating_add(arc_overhead())
+            .saturating_add(boot.heap_objs.len().saturating_mul(size_of::<Obj>()));
+        for obj in boot.heap_objs.iter() {
+            bytes = bytes.saturating_add(obj_payload_bytes(obj, seen_shared, None));
+        }
     }
     for p in &boot.protos {
         bytes = bytes.saturating_add(proto_dedup_bytes(p, seen_shared));
@@ -1240,7 +1287,8 @@ mod tests {
             b.heap_chunks
         );
         assert!(b.protos_owned > 0);
-        assert!(b.atoms > 0);
+        // Fresh "undefined;" VM shares static `builtins::image().atoms` with zero delta strings.
+        assert_eq!(b.atoms, 0);
         assert!(b.vm_tables > 0);
         assert!(b.host > 0);
 
@@ -1467,8 +1515,16 @@ mod tests {
         assert!(b2.protos_owned > 0);
         assert!(b1.heap_chunks > 0);
         assert!(b2.heap_chunks > 0);
+        assert!(
+            b1.heap_chunks > b2.heap_chunks,
+            "vm1 counts shared Base::Boot slab once while vm2 dedups it: b1={b1:?}, b2={b2:?}"
+        );
         assert!(b1.atoms > 0);
-        assert!(b2.atoms > 0);
+        assert_eq!(
+            b2.atoms, 0,
+            "vm2 sharing BootImage BaseStrings with zero delta strings reports 0 atoms: {b2:?}"
+        );
+        assert_eq!(vm2.allocated_bytes().atoms, b1.atoms);
 
         // Also verify Session::allocated_bytes_dedup on the same BootImage runtime.
         let (s1, out1) = rt.session(
@@ -1902,6 +1958,102 @@ mod tests {
             crate::convert::scratch_capacity(),
             0,
             "trim_thread_caches() must release JSON.stringify scratch buffer"
+        );
+    }
+
+    #[test]
+    fn cow_boot_heap_props_index_and_base_strings_dedup_order_independently() {
+        let base_rt = Runtime::make();
+        let boot_mod = base_rt
+            .compile_module(
+                r#"
+                const cfgA = {};
+                const cfgB = {};
+                for (let i = 0; i < 20; i++) {
+                    cfgA["a" + i] = i;
+                    cfgB["b" + i] = i * 2;
+                }
+                function readBoth() { return cfgA.a0 + cfgB.b19; }
+                return { cfgA, cfgB, readBoth };
+                "#,
+                "cow_mem_stats.js",
+            )
+            .expect("compile boot module");
+
+        let rt = Runtime::make().extension(BootExt(vec![boot_mod]));
+
+        // vm1 & vm2 stay on Base::Boot with zero delta string allocations at boot.
+        let vm1 = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("vm1");
+        let vm2 = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("vm2");
+        // vm3 mutates cfgA (triggering own_base + Props::index Arc::make_mut) while leaving
+        // cfgB sharing Items::Boot and Props::index via Arc with BootImage.
+        let vm3 = rt
+            .live_session("cfgA.extra = 42;", &ProgramOptions::new())
+            .expect("vm3");
+
+        assert!(vm1.vm().heap.boot_base().is_some());
+        assert!(vm2.vm().heap.boot_base().is_some());
+        assert!(vm3.vm().heap.boot_base().is_none());
+        assert_eq!(vm1.vm().atoms.bufs.capacity(), 0);
+        assert_eq!(vm1.vm().atoms.map.capacity(), 0);
+        assert_eq!(vm2.vm().atoms.bufs.capacity(), 0);
+        assert_eq!(vm2.vm().atoms.map.capacity(), 0);
+
+        // Order A: Runtime -> vm1 -> vm2 -> vm3.
+        let mut seen_a = HashSet::new();
+        let rt_a = rt.retained_bytes_dedup(&mut seen_a);
+        let vm1_a = vm1.allocated_bytes_dedup(&mut seen_a);
+        let vm2_a = vm2.allocated_bytes_dedup(&mut seen_a);
+        let vm3_a = vm3.allocated_bytes_dedup(&mut seen_a);
+        let sum_a = rt_a + vm1_a.total() + vm2_a.total() + vm3_a.total();
+
+        // Order B: vm1 -> vm2 -> vm3 -> Runtime.
+        let mut seen_b = HashSet::new();
+        let vm1_b = vm1.allocated_bytes_dedup(&mut seen_b);
+        let vm2_b = vm2.allocated_bytes_dedup(&mut seen_b);
+        let vm3_b = vm3.allocated_bytes_dedup(&mut seen_b);
+        let rt_b = rt.retained_bytes_dedup(&mut seen_b);
+        let sum_b = vm1_b.total() + vm2_b.total() + vm3_b.total() + rt_b;
+
+        // Order C: vm3 (Base::Own) -> Runtime -> vm1 -> vm2.
+        let mut seen_c = HashSet::new();
+        let vm3_c = vm3.allocated_bytes_dedup(&mut seen_c);
+        let rt_c = rt.retained_bytes_dedup(&mut seen_c);
+        let vm1_c = vm1.allocated_bytes_dedup(&mut seen_c);
+        let vm2_c = vm2.allocated_bytes_dedup(&mut seen_c);
+        let sum_c = vm3_c.total() + rt_c + vm1_c.total() + vm2_c.total();
+
+        // Order D: vm3 (Base::Own) -> vm1 (Base::Boot) -> vm2 -> Runtime.
+        let mut seen_d = HashSet::new();
+        let vm3_d = vm3.allocated_bytes_dedup(&mut seen_d);
+        let vm1_d = vm1.allocated_bytes_dedup(&mut seen_d);
+        let vm2_d = vm2.allocated_bytes_dedup(&mut seen_d);
+        let rt_d = rt.retained_bytes_dedup(&mut seen_d);
+        let sum_d = vm3_d.total() + vm1_d.total() + vm2_d.total() + rt_d;
+
+        assert_eq!(sum_a, sum_b, "Order A vs B must match exactly");
+        assert_eq!(sum_a, sum_c, "Order A vs C must match exactly");
+        assert_eq!(sum_a, sum_d, "Order A vs D must match exactly");
+
+        // After Runtime accounts for Base::Boot and BaseStrings, vm1 and vm2 report 0 for them.
+        assert_eq!(vm1_a.heap_chunks, vm2_a.heap_chunks);
+        assert_eq!(vm1_a.atoms, 0);
+        assert_eq!(vm2_a.atoms, 0);
+        assert!(vm1_b.heap_chunks > vm2_b.heap_chunks);
+        assert!(vm1_b.atoms > 0);
+        assert_eq!(vm2_b.atoms, 0);
+
+        // Untouched cfgB Items::Boot + Props::index on vm3 dedup against Runtime.
+        let vm3_solo = vm3.allocated_bytes();
+        assert!(
+            vm3_a.heap_payload < vm3_solo.heap_payload,
+            "vm3 untouched boot Props/index must dedup against BootImage: after_rt={}, solo={}",
+            vm3_a.heap_payload,
+            vm3_solo.heap_payload
         );
     }
 }

@@ -64,12 +64,14 @@ impl Prop {
     }
 }
 
-/// An object's properties in insertion order: its own vector, or for a built-in of the fresh runtime that the run
-/// has not changed, the image's (`builtins::image`), which every run reads in place. The first write through it
-/// (`DerefMut`, `own`) copies them, so a run pays for the built-ins it changes and no others.
+/// An object's properties in insertion order: its own vector, a static slice of the fresh
+/// runtime's image (`builtins::image`), or an `Arc<[Prop]>` frozen into a cached `BootImage`.
+/// Shared variants are read in place until the first write (`DerefMut`, `own`) copies them, so
+/// a run pays only for the built-ins or boot objects it changes.
 #[derive(Clone)]
 pub enum Items {
     Shared(&'static [Prop]),
+    Boot(Arc<[Prop]>),
     Own(Vec<Prop>),
 }
 
@@ -80,22 +82,43 @@ impl Default for Items {
 }
 
 impl Items {
-    /// The properties as the object's own vector, copied from the image's first if they are still its.
+    /// The properties as the object's own vector, copied from shared storage first if needed.
     #[inline]
     pub fn own(&mut self) -> &mut Vec<Prop> {
-        if let Items::Shared(shared) = *self {
-            *self = Items::Own(shared.to_vec());
+        match self {
+            Items::Own(_) => {}
+            Items::Shared(shared) => *self = Items::Own(shared.to_vec()),
+            Items::Boot(boot) => *self = Items::Own(boot.to_vec()),
         }
         match self {
             Items::Own(items) => items,
-            Items::Shared(_) => unreachable!("made its own above"),
+            Items::Shared(_) | Items::Boot(_) => unreachable!("made its own above"),
         }
+    }
+
+    /// Materializes `Items::Own` with room for at least `extra` additional properties in a single
+    /// allocation when copying from `Items::Shared` or `Items::Boot`.
+    #[inline]
+    fn own_with_extra(&mut self, extra: usize) {
+        let shared = match self {
+            Items::Own(items) => {
+                if items.capacity() == 0 {
+                    items.reserve_exact(extra);
+                }
+                return;
+            }
+            Items::Shared(shared) => *shared,
+            Items::Boot(boot) => &boot[..],
+        };
+        let mut owned = Vec::with_capacity(shared.len() + extra);
+        owned.extend_from_slice(shared);
+        *self = Items::Own(owned);
     }
 
     fn capacity(&self) -> usize {
         match self {
             Items::Own(items) => items.capacity(),
-            Items::Shared(_) => 0,
+            Items::Shared(_) | Items::Boot(_) => 0,
         }
     }
 }
@@ -108,6 +131,7 @@ impl std::ops::Deref for Items {
         match self {
             Items::Own(items) => items,
             Items::Shared(items) => items,
+            Items::Boot(items) => items,
         }
     }
 }
@@ -132,7 +156,7 @@ impl<'a> IntoIterator for &'a Items {
 #[derive(Default, Clone)]
 pub struct Props {
     pub items: Items,
-    index: Option<Box<FxHashMap<Atom, u32>>>,
+    index: Option<Arc<FxHashMap<Atom, u32>>>,
 }
 
 const INDEX_THRESHOLD: usize = 12;
@@ -188,6 +212,27 @@ impl Props {
         }
     }
 
+    /// Freezes owned property storage into an immutable `Arc<[Prop]>` for copy-on-write sharing
+    /// in a cached `BootImage`, leaving empty lists as `Items::Own(Vec::new())` and preserving
+    /// `Items::Shared` for untouched built-in properties.
+    pub(crate) fn freeze_boot(&self) -> Props {
+        let items = match &self.items {
+            Items::Shared(shared) => Items::Shared(shared),
+            Items::Boot(boot) => Items::Boot(boot.clone()),
+            Items::Own(items) if items.is_empty() => Items::Own(Vec::new()),
+            Items::Own(items) => Items::Boot(Arc::from(items.as_slice())),
+        };
+        Props {
+            items,
+            index: self.index.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index_ptr(&self) -> Option<usize> {
+        self.index.as_ref().map(|m| Arc::as_ptr(m) as usize)
+    }
+
     #[inline]
     pub fn find(&self, key: Atom) -> Option<usize> {
         if let Some(idx) = &self.index {
@@ -214,12 +259,11 @@ impl Props {
         let i = self.items.len();
         // The first allocation holds two properties, not the four a vector starts with: most objects are small.
         if self.items.capacity() == 0 {
-            let n = self.items.len();
-            self.items.own().reserve_exact(n.max(2));
+            self.items.own_with_extra(i.max(2));
         }
         self.items.own().push(Prop::new(key, value, flags));
         if let Some(idx) = &mut self.index {
-            idx.insert(key, i as u32);
+            Arc::make_mut(idx).insert(key, i as u32);
         } else if self.items.len() > INDEX_THRESHOLD {
             let map = self
                 .items
@@ -227,7 +271,7 @@ impl Props {
                 .enumerate()
                 .map(|(i, p)| (p.key, i as u32))
                 .collect();
-            self.index = Some(Box::new(map));
+            self.index = Some(Arc::new(map));
         }
     }
 
@@ -244,7 +288,7 @@ impl Props {
                 .enumerate()
                 .map(|(i, p)| (p.key, i as u32))
                 .collect();
-            self.index = Some(Box::new(map));
+            self.index = Some(Arc::new(map));
         }
     }
 
@@ -260,7 +304,7 @@ impl Props {
                 .enumerate()
                 .map(|(i, p)| (p.key, i as u32))
                 .collect();
-            self.index = Some(Box::new(map));
+            self.index = Some(Arc::new(map));
         }
         true
     }
@@ -275,16 +319,23 @@ impl Props {
         self.find(key).map(|i| &self.items[i])
     }
 
-    /// Owned heap bytes backing these properties (`Items::Own` vector plus optional hash index).
-    pub(crate) fn heap_bytes(&self) -> usize {
+    /// Heap bytes backing these properties (`Items::Own`, deduplicated `Items::Boot`, and
+    /// deduplicated `Props::index`).
+    pub(crate) fn heap_bytes(&self, seen_shared: &mut std::collections::HashSet<usize>) -> usize {
         let items_bytes = match &self.items {
             Items::Shared(_) => 0,
+            Items::Boot(items) => crate::mem_stats::arc_slice_bytes(items, seen_shared, true),
             Items::Own(items) => crate::mem_stats::vec_bytes(items),
         };
-        let index_bytes = self.index.as_deref().map_or(0, |map| {
-            std::mem::size_of::<FxHashMap<Atom, u32>>().saturating_add(
-                crate::mem_stats::hash_table_bytes::<(Atom, u32)>(map.capacity()),
-            )
+        let index_bytes = self.index.as_ref().map_or(0, |map| {
+            if Arc::strong_count(map) == 1 || seen_shared.insert(Arc::as_ptr(map) as usize) {
+                let table = crate::mem_stats::hash_table_bytes::<(Atom, u32)>(map.capacity());
+                crate::mem_stats::arc_overhead()
+                    .saturating_add(std::mem::size_of::<FxHashMap<Atom, u32>>())
+                    .saturating_add(table)
+            } else {
+                0
+            }
         });
         items_bytes.saturating_add(index_bytes)
     }
@@ -1061,11 +1112,21 @@ impl Obj {
         }
     }
 
-    /// Clones an object from a cached `BootImage` into a fresh VM's heap.
-    /// Preserves `Items::Shared` for untouched built-in properties and clones `Items::Own`
-    /// for boot-created objects. Returns `Err` only for live runtime-only kinds (like `Cross`
-    /// or active coroutines/generators) that cannot exist in a finished synchronous boot image.
+    /// Freezes an object from a finished boot VM into an immutable `BootImage` entry:
+    /// converts non-empty `Items::Own` into `Items::Boot(Arc<[Prop]>)` while keeping
+    /// `Items::Shared` and sharing `Props::index` via `Arc`.
+    pub(crate) fn freeze_boot(&self) -> Result<Obj, &'static str> {
+        self.clone_boot_with(self.props.freeze_boot())
+    }
+
+    /// Clones an object from a cached `BootImage` into a VM's owned base heap (materializing
+    /// `Base::Own` on first mutation). Preserves `Items::Shared`, `Items::Boot`, and
+    /// `Props::index` `Arc`s so untouched objects remain copy-on-write.
     pub(crate) fn clone_boot(&self) -> Result<Obj, &'static str> {
+        self.clone_boot_with(self.props.clone())
+    }
+
+    fn clone_boot_with(&self, props: Props) -> Result<Obj, &'static str> {
         let kind = match &self.kind {
             Kind::Ordinary => Kind::Ordinary,
             Kind::Array(items) => Kind::Array(items.clone()),
@@ -1176,7 +1237,7 @@ impl Obj {
         };
         Ok(Obj {
             proto: self.proto,
-            props: self.props.clone(),
+            props,
             kind,
             flags: self.flags,
             contained: self.contained,

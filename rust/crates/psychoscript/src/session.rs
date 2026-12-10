@@ -441,9 +441,9 @@ impl<'a> HostCtx<'a> {
         if self.vm.heap_meter.is_none() {
             return self.vm.atoms.intern(&text);
         }
-        let before = self.vm.atoms.map.len();
+        let before = self.vm.atoms.map_len();
         let atom = self.vm.atoms.intern(&text);
-        if self.vm.atoms.map.len() > before {
+        if self.vm.atoms.map_len() > before {
             self.vm.charge_heap(2 * text.len() as u64);
         }
         atom
@@ -499,7 +499,7 @@ impl<'a> HostCtx<'a> {
         match self.plain(v) {
             Value::Str(s) => {
                 let raw = self.vm.text(s);
-                if self.vm.atoms.bufs[s as usize].ascii {
+                if self.vm.atoms.is_ascii(s) {
                     Some(Cow::Borrowed(raw))
                 } else {
                     Some(crate::strings::host_text(raw))
@@ -517,7 +517,7 @@ impl<'a> HostCtx<'a> {
             return None;
         };
         let raw = self.vm.text(s);
-        if self.vm.atoms.bufs[s as usize].ascii {
+        if self.vm.atoms.is_ascii(s) {
             return Some(f(raw));
         }
         match crate::strings::host_text(raw) {

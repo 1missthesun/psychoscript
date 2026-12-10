@@ -16,6 +16,7 @@
 //! `StrRef`; text that leaves the run goes through `host_text`, where lone surrogates become U+FFFD as in UTF-8.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
@@ -197,19 +198,152 @@ pub fn external_text(s: String) -> String {
 /// Concatenations shorter than this copy into a plain string.
 const GROW_MIN: usize = 64;
 
+/// Immutable string and atom prefix shared across VMs via `Arc<BaseStrings>` (`builtins::image()`
+/// and cached `BootImage`s).
+///
+/// Entries live at IDs `0..bufs.len()` and atoms `0..atom_str.len()`. Every string has
+/// self-contained text (`grow == NO_GROW`, `builder == false`), and any lone-surrogate carrier
+/// code units live in `wtf` indexed by `StrBuf::aux`.
+pub(crate) struct BaseStrings {
+    pub(crate) bufs: Box<[StrBuf]>,
+    pub(crate) wtf: Box<[Box<[u16]>]>,
+    pub(crate) map: FxHashMap<Cow<'static, str>, Atom>,
+    pub(crate) atom_str: Box<[StrId]>,
+    pub(crate) atom_index: Box<[u32]>,
+}
+
+impl BaseStrings {
+    #[inline(always)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.bufs.len(), self.atom_str.len())
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, id: StrId) -> &str {
+        &self.bufs[id as usize].s
+    }
+
+    #[inline(always)]
+    pub(crate) fn atom_str(&self, a: Atom) -> StrId {
+        self.atom_str[a as usize]
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn lookup(&self, s: &str) -> Option<Atom> {
+        self.map.get(s).copied()
+    }
+}
+
+#[derive(Clone, Default)]
+struct WtfBuf(Vec<Box<[u16]>>);
+
+/// Cold storage for lone-surrogate UTF-16 code units, boxed lazily on first use so `Strings`
+/// keeps its exact inline size (keeping `Vm::stack` within arm64 paired-load range).
+#[derive(Clone, Default)]
+pub(crate) struct LazyWtf(Option<Box<WtfBuf>>);
+
+impl LazyWtf {
+    #[inline(always)]
+    fn as_slice(&self) -> &[Box<[u16]>] {
+        self.0.as_deref().map_or(&[], |w| w.0.as_slice())
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.as_deref().map_or(0, |w| w.0.len())
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.as_deref().map_or(0, |w| w.0.capacity())
+    }
+
+    #[inline(always)]
+    pub(crate) fn last(&self) -> Option<&[u16]> {
+        self.0.as_deref().and_then(|w| w.0.last().map(|b| &**b))
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_vec(&self) -> Option<&Vec<Box<[u16]>>> {
+        self.0.as_deref().map(|w| &w.0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_vec_mut(&mut self) -> Option<&mut Vec<Box<[u16]>>> {
+        self.0.as_deref_mut().map(|w| &mut w.0)
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, units: Box<[u16]>) {
+        self.0.get_or_insert_with(Box::default).0.push(units);
+    }
+
+    #[inline]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if let Some(w) = self.0.as_deref_mut() {
+            w.0.truncate(len);
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let Some(w) = self.0.as_deref() else {
+            return 0;
+        };
+        let mut bytes =
+            std::mem::size_of::<WtfBuf>().saturating_add(crate::mem_stats::vec_bytes(&w.0));
+        for units in &w.0 {
+            bytes = bytes.saturating_add(units.len().saturating_mul(std::mem::size_of::<u16>()));
+        }
+        bytes
+    }
+}
+
+impl std::ops::Index<usize> for LazyWtf {
+    type Output = Box<[u16]>;
+
+    #[inline(always)]
+    fn index(&self, i: usize) -> &Box<[u16]> {
+        &self.as_slice()[i]
+    }
+}
+
+impl std::ops::IndexMut<usize> for LazyWtf {
+    #[inline(always)]
+    fn index_mut(&mut self, i: usize) -> &mut Box<[u16]> {
+        &mut self.0.as_deref_mut().expect("wtf index").0[i]
+    }
+}
+
 #[derive(Clone)]
 pub struct Strings {
+    /// Immutable shared prefix (`0..base_bufs`, `0..base_atoms`), or `None` for scratch tables.
+    pub(crate) base: Option<Arc<BaseStrings>>,
+    /// Cached `base.bufs.len() as u32` (`0` when `base.is_none()`).
+    pub(crate) base_bufs: u32,
+    /// Cached `base.atom_str.len() as u32` (`0` when `base.is_none()`).
+    pub(crate) base_atoms: u32,
+    /// Mutable delta strings starting at `StrId == base_bufs`.
     pub bufs: Vec<StrBuf>,
     pub(crate) grow: Vec<String>,
     /// The `grow` buffer short strings are appended to, so making one allocates nothing of its own.
     pub(crate) arena: u32,
     /// Whether `Vm::heap_meter` is active; gates `StrGc::reused` counting in `push_slow` (fits in padding after `arena`).
     pub(crate) metered: bool,
-    pub(crate) wtf: Vec<Box<[u16]>>,
+    pub(crate) wtf: LazyWtf,
+    /// Mutable delta intern map (holds only atoms `>= base_atoms`).
     pub(crate) map: FxHashMap<Cow<'static, str>, Atom>,
+    /// Mutable delta atom string IDs starting at `Atom == base_atoms`.
     pub(crate) atom_str: Vec<StrId>,
+    /// Mutable delta atom array indices starting at `Atom == base_atoms`.
     pub(crate) atom_index: Vec<u32>,
-    /// A new string or atom at this many strings takes the collector's path (`push_slow`, `insert_atom_slow`): 0
+    /// A new delta string at this many delta strings takes the collector's path (`push_slow`, `insert_atom_slow`): 0
     /// while a cycle runs or freed strings or atoms wait for reuse. The rest of its state is boxed, as only
     /// this is read on every allocation, and a larger `Strings` moves the VM's fields after it out of the dispatch
     /// loop's short addressing.
@@ -235,13 +369,16 @@ pub struct StrRef<'a> {
 impl Strings {
     pub fn new() -> Self {
         let mut s = Strings {
+            base: None,
+            base_bufs: 0,
+            base_atoms: 0,
             // Sized for what a fresh runtime makes (about 380 strings, 250 of them atoms), so setting one up grows none
             // of these.
             bufs: Vec::with_capacity(448),
             grow: Vec::new(),
             arena: NO_GROW,
             metered: false,
-            wtf: Vec::new(),
+            wtf: LazyWtf::default(),
             map: FxHashMap::with_capacity_and_hasher(448, Default::default()),
             atom_str: Vec::with_capacity(320),
             atom_index: Vec::with_capacity(320),
@@ -261,6 +398,187 @@ impl Strings {
         s
     }
 
+    /// Creates a mutable delta table over an immutable shared `BaseStrings` prefix with zero
+    /// upfront delta allocations.
+    pub(crate) fn from_base(base: Arc<BaseStrings>) -> Self {
+        let base_bufs = base.bufs.len() as u32;
+        let base_atoms = base.atom_str.len() as u32;
+        let gc_limit = crate::collector::first_limit().saturating_sub(base_bufs as usize);
+        Strings {
+            base: Some(base),
+            base_bufs,
+            base_atoms,
+            bufs: Vec::new(),
+            grow: Vec::new(),
+            arena: NO_GROW,
+            metered: false,
+            wtf: LazyWtf::default(),
+            map: FxHashMap::default(),
+            atom_str: Vec::new(),
+            atom_index: Vec::new(),
+            gc_limit,
+            gc: Default::default(),
+        }
+    }
+
+    /// Freezes this string/atom table into a single immutable `Arc<BaseStrings>` prefix,
+    /// materializing any `grow`-backed strings, compacting `wtf` slices, clearing `builder` flags,
+    /// and merging base + delta intern maps.
+    pub(crate) fn into_base(mut self) -> Arc<BaseStrings> {
+        debug_assert!(!self.gc.is_init());
+        let total_bufs = self.bufs_len();
+        let total_atoms = self.atoms_len();
+        let mut bufs = Vec::with_capacity(total_bufs);
+        let mut wtf: Vec<Box<[u16]>> = Vec::new();
+
+        if let Some(base) = &self.base {
+            for b in base.bufs.iter() {
+                let mut entry = b.clone();
+                entry.builder = false;
+                if let Some(w) = entry.wtf_index() {
+                    let nw = wtf.len() as u32;
+                    wtf.push(base.wtf[w].clone());
+                    entry.aux = nw;
+                }
+                bufs.push(entry);
+            }
+        }
+        for b in &self.bufs {
+            if b.grow == NO_GROW {
+                let mut entry = b.clone();
+                entry.builder = false;
+                if let Some(w) = entry.wtf_index() {
+                    let nw = wtf.len() as u32;
+                    wtf.push(self.wtf[w].clone());
+                    entry.aux = nw;
+                }
+                bufs.push(entry);
+            } else {
+                let off = b.aux as usize;
+                let text = self.grow[b.grow as usize]
+                    .get(off..off + b.len as usize)
+                    .unwrap_or_default()
+                    .to_owned();
+                bufs.push(StrBuf {
+                    s: Cow::Owned(text),
+                    ascii: b.ascii,
+                    builder: false,
+                    grow: NO_GROW,
+                    len: 0,
+                    aux: NO_WTF,
+                });
+            }
+        }
+
+        let mut atom_str = Vec::with_capacity(total_atoms);
+        let mut atom_index = Vec::with_capacity(total_atoms);
+        if let Some(base) = &self.base {
+            atom_str.extend_from_slice(&base.atom_str);
+            atom_index.extend_from_slice(&base.atom_index);
+        }
+        atom_str.extend_from_slice(&self.atom_str);
+        atom_index.extend_from_slice(&self.atom_index);
+
+        let mut map = match self.base.take() {
+            Some(base) => {
+                let mut merged = FxHashMap::with_capacity_and_hasher(
+                    base.map.len() + self.map.len(),
+                    Default::default(),
+                );
+                for (k, &v) in &base.map {
+                    merged.insert(k.clone(), v);
+                }
+                merged.extend(self.map);
+                merged
+            }
+            None => self.map,
+        };
+        map.shrink_to_fit();
+
+        Arc::new(BaseStrings {
+            bufs: bufs.into_boxed_slice(),
+            wtf: wtf.into_boxed_slice(),
+            map,
+            atom_str: atom_str.into_boxed_slice(),
+            atom_index: atom_index.into_boxed_slice(),
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn base(&self) -> Option<&Arc<BaseStrings>> {
+        self.base.as_ref()
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_base(&self, base: &Arc<BaseStrings>) -> bool {
+        self.base.as_ref().is_some_and(|b| Arc::ptr_eq(b, base))
+    }
+
+    #[inline(always)]
+    fn base_ref(&self) -> &BaseStrings {
+        self.base.as_deref().expect("base_len > 0 implies base")
+    }
+
+    /// Total string slots across the shared base prefix and mutable delta table.
+    #[inline(always)]
+    pub fn bufs_len(&self) -> usize {
+        self.base_bufs as usize + self.bufs.len()
+    }
+
+    /// Total atom slots across the shared base prefix and mutable delta table.
+    #[inline(always)]
+    pub fn atoms_len(&self) -> usize {
+        self.base_atoms as usize + self.atom_str.len()
+    }
+
+    /// Total interned atom entries across base and delta maps.
+    #[inline(always)]
+    pub(crate) fn map_len(&self) -> usize {
+        self.base.as_ref().map_or(0, |b| b.map.len()) + self.map.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn buf(&self, id: StrId) -> &StrBuf {
+        if id < self.base_bufs {
+            &self.base_ref().bufs[id as usize]
+        } else {
+            &self.bufs[(id - self.base_bufs) as usize]
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_ascii(&self, id: StrId) -> bool {
+        self.buf(id).ascii
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_builder(&self, id: StrId) -> bool {
+        id >= self.base_bufs && self.bufs[(id - self.base_bufs) as usize].builder
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_builder(&mut self, id: StrId) {
+        if id >= self.base_bufs {
+            self.bufs[(id - self.base_bufs) as usize].builder = true;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_builder(&mut self, id: StrId) {
+        if id >= self.base_bufs {
+            self.bufs[(id - self.base_bufs) as usize].builder = false;
+        }
+    }
+
+    /// Shrinks and detaches the active short-string arena so pre-snapshot literals never share a
+    /// buffer with later runtime short strings (which could otherwise pin a retired arena).
+    pub(crate) fn seal_arena(&mut self) {
+        if self.arena != NO_GROW {
+            self.grow[self.arena as usize].shrink_to_fit();
+            self.arena = NO_GROW;
+        }
+    }
+
     /// A string of text borrowed from elsewhere, a piece of another string as a rule. A short one goes at the end of
     /// the buffer short strings share, so it allocates nothing of its own.
     pub fn alloc_str(&mut self, s: &str) -> StrId {
@@ -274,29 +592,10 @@ impl Strings {
         self.push_grown(buf, g, start, true)
     }
 
-    /// The strings a compile starts from: the fresh runtime's (`builtins::image`), so they have the same ids in
-    /// every run and a run's VM is a copy of the image.
+    /// The strings a compile starts from: shares the fresh runtime's (`builtins::image`) immutable
+    /// prefix with empty per-VM delta tables, keeping deterministic IDs without cloning the prefix.
     pub fn fresh() -> Self {
-        let image = &crate::builtins::image().atoms;
-        // Copied with room for a short program's own strings and names: a plain copy has none, and its first push
-        // would double it.
-        fn roomy<T: Clone>(from: &[T], room: usize) -> Vec<T> {
-            let mut v = Vec::with_capacity(from.len() + room);
-            v.extend_from_slice(from);
-            v
-        }
-        Strings {
-            bufs: roomy(&image.bufs, 64),
-            grow: image.grow.clone(),
-            arena: image.arena,
-            metered: false,
-            wtf: image.wtf.clone(),
-            map: image.map.clone(),
-            atom_str: roomy(&image.atom_str, 32),
-            atom_index: roomy(&image.atom_index, 32),
-            gc_limit: image.gc_limit,
-            gc: image.gc.clone(),
-        }
+        Self::from_base(crate::builtins::image().atoms.clone())
     }
 
     #[inline]
@@ -332,14 +631,14 @@ impl Strings {
             self.wtf.push(units.into());
             w
         };
-        self.bufs[id as usize].aux = w;
+        self.bufs[(id - self.base_bufs) as usize].aux = w;
         id
     }
 
     /// Whether a string's text is a carrier.
     #[inline]
     pub fn is_wtf(&self, id: StrId) -> bool {
-        let b = &self.bufs[id as usize];
+        let b = self.buf(id);
         b.grow == NO_GROW && b.aux != NO_WTF
     }
 
@@ -354,7 +653,7 @@ impl Strings {
             len: BUILTIN,
             aux: NO_WTF,
         });
-        (self.bufs.len() - 1) as StrId
+        self.base_bufs + (self.bufs.len() - 1) as StrId
     }
 
     fn push(&mut self, s: Cow<'static, str>, ascii: bool) -> StrId {
@@ -374,14 +673,18 @@ impl Strings {
             && let Some(id) = self.push_slow(entry.grow)
         {
             // A freed slot holds `StrBuf::empty()`, which owns nothing: see `Heap::put`.
-            std::mem::forget(std::mem::replace(&mut self.bufs[id as usize], entry));
+            debug_assert!(id >= self.base_bufs);
+            std::mem::forget(std::mem::replace(
+                &mut self.bufs[(id - self.base_bufs) as usize],
+                entry,
+            ));
             return id;
         }
         if self.bufs.len() == self.bufs.capacity() {
             crate::collector::grow_arena(&mut self.bufs);
         }
         self.bufs.push(entry);
-        (self.bufs.len() - 1) as StrId
+        self.base_bufs + (self.bufs.len() - 1) as StrId
     }
 
     /// A new shared buffer holding `s`; a collector may give it the index of a dropped one.
@@ -396,7 +699,10 @@ impl Strings {
 
     #[inline]
     pub fn get(&self, id: StrId) -> &str {
-        let b = &self.bufs[id as usize];
+        if id < self.base_bufs {
+            return &self.base_ref().bufs[id as usize].s;
+        }
+        let b = &self.bufs[(id - self.base_bufs) as usize];
         if b.grow == NO_GROW {
             return &b.s;
         }
@@ -413,7 +719,7 @@ impl Strings {
         if self.is_wtf(s) || self.get(s).len() + 24 >= GROW_MIN {
             return None;
         }
-        let ascii = self.bufs[s as usize].ascii;
+        let ascii = self.is_ascii(s);
         let g = self.arena();
         let mut buf = std::mem::take(&mut self.grow[g]);
         let start = buf.len();
@@ -460,13 +766,16 @@ impl Strings {
 
     /// Whether a concatenation starting with `first` appends to its buffer in place (`concat`), copying only the rest.
     pub(crate) fn appends_in_place(&self, first: StrId) -> bool {
-        let f = &self.bufs[first as usize];
+        if first < self.base_bufs {
+            return false;
+        }
+        let f = &self.bufs[(first - self.base_bufs) as usize];
         f.grow != NO_GROW && self.grow[f.grow as usize].len() == (f.aux + f.len) as usize
     }
 
     /// The length of `id`'s text in bytes, `get(id).len()` without slicing it.
     pub(crate) fn byte_len(&self, id: StrId) -> usize {
-        let b = &self.bufs[id as usize];
+        let b = self.buf(id);
         if b.grow == NO_GROW {
             b.s.len()
         } else {
@@ -479,12 +788,12 @@ impl Strings {
             return self.alloc_static("");
         };
         let total: usize = parts.iter().map(|p| self.get(*p).len()).sum();
-        let ascii = parts.iter().all(|p| self.bufs[*p as usize].ascii);
+        let ascii = parts.iter().all(|p| self.is_ascii(*p));
         // A carrier is never ASCII.
         if !ascii && parts.iter().any(|p| self.is_wtf(*p)) {
             return self.concat_wtf(parts, total);
         }
-        let f = &self.bufs[first as usize];
+        let f = self.buf(first);
         // The first part ends its buffer: the result extends it. Otherwise a long result starts a buffer of its own,
         // and a short one goes at the end of the short strings' buffer.
         let (g, start, rest) =
@@ -518,15 +827,17 @@ impl Strings {
     /// Appends `b` to `a` itself; only for a string that nothing else can observe.
     #[inline(never)]
     pub fn push_in_place(&mut self, a: StrId, b: StrId) {
-        let ascii = self.bufs[b as usize].ascii;
-        if !(ascii && self.bufs[a as usize].ascii) && (self.is_wtf(a) || self.is_wtf(b)) {
+        debug_assert!(a >= self.base_bufs);
+        let ai = (a - self.base_bufs) as usize;
+        let ascii = self.is_ascii(b);
+        if !(ascii && self.bufs[ai].ascii) && (self.is_wtf(a) || self.is_wtf(b)) {
             return self.push_wtf(a, b);
         }
-        let ab = &self.bufs[a as usize];
+        let ab = &self.bufs[ai];
         // A builder made short leaves the short strings' buffer for text of its own, which it extends from now on.
         if ab.grow == self.arena && ab.grow != NO_GROW {
             let own = self.get(a).to_owned();
-            let entry = &mut self.bufs[a as usize];
+            let entry = &mut self.bufs[ai];
             entry.s = Cow::Owned(own);
             entry.grow = NO_GROW;
             entry.aux = NO_WTF;
@@ -534,9 +845,9 @@ impl Strings {
             return self.push_in_place(a, b);
         }
         if ab.grow == NO_GROW {
-            let mut s = std::mem::take(&mut self.bufs[a as usize].s);
+            let mut s = std::mem::take(&mut self.bufs[ai].s);
             s.to_mut().push_str(self.get(b));
-            let entry = &mut self.bufs[a as usize];
+            let entry = &mut self.bufs[ai];
             entry.s = s;
             entry.ascii &= ascii;
             return;
@@ -546,14 +857,14 @@ impl Strings {
             let mut s = String::with_capacity(ab.len as usize * 2);
             s.push_str(self.get(a));
             let g = self.new_grow(s);
-            let entry = &mut self.bufs[a as usize];
+            let entry = &mut self.bufs[ai];
             entry.grow = g as u32;
             entry.aux = 0;
             return self.push_in_place(a, b);
         }
         let mut buf = std::mem::take(&mut self.grow[g]);
         self.append_to(&mut buf, g, b);
-        let entry = &mut self.bufs[a as usize];
+        let entry = &mut self.bufs[ai];
         entry.len = buf.len() as u32 - entry.aux;
         entry.ascii &= ascii;
         self.grow[g] = buf;
@@ -563,25 +874,28 @@ impl Strings {
     #[cold]
     #[inline(never)]
     fn push_wtf(&mut self, a: StrId, b: StrId) {
+        debug_assert!(a >= self.base_bufs);
+        let ai = (a - self.base_bufs) as usize;
         let joined = format!("{}{}", self.get(a), self.get(b));
         let made = self.alloc(joined);
-        let builder = self.bufs[a as usize].builder;
+        let made_i = (made - self.base_bufs) as usize;
+        let builder = self.bufs[ai].builder;
         // A collector may have made it in a freed slot rather than at the end.
-        let mut entry = if made as usize + 1 == self.bufs.len() {
+        let mut entry = if made_i + 1 == self.bufs.len() {
             self.bufs.pop().unwrap_or_else(StrBuf::empty)
         } else {
-            std::mem::replace(&mut self.bufs[made as usize], StrBuf::empty())
+            std::mem::replace(&mut self.bufs[made_i], StrBuf::empty())
         };
-        if let Some(w) = self.bufs[a as usize].wtf_index() {
+        if let Some(w) = self.bufs[ai].wtf_index() {
             self.release_wtf_builder(w);
         }
         entry.builder = builder;
-        self.bufs[a as usize] = entry;
+        self.bufs[ai] = entry;
     }
 
     /// Appends the text of `p` to `buf`, which was taken out of `grow[g]`.
     fn append_to(&self, buf: &mut String, g: usize, p: StrId) {
-        let pb = &self.bufs[p as usize];
+        let pb = self.buf(p);
         if pb.grow as usize == g {
             let off = pb.aux as usize;
             buf.extend_from_within(off..off + pb.len as usize);
@@ -592,17 +906,34 @@ impl Strings {
 
     #[inline]
     pub fn sref(&self, id: StrId) -> StrRef<'_> {
-        let b = &self.bufs[id as usize];
+        if id < self.base_bufs {
+            let base = self.base_ref();
+            let b = &base.bufs[id as usize];
+            return StrRef {
+                s: &b.s,
+                ascii: b.ascii,
+                units: (b.aux != NO_WTF).then(|| &*base.wtf[b.aux as usize]),
+            };
+        }
+        let b = &self.bufs[(id - self.base_bufs) as usize];
+        let s = if b.grow == NO_GROW {
+            &b.s
+        } else {
+            let off = b.aux as usize;
+            self.grow[b.grow as usize]
+                .get(off..off + b.len as usize)
+                .unwrap_or_default()
+        };
         StrRef {
-            s: self.get(id),
+            s,
             ascii: b.ascii,
             units: (b.grow == NO_GROW && b.aux != NO_WTF).then(|| &*self.wtf[b.aux as usize]),
         }
     }
 
     pub fn intern(&mut self, s: &str) -> Atom {
-        if let Some(a) = self.map.get(s) {
-            return self.found(*a);
+        if let Some(a) = self.lookup(s) {
+            return self.found(a);
         }
         if has_mark(s) {
             // Keyed by the canonical carrier the string gets.
@@ -614,23 +945,29 @@ impl Strings {
     }
 
     /// The atom for `s` if one was ever made; no object can have a key that has no atom.
+    #[inline]
     pub fn lookup(&self, s: &str) -> Option<Atom> {
+        if let Some(base) = self.base.as_deref()
+            && let Some(&a) = base.map.get(s)
+        {
+            return Some(a);
+        }
         self.map.get(s).copied()
     }
 
     pub fn intern_static(&mut self, s: &'static str) -> Atom {
-        if let Some(a) = self.map.get(s) {
-            return self.found(*a);
+        if let Some(a) = self.lookup(s) {
+            return self.found(a);
         }
         let id = self.alloc_static(s);
         self.insert_atom(Cow::Borrowed(s), id)
     }
 
     pub fn intern_id(&mut self, id: StrId) -> Atom {
-        if let Some(a) = self.map.get(self.get(id)) {
-            return self.found(*a);
+        if let Some(a) = self.lookup(self.get(id)) {
+            return self.found(a);
         }
-        let b = &self.bufs[id as usize];
+        let b = self.buf(id);
         let text = if b.grow == NO_GROW {
             b.s.clone()
         } else {
@@ -642,35 +979,37 @@ impl Strings {
     /// Live string slots, excluding freed slots waiting on the collector's free list.
     #[inline(always)]
     pub fn live_len(&self) -> usize {
-        self.bufs.len().saturating_sub(self.bufs_free_len())
+        self.bufs_len().saturating_sub(self.bufs_free_len())
     }
 
-    /// Whether live strings have reached `max`; checks `bufs.len()` first so the hot path avoids touching `gc`.
+    /// Whether live strings have reached `max`; checks `bufs_len()` first so the hot path avoids touching `gc`.
     #[inline(always)]
     pub(crate) fn at_limit(&self, max: usize) -> bool {
-        self.bufs.len() >= max && self.live_len() >= max
+        self.bufs_len() >= max && self.live_len() >= max
     }
 
     /// Whether built-in setup made string `id` (`StrBuf::len`).
     pub(crate) fn is_builtin(&self, id: StrId) -> bool {
-        let b = &self.bufs[id as usize];
+        let b = self.buf(id);
         b.grow == NO_GROW && b.len == BUILTIN
     }
 
     /// Notes that built-in setup made string `id`, giving it text of its own first if it is in a shared buffer.
     pub(crate) fn set_builtin(&mut self, id: StrId) {
-        if self.bufs[id as usize].grow != NO_GROW {
+        debug_assert!(id >= self.base_bufs);
+        let i = (id - self.base_bufs) as usize;
+        if self.bufs[i].grow != NO_GROW {
             let text = self.get(id).to_owned();
-            let b = &mut self.bufs[id as usize];
+            let b = &mut self.bufs[i];
             b.s = Cow::Owned(text);
             b.set_own();
         }
-        self.bufs[id as usize].len = BUILTIN;
+        self.bufs[i].len = BUILTIN;
     }
 
     /// How many strings and atoms there are, for a snapshot's base.
     pub(crate) fn counts(&self) -> (usize, usize) {
-        (self.bufs.len(), self.atom_str.len())
+        (self.bufs_len(), self.atoms_len())
     }
 
     /// The strings and atoms made after the given counts: each string's text, builder flag, and built-in provenance,
@@ -680,16 +1019,20 @@ impl Strings {
         bufs: usize,
         atoms: usize,
     ) -> (Vec<SavedStr>, Vec<Option<StrId>>) {
-        let texts = (bufs..self.bufs.len())
+        let total_bufs = self.bufs_len();
+        let texts = (bufs..total_bufs)
             .map(|i| SavedStr {
                 text: self.get(i as StrId).to_owned(),
-                builder: self.bufs[i].builder,
+                builder: self.is_builder(i as StrId),
                 builtin: self.is_builtin(i as StrId),
             })
             .collect();
-        let atoms = self.atom_str[atoms..]
-            .iter()
-            .map(|id| (*id != NO_ATOM).then_some(*id))
+        let total_atoms = self.atoms_len();
+        let atoms = (atoms..total_atoms)
+            .map(|a| {
+                let id = self.atom_str(a as Atom);
+                (id != NO_ATOM).then_some(id)
+            })
             .collect();
         (texts, atoms)
     }
@@ -707,7 +1050,9 @@ impl Strings {
         } in texts
         {
             let id = self.alloc(text);
-            self.bufs[id as usize].builder = builder;
+            if builder {
+                self.set_builder(id);
+            }
             if builtin {
                 self.set_builtin(id);
             }
@@ -717,14 +1062,14 @@ impl Strings {
                 self.free_atom_slot();
                 continue;
             };
-            if id as usize >= self.bufs.len() {
+            if id as usize >= self.bufs_len() {
                 return Err(format!("atom string {id} does not exist"));
             }
             let text = self.get(id).to_owned();
-            if self.map.contains_key(text.as_str()) {
+            if self.lookup(&text).is_some() {
                 return Err(format!("atom {text:?} is saved twice"));
             }
-            let a = self.atom_str.len() as Atom;
+            let a = self.atoms_len() as Atom;
             self.atom_str.push(id);
             self.atom_index
                 .push(index_of_key(&text).unwrap_or(u32::MAX));
@@ -737,7 +1082,7 @@ impl Strings {
         if self.gc_limit == 0 {
             return self.insert_atom_slow(s, id);
         }
-        let a = self.atom_str.len() as Atom;
+        let a = self.atoms_len() as Atom;
         self.atom_str.push(id);
         self.atom_index.push(index_of_key(&s).unwrap_or(u32::MAX));
         self.map.insert(s, a);
@@ -758,18 +1103,36 @@ impl Strings {
     /// The string value of an atom.
     #[inline]
     pub fn atom_str(&self, a: Atom) -> StrId {
-        self.atom_str[a as usize]
+        if a < self.base_atoms {
+            self.base_ref().atom_str[a as usize]
+        } else {
+            self.atom_str[(a - self.base_atoms) as usize]
+        }
+    }
+
+    /// Checked lookup of an atom's string ID across base and delta tables.
+    #[inline]
+    pub(crate) fn atom_str_get(&self, a: Atom) -> Option<StrId> {
+        if a < self.base_atoms {
+            self.base.as_deref()?.atom_str.get(a as usize).copied()
+        } else {
+            self.atom_str.get((a - self.base_atoms) as usize).copied()
+        }
     }
 
     #[inline]
     pub fn text(&self, a: Atom) -> &str {
-        self.get(self.atom_str[a as usize])
+        self.get(self.atom_str(a))
     }
 
     /// The array index an atom names, if it is canonical.
     #[inline]
     pub fn index(&self, a: Atom) -> Option<u32> {
-        let i = self.atom_index[a as usize];
+        let i = if a < self.base_atoms {
+            self.base_ref().atom_index[a as usize]
+        } else {
+            self.atom_index[(a - self.base_atoms) as usize]
+        };
         if i == u32::MAX { None } else { Some(i) }
     }
 }
@@ -779,6 +1142,9 @@ impl Strings {
 pub(crate) trait StrTable {
     fn get_str(&self, id: StrId) -> &str;
     fn atom_text(&self, a: Atom) -> &str;
+    /// Whether atoms `0..builtins::image().atoms.atom_str.len()` match `builtins::image()`
+    /// verbatim, allowing `Vm::append_rebased_module` to short-circuit base atom remapping.
+    fn has_builtins_prefix(&self) -> bool;
 }
 
 impl StrTable for Strings {
@@ -790,6 +1156,11 @@ impl StrTable for Strings {
     #[inline]
     fn atom_text(&self, a: Atom) -> &str {
         self.text(a)
+    }
+
+    #[inline]
+    fn has_builtins_prefix(&self) -> bool {
+        crate::builtins::image().seeds(self)
     }
 }
 
@@ -914,6 +1285,11 @@ impl StrTable for ModuleStrings {
     #[inline]
     fn atom_text(&self, a: Atom) -> &str {
         self.text(a)
+    }
+
+    #[inline]
+    fn has_builtins_prefix(&self) -> bool {
+        true
     }
 }
 
@@ -1119,5 +1495,81 @@ mod tests {
         let id = s.alloc(external_text("\u{10ffff}".to_owned()));
         assert_eq!(s.sref(id).utf16(), [0xdbff, 0xdfff]);
         assert_eq!(host_text(s.get(id)), "\u{10ffff}");
+    }
+
+    #[test]
+    fn base_strings_shares_prefix_with_zero_delta_allocations() {
+        let mut s1 = Strings::fresh();
+        let mut s2 = Strings::fresh();
+
+        // Fresh delta tables allocate nothing upfront and share builtins::image().atoms.
+        assert_eq!(s1.bufs.capacity(), 0);
+        assert_eq!(s1.atom_str.capacity(), 0);
+        assert_eq!(s1.atom_index.capacity(), 0);
+        assert_eq!(s1.map.capacity(), 0);
+        assert_eq!(s1.grow.capacity(), 0);
+        assert_eq!(s1.wtf.capacity(), 0);
+        assert!(Arc::ptr_eq(
+            s1.base().expect("base"),
+            &crate::builtins::image().atoms
+        ));
+        assert!(Arc::ptr_eq(
+            s1.base().expect("s1 base"),
+            s2.base().expect("s2 base")
+        ));
+
+        let (base_bufs, base_atoms) = crate::builtins::image().atoms.counts();
+        assert_eq!(s1.counts(), (base_bufs, base_atoms));
+        let len_atom = s1.lookup("length").expect("base length atom");
+        assert!((len_atom as usize) < base_atoms);
+        assert_eq!(s1.text(len_atom), "length");
+
+        // Builder flags on base IDs stay false (immutable prefix).
+        let base_str = s1.atom_str(len_atom);
+        s1.set_builder(base_str);
+        assert!(!s1.is_builder(base_str));
+        s1.clear_builder(base_str);
+
+        // Disable string GC on s1 before testing into_base() (so GC stress mode keeps gc idle).
+        s1.gc_limit = usize::MAX;
+
+        // Delta allocations start right after base_bufs / base_atoms without mutating s2.
+        let d_short = s1.alloc_str("delta_short");
+        let d_wtf = s1.alloc_units(&[0xD800, 0x0041]);
+        let d_atom = s1.intern("delta_key");
+        let d_idx = s1.intern("42");
+        assert_eq!(d_short as usize, base_bufs);
+        assert_eq!(d_wtf as usize, base_bufs + 1);
+        assert_eq!(d_atom as usize, base_atoms);
+        assert_eq!(s1.index(d_idx), Some(42));
+        assert_eq!(s1.sref(d_wtf).utf16(), [0xD800, 0x0041]);
+        assert_eq!(s2.bufs.capacity(), 0);
+        assert_eq!(s2.lookup("delta_key"), None);
+
+        // Builder flags work normally on delta strings.
+        s1.set_builder(d_short);
+        assert!(s1.is_builder(d_short));
+        s1.push_in_place(d_short, base_str);
+        assert_eq!(s1.get(d_short), "delta_shortlength");
+
+        // Snapshot save_from/restore preserves exact delta IDs, builder flags, and carriers.
+        let (saved_strs, saved_atoms) = s1.save_from(base_bufs, base_atoms);
+        s2.restore(saved_strs, saved_atoms).expect("restore delta");
+        assert_eq!(s2.counts(), s1.counts());
+        assert_eq!(s2.get(d_short), "delta_shortlength");
+        assert!(s2.is_builder(d_short));
+        assert_eq!(s2.sref(d_wtf).utf16(), [0xD800, 0x0041]);
+        assert_eq!(s2.lookup("delta_key"), Some(d_atom));
+        assert_eq!(s2.index(d_idx), Some(42));
+
+        // Freezing into BaseStrings materializes grow strings, compacts wtf, and clears builder.
+        let frozen = s1.into_base();
+        let s3 = Strings::from_base(Arc::clone(&frozen));
+        assert_eq!(s3.bufs.capacity(), 0);
+        assert_eq!(s3.map.capacity(), 0);
+        assert_eq!(s3.get(d_short), "delta_shortlength");
+        assert!(!s3.is_builder(d_short));
+        assert_eq!(s3.sref(d_wtf).utf16(), [0xD800, 0x0041]);
+        assert_eq!(s3.lookup("delta_key"), Some(d_atom));
     }
 }
