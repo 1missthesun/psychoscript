@@ -1569,7 +1569,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "psychoscript"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fixed_decimal",
  "icu_calendar",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "psychoscript-mobile"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "libc",
  "objc2-metal",
@@ -1640,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "psychoscript-std"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "oxc_allocator",
