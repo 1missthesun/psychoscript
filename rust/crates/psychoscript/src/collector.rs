@@ -1434,6 +1434,9 @@ pub struct Gc {
     requested: bool,
     /// The collector set `suspend_wanted` to reach a safe point; nobody else wants the run to stop.
     owns_suspend: bool,
+    /// Set when program/host code runs while a cycle is active (cleared at `gc_start` when idle),
+    /// so `gc_trim_idle` knows when Yuasa floating garbage may have survived the cycle.
+    floating: bool,
     obj_sweep: (usize, usize),
     cell_sweep: (usize, usize),
     /// The cycle's last stage after a spike, while it runs (`Vm::gc_trim`).
@@ -1560,6 +1563,7 @@ impl Gc {
             debt: 0,
             requested: false,
             owns_suspend: false,
+            floating: false,
             obj_sweep: (0, 0),
             cell_sweep: (0, 0),
             trim: None,
@@ -3745,10 +3749,20 @@ impl Vm {
     /// the accumulated allocation debt so sustained burst loops cannot outrun collection and hit
     /// `MAX_OBJECTS` / `MAX_STRINGS`. When live arena occupancy reaches 75% of either hard cap,
     /// it finishes a collection cycle directly.
+    /// Records that host or program code ran while an incremental GC cycle was active, so
+    /// `gc_trim_idle` knows Yuasa floating garbage (allocations or dropped references) may survive it.
+    #[inline]
+    pub(crate) fn gc_note_entry(&mut self) {
+        if self.gc.phase != Phase::Idle {
+            self.gc.floating = true;
+        }
+    }
+
     pub(crate) fn gc_live_exit(&mut self, used_before: usize) {
         if self.gc_busy() {
             return;
         }
+        self.gc_note_entry();
         // Pure-Rust `HostCtx::string` loops bypass `gc_alloc` and JS fuel checks, setting only
         // `atoms.gc.wanted`; poll here so string-only sessions stay paced.
         if self.atoms.gc.wanted {
@@ -3915,6 +3929,15 @@ impl Vm {
         self.trim_vm_tables_direct(GcShrinkMode::Full);
     }
 
+    /// Whether Yuasa floating garbage, a newly unrooted handle, or an unretired short-string arena
+    /// may have survived the active or most recently completed cycle.
+    fn has_cycle_floating_garbage(&self) -> bool {
+        self.gc.floating
+            || self.live.as_deref().is_some_and(|l| l.roots_removed)
+            || (self.atoms.arena != NO_GROW
+                && self.atoms.grow[self.atoms.arena as usize].capacity() > 0)
+    }
+
     /// Reclaims idle memory down to [`GcShrinkMode::Full`] floors without forcing a redundant
     /// double-pass GC cycle when live objects are already settled.
     pub(crate) fn gc_trim_idle(&mut self) {
@@ -3927,24 +3950,21 @@ impl Vm {
         if self.gc.phase != Phase::Idle {
             self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
             self.gc_finish_cycle();
-            let has_active_arena = self.atoms.arena != NO_GROW
-                && self.atoms.grow[self.atoms.arena as usize].capacity() > 0;
-            if self.live.as_deref().is_some_and(|l| l.roots_removed) || has_active_arena {
+            if self.has_cycle_floating_garbage() {
                 self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
                 self.gc_finish_cycle();
+                self.trim_vm_tables_direct(GcShrinkMode::Full);
+            } else {
+                // Ensure stages already passed under `Compute`/`Idle`/`LiveExit` floors before the
+                // mid-cycle upgrade also settle down to `Full` floors in a single `trim_idle()` call.
+                self.gc_trim_idle_tables_only();
             }
-            // Ensure stages already passed under `Compute`/`Idle`/`LiveExit` floors before the
-            // mid-cycle upgrade also settle down to `Full` floors in a single `trim_idle()` call.
-            self.gc_trim_idle_tables_only();
         } else {
             let base_used =
                 self.snapshot_base.heap + self.snapshot_base.cells + self.snapshot_base.bufs;
             let used = self.gc_used();
             let baseline = self.gc.live.max(base_used);
-            let has_active_arena = self.atoms.arena != NO_GROW
-                && self.atoms.grow[self.atoms.arena as usize].capacity() > 0;
-            let roots_removed = self.live.as_deref().is_some_and(|l| l.roots_removed);
-            if used > baseline || has_active_arena || roots_removed {
+            if used > baseline || self.has_cycle_floating_garbage() {
                 self.gc.shrink_mode.upgrade(GcShrinkMode::Full);
                 self.gc_finish_cycle();
                 self.trim_vm_tables_direct(GcShrinkMode::Full);
@@ -4073,6 +4093,7 @@ impl Vm {
     fn gc_start(&mut self) {
         // What was allocated while idle reused freed slots; this cycle pays for none of it.
         self.gc.debt = 0;
+        self.gc.floating = !self.stack.is_empty() || !self.frames.is_empty();
         self.gc.phase = Phase::Mark;
         self.gc.obj_limit = 0;
         self.gc.cell_limit = 0;

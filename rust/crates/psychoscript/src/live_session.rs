@@ -870,6 +870,7 @@ impl LiveSession {
         }
         vm.start_handover_fuel();
 
+        vm.gc_note_entry();
         let used_before = vm.gc_used();
         // A panic in the host closure, in queued microtasks drained before exit, or in the
         // interpreter under them, fails the session instead of unwinding into the host: the VM may
@@ -1161,10 +1162,11 @@ impl LiveSession {
     /// execution tables, pinned-root tables, local-function stores, and object-ID maps) without
     /// forcing a redundant double-pass GC cycle when live objects are already settled.
     ///
-    /// Runs a Mark+Sweep pass when uncollected allocations, a retired short-string arena, or
-    /// newly unrooted [`Root`] handles exist; pure-JS reference drops with zero new allocations
-    /// and zero unroots require [`LiveSession::collect_garbage`]. No-op if the VM is currently
-    /// busy inside a conversion replay or native JSON walk.
+    /// Runs a Mark+Sweep pass when uncollected allocations, mid-cycle floating garbage (host or JS
+    /// entries while a cycle was active), an active short-string arena, or newly unrooted [`Root`]
+    /// handles exist; pure-JS reference drops while idle with zero new allocations and zero unroots
+    /// require [`LiveSession::collect_garbage`]. No-op if the VM is currently busy inside a
+    /// conversion replay or native JSON walk.
     pub fn trim_idle(&mut self) {
         let vm = self.vm_mut();
         vm.gc_trim_idle();
@@ -1173,8 +1175,14 @@ impl LiveSession {
 
     /// Merges a precompiled [`CompiledModule`] into this session and executes it synchronously.
     pub fn eval_compiled(&mut self, module: &CompiledModule) -> Outcome {
-        self.program
-            .drive_session_guarded(|vm| crate::session::eval_compiled_in_session(vm, module))
+        let outcome = self.program.drive_session_guarded(|vm| {
+            vm.gc_note_entry();
+            crate::session::eval_compiled_in_session(vm, module);
+        });
+        if let Some(vm) = self.program.session_vm() {
+            vm.gc_note_entry();
+        }
+        outcome
     }
 
     /// Compiles `source` as a synchronous named module (respecting
@@ -1767,6 +1775,210 @@ mod tests {
             "mid-cycle trim_idle() must lower string arena to Full floor, got {}",
             session.vm().atoms.bufs.capacity()
         );
+    }
+
+    #[test]
+    fn trim_idle_invoked_mid_gc_cycle_collects_floating_garbage() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        // Seed enough objects so a single incremental step does not finish the cycle.
+        let keep = session
+            .enter(|ctx| {
+                let arr = ctx.array_with_capacity(2_000);
+                for i in 0..2_000u32 {
+                    let o = ctx.object();
+                    ctx.set_index(arr, i, o).expect("set_index");
+                }
+                ctx.root(arr).expect("root")
+            })
+            .expect("seed live objects");
+        session.collect_garbage();
+
+        // Start a cycle, then allocate dead objects, ObjIds, and a 64 KiB typed array mid-cycle
+        // with zero unroots and zero short-string arena activity (pure Yuasa floating garbage).
+        session.vm_mut().gc_start_for_test();
+        assert!(!session.vm().gc_is_idle());
+
+        let payload = vec![0u8; 65536];
+        session
+            .enter(|ctx| {
+                let _ = ctx.new_bytes(&payload);
+                for _ in 0..500 {
+                    let o = ctx.object();
+                    assert!(ctx.object_id(o).is_some());
+                }
+            })
+            .expect("enter mid-cycle floating garbage");
+        assert!(!session.vm().gc_is_idle());
+
+        let before = session.allocated_bytes();
+        assert!(before.heap_payload >= 65536);
+
+        session.trim_idle();
+
+        let after = session.allocated_bytes();
+        assert!(session.vm().gc_is_idle());
+        let oids_cap = session
+            .vm()
+            .object_ids
+            .borrow()
+            .as_deref()
+            .unwrap()
+            .capacity();
+        assert_eq!(
+            oids_cap, 0,
+            "mid-cycle floating garbage ObjIds must be collected and shrunk to 0, got {oids_cap}"
+        );
+        assert!(
+            after.heap_payload + 65536 <= before.heap_payload,
+            "mid-cycle floating garbage Uint8Array must be collected: before={before:?}, after={after:?}"
+        );
+        session
+            .enter(|ctx| {
+                let arr = ctx.get_root(keep).expect("seeded root survives trim_idle");
+                assert_eq!(ctx.array_len(arr), Some(2_000));
+            })
+            .expect("verify seeded root");
+
+        // 2. Same mid-cycle floating garbage, except the incremental cycle finishes to Phase::Idle
+        //    *before* trim_idle() is called: floating flag must still trigger one Full cycle.
+        session.vm_mut().gc_start_for_test();
+        session
+            .enter(|ctx| {
+                let _ = ctx.new_bytes(&payload);
+                for _ in 0..500 {
+                    let o = ctx.object();
+                    assert!(ctx.object_id(o).is_some());
+                }
+            })
+            .expect("enter post-cycle floating garbage");
+        while !session.vm().gc_is_idle() {
+            session.gc_step();
+        }
+        let before_settled = session.allocated_bytes();
+        assert!(before_settled.heap_payload >= 65536);
+        session.trim_idle();
+        let after_settled = session.allocated_bytes();
+        assert_eq!(
+            session
+                .vm()
+                .object_ids
+                .borrow()
+                .as_deref()
+                .unwrap()
+                .capacity(),
+            0,
+            "floating garbage surviving a finished cycle must still be collected by trim_idle()"
+        );
+        assert!(
+            after_settled.heap_payload + 65536 <= before_settled.heap_payload,
+            "post-cycle floating Uint8Array must be collected: before={before_settled:?}, after={after_settled:?}"
+        );
+
+        // 3. Mid-Sweep reference drop with zero allocations (no write barrier runs in Sweep):
+        //    trim_idle() must still collect the dropped 64 KiB buffer.
+        let holder = session
+            .enter(|ctx| {
+                let h = ctx.object();
+                let b = ctx.new_bytes(&payload);
+                ctx.set(h, "buf", b).expect("set buf");
+                ctx.root(h).expect("root holder")
+            })
+            .expect("setup holder");
+        session.collect_garbage();
+        session.vm_mut().gc_start_for_test();
+        while session.vm().heap.marking {
+            let _ = session.vm_mut().gc_step_one_for_test();
+        }
+        assert!(!session.vm().gc_is_idle());
+        let before_sweep_drop = session.allocated_bytes();
+        session
+            .enter(|ctx| {
+                let h = ctx.get_root(holder).expect("holder");
+                ctx.set(h, "buf", Val::undefined()).expect("clear buf");
+            })
+            .expect("drop during sweep");
+        session.trim_idle();
+        let after_sweep_drop = session.allocated_bytes();
+        assert!(
+            after_sweep_drop.heap_payload + 65536 <= before_sweep_drop.heap_payload,
+            "mid-sweep zero-alloc reference drop must be collected: before={before_sweep_drop:?}, after={after_sweep_drop:?}"
+        );
+
+        // 4. Mid-Mark JS write to an already-traced (BLACK) object with zero allocations:
+        //    trim_idle() must still collect the dropped 64 KiB buffer.
+        let clear_fn = session
+            .enter(|ctx| {
+                let f = ctx
+                    .eval_module(
+                        r#"
+                        const state = { buf: new Uint8Array(65536) };
+                        return () => { state.buf = null; };
+                        "#,
+                        "black_drop.js",
+                    )
+                    .expect("eval black_drop");
+                ctx.root(f).expect("root clear_fn")
+            })
+            .expect("setup black_drop");
+        session.collect_garbage();
+        session.vm_mut().gc_start_for_test();
+        // Advance one marking step so the small closure + state object are traced BLACK while marking stays active.
+        let _ = session.vm_mut().gc_step_one_for_test();
+        let before_mark_drop = session.allocated_bytes();
+        session
+            .enter(|ctx| {
+                let f = ctx.get_root(clear_fn).expect("clear_fn");
+                let _ = ctx.call(f, Val::undefined(), &[]).expect("clear state.buf");
+            })
+            .expect("drop during mark");
+        session.trim_idle();
+        let after_mark_drop = session.allocated_bytes();
+        assert!(
+            after_mark_drop.heap_payload + 65536 <= before_mark_drop.heap_payload,
+            "mid-mark black-object reference drop must be collected: before={before_mark_drop:?}, after={after_mark_drop:?}"
+        );
+        session.unroot(&[holder, clear_fn]);
+        session.collect_garbage();
+
+        // 5. Real enter() -> gc_live_exit() -> trim_idle() path (zero entries after gc_start):
+        //    finishes in 1 cycle (no redundant second pass) while freeing the dead burst, and a
+        //    follow-up idle trim_idle() runs 0 cycles.
+        let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");
+        if !stress {
+            let cycles_before = session.vm().gc_cycles();
+            session
+                .enter(|ctx| {
+                    let _ = ctx.new_bytes(&payload);
+                    for _ in 0..2_000 {
+                        let _ = ctx.object();
+                    }
+                })
+                .expect("enter live-exit burst");
+            assert!(!session.vm().gc_is_idle());
+            let before_clean = session.allocated_bytes();
+            assert!(before_clean.heap_payload >= 65536);
+            session.trim_idle();
+            let after_clean = session.allocated_bytes();
+            assert_eq!(
+                session.vm().gc_cycles(),
+                cycles_before + 1,
+                "clean enter()->gc_live_exit()->trim_idle() must finish in 1 cycle"
+            );
+            assert!(
+                after_clean.heap_payload + 65536 <= before_clean.heap_payload,
+                "single cycle must still collect dead burst: before={before_clean:?}, after={after_clean:?}"
+            );
+            session.trim_idle();
+            assert_eq!(
+                session.vm().gc_cycles(),
+                cycles_before + 1,
+                "settled idle trim_idle() must run 0 Mark+Sweep cycles"
+            );
+        }
     }
 
     #[test]
