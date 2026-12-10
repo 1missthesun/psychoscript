@@ -7,7 +7,7 @@ use crate::object::*;
 use crate::ops::{Hint, MAX_STRING_LEN};
 use crate::strings::{StrId, StrRef};
 use crate::value::{
-    Id, Value, is_js_whitespace, num_to_fixed, num_to_string, to_integer, to_uint32,
+    Id, Slot, Value, is_js_whitespace, num_to_fixed, num_to_string, to_integer, to_uint32,
 };
 use crate::vm::{Res, Vm};
 
@@ -443,6 +443,16 @@ fn find16(hay: StrRef, needle: StrRef, from: usize) -> Option<usize> {
 }
 
 fn rfind16(hay: StrRef, needle: StrRef, from: usize) -> Option<usize> {
+    if hay.ascii && needle.ascii {
+        if needle.s.is_empty() {
+            return Some(from.min(hay.s.len()));
+        }
+        if needle.s.len() > hay.s.len() {
+            return None;
+        }
+        let end = from.saturating_add(needle.s.len()).min(hay.s.len());
+        return memchr::memmem::rfind(&hay.s.as_bytes()[..end], needle.s.as_bytes());
+    }
     let h = hay.utf16();
     let n = needle.utf16();
     if n.len() > h.len() {
@@ -453,6 +463,10 @@ fn rfind16(hay: StrRef, needle: StrRef, from: usize) -> Option<usize> {
 }
 
 fn s_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        let r = find16(vm.atoms.sref(s), vm.atoms.sref(*n), 0);
+        return Ok(Value::Num(r.map_or(-1.0, |i| i as f64)));
+    }
     simple(
         vm,
         callee,
@@ -464,12 +478,16 @@ fn s_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             let len = vm.atoms.sref(s).len16() as f64;
             let from = pos_arg(vm, "indexOf", args, 1)?.clamp(0.0, len) as usize;
             let r = find16(vm.atoms.sref(s), vm.atoms.sref(n), from);
-            Ok(Value::Num(r.map(|i| i as f64).unwrap_or(-1.0)))
+            Ok(Value::Num(r.map_or(-1.0, |i| i as f64)))
         },
     )
 }
 
 fn s_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        let r = rfind16(vm.atoms.sref(s), vm.atoms.sref(*n), usize::MAX);
+        return Ok(Value::Num(r.map_or(-1.0, |i| i as f64)));
+    }
     simple(
         vm,
         callee,
@@ -488,7 +506,7 @@ fn s_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res 
                 to_integer(pos).max(0.0) as usize
             };
             let r = rfind16(vm.atoms.sref(s), vm.atoms.sref(n), from);
-            Ok(Value::Num(r.map(|i| i as f64).unwrap_or(-1.0)))
+            Ok(Value::Num(r.map_or(-1.0, |i| i as f64)))
         },
     )
 }
@@ -504,6 +522,11 @@ fn reject_regexp(vm: &mut Vm, args: &[Value], name: &str) -> Result<(), Value> {
 }
 
 fn s_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        return Ok(Value::Bool(
+            find16(vm.atoms.sref(s), vm.atoms.sref(*n), 0).is_some(),
+        ));
+    }
     simple(vm, callee, this, args, &[], |vm, c, s, args| {
         reject_regexp(vm, args, "includes")?;
         let listed = &args[..args.len().min(2)];
@@ -518,6 +541,14 @@ fn s_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 }
 
 fn s_starts_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        let (h, n) = (vm.atoms.sref(s), vm.atoms.sref(*n));
+        if h.ascii && n.ascii {
+            return Ok(Value::Bool(h.s.starts_with(n.s)));
+        }
+        let (h, n) = (h.utf16(), n.utf16());
+        return Ok(Value::Bool(h.starts_with(&n)));
+    }
     simple(vm, callee, this, args, &[], |vm, c, s, args| {
         reject_regexp(vm, args, "startsWith")?;
         let listed = &args[..args.len().min(2)];
@@ -537,6 +568,14 @@ fn s_starts_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 }
 
 fn s_ends_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        let (h, n) = (vm.atoms.sref(s), vm.atoms.sref(*n));
+        if h.ascii && n.ascii {
+            return Ok(Value::Bool(h.s.ends_with(n.s)));
+        }
+        let (h, n) = (h.utf16(), n.utf16());
+        return Ok(Value::Bool(h.ends_with(&n)));
+    }
     simple(vm, callee, this, args, &[], |vm, c, s, args| {
         reject_regexp(vm, args, "endsWith")?;
         let listed = &args[..args.len().min(2)];
@@ -547,8 +586,11 @@ fn s_ends_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             Value::Undef => len,
             v => to_integer(vm.number_of(&v)?).clamp(0.0, len as f64) as usize,
         };
-        let h = vm.atoms.sref(s).utf16();
-        let n = vm.atoms.sref(n).utf16();
+        let (h, n) = (vm.atoms.sref(s), vm.atoms.sref(n));
+        if h.ascii && n.ascii {
+            return Ok(Value::Bool(h.s[..end].ends_with(n.s)));
+        }
+        let (h, n) = (h.utf16(), n.utf16());
         Ok(Value::Bool(
             end >= n.len() && h[end - n.len()..end] == n[..],
         ))
@@ -853,14 +895,23 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
         Value::Undef => u32::MAX as usize,
         v => to_uint32(vm.number_of(&v)?) as usize,
     };
-    let parts: Vec<Value> = match arg(args, 0) {
+    let parts: Vec<Slot> = match arg(args, 0) {
         Value::Undef if limit == 0 => Vec::new(),
-        Value::Undef => vec![Value::Str(s)],
+        Value::Undef => {
+            vm.atoms.clear_builder(s);
+            vec![Slot::pack(Value::Str(s))]
+        }
         _ => {
             let sep = arg_str(vm, "split", &listed[1..], 0)?;
-            if vm.text(sep).is_empty() {
+            if limit == 0 {
+                Vec::new()
+            } else if vm.text(sep).is_empty() {
                 let units = vm.atoms.sref(s).utf16();
-                units.iter().take(limit).map(|c| vm.char_str(*c)).collect()
+                units
+                    .iter()
+                    .take(limit)
+                    .map(|c| Slot::pack(vm.char_str(*c)))
+                    .collect()
             } else if vm.atoms.is_wtf(s) || vm.atoms.is_wtf(sep) {
                 // A separator can cut a pair, so carriers split by code units.
                 let (h, n) = (vm.atoms.sref(s).utf16(), vm.atoms.sref(sep).utf16());
@@ -880,31 +931,67 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                 }
                 pieces
                     .iter()
-                    .map(|p| Value::Str(vm.atoms.alloc_units(p)))
+                    .map(|p| Slot::pack(Value::Str(vm.atoms.alloc_units(p))))
                     .collect()
             } else {
-                // One copy of the text and one searcher for the separator, then each piece is a short string.
-                let (text, sep) = (vm.text(s).to_owned(), vm.text(sep).to_owned());
-                let finder = memchr::memmem::Finder::new(sep.as_bytes());
-                let mut pieces = Vec::new();
-                let mut from = 0;
-                while pieces.len() < limit {
-                    let at = finder.find(&text.as_bytes()[from..]).map(|i| from + i);
-                    pieces.push(vm.string_of_str(&text[from..at.unwrap_or(text.len())]));
-                    match at {
-                        Some(at) => from = at + sep.len(),
-                        None => break,
+                let sep_len = vm.text(sep).len();
+                let sep_byte = vm.text(sep).as_bytes()[0];
+                let first = {
+                    let text = vm.text(s).as_bytes();
+                    if sep_len == 1 {
+                        memchr::memchr(sep_byte, text)
+                    } else {
+                        memchr::memmem::find(text, vm.text(sep).as_bytes())
+                    }
+                };
+                let Some(first) = first else {
+                    vm.atoms.clear_builder(s);
+                    return Ok(vm.new_array_marked_slots(vec![Slot::pack(Value::Str(s))]));
+                };
+                if limit == 1 {
+                    let piece = subslice_str(vm, s, 0, first, vm.atoms.is_ascii(s));
+                    return Ok(vm.new_array_marked_slots(vec![Slot::pack(piece)]));
+                }
+                // One copy of the text (and the separator only when multi-byte), then each piece
+                // packs straight into the final `Vec<Slot>`.
+                let text = vm.text(s).to_owned();
+                let mut pieces = Vec::with_capacity(limit.min(4));
+                pieces.push(Slot::pack(vm.string_of_str(&text[..first])));
+                let mut from = first + sep_len;
+                if sep_len == 1 {
+                    while pieces.len() < limit {
+                        let at =
+                            memchr::memchr(sep_byte, &text.as_bytes()[from..]).map(|i| from + i);
+                        pieces.push(Slot::pack(
+                            vm.string_of_str(&text[from..at.unwrap_or(text.len())]),
+                        ));
+                        match at {
+                            Some(at) => from = at + 1,
+                            None => break,
+                        }
+                    }
+                } else {
+                    let sep_owned = vm.text(sep).to_owned();
+                    let finder = memchr::memmem::Finder::new(sep_owned.as_bytes());
+                    while pieces.len() < limit {
+                        let at = finder.find(&text.as_bytes()[from..]).map(|i| from + i);
+                        pieces.push(Slot::pack(
+                            vm.string_of_str(&text[from..at.unwrap_or(text.len())]),
+                        ));
+                        match at {
+                            Some(at) => from = at + sep_len,
+                            None => break,
+                        }
                     }
                 }
                 pieces
             }
         }
     };
-    Ok(vm.new_array(parts))
+    Ok(vm.new_array_marked_slots(parts))
 }
 
-fn expand_replacement(template: &str, matched: &str, pos: usize, subject: &str) -> String {
-    let mut out = String::new();
+fn expand_replacement(out: &mut String, template: &str, matched: &str, pos: usize, subject: &str) {
     let mut chars = template.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '$' {
@@ -931,7 +1018,6 @@ fn expand_replacement(template: &str, matched: &str, pos: usize, subject: &str) 
             _ => out.push('$'),
         }
     }
-    out
 }
 
 fn replace(vm: &mut Vm, callee: Id, this: Value, args: &[Value], all: bool) -> Res {
@@ -977,69 +1063,127 @@ fn replace_in(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value], all: b
     }
     let pat = arg_str(vm, name, &listed, 0)?;
     let rep = if callable { rep } else { listed[1] };
-    let template = if callable {
+    let template_id = if callable {
         None
     } else {
-        let t = arg_str(vm, name, &listed, 1)?;
-        Some(vm.text(t).to_owned())
+        Some(arg_str(vm, name, &listed, 1)?)
     };
     if !(vm.atoms.sref(s).ascii && vm.atoms.sref(pat).ascii) {
+        let template = template_id.map(|t| vm.text(t).to_owned());
         return replace16(vm, c, s, pat, &rep, template, all);
     }
+    let first = {
+        let subject = vm.text(s);
+        let needle = vm.text(pat);
+        if needle.is_empty() {
+            Some(0)
+        } else {
+            find_text(subject, needle)
+        }
+    };
+    let Some(first) = first else {
+        // With a callback, the reference finds the matches, then hands them to its prelude's `replaceWith`.
+        if callable {
+            c.handoff(vm);
+            vm.bytecode_builtin();
+        }
+        vm.atoms.clear_builder(s);
+        return Ok(Value::Str(s));
+    };
+    if let Some(t_id) = template_id {
+        let out = {
+            let subject = vm.text(s);
+            let needle = vm.text(pat);
+            let template = vm.text(t_id);
+            let has_dollar = memchr::memchr(b'$', template.as_bytes()).is_some();
+            let mut out = String::with_capacity(subject.len());
+            if needle.is_empty() {
+                if all {
+                    for pos in 0..=subject.len() {
+                        if pos > 0 {
+                            out.push_str(&subject[pos - 1..pos]);
+                        }
+                        if has_dollar {
+                            expand_replacement(&mut out, template, "", pos, subject);
+                        } else {
+                            out.push_str(template);
+                        }
+                    }
+                } else {
+                    if has_dollar {
+                        expand_replacement(&mut out, template, "", 0, subject);
+                    } else {
+                        out.push_str(template);
+                    }
+                    out.push_str(subject);
+                }
+            } else if !all {
+                out.push_str(&subject[..first]);
+                if has_dollar {
+                    expand_replacement(&mut out, template, needle, first, subject);
+                } else {
+                    out.push_str(template);
+                }
+                out.push_str(&subject[first + needle.len()..]);
+            } else {
+                let mut last = 0;
+                {
+                    let mut emit = |pos: usize| {
+                        out.push_str(&subject[last..pos]);
+                        if has_dollar {
+                            expand_replacement(&mut out, template, needle, pos, subject);
+                        } else {
+                            out.push_str(template);
+                        }
+                        last = pos + needle.len();
+                    };
+                    emit(first);
+                    let tail_start = first + needle.len();
+                    for rel in memchr::memmem::find_iter(
+                        &subject.as_bytes()[tail_start..],
+                        needle.as_bytes(),
+                    ) {
+                        emit(tail_start + rel);
+                    }
+                }
+                out.push_str(&subject[last..]);
+            }
+            out
+        };
+        return Ok(vm.string_val(out));
+    }
+    // With a callback, the reference finds the matches, then hands them to its prelude's `replaceWith`.
+    c.handoff(vm);
     let subject = vm.text(s).to_owned();
     let needle = vm.text(pat).to_owned();
     let mut positions = Vec::new();
     if needle.is_empty() {
         if all {
-            positions.extend(subject.char_indices().map(|(i, _)| i));
-            positions.push(subject.len());
+            positions.extend(0..=subject.len());
         } else {
             positions.push(0);
         }
     } else {
-        let mut from = 0;
-        while let Some(i) = find_text(&subject[from..], &needle) {
-            positions.push(from + i);
-            from += i + needle.len();
-            if !all {
-                break;
+        positions.push(first);
+        if all {
+            let tail_start = first + needle.len();
+            for rel in
+                memchr::memmem::find_iter(&subject.as_bytes()[tail_start..], needle.as_bytes())
+            {
+                positions.push(tail_start + rel);
             }
         }
     }
-    // With a callback, the reference finds the matches, then hands them to its prelude's `replaceWith`.
-    if callable {
-        c.handoff(vm);
-    }
-    if positions.is_empty() {
-        if callable {
-            vm.bytecode_builtin();
-        }
-        return Ok(Value::Str(s));
-    }
-    if callable {
-        let mut gaps = Vec::with_capacity(positions.len());
-        let mut calls = Vec::with_capacity(positions.len());
-        let mut last = 0;
-        for pos in positions {
-            gaps.push(vm.str_val(&subject[last..pos]));
-            let offset = subject[..pos].encode_utf16().count() as f64;
-            calls.push(vec![Value::Str(pat), Value::Num(offset), Value::Str(s)]);
-            last = pos + needle.len();
-        }
-        let tail = vm.str_val(&subject[last..]);
-        return enter_replace_with(vm, rep, gaps, calls, tail, false);
-    }
-    let mut out = String::new();
+    let mut gaps = Vec::with_capacity(positions.len());
+    let mut calls = Vec::with_capacity(positions.len());
     let mut last = 0;
     for pos in positions {
-        out.push_str(&subject[last..pos]);
-        if let Some(t) = &template {
-            out.push_str(&expand_replacement(t, &needle, pos, &subject));
-        }
+        gaps.push(vm.str_val(&subject[last..pos]));
+        calls.push(vec![Value::Str(pat), Value::Num(pos as f64), Value::Str(s)]);
         last = pos + needle.len();
     }
-    out.push_str(&subject[last..]);
-    Ok(vm.string_val(out))
+    let tail = vm.str_val(&subject[last..]);
+    enter_replace_with(vm, rep, gaps, calls, tail, false)
 }
 
 // The slots of a `replace` frame with a callback: the callback, the text so far, the next match, how many there are,
@@ -1196,6 +1340,7 @@ fn replace16(
         if callable {
             vm.bytecode_builtin();
         }
+        vm.atoms.clear_builder(s);
         return Ok(Value::Str(s));
     }
     if callable {

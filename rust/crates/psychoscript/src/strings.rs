@@ -1381,27 +1381,28 @@ impl Strings {
     }
 
     pub fn intern(&mut self, s: &str) -> Atom {
-        if let Some(a) = self.lookup(s) {
+        let hash = hash_str(s);
+        if let Some(a) = self.lookup_hashed(s, hash) {
             return self.found(a);
         }
-        if has_mark(s) {
+        let ascii = s.is_ascii();
+        if !ascii && has_mark(s) {
             // Keyed by the canonical carrier the string gets.
             let id = self.alloc(s.to_owned());
             return self.intern_id(id);
         }
         let id = if s.len() <= INLINE_CAP {
-            let flags = if s.is_ascii() { FLAG_ASCII } else { 0 };
+            let flags = if ascii { FLAG_ASCII } else { 0 };
             self.push_entry(StrBuf::from_inline(s, flags))
         } else {
-            self.alloc(s.to_owned())
+            self.push_owned(Box::<str>::from(s), ascii)
         };
-        self.insert_atom(id)
+        self.insert_atom_with_hash(id, hash)
     }
 
-    /// The atom for `s` if one was ever made; no object can have a key that has no atom.
+    /// The atom for `s` if one was ever made, given its precomputed `hash_str(s)`.
     #[inline]
-    pub fn lookup(&self, s: &str) -> Option<Atom> {
-        let hash = hash_str(s);
+    fn lookup_hashed(&self, s: &str, hash: u64) -> Option<Atom> {
         if let Some(base) = self.base.as_deref()
             && let Some(a) = base.lookup_hashed(s, hash)
         {
@@ -1413,20 +1414,29 @@ impl Strings {
         self.map.find(hash, |&a| self.text(a) == s).copied()
     }
 
+    /// The atom for `s` if one was ever made; no object can have a key that has no atom.
+    #[inline]
+    pub fn lookup(&self, s: &str) -> Option<Atom> {
+        self.lookup_hashed(s, hash_str(s))
+    }
+
     pub fn intern_static(&mut self, s: &'static str) -> Atom {
-        if let Some(a) = self.lookup(s) {
+        let hash = hash_str(s);
+        if let Some(a) = self.lookup_hashed(s, hash) {
             return self.found(a);
         }
         let id = self.alloc_static(s);
-        self.insert_atom(id)
+        self.insert_atom_with_hash(id, hash)
     }
 
     pub fn intern_id(&mut self, id: StrId) -> Atom {
-        if let Some(a) = self.lookup(self.get(id)) {
+        let text = self.get(id);
+        let hash = hash_str(text);
+        if let Some(a) = self.lookup_hashed(text, hash) {
             return self.found(a);
         }
         self.clear_builder(id);
-        self.insert_atom(id)
+        self.insert_atom_with_hash(id, hash)
     }
 
     /// Live string slots, excluding freed slots waiting on the collector's free list.
@@ -1521,10 +1531,10 @@ impl Strings {
                 return Err(format!("atom string {id} does not exist"));
             }
             let text = self.get(id);
-            if self.lookup(text).is_some() {
+            let hash = hash_str(text);
+            if self.lookup_hashed(text, hash).is_some() {
                 return Err(format!("atom {text:?} is saved twice"));
             }
-            let hash = hash_str(text);
             let index = index_of_key(text).unwrap_or(u32::MAX);
             // Clear any restored builder flag so the atom's backing text can never be mutated
             // in place by `push_in_place` and invalidate its hash in `self.map`.
@@ -1537,12 +1547,12 @@ impl Strings {
         Ok(())
     }
 
-    fn insert_atom(&mut self, id: StrId) -> Atom {
+    fn insert_atom_with_hash(&mut self, id: StrId, hash: u64) -> Atom {
         if self.gc_limit == 0 {
             return self.insert_atom_slow(id);
         }
         let text = self.get(id);
-        let hash = hash_str(text);
+        debug_assert_eq!(hash, hash_str(text));
         let index = index_of_key(text).unwrap_or(u32::MAX);
         let a = self.atoms_len() as Atom;
         self.atom_str.push(id);
