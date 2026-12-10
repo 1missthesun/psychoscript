@@ -161,6 +161,7 @@ fn to_data_inner(
         Value::Num(n) => data_number(*n),
         Value::Str(s) => host_data(vm, *s),
         Value::Undef | Value::Uninit | Value::Sym(_) => return Ok(None),
+        Value::Token(_) => Data::Object(Vec::new()),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
         #[cfg(feature = "labels")]
         Value::Lbl(_) => return Ok(None),
@@ -591,7 +592,7 @@ fn write_head(
         Value::Num(n) => write_number(out, *n),
         Value::Str(s) => quote_str(vm, out, *s),
         // The reference's walk takes a symbol for an object with no fields.
-        Value::Sym(_) => out.push_str("{}"),
+        Value::Sym(_) | Value::Token(_) => out.push_str("{}"),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, false)),
         Value::Undef | Value::Uninit => return Ok(Written::Done(false)),
         // Seen through above: a labeled value never holds another.
@@ -1323,7 +1324,9 @@ fn emit(
         Value::Str(s) => out_value(vm, fr, out, indent, depth, |vm, out| quote_str(vm, out, s)),
         Value::Undef | Value::Uninit => Ok(Stage::After(false)),
         // `$JsonSpecial` of a value that is not an object: an empty object.
-        Value::Sym(_) => out_value(vm, fr, out, indent, depth, |_, out| out.push_str("{}")),
+        Value::Sym(_) | Value::Token(_) => {
+            out_value(vm, fr, out, indent, depth, |_, out| out.push_str("{}"))
+        }
         Value::Big(_) => Err(crate::builtins::bigint::json_error(vm, false)),
         #[cfg(feature = "labels")]
         Value::Lbl(_) => Ok(Stage::After(false)),
@@ -1944,6 +1947,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
         Value::Num(n) => write_num(out, *n),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Sym(s) => out.push_str(crate::ops::symbol_text(*s)),
+        Value::Token(_) => out.push_str("{}"),
         Value::Big(id) => {
             out.push_str(&vm.big_text(*id));
             out.push('n');

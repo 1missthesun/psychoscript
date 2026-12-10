@@ -881,7 +881,12 @@ pub(crate) fn is_join(vm: &Vm, f: &Value) -> bool {
 fn a_to_string(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     let readable = match this {
         Value::Obj(id) => !vm.is_namespace(id),
-        Value::Str(_) | Value::Num(_) | Value::Big(_) | Value::Bool(_) | Value::Sym(_) => true,
+        Value::Str(_)
+        | Value::Num(_)
+        | Value::Big(_)
+        | Value::Bool(_)
+        | Value::Sym(_)
+        | Value::Token(_) => true,
         _ => false,
     };
     if !readable {

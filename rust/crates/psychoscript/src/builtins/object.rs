@@ -190,6 +190,7 @@ fn object_ctor(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     match arg(args, 0) {
         Value::Undef | Value::Null => Ok(Value::Obj(vm.new_object())),
         Value::Obj(id) if !vm.is_namespace(id) => Ok(Value::Obj(id)),
+        v @ Value::Token(_) => Ok(v),
         // The reference names the host's typeof, which is "object" for a namespace.
         v => {
             let t = match v {
@@ -807,6 +808,7 @@ fn object_get_prototype_of(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> 
         Value::Bool(_) => Value::Obj(vm.realm.boolean_proto),
         Value::Big(_) => Value::Obj(vm.bigint_proto()),
         Value::Sym(_) => Value::Obj(vm.realm.symbol_proto),
+        Value::Token(_) => Value::Obj(vm.realm.object_proto),
         v => {
             let d = super::describe_value(vm, &v);
             return Err(vm.type_error(&format!(
@@ -893,6 +895,7 @@ pub fn tag_of(vm: &Vm, v: &Value) -> &'static str {
         Value::Bool(_) => "Boolean",
         Value::Sym(_) => "Symbol",
         Value::Big(_) => "BigInt",
+        Value::Token(_) => "Object",
         Value::Obj(id) => match &vm.heap[*id as usize].kind {
             Kind::Array(_) => "Array",
             Kind::Arguments(_) => "Arguments",
@@ -1011,14 +1014,16 @@ fn proto_value_of(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
 
 fn proto_is_prototype_of(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = object_receiver(vm, &this, "isPrototypeOf")?;
-    let Value::Obj(mut cur) = arg(args, 0) else {
-        return Ok(Value::Bool(false));
+    let mut cur = match arg(args, 0) {
+        Value::Obj(id) => vm.heap[id as usize].proto,
+        Value::Token(_) => Some(vm.realm.object_proto),
+        _ => None,
     };
-    while let Some(next) = vm.heap[cur as usize].proto {
+    while let Some(next) = cur {
         if next == p {
             return Ok(Value::Bool(true));
         }
-        cur = next;
+        cur = vm.heap[next as usize].proto;
     }
     Ok(Value::Bool(false))
 }

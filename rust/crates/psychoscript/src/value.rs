@@ -22,6 +22,8 @@ pub enum Value {
     Sym(u32),
     /// A BigInt: a `Kind::BigInt` heap object, which programs never see as an object.
     Big(Id),
+    /// An opaque 48-bit host token packed inline into a NaN-boxed `Slot` (zero heap allocation).
+    Token(u64),
     Uninit,
     /// A labeled value (Rust only, the `labels` feature, see `labels.rs`): a `Kind::Labeled` heap object holding the
     /// value and its labels, which programs never see as an object. Only a run with labels on makes one.
@@ -646,14 +648,18 @@ mod tests {
     }
 }
 
+/// Bitmask for the 48-bit immediate payload of [`Value::Token`].
+pub const TOKEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
 const QNAN: u64 = 0x7ff8_0000_0000_0000;
 #[cfg(not(feature = "labels"))]
-const TAGGED: u64 = 0xfff8_0000_0000_0000;
+const TAGGED: u64 = 0xfff7_0000_0000_0000;
 /// With labels, one more tag below the others: a negative NaN that `Slot::num` never makes.
 #[cfg(feature = "labels")]
-const TAGGED: u64 = 0xfff7_0000_0000_0000;
+const TAGGED: u64 = 0xfff6_0000_0000_0000;
 #[cfg(feature = "labels")]
-const T_LBL: u64 = 0xfff7;
+const T_LBL: u64 = 0xfff6;
+const T_TOKEN: u64 = 0xfff7;
 const T_BIG: u64 = 0xfff8;
 const T_UNDEF: u64 = 0xfff9;
 const T_NULL: u64 = 0xfffa;
@@ -663,8 +669,9 @@ const T_OBJ: u64 = 0xfffd;
 const T_SYM: u64 = 0xfffe;
 const T_UNINIT: u64 = 0xffff;
 
-/// A value packed into one word (NaN-boxing), for the VM stack and closure cells. Numbers are their own bits, with
-/// every NaN canonicalized; other values live in the negative quiet-NaN space with a 32-bit payload.
+/// A value packed into one word (NaN-boxing), for the VM stack and closure cells. Numbers are
+/// their own bits, with every NaN canonicalized; other values live in the negative quiet-NaN space
+/// with a 32-bit payload, except [`Value::Token`], which carries a 48-bit immediate payload.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Slot(pub u64);
 
@@ -757,6 +764,7 @@ impl Slot {
             Value::Obj(o) => Slot(T_OBJ << 48 | o as u64),
             Value::Sym(s) => Slot(T_SYM << 48 | s as u64),
             Value::Big(b) => Slot(T_BIG << 48 | b as u64),
+            Value::Token(t) => Slot((T_TOKEN << 48) | (t & TOKEN_MASK)),
             Value::Uninit => Slot::UNINIT,
             #[cfg(feature = "labels")]
             Value::Lbl(l) => Slot(T_LBL << 48 | l as u64),
@@ -777,6 +785,7 @@ impl Slot {
             T_OBJ => Value::Obj(p),
             T_SYM => Value::Sym(p),
             T_BIG => Value::Big(p),
+            T_TOKEN => Value::Token(self.0 & TOKEN_MASK),
             #[cfg(feature = "labels")]
             T_LBL => Value::Lbl(p),
             _ => Value::Uninit,
@@ -844,6 +853,10 @@ mod slot_tests {
             Value::Str(7),
             Value::Obj(u32::MAX),
             Value::Big(3),
+            Value::Token(0),
+            Value::Token(1),
+            Value::Token(0x1234_5678_9abc),
+            Value::Token(TOKEN_MASK),
             #[cfg(feature = "labels")]
             Value::Lbl(9),
         ] {
@@ -855,6 +868,24 @@ mod slot_tests {
             Value::Bool(true)
         ));
         assert!(matches!(Slot::UNINIT.get(), Value::Uninit));
+        assert!(Slot::pack(Value::Num(f64::NEG_INFINITY)).is_num());
+        assert!(!Slot::pack(Value::Token(0)).is_num());
+        assert!(!Slot::pack(Value::Token(TOKEN_MASK)).is_num());
+        assert!(matches!(
+            Slot::pack(Value::Token(u64::MAX)).get(),
+            Value::Token(TOKEN_MASK)
+        ));
+        #[cfg(feature = "labels")]
+        {
+            let lbl_zero = Slot::pack(Value::Lbl(0));
+            let lbl_max = Slot::pack(Value::Lbl(u32::MAX));
+            let tok_zero = Slot::pack(Value::Token(0));
+            assert!(!lbl_zero.is_num());
+            assert!(lbl_zero.is_lbl());
+            assert!(!tok_zero.is_lbl());
+            assert_ne!(lbl_zero.0, tok_zero.0);
+            assert!(matches!(lbl_max.get(), Value::Lbl(u32::MAX)));
+        }
     }
 
     impl Slot {

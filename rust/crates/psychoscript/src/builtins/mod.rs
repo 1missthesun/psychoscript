@@ -614,6 +614,7 @@ pub fn describe_value(vm: &Vm, v: &Value) -> String {
     let tag = match v {
         Value::Undef | Value::Uninit => return "undefined".into(),
         Value::Null => return "null".into(),
+        Value::Token(_) => return "an opaque host token".into(),
         Value::Obj(id) => match &vm.heap[*id as usize].kind {
             Kind::Array(_) => return "an array".into(),
             Kind::Namespace(_) => return "a namespace reference".into(),

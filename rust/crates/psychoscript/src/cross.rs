@@ -197,7 +197,9 @@ impl FastWalk {
             Value::Null => return Ok(Visited::Done(Some(Data::Null))),
             Value::Bool(b) => return Ok(Visited::Done(Some(Data::Bool(*b)))),
             Value::Str(s) => return Ok(Visited::Done(Some(crate::convert::host_data(vm, *s)))),
-            Value::Sym(_) => return Ok(Visited::Done(Some(Data::Object(Vec::new())))),
+            Value::Sym(_) | Value::Token(_) => {
+                return Ok(Visited::Done(Some(Data::Object(Vec::new()))));
+            }
             // A BigInt crosses only through the program's `toJSON`, which the walk calls.
             Value::Big(_) if crate::builtins::bigint::has_to_json(vm) => return Ok(Visited::Walk),
             Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
@@ -406,7 +408,7 @@ fn plain_scalar(vm: &Vm, v: &Value) -> Option<Data> {
         Value::Bool(b) => Data::Bool(*b),
         Value::Num(n) => crate::convert::data_number(*n),
         Value::Str(s) => crate::convert::host_data(vm, *s),
-        Value::Sym(_) | Value::Obj(_) | Value::Big(_) => Data::Object(Vec::new()),
+        Value::Sym(_) | Value::Obj(_) | Value::Big(_) | Value::Token(_) => Data::Object(Vec::new()),
         #[cfg(feature = "labels")]
         Value::Lbl(_) => return plain_scalar(vm, &vm.crossed(*v)),
     })
@@ -981,7 +983,7 @@ fn classify(vm: &mut Vm, v: &Value, ancestors: &[Value]) -> Result<Class, Value>
             });
         }
         Value::Null | Value::Str(_) | Value::Bool(_) => return Ok(Class::Data),
-        Value::Sym(_) => return Ok(Class::Special),
+        Value::Sym(_) | Value::Token(_) => return Ok(Class::Special),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
         #[cfg(feature = "labels")]
         Value::Lbl(_) => {

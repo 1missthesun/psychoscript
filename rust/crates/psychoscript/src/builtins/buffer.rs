@@ -88,6 +88,7 @@ fn received(vm: &mut Vm, v: &Value) -> String {
             }
         }
         Value::Sym(s) => format!("type symbol ({})", crate::ops::symbol_text(*s)),
+        Value::Token(_) => "an instance of Object".into(),
     }
 }
 

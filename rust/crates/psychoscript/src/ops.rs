@@ -115,6 +115,17 @@ impl Vm {
                     v => Ok(v),
                 }
             }
+            Value::Token(_) => {
+                let p = self.realm.object_proto;
+                if let Some(pair) = self.primitive_accessor(v, key) {
+                    let r = self.accessor_read(pair, *v, key);
+                    if let Value::Uninit = r {
+                        return crate::builtins::accessor_read(self, p, key);
+                    }
+                    return Ok(r);
+                }
+                Ok(self.get_obj(p, key))
+            }
             Value::Undef | Value::Null | Value::Uninit => {
                 let k = self.key_text(key);
                 let t = if let Value::Null = v {
@@ -364,6 +375,7 @@ impl Vm {
             }
             Value::Big(_) => self.realm.std.bigint,
             Value::Sym(_) => self.realm.symbol_proto,
+            Value::Token(_) => self.realm.object_proto,
             _ => return None,
         };
         if !self.accessors_on_chain(proto) {
@@ -567,6 +579,7 @@ impl Vm {
                 }
                 return self.key_of(&p);
             }
+            Value::Token(_) => self.atoms.intern_static("[object Object]"),
             Value::Bool(b) => self.atoms.intern(if *b { "true" } else { "false" }),
             Value::Null => self.atoms.intern_static("null"),
             Value::Undef | Value::Uninit => self.atoms.intern_static("undefined"),
@@ -898,13 +911,19 @@ impl Vm {
             Value::Str(_) if key == self.names.length || self.atoms.index(key).is_some() => {
                 Err(self.type_error("Only data fields may be assigned."))
             }
-            // Only an inherited setter can take a primitive's write, with the primitive as `this`.
-            Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Big(_) | Value::Sym(_)
+            // Only an inherited setter can take a primitive's or token's write, with it as `this`.
+            Value::Str(_)
+            | Value::Num(_)
+            | Value::Bool(_)
+            | Value::Big(_)
+            | Value::Sym(_)
+            | Value::Token(_)
                 if self.primitive_accessor(v, key).is_some() =>
             {
                 let pair = self.primitive_accessor(v, key).unwrap_or_default();
                 self.accessor_write(pair, *v, key, val)
             }
+            Value::Token(_) => Err(self.not_extensible(key)),
             _ => {
                 let k = self.key_text(key);
                 let t = self.type_of(v);
@@ -942,6 +961,7 @@ impl Vm {
                 Err(self.unawaited())
             }
             Value::Obj(_) => Ok(()),
+            Value::Token(_) if self.primitive_accessor(v, key).is_some() => Ok(()),
             Value::Undef | Value::Null | Value::Uninit => {
                 let k = self.key_text(key);
                 let t = if let Value::Null = v {
@@ -1447,6 +1467,7 @@ impl Vm {
                 };
                 Err(self.nullish_read(t, &k))
             }
+            Value::Token(_) => Ok(true),
             _ => Err(self.invalid_data("Only data fields may be deleted.")),
         }
     }
@@ -1481,6 +1502,12 @@ impl Vm {
         {
             let key = self.key_of(k)?;
             return Ok(self.has_key(*id, key));
+        }
+        if let Value::Token(_) = o
+            && !self.is_opaque_operand(k)
+        {
+            let key = self.key_of(k)?;
+            return Ok(self.has_key(self.realm.object_proto, key));
         }
         if self.is_opaque_operand(o) || self.is_opaque_operand(k) {
             return Err(self.invalid_data("Binary operators require data values."));
@@ -1573,11 +1600,22 @@ impl Vm {
             );
         };
         // A namespace is no object, so it has no prototype chain.
-        let Value::Obj(cur) = v else { return Ok(false) };
-        if self.is_namespace(*cur) {
-            return Ok(false);
-        }
-        let mut cur = *cur;
+        let mut cur = match v {
+            Value::Obj(cur) if !self.is_namespace(*cur) => *cur,
+            Value::Token(_) => {
+                let mut cur = self.realm.object_proto;
+                loop {
+                    if cur == proto {
+                        return Ok(true);
+                    }
+                    match self.heap[cur as usize].proto {
+                        Some(p) => cur = p,
+                        None => return Ok(false),
+                    }
+                }
+            }
+            _ => return Ok(false),
+        };
         while let Some(p) = self.heap[cur as usize].proto {
             if p == proto {
                 return Ok(true);
@@ -2033,7 +2071,7 @@ impl Vm {
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
             Value::Str(s) => !self.atoms.get(*s).is_empty(),
             Value::Big(id) => !self.big_is_zero(*id),
-            Value::Obj(_) | Value::Sym(_) => true,
+            Value::Obj(_) | Value::Sym(_) | Value::Token(_) => true,
             Value::Undef | Value::Null | Value::Uninit => false,
         }
     }
@@ -2052,7 +2090,7 @@ impl Vm {
             #[cfg(feature = "labels")]
             Value::Lbl(_) => self.type_of_labeled(v),
             Value::Undef | Value::Uninit => "undefined",
-            Value::Null => "object",
+            Value::Null | Value::Token(_) => "object",
             Value::Bool(_) => "boolean",
             Value::Num(_) => "number",
             Value::Str(_) => "string",
@@ -2101,7 +2139,7 @@ impl Vm {
             Value::Str(s) => str_to_num(self.atoms.get(*s)),
             Value::Bool(b) => *b as u8 as f64,
             Value::Null => 0.0,
-            Value::Undef | Value::Uninit => f64::NAN,
+            Value::Undef | Value::Uninit | Value::Token(_) => f64::NAN,
             Value::Sym(_) => {
                 return Err(self.type_error("Cannot convert a symbol to a number."));
             }
@@ -2142,6 +2180,7 @@ impl Vm {
             Value::Undef | Value::Uninit => return Ok(self.static_id("undefined")),
             // The reference's ToString of a symbol is its host's `String`, which names it.
             Value::Sym(s) => return Ok(self.static_id(symbol_text(*s))),
+            Value::Token(_) => return Ok(self.static_id("[object Object]")),
             Value::Big(id) => {
                 let s = self.big_text(*id);
                 return Ok(match self.string_val(s) {
@@ -2191,6 +2230,7 @@ impl Vm {
             // The interner gives each BigInt value one object.
             Value::Obj(id) | Value::Big(id) => MapKey::Obj(*id),
             Value::Sym(s) => MapKey::Sym(*s),
+            Value::Token(t) => MapKey::Token(*t),
         })
     }
 
@@ -2276,6 +2316,9 @@ impl Vm {
                     return self.primitive_labeled(v, hint);
                 }
             }
+            if let Value::Token(_) = v {
+                return Ok(self.static_str("[object Object]"));
+            }
             return Ok(*v);
         };
         // A namespace is not an object to the reference's `$vmToPrimitive`: it stays as it is, for nothing.
@@ -2301,7 +2344,7 @@ impl Vm {
             }
             let h = self.static_str(hint.name());
             let r = self.call_counted(&f, *v, &[h])?;
-            if matches!(r, Value::Obj(_)) {
+            if matches!(r, Value::Obj(_) | Value::Token(_)) {
                 return Err(self.type_error("Cannot convert object to primitive value."));
             }
             return Ok(r);
@@ -2320,7 +2363,7 @@ impl Vm {
             let f = self.get_calling(*id, name)?;
             if self.is_callable(&f) {
                 let r = self.call_counted(&f, *v, &[])?;
-                if !matches!(r, Value::Obj(_)) {
+                if !matches!(r, Value::Obj(_) | Value::Token(_)) {
                     return Ok(r);
                 }
             }
@@ -2332,7 +2375,9 @@ impl Vm {
     /// `$vmBinary` runs ToPrimitive on both, so a primitive costs its call too.
     #[inline]
     pub fn op_primitive(&mut self, v: &Value, other: &Value, hint: Hint) -> Res {
-        if !matches!(v, Value::Obj(_)) && matches!(other, Value::Obj(_)) {
+        if !matches!(v, Value::Obj(_) | Value::Token(_))
+            && matches!(other, Value::Obj(_) | Value::Token(_))
+        {
             self.fuel(1);
         }
         self.primitive_of(v, hint)
@@ -2502,18 +2547,24 @@ impl Vm {
             }
             (Value::Big(_), Value::Num(_) | Value::Str(_))
             | (Value::Num(_) | Value::Str(_), Value::Big(_)) => return self.big_loose_eq(a, b),
-            (Value::Obj(_), Value::Num(_) | Value::Str(_) | Value::Sym(_) | Value::Big(_)) => {
+            (
+                Value::Obj(_) | Value::Token(_),
+                Value::Num(_) | Value::Str(_) | Value::Sym(_) | Value::Big(_),
+            ) => {
                 let p = self.primitive_of(a, Hint::Default)?;
                 self.fuel(1);
-                if let Value::Obj(_) = p {
+                if matches!(p, Value::Obj(_) | Value::Token(_)) {
                     return Ok(false);
                 }
                 return self.loose_eq(&p, b);
             }
-            (Value::Num(_) | Value::Str(_) | Value::Sym(_) | Value::Big(_), Value::Obj(_)) => {
+            (
+                Value::Num(_) | Value::Str(_) | Value::Sym(_) | Value::Big(_),
+                Value::Obj(_) | Value::Token(_),
+            ) => {
                 self.fuel(1);
                 let p = self.primitive_of(b, Hint::Default)?;
-                if let Value::Obj(_) = p {
+                if matches!(p, Value::Obj(_) | Value::Token(_)) {
                     return Ok(false);
                 }
                 return self.loose_eq(a, &p);

@@ -414,6 +414,9 @@ pub struct Vm {
     /// Globals explicitly resolved or written via `HostCtx::get_global` / `set_global`, so a
     /// later `load_module` does not clobber them with a runtime host global.
     pub(crate) resolved_globals: Option<Box<rustc_hash::FxHashSet<Atom>>>,
+    /// Bounded per-VM cache of compiled regular expressions (boxed at the tail so `Vm::stack`
+    /// stays within `layout::stack_is_near`). Cleared on full GC / `trim_idle()`.
+    pub(crate) regexp_cache: Option<Box<crate::builtins::regexp::RegExpCache>>,
     /// A synchronous `Returned::Block` host call waiting cooperatively on the driving thread (`host.rs`).
     pub(crate) pending_block: Option<Box<crate::host::PendingBlock>>,
     /// Whether a `Returned::Block` at `run_depth == 1` may unwind to `Program::poll_run` to wait cooperatively.
@@ -644,6 +647,7 @@ impl Vm {
             live: None,
             object_ids: std::cell::RefCell::new(None),
             resolved_globals: None,
+            regexp_cache: None,
             pending_block: None,
             cooperative_block: false,
             log_bytes: 0,
@@ -1373,6 +1377,7 @@ impl Vm {
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Undef, Value::Undef) | (Value::Null, Value::Null) => true,
             (Value::Sym(x), Value::Sym(y)) => x == y,
+            (Value::Token(x), Value::Token(y)) => x == y,
             // Labeled values compare by their values; a built-in running in label mode carries their labels.
             #[cfg(feature = "labels")]
             (Value::Lbl(_), _) | (_, Value::Lbl(_)) => self.compare_labeled(a, b, 0),
@@ -6215,8 +6220,7 @@ impl Vm {
                         let (Value::Str(p), Value::Str(f)) = (pattern, flags) else {
                             continue;
                         };
-                        let (p, f) = (self.text(p).to_owned(), self.text(f).to_owned());
-                        let r = tri!(crate::builtins::regexp::new_regexp(self, &p, &f));
+                        let r = tri!(crate::builtins::regexp::new_regexp_ids(self, p, f));
                         self.push(r);
                     }
                     Op::Typeof => {

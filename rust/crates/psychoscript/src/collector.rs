@@ -2479,6 +2479,7 @@ impl Vm {
             self.spare_frames.shrink_to(0);
             self.arg_pool.clear();
             self.arg_pool.shrink_to(0);
+            self.regexp_cache = None;
         } else {
             shrink_vec_direct(&mut self.spare_frames, crate::vm::MAX_SPARE_FRAMES);
             for v in &mut self.arg_pool {

@@ -313,6 +313,11 @@ impl Props {
         self.items.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
     /// The property `key`, data or accessor.
     #[inline]
     pub fn prop(&self, key: Atom) -> Option<&Prop> {
@@ -464,6 +469,7 @@ pub enum MapKey {
     Str(Atom),
     Obj(Id),
     Sym(u32),
+    Token(u64),
 }
 
 /// One word per key. A number's bits fold their high half into the low half: an integer's double has its low
@@ -479,6 +485,7 @@ impl std::hash::Hash for MapKey {
             MapKey::Str(a) => (4, a as u64),
             MapKey::Obj(id) => (5, id as u64),
             MapKey::Sym(s) => (6, s as u64),
+            MapKey::Token(t) => (7, t ^ (t >> 32)),
         };
         state.write_u64(x ^ (tag << 61));
     }

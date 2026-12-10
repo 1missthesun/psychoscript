@@ -1194,7 +1194,7 @@ fn clone_error(vm: &mut Vm, v: &Value) -> Value {
 fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
     let id = match v {
         Value::Obj(id) => *id,
-        Value::Sym(_) => return Err(clone_error(vm, v)),
+        Value::Sym(_) | Value::Token(_) => return Err(clone_error(vm, v)),
         // A labeled value's copy is its value's, with its labels.
         #[cfg(feature = "labels")]
         Value::Lbl(_) => {

@@ -342,6 +342,11 @@ pub enum HostValue {
     /// What a host function throws (`Err(HostValue::Interrupt)`) to interrupt the whole run, as the reference's
     /// host functions do with `Effect.interrupt`: the run ends with [`Interrupted`](crate::Interrupted).
     Interrupt,
+    /// An opaque 48-bit host token packed inline into the VM's NaN-boxed `Slot` (zero heap
+    /// allocation). Only the low 48 bits (`0..=TOKEN_MASK`) are preserved when crossing into the
+    /// VM (higher bits are masked in both debug and release builds). Serializes as `{}` under
+    /// `to_json()` / `JSON.stringify`, and snapshots reject runs holding reachable tokens.
+    Token(u64),
     /// A value with labels (Rust only, the `labels` feature, with [`Runtime::labels`](crate::Runtime::labels) on): a
     /// host function returns one, anywhere in its result, for the program to carry its labels; a labeled value of the
     /// program crosses to a host function as one, anywhere in its arguments. Make one with [`HostValue::labeled`],
@@ -486,6 +491,23 @@ impl HostValue {
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             HostValue::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Creates an opaque 48-bit host token, masking `payload` to `0..=TOKEN_MASK`.
+    pub fn token(payload: u64) -> Self {
+        HostValue::Token(payload & crate::value::TOKEN_MASK)
+    }
+
+    /// Checked version of [`HostValue::token`]: returns `None` if `payload > TOKEN_MASK`.
+    pub fn try_token(payload: u64) -> Option<Self> {
+        (payload <= crate::value::TOKEN_MASK).then_some(HostValue::Token(payload))
+    }
+
+    pub fn as_token(&self) -> Option<u64> {
+        match self {
+            HostValue::Token(payload) => Some(*payload),
             _ => None,
         }
     }
@@ -776,7 +798,8 @@ impl HostValue {
             HostValue::Map(_)
             | HostValue::RegExp { .. }
             | HostValue::SearchParams(_)
-            | HostValue::Headers(_) => Json::Object(Default::default()),
+            | HostValue::Headers(_)
+            | HostValue::Token(_) => Json::Object(Default::default()),
             HostValue::Response(r) => {
                 serde_json::json!({ "response": {}, "redirected": r.redirected })
             }

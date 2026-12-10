@@ -9,7 +9,7 @@
 //! Because some third-party or type-erased structures do not expose their internal allocations,
 //! values are a close lower-bound approximation rather than an allocator-exact RSS figure:
 //! - Compiled `regress::Regex` automaton tables are opaque and excluded (only `RegExpData`,
-//!   `source`, and `flags` capacities are counted).
+//!   deduplicated `Arc<CompiledRegExp>`, `source`, and `flags` lengths are counted).
 //! - Heap buffers owned inside type-erased [`LiveSession::set_data`](crate::LiveSession::set_data)
 //!   values and [`HostCtx::local_fn`](crate::HostCtx::local_fn) closures are opaque (only the
 //!   outer `Box<dyn Any>` / `Rc<dyn Fn>` concrete sizes via `size_of_val` are counted).
@@ -199,6 +199,22 @@ fn shared_bytes_bytes(sb: &SharedBytes, seen_shared: &mut HashSet<usize>) -> usi
     }
 }
 
+/// Accounts for a shared `Arc<CompiledRegExp>` control block, struct, and escaped `source`/`flags`
+/// slices, deduplicating via `seen_shared` when shared across RegExp instances or the VM cache.
+pub(crate) fn compiled_regexp_bytes(
+    compiled: &Arc<crate::builtins::regexp::CompiledRegExp>,
+    seen_shared: &mut HashSet<usize>,
+) -> usize {
+    if Arc::strong_count(compiled) == 1 || seen_shared.insert(arc_addr(compiled)) {
+        arc_overhead()
+            .saturating_add(size_of::<crate::builtins::regexp::CompiledRegExp>())
+            .saturating_add(compiled.source.len())
+            .saturating_add(compiled.flags.len())
+    } else {
+        0
+    }
+}
+
 /// Iteratively accounts for heap allocations inside a [`HostValue`] without recursing on the call
 /// stack, deduplicating shared `TypedArray` buffers via `seen_shared`.
 fn host_value_bytes(root: &HostValue, seen_shared: &mut HashSet<usize>) -> usize {
@@ -216,7 +232,8 @@ fn host_value_bytes(root: &HostValue, seen_shared: &mut HashSet<usize>) -> usize
             | HostValue::Namespace(_)
             | HostValue::Response(_)
             | HostValue::FunctionMarker
-            | HostValue::Interrupt => {}
+            | HostValue::Interrupt
+            | HostValue::Token(_) => {}
             HostValue::String(s) => {
                 total = total.saturating_add(s.heap_bytes());
             }
@@ -460,8 +477,7 @@ fn obj_payload_bytes(
         Kind::HostItems(_) => size_of::<[Value; 3]>(),
         Kind::Combinator(c) => size_of::<Combinator>().saturating_add(vec_bytes(&c.values)),
         Kind::RegExp(r) => size_of::<crate::builtins::regexp::RegExpData>()
-            .saturating_add(r.source.capacity())
-            .saturating_add(r.flags.capacity()),
+            .saturating_add(compiled_regexp_bytes(&r.compiled, seen_shared)),
         Kind::Bytes(_) => size_of::<crate::builtins::bytes::Bytes>(),
         Kind::Storage(data) => vec_bytes(data),
         Kind::TextDecoder(d) => {
@@ -985,6 +1001,9 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
         vm_tables = vm_tables
             .saturating_add(size_of::<FxHashSet<crate::strings::Atom>>())
             .saturating_add(hash_table_bytes::<crate::strings::Atom>(rg.capacity()));
+    }
+    if let Some(cache) = vm.regexp_cache.as_deref() {
+        vm_tables = vm_tables.saturating_add(cache.heap_bytes(seen_shared));
     }
 
     // 4. Prototypes (`protos_owned` vs `protos_shared`), using internal refcounts so closures

@@ -1764,4 +1764,474 @@ mod tests {
         assert_eq!(store.trim_fns_tail(), 0);
         assert_eq!(store.fns.len(), 1);
     }
+
+    #[test]
+    fn regexp_cache_shares_compiled_automaton_dedups_and_clears_on_trim_idle() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        let (root_a, root_b, root_c) = session
+            .enter(|ctx| {
+                let res = ctx
+                    .eval_module(
+                        r#"
+                        function make() { return /foo_[0-9]+/g; }
+                        const a = make();
+                        const b = make();
+                        const c = new RegExp("foo_[0-9]+", "g");
+                        const m1 = a.exec("foo_1 foo_2");
+                        return {
+                            a,
+                            b,
+                            c,
+                            distinct: a !== b && b !== c && a !== c,
+                            aLast: a.lastIndex,
+                            bLast: b.lastIndex,
+                            cLast: c.lastIndex,
+                            m1: m1 ? m1[0] : "",
+                        };
+                        "#,
+                        "re_cache.js",
+                    )
+                    .expect("eval re_cache");
+                assert_eq!(ctx.get(res, "distinct").unwrap().as_bool(), Some(true));
+                assert_eq!(ctx.get(res, "aLast").unwrap().as_f64(), Some(5.0));
+                assert_eq!(ctx.get(res, "bLast").unwrap().as_f64(), Some(0.0));
+                assert_eq!(ctx.get(res, "cLast").unwrap().as_f64(), Some(0.0));
+                let m1 = ctx.get(res, "m1").unwrap();
+                assert_eq!(ctx.text(m1).as_deref(), Some("foo_1"));
+                let va = ctx.get(res, "a").unwrap();
+                let vb = ctx.get(res, "b").unwrap();
+                let vc = ctx.get(res, "c").unwrap();
+                let a = ctx.root(va).expect("root a");
+                let b = ctx.root(vb).expect("root b");
+                let c = ctx.root(vc).expect("root c");
+                (a, b, c)
+            })
+            .expect("enter re_cache");
+
+        {
+            let vm = session.vm();
+            let live = vm.live.as_deref().unwrap();
+            let id_a = live.get(root_a).unwrap().as_obj().unwrap();
+            let id_b = live.get(root_b).unwrap().as_obj().unwrap();
+            let id_c = live.get(root_c).unwrap().as_obj().unwrap();
+            assert_ne!(id_a, id_b);
+            assert_ne!(id_b, id_c);
+            let Kind::RegExp(ra) = &vm.heap[id_a as usize].kind else {
+                panic!("expected RegExp for a");
+            };
+            let Kind::RegExp(rb) = &vm.heap[id_b as usize].kind else {
+                panic!("expected RegExp for b");
+            };
+            let Kind::RegExp(rc) = &vm.heap[id_c as usize].kind else {
+                panic!("expected RegExp for c");
+            };
+            assert!(Arc::ptr_eq(&ra.compiled, &rb.compiled));
+            assert!(Arc::ptr_eq(&ra.compiled, &rc.compiled));
+            let cache = vm.regexp_cache.as_deref().expect("regexp cache");
+            assert_eq!(cache.len(), 1);
+
+            let mut dedup = HashSet::new();
+            let _ = session.allocated_bytes_dedup(&mut dedup);
+            let ptr = Arc::as_ptr(&ra.compiled) as usize;
+            assert!(dedup.contains(&ptr));
+            assert_eq!(
+                crate::mem_stats::compiled_regexp_bytes(&rb.compiled, &mut dedup),
+                0
+            );
+
+            let mut fresh = HashSet::new();
+            let first = crate::mem_stats::compiled_regexp_bytes(&ra.compiled, &mut fresh);
+            let second = crate::mem_stats::compiled_regexp_bytes(&rb.compiled, &mut fresh);
+            assert!(first > 0);
+            assert_eq!(second, 0);
+        }
+
+        session.trim_idle();
+        assert!(session.vm().regexp_cache.is_none());
+
+        session
+            .enter(|ctx| {
+                let re_a = ctx.get_root(root_a).expect("re_a");
+                ctx.set_global("reA", re_a).expect("set reA");
+                let ok = ctx
+                    .eval_module(
+                        r#"
+                        reA.lastIndex = 0;
+                        const m = reA.exec("bar foo_42 baz");
+                        return m ? m[0] : "";
+                        "#,
+                        "re_after_trim.js",
+                    )
+                    .expect("eval after trim");
+                assert_eq!(ctx.text(ok).as_deref(), Some("foo_42"));
+            })
+            .expect("enter after trim");
+
+        // Verify cache eviction past 64 distinct patterns and > 4 KiB pattern bypass.
+        session
+            .enter(|ctx| {
+                let res = ctx
+                    .eval_module(
+                        r#"
+                        for (let i = 0; i < 70; i++) {
+                            const r = new RegExp("pat_" + i, "g");
+                            if (!r.test("pat_" + i)) throw new Error("match " + i);
+                        }
+                        return true;
+                        "#,
+                        "re_evict.js",
+                    )
+                    .expect("eval re_evict");
+                assert_eq!(res.as_bool(), Some(true));
+            })
+            .expect("enter re_evict");
+        let after_evict = session.vm().regexp_cache.as_deref().expect("cache").len();
+        assert!(after_evict <= 64, "cache exceeded limit: {after_evict}");
+
+        session.trim_idle();
+        assert!(session.vm().regexp_cache.is_none());
+
+        session
+            .enter(|ctx| {
+                let res = ctx
+                    .eval_module(
+                        r#"
+                        const big = "a".repeat(5000);
+                        const r = new RegExp(big);
+                        return r.test(big);
+                        "#,
+                        "re_big.js",
+                    )
+                    .expect("eval re_big");
+                assert_eq!(res.as_bool(), Some(true));
+            })
+            .expect("enter re_big");
+        assert!(
+            session.vm().regexp_cache.is_none(),
+            "patterns > 4096 bytes must bypass RegExpCache"
+        );
+
+        session.unroot(&[root_a, root_b, root_c]);
+    }
+
+    #[test]
+    fn host_ctx_pre_sized_constructors_and_o1_array_len() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        let (obj_root, arr_root) = session
+            .enter(|ctx| {
+                let obj = ctx.object_with_capacity(8);
+                let arr = ctx.array_with_capacity(16);
+                assert_eq!(ctx.array_len(arr), Some(0));
+                assert_eq!(ctx.array_len(obj), None);
+                assert_eq!(ctx.array_len(Val::num(1.0)), None);
+                assert_eq!(ctx.array_len(Val::token(7)), None);
+                (ctx.root(obj).expect("obj"), ctx.root(arr).expect("arr"))
+            })
+            .expect("enter pre-sized");
+
+        let (obj_id, obj_cap, arr_id, arr_cap) = {
+            let vm = session.vm();
+            let live = vm.live.as_deref().unwrap();
+            let obj_id = live.get(obj_root).unwrap().as_obj().unwrap();
+            let arr_id = live.get(arr_root).unwrap().as_obj().unwrap();
+            let obj_cap = vm.heap[obj_id as usize].props.capacity();
+            assert!(obj_cap >= 8, "expected props capacity >= 8, got {obj_cap}");
+            let Kind::Array(items) = &vm.heap[arr_id as usize].kind else {
+                panic!("expected Array");
+            };
+            assert!(items.is_empty());
+            assert!(items.capacity() >= 16);
+            (obj_id, obj_cap, arr_id, items.capacity())
+        };
+
+        session
+            .enter(|ctx| {
+                let obj = ctx.get_root(obj_root).expect("obj");
+                let arr = ctx.get_root(arr_root).expect("arr");
+                for i in 0..8usize {
+                    let key = format!("k{i}");
+                    ctx.set(obj, &key, Val::num(i as f64)).expect("set prop");
+                }
+                for i in 0..16usize {
+                    assert!(ctx.array_push(arr, Val::num(i as f64)).unwrap());
+                }
+                assert_eq!(ctx.array_len(arr), Some(16));
+
+                let dense = ctx
+                    .eval_module("return [10, 20, 30];", "dense.js")
+                    .expect("dense");
+                assert_eq!(ctx.array_len(dense), Some(3));
+
+                let sparse = ctx
+                    .eval_module("const a = []; a[10000000] = 1; return a;", "sparse.js")
+                    .expect("sparse");
+                assert_eq!(ctx.array_len(sparse), None);
+                assert_eq!(
+                    ctx.get(sparse, "length").unwrap().as_f64(),
+                    Some(10_000_001.0)
+                );
+            })
+            .expect("enter fill");
+
+        {
+            let vm = session.vm();
+            assert_eq!(vm.heap[obj_id as usize].props.len(), 8);
+            assert_eq!(vm.heap[obj_id as usize].props.capacity(), obj_cap);
+            let Kind::Array(items) = &vm.heap[arr_id as usize].kind else {
+                panic!("expected Array");
+            };
+            assert_eq!(items.len(), 16);
+            assert_eq!(items.capacity(), arr_cap);
+        }
+
+        // Untrusted / huge capacities clamp safely instead of aborting.
+        session
+            .enter(|ctx| {
+                let o = ctx.object_with_capacity(usize::MAX);
+                let a = ctx.array_with_capacity(usize::MAX);
+                assert_eq!(ctx.array_len(a), Some(0));
+                ctx.set(o, "ok", Val::bool(true)).expect("set clamped");
+                assert_eq!(ctx.get(o, "ok").unwrap().as_bool(), Some(true));
+            })
+            .expect("enter clamped");
+
+        session.unroot(&[obj_root, arr_root]);
+    }
+
+    #[test]
+    fn opaque_token_round_trip_js_semantics_gc_safety_and_snapshot_rejection() {
+        use crate::{HostFunction, HostValue};
+
+        let payloads = [0u64, 1, 0x1234_5678_9abc, crate::TOKEN_MASK];
+        for p in payloads {
+            let v = Val::token(p);
+            assert_eq!(v.as_token(), Some(p));
+            assert_eq!(Val::try_token(p).and_then(|t| t.as_token()), Some(p));
+            assert_eq!(HostValue::try_token(p).and_then(|t| t.as_token()), Some(p));
+        }
+        assert!(Val::try_token(crate::TOKEN_MASK + 1).is_none());
+        assert!(HostValue::try_token(crate::TOKEN_MASK + 1).is_none());
+        assert_eq!(Val::token(u64::MAX).as_token(), Some(crate::TOKEN_MASK));
+        assert_eq!(
+            HostValue::token(u64::MAX).as_token(),
+            Some(crate::TOKEN_MASK)
+        );
+        assert_eq!(Val::undefined().as_token(), None);
+        assert_eq!(Val::null().as_token(), None);
+        assert_eq!(Val::num(1.0).as_token(), None);
+
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+
+        let arr_root = session
+            .enter(|ctx| {
+                let arr = ctx.array_with_capacity(payloads.len());
+                ctx.root(arr).expect("root arr")
+            })
+            .expect("enter alloc arr");
+
+        let heap_before = session.vm().heap.len();
+        session
+            .enter(|ctx| {
+                let arr = ctx.get_root(arr_root).expect("arr");
+                for (i, &p) in payloads.iter().enumerate() {
+                    let tok = Val::token(p);
+                    assert_eq!(ctx.type_of(tok), "object");
+                    assert!(ctx.array_push(arr, tok).unwrap());
+                    let back = ctx.get_index(arr, i as u32).expect("get_index");
+                    assert_eq!(back.as_token(), Some(p));
+                }
+            })
+            .expect("enter push tokens");
+        assert_eq!(
+            session.vm().heap.len(),
+            heap_before,
+            "creating and storing tokens must allocate zero heap slots"
+        );
+
+        session
+            .enter(|ctx| {
+                ctx.set_global("tokA", Val::token(0x1234_5678_9abc))
+                    .expect("tokA");
+                ctx.set_global("tokA2", Val::token(0x1234_5678_9abc))
+                    .expect("tokA2");
+                ctx.set_global("tokB", Val::token(crate::value::TOKEN_MASK))
+                    .expect("tokB");
+                ctx.set_global("tokZero", Val::token(0)).expect("tokZero");
+
+                let ok = ctx
+                    .eval_module(
+                        r#"
+                        if (typeof tokA !== "object") throw new Error("typeof");
+                        if (!Boolean(tokA) || !Boolean(tokZero)) throw new Error("truthy");
+                        if (!(tokA === tokA2)) throw new Error("strict eq same");
+                        if (tokA === tokB || tokA === tokZero) throw new Error("strict eq diff");
+                        if (!(tokA !== tokB)) throw new Error("strict ne");
+                        if (!(tokA == tokA2)) throw new Error("loose eq same");
+                        if (tokA == tokB || tokA == null) throw new Error("loose eq diff");
+                        if (!(tokA == "[object Object]")) throw new Error("loose eq str");
+                        if (tokA + 1 !== "[object Object]1") throw new Error("tok + 1");
+                        if (!(tokA < "z")) throw new Error("tok < z");
+                        if (!Object.is(tokA, tokA2) || Object.is(tokA, tokB)) {
+                            throw new Error("Object.is");
+                        }
+                        if (String(tokA) !== "[object Object]") throw new Error("String()");
+                        if (tokA.toString() !== "[object Object]") throw new Error("toString()");
+                        if (!(tokA instanceof Object)) throw new Error("instanceof Object");
+                        if (tokA instanceof Array) throw new Error("instanceof Array");
+                        if (!Object.prototype.isPrototypeOf(tokA)) {
+                            throw new Error("isPrototypeOf");
+                        }
+                        if (Object(tokA) !== tokA) throw new Error("Object(tok)");
+                        if (delete tokA.x !== true) throw new Error("delete tok.x");
+                        if (Object.keys(tokA).length !== 0) throw new Error("Object.keys");
+                        if (Object.getOwnPropertyNames(tokA).length !== 0) {
+                            throw new Error("getOwnPropertyNames");
+                        }
+                        if (Object.isExtensible(tokA)) throw new Error("isExtensible");
+                        if (!Object.isFrozen(tokA) || !Object.isSealed(tokA)) {
+                            throw new Error("frozen/sealed");
+                        }
+                        let threw = false;
+                        try {
+                            tokA.x = 1;
+                        } catch (e) {
+                            threw = e instanceof TypeError;
+                        }
+                        if (!threw) throw new Error("write must throw TypeError");
+                        let setterThis = null;
+                        let setterVal = null;
+                        Object.defineProperty(Object.prototype, "__tokAcc", {
+                            configurable: true,
+                            get() { return this; },
+                            set(v) { setterThis = this; setterVal = v; },
+                        });
+                        try {
+                            if (tokA.__tokAcc !== tokA) throw new Error("inherited getter");
+                            tokA.__tokAcc = 123;
+                            if (setterThis !== tokA || setterVal !== 123) {
+                                throw new Error("inherited setter");
+                            }
+                        } finally {
+                            delete Object.prototype.__tokAcc;
+                        }
+                        let cloneThrew = false;
+                        try {
+                            structuredClone(tokA);
+                        } catch (e) {
+                            cloneThrew = e instanceof TypeError
+                                && String(e).includes("DataCloneError");
+                        }
+                        if (!cloneThrew) throw new Error("structuredClone must throw");
+                        const wm = new WeakMap();
+                        const holder = {};
+                        wm.set(holder, tokA);
+                        if (wm.get(holder) !== tokA) throw new Error("WeakMap value");
+                        let wmThrew = false;
+                        try {
+                            wm.set(tokA, 1);
+                        } catch (e) {
+                            wmThrew = e instanceof TypeError
+                                && String(e).includes("opaque host token");
+                        }
+                        if (!wmThrew) throw new Error("WeakMap key must throw");
+                        const ws = new WeakSet();
+                        let wsThrew = false;
+                        try {
+                            ws.add(tokA);
+                        } catch (e) {
+                            wsThrew = e instanceof TypeError
+                                && String(e).includes("opaque host token");
+                        }
+                        if (!wsThrew) throw new Error("WeakSet key must throw");
+                        if (JSON.stringify(tokA) !== "{}") throw new Error("JSON.stringify");
+                        if (JSON.stringify({ t: tokA }) !== '{"t":{}}') {
+                            throw new Error("JSON.stringify nested");
+                        }
+                        const slowJson = JSON.stringify({ t: tokA }, (_k, v) => v, 2);
+                        if (slowJson !== '{\n  "t": {}\n}') {
+                            throw new Error("JSON.stringify slow: " + slowJson);
+                        }
+                        const m = new Map([[tokA, 77]]);
+                        if (m.get(tokA2) !== 77) throw new Error("Map lookup");
+                        const s = new Set([tokB]);
+                        if (!s.has(tokB)) throw new Error("Set lookup");
+                        return true;
+                        "#,
+                        "token_semantics.js",
+                    )
+                    .expect("eval token semantics");
+                assert_eq!(ok.as_bool(), Some(true));
+
+                for _ in 0..512 {
+                    let _ = ctx.object();
+                }
+            })
+            .expect("enter token semantics");
+
+        session.collect_garbage();
+        session.trim_idle();
+
+        session
+            .enter(|ctx| {
+                assert_eq!(
+                    ctx.get_global("tokA").unwrap().as_token(),
+                    Some(0x1234_5678_9abc)
+                );
+                let tok_b = ctx.get_global("tokB").unwrap().as_token();
+                assert_eq!(tok_b, Some(crate::value::TOKEN_MASK));
+                assert_eq!(ctx.get_global("tokZero").unwrap().as_token(), Some(0));
+                let arr = ctx.get_root(arr_root).expect("arr");
+                for (i, &p) in payloads.iter().enumerate() {
+                    assert_eq!(ctx.get_index(arr, i as u32).unwrap().as_token(), Some(p));
+                }
+            })
+            .expect("enter after gc");
+        session.unroot(&[arr_root]);
+
+        let snap_rt = Runtime::make().globals(|_| {
+            [
+                (
+                    "makeToken",
+                    HostFunction::direct(|_, _| Ok(Val::token(0xdead_beef_cafe))),
+                ),
+                (
+                    "echoToken",
+                    HostFunction::new(|args, _| {
+                        let v = args.into_iter().next().unwrap_or(HostValue::Undefined);
+                        assert_eq!(v.as_token(), Some(0xdead_beef_cafe));
+                        v
+                    }),
+                ),
+            ]
+        });
+        let src = r#"
+            const tok = makeToken();
+            const back = echoToken(tok);
+            if (tok !== back) throw new Error("mismatch");
+            return { tok };
+        "#;
+        let (s, started) = snap_rt.session(src, &ProgramOptions::new());
+        assert!(started.result.is_ok(), "session start failed: {started:?}");
+        let saved = s.save();
+        let err = saved.expect_err("snapshot must reject Value::Token");
+        assert!(
+            err.message.contains("token"),
+            "unexpected snapshot rejection message: {}",
+            err.message
+        );
+    }
 }

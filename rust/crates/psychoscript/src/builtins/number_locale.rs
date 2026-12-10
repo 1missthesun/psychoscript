@@ -706,7 +706,7 @@ pub(crate) fn to_locale_string(
                 Value::Big(id) => Some(Prim::Big(vm.big_text(id))),
                 Value::Sym(_) => Some(Prim::Sym),
                 // An opaque value the conversion kept, which the host reads by its text.
-                Value::Obj(_) => {
+                Value::Obj(_) | Value::Token(_) => {
                     let s = vm.string_of(&value)?;
                     Some(Prim::Obj(vm.text(s).to_owned()))
                 }

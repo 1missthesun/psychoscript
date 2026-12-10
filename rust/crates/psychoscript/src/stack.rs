@@ -18,6 +18,7 @@ pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
         (Value::Obj(x), Value::Obj(y)) | (Value::Big(x), Value::Big(y)) => x == y,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Sym(x), Value::Sym(y)) => x == y,
+        (Value::Token(x), Value::Token(y)) => x == y,
         (Value::Undef, Value::Undef)
         | (Value::Null, Value::Null)
         | (Value::Uninit, Value::Uninit) => true,

@@ -1980,6 +1980,7 @@ pub(crate) fn suspend_blockers(vm: &Vm) -> SuspendBlockers {
 pub(crate) fn describe(vm: &Vm, v: &Value) -> &'static str {
     match v {
         Value::Sym(_) => "a symbol",
+        Value::Token(_) => "an object",
         Value::Obj(id) => match &vm.heap[*id as usize].kind {
             Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_) => "a function",
             Kind::Namespace(_) => "a namespace reference",
@@ -2097,6 +2098,7 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
                 format_args!("contains a bigint, which cannot be passed to the host."),
             ));
         }
+        Value::Token(payload) => return Ok(Visit::Done(Some(HostValue::Token(*payload)))),
         #[cfg(feature = "labels")]
         Value::Lbl(id) => return labeled_to_host(vm, *id, depth, cx),
         Value::Obj(id) => *id,
@@ -2310,8 +2312,8 @@ fn leaf_to_host(vm: &mut Vm, id: Id, _: usize, _: &mut ToHost) -> Result<HostVal
     Ok(match &vm.heap[id as usize].kind {
         Kind::Date(t) => HostValue::Date(*t),
         Kind::RegExp(r) => HostValue::RegExp {
-            source: HostString::from_run_text(&r.source),
-            flags: r.flags.clone(),
+            source: HostString::from_run_text(r.source()),
+            flags: r.flags().to_owned(),
         },
         Kind::Url(_) => HostValue::Url(crate::builtins::web::url_href(vm, id)),
         Kind::SearchParams(p) => HostValue::SearchParams(p.list.clone()),
@@ -2570,6 +2572,7 @@ fn leaf_from_host(
         HostValue::Null => Value::Null,
         HostValue::Bool(b) => Value::Bool(*b),
         HostValue::Number(n) => Value::Num(*n),
+        HostValue::Token(payload) => Value::Token(*payload & crate::value::TOKEN_MASK),
         HostValue::String(s) => vm.string_val(s.to_run_text()),
         HostValue::Function(f) => {
             // A global host function with `snapshot` hooks saves what it returns; a function inside such a value
