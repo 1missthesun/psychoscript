@@ -209,7 +209,7 @@ pub fn download(
     response
         .into_body()
         .into_reader()
-        .take(limit + 1)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut body)
         .map_err(|error| DownloadError::Transport(error.to_string()))?;
     if body.len() as u64 > limit {
@@ -1308,5 +1308,60 @@ mod tests {
             other => panic!("expected AbortError, got {other:?}"),
         }
         assert!(matches!(body.poll_chunk(&mut cx), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn download_enforces_limits_and_handles_u64_max_without_overflow() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for body in [
+                b"hello".as_slice(),
+                b"hello".as_slice(),
+                b"hello".as_slice(),
+                b"hello".as_slice(),
+                b"".as_slice(),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://{addr}/");
+        let env = BTreeMap::new();
+
+        assert_eq!(
+            download(&url, &[], &env, "test", u64::MAX).unwrap(),
+            b"hello"
+        );
+        assert_eq!(download(&url, &[], &env, "test", 5).unwrap(), b"hello");
+        assert!(matches!(
+            download(&url, &[], &env, "test", 4),
+            Err(DownloadError::TooLarge(4))
+        ));
+        assert!(matches!(
+            download(&url, &[], &env, "test", 0),
+            Err(DownloadError::TooLarge(0))
+        ));
+        assert_eq!(download(&url, &[], &env, "test", 0).unwrap(), b"");
+
+        server.join().unwrap();
     }
 }
