@@ -23,6 +23,9 @@ impl<'de> Deserialize<'de> for Input {
 
 struct Json;
 
+/// The key serde_json's `arbitrary_precision` feature wraps each number's digits in (its `number::TOKEN`).
+const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
 impl<'de> Visitor<'de> for Json {
     type Value = HostValue;
 
@@ -69,6 +72,26 @@ impl<'de> Visitor<'de> for Json {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<HostValue, A::Error> {
         let mut fields: Vec<(HostString, HostValue)> =
             Vec::with_capacity(map.size_hint().unwrap_or(0));
+        // serde_json built with `arbitrary_precision` (Cargo turns it on for the whole build when any
+        // crate in it asks, as rolldown does in Stella's desktop engine) hands every number to the
+        // visitor as a one-entry map `{NUMBER_TOKEN: "27.13"}`. Read that back as the number, or the
+        // program sees `{"$serde_json::private::Number":"27.13"}` where its JSON had 27.13.
+        if let Some((key, Input(value))) = map.next_entry::<String, Input>()? {
+            if key == NUMBER_TOKEN
+                && let HostValue::String(digits) = &value
+                && let Some(n) = digits.as_str().and_then(|d| d.parse::<f64>().ok())
+            {
+                match map.next_entry::<String, Input>()? {
+                    None => return Ok(HostValue::Number(n)),
+                    Some((next, Input(next_value))) => {
+                        fields.push((key.into(), value));
+                        fields.push((next.into(), next_value));
+                    }
+                }
+            } else {
+                fields.push((key.into(), value));
+            }
+        }
         // A repeated key stays repeated: the run sets it again, so its last value wins at its first
         // place, as with `JSON.parse`.
         while let Some((key, Input(value))) = map.next_entry::<String, Input>()? {
