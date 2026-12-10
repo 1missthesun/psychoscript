@@ -286,8 +286,9 @@ impl std::fmt::Debug for TypedArray {
     }
 }
 
-/// A value on the host's side of the boundary.
+/// A value on the host's side of the boundary. More kinds may come, so a `match` on it needs a wildcard arm.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub enum HostValue {
     #[default]
     Undefined,
@@ -341,6 +342,36 @@ pub enum HostValue {
     /// What a host function throws (`Err(HostValue::Interrupt)`) to interrupt the whole run, as the reference's
     /// host functions do with `Effect.interrupt`: the run ends with [`Interrupted`](crate::Interrupted).
     Interrupt,
+    /// A value with labels (Rust only, the `labels` feature, with [`Runtime::labels`](crate::Runtime::labels) on): a
+    /// host function returns one, anywhere in its result, for the program to carry its labels; a labeled value of the
+    /// program crosses to a host function as one, anywhere in its arguments. Make one with [`HostValue::labeled`],
+    /// which never nests them.
+    #[cfg(feature = "labels")]
+    Labeled(Box<LabeledValue>),
+}
+
+/// What [`HostValue::Labeled`] holds: a value, never labeled itself, and its labels.
+#[cfg(feature = "labels")]
+#[derive(Clone, Debug)]
+pub struct LabeledValue {
+    value: HostValue,
+    labels: crate::Labels,
+}
+
+#[cfg(feature = "labels")]
+impl LabeledValue {
+    /// The value. A labeled value carries the labels of the value it holds.
+    pub fn value(&self) -> &HostValue {
+        &self.value
+    }
+
+    pub fn labels(&self) -> &crate::Labels {
+        &self.labels
+    }
+
+    pub fn into_parts(self) -> (HostValue, crate::Labels) {
+        (self.value, self.labels)
+    }
 }
 
 /// How deep `HostValue::discard` recurses at a time, as `Data::discard`.
@@ -387,6 +418,8 @@ impl HostValue {
             }
             HostValue::Function(mut f) => drop_properties(&mut f.properties, levels, deeper),
             HostValue::Durable(mut f) => drop_properties(&mut f.properties, levels, deeper),
+            #[cfg(feature = "labels")]
+            HostValue::Labeled(l) => l.value.drop_within(levels - 1, deeper),
             _ => {}
         }
     }
@@ -404,7 +437,7 @@ impl HostValue {
                 | HostValue::Located(_)
                 | HostValue::Function(_)
                 | HostValue::Durable(_)
-        )
+        ) || self.is_labeled()
     }
 }
 
@@ -457,6 +490,205 @@ impl HostValue {
         }
     }
 
+    /// Whether it is [`HostValue::Labeled`]: never, without the `labels` feature.
+    #[inline(always)]
+    fn is_labeled(&self) -> bool {
+        #[cfg(feature = "labels")]
+        if let HostValue::Labeled(..) = self {
+            return true;
+        }
+        false
+    }
+
+    /// The value with `labels` added (see [`HostValue::Labeled`]): its own labels and these, around the value
+    /// without them. No labels leave it as it is.
+    #[cfg(feature = "labels")]
+    pub fn labeled(self, labels: crate::Labels) -> Self {
+        if labels.is_empty() {
+            return self;
+        }
+        match self {
+            HostValue::Labeled(mut l) => {
+                l.labels = l.labels.union(&labels);
+                HostValue::Labeled(l)
+            }
+            value => HostValue::Labeled(Box::new(LabeledValue { value, labels })),
+        }
+    }
+
+    /// The labels of this value itself, not of what it holds: `None` unless it is [`HostValue::Labeled`].
+    #[cfg(feature = "labels")]
+    pub fn labels(&self) -> Option<&crate::Labels> {
+        match self {
+            HostValue::Labeled(l) => Some(&l.labels),
+            _ => None,
+        }
+    }
+
+    /// The value without its own labels (those of what it holds stay): itself, without the `labels` feature.
+    pub fn unlabeled(&self) -> &HostValue {
+        match self {
+            #[cfg(feature = "labels")]
+            HostValue::Labeled(l) => &l.value,
+            v => v,
+        }
+    }
+
+    /// Whether it or anything it holds is labeled.
+    #[cfg(feature = "labels")]
+    fn holds_labels(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(v) = stack.pop() {
+            match v {
+                HostValue::Labeled(_) => return true,
+                HostValue::Array(items) => stack.extend(items.iter().flatten()),
+                HostValue::Set(items) => stack.extend(items.iter()),
+                HostValue::Object(fields) => stack.extend(fields.iter().map(|(_, v)| v)),
+                HostValue::Map(entries) => stack.extend(entries.iter().flat_map(|(k, v)| [k, v])),
+                HostValue::Error(e) | HostValue::Located(e) => {
+                    stack.extend(e.cause.as_deref());
+                    stack.extend(e.fields.iter().map(|(_, v)| v));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Every label in the value: its own and those of everything it holds.
+    #[cfg(feature = "labels")]
+    pub fn all_labels(&self) -> crate::Labels {
+        let mut out = crate::Labels::default();
+        let mut stack = vec![self];
+        while let Some(v) = stack.pop() {
+            match v {
+                HostValue::Labeled(l) => {
+                    out = out.union(&l.labels);
+                    stack.push(&l.value);
+                }
+                HostValue::Array(items) => stack.extend(items.iter().flatten()),
+                HostValue::Object(fields) => stack.extend(fields.iter().map(|(_, v)| v)),
+                HostValue::Map(entries) => {
+                    for (k, v) in entries {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+                HostValue::Set(items) => stack.extend(items.iter()),
+                HostValue::Error(e) | HostValue::Located(e) => {
+                    stack.extend(e.cause.as_deref());
+                    stack.extend(e.fields.iter().map(|(_, v)| v));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The host's explicit declassification: the value with the labels `remove` picks taken off it and everything it
+    /// holds, an error's cause and fields too. A value it leaves without labels is plain again. It walks the value in a
+    /// loop, so a deep one can't overflow the native stack.
+    #[cfg(feature = "labels")]
+    pub fn declassify(self, remove: impl Fn(&crate::Label) -> bool) -> HostValue {
+        /// What is left to do: a value to visit, or one to put back together from the visited values on `out`.
+        enum Work {
+            Visit(HostValue),
+            Labeled(crate::Labels),
+            Array(Vec<bool>),
+            Object(Vec<HostString>),
+            Map(usize),
+            Set(usize),
+            Error(Box<HostError>, bool, Vec<HostString>, bool),
+        }
+        let mut work = vec![Work::Visit(self)];
+        let mut out: Vec<HostValue> = Vec::new();
+        let take = |out: &mut Vec<HostValue>, n: usize| out.split_off(out.len().saturating_sub(n));
+        while let Some(w) = work.pop() {
+            match w {
+                Work::Visit(HostValue::Labeled(l)) => {
+                    let (value, labels) = l.into_parts();
+                    work.push(Work::Labeled(labels.retain(|x| !remove(x))));
+                    work.push(Work::Visit(value));
+                }
+                Work::Visit(HostValue::Array(items)) => {
+                    work.push(Work::Array(items.iter().map(Option::is_some).collect()));
+                    work.extend(items.into_iter().flatten().rev().map(Work::Visit));
+                }
+                Work::Visit(HostValue::Object(fields)) => {
+                    let (keys, values): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+                    work.push(Work::Object(keys));
+                    work.extend(values.into_iter().rev().map(Work::Visit));
+                }
+                Work::Visit(HostValue::Map(entries)) => {
+                    work.push(Work::Map(entries.len()));
+                    for (k, v) in entries.into_iter().rev() {
+                        work.push(Work::Visit(v));
+                        work.push(Work::Visit(k));
+                    }
+                }
+                Work::Visit(HostValue::Set(items)) => {
+                    work.push(Work::Set(items.len()));
+                    work.extend(items.into_iter().rev().map(Work::Visit));
+                }
+                Work::Visit(v @ (HostValue::Error(_) | HostValue::Located(_))) => {
+                    let located = matches!(v, HostValue::Located(_));
+                    let (HostValue::Error(mut e) | HostValue::Located(mut e)) = v else {
+                        continue;
+                    };
+                    let cause = e.cause.take();
+                    let (keys, values): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut e.fields).into_iter().unzip();
+                    work.push(Work::Error(e, cause.is_some(), keys, located));
+                    work.extend(values.into_iter().rev().map(Work::Visit));
+                    work.extend(cause.map(|c| Work::Visit(*c)));
+                }
+                Work::Visit(v) => out.push(v),
+                Work::Labeled(labels) => {
+                    let v = out.pop().unwrap_or_default();
+                    out.push(v.labeled(labels));
+                }
+                Work::Array(shape) => {
+                    let mut values =
+                        take(&mut out, shape.iter().filter(|s| **s).count()).into_iter();
+                    let items = shape
+                        .into_iter()
+                        .map(|s| if s { values.next() } else { None })
+                        .collect();
+                    out.push(HostValue::Array(items));
+                }
+                Work::Object(keys) => {
+                    let values = take(&mut out, keys.len());
+                    out.push(HostValue::Object(keys.into_iter().zip(values).collect()));
+                }
+                Work::Map(n) => {
+                    let mut flat = take(&mut out, 2 * n).into_iter();
+                    let mut entries = Vec::with_capacity(n);
+                    while let (Some(k), Some(v)) = (flat.next(), flat.next()) {
+                        entries.push((k, v));
+                    }
+                    out.push(HostValue::Map(entries));
+                }
+                Work::Set(n) => {
+                    let items = take(&mut out, n);
+                    out.push(HostValue::Set(items));
+                }
+                Work::Error(mut e, cause, keys, located) => {
+                    let mut values = take(&mut out, keys.len() + cause as usize).into_iter();
+                    if cause {
+                        e.cause = values.next().map(Box::new);
+                    }
+                    e.fields = keys.into_iter().zip(values).collect();
+                    out.push(if located {
+                        HostValue::Located(e)
+                    } else {
+                        HostValue::Error(e)
+                    });
+                }
+            }
+        }
+        out.pop().unwrap_or_default()
+    }
+
     /// Plain JSON data as a host value.
     pub fn from_json(json: &Json) -> Self {
         match json {
@@ -473,8 +705,19 @@ impl HostValue {
         }
     }
 
-    /// The value as JSON, the way `JSON.stringify` would see it: functions and `undefined` vanish.
+    /// The value as JSON, the way `JSON.stringify` would see it: functions and `undefined` vanish. JSON has no labels:
+    /// a value that holds a labeled one has none until it is declassified ([`HostValue::declassify`]).
     pub fn to_json(&self) -> Option<Json> {
+        #[cfg(feature = "labels")]
+        if self.holds_labels() {
+            return None;
+        }
+        self.json_of()
+    }
+
+    /// `to_json` of a value known to hold no labeled one. Without labels, all of `to_json`.
+    #[cfg_attr(not(feature = "labels"), inline(always))]
+    fn json_of(&self) -> Option<Json> {
         // Only arrays, Sets and objects recurse here, in plain loops, so each level's frame stays small however deep
         // the value (see `tests/value_depth.rs`).
         Some(match self {
@@ -482,7 +725,7 @@ impl HostValue {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     out.push(match item {
-                        Some(item) => item.to_json().unwrap_or(Json::Null),
+                        Some(item) => item.json_of().unwrap_or(Json::Null),
                         None => Json::Null,
                     });
                 }
@@ -491,14 +734,14 @@ impl HostValue {
             HostValue::Set(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(item.to_json().unwrap_or(Json::Null));
+                    out.push(item.json_of().unwrap_or(Json::Null));
                 }
                 Json::Array(out)
             }
             HostValue::Object(fields) => {
                 let mut out = serde_json::Map::new();
                 for (k, v) in fields {
-                    if let Some(j) = v.to_json() {
+                    if let Some(j) = v.json_of() {
                         out.insert(k.to_string_lossy().into_owned(), j);
                     }
                 }
@@ -519,6 +762,9 @@ impl HostValue {
             | HostValue::Namespace(_)
             | HostValue::FunctionMarker
             | HostValue::Interrupt => return None,
+            // JSON has no labels: declassify a labeled value first.
+            #[cfg(feature = "labels")]
+            HostValue::Labeled(_) => return None,
             HostValue::Null => Json::Null,
             HostValue::Bool(b) => Json::Bool(*b),
             HostValue::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => Json::from(*n as i64),

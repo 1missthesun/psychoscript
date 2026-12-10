@@ -25,7 +25,7 @@ pub type NativeFn = fn(&mut Vm, Value, &[Value], Id) -> Res;
 pub const MAX_DEPTH: usize = 10_000;
 pub(crate) const MAX_OBJECTS: usize = 2_000_000;
 pub(crate) const MAX_STRINGS: usize = 4_000_000;
-const MAX_NATIVE_DEPTH: usize = 400;
+pub(crate) const MAX_NATIVE_DEPTH: usize = 400;
 pub(crate) const FUEL: i32 = 20_000;
 /// The reference's fuel: it starts the host calls a program queued whenever this runs out, so streaming responses
 /// count it the same way. A loop back-edge, a function call or a job costs one, a call of a native function fifty.
@@ -188,6 +188,13 @@ pub enum Reaction {
         done: bool,
         close: Option<Id>,
     },
+    /// Settle the target the same way, if it is still pending, the value or reason with the labels of `set`: a
+    /// labeled promise or thenable's (`Vm::resolve_labeled`).
+    #[cfg(feature = "labels")]
+    Relabel {
+        target: Id,
+        set: u32,
+    },
 }
 
 pub enum Job {
@@ -309,7 +316,7 @@ pub struct Vm {
     /// A host call waiting for promises in its arguments parks its frames (see `park_frames`) with this coroutine.
     pub(crate) park: bool,
     pub(crate) park_coroutine: u32,
-    native_depth: usize,
+    pub(crate) native_depth: usize,
     /// Address near the bottom of the native stack this run started on, and how much of it calls may use.
     pub stack_base: usize,
     pub stack_budget: usize,
@@ -417,6 +424,10 @@ pub struct Vm {
     pub(crate) log_dropped: usize,
     /// Wrapper lines a lowered program (or loaded source) was prepended with, subtracted when reporting a position.
     pub(crate) line_offset: u32,
+    /// With labels on (`Runtime::labels`), their state (see `label_vm.rs`); `None` otherwise. Last, with the cold
+    /// fields.
+    #[cfg(feature = "labels")]
+    pub(crate) labels: Option<Box<crate::label_vm::LabelState>>,
 }
 
 /// Distinct named module sources and exact load order of dynamically appended bytecode chunks.
@@ -545,6 +556,10 @@ impl Vm {
             .duration_since(crate::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9e3779b97f4a7c15);
+        #[cfg(feature = "labels")]
+        let labels = host
+            .label_hook()
+            .map(|hook| Box::new(crate::label_vm::LabelState::new(hook)));
         Vm {
             // Room for what a fresh runtime makes (about 290 objects) and a small program's own: a waiting run keeps
             // this, so it is not sized for a large one, which grows it.
@@ -632,6 +647,8 @@ impl Vm {
             log_bytes: 0,
             log_dropped: 0,
             line_offset: 0,
+            #[cfg(feature = "labels")]
+            labels,
         }
     }
 
@@ -1263,6 +1280,11 @@ impl Vm {
                 s.get()
             })
             .collect();
+        // A labeled value it holds is stored as `Heap::mark_contained` stores one.
+        #[cfg(feature = "labels")]
+        if self.labels_live() {
+            self.heap.mark_contained_slice(&items);
+        }
         self.new_array_inner(items, false)
     }
 
@@ -1341,6 +1363,9 @@ impl Vm {
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Undef, Value::Undef) | (Value::Null, Value::Null) => true,
             (Value::Sym(x), Value::Sym(y)) => x == y,
+            // Labeled values compare by their values; a built-in running in label mode carries their labels.
+            #[cfg(feature = "labels")]
+            (Value::Lbl(_), _) | (_, Value::Lbl(_)) => self.compare_labeled(a, b, 0),
             _ => false,
         }
     }
@@ -1369,6 +1394,8 @@ impl Vm {
                 (x.is_nan() && y.is_nan())
                     || (x == y && x.is_sign_negative() == y.is_sign_negative())
             }
+            #[cfg(feature = "labels")]
+            (Value::Lbl(_), _) | (_, Value::Lbl(_)) => self.compare_labeled(a, b, 1),
             _ => self.strict_eq(a, b),
         }
     }
@@ -1376,6 +1403,8 @@ impl Vm {
     pub fn same_value_zero(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Num(x), Value::Num(y)) => x == y || (x.is_nan() && y.is_nan()),
+            #[cfg(feature = "labels")]
+            (Value::Lbl(_), _) | (_, Value::Lbl(_)) => self.compare_labeled(a, b, 2),
             _ => self.strict_eq(a, b),
         }
     }
@@ -1752,7 +1781,12 @@ impl Vm {
 
     /// GetIterator for an iterator record, at what opening `v` costs: the iterator and the `next` the record keeps.
     #[inline(never)]
-    fn open_record(&mut self, v: &Value, ctx: u8) -> Result<(Value, Value), Value> {
+    pub(crate) fn open_record(&mut self, v: &Value, ctx: u8) -> Result<(Value, Value), Value> {
+        if_labels! {
+            if let Value::Lbl(_) = v {
+                return self.open_labeled(v, ctx);
+            }
+        }
         let it = self.get_iterator_in(v, ctx)?;
         let cost = self.open_fuel(v, ctx);
         self.spend(cost);
@@ -2187,6 +2221,21 @@ impl Vm {
     /// Calls any callable value from native code and runs it to completion (or its first suspension).
     #[inline(always)]
     pub fn call(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
+        // What a built-in running in label mode calls runs outside it (`label_vm.rs`).
+        if_labels! {
+            if self.in_label_mode() {
+                return self.call_from_label_mode(f, this, args);
+            }
+        }
+        match self.call_packed(f, this, args) {
+            Ok(v) => Ok(v.get()),
+            Err(e) => Err(e.get()),
+        }
+    }
+
+    /// `call` as it is outside label mode.
+    #[cfg(feature = "labels")]
+    pub(crate) fn call_direct(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
         match self.call_packed(f, this, args) {
             Ok(v) => Ok(v.get()),
             Err(e) => Err(e.get()),
@@ -2256,6 +2305,11 @@ impl Vm {
                     Ok(Exit::Suspend) => Ok(Value::Undef),
                     Err(e) => Err(e),
                 }
+            }
+            #[cfg(feature = "labels")]
+            Kind::Native { f, fast, .. } if fast.is_label() => {
+                let (f, fast) = (*f, *fast);
+                self.call_labeled_slice(fast, f, id, this, args)
             }
             Kind::Native { f, .. } => {
                 let f = *f;
@@ -2457,7 +2511,7 @@ impl Vm {
     }
 
     /// Runs the native frame a built-in called from native code pushed, to its result.
-    fn drive_entered(&mut self, counted: bool) -> Res {
+    pub(crate) fn drive_entered(&mut self, counted: bool) -> Res {
         self.entered = false;
         self.host.meter.bytecode = false;
         if let Some(f) = self.frames.last_mut() {
@@ -2729,7 +2783,7 @@ impl Vm {
     /// Outlined from `call_op` so the `[Value; 8]` stack buffer and native-call bookkeeping do not
     /// grow `call_op`'s frame or spill registers on the `Kind::Closure` fast path.
     #[inline(never)]
-    fn call_native_dispatch(
+    pub(crate) fn call_native_dispatch(
         &mut self,
         f: NativeFn,
         id: Id,
@@ -2869,6 +2923,12 @@ impl Vm {
                 return Ok(false);
             }
         }
+        // Once the run holds a labeled value, every built-in has a label class instead of its fast path (`label_vm.rs`).
+        if_labels! {
+            if fast.is_label() {
+                return self.call_labeled(fast, id, fpos, argc);
+            }
+        }
         let Kind::Native { f, .. } = self.heap[id as usize].kind else {
             unreachable!();
         };
@@ -2904,6 +2964,11 @@ impl Vm {
     pub(crate) fn call_op(&mut self, argc: usize) -> Result<bool, Value> {
         let fpos = self.stack.len() - argc - 2;
         let Some(id) = self.stack[fpos].obj() else {
+            if_labels! {
+                if self.stack[fpos].is_lbl() {
+                    return self.call_labeled_callee(argc);
+                }
+            }
             self.stack.truncate(fpos);
             return Err(self.not_a_function());
         };
@@ -3027,7 +3092,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn not_a_function(&mut self) -> Value {
+    pub(crate) fn not_a_function(&mut self) -> Value {
         let name = self.callee_name();
         let e = self.type_error(&format!("{name} is not a function."));
         self.at_site(e, crate::bytecode::Site::Object)
@@ -3037,6 +3102,11 @@ impl Vm {
     pub(crate) fn construct_op(&mut self, argc: usize) -> Result<bool, Value> {
         let fpos = self.stack.len() - argc - 2;
         let callee = self.stack[fpos].get();
+        if_labels! {
+            if let Value::Lbl(_) = callee {
+                return self.construct_labeled_callee(argc);
+            }
+        }
         if let Value::Obj(id) = callee
             && self.class_of(&callee) != 0
         {
@@ -3049,6 +3119,13 @@ impl Vm {
             && let Kind::Native { f, ctor: true, .. } = &self.heap[id as usize].kind
         {
             let f = *f;
+            if_labels! {
+                if let Kind::Native { fast, .. } = self.heap[id as usize].kind
+                    && fast.is_label()
+                {
+                    return self.construct_labeled(fast, f, id, args);
+                }
+            }
             self.host.meter.counted = false;
             self.convert_ok = true;
             self.reads.fault = None;
@@ -3120,6 +3197,13 @@ impl Vm {
     #[inline(never)]
     fn for_in_list(&mut self, v: &Value) -> Result<Vec<Value>, Value> {
         match *v {
+            // A labeled object's keys carry its labels.
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => {
+                let (inner, set) = self.unlabel(v);
+                let keys = self.for_in_list(&inner)?;
+                Ok(keys.into_iter().map(|k| self.relabel(k, set)).collect())
+            }
             Value::Obj(id) if self.is_namespace(id) => {
                 let names = self.namespace_names(id)?;
                 Ok(names
@@ -3171,7 +3255,7 @@ impl Vm {
 
     /// Fills in the source location of a failure raised by the instruction before `pc`.
     #[inline(never)]
-    fn locate(&mut self, e: &Value, func: &FuncProto, pc: usize) {
+    pub(crate) fn locate(&mut self, e: &Value, func: &FuncProto, pc: usize) {
         // An error the program made, thrown in the host's code (`Runtime::program_lines`): a failure at the nearest
         // frame of the program, as an error the VM raises there is.
         if self.program.is_some()
@@ -3293,7 +3377,19 @@ impl Vm {
         };
         self.frames[fi].pc = crate::native::RETURNED;
         self.reads.fault = None;
+        // A labeled frame runs the op it wraps, here, so each op's step keeps this one call (`label_vm.rs`).
+        #[cfg(feature = "labels")]
+        let (op, sub) = match op {
+            crate::native::NativeOp::Labeled => self.labeled_enter(sub)?,
+            op => (op, sub),
+        };
         let stepped = crate::native::step(self, op, sub, base, input);
+        #[cfg(feature = "labels")]
+        let stepped = if self.labels_live() {
+            self.labeled_after(fi, stepped)
+        } else {
+            stepped
+        };
         let stepped = match self.reads.fault.take() {
             None => stepped,
             Some(key) => Err(self.unreachable_accessor(key)),
@@ -3368,6 +3464,10 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn native_call(&mut self, argc: usize) -> Result<crate::native::Step, Value> {
         let fpos = self.stack.len() - argc - 2;
+        #[cfg(feature = "labels")]
+        if self.labels_live() {
+            self.carry_into_call(fpos, argc);
+        }
         if let Some(id) = self.stack[fpos].obj()
             && matches!(self.heap[id as usize].kind, Kind::Closure(_))
         {
@@ -3387,6 +3487,11 @@ impl Vm {
             return self.call_op(argc);
         };
         match &self.heap[id as usize].kind {
+            #[cfg(feature = "labels")]
+            Kind::Native { fast, .. } if fast.is_label() => {
+                let fast = *fast;
+                self.call_labeled(fast, id, fpos, argc)
+            }
             Kind::Native { f, .. } => {
                 let f = *f;
                 let mut args = self.arg_pool.pop().unwrap_or_default();
@@ -3437,6 +3542,11 @@ impl Vm {
     fn call_op_settling(&mut self, argc: usize) -> Result<bool, Value> {
         let fpos = self.stack.len() - argc - 2;
         let Some(id) = self.stack[fpos].obj() else {
+            // A labeled function, once the hook allows its call (`label_vm.rs`), settles as its value does.
+            #[cfg(feature = "labels")]
+            if self.stack[fpos].is_lbl() && self.callee_labeled(fpos)? {
+                return self.call_op_settling(argc);
+            }
             return self.call_op(argc);
         };
         match &self.heap[id as usize].kind {
@@ -3488,6 +3598,19 @@ impl Vm {
         if let Value::Uninit = e {
             return Err(Ok(Exit::Suspend));
         }
+        // Not a throw either: a conversion met a labeled value, and the instruction is finished with it or fails.
+        if_labels! {
+            let e = match e {
+                Value::Lbl(crate::label_vm::SIGNAL_ID) => match self.label_resume() {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        self.locate_top(&e);
+                        e
+                    }
+                },
+                e => e,
+            };
+        }
         // The reference unwinds a throw in its driver loop, which starts the host calls queued so far.
         self.handover();
         let fatal = self.fatal.is_some();
@@ -3518,6 +3641,12 @@ impl Vm {
             let frame = self.frames.pop().expect("frame");
             self.handlers.truncate(frame.hbase as usize);
             self.stack.truncate(frame.base - 2);
+            // A built-in's frame in label mode unwound: its entry goes (`label_vm.rs`).
+            if_labels! {
+                if let FrameKind::Native(crate::native::NativeOp::Labeled, sub) = frame.kind {
+                    self.drop_labeled_frame(sub);
+                }
+            }
             match frame.kind {
                 FrameKind::Async(c) if !fatal => {
                     let result = match self.coroutines[c as usize].promise {
@@ -5017,6 +5146,14 @@ impl Vm {
                     }
                     Op::TypeofGlobal(g) => {
                         let v = self.globals[g as usize];
+                        if_labels! {
+                            if v.is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let t = if let Value::Uninit = v {
                             "undefined"
                         } else {
@@ -5231,6 +5368,7 @@ impl Vm {
                         let (os, vs) = (self.stack[n - 2], self.stack[n - 1]);
                         if let Some(id) = os.obj()
                             && vs.obj().is_none()
+                            && !vs.is_lbl()
                             && self.ic_write(func, slot as usize, id, a, vs)
                         {
                             self.stack[n - 2] = vs;
@@ -5349,7 +5487,9 @@ impl Vm {
                                     self.stack.truncate(n - 2);
                                     continue;
                                 }
-                                Kind::Array(items) if vs.obj().is_none() && o.flags == 0 => {
+                                Kind::Array(items)
+                                    if vs.obj().is_none() && !vs.is_lbl() && o.flags == 0 =>
+                                {
                                     if i < items.len() {
                                         if !matches!(items[i], Value::Uninit) {
                                             let v = vs.get();
@@ -5378,7 +5518,7 @@ impl Vm {
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
                             conv_op!(code::SET_ELEM, o, k, v, 0, 0);
                         }
-                        if matches!(v, Value::Obj(_)) && matches!(o, Value::Obj(_)) {
+                        if v.may_hold_obj() && o.may_hold_obj() {
                             let a = tri!(self.key_of(&k));
                             tri!(self.check_assignment_at(&o, a, &v));
                         }
@@ -5410,6 +5550,7 @@ impl Vm {
                                 Kind::Array(items)
                                     if obj.flags == 0
                                         && vs.obj().is_none()
+                                        && !vs.is_lbl()
                                         && i < items.len()
                                         && !matches!(items[i], Value::Uninit) =>
                                 {
@@ -5491,6 +5632,7 @@ impl Vm {
                                     Kind::Array(items)
                                         if obj.flags == 0
                                             && vs.obj().is_none()
+                                            && !vs.is_lbl()
                                             && i < items.len()
                                             && !matches!(items[i], Value::Uninit) =>
                                     {
@@ -5539,6 +5681,14 @@ impl Vm {
                             continue;
                         }
                         let o = self.pop();
+                        if_labels! {
+                            if let Value::Lbl(_) = o {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, o) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         match tri!(self.op_read(&o, a)) {
                             Read::Value(f) => {
                                 self.push(f);
@@ -5553,10 +5703,27 @@ impl Vm {
                     }
                     Op::DelProp(a) => {
                         let o = self.pop();
+                        if_labels! {
+                            if o.is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, o) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let r = tri!(self.delete(&o, a));
                         self.push(Value::Bool(r));
                     }
                     Op::DelElem => {
+                        if_labels! {
+                            let n = self.stack.len();
+                            if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let k = self.pop();
                         let o = self.pop();
                         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
@@ -5573,6 +5740,15 @@ impl Vm {
                         self.push(Value::Bool(r));
                     }
                     Op::In => {
+                        if_labels! {
+                            let n = self.stack.len();
+                            if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let o = self.pop();
                         let k = self.pop();
                         if matches!(k, Value::Obj(_)) && self.in_key_calls(&o, &k) {
@@ -5582,6 +5758,15 @@ impl Vm {
                         self.push(Value::Bool(r));
                     }
                     Op::InstanceOf => {
+                        if_labels! {
+                            let n = self.stack.len();
+                            if self.stack[n - 1].is_lbl() || self.stack[n - 2].is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let c = self.pop();
                         let v = self.pop();
                         let r = tri!(self.instance_of(&v, &c));
@@ -5725,6 +5910,14 @@ impl Vm {
                         }
                         let src = self.pop();
                         if !self.is_iterable(&src) {
+                            if_labels! {
+                                if let Value::Lbl(_) = src {
+                                    if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, src) {
+                                        return exit;
+                                    }
+                                    continue 'outer;
+                                }
+                            }
                             throw!(self.not_iterable(&src, crate::bytecode::ITER_SPREAD));
                         }
                         let open = self.open_fuel(&src, crate::bytecode::ITER_SPREAD);
@@ -5790,10 +5983,24 @@ impl Vm {
                             } else {
                                 self.atom_val(a)
                             };
+                            // A labeled key read through `super` keeps its labels for what it reads (`get_super`).
+                            #[cfg(feature = "labels")]
+                            let v = match code.get(pc) {
+                                Some(Op::GetSuper(_, f)) if f & 2 != 0 && k.is_lbl() => {
+                                    let set = self.set_of(&k);
+                                    self.relabel(v, set)
+                                }
+                                _ => v,
+                            };
                             self.push(v);
                         }
                     }
                     Op::RequireCoercible => {
+                        // A labeled value is destructured as its value is: one that is nullish throws, as reading a
+                        // member of it does (a throw a labeled operand causes is not asked about, `rust/LABELS.md`).
+                        #[cfg(feature = "labels")]
+                        let v = self.see_through(self.top());
+                        #[cfg(not(feature = "labels"))]
                         let v = self.top();
                         if v.is_nullish() {
                             let t = if let Value::Null = v {
@@ -5877,11 +6084,25 @@ impl Vm {
                         let eq = if a.is_num() && b.is_num() {
                             a.f() == b.f()
                         } else if a.0 == b.0 {
-                            true
+                            lbl!(a.is_lbl() => {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            } else {
+                                true
+                            })
                         } else if a.is_str() && b.is_str() {
                             self.str_eq(a.payload(), b.payload())
                         } else {
-                            false
+                            lbl!(a.is_lbl() || b.is_lbl() => {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            } else {
+                                false
+                            })
                         };
                         let r = if matches!(op, Op::StrictEq) { eq } else { !eq };
                         self.stack[n - 2] = Slot::pack(Value::Bool(r));
@@ -5942,6 +6163,14 @@ impl Vm {
                     }
                     Op::Not => {
                         let a = self.pop();
+                        if_labels! {
+                            if a.is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, a) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         self.push(Value::Bool(!self.truthy(&a)));
                     }
                     Op::BitNot => {
@@ -5970,6 +6199,14 @@ impl Vm {
                     }
                     Op::Typeof => {
                         let a = self.pop();
+                        if_labels! {
+                            if a.is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, a) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         let t = self.type_of(&a);
                         let t = self.static_str(t);
                         self.push(t);
@@ -6030,6 +6267,17 @@ impl Vm {
                                 .filter(|p| p.is_str())
                                 .map(|p| p.payload()),
                         );
+                        // A part that isn't a string is labeled (`label_vm.rs`): all of them, with their labels.
+                        if_labels! {
+                            if parts.len() != n as usize {
+                                parts.clear();
+                                self.concat_parts = parts;
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         self.stack.truncate(start);
                         let len: usize = parts.iter().map(|p| self.atoms.get(*p).len()).sum();
                         let v =
@@ -6189,7 +6437,14 @@ impl Vm {
                         } else if v == Slot::TRUE {
                             false
                         } else {
-                            !self.truthy(&v.get())
+                            lbl!(v.is_lbl() => {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v.get()) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            } else {
+                                !self.truthy(&v.get())
+                            })
                         };
                         if jump {
                             pc = t as usize;
@@ -6265,7 +6520,15 @@ impl Vm {
                     }
                     Op::JumpIfTrue(t) => {
                         let v = self.pop();
-                        if self.truthy(&v) {
+                        let jump = lbl!(v.is_lbl() => {
+                            if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v) {
+                                return exit;
+                            }
+                            continue 'outer;
+                        } else {
+                            self.truthy(&v)
+                        });
+                        if jump {
                             if (t as usize) < pc {
                                 tri!(self.tick());
                                 if self.suspend_wanted && resumable && !self.gc_point() {
@@ -6284,7 +6547,14 @@ impl Vm {
                         } else if v == Slot::TRUE {
                             false
                         } else {
-                            v == Slot::UNDEF || !self.truthy(&v.get())
+                            lbl!(v.is_lbl() => {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v.get()) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            } else {
+                                v == Slot::UNDEF || !self.truthy(&v.get())
+                            })
                         };
                         if jump {
                             pc = t as usize;
@@ -6299,7 +6569,14 @@ impl Vm {
                         } else if v == Slot::FALSE || v == Slot::UNDEF {
                             false
                         } else {
-                            self.truthy(&v.get())
+                            lbl!(v.is_lbl() => {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v.get()) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            } else {
+                                self.truthy(&v.get())
+                            })
                         };
                         if jump {
                             pc = t as usize;
@@ -6308,6 +6585,14 @@ impl Vm {
                         }
                     }
                     Op::JumpIfNotNullishKeep(t) => {
+                        if_labels! {
+                            if self.stack.last().is_some_and(|v| v.is_lbl()) {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         if !self.top().is_nullish() {
                             pc = t as usize;
                         } else {
@@ -6316,10 +6601,27 @@ impl Vm {
                     }
                     Op::JumpIfNotUndef(t) => {
                         if self.stack.last() != Some(&Slot::UNDEF) {
+                            // A default value applies when a labeled value is undefined.
+                            if_labels! {
+                                if self.stack.last().is_some_and(|v| v.is_lbl()) {
+                                    if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                        return exit;
+                                    }
+                                    continue 'outer;
+                                }
+                            }
                             pc = t as usize;
                         }
                     }
                     Op::OptChain(t) => {
+                        if_labels! {
+                            if self.stack.last().is_some_and(|v| v.is_lbl()) {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         if self.top().is_nullish() {
                             self.stack.pop();
                             self.push(Value::Undef);
@@ -6328,6 +6630,14 @@ impl Vm {
                     }
                     Op::OptCall(t) => {
                         let n = self.stack.len();
+                        if_labels! {
+                            if self.stack[n - 2].is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         if self.stack[n - 2].get().is_nullish() {
                             self.stack.truncate(n - 2);
                             self.push(Value::Undef);
@@ -6358,6 +6668,15 @@ impl Vm {
                                 Kind::Array(items) => crate::ops::without_holes(items),
                                 _ => Vec::new(),
                             },
+                            #[cfg(feature = "labels")]
+                            Value::Lbl(_) => {
+                                if let Some(exit) =
+                                    self.labeled_instruction_at(fi, func, resumable, pc - 1, arr)
+                                {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
                             _ => Vec::new(),
                         };
                         let argc = args.len();
@@ -6385,6 +6704,15 @@ impl Vm {
                                 Kind::Array(items) => crate::ops::without_holes(items),
                                 _ => Vec::new(),
                             },
+                            #[cfg(feature = "labels")]
+                            Value::Lbl(_) => {
+                                if let Some(exit) =
+                                    self.labeled_instruction_at(fi, func, resumable, pc - 1, arr)
+                                {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
                             _ => Vec::new(),
                         };
                         let argc = args.len();
@@ -6615,6 +6943,14 @@ impl Vm {
 
                     Op::Throw => {
                         let v = self.pop();
+                        if_labels! {
+                            if let Value::Lbl(_) = v {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, v) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         // Every `throw` is a new throw, located here.
                         self.thrown = None;
                         throw!(v);
@@ -6807,6 +7143,14 @@ impl Vm {
                     Op::IterRest(slot) => {
                         self.frames[fi].pc = pc;
                         let it = self.stack[base + slot as usize];
+                        if_labels! {
+                            if it.is_lbl() {
+                                if let Some(exit) = self.labeled_instruction_at(fi, func, resumable, pc - 1, Value::Undef) {
+                                    return exit;
+                                }
+                                continue 'outer;
+                            }
+                        }
                         if let Some(g) = self.suspended_generator(it) {
                             let a = self.new_array(Vec::new());
                             self.push(a);
@@ -6876,6 +7220,38 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// Finishes the instruction at `at` that met the labeled operand `v` (`label_vm.rs`, `Vm::label_instruction`), out
+    /// of the dispatch loop: `Some` when the run stops there. A jump back it took is a back-edge as any other: it counts
+    /// toward the step budget, and a suspend may stop there.
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn labeled_instruction_at(
+        &mut self,
+        fi: usize,
+        func: &FuncProto,
+        resumable: bool,
+        at: usize,
+        v: Value,
+    ) -> Option<Result<Exit, Value>> {
+        let failed = match self.label_instruction(fi, at, v) {
+            Ok(false) => return None,
+            Ok(true) => match self.tick() {
+                Ok(()) if self.suspend_wanted && resumable && !self.gc_point() => {
+                    self.suspended = true;
+                    return Some(Ok(Exit::Suspend));
+                }
+                Ok(()) => return None,
+                Err(e) => (e, self.frames[fi].pc),
+            },
+            Err(e) => (e, at + 1),
+        };
+        let (e, pc) = failed;
+        self.frames[fi].pc = pc;
+        self.locate(&e, func, pc);
+        self.handle_throw(e).err()
     }
 
     #[cold]
@@ -6965,7 +7341,7 @@ impl Vm {
             k = self.write_key(&o, &k)?;
             self.reads.fault = None;
         }
-        if matches!(v, Value::Obj(_)) && matches!(o, Value::Obj(_)) {
+        if v.may_hold_obj() && o.may_hold_obj() {
             let a = self.key_of(&k)?;
             self.check_assignment_at(&o, a, &v)?;
         }
@@ -7033,7 +7409,7 @@ impl Vm {
         if matches!(k, Value::Obj(_)) && self.operand_calls(&k) {
             return Ok(ElemOffWrite::Conv { o, k, v, off: 0 });
         }
-        if matches!(v, Value::Obj(_)) && matches!(o, Value::Obj(_)) {
+        if v.may_hold_obj() && o.may_hold_obj() {
             let a = self.key_of(&k)?;
             self.check_assignment_at(&o, a, &v)?;
         }
@@ -7486,6 +7862,12 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn arith_slow(&mut self, op: Arith, a: Slot, b: Slot) -> Result<Option<Value>, Value> {
+        if_labels! {
+            if a.is_lbl() || b.is_lbl() {
+                let ac = crate::conversion::arith_code(op);
+                return self.slow_op(crate::conversion::code::ARITH, a.get(), b.get(), ac, 0);
+            }
+        }
         let va = a.get();
         let vb = b.get();
         if matches!(op, Arith::StrictEq | Arith::StrictNe) {

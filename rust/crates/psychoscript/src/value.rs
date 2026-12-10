@@ -23,6 +23,10 @@ pub enum Value {
     /// A BigInt: a `Kind::BigInt` heap object, which programs never see as an object.
     Big(Id),
     Uninit,
+    /// A labeled value (Rust only, the `labels` feature, see `labels.rs`): a `Kind::Labeled` heap object holding the
+    /// value and its labels, which programs never see as an object. Only a run with labels on makes one.
+    #[cfg(feature = "labels")]
+    Lbl(Id),
 }
 
 impl Value {
@@ -45,6 +49,26 @@ impl Value {
             Value::Obj(id) => Some(*id),
             _ => None,
         }
+    }
+
+    /// Whether it may hold an object, for the checks that keep a value from referring to itself: an object, or a
+    /// labeled value, whose value may be one.
+    #[inline(always)]
+    pub fn may_hold_obj(&self) -> bool {
+        matches!(self, Value::Obj(_)) || self.is_lbl()
+    }
+
+    /// Whether it is a labeled value (see `labels.rs`): never, without the `labels` feature.
+    #[cfg(feature = "labels")]
+    #[inline(always)]
+    pub fn is_lbl(&self) -> bool {
+        matches!(self, Value::Lbl(_))
+    }
+
+    #[cfg(not(feature = "labels"))]
+    #[inline(always)]
+    pub fn is_lbl(&self) -> bool {
+        false
     }
 }
 
@@ -623,7 +647,13 @@ mod tests {
 }
 
 const QNAN: u64 = 0x7ff8_0000_0000_0000;
+#[cfg(not(feature = "labels"))]
 const TAGGED: u64 = 0xfff8_0000_0000_0000;
+/// With labels, one more tag below the others: a negative NaN that `Slot::num` never makes.
+#[cfg(feature = "labels")]
+const TAGGED: u64 = 0xfff7_0000_0000_0000;
+#[cfg(feature = "labels")]
+const T_LBL: u64 = 0xfff7;
 const T_BIG: u64 = 0xfff8;
 const T_UNDEF: u64 = 0xfff9;
 const T_NULL: u64 = 0xfffa;
@@ -686,6 +716,19 @@ impl Slot {
         self.0 >> 48 == T_STR
     }
 
+    /// Whether it is a labeled value (see `labels.rs`): never, without the `labels` feature.
+    #[cfg(feature = "labels")]
+    #[inline(always)]
+    pub fn is_lbl(self) -> bool {
+        self.0 >> 48 == T_LBL
+    }
+
+    #[cfg(not(feature = "labels"))]
+    #[inline(always)]
+    pub fn is_lbl(self) -> bool {
+        false
+    }
+
     /// The object this holds.
     #[inline(always)]
     pub fn obj(self) -> Option<Id> {
@@ -715,6 +758,8 @@ impl Slot {
             Value::Sym(s) => Slot(T_SYM << 48 | s as u64),
             Value::Big(b) => Slot(T_BIG << 48 | b as u64),
             Value::Uninit => Slot::UNINIT,
+            #[cfg(feature = "labels")]
+            Value::Lbl(l) => Slot(T_LBL << 48 | l as u64),
         }
     }
 
@@ -732,6 +777,8 @@ impl Slot {
             T_OBJ => Value::Obj(p),
             T_SYM => Value::Sym(p),
             T_BIG => Value::Big(p),
+            #[cfg(feature = "labels")]
+            T_LBL => Value::Lbl(p),
             _ => Value::Uninit,
         }
     }
@@ -797,6 +844,8 @@ mod slot_tests {
             Value::Str(7),
             Value::Obj(u32::MAX),
             Value::Big(3),
+            #[cfg(feature = "labels")]
+            Value::Lbl(9),
         ] {
             assert_eq!(format!("{:?}", Slot::pack(v).get()), format!("{v:?}"));
         }

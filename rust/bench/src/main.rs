@@ -1,7 +1,8 @@
 //! Interpreter benchmarks, mirroring the reference `script/bench.ts`: median and fastest wall-clock milliseconds per
 //! program. Each iteration calls `execute` on the source, with one warm-up run that also checks the program succeeds.
-//! Usage: psychoscript-bench [--iterations N] [--filter name] [--json] [--cases DIR] [--async]
-//! `--iterations 0` runs only the warm-up, for one-shot measurements such as peak RSS.
+//! Usage: psychoscript-bench [--iterations N] [--filter name] [--json] [--cases DIR] [--async] [--labels]
+//! `--iterations 0` runs only the warm-up, for one-shot measurements such as peak RSS. `--labels` (with the `labels`
+//! feature) runs them with value labels on and a hook that allows every decision.
 //!
 //! `psychoscript-bench --plugin [--runs N] SOURCE...` is the plugin-event benchmark instead: the conformance
 //! reducer handling a `git.status` command, N warm-up runs then N timed runs, as JSON lines of µs per execute: from
@@ -42,8 +43,17 @@ const CASES: [(&str, &str); 16] = [
 
 /// The bench runtime, as the reference drivers make it: one host global, the `tools` namespace of
 /// `conformance/reference.rs` (`tools.echo`, `tools.git.status`, ... all async).
-fn runtime() -> Runtime {
-    Runtime::make().globals(|_| [("tools", HostValue::from(reference::tools()))])
+fn runtime(labels: bool) -> Runtime {
+    let runtime = Runtime::make().globals(|_| [("tools", HostValue::from(reference::tools()))]);
+    #[cfg(feature = "labels")]
+    if labels {
+        return runtime.labels(|_| Ok(psychoscript::Verdict::Allow));
+    }
+    assert!(
+        !labels,
+        "--labels needs psychoscript-bench's labels feature"
+    );
+    runtime
 }
 
 fn main() {
@@ -55,6 +65,7 @@ fn main() {
     let mut json = false;
     let mut future = false;
     let mut dir = None;
+    let mut labels = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -68,11 +79,12 @@ fn main() {
             "--json" => json = true,
             "--async" => future = true,
             "--cases" => dir = Some(PathBuf::from(args.next().expect("--cases DIR"))),
+            "--labels" => labels = true,
             other => panic!("unknown argument {other}"),
         }
     }
 
-    let runtime = runtime();
+    let runtime = runtime(labels);
     let options = psychoscript::ProgramOptions::new();
     // `--async` drives each run as a future, where a long one computes on a worker thread.
     let execute = |code: &str| {
@@ -144,7 +156,7 @@ fn plugin(mut args: impl Iterator<Item = String>) {
             _ => sources.push(arg),
         }
     }
-    let runtime = runtime();
+    let runtime = runtime(false);
     let bindings =
         json!({ "event": { "type": "command", "name": "git.status" }, "state": { "runs": 2 } });
     let options = ProgramOptions::new().bindings(bindings.as_object().cloned().unwrap_or_default());

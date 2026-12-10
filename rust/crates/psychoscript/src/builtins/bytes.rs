@@ -1917,7 +1917,7 @@ fn u_to_base64(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
             Some(o) => {
                 let k = vm.atoms.intern_static("omitPadding");
                 let v = vm.get_obj(o, k);
-                vm.truthy(&v)
+                vm.truthy_kept(&v)?
             }
             None => false,
         };
@@ -2258,6 +2258,14 @@ fn walk_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     match input {
         Input::Start | Input::Finished(_) => {}
         Input::Returned(r) => {
+            // A callback's labeled answer decides what `filter` keeps and where `some`, `every` and the `find`
+            // methods stop (`label_vm.rs`).
+            #[cfg(feature = "labels")]
+            let r = if mode >= FILTER && r.is_lbl() {
+                Slot::pack(vm.callback_decides(r.get(), walk_name(mode))?)
+            } else {
+                r
+            };
             if let Some(done) = walk_visit(vm, fr, mode, r.get()) {
                 vm.bytecode_builtin();
                 return Ok(Step::Done(done));
@@ -2281,6 +2289,20 @@ fn walk_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     fr.set_index(vm, WALK_I, i);
     let (f, this_arg) = (fr.slot(vm, WALK_F), fr.slot(vm, WALK_THIS));
     fr.call_slots(vm, f, this_arg, [v, Slot::index(i), this])
+}
+
+/// A typed array method that a callback's answer decides, for `Decision::detail`.
+#[cfg(feature = "labels")]
+fn walk_name(mode: usize) -> &'static str {
+    match mode {
+        FILTER => "TypedArray.prototype.filter",
+        SOME => "TypedArray.prototype.some",
+        EVERY => "TypedArray.prototype.every",
+        FIND => "TypedArray.prototype.find",
+        FIND_INDEX => "TypedArray.prototype.findIndex",
+        FIND_LAST => "TypedArray.prototype.findLast",
+        _ => "TypedArray.prototype.findLastIndex",
+    }
 }
 
 /// What the callback's result `r` does: the method's result when it stops the walk.
@@ -2559,18 +2581,18 @@ fn decoder_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
             "The \"{label}\" encoding is not supported; only UTF-8 is."
         )));
     }
-    let mut flag = |name: &'static str| -> bool {
+    let mut flag = |name: &'static str| -> Result<bool, Value> {
         match arg(args, 1) {
             Value::Obj(o) => {
                 let k = vm.atoms.intern_static(name);
                 let v = vm.get_obj(o, k);
-                vm.truthy(&v)
+                vm.truthy_kept(&v)
             }
-            _ => false,
+            _ => Ok(false),
         }
     };
-    let fatal = flag("fatal");
-    let ignore_bom = flag("ignoreBOM");
+    let fatal = flag("fatal")?;
+    let ignore_bom = flag("ignoreBOM")?;
     let proto = vm.realm.std.text_decoder;
     let d = Decoder {
         fatal,
@@ -2683,7 +2705,7 @@ fn decoder_decode(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         Value::Obj(o) => {
             let k = vm.atoms.intern_static("stream");
             let v = vm.get_obj(o, k);
-            vm.truthy(&v)
+            vm.truthy_kept(&v)?
         }
         Value::Null => false,
         _ => return Err(vm.type_error("TextDecoder.decode expects an options object.")),

@@ -79,6 +79,10 @@ pub enum HelperOp {
     Take(f64),
     Drop(f64),
     FlatMap(Value, Option<(Value, Value)>),
+    /// The source's values, each with the labels of this set: a labeled iterable's iterator for the steps that take
+    /// no labeled one (`yield*`, `for await`, see `label_vm.rs`).
+    #[cfg(feature = "labels")]
+    Label(u32),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -240,6 +244,12 @@ fn primed(vm: &mut Vm, iter: Value, next: Value, op: HelperOp) -> Value {
     let h = new_helper(vm, iter, next, op);
     vm.bytecode_builtin();
     h
+}
+
+/// An iterator of `iter`'s values, each with the labels of `set` (`HelperOp::Label`).
+#[cfg(feature = "labels")]
+pub(crate) fn label_helper(vm: &mut Vm, iter: Value, next: Value, set: u32) -> Value {
+    new_helper(vm, iter, next, HelperOp::Label(set))
 }
 
 fn new_helper(vm: &mut Vm, iter: Value, next: Value, op: HelperOp) -> Value {
@@ -823,6 +833,12 @@ fn apply(vm: &mut Vm, fr: Frame, id: Id, item: Value) -> Result<Option<Step>, Va
     let index = h.counter;
     let f = match &mut h.op {
         HelperOp::Wrap => return out(vm, fr, Some(item)).map(Some),
+        #[cfg(feature = "labels")]
+        HelperOp::Label(set) => {
+            let set = *set;
+            let item = vm.relabel(item, set);
+            return out(vm, fr, Some(item)).map(Some);
+        }
         HelperOp::Take(n) => {
             *n -= 1.0;
             return out(vm, fr, Some(item)).map(Some);
@@ -857,6 +873,16 @@ fn callback_returned(vm: &mut Vm, fr: Frame, r: Value) -> Result<Step, Value> {
     let id = helper_of(vm, fr);
     match helper_mut(vm, id).op {
         HelperOp::Filter(_) => {
+            // Which values it gives, and so when the loop over it runs, is the labeled answer's (`label_vm.rs`).
+            #[cfg(feature = "labels")]
+            let r = if r.is_lbl() {
+                match vm.callback_decides(r, "Iterator.prototype.filter") {
+                    Ok(r) => r,
+                    Err(e) => return close_throw(vm, fr, e),
+                }
+            } else {
+                r
+            };
             if vm.truthy(&r) {
                 let item = fr.get(vm, ITEM);
                 return out(vm, fr, Some(item));
@@ -976,6 +1002,9 @@ fn result_of(vm: &mut Vm, r: Value) -> Result<Option<Value>, Value> {
     };
     let (dk, vk) = (vm.names.done, vm.names.value);
     let done = vm.get_calling(rid, dk)?;
+    if_labels! {
+        let done = vm.done_labeled(done)?;
+    }
     if vm.truthy(&done) {
         return Ok(None);
     }
@@ -1227,6 +1256,14 @@ impl ForOf for Consume {
         let index = fr.index(vm, USE_INDEX);
         fr.set_index(vm, USE_INDEX, index + 1);
         let r = r.get();
+        // A callback's labeled answer decides where `some`, `every` and `find` stop (`label_vm.rs`).
+        #[cfg(feature = "labels")]
+        let r = match fr.index(vm, USE_MODE) {
+            SOME if r.is_lbl() => vm.callback_decides(r, "Iterator.prototype.some")?,
+            EVERY if r.is_lbl() => vm.callback_decides(r, "Iterator.prototype.every")?,
+            FIND if r.is_lbl() => vm.callback_decides(r, "Iterator.prototype.find")?,
+            _ => r,
+        };
         Ok(match fr.index(vm, USE_MODE) {
             REDUCE => {
                 fr.set(vm, USE_ACC, r);

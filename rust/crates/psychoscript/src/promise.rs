@@ -84,6 +84,9 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
         }
         Input::Returned(r) if kind == SESSION_GET => {
             let f = r.get();
+            // A getter may give a labeled function: the session's function, as the value it is.
+            #[cfg(feature = "labels")]
+            let f = vm.see_through(f);
             if vm.is_callable(&f) {
                 fr.set_index(vm, SETTLE_KIND, TRY);
                 let (this, argc) = (fr.slot(vm, SETTLE_THIS), fr.index(vm, SETTLE_ARGC));
@@ -105,7 +108,7 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
         Input::Returned(r) if kind == THENABLE_GET => {
             let then = r.get();
             let res = target;
-            if vm.is_callable(&then) {
+            if vm.callable_through(&then) {
                 fr.set_index(vm, SETTLE_KIND, THENABLE);
                 let (this, rej) = (fr.slot(vm, SETTLE_THIS), fr.slot(vm, SETTLE_B));
                 return Ok(fr.catching_list(
@@ -265,6 +268,10 @@ impl Vm {
         if !self.is_pending(p) {
             return;
         }
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(_) = v {
+            return self.resolve_labeled(p, v);
+        }
         if let Value::Obj(id) = v {
             if id == p {
                 let e = self.type_error("Chaining cycle detected for promise #<Promise>");
@@ -287,7 +294,7 @@ impl Vm {
             } else {
                 self.get_obj(id, then_key)
             };
-            if self.is_callable(&then) {
+            if self.callable_through(&then) {
                 self.jobs.push_back(Job::Thenable {
                     promise: p,
                     thenable: v,
@@ -366,7 +373,12 @@ impl Vm {
                 if let Value::Undef = then {
                     // A program `then` getter (see `resolve_promise`).
                     let (res, rej) = self.create_resolvers(promise);
-                    let getter = match thenable {
+                    // A labeled thenable's getter is its value's, called on it labeled (`Vm::resolve_labeled`).
+                    #[cfg(feature = "labels")]
+                    let holder = self.see_through(thenable);
+                    #[cfg(not(feature = "labels"))]
+                    let holder = thenable;
+                    let getter = match holder {
                         Value::Obj(id) => self
                             .accessor_on_chain(id, self.names.then)
                             .map_or(Value::Undef, |a| a.get),
@@ -536,6 +548,15 @@ impl Vm {
                 if self.outcome.is_none() {
                     self.outcome = Some(outcome);
                 }
+                Ok(())
+            }
+            #[cfg(feature = "labels")]
+            Reaction::Relabel { target, set } => {
+                let outcome = match outcome {
+                    Ok(v) => Ok(self.relabel(v, set)),
+                    Err(e) => Err(self.relabel(e, set)),
+                };
+                self.settle(target, outcome);
                 Ok(())
             }
         }

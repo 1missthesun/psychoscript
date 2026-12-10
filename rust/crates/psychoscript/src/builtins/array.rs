@@ -305,6 +305,10 @@ impl ForOf for ArrayFromIterable {
         if let Some(oid) = r.obj() {
             vm.heap.mark_contained_id(oid);
         }
+        #[cfg(feature = "labels")]
+        if r.is_lbl() {
+            vm.heap.mark_contained(r.get());
+        }
         let v = r.get();
         if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
             items.push(v);
@@ -566,6 +570,10 @@ pub(crate) fn from_like_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Ste
             if let Some(oid) = r.obj() {
                 vm.heap.mark_contained_id(oid);
             }
+            #[cfg(feature = "labels")]
+            if r.is_lbl() {
+                vm.heap.mark_contained(r.get());
+            }
             let v = r.get();
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
                 items.push(v);
@@ -600,9 +608,9 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     {
         charge_growth(vm, 1);
         let val = args[0];
-        if let Value::Obj(obj) = val {
+        if val.may_hold_obj() {
             vm.reject_circular(id, &val, "Array.push result")?;
-            vm.heap.mark_contained_id(obj);
+            vm.heap.mark_contained(val);
         }
         if let Kind::Array(items) = &mut vm.heap[id as usize].kind {
             if items.len() >= MAX_ARRAY_LEN {
@@ -616,9 +624,9 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     check_mutable(vm, id, Some(args.len() as i64))?;
     charge_growth(vm, args.len() as i64);
     for a in args {
-        if let Value::Obj(obj) = *a {
+        if a.may_hold_obj() {
             vm.reject_circular(id, a, "Array.push result")?;
-            vm.heap.mark_contained_id(obj);
+            vm.heap.mark_contained(*a);
         }
     }
     if is_sparse(vm, id) {
@@ -708,9 +716,9 @@ fn a_unshift(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     check_mutable(vm, id, Some(args.len() as i64))?;
     charge_growth(vm, args.len() as i64);
     for a in args {
-        if let Value::Obj(obj) = *a {
+        if a.may_hold_obj() {
             vm.reject_circular(id, a, "Array.unshift result")?;
-            vm.heap.mark_contained_id(obj);
+            vm.heap.mark_contained(*a);
         }
     }
     let items = array_items(vm, id)?;
@@ -770,9 +778,9 @@ fn a_splice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         let (start, count) = splice_args(vm, args, n)?;
         let insert: Vec<Value> = args.iter().skip(2).cloned().collect();
         for a in &insert {
-            if let Value::Obj(obj) = *a {
+            if a.may_hold_obj() {
                 vm.reject_circular(id, a, "Array.splice result")?;
-                vm.heap.mark_contained_id(obj);
+                vm.heap.mark_contained(*a);
             }
         }
         let growth = insert.len() as i64 - count as i64;
@@ -1313,6 +1321,14 @@ pub(crate) fn each_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
         Input::Start => {}
         Input::Returned(r) => {
             let i = fr.index(vm, EACH_I);
+            // A callback's labeled answer decides where `some`, `every` and the `find` methods stop, and what `filter`
+            // keeps (`label_vm.rs`).
+            #[cfg(feature = "labels")]
+            let r = if mode >= FILTER && r.is_lbl() {
+                Slot::pack(vm.callback_decides(r.get(), each_name(mode))?)
+            } else {
+                r
+            };
             if mode != FOR_EACH
                 && let Some(done) = each_visit(vm, fr, mode, i, r)
             {
@@ -1395,6 +1411,10 @@ fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<
             if let Some(oid) = r.obj() {
                 vm.heap.mark_contained_id(oid);
             }
+            #[cfg(feature = "labels")]
+            if r.is_lbl() {
+                vm.heap.mark_contained(r.get());
+            }
             let r = r.get();
             if let Some(Kind::Array(out)) = fr
                 .slot(vm, EACH_OUT)
@@ -1423,6 +1443,20 @@ fn each_visit(vm: &mut Vm, fr: Frame, mode: usize, i: usize, r: Slot) -> Option<
         FIND | FIND_LAST => vm.truthy(&r.get()).then(|| fr.get(vm, EACH_V)),
         FIND_INDEX | FIND_LAST_INDEX => vm.truthy(&r.get()).then_some(Value::Num(i as f64)),
         _ => None,
+    }
+}
+
+/// The built-in an `each` frame of `mode` runs, for a decision's detail.
+#[cfg(feature = "labels")]
+fn each_name(mode: usize) -> &'static str {
+    match mode {
+        FILTER => "Array.prototype.filter",
+        SOME => "Array.prototype.some",
+        EVERY => "Array.prototype.every",
+        FIND => "Array.prototype.find",
+        FIND_INDEX => "Array.prototype.findIndex",
+        FIND_LAST => "Array.prototype.findLast",
+        _ => "Array.prototype.findLastIndex",
     }
 }
 
@@ -1934,6 +1968,13 @@ pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
                 true => r.f(),
                 false => {
                     let v = r.get();
+                    // A labeled comparison decides the order the array is left in (`label_vm.rs`).
+                    if_labels! {
+                        if v.is_lbl() {
+                            let set = vm.set_of(&v);
+                            vm.decide(crate::labels::DecisionKind::Sort, set, None)?;
+                        }
+                    }
                     if !converted && vm.converts_by_call(&v, Hint::Number) {
                         fr.set_index(vm, SORT_CONV, 1);
                         return fr.convert(vm, v, Hint::Number);
@@ -2130,6 +2171,17 @@ fn flatten(vm: &Vm, out: &mut Vec<Value>, list: &[Value], depth: f64) {
         if let Value::Uninit = v {
             continue;
         }
+        // A labeled array is flattened too: what the result holds then depends on it, so its labels are met.
+        #[cfg(feature = "labels")]
+        if depth >= 1.0
+            && let (Value::Obj(o), set) = vm.unlabel(v)
+            && set != 0
+            && let Kind::Array(_) = &vm.heap[o as usize].kind
+        {
+            vm.label_seen(set);
+            flatten(vm, out, &[Value::Obj(o)], depth);
+            continue;
+        }
         if depth >= 1.0
             && let Value::Obj(o) = v
             && let Kind::Array(inner) = &vm.heap[*o as usize].kind
@@ -2203,7 +2255,19 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
     match input {
         Input::Returned(r) => {
             let mut flat = Vec::new();
-            match r.get() {
+            let r = r.get();
+            // A labeled array is flattened too: what the result holds then depends on it, so its labels are met.
+            #[cfg(feature = "labels")]
+            let r = match vm.unlabel(&r) {
+                (inner @ Value::Obj(i), set)
+                    if set != 0 && matches!(vm.heap[i as usize].kind, Kind::Array(_)) =>
+                {
+                    vm.label_seen(set);
+                    inner
+                }
+                _ => r,
+            };
+            match r {
                 Value::Obj(inner) if matches!(vm.heap[inner as usize].kind, Kind::Array(_)) => {
                     let m = len(vm, inner);
                     let inner_order = visit_order(vm, inner, m);

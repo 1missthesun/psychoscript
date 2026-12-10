@@ -355,8 +355,18 @@ impl Vm {
         key: Atom,
         flags: u8,
     ) -> Result<Option<(Value, Value)>, Value> {
+        // A labeled key decides which property is read (`Vm::key_through`): what is read carries its labels.
+        #[cfg(feature = "labels")]
+        let mut key_set = 0;
         let key = if flags & 2 != 0 {
             let k = self.pop();
+            // `Op::ToKey` asked about it already (`DecisionKind::Key`).
+            #[cfg(feature = "labels")]
+            let k = {
+                let (inner, set) = self.unlabel(&k);
+                key_set = set;
+                inner
+            };
             self.key_of(&k)?
         } else {
             key
@@ -374,6 +384,8 @@ impl Vm {
             }
             return Ok(Some((g, this)));
         }
+        #[cfg(feature = "labels")]
+        let v = self.relabel(v, key_set);
         self.push(v);
         if flags & 1 != 0 {
             self.push(this);

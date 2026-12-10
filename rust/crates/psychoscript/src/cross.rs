@@ -201,6 +201,11 @@ impl FastWalk {
             // A BigInt crosses only through the program's `toJSON`, which the walk calls.
             Value::Big(_) if crate::builtins::bigint::has_to_json(vm) => return Ok(Visited::Walk),
             Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => {
+                let inner = vm.crossed(*cur);
+                return self.step(vm, &inner, depth);
+            }
             Value::Obj(id) => *id,
         };
         if vm.heap[id as usize].is_callable() {
@@ -231,7 +236,7 @@ impl FastWalk {
         } else {
             vm.get(cur, tj)?
         };
-        if vm.is_callable(&to_json) {
+        if vm.callable_through(&to_json) {
             return Ok(match builtin_to_json(vm, id, &to_json) {
                 Some(j) => Visited::Done(Some(j)),
                 None => Visited::Walk,
@@ -402,6 +407,8 @@ fn plain_scalar(vm: &Vm, v: &Value) -> Option<Data> {
         Value::Num(n) => crate::convert::data_number(*n),
         Value::Str(s) => crate::convert::host_data(vm, *s),
         Value::Sym(_) | Value::Obj(_) | Value::Big(_) => Data::Object(Vec::new()),
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => return plain_scalar(vm, &vm.crossed(*v)),
     })
 }
 
@@ -451,7 +458,7 @@ fn thenable(vm: &mut Vm, v: &Value) -> bool {
         return true;
     }
     let t = vm.get_obj(*id, then);
-    vm.is_callable(&t)
+    vm.callable_through(&t)
 }
 
 /// Makes a walk over `roots` as a heap object.
@@ -764,6 +771,14 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 Act::Got(val)
             }
             Act::Got(val) => {
+                // A labeled promise is awaited, its labels crossed with the result (`Vm::crossed`).
+                #[cfg(feature = "labels")]
+                let val = match val {
+                    Value::Lbl(_) if vm.as_promise(&vm.see_through(val)).is_some() => {
+                        vm.crossed(val)
+                    }
+                    val => val,
+                };
                 if matches!(val, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Promise(_)))
                 {
                     if std::mem::take(&mut c.owed) {
@@ -775,36 +790,47 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 Act::Value(val)
             }
             Act::Value(val) => {
-                if let Value::Obj(_) | Value::Big(_) = val {
+                // A labeled value's `toJSON` is its value's, called on it labeled; its labels cross with the result
+                // whatever it gives (`Vm::crossed`).
+                #[cfg(feature = "labels")]
+                let target = vm.crossed(val);
+                #[cfg(not(feature = "labels"))]
+                let target = val;
+                if let Value::Obj(_) | Value::Big(_) = target {
                     let tj = vm.names.to_json;
-                    let f = vm.get(&val, tj)?;
-                    if vm.is_callable(&f) {
+                    let f = vm.get(&target, tj)?;
+                    if vm.callable_through(&f) {
                         let key = c.stack.last().expect("visit").key;
                         return Ok(Pause::Call([f, val, key]));
                     }
                 }
                 Act::Classify(val)
             }
-            Act::Classify(val) => match classify(vm, &val, &c.ancestors)? {
-                Class::Undefined => Act::Return(Value::Undef),
-                Class::Data => Act::Return(val),
-                Class::Null => Act::Return(Value::Null),
-                Class::Special => Act::Return(special(vm, &val)?),
-                Class::Set | Class::Object => {
-                    let target = match val {
-                        Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Set(_)) => {
-                            let items = match &vm.heap[id as usize].kind {
-                                Kind::Set(m) => m.iter().map(|(k, _)| *k).collect(),
-                                _ => Vec::new(),
-                            };
-                            vm.new_array(items)
-                        }
-                        v => v,
-                    };
-                    c.ancestors.push(target);
-                    enter(vm, c, target)?
+            Act::Classify(val) => {
+                // What a labeled value is made of crosses as its value (`Vm::crossed`).
+                #[cfg(feature = "labels")]
+                let val = vm.crossed(val);
+                match classify(vm, &val, &c.ancestors)? {
+                    Class::Undefined => Act::Return(Value::Undef),
+                    Class::Data => Act::Return(val),
+                    Class::Null => Act::Return(Value::Null),
+                    Class::Special => Act::Return(special(vm, &val)?),
+                    Class::Set | Class::Object => {
+                        let target = match val {
+                            Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Set(_)) => {
+                                let items = match &vm.heap[id as usize].kind {
+                                    Kind::Set(m) => m.iter().map(|(k, _)| *k).collect(),
+                                    _ => Vec::new(),
+                                };
+                                vm.new_array(items)
+                            }
+                            v => v,
+                        };
+                        c.ancestors.push(target);
+                        enter(vm, c, target)?
+                    }
                 }
-            },
+            }
             Act::Return(v) => {
                 c.stack.pop();
                 if c.stack.is_empty() {
@@ -957,6 +983,11 @@ fn classify(vm: &mut Vm, v: &Value, ancestors: &[Value]) -> Result<Class, Value>
         Value::Null | Value::Str(_) | Value::Bool(_) => return Ok(Class::Data),
         Value::Sym(_) => return Ok(Class::Special),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => {
+            let inner = vm.crossed(*v);
+            return classify(vm, &inner, ancestors);
+        }
         Value::Obj(id) => *id,
     };
     if vm.heap[id as usize].is_callable() {

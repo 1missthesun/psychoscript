@@ -594,6 +594,9 @@ pub(crate) fn read_result(
         return Ok(Err(Step::Pushed));
     }
     let d = vm.get_obj(rid, dk);
+    if_labels! {
+        let d = vm.done_labeled(d)?;
+    }
     if vm.truthy(&d) {
         return Ok(Ok(None));
     }
@@ -797,6 +800,9 @@ fn result_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         Input::Threw(e) => return Err(e),
         Input::Finished(_) => Value::Undef,
     };
+    if_labels! {
+        let d = vm.done_labeled(d)?;
+    }
     let done = vm.truthy(&d);
     if done && !both {
         return Ok(Step::Done(Value::Uninit));

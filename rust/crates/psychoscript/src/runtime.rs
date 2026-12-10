@@ -294,6 +294,9 @@ pub(crate) struct Setup {
     pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
     pub clock: Option<Arc<dyn crate::providers::ClockProvider>>,
     pub random: Option<Arc<dyn crate::providers::RandomProvider>>,
+    /// The hook of `Runtime::labels`, which turns labels on.
+    #[cfg(feature = "labels")]
+    pub labels: Option<Arc<crate::labels::LabelHook>>,
     pub measure_heap: bool,
     pub offload: bool,
     /// Native stack given to compiling a program or module in place; below the run budget, deeper programs move to a
@@ -316,6 +319,8 @@ impl Default for Setup {
             locale: None,
             clock: None,
             random: None,
+            #[cfg(feature = "labels")]
+            labels: None,
             measure_heap: false,
             offload: true,
             compile_stack_bytes: crate::run::RUN_STACK_BUDGET,
@@ -579,6 +584,25 @@ impl Runtime {
     /// provider.
     pub fn random(mut self, provider: impl crate::providers::RandomProvider + 'static) -> Self {
         Arc::make_mut(&mut self.setup).random = Some(Arc::new(provider));
+        self
+    }
+
+    /// Turns on value labels (Rust only, the `labels` feature, see `rust/LABELS.md`): a host function's result may
+    /// carry labels ([`HostValue::Labeled`]), what the program computes from a labeled value carries its labels, a host
+    /// function gets its arguments with theirs, and `hook` answers each control-flow decision a labeled value would
+    /// make: a [`Verdict`](crate::Verdict) lets it go on (or ends the run), a [`Failure`](crate::Failure) is thrown
+    /// there, located, as a host function's would be.
+    /// Off by default: a run makes no labeled value, and a host value with labels fails its crossing. On, a run that
+    /// never holds a labeled value runs its built-ins as with labels off.
+    #[cfg(feature = "labels")]
+    pub fn labels(
+        mut self,
+        hook: impl Fn(&crate::Decision<'_>) -> Result<crate::Verdict, crate::Failure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Arc::make_mut(&mut self.setup).labels = Some(Arc::new(hook));
         self
     }
 

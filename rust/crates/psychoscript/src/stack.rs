@@ -430,8 +430,12 @@ impl Vm {
             Value::Str(s) => self.text(s).to_owned(),
             _ => String::new(),
         };
-        let header = crate::convert::error_to_string(self, id);
+        let (name, message, _set) = crate::convert::error_parts_labeled(self, id);
+        let header = crate::convert::error_text(name, message);
         let text = self.string_val(format!("{header}{trace}"));
+        // Made of labeled values, it carries their labels.
+        #[cfg(feature = "labels")]
+        let text = self.relabel(text, _set);
         let p = &mut self.heap[id as usize].props.items[i];
         p.set_value(text);
         p.flags &= !PENDING_STACK;

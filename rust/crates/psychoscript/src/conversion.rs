@@ -471,6 +471,27 @@ impl Vm {
         extra2: u32,
     ) -> Res {
         use code::*;
+        // A labeled operand: the operation on the values, labeled (`label_vm.rs`). Member accesses take their labeled
+        // base or key themselves.
+        if_labels! {
+            if (a.is_lbl() || b.is_lbl() || c.is_lbl() || d.is_lbl())
+                && !matches!(
+                    code,
+                    GET_ELEM
+                        | SET_ELEM
+                        | DEL_ELEM
+                        | DEFINE_ELEM
+                        | TO_KEY
+                        | WRITE_KEY
+                        | GET_ELEM_OFF
+                        | SET_ELEM_OFF
+                        | PREP_ELEM_OFF
+                        | GET_ELEM_LOCAL
+                )
+            {
+                return self.labeled_op(code, a, b, c, d, extra, extra2);
+            }
+        }
         Ok(match code {
             SUB..=USHR => {
                 self.data_operands(&a, &b)?;

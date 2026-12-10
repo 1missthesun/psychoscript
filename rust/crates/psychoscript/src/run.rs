@@ -498,6 +498,9 @@ pub(crate) fn init_boot_vm(
     }
     vm.sync_boot_globals(boot.globals.len());
     let (entry_proto, global_base) = vm.append_program_after_boot(program, program_atoms)?;
+    if_labels! {
+        vm.classify_natives(None);
+    }
     Ok((vm, entry_proto, global_base))
 }
 
@@ -543,6 +546,8 @@ pub fn start(
         };
         let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
         host.set_providers(setup.clock.clone(), setup.random.clone());
+        #[cfg(feature = "labels")]
+        host.set_labels(setup.labels.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
         let (mut vm, entry_proto, global_base) =
             match init_boot_vm(host, setup.limits, &boot, &program, &atoms) {
@@ -579,12 +584,17 @@ pub fn start(
     }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
+    #[cfg(feature = "labels")]
+    host.set_labels(setup.labels.clone());
     host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, setup.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
     host::install(&mut vm, &program.globals);
+    if_labels! {
+        vm.classify_natives(None);
+    }
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(false, setup.measure_heap);
@@ -654,6 +664,8 @@ pub fn start_for_resume(
     if let Some(boot) = boot {
         let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
         host.set_providers(setup.clock.clone(), setup.random.clone());
+        #[cfg(feature = "labels")]
+        host.set_labels(setup.labels.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
         let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
             .map_err(crate::snapshot::SnapshotError::new)?;
@@ -674,6 +686,8 @@ pub fn start_for_resume(
     }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
+    #[cfg(feature = "labels")]
+    host.set_labels(setup.labels.clone());
     host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, restored.limits, atoms);
     // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
@@ -683,6 +697,9 @@ pub fn start_for_resume(
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
     host::install(&mut vm, &program.globals);
+    if_labels! {
+        vm.classify_natives(None);
+    }
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(true, setup.measure_heap);
@@ -760,7 +777,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
                 Err(e) => Err(diagnose(vm, &e, code)),
             },
         },
-        (None, Some(Err(e))) => Err(diagnose(vm, &e, code)),
+        (None, Some(Err(e))) => Err(diagnose_uncaught(vm, &e, code, "")),
         (None, None) => Err(diagnostic(
             DiagnosticKind::ExecutionFailure,
             "The program did not finish.".into(),
@@ -770,10 +787,28 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
         (Some((kind, message)), Ok(_)) => Err(diagnostic(kind, message)),
         (_, r) => r,
     };
+    // A result that held labeled values crosses as data without them once the hook allows it (`label_vm.rs`).
+    #[cfg(feature = "labels")]
+    let result = match result {
+        Ok(d) if vm.labels.is_some() => match vm.result_crossing() {
+            Ok(()) => Ok(d),
+            Err(e) => Err(diagnose(vm, &e, code)),
+        },
+        r => {
+            vm.take_crossed();
+            r
+        }
+    };
     let warnings = if result.is_ok() {
         warnings(vm, code)
     } else {
         Vec::new()
+    };
+    // The hook ended the run (`Verdict::Abort`), here or before: that is its outcome, where the decision was.
+    #[cfg(feature = "labels")]
+    let (result, warnings) = match vm.take_label_abort() {
+        Some(d) => (Err(d), Vec::new()),
+        None => (result, warnings),
     };
     let (logged, dropped) = vm.take_logs();
     let logs = logged
@@ -811,7 +846,7 @@ fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
                 Kind::Promise(d) => d.thrown.as_ref().map(|t| Box::new((reason, (**t).clone()))),
                 _ => None,
             };
-            diagnose_with(
+            diagnose_uncaught(
                 vm,
                 &reason,
                 code,
@@ -819,6 +854,16 @@ fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
             )
         })
         .collect()
+}
+
+/// The diagnostic for a value the run didn't catch, its message after `prefix`: with labels on, once the hook allows
+/// what it is made from to reach the host (`Vm::diagnose_crossing`).
+fn diagnose_uncaught(vm: &mut Vm, e: &Value, code: &str, prefix: &str) -> Diagnostic {
+    #[cfg(feature = "labels")]
+    if vm.labels.is_some() {
+        return vm.diagnose_crossing(e, |vm, e| diagnose_with(vm, e, code, prefix));
+    }
+    diagnose_with(vm, e, code, prefix)
 }
 
 /// The JSON text a diagnostic crosses the reference's boundary as, for the output budget.
@@ -854,6 +899,12 @@ pub(crate) fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
 
 /// The diagnostic for an uncaught value.
 pub(crate) fn diagnose(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
+    diagnose_uncaught(vm, e, code, "")
+}
+
+/// The diagnostic for an uncaught value, as `diagnose` makes it but without asking about its labels.
+#[cfg(feature = "labels")]
+pub(crate) fn diagnose_plain(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
     diagnose_with(vm, e, code, "")
 }
 
@@ -921,6 +972,15 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
         let stack = match pending {
             true => vm.fix_stack(id, sk),
             false => vm.peek(id, sk),
+        };
+        // A labeled one shows as its text, its labels met (`Vm::diagnose_crossing`).
+        #[cfg(feature = "labels")]
+        let stack = {
+            let (inner, set) = vm.unlabel(&stack);
+            if vm.in_label_mode() {
+                vm.label_seen(set);
+            }
+            inner
         };
         let text = match stack {
             Value::Str(s) if !vm.text(s).is_empty() => vm.text(s).to_owned(),

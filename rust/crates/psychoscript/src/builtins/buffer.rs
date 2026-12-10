@@ -53,6 +53,8 @@ fn node_error(vm: &mut Vm, kind: &str, message: &str, code: &str) -> Value {
 /// How Node's argument errors show the value they received.
 fn received(vm: &mut Vm, v: &Value) -> String {
     match v {
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => "a labeled value".into(),
         Value::Undef | Value::Uninit => "undefined".into(),
         Value::Null => "null".into(),
         Value::Str(s) => {

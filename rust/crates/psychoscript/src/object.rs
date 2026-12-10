@@ -804,6 +804,62 @@ pub enum FastMath {
     Min,
     Max,
     Imul,
+    /// With labels on, every built-in's class instead (`labels.rs`), which routes its calls through
+    /// `Vm::call_labeled`: what it does with labeled arguments. A run with labels off has none of these.
+    #[cfg(feature = "labels")]
+    LabelPure,
+    #[cfg(feature = "labels")]
+    LabelPureNoCallback,
+    #[cfg(feature = "labels")]
+    LabelStore,
+    #[cfg(feature = "labels")]
+    LabelInvoke,
+    #[cfg(feature = "labels")]
+    LabelMapKey,
+    #[cfg(feature = "labels")]
+    LabelIterate,
+    #[cfg(feature = "labels")]
+    LabelSort,
+    #[cfg(feature = "labels")]
+    LabelLog,
+    #[cfg(feature = "labels")]
+    LabelHost,
+    #[cfg(feature = "labels")]
+    LabelHook,
+    #[cfg(feature = "labels")]
+    LabelRegExp,
+    #[cfg(feature = "labels")]
+    LabelAssign,
+}
+
+#[cfg(feature = "labels")]
+impl FastMath {
+    /// Whether it is a label class (see above).
+    #[inline(always)]
+    pub fn is_label(self) -> bool {
+        self as u8 >= FastMath::LabelPure as u8
+    }
+
+    /// The label class of a code (`as u8`), as a snapshot saves it.
+    pub fn label_class(code: u8) -> Option<FastMath> {
+        use FastMath::*;
+        [
+            LabelPure,
+            LabelPureNoCallback,
+            LabelStore,
+            LabelInvoke,
+            LabelMapKey,
+            LabelIterate,
+            LabelSort,
+            LabelLog,
+            LabelHost,
+            LabelHook,
+            LabelRegExp,
+            LabelAssign,
+        ]
+        .into_iter()
+        .find(|c| *c as u8 == code)
+    }
 }
 
 pub enum Kind {
@@ -893,6 +949,13 @@ pub enum Kind {
     Accessor(Box<Accessor>),
     /// The integer of a `Value::Big`, immutable and never reachable as an object: in place up to 128 bits, boxed beyond (`BigNum`).
     BigInt(crate::builtins::bigint::BigNum),
+    /// The value and label set of a `Value::Lbl` (see `labels.rs`), immutable and never reachable as an object. The
+    /// value is never labeled itself.
+    #[cfg(feature = "labels")]
+    Labeled {
+        value: Value,
+        set: u32,
+    },
 }
 
 #[derive(Clone)]
@@ -1105,6 +1168,11 @@ impl Obj {
             },
             Kind::Accessor(a) => Kind::Accessor(a.clone()),
             Kind::BigInt(n) => Kind::BigInt(n.clone()),
+            #[cfg(feature = "labels")]
+            Kind::Labeled { value, set } => Kind::Labeled {
+                value: *value,
+                set: *set,
+            },
         };
         Ok(Obj {
             proto: self.proto,

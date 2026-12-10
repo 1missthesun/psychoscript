@@ -508,7 +508,7 @@ fn set_method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
         Input::Start => {}
         Input::Returned(r) => match phase {
             ASKING => {
-                let found = vm.truthy(&r.get());
+                let found = set_answer(vm, r.get(), name)?;
                 let item = fr.get(vm, SM_ITEM);
                 if answer(vm, name, result, item, found) {
                     return set_done(vm, Value::Bool(false));
@@ -618,7 +618,7 @@ fn ask_builtin(
     let mut at = 0;
     while let Some((item, _)) = table(vm, walk).next_entry(&mut at) {
         let r = vm.call_counted(&has, other, &[item])?;
-        let found = vm.truthy(&r);
+        let found = set_answer(vm, r, name)?;
         if answer(vm, name, result, item, found) {
             vm.bytecode_builtin();
             return Ok(Value::Bool(false));
@@ -627,6 +627,19 @@ fn ask_builtin(
     }
     vm.bytecode_builtin();
     Ok(set_result(result))
+}
+
+/// Whether `has(item)` said yes: a labeled answer decides what the method gives, which the hook is asked about
+/// (`DecisionKind::Branch`, `label_vm.rs`).
+#[inline]
+fn set_answer(vm: &mut Vm, r: Value, _name: &str) -> Result<bool, Value> {
+    #[cfg(feature = "labels")]
+    if r.is_lbl() {
+        let what = format!("Set.prototype.{_name}");
+        let decided = vm.callback_decides(r, &what)?;
+        return Ok(vm.truthy(&decided));
+    }
+    Ok(vm.truthy(&r))
 }
 
 /// What `has(item)` answered, for the methods that ask: whether that decides the result as `false`.

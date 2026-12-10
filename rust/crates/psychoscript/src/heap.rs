@@ -598,8 +598,13 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             w.bytes += ENTRY_BYTES * live as u64;
         }
     }
-    // The console lines the run keeps live in the VM, outside the heap, and count as they are logged.
-    w.bytes + vm.log_bytes
+    // The console lines the run keeps live in the VM, outside the heap, and count as they are logged; so do the run's
+    // label sets.
+    #[cfg(feature = "labels")]
+    let labels = vm.label_bytes();
+    #[cfg(not(feature = "labels"))]
+    let labels = 0;
+    w.bytes + vm.log_bytes + labels
 }
 
 fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
@@ -745,6 +750,8 @@ impl Walk<'_> {
     fn value(&mut self, v: Value) {
         match v {
             Value::Obj(id) => self.see(Ref::Obj(id)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(id) => self.see(Ref::Obj(id)),
             Value::Big(id) if crate::builtins::bigint::on_heap(id) => self.see(Ref::Obj(id)),
             Value::Str(s) => self.string(s),
             _ => {}

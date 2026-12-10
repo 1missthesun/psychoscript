@@ -711,6 +711,8 @@ fn this_promise(vm: &mut Vm, this: &Value, method: &str) -> Result<Id, Value> {
 
 fn promise_then(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = this_promise(vm, &this, "then")?;
+    #[cfg(feature = "labels")]
+    let p = vm.reacting_promise(p);
     let on_ful = reaction_handler(vm, arg(args, 0), "then")?;
     let on_rej = reaction_handler(vm, arg(args, 1), "then")?;
     let derived = vm.new_promise();
@@ -727,6 +729,8 @@ fn promise_then(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 
 fn promise_catch(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = this_promise(vm, &this, "catch")?;
+    #[cfg(feature = "labels")]
+    let p = vm.reacting_promise(p);
     let on_rej = reaction_handler(vm, arg(args, 0), "catch")?;
     let derived = vm.new_promise();
     vm.perform_then(
@@ -760,6 +764,8 @@ fn reaction_handler(vm: &mut Vm, f: Value, method: &str) -> Res {
 
 fn promise_finally(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = this_promise(vm, &this, "finally")?;
+    #[cfg(feature = "labels")]
+    let p = vm.reacting_promise(p);
     let cleanup = reaction_handler(vm, arg(args, 0), "finally")?;
     let derived = vm.new_promise();
     if vm.is_callable(&cleanup) {

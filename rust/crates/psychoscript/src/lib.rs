@@ -10,6 +10,30 @@
 
 #![deny(unsafe_code)]
 
+/// Code only a build with the `labels` feature has (see `labels.rs`): a build without it never sees these tokens.
+#[cfg(feature = "labels")]
+macro_rules! if_labels {
+    ($($t:tt)*) => { $($t)* };
+}
+#[cfg(not(feature = "labels"))]
+macro_rules! if_labels {
+    ($($t:tt)*) => {};
+}
+
+/// `lbl!(cond => { labeled } else { plain })`: the branch with the `labels` feature, only `plain` without it.
+#[cfg(feature = "labels")]
+macro_rules! lbl {
+    ($c:expr => $l:block else $e:block) => {
+        if $c $l else $e
+    };
+}
+#[cfg(not(feature = "labels"))]
+macro_rules! lbl {
+    ($c:expr => $l:block else $e:block) => {
+        $e
+    };
+}
+
 mod accessors;
 mod builtins;
 mod bytecode;
@@ -30,6 +54,10 @@ mod heap;
 mod host;
 mod host_function;
 mod iteration;
+#[cfg(feature = "labels")]
+mod label_vm;
+#[cfg(feature = "labels")]
+mod labels;
 mod live_session;
 pub mod locale;
 mod mem_stats;
@@ -68,11 +96,15 @@ pub use extension::Extension;
 #[cfg(feature = "gc-stats")]
 #[doc(hidden)]
 pub use gc::HeapStats;
+#[cfg(feature = "labels")]
+pub use host_function::LabeledValue;
 pub use host_function::{
     Call, CallType, DurableCall, DurableFunction, Failure, HostError, HostFunction, HostResult,
     HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, SuspendGuard, TypedArray,
     TypedKind,
 };
+#[cfg(feature = "labels")]
+pub use labels::{Decision, DecisionKind, Label, LabelHook, Labels, Verdict};
 pub use live_session::{LiveSession, Root};
 pub use mem_stats::AllocatedBytes;
 pub use module_bytes::DecodeError;

@@ -32,6 +32,11 @@ use crate::{DiagnosticKind, Json, Limits};
 /// Bumped whenever the shape of saved state changes.
 pub const FORMAT: u64 = 4;
 
+/// The format of a state saved by a run with labels on (`label_vm.rs`): only a build with the `labels` feature reads it.
+/// A run with labels off saves `FORMAT` whatever the build.
+#[cfg(feature = "labels")]
+pub const LABELED_FORMAT: u64 = 5;
+
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your
 /// own runtimes saved.
@@ -129,6 +134,45 @@ fn image() -> (Vm, usize) {
     (vm, base)
 }
 
+/// Whether a restored run holds what only a run with labels makes: a labeled value, an iterator or a reaction that
+/// labels what it gives, or a native frame running in label mode.
+#[cfg(feature = "labels")]
+fn holds_labels(vm: &Vm) -> bool {
+    use crate::builtins::iterator::HelperOp;
+    let relabels = |r: &Reaction| matches!(r, Reaction::Relabel { .. });
+    let labeled_frame =
+        |k: &FrameKind| matches!(k, FrameKind::Native(crate::native::NativeOp::Labeled, _));
+    let saved_labeled = |s: &SavedFrame| {
+        s.frame
+            .iter()
+            .chain(s.above.iter())
+            .any(|f| labeled_frame(&f.kind))
+    };
+    vm.heap.iter().any(|o| match &o.kind {
+        Kind::Labeled { .. } => true,
+        Kind::IterHelper(h) => matches!(h.op, HelperOp::Label(_)),
+        Kind::Promise(p) => p.reactions.iter().any(relabels),
+        Kind::Generator(
+            crate::object::GenState::Suspended(s) | crate::object::GenState::Running(s),
+        ) => saved_labeled(s),
+        Kind::AsyncGenerator(g) => matches!(
+            &g.state,
+            crate::object::GenState::Suspended(s) | crate::object::GenState::Running(s)
+                if saved_labeled(s)
+        ),
+        _ => false,
+    }) || vm
+        .jobs
+        .iter()
+        .any(|j| matches!(j, Job::Reaction(r, ..) if relabels(r)))
+        || vm.frames.iter().any(|f| labeled_frame(&f.kind))
+        || vm
+            .coroutines
+            .iter()
+            .filter_map(|c| c.saved.as_deref())
+            .any(saved_labeled)
+}
+
 /// The natives made outside the image, with their names.
 fn named_natives() -> impl Iterator<Item = (&'static str, NativeFn)> {
     host::snapshot_natives()
@@ -186,8 +230,12 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
     for name in names {
         h.text(name);
     }
-    // Writing to it can't fail.
+    // Writing to it can't fail. A labeled frame's step is the labels feature's, which doesn't make another build.
     for op in (0..).map_while(crate::native::NativeOp::from_code) {
+        #[cfg(feature = "labels")]
+        if matches!(op, crate::native::NativeOp::Labeled) {
+            continue;
+        }
         let _ = write!(h, "{op:?},");
     }
     for id in 0..bufs {
@@ -318,6 +366,8 @@ impl Fnv {
             Value::Sym(s) => (7, s as u64),
             Value::Big(b) => (8, b as u64),
             Value::Uninit => (9, 0),
+            #[cfg(feature = "labels")]
+            Value::Lbl(l) => (10, l as u64),
         };
         self.n(tag);
         self.n(n);
@@ -362,6 +412,9 @@ pub(crate) fn hosts_id_with(
                     shape(item, &format!("{label}.{k}"), text);
                 }
             }
+            // A labeled global is the value it holds.
+            #[cfg(feature = "labels")]
+            HostValue::Labeled(l) => shape(l.value(), label, text),
             _ => {}
         }
     }
@@ -457,6 +510,8 @@ fn val(v: &Value) -> J {
         Value::Sym(s) => J::from(format!("y{s}")),
         Value::Big(b) => J::from(format!("b{b}")),
         Value::Uninit => J::from("i"),
+        #[cfg(feature = "labels")]
+        Value::Lbl(l) => J::from(format!("l{l}")),
     }
 }
 
@@ -705,8 +760,17 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
         header["limits"]["maxSteps"] = json!(n);
         header["budget"]["stepsUsed"] = json!(vm.steps_used());
     }
+    // Only a state that holds labels is one a build without them can't read.
+    #[cfg(feature = "labels")]
+    let format = if state.get("labels").is_some() {
+        LABELED_FORMAT
+    } else {
+        FORMAT
+    };
+    #[cfg(not(feature = "labels"))]
+    let format = FORMAT;
     Ok(Snapshot(
-        json!({ "format": FORMAT, "header": header, "state": state }),
+        json!({ "format": format, "header": header, "state": state }),
     ))
 }
 
@@ -805,6 +869,43 @@ impl Enc<'_> {
                     })
                     .collect::<Vec<_>>(),
                 "loads": loaded.loads,
+            });
+        }
+        // Only a run with labels on has them (`label_vm.rs`): its interned label sets, its built-ins' frames in label
+        // mode, and the labels its result held.
+        #[cfg(feature = "labels")]
+        // A run that never held a labeled value saves what a run with labels off does (`LabelState::live`).
+        if let Some(l) = vm.labels.as_deref()
+            && l.live.get()
+        {
+            state["labels"] = json!({
+                "sets": l
+                    .saved_sets()
+                    .iter()
+                    .map(|s| match s {
+                        Ok(labels) => labels_json(labels),
+                        Err((a, b)) => json!([a, b]),
+                    })
+                    .collect::<Vec<_>>(),
+                "frames": l
+                    .frames
+                    .borrow()
+                    .iter()
+                    .map(|w| {
+                        w.map_or(J::Null, |w| {
+                            json!([w.op.code(), w.sub, w.set, w.carry, w.native, w.store, w.allowed])
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                "crossed": l.crossed.get(),
+                "classes": vm
+                    .label_classes()
+                    .iter()
+                    .map(|(f, c, name)| match name {
+                        Some(name) => json!([f, c, &**name]),
+                        None => json!([f, c]),
+                    })
+                    .collect::<Vec<_>>(),
             });
         }
         Ok(state)
@@ -1007,6 +1108,8 @@ impl Enc<'_> {
             Kind::Storage(data) => json!(["st", bytes_hex(data)]),
             // Hexadecimal converts in linear time either way; decimal is quadratic for large values.
             Kind::BigInt(n) => json!(["bi", n.to_big().to_str_radix(16)]),
+            #[cfg(feature = "labels")]
+            Kind::Labeled { value, set } => json!(["lb", val(value), set]),
             Kind::TextDecoder(d) => {
                 json!(["td", d.fatal, d.ignore_bom, bytes_hex(&d.queued), d.seen])
             }
@@ -1023,6 +1126,8 @@ impl Enc<'_> {
                         val(f),
                         inner.map_or(J::Null, |(a, b)| json!([val(&a), val(&b)]))
                     ]),
+                    #[cfg(feature = "labels")]
+                    HelperOp::Label(set) => json!(["label", set]),
                 };
                 let state = match h.state {
                     HelperState::Start => 0,
@@ -1279,6 +1384,8 @@ fn reaction(r: &Reaction) -> J {
         Reaction::AwaitGen(g) => json!(["awaitgen", g]),
         Reaction::GenReturn(g) => json!(["genreturn", g]),
         Reaction::FromSync { made, done, close } => json!(["fromsync", made, done, opt_id(*close)]),
+        #[cfg(feature = "labels")]
+        Reaction::Relabel { target, set } => json!(["relabel", target, set]),
     }
 }
 
@@ -1315,6 +1422,8 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
         h.run.clone(),
     );
     host.extra = h.extra.clone();
+    #[cfg(feature = "labels")]
+    host.set_labels(h.label_hook());
     // A boot run's base starts from the boot image, as the run did.
     if let Some(boot) = vm.host.boot() {
         let (fresh, _, _) = crate::run::init_boot_vm(host, *vm.limits, boot, &program, &atoms)
@@ -1376,6 +1485,8 @@ fn collect_functions(v: &HostValue, out: &mut Vec<HostFunction>) {
                 collect_functions(c, out);
             }
         }
+        #[cfg(feature = "labels")]
+        HostValue::Labeled(l) => collect_functions(l.value(), out),
         _ => {}
     }
 }
@@ -1454,6 +1565,11 @@ fn host_value<'v>(v: &'v HostValue) -> J {
                 next.extend(e.cause.as_deref().map(Next::Value));
                 next.extend(fields(&e.fields));
             }
+            #[cfg(feature = "labels")]
+            HostValue::Labeled(l) => {
+                nodes.push(labels_node(l.labels()));
+                next.push(Next::Value(l.value()));
+            }
             _ => nodes.push(scalar_node(v)),
         }
         next[first..].reverse();
@@ -1464,6 +1580,30 @@ fn host_value<'v>(v: &'v HostValue) -> J {
 #[inline(never)]
 fn count_node(tag: &str, n: usize) -> J {
     json!([tag, n])
+}
+
+/// A labeled host value's labels, before its value.
+#[cfg(feature = "labels")]
+#[inline(never)]
+fn labels_node(labels: &crate::Labels) -> J {
+    json!(["lab", labels_json(labels)])
+}
+
+#[cfg(feature = "labels")]
+pub(crate) fn labels_json(labels: &crate::Labels) -> J {
+    J::Array(labels.iter().map(|l| J::from(l.as_str())).collect())
+}
+
+#[cfg(feature = "labels")]
+pub(crate) fn labels_from(j: &J) -> R<crate::Labels> {
+    let items = j
+        .as_array()
+        .ok_or_else(|| invalid("a label set is not a list."))?;
+    let mut out = Vec::with_capacity(items.len());
+    for l in items {
+        out.push(crate::Label::new(string(l)?));
+    }
+    Ok(crate::Labels::new(out))
 }
 
 #[inline(never)]
@@ -1510,6 +1650,8 @@ fn scalar_node(v: &HostValue) -> J {
         | HostValue::Map(_)
         | HostValue::Set(_)
         | HostValue::Error(_) => J::Null,
+        #[cfg(feature = "labels")]
+        HostValue::Labeled(_) => J::Null,
     }
 }
 
@@ -1742,6 +1884,9 @@ enum Open {
     Set(Vec<HostValue>, usize),
     /// An error, whether its cause is still to come (it comes first), and the key of its next field once read.
     Error(Box<HostError>, bool, Option<crate::HostString>, usize),
+    /// A labeled value's labels, and its value once read.
+    #[cfg(feature = "labels")]
+    Labeled(crate::Labels, Option<HostValue>),
 }
 
 impl Open {
@@ -1749,6 +1894,8 @@ impl Open {
         match self {
             Open::Array(_, n) | Open::Object(_, _, n) | Open::Map(_, _, n) | Open::Set(_, n) => *n,
             Open::Error(_, cause, _, n) => *n + usize::from(*cause),
+            #[cfg(feature = "labels")]
+            Open::Labeled(_, v) => usize::from(v.is_none()),
         }
     }
 
@@ -1801,6 +1948,8 @@ impl Open {
                     *n -= 1;
                 }
             }
+            #[cfg(feature = "labels")]
+            Open::Labeled(_, inner) => *inner = Some(v.ok_or_else(hole)?),
         }
         Ok(())
     }
@@ -1812,6 +1961,8 @@ impl Open {
             Open::Map(entries, ..) => HostValue::Map(entries),
             Open::Set(items, _) => HostValue::Set(items),
             Open::Error(e, ..) => HostValue::Error(e),
+            #[cfg(feature = "labels")]
+            Open::Labeled(labels, v) => v.unwrap_or_default().labeled(labels),
         }
     }
 }
@@ -1845,6 +1996,8 @@ fn host_value_within(j: &J, deepest: usize) -> R<HostValue> {
             Some("o") => Some(Open::Object(Vec::new(), None, count(1)?)),
             Some("m") => Some(Open::Map(Vec::new(), None, count(1)?)),
             Some("set") => Some(Open::Set(Vec::new(), count(1)?)),
+            #[cfg(feature = "labels")]
+            Some("lab") => Some(Open::Labeled(labels_from(at(node, 1)?)?, None)),
             Some("e") => {
                 let error = HostError {
                     name: text_from(at(node, 1)?)?,
@@ -2017,6 +2170,9 @@ struct Dec<'p> {
     bufs_len: usize,
     protos: usize,
     sources: Vec<Arc<crate::bytecode::ModuleSource>>,
+    /// The objects that are labeled values: only `"l"` refers to one, and `"l"` to nothing else.
+    #[cfg(feature = "labels")]
+    labeled: rustc_hash::FxHashSet<u32>,
     _p: std::marker::PhantomData<&'p ()>,
 }
 
@@ -2089,6 +2245,10 @@ impl Dec<'_> {
                     if o as usize >= self.heap_len {
                         return Err(invalid("an object reference is out of range."));
                     }
+                    #[cfg(feature = "labels")]
+                    if self.labeled.contains(&o) {
+                        return Err(invalid("an object reference names a labeled value."));
+                    }
                     Value::Obj(o)
                 }
                 t if t.starts_with('b') => {
@@ -2097,6 +2257,14 @@ impl Dec<'_> {
                         return Err(invalid("a BigInt reference is out of range."));
                     }
                     Value::Big(b)
+                }
+                #[cfg(feature = "labels")]
+                t if t.starts_with('l') => {
+                    let l = id(t)?;
+                    if !self.labeled.contains(&l) {
+                        return Err(invalid("a labeled value reference names no labeled value."));
+                    }
+                    Value::Lbl(l)
                 }
                 t if t.starts_with('y') => {
                     let a = id(t)?;
@@ -2185,6 +2353,11 @@ impl Dec<'_> {
                 made: self.id(at(j, 1)?)?,
                 done: boolean(at(j, 2)?)?,
                 close: self.opt_id(at(j, 3)?)?,
+            },
+            #[cfg(feature = "labels")]
+            "relabel" => Reaction::Relabel {
+                target: self.id(at(j, 1)?)?,
+                set: u32_(at(j, 2)?)?,
             },
             _ => return Err(invalid(format!("unknown reaction {tag}."))),
         })
@@ -2618,6 +2791,15 @@ impl Dec<'_> {
                     .ok_or_else(|| invalid("a typed array's kind is unknown."))?,
             })),
             "st" => Kind::Storage(hex_bytes(&string(f(1)?)?)?),
+            // A labeled value holds a value that isn't one: never another labeled value, nor itself.
+            #[cfg(feature = "labels")]
+            "lb" => match self.val(f(1)?)? {
+                Value::Lbl(_) => return Err(invalid("a labeled value holds a labeled value.")),
+                value => Kind::Labeled {
+                    value,
+                    set: u32_(f(2)?)?,
+                },
+            },
             "bi" => {
                 let digits = string(f(1)?)?;
                 let magnitude = digits.strip_prefix('-').unwrap_or(&digits);
@@ -2651,6 +2833,8 @@ impl Dec<'_> {
                             p => Some((self.val(at(p, 0)?)?, self.val(at(p, 1)?)?)),
                         },
                     ),
+                    #[cfg(feature = "labels")]
+                    Some("label") => HelperOp::Label(u32_(at(op, 1)?)?),
                     _ => return Err(invalid("an iterator helper is unknown.")),
                 };
                 let state = match uint(f(5)?)? {
@@ -2766,7 +2950,13 @@ pub struct Restored {
 /// checks its host globals (`hosts_id`).
 pub fn header(snapshot: &Snapshot) -> R<Restored> {
     let s = &snapshot.0;
-    if s.get("format").and_then(J::as_u64) != Some(FORMAT) {
+    let format = s.get("format").and_then(J::as_u64);
+    #[cfg(feature = "labels")]
+    let format = format
+        .filter(|f| *f == LABELED_FORMAT)
+        .map(|_| FORMAT)
+        .or(format);
+    if format != Some(FORMAT) {
         return Err(invalid("its format is unknown."));
     }
     let header = field(s, "header")?;
@@ -2999,12 +3189,37 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     }
     let rest = field_list(st, "heap")?;
     let changed = field_list(st, "changed")?;
+    // Which objects are labeled values, read ahead so a reference to one is checked as it is decoded.
+    #[cfg(feature = "labels")]
+    let labeled = {
+        let tagged = |o: &J| {
+            at(o, 3)
+                .ok()
+                .and_then(|k| at(k, 0).ok())
+                .and_then(J::as_str)
+                == Some("lb")
+        };
+        let mut labeled = rustc_hash::FxHashSet::default();
+        for c in changed {
+            if tagged(at(c, 1)?) {
+                labeled.insert(u32_(at(c, 0)?)?);
+            }
+        }
+        for (i, o) in rest.iter().enumerate() {
+            if tagged(o) {
+                labeled.insert((base.heap + i) as u32);
+            }
+        }
+        labeled
+    };
     let dec = Dec {
         natives: natives(),
         heap_len: base.heap + rest.len(),
         bufs_len: vm.atoms.counts().0,
         protos: vm.protos.len(),
         sources: restored_sources,
+        #[cfg(feature = "labels")]
+        labeled,
         _p: std::marker::PhantomData,
     };
     if vm.heap.len() != base.heap {
@@ -3016,15 +3231,31 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for _ in 0..rest.len() {
         vm.heap.push(Obj::new(None, Kind::Ordinary));
     }
+    #[cfg(feature = "labels")]
+    let mut decoded = rustc_hash::FxHashSet::default();
     for c in changed {
         let id = usize_(at(c, 0)?)?;
         if id >= base.heap {
             return Err(invalid("a changed built-in is out of range."));
         }
+        // Each once: a second one would replace what the first said, a labeled value included.
+        #[cfg(feature = "labels")]
+        if !decoded.insert(id) {
+            return Err(invalid("a changed built-in is saved twice."));
+        }
         vm.heap[id] = dec.obj(vm, at(c, 1)?)?;
     }
     for (i, o) in rest.iter().enumerate() {
         vm.heap[base.heap + i] = dec.obj(vm, o)?;
+    }
+    // What `l<id>` references name is a labeled value, as decoded.
+    #[cfg(feature = "labels")]
+    if dec
+        .labeled
+        .iter()
+        .any(|l| !matches!(vm.heap[*l as usize].kind, Kind::Labeled { .. }))
+    {
+        return Err(invalid("a labeled value reference names no labeled value."));
     }
     // Every heap object is decoded; verify weak collection keys are not host namespaces (matching `weak_key`).
     for o in vm.heap.iter() {
@@ -3040,6 +3271,9 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     }
     // The restored state may hold what this runtime made anew for the run, a host global's value.
     vm.heap.mark_all_contained();
+    if_labels! {
+        vm.flag_natives();
+    }
 
     // A boot run's cells start from the boot image's, saved as they are now rather than rebuilt from the image.
     if base.cells > 0 {
@@ -3122,6 +3356,119 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             }))
         }
     };
+    #[cfg(feature = "labels")]
+    let labeled = vm.labels.as_deref();
+    #[cfg(not(feature = "labels"))]
+    let labeled: Option<&()> = None;
+    match (st.get("labels"), labeled) {
+        #[cfg(feature = "labels")]
+        (Some(j), Some(l)) => {
+            // A set is its labels, or (two numbers) the union of two sets before it.
+            let mut sets = Vec::new();
+            for s in field_list(j, "sets")? {
+                let pair = s
+                    .as_array()
+                    .filter(|p| p.len() == 2 && p.iter().all(J::is_number));
+                sets.push(match pair {
+                    Some(p) => Err((u32_(&p[0])?, u32_(&p[1])?)),
+                    None => Ok(labels_from(s)?),
+                });
+            }
+            if !matches!(sets.first(), Some(Ok(s)) if s.is_empty()) {
+                return Err(invalid("the label sets don't start with the empty one."));
+            }
+            let count = sets.len();
+            if !l.restore_sets(sets) {
+                return Err(invalid("a label set is out of range."));
+            }
+            let mut frames = Vec::new();
+            for f in field_list(j, "frames")? {
+                frames.push(match f {
+                    J::Null => None,
+                    f => {
+                        let op = u16::try_from(uint(at(f, 0)?)?)
+                            .ok()
+                            .and_then(crate::native::NativeOp::from_code)
+                            .ok_or_else(|| invalid("a labeled frame's step is unknown."))?;
+                        let sub = u16::try_from(uint(at(f, 1)?)?)
+                            .map_err(|_| invalid("a labeled frame's step is unknown."))?;
+                        let set = u32_(at(f, 2)?)?;
+                        let carry = u32_(at(f, 3)?)?;
+                        let native = u32_(at(f, 4)?)?;
+                        let store = at(f, 5)?
+                            .as_bool()
+                            .ok_or_else(|| invalid("a labeled frame is malformed."))?;
+                        let allowed = u32_(at(f, 6)?)?;
+                        if [set, carry, allowed].iter().any(|s| *s as usize >= count) {
+                            return Err(invalid("a label set is out of range."));
+                        }
+                        Some(crate::label_vm::Wrapped::restored(
+                            op, sub, set, carry, native, store, allowed,
+                        ))
+                    }
+                });
+            }
+            *l.frames.borrow_mut() = frames;
+            let crossed = u32_(field(j, "crossed")?)?;
+            if crossed as usize >= count {
+                return Err(invalid("a label set is out of range."));
+            }
+            l.crossed.set(crossed);
+            let relabels = |r: &Reaction| match r {
+                Reaction::Relabel { set, .. } => *set,
+                _ => 0,
+            };
+            for o in vm.heap.iter() {
+                let set = match &o.kind {
+                    Kind::Labeled { set, .. } => *set,
+                    Kind::IterHelper(h) => match h.op {
+                        crate::builtins::iterator::HelperOp::Label(set) => set,
+                        _ => 0,
+                    },
+                    Kind::Promise(p) => p.reactions.iter().map(relabels).max().unwrap_or(0),
+                    _ => 0,
+                };
+                if set as usize >= count {
+                    return Err(invalid("a label set is out of range."));
+                }
+            }
+            for job in &vm.jobs {
+                if let Job::Reaction(r, ..) = job
+                    && relabels(r) as usize >= count
+                {
+                    return Err(invalid("a label set is out of range."));
+                }
+            }
+            // A run that had made a label set had held a labeled value: its built-ins take their label classes, the
+            // ones they were given when they were made.
+            l.live.set(count > 1);
+            let mut classes = Vec::new();
+            for c in field_list(j, "classes")? {
+                let code = u8::try_from(uint(at(c, 1)?)?)
+                    .map_err(|_| invalid("a built-in's label class is unknown."))?;
+                let name = match c.get(2) {
+                    Some(n) => Some(string(n)?),
+                    None => None,
+                };
+                classes.push((u32_(at(c, 0)?)?, code, name));
+            }
+            if !vm.restore_label_classes(classes) {
+                return Err(invalid("a built-in's label class is unknown."));
+            }
+            vm.flag_natives();
+        }
+        (Some(_), None) => {
+            return Err(SnapshotError::new(
+                "This state was saved by a run with labels on; resume it with a runtime that has them (Runtime::labels).",
+            ));
+        }
+        _ => {}
+    }
+    // Labeled values, and what makes or runs them, come only with the labels they were saved with.
+    #[cfg(feature = "labels")]
+    if st.get("labels").is_none() && holds_labels(vm) {
+        return Err(invalid("it holds labeled values but no labels."));
+    }
     vm.session = match st.get("session") {
         None => None,
         Some(s) => Some(Box::new(crate::session::SessionState {
@@ -3192,6 +3539,18 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for i in inbox {
         let entry = restore_settlement(vm, &dec, i)?;
         vm.inbox.push_back(entry);
+    }
+    // A state saved with labels off, resumed with them: its built-ins' classes by where they are under their own
+    // names, once the realm is back. A native the program made (a promise's resolve function) has none.
+    #[cfg(feature = "labels")]
+    if st.get("labels").is_none() && vm.labels.is_some() {
+        let lazy: rustc_hash::FxHashSet<Id> = vm.lazy_builtins.iter().copied().collect();
+        let builtins = vm
+            .native_ids()
+            .into_iter()
+            .filter(|i| (*i as usize) < base.heap || lazy.contains(i))
+            .collect();
+        vm.classify_natives(Some(&builtins));
     }
     Ok(())
 }

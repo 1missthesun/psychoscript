@@ -24,10 +24,10 @@ impl RegExpData {
     fn has(&self, flag: char) -> bool {
         self.flags.contains(flag)
     }
-    fn global(&self) -> bool {
+    pub(crate) fn global(&self) -> bool {
         self.has('g')
     }
-    fn sticky(&self) -> bool {
+    pub(crate) fn sticky(&self) -> bool {
         self.has('y')
     }
     fn full_unicode(&self) -> bool {

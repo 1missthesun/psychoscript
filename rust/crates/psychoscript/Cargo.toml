@@ -32,6 +32,9 @@ preserve-order = ["serde_json/preserve_order"]
 test262 = []
 # Per-run heap counts and collection pauses through `Run::heap_stats`, for the memory benchmarks in bench/ only.
 gc-stats = []
+# Value labels and the control-flow hook (`Runtime::labels`, see rust/LABELS.md). Off, the VM builds as without them,
+# instruction for instruction; on, a runtime still has them off unless it turns them on.
+labels = []
 
 [dependencies]
 icu_calendar = { version = "2.4", default-features = false, optional = true }

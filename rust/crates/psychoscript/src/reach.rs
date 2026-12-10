@@ -121,6 +121,26 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     for (p, _) in &vm.inbox {
         t.id(*p);
     }
+    // The built-ins the run's labels class, and the atoms they are named by (`label_vm.rs`): one the program deleted
+    // stays, so the table never names an object or an atom the collector freed or made again.
+    #[cfg(feature = "labels")]
+    if let Some(l) = vm.labels.as_deref() {
+        for id in l.classes.borrow().keys() {
+            t.id(*id);
+        }
+        for name in l.names.borrow().values() {
+            match name {
+                crate::label_vm::NameOf::Global(a) | crate::label_vm::NameOf::Member(_, a) => {
+                    t.atom(*a)
+                }
+                crate::label_vm::NameOf::Of(g, _, k) => {
+                    t.atom(*g);
+                    t.atom(*k);
+                }
+                crate::label_vm::NameOf::Text(_) => {}
+            }
+        }
+    }
     for c in &vm.coroutines {
         if let Some(s) = &c.saved {
             t.saved(s);
@@ -281,6 +301,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
         match v {
             Value::Big(id) if !crate::builtins::bigint::on_heap(*id) => {}
             Value::Obj(id) | Value::Big(id) => (self.0)(Ref::Obj(*id)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(id) => (self.0)(Ref::Obj(*id)),
             Value::Str(s) => (self.0)(Ref::Str(*s)),
             _ => {}
         }
@@ -367,6 +389,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                     self.id(*c);
                 }
             }
+            #[cfg(feature = "labels")]
+            Reaction::Relabel { target, .. } => self.id(*target),
         }
     }
 
@@ -458,6 +482,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                         }
                     }
                     HelperOp::Wrap | HelperOp::Take(_) | HelperOp::Drop(_) => {}
+                    #[cfg(feature = "labels")]
+                    HelperOp::Label(_) => {}
                 }
             }
             Kind::Url(u) => self.id(u.params),
@@ -481,6 +507,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 self.id(*sync);
                 self.val(next);
             }
+            #[cfg(feature = "labels")]
+            Kind::Labeled { value, .. } => self.val(value),
         }
     }
 }

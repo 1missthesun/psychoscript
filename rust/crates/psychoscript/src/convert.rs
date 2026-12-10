@@ -147,8 +147,14 @@ fn to_data_inner(
     key: Key,
     stack: &mut Vec<Id>,
 ) -> Result<Option<Data>, Value> {
+    if_labels! {
+        let v = &vm.crossed(*v);
+    }
     let v = apply_to_json(vm, v, key, None)?;
     let v = crate::builtins::exotic::json_value(vm, &v, true)?;
+    if_labels! {
+        let v = vm.crossed(v);
+    }
     Ok(Some(match &v {
         Value::Null => Data::Null,
         Value::Bool(b) => Data::Bool(*b),
@@ -156,6 +162,8 @@ fn to_data_inner(
         Value::Str(s) => host_data(vm, *s),
         Value::Undef | Value::Uninit | Value::Sym(_) => return Ok(None),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => return Ok(None),
         Value::Obj(id) => {
             let id = *id;
             if vm.heap[id as usize].is_callable() {
@@ -193,7 +201,10 @@ fn to_data_inner(
                 }
                 Kind::Error(_) => {
                     let mut map = Vec::new();
-                    let (name, message) = error_parts(vm, id);
+                    // What it is made of crosses as the rest of the result does (`Vm::crossed`).
+                    let (name, message, _set) = error_parts_labeled(vm, id);
+                    #[cfg(feature = "labels")]
+                    vm.crossed_set(_set);
                     map.push((
                         "name".into(),
                         Data::String(HostString::from_run_text(&name)),
@@ -258,9 +269,9 @@ fn apply_to_json(vm: &mut Vm, v: &Value, key: Key, mode: Option<&Mode>) -> Res {
     if let Value::Big(_) = v {
         let k = vm.names.to_json;
         let f = vm.get(v, k)?;
-        if vm.is_callable(&f) {
+        if vm.callable_through(&f) {
             let kv = key_value(vm, key);
-            return vm.call(&f, *v, &[kv]);
+            return vm.call_through(&f, *v, &[kv]);
         }
         return Ok(*v);
     }
@@ -276,7 +287,7 @@ fn apply_to_json(vm: &mut Vm, v: &Value, key: Key, mode: Option<&Mode>) -> Res {
     {
         let k = vm.names.to_json;
         let f = vm.get_obj(*id, k);
-        if vm.is_callable(&f) {
+        if vm.callable_through(&f) {
             // The native walk calls only Date's and URL's own; any other makes it start over as the internal walk.
             if let Some(mode) = mode
                 && !native_to_json(vm, &f)
@@ -285,28 +296,59 @@ fn apply_to_json(vm: &mut Vm, v: &Value, key: Key, mode: Option<&Mode>) -> Res {
                 return Ok(Value::Undef);
             }
             let kv = key_value(vm, key);
-            return vm.call(&f, *v, &[kv]);
+            return vm.call_through(&f, *v, &[kv]);
         }
     }
     Ok(*v)
 }
 
 pub fn error_parts(vm: &mut Vm, id: Id) -> (String, String) {
+    let (name, message, _set) = error_parts_labeled(vm, id);
+    // Shown in label mode (`console`, `JSON.stringify`, a diagnostic), the labels of what it is made of are met.
+    #[cfg(feature = "labels")]
+    if vm.in_label_mode() {
+        vm.label_seen(_set);
+    }
+    (name, message)
+}
+
+/// An error's name and message, and the labels of the values they are made of (0 without labels).
+pub fn error_parts_labeled(vm: &mut Vm, id: Id) -> (String, String, u32) {
     let (nk, mk) = (vm.names.name, vm.names.message);
-    let name = match vm.peek(id, nk) {
+    let (name, message) = (vm.peek(id, nk), vm.peek(id, mk));
+    // A labeled part is its value's text. One that is an object converts as a labeled value does (`Vm::convert_through`):
+    // in label mode the program's `toString` gets it labeled, and elsewhere it calls nothing and is empty.
+    #[cfg(feature = "labels")]
+    let ((name, a), (message, b)) = {
+        let part = |vm: &Vm, v: Value| match vm.unlabel(&v) {
+            (Value::Obj(_), set) => (v, set),
+            plain => plain,
+        };
+        (part(vm, name), part(vm, message))
+    };
+    #[cfg(feature = "labels")]
+    let set = vm.union(a, b);
+    #[cfg(not(feature = "labels"))]
+    let set = 0;
+    let name = match name {
         Value::Undef => "Error".to_owned(),
         v => vm.quiet_string(&v),
     };
-    let message = match vm.peek(id, mk) {
+    let message = match message {
         Value::Undef => String::new(),
         v => vm.quiet_string(&v),
     };
-    (name, message)
+    (name, message, set)
 }
 
 /// `Error.prototype.toString`.
 pub fn error_to_string(vm: &mut Vm, id: Id) -> String {
     let (name, message) = error_parts(vm, id);
+    error_text(name, message)
+}
+
+/// An error's text of its name and message, as `Error.prototype.toString` makes it.
+pub fn error_text(name: String, message: String) -> String {
     if message.is_empty() {
         return name;
     }
@@ -470,8 +512,10 @@ enum Written {
 }
 
 #[allow(clippy::too_many_arguments)]
-// Apart in a debug build, to keep the frames of a deep value small; inlined in a release build.
+// Apart in a debug build, to keep the frames of a deep value small; inlined in a release build, where with labels it
+// grows past what the inliner takes on its own.
 #[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(all(feature = "labels", not(debug_assertions)), inline(always))]
 fn write_head(
     vm: &mut Vm,
     out: &mut String,
@@ -484,6 +528,10 @@ fn write_head(
 ) -> Result<Written, Value> {
     if mode.restart.get() {
         return Ok(Written::Done(false));
+    }
+    // A labeled value is written as its value, its labels going to the text.
+    if_labels! {
+        let v = vm.seen(v);
     }
     // Every value is checked, a primitive too: the native walk stops past the run's value depth.
     if stack.len() > mode.max {
@@ -517,6 +565,11 @@ fn write_head(
         }
     }
     let mut v = apply_to_json(vm, &v, key, Some(mode))?;
+    // `toJSON` gave a labeled value: written as its value, its labels going to the text.
+    #[cfg(feature = "labels")]
+    {
+        v = vm.seen(v);
+    }
     if crate::builtins::exotic::may_have_json_forms(vm) {
         let headers =
             matches!(v, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Headers(_)));
@@ -539,6 +592,9 @@ fn write_head(
         Value::Sym(_) => out.push_str("{}"),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, false)),
         Value::Undef | Value::Uninit => return Ok(Written::Done(false)),
+        // Seen through above: a labeled value never holds another.
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => unreachable!("a labeled value holds no labeled value"),
         Value::Obj(id) => {
             let id = *id;
             if vm.heap[id as usize].is_callable() {
@@ -889,7 +945,7 @@ fn call_to_json(
     out: &mut String,
     f: Value,
 ) -> Result<Option<crate::native::Step>, Value> {
-    if !vm.is_callable(&f) {
+    if !vm.callable_through(&f) {
         return Ok(None);
     }
     let kv = walk_key(vm, fr);
@@ -984,6 +1040,10 @@ fn stringify_walk(
             }
             Stage::Check => {
                 let v = fr.get(vm, J_VAL);
+                // A labeled value's `toJSON` is its value's, called on it labeled; its labels go to the text.
+                if_labels! {
+                    let v = vm.seen(v);
+                }
                 if matches!(v, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Promise(_)))
                 {
                     return Err(vm.invalid_data(
@@ -1216,10 +1276,17 @@ fn emit(
     depth: usize,
 ) -> Result<Stage, Value> {
     let mut v = fr.get(vm, J_VAL);
+    // A labeled value is written as its value, its labels going to the text.
+    if_labels! {
+        v = vm.seen(v);
+    }
     if crate::builtins::exotic::may_have_json_forms(vm) {
         let headers =
             matches!(v, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Headers(_)));
         v = crate::builtins::exotic::json_value(vm, &v, false)?;
+        if_labels! {
+            v = vm.seen(v);
+        }
         // Headers are JSON of their own in the reference, a record of their entries: neither the replacer nor the
         // walk reaches inside, though a property list still picks among them. They are written on the native walk.
         if headers {
@@ -1237,6 +1304,8 @@ fn emit(
         // `$JsonSpecial` of a value that is not an object: an empty object.
         Value::Sym(_) => out_value(vm, fr, out, indent, depth, |_, out| out.push_str("{}")),
         Value::Big(_) => Err(crate::builtins::bigint::json_error(vm, false)),
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => Ok(Stage::After(false)),
         Value::Obj(id) => {
             if vm.heap[id as usize].is_callable() {
                 return Ok(Stage::After(false));
@@ -1839,6 +1908,15 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
         return;
     }
     match v {
+        // A labeled value shows as its value; `console` asks the hook before it writes the text (`Vm::log_check`).
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => {
+            let (inner, set) = vm.unlabel(v);
+            if vm.in_label_mode() {
+                vm.label_seen(set);
+            }
+            format_inner(vm, out, &inner, seen)
+        }
         Value::Undef => out.push_str("undefined"),
         Value::Uninit | Value::Null => out.push_str("null"),
         Value::Str(s) => quote_str(vm, out, *s),

@@ -229,8 +229,17 @@ impl Vm {
     }
 
     /// A native's result, failed instead when it reached a program accessor it cannot call.
-    #[inline]
+    #[cfg_attr(not(feature = "labels"), inline)]
+    #[cfg_attr(feature = "labels", inline(always))]
     pub(crate) fn checked_native(&mut self, r: Res) -> Res {
+        // A built-in not in label mode that read a labeled value fails rather than drop its labels (`label_vm.rs`).
+        if_labels! {
+            if self.label_fault_pending()
+                && let Some(e) = self.take_label_fault()
+            {
+                return Err(e);
+            }
+        }
         match self.reads.fault.take() {
             None => r,
             Some(key) => Err(self.unreachable_accessor(key)),
@@ -1271,10 +1280,10 @@ impl Vm {
                 x
             };
             match i {
-                0 => desc.enumerable = Some(self.truthy(&x)),
-                1 => desc.configurable = Some(self.truthy(&x)),
+                0 => desc.enumerable = Some(self.truthy_kept(&x)?),
+                1 => desc.configurable = Some(self.truthy_kept(&x)?),
                 2 => desc.value = Some(x),
-                3 => desc.writable = Some(self.truthy(&x)),
+                3 => desc.writable = Some(self.truthy_kept(&x)?),
                 _ => {
                     let callable = matches!(x, Value::Obj(f) if self.heap[f as usize].is_callable() && !self.is_namespace(f));
                     if !matches!(x, Value::Undef) && !callable {
@@ -1305,7 +1314,9 @@ impl Vm {
         key: Atom,
         desc: &Descriptor,
     ) -> Result<(), Value> {
-        if let Some(v @ Value::Obj(_)) = desc.value {
+        if let Some(v) = desc.value
+            && v.may_hold_obj()
+        {
             let label = if matches!(self.heap[id as usize].kind, Kind::Array(_)) {
                 "Array assignment result"
             } else {

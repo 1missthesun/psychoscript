@@ -87,7 +87,7 @@ pub(crate) fn write(value: &HostValue) -> String {
 }
 
 fn write_into(value: &HostValue, out: &mut String) {
-    match value {
+    match value.unlabeled() {
         HostValue::Null => out.push_str("null"),
         HostValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         HostValue::Number(n) => number(*n, out),
@@ -126,10 +126,10 @@ fn write_into(value: &HostValue, out: &mut String) {
     }
 }
 
-/// What `JSON.stringify` leaves out of an object.
+/// What `JSON.stringify` leaves out of an object: a labeled value as its value (the app has no labels).
 fn skipped(v: &HostValue) -> bool {
     matches!(
-        v,
+        v.unlabeled(),
         HostValue::Undefined
             | HostValue::Function(_)
             | HostValue::Durable(_)

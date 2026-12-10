@@ -46,6 +46,8 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn get_computed(&mut self, v: &Value, key: Atom, computed: bool) -> Res {
         match v {
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => self.get_labeled(v, key, computed),
             Value::Obj(id) => {
                 if key == self.names.stack {
                     let v = self.get_stack(*id);
@@ -123,6 +125,20 @@ impl Vm {
                 Err(self.nullish_read(t, &k))
             }
         }
+    }
+
+    /// A member read through a labeled value: the member of its value, with its labels. A program getter it meets is
+    /// called with the labeled value as `this`, so what it reads from it carries them too.
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn get_labeled(&mut self, v: &Value, key: Atom, computed: bool) -> Res {
+        let (inner, set) = self.unlabel(v);
+        let r = self.get_computed(&inner, key, computed)?;
+        if self.getter_hit.is_some() {
+            return Ok(r);
+        }
+        Ok(self.relabel(r, set))
     }
 
     /// A destructuring pattern's read: a member read, except that a promise's missing key reads as undefined
@@ -327,7 +343,13 @@ impl Vm {
         self.op_access = false;
         let r = self.call(&del, Value::Obj(id), &[k, Value::Bool(computed)]);
         self.op_access = outer;
-        r.map(|ret| self.truthy(&ret))
+        let ret = r?;
+        // What `delete` gives can't carry the labels of the hook's answer: one that has them fails.
+        #[cfg(feature = "labels")]
+        if ret.is_lbl() {
+            return Err(self.label_unsupported("A host-items object's delete"));
+        }
+        Ok(self.truthy(&ret))
     }
 
     /// The accessor property `key` a primitive's wrapper prototype chain has first, if any.
@@ -507,6 +529,8 @@ impl Vm {
                 };
                 return Err(self.nullish_read(t, &k));
             }
+            #[cfg(feature = "labels")]
+            (Value::Lbl(_), _) | (_, Value::Lbl(_)) => return self.get_elem_labeled(v, k),
             _ => {}
         }
         let a = self.key_of(k)?;
@@ -516,6 +540,11 @@ impl Vm {
     #[inline(never)]
     pub fn key_of(&mut self, k: &Value) -> Result<Atom, Value> {
         Ok(match k {
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => {
+                let inner = self.key_through(k)?;
+                return self.key_of(&inner);
+            }
             Value::Str(s) => self.atoms.intern_id(*s),
             Value::Num(n) => {
                 let s = num_to_string(*n);
@@ -666,6 +695,8 @@ impl Vm {
             let mut spill = false;
             if let Kind::Array(items) | Kind::Arguments(items) = &o.kind {
                 for v in items {
+                    #[cfg(feature = "labels")]
+                    let v = &self.see_through(*v);
                     if let Value::Obj(child) = *v {
                         if child == container {
                             return true;
@@ -683,8 +714,12 @@ impl Vm {
             }
             if !spill {
                 for p in &o.props.items {
+                    #[cfg(feature = "labels")]
+                    let pv = self.see_through(p.value());
+                    #[cfg(not(feature = "labels"))]
+                    let pv = p.value();
                     if p.flags & ACCESSOR == 0
-                        && let Value::Obj(child) = p.value()
+                        && let Value::Obj(child) = pv
                     {
                         if child == container {
                             return true;
@@ -732,8 +767,12 @@ impl Vm {
                 continue;
             }
             let o = &self.heap[id as usize];
+            #[cfg(feature = "labels")]
+            let obj = |v: Value| self.see_through(v).as_obj();
+            #[cfg(not(feature = "labels"))]
+            let obj = |v: Value| v.as_obj();
             if let Kind::Array(items) | Kind::Arguments(items) = &o.kind {
-                pending.extend(items.iter().filter_map(Value::as_obj));
+                pending.extend(items.iter().filter_map(|v| obj(*v)));
             } else if !matches!(o.kind, Kind::Ordinary | Kind::HostItems(_) | Kind::Error(_)) {
                 continue;
             }
@@ -742,7 +781,7 @@ impl Vm {
                     .items
                     .iter()
                     .filter(|p| p.flags & ACCESSOR == 0)
-                    .filter_map(|p| p.value().as_obj()),
+                    .filter_map(|p| obj(p.value())),
             );
         }
         false
@@ -760,6 +799,9 @@ impl Vm {
         value: &Value,
         label: &str,
     ) -> Result<(), Value> {
+        // A labeled value refers to what its value does.
+        #[cfg(feature = "labels")]
+        let value = &self.see_through(*value);
         let Value::Obj(start) = value else {
             return Ok(());
         };
@@ -783,7 +825,12 @@ impl Vm {
     /// The circularity check of a member assignment `o[k] = v`.
     #[inline]
     pub fn check_assignment(&mut self, o: &Value, v: &Value) -> Result<(), Value> {
-        if let (Value::Obj(c), Value::Obj(_)) = (o, v) {
+        // A write through a labeled object reaches its value (`label_vm.rs`).
+        #[cfg(feature = "labels")]
+        let o = &self.see_through(*o);
+        if let Value::Obj(c) = o
+            && v.may_hold_obj()
+        {
             let label = if matches!(self.heap[*c as usize].kind, Kind::Array(_)) {
                 "Array assignment result"
             } else {
@@ -798,6 +845,8 @@ impl Vm {
     /// `assignToReference`.
     pub fn check_assignment_at(&mut self, o: &Value, key: Atom, v: &Value) -> Result<(), Value> {
         let r = self.check_assignment(o, v);
+        #[cfg(feature = "labels")]
+        let o = &self.see_through(*o);
         if r.is_err()
             && let Value::Obj(id) = o
             && (self.accessor_on_chain(*id, key).is_some()
@@ -828,6 +877,13 @@ impl Vm {
     ) -> Result<(), Value> {
         match v {
             Value::Obj(id) => self.set_obj_computed(*id, key, val, computed),
+            // A write through a labeled object reaches the object: what reads it through the labeled value gets its
+            // labels.
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => {
+                let inner = self.unlabel(v).0;
+                self.set_computed(&inner, key, val, computed)
+            }
             // The reference resolves the base as a read does, so a nullish one fails as a read.
             Value::Undef | Value::Null | Value::Uninit => {
                 let k = self.key_text(key);
@@ -894,6 +950,11 @@ impl Vm {
                     "undefined"
                 };
                 Err(self.nullish_read(t, &k))
+            }
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => {
+                let inner = self.unlabel(v).0;
+                self.check_writable(&inner, key)
             }
             // A primitive has no field to write: the write fails as it would.
             v => self.set(v, key, Value::Undef),
@@ -1300,6 +1361,12 @@ impl Vm {
         computed: bool,
     ) -> Result<bool, Value> {
         let Value::Obj(id) = v else {
+            if_labels! {
+                if let Value::Lbl(_) = v {
+                    let inner = self.unlabel(v).0;
+                    return self.delete_computed(&inner, key, computed);
+                }
+            }
             return self.delete_primitive(v, key);
         };
         let id = *id;
@@ -1386,6 +1453,13 @@ impl Vm {
 
     #[inline(never)]
     pub fn has_property(&mut self, o: &Value, k: &Value) -> Result<bool, Value> {
+        // Membership on labeled operands: the answer is of their values, labeled by the caller (`Op::In`).
+        if_labels! {
+            if o.is_lbl() || k.is_lbl() {
+                let (o, k) = (self.seen(*o), self.seen(*k));
+                return self.has_property(&o, &k);
+            }
+        }
         // A small non-negative integer in an array is one of its own elements or nothing, as the reference tests it
         // on the array's items: a hole is not inherited.
         if let (Value::Obj(id), Value::Num(n)) = (o, k)
@@ -1480,6 +1554,12 @@ impl Vm {
 
     #[inline(never)]
     pub fn instance_of(&mut self, v: &Value, c: &Value) -> Result<bool, Value> {
+        if_labels! {
+            if v.is_lbl() || c.is_lbl() {
+                let (v, c) = (self.seen(*v), self.seen(*c));
+                return self.instance_of(&v, &c);
+            }
+        }
         let Value::Obj(cid) = c else {
             return Err(self.type_error("The right-hand side of 'instanceof' is not callable."));
         };
@@ -1656,6 +1736,18 @@ impl Vm {
                 .items
                 .iter()
                 .all(|p| self.atoms.index(p.key).is_none() && p.flags & ACCESSOR == 0);
+            // With labels a property's value has a case more, which the iterator's loop pays for on each one.
+            #[cfg(feature = "labels")]
+            if simple {
+                let mut out = Vec::with_capacity(props.items.len());
+                for p in &props.items {
+                    if p.flags & ENUMERABLE != 0 && p.key > SYM_LAST {
+                        out.push((p.key, p.value()));
+                    }
+                }
+                return out;
+            }
+            #[cfg(not(feature = "labels"))]
             if simple {
                 return props
                     .items
@@ -1766,6 +1858,11 @@ impl Vm {
     /// An object spread of `v` into `target`: null and undefined spread nothing.
     #[inline(never)]
     pub(crate) fn spread_props(&mut self, target: Id, v: &Value) -> Result<(), Value> {
+        if_labels! {
+            if let Value::Lbl(_) = v {
+                return self.copy_props_labeled(target, v, &[]);
+            }
+        }
         if !v.is_nullish() {
             self.enumerable_source("Object spread", v)?;
         }
@@ -1799,6 +1896,11 @@ impl Vm {
         v: &Value,
         excluded: &[Atom],
     ) -> Result<(), Value> {
+        if_labels! {
+            if let Value::Lbl(_) = v {
+                return self.copy_props_labeled(target, v, excluded);
+            }
+        }
         self.enumerable_source("Object destructuring", v)?;
         if self.copies_by_frame(v) {
             return self
@@ -1817,6 +1919,13 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn for_in_source(&mut self, v: &Value) -> Result<(), Value> {
         match v {
+            // Which keys a labeled object has decides how often the loop runs.
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => {
+                let (inner, set) = self.unlabel(v);
+                self.decide(crate::labels::DecisionKind::Iterate, set, None)?;
+                self.for_in_source(&inner)
+            }
             Value::Obj(id) if self.is_namespace(*id) => Ok(()),
             v if v.is_nullish() => Ok(()),
             v => self.enumerable_source("for...in", v),
@@ -1916,6 +2025,10 @@ impl Vm {
 
     pub fn truthy(&self, v: &Value) -> bool {
         match v {
+            // In a built-in running in label mode, its result carries the labels; the instructions that branch ask the
+            // hook first (`Vm::branch_labeled`).
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => self.truthy_labeled(v),
             Value::Bool(b) => *b,
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
             Value::Str(s) => !self.atoms.get(*s).is_empty(),
@@ -1936,6 +2049,8 @@ impl Vm {
     #[inline]
     pub fn type_of(&self, v: &Value) -> &'static str {
         match v {
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => self.type_of_labeled(v),
             Value::Undef | Value::Uninit => "undefined",
             Value::Null => "object",
             Value::Bool(_) => "boolean",
@@ -1977,6 +2092,11 @@ impl Vm {
     #[inline(never)]
     pub fn number_of(&mut self, v: &Value) -> Result<f64, Value> {
         Ok(match v {
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => {
+                let inner = self.convert_through(v)?;
+                return self.number_of(&inner);
+            }
             Value::Num(n) => *n,
             Value::Str(s) => str_to_num(self.atoms.get(*s)),
             Value::Bool(b) => *b as u8 as f64,
@@ -2002,6 +2122,11 @@ impl Vm {
     #[inline(never)]
     pub fn string_of(&mut self, v: &Value) -> Result<StrId, Value> {
         Ok(match v {
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => {
+                let inner = self.convert_through(v)?;
+                return self.string_of(&inner);
+            }
             Value::Str(s) => *s,
             Value::Num(n) => {
                 if *n >= 0.0 && *n < 10.0 && n.fract() == 0.0 {
@@ -2049,6 +2174,8 @@ impl Vm {
     #[inline]
     pub fn lookup_map_key(&self, v: &Value) -> Option<MapKey> {
         Some(match v {
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => return self.map_key_labeled(v),
             Value::Undef | Value::Uninit => MapKey::Undef,
             Value::Null => MapKey::Null,
             Value::Bool(b) => MapKey::Bool(*b),
@@ -2067,10 +2194,47 @@ impl Vm {
         })
     }
 
+    /// Whether `f` can be called: with labels, a labeled function too (`toJSON`, `then`), whose call asks the hook
+    /// (`DecisionKind::Callee`).
+    #[inline(always)]
+    pub(crate) fn callable_through(&self, f: &Value) -> bool {
+        #[cfg(feature = "labels")]
+        if f.is_lbl() {
+            return self.is_callable(&self.see_through(*f));
+        }
+        self.is_callable(f)
+    }
+
+    /// `call` of what `callable_through` said can be called: a labeled function once the hook allows it.
+    #[inline]
+    pub(crate) fn call_through(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
+        #[cfg(feature = "labels")]
+        if f.is_lbl() {
+            let (inner, set) = self.unlabel(f);
+            self.decide(crate::labels::DecisionKind::Callee, set, None)?;
+            return self.call(&inner, this, args);
+        }
+        self.call(f, this, args)
+    }
+
+    /// `truthy` of a flag a built-in keeps (a property descriptor's, a decoder's option): with labels, a labeled one
+    /// asks the hook first where the built-in keeps what it is given (`Vm::truthy_kept_labeled`).
+    #[inline(always)]
+    pub(crate) fn truthy_kept(&mut self, v: &Value) -> Result<bool, Value> {
+        #[cfg(feature = "labels")]
+        if v.is_lbl() {
+            return self.truthy_kept_labeled(v);
+        }
+        Ok(self.truthy(v))
+    }
+
     #[inline]
     pub fn map_key(&mut self, v: &Value) -> MapKey {
         match v {
             Value::Str(s) => MapKey::Str(self.atoms.intern_id(*s)),
+            // A labeled key is its value's (`label_vm.rs`): a built-in reading it carries its labels.
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => self.map_key_of_labeled(v),
             // Only a string's key can be missing.
             _ => self.lookup_map_key(v).unwrap_or(MapKey::Undef),
         }
@@ -2078,7 +2242,14 @@ impl Vm {
 
     /// A Map or Set key as its entry keeps it: a string as its atom's own string, so the entry keeps the atom, and
     /// with it the key's hash, alive.
-    pub fn map_entry_key(&self, key: MapKey, k: Value) -> Value {
+    #[inline]
+    pub fn map_entry_key(&mut self, key: MapKey, k: Value) -> Value {
+        // A labeled key is kept with its labels: iterating the Map or Set gives it labeled.
+        if_labels! {
+            if let Value::Lbl(_) = k {
+                return self.map_entry_key_labeled(key, k);
+            }
+        }
         match key {
             MapKey::Str(a) => self.atom_val(a),
             _ => k,
@@ -2100,6 +2271,11 @@ impl Vm {
     /// calls `toString` and `valueOf` as bytecode calls them (see `builtins/fuel.rs`).
     pub fn primitive_of(&mut self, v: &Value, hint: Hint) -> Res {
         let Value::Obj(id) = v else {
+            if_labels! {
+                if let Value::Lbl(_) = v {
+                    return self.primitive_labeled(v, hint);
+                }
+            }
             return Ok(*v);
         };
         // A namespace is not an object to the reference's `$vmToPrimitive`: it stays as it is, for nothing.
@@ -2215,6 +2391,8 @@ impl Vm {
                 let y = self.atoms.get(*y).to_owned();
                 return self.concat(&x, &y);
             }
+            #[cfg(feature = "labels")]
+            (Value::Lbl(_), _) | (_, Value::Lbl(_)) => return self.labeled_add(a, b),
             _ => {}
         }
         self.data_operands(&a, &b)?;
@@ -2679,6 +2857,10 @@ impl Vm {
         };
         let (dk, vk) = (self.names.done, self.names.value);
         let d = self.get_calling(*rid, dk)?;
+        // A labeled `done` decides when the iteration ends (`label_vm.rs`).
+        if_labels! {
+            let d = self.done_labeled(d)?;
+        }
         let done = self.truthy(&d);
         Ok((self.get_calling(*rid, vk)?, done))
     }
@@ -2688,6 +2870,11 @@ impl Vm {
     /// frame, which writes the instruction's iterator record in `slot` itself: the caller sees `Vm::entered`.
     #[inline(never)]
     pub fn get_async_iterator(&mut self, v: &Value, ctx: u8, slot: u32) -> Res {
+        if_labels! {
+            if let Value::Lbl(_) = v {
+                return self.open_async_labeled(v, ctx, slot);
+            }
+        }
         if let Value::Obj(id) = v {
             // A program getter is called from the frame, which opens with what it gives.
             if self.has_program_getter(*id, SYM_ASYNC_ITERATOR) {
@@ -2946,7 +3133,14 @@ impl Vm {
     /// iterator is stepped directly only when its record keeps no `next` (see `Vm::record_next_of`).
     #[inline(never)]
     pub fn iter_step_with(&mut self, it: &Value, next: Value) -> Result<Option<Value>, Value> {
-        let Value::Obj(id) = it else { return Ok(None) };
+        let Value::Obj(id) = it else {
+            if_labels! {
+                if let Value::Lbl(_) = it {
+                    return self.iter_step_labeled(it, next);
+                }
+            }
+            return Ok(None);
+        };
         let id = *id;
         let direct = next.is_nullish();
         match &self.heap[id as usize].kind {
@@ -3057,6 +3251,9 @@ impl Vm {
                 };
                 let done = self.names.done;
                 let d = self.get_calling(rid, done)?;
+                if_labels! {
+                    let d = self.done_labeled(d)?;
+                }
                 if self.truthy(&d) {
                     return Ok(None);
                 }
@@ -3068,7 +3265,15 @@ impl Vm {
 
     #[inline(never)]
     pub fn iter_close(&mut self, it: &Value) -> Result<(), Value> {
-        let Value::Obj(id) = it else { return Ok(()) };
+        let Value::Obj(id) = it else {
+            if_labels! {
+                if let Value::Lbl(_) = it {
+                    let inner = self.unlabel(it).0;
+                    return self.iter_close(&inner);
+                }
+            }
+            return Ok(());
+        };
         let id = *id;
         match &self.heap[id as usize].kind {
             Kind::Generator(GenState::Suspended(_)) => {

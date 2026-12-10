@@ -137,10 +137,21 @@ fn call(vm: &mut Vm, name: &str, args: &[Data]) {
     let key = vm
         .atoms
         .intern(&crate::strings::external_text(name.to_owned()));
-    let read = match exports {
-        Value::Obj(_) => vm.op_read(&exports, key),
+    // The host calls the session's functions: labeled ones too, as the values they are (`label_vm.rs`). The function
+    // is called on the exports as they are, labels and all.
+    #[cfg(feature = "labels")]
+    let holder = vm.unlabel(&exports).0;
+    #[cfg(not(feature = "labels"))]
+    let holder = exports;
+    let read = match holder {
+        Value::Obj(_) => vm.op_read(&holder, key),
         _ => Ok(Read::Value(Value::Undef)),
     };
+    #[cfg(feature = "labels")]
+    let read = read.map(|r| match r {
+        Read::Value(f) => Read::Value(vm.unlabel(&f).0),
+        r => r,
+    });
     let target = match read {
         Ok(Read::Value(f)) if vm.is_callable(&f) => Ok(f),
         Ok(Read::Value(_)) => {
@@ -397,6 +408,17 @@ impl<'a> HostCtx<'a> {
         Self { vm, span }
     }
 
+    /// A failure as the host gets it. A labeled value met where its labels can't go (`Vm::label_signal`) has no
+    /// instruction here to finish it: the host gets the error it is.
+    fn failure(&mut self, e: Value) -> Val<'a> {
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(crate::label_vm::SIGNAL_ID) = e {
+            self.vm.take_signal();
+            return Val::of(self.vm.label_unsupported("This operation"));
+        }
+        Val::of(e)
+    }
+
     pub(crate) fn into_parts(self) -> (&'a mut Vm, Option<crate::time::Instant>) {
         (self.vm, self.span)
     }
@@ -432,13 +454,49 @@ impl<'a> HostCtx<'a> {
         self.vm.type_of(&v.v)
     }
 
+    /// The labels of `v` itself, with [`Runtime::labels`](crate::Runtime::labels) on: `None` when it has none. The
+    /// other methods read a labeled value as the value itself (its text, bytes, keys, a call of it, a write to it),
+    /// except that what [`HostCtx::get`] and [`HostCtx::get_index`] read from a labeled object carries its labels, as
+    /// in the program. `Val`'s own methods don't see through labels: [`HostCtx::unlabel`] first.
+    #[cfg(feature = "labels")]
+    pub fn labels(&self, v: Val<'a>) -> Option<crate::Labels> {
+        match self.vm.set_of(&v.v) {
+            0 => None,
+            set => Some(self.vm.labels_of(set)),
+        }
+    }
+
+    /// `v` with `labels` added to its own, for the program to carry; as it is in a run with labels off.
+    #[cfg(feature = "labels")]
+    pub fn label(&mut self, v: Val<'a>, labels: &crate::Labels) -> Val<'a> {
+        let set = self.vm.intern_labels(labels);
+        Val::of(self.vm.relabel(v.v, set))
+    }
+
+    /// The host's explicit declassification: `v` without its own labels (those of what it holds stay). A direct
+    /// function that returns it hands the program the same value, unlabeled.
+    #[cfg(feature = "labels")]
+    pub fn unlabel(&self, v: Val<'a>) -> Val<'a> {
+        Val::of(self.vm.unlabel(&v.v).0)
+    }
+
+    /// `v` as the value itself, without its labels: what the methods that read a value take.
+    #[inline]
+    fn plain(&self, v: Val<'a>) -> Value {
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(_) = v.v {
+            return self.vm.unlabel(&v.v).0;
+        }
+        v.v
+    }
+
     pub fn is_array(&self, v: Val<'a>) -> bool {
-        matches!(v.v, Value::Obj(id) if matches!(self.vm.heap[id as usize].kind, Kind::Array(_)))
+        matches!(self.plain(v), Value::Obj(id) if matches!(self.vm.heap[id as usize].kind, Kind::Array(_)))
     }
 
     /// A string's text, borrowed from the run; an unpaired surrogate reads as U+FFFD.
     pub fn text(&self, v: Val<'a>) -> Option<Cow<'_, str>> {
-        match v.v {
+        match self.plain(v) {
             Value::Str(s) => {
                 let raw = self.vm.text(s);
                 if self.vm.atoms.bufs[s as usize].ascii {
@@ -455,7 +513,7 @@ impl<'a> HostCtx<'a> {
     /// returns `None` for non-strings. Unpaired surrogates read as U+FFFD (as [`HostCtx::text`]).
     #[inline]
     pub fn with_str<R>(&self, v: Val<'a>, f: impl FnOnce(&str) -> R) -> Option<R> {
-        let Value::Str(s) = v.v else {
+        let Value::Str(s) = self.plain(v) else {
             return None;
         };
         let raw = self.vm.text(s);
@@ -470,7 +528,7 @@ impl<'a> HostCtx<'a> {
 
     /// The bytes of a typed array, an `ArrayBuffer` or a `DataView`, in place.
     pub fn bytes(&self, v: Val<'a>) -> Option<&[u8]> {
-        match v.v {
+        match self.plain(v) {
             Value::Obj(id) => match &self.vm.heap[id as usize].kind {
                 Kind::Bytes(b) => Some(b.data(self.vm)),
                 _ => None,
@@ -481,7 +539,7 @@ impl<'a> HostCtx<'a> {
 
     /// [`HostCtx::bytes`], to write.
     pub fn bytes_mut(&mut self, v: Val<'a>) -> Option<&mut [u8]> {
-        match v.v {
+        match self.plain(v) {
             Value::Obj(id) => match &self.vm.heap[id as usize].kind {
                 Kind::Bytes(b) => {
                     let b = **b;
@@ -583,24 +641,34 @@ impl<'a> HostCtx<'a> {
 
     /// `o[name]`, as the program reads it: a getter runs, and a failure is what it throws.
     pub fn get(&mut self, o: Val<'a>, name: &str) -> Result<Val<'a>, Val<'a>> {
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(_) = o.v {
+            let (inner, set) = self.vm.unlabel(&o.v);
+            let v = self.get(Val::of(inner), name)?;
+            return Ok(Val::of(self.vm.relabel(v.v, set)));
+        }
         let key = self.key(name);
-        let read = self.vm.op_read(&o.v, key).map_err(Val::of)?;
+        let read = self.vm.op_read(&o.v, key).map_err(|e| self.failure(e))?;
         self.read(o, read)
     }
 
     /// `o[name] = v`, as the program writes it: a setter runs, a frozen object or a read-only property refuses it.
     pub fn set(&mut self, o: Val<'a>, name: &str, v: Val<'a>) -> Result<(), Val<'a>> {
+        let o = Val::of(self.plain(o));
         let key = self.key(name);
         self.vm
             .check_assignment_at(&o.v, key, &v.v)
-            .map_err(Val::of)?;
+            .map_err(|e| self.failure(e))?;
         let before = match o.v {
             Value::Obj(id) if self.vm.heap_meter.is_some() => {
                 Some((id, self.vm.heap[id as usize].props.len()))
             }
             _ => None,
         };
-        let setter = self.vm.op_write(&o.v, key, v.v).map_err(Val::of)?;
+        let setter = self
+            .vm
+            .op_write(&o.v, key, v.v)
+            .map_err(|e| self.failure(e))?;
         if let Some((id, before_len)) = before {
             self.vm.charge_props(id, before_len);
         }
@@ -609,16 +677,31 @@ impl<'a> HostCtx<'a> {
 
     /// `o[index]`, as [`HostCtx::get`].
     pub fn get_index(&mut self, o: Val<'a>, index: u32) -> Result<Val<'a>, Val<'a>> {
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(_) = o.v {
+            let (inner, set) = self.vm.unlabel(&o.v);
+            let v = self.get_index(Val::of(inner), index)?;
+            return Ok(Val::of(self.vm.relabel(v.v, set)));
+        }
         let key = Value::Num(index as f64);
-        let read = self.vm.op_read_elem(&o.v, &key).map_err(Val::of)?;
+        let read = self
+            .vm
+            .op_read_elem(&o.v, &key)
+            .map_err(|e| self.failure(e))?;
         self.read(o, read)
     }
 
     /// `o[index] = v`, as [`HostCtx::set`]: a typed array converts and stores the number, an array grows.
     pub fn set_index(&mut self, o: Val<'a>, index: u32, v: Val<'a>) -> Result<(), Val<'a>> {
+        let o = Val::of(self.plain(o));
         let key = Value::Num(index as f64);
-        self.vm.check_assignment(&o.v, &v.v).map_err(Val::of)?;
-        let setter = self.vm.op_write_elem(&o.v, &key, v.v).map_err(Val::of)?;
+        self.vm
+            .check_assignment(&o.v, &v.v)
+            .map_err(|e| self.failure(e))?;
+        let setter = self
+            .vm
+            .op_write_elem(&o.v, &key, v.v)
+            .map_err(|e| self.failure(e))?;
         self.write(o, setter, v)
     }
 
@@ -634,6 +717,7 @@ impl<'a> HostCtx<'a> {
         if self.vm.fatal.is_some() {
             return Err(Val::undefined());
         }
+        let arr = Val::of(self.plain(arr));
         let Value::Obj(id) = arr.v else {
             return Ok(false);
         };
@@ -661,13 +745,13 @@ impl<'a> HostCtx<'a> {
             let res = crate::builtins::array::push_slow(self.vm, id, val.v);
             let res = self.vm.checked_native(res);
             self.vm.reads.fault = prev_fault;
-            res.map_err(Val::of)?;
+            res.map_err(|e| self.failure(e))?;
             return Ok(true);
         }
-        if matches!(val.v, Value::Obj(_)) {
+        if val.v.may_hold_obj() {
             self.vm
                 .reject_circular(id, &val.v, "Array.push result")
-                .map_err(Val::of)?;
+                .map_err(|e| self.failure(e))?;
         }
         if let Kind::Array(items) = &self.vm.heap[id as usize].kind
             && items.len() >= crate::ops::MAX_ARRAY_LEN
@@ -704,7 +788,7 @@ impl<'a> HostCtx<'a> {
 
     /// `Object.keys(o)`: its own enumerable string keys, in order.
     pub fn keys(&mut self, o: Val<'a>) -> Vec<Val<'a>> {
-        let Value::Obj(id) = o.v else {
+        let Value::Obj(id) = self.plain(o) else {
             return Vec::new();
         };
         let keys = self.vm.own_keys(id);
@@ -723,6 +807,7 @@ impl<'a> HostCtx<'a> {
         if self.vm.fatal.is_some() {
             return Err(Val::undefined());
         }
+        let f = Val::of(self.plain(f));
         let r = if args.len() <= 8 {
             let mut stack_args = [Value::Undef; 8];
             for (dst, src) in stack_args.iter_mut().zip(args.iter()) {
@@ -736,7 +821,7 @@ impl<'a> HostCtx<'a> {
             self.vm.call(&f.v, this.v, &heap_args)
         };
         self.span = self.vm.host_span();
-        r.map(Val::of).map_err(Val::of)
+        r.map(Val::of).map_err(|e| self.failure(e))
     }
 
     /// Merges a precompiled [`CompiledModule`] into this live VM and executes it synchronously
@@ -749,7 +834,7 @@ impl<'a> HostCtx<'a> {
         if self.vm.fatal.is_some() {
             return Err(Val::undefined());
         }
-        let entry_idx = self.vm.load_module(module).map_err(Val::of)?;
+        let entry_idx = self.vm.load_module(module).map_err(|e| self.failure(e))?;
         let entry = make_module_entry(self.vm, entry_idx);
         self.call(Val::of(entry), Val::undefined(), &[])
     }
@@ -789,6 +874,7 @@ impl<'a> HostCtx<'a> {
     /// `false` for primitives, doomed/freed slots, and objects made non-extensible without
     /// `Object.freeze`.
     pub fn is_frozen(&self, v: Val<'a>) -> bool {
+        let v = Val::of(self.plain(v));
         matches!(
             v.v,
             Value::Obj(id)
@@ -805,6 +891,7 @@ impl<'a> HostCtx<'a> {
         if self.vm.fatal.is_some() {
             return false;
         }
+        let v = Val::of(self.plain(v));
         let Value::Obj(id) = v.v else {
             return false;
         };
@@ -830,7 +917,7 @@ impl<'a> HostCtx<'a> {
     /// Identities are scoped to the current VM instance and reset across
     /// [`Session::save`] / [`Runtime::restore_session`].
     pub fn object_id(&self, v: Val<'a>) -> Option<u64> {
-        match v.v {
+        match self.plain(v) {
             Value::Obj(id) => self.vm.object_id(id),
             _ => None,
         }
@@ -915,11 +1002,34 @@ impl<'a> HostCtx<'a> {
     /// keys `<= SYM_LAST`), invoking getters where present and passing `(&str, Val)` to `f`.
     ///
     /// Takes a zero-allocation fast path for plain objects without accessors or integer keys.
+    /// The own enumerable members of a labeled object, each with its labels (`for_each_own`).
+    #[cfg(feature = "labels")]
+    fn labeled_own(&mut self, o: Val<'a>) -> Result<Vec<(String, Val<'a>)>, Val<'a>> {
+        let (inner, set) = self.vm.unlabel(&o.v);
+        let mut own = Vec::new();
+        self.for_each_own(Val::of(inner), |key, v| {
+            own.push((key.to_owned(), v));
+            Ok(())
+        })?;
+        Ok(own
+            .into_iter()
+            .map(|(key, v)| (key, Val::of(self.vm.relabel(v.v, set))))
+            .collect())
+    }
+
     pub fn for_each_own(
         &mut self,
         o: Val<'a>,
         mut f: impl FnMut(&str, Val<'a>) -> Result<(), Val<'a>>,
     ) -> Result<(), Val<'a>> {
+        // The members of a labeled object carry its labels, as `get` reads them.
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(_) = o.v {
+            for (key, v) in self.labeled_own(o)? {
+                f(&key, v)?;
+            }
+            return Ok(());
+        }
         let Value::Obj(id) = o.v else {
             return Ok(());
         };
@@ -951,7 +1061,7 @@ impl<'a> HostCtx<'a> {
                 continue;
             }
             let val = {
-                let read = self.vm.op_read(&o.v, key).map_err(Val::of)?;
+                let read = self.vm.op_read(&o.v, key).map_err(|e| self.failure(e))?;
                 self.read(o, read)?
             };
             let name = crate::strings::host_text(self.vm.atoms.text(key));
@@ -990,6 +1100,8 @@ impl<'a> HostCtx<'a> {
 /// [`LiveSession::take_unhandled_rejections`](crate::LiveSession::take_unhandled_rejections).
 pub(crate) fn format_val_readonly(vm: &Vm, v: Value) -> String {
     match v {
+        #[cfg(feature = "labels")]
+        Value::Lbl(id) => format_val_readonly(vm, vm.lbl(id).0),
         Value::Undef | Value::Uninit => "undefined".to_owned(),
         Value::Null => "null".to_owned(),
         Value::Bool(b) => (if b { "true" } else { "false" }).to_owned(),
@@ -1051,6 +1163,8 @@ fn format_readonly_inner(
         return;
     }
     match v {
+        #[cfg(feature = "labels")]
+        Value::Lbl(id) => format_readonly_inner(vm, vm.lbl(id).0, out, seen, depth, max_len),
         Value::Undef | Value::Uninit => out.push_str("undefined"),
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
