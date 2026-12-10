@@ -139,9 +139,12 @@ fn call(vm: &mut Vm, name: &str, args: &[Data]) {
         .as_ref()
         .and_then(|s| s.exports)
         .unwrap_or(Value::Undef);
-    let key = vm
-        .atoms
-        .intern(&crate::strings::external_text(name.to_owned()));
+    let key = if !crate::strings::has_mark(name) {
+        vm.atoms.intern(name)
+    } else {
+        vm.atoms
+            .intern(&crate::strings::external_text(name.to_owned()))
+    };
     // The host calls the session's functions: labeled ones too, as the values they are (`label_vm.rs`). The function
     // is called on the exports as they are, labels and all.
     #[cfg(feature = "labels")]
@@ -403,12 +406,89 @@ impl<'a> Args<'a> {
     }
 }
 
+/// Sentinel stored in [`HostCtx::atom_cache`] for an unoccupied slot.
+const EMPTY_ATOM_SLOT: crate::strings::Atom = crate::strings::Atom::MAX;
+
+/// Direct-mapped 8-slot index for [`HostCtx`]'s stack-resident ASCII atom cache.
+#[inline]
+fn atom_cache_slot(name: &str) -> usize {
+    let bytes = name.as_bytes();
+    let (b0, b_last) = match (bytes.first(), bytes.last()) {
+        (Some(&a), Some(&b)) => (a, b),
+        _ => (0, 0),
+    };
+    ((b0 as usize).wrapping_mul(31) ^ (b_last as usize) ^ ((b_last as usize) >> 3) ^ bytes.len())
+        & 7
+}
+
+#[inline]
+fn emit_own_key<'a>(
+    atoms: &crate::strings::Strings,
+    key: crate::strings::Atom,
+    val: Val<'a>,
+    f: &mut impl FnMut(&str, Val<'a>) -> Result<(), Val<'a>>,
+) -> Result<(), Val<'a>> {
+    let s_id = atoms.atom_str(key);
+    if atoms.is_ascii(s_id) {
+        f(atoms.get(s_id), val)
+    } else {
+        let name = crate::strings::host_text(atoms.get(s_id));
+        f(&name, val)
+    }
+}
+
+#[inline(always)]
+fn shaped_slice(props: &crate::object::Props) -> Option<(crate::shape::ShapeId, &[Slot])> {
+    match props {
+        crate::object::Props::Shaped2 { shape, values } => Some((*shape, &values[..])),
+        crate::object::Props::Shaped4 { shape, values } => Some((*shape, &values[..])),
+        crate::object::Props::Shaped8 { shape, values } => Some((*shape, &values[..])),
+        crate::object::Props::Shaped16 { shape, values } => Some((*shape, &values[..])),
+        crate::object::Props::Shaped32 { shape, values } => Some((*shape, &values[..])),
+        crate::object::Props::Shaped64 { shape, values } => Some((*shape, &values[..])),
+        _ => None,
+    }
+}
+
+#[inline]
+fn for_each_own_shaped<'a>(
+    shape: crate::shape::ShapeId,
+    values: &[Slot],
+    shapes: &crate::shape::ShapeTable,
+    atoms: &crate::strings::Strings,
+    f: &mut impl FnMut(&str, Val<'a>) -> Result<(), Val<'a>>,
+) -> Result<bool, Val<'a>> {
+    if shape.is_empty() {
+        return Ok(true);
+    }
+    let desc = shapes.get(shape);
+    let len = desc.keys.len();
+    if len > 1
+        && desc.keys.iter().enumerate().any(|(i, &(k, ()))| {
+            k > crate::object::SYM_LAST
+                && desc.flags_at(i) & crate::object::ENUMERABLE != 0
+                && atoms.index(k).is_some()
+        })
+    {
+        return Ok(false);
+    }
+    for (i, (&(key, ()), &slot)) in desc.keys.iter().zip(&values[..len]).enumerate() {
+        if key <= crate::object::SYM_LAST || desc.flags_at(i) & crate::object::ENUMERABLE == 0 {
+            continue;
+        }
+        emit_own_key(atoms, key, Val::of(slot.get()), f)?;
+    }
+    Ok(true)
+}
+
 /// The run a direct host function's call is in: it reads and makes the program's values in place, as the program's
 /// own code would.
 pub struct HostCtx<'a> {
     vm: &'a mut Vm,
     /// Where the host's time in the call started; the program's time in a call the host makes is the program's.
     span: Option<crate::time::Instant>,
+    /// 8-entry direct-mapped stack cache of ASCII property-key atoms (`EMPTY_ATOM_SLOT` = empty).
+    atom_cache: [crate::strings::Atom; 8],
 }
 
 pub(crate) type DirectFn =
@@ -429,9 +509,9 @@ pub(crate) fn call_direct(
         vm.host.enter_sync(call, label);
     }
     let span = vm.host_span();
-    let mut ctx = HostCtx { vm, span };
+    let mut ctx = HostCtx::new(vm, span);
     let r = f(&mut ctx, Args { this, args });
-    let HostCtx { vm, span } = ctx;
+    let (vm, span) = ctx.into_parts();
     vm.end_host_span(span);
     if watched {
         vm.host.leave_sync();
@@ -441,7 +521,11 @@ pub(crate) fn call_direct(
 
 impl<'a> HostCtx<'a> {
     pub(crate) fn new(vm: &'a mut Vm, span: Option<crate::time::Instant>) -> Self {
-        Self { vm, span }
+        Self {
+            vm,
+            span,
+            atom_cache: [EMPTY_ATOM_SLOT; 8],
+        }
     }
 
     /// A failure as the host gets it. A labeled value met where its labels can't go (`Vm::label_signal`) has no
@@ -469,18 +553,44 @@ impl<'a> HostCtx<'a> {
         self.vm
     }
 
+    #[inline]
+    fn cached_atom(&self, name: &str, slot: usize) -> Option<crate::strings::Atom> {
+        let cand = self.atom_cache[slot];
+        if (cand as usize) < self.vm.atoms.atoms_len() {
+            let s_id = self.vm.atoms.atom_str(cand);
+            if s_id != crate::strings::NO_ATOM
+                && self.vm.atoms.is_ascii(s_id)
+                && self.vm.atoms.get(s_id) == name
+            {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
     fn key(&mut self, name: &str) -> crate::strings::Atom {
-        let text = match crate::strings::has_mark(name) {
+        let slot = atom_cache_slot(name);
+        if let Some(cand) = self.cached_atom(name, slot) {
+            self.vm.gc_shade_atom(cand);
+            return cand;
+        }
+        let has_mark = crate::strings::has_mark(name);
+        let text = match has_mark {
             false => Cow::Borrowed(name),
             true => Cow::Owned(crate::strings::external_text(name.to_owned())),
         };
-        if self.vm.heap_meter.is_none() {
-            return self.vm.atoms.intern(&text);
-        }
-        let before = self.vm.atoms.map_len();
-        let atom = self.vm.atoms.intern(&text);
-        if self.vm.atoms.map_len() > before {
-            self.vm.charge_heap(2 * text.len() as u64);
+        let atom = if self.vm.heap_meter.is_none() {
+            self.vm.atoms.intern(&text)
+        } else {
+            let before = self.vm.atoms.map_len();
+            let atom = self.vm.atoms.intern(&text);
+            if self.vm.atoms.map_len() > before {
+                self.vm.charge_heap(2 * text.len() as u64);
+            }
+            atom
+        };
+        if !has_mark && self.vm.atoms.is_ascii(self.vm.atoms.atom_str(atom)) {
+            self.atom_cache[slot] = atom;
         }
         atom
     }
@@ -732,43 +842,71 @@ impl<'a> HostCtx<'a> {
             return Ok(Val::of(self.vm.relabel(v.v, set)));
         }
         if let Value::Obj(id) = o.v
-            && !crate::strings::has_mark(name)
             && (id as usize) < self.vm.heap.len()
             && !self.vm.gc_is_doomed(o.v)
         {
-            let obj = &self.vm.heap[id as usize];
-            let op_id = self.vm.realm.object_proto;
-            let op_obj = &self.vm.heap[op_id as usize];
-            let proto = obj.proto();
-            if matches!(obj.kind, Kind::Ordinary)
-                && (proto.is_none()
-                    || (proto == Some(op_id)
-                        && matches!(op_obj.kind, Kind::Ordinary)
-                        && op_obj.proto().is_none()
-                        && (self.vm.heap.is_base_shared()
-                            || matches!(
-                                op_obj.props,
-                                crate::object::Props::Shared(_) | crate::object::Props::Boot(_)
-                            ))))
-            {
-                let Some(key) = self.vm.atoms.lookup(name) else {
-                    // Atom does not exist in the VM, so neither `obj` nor `Object.prototype` can
-                    // have it; avoid interning transient/optional prop names.
-                    return Ok(Val::undefined());
+            let slot = atom_cache_slot(name);
+            let cached = self.cached_atom(name, slot);
+            if cached.is_some() || !crate::strings::has_mark(name) {
+                let op_id = self.vm.realm.object_proto;
+                let (plain_ordinary, proto) = {
+                    let obj = &self.vm.heap[id as usize];
+                    let op_obj = &self.vm.heap[op_id as usize];
+                    let proto = obj.proto();
+                    (
+                        matches!(obj.kind, Kind::Ordinary)
+                            && (proto.is_none()
+                                || (proto == Some(op_id)
+                                    && matches!(op_obj.kind, Kind::Ordinary)
+                                    && op_obj.proto().is_none()
+                                    && (self.vm.heap.is_base_shared()
+                                        || matches!(
+                                            op_obj.props,
+                                            crate::object::Props::Shared(_)
+                                                | crate::object::Props::Boot(_)
+                                        )))),
+                        proto,
+                    )
                 };
-                if key != self.vm.names.stack {
-                    if let Some(p) = obj.props.prop(key, &self.vm.shapes) {
-                        if p.flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK) == 0
-                            && !p.slot().is_uninit()
+                if plain_ordinary {
+                    let key = match cached {
+                        Some(k) => k,
+                        None => match self.vm.atoms.lookup(name) {
+                            Some(k) => {
+                                if self.vm.atoms.is_ascii(self.vm.atoms.atom_str(k)) {
+                                    self.atom_cache[slot] = k;
+                                }
+                                k
+                            }
+                            None => {
+                                // Atom does not exist in the VM, so neither `obj` nor
+                                // `Object.prototype` can have it; avoid interning
+                                // transient/optional prop names.
+                                return Ok(Val::undefined());
+                            }
+                        },
+                    };
+                    if key != self.vm.names.stack {
+                        let obj = &self.vm.heap[id as usize];
+                        if let Some(p) = obj.props.prop(key, &self.vm.shapes) {
+                            if p.flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK)
+                                == 0
+                                && !p.slot().is_uninit()
+                            {
+                                return Ok(Val::of(p.value()));
+                            }
+                        } else if proto.is_none()
+                            || self.vm.heap[op_id as usize]
+                                .props
+                                .find(key, &self.vm.shapes)
+                                .is_none()
                         {
-                            return Ok(Val::of(p.value()));
+                            return Ok(Val::undefined());
                         }
-                    } else if proto.is_none() || op_obj.props.find(key, &self.vm.shapes).is_none() {
-                        return Ok(Val::undefined());
+                        self.vm.gc_shade_atom(key);
+                        let read = self.vm.op_read(&o.v, key).map_err(|e| self.failure(e))?;
+                        return self.read(o, read);
                     }
-                    self.vm.gc_shade_atom(key);
-                    let read = self.vm.op_read(&o.v, key).map_err(|e| self.failure(e))?;
-                    return self.read(o, read);
                 }
             }
         }
@@ -781,6 +919,87 @@ impl<'a> HostCtx<'a> {
     pub fn set(&mut self, o: Val<'a>, name: &str, v: Val<'a>) -> Result<(), Val<'a>> {
         let o = Val::of(self.plain(o));
         let key = self.key(name);
+        if let Value::Obj(id) = o.v
+            && (id as usize) < self.vm.heap.len()
+            && !self.vm.gc_is_doomed(o.v)
+            && !self.vm.gc_is_doomed(v.v)
+        {
+            let (ordinary_writable, proto) = {
+                let obj = &self.vm.heap[id as usize];
+                (
+                    matches!(obj.kind, Kind::Ordinary)
+                        && obj.flags
+                            & (crate::object::FROZEN
+                                | crate::object::SEALED
+                                | crate::object::NON_EXTENSIBLE)
+                            == 0,
+                    obj.proto(),
+                )
+            };
+            if ordinary_writable {
+                let found = self.vm.heap[id as usize].props.find(key, &self.vm.shapes);
+                match found {
+                    Some(i) => {
+                        if let Some(p) = self.vm.heap[id as usize].props.get_at(i, &self.vm.shapes)
+                            && p.flags & (crate::object::ACCESSOR | crate::object::WRITABLE)
+                                == crate::object::WRITABLE
+                            && !p.slot().is_uninit()
+                        {
+                            if v.v.may_hold_obj() {
+                                self.vm
+                                    .reject_circular(id, &v.v, "Object assignment result")
+                                    .map_err(|e| self.failure(e))?;
+                                self.vm.heap.mark_contained(v.v);
+                            }
+                            if self.vm.heap.marking {
+                                self.vm.gc_shade_atom(key);
+                                self.vm.gc_shade_value(v.v);
+                            }
+                            self.vm.guard(id, key);
+                            self.vm.heap[id as usize].props.set_value_clear_pending_at(
+                                i,
+                                v.v,
+                                &self.vm.shapes,
+                            );
+                            return Ok(());
+                        }
+                    }
+                    None => {
+                        let op_id = self.vm.realm.object_proto;
+                        let clean_proto = proto.is_none()
+                            || (proto == Some(op_id) && {
+                                let op_obj = &self.vm.heap[op_id as usize];
+                                matches!(op_obj.kind, Kind::Ordinary)
+                                    && op_obj.proto().is_none()
+                                    && op_obj.props.find(key, &self.vm.shapes).is_none()
+                            });
+                        if clean_proto {
+                            if v.v.may_hold_obj() {
+                                self.vm
+                                    .reject_circular(id, &v.v, "Object assignment result")
+                                    .map_err(|e| self.failure(e))?;
+                                self.vm.heap.mark_contained(v.v);
+                            }
+                            if self.vm.heap.marking {
+                                self.vm.gc_shade_atom(key);
+                                self.vm.gc_shade_value(v.v);
+                            }
+                            self.vm.guard(id, key);
+                            self.vm.heap[id as usize].props.push_new(
+                                key,
+                                v.v,
+                                crate::object::DEFAULT_FLAGS,
+                                &mut self.vm.shapes,
+                            );
+                            if self.vm.heap_meter.is_some() {
+                                self.vm.charge_heap(crate::heap::PROPERTY_BYTES);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
         self.vm
             .check_assignment_at(&o.v, key, &v.v)
             .map_err(|e| self.failure(e))?;
@@ -856,7 +1075,6 @@ impl<'a> HostCtx<'a> {
                     if obj.flags == 0
                         && !v.v.may_hold_obj()
                         && !self.vm.heap.marking
-                        && self.vm.heap_meter.is_none()
                         && index < u32::MAX
                         && i < items.len()
                         && !items[i].is_uninit() =>
@@ -1208,26 +1426,56 @@ impl<'a> HostCtx<'a> {
         let Value::Obj(id) = o.v else {
             return Ok(());
         };
-        let fast = {
-            let obj = &self.vm.heap[id as usize];
-            matches!(obj.kind, Kind::Ordinary | Kind::Error(_))
-                && obj.props.iter(&self.vm.shapes).all(|p| {
-                    p.flags & crate::object::ENUMERABLE == 0
-                        || p.key <= crate::object::SYM_LAST
-                        || (p.flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK) == 0
-                            && self.vm.atoms.index(p.key).is_none())
-                })
-        };
-        if fast {
-            let props = &self.vm.heap[id as usize].props;
-            for p in props.iter(&self.vm.shapes) {
-                if p.flags & crate::object::ENUMERABLE == 0 || p.key <= crate::object::SYM_LAST {
-                    continue;
+        let obj = &self.vm.heap[id as usize];
+        if matches!(obj.kind, Kind::Ordinary | Kind::Error(_)) {
+            if let Some((shape, values)) = shaped_slice(&obj.props) {
+                if for_each_own_shaped(shape, values, &self.vm.shapes, &self.vm.atoms, &mut f)? {
+                    return Ok(());
                 }
-                let key = crate::strings::host_text(self.vm.atoms.text(p.key));
-                f(&key, Val::of(p.value()))?;
+            } else {
+                match &obj.props {
+                    crate::object::Props::Empty => return Ok(()),
+                    crate::object::Props::Inline1 { value, key, flags } => {
+                        if *flags & crate::object::ENUMERABLE == 0
+                            || *key <= crate::object::SYM_LAST
+                        {
+                            return Ok(());
+                        }
+                        if *flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK) == 0
+                            && !value.is_uninit()
+                        {
+                            return emit_own_key(
+                                &self.vm.atoms,
+                                *key,
+                                Val::of(value.get()),
+                                &mut f,
+                            );
+                        }
+                    }
+                    _ => {
+                        let fast = obj.props.iter(&self.vm.shapes).all(|p| {
+                            p.flags & crate::object::ENUMERABLE == 0
+                                || p.key <= crate::object::SYM_LAST
+                                || (p.flags
+                                    & (crate::object::ACCESSOR | crate::object::PENDING_STACK)
+                                    == 0
+                                    && !p.slot().is_uninit()
+                                    && self.vm.atoms.index(p.key).is_none())
+                        });
+                        if fast {
+                            for p in obj.props.iter(&self.vm.shapes) {
+                                if p.flags & crate::object::ENUMERABLE == 0
+                                    || p.key <= crate::object::SYM_LAST
+                                {
+                                    continue;
+                                }
+                                emit_own_key(&self.vm.atoms, p.key, Val::of(p.value()), &mut f)?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
             }
-            return Ok(());
         }
         let is_ns = self.vm.is_namespace(id);
         let keys = self.vm.own_keys(id);
@@ -1239,8 +1487,7 @@ impl<'a> HostCtx<'a> {
                 let read = self.vm.op_read(&o.v, key).map_err(|e| self.failure(e))?;
                 self.read(o, read)?
             };
-            let name = crate::strings::host_text(self.vm.atoms.text(key));
-            f(&name, val)?;
+            emit_own_key(&self.vm.atoms, key, val, &mut f)?;
         }
         Ok(())
     }
@@ -1715,6 +1962,269 @@ mod tests {
                 ctx.set_index(bytes, 5, Val::num(77.0)).unwrap();
                 assert_eq!(ctx.get_index(bytes, 1).unwrap().as_f64(), Some(99.0));
                 assert!(ctx.get_index(bytes, 5).unwrap().is_undefined());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn host_ctx_set_proto_setter_readonly_frozen_and_gc_marking() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+
+        session
+            .enter(|ctx| {
+                let state = ctx
+                    .eval_module(
+                        r#"
+                        let setterHits = 0;
+                        let setterVal = 0;
+                        Object.defineProperty(Object.prototype, "proto_setter", {
+                            configurable: true,
+                            set(v) { setterHits += 1; setterVal = v; },
+                            get() { return setterVal; },
+                        });
+                        Object.defineProperty(Object.prototype, "proto_ro", {
+                            configurable: true,
+                            value: 10,
+                            writable: false,
+                        });
+                        const plain = { a: 1 };
+                        const jsProbe = {};
+                        let jsRoResult;
+                        try {
+                            jsProbe.proto_ro = 20;
+                            jsRoResult = jsProbe.proto_ro;
+                        } catch (_) {
+                            jsRoResult = -1;
+                        }
+                        const ownRo = {};
+                        Object.defineProperty(ownRo, "k", { value: 5, writable: false });
+                        const frozen = Object.freeze({ x: 1 });
+                        return {
+                            plain,
+                            ownRo,
+                            frozen,
+                            jsRoResult,
+                            hits: () => setterHits,
+                        };
+                        "#,
+                        "set_edge.js",
+                    )
+                    .unwrap();
+
+                let plain = ctx.get(state, "plain").unwrap();
+                let own_ro = ctx.get(state, "ownRo").unwrap();
+                let frozen = ctx.get(state, "frozen").unwrap();
+                let js_ro_result = ctx.get(state, "jsRoResult").unwrap().as_f64().unwrap();
+                let hits_fn = ctx.get(state, "hits").unwrap();
+
+                ctx.set(plain, "a", Val::num(2.0)).unwrap();
+                ctx.set(plain, "b", Val::num(3.0)).unwrap();
+                assert_eq!(ctx.get(plain, "a").unwrap().as_f64(), Some(2.0));
+                assert_eq!(ctx.get(plain, "b").unwrap().as_f64(), Some(3.0));
+
+                // Inherited setter on Object.prototype must fire via the slow path.
+                ctx.set(plain, "proto_setter", Val::num(77.0)).unwrap();
+                assert_eq!(
+                    ctx.call(hits_fn, Val::undefined(), &[]).unwrap().as_f64(),
+                    Some(1.0)
+                );
+                assert_eq!(ctx.get(plain, "proto_setter").unwrap().as_f64(), Some(77.0));
+
+                // Inherited read-only prop on Object.prototype falls back to slow path and matches JS.
+                let host_ro_result = match ctx.set(plain, "proto_ro", Val::num(20.0)) {
+                    Ok(()) => ctx.get(plain, "proto_ro").unwrap().as_f64().unwrap(),
+                    Err(_) => -1.0,
+                };
+                assert_eq!(host_ro_result, js_ro_result);
+
+                // Own read-only property and frozen object must reject writes.
+                assert!(ctx.set(own_ro, "k", Val::num(9.0)).is_err());
+                assert_eq!(ctx.get(own_ro, "k").unwrap().as_f64(), Some(5.0));
+                assert!(ctx.set(frozen, "x", Val::num(9.0)).is_err());
+                assert!(ctx.set(frozen, "y", Val::num(9.0)).is_err());
+                assert_eq!(ctx.get(frozen, "x").unwrap().as_f64(), Some(1.0));
+            })
+            .unwrap();
+
+        // Active GC marking SATB barrier: values & keys written via HostCtx::set while
+        // `vm.heap.marking` is true must survive full GC collection intact.
+        let holder_root = session
+            .enter(|ctx| {
+                let holder = ctx.object();
+                ctx.set(holder, "existing", Val::num(1.0)).unwrap();
+                ctx.root(holder).unwrap()
+            })
+            .unwrap();
+        session.vm_mut().gc_start_for_test();
+        assert!(session.vm().heap.marking);
+        {
+            let vm = session.vm_mut();
+            let mut ctx = HostCtx::new(vm, None);
+            let holder = ctx.get_root(holder_root).unwrap();
+            let child = ctx.object();
+            let payload = ctx.string("survived_marking_payload");
+            ctx.set(child, "msg", payload).unwrap();
+            ctx.set(holder, "existing", child).unwrap();
+            ctx.set(holder, "fresh_marking_key", payload).unwrap();
+        }
+        session.collect_garbage();
+        session
+            .enter(|ctx| {
+                let holder = ctx.get_root(holder_root).unwrap();
+                let child = ctx.get(holder, "existing").unwrap();
+                let msg = ctx.get(child, "msg").unwrap();
+                assert_eq!(ctx.text(msg).as_deref(), Some("survived_marking_payload"));
+                let direct = ctx.get(holder, "fresh_marking_key").unwrap();
+                assert_eq!(
+                    ctx.text(direct).as_deref(),
+                    Some("survived_marking_payload")
+                );
+            })
+            .unwrap();
+        session.unroot(&[holder_root]);
+    }
+
+    #[test]
+    fn host_ctx_atom_cache_survives_mid_ctx_gc_and_mark_collision() {
+        // Verify last-byte mixing separates keys sharing first byte and length.
+        assert_ne!(atom_cache_slot("foo_a"), atom_cache_slot("foo_b"));
+
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+        let obj_root = session
+            .enter(|ctx| {
+                let obj = ctx.object();
+                ctx.root(obj).unwrap()
+            })
+            .unwrap();
+
+        let vm = session.vm_mut();
+        let mut ctx = HostCtx::new(vm, None);
+
+        // Warm atom_cache with a transient key on an unrooted object, collect it mid-HostCtx,
+        // and verify subsequent get/set never return a freed/stale atom.
+        let transient = ctx.object();
+        ctx.set(transient, "temp_gc_key_alpha", Val::num(1.0))
+            .unwrap();
+        assert_eq!(
+            ctx.get(transient, "temp_gc_key_alpha").unwrap().as_f64(),
+            Some(1.0)
+        );
+        ctx.vm_mut().gc_collect_full();
+
+        let obj = ctx.get_root(obj_root).unwrap();
+        assert!(ctx.get(obj, "temp_gc_key_alpha").unwrap().is_undefined());
+        ctx.set(obj, "temp_gc_key_alpha", Val::num(42.0)).unwrap();
+        assert_eq!(
+            ctx.get(obj, "temp_gc_key_alpha").unwrap().as_f64(),
+            Some(42.0)
+        );
+
+        // Force a cache-slot collision between an ASCII key and a key containing `MARK`.
+        let mark_key = format!("a{}z", crate::strings::MARK);
+        let mark_slot = atom_cache_slot(&mark_key);
+        let ascii_key = (b'a'..=b'z')
+            .map(|c| format!("x{}", c as char))
+            .find(|s| atom_cache_slot(s) == mark_slot)
+            .expect("ASCII key colliding with mark_key slot");
+
+        ctx.set(obj, &ascii_key, Val::num(7.0)).unwrap();
+        ctx.set(obj, &mark_key, Val::num(11.0)).unwrap();
+        assert_eq!(ctx.get(obj, &ascii_key).unwrap().as_f64(), Some(7.0));
+        assert_eq!(ctx.get(obj, &mark_key).unwrap().as_f64(), Some(11.0));
+        assert_eq!(ctx.get(obj, &ascii_key).unwrap().as_f64(), Some(7.0));
+
+        session.unroot(&[obj_root]);
+    }
+
+    #[test]
+    fn host_ctx_for_each_own_empty_inline1_shaped_mixed_and_non_ascii() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                fn collect_own<'a>(ctx: &mut HostCtx<'a>, obj: Val<'a>) -> Vec<(String, f64)> {
+                    let mut out = Vec::new();
+                    ctx.for_each_own(obj, |k, v| {
+                        out.push((k.to_owned(), v.as_f64().unwrap()));
+                        Ok(())
+                    })
+                    .unwrap();
+                    out
+                }
+
+                // Empty
+                let empty = ctx.object();
+                assert!(collect_own(ctx, empty).is_empty());
+
+                // Inline1 (enumerable + non-enumerable)
+                let inline1 = ctx.object();
+                ctx.set(inline1, "only", Val::num(1.0)).unwrap();
+                assert_eq!(collect_own(ctx, inline1), vec![("only".to_owned(), 1.0)]);
+
+                let hidden_inline = ctx
+                    .eval_module(
+                        r#"const o = {}; Object.defineProperty(o, "h", { value: 1, enumerable: false }); return o;"#,
+                        "hidden_inline.js",
+                    )
+                    .unwrap();
+                assert!(collect_own(ctx, hidden_inline).is_empty());
+
+                // Shaped* plain ASCII + skipped non-enumerable & symbol
+                let shaped = ctx
+                    .eval_module(
+                        r#"
+                        const o = { first: 1, second: 2, third: 3, [Symbol.toStringTag]: 9 };
+                        Object.defineProperty(o, "secret", { value: 99, enumerable: false });
+                        return o;
+                        "#,
+                        "shaped_ascii.js",
+                    )
+                    .unwrap();
+                assert_eq!(
+                    collect_own(ctx, shaped),
+                    vec![
+                        ("first".to_owned(), 1.0),
+                        ("second".to_owned(), 2.0),
+                        ("third".to_owned(), 3.0),
+                    ]
+                );
+
+                // Shaped* with mixed integer + string keys (must emit ascending indices first)
+                let mixed = ctx
+                    .eval_module(r#"return { b: 1, "2": 2, a: 3, "0": 4 };"#, "mixed.js")
+                    .unwrap();
+                assert_eq!(
+                    collect_own(ctx, mixed),
+                    vec![
+                        ("0".to_owned(), 4.0),
+                        ("2".to_owned(), 2.0),
+                        ("b".to_owned(), 1.0),
+                        ("a".to_owned(), 3.0),
+                    ]
+                );
+
+                // Shaped* with non-ASCII UTF-8 and MARK keys
+                let mark_key = format!("m{}k", crate::strings::MARK);
+                let unicode = ctx.object();
+                ctx.set(unicode, "café", Val::num(1.0)).unwrap();
+                ctx.set(unicode, "日本語", Val::num(2.0)).unwrap();
+                ctx.set(unicode, &mark_key, Val::num(3.0)).unwrap();
+                assert_eq!(
+                    collect_own(ctx, unicode),
+                    vec![
+                        ("café".to_owned(), 1.0),
+                        ("日本語".to_owned(), 2.0),
+                        (mark_key, 3.0),
+                    ]
+                );
             })
             .unwrap();
     }
