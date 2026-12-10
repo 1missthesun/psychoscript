@@ -888,6 +888,9 @@ pub enum FastMath {
     LabelRegExp,
     #[cfg(feature = "labels")]
     LabelAssign,
+    /// `Array.prototype.join` and `String.prototype.concat`, which keep where labeled parts are in what they join.
+    #[cfg(feature = "labels")]
+    LabelJoin,
 }
 
 #[cfg(feature = "labels")]
@@ -914,6 +917,7 @@ impl FastMath {
             LabelHook,
             LabelRegExp,
             LabelAssign,
+            LabelJoin,
         ]
         .into_iter()
         .find(|c| *c as u8 == code)
@@ -1014,6 +1018,60 @@ pub enum Kind {
         value: Value,
         set: u32,
     },
+    /// A labeled string the program joined from labeled and plain text, with where its labeled parts are
+    /// (`label_vm.rs`): as `Labeled` otherwise.
+    #[cfg(feature = "labels")]
+    LabeledText(Box<LabeledText>),
+}
+
+/// What `Kind::LabeledText` holds: the text, its label set, and its labeled parts, in order and apart.
+#[cfg(feature = "labels")]
+#[derive(Clone)]
+pub struct LabeledText {
+    pub value: Value,
+    pub set: u32,
+    pub parts: TextParts,
+}
+
+/// The labeled parts of a `LabeledText`: one in place, as most joined text has, or more.
+#[cfg(feature = "labels")]
+#[derive(Clone)]
+pub enum TextParts {
+    One(TextPart),
+    Many(Box<[TextPart]>),
+}
+
+#[cfg(feature = "labels")]
+impl TextParts {
+    /// The parts of a list of them: none for an empty one.
+    pub fn of(parts: Vec<TextPart>) -> Option<TextParts> {
+        match parts.len() {
+            0 => None,
+            1 => parts.first().copied().map(TextParts::One),
+            _ => Some(TextParts::Many(parts.into_boxed_slice())),
+        }
+    }
+}
+
+#[cfg(feature = "labels")]
+impl std::ops::Deref for TextParts {
+    type Target = [TextPart];
+
+    fn deref(&self) -> &[TextPart] {
+        match self {
+            TextParts::One(p) => std::slice::from_ref(p),
+            TextParts::Many(parts) => parts,
+        }
+    }
+}
+
+/// A labeled part of a `LabeledText`: a range of its UTF-16 code units and the label set of what was joined there.
+#[cfg(feature = "labels")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextPart {
+    pub start: u32,
+    pub end: u32,
+    pub set: u32,
 }
 
 #[derive(Clone)]
@@ -1241,6 +1299,8 @@ impl Obj {
                 value: *value,
                 set: *set,
             },
+            #[cfg(feature = "labels")]
+            Kind::LabeledText(t) => Kind::LabeledText(t.clone()),
         };
         Ok(Obj {
             proto: self.proto,

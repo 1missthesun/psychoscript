@@ -96,13 +96,13 @@ pub use extension::Extension;
 #[cfg(feature = "gc-stats")]
 #[doc(hidden)]
 pub use gc::HeapStats;
-#[cfg(feature = "labels")]
-pub use host_function::LabeledValue;
 pub use host_function::{
     Call, CallType, DurableCall, DurableFunction, Failure, HostError, HostFunction, HostResult,
     HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, SuspendGuard, TypedArray,
     TypedKind,
 };
+#[cfg(feature = "labels")]
+pub use host_function::{LabeledPart, LabeledValue};
 #[cfg(feature = "labels")]
 pub use labels::{
     Decision, DecisionKind, Derivation, DeriveHook, Derived, Label, LabelHook, Labels, Verdict,

@@ -355,12 +355,24 @@ pub enum HostValue {
     Labeled(Box<LabeledValue>),
 }
 
-/// What [`HostValue::Labeled`] holds: a value, never labeled itself, and its labels.
+/// What [`HostValue::Labeled`] holds: a value, never labeled itself, its labels, and for text the program joined
+/// from labeled parts, where they are.
 #[cfg(feature = "labels")]
 #[derive(Clone, Debug)]
 pub struct LabeledValue {
     value: HostValue,
     labels: crate::Labels,
+    parts: Vec<LabeledPart>,
+}
+
+/// Where a labeled part of a string is ([`LabeledValue::parts`]): its range of UTF-16 code units, as
+/// `String.prototype.length` counts them, and the labels of what the program joined there.
+#[cfg(feature = "labels")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabeledPart {
+    pub start: usize,
+    pub end: usize,
+    pub labels: crate::Labels,
 }
 
 #[cfg(feature = "labels")]
@@ -376,6 +388,42 @@ impl LabeledValue {
 
     pub fn into_parts(self) -> (HostValue, crate::Labels) {
         (self.value, self.labels)
+    }
+
+    /// For a string the program joined from labeled and plain text (with `+`, a template, `Array.prototype.join` or
+    /// `String.prototype.concat`), where each labeled piece of it is, in order and apart; empty for any other value. A
+    /// piece that was itself joined from labeled parts is its parts. Whatever else the program does with the string
+    /// gives one without them.
+    pub fn parts(&self) -> &[LabeledPart] {
+        &self.parts
+    }
+
+    /// The string cut where its parts start and end: each piece's text, with the labels of the part it is, or `None`
+    /// for the text between parts. `None` for a value without parts.
+    pub fn pieces(&self) -> Option<Vec<(crate::HostString, Option<&crate::Labels>)>> {
+        let HostValue::String(s) = &self.value else {
+            return None;
+        };
+        if self.parts.is_empty() {
+            return None;
+        }
+        let units = s.to_utf16();
+        let text = |from: usize, to: usize| {
+            crate::HostString::from_utf16(units.get(from..to).unwrap_or_default())
+        };
+        let mut out = Vec::new();
+        let mut at = 0;
+        for p in &self.parts {
+            if p.start > at {
+                out.push((text(at, p.start), None));
+            }
+            out.push((text(p.start, p.end), Some(&p.labels)));
+            at = p.end;
+        }
+        if at < units.len() {
+            out.push((text(at, units.len()), None));
+        }
+        Some(out)
     }
 }
 
@@ -531,10 +579,19 @@ impl HostValue {
         }
         match self {
             HostValue::Labeled(mut l) => {
-                l.labels = l.labels.union(&labels);
+                let union = l.labels.union(&labels);
+                // A label of the whole that no part has: no text of it is plain any more.
+                if union.len() != l.labels.len() {
+                    l.parts.clear();
+                }
+                l.labels = union;
                 HostValue::Labeled(l)
             }
-            value => HostValue::Labeled(Box::new(LabeledValue { value, labels })),
+            value => HostValue::Labeled(Box::new(LabeledValue {
+                value,
+                labels,
+                parts: Vec::new(),
+            })),
         }
     }
 
@@ -544,6 +601,20 @@ impl HostValue {
         match self {
             HostValue::Labeled(l) => Some(&l.labels),
             _ => None,
+        }
+    }
+
+    /// A labeled string with where its labeled parts are (`LabeledValue::parts`); any other value as it is.
+    #[cfg(feature = "labels")]
+    pub(crate) fn with_parts(self, parts: Vec<LabeledPart>) -> Self {
+        match self {
+            HostValue::Labeled(mut l)
+                if !parts.is_empty() && matches!(l.value, HostValue::String(_)) =>
+            {
+                l.parts = parts;
+                HostValue::Labeled(l)
+            }
+            v => v,
         }
     }
 
@@ -615,7 +686,7 @@ impl HostValue {
         /// What is left to do: a value to visit, or one to put back together from the visited values on `out`.
         enum Work {
             Visit(HostValue),
-            Labeled(crate::Labels),
+            Labeled(crate::Labels, Vec<LabeledPart>),
             Array(Vec<bool>),
             Object(Vec<HostString>),
             Map(usize),
@@ -628,8 +699,21 @@ impl HostValue {
         while let Some(w) = work.pop() {
             match w {
                 Work::Visit(HostValue::Labeled(l)) => {
-                    let (value, labels) = l.into_parts();
-                    work.push(Work::Labeled(labels.retain(|x| !remove(x))));
+                    let LabeledValue {
+                        value,
+                        labels,
+                        parts,
+                    } = *l;
+                    // A part whose labels all go is plain text again.
+                    let parts = parts
+                        .into_iter()
+                        .map(|p| LabeledPart {
+                            labels: p.labels.retain(|x| !remove(x)),
+                            ..p
+                        })
+                        .filter(|p| !p.labels.is_empty())
+                        .collect();
+                    work.push(Work::Labeled(labels.retain(|x| !remove(x)), parts));
                     work.push(Work::Visit(value));
                 }
                 Work::Visit(HostValue::Array(items)) => {
@@ -665,9 +749,9 @@ impl HostValue {
                     work.extend(cause.map(|c| Work::Visit(*c)));
                 }
                 Work::Visit(v) => out.push(v),
-                Work::Labeled(labels) => {
+                Work::Labeled(labels, parts) => {
                     let v = out.pop().unwrap_or_default();
-                    out.push(v.labeled(labels));
+                    out.push(v.labeled(labels).with_parts(parts));
                 }
                 Work::Array(shape) => {
                     let mut values =

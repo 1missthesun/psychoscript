@@ -2083,7 +2083,9 @@ enum Visit {
 fn labeled_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<Visit, Value> {
     let (inner, set) = vm.lbl(id);
     let labels = vm.labels_of(set);
-    to_host(vm, &inner, depth, cx).map(|out| Visit::Done(out.map(|v| v.labeled(labels))))
+    let parts = vm.host_parts(&Value::Lbl(id));
+    to_host(vm, &inner, depth, cx)
+        .map(|out| Visit::Done(out.map(|v| v.labeled(labels).with_parts(parts))))
 }
 
 // Apart in a debug build, to keep the frames of a deep value small; inlined in a release build.

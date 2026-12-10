@@ -628,6 +628,8 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
         Kind::Array(items) | Kind::Arguments(items) => own + ELEMENT_BYTES * items.len() as u64,
         Kind::Map(m) | Kind::Set(m) => own + ENTRY_BYTES * m.live as u64,
         Kind::WeakMap(_) | Kind::WeakSet(_) => own,
+        #[cfg(feature = "labels")]
+        Kind::LabeledText(t) => own + ELEMENT_BYTES * t.parts.len() as u64,
 
         _ => own,
     }

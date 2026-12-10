@@ -2364,3 +2364,513 @@ fn new_of_a_built_in_suspended_in_its_steps_is_new_of_it() {
     assert_eq!(out.json().unwrap(), json!(1));
     assert_eq!(*asked.lock().unwrap(), ["new Date"]);
 }
+
+// ---------- where labeled parts are in text (`LabeledValue::parts`) ----------
+
+/// Each piece of what `sink` got: its text, and the labels of the part it is (`None` for plain text).
+fn pieces(v: &HostValue) -> Vec<(String, Option<Vec<String>>)> {
+    let HostValue::Labeled(l) = v else {
+        return Vec::new();
+    };
+    l.pieces()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(text, labels)| {
+            (
+                text.to_string_lossy().into_owned(),
+                labels.map(|l| names(l).into_iter().map(str::to_owned).collect()),
+            )
+        })
+        .collect()
+}
+
+/// Text the program joins from labeled and plain text with `+`, a template, `join` or `concat` says where each
+/// labeled part is, in UTF-16 code units; a part that was itself joined from parts is its parts. A host renders it
+/// from the pieces without looking for placeholder text.
+#[test]
+fn joined_text_says_where_its_labeled_parts_are() {
+    let (rt, _, sunk, _) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"const arn = pending("bucket.arn", "ARN")
+        const port = pending("db.port", 5432)
+        sink(`${arn}/*`)
+        sink("db:" + port + "/" + arn)
+        sink([arn, "x", known("k", "K")].join("/"))
+        sink(["a", "b", "c"].join(secret("sep")))
+        sink("pre-".concat(arn, "-", port))
+        sink(`${`${arn}-in`}/out`)
+        sink(`${pending("empty", "")}é😀${arn}`)
+        sink([null, arn, undefined].join("|"))
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let sunk = sunk.lock().unwrap();
+    let p = |t: &str, l: &[&str]| {
+        (
+            t.to_owned(),
+            Some(l.iter().map(|s| (*s).to_owned()).collect()),
+        )
+    };
+    let plain = |t: &str| (t.to_owned(), None);
+    assert_eq!(
+        pieces(&sunk[0]),
+        [p("ARN", &["pending:bucket.arn"]), plain("/*")]
+    );
+    let HostValue::Labeled(l) = &sunk[0] else {
+        panic!()
+    };
+    assert_eq!(
+        l.parts(),
+        [psychoscript::LabeledPart {
+            start: 0,
+            end: 3,
+            labels: labels(&["pending:bucket.arn"])
+        }]
+    );
+    assert_eq!(
+        pieces(&sunk[1]),
+        [
+            plain("db:"),
+            p("5432", &["pending:db.port"]),
+            plain("/"),
+            p("ARN", &["pending:bucket.arn"])
+        ]
+    );
+    assert_eq!(
+        pieces(&sunk[2]),
+        [
+            p("ARN", &["pending:bucket.arn"]),
+            plain("/x/"),
+            p("K", &["from:k"])
+        ]
+    );
+    assert_eq!(
+        pieces(&sunk[3]),
+        [
+            plain("a"),
+            p("sep", &["secret:sep"]),
+            plain("b"),
+            p("sep", &["secret:sep"]),
+            plain("c")
+        ]
+    );
+    assert_eq!(
+        pieces(&sunk[4]),
+        [
+            plain("pre-"),
+            p("ARN", &["pending:bucket.arn"]),
+            plain("-"),
+            p("5432", &["pending:db.port"])
+        ]
+    );
+    assert_eq!(
+        pieces(&sunk[5]),
+        [p("ARN", &["pending:bucket.arn"]), plain("-in/out")]
+    );
+    // An empty part is a part; the code units of what follows count as JavaScript counts them.
+    assert_eq!(
+        pieces(&sunk[6]),
+        [
+            p("", &["pending:empty"]),
+            plain("é😀"),
+            p("ARN", &["pending:bucket.arn"])
+        ]
+    );
+    let HostValue::Labeled(l) = &sunk[6] else {
+        panic!()
+    };
+    assert_eq!(l.parts()[1].start, 3);
+    assert_eq!(
+        pieces(&sunk[7]),
+        [plain("|"), p("ARN", &["pending:bucket.arn"]), plain("|")]
+    );
+}
+
+/// Anything else the program does with such text gives text without parts, which carries all the labels, and so does a
+/// piece with labels of its own beyond its parts' (read through a labeled object): it is one part.
+#[test]
+fn other_derivations_give_text_without_parts() {
+    let (rt, _, sunk, _) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"const arn = pending("bucket.arn", "ARN")
+        sink(`${arn}/*`.toUpperCase())
+        sink(`${arn}/*`.slice(0, 2))
+        const o = known("o", { t: `${arn}-x` })
+        sink(`${o.t}/z`)
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let sunk = sunk.lock().unwrap();
+    for v in &sunk[..2] {
+        let HostValue::Labeled(l) = v else {
+            panic!("{v:?}")
+        };
+        assert!(l.parts().is_empty());
+        assert_eq!(names(l.labels()), ["pending:bucket.arn"]);
+    }
+    assert_eq!(
+        pieces(&sunk[2]),
+        [
+            (
+                "ARN-x".to_owned(),
+                Some(vec!["from:o".to_owned(), "pending:bucket.arn".to_owned()])
+            ),
+            ("/z".to_owned(), None)
+        ]
+    );
+}
+
+/// A decision on text sees where its parts are (`Decision::value`): a branch on text with plain text around its
+/// parts can be told from one on a part alone, without the source. So can a derivation's inputs.
+#[test]
+fn a_decision_sees_where_the_parts_of_its_text_are() {
+    let values: Arc<Mutex<Vec<Option<HostValue>>>> = Arc::default();
+    let v = values.clone();
+    let rt = Runtime::make()
+        .labels(move |d| {
+            v.lock().unwrap().push(d.value());
+            Ok(Verdict::Allow)
+        })
+        .globals(|_| {
+            [(
+                "pending",
+                HostValue::from(HostFunction::new(|args, _| {
+                    let name = args[0].as_str().unwrap_or("").to_owned();
+                    HostValue::from("P").labeled(labels(&[&format!("pending:{name}")]))
+                })),
+            )]
+        });
+    let out = rt.execute(
+        r#"const p = pending("x")
+        const url = `${p}/*`
+        let n = 0
+        if (url) n++
+        if (p) n++
+        const k = p ?? "d"
+        return n"#,
+    );
+    assert_eq!(out.json().unwrap(), json!(2));
+    let values = values.lock().unwrap();
+    assert_eq!(values.len(), 3);
+    let Some(HostValue::Labeled(url)) = &values[0] else {
+        panic!("{:?}", values[0])
+    };
+    assert_eq!(url.parts().len(), 1);
+    assert_eq!((url.parts()[0].start, url.parts()[0].end), (0, 1));
+    assert_eq!(url.value().as_str(), Some("P/*"));
+    let Some(HostValue::Labeled(alone)) = &values[1] else {
+        panic!()
+    };
+    assert!(alone.parts().is_empty());
+    assert!(values[2].is_some());
+}
+
+/// Text with parts survives a save and a restore with its parts.
+#[test]
+fn text_with_parts_survives_a_save() {
+    let code = r#"const arn = secret("a"); const url = `x-${arn}-y`; return { push() { sink(url); return 1 } }"#;
+    let (rt, _, _) = runtime(&[]);
+    let (session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(top.result.is_ok(), "{:?}", top.result);
+    let bytes = psychoscript::to_bytes(&session.save().unwrap());
+    let (rt, _, sunk) = runtime(&[]);
+    let mut restored = rt
+        .restore_session(&psychoscript::from_bytes(&bytes).unwrap())
+        .unwrap();
+    assert_eq!(restored.call("push", &[]).json().unwrap(), json!(1));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(
+        pieces(&sunk[0]),
+        [
+            ("x-".to_owned(), None),
+            ("a".to_owned(), Some(vec!["secret:a".to_owned()])),
+            ("-y".to_owned(), None)
+        ]
+    );
+}
+
+/// A suspended run's labeled text resumes with its parts; a state whose text has parts out of order, overlapping or
+/// past its end, or no text at all, is refused.
+#[test]
+fn a_state_s_labeled_text_is_checked_where_its_parts_are() {
+    let state = suspended(
+        r#"const url = `a-${secret("s")}-b`; const n = await tick(); sink(url); return n"#,
+    );
+    assert_eq!(state.0["format"], json!(6));
+    let tick = Tick::default();
+    let (sunk, seen): (Sunk, Seen) = Default::default();
+    let rt = suspending_runtime(&tick, &sunk, &seen);
+    tick.open();
+    let resumed = rt.resume(&state).unwrap().run_resumable().unwrap();
+    assert!(matches!(resumed, psychoscript::RunOutcome::Done(_)));
+    assert_eq!(
+        pieces(&sunk.lock().unwrap()[0]),
+        [
+            ("a-".to_owned(), None),
+            ("s".to_owned(), Some(vec!["secret:s".to_owned()])),
+            ("-b".to_owned(), None)
+        ]
+    );
+    let is_text =
+        |j: &serde_json::Value| j.get(0).and_then(serde_json::Value::as_str) == Some("lt");
+    for (what, with) in [
+        ("past its end", json!([[2, 40, 1]])),
+        ("backwards", json!([[3, 2, 1]])),
+        ("overlapping", json!([[2, 3, 1], [2, 3, 1]])),
+    ] {
+        let mut forged = state.clone();
+        assert!(replace_first(&mut forged.0["state"], &is_text, &|j| json!(
+            ["lt", j[1], j[2], with]
+        )));
+        forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+        let e = rt.resume(&forged).err().unwrap();
+        assert!(e.message.contains("out of place"), "{what}: {}", e.message);
+    }
+    let mut forged = state.clone();
+    assert!(replace_first(&mut forged.0["state"], &is_text, &|j| json!(
+        ["lt", 1, j[2], j[3]]
+    )));
+    forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+    let e = rt.resume(&forged).err().unwrap();
+    assert!(e.message.contains("no text"), "{}", e.message);
+}
+
+/// The first array in `j` that `pick` takes.
+fn first_of(
+    j: &serde_json::Value,
+    pick: &dyn Fn(&serde_json::Value) -> bool,
+) -> Option<serde_json::Value> {
+    if pick(j) {
+        return Some(j.clone());
+    }
+    match j {
+        serde_json::Value::Array(items) => items.iter().find_map(|i| first_of(i, pick)),
+        serde_json::Value::Object(map) => map.values().find_map(|v| first_of(v, pick)),
+        _ => None,
+    }
+}
+
+/// Adversarial: a label of joined text that no part of it has (a labeled array's own, a separator nothing was joined
+/// with) leaves no text of it plain: such text has no parts, all its labels on the whole.
+#[test]
+fn joined_text_with_a_label_no_part_has_has_no_parts() {
+    let (rt, _, sunk, _) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"sink(known("arr", ["PLAIN", known("elem", "X")]).join(","))
+        sink([known("elem", "ONLY")].join(known("sep", "SEP")))
+        sink([known("a", "A"), known("b", "B")].join(known("sep", "-")))
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(pieces(&sunk[0]), []);
+    assert_eq!(names(&sunk[0].all_labels()), ["from:arr", "from:elem"]);
+    assert_eq!(pieces(&sunk[1]), []);
+    assert_eq!(names(&sunk[1].all_labels()), ["from:elem", "from:sep"]);
+    let p = |t: &str, l: &str| (t.to_owned(), Some(vec![l.to_owned()]));
+    assert_eq!(
+        pieces(&sunk[2]),
+        [p("A", "from:a"), p("-", "from:sep"), p("B", "from:b")]
+    );
+}
+
+/// Adversarial: text joined many times from the same parted piece would have parts without end, whatever its length
+/// (`arr.join("")` of 4,000 copies of 512 empty parts: two million): past `MAX_TEXT_PARTS` (4,096) its labels are on
+/// the whole of it, before any part is kept.
+#[test]
+fn text_keeps_no_more_parts_than_a_bound() {
+    let (rt, _, sunk, _) = derive_runtime(|_| Ok(Derived::Allow));
+    let rt = rt.limits(psychoscript::Limits {
+        max_heap_bytes: Some(1 << 20),
+        ..psychoscript::Limits::default()
+    });
+    let started = std::time::Instant::now();
+    let out = rt.execute(
+        r#"const e = pending("a", "")
+        const t = Array(512).fill(e).join("")
+        sink(t)
+        sink(Array(4000).fill(t).join(""))
+        sink(Array(8).fill(t).join(""))
+        sink(Array(9).fill(t).join(""))
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let sunk = sunk.lock().unwrap();
+    let parts = |v: &HostValue| match v {
+        HostValue::Labeled(l) => l.parts().len(),
+        _ => 0,
+    };
+    assert_eq!(
+        sunk.iter().map(parts).collect::<Vec<_>>(),
+        [512, 0, 4096, 0]
+    );
+    assert!(sunk.iter().all(|v| names(&v.all_labels()) == ["pending:a"]));
+}
+
+/// Adversarial: a host adding labels to labeled text with parts leaves it without them, as a label of the whole that
+/// no part has leaves no text of it plain; adding labels it has keeps them. A host can't give parts to anything but text.
+#[test]
+fn labels_a_host_adds_to_text_with_parts_leave_it_without_them() {
+    let (rt, _, sunk, _) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(r#"sink(`a-${pending("p", "P")}-b`)"#);
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let v = sunk.lock().unwrap()[0].clone();
+    let parts = |v: &HostValue| match v {
+        HostValue::Labeled(l) => l.parts().len(),
+        _ => 0,
+    };
+    assert_eq!(parts(&v), 1);
+    assert_eq!(parts(&v.clone().labeled(labels(&["pending:p"]))), 1);
+    let more = v.labeled(labels(&["extra"]));
+    assert_eq!(parts(&more), 0);
+    assert_eq!(names(&more.all_labels()), ["extra", "pending:p"]);
+}
+
+/// Adversarial: a state's labeled text is checked against its labels: no labels, a part without labels, a part with a
+/// label the text hasn't, parts that leave out a label of the text, and more parts than a run makes are refused.
+#[test]
+fn a_state_s_labeled_text_is_checked_against_its_labels() {
+    let state = suspended(
+        r#"const both = secret("t") + secret("s"); const url = `a-${secret("s")}-b`; const n = await tick(); sink(url); sink(both); return n"#,
+    );
+    let tick = Tick::default();
+    let (sunk, seen): (Sunk, Seen) = Default::default();
+    let rt = suspending_runtime(&tick, &sunk, &seen);
+    let is_text =
+        |j: &serde_json::Value| j.get(0).and_then(serde_json::Value::as_str) == Some("lt");
+    // The sets are the empty one, each label's, and their union (two labels, or the two sets it joins).
+    let sets = state.0["state"]["labels"]["sets"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(sets.len(), 4);
+    let find =
+        |pick: &dyn Fn(&serde_json::Value) -> bool| sets.iter().position(pick).unwrap() as u64;
+    let set = find(&|s| *s == json!(["secret:s"]));
+    let other = find(&|s| *s == json!(["secret:t"]));
+    let union = find(&|s| s.as_array().is_some_and(|p| p.len() == 2));
+    let many: Vec<serde_json::Value> = (0..4097).map(|_| json!([0, 0, set])).collect();
+    for (what, outer, with, expect) in [
+        (
+            "no labels",
+            json!(0),
+            json!([[0, 1, set]]),
+            "don't carry its labels",
+        ),
+        (
+            "a part without labels",
+            json!(set),
+            json!([[0, 1, 0]]),
+            "don't carry its labels",
+        ),
+        (
+            "a part's own label",
+            json!(set),
+            json!([[0, 1, other]]),
+            "don't carry its labels",
+        ),
+        (
+            "a label no part has",
+            json!(union),
+            json!([[0, 1, set]]),
+            "don't carry its labels",
+        ),
+        (
+            "too many parts",
+            json!(set),
+            json!(many),
+            "more parts than a run makes",
+        ),
+    ] {
+        let mut forged = state.clone();
+        assert!(replace_first(&mut forged.0["state"], &is_text, &|j| json!(
+            ["lt", j[1], outer, with]
+        )));
+        forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+        let e = rt.resume(&forged).err().unwrap();
+        assert!(e.message.contains(expect), "{what}: {}", e.message);
+    }
+}
+
+/// Adversarial: a saved labeled host value's parts (an argument of a call in flight) are checked as labeled text's
+/// are: in order, apart and inside its text, each with labels of the text's, together all of them, and on text only.
+#[test]
+fn a_state_s_labeled_host_value_is_checked_where_its_parts_are() {
+    let state =
+        suspended(r#"const url = `a-${secret("s")}-b`; const n = await tick(url); return n"#);
+    let tick = Tick::default();
+    let (sunk, seen): (Sunk, Seen) = Default::default();
+    let rt = suspending_runtime(&tick, &sunk, &seen);
+    let is_lab = |j: &serde_json::Value| {
+        j.get(0).and_then(serde_json::Value::as_str) == Some("lab") && j.get(2).is_some()
+    };
+    assert_eq!(
+        first_of(&state.0["state"], &is_lab),
+        Some(json!(["lab", ["secret:s"], [[2, 3, ["secret:s"]]]]))
+    );
+    let s = || json!(["secret:s"]);
+    let many: Vec<serde_json::Value> = (0..4097).map(|_| json!([2, 2, s()])).collect();
+    for (what, outer, with, expect) in [
+        ("backwards", s(), json!([[3, 2, s()]]), "out of place"),
+        ("past its end", s(), json!([[2, 40, s()]]), "out of place"),
+        (
+            "overlapping",
+            s(),
+            json!([[2, 3, s()], [2, 3, s()]]),
+            "out of place",
+        ),
+        (
+            "unsorted",
+            s(),
+            json!([[3, 4, s()], [0, 1, s()]]),
+            "out of place",
+        ),
+        (
+            "a part without labels",
+            s(),
+            json!([[2, 3, []]]),
+            "aren't its text's",
+        ),
+        (
+            "a part's own label",
+            s(),
+            json!([[2, 3, ["secret:t"]]]),
+            "aren't its text's",
+        ),
+        (
+            "a label no part has",
+            json!(["secret:s", "secret:t"]),
+            json!([[2, 3, s()]]),
+            "don't carry its labels",
+        ),
+        ("not a list", s(), json!({ "a": 1 }), "not a list"),
+        (
+            "too many parts",
+            s(),
+            json!(many),
+            "more parts than a run makes",
+        ),
+    ] {
+        let mut forged = state.clone();
+        assert!(replace_first(&mut forged.0["state"], &is_lab, &|_| json!(
+            ["lab", outer, with]
+        )));
+        forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+        let e = rt.resume(&forged).err().unwrap();
+        assert!(e.message.contains(expect), "{what}: {}", e.message);
+    }
+    // Parts on a value that isn't text: the value after the labels is `true`.
+    let is_hv = |j: &serde_json::Value| {
+        j.get(0).and_then(serde_json::Value::as_str) == Some("hv") && j.get(1).is_some_and(is_lab)
+    };
+    let mut forged = state.clone();
+    assert!(replace_first(&mut forged.0["state"], &is_hv, &|j| {
+        let mut j = j.clone();
+        j[2] = json!(true);
+        j
+    }));
+    forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+    let e = rt.resume(&forged).err().unwrap();
+    assert!(e.message.contains("isn't text"), "{}", e.message);
+}

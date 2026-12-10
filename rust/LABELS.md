@@ -51,6 +51,7 @@ doesn't call `Runtime::labels` makes no labeled value; its only cost is the code
 | Turn labels on, with the hook | `Runtime::labels(hook)`, `hook: Fn(&Decision) -> Result<Verdict, Failure>` |
 | What the hook answers | `Verdict::Allow`: the program goes on with the value. `Verdict::Take(answer)`: for a `Branch`, `Logical` or `Nullish` decision (`Decision::takes_answer`), the way the program goes, whatever the value (a host that previews both outcomes of a branch on a value it doesn't know yet runs the program twice); for any other kind it is `Allow`. `Verdict::Abort(failure)`: the run ends there with the failure's kind and message, and no `catch` or `finally` of the program runs. `Err(failure)`: the failure is thrown where the decision is |
 | A host function's result with labels, anywhere in it | `HostValue::Labeled(Box<LabeledValue>)`, made with `HostValue::labeled(labels)` (never nested); `LabeledValue::value`, `labels`, `into_parts`. `HostValue` is `#[non_exhaustive]`, so a crate that matches on it builds the same with the feature on |
+| Where labeled parts are in text | `LabeledValue::parts()` (`LabeledPart { start, end, labels }`, in UTF-16 code units), `LabeledValue::pieces()` (the text cut at the parts, each piece with its part's labels or `None`), and `Decision::value()` (see Labeled parts of text) |
 | Labels on what a host function gets | each labeled value of its arguments arrives as `HostValue::Labeled`, wherever it is; `labels()` (its own), `unlabeled()` (also without the feature, where it is the value itself), `all_labels()` (its own and everything it holds). `as_str`, `as_f64`, `get` and `to_json` don't see through labels: `to_json` of a value that holds a labeled one is `None` |
 | Explicit declassification | `HostValue::declassify(pick)`: the labels `pick` chooses taken off the value and all it holds, an error's cause and fields too, in a loop (a deep value can't overflow the stack). A host function the program calls to declassify returns that. For a direct function (`HostFunction::direct`), `HostCtx::labels`, `HostCtx::label` and `HostCtx::unlabel` work on the program's value in place |
 | A direct function's view | `HostCtx`'s methods read a labeled value as the value itself (`text`, `bytes`, `keys`, `is_array`, a call of it, a write to it); what `get`, `get_index` and `for_each_own` read from a labeled object carries its labels, as in the program. `Val`'s own methods don't see through labels |
@@ -118,6 +119,39 @@ in each place it is, so past that what is left is undefined (an array or object 
 asked once for each set of labels a run makes, so a derivation without a picked label costs a look-up, and a runtime
 without `derivations` nothing. Which labels are picked is the resuming runtime's, as the hook is.
 
+## Labeled parts of text
+
+Text the program joins from labeled and plain text, with `+`, a template literal, `Array.prototype.join` or
+`String.prototype.concat`, says where each labeled piece of it is: a host function gets it as a
+`HostValue::Labeled` whose `parts()` give each part's range and labels, so a host renders ```${bucket.arn}/*``` as a
+part and `/*` without looking for placeholder text in it:
+
+```rust
+if let HostValue::Labeled(l) = arg {
+    for (text, labels) in l.pieces().unwrap_or_default() {
+        match labels {
+            Some(labels) => { /* a labeled part: what `labels` stand for */ }
+            None => { /* plain text, as the program wrote it */ }
+        }
+    }
+}
+```
+
+- A part is a piece the program joined: a labeled string, or a labeled value a template or `+` turned into text. A
+  piece that was itself joined from labeled parts is its parts, unless it has labels of its own beyond theirs (read
+  through a labeled object): then it is one part. An empty labeled piece is an empty part. Parts are in order and
+  apart; text between them is plain.
+- Parts carry every label of the text, or it has none: a labeled array's `join`, or a labeled separator nothing was
+  joined with, gives text without parts, all its labels on the whole. So does text that would have more than 4,096
+  parts (text joined from the same parted piece many times), whatever its length.
+- Anything else the program does with such text gives text without parts, which carries all the labels, as before:
+  `toUpperCase`, `slice`, `JSON.stringify`, a number made from it. So does a member read that adds labels.
+- A decision on text sees its parts too: `Decision::value()` gives the value that decides a `Branch`, `Logical` or
+  `Nullish`, so a host can tell a branch on text with plain text around its parts, which is never empty, from one on a
+  part alone. A derivation's `inputs()` show them as well.
+- Parts are the program's: a host's labeled string has none, and a host function that gives back what it got gives
+  it without them.
+
 ## What carries labels
 
 A derived value carries the union of the labels of what it was derived from. "Labeled" below means: with the labels of
@@ -126,7 +160,7 @@ the operands.
 | The program does | Result |
 |---|---|
 | Arithmetic, `-x`, `++`/`--`, bitwise operators, `**` | labeled |
-| `+` with text, template literals, `String(x)`, ```${x}``` | labeled text |
+| `+` with text, template literals, `String(x)`, ```${x}``` | labeled text; joined text says where its labeled parts are (Labeled parts of text) |
 | `===`, `!==`, `==`, `<` and the other comparisons, `in`, `instanceof` | labeled boolean |
 | `!x`, `typeof x` | labeled |
 | `o.k`, `o[i]` with a plain key, `.length` | the member, with the labels of `o` (a member stored labeled keeps its own too) |
@@ -198,13 +232,15 @@ under an allowed branch is not labeled by it. A host that wants no implicit flow
 
 ## Snapshots
 
-Labeled values, the run's label sets, its built-ins' classes and the native frames running in label mode are part of
-its saved state: they survive `program.suspend()`, `Session::save`, `to_bytes`/`from_bytes` and resume, and the hook
-(host configuration) is the resuming runtime's. A state saved with labels on (format 5) refuses to resume in a runtime
+Labeled values, where labeled text's parts are, the run's label sets, its built-ins' classes and the native frames
+running in label mode are part of its saved state: they survive `program.suspend()`, `Session::save`,
+`to_bytes`/`from_bytes` and resume, and the hooks (host configuration) are the resuming runtime's. A state saved with
+labels on (format 6) refuses to resume in a runtime
 without them. A state saved with labels off has the format of a build without the feature (4), and the build id
 (`build_id`) is the same with and without it, so such a state resumes in either build. Restoring checks what a state
-says about labels: a labeled value holds no labeled value, only a labeled reference names one, every label set it
-names exists, a state without labels holds nothing only labels make (a labeled value, a relabeling reaction or
+says about labels: a labeled value holds no labeled value, only a labeled reference names one, labeled text's parts
+(and a saved host value's) are in order, apart and inside it, carry its labels and no others, and are no more than a
+run makes, every label set it names exists, a state without labels holds nothing only labels make (a labeled value, a relabeling reaction or
 iterator, a frame running in label mode), and no changed built-in is saved twice.
 
 ## Rust only
@@ -251,8 +287,8 @@ Instructions retired (callgrind) on the 9 standard programs, against `dev`:
   thrown, the object written, and the default carry no labels.
 - A decision carries labels, not the operation that made the value: without `Runtime::derivations` a host can't tell
   `if (x)` from `if (x !== null)`.
-- Labels say that a string holds a labeled part, not where: a host can't tell a string with text around a labeled part
-  from the part alone. Keeping each part's range through `+`, templates, `join` and `concat` is the follow-up.
+- Text keeps where its labeled parts are only through `+`, templates, `join` and `concat`: `JSON.stringify` of an
+  object holding labeled text, or any other derivation, gives text without parts, and a host can't give text with them.
 - A getter's result is not labeled by a labeled key it was read with (`o[k]`, `super[k]`), and `o[k] += 1` reads the
   member without the key's labels. A getter read through a labeled object gets it as `this`, labeled.
 - Label sets are interned for the life of a run and never collected. They count toward `Limits::max_heap_bytes`, and a

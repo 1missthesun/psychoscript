@@ -175,7 +175,6 @@ pub enum DecisionKind {
 
 /// A labeled value about to decide the program's control flow, for the hook of
 /// [`Runtime::labels`](crate::Runtime::labels).
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct Decision<'a> {
     pub kind: DecisionKind,
@@ -189,9 +188,33 @@ pub struct Decision<'a> {
     /// What decides, where the kind alone doesn't say: the built-in's name for [`DecisionKind::Builtin`] and the
     /// callback built-ins' branches.
     pub detail: Option<&'a str>,
+    pub(crate) vm: Option<&'a crate::vm::Vm>,
+    pub(crate) value: Option<crate::value::Value>,
+}
+
+impl fmt::Debug for Decision<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decision")
+            .field("kind", &self.kind)
+            .field("labels", &self.labels)
+            .field("location", &self.location)
+            .field("module", &self.module)
+            .field("detail", &self.detail)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Decision<'_> {
+    /// The value that decides, for a decision on one value's truthiness or nullishness (a `Branch`, `Logical` or
+    /// `Nullish` the program makes): copied out as a derivation's inputs are ([`Derivation::inputs`]), labeled. Text
+    /// the program joined from labeled parts says where they are ([`LabeledValue::parts`](crate::LabeledValue::parts)),
+    /// so a host can tell a branch on text with plain text around its parts, which is never empty, from one on a part
+    /// alone. `None` for other decisions.
+    pub fn value(&self) -> Option<HostValue> {
+        let mut left = crate::label_vm::COPY_BYTES;
+        Some(self.vm?.derived_copy(self.value.as_ref()?, 0, &mut left))
+    }
+
     /// Whether [`Verdict::Take`] answers this decision: a [`DecisionKind::Branch`], [`DecisionKind::Logical`] or
     /// [`DecisionKind::Nullish`] one.
     pub fn takes_answer(&self) -> bool {

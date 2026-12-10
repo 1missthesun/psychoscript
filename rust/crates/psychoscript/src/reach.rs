@@ -509,6 +509,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             }
             #[cfg(feature = "labels")]
             Kind::Labeled { value, .. } => self.val(value),
+            #[cfg(feature = "labels")]
+            Kind::LabeledText(t) => self.val(&t.value),
         }
     }
 }
