@@ -104,7 +104,9 @@ pub use host_function::{
     TypedKind,
 };
 #[cfg(feature = "labels")]
-pub use labels::{Decision, DecisionKind, Label, LabelHook, Labels, Verdict};
+pub use labels::{
+    Decision, DecisionKind, Derivation, DeriveHook, Derived, Label, LabelHook, Labels, Verdict,
+};
 pub use live_session::{LiveSession, Root};
 pub use mem_stats::AllocatedBytes;
 pub use module_bytes::DecodeError;

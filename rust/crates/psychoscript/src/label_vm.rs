@@ -12,7 +12,7 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use crate::host_function::Failure;
-use crate::labels::{Decision, DecisionKind, LabelHook, Labels, Verdict};
+use crate::labels::{Decision, DecisionKind, Derivations, Derived, LabelHook, Labels, Verdict};
 use crate::object::{Kind, Obj};
 use crate::value::{Id, Slot, Value};
 use crate::vm::{Res, Vm};
@@ -39,17 +39,26 @@ struct Table {
     /// What its sets take, in the heap's size model, and what of it the heap meter hasn't been charged yet.
     bytes: u64,
     unbilled: u64,
+    /// The labels `Runtime::derivations` picks, and for each set whether it has one: a value of a picked set that an
+    /// operation derives asks the derivation hook. Empty without derivations.
+    pick: Option<Arc<Derivations>>,
+    picked: Vec<bool>,
 }
 
 impl Table {
-    fn new() -> Self {
+    fn new(pick: Option<Arc<Derivations>>) -> Self {
         let mut t = Table {
             sets: Vec::new(),
             index: FxHashMap::default(),
             unions: FxHashMap::default(),
             bytes: 0,
             unbilled: 0,
+            pick,
+            picked: Vec::new(),
         };
+        if t.pick.is_some() {
+            t.picked.push(false);
+        }
         t.sets.push(Set::Flat(Labels::default()));
         t.index.insert(Labels::default(), 0);
         t
@@ -62,9 +71,21 @@ impl Table {
         };
         self.bytes += bytes;
         self.unbilled += bytes;
+        if let Some(d) = &self.pick {
+            let picked = match &set {
+                Set::Flat(l) => l.iter().any(|l| (d.pick)(l)),
+                Set::Union(a, b) => self.picked(*a) || self.picked(*b),
+            };
+            self.picked.push(picked);
+        }
         let i = self.sets.len() as u32;
         self.sets.push(set);
         i
+    }
+
+    /// Whether set `set` has a label the derivations pick.
+    fn picked(&self, set: u32) -> bool {
+        self.picked.get(set as usize).copied().unwrap_or(false)
     }
 
     fn intern(&mut self, labels: &Labels) -> u32 {
@@ -148,6 +169,8 @@ impl Table {
 /// A run's labels, when they are on: the hook, the interned sets, and what built-ins running in label mode met.
 pub(crate) struct LabelState {
     pub(crate) hook: Arc<LabelHook>,
+    /// What `Runtime::derivations` picks, and its hook.
+    derive: Option<Arc<Derivations>>,
     table: RefCell<Table>,
     /// What the built-in running in label mode carries (see `Vm::call_labeled`).
     mode: Cell<Mode>,
@@ -193,6 +216,9 @@ pub(crate) enum NameOf {
 /// The most call sites `LabelState::sites` remembers; past it, it forgets them all.
 const MAX_SITES: usize = 1 << 12;
 
+/// The most bytes one copy-out for the host makes (`Derivation::inputs`, `Derivation::result`): see `Vm::derived_copy`.
+pub(crate) const COPY_BYTES: usize = 8 << 20;
+
 /// What a built-in running in label mode carries, saved and restored around it (`Vm::enter_label_mode`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Mode {
@@ -208,6 +234,8 @@ pub(crate) struct Mode {
     store: bool,
     /// The labels the hook allowed for its conversions so far.
     allowed: u32,
+    /// It runs as `new` of the built-in: its derivation is `new` of its name.
+    constructed: bool,
 }
 
 impl Mode {
@@ -228,6 +256,8 @@ pub(crate) struct Wrapped {
     pub native: Id,
     pub store: bool,
     pub allowed: u32,
+    /// It runs as `new` of the built-in (`Mode::constructed`).
+    pub constructed: bool,
     /// While a step runs: the mode it entered from, to restore.
     outer: Mode,
     /// A step runs in label mode (`Vm::labeled_enter`): a frame wrapped while its step ran (`Vm::go_live`) finishes
@@ -237,6 +267,7 @@ pub(crate) struct Wrapped {
 
 impl Wrapped {
     /// A frame's entry as a snapshot saved it (`outer` is a step's only, never saved).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restored(
         op: crate::native::NativeOp,
         sub: u16,
@@ -245,6 +276,7 @@ impl Wrapped {
         native: Id,
         store: bool,
         allowed: u32,
+        constructed: bool,
     ) -> Self {
         Wrapped {
             op,
@@ -254,6 +286,7 @@ impl Wrapped {
             native,
             store,
             allowed,
+            constructed,
             outer: Mode::default(),
             active: false,
         }
@@ -266,10 +299,11 @@ pub(crate) const SIGNAL: Value = Value::Lbl(SIGNAL_ID);
 pub(crate) const SIGNAL_ID: Id = u32::MAX;
 
 impl LabelState {
-    pub(crate) fn new(hook: Arc<LabelHook>) -> Self {
+    pub(crate) fn new(hook: Arc<LabelHook>, derive: Option<Arc<Derivations>>) -> Self {
         LabelState {
             hook,
-            table: RefCell::new(Table::new()),
+            table: RefCell::new(Table::new(derive.clone())),
+            derive,
             mode: Cell::new(Mode::default()),
             depth: Cell::new(0),
             fault: Cell::new(0),
@@ -327,7 +361,7 @@ impl LabelState {
 
     /// Restores the interned sets a snapshot saved (`saved_sets`): `false` when a union names a set not made before it.
     pub(crate) fn restore_sets(&self, sets: Vec<Result<Labels, (u32, u32)>>) -> bool {
-        let mut t = Table::new();
+        let mut t = Table::new(self.derive.clone());
         for s in sets.into_iter().skip(1) {
             let i = t.sets.len() as u32;
             match s {
@@ -540,10 +574,55 @@ impl Vm {
             if matches!(op, NativeOp::Labeled | NativeOp::EntryPause) {
                 continue;
             }
-            let w = Wrapped::restored(op, sub, 0, 0, 0, false, 0);
+            // The built-in it runs, below its receiver, and whether as `new` of it: what its derivation is named.
+            let native = self.frames[fi]
+                .base
+                .checked_sub(2)
+                .and_then(|at| self.frame_slot(fi, at))
+                .and_then(|v| v.as_obj())
+                .unwrap_or(0);
+            let constructed = self.frame_constructs(fi);
+            let w = Wrapped::restored(op, sub, 0, 0, native, false, 0, constructed);
             if let Some(at) = self.labeled_slot(w) {
                 self.frames[fi].kind = crate::vm::FrameKind::Native(NativeOp::Labeled, at);
             }
+        }
+    }
+
+    /// Slot `at` of the stack frame `fi` runs on: the run's, or, below a running generator, the one that generator was
+    /// resumed from and keeps while it runs.
+    pub(crate) fn frame_slot(&self, fi: usize, at: usize) -> Option<Value> {
+        let above = self
+            .frames
+            .get(fi + 1..)?
+            .iter()
+            .find_map(|f| match f.kind {
+                crate::vm::FrameKind::Generator(g, _) => Some(g),
+                _ => None,
+            });
+        let stack = match above {
+            None => &self.stack,
+            Some(g) => match &self.heap[g as usize].kind {
+                Kind::Generator(crate::object::GenState::Running(s)) => &s.stack,
+                Kind::AsyncGenerator(a) => match &a.state {
+                    crate::object::GenState::Running(s) => &s.stack,
+                    _ => return None,
+                },
+                _ => return None,
+            },
+        };
+        stack.get(at).map(|s| s.get())
+    }
+
+    /// Whether native frame `fi` runs `new` of a built-in, as far as the frame says: the steps of `new Map`, `new Set`,
+    /// `new WeakMap` or `new WeakSet` filling it from an iterable, or a conversion for a built-in's `new`.
+    fn frame_constructs(&self, fi: usize) -> bool {
+        match self.frames[fi].kind {
+            crate::vm::FrameKind::Native(NativeOp::FillCollection, _) => true,
+            crate::vm::FrameKind::Native(NativeOp::Collections, sub) => {
+                sub == crate::builtins::sets::WEAK_FILL
+            }
+            _ => crate::conversion::constructing(self, fi),
         }
     }
 
@@ -814,6 +893,7 @@ impl Vm {
             native,
             store,
             allowed: 0,
+            constructed: false,
         })
     }
 
@@ -935,25 +1015,178 @@ impl Vm {
         match hook(&decision) {
             Ok(Verdict::Take(answer)) if takes => Ok(Some(answer)),
             Ok(Verdict::Allow | Verdict::Take(_)) => Ok(None),
-            // The run ends: no handler takes it (`Vm::fatal`), and the outcome is the failure, located at the decision.
-            Ok(Verdict::Abort(f)) => {
-                let kind = crate::DiagnosticKind::named(&f.kind);
-                let message = f.message.to_string();
-                let e = self.label_failure(f, site);
-                if self.fatal.is_none() {
-                    self.fatal = Some((kind, message));
-                    // As an uncaught refusal would reach the host: its message, the stack where the decision was, its
-                    // location and suggestions.
-                    let code = self.code.clone();
-                    let d = crate::run::diagnose_plain(self, &e, &code);
-                    if let Some(l) = self.labels.as_deref() {
-                        *l.aborted.borrow_mut() = Some(d);
-                    }
-                    self.stop_soon();
-                }
-                Err(e)
-            }
+            Ok(Verdict::Abort(f)) => Err(self.label_abort(f, site)),
             Err(f) => Err(self.label_failure(f, site)),
+        }
+    }
+
+    /// The run ends where a decision or a derivation is (`Verdict::Abort`, `Derived::Abort`): no handler takes it
+    /// (`Vm::fatal`), and the outcome is the failure, located there.
+    fn label_abort(&mut self, f: Failure, site: Option<crate::bytecode::CallSite>) -> Value {
+        let kind = crate::DiagnosticKind::named(&f.kind);
+        let message = f.message.to_string();
+        let e = self.label_failure(f, site);
+        if self.fatal.is_none() {
+            self.fatal = Some((kind, message));
+            // As an uncaught refusal would reach the host: its message, the stack where the decision was, its
+            // location and suggestions.
+            let code = self.code.clone();
+            let d = crate::run::diagnose_plain(self, &e, &code);
+            if let Some(l) = self.labels.as_deref() {
+                *l.aborted.borrow_mut() = Some(d);
+            }
+            self.stop_soon();
+        }
+        e
+    }
+
+    /// Whether a value an operation derives with the labels of `set` asks the derivation hook: one of them is a label
+    /// the host picked (`Runtime::derivations`).
+    #[inline]
+    pub(crate) fn derives(&self, set: u32) -> bool {
+        set != 0
+            && self
+                .labels
+                .as_deref()
+                .is_some_and(|l| l.derive.is_some() && l.table.borrow().picked(set))
+    }
+
+    /// Whether a run asks about derivations at all (`Runtime::derivations`): a built-in keeps what it took for them.
+    #[inline]
+    pub(crate) fn derivations_on(&self) -> bool {
+        self.labels.as_deref().is_some_and(|l| l.derive.is_some())
+    }
+
+    /// What operation `op` derived from labeled values (`inputs`, as it took them): `r` with the labels of `set`, once
+    /// the derivation hook allows it, or what the hook gives in its place (`Runtime::derivations`). `Err` is what the
+    /// hook throws there, or the end of the run.
+    #[inline]
+    pub(crate) fn derived(&mut self, op: &str, inputs: &[Value], r: Value, set: u32) -> Res {
+        if !self.derives(set) {
+            return Ok(self.relabel(r, set));
+        }
+        self.ask_derivation(op, inputs, r, set)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_derivation(&mut self, op: &str, inputs: &[Value], r: Value, set: u32) -> Res {
+        let Some(derive) = self.labels.as_deref().and_then(|l| l.derive.clone()) else {
+            return Ok(self.relabel(r, set));
+        };
+        let labels = self.labels_of(set);
+        let site = self.call_location();
+        let location = site.and_then(|s| self.site_line_col(s));
+        let module = site
+            .filter(|s| !s.is_program())
+            .and_then(|s| self.module_sources().get(s.source() as usize - 1))
+            .map(|m| m.name.clone());
+        let answer = (derive.hook)(&crate::labels::Derivation {
+            op,
+            labels: &labels,
+            location,
+            module: module.as_deref(),
+            vm: self,
+            inputs,
+            result: self.see_through(r),
+        });
+        match answer {
+            Ok(Derived::Allow) => Ok(self.relabel(r, set)),
+            Ok(Derived::Give(v)) => crate::host::given_from_host(self, v),
+            Ok(Derived::Abort(f)) => Err(self.label_abort(f, site)),
+            Err(f) => Err(self.label_failure(f, site)),
+        }
+    }
+
+    /// A value a derivation took or gave, copied out for the hook (`Derivation::inputs`) without calling the program
+    /// or changing the run: what isn't data (a symbol, a bigint) is undefined, a function a marker, an object its own
+    /// enumerable data properties. What is deeper than the run's `max_value_depth` (64 at most) is undefined, and so is
+    /// what is past `left` bytes (`COPY_BYTES` for one copy-out), each value counted with its text: a value that shares
+    /// its parts is copied in each place it is, so its copy can be far larger than it.
+    pub(crate) fn derived_copy(&self, v: &Value, depth: u32, left: &mut usize) -> crate::HostValue {
+        use crate::HostValue;
+        let Some(rest) = left.checked_sub(std::mem::size_of::<HostValue>()) else {
+            *left = 0;
+            return HostValue::Undefined;
+        };
+        *left = rest;
+        match v {
+            Value::Undef | Value::Uninit | Value::Sym(_) | Value::Big(_) => HostValue::Undefined,
+            Value::Null => HostValue::Null,
+            Value::Bool(b) => HostValue::Bool(*b),
+            Value::Num(n) => HostValue::Number(*n),
+            Value::Token(t) => HostValue::Token(*t),
+            Value::Str(s) => {
+                let text = self.text(*s);
+                let Some(rest) = left.checked_sub(text.len()) else {
+                    *left = 0;
+                    return HostValue::Undefined;
+                };
+                *left = rest;
+                HostValue::String(crate::HostString::from_run_text(text))
+            }
+            Value::Lbl(id) => {
+                let (inner, set) = self.lbl(*id);
+                self.derived_copy(&inner, depth, left)
+                    .labeled(self.labels_of(set))
+            }
+            Value::Obj(_)
+                if depth as usize >= self.limits.max_value_depth.map_or(64, |d| d.min(64)) =>
+            {
+                HostValue::Undefined
+            }
+            Value::Obj(id) => {
+                let o = &self.heap[*id as usize];
+                if o.is_callable() {
+                    return HostValue::FunctionMarker;
+                }
+                if let Kind::Array(items) = &o.kind {
+                    let mut out = Vec::new();
+                    for v in items.iter() {
+                        if *left == 0 {
+                            break;
+                        }
+                        out.push(match v {
+                            // A hole counts as the slot it takes.
+                            Value::Uninit => {
+                                *left =
+                                    left.saturating_sub(std::mem::size_of::<Option<HostValue>>());
+                                None
+                            }
+                            v => Some(self.derived_copy(v, depth + 1, left)),
+                        });
+                    }
+                    return HostValue::Array(out);
+                }
+                let mut fields: Vec<(crate::object::Atom, Value)> = o
+                    .props
+                    .items
+                    .iter()
+                    .filter(|p| {
+                        p.key > crate::strings::SYM_LAST
+                            && p.flags & crate::object::ENUMERABLE != 0
+                            && p.flags & crate::object::ACCESSOR == 0
+                    })
+                    .map(|p| (p.key, p.value()))
+                    .collect();
+                // Integer keys first, ascending, as an object's own keys are.
+                fields.sort_by_key(|(k, _)| self.atoms.index(*k).map_or(u64::MAX, u64::from));
+                let mut out = Vec::new();
+                for (k, v) in fields {
+                    // A key counts with its text.
+                    let text = self.atoms.text(k);
+                    let Some(rest) = left.checked_sub(
+                        std::mem::size_of::<crate::HostString>().saturating_add(text.len()),
+                    ) else {
+                        *left = 0;
+                        break;
+                    };
+                    *left = rest;
+                    let key = crate::HostString::from_run_text(text);
+                    out.push((key, self.derived_copy(&v, depth + 1, left)));
+                }
+                HostValue::Object(out)
+            }
         }
     }
 
@@ -1009,40 +1242,105 @@ impl Vm {
     pub(crate) fn labeled_op(
         &mut self,
         code: u8,
-        a: Value,
-        b: Value,
-        c: Value,
-        d: Value,
+        a0: Value,
+        b0: Value,
+        c0: Value,
+        d0: Value,
         extra: u32,
         extra2: u32,
     ) -> Res {
-        use crate::conversion::code::{FOR_LOOP_CMP, JUMP_UNLESS};
-        let (a, sa) = self.unlabel(&a);
-        let (b, sb) = self.unlabel(&b);
-        let (c, sc) = self.unlabel(&c);
-        let (d, sd) = self.unlabel(&d);
+        use crate::conversion::code::*;
+        // A fused instruction is its operations one after the other, each deriving its own result.
+        if matches!(code, ADD_MUL | MUL_ADD | SUB_MUL | MUL_SUB | DOT2) && self.derivations_on() {
+            return self.labeled_fused(code, a0, b0, c0, d0);
+        }
+        let (a, sa) = self.unlabel(&a0);
+        let (b, sb) = self.unlabel(&b0);
+        let (c, sc) = self.unlabel(&c0);
+        let (d, sd) = self.unlabel(&d0);
         let set = self.union(self.union(sa, sb), self.union(sc, sd));
         self.no_program_conversion(&[a, b, c, d])?;
+        let op = op_name(code, extra, extra2);
+        let inputs: &[Value] = match code {
+            NEG | TO_NUMBER | BIT_NOT | INC | DEC | TO_STR | INC_LOCAL | FOR_LOOP_INC => &[a0],
+            _ => &[a0, b0],
+        };
         if matches!(code, JUMP_UNLESS | FOR_LOOP_CMP) {
+            // A comparison asked about as a derivation gives the value the jump then branches on.
+            if self.derives(set) {
+                let r = self.op_slow(code, a, b, c, d, extra, extra2)?;
+                let r = self.derived(op, inputs, r, set)?;
+                return self
+                    .branch_labeled(r, DecisionKind::Branch)
+                    .map(Value::Bool);
+            }
             if let Some(answer) = self.decide(DecisionKind::Branch, set, None)? {
                 return Ok(Value::Bool(answer));
             }
             return self.op_slow(code, a, b, c, d, extra, extra2);
         }
+        // A conversion that gives the value back as it is (a template's part that is text, `+` of a number) derives
+        // nothing new.
+        // `++` and `--` convert with ToNumeric, which gives a BigInt back as it is too.
+        if matches!(
+            (code, a),
+            (TO_STR, Value::Str(_)) | (TO_NUMBER, Value::Num(_))
+        ) || (code == TO_NUMBER && extra != 2 && matches!(a, Value::Big(_)))
+        {
+            return Ok(a0);
+        }
         let r = self.op_slow(code, a, b, c, d, extra, extra2)?;
-        Ok(self.relabel(r, set))
+        self.derived(op, inputs, r, set)
+    }
+
+    /// A fused instruction's operations on labeled operands, one at a time: `a + b * c`, `a * b + c`, `a - b * c`,
+    /// `a * b - c` and `a * b + c * d`.
+    fn labeled_fused(&mut self, code: u8, a: Value, b: Value, c: Value, d: Value) -> Res {
+        use crate::conversion::code::*;
+        let (mul, add) = (MUL, ADD);
+        match code {
+            ADD_MUL => {
+                let p = self.labeled_step(mul, b, c)?;
+                self.labeled_step(add, a, p)
+            }
+            MUL_ADD => {
+                let p = self.labeled_step(mul, a, b)?;
+                self.labeled_step(add, p, c)
+            }
+            SUB_MUL => {
+                let p = self.labeled_step(mul, b, c)?;
+                self.labeled_step(SUB, a, p)
+            }
+            MUL_SUB => {
+                let p = self.labeled_step(mul, a, b)?;
+                self.labeled_step(SUB, p, c)
+            }
+            _ => {
+                let p = self.labeled_step(mul, a, b)?;
+                let q = self.labeled_step(mul, c, d)?;
+                self.labeled_step(add, p, q)
+            }
+        }
+    }
+
+    /// One binary operation of a fused instruction: labeled when an operand is.
+    fn labeled_step(&mut self, code: u8, a: Value, b: Value) -> Res {
+        if a.is_lbl() || b.is_lbl() {
+            return self.labeled_op(code, a, b, Value::Undef, Value::Undef, 0, 0);
+        }
+        self.op_slow(code, a, b, Value::Undef, Value::Undef, 0, 0)
     }
 
     /// `+` with a labeled operand: the sum or concatenation of the values, with their labels.
     #[cold]
     #[inline(never)]
-    pub(crate) fn labeled_add(&mut self, a: Value, b: Value) -> Res {
-        let (a, sa) = self.unlabel(&a);
-        let (b, sb) = self.unlabel(&b);
+    pub(crate) fn labeled_add(&mut self, a0: Value, b0: Value) -> Res {
+        let (a, sa) = self.unlabel(&a0);
+        let (b, sb) = self.unlabel(&b0);
         self.no_program_conversion(&[a, b])?;
         let r = self.add(a, b)?;
         let set = self.union(sa, sb);
-        Ok(self.relabel(r, set))
+        self.derived("+", &[a0, b0], r, set)
     }
 
     /// A labeled value's conversion to a primitive that would call the program (its own `valueOf` or `toString`)
@@ -1106,21 +1404,22 @@ impl Vm {
     /// `!` of a labeled value: a labeled boolean, pushed.
     #[cold]
     #[inline(never)]
-    pub(crate) fn not_labeled(&mut self, v: Value) {
+    pub(crate) fn not_labeled(&mut self, v: Value) -> Result<(), Value> {
         let (inner, set) = self.unlabel(&v);
         let r = Value::Bool(!self.truthy(&inner));
-        let r = self.relabel(r, set);
+        let r = self.derived("!", &[v], r, set)?;
         self.push(r);
+        Ok(())
     }
 
     /// `typeof` of a labeled value: a labeled string.
     #[cold]
     #[inline(never)]
-    pub(crate) fn typeof_labeled(&mut self, v: Value) -> Value {
+    pub(crate) fn typeof_labeled(&mut self, v: Value) -> Res {
         let (inner, set) = self.unlabel(&v);
         let t = self.type_of(&inner);
         let t = self.static_str(t);
-        self.relabel(t, set)
+        self.derived("typeof", &[v], t, set)
     }
 
     /// Throwing a labeled value: the hook decides, then the value is thrown with its labels.
@@ -1146,8 +1445,8 @@ impl Vm {
         self.stack.truncate(start);
         let mut set = 0;
         let mut ids = Vec::with_capacity(parts.len());
-        for p in parts {
-            let (inner, s) = self.unlabel(&p);
+        for p in &parts {
+            let (inner, s) = self.unlabel(p);
             set = self.union(set, s);
             match inner {
                 Value::Str(id) => ids.push(id),
@@ -1159,7 +1458,7 @@ impl Vm {
             return Err(self.range_error("Invalid string length"));
         }
         let v = self.concat_strs(&ids);
-        Ok(self.relabel(v, set))
+        self.derived("template", &parts, v, set)
     }
 
     /// An element read with a labeled base or key: the element of the values. A labeled key decides which element
@@ -1170,12 +1469,28 @@ impl Vm {
         let (o, so) = self.unlabel(v);
         let (key, sk) = self.unlabel(k);
         self.decide(DecisionKind::Key, sk, None)?;
-        let r = self.get_elem(&o, &key)?;
+        // A string's own member is made of its text whatever its key is before it converts (`s[0n]`, `s[[0]]`): the
+        // key converts once, here.
+        let (r, own) = match o {
+            Value::Str(_) => {
+                let a = self.key_of(&key)?;
+                (self.get_computed(&o, a, true)?, self.string_own(a))
+            }
+            _ => (self.get_elem(&o, &key)?, false),
+        };
         if self.getter_hit.is_some() {
             return Ok(r);
         }
         let set = self.union(so, sk);
+        if own {
+            return self.derived("get", &[*v, *k], r, set);
+        }
         Ok(self.relabel(r, set))
+    }
+
+    /// Whether key `a` of a string is one of its own, which its text decides: `length` or an index.
+    pub(crate) fn string_own(&self, a: crate::object::Atom) -> bool {
+        a > crate::strings::SYM_LAST && (a == self.names.length || self.atoms.index(a).is_some())
     }
 
     /// An object spread (`{...v}`) or rest pattern of a labeled value: its value's properties, each carrying its
@@ -1190,12 +1505,13 @@ impl Vm {
     ) -> Result<(), Value> {
         let (inner, set) = self.unlabel(v);
         let Value::Obj(src) = inner else {
-            // A labeled string's characters: copied through an object of them, each carrying its labels.
+            // A labeled string's characters: copied through an object of them, each made of its text, as `s[i]` is.
             let chars = self.new_object();
             self.spread_props(chars, &inner)?;
             for (k, x) in self.own_entries(chars) {
                 if !excluded.contains(&k) {
-                    let x = self.relabel(x, set);
+                    let key = self.atom_val(k);
+                    let x = self.derived("get", &[*v, key], x, set)?;
                     self.define(target, k, x);
                 }
             }
@@ -1382,9 +1698,58 @@ impl Vm {
     ) -> Result<Option<Value>, Value> {
         let (inner, set) = self.unlabel(it);
         let next = self.unlabel(&next).0;
-        Ok(self
-            .iter_step_with(&inner, next)?
-            .map(|v| self.relabel(v, set)))
+        match self.iter_step_with(&inner, next)? {
+            Some(v) => self.labeled_item(&inner, v, set).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// What iterator `it` of a labeled value gave: with its labels, or, from labeled text, a character made of the
+    /// text, as `s[i]` is (`get`, at its index), once the derivation hook allows it.
+    pub(crate) fn labeled_item(&mut self, it: &Value, v: Value, set: u32) -> Res {
+        if self.derives(set)
+            && let Value::Obj(id) = it
+            && let Kind::StrIter { s, pos } = self.heap[*id as usize].kind
+            && let Value::Str(c) = v
+        {
+            // The iterator has gone past the character it gave, `pos` a byte of the text: its index is in UTF-16 units.
+            let before = (pos as usize).saturating_sub(self.atoms.get(c).len());
+            let at = match self.atoms.is_ascii(s) {
+                true => before,
+                false => self
+                    .atoms
+                    .get(s)
+                    .get(..before)
+                    .map_or(0, |t| crate::strings::units_of(t).len()),
+            };
+            let text = self.relabel(Value::Str(s), set);
+            return self.derived("get", &[text, Value::Num(at as f64)], v, set);
+        }
+        Ok(self.relabel(v, set))
+    }
+
+    /// What iterating labeled `src` gave at once (`items`, in order): each with its labels, or, from labeled text,
+    /// each character made of the text, as `labeled_item` gives it.
+    fn labeled_items(
+        &mut self,
+        src: &Value,
+        items: Vec<Value>,
+        set: u32,
+    ) -> Result<Vec<Value>, Value> {
+        if !(self.derives(set) && matches!(self.unlabel(src).0, Value::Str(_))) {
+            return Ok(items.into_iter().map(|v| self.relabel(v, set)).collect());
+        }
+        let mut at = 0;
+        let mut out = Vec::with_capacity(items.len());
+        for v in items {
+            let len = match v {
+                Value::Str(c) => self.atoms.sref(c).len16(),
+                _ => 0,
+            };
+            out.push(self.derived("get", &[*src, Value::Num(at as f64)], v, set)?);
+            at += len;
+        }
+        Ok(out)
     }
 
     /// An iterator result's labeled `done`: whether the iteration ends is a decision (`DecisionKind::Iterate`), then
@@ -1458,7 +1823,7 @@ impl Vm {
         // How many elements it adds is the labeled value's length.
         self.decide(DecisionKind::Iterate, set, None)?;
         let items = self.iterate_to_vec(&inner)?;
-        let items: Vec<Value> = items.into_iter().map(|v| self.relabel(v, set)).collect();
+        let items = self.labeled_items(src, items, set)?;
         self.charge_heap(items.len() as u64 * crate::heap::ELEMENT_BYTES);
         if let Value::Obj(id) = self.top() {
             self.heap.mark_contained_slice(&items);
@@ -1542,27 +1907,27 @@ impl Vm {
             }
             Op::ArraySpread => self.spread_labeled(&v)?,
             Op::TypeofGlobal(_) | Op::Typeof => {
-                let t = self.typeof_labeled(v);
+                let t = self.typeof_labeled(v)?;
                 self.push(t);
             }
-            Op::Not => self.not_labeled(v),
+            Op::Not => self.not_labeled(v)?,
             // `in`, `instanceof`, `===` and `!==` with a labeled operand: a labeled boolean of their values. A labeled
             // key of `in` decides which property is asked about (`DecisionKind::Key`).
             Op::In | Op::InstanceOf | Op::StrictEq | Op::StrictNe => {
-                let (b, a) = (self.pop(), self.pop());
-                let ((b, sb), (a, sa)) = (self.unlabel(&b), self.unlabel(&a));
-                let r = match op {
+                let (b0, a0) = (self.pop(), self.pop());
+                let ((b, sb), (a, sa)) = (self.unlabel(&b0), self.unlabel(&a0));
+                let (r, name) = match op {
                     // `k in o`: the key under the object.
                     Op::In => {
                         self.decide(DecisionKind::Key, sa, None)?;
-                        self.has_property(&b, &a)?
+                        (self.has_property(&b, &a)?, "in")
                     }
-                    Op::InstanceOf => self.instance_of(&a, &b)?,
-                    Op::StrictEq => self.strict_eq(&a, &b),
-                    _ => !self.strict_eq(&a, &b),
+                    Op::InstanceOf => (self.instance_of(&a, &b)?, "instanceof"),
+                    Op::StrictEq => (self.strict_eq(&a, &b), "==="),
+                    _ => (!self.strict_eq(&a, &b), "!=="),
                 };
                 let set = self.union(sa, sb);
-                let r = self.relabel(Value::Bool(r), set);
+                let r = self.derived(name, &[a0, b0], Value::Bool(r), set)?;
                 self.push(r);
             }
             // `delete` through a labeled object, or of a labeled key (`DecisionKind::Key`): its answer carries their
@@ -1570,17 +1935,18 @@ impl Vm {
             Op::DelProp(a) => {
                 let (o, so) = self.unlabel(&v);
                 let r = self.delete(&o, a)?;
-                let r = self.relabel(Value::Bool(r), so);
+                let key = self.atom_val(a);
+                let r = self.derived("delete", &[v, key], Value::Bool(r), so)?;
                 self.push(r);
             }
             Op::DelElem => {
-                let (k, o) = (self.pop(), self.pop());
-                let ((k, sk), (o, so)) = (self.unlabel(&k), self.unlabel(&o));
+                let (k0, o0) = (self.pop(), self.pop());
+                let ((k, sk), (o, so)) = (self.unlabel(&k0), self.unlabel(&o0));
                 self.decide(DecisionKind::Key, sk, None)?;
                 let a = self.key_of(&k)?;
                 let r = self.delete_computed(&o, a, true)?;
                 let set = self.union(so, sk);
-                let r = self.relabel(Value::Bool(r), set);
+                let r = self.derived("delete", &[o0, k0], Value::Bool(r), set)?;
                 self.push(r);
             }
             Op::Concat(n) => {
@@ -2333,6 +2699,11 @@ impl Vm {
             return self.call_native_dispatch(f, id, fpos, argc);
         }
         let mut vals: Vec<Value> = self.stack[fpos + 1..].iter().map(|s| s.get()).collect();
+        // What it took, for the derivation hook.
+        let inputs = match self.derivations_on() {
+            true => vals.clone(),
+            false => Vec::new(),
+        };
         let (carry, store) = match self.prepare_labeled(class, id, &mut vals) {
             Ok(p) => p,
             Err(e) => {
@@ -2351,7 +2722,7 @@ impl Vm {
             Ok(false) => {
                 if set != 0 {
                     let v = self.pop();
-                    let v = self.relabel(v, set);
+                    let v = self.native_derived(id, false, &inputs, v, set)?;
                     self.push(v);
                 }
                 Ok(false)
@@ -2386,6 +2757,10 @@ impl Vm {
         let mut vals = Vec::with_capacity(args.len() + 1);
         vals.push(this);
         vals.extend_from_slice(args);
+        let inputs = match self.derivations_on() {
+            true => vals.clone(),
+            false => Vec::new(),
+        };
         let (carry, store) = if class == FastMath::LabelHost {
             (0, false)
         } else {
@@ -2421,7 +2796,8 @@ impl Vm {
         }
         self.native_depth -= 1;
         self.host.meter.bytecode = false;
-        Ok(self.relabel(r?, set))
+        let r = r?;
+        self.native_derived(id, false, &inputs, r, set)
     }
 
     /// `new` of a built-in in a run with labels on: as `call_labeled`, its arguments taken by its class.
@@ -2437,6 +2813,10 @@ impl Vm {
         let mut vals = Vec::with_capacity(args.len() + 1);
         vals.push(Value::Undef);
         vals.extend(args);
+        let inputs = match self.derivations_on() {
+            true => vals.clone(),
+            false => Vec::new(),
+        };
         let (carry, store) = self.prepare_labeled(class, id, &mut vals)?;
         let args = &vals[1..];
         self.host.meter.counted = false;
@@ -2451,6 +2831,7 @@ impl Vm {
             carry,
             native: id,
             store,
+            constructed: true,
             ..m
         };
         self.convert_ok = false;
@@ -2464,9 +2845,31 @@ impl Vm {
             return Ok(true);
         }
         self.host.meter.bytecode = false;
-        let v = self.relabel(r?, set);
+        let r = r?;
+        let v = self.native_derived(id, true, &inputs, r, set)?;
         self.push(v);
         Ok(false)
+    }
+
+    /// What built-in `id` gave (`new` of it with `constructed`), from what it took (`inputs`): with the labels of
+    /// `set`, once the derivation hook allows it (`derived`). A built-in another built-in calls doesn't ask: the outer
+    /// one asks for its own result.
+    fn native_derived(
+        &mut self,
+        id: Id,
+        constructed: bool,
+        inputs: &[Value],
+        v: Value,
+        set: u32,
+    ) -> Res {
+        if !self.derives(set) || self.in_label_mode() {
+            return Ok(self.relabel(v, set));
+        }
+        let name = match constructed {
+            true => format!("new {}", self.native_name(id)),
+            false => self.native_name(id),
+        };
+        self.ask_derivation(&name, inputs, v, set)
     }
 
     /// Makes the native frame a built-in just pushed run in label mode (`NativeOp::Labeled`), its result to carry
@@ -2493,6 +2896,7 @@ impl Vm {
                     mode.native,
                     mode.store,
                     mode.allowed,
+                    mode.constructed,
                 );
                 let Some(at) = self.labeled_slot(w) else {
                     return Err(self.label_unsupported("A built-in this deep in label mode"));
@@ -2546,6 +2950,7 @@ impl Vm {
             native: w.native,
             store: w.store,
             allowed: w.allowed,
+            constructed: w.constructed,
         });
         w.active = true;
         self.set_wrapped(sub, Some(w));
@@ -2589,7 +2994,9 @@ impl Vm {
         match r {
             Ok(Step::Done(v)) => {
                 self.set_wrapped(sub, None);
-                Ok(Step::Done(self.relabel(v, set)))
+                // What it took went to its steps: the hook gets none.
+                self.native_derived(w.native, w.constructed, &[], v, set)
+                    .map(Step::Done)
             }
             Ok(Step::DoneEmpty) => {
                 self.set_wrapped(sub, None);
@@ -2616,5 +3023,55 @@ impl Vm {
                 r
             }
         }
+    }
+}
+
+/// An instruction's operation, as the derivation hook names it (`Derivation::op`).
+fn op_name(code: u8, extra: u32, extra2: u32) -> &'static str {
+    use crate::bytecode::Arith;
+    use crate::conversion::code::*;
+    let arith =
+        |i: u32| match crate::conversion::ARITHS[i as usize % crate::conversion::ARITHS.len()] {
+            Arith::Add => "+",
+            Arith::Sub => "-",
+            Arith::Mul => "*",
+            Arith::Div => "/",
+            Arith::Mod => "%",
+            Arith::Lt => "<",
+            Arith::Le => "<=",
+            Arith::Gt => ">",
+            Arith::Ge => ">=",
+            Arith::StrictEq => "===",
+            Arith::StrictNe => "!==",
+        };
+    match code {
+        SUB | SUB_LOCAL | NEG => "-",
+        MUL => "*",
+        DIV => "/",
+        MOD => "%",
+        POW => "**",
+        BIT_AND => "&",
+        BIT_OR => "|",
+        BIT_XOR => "^",
+        SHL => "<<",
+        SHR => ">>",
+        USHR => ">>>",
+        ADD | ADD_LOCAL | TO_NUMBER => "+",
+        LT => "<",
+        GT => ">",
+        LE => "<=",
+        GE => ">=",
+        EQ => "==",
+        NE => "!=",
+        ARITH | JUMP_UNLESS | FOR_LOOP_CMP => arith(extra),
+        ARITH_LOCAL => arith(extra2),
+        BIT_NOT => "~",
+        INC | FOR_LOOP_INC => "++",
+        DEC => "--",
+        INC_LOCAL if extra2 == 0 => "++",
+        INC_LOCAL => "--",
+        TO_STR => "String",
+        IN => "in",
+        _ => "operation",
     }
 }

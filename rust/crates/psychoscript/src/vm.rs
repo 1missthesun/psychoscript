@@ -564,7 +564,7 @@ impl Vm {
         #[cfg(feature = "labels")]
         let labels = host
             .label_hook()
-            .map(|hook| Box::new(crate::label_vm::LabelState::new(hook)));
+            .map(|hook| Box::new(crate::label_vm::LabelState::new(hook, host.derivations())));
         Vm {
             // Room for what a fresh runtime makes (about 290 objects) and a small program's own: a waiting run keeps
             // this, so it is not sized for a large one, which grows it.

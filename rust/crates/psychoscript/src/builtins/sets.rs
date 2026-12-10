@@ -1015,7 +1015,7 @@ const GET_OR_INSERT: u16 = 0;
 /// A Set composition method given a Set-like object.
 const SET_METHOD: u16 = 1;
 /// `new WeakMap(iterable)` and `new WeakSet(iterable)`.
-const WEAK_FILL: u16 = 2;
+pub(crate) const WEAK_FILL: u16 = 2;
 /// A generator's `next`, `return` or `throw` called as a native.
 pub(crate) const GEN_RESUME: u16 = 3;
 /// `Promise.all`, `allSettled`, `any` and `race` over an input they iterate in a frame.

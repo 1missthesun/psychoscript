@@ -1,6 +1,7 @@
 //! What labels cost a program that derives much from a few host values: the same program with value labels off,
-//! with them on and the host's values plain, and with them on and the host's values labeled. One run per process, for
-//! callgrind: `psychoscript-bench --features labels --example labels_bench -- off|on|labeled`.
+//! with them on and the host's values plain, with them on and the host's values labeled, and labeled with a hook on
+//! derivations that picks none of their labels (`unpicked`) or all of them and allows each (`derived`). One run per
+//! process, for callgrind: `psychoscript-bench --features labels --example labels_bench -- off|on|labeled|unpicked|derived`.
 
 use psychoscript::{HostFunction, HostValue, Labels, Runtime};
 
@@ -18,7 +19,7 @@ return take(text.length + items.length)
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
-    let labeled = mode == "labeled";
+    let labeled = matches!(mode.as_str(), "labeled" | "unpicked" | "derived");
     let output = move |args: Vec<HostValue>, _: &psychoscript::Call| {
         let name = args
             .first()
@@ -46,7 +47,13 @@ fn main() {
     let runtime = match mode.as_str() {
         "off" => runtime,
         "on" | "labeled" => runtime.labels(|_| Ok(psychoscript::Verdict::Allow)),
-        other => panic!("usage: labels_bench off|on|labeled (got {other:?})"),
+        "unpicked" | "derived" => {
+            let all = mode == "derived";
+            runtime
+                .labels(|_| Ok(psychoscript::Verdict::Allow))
+                .derivations(move |_| all, |_| Ok(psychoscript::Derived::Allow))
+        }
+        other => panic!("usage: labels_bench off|on|labeled|unpicked|derived (got {other:?})"),
     };
     let out = runtime.execute(PROGRAM);
     let value = out.json().unwrap_or_else(|d| panic!("{d:?}"));

@@ -55,6 +55,7 @@ doesn't call `Runtime::labels` makes no labeled value; its only cost is the code
 | Explicit declassification | `HostValue::declassify(pick)`: the labels `pick` chooses taken off the value and all it holds, an error's cause and fields too, in a loop (a deep value can't overflow the stack). A host function the program calls to declassify returns that. For a direct function (`HostFunction::direct`), `HostCtx::labels`, `HostCtx::label` and `HostCtx::unlabel` work on the program's value in place |
 | A direct function's view | `HostCtx`'s methods read a labeled value as the value itself (`text`, `bytes`, `keys`, `is_array`, a call of it, a write to it); what `get`, `get_index` and `for_each_own` read from a labeled object carries its labels, as in the program. `Val`'s own methods don't see through labels |
 | The decision | `Decision { kind, labels, location, module, detail }`: `location` is the 1-based line and column, as `Call::location` gives it, in the named module `module` (`Session::eval_module`, `HostCtx::eval_module`) or, when that is `None`, the program; `detail` names the built-in for `DecisionKind::Builtin` |
+| Ask about derivations too | `Runtime::derivations(pick, hook)`, `pick: Fn(&Label) -> bool`, `hook: Fn(&Derivation) -> Result<Derived, Failure>` (see Derivations) |
 
 A `Failure` from the hook (`Err`) is thrown where the decision is, as a host function's `Failure` is (`Host.fail`):
 the program can catch it, and uncaught it ends the run with its kind and message. A host that must not let the
@@ -62,6 +63,60 @@ program's own `try` swallow a refusal answers `Verdict::Abort`.
 
 A runtime without labels refuses a labeled host value (a `TypeError` at the call), so a host can't lose labels it means
 the program to keep.
+
+## Derivations
+
+With `Runtime::derivations`, the host is asked about each value an operation derives from labeled ones, when one of
+them carries a label `pick` picks: it can let the result carry the labels, give the operation's value itself, or stop
+the program there, at the operation rather than where its result next decides something or reaches a host function.
+
+```rust
+use psychoscript::{Derivation, Derived, Failure, HostValue};
+
+let runtime = runtime.derivations(
+    |l| l.as_str().starts_with("pending:"),
+    |d: &Derivation| match d.op {
+        // A value known after apply has the type its schema declares, and is never null.
+        "typeof" => Ok(Derived::Give(HostValue::from("string"))),
+        "===" | "!==" if matches!(d.inputs().get(1), Some(HostValue::Null)) => {
+            Ok(Derived::Give(HostValue::Bool(d.op == "!==")))
+        }
+        // Text around it flows; anything else computed from it is known only after apply.
+        "template" | "+" | "JSON.stringify" => Ok(Derived::Allow),
+        op => Ok(Derived::Abort(Failure::new("Cut", format!("{op} of a value known after apply")))),
+    },
+);
+```
+
+| The program does | `Derivation::op` | `Derivation::inputs()` |
+|---|---|---|
+| An operator: arithmetic, a comparison, `!`, `typeof`, `in`, `instanceof`, `delete` | as written: `+`, `===`, `<`, `typeof`; a unary `-`, `+`, `~`, `++` or `--` takes one input | its operands (`delete`: the object and the key) |
+| A template literal with text, or with more than one part | `template` | its parts |
+| A template's part that isn't text, a unary `+` of text | `String`, `+` | the value |
+| `s.length`, `s[i]` of a labeled string (whatever `i` converts from: `s[0n]`, `s[[0]]`), a character a loop, a spread, destructuring or `yield*` takes from one | `get` | the string and the key, or the index of the character |
+| A built-in's call, or `new` of one | its name as `Decision::detail` gives it (`Math.min`, `String.prototype.trim`), `new Date` | its receiver and arguments; none for one that ran in steps, calling the program (`map`, a `toJSON`) |
+
+Not a derivation: reading a member of a labeled object (the member carries the object's labels), storing, copying or
+iterating a labeled value other than text (`Iterate` decides), a conversion that gives the value back as it is (a
+template's part that is text, `+` of a number), and a built-in another built-in calls (the outer one asks, once, for its
+result). A fused instruction is its operations one after another, each asked about (`a * b + c`: `*`, then `+`), and a
+comparison fused with its jump is a derivation, then a branch on what it gave.
+
+| The hook answers | The program |
+|---|---|
+| `Derived::Allow` | goes on with the result, which carries the labels, as without the hook |
+| `Derived::Give(value)` | goes on with `value` in place of the result, with the labels of a `HostValue::Labeled`, or none: a host that knows what a value will be like answers `typeof x` or `x !== null` where they are asked, and the branches on them, there or later, decide nothing labeled |
+| `Derived::Abort(failure)` | ends at the operation, as with `Verdict::Abort` |
+| `Err(failure)` | throws it at the operation, where it can catch it |
+
+The hook is asked once the operation has its result (`Derivation::result()`), so an operation that throws on a labeled
+operand throws first (Known gaps). `inputs()` and `result()` copy out on demand, without calling the program: a labeled
+value as `HostValue::Labeled`, a function as `HostValue::FunctionMarker`, an object as its own enumerable data
+properties, a symbol or a bigint as undefined, and what is deeper than `Limits::max_value_depth` (64 at most) as
+undefined. One copy-out makes 8 MiB at most, each value counted with its text: a value that shares its parts is copied
+in each place it is, so past that what is left is undefined (an array or object has what was copied by then). `pick` is
+asked once for each set of labels a run makes, so a derivation without a picked label costs a look-up, and a runtime
+without `derivations` nothing. Which labels are picked is the resuming runtime's, as the hook is.
 
 ## What carries labels
 
@@ -193,11 +248,9 @@ Instructions retired (callgrind) on the 9 standard programs, against `dev`:
   `const {} = v`, `JSON.parse` of labeled text that fails, `new Array(n)` or `toFixed(n)` with a labeled `n` out of
   range), a write through a labeled reference (`[a, b].at(i).x = 1`, which changes `a` or `b`), and destructuring past
   a labeled array's end (`const [x, y = d] = arr`, where `y` is `d` and not labeled). The error and whether it is
-  thrown, the object written, and the default carry no labels. They come next, with a hook on derivations.
-- Derivations never ask the hook: arithmetic, string methods, conversions and `typeof` carry labels silently, and a
-  decision carries labels, not the value or the operation that made it: a host can't tell `if (x)` from
-  `if (x !== null)`, answer `typeof` from a declared type, or cut at the operation rather than where its result
-  reaches a decision. A hook on derivations, for the label sets the host picks, is the follow-up.
+  thrown, the object written, and the default carry no labels.
+- A decision carries labels, not the operation that made the value: without `Runtime::derivations` a host can't tell
+  `if (x)` from `if (x !== null)`.
 - Labels say that a string holds a labeled part, not where: a host can't tell a string with text around a labeled part
   from the part alone. Keeping each part's range through `+`, templates, `join` and `concat` is the follow-up.
 - A getter's result is not labeled by a labeled key it was read with (`o[k]`, `super[k]`), and `o[k] += 1` reads the

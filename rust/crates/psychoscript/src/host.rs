@@ -409,6 +409,9 @@ pub(crate) struct HostProviders {
     /// The hook of `Runtime::labels`, which turns labels on.
     #[cfg(feature = "labels")]
     pub(crate) labels: Option<Arc<crate::labels::LabelHook>>,
+    /// What `Runtime::derivations` picks, and its hook.
+    #[cfg(feature = "labels")]
+    pub(crate) derivations: Option<Arc<crate::labels::Derivations>>,
 }
 
 /// The extra state a runtime built from extensions hands every run: its capability scope digests and the boot image
@@ -538,23 +541,34 @@ impl RunHost {
                 random,
                 #[cfg(feature = "labels")]
                 labels: None,
+                #[cfg(feature = "labels")]
+                derivations: None,
             }))
         } else {
             None
         };
     }
 
-    /// Turns labels on for the run with `hook` (`Runtime::labels`); the VM made with this host takes it.
+    /// Turns labels on for the run with `hook` (`Runtime::labels`), and the derivations `Runtime::derivations` asks
+    /// about; the VM made with this host takes them.
     #[cfg(feature = "labels")]
-    pub(crate) fn set_labels(&mut self, hook: Option<Arc<crate::labels::LabelHook>>) {
+    pub(crate) fn set_labels(
+        &mut self,
+        hook: Option<Arc<crate::labels::LabelHook>>,
+        derivations: Option<Arc<crate::labels::Derivations>>,
+    ) {
         let Some(hook) = hook else { return };
         match &mut self.providers {
-            Some(p) => p.labels = Some(hook),
+            Some(p) => {
+                p.labels = Some(hook);
+                p.derivations = derivations;
+            }
             None => {
                 self.providers = Some(Box::new(HostProviders {
                     clock: None,
                     random: None,
                     labels: Some(hook),
+                    derivations,
                 }))
             }
         }
@@ -564,6 +578,14 @@ impl RunHost {
     #[cfg(feature = "labels")]
     pub(crate) fn label_hook(&self) -> Option<Arc<crate::labels::LabelHook>> {
         self.providers.as_deref().and_then(|p| p.labels.clone())
+    }
+
+    /// What `Runtime::derivations` set, when labels are on.
+    #[cfg(feature = "labels")]
+    pub(crate) fn derivations(&self) -> Option<Arc<crate::labels::Derivations>> {
+        self.providers
+            .as_deref()
+            .and_then(|p| p.derivations.clone())
     }
 
     #[inline]
@@ -2842,6 +2864,15 @@ fn live_accessor(
 /// A streaming response's method, which never saves with snapshot hooks: a live response can't be kept.
 fn response_fn(vm: &mut Vm, f: HostFunction, label: &str, place: &Place) -> Value {
     wrap(vm, Callee::Fn(f), label, &place.child(None), None)
+}
+
+/// What the derivation hook gives in place of an operation's result (`Derived::Give`), copied in as a host call's
+/// result is.
+#[cfg(feature = "labels")]
+pub(crate) fn given_from_host(vm: &mut Vm, mut v: HostValue) -> Result<Value, Value> {
+    let out = result_from_host(vm, &mut v, "The derivation hook's value", None);
+    v.discard();
+    out
 }
 
 /// A host call's result copied in. When it is saved by an owner's `snapshot` hooks and holds functions, the value is

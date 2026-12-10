@@ -298,6 +298,9 @@ pub(crate) struct Setup {
     /// The hook of `Runtime::labels`, which turns labels on.
     #[cfg(feature = "labels")]
     pub labels: Option<Arc<crate::labels::LabelHook>>,
+    /// What `Runtime::derivations` picks, and its hook.
+    #[cfg(feature = "labels")]
+    pub derivations: Option<Arc<crate::labels::Derivations>>,
     pub measure_heap: bool,
     pub offload: bool,
     /// Native stack given to compiling a program or module in place; below the run budget, deeper programs move to a
@@ -322,6 +325,8 @@ impl Default for Setup {
             random: None,
             #[cfg(feature = "labels")]
             labels: None,
+            #[cfg(feature = "labels")]
+            derivations: None,
             measure_heap: false,
             offload: true,
             compile_stack_bytes: crate::run::RUN_STACK_BUDGET,
@@ -682,6 +687,28 @@ impl Runtime {
         + 'static,
     ) -> Self {
         Arc::make_mut(&mut self.setup).labels = Some(Arc::new(hook));
+        self
+    }
+
+    /// With labels on ([`Runtime::labels`]), asks `hook` about each value an operation derives from labeled ones when
+    /// one of them carries a label `pick` picks (see `rust/LABELS.md`, "Derivations"): an operator's result, a
+    /// built-in's, a member of a labeled string. The [`Derivation`](crate::Derivation) names the operation and gives
+    /// what it took and gave; the hook lets the result carry the labels, gives another value in its place, ends the
+    /// run, or fails there with a [`Failure`](crate::Failure) the program can catch. `pick` is asked once for each set
+    /// of labels a run makes; a value without a picked label never asks.
+    #[cfg(feature = "labels")]
+    pub fn derivations(
+        mut self,
+        pick: impl Fn(&crate::Label) -> bool + Send + Sync + 'static,
+        hook: impl Fn(&crate::Derivation<'_>) -> Result<crate::Derived, crate::Failure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Arc::make_mut(&mut self.setup).derivations = Some(Arc::new(crate::labels::Derivations {
+            pick: Box::new(pick),
+            hook: Box::new(hook),
+        }));
         self
     }
 

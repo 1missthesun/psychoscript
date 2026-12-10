@@ -6,7 +6,8 @@
 use std::sync::{Arc, Mutex};
 
 use psychoscript::{
-    Decision, DecisionKind, Failure, HostFunction, HostValue, Label, Labels, Runtime, Verdict,
+    Decision, DecisionKind, Derivation, Derived, Failure, HostFunction, HostValue, Label, Labels,
+    Runtime, Verdict,
 };
 
 #[path = "labels/probes.rs"]
@@ -1561,4 +1562,805 @@ fn a_labeled_value_s_to_json_in_the_result_crosses_its_labels() {
     let (rt, _, _) = runtime(&["from:"]);
     let out = rt.execute(code);
     assert_eq!(out.result.unwrap_err().kind.name(), "LabelCut");
+}
+
+// ---------- derivations (`Runtime::derivations`) ----------
+
+/// What the derivation hook was asked: the operation, the labels, where, the inputs and the result (as JSON, labels
+/// off; a labeled input as `["labeled", value]`).
+type Derivations = Arc<Mutex<Vec<(String, Vec<String>, Option<(u32, u32)>, serde_json::Value)>>>;
+
+fn derived_json(v: &HostValue) -> serde_json::Value {
+    match v.labels() {
+        Some(_) => json!(["labeled", derived_json(v.unlabeled())]),
+        None => v
+            .clone()
+            .declassify(|_| true)
+            .to_json()
+            .unwrap_or(serde_json::Value::Null),
+    }
+}
+
+/// A runtime with derivations of `pending:` and `secret:` values asked about, and the globals of `runtime`, with
+/// `pending(name, v)` the value `v` labeled `pending:name`. The decision hook records each decision and allows it;
+/// `answer` answers each derivation, which is recorded with its inputs and result.
+fn derive_runtime(
+    answer: impl Fn(&Derivation<'_>) -> Result<Derived, Failure> + Send + Sync + 'static,
+) -> (Runtime, Seen, Sunk, Derivations) {
+    derive_runtime_picking(
+        |l| l.as_str().starts_with("pending:") || l.as_str().starts_with("secret:"),
+        answer,
+    )
+}
+
+/// `derive_runtime` with the labels `pick` picks asked about.
+fn derive_runtime_picking(
+    pick: impl Fn(&Label) -> bool + Send + Sync + 'static,
+    answer: impl Fn(&Derivation<'_>) -> Result<Derived, Failure> + Send + Sync + 'static,
+) -> (Runtime, Seen, Sunk, Derivations) {
+    let seen: Seen = Arc::default();
+    let sunk: Sunk = Arc::default();
+    let asked: Derivations = Arc::default();
+    let (s, k, a) = (seen.clone(), sunk.clone(), asked.clone());
+    let labeled = |prefix: &'static str| {
+        HostValue::from(HostFunction::new(move |args, _| {
+            let name = args[0].as_str().unwrap_or("").to_owned();
+            args.get(1)
+                .cloned()
+                .unwrap_or_default()
+                .labeled(labels(&[&format!("{prefix}{name}")]))
+        }))
+    };
+    let rt = Runtime::make()
+        .labels(move |d: &Decision<'_>| {
+            let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+            s.lock().unwrap().push((d.kind, names, d.location));
+            Ok(Verdict::Allow)
+        })
+        .derivations(pick, move |d| {
+            let inputs: Vec<serde_json::Value> = d.inputs().iter().map(derived_json).collect();
+            a.lock().unwrap().push((
+                d.op.to_owned(),
+                names(d.labels).into_iter().map(str::to_owned).collect(),
+                d.location,
+                json!([inputs, derived_json(&d.result())]),
+            ));
+            answer(d)
+        })
+        .globals(move |_| {
+            let k = k.clone();
+            [
+                (
+                    "secret",
+                    HostValue::from(HostFunction::new(|args, _| {
+                        let name = args[0].as_str().unwrap_or("").to_owned();
+                        HostValue::from(name.clone()).labeled(labels(&[&format!("secret:{name}")]))
+                    })),
+                ),
+                ("pending", labeled("pending:")),
+                ("known", labeled("from:")),
+                (
+                    "sink",
+                    HostValue::from(HostFunction::new(move |args, _| {
+                        k.lock()
+                            .unwrap()
+                            .push(args.into_iter().next().unwrap_or_default());
+                        HostValue::Undefined
+                    })),
+                ),
+            ]
+        });
+    (rt, seen, sunk, asked)
+}
+
+fn ops(asked: &Derivations) -> Vec<(String, serde_json::Value)> {
+    asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(op, _, _, io)| (op.clone(), io.clone()))
+        .collect()
+}
+
+/// Each operation that derives a value from a picked label asks, after it has its result: the operators, a template,
+/// a conversion that changes a value's type, a member of a labeled string, a built-in. Allowed, the result carries
+/// the labels as before; a value with only labels the host didn't pick asks nothing.
+#[test]
+fn each_derivation_of_a_picked_label_asks() {
+    let (rt, seen, sunk, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"const p = pending("port", 8080)
+        const s = secret("key")
+        sink(p + 1)
+        sink(-p)
+        sink(p === null)
+        sink(typeof p)
+        sink(!p)
+        sink(`${p}`)
+        sink(`a${s}`)
+        sink(s.length)
+        sink(s.trim())
+        sink(Math.min(p, 1024))
+        sink(known("n", 1) + 1)
+        sink(p * 2 + 1)
+        sink("k" in pending("r", { k: 1 }))
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let l = |v: serde_json::Value| json!(["labeled", v]);
+    assert_eq!(
+        ops(&asked),
+        [
+            ("+".to_owned(), json!([[l(json!(8080)), 1], 8081])),
+            ("-".to_owned(), json!([[l(json!(8080))], -8080])),
+            ("===".to_owned(), json!([[l(json!(8080)), null], false])),
+            ("typeof".to_owned(), json!([[l(json!(8080))], "number"])),
+            ("!".to_owned(), json!([[l(json!(8080))], false])),
+            ("String".to_owned(), json!([[l(json!(8080))], "8080"])),
+            (
+                "template".to_owned(),
+                json!([["a", l(json!("key"))], "akey"])
+            ),
+            ("get".to_owned(), json!([[l(json!("key")), "length"], 3])),
+            (
+                "String.prototype.trim".to_owned(),
+                json!([[l(json!("key"))], "key"])
+            ),
+            (
+                "Math.min".to_owned(),
+                json!([[{}, l(json!(8080)), 1024], 1024])
+            ),
+            ("*".to_owned(), json!([[l(json!(8080)), 2], 16160])),
+            ("+".to_owned(), json!([[l(json!(16160)), 1], 16161])),
+            ("in".to_owned(), json!([["k", l(json!({ "k": 1 }))], true])),
+        ]
+    );
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(sunk.len(), 13);
+    // Allowed, every result carries its labels; the one without a picked label asked nothing and still carries its own.
+    assert!(sunk.iter().all(|v| !v.all_labels().is_empty()));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// A host that knows what a pending value will be like answers questions about it where they are asked: `typeof` gives
+/// the declared type and a null check its answer, without labels, so the branches on them, here or later, decide
+/// nothing labeled. It can give a labeled value of its own, too.
+#[test]
+fn the_hook_can_give_a_derivation_s_value() {
+    let (rt, seen, sunk, _) = derive_runtime(|d| {
+        Ok(match d.op {
+            "typeof" => Derived::Give(HostValue::from("number")),
+            "!==" if matches!(d.inputs().get(1), Some(HostValue::Null)) => {
+                Derived::Give(HostValue::Bool(true))
+            }
+            "Math.min" => {
+                Derived::Give(HostValue::from(0.0).labeled(labels(&["pending:port.min"])))
+            }
+            _ => Derived::Allow,
+        })
+    });
+    let out = rt.execute(
+        r#"const p = pending("port", 8080)
+        const t = typeof p
+        if (t === "number") sink("typed")
+        const there = p !== null
+        sink(there)
+        if (there) sink("there")
+        while (p !== null) { sink("loop"); break }
+        sink(Math.min(p, 1024))
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let sunk = sunk.lock().unwrap();
+    let plain: Vec<serde_json::Value> = sunk
+        .iter()
+        .map(|v| v.to_json().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        &plain[..4],
+        [json!("typed"), json!(true), json!("there"), json!("loop")]
+    );
+    assert!(sunk[..4].iter().all(|v| v.all_labels().is_empty()));
+    assert_eq!(names(&sunk[4].all_labels()), ["pending:port.min"]);
+    assert_eq!(sunk[4].unlabeled().as_f64(), Some(0.0));
+    // Nothing labeled decided a branch.
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+}
+
+/// A derivation the hook ends the run at ends it there, where the operation is, and not where its result is used
+/// later: no `catch` or `finally` runs. A failure it throws is the program's to catch, at the operation.
+#[test]
+fn the_hook_can_end_the_run_or_fail_at_the_operation() {
+    let (rt, _, sunk, _) = derive_runtime(|d| match d.op {
+        "Math.min" => Ok(Derived::Abort(Failure::new(
+            "Cut",
+            "Math.min of a pending value",
+        ))),
+        "String.prototype.trim" => Err(Failure::new("SecretOp", "trim of a secret")),
+        _ => Ok(Derived::Allow),
+    });
+    let out = rt.execute(
+        r#"const p = pending("port", 8080)
+        try {
+          const m = Math.min(p, 1024)
+          sink(m)
+        } catch (e) {
+          sink("caught")
+        } finally {
+          sink("finally")
+        }"#,
+    );
+    let e = out.result.unwrap_err();
+    assert_eq!(e.kind.name(), "Cut");
+    assert_eq!(e.location, Some((3, 21)));
+    assert!(sunk.lock().unwrap().is_empty());
+
+    let (rt, _, sunk, _) = derive_runtime(|d| match d.op {
+        "String.prototype.trim" => Err(Failure::new("SecretOp", "trim of a secret")),
+        _ => Ok(Derived::Allow),
+    });
+    let out = rt.execute(
+        r#"const s = secret("key")
+        try { s.trim() } catch (e) { sink(e.message) }
+        return 1"#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert_eq!(sunk.lock().unwrap()[0].as_str(), Some("trim of a secret"));
+}
+
+/// A built-in asks about what it gives even when that is what it took (`trim` of text without spaces, a `slice`
+/// longer than the text): the host sees the operation, not only a change of value. A built-in another built-in calls
+/// doesn't ask: the outer one asks once for its result. One that runs in steps, calling the program, asks when it
+/// returns.
+#[test]
+fn a_built_in_asks_for_its_result_once() {
+    let (rt, _, _, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"const s = secret("key")
+        sink(s.slice(0, 1000))
+        sink(s.normalize())
+        sink([s].toString())
+        sink(JSON.stringify({ get a() { return s } }))
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let asked: Vec<String> = asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+    assert_eq!(
+        asked,
+        [
+            "String.prototype.slice",
+            "String.prototype.normalize",
+            "Array.prototype.toString",
+            "JSON.stringify"
+        ]
+    );
+}
+
+/// A comparison fused with the jump that branches on it is the same two steps, a derivation and then a branch on its
+/// value: given a plain answer, the branch decides nothing labeled; allowed, it is a branch on a labeled value.
+#[test]
+fn a_fused_comparison_derives_then_branches() {
+    let (rt, seen, sunk, asked) = derive_runtime(|d| {
+        Ok(match d.op {
+            "<" => Derived::Give(HostValue::Bool(true)),
+            _ => Derived::Allow,
+        })
+    });
+    let out = rt.execute(
+        r#"const p = pending("n", 50)
+        for (let i = 0; i < p; i++) { sink(i); if (i > 1) break }
+        if (p < 10) sink("small")
+        if (p >= 10) sink("big")
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let sunk: Vec<serde_json::Value> = sunk
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| v.to_json().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        sunk,
+        [json!(0), json!(1), json!(2), json!("small"), json!("big")]
+    );
+    let ops: Vec<String> = asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+    assert_eq!(ops, ["<", "<", "<", "<", ">="]);
+    // Only the comparison the hook allowed is a labeled branch.
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, DecisionKind::Branch);
+    assert_eq!(seen[0].1, ["pending:n"]);
+}
+
+/// Derivations are asked about at the operation's place, in a named module by its name; a value without a picked label
+/// asks nothing, one with a picked label among others asks with all of them.
+#[test]
+fn a_derivation_is_located_and_carries_all_its_labels() {
+    let (rt, _, _, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"const k = known("n", 2)
+        const p = pending("p", 3)
+        sink(k * 2)
+        sink(k * p)"#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, "*");
+    assert_eq!(asked[0].1, ["from:n", "pending:p"]);
+    assert_eq!(asked[0].2, Some((4, 14)));
+}
+
+/// The labels a derivation asks about are the resuming runtime's to pick: a saved session restored in a runtime that
+/// picks other labels asks about those.
+#[test]
+fn which_labels_derivations_ask_about_is_the_resuming_runtime_s() {
+    use psychoscript::ProgramOptions;
+    let (rt, _, _, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    let code = r#"const k = known("n", 2); const p = pending("p", 3); return { f() { return [k + 1, p + 1] } }"#;
+    let (mut session, _) = rt.session(code, &ProgramOptions::new());
+    session.call("f", &[]).result.unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    let saved = session.save().unwrap();
+    // A runtime that picks `from:` labels instead.
+    let (rt2, _, _, picked) =
+        derive_runtime_picking(|l| l.as_str().starts_with("from:"), |_| Ok(Derived::Allow));
+    let mut restored = rt2.restore_session(&saved).unwrap();
+    restored.call("f", &[]).result.unwrap();
+    let picked = picked.lock().unwrap();
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0].1, ["from:n"]);
+}
+
+/// Adversarial: derivations in the corners a program can reach them from. Each asks once, where it is: a member of a
+/// labeled string by a computed index, `delete`, a unary `+` of text (not of a number), a compound assignment, a
+/// `switch` case, an operation in a callback a built-in calls and in a getter `JSON.stringify` reads, a union of more
+/// labels than a set holds flat, a value the hook gave with a label it doesn't pick (which then asks nothing).
+#[test]
+fn derivations_ask_from_every_corner() {
+    let (rt, _, sunk, asked) = derive_runtime(|d| {
+        Ok(match d.op {
+            "%" => Derived::Give(HostValue::from(1.0).labeled(labels(&["from:given"]))),
+            _ => Derived::Allow,
+        })
+    });
+    let out = rt.execute(
+        r#"const s = secret("abc")
+        const p = pending("n", 7)
+        const o = pending("o", { a: 1 })
+        sink(s[1])
+        sink(delete o.a)
+        sink(+pending("t", "5"))
+        sink(+p)
+        let x = 1; x += p; sink(x)
+        switch (p) { case 7: sink("seven") }
+        sink([1].map((i) => i + p))
+        sink(JSON.stringify({ get v() { return p * 2 } }))
+        let wide = 0
+        for (let i = 0; i < 10; i++) wide += known("k" + i, 1)
+        sink(wide + p)
+        const g = p % 2
+        sink(g + 1)
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let ops: Vec<String> = asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+    assert_eq!(
+        ops,
+        [
+            "get",
+            "delete",
+            "+",
+            "+",
+            "===",
+            "+",
+            "*",
+            "JSON.stringify",
+            "+",
+            "%"
+        ]
+    );
+    let asked = asked.lock().unwrap();
+    // The union of eleven labels still asks, with all of them.
+    assert_eq!(asked[8].1.len(), 11);
+    assert!(asked[8].1.contains(&"pending:n".to_owned()));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(names(&sunk.last().unwrap().all_labels()), ["from:given"]);
+}
+
+/// Adversarial: a derivation the hook refuses inside a callback, a getter or a replacer is thrown there and unwinds
+/// through the built-in that called it, to the program's `catch`; one it ends the run at ends it from there too.
+#[test]
+fn a_refused_derivation_inside_a_built_in_unwinds_through_it() {
+    let (rt, _, sunk, _) = derive_runtime(|d| match d.op {
+        "*" => Err(Failure::new("Refused", "no")),
+        "-" => Ok(Derived::Abort(Failure::new("Cut", "cut"))),
+        _ => Ok(Derived::Allow),
+    });
+    let out = rt.execute(
+        r#"const p = pending("n", 7)
+        try { [1, 2].map((i) => i * p) } catch (e) { sink(e.message) }
+        try { JSON.stringify({ get v() { return p * 2 } }) } catch (e) { sink(e.message) }
+        try { JSON.stringify([1], (k, v) => (k === "0" ? p * v : v)) } catch (e) { sink(e.message) }
+        try { [3, 1].sort((a, b) => a - p) } catch (e) { sink("caught") } finally { sink("finally") }
+        "#,
+    );
+    let e = out.result.unwrap_err();
+    assert_eq!(e.kind.name(), "Cut");
+    assert_eq!(e.location.map(|l| l.0), Some(5));
+    let sunk: Vec<serde_json::Value> = sunk
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| v.to_json().unwrap_or_default())
+        .collect();
+    assert_eq!(sunk, [json!("no"), json!("no"), json!("no")]);
+}
+
+/// Without `Runtime::derivations`, or with labels it doesn't pick, nothing asks and every result carries its labels as
+/// before.
+#[test]
+fn derivations_of_labels_nobody_picked_ask_nothing() {
+    let (rt, _, sunk, asked) =
+        derive_runtime_picking(|l| l.as_str() == "nobody", |_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"const p = pending("n", 7); sink(p + 1); sink(typeof p); sink(Math.min(p, 1)); sink(`${secret("a")}-`)"#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert!(asked.lock().unwrap().is_empty());
+    assert!(
+        sunk.lock()
+            .unwrap()
+            .iter()
+            .all(|v| !v.all_labels().is_empty())
+    );
+}
+
+/// Adversarial: a value that shares its parts (a DAG) is copied out once each place it is, so a copy-out has a budget
+/// (`COPY_BYTES`): thirty levels of `{ a: o, b: o }` would be 2^31 values, 64 copies of a megabyte of text 64 MB.
+/// What is past the budget or deeper than `max_value_depth` is undefined.
+#[test]
+fn a_derivation_s_copy_out_has_a_budget_and_a_depth() {
+    let (rt, _, sunk, asked) = derive_runtime(|d| {
+        let inputs = d.inputs();
+        let size = serde_json::to_string(&derived_json(&inputs[0]))
+            .unwrap()
+            .len();
+        assert!(size < 16 << 20, "{size}");
+        Ok(Derived::Allow)
+    });
+    let started = std::time::Instant::now();
+    let out = rt.execute(
+        r#"let o = { v: 1 }
+        for (let i = 0; i < 30; i++) o = { a: o, b: o }
+        sink(o === pending("dag", 1))
+        const t = "x".repeat(1 << 20)
+        sink(Array(64).fill(t) === pending("text", 1))
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    assert_eq!(sunk.lock().unwrap().len(), 2);
+
+    // Holes take their slots, and keys their text: both count.
+    let (rt, _, _, asked) = derive_runtime(|d| {
+        let inputs = d.inputs();
+        let size = serde_json::to_string(&derived_json(&inputs[0]))
+            .unwrap()
+            .len();
+        assert!(size < 16 << 20, "{size}");
+        Ok(Derived::Allow)
+    });
+    let started = std::time::Instant::now();
+    let out = rt.execute(
+        r#"let a = Array(2000)
+        for (let i = 0; i < 18; i++) { const n = Array(2000); n[0] = a; n[1] = a; a = n }
+        sink(a === pending("holes", 1))
+        const k = "k".repeat(1 << 14)
+        let o = { v: 1 }
+        for (let i = 0; i < 18; i++) o = { [k + "a"]: o, [k + "b"]: o }
+        sink(o === pending("keys", 1))
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(asked.lock().unwrap().len(), 2);
+
+    let (rt, _, _, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    let rt = rt.limits(psychoscript::Limits {
+        max_value_depth: Some(2),
+        ..psychoscript::Limits::default()
+    });
+    let out = rt.execute(r#"sink({ a: { b: { c: 1 } }, n: 1 } === pending("n", 1))"#);
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert_eq!(
+        ops(&asked),
+        [(
+            "===".to_owned(),
+            // `b`, past the depth, is undefined, which JSON leaves out.
+            json!([[{ "a": {}, "n": 1 }, ["labeled", 1]], false])
+        )]
+    );
+}
+
+/// Adversarial: a key that converts to a labeled string's own member (`0n`, `[0]`, `["length"]`, an object's
+/// `toString`) reads its text as `s[0]` does, so it asks; the key converts once.
+#[test]
+fn a_member_of_labeled_text_asks_whatever_its_key_converts_from() {
+    let (rt, _, sunk, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"const s = secret("key")
+        let calls = 0
+        const k = { toString() { calls++; return "2" } }
+        sink(s[0n])
+        sink(s[[1]])
+        sink(s[["length"]])
+        sink(s[k])
+        sink(s[true])
+        return calls
+        "#,
+    );
+    assert_eq!(out.result.unwrap(), json!(1));
+    let l = |v: serde_json::Value| json!(["labeled", v]);
+    assert_eq!(
+        ops(&asked),
+        [
+            ("get".to_owned(), json!([[l(json!("key")), null], "k"])),
+            ("get".to_owned(), json!([[l(json!("key")), [1]], "e"])),
+            ("get".to_owned(), json!([[l(json!("key")), ["length"]], 3])),
+            // An object key converts before the read, in its own step.
+            ("get".to_owned(), json!([[l(json!("key")), "2"], "y"])),
+        ]
+    );
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(sunk.len(), 5);
+    // Not a member of the text: read through it, with its labels, asking nothing.
+    assert!(!sunk[4].all_labels().is_empty());
+}
+
+/// Adversarial: a character taken from labeled text by destructuring, a loop, a spread or `yield*` is made of the
+/// text as `s[i]` is: each asks (`get`, at its index), and the hook can refuse it.
+#[test]
+fn characters_taken_from_labeled_text_ask() {
+    let (rt, _, sunk, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"const s = secret("ab")
+        const [c0, c1] = s
+        sink(c0 + c1)
+        for (const c of s) sink(c)
+        sink([...s].length)
+        sink({ ...s })
+        function* g() { yield* s }
+        sink([...g()].join(""))
+        const [e] = secret("\u{1F600}x")
+        sink(e)
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let l = |v: serde_json::Value| json!(["labeled", v]);
+    let gets: Vec<serde_json::Value> = ops(&asked)
+        .into_iter()
+        .filter(|(op, _)| op == "get")
+        .map(|(_, io)| io)
+        .collect();
+    let at = |i: u32, c: &str| json!([[l(json!("ab")), i], c]);
+    let key = |k: &str, c: &str| json!([[l(json!("ab")), k], c]);
+    assert_eq!(
+        gets,
+        [
+            at(0, "a"),
+            at(1, "b"),
+            at(0, "a"),
+            at(1, "b"),
+            at(0, "a"),
+            at(1, "b"),
+            key("0", "a"),
+            key("1", "b"),
+            at(0, "a"),
+            at(1, "b"),
+            json!([[l(json!("\u{1F600}x")), 0], "\u{1F600}"]),
+        ]
+    );
+    let sunk = sunk.lock().unwrap();
+    // What is made of the characters carries the text's labels; how many there are was the loop's decision.
+    for i in [0, 1, 2, 4, 5, 6] {
+        assert!(!sunk[i].all_labels().is_empty(), "{i}");
+    }
+    drop(sunk);
+
+    let (rt, _, _, _) = derive_runtime(|d| match d.op {
+        "get" => Err(Failure::new("ReadRefused", "no characters of it")),
+        _ => Ok(Derived::Allow),
+    });
+    for code in [
+        r#"const [c] = secret("ab")"#,
+        r#"for (const c of secret("ab")) {}"#,
+        r#"[...secret("ab")]"#,
+        r#"({ ...secret("ab") })"#,
+        r#"function* g() { yield* secret("ab") } [...g()]"#,
+    ] {
+        let out = rt.execute(code);
+        let e = out.result.expect_err(code);
+        assert!(
+            e.message.to_string().contains("no characters of it"),
+            "{code}: {e:?}"
+        );
+    }
+}
+
+/// Adversarial: `new` of a built-in that runs in steps (`new Date` converting an object through its `valueOf`) is
+/// `new Date`, as one that doesn't is, also when the run's first labeled value is met in its steps.
+#[test]
+fn new_of_a_built_in_that_runs_in_steps_is_new_of_it() {
+    let (rt, _, sunk, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"sink(new Date(pending("p", 1000)).getTime())
+        sink(new Date({ valueOf() { return pending("p", 1000) } }).getTime())
+        sink(Date(pending("p", 1000)).length > 0)
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let names: Vec<String> = ops(&asked).into_iter().map(|(op, _)| op).collect();
+    assert_eq!(
+        names,
+        [
+            "new Date",
+            "Date.prototype.getTime",
+            "new Date",
+            "Date.prototype.getTime",
+            "Date",
+            "get",
+            ">"
+        ]
+    );
+    assert_eq!(sunk.lock().unwrap().len(), 3);
+
+    // The run's first labeled value is met in the steps: the frame running then is named as well.
+    let (rt, _, _, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"const d = new Date({ valueOf() { return pending("p", 1000) } })
+        return [].concat([1]).map((x) => x + pending("q", 1)).length + d.getTime()"#,
+    );
+    assert_eq!(out.result.unwrap(), json!(1001));
+    let names: Vec<String> = ops(&asked).into_iter().map(|(op, _)| op).collect();
+    assert_eq!(names, ["new Date", "+", "Date.prototype.getTime", "+"]);
+    for (code, op) in [
+        (
+            r#"function* g() { yield pending("p", 1) } return new Set(g()).size"#,
+            "new Set",
+        ),
+        (
+            r#"function* g() { yield [pending("k", 1), 2] } return new Map(g()).size"#,
+            "new Map",
+        ),
+    ] {
+        let (rt, _, _, asked) = derive_runtime(|_| Ok(Derived::Allow));
+        let out = rt.execute(code);
+        assert!(out.result.is_ok(), "{code}: {:?}", out.result);
+        let names: Vec<String> = ops(&asked).into_iter().map(|(op, _)| op).collect();
+        assert!(names.contains(&op.to_owned()), "{code}: {names:?}");
+        assert!(!names.iter().any(|n| n == &op[4..]), "{code}: {names:?}");
+    }
+}
+
+/// Adversarial: `++` of a labeled BigInt converts it with ToNumeric, which gives it back as it is: one derivation,
+/// `++`. A loop whose index converts through `valueOf` compares with its labeled limit as any loop does: a
+/// derivation, then a branch.
+#[test]
+fn increments_derive_what_they_do() {
+    let (rt, seen, sunk, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    let out = rt.execute(
+        r#"let x = BigInt(pending("b", 5))
+        x++
+        sink(typeof x)
+        let n = pending("n", 3)
+        let c = 0
+        for (let i = 0; i < n; i++) {
+            c++
+            if (i === 0) i = { valueOf() { return 1 } }
+        }
+        return c
+        "#,
+    );
+    assert_eq!(out.result.unwrap(), json!(2));
+    let names: Vec<String> = ops(&asked).into_iter().map(|(op, _)| op).collect();
+    assert_eq!(names[..3], ["BigInt", "++", "typeof"]);
+    // Each comparison with the limit asks, the one after `valueOf` too, and so does the branch on each.
+    assert_eq!(names[3..], ["<", "<", "<"]);
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _, _)| *k == DecisionKind::Branch)
+            .count(),
+        3
+    );
+    assert_eq!(sunk.lock().unwrap().len(), 1);
+}
+
+/// A built-in's `new` running in steps is `new` of it after a suspend in its steps too: the frame's entry keeps it.
+#[test]
+fn new_of_a_built_in_suspended_in_its_steps_is_new_of_it() {
+    let ready = Arc::new(Mutex::new((false, 0usize)));
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let make = |ready: Arc<Mutex<(bool, usize)>>, asked: Arc<Mutex<Vec<String>>>| {
+        Runtime::make()
+            .labels(|_: &Decision<'_>| Ok(Verdict::Allow))
+            .derivations(
+                |l| l.as_str().starts_with("pending:"),
+                move |d| {
+                    asked.lock().unwrap().push(d.op.to_owned());
+                    Ok(Derived::Allow)
+                },
+            )
+            .globals(move |_| {
+                let ready = ready.clone();
+                [
+                    (
+                        "pending",
+                        HostValue::from(HostFunction::new(|args, _| {
+                            args.get(1)
+                                .cloned()
+                                .unwrap_or_default()
+                                .labeled(labels(&["pending:p"]))
+                        })),
+                    ),
+                    (
+                        "ready",
+                        HostValue::from(HostFunction::new(move |_, _| {
+                            let mut r = ready.lock().unwrap();
+                            r.1 += 1;
+                            // Never suspended, the run ends, and the test fails rather than hangs.
+                            HostValue::Bool(r.0 || r.1 > 1_000_000)
+                        })),
+                    ),
+                ]
+            })
+    };
+    let rt = make(ready.clone(), asked.clone());
+    let program = rt.program(
+        r#"const p = pending("p", 1)
+        const d = new Date({ valueOf() { while (!ready()) {} return pending("p", 1000) } })
+        return 1"#,
+        &psychoscript::ProgramOptions::new(),
+    );
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|scope| {
+        let r = ready.clone();
+        let h = scope.spawn(move || {
+            while r.lock().unwrap().1 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            loop {
+                match suspender.suspend(None) {
+                    Err(e) if !e.running.is_empty() => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    r => return r,
+                }
+            }
+        });
+        let outcome = program.run_resumable().unwrap();
+        h.join().unwrap().unwrap();
+        outcome
+    });
+    let psychoscript::RunOutcome::Suspended(s) = outcome else {
+        panic!("expected a suspended run");
+    };
+    assert!(asked.lock().unwrap().is_empty());
+    let bytes = psychoscript::to_bytes(&s.state);
+    ready.lock().unwrap().0 = true;
+    let fresh = make(ready.clone(), asked.clone());
+    let out = match fresh.resume_bytes(&bytes).unwrap().run_resumable().unwrap() {
+        psychoscript::RunOutcome::Done(o) => o,
+        psychoscript::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+    };
+    assert_eq!(out.json().unwrap(), json!(1));
+    assert_eq!(*asked.lock().unwrap(), ["new Date"]);
 }

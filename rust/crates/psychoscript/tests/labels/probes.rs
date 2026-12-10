@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use psychoscript::{Decision, HostFunction, HostValue, Labels, Runtime, Verdict};
+use psychoscript::{Decision, Derived, HostFunction, HostValue, Labels, Runtime, Verdict};
 
 type Asked = Arc<Mutex<usize>>;
 type Sunk = Arc<Mutex<Vec<HostValue>>>;
@@ -25,8 +25,9 @@ fn labels(names: &[&str]) -> Labels {
 
 /// The probes' runtime: `secret(name)` is the text `name` labeled `secret:name`, `known(name, value)` the value
 /// labeled `from:name`, `deep()` an object with labeled values inside, `plain(v)` the value declassified, `tick()` an
-/// asynchronous 1, and `sink(x)` keeps what it got. The hook counts the decisions and allows them.
-fn runtime() -> (Runtime, Asked, Sunk) {
+/// asynchronous 1, and `sink(x)` keeps what it got. The hook counts the decisions and allows them. With `derive`, every
+/// derivation of a labeled value asks the derivation hook too, which allows it.
+fn runtime(derive: bool) -> (Runtime, Asked, Sunk) {
     let asked: Asked = Arc::default();
     let sunk: Sunk = Arc::default();
     let (a, k) = (asked.clone(), sunk.clone());
@@ -100,12 +101,16 @@ fn runtime() -> (Runtime, Asked, Sunk) {
                 ),
             ]
         });
+    let rt = match derive {
+        true => rt.derivations(|_| true, |_| Ok(Derived::Allow)),
+        false => rt,
+    };
     (rt, asked, sunk)
 }
 
 /// How `code`'s values reached `sink`: `leaked` for a value without labels and no decision asked.
-fn verdict(code: &str) -> &'static str {
-    let (rt, asked, sunk) = runtime();
+fn verdict(code: &str, derive: bool) -> &'static str {
+    let (rt, asked, sunk) = runtime(derive);
     let failed = rt.execute(code).result.is_err();
     let sunk = sunk.lock().unwrap();
     let asked = *asked.lock().unwrap() > 0;
@@ -121,6 +126,16 @@ fn verdict(code: &str) -> &'static str {
 
 #[test]
 fn the_review_probes_keep_their_verdicts() {
+    probes_keep_their_verdicts(false);
+}
+
+/// With every derivation asked about and allowed (`Runtime::derivations`), every probe ends as it does without.
+#[test]
+fn the_review_probes_keep_their_verdicts_with_every_derivation_asked() {
+    probes_keep_their_verdicts(true);
+}
+
+fn probes_keep_their_verdicts(derive: bool) {
     let mut changed = Vec::new();
     let mut count = 0;
     for line in include_str!("probes.txt").lines() {
@@ -132,7 +147,7 @@ fn the_review_probes_keep_their_verdicts() {
             "plain" | "gap-throw" | "gap-write" | "gap-destructure" => "leaked",
             v => v,
         };
-        let got = verdict(code);
+        let got = verdict(code, derive);
         if got != want {
             changed.push(format!("{listed} is now {got}: {code}"));
         }

@@ -831,12 +831,14 @@ fn after_item(vm: &mut Vm, fr: Frame, item: Value) -> Result<Step, Value> {
 fn apply(vm: &mut Vm, fr: Frame, id: Id, item: Value) -> Result<Option<Step>, Value> {
     let h = helper_mut(vm, id);
     let index = h.counter;
+    #[cfg(feature = "labels")]
+    let source = h.iter;
     let f = match &mut h.op {
         HelperOp::Wrap => return out(vm, fr, Some(item)).map(Some),
         #[cfg(feature = "labels")]
         HelperOp::Label(set) => {
             let set = *set;
-            let item = vm.relabel(item, set);
+            let item = vm.labeled_item(&source, item, set)?;
             return out(vm, fr, Some(item)).map(Some);
         }
         HelperOp::Take(n) => {

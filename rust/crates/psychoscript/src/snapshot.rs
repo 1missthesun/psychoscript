@@ -996,7 +996,22 @@ impl Enc<'_> {
                     .iter()
                     .map(|w| {
                         w.map_or(J::Null, |w| {
-                            json!([w.op.code(), w.sub, w.set, w.carry, w.native, w.store, w.allowed])
+                            let mut f = json!([
+                                w.op.code(),
+                                w.sub,
+                                w.set,
+                                w.carry,
+                                w.native,
+                                w.store,
+                                w.allowed
+                            ]);
+                            // `new` of the built-in, only when it is: a frame of a call reads as before.
+                            if w.constructed
+                                && let J::Array(f) = &mut f
+                            {
+                                f.push(J::Bool(true));
+                            }
+                            f
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -1595,7 +1610,7 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
     );
     host.extra = h.extra.clone();
     #[cfg(feature = "labels")]
-    host.set_labels(h.label_hook());
+    host.set_labels(h.label_hook(), h.derivations());
     // A boot run's base starts from the boot image, as the run did.
     if let Some(boot) = vm.host.boot() {
         let (fresh, _, _) = crate::run::init_boot_vm(host, *vm.limits, boot, &program, &atoms)
@@ -3596,11 +3611,24 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                             .as_bool()
                             .ok_or_else(|| invalid("a labeled frame is malformed."))?;
                         let allowed = u32_(at(f, 6)?)?;
+                        let constructed = match f.get(7) {
+                            None => false,
+                            Some(c) => c
+                                .as_bool()
+                                .ok_or_else(|| invalid("a labeled frame is malformed."))?,
+                        };
                         if [set, carry, allowed].iter().any(|s| *s as usize >= count) {
                             return Err(invalid("a label set is out of range."));
                         }
                         Some(crate::label_vm::Wrapped::restored(
-                            op, sub, set, carry, native, store, allowed,
+                            op,
+                            sub,
+                            set,
+                            carry,
+                            native,
+                            store,
+                            allowed,
+                            constructed,
                         ))
                     }
                 });
