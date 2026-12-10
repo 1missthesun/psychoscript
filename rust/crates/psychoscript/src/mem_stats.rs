@@ -22,7 +22,6 @@
 //! - Re-entrant `RefCell::try_borrow` (on `LIVE_STORES` / `object_ids`) and `Mutex::try_lock` (on
 //!   `SharedBytes`) return `0` on contention rather than panicking or blocking.
 
-use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::mem::size_of;
 use std::ops::AddAssign;
@@ -582,9 +581,7 @@ fn base_strings_bytes(base: &Arc<BaseStrings>, seen_shared: &mut HashSet<usize>)
         .saturating_add(atom_idx_bytes);
 
     for buf in base.bufs.iter() {
-        if let Cow::Owned(s) = &buf.s {
-            bytes = bytes.saturating_add(s.capacity());
-        }
+        bytes = bytes.saturating_add(buf.owned_heap_bytes());
     }
     for w in base.wtf.iter() {
         bytes = bytes.saturating_add(w.len().saturating_mul(size_of::<u16>()));
@@ -604,9 +601,7 @@ fn atoms_bytes(atoms: &Strings, seen_shared: &mut HashSet<usize>) -> usize {
         .saturating_add(vec_bytes(&atoms.atom_index));
 
     for buf in &atoms.bufs {
-        if let Cow::Owned(s) = &buf.s {
-            bytes = bytes.saturating_add(s.capacity());
-        }
+        bytes = bytes.saturating_add(buf.owned_heap_bytes());
     }
     for g in &atoms.grow {
         bytes = bytes.saturating_add(g.capacity());
@@ -2274,5 +2269,99 @@ mod tests {
 
         vm1.unroot(&[r1]);
         vm2.unroot(&[r2]);
+    }
+
+    #[test]
+    fn compact_strbuf_owned_grow_builder_and_wtf_mem_stats_accounting() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<StrBuf>(), 24);
+        #[cfg(target_pointer_width = "32")]
+        assert!(size_of::<StrBuf>() <= 16);
+
+        let mut atoms = Strings::fresh();
+        atoms.gc_limit = usize::MAX;
+        let mut seen = HashSet::new();
+        assert_eq!(atoms_bytes(&atoms, &mut seen), 0);
+
+        // Owned(Box<str>) trims slack capacity from input String and accounts for exact byte len.
+        let mut slack = String::with_capacity(256);
+        slack.push_str("owned_twelve");
+        let owned_id = atoms.alloc(slack);
+        assert_eq!(atoms.buf(owned_id).owned_heap_bytes(), 12);
+        let after_owned = atoms_bytes(&atoms, &mut HashSet::new());
+        assert_eq!(after_owned, vec_bytes(&atoms.bufs) + 12);
+
+        // Static string owns 0 heap text bytes.
+        let static_id = atoms.alloc_static("static_tail");
+        assert_eq!(atoms.buf(static_id).owned_heap_bytes(), 0);
+
+        // Promoting builder into `Strings::grow` shifts bytes from `Box<str>` to `atoms.grow`.
+        atoms.set_builder(owned_id);
+        atoms.push_in_place(owned_id, static_id);
+        let g = atoms.buf(owned_id).grow_index().expect("builder in grow");
+        assert_eq!(atoms.buf(owned_id).owned_heap_bytes(), 0);
+        let expected_after_grow =
+            vec_bytes(&atoms.bufs) + vec_bytes(&atoms.grow) + atoms.grow[g].capacity();
+        assert_eq!(
+            atoms_bytes(&atoms, &mut HashSet::new()),
+            expected_after_grow
+        );
+
+        // Lone-surrogate WTF-16 string accounts for both `LazyWtf` and carrier `Box<str>` bytes.
+        let wtf_id = atoms.alloc_units(&[0xD800, 0x0041, 0xDC00]);
+        assert!(atoms.wtf.heap_bytes() > 0);
+        assert!(atoms.buf(wtf_id).owned_heap_bytes() > 0);
+        let expected_after_wtf = vec_bytes(&atoms.bufs)
+            + vec_bytes(&atoms.grow)
+            + atoms.grow[g].capacity()
+            + atoms.wtf.heap_bytes()
+            + atoms.buf(wtf_id).owned_heap_bytes();
+        assert_eq!(atoms_bytes(&atoms, &mut HashSet::new()), expected_after_wtf);
+
+        // Freezing into `BaseStrings` accounts for compact 24-byte `StrBuf`s, owned text, and wtf.
+        let frozen = atoms.into_base();
+        let base_bytes = base_strings_bytes(&frozen, &mut HashSet::new());
+        assert!(base_bytes > frozen.bufs.len() * size_of::<StrBuf>());
+
+        // End-to-end LiveSession builder + lone-surrogate burst grows `atoms` while rooted and
+        // drops cleanly once unrooted and collected (immune to `LiveExit` / `GC_STRESS`).
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &ProgramOptions::new())
+            .expect("live session");
+        let baseline = session.allocated_bytes();
+        let root = session
+            .enter(|ctx| {
+                let out = ctx
+                    .eval_module(
+                        r#"
+                        const out = [];
+                        for (let i = 0; i < 400; i++) {
+                            let s = "row_" + i;
+                            for (let j = 0; j < 20; j++) s += "_chunk_" + j;
+                            out.push(s);
+                            out.push("\uD800_" + i);
+                        }
+                        return out;
+                        "#,
+                        "strbuf_burst.js",
+                    )
+                    .expect("burst eval");
+                ctx.root(out).expect("root burst")
+            })
+            .expect("enter burst");
+        let spiked = session.allocated_bytes();
+        assert!(
+            spiked.atoms > baseline.atoms,
+            "expected builder + wtf burst to grow atoms bytes: baseline={baseline:?}, spiked={spiked:?}"
+        );
+        session.unroot(&[root]);
+        session.collect_garbage();
+        session.collect_garbage();
+        let after_gc = session.allocated_bytes();
+        assert!(
+            after_gc.atoms < spiked.atoms,
+            "expected full GC to reclaim builder + wtf burst: spiked={spiked:?}, after_gc={after_gc:?}"
+        );
     }
 }

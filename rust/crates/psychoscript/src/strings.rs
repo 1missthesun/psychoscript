@@ -39,53 +39,194 @@ pub const SYM_TO_STRING_TAG: Atom = 3;
 /// The last of the well-known symbols' atoms, which are the only symbols: every atom up to it is one.
 pub const SYM_LAST: Atom = SYM_TO_STRING_TAG;
 
+const FLAG_ASCII: u8 = 1 << 0;
+const FLAG_BUILDER: u8 = 1 << 1;
+const FLAG_BUILTIN: u8 = 1 << 2;
+const FLAG_WTF: u8 = 1 << 3;
+
+#[derive(Clone)]
+enum StrRepr {
+    /// Static text (`""` for empty/freed slots, or built-in names from `alloc_static`).
+    Static { flags: u8, s: &'static str },
+    /// Heap-owned immutable text (`Box<str>`). When `wtf != NO_WTF` (`FLAG_WTF` set), the text is
+    /// a carrier and `Strings::wtf[wtf]` (or `BaseStrings::wtf[wtf]`) holds the UTF-16 code units.
+    Owned { flags: u8, wtf: u32, s: Box<str> },
+    /// Slice `off..off + len` of `Strings::grow[grow]` (shared arena, concatenation chain, or an
+    /// active `+=` builder growing in place).
+    Grow {
+        flags: u8,
+        grow: u32,
+        off: u32,
+        len: u32,
+    },
+}
+
 #[derive(Clone)]
 pub struct StrBuf {
-    /// Built-in names borrow their static text, so setting up a run allocates little.
-    pub s: Cow<'static, str>,
-    pub ascii: bool,
-    /// Only one local slot holds this string, so `+=` may append in place.
-    pub builder: bool,
-    /// When not `NO_GROW`, the text is the `len` bytes at `aux` in `Strings::grow[grow]` rather than `s`.
-    pub(crate) grow: u32,
-    /// For a string in a `grow` buffer, its length. Otherwise `BUILTIN` for one built-in setup made, which the heap
-    /// limit doesn't count as a property key (`Strings::is_builtin`), and 0 for the rest.
-    len: u32,
-    /// For a string in a `grow` buffer, its offset there. Otherwise, when not `NO_WTF`, the text is a carrier and
-    /// `Strings::wtf[aux]` holds the code units.
-    aux: u32,
+    repr: StrRepr,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<StrBuf>() == 24);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<StrBuf>() <= 16);
 
 pub(crate) const NO_GROW: u32 = u32::MAX;
 /// The string of a freed atom.
 pub(crate) const NO_ATOM: StrId = StrId::MAX;
 const NO_WTF: u32 = u32::MAX;
-/// `StrBuf::len` of a string with text of its own that built-in setup made.
-const BUILTIN: u32 = u32::MAX;
 
 impl StrBuf {
     /// The entry of a freed string, or of one whose entry moved to another id.
+    #[inline(always)]
     pub(crate) fn empty() -> StrBuf {
         StrBuf {
-            s: Cow::Borrowed(""),
-            ascii: true,
-            builder: false,
-            grow: NO_GROW,
-            len: 0,
-            aux: NO_WTF,
+            repr: StrRepr::Static {
+                flags: FLAG_ASCII,
+                s: "",
+            },
         }
     }
 
-    /// For a carrier, its index in `Strings::wtf`.
-    pub(crate) fn wtf_index(&self) -> Option<usize> {
-        (self.grow == NO_GROW && self.aux != NO_WTF).then_some(self.aux as usize)
+    #[inline(always)]
+    fn from_static(s: &'static str, flags: u8) -> StrBuf {
+        StrBuf {
+            repr: StrRepr::Static { flags, s },
+        }
     }
 
-    /// The text is `s` from now on, no longer a range of a shared buffer.
-    pub(crate) fn set_own(&mut self) {
-        self.grow = NO_GROW;
-        self.aux = NO_WTF;
-        self.len = 0;
+    #[inline(always)]
+    pub(crate) fn from_owned(s: Box<str>, flags: u8) -> StrBuf {
+        debug_assert_eq!(flags & FLAG_WTF, 0);
+        StrBuf {
+            repr: StrRepr::Owned {
+                flags,
+                wtf: NO_WTF,
+                s,
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn from_grow(grow: u32, off: u32, len: u32, flags: u8) -> StrBuf {
+        debug_assert_eq!(flags & FLAG_WTF, 0);
+        StrBuf {
+            repr: StrRepr::Grow {
+                flags,
+                grow,
+                off,
+                len,
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn flags(&self) -> u8 {
+        match &self.repr {
+            StrRepr::Static { flags, .. }
+            | StrRepr::Owned { flags, .. }
+            | StrRepr::Grow { flags, .. } => *flags,
+        }
+    }
+
+    #[inline(always)]
+    fn flags_mut(&mut self) -> &mut u8 {
+        match &mut self.repr {
+            StrRepr::Static { flags, .. }
+            | StrRepr::Owned { flags, .. }
+            | StrRepr::Grow { flags, .. } => flags,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_ascii(&self) -> bool {
+        (self.flags() & FLAG_ASCII) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_builder(&self) -> bool {
+        (self.flags() & FLAG_BUILDER) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_builder(&mut self) {
+        *self.flags_mut() |= FLAG_BUILDER;
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_builder(&mut self) {
+        *self.flags_mut() &= !FLAG_BUILDER;
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_builtin(&self) -> bool {
+        (self.flags() & FLAG_BUILTIN) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_wtf(&self) -> bool {
+        (self.flags() & FLAG_WTF) != 0
+    }
+
+    /// For a carrier, its index in `Strings::wtf` (or `BaseStrings::wtf`).
+    #[inline(always)]
+    pub(crate) fn wtf_index(&self) -> Option<usize> {
+        match &self.repr {
+            StrRepr::Owned { wtf, .. } if *wtf != NO_WTF => Some(*wtf as usize),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn set_wtf(&mut self, w: u32) {
+        match &mut self.repr {
+            StrRepr::Owned { flags, wtf, .. } => {
+                *wtf = w;
+                *flags |= FLAG_WTF;
+            }
+            _ => unreachable!("only Owned strings can be wtf carriers"),
+        }
+    }
+
+    /// For a string backed by `Strings::grow`, its buffer index; else `None`.
+    #[inline(always)]
+    pub(crate) fn grow_index(&self) -> Option<usize> {
+        match &self.repr {
+            StrRepr::Grow { grow, .. } => Some(*grow as usize),
+            StrRepr::Static { .. } | StrRepr::Owned { .. } => None,
+        }
+    }
+
+    /// Raw `grow` buffer index, or `NO_GROW` when this entry owns or borrows its text directly.
+    #[inline(always)]
+    pub(crate) fn grow_raw(&self) -> u32 {
+        match &self.repr {
+            StrRepr::Grow { grow, .. } => *grow,
+            StrRepr::Static { .. } | StrRepr::Owned { .. } => NO_GROW,
+        }
+    }
+
+    /// Text of a `Static` or `Owned` entry (used for `BaseStrings`, where `Grow` never occurs).
+    #[inline(always)]
+    pub(crate) fn as_own_str(&self) -> &str {
+        match &self.repr {
+            StrRepr::Static { s, .. } => s,
+            StrRepr::Owned { s, .. } => s,
+            StrRepr::Grow { .. } => {
+                debug_assert!(false, "BaseStrings entry cannot be Grow");
+                ""
+            }
+        }
+    }
+
+    /// Heap bytes owned directly by this entry (`Box<str>`), excluding `Strings::grow` and
+    /// `Strings::wtf`.
+    #[inline(always)]
+    pub(crate) fn owned_heap_bytes(&self) -> usize {
+        match &self.repr {
+            StrRepr::Owned { s, .. } => s.len(),
+            StrRepr::Static { .. } | StrRepr::Grow { .. } => 0,
+        }
     }
 }
 
@@ -214,16 +355,20 @@ fn str_from_parts<'a>(
     id: StrId,
 ) -> &'a str {
     if id < base_bufs {
-        return &base.expect("base_len > 0 implies base").bufs[id as usize].s;
+        return base.expect("base_len > 0 implies base").get(id);
     }
-    let b = &bufs[(id - base_bufs) as usize];
-    if b.grow == NO_GROW {
-        return &b.s;
+    match &bufs[(id - base_bufs) as usize].repr {
+        StrRepr::Static { s, .. } => s,
+        StrRepr::Owned { s, .. } => s,
+        StrRepr::Grow {
+            grow: g, off, len, ..
+        } => {
+            let off = *off as usize;
+            grow[*g as usize]
+                .get(off..off + *len as usize)
+                .unwrap_or_default()
+        }
     }
-    let off = b.aux as usize;
-    grow[b.grow as usize]
-        .get(off..off + b.len as usize)
-        .unwrap_or_default()
 }
 
 #[inline(always)]
@@ -245,8 +390,8 @@ fn delta_atom_text<'a>(
 /// and cached `BootImage`s).
 ///
 /// Entries live at IDs `0..bufs.len()` and atoms `0..atom_str.len()`. Every string has
-/// self-contained text (`grow == NO_GROW`, `builder == false`), and any lone-surrogate carrier
-/// code units live in `wtf` indexed by `StrBuf::aux`.
+/// self-contained text (`Static` or `Owned`, `builder == false`), and any lone-surrogate carrier
+/// code units live in `wtf` indexed by `StrBuf::wtf_index`.
 pub(crate) struct BaseStrings {
     pub(crate) bufs: Box<[StrBuf]>,
     pub(crate) wtf: Box<[Box<[u16]>]>,
@@ -263,7 +408,7 @@ impl BaseStrings {
 
     #[inline(always)]
     pub(crate) fn get(&self, id: StrId) -> &str {
-        &self.bufs[id as usize].s
+        self.bufs[id as usize].as_own_str()
     }
 
     #[inline(always)]
@@ -488,39 +633,40 @@ impl Strings {
         if let Some(base) = &self.base {
             for b in base.bufs.iter() {
                 let mut entry = b.clone();
-                entry.builder = false;
+                entry.clear_builder();
                 if let Some(w) = entry.wtf_index() {
                     let nw = wtf.len() as u32;
                     wtf.push(base.wtf[w].clone());
-                    entry.aux = nw;
+                    entry.set_wtf(nw);
                 }
                 bufs.push(entry);
             }
         }
-        for b in &self.bufs {
-            if b.grow == NO_GROW {
-                let mut entry = b.clone();
-                entry.builder = false;
+        for mut entry in self.bufs {
+            let grown = match &entry.repr {
+                StrRepr::Grow {
+                    flags,
+                    grow: g,
+                    off,
+                    len,
+                } => Some((*flags, *g, *off, *len)),
+                StrRepr::Static { .. } | StrRepr::Owned { .. } => None,
+            };
+            if let Some((flags, g, off, len)) = grown {
+                let off = off as usize;
+                let text: Box<str> = self.grow[g as usize]
+                    .get(off..off + len as usize)
+                    .unwrap_or_default()
+                    .into();
+                bufs.push(StrBuf::from_owned(text, flags & !FLAG_BUILDER));
+            } else {
+                entry.clear_builder();
                 if let Some(w) = entry.wtf_index() {
                     let nw = wtf.len() as u32;
-                    wtf.push(self.wtf[w].clone());
-                    entry.aux = nw;
+                    wtf.push(std::mem::take(&mut self.wtf[w]));
+                    entry.set_wtf(nw);
                 }
                 bufs.push(entry);
-            } else {
-                let off = b.aux as usize;
-                let text = self.grow[b.grow as usize]
-                    .get(off..off + b.len as usize)
-                    .unwrap_or_default()
-                    .to_owned();
-                bufs.push(StrBuf {
-                    s: Cow::Owned(text),
-                    ascii: b.ascii,
-                    builder: false,
-                    grow: NO_GROW,
-                    len: 0,
-                    aux: NO_WTF,
-                });
             }
         }
 
@@ -537,16 +683,16 @@ impl Strings {
         let mut map = HashTable::with_capacity(base_map_len + self.map.len());
         if let Some(base) = self.base.take() {
             for &a in &base.map {
-                let h = hash_str(&bufs[atom_str[a as usize] as usize].s);
+                let h = hash_str(bufs[atom_str[a as usize] as usize].as_own_str());
                 map.insert_unique(h, a, |&existing| {
-                    hash_str(&bufs[atom_str[existing as usize] as usize].s)
+                    hash_str(bufs[atom_str[existing as usize] as usize].as_own_str())
                 });
             }
         }
         for &a in &self.map {
-            let h = hash_str(&bufs[atom_str[a as usize] as usize].s);
+            let h = hash_str(bufs[atom_str[a as usize] as usize].as_own_str());
             map.insert_unique(h, a, |&existing| {
-                hash_str(&bufs[atom_str[existing as usize] as usize].s)
+                hash_str(bufs[atom_str[existing as usize] as usize].as_own_str())
             });
         }
 
@@ -603,25 +749,25 @@ impl Strings {
 
     #[inline(always)]
     pub(crate) fn is_ascii(&self, id: StrId) -> bool {
-        self.buf(id).ascii
+        self.buf(id).is_ascii()
     }
 
     #[inline(always)]
     pub(crate) fn is_builder(&self, id: StrId) -> bool {
-        id >= self.base_bufs && self.bufs[(id - self.base_bufs) as usize].builder
+        id >= self.base_bufs && self.bufs[(id - self.base_bufs) as usize].is_builder()
     }
 
     #[inline(always)]
     pub(crate) fn set_builder(&mut self, id: StrId) {
         if id >= self.base_bufs {
-            self.bufs[(id - self.base_bufs) as usize].builder = true;
+            self.bufs[(id - self.base_bufs) as usize].set_builder();
         }
     }
 
     #[inline(always)]
     pub(crate) fn clear_builder(&mut self, id: StrId) {
         if id >= self.base_bufs {
-            self.bufs[(id - self.base_bufs) as usize].builder = false;
+            self.bufs[(id - self.base_bufs) as usize].clear_builder();
         }
     }
 
@@ -659,7 +805,7 @@ impl Strings {
         if !ascii {
             return self.alloc_wide(s);
         }
-        self.push(Cow::Owned(s), ascii)
+        self.push_owned(s.into_boxed_str(), true)
     }
 
     /// `alloc` for text beyond ASCII, which may be a carrier.
@@ -668,7 +814,7 @@ impl Strings {
         if has_mark(&s) {
             return self.alloc_units(&units_of(&s));
         }
-        self.push(Cow::Owned(s), false)
+        self.push_owned(s.into_boxed_str(), false)
     }
 
     /// A string of UTF-16 code units, which may hold lone surrogates.
@@ -676,9 +822,9 @@ impl Strings {
         let text = from_units(units);
         if !has_mark(&text) {
             let ascii = text.is_ascii();
-            return self.push(Cow::Owned(text), ascii);
+            return self.push_owned(text.into_boxed_str(), ascii);
         }
-        let id = self.push(Cow::Owned(text), false);
+        let id = self.push_owned(text.into_boxed_str(), false);
         let w = if self.has_free_wtf() {
             self.reuse_wtf(units.into())
         } else {
@@ -686,53 +832,39 @@ impl Strings {
             self.wtf.push(units.into());
             w
         };
-        self.bufs[(id - self.base_bufs) as usize].aux = w;
+        self.bufs[(id - self.base_bufs) as usize].set_wtf(w);
         id
     }
 
     /// Whether a string's text is a carrier.
     #[inline]
     pub fn is_wtf(&self, id: StrId) -> bool {
-        let b = self.buf(id);
-        b.grow == NO_GROW && b.aux != NO_WTF
+        self.buf(id).is_wtf()
     }
 
     pub fn alloc_static(&mut self, s: &'static str) -> StrId {
         // Built-in names, interned once each, skip a collector's path (`push_entry`): a string pushed at the end
         // with text of its own needs no colour, and setting up a run makes over a thousand.
-        self.bufs.push(StrBuf {
-            s: Cow::Borrowed(s),
-            ascii: s.is_ascii(),
-            builder: false,
-            grow: NO_GROW,
-            len: BUILTIN,
-            aux: NO_WTF,
-        });
+        let flags = FLAG_BUILTIN | if s.is_ascii() { FLAG_ASCII } else { 0 };
+        self.bufs.push(StrBuf::from_static(s, flags));
         self.base_bufs + (self.bufs.len() - 1) as StrId
     }
 
-    fn push(&mut self, s: Cow<'static, str>, ascii: bool) -> StrId {
-        self.push_entry(StrBuf {
-            s,
-            ascii,
-            builder: false,
-            grow: NO_GROW,
-            len: 0,
-            aux: NO_WTF,
-        })
+    fn push_owned(&mut self, s: Box<str>, ascii: bool) -> StrId {
+        let flags = if ascii { FLAG_ASCII } else { 0 };
+        self.push_entry(StrBuf::from_owned(s, flags))
     }
 
     #[inline]
     fn push_entry(&mut self, entry: StrBuf) -> StrId {
         if self.bufs.len() >= self.gc_limit
-            && let Some(id) = self.push_slow(entry.grow)
+            && let Some(id) = self.push_slow(entry.grow_raw())
         {
             // A freed slot holds `StrBuf::empty()`, which owns nothing: see `Heap::put`.
             debug_assert!(id >= self.base_bufs);
-            std::mem::forget(std::mem::replace(
-                &mut self.bufs[(id - self.base_bufs) as usize],
-                entry,
-            ));
+            let old = std::mem::replace(&mut self.bufs[(id - self.base_bufs) as usize], entry);
+            debug_assert!(matches!(old.repr, StrRepr::Static { s: "", .. }));
+            std::mem::forget(old);
             return id;
         }
         if self.bufs.len() == self.bufs.capacity() {
@@ -805,14 +937,8 @@ impl Strings {
     fn push_grown(&mut self, buf: String, g: usize, start: usize, ascii: bool) -> StrId {
         let len = (buf.len() - start) as u32;
         self.grow[g] = buf;
-        self.push_entry(StrBuf {
-            s: Cow::Borrowed(""),
-            ascii,
-            builder: false,
-            grow: g as u32,
-            len,
-            aux: start as u32,
-        })
+        let flags = if ascii { FLAG_ASCII } else { 0 };
+        self.push_entry(StrBuf::from_grow(g as u32, start as u32, len, flags))
     }
 
     /// Whether a concatenation starting with `first` appends to its buffer in place (`concat`), copying only the rest.
@@ -820,17 +946,20 @@ impl Strings {
         if first < self.base_bufs {
             return false;
         }
-        let f = &self.bufs[(first - self.base_bufs) as usize];
-        f.grow != NO_GROW && self.grow[f.grow as usize].len() == (f.aux + f.len) as usize
+        match &self.bufs[(first - self.base_bufs) as usize].repr {
+            StrRepr::Grow { grow, off, len, .. } => {
+                self.grow[*grow as usize].len() == (*off + *len) as usize
+            }
+            StrRepr::Static { .. } | StrRepr::Owned { .. } => false,
+        }
     }
 
     /// The length of `id`'s text in bytes, `get(id).len()` without slicing it.
     pub(crate) fn byte_len(&self, id: StrId) -> usize {
-        let b = self.buf(id);
-        if b.grow == NO_GROW {
-            b.s.len()
-        } else {
-            b.len as usize
+        match &self.buf(id).repr {
+            StrRepr::Static { s, .. } => s.len(),
+            StrRepr::Owned { s, .. } => s.len(),
+            StrRepr::Grow { len, .. } => *len as usize,
         }
     }
 
@@ -844,18 +973,24 @@ impl Strings {
         if !ascii && parts.iter().any(|p| self.is_wtf(*p)) {
             return self.concat_wtf(parts, total);
         }
-        let f = self.buf(first);
         // The first part ends its buffer: the result extends it. Otherwise a long result starts a buffer of its own,
         // and a short one goes at the end of the short strings' buffer.
-        let (g, start, rest) =
-            if f.grow != NO_GROW && self.grow[f.grow as usize].len() == (f.aux + f.len) as usize {
-                (f.grow as usize, f.aux as usize, rest)
-            } else if total >= GROW_MIN {
-                (self.new_grow(String::with_capacity(total * 2)), 0, parts)
-            } else {
-                let g = self.arena();
-                (g, self.grow[g].len(), parts)
-            };
+        let extend = match &self.buf(first).repr {
+            StrRepr::Grow { grow, off, len, .. }
+                if self.grow[*grow as usize].len() == (*off + *len) as usize =>
+            {
+                Some((*grow as usize, *off as usize))
+            }
+            _ => None,
+        };
+        let (g, start, rest) = if let Some((g, start)) = extend {
+            (g, start, rest)
+        } else if total >= GROW_MIN {
+            (self.new_grow(String::with_capacity(total * 2)), 0, parts)
+        } else {
+            let g = self.arena();
+            (g, self.grow[g].len(), parts)
+        };
         let mut buf = std::mem::take(&mut self.grow[g]);
         for p in rest {
             self.append_to(&mut buf, g, *p);
@@ -879,46 +1014,67 @@ impl Strings {
     #[inline(never)]
     pub fn push_in_place(&mut self, a: StrId, b: StrId) {
         debug_assert!(a >= self.base_bufs);
-        let ai = (a - self.base_bufs) as usize;
-        let ascii = self.is_ascii(b);
-        if !(ascii && self.bufs[ai].ascii) && (self.is_wtf(a) || self.is_wtf(b)) {
-            return self.push_wtf(a, b);
-        }
-        let ab = &self.bufs[ai];
-        // A builder made short leaves the short strings' buffer for text of its own, which it extends from now on.
-        if ab.grow == self.arena && ab.grow != NO_GROW {
-            let own = self.get(a).to_owned();
-            let entry = &mut self.bufs[ai];
-            entry.s = Cow::Owned(own);
-            entry.grow = NO_GROW;
-            entry.aux = NO_WTF;
-            entry.len = 0;
-            return self.push_in_place(a, b);
-        }
-        if ab.grow == NO_GROW {
-            let mut s = std::mem::take(&mut self.bufs[ai].s);
-            s.to_mut().push_str(self.get(b));
-            let entry = &mut self.bufs[ai];
-            entry.s = s;
-            entry.ascii &= ascii;
+        let b_len = self.byte_len(b);
+        if b_len == 0 {
             return;
         }
-        let g = ab.grow as usize;
-        if self.grow[g].len() != (ab.aux + ab.len) as usize {
-            let mut s = String::with_capacity(ab.len as usize * 2);
-            s.push_str(self.get(a));
-            let g = self.new_grow(s);
-            let entry = &mut self.bufs[ai];
-            entry.grow = g as u32;
-            entry.aux = 0;
-            return self.push_in_place(a, b);
+        let ai = (a - self.base_bufs) as usize;
+        let ascii = self.is_ascii(b);
+        if !(ascii && self.bufs[ai].is_ascii()) && (self.is_wtf(a) || self.is_wtf(b)) {
+            return self.push_wtf(a, b);
         }
-        let mut buf = std::mem::take(&mut self.grow[g]);
-        self.append_to(&mut buf, g, b);
-        let entry = &mut self.bufs[ai];
-        entry.len = buf.len() as u32 - entry.aux;
-        entry.ascii &= ascii;
-        self.grow[g] = buf;
+        // Fast path: `a` already sits at the end of a non-arena `grow` buffer, so append in place.
+        let fast = match &self.bufs[ai].repr {
+            StrRepr::Grow {
+                grow,
+                off,
+                len,
+                flags,
+            } if *grow != self.arena
+                && self.grow[*grow as usize].len() == (*off + *len) as usize =>
+            {
+                Some((*grow, *off, *flags))
+            }
+            _ => None,
+        };
+        if let Some((grow, off, flags)) = fast {
+            let g = grow as usize;
+            let mut buf = std::mem::take(&mut self.grow[g]);
+            self.append_to(&mut buf, g, b);
+            let new_len = buf.len() as u32 - off;
+            let new_flags = if ascii { flags } else { flags & !FLAG_ASCII };
+            self.bufs[ai] = StrBuf::from_grow(grow, off, new_len, new_flags);
+            self.grow[g] = buf;
+            return;
+        }
+        // Otherwise promote `a` into its own `Strings::grow` buffer and append `b` (guaranteed
+        // non-empty since `b_len > 0`, so `capacity() > 0` and GC never mistakes it for a free slot).
+        let old_flags = self.bufs[ai].flags();
+        let new_flags = if ascii {
+            old_flags
+        } else {
+            old_flags & !FLAG_ASCII
+        };
+        let s = if a != b && matches!(self.bufs[ai].repr, StrRepr::Owned { .. }) {
+            let prev = std::mem::replace(&mut self.bufs[ai], StrBuf::empty());
+            let StrRepr::Owned { s: owned, .. } = prev.repr else {
+                unreachable!()
+            };
+            let mut s = owned.into_string();
+            s.reserve(b_len.max(s.len()));
+            s.push_str(self.get(b));
+            s
+        } else {
+            let a_len = self.byte_len(a);
+            let cap = a_len.saturating_add(b_len).max(a_len.saturating_mul(2));
+            let mut s = String::with_capacity(cap);
+            s.push_str(self.get(a));
+            s.push_str(self.get(b));
+            s
+        };
+        let new_len = s.len() as u32;
+        let g = self.new_grow(s) as u32;
+        self.bufs[ai] = StrBuf::from_grow(g, 0, new_len, new_flags);
     }
 
     /// `push_in_place` with a carrier: the joined text is decoded afresh into `a`'s entry.
@@ -930,7 +1086,7 @@ impl Strings {
         let joined = format!("{}{}", self.get(a), self.get(b));
         let made = self.alloc(joined);
         let made_i = (made - self.base_bufs) as usize;
-        let builder = self.bufs[ai].builder;
+        let keep_flags = self.bufs[ai].flags() & (FLAG_BUILDER | FLAG_BUILTIN);
         // A collector may have made it in a freed slot rather than at the end.
         let mut entry = if made_i + 1 == self.bufs.len() {
             self.bufs.pop().unwrap_or_else(StrBuf::empty)
@@ -940,16 +1096,17 @@ impl Strings {
         if let Some(w) = self.bufs[ai].wtf_index() {
             self.release_wtf_builder(w);
         }
-        entry.builder = builder;
+        *entry.flags_mut() |= keep_flags;
         self.bufs[ai] = entry;
     }
 
     /// Appends the text of `p` to `buf`, which was taken out of `grow[g]`.
     fn append_to(&self, buf: &mut String, g: usize, p: StrId) {
-        let pb = self.buf(p);
-        if pb.grow as usize == g {
-            let off = pb.aux as usize;
-            buf.extend_from_within(off..off + pb.len as usize);
+        if let StrRepr::Grow { grow, off, len, .. } = &self.buf(p).repr
+            && *grow as usize == g
+        {
+            let off = *off as usize;
+            buf.extend_from_within(off..off + *len as usize);
         } else {
             buf.push_str(self.get(p));
         }
@@ -959,26 +1116,54 @@ impl Strings {
     pub fn sref(&self, id: StrId) -> StrRef<'_> {
         if id < self.base_bufs {
             let base = self.base_ref();
-            let b = &base.bufs[id as usize];
-            return StrRef {
-                s: &b.s,
-                ascii: b.ascii,
-                units: (b.aux != NO_WTF).then(|| &*base.wtf[b.aux as usize]),
+            return match &base.bufs[id as usize].repr {
+                StrRepr::Static { flags, s } => StrRef {
+                    s,
+                    ascii: (*flags & FLAG_ASCII) != 0,
+                    units: None,
+                },
+                StrRepr::Owned { flags, wtf, s } => StrRef {
+                    s,
+                    ascii: (*flags & FLAG_ASCII) != 0,
+                    units: (*wtf != NO_WTF).then(|| &*base.wtf[*wtf as usize]),
+                },
+                StrRepr::Grow { .. } => {
+                    debug_assert!(false, "BaseStrings entry cannot be Grow");
+                    StrRef {
+                        s: "",
+                        ascii: true,
+                        units: None,
+                    }
+                }
             };
         }
-        let b = &self.bufs[(id - self.base_bufs) as usize];
-        let s = if b.grow == NO_GROW {
-            &b.s
-        } else {
-            let off = b.aux as usize;
-            self.grow[b.grow as usize]
-                .get(off..off + b.len as usize)
-                .unwrap_or_default()
-        };
-        StrRef {
-            s,
-            ascii: b.ascii,
-            units: (b.grow == NO_GROW && b.aux != NO_WTF).then(|| &*self.wtf[b.aux as usize]),
+        match &self.bufs[(id - self.base_bufs) as usize].repr {
+            StrRepr::Static { flags, s } => StrRef {
+                s,
+                ascii: (*flags & FLAG_ASCII) != 0,
+                units: None,
+            },
+            StrRepr::Owned { flags, wtf, s } => StrRef {
+                s,
+                ascii: (*flags & FLAG_ASCII) != 0,
+                units: (*wtf != NO_WTF).then(|| &*self.wtf[*wtf as usize]),
+            },
+            StrRepr::Grow {
+                flags,
+                grow: g,
+                off,
+                len,
+            } => {
+                let off = *off as usize;
+                let s = self.grow[*g as usize]
+                    .get(off..off + *len as usize)
+                    .unwrap_or_default();
+                StrRef {
+                    s,
+                    ascii: (*flags & FLAG_ASCII) != 0,
+                    units: None,
+                }
+            }
         }
     }
 
@@ -1038,23 +1223,25 @@ impl Strings {
         self.bufs_len() >= max && self.live_len() >= max
     }
 
-    /// Whether built-in setup made string `id` (`StrBuf::len`).
+    /// Whether built-in setup made string `id`.
     pub(crate) fn is_builtin(&self, id: StrId) -> bool {
-        let b = self.buf(id);
-        b.grow == NO_GROW && b.len == BUILTIN
+        self.buf(id).is_builtin()
     }
 
     /// Notes that built-in setup made string `id`, giving it text of its own first if it is in a shared buffer.
     pub(crate) fn set_builtin(&mut self, id: StrId) {
         debug_assert!(id >= self.base_bufs);
         let i = (id - self.base_bufs) as usize;
-        if self.bufs[i].grow != NO_GROW {
-            let text = self.get(id).to_owned();
-            let b = &mut self.bufs[i];
-            b.s = Cow::Owned(text);
-            b.set_own();
+        let grow_flags = match &self.bufs[i].repr {
+            StrRepr::Grow { flags, .. } => Some(*flags),
+            StrRepr::Static { .. } | StrRepr::Owned { .. } => None,
+        };
+        if let Some(flags) = grow_flags {
+            let text: Box<str> = self.get(id).into();
+            self.bufs[i] = StrBuf::from_owned(text, flags | FLAG_BUILTIN);
+        } else {
+            *self.bufs[i].flags_mut() |= FLAG_BUILTIN;
         }
-        self.bufs[i].len = BUILTIN;
     }
 
     /// How many strings and atoms there are, for a snapshot's base.
@@ -1557,7 +1744,7 @@ mod tests {
             ["k12", "k12k", "k12k12", "-1.5k", "1e+21"]
         );
         // A builder leaves the shared buffer for text of its own, and the strings after it keep theirs.
-        s.bufs[a as usize].builder = true;
+        s.set_builder(a);
         s.push_in_place(a, k);
         s.push_in_place(a, n);
         assert_eq!(
@@ -1577,7 +1764,7 @@ mod tests {
         // Short runs clear overwritten `wtf` slots without eagerly initializing `LazyStrGc`.
         let base = s.alloc_units(&[0xD800]);
         let ch = s.alloc_static("x");
-        s.bufs[base as usize].builder = true;
+        s.set_builder(base);
         for _ in 0..10 {
             s.push_in_place(base, ch);
         }
@@ -1610,7 +1797,7 @@ mod tests {
         let _ = &mut *s2.gc;
         let b2 = s2.alloc_units(&[0xD800]);
         let ch2 = s2.alloc_static("y");
-        s2.bufs[b2 as usize].builder = true;
+        s2.set_builder(b2);
         for _ in 0..100 {
             s2.push_in_place(b2, ch2);
         }
@@ -1719,7 +1906,7 @@ mod tests {
         let a_static = s1.intern_static("delta_static_key");
 
         let id_grow = s1.alloc_str("delta_grow_key");
-        assert_ne!(s1.buf(id_grow).grow, NO_GROW);
+        assert_ne!(s1.buf(id_grow).grow_raw(), NO_GROW);
         let a_grow = s1.intern_id(id_grow);
 
         let id_builder = s1.alloc("delta_builder_key".to_owned());
@@ -1838,5 +2025,143 @@ mod tests {
         assert_eq!(s.lookup("restored_atom_key"), Some(restored_atom));
         assert_eq!(s.lookup("extra_after_restore"), Some(extra));
         assert_eq!(s.text(restored_atom), "restored_atom_key");
+    }
+
+    #[test]
+    fn compact_str_buf_layout_and_builder_lifecycle() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<StrBuf>(), 24);
+        #[cfg(target_pointer_width = "32")]
+        assert!(std::mem::size_of::<StrBuf>() <= 16);
+
+        let mut s1 = Strings::fresh();
+        s1.gc_limit = usize::MAX;
+        let (base_bufs, base_atoms) = crate::builtins::image().atoms.counts();
+
+        let empty = s1.alloc_static("");
+        let tail_ascii = s1.alloc_static("_tail");
+        let tail_utf8 = s1.alloc("_\u{00e9}".to_owned());
+
+        // 1. Owned builder: empty append is a no-op; non-empty append promotes into `Strings::grow`,
+        //    non-ASCII append flips `ascii` in place on the same `grow` slot, and self-append works.
+        let own_b = s1.alloc("hello".to_owned());
+        s1.set_builder(own_b);
+        assert!(s1.is_builder(own_b));
+        assert!(s1.is_ascii(own_b));
+        assert_eq!(s1.buf(own_b).grow_index(), None);
+        s1.push_in_place(own_b, empty);
+        assert_eq!(s1.buf(own_b).grow_index(), None);
+        s1.push_in_place(own_b, tail_ascii);
+        let own_g = s1.buf(own_b).grow_index().expect("promoted to grow");
+        assert_eq!(s1.get(own_b), "hello_tail");
+        assert!(s1.is_ascii(own_b));
+        s1.push_in_place(own_b, tail_utf8);
+        assert_eq!(s1.buf(own_b).grow_index(), Some(own_g));
+        assert_eq!(s1.get(own_b), "hello_tail_\u{00e9}");
+        assert!(!s1.is_ascii(own_b));
+        s1.push_in_place(own_b, own_b);
+        assert_eq!(s1.get(own_b), "hello_tail_\u{00e9}hello_tail_\u{00e9}");
+
+        // 2. Static builder promotion preserves builtin provenance and builder flag.
+        let static_b = s1.alloc_static("init");
+        assert!(s1.is_builtin(static_b));
+        s1.set_builder(static_b);
+        s1.push_in_place(static_b, tail_ascii);
+        assert!(s1.buf(static_b).grow_index().is_some());
+        assert!(s1.is_builtin(static_b));
+        assert!(s1.is_builder(static_b));
+        assert_eq!(s1.get(static_b), "init_tail");
+
+        // 3. Short arena builder moves off `arena` without disturbing neighboring arena strings,
+        //    and `clear_builder` clears only the builder flag while preserving text.
+        let arena_b = s1.alloc_str("short_a");
+        let arena_neighbor = s1.alloc_str("short_b");
+        s1.set_builder(arena_b);
+        s1.push_in_place(arena_b, tail_ascii);
+        assert_ne!(s1.buf(arena_b).grow_raw(), s1.arena);
+        assert_eq!(s1.get(arena_b), "short_a_tail");
+        assert_eq!(s1.get(arena_neighbor), "short_b");
+        s1.clear_builder(arena_b);
+        assert!(!s1.is_builder(arena_b));
+        assert_eq!(s1.get(arena_b), "short_a_tail");
+
+        // 4. Lone-surrogate WTF-16 builder appends and collapses surrogate pairs cleanly.
+        let wtf_b = s1.alloc_units(&[0xD800, 0x0041]);
+        s1.set_builder(wtf_b);
+        s1.push_in_place(wtf_b, tail_ascii);
+        assert!(s1.is_wtf(wtf_b));
+        assert_eq!(
+            s1.sref(wtf_b).utf16(),
+            [
+                0xD800,
+                0x0041,
+                b'_' as u16,
+                b't' as u16,
+                b'a' as u16,
+                b'i' as u16,
+                b'l' as u16
+            ]
+        );
+        let pair_b = s1.alloc_units(&[0xD83D]);
+        let pair_low = s1.alloc_units(&[0xDE00]);
+        s1.set_builder(pair_b);
+        s1.push_in_place(pair_b, pair_low);
+        assert!(!s1.is_wtf(pair_b));
+        assert_eq!(s1.get(pair_b), "\u{1F600}");
+
+        // Interning a cleared builder keeps exact lookup across restore and freeze.
+        let atom_arena = s1.intern_id(arena_b);
+        assert_eq!(s1.lookup("short_a_tail"), Some(atom_arena));
+
+        // 5. Snapshot save_from/restore preserves active builders, cleared builders, built-ins,
+        //    and lone-surrogate WTF-16 carriers; restored builders keep growing cleanly.
+        let (saved_strs, saved_atoms) = s1.save_from(base_bufs, base_atoms);
+        let mut s2 = Strings::fresh();
+        s2.gc_limit = usize::MAX;
+        s2.restore(saved_strs, saved_atoms)
+            .expect("restore compact strbuf state");
+        assert_eq!(s2.get(own_b), "hello_tail_\u{00e9}hello_tail_\u{00e9}");
+        assert!(s2.is_builder(own_b));
+        assert!(!s2.is_ascii(own_b));
+        assert!(s2.is_builtin(static_b));
+        assert!(s2.is_builder(static_b));
+        assert!(!s2.is_builder(arena_b));
+        assert_eq!(s2.get(arena_b), "short_a_tail");
+        assert_eq!(s2.lookup("short_a_tail"), Some(atom_arena));
+        assert!(s2.is_wtf(wtf_b));
+        assert_eq!(s2.sref(wtf_b).utf16(), s1.sref(wtf_b).utf16());
+        assert_eq!(s2.get(pair_b), "\u{1F600}");
+
+        // Continuing to append to a restored active builder promotes cleanly from Owned -> Grow.
+        let more = s2.alloc_static("!");
+        s2.push_in_place(own_b, more);
+        assert!(s2.buf(own_b).grow_index().is_some());
+        assert_eq!(s2.get(own_b), "hello_tail_\u{00e9}hello_tail_\u{00e9}!");
+
+        // 6. Freezing into BaseStrings materializes every Grow entry into Owned(Box<str>),
+        //    clears builder flags, compacts wtf, and preserves atoms and built-in provenance.
+        let frozen = s1.into_base();
+        let s3 = Strings::from_base(Arc::clone(&frozen));
+        for id in [own_b, static_b, arena_b, arena_neighbor, wtf_b, pair_b] {
+            assert_eq!(s3.buf(id).grow_index(), None);
+            assert!(!s3.is_builder(id));
+        }
+        assert_eq!(s3.get(own_b), "hello_tail_\u{00e9}hello_tail_\u{00e9}");
+        assert!(s3.is_builtin(static_b));
+        assert_eq!(s3.get(arena_b), "short_a_tail");
+        assert_eq!(s3.lookup("short_a_tail"), Some(atom_arena));
+        assert!(s3.is_wtf(wtf_b));
+        assert_eq!(
+            s3.sref(wtf_b).utf16(),
+            [
+                0xD800,
+                0x0041,
+                b'_' as u16,
+                b't' as u16,
+                b'a' as u16,
+                b'i' as u16,
+                b'l' as u16
+            ]
+        );
     }
 }

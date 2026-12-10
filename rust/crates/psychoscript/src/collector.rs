@@ -1507,7 +1507,7 @@ impl Strings {
             WHITE => {
                 self.gc.color[d] = FREE;
                 // Text in a shared buffer frees nothing.
-                let work = if self.bufs[d].grow == NO_GROW {
+                let work = if self.bufs[d].grow_index().is_none() {
                     FREE_WORK
                 } else {
                     1
@@ -1518,12 +1518,13 @@ impl Strings {
             }
             BLACK => {
                 self.gc.color[d] = WHITE;
-                let g = self.bufs[d].grow as usize;
-                if self.gc.retired.get(g) != Some(&true) {
-                    return 1;
+                if let Some(g) = self.bufs[d].grow_index()
+                    && self.gc.retired.get(g) == Some(&true)
+                {
+                    self.own_text(i, d);
+                    return 1 + FREE_WORK;
                 }
-                self.own_text(i, d);
-                1 + FREE_WORK
+                1
             }
             _ => 1,
         }
@@ -1542,7 +1543,9 @@ impl Strings {
         gc.retired.resize(self.grow.len(), false);
         let snap_delta = base.saturating_sub(base_bufs).min(self.bufs.len());
         for b in &self.bufs[..snap_delta] {
-            if let Some(l) = self.gc.grow_live.get_mut(b.grow as usize) {
+            if let Some(g) = b.grow_index()
+                && let Some(l) = self.gc.grow_live.get_mut(g)
+            {
                 *l = true;
             }
         }
@@ -1637,8 +1640,8 @@ impl Strings {
             return a;
         }
         gc.color[d] = BLACK;
-        let g = self.bufs[d].grow as usize;
-        if gc.retired.get(g) != Some(&true)
+        if let Some(g) = self.bufs[d].grow_index()
+            && gc.retired.get(g) != Some(&true)
             && let Some(l) = gc.grow_live.get_mut(g)
         {
             *l = true;
@@ -1656,8 +1659,8 @@ impl Strings {
             return;
         }
         gc.color[d] = BLACK;
-        let g = self.bufs[d].grow as usize;
-        if gc.retired.get(g) != Some(&true)
+        if let Some(g) = self.bufs[d].grow_index()
+            && gc.retired.get(g) != Some(&true)
             && let Some(l) = gc.grow_live.get_mut(g)
         {
             *l = true;
@@ -1679,10 +1682,9 @@ impl Strings {
 
     /// Gives string `i` (delta slot `d`) text of its own, out of its shared buffer.
     fn own_text(&mut self, i: usize, d: usize) {
-        let text = self.get(i as StrId).to_owned();
-        let b = &mut self.bufs[d];
-        b.s = std::borrow::Cow::Owned(text);
-        b.set_own();
+        let text: Box<str> = self.get(i as StrId).into();
+        let flags = self.bufs[d].flags();
+        self.bufs[d] = StrBuf::from_owned(text, flags);
     }
 
     /// Drops a freed delta string's text.
@@ -1763,9 +1765,9 @@ impl Marker<'_> {
             && *c == WHITE
         {
             *c = BLACK;
-            let g = self.vm.atoms.bufs[d].grow as usize;
             // A retired buffer's strings are copied out at the sweep, so they do not keep it.
-            if self.vm.atoms.gc.retired.get(g) != Some(&true)
+            if let Some(g) = self.vm.atoms.bufs[d].grow_index()
+                && self.vm.atoms.gc.retired.get(g) != Some(&true)
                 && let Some(l) = self.grow_live.get_mut(g)
             {
                 *l = true;
@@ -5261,9 +5263,9 @@ mod tests {
         let pad_a = vm.atoms.alloc("a".repeat(40));
         let pad_b = vm.atoms.alloc("b".repeat(40));
         let hole_grow_str = vm.atoms.concat(&[pad_a, pad_b]);
-        let hole_grow = vm.atoms.buf(hole_grow_str).grow as usize;
+        let hole_grow = vm.atoms.buf(hole_grow_str).grow_index().unwrap();
         let live_grow_str = vm.atoms.concat(&[pad_b, pad_a]);
-        let live_grow = vm.atoms.buf(live_grow_str).grow as usize;
+        let live_grow = vm.atoms.buf(live_grow_str).grow_index().unwrap();
         vm.push(Value::Str(live_grow_str));
         let _short_arena_str = vm.atoms.alloc_str("short");
         let active_arena = vm.atoms.arena as usize;
@@ -5404,7 +5406,7 @@ mod tests {
         let p1 = vm.atoms.alloc("x".repeat(40));
         let p2 = vm.atoms.alloc("y".repeat(40));
         let reused_grow_str = vm.atoms.concat(&[p1, p2]);
-        assert_eq!(vm.atoms.buf(reused_grow_str).grow as usize, hole_grow);
+        assert_eq!(vm.atoms.buf(reused_grow_str).grow_index(), Some(hole_grow));
         let mut reused_strs = std::collections::HashSet::from([
             vm.atoms.atom_str(hole_atom),
             reused_wtf_str,
@@ -6957,5 +6959,126 @@ mod tests {
         }
         assert_eq!(vm.atoms.lookup(&high_key), Some(high_atom));
         assert_eq!(vm.atoms.text(high_atom), high_key);
+    }
+
+    #[test]
+    fn compact_strbuf_builder_grow_sweep_reuse_and_live_exit_shrink() {
+        let mut vm = test_vm();
+        let chunk = vm.atoms.alloc_static("_piece");
+        vm.push(Value::Str(chunk));
+
+        // 1. One unrooted builder hole and one rooted live builder promoted from Owned -> Grow.
+        let hole_builder = vm.atoms.alloc("hole_b".to_owned());
+        vm.atoms.set_builder(hole_builder);
+        vm.atoms.push_in_place(hole_builder, chunk);
+        let hole_grow = vm
+            .atoms
+            .buf(hole_builder)
+            .grow_index()
+            .expect("hole builder in grow");
+
+        let live_builder = vm.atoms.alloc("live_b".to_owned());
+        vm.atoms.set_builder(live_builder);
+        vm.atoms.push_in_place(live_builder, chunk);
+        vm.atoms.push_in_place(live_builder, chunk);
+        assert_eq!(vm.atoms.get(live_builder), "live_b_piece_piece");
+        vm.atoms.clear_builder(live_builder);
+        assert!(!vm.atoms.is_builder(live_builder));
+        vm.push(Value::Str(live_builder));
+
+        // 2. Rooted lone-surrogate WTF-16 string alongside dead WTF-16 and builder spikes.
+        let live_wtf = vm.atoms.alloc_units(&[0xD800, 0x0058]);
+        vm.push(Value::Str(live_wtf));
+
+        for i in 0..200u32 {
+            let b = vm.atoms.alloc(format!("dead_builder_{i}"));
+            vm.atoms.set_builder(b);
+            vm.atoms.push_in_place(b, chunk);
+            vm.atoms.clear_builder(b);
+        }
+        for i in 0..200u16 {
+            let _ = vm.atoms.alloc_units(&[0xD801, 0x0041 + (i % 26)]);
+        }
+        for i in 0..5_000u32 {
+            let _ = vm.atoms.alloc(format!("dead_plain_{i}"));
+        }
+
+        let peak_grow_cap = vm.atoms.grow.capacity();
+        let peak_wtf_cap = vm.atoms.wtf.capacity();
+        let peak_bufs_cap = vm.atoms.bufs.capacity();
+        assert!(peak_grow_cap > GROW_SHRINK_FLOOR);
+        assert!(peak_wtf_cap > GROW_SHRINK_FLOOR);
+        assert!(peak_bufs_cap > ARENA_SHRINK_FLOOR);
+
+        // 3. `LiveExit` sweeps dead builders/wtfs, frees their `grow` slots, and shrinks `grow`,
+        //    `wtf`, and `bufs` capacities down to their floors; `Full` settles cleanly too.
+        vm.gc.shrink_mode.upgrade(GcShrinkMode::LiveExit);
+        collect_full(&mut vm);
+        assert!(
+            vm.atoms.grow.capacity() <= GROW_SHRINK_FLOOR
+                && vm.atoms.grow.capacity() < peak_grow_cap,
+            "expected LiveExit grow shrink <= {GROW_SHRINK_FLOOR}, got {}",
+            vm.atoms.grow.capacity()
+        );
+        assert!(
+            vm.atoms.bufs.capacity()
+                <= shrink_vec_target(vm.atoms.bufs.len(), LIVE_EXIT_AUX_SHRINK_FLOOR),
+            "expected LiveExit bufs shrink, got {}",
+            vm.atoms.bufs.capacity()
+        );
+        vm.gc_collect_full();
+
+        assert_eq!(vm.atoms.get(live_builder), "live_b_piece_piece");
+        assert_eq!(vm.atoms.sref(live_wtf).utf16(), [0xD800, 0x0058]);
+        assert!(
+            vm.atoms.grow.capacity() <= GROW_SHRINK_FLOOR
+                && vm.atoms.grow.capacity() < peak_grow_cap,
+            "expected grow to shrink <= {GROW_SHRINK_FLOOR}, got {} (peak {peak_grow_cap})",
+            vm.atoms.grow.capacity()
+        );
+        assert!(
+            vm.atoms.wtf.capacity() <= GROW_SHRINK_FLOOR && vm.atoms.wtf.capacity() < peak_wtf_cap,
+            "expected wtf to shrink <= {GROW_SHRINK_FLOOR}, got {} (peak {peak_wtf_cap})",
+            vm.atoms.wtf.capacity()
+        );
+        let bufs_target = shrink_vec_target(vm.atoms.bufs.len(), FULL_AUX_SHRINK_FLOOR);
+        assert!(
+            vm.atoms.bufs.capacity() <= bufs_target && vm.atoms.bufs.capacity() < peak_bufs_cap,
+            "expected bufs to shrink <= {bufs_target}, got {} (peak {peak_bufs_cap})",
+            vm.atoms.bufs.capacity()
+        );
+        assert!(vm.atoms.gc.grow_free.contains(&hole_grow));
+        assert!(vm.atoms.gc.free.contains(&hole_builder));
+
+        // 4. Subsequent builder allocation reuses freed `bufs` and `grow` slots cleanly.
+        let bufs_len_before = vm.atoms.bufs_len();
+        let reused_b = vm.atoms.alloc("reused".to_owned());
+        assert!((reused_b as usize) < bufs_len_before);
+        vm.atoms.set_builder(reused_b);
+        vm.atoms.push_in_place(reused_b, chunk);
+        assert_eq!(vm.atoms.buf(reused_b).grow_index(), Some(hole_grow));
+        assert_eq!(vm.atoms.get(reused_b), "reused_piece");
+        vm.push(Value::Str(reused_b));
+
+        // 5. Mid-`Phase::Mark` promotion of a rooted Owned builder into `Strings::grow` survives
+        //    both the in-progress cycle and a subsequent full GC intact.
+        let mid_b = vm.atoms.alloc("mid_mark".to_owned());
+        vm.atoms.set_builder(mid_b);
+        vm.push(Value::Str(mid_b));
+        while vm.gc.phase != Phase::Mark {
+            step(&mut vm, 1);
+        }
+        vm.atoms.push_in_place(mid_b, chunk);
+        assert!(vm.atoms.buf(mid_b).grow_index().is_some());
+        finish_cycle(&mut vm);
+        vm.gc_collect_full();
+        assert_eq!(vm.atoms.get(mid_b), "mid_mark_piece");
+        assert_eq!(vm.atoms.get(reused_b), "reused_piece");
+        assert_eq!(vm.atoms.get(live_builder), "live_b_piece_piece");
+        assert_eq!(vm.atoms.sref(live_wtf).utf16(), [0xD800, 0x0058]);
+
+        for _ in 0..5 {
+            vm.pop();
+        }
     }
 }
