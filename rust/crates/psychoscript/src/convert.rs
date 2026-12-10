@@ -807,18 +807,46 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
         }
         Kind::Ordinary | Kind::HostItems(_) => {
             // Without index keys, the own keys are the enumerable string-keyed properties in their order.
-            let props = &vm.heap[id as usize].props;
-            if props
-                .iter(&vm.shapes)
-                .all(|p| vm.atoms.index(p.key).is_none())
-            {
-                vm.stack.extend(
-                    props
-                        .iter(&vm.shapes)
-                        .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
-                        .map(|p| key_slot(&vm.atoms, p.key)),
-                );
-            } else {
+            let mut has_int = false;
+            match &vm.heap[id as usize].props {
+                Props::Empty => {}
+                Props::Inline1 { key, flags, .. } => {
+                    if *flags & ENUMERABLE != 0 && *key > SYM_LAST {
+                        vm.stack.push(key_slot(&vm.atoms, *key));
+                    }
+                }
+                Props::Shaped2 { shape, .. }
+                | Props::Shaped4 { shape, .. }
+                | Props::Shaped8 { shape, .. }
+                | Props::ShapedVec { shape, .. } => {
+                    let meta = vm.shapes.slots(*shape);
+                    vm.stack.reserve(meta.len());
+                    for &(k, f) in meta {
+                        if f & ENUMERABLE == 0 || k <= SYM_LAST {
+                            continue;
+                        }
+                        if vm.atoms.index(k).is_some() {
+                            has_int = true;
+                            break;
+                        }
+                        vm.stack.push(key_slot(&vm.atoms, k));
+                    }
+                }
+                props => {
+                    for p in props.iter(&vm.shapes) {
+                        if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
+                            continue;
+                        }
+                        if vm.atoms.index(p.key).is_some() {
+                            has_int = true;
+                            break;
+                        }
+                        vm.stack.push(key_slot(&vm.atoms, p.key));
+                    }
+                }
+            }
+            if has_int {
+                vm.stack.truncate(start);
                 let keys = vm.own_keys(id);
                 vm.stack
                     .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));

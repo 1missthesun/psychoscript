@@ -555,6 +555,56 @@ fn s_ends_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     })
 }
 
+/// Returns a JS string for valid UTF-8 byte range `lo..hi` of `s`. Reuses `s` on a full-range
+/// no-op (after clearing its builder flag so an aliased `+=` local cannot mutate it in place),
+/// `static_str("")` on empty, `char_str` on 1-byte ASCII, and a stack buffer + `string_of_str` on
+/// short ASCII slices (`< 64` bytes, matching `Strings::alloc_str`'s shared-arena threshold).
+fn subslice_str(vm: &mut Vm, s: StrId, lo: usize, hi: usize, ascii_slice: bool) -> Value {
+    let text_len = vm.text(s).len();
+    if lo == 0 && hi == text_len {
+        vm.atoms.clear_builder(s);
+        return Value::Str(s);
+    }
+    if lo >= hi {
+        return vm.static_str("");
+    }
+    let n = hi - lo;
+    if ascii_slice {
+        if n == 1 {
+            let b = vm.text(s).as_bytes()[lo];
+            return vm.char_str(b as u16);
+        }
+        if n < 64 {
+            let mut buf = [0u8; 64];
+            buf[..n].copy_from_slice(&vm.text(s).as_bytes()[lo..hi]);
+            if let Ok(sub) = std::str::from_utf8(&buf[..n]) {
+                return vm.string_of_str(sub);
+            }
+        }
+    }
+    let out = vm.text(s)[lo..hi].to_owned();
+    vm.string_val(out)
+}
+
+/// Slices UTF-16 code-unit range `start..end` of `s` (whose UTF-16 length is `len`), reusing `s`
+/// on `0..len` (with `clear_builder`), `static_str("")` on empty, and ASCII arena reuse on ASCII.
+fn slice_str(vm: &mut Vm, s: StrId, start: usize, end: usize, len: usize) -> Value {
+    let lo = start.min(len);
+    let hi = end.min(len);
+    if lo == 0 && hi == len {
+        vm.atoms.clear_builder(s);
+        return Value::Str(s);
+    }
+    if lo >= hi {
+        return vm.static_str("");
+    }
+    if vm.atoms.is_ascii(s) {
+        return subslice_str(vm, s, lo, hi, true);
+    }
+    let out = vm.atoms.sref(s).slice16(lo, hi);
+    vm.string_val(out)
+}
+
 fn s_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     simple(
         vm,
@@ -568,11 +618,7 @@ fn s_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             let start = to_index(vm, &start, len, 0)?;
             let end = data_arg(vm, "slice", args, 1)?;
             let end = to_index(vm, &end, len, len)?;
-            if start == 0 && end >= len {
-                return Ok(Value::Str(s));
-            }
-            let out = vm.atoms.sref(s).slice16(start, end);
-            Ok(vm.string_val(out))
+            Ok(slice_str(vm, s, start, end, len))
         },
     )
 }
@@ -585,14 +631,14 @@ fn s_substring(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         args,
         &[Hint::Number, Hint::Number],
         |vm, _, s, args| {
-            let len = vm.atoms.sref(s).len16() as f64;
-            let a = pos_arg(vm, "substring", args, 0)?.clamp(0.0, len) as usize;
+            let len = vm.atoms.sref(s).len16();
+            let len_f = len as f64;
+            let a = pos_arg(vm, "substring", args, 0)?.clamp(0.0, len_f) as usize;
             let b = match data_arg(vm, "substring", args, 1)? {
-                Value::Undef => len as usize,
-                v => to_integer(vm.number_of(&v)?).clamp(0.0, len) as usize,
+                Value::Undef => len,
+                v => to_integer(vm.number_of(&v)?).clamp(0.0, len_f) as usize,
             };
-            let out = vm.atoms.sref(s).slice16(a.min(b), a.max(b));
-            Ok(vm.string_val(out))
+            Ok(slice_str(vm, s, a.min(b), a.max(b), len))
         },
     )
 }
@@ -612,42 +658,103 @@ fn s_substr(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 Value::Undef => len,
                 v => to_integer(vm.number_of(&v)?).max(0.0) as usize,
             };
-            let out = vm.atoms.sref(s).slice16(start, start.saturating_add(count));
-            Ok(vm.string_val(out))
+            Ok(slice_str(vm, s, start, start.saturating_add(count), len))
         },
     )
 }
 
-fn map_text(vm: &mut Vm, callee: Id, this: &Value, f: fn(&str) -> String) -> Res {
-    simple(vm, callee, *this, &[], &[], |vm, _, s, _| {
-        let out = f(vm.text(s));
+fn s_to_upper(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
+    simple(vm, callee, this, &[], &[], |vm, _, s, _| {
+        if vm.atoms.is_ascii(s) {
+            let bytes = vm.text(s).as_bytes();
+            if !bytes.iter().any(u8::is_ascii_lowercase) {
+                vm.atoms.clear_builder(s);
+                return Ok(Value::Str(s));
+            }
+            let n = bytes.len();
+            if n == 1 {
+                let b = bytes[0].to_ascii_uppercase();
+                return Ok(vm.char_str(b as u16));
+            }
+            if n < 64 {
+                let mut buf = [0u8; 64];
+                for (dst, &src) in buf[..n].iter_mut().zip(bytes) {
+                    *dst = src.to_ascii_uppercase();
+                }
+                return Ok(match std::str::from_utf8(&buf[..n]) {
+                    Ok(upper) => vm.string_of_str(upper),
+                    Err(_) => vm.string_val(vm.text(s).to_ascii_uppercase()),
+                });
+            }
+            let out = vm.text(s).to_ascii_uppercase();
+            return Ok(vm.string_val(out));
+        }
+        let out = vm.text(s).to_uppercase();
         Ok(vm.string_val(out))
     })
 }
 
-fn s_to_upper(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    map_text(vm, callee, &this, str::to_uppercase)
-}
-
 fn s_to_lower(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    map_text(vm, callee, &this, str::to_lowercase)
+    simple(vm, callee, this, &[], &[], |vm, _, s, _| {
+        if vm.atoms.is_ascii(s) {
+            let bytes = vm.text(s).as_bytes();
+            if !bytes.iter().any(u8::is_ascii_uppercase) {
+                vm.atoms.clear_builder(s);
+                return Ok(Value::Str(s));
+            }
+            let n = bytes.len();
+            if n == 1 {
+                let b = bytes[0].to_ascii_lowercase();
+                return Ok(vm.char_str(b as u16));
+            }
+            if n < 64 {
+                let mut buf = [0u8; 64];
+                for (dst, &src) in buf[..n].iter_mut().zip(bytes) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                return Ok(match std::str::from_utf8(&buf[..n]) {
+                    Ok(lower) => vm.string_of_str(lower),
+                    Err(_) => vm.string_val(vm.text(s).to_ascii_lowercase()),
+                });
+            }
+            let out = vm.text(s).to_ascii_lowercase();
+            return Ok(vm.string_val(out));
+        }
+        let out = vm.text(s).to_lowercase();
+        Ok(vm.string_val(out))
+    })
 }
 
 fn s_trim(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    map_text(vm, callee, &this, |s| {
-        s.trim_matches(is_js_whitespace).to_owned()
+    simple(vm, callee, this, &[], &[], |vm, _, s, _| {
+        let text = vm.text(s);
+        let after_start = text.trim_start_matches(is_js_whitespace);
+        let lo = text.len() - after_start.len();
+        let trimmed = after_start.trim_end_matches(is_js_whitespace);
+        let hi = lo + trimmed.len();
+        let ascii_slice = vm.atoms.is_ascii(s) || trimmed.is_ascii();
+        Ok(subslice_str(vm, s, lo, hi, ascii_slice))
     })
 }
 
 fn s_trim_start(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    map_text(vm, callee, &this, |s| {
-        s.trim_start_matches(is_js_whitespace).to_owned()
+    simple(vm, callee, this, &[], &[], |vm, _, s, _| {
+        let text = vm.text(s);
+        let trimmed = text.trim_start_matches(is_js_whitespace);
+        let lo = text.len() - trimmed.len();
+        let hi = text.len();
+        let ascii_slice = vm.atoms.is_ascii(s) || trimmed.is_ascii();
+        Ok(subslice_str(vm, s, lo, hi, ascii_slice))
     })
 }
 
 fn s_trim_end(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    map_text(vm, callee, &this, |s| {
-        s.trim_end_matches(is_js_whitespace).to_owned()
+    simple(vm, callee, this, &[], &[], |vm, _, s, _| {
+        let text = vm.text(s);
+        let trimmed = text.trim_end_matches(is_js_whitespace);
+        let hi = trimmed.len();
+        let ascii_slice = vm.atoms.is_ascii(s) || trimmed.is_ascii();
+        Ok(subslice_str(vm, s, 0, hi, ascii_slice))
     })
 }
 
@@ -2144,4 +2251,118 @@ pub(crate) fn collate(
         return a.cmp16(b);
     };
     collator.compare_utf16(&a.utf16(), &b.utf16())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noop_trim_case_and_slice_reuse_str_id_and_clear_builder() {
+        let rt = crate::Runtime::make();
+        let mut session = rt
+            .live_session("return undefined;", &crate::ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                // End-to-end JS: no-op trim/case/slice preserve exact StrId.
+                let arr = ctx
+                    .eval_module(
+                        r#"
+                        const lower = "hello_world_123";
+                        const upper = "HELLO_WORLD_123";
+                        return [
+                            lower,
+                            lower.trim(),
+                            lower.trimStart(),
+                            lower.trimEnd(),
+                            lower.toLowerCase(),
+                            lower.slice(0),
+                            lower.substring(0),
+                            lower.substr(0),
+                            upper,
+                            upper.toUpperCase(),
+                        ];
+                        "#,
+                        "noop_str.js",
+                    )
+                    .unwrap();
+                let mut str_id = |i: u32| match ctx.get_index(arr, i).unwrap().v {
+                    Value::Str(id) => id,
+                    other => panic!("expected Str at {i}, got {other:?}"),
+                };
+                let base_id = str_id(0);
+                for i in 1..=7 {
+                    assert_eq!(str_id(i), base_id, "no-op at index {i} should reuse StrId");
+                }
+                let upper_id = str_id(8);
+                assert_eq!(str_id(9), upper_id, "no-op toUpperCase should reuse StrId");
+
+                // End-to-end JS: `+=` builder mutation must not corrupt returned no-op aliases.
+                let aliased = ctx
+                    .eval_module(
+                        r#"
+                        let b = "alpha";
+                        for (let i = 0; i < 32; i++) b += "a";
+                        const t1 = b.trim();
+                        const t2 = b.trimStart();
+                        const t3 = b.trimEnd();
+                        const t4 = b.toLowerCase();
+                        const t5 = b.slice(0);
+                        const t6 = b.substring(0);
+                        const t7 = b.substr(0);
+                        b += "_MUTATED";
+                        return [
+                            t1.endsWith("_MUTATED"),
+                            t2.endsWith("_MUTATED"),
+                            t3.endsWith("_MUTATED"),
+                            t4.endsWith("_MUTATED"),
+                            t5.endsWith("_MUTATED"),
+                            t6.endsWith("_MUTATED"),
+                            t7.endsWith("_MUTATED"),
+                            b.endsWith("_MUTATED"),
+                            t1 === t2 && t2 === t3 && t3 === t4 && t4 === t5 && t5 === t6 && t6 === t7,
+                        ];
+                        "#,
+                        "builder_alias.js",
+                    )
+                    .unwrap();
+                for i in 0..7 {
+                    assert_eq!(ctx.get_index(aliased, i).unwrap().as_bool(), Some(false));
+                }
+                assert_eq!(ctx.get_index(aliased, 7).unwrap().as_bool(), Some(true));
+                assert_eq!(ctx.get_index(aliased, 8).unwrap().as_bool(), Some(true));
+
+                // Direct VM check: builder flag is cleared on every no-op fast path.
+                let vm = ctx.vm_mut();
+                let Value::Str(low_id) = vm.string_val("builder_lower".to_owned()) else {
+                    panic!("expected Str");
+                };
+                let fns: [crate::vm::NativeFn; 7] = [
+                    s_trim,
+                    s_trim_start,
+                    s_trim_end,
+                    s_to_lower,
+                    s_slice,
+                    s_substring,
+                    s_substr,
+                ];
+                for f in fns {
+                    vm.atoms.set_builder(low_id);
+                    assert!(vm.atoms.is_builder(low_id));
+                    let out = f(vm, Value::Str(low_id), &[], 0).unwrap();
+                    assert!(matches!(out, Value::Str(id) if id == low_id));
+                    assert!(!vm.atoms.is_builder(low_id));
+                }
+                let Value::Str(up_id) = vm.string_val("BUILDER_UPPER".to_owned()) else {
+                    panic!("expected Str");
+                };
+                vm.atoms.set_builder(up_id);
+                assert!(vm.atoms.is_builder(up_id));
+                let out = s_to_upper(vm, Value::Str(up_id), &[], 0).unwrap();
+                assert!(matches!(out, Value::Str(id) if id == up_id));
+                assert!(!vm.atoms.is_builder(up_id));
+            })
+            .unwrap();
+    }
 }

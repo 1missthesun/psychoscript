@@ -731,6 +731,47 @@ impl<'a> HostCtx<'a> {
             let v = self.get(Val::of(inner), name)?;
             return Ok(Val::of(self.vm.relabel(v.v, set)));
         }
+        if let Value::Obj(id) = o.v
+            && !crate::strings::has_mark(name)
+            && (id as usize) < self.vm.heap.len()
+            && !self.vm.gc_is_doomed(o.v)
+        {
+            let obj = &self.vm.heap[id as usize];
+            let op_id = self.vm.realm.object_proto;
+            let op_obj = &self.vm.heap[op_id as usize];
+            let proto = obj.proto();
+            if matches!(obj.kind, Kind::Ordinary)
+                && (proto.is_none()
+                    || (proto == Some(op_id)
+                        && matches!(op_obj.kind, Kind::Ordinary)
+                        && op_obj.proto().is_none()
+                        && (self.vm.heap.is_base_shared()
+                            || matches!(
+                                op_obj.props,
+                                crate::object::Props::Shared(_) | crate::object::Props::Boot(_)
+                            ))))
+            {
+                let Some(key) = self.vm.atoms.lookup(name) else {
+                    // Atom does not exist in the VM, so neither `obj` nor `Object.prototype` can
+                    // have it; avoid interning transient/optional prop names.
+                    return Ok(Val::undefined());
+                };
+                if key != self.vm.names.stack {
+                    if let Some(p) = obj.props.prop(key, &self.vm.shapes) {
+                        if p.flags & (crate::object::ACCESSOR | crate::object::PENDING_STACK) == 0
+                            && !p.slot().is_uninit()
+                        {
+                            return Ok(Val::of(p.value()));
+                        }
+                    } else if proto.is_none() || op_obj.props.find(key, &self.vm.shapes).is_none() {
+                        return Ok(Val::undefined());
+                    }
+                    self.vm.gc_shade_atom(key);
+                    let read = self.vm.op_read(&o.v, key).map_err(|e| self.failure(e))?;
+                    return self.read(o, read);
+                }
+            }
+        }
         let key = self.key(name);
         let read = self.vm.op_read(&o.v, key).map_err(|e| self.failure(e))?;
         self.read(o, read)
@@ -767,6 +808,26 @@ impl<'a> HostCtx<'a> {
             let v = self.get_index(Val::of(inner), index)?;
             return Ok(Val::of(self.vm.relabel(v.v, set)));
         }
+        if let Value::Obj(id) = o.v
+            && (id as usize) < self.vm.heap.len()
+            && !self.vm.gc_is_doomed(o.v)
+        {
+            let i = index as usize;
+            match &self.vm.heap[id as usize].kind {
+                Kind::Array(items) if index < u32::MAX => {
+                    if let Some(&s) = items.get(i)
+                        && !s.is_uninit()
+                    {
+                        return Ok(Val::of(s.get()));
+                    }
+                }
+                Kind::Bytes(b) if b.elem.has_elements() && !b.elem.is_big() => {
+                    let b = **b;
+                    return Ok(Val::of(b.num(self.vm, i).map_or(Value::Undef, Value::Num)));
+                }
+                _ => {}
+            }
+        }
         let key = Value::Num(index as f64);
         let read = self
             .vm
@@ -778,6 +839,36 @@ impl<'a> HostCtx<'a> {
     /// `o[index] = v`, as [`HostCtx::set`]: a typed array converts and stores the number, an array grows.
     pub fn set_index(&mut self, o: Val<'a>, index: u32, v: Val<'a>) -> Result<(), Val<'a>> {
         let o = Val::of(self.plain(o));
+        if let Value::Obj(id) = o.v
+            && (id as usize) < self.vm.heap.len()
+            && !self.vm.gc_is_doomed(o.v)
+            && !self.vm.gc_is_doomed(v.v)
+        {
+            let i = index as usize;
+            let obj = &self.vm.heap[id as usize];
+            match (&obj.kind, v.v) {
+                (Kind::Bytes(b), Value::Num(x)) if b.elem.has_elements() && !b.elem.is_big() => {
+                    let b = **b;
+                    b.set_num(self.vm, i, x);
+                    return Ok(());
+                }
+                (Kind::Array(items), _)
+                    if obj.flags == 0
+                        && !v.v.may_hold_obj()
+                        && !self.vm.heap.marking
+                        && self.vm.heap_meter.is_none()
+                        && index < u32::MAX
+                        && i < items.len()
+                        && !items[i].is_uninit() =>
+                {
+                    if let Kind::Array(items) = &mut self.vm.heap[id as usize].kind {
+                        items[i] = Slot::pack(v.v);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let key = Value::Num(index as f64);
         self.vm
             .check_assignment(&o.v, &v.v)
@@ -1476,3 +1567,155 @@ const _: () = {
     const fn owned<T: Send + 'static>() {}
     owned::<Session>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_ctx_get_missing_key_does_not_intern_atom() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("return undefined;", &ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                let obj = ctx
+                    .eval_module("return { a: 1, b: 'ok' };", "obj.js")
+                    .unwrap();
+                let null_proto = ctx
+                    .eval_module(
+                        "const o = Object.create(null); o.x = 7; return o;",
+                        "null_proto.js",
+                    )
+                    .unwrap();
+                let with_getter = ctx
+                    .eval_module("return { get x() { return 42; } };", "getter.js")
+                    .unwrap();
+
+                let atoms_before = ctx.vm().atoms.atoms_len();
+                for missing in [
+                    "never_interned_optional_prop_1",
+                    "never_interned_tooltip_prop_2",
+                    "never_interned_aria_label_3",
+                ] {
+                    assert!(ctx.get(obj, missing).unwrap().is_undefined());
+                    assert!(ctx.get(null_proto, missing).unwrap().is_undefined());
+                }
+                assert_eq!(
+                    ctx.vm().atoms.atoms_len(),
+                    atoms_before,
+                    "HostCtx::get for missing keys on ordinary objects must not intern new atoms"
+                );
+
+                // Own data properties, inherited Object.prototype methods, and getters stay exact.
+                assert_eq!(ctx.get(obj, "a").unwrap().as_f64(), Some(1.0));
+                let b_val = ctx.get(obj, "b").unwrap();
+                assert_eq!(ctx.text(b_val).as_deref(), Some("ok"));
+                assert_eq!(ctx.get(null_proto, "x").unwrap().as_f64(), Some(7.0));
+                assert!(ctx.get(null_proto, "toString").unwrap().is_undefined());
+                let to_str = ctx.get(obj, "toString").unwrap();
+                assert_eq!(ctx.type_of(to_str), "function");
+                assert_eq!(ctx.get(with_getter, "x").unwrap().as_f64(), Some(42.0));
+
+                // HostItems must still invoke its host getter even for never-interned keys.
+                let hi_get = ctx
+                    .eval_module("return (k) => 'hi:' + k;", "hi_get.js")
+                    .unwrap();
+                let hi = ctx
+                    .host_items(Val::null(), hi_get, Val::undefined())
+                    .unwrap();
+                let hi_val = ctx.get(hi, "never_interned_host_item_key").unwrap();
+                assert_eq!(
+                    ctx.text(hi_val).as_deref(),
+                    Some("hi:never_interned_host_item_key")
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn host_ctx_get_zero_intern_on_fresh_vm_and_mutated_object_proto() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("return undefined;", &ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                // Fresh VM before any built-in mutation holds `Object.prototype` in `Base::Shared`.
+                assert!(ctx.vm().heap.is_base_shared());
+                let obj = ctx.object();
+                let atoms_before = ctx.vm().atoms.atoms_len();
+                for missing in [
+                    "fresh_vm_missing_prop_1",
+                    "fresh_vm_missing_prop_2",
+                    "fresh_vm_missing_prop_3",
+                ] {
+                    assert!(ctx.get(obj, missing).unwrap().is_undefined());
+                }
+                assert_eq!(
+                    ctx.vm().atoms.atoms_len(),
+                    atoms_before,
+                    "HostCtx::get must stay zero-intern on a pristine Base::Shared Object.prototype"
+                );
+
+                // Mutating Object.prototype (data + getter) must remain immediately observable.
+                ctx.eval_module(
+                    r#"
+                    Object.prototype.injected_proto_prop = 99;
+                    Object.defineProperty(Object.prototype, "injected_proto_getter", {
+                        get() { return 123; },
+                        configurable: true,
+                    });
+                    return undefined;
+                    "#,
+                    "mutate_object_proto.js",
+                )
+                .unwrap();
+                assert_eq!(
+                    ctx.get(obj, "injected_proto_prop").unwrap().as_f64(),
+                    Some(99.0)
+                );
+                assert_eq!(
+                    ctx.get(obj, "injected_proto_getter").unwrap().as_f64(),
+                    Some(123.0)
+                );
+                assert!(
+                    ctx.get(obj, "still_missing_after_proto_mutation")
+                        .unwrap()
+                        .is_undefined()
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn host_ctx_index_fast_paths_array_and_bytes() {
+        let rt = Runtime::make();
+        let mut session = rt
+            .live_session("return undefined;", &ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                let arr = ctx.eval_module("return [10, 20];", "arr.js").unwrap();
+                assert_eq!(ctx.get_index(arr, 0).unwrap().as_f64(), Some(10.0));
+                assert_eq!(ctx.get_index(arr, 1).unwrap().as_f64(), Some(20.0));
+                assert!(ctx.get_index(arr, 2).unwrap().is_undefined());
+
+                ctx.set_index(arr, 1, Val::num(25.0)).unwrap();
+                ctx.set_index(arr, 2, Val::num(30.0)).unwrap();
+                assert_eq!(ctx.array_len(arr), Some(3));
+                assert_eq!(ctx.get_index(arr, 1).unwrap().as_f64(), Some(25.0));
+                assert_eq!(ctx.get_index(arr, 2).unwrap().as_f64(), Some(30.0));
+
+                let bytes = ctx.new_bytes(&[1, 2, 3]);
+                assert_eq!(ctx.get_index(bytes, 1).unwrap().as_f64(), Some(2.0));
+                assert!(ctx.get_index(bytes, 5).unwrap().is_undefined());
+                ctx.set_index(bytes, 1, Val::num(99.0)).unwrap();
+                ctx.set_index(bytes, 5, Val::num(77.0)).unwrap();
+                assert_eq!(ctx.get_index(bytes, 1).unwrap().as_f64(), Some(99.0));
+                assert!(ctx.get_index(bytes, 5).unwrap().is_undefined());
+            })
+            .unwrap();
+    }
+}
