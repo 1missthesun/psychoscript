@@ -109,11 +109,9 @@ impl BootImage {
         let mut atoms = Strings::fresh();
         atoms.gc_limit = usize::MAX;
         let mut vm = Vm::new(crate::host::RunHost::bare(), Limits::default(), atoms);
-        vm.setup();
         // Prevent incremental GC from running mid-boot so the cached boot heap is dense and idle.
-        vm.gc.obj_limit = usize::MAX;
-        vm.gc.cell_limit = usize::MAX;
-        vm.atoms.gc_limit = usize::MAX;
+        vm.disable_gc();
+        vm.setup();
         // Deep JS in a boot module needs a valid stack guard, as a run's own driver sets up.
         let probe = 0u8;
         vm.stack_base = &probe as *const u8 as usize;

@@ -63,6 +63,7 @@ pub(crate) fn image() -> &'static Image {
             crate::Limits::default(),
             atoms,
         );
+        vm.disable_gc();
         vm.setup();
         vm.heap.freeze_for_image(&vm.shapes);
         Image {

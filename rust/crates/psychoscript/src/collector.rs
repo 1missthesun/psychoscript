@@ -2026,6 +2026,15 @@ impl Marker<'_> {
 }
 
 impl Vm {
+    /// Disables incremental GC while building a cached image (`builtins::image`, `BootImage::build`).
+    /// Callers still set `atoms.gc_limit = usize::MAX` before constructing the VM because initial name interning runs first.
+    pub(crate) fn disable_gc(&mut self) {
+        self.gc.obj_limit = usize::MAX;
+        self.gc.cell_limit = usize::MAX;
+        self.gc.trigger = usize::MAX;
+        self.atoms.gc_limit = usize::MAX;
+    }
+
     /// `alloc` at its limit: a freed slot for the object, coloured for the cycle in progress, or `None` to push it
     /// at the end. The object stays with `alloc`: passing it to this out-of-line function made every allocation build
     /// it in memory first.
@@ -7169,5 +7178,29 @@ mod tests {
         for _ in 0..5 {
             vm.pop();
         }
+    }
+
+    #[test]
+    fn image_setup_keeps_gc_idle_with_zero_initial_limits() {
+        // Exercises the real `builtins::image()` path directly under `PSYCHOSCRIPT_GC_STRESS=1`.
+        let _ = crate::builtins::image();
+
+        let mut atoms = Strings::new();
+        atoms.gc_limit = usize::MAX;
+        let mut vm = Vm::new_scratch(
+            crate::host::RunHost::bare(),
+            crate::Limits::default(),
+            atoms,
+        );
+        // Simulate PSYCHOSCRIPT_GC_STRESS=1 starting limits before disabling GC for image build.
+        vm.gc.obj_limit = 0;
+        vm.gc.cell_limit = 0;
+        vm.gc.trigger = 0;
+        vm.disable_gc();
+        vm.setup();
+        assert!(!vm.atoms.gc.is_init());
+        assert!(!vm.gc.requested);
+        let frozen = std::mem::replace(&mut vm.atoms, Strings::new()).into_base();
+        assert!(frozen.counts().0 > 0);
     }
 }
