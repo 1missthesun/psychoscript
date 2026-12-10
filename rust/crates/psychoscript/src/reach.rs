@@ -544,6 +544,13 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             Kind::Labeled { value, .. } => self.val(value),
             #[cfg(feature = "labels")]
             Kind::LabeledText(t) => self.val(&t.value),
+            #[cfg(feature = "labels")]
+            Kind::LabeledFrom(f) => {
+                self.val(&f.value);
+                for (v, _) in f.inputs.iter() {
+                    self.val(v);
+                }
+            }
         }
     }
 }

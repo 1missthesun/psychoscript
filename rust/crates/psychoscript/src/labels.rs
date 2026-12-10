@@ -215,6 +215,25 @@ impl Decision<'_> {
         Some(self.vm?.derived_copy(self.value.as_ref()?, 0, &mut left))
     }
 
+    /// What made the value that decides (see [`Decision::value`]), when an operation derived it from a label the host
+    /// picks and the derivation hook allowed it ([`Runtime::derivations`](crate::Runtime::derivations)): the
+    /// operation, as [`Derivation::op`] names it, and what it took, each copied out as [`Derivation::inputs`] are,
+    /// with its labels (an input that was text with labeled parts without them: an origin keeps each input's value and
+    /// labels). So a host tells `if (x)` from `if (x !== null)`, there or where the comparison was made, without
+    /// reading the program. `None` for any other value: one the host gave, one made where no derivation asked.
+    pub fn origin(&self) -> Option<Origin> {
+        let vm = self.vm?;
+        let (op, inputs) = vm.origin_of(self.value.as_ref()?)?;
+        let mut left = crate::label_vm::COPY_BYTES;
+        Some(Origin {
+            op: op.to_owned(),
+            inputs: inputs
+                .iter()
+                .map(|(v, set)| vm.derived_copy(v, 0, &mut left).labeled(vm.labels_of(*set)))
+                .collect(),
+        })
+    }
+
     /// Whether [`Verdict::Take`] answers this decision: a [`DecisionKind::Branch`], [`DecisionKind::Logical`] or
     /// [`DecisionKind::Nullish`] one.
     pub fn takes_answer(&self) -> bool {
@@ -223,6 +242,16 @@ impl Decision<'_> {
             DecisionKind::Branch | DecisionKind::Logical | DecisionKind::Nullish
         )
     }
+}
+
+/// What made a decision's value ([`Decision::origin`]): an operation, and what it took.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Origin {
+    /// The operation, as [`Derivation::op`] names it: `!==`, `typeof`, `String.prototype.startsWith`.
+    pub op: String,
+    /// What it took, as [`Derivation::inputs`] gives it: each one's value as it was, with its labels.
+    pub inputs: Vec<HostValue>,
 }
 
 /// The hook's verdict on a [`Decision`] it lets the program go on with (a refusal is the hook's `Err`).

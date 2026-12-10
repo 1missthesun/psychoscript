@@ -21,7 +21,7 @@ Rules and verification gates for `rust/`. Complements the repository root `AGENT
 
 ## Durability & Portability
 
-- **Pause/resume anywhere:** any run or `Session` can pause/save at any point, serialize via `to_bytes`/`from_bytes`, move to another machine/architecture, and resume cleanly in the same build (`build_id()`, `snapshot::FORMAT` = 4, `LABELED_FORMAT` = 6 for a state that holds labels; bump `FORMAT` when snapshot wire shape changes).
+- **Pause/resume anywhere:** any run or `Session` can pause/save at any point, serialize via `to_bytes`/`from_bytes`, move to another machine/architecture, and resume cleanly in the same build (`build_id()`, `snapshot::FORMAT` = 4, `LABELED_FORMAT` = 7 for a state that holds labels; bump `FORMAT` when snapshot wire shape changes).
 - **No GC state in snapshots:** resume starts a fresh GC cycle; never block pause waiting for GC to finish.
 - **Locale-provider independent:** `Runtime::locale` is host configuration — never hash it into `build_id()` or save it in snapshots.
 - **Limits & budgets carry across resume:** preserve `activeUs`/`activeMs`, `stretchUs`/`stretchTotalUs`, `totalUs`, and `waitedUs`, and record initialized lazy built-ins regardless of metering so save-without / resume-with matches.

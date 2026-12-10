@@ -105,7 +105,8 @@ pub use host_function::{
 pub use host_function::{LabeledPart, LabeledValue};
 #[cfg(feature = "labels")]
 pub use labels::{
-    Decision, DecisionKind, Derivation, DeriveHook, Derived, Label, LabelHook, Labels, Verdict,
+    Decision, DecisionKind, Derivation, DeriveHook, Derived, Label, LabelHook, Labels, Origin,
+    Verdict,
 };
 pub use live_session::{LiveSession, Root};
 pub use mem_stats::AllocatedBytes;

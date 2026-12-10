@@ -57,6 +57,7 @@ doesn't call `Runtime::labels` makes no labeled value; its only cost is the code
 | A direct function's view | `HostCtx`'s methods read a labeled value as the value itself (`text`, `bytes`, `keys`, `is_array`, a call of it, a write to it); what `get`, `get_index` and `for_each_own` read from a labeled object carries its labels, as in the program. `Val`'s own methods don't see through labels |
 | The decision | `Decision { kind, labels, location, module, detail }`: `location` is the 1-based line and column, as `Call::location` gives it, in the named module `module` (`Session::eval_module`, `HostCtx::eval_module`) or, when that is `None`, the program; `detail` names the built-in for `DecisionKind::Builtin` |
 | Ask about derivations too | `Runtime::derivations(pick, hook)`, `pick: Fn(&Label) -> bool`, `hook: Fn(&Derivation) -> Result<Derived, Failure>` (see Derivations) |
+| What made a decision's value | `Decision::origin()`: `Origin { op, inputs }`, for a value an allowed derivation made (see Derivations) |
 
 A `Failure` from the hook (`Err`) is thrown where the decision is, as a host function's `Failure` is (`Host.fail`):
 the program can catch it, and uncaught it ends the run with its kind and message. A host that must not let the
@@ -118,6 +119,13 @@ undefined. One copy-out makes 8 MiB at most, each value counted with its text: a
 in each place it is, so past that what is left is undefined (an array or object has what was copied by then). `pick` is
 asked once for each set of labels a run makes, so a derivation without a picked label costs a look-up, and a runtime
 without `derivations` nothing. Which labels are picked is the resuming runtime's, as the hook is.
+
+A value an allowed derivation made remembers the operation and what it took: a decision on it, there or later, says
+so (`Decision::origin()`, `Origin { op, inputs }`, the inputs as `inputs()` gives them), so a host tells `if (x)` from
+`if (x !== null)`, or `const ok = x !== null; ... if (ok)`, without reading the program. It is one step: an input
+made by another derivation is its value and labels, not what made it, so a chain of derivations keeps nothing of
+the values before it alive. Text keeps where its parts are instead (Labeled parts of text), and a value the host gave
+or one no derivation asked about has no origin.
 
 ## Labeled parts of text
 
@@ -232,16 +240,16 @@ under an allowed branch is not labeled by it. A host that wants no implicit flow
 
 ## Snapshots
 
-Labeled values, where labeled text's parts are, the run's label sets, its built-ins' classes and the native frames
-running in label mode are part of its saved state: they survive `program.suspend()`, `Session::save`,
-`to_bytes`/`from_bytes` and resume, and the hooks (host configuration) are the resuming runtime's. A state saved with
-labels on (format 6) refuses to resume in a runtime
-without them. A state saved with labels off has the format of a build without the feature (4), and the build id
-(`build_id`) is the same with and without it, so such a state resumes in either build. Restoring checks what a state
-says about labels: a labeled value holds no labeled value, only a labeled reference names one, labeled text's parts
-(and a saved host value's) are in order, apart and inside it, carry its labels and no others, and are no more than a
-run makes, every label set it names exists, a state without labels holds nothing only labels make (a labeled value, a relabeling reaction or
-iterator, a frame running in label mode), and no changed built-in is saved twice.
+Labeled values, where labeled text's parts are, what made a derived value, the run's label sets, its built-ins'
+classes and the native frames running in label mode are part of its saved state: they survive `program.suspend()`,
+`Session::save`, `to_bytes`/`from_bytes` and resume, and the hooks (host configuration) are the resuming runtime's. A
+state saved with labels on (format 7) refuses to resume in a runtime without them. A state saved with labels off has
+the format of a build without the feature (4), and the build id (`build_id`) is the same with and without it, so such
+a state resumes in either build. Restoring checks what a state says about labels: a labeled value holds no labeled
+value and has labels, only a labeled reference names one, labeled text's parts (and a saved host value's) are in order,
+apart and inside it, carry its labels and no others, and are no more than a run makes, what made a derived value took
+no labeled value, every label set it names exists, a state without labels holds nothing only labels make (a labeled
+value, a relabeling reaction or iterator, a frame running in label mode), and no changed built-in is saved twice.
 
 ## Rust only
 
@@ -285,8 +293,8 @@ Instructions retired (callgrind) on the 9 standard programs, against `dev`:
   range), a write through a labeled reference (`[a, b].at(i).x = 1`, which changes `a` or `b`), and destructuring past
   a labeled array's end (`const [x, y = d] = arr`, where `y` is `d` and not labeled). The error and whether it is
   thrown, the object written, and the default carry no labels.
-- A decision carries labels, not the operation that made the value: without `Runtime::derivations` a host can't tell
-  `if (x)` from `if (x !== null)`.
+- A decision says what made its value (`Decision::origin`) only for a value an allowed derivation of a picked label
+  made, one step back.
 - Text keeps where its labeled parts are only through `+`, templates, `join` and `concat`: `JSON.stringify` of an
   object holding labeled text, or any other derivation, gives text without parts, and a host can't give text with them.
 - A getter's result is not labeled by a labeled key it was read with (`o[k]`, `super[k]`), and `o[k] += 1` reads the

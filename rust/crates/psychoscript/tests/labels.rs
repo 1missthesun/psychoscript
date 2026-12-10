@@ -2596,7 +2596,7 @@ fn a_state_s_labeled_text_is_checked_where_its_parts_are() {
     let state = suspended(
         r#"const url = `a-${secret("s")}-b`; const n = await tick(); sink(url); return n"#,
     );
-    assert_eq!(state.0["format"], json!(6));
+    assert_eq!(state.0["format"], json!(7));
     let tick = Tick::default();
     let (sunk, seen): (Sunk, Seen) = Default::default();
     let rt = suspending_runtime(&tick, &sunk, &seen);
@@ -2873,4 +2873,176 @@ fn a_state_s_labeled_host_value_is_checked_where_its_parts_are() {
     forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
     let e = rt.resume(&forged).err().unwrap();
     assert!(e.message.contains("isn't text"), "{}", e.message);
+}
+
+// ---------- what made a decision's value (`Decision::origin`) ----------
+
+/// A decision's origin, as `(op, inputs as JSON)`.
+type Made = Option<(String, serde_json::Value)>;
+
+/// Each decision's origin, from a runtime whose derivations of `pending:` and `secret:` values ask and are allowed.
+fn origins(code: &str) -> Vec<Made> {
+    let seen: Arc<Mutex<Vec<Made>>> = Arc::default();
+    let s = seen.clone();
+    let (rt, _, _, _) = derive_runtime(|_| Ok(Derived::Allow));
+    let rt = rt.labels(move |d| {
+        s.lock().unwrap().push(d.origin().map(|o| {
+            let inputs: Vec<serde_json::Value> = o.inputs.iter().map(derived_json).collect();
+            (o.op, json!(inputs))
+        }));
+        Ok(Verdict::Allow)
+    });
+    let out = rt.execute(code);
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let seen = seen.lock().unwrap();
+    seen.clone()
+}
+
+/// A decision on a value an allowed derivation made says what made it: the comparison and its operands, also when
+/// it was made on one line and branched on later; a built-in's; a comparison fused with its jump. A value the
+/// program got as it is, one the host gave, or one with no picked label says nothing.
+#[test]
+fn a_decision_says_what_made_its_value() {
+    let l = |v: serde_json::Value| json!(["labeled", v]);
+    let got = origins(
+        r#"const x = pending("x", "X")
+        const n = pending("n", 50)
+        if (x !== null) {}
+        const typed = typeof x === "string"
+        let i = 0
+        i++
+        if (typed) {}
+        if (x.startsWith("X")) {}
+        if (n < 10) {}
+        if (n > 1 && x) {}
+        if (x) {}
+        if (known("k", 1) === 1) {}
+        "#,
+    );
+    assert_eq!(
+        got,
+        [
+            Some(("!==".to_owned(), json!([l(json!("X")), null]))),
+            Some(("===".to_owned(), json!([l(json!("string")), "string"]))),
+            Some((
+                "String.prototype.startsWith".to_owned(),
+                json!([l(json!("X")), "X"])
+            )),
+            Some(("<".to_owned(), json!([l(json!(50)), 10]))),
+            Some((">".to_owned(), json!([l(json!(50)), 1]))),
+            None,
+            None,
+            None,
+        ]
+    );
+}
+
+/// What made a value is one step: a value made from a derived one says what made it, not what made that, so a chain
+/// of derivations keeps nothing of the values before it alive.
+#[test]
+fn an_origin_is_one_step() {
+    let l = |v: serde_json::Value| json!(["labeled", v]);
+    let got = origins(
+        r#"const n = pending("n", 3)
+        let b = n > 0
+        for (let i = 0; i < 1000; i++) b = !b
+        if (b) {}
+        "#,
+    );
+    assert_eq!(got, [Some(("!".to_owned(), json!([l(json!(false))])))]);
+}
+
+/// What made a value survives a save and a restore, and a state whose origin takes a labeled value is refused.
+#[test]
+fn an_origin_survives_a_save_and_is_checked_on_restore() {
+    let code = r#"const n = pending("n", 3); const big = n > 1; return { check() { if (big) return 1; return 0 } }"#;
+    let (rt, _, _, _) = derive_runtime(|_| Ok(Derived::Allow));
+    let (session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(top.result.is_ok(), "{:?}", top.result);
+    let state = session.save().unwrap();
+    let bytes = psychoscript::to_bytes(&state);
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let s = seen.clone();
+    let (rt, _, _, _) = derive_runtime(|_| Ok(Derived::Allow));
+    let rt = rt.labels(move |d| {
+        s.lock().unwrap().push(d.origin().map(|o| o.op));
+        Ok(Verdict::Allow)
+    });
+    let mut restored = rt
+        .restore_session(&psychoscript::from_bytes(&bytes).unwrap())
+        .unwrap();
+    assert_eq!(restored.call("check", &[]).json().unwrap(), json!(1));
+    assert_eq!(*seen.lock().unwrap(), [Some(">".to_owned())]);
+    // An input that is a labeled value: refused.
+    let mut forged = state.clone();
+    let is_from =
+        |j: &serde_json::Value| j.get(0).and_then(serde_json::Value::as_str) == Some("lf");
+    assert!(replace_first(&mut forged.0["state"], &is_from, &|j| {
+        let mut j = j.clone();
+        let me = j[1].clone();
+        j[4][0][0] = if me.as_str().is_some_and(|s| s.starts_with('l')) {
+            me
+        } else {
+            json!("l0")
+        };
+        j
+    }));
+    forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+    assert!(rt.restore_session(&forged).is_err());
+}
+
+/// Adversarial: a derived labeled object stored in another is contained as a labeled one is, so storing what holds it
+/// back into it is refused as a circular value, from a `slice`, a `filter` or a `JSON.parse` too.
+#[test]
+fn a_derived_labeled_object_makes_no_cycle() {
+    let (rt, _, _, asked) = derive_runtime(|_| Ok(Derived::Allow));
+    for (code, op) in [
+        (
+            r#"const a = pending("x", [1, 2]).slice(); const b = [a]; a.push(b)"#,
+            "Array.prototype.slice",
+        ),
+        (
+            r#"const a = pending("x", [1, 2]).filter(() => true); const b = [a]; a.push(b)"#,
+            "Array.prototype.filter",
+        ),
+        (
+            r#"const o = JSON.parse(pending("raw", '{"k":1}')); const b = [o]; o.k2 = b"#,
+            "JSON.parse",
+        ),
+        (
+            r#"const a = pending("x", [1, 2]).slice(); const b = { a }; a[0] = b"#,
+            "Array.prototype.slice",
+        ),
+    ] {
+        asked.lock().unwrap().clear();
+        let out = rt.execute(&format!(
+            "try {{ {code}; return 'stored' }} catch (e) {{ return String(e.message) }}"
+        ));
+        let msg = format!("{:?}", out.result.unwrap());
+        assert!(msg.contains("contains a circular value"), "{code}: {msg}");
+        // The object was derived, and remembers it.
+        assert!(asked.lock().unwrap().iter().any(|a| a.0 == op), "{code}");
+    }
+}
+
+/// Adversarial: a state's derived value without labels is refused.
+#[test]
+fn a_state_s_derived_value_has_labels() {
+    let code = r#"const n = pending("n", 3); const big = n > 1; return { check() { if (big) return 1; return 0 } }"#;
+    let (rt, _, _, _) = derive_runtime(|_| Ok(Derived::Allow));
+    let (session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(top.result.is_ok(), "{:?}", top.result);
+    let state = session.save().unwrap();
+    assert_eq!(state.0["format"], json!(7));
+    let is_from =
+        |j: &serde_json::Value| j.get(0).and_then(serde_json::Value::as_str) == Some("lf");
+    let mut forged = state.clone();
+    assert!(replace_first(&mut forged.0["state"], &is_from, &|j| {
+        let mut j = j.clone();
+        j[2] = json!(0);
+        j
+    }));
+    forged.0["header"]["state"] = json!(state_hash(&forged.0["state"]));
+    let e = rt.restore_session(&forged).err().unwrap();
+    assert!(e.message.contains("no labels"), "{}", e.message);
 }

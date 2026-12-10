@@ -644,6 +644,8 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
         Kind::WeakMap(_) | Kind::WeakSet(_) => own,
         #[cfg(feature = "labels")]
         Kind::LabeledText(t) => own + ELEMENT_BYTES * t.parts.len() as u64,
+        #[cfg(feature = "labels")]
+        Kind::LabeledFrom(f) => own + ELEMENT_BYTES * f.inputs.len() as u64 + f.op.len() as u64,
 
         _ => own,
     }

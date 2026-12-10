@@ -927,17 +927,19 @@ impl Heap {
         }
     }
 
-    /// A labeled value stored: it and the object it holds, if it holds one, are contained.
+    /// A labeled value stored: it and the object it holds, if it holds one, are contained (a derived value's too: what
+    /// made it is no data of the program's).
     #[cfg(feature = "labels")]
     #[cold]
     #[inline(never)]
     pub(crate) fn mark_contained_labeled(&mut self, id: Id) {
         self.mark_contained_id(id);
-        if let Kind::Labeled {
-            value: Value::Obj(inner),
-            ..
-        } = self[id as usize].kind
-        {
+        let inner = match &self[id as usize].kind {
+            Kind::Labeled { value, .. } => *value,
+            Kind::LabeledFrom(f) => f.value,
+            _ => return,
+        };
+        if let Value::Obj(inner) = inner {
             self.mark_contained_id(inner);
         }
     }
