@@ -1517,12 +1517,12 @@ fn parse(vm: &mut Vm, c: &mut fuel::Conversions, args: &[Value], callee: Id) -> 
     }
     let mut text = [arg(args, 0)];
     c.convert(vm, &[Hint::String], &mut text, false)?;
-    let text = vm.string_of(&text[0])?;
-    let text = vm.text(text).to_owned();
+    let text_id = vm.string_of(&text[0])?;
     let reviver = arg(args, 1);
     if vm.type_of(&reviver) != "function" {
-        return convert::parse(vm, &text);
+        return convert::parse_str_id(vm, text_id);
     }
+    let text = vm.text(text_id).to_owned();
     let (v, snapshot) = convert::parse_revivable(vm, &text)?;
     let reviver = super::require_callback(vm, &reviver, "JSON.parse")?;
     let holder = vm.new_object();
@@ -1734,8 +1734,7 @@ fn json_stringify(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res 
     }
     let v = arg(args, 0);
     match convert::stringify(vm, &v, &opts)? {
-        Some(Some(s)) => Ok(vm.string_val(s)),
-        Some(None) => Ok(Value::Undef),
+        Some(val) => Ok(val),
         None => convert::enter_stringify(vm, callee, v, opts),
     }
 }
