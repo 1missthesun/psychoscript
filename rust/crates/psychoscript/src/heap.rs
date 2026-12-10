@@ -493,6 +493,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
         cells: BitSet::new(vm.cells.len()),
         strings: BitSet::new(vm.atoms.bufs_len()),
         atoms: BitSet::new(vm.atoms.atoms_len()),
+        shapes: BitSet::new(vm.shapes.slot_count()),
         work: Vec::new(),
         weak: Vec::new(),
         bytes: 0,
@@ -524,7 +525,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             if (id as usize) < base || own.get(id as usize - base) {
                 // A built-in: what the program stored on it counts, its own names and texts do not. A string is the
                 // runtime's own when it is a base one or its lazy setup marked it, and the program's otherwise.
-                crate::reach::children(o, &vm.shapes, &mut |r| {
+                let mut visit = |r| {
                     let builtin = match r {
                         Ref::Str(s) => (s as usize) < base_strings || vm.atoms.is_builtin(s),
                         _ => false,
@@ -532,7 +533,9 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                     if !builtin {
                         w.see(r)
                     }
-                });
+                };
+                crate::reach::head(o, &mut visit);
+                crate::reach::gc_bulk_of::<true>(o, &vm.shapes, 0, usize::MAX, &mut visit);
                 continue;
             }
             if matches!(o.kind, Kind::WeakMap(_) | Kind::WeakSet(_)) {
@@ -550,7 +553,8 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                 _ => &[],
             };
             if skip.is_empty() {
-                crate::reach::children(o, &vm.shapes, &mut |r| w.see(r));
+                crate::reach::head(o, &mut |r| w.see(r));
+                crate::reach::gc_bulk_of::<true>(o, &vm.shapes, 0, usize::MAX, &mut |r| w.see(r));
                 continue;
             }
             crate::reach::head(o, &mut |r| w.see(r));
@@ -725,6 +729,7 @@ struct Walk<'v> {
     cells: BitSet,
     strings: BitSet,
     atoms: BitSet,
+    shapes: BitSet,
     work: Vec<Id>,
     weak: Vec<Id>,
     bytes: u64,
@@ -745,7 +750,13 @@ impl Walk<'_> {
                 }
             }
             Ref::Atom(a) => self.atom(a),
-            Ref::Shape(_) => {}
+            Ref::Shape(shape) => {
+                if !shape.is_empty() && self.shapes.insert(shape.0 as usize - 1) {
+                    for &(a, _) in self.vm.shapes.slots(shape) {
+                        self.atom(a);
+                    }
+                }
+            }
         }
     }
 

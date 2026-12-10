@@ -28,6 +28,46 @@ pub fn roots(vm: &Vm, visit: &mut impl FnMut(Ref)) {
 /// [`roots`], without the compiled program's constants when `measuring`: a heap measurement counts a literal
 /// only where the program stored it.
 pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
+    roots_non_code(vm, visit);
+    if !measuring {
+        roots_code_from(vm, (0, 0, 0), visit);
+    }
+}
+
+/// Every reference held by loaded bytecode tails starting at `(protos, consts, templates)`, always
+/// skipping the immutable `BootImage` prefix (`boot_protos_len`, `boot_consts_len`).
+pub fn roots_code_from(
+    vm: &Vm,
+    (from_protos, from_consts, from_templates): (usize, usize, usize),
+    visit: &mut impl FnMut(Ref),
+) {
+    let mut t = Tracer(visit);
+    // Built-in code (`Array.fromAsync`, no positions) and dynamically loaded named modules
+    // (`p.source != 0`): their atoms were made after the permanent ones, so they live by their
+    // code, without billing the run's heap limit.
+    let p_start = from_protos.max(vm.boot_protos_len as usize);
+    let protos_slice = vm.protos.get(p_start..).unwrap_or_default();
+    for p in protos_slice
+        .iter()
+        .filter(|p| p.meta.pos.is_empty() || p.source() != 0)
+    {
+        for a in p.atoms() {
+            t.atom(a);
+        }
+    }
+    let c_start = from_consts.max(vm.boot_consts_len as usize);
+    let consts_slice = vm.consts.get(c_start..).unwrap_or_default();
+    t.slot_vals(consts_slice);
+    let templates_slice = vm.templates_ref().get(from_templates..).unwrap_or_default();
+    for site in templates_slice {
+        t.vals(site.cooked.iter().flatten());
+        t.vals(site.raw.iter());
+    }
+}
+
+/// Every non-bytecode root the VM holds outside its heap objects and cells (all of [`roots`] except
+/// `vm.protos`, `vm.consts`, and `vm.templates`).
+pub fn roots_non_code(vm: &Vm, visit: &mut impl FnMut(Ref)) {
     let mut t = Tracer(visit);
     t.slots(&vm.stack);
     for f in &vm.frames {
@@ -55,32 +95,6 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     if let Some(resolved) = &vm.resolved_globals {
         for a in resolved.iter() {
             t.atom(*a);
-        }
-    }
-    if !measuring {
-        // Built-in code (`Array.fromAsync`, no positions) and dynamically loaded named modules
-        // (`p.source != 0`): their atoms were made after the permanent ones, so they live by their
-        // code, without billing the run's heap limit.
-        let protos_slice = vm
-            .protos
-            .get(vm.boot_protos_len as usize..)
-            .unwrap_or_default();
-        for p in protos_slice
-            .iter()
-            .filter(|p| p.meta.pos.is_empty() || p.source() != 0)
-        {
-            for a in p.atoms() {
-                t.atom(a);
-            }
-        }
-        let consts_slice = vm
-            .consts
-            .get(vm.boot_consts_len as usize..)
-            .unwrap_or_default();
-        t.slot_vals(consts_slice);
-        for site in vm.templates_ref() {
-            t.vals(site.cooked.iter().flatten());
-            t.vals(site.raw.iter());
         }
     }
     let std = &vm.realm.std;
@@ -226,6 +240,7 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
 }
 
 /// Every reference an object holds: its prototype, its properties, and what its kind keeps.
+#[allow(dead_code)]
 pub fn children(o: &Obj, shapes: &crate::shape::ShapeTable, visit: &mut impl FnMut(Ref)) {
     head(o, visit);
     bulk_of::<true>(o, shapes, 0, usize::MAX, visit);
@@ -325,6 +340,92 @@ pub fn bulk_of<const EPHEMERONS: bool>(
     let plen = o.props.len(shapes);
     let (from, to) = (from.saturating_sub(plen), to.saturating_sub(plen));
     bulk_kind::<EPHEMERONS>(&mut t, &o.kind, from, to);
+}
+
+/// Like [`bulk_of`], for GC marking and heap measurement: for `Props::Shaped*` with a non-empty
+/// shape, emits `Ref::Shape(*shape)` once when `from == 0` and traces only the value slots in
+/// `from..to`, letting callers deduplicate per-shape property-key atom visits.
+pub fn gc_bulk_of<const EPHEMERONS: bool>(
+    o: &Obj,
+    shapes: &crate::shape::ShapeTable,
+    from: usize,
+    to: usize,
+    visit: &mut impl FnMut(Ref),
+) {
+    let mut t = Tracer(visit);
+    let plen = match &o.props {
+        Props::Empty => 0,
+        Props::Inline1 { value, key, .. } => {
+            if from == 0 && to > 0 {
+                t.atom(*key);
+                t.slot_val(*value);
+            }
+            1
+        }
+        Props::Shaped2 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shaped4 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shaped8 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shaped16 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shaped32 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shaped64 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shared(d) => {
+            for p in range(&d.items, from, to) {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+            d.items.len()
+        }
+        Props::Boot(b) => {
+            for p in range(&b.items, from, to) {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+            b.items.len()
+        }
+        Props::Dict(d) => {
+            for p in range(&d.items, from, to) {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+            d.items.len()
+        }
+    };
+    let (from, to) = (from.saturating_sub(plen), to.saturating_sub(plen));
+    bulk_kind::<EPHEMERONS>(&mut t, &o.kind, from, to);
+}
+
+#[inline(always)]
+fn trace_shaped(
+    t: &mut Tracer<'_, impl FnMut(Ref)>,
+    shape: crate::shape::ShapeId,
+    values: &[Slot],
+    shapes: &crate::shape::ShapeTable,
+    from: usize,
+    to: usize,
+) -> usize {
+    if shape.is_empty() {
+        return 0;
+    }
+    if from == 0 {
+        (t.0)(Ref::Shape(shape));
+    }
+    let plen = shapes.len_of(shape);
+    let start = from.min(plen);
+    let end = to.min(plen);
+    t.slot_vals(&values[start..end]);
+    plen
 }
 
 fn bulk_kind<const EPHEMERONS: bool>(
@@ -432,11 +533,14 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
     }
 
     fn slots(&mut self, slots: &[Slot]) {
-        for s in slots {
-            if let Ok(c) = u32::try_from(s.0) {
-                (self.0)(Ref::Cell(c));
+        for &s in slots {
+            if s.is_num() {
+                if let Ok(c) = u32::try_from(s.0) {
+                    (self.0)(Ref::Cell(c));
+                }
+            } else {
+                self.val(&s.get());
             }
-            self.val(&s.get());
         }
     }
 
