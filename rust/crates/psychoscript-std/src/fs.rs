@@ -74,14 +74,50 @@ fn mode_of(metadata: &std::fs::Metadata) -> u32 {
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+fn open_temp(path: &Path, mode: Option<u32>) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if let Some(mode) = mode {
+        // Defer setuid/setgid/sticky bits until fchmod after the full write finishes.
+        options.mode(mode & 0o777);
+    }
+    options.open(path)
 }
 
 #[cfg(not(unix))]
-fn set_mode(_: &Path, _: u32) -> std::io::Result<()> {
+fn open_temp(path: &Path, _: Option<u32>) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn set_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &std::fs::File, _: u32) -> std::io::Result<()> {
     Ok(())
+}
+
+fn write_via_temp(path: &Path, temp: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    let mut file = open_temp(temp, mode)?;
+    let written = (|| {
+        file.write_all(data)?;
+        if let Some(mode) = mode {
+            set_mode(&file, mode)?;
+        }
+        drop(file);
+        std::fs::rename(temp, path)
+    })();
+    if written.is_err() {
+        drop(std::fs::remove_file(temp));
+    }
+    written
 }
 
 /// Writes a file through a temporary one beside it, so a reader never sees half of it.
@@ -98,23 +134,7 @@ fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<
         .unwrap_or_default();
     name.push(format!(".tmp{}-{sequence}", std::process::id()));
     let temp = path.with_file_name(name);
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(data)?;
-        drop(file);
-        if let Some(mode) = mode {
-            set_mode(&temp, mode)?;
-        }
-        std::fs::rename(&temp, path)
-    })();
-    if written.is_err() {
-        // Nothing to clean up when the temporary file was never made.
-        drop(std::fs::remove_file(&temp));
-    }
-    written
+    write_via_temp(path, &temp, data, mode)
 }
 
 pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, scope: &FsScope) -> HostValue {
@@ -292,4 +312,108 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, scope: &FsScope)
         ("stat", HostValue::from(stat)),
         ("remove", HostValue::from(remove)),
     ])
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let sequence = TEMPORARY.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "psychoscript-fs-{label}-{}-{sequence}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn temp_file_starts_with_requested_mode_before_any_bytes_are_written() {
+        let dir = Scratch::new("open");
+
+        let restricted = dir.path("secret.tmp");
+        let file = open_temp(&restricted, Some(0o600)).unwrap();
+        let created = mode_of(&file.metadata().unwrap());
+        assert_eq!(created & 0o077, 0, "group/other bits leaked: {created:#o}");
+        assert_eq!(created, 0o600);
+        drop(file);
+
+        let special = dir.path("special.tmp");
+        let file = open_temp(&special, Some(0o4755)).unwrap();
+        assert_eq!(mode_of(&file.metadata().unwrap()) & 0o7000, 0);
+        drop(file);
+
+        let readonly = dir.path("readonly.tmp");
+        let mut file = open_temp(&readonly, Some(0o400)).unwrap();
+        assert_eq!(mode_of(&file.metadata().unwrap()), 0o400);
+        file.write_all(b"secret").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&readonly).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn write_atomic_applies_exact_mode_including_readonly_and_umask_masked_bits() {
+        let dir = Scratch::new("atomic");
+
+        let secret = dir.path("secret.key");
+        write_atomic(&secret, b"top-secret", Some(0o600)).unwrap();
+        assert_eq!(std::fs::read(&secret).unwrap(), b"top-secret");
+        assert_eq!(mode_of(&std::fs::metadata(&secret).unwrap()), 0o600);
+
+        let readonly = dir.path("readonly.txt");
+        write_atomic(&readonly, b"immutable", Some(0o400)).unwrap();
+        assert_eq!(std::fs::read(&readonly).unwrap(), b"immutable");
+        assert_eq!(mode_of(&std::fs::metadata(&readonly).unwrap()), 0o400);
+        write_atomic(&readonly, b"replaced", Some(0o400)).unwrap();
+        assert_eq!(std::fs::read(&readonly).unwrap(), b"replaced");
+        assert_eq!(mode_of(&std::fs::metadata(&readonly).unwrap()), 0o400);
+
+        let wide = dir.path("wide.txt");
+        write_atomic(&wide, b"everyone", Some(0o666)).unwrap();
+        assert_eq!(std::fs::read(&wide).unwrap(), b"everyone");
+        assert_eq!(mode_of(&std::fs::metadata(&wide).unwrap()), 0o666);
+
+        let default = dir.path("default.txt");
+        write_atomic(&default, b"plain", None).unwrap();
+        assert_eq!(std::fs::read(&default).unwrap(), b"plain");
+    }
+
+    #[test]
+    fn write_atomic_preserves_colliding_temp_and_cleans_up_after_rename_failure() {
+        let dir = Scratch::new("cleanup");
+
+        let target = dir.path("data.txt");
+        let existing_temp = dir.path("data.txt.tmp-existing");
+        std::fs::write(&existing_temp, b"keep").unwrap();
+        let error = write_via_temp(&target, &existing_temp, b"new", Some(0o600)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&existing_temp).unwrap(), b"keep");
+        assert!(!target.exists());
+
+        let blocking_dir = dir.path("occupied");
+        std::fs::create_dir(&blocking_dir).unwrap();
+        let error = write_atomic(&blocking_dir, b"new", Some(0o600)).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("occupied.tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
 }
