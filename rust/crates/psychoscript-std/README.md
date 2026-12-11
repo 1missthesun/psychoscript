@@ -163,7 +163,8 @@ deduplicated into the library's own.
 `crypto.subtle` works on secrets the program holds as handles. A handle in what it is given (the data, key material,
 a signature) is its bytes in the host, and what it makes from a secret is a secret too:
 
-- `importKey` takes a handle as key material, so a key is made from a secret the program never holds.
+- `importKey` takes a handle as key material, so a key is made from a secret the program never holds. A `CryptoKey`
+  lives for one run; using it after a suspend/resume or session restore fails with `InvalidAccessError`.
 - `digest(algorithm, data)` reveals a handle in `data` as its bytes. With `{ name, contentType }` it writes them as
   `fetch` writes them into a body of that type (inside a JSON string of an `application/json` body escaped, in a form
   body form-encoded), so what is hashed is what is sent.

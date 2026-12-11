@@ -1,9 +1,10 @@
 //! crypto: a subset of Web Crypto that works on secret handles.
 //!
 //! digest, HMAC, RSA and ECDSA signing, and random bytes. A key never leaves the host: importKey takes its material
-//! as bytes or as a handle, and the key it returns is a number the program can only sign with. What is made from a
-//! secret is a secret too, so it stays in the host as a handle unless the program says it may see it: a digest of
-//! data that holds a handle, and a signature of such data or with an HMAC key made from one (the next key of a chain
+//! as bytes or as a handle, and the key it returns is an opaque per-run handle the program can only sign with. What
+//! is made from a secret is a secret too, so it stays in the host as a handle unless the program says it may see it:
+//! a digest of data that holds a handle, and a signature of such data or with an HMAC key made from one (the next key
+//! of a chain
 //! of HMACs). So a driver signs a request with a secret access key, or a token with a private key, and never holds
 //! either, nor the keys between.
 //!
@@ -71,7 +72,7 @@ impl Hash {
     }
 }
 
-/// A key the host holds for a run. The program has its index.
+/// A key the host holds for a run. The program holds an opaque per-run handle to it.
 enum Key {
     Hmac(hmac::Key),
     Rsa {
@@ -438,10 +439,30 @@ fn sealed_box_key(value: Option<&HostValue>) -> Result<[u8; 32], HostValue> {
     }
 }
 
+/// Random per-run prefix for imported key handles so a `CryptoKey` carried across suspend/resume
+/// or session restore can never alias a key imported after resume. Returns `None` if the OS RNG fails
+/// so callers fail closed instead of falling back to a predictable prefix.
+fn key_prefix() -> Option<Arc<str>> {
+    let mut rand = [0u8; 16];
+    SystemRandom::new().fill(&mut rand).ok()?;
+    let mut prefix = String::with_capacity(33);
+    for byte in rand {
+        use std::fmt::Write as _;
+        let _ = write!(prefix, "{byte:02x}");
+    }
+    prefix.push(':');
+    Some(Arc::from(prefix))
+}
+
+fn key_index(value: Option<&HostValue>, prefix: Option<&str>) -> Option<usize> {
+    value?.as_str()?.strip_prefix(prefix?)?.parse().ok()
+}
+
 pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
-    // The keys of one run, each with whether it was made from a secret. A program holds a key's index and nothing
-    // else of it.
+    // The keys of one run, each with whether it was made from a secret. A program holds an opaque per-run handle
+    // and nothing else of it.
     let keys: Arc<Mutex<Vec<(Key, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let prefix = key_prefix();
     // Material, a message or a signature as the program passed it: a handle in it becomes its bytes here, written as
     // the syntax says. Whether one did says whether what is made from it is a secret too.
     let reveal = {
@@ -498,29 +519,40 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
         })
     };
     let import_key = {
-        let (keys, reveal) = (keys.clone(), reveal.clone());
+        let (keys, reveal, prefix) = (keys.clone(), reveal.clone(), prefix.clone());
         HostFunction::new(move |args, _| -> HostResult {
             let format = text(args.first()).unwrap_or_default();
             let algorithm = algorithm_of(args.get(2))?;
+            let Some(prefix) = prefix.as_deref() else {
+                return Err(thrown(
+                    "OperationError",
+                    "the system has no random bytes to give",
+                ));
+            };
             let (material, secret) = reveal(args.get(1), &Syntax::Raw, "key material")?;
             let key = import(algorithm, &format, &material)?;
             let mut keys = lock(&keys);
             keys.push((key, secret));
-            Ok(HostValue::from((keys.len() - 1) as f64))
+            Ok(HostValue::from(format!("{prefix}{}", keys.len() - 1)))
         })
     };
     let sign_with = {
-        let (keys, reveal, secrets) = (keys.clone(), reveal.clone(), secrets.clone());
+        let (keys, reveal, secrets, prefix) = (
+            keys.clone(),
+            reveal.clone(),
+            secrets.clone(),
+            prefix.clone(),
+        );
         HostFunction::new(move |args, _| -> HostResult {
             let algorithm = algorithm_of(args.first())?;
             let seal = seal_of(algorithm)?;
-            let index = number(args.get(1)).unwrap_or(-1.0);
+            let index = key_index(args.get(1), prefix.as_deref());
             let (data, secret_data) = reveal(args.get(2), &Syntax::Raw, "the data to sign")?;
             let keys = lock(&keys);
-            let Some((key, secret_key)) = keys.get(index as usize).filter(|_| index >= 0.0) else {
+            let Some((key, secret_key)) = index.and_then(|i| keys.get(i)) else {
                 return Err(thrown(
                     "InvalidAccessError",
-                    "the key is not one importKey returned",
+                    "the key is not one importKey returned in this run; import it again after a resume or restore",
                 ));
             };
             fits(key, algorithm)?;
@@ -533,14 +565,14 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
         })
     };
     let verify = {
-        let (keys, reveal) = (keys.clone(), reveal.clone());
+        let (keys, reveal, prefix) = (keys.clone(), reveal.clone(), prefix.clone());
         HostFunction::new(move |args, _| -> HostResult {
             let algorithm = algorithm_of(args.first())?;
-            let index = number(args.get(1)).unwrap_or(-1.0);
+            let index = key_index(args.get(1), prefix.as_deref());
             let (given, _) = reveal(args.get(2), &Syntax::Raw, "the signature")?;
             let (data, _) = reveal(args.get(3), &Syntax::Raw, "the signed data")?;
             let keys = lock(&keys);
-            match keys.get(index as usize).filter(|_| index >= 0.0) {
+            match index.and_then(|i| keys.get(i)) {
                 Some((found @ Key::Hmac(key), _)) => {
                     fits(found, algorithm)?;
                     Ok(HostValue::Bool(hmac::verify(key, &data, &given).is_ok()))
@@ -548,7 +580,7 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
                 Some(_) => Err(not_supported("verify works with HMAC keys")),
                 None => Err(thrown(
                     "InvalidAccessError",
-                    "the key is not one importKey returned",
+                    "the key is not one importKey returned in this run; import it again after a resume or restore",
                 )),
             }
         })
@@ -633,4 +665,62 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
         ("randomSecret", HostValue::from(random_secret)),
         ("sealedBox", HostValue::from(sealed)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Host, Std};
+    use psychoscript::{ProgramOptions, Runtime, from_bytes, to_bytes};
+
+    #[test]
+    fn stale_crypto_key_from_before_session_restore_never_aliases_new_key() {
+        let std = Std::new(Host::new(std::env::temp_dir())).expect("std builds");
+        let rt = Runtime::make().extension(std);
+        let (session, start) = rt.session(
+            r#"
+            const alg = { name: "HMAC", hash: "SHA-256" };
+            const enc = (s) => new TextEncoder().encode(s);
+            const keyA = await crypto.subtle.importKey("raw", enc("key-A"), alg, false, ["sign", "verify"]);
+            return {
+                async testAfterRestore() {
+                    const keyB = await crypto.subtle.importKey("raw", enc("key-B"), alg, false, ["sign", "verify"]);
+                    const msg = enc("payload");
+                    const sigB = await crypto.subtle.sign("HMAC", keyB, msg);
+                    const verifyB = await crypto.subtle.verify("HMAC", keyB, sigB, msg);
+                    let signA = "succeeded";
+                    try {
+                        await crypto.subtle.sign("HMAC", keyA, msg);
+                    } catch (e) {
+                        signA = [e instanceof DOMException, e.name];
+                    }
+                    let verifyA = "succeeded";
+                    try {
+                        await crypto.subtle.verify("HMAC", keyA, sigB, msg);
+                    } catch (e) {
+                        verifyA = [e instanceof DOMException, e.name];
+                    }
+                    return { verifyB, signA, verifyA };
+                }
+            };
+            "#,
+            &ProgramOptions::default(),
+        );
+        start.result.expect("session starts");
+        let saved = session.save().expect("session saves");
+        let snap = from_bytes(&to_bytes(&saved)).expect("snapshot round-trips");
+        let mut restored = rt.restore_session(&snap).expect("session restores");
+        let out = restored.call("testAfterRestore", &[]);
+        let val = out.json().expect("call succeeds");
+        assert_eq!(val["verifyB"], true);
+        assert_eq!(
+            val["signA"],
+            serde_json::json!([true, "InvalidAccessError"]),
+            "stale keyA must not alias newly imported keyB after restore: {val}"
+        );
+        assert_eq!(
+            val["verifyA"],
+            serde_json::json!([true, "InvalidAccessError"]),
+            "stale keyA must not verify with newly imported keyB after restore: {val}"
+        );
+    }
 }
