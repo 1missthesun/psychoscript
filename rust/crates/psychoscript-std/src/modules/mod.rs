@@ -465,6 +465,8 @@ impl Modules {
         typescript: bool,
         force_tla: bool,
     ) -> Result<PrecompiledModule, ModuleError> {
+        let config = CompileConfig::for_modules(None, None, None);
+        config.check_source_limit(code, name)?;
         let analysis = lower::analyze_module(code, name, typescript)?;
         let has_tla = analysis.local_has_tla || force_tla;
         let lowered = lower::lower_module(
@@ -474,18 +476,13 @@ impl Modules {
             lower::LowerKind::Module { has_tla },
             |_| has_tla,
         )?;
-        let module = Runtime::make()
-            .compile_module_with(
-                &lowered.code,
-                name,
-                &CompileOptions::new()
-                    .typescript(typescript)
-                    .line_offset(lowered.prologue_lines),
-            )
-            .map_err(|diagnostic| ModuleError::Compile {
-                name: name.to_owned(),
-                diagnostic,
-            })?;
+        let module = config.compile_lowered(
+            &lowered.code,
+            code.len(),
+            name,
+            typescript,
+            lowered.prologue_lines,
+        )?;
         Ok(PrecompiledModule {
             id: name.to_owned(),
             bytes: module.to_bytes(),

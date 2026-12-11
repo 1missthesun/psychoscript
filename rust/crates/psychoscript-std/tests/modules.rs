@@ -3406,6 +3406,35 @@ fn a_module_exactly_at_max_source_bytes_compiles_despite_lowering_overhead() {
 }
 
 #[test]
+fn precompile_enforces_default_source_limit_at_the_raw_source_boundary() {
+    let limit = psychoscript::DEFAULT_MAX_SOURCE_BYTES;
+
+    // A module right at DEFAULT_MAX_SOURCE_BYTES must precompile despite the lowering wrapper.
+    let exact = padded_module(limit);
+    assert_eq!(exact.len(), limit);
+    Modules::precompile(&exact, "exact.js", false)
+        .expect("a module at DEFAULT_MAX_SOURCE_BYTES must precompile despite lowering overhead");
+
+    // An oversized source with invalid syntax must be refused for its size before oxc parses it.
+    let prefix = "const =; //";
+    let oversized = format!("{prefix}{}", "x".repeat(limit + 1 - prefix.len()));
+    assert_eq!(oversized.len(), limit + 1);
+    let err = Modules::precompile(&oversized, "oversized.js", false)
+        .expect_err("an oversized source must be refused");
+    match err {
+        ModuleError::Parse { diagnostic, .. } => {
+            assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+            assert_eq!(
+                diagnostic.message_lossy(),
+                format!("Program is larger than {limit} bytes.")
+            );
+            assert_eq!(diagnostic.location, None);
+        }
+        other => panic!("expected ModuleError::Parse before parsing, got {other:?}"),
+    }
+}
+
+#[test]
 fn the_embedders_runtime_bounds_modules_without_limits_on_the_module_system() {
     let dir = TempDir::new("limits-runtime");
     let limit = 512;

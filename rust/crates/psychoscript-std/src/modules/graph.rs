@@ -82,7 +82,7 @@ impl CompileConfig {
 
     /// Refuses a source over the known raw-source limit before it is parsed, as `Runtime::compile` would after:
     /// parsing costs memory and time by a source's size, so an oversized one should not reach the parser at all.
-    fn check_source_limit(&self, code: &str, name: &str) -> Result<(), ModuleError> {
+    pub(crate) fn check_source_limit(&self, code: &str, name: &str) -> Result<(), ModuleError> {
         let Some(limit) = self.pre_oxc_source_limit else {
             return Ok(());
         };
