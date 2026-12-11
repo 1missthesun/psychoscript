@@ -3,12 +3,13 @@
 //!
 //! A secret is often one field of something a program also needs to read: a token in a JSON file next to when it
 //! expires, a key on one line of a configuration file, the credentials in a command's or an API's answer. A `seal`
-//! names where the secrets are, and the host seals them before the VM sees the rest. fetch takes one for a response and
-//! fs.read one for a file: the same paths and patterns everywhere.
+//! names where the secrets are, and the host seals them before the VM sees the rest. fetch takes one for a response,
+//! fs.read for a file and process.exec for a command's output: the same paths and patterns everywhere.
 //!
 //! It fails closed. A `seal` the library can't read is an error, never a read without it, and text that isn't what
 //! the seal needs (JSON for paths, UTF-8 for a pattern) is withheld, with an error that says nothing of it.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use psychoscript::HostValue;
@@ -65,19 +66,30 @@ fn parse_path(path: &str) -> Option<Vec<Step>> {
 /// each handle takes more room than what it stands for.
 pub(crate) const MAX_SEALS: usize = 64 * 1024;
 
-/// Counts the values a seal makes handles of, and refuses past [`MAX_SEALS`].
+/// Counts the values a seal makes handles of, refuses past [`MAX_SEALS`], and keeps the handles it made.
 struct Sealer<'a> {
     secrets: &'a dyn Secrets,
     count: usize,
+    made: HashSet<String>,
 }
 
 impl Sealer<'_> {
+    fn new(secrets: &dyn Secrets) -> Sealer<'_> {
+        Sealer {
+            secrets,
+            count: 0,
+            made: HashSet::new(),
+        }
+    }
+
     fn seal(&mut self, secret: Zeroizing<Vec<u8>>) -> Result<String, Unsealable> {
         self.count += 1;
         if self.count > MAX_SEALS {
             return Err(Unsealable::TooMany);
         }
-        Ok(self.secrets.seal(secret))
+        let handle = self.secrets.seal(secret);
+        self.made.insert(handle.clone());
+        Ok(handle)
     }
 
     /// Seals every value under a node: a string as its text, a number or a boolean as its JSON. Null, and the keys of
@@ -206,6 +218,90 @@ impl Unsealable {
     }
 }
 
+/// Text with its secrets sealed, and where in it the handles the seal made stand.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Sealed {
+    pub(crate) text: String,
+    pub(crate) handles: Vec<Range<usize>>,
+}
+
+/// Each value of a document that isn't one of the handles `made`, and each key, with what `keep_out` gives back for
+/// its text in its place.
+fn keep_out_of(
+    value: &mut Value,
+    made: &HashSet<String>,
+    keep_out: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+) {
+    let kept = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    match value {
+        Value::String(text) => {
+            if !made.contains(text.as_str())
+                && let Some(out) = keep_out(text.as_bytes())
+            {
+                *text = kept(out);
+            }
+        }
+        Value::Number(_) | Value::Bool(_) | Value::Null => {
+            if let Some(out) = keep_out(value.to_string().as_bytes()) {
+                *value = Value::String(kept(out));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                keep_out_of(item, made, keep_out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, mut item) in std::mem::take(map) {
+                keep_out_of(&mut item, made, keep_out);
+                let key = keep_out(key.as_bytes()).map_or(key, kept);
+                map.insert(key, item);
+            }
+        }
+    }
+}
+
+/// A JSON document written as serde_json writes it, noting where each string that is one of `made` stands.
+fn write_json(
+    value: &Value,
+    made: &HashSet<String>,
+    out: &mut String,
+    handles: &mut Vec<Range<usize>>,
+) {
+    match value {
+        Value::String(text) => {
+            let start = out.len();
+            out.push_str(&Value::String(text.clone()).to_string());
+            if made.contains(text) {
+                handles.push(start..out.len());
+            }
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (at, item) in items.iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                write_json(item, made, out, handles);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (at, (key, item)) in map.iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                write_json(item, made, out, handles);
+            }
+            out.push('}');
+        }
+        scalar => out.push_str(&scalar.to_string()),
+    }
+}
+
 /// Where the secrets of what a program reads are.
 #[derive(Debug)]
 pub(crate) enum Seal {
@@ -261,20 +357,50 @@ impl Seal {
     /// each value sealed. For a pattern it is the text with a handle in place of each capture, and the rest as it
     /// was. Text of nothing but whitespace holds nothing to seal and comes back as it is.
     pub(crate) fn apply(&self, data: &[u8], secrets: &dyn Secrets) -> Result<String, Unsealable> {
+        self.apply_near(data, secrets, &[], &|_| None)
+            .map(|sealed| sealed.text)
+    }
+
+    /// The text with its secrets sealed, and where its handles stand. A capture of a pattern that overlaps one of
+    /// `near` (ranges of `data`) is sealed with all of it, so what the capture leaves of it isn't left in the text.
+    ///
+    /// For paths, `keep_out` is given the text of each value that isn't sealed (a string's, unescaped, or a number's,
+    /// a boolean's or null's JSON) and each key, and what it gives back, when it gives anything, stands in its place
+    /// as a string, before the document is written again. So what it takes out never meets JSON's escapes, and what
+    /// it puts in can't break the document. A pattern's text is the caller's to keep out of, around the handles.
+    pub(crate) fn apply_near(
+        &self,
+        data: &[u8],
+        secrets: &dyn Secrets,
+        near: &[Range<usize>],
+        keep_out: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Sealed, Unsealable> {
         if data.len() > MAX_SEALED {
             return Err(Unsealable::TooLarge);
         }
-        let mut sealer = Sealer { secrets, count: 0 };
+        let mut sealer = Sealer::new(secrets);
         match self {
             Seal::Paths(paths) => {
                 if data.iter().all(u8::is_ascii_whitespace) {
-                    return String::from_utf8(data.to_vec()).map_err(|_| Unsealable::NotText);
+                    let text = match keep_out(data) {
+                        Some(kept) => String::from_utf8_lossy(&kept).into_owned(),
+                        None => {
+                            String::from_utf8(data.to_vec()).map_err(|_| Unsealable::NotText)?
+                        }
+                    };
+                    return Ok(Sealed {
+                        text,
+                        handles: Vec::new(),
+                    });
                 }
                 let mut document: Value =
                     serde_json::from_slice(data).map_err(|_| Unsealable::NotJson)?;
                 let paths: Vec<&[Step]> = paths.iter().map(Vec::as_slice).collect();
                 sealer.seal_at(&mut document, &paths)?;
-                Ok(document.to_string())
+                keep_out_of(&mut document, &sealer.made, keep_out);
+                let (mut text, mut handles) = (String::with_capacity(data.len()), Vec::new());
+                write_json(&document, &sealer.made, &mut text, &mut handles);
+                Ok(Sealed { text, handles })
             }
             Seal::Pattern(pattern) => {
                 let text = std::str::from_utf8(data).map_err(|_| Unsealable::NotText)?;
@@ -285,19 +411,53 @@ impl Seal {
                         return Err(Unsealable::TooMany);
                     }
                 }
+                let mut ranges = merged(ranges);
+                if !near.is_empty() && !ranges.is_empty() {
+                    let touching = near
+                        .iter()
+                        .filter(|close| {
+                            ranges
+                                .iter()
+                                .any(|range| close.start < range.end && range.start < close.end)
+                        })
+                        // A secret can start or end inside a character, and a handle stands for whole ones.
+                        .map(|close| floor(text, close.start)..ceil(text, close.end));
+                    ranges.extend(touching.collect::<Vec<_>>());
+                    ranges = merged(ranges);
+                }
                 let mut out = Vec::with_capacity(data.len());
+                let mut handles = Vec::with_capacity(ranges.len());
                 let mut at = 0;
-                for range in merged(ranges) {
+                for range in ranges {
                     out.extend_from_slice(&data[at..range.start]);
                     let secret = Zeroizing::new(data[range.clone()].to_vec());
-                    out.extend_from_slice(sealer.seal(secret)?.as_bytes());
+                    let handle = sealer.seal(secret)?;
+                    handles.push(out.len()..out.len() + handle.len());
+                    out.extend_from_slice(handle.as_bytes());
                     at = range.end;
                 }
                 out.extend_from_slice(&data[at..]);
-                String::from_utf8(out).map_err(|_| Unsealable::NotText)
+                let text = String::from_utf8(out).map_err(|_| Unsealable::NotText)?;
+                Ok(Sealed { text, handles })
             }
         }
     }
+}
+
+/// The start of the character at or before a byte of the text.
+fn floor(text: &str, mut at: usize) -> usize {
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// The end of the character a byte of the text is in.
+fn ceil(text: &str, mut at: usize) -> usize {
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    at
 }
 
 #[cfg(test)]
@@ -409,6 +569,30 @@ mod tests {
     }
 
     #[test]
+    fn a_sealed_document_is_written_as_serde_json_writes_it_and_says_where_its_handles_are() {
+        let secrets = MemorySecrets::new();
+        let data = br#"{"b":1.5,"a":[1,"x\"y\u0001",null,true,{"c":"d\\e"}],"k":"sk","n":-2e3}"#;
+        let sealed = paths(&["$.k", "$.a[1]"])
+            .apply_near(data, &secrets, &[], &|_| None)
+            .unwrap();
+        let mut document: Value = serde_json::from_slice(data).unwrap();
+        document["k"] =
+            Value::from(&sealed.text[sealed.handles[1].start + 1..sealed.handles[1].end - 1]);
+        document["a"][1] =
+            Value::from(&sealed.text[sealed.handles[0].start + 1..sealed.handles[0].end - 1]);
+        assert_eq!(sealed.text, document.to_string());
+        let revealed: Vec<Vec<u8>> = sealed
+            .handles
+            .iter()
+            .map(|range| {
+                let handle = &sealed.text[range.start + 1..range.end - 1];
+                secrets.reveal(handle.as_bytes()).unwrap().bytes.to_vec()
+            })
+            .collect();
+        assert_eq!(revealed, [b"x\"y\x01".to_vec(), b"sk".to_vec()]);
+    }
+
+    #[test]
     fn a_match_of_nothing_seals_nothing() {
         let secrets = MemorySecrets::new();
         let whole = pattern(r"(.*)", "").apply(b"SECRET", &secrets).unwrap();
@@ -459,12 +643,9 @@ mod tests {
         .map(|path| parse_path(path).unwrap())
         .collect();
         let paths: Vec<&[Step]> = paths.iter().map(Vec::as_slice).collect();
-        Sealer {
-            secrets: &secrets,
-            count: 0,
-        }
-        .seal_at(&mut document, &paths)
-        .unwrap();
+        Sealer::new(&secrets)
+            .seal_at(&mut document, &paths)
+            .unwrap();
         let text = document.to_string();
         for plain in ["whsec_abc", "k1", "k2", "\"x\"", "\"y\"", "4711", "true"] {
             assert!(!text.contains(plain), "{plain} is still in {text}");

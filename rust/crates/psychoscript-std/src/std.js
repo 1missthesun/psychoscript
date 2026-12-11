@@ -1430,10 +1430,16 @@ const fs = {
 
 const process = {
   // Runs [program, ...arguments] and resolves with { code, signal, stdout, stderr, truncated }. The child gets
-  // exactly the environment of { env }. { cwd, stdin, timeoutMs } are optional.
-  exec: (command, options = {}) => {
-    const given = options.stdin === undefined || typeof options.stdin === "string" ? options : { ...options, stdin: chunkBytes(options.stdin) }
-    return wait(__std.process.exec, [...command].map(String), given)
+  // exactly the environment of { env }. { cwd, stdin, timeoutMs } are optional. With { seal }, as fs.read takes it,
+  // the secrets of what the command prints come back in stdout as handles: { seal: ["$.SecretAccessKey"] } for JSON,
+  // a RegExp for text.
+  exec: async (command, options) => {
+    own(options, ["env", "cwd", "stdin", "timeoutMs", "seal"], "process.exec")
+    // Input that isn't text goes as bytes, beside the options and not in a copy of them, which would read as other
+    // options than the program gave.
+    const stdin = options?.stdin
+    const input = stdin === undefined || stdin === null || typeof stdin === "string" ? undefined : chunkBytes(stdin)
+    return wait(__std.process.exec, [...command].map(String), options, input)
   },
 }
 
