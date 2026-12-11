@@ -5,7 +5,7 @@ import { Runtime as PromiseRuntime } from "../src/index.js"
 import { createBuiltins } from "../src/runtime/intrinsics.js"
 import { Interpreter } from "../src/runtime/interpreter.js"
 import { Obj } from "../src/runtime/objects.js"
-import { decode, encode, walkGraph } from "../src/snapshot/codec.js"
+import { base64, base64Loop, decode, encode, fromBase64, fromBase64Loop, walkGraph } from "../src/snapshot/codec.js"
 import { type Snapshot, SnapshotError, toBytes } from "../src/snapshot/snapshot.js"
 import { hashOf } from "../src/code.js"
 import { compileSource } from "../src/compiler/compile.js"
@@ -668,5 +668,37 @@ describe("string interning and array probe", () => {
     for (let i = 0; i < 513; i++) oddDenseHost[i] = i
     expect(encode([oddSparseHost], codecEncodeEnv).records[0]!.s).toBeDefined()
     expect(encode([oddDenseHost], codecEncodeEnv).records[0]!.v).toBeDefined()
+  })
+})
+
+describe("bytes in snapshots", () => {
+  test("the built-in base64 and the loop for engines without it write and read the same text", () => {
+    // Bun has the built-ins, so the codec must use them, not the loop.
+    expect(base64).not.toBe(base64Loop)
+    expect(fromBase64).not.toBe(fromBase64Loop)
+    let seed = 7
+    for (const length of [0, 1, 2, 3, 4, 5, 0x7fff, 0x8000, 0x8001, 100_003]) {
+      const bytes = new Uint8Array(length)
+      for (let at = 0; at < length; at++) bytes[at] = seed = (Math.imul(seed, 1103515245) + 12345) >>> 0 >>> 16
+      const text = base64(bytes)
+      expect(text).toBe(base64Loop(bytes))
+      expect(text).toBe(Buffer.from(bytes).toString("base64"))
+      expect(fromBase64(text)).toEqual(bytes)
+      expect(fromBase64Loop(text)).toEqual(bytes)
+      expect(fromBase64(text).buffer.byteLength).toBe(length)
+    }
+  })
+
+  test("an ArrayBuffer's bytes survive a session save and restore", async () => {
+    const runtime = PromiseRuntime.make()
+    const session = runtime.experimental.session()
+    const made = await session.eval(
+      "const bytes = new Uint8Array(70000); for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31) & 255; bytes.length",
+    )
+    expect(made).toMatchObject({ ok: true })
+    const restored = runtime.experimental.restore(toBytes(session.save()))
+    expect(
+      await restored.eval("let ok = bytes.byteLength === 70000; for (let i = 0; i < bytes.length; i++) if (bytes[i] !== ((i * 31) & 255)) ok = false; ok"),
+    ).toMatchObject({ ok: true, value: true })
   })
 })

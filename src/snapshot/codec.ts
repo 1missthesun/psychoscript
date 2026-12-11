@@ -1474,15 +1474,22 @@ const functionName = (fn: Obj): string => {
     : "(anonymous)"
 }
 
-const base64 = (bytes: Uint8Array): string => {
+// For engines without `Uint8Array.prototype.toBase64` and `Uint8Array.fromBase64`; they write and read the same text.
+export const base64Loop = (bytes: Uint8Array): string => {
   let binary = ""
   for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000))
   return btoa(binary)
 }
 
-const fromBase64 = (encoded: string): Uint8Array => {
+export const fromBase64Loop = (encoded: string): Uint8Array => {
   const binary = atob(encoded)
   const bytes = new Uint8Array(binary.length)
   for (let at = 0; at < binary.length; at++) bytes[at] = binary.charCodeAt(at)
   return bytes
 }
+
+const builtinBase64 = typeof Uint8Array.prototype.toBase64 === "function" && typeof Uint8Array.fromBase64 === "function"
+
+export const base64 = builtinBase64 ? (bytes: Uint8Array): string => bytes.toBase64() : base64Loop
+
+export const fromBase64 = builtinBase64 ? (encoded: string): Uint8Array => Uint8Array.fromBase64(encoded) : fromBase64Loop
