@@ -2236,7 +2236,11 @@ impl<'s> Parser<'s> {
         }
         loop {
             self.ws();
-            items.push(Slot::pack(self.value(vm)?));
+            let v = self.value(vm)?;
+            if items.len() >= vm.gc.max_array_len as usize {
+                return Err(vm.range_error("Invalid array length"));
+            }
+            items.push(Slot::pack(v));
             if let Some(c) = children {
                 let a = vm.atoms.intern(&(items.len() - 1).to_string());
                 vm.define(c, a, self.snapshot);

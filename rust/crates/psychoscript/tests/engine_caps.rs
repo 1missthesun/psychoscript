@@ -383,6 +383,70 @@ fn all_array_growth_and_split_paths_honor_max_array_length() {
 }
 
 #[test]
+fn json_parse_honors_max_array_length() {
+    let rt = Runtime::make().limits(Limits {
+        max_array_length: Some(5),
+        ..Limits::default()
+    });
+    let out = rt.execute(
+        r#"
+        const check = (fn) => {
+            try { fn(); return "ok"; } catch (e) { return [e.name, e.message]; }
+        };
+        return {
+            fast_ok: JSON.parse("[1,2,3,4,5]").length,
+            fast_over: check(() => JSON.parse("[1,2,3,4,5,6]")),
+            nested_over: check(() => JSON.parse('{"a":[1,2,3,4,5,6]}')),
+            reviver_ok: JSON.parse("[1,2,3,4,5]", (_k, v) => v).length,
+            reviver_over: check(() => JSON.parse("[1,2,3,4,5,6]", (_k, v) => v)),
+            trailing_comma: check(() => JSON.parse("[1,2,3,4,5,]"))[0],
+        };
+        "#,
+    );
+    let err = json!(["RangeError", "Invalid array length"]);
+    assert_eq!(
+        out.json().unwrap(),
+        json!({
+            "fast_ok": 5,
+            "fast_over": err,
+            "nested_over": err,
+            "reviver_ok": 5,
+            "reviver_over": err,
+            "trailing_comma": "SyntaxError",
+        })
+    );
+
+    let one = Runtime::make().limits(Limits {
+        max_array_length: Some(1),
+        ..Limits::default()
+    });
+    let out = one.execute(
+        r#"
+        const check = (fn) => {
+            try { fn(); return "ok"; } catch (e) { return [e.name, e.message]; }
+        };
+        return {
+            empty: JSON.parse("[]").length,
+            one: JSON.parse("[1]").length,
+            two: check(() => JSON.parse("[1,2]")),
+            two_reviver: check(() => JSON.parse("[1,2]", (_k, v) => v)),
+            trailing: check(() => JSON.parse("[1,]"))[0],
+        };
+        "#,
+    );
+    assert_eq!(
+        out.json().unwrap(),
+        json!({
+            "empty": 0,
+            "one": 1,
+            "two": err,
+            "two_reviver": err,
+            "trailing": "SyntaxError",
+        })
+    );
+}
+
+#[test]
 fn huge_array_allocation_with_raised_cap_fails_with_memory_limit_not_oom() {
     let rt = Runtime::make().limits(Limits {
         max_array_length: Some(1_500_000_000),
