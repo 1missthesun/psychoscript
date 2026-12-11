@@ -9,7 +9,7 @@
 //! It fails closed. A `seal` the library can't read is an error, never a read without it, and text that isn't what
 //! the seal needs (JSON for paths, UTF-8 for a pattern) is withheld, with an error that says nothing of it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use psychoscript::HostValue;
@@ -21,6 +21,10 @@ use crate::secrets::Secrets;
 
 /// The most a seal reads: what it seals is parsed or searched as a whole.
 pub(crate) const MAX_SEALED: usize = 64 * 1024 * 1024;
+/// The most JSON paths one `seal` option may name.
+const MAX_SEAL_PATHS: usize = 64;
+/// The most steps one JSON seal path may have (covers every nesting depth `serde_json`'s 128-level limit parses).
+const MAX_PATH_STEPS: usize = 128;
 
 /// One step of a path into a JSON document: "$.a.b[0].*".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,36 +34,81 @@ pub(crate) enum Step {
     Any,
 }
 
+/// Compiled trie of JSON seal paths: avoids per-node vector allocations while one branch is active and
+/// uses `BTreeMap` so values are sealed in deterministic document order (sorted keys and ascending indices).
+#[derive(Debug, Default)]
+pub(crate) struct PathTrie {
+    seal_all: bool,
+    keys: BTreeMap<String, PathTrie>,
+    indices: BTreeMap<usize, PathTrie>,
+    any: Option<Box<PathTrie>>,
+}
+
+impl PathTrie {
+    fn insert(&mut self, steps: &[Step]) {
+        if self.seal_all {
+            return;
+        }
+        let Some((first, rest)) = steps.split_first() else {
+            self.seal_all = true;
+            self.keys.clear();
+            self.indices.clear();
+            self.any = None;
+            return;
+        };
+        match first {
+            Step::Key(key) => self.keys.entry(key.clone()).or_default().insert(rest),
+            Step::Index(index) => self.indices.entry(*index).or_default().insert(rest),
+            Step::Any => self.any.get_or_insert_with(Box::default).insert(rest),
+        }
+    }
+}
+
+enum PathError {
+    Invalid,
+    TooDeep,
+}
+
 /// The steps of a path: "$" and then ".key", ".*", "[0]" or "[*]", as many as it has. A key is any text up to the
 /// next "." or "[", and an index is ASCII digits. Anything else is no path, so a path the library reads differently
 /// from how it was meant never seals less than was asked.
-fn parse_path(path: &str) -> Option<Vec<Step>> {
+fn parse_path_checked(path: &str) -> Result<Vec<Step>, PathError> {
     let mut steps = Vec::new();
-    let mut rest = path.strip_prefix('$')?;
+    let mut rest = path.strip_prefix('$').ok_or(PathError::Invalid)?;
     while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix('.') {
+        let step = if let Some(after) = rest.strip_prefix('.') {
             let end = after.find(['.', '[', ']']).unwrap_or(after.len());
-            match &after[..end] {
-                "" => return None,
-                "*" => steps.push(Step::Any),
-                key => steps.push(Step::Key(key.to_owned())),
-            }
+            let step = match &after[..end] {
+                "" => return Err(PathError::Invalid),
+                "*" => Step::Any,
+                key => Step::Key(key.to_owned()),
+            };
             rest = &after[end..];
+            step
         } else {
-            let (index, after) = rest.strip_prefix('[')?.split_once(']')?;
-            match index {
-                "*" => steps.push(Step::Any),
+            let (index, after) = rest
+                .strip_prefix('[')
+                .ok_or(PathError::Invalid)?
+                .split_once(']')
+                .ok_or(PathError::Invalid)?;
+            let step = match index {
+                "*" => Step::Any,
                 digits
                     if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
                 {
-                    steps.push(Step::Index(digits.parse().ok()?));
+                    Step::Index(digits.parse().map_err(|_| PathError::Invalid)?)
                 }
-                _ => return None,
-            }
+                _ => return Err(PathError::Invalid),
+            };
             rest = after;
+            step
+        };
+        if steps.len() == MAX_PATH_STEPS {
+            return Err(PathError::TooDeep);
         }
+        steps.push(step);
     }
-    Some(steps)
+    Ok(steps)
 }
 
 /// The most values one read seals. A file or a response with more secrets than this is not what a seal is for, and
@@ -119,41 +168,142 @@ impl Sealer<'_> {
         Ok(())
     }
 
-    /// Seals every value at or under any of the paths, each once: the paths are followed together, in one walk, so
-    /// paths that overlap or repeat never seal a handle again.
-    fn seal_at(&mut self, value: &mut Value, paths: &[&[Step]]) -> Result<(), Unsealable> {
-        if paths.iter().any(|path| path.is_empty()) {
+    /// Seals every value at or under any of the active trie nodes, each once: active nodes are followed together,
+    /// in one walk, so paths that overlap or repeat never seal a handle again.
+    fn seal_at(&mut self, value: &mut Value, nodes: &[&PathTrie]) -> Result<(), Unsealable> {
+        if nodes.iter().any(|node| node.seal_all) {
             return self.seal_all(value);
         }
-        let next = |found: &dyn Fn(&Step) -> bool| -> Vec<&[Step]> {
-            paths
-                .iter()
-                .filter(|path| found(&path[0]))
-                .map(|path| &path[1..])
-                .collect()
-        };
         match value {
             Value::Object(map) => {
-                for (key, inner) in map.iter_mut() {
-                    let inner_paths = next(&|step| match step {
-                        Step::Key(name) => name == key,
-                        Step::Any => true,
-                        Step::Index(_) => false,
-                    });
-                    if !inner_paths.is_empty() {
-                        self.seal_at(inner, &inner_paths)?;
+                if let [node] = nodes {
+                    match &node.any {
+                        None => {
+                            if map.len() <= node.keys.len() {
+                                for (key, inner) in map.iter_mut() {
+                                    if let Some(sub) = node.keys.get(key) {
+                                        self.seal_at(inner, &[sub])?;
+                                    }
+                                }
+                            } else {
+                                for (key, sub) in &node.keys {
+                                    if let Some(inner) = map.get_mut(key) {
+                                        self.seal_at(inner, &[sub])?;
+                                    }
+                                }
+                            }
+                        }
+                        Some(any) if node.keys.is_empty() => {
+                            for inner in map.values_mut() {
+                                self.seal_at(inner, &[any.as_ref()])?;
+                            }
+                        }
+                        Some(any) => {
+                            for (key, inner) in map.iter_mut() {
+                                if let Some(sub) = node.keys.get(key) {
+                                    self.seal_at(inner, &[any.as_ref(), sub])?;
+                                } else {
+                                    self.seal_at(inner, &[any.as_ref()])?;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Every trie node has a single parent and `keys`/`any` children are disjoint, so active
+                    // nodes are always pairwise distinct and need no deduplication scan.
+                    let any_next: Vec<&PathTrie> = nodes
+                        .iter()
+                        .filter_map(|node| node.any.as_deref())
+                        .collect();
+                    let key_nodes: Vec<&PathTrie> = nodes
+                        .iter()
+                        .copied()
+                        .filter(|node| !node.keys.is_empty())
+                        .collect();
+                    if key_nodes.is_empty() {
+                        if !any_next.is_empty() {
+                            for inner in map.values_mut() {
+                                self.seal_at(inner, &any_next)?;
+                            }
+                        }
+                    } else {
+                        for (key, inner) in map.iter_mut() {
+                            let mut next: Vec<&PathTrie> = Vec::new();
+                            for node in &key_nodes {
+                                if let Some(sub) = node.keys.get(key) {
+                                    next.push(sub);
+                                }
+                            }
+                            if next.is_empty() {
+                                if !any_next.is_empty() {
+                                    self.seal_at(inner, &any_next)?;
+                                }
+                            } else {
+                                next.extend_from_slice(&any_next);
+                                self.seal_at(inner, &next)?;
+                            }
+                        }
                     }
                 }
             }
             Value::Array(items) => {
-                for (index, inner) in items.iter_mut().enumerate() {
-                    let inner_paths = next(&|step| match step {
-                        Step::Index(at) => *at == index,
-                        Step::Any => true,
-                        Step::Key(_) => false,
-                    });
-                    if !inner_paths.is_empty() {
-                        self.seal_at(inner, &inner_paths)?;
+                if let [node] = nodes {
+                    match &node.any {
+                        None => {
+                            for (&index, sub) in &node.indices {
+                                if let Some(inner) = items.get_mut(index) {
+                                    self.seal_at(inner, &[sub])?;
+                                }
+                            }
+                        }
+                        Some(any) if node.indices.is_empty() => {
+                            for inner in items.iter_mut() {
+                                self.seal_at(inner, &[any.as_ref()])?;
+                            }
+                        }
+                        Some(any) => {
+                            for (index, inner) in items.iter_mut().enumerate() {
+                                if let Some(sub) = node.indices.get(&index) {
+                                    self.seal_at(inner, &[any.as_ref(), sub])?;
+                                } else {
+                                    self.seal_at(inner, &[any.as_ref()])?;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let any_next: Vec<&PathTrie> = nodes
+                        .iter()
+                        .filter_map(|node| node.any.as_deref())
+                        .collect();
+                    let idx_nodes: Vec<&PathTrie> = nodes
+                        .iter()
+                        .copied()
+                        .filter(|node| !node.indices.is_empty())
+                        .collect();
+                    if idx_nodes.is_empty() {
+                        if !any_next.is_empty() {
+                            for inner in items.iter_mut() {
+                                self.seal_at(inner, &any_next)?;
+                            }
+                        }
+                    } else {
+                        for (index, inner) in items.iter_mut().enumerate() {
+                            let mut next: Vec<&PathTrie> = Vec::new();
+                            for node in &idx_nodes {
+                                if let Some(sub) = node.indices.get(&index) {
+                                    next.push(sub);
+                                }
+                            }
+                            if next.is_empty() {
+                                if !any_next.is_empty() {
+                                    self.seal_at(inner, &any_next)?;
+                                }
+                            } else {
+                                next.extend_from_slice(&any_next);
+                                self.seal_at(inner, &next)?;
+                            }
+                        }
                     }
                 }
             }
@@ -306,39 +456,50 @@ fn write_json(
 #[derive(Debug)]
 pub(crate) enum Seal {
     /// The values at or under each path of a JSON document: "$.token", "$.items[*].secret".
-    Paths(Vec<Vec<Step>>),
+    Paths(PathTrie),
     /// What each match of a pattern captures in text: its groups, or the whole match when it has none.
     Pattern(regress::Regex),
 }
 
 impl Seal {
-    /// The `seal` option, when the program gave one (`field` makes undefined and null no option): a list of paths,
-    /// or a RegExp. Anything else is an error, a labeled value too, so a seal the library can't read never lets
-    /// the text through without it. So is a list of no paths, and a path or a pattern with an unpaired surrogate,
-    /// which has no UTF-8 form to read it in as it was written.
+    /// The `seal` option, when the program gave one (`field` makes undefined and null no option): a list of at most
+    /// [`MAX_SEAL_PATHS`] paths (each at most [`MAX_PATH_STEPS`] steps), or a RegExp. Anything else is an error, a
+    /// labeled value too, so a seal the library can't read never lets the text through without it. So is a list of
+    /// no paths, and a path or a pattern with an unpaired surrogate, which has no UTF-8 form to read it in as it was
+    /// written.
     pub(crate) fn of(value: Option<&HostValue>) -> Result<Option<Seal>, HostValue> {
         let refused =
             || type_error("seal is a list of JSON paths, such as [\"$.token\"], or a RegExp");
+        let bad_path = |path: &psychoscript::HostString| {
+            type_error(format!(
+                "{:?} is not a path such as $.a.b[0], $[*].secret or $.items[*].secret",
+                path.to_string_lossy()
+            ))
+        };
         match value {
             None => Ok(None),
             Some(HostValue::Array(items)) if items.is_empty() => Err(type_error(
                 "seal is a list of at least one JSON path, such as [\"$.token\"]",
             )),
+            Some(HostValue::Array(items)) if items.len() > MAX_SEAL_PATHS => Err(type_error(
+                format!("seal takes at most {MAX_SEAL_PATHS} JSON paths"),
+            )),
             Some(HostValue::Array(items)) => {
-                let mut paths = Vec::with_capacity(items.len());
+                let mut trie = PathTrie::default();
                 for item in items {
                     let Some(HostValue::String(path)) = item else {
                         return Err(refused());
                     };
-                    let steps = path.as_str().and_then(parse_path).ok_or_else(|| {
-                        type_error(format!(
-                            "{:?} is not a path such as $.a.b[0], $[*].secret or $.items[*].secret",
-                            path.to_string_lossy()
-                        ))
+                    let text = path.as_str().ok_or_else(|| bad_path(path))?;
+                    let steps = parse_path_checked(text).map_err(|error| match error {
+                        PathError::Invalid => bad_path(path),
+                        PathError::TooDeep => {
+                            type_error(format!("a seal path has at most {MAX_PATH_STEPS} steps"))
+                        }
                     })?;
-                    paths.push(steps);
+                    trie.insert(&steps);
                 }
-                Ok(Some(Seal::Paths(paths)))
+                Ok(Some(Seal::Paths(trie)))
             }
             // The flags that say how to match; "g", "y" and "d" say nothing here, as every match is sealed.
             Some(HostValue::RegExp { source, flags }) => {
@@ -380,7 +541,7 @@ impl Seal {
         }
         let mut sealer = Sealer::new(secrets);
         match self {
-            Seal::Paths(paths) => {
+            Seal::Paths(trie) => {
                 if data.iter().all(u8::is_ascii_whitespace) {
                     let text = match keep_out(data) {
                         Some(kept) => String::from_utf8_lossy(&kept).into_owned(),
@@ -395,8 +556,7 @@ impl Seal {
                 }
                 let mut document: Value =
                     serde_json::from_slice(data).map_err(|_| Unsealable::NotJson)?;
-                let paths: Vec<&[Step]> = paths.iter().map(Vec::as_slice).collect();
-                sealer.seal_at(&mut document, &paths)?;
+                sealer.seal_at(&mut document, &[trie])?;
                 keep_out_of(&mut document, &sealer.made, keep_out);
                 let (mut text, mut handles) = (String::with_capacity(data.len()), Vec::new());
                 write_json(&document, &sealer.made, &mut text, &mut handles);
@@ -465,6 +625,10 @@ mod tests {
     use super::*;
     use crate::secrets::MemorySecrets;
     use psychoscript::HostString;
+
+    fn parse_path(path: &str) -> Option<Vec<Step>> {
+        parse_path_checked(path).ok()
+    }
 
     #[test]
     fn a_path_names_keys_indexes_and_wildcards() {
@@ -631,20 +795,19 @@ mod tests {
             r#"{"id":"we_1","secret":"whsec_abc","keys":[{"value":"k1","n":1},{"value":"k2","n":2}],"fields":{"a":"x","b":{"c":"y"}},"pin":4711,"on":true,"none":null}"#,
         )
         .unwrap();
-        let paths: Vec<Vec<Step>> = [
+        let mut trie = PathTrie::default();
+        for path in [
             "$.secret",
             "$.keys[*].value",
             "$.fields",
             "$.pin",
             "$.on",
             "$.none",
-        ]
-        .into_iter()
-        .map(|path| parse_path(path).unwrap())
-        .collect();
-        let paths: Vec<&[Step]> = paths.iter().map(Vec::as_slice).collect();
+        ] {
+            trie.insert(&parse_path(path).unwrap());
+        }
         Sealer::new(&secrets)
-            .seal_at(&mut document, &paths)
+            .seal_at(&mut document, &[&trie])
             .unwrap();
         let text = document.to_string();
         for plain in ["whsec_abc", "k1", "k2", "\"x\"", "\"y\"", "4711", "true"] {
@@ -778,5 +941,62 @@ mod tests {
             Seal::of(Some(&HostValue::array([HostValue::from("token")]))).is_err(),
             "a path starts at $"
         );
+    }
+
+    #[test]
+    fn seal_caps_path_count_and_depth_and_handles_overlapping_trie_branches() {
+        let at_limit = HostValue::array((0..64).map(|i| HostValue::from(format!("$.k{i}"))));
+        assert!(Seal::of(Some(&at_limit)).is_ok());
+
+        let over_limit = HostValue::array((0..65).map(|i| HostValue::from(format!("$.k{i}"))));
+        let err = Seal::of(Some(&over_limit)).expect_err("over 64 paths must be rejected");
+        assert!(
+            format!("{err:?}").contains("at most 64"),
+            "unexpected error: {err:?}"
+        );
+
+        let deep_ok = HostValue::array([HostValue::from(format!("${}", ".a".repeat(128)))]);
+        assert!(Seal::of(Some(&deep_ok)).is_ok());
+
+        let deep_over = HostValue::array([HostValue::from(format!("${}", ".a".repeat(129)))]);
+        let err = Seal::of(Some(&deep_over)).expect_err("over 128 path steps must be rejected");
+        assert!(
+            format!("{err:?}").contains("at most 128"),
+            "unexpected error: {err:?}"
+        );
+
+        // Overlapping wildcard + exact paths across multiple levels seal every target exactly once.
+        let secrets = MemorySecrets::new();
+        let overlapping = paths(&["$.*.a.b", "$.x.*.b", "$.x.a.*", "$.y", "$.*.k"]);
+        let input =
+            br#"{"x":{"a":{"b":"s1","c":"s2"}},"y":{"k":"s3","z":"s4"},"w":{"k":"s5","p":"ok"}}"#;
+        let out: Value =
+            serde_json::from_str(&overlapping.apply(input, &secrets).unwrap()).unwrap();
+        let reveal = |v: &Value| {
+            String::from_utf8(
+                secrets
+                    .reveal(v.as_str().unwrap().as_bytes())
+                    .unwrap()
+                    .bytes
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        assert_eq!(reveal(&out["x"]["a"]["b"]), "s1");
+        assert_eq!(reveal(&out["x"]["a"]["c"]), "s2");
+        assert_eq!(reveal(&out["y"]["k"]), "s3");
+        assert_eq!(reveal(&out["y"]["z"]), "s4");
+        assert_eq!(reveal(&out["w"]["k"]), "s5");
+        assert_eq!(out["w"]["p"], "ok");
+
+        // Overlapping array wildcard + exact index seals each element once.
+        let arr_overlap = paths(&["$[0]", "$[*].secret"]);
+        let arr_in = br#"[{"secret":"a1","other":"a2"},{"secret":"a3","public":"ok"}]"#;
+        let arr_out: Value =
+            serde_json::from_str(&arr_overlap.apply(arr_in, &secrets).unwrap()).unwrap();
+        assert_eq!(reveal(&arr_out[0]["secret"]), "a1");
+        assert_eq!(reveal(&arr_out[0]["other"]), "a2");
+        assert_eq!(reveal(&arr_out[1]["secret"]), "a3");
+        assert_eq!(arr_out[1]["public"], "ok");
     }
 }

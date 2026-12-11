@@ -122,9 +122,10 @@ whitespace holds nothing to seal and comes back as it is, so a command that fail
 `code` and `stderr`. `process.exec`'s options are an object whose `env`, `cwd`, `stdin`, `timeoutMs` and `seal`
 are its own and of their type; anything else stops the command before it runs.
 
-A seal fails closed. One the library can't read (a path that isn't in a list, a list of none, a path it can't
-parse, a labeled value) is a `TypeError`, and so are options it can't see whole: `fs.read`'s options are an
-encoding's name or an object whose `encoding`, `secret` and `seal` are its own, not inherited or a getter. Text
+A seal fails closed. One the library can't read (a path that isn't in a list, a list of none or more than 64 paths, a
+path it can't parse or with more than 128 steps, a labeled value) is a `TypeError`, and so are options it can't see
+whole: `fs.read`'s options are an encoding's name or an object whose `encoding`, `secret` and `seal` are its own, not
+inherited or a getter. Text
 that isn't what a seal needs (JSON for paths, UTF-8 for a pattern, at most 64 MiB, at most 65536 values to seal, a
 command's output that wasn't cut at 4 MiB) is an error that says nothing of it, and a file is read no further than
 that. None of these ever brings the text in as it is.
