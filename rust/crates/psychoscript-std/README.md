@@ -140,6 +140,42 @@ let runtime = Runtime::make()
 `Std::with_parts` is the same in the other direction: the parts an embedder picks, given in any order, are
 deduplicated into the library's own.
 
+## Hashing and signing secrets
+
+`crypto.subtle` works on secrets the program holds as handles. A handle in what it is given (the data, key material,
+a signature) is its bytes in the host, and what it makes from a secret is a secret too:
+
+- `importKey` takes a handle as key material, so a key is made from a secret the program never holds.
+- `digest(algorithm, data)` reveals a handle in `data` as its bytes. With `{ name, contentType }` it writes them as
+  `fetch` writes them into a body of that type (inside a JSON string of an `application/json` body escaped, in a form
+  body form-encoded), so what is hashed is what is sent.
+- What is made from a secret comes back as a handle and not as bytes: a digest of data that holds a handle, and a
+  signature of such data or with an HMAC key made from one. So the keys of a chain of HMACs (SigV4's signing key)
+  never enter the VM, and no more does the hash of a secret. `{ seal: false }` in the algorithm says the program may
+  see one, for a digest or a signature that is sent in the clear (a payload's hash, a request's signature);
+  `{ seal: true }` keeps anything in the host. An RSA or ECDSA signature of data that holds no handle is public,
+  whatever its key: it is what the key is for, and its public half verifies it.
+
+```js
+const hmac = { name: "HMAC", hash: "SHA-256" }
+let key = await crypto.subtle.importKey("raw", "AWS4" + secretAccessKey, hmac, false, ["sign"])
+for (const part of [date, region, service, "aws4_request"]) {
+  // Each link is made from the secret, so it is a handle: the signing key never enters the VM.
+  key = await crypto.subtle.importKey("raw", await crypto.subtle.sign("HMAC", key, encode(part)), hmac, false, ["sign"])
+}
+// The payload's hash and the request's signature are sent in the clear: the program says it may see them.
+const payload = hex(await crypto.subtle.digest({ name: "SHA-256", contentType, seal: false }, body))
+const signature = hex(await crypto.subtle.sign({ name: "HMAC", seal: false }, key, encode(stringToSign)))
+```
+
+A `seal` that isn't true or false (`null` too), a `contentType` that isn't a string, and an algorithm that isn't a
+name or an object with a string `name` are a `TypeError`, labeled ones too. `sign` and `verify` take only the
+algorithm their key was imported for, and anything else is an `InvalidAccessError`.
+
+Sealing by default keeps what a program doesn't mean to see out of it, and out of its state, its output and its
+snapshots. A program that means to see a secret can still test guesses at a weak one (a digest it declassifies,
+`verify`), as it could before: a handle keeps a secret from landing in the VM, not from the program itself.
+
 ## Feature flags
 
 | Feature | Default | What it adds |

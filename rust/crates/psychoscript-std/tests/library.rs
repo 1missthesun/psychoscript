@@ -592,8 +592,11 @@ fn a_key_made_from_a_handle_signs_without_its_bytes_entering_the_vm() {
         .run(&format!(
             "{HEX}const secret = env.get('KEY', {{ secret: true }})
             const key = await crypto.subtle.importKey('raw', secret, {{ name: 'HMAC', hash: 'SHA-256' }}, false, ['sign'])
-            const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode('what do ya want for nothing?'))
-            return [hex(mac), secret]"
+            const data = new TextEncoder().encode('what do ya want for nothing?')
+            // An HMAC with a key made from a secret is a handle, unless the program says it may see it.
+            const sealed = await crypto.subtle.sign('HMAC', key, data)
+            const mac = await crypto.subtle.sign({{ name: 'HMAC', seal: false }}, key, data)
+            return [hex(mac), secret, sealed]"
         ))
         .unwrap();
     assert_eq!(
@@ -601,6 +604,16 @@ fn a_key_made_from_a_handle_signs_without_its_bytes_entering_the_vm() {
         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     );
     assert!(!got[1].as_str().unwrap().contains("Jefe"));
+    let sealed = got[2].as_str().unwrap();
+    let mac: String = bench
+        .secrets
+        .reveal(sealed.as_bytes())
+        .unwrap()
+        .bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(mac, got[0].as_str().unwrap());
 }
 
 #[cfg(feature = "crypto")]
@@ -619,7 +632,7 @@ fn a_chain_of_hmacs_keeps_its_intermediate_keys_in_the_host() {
               steps.push(next)
               key = await crypto.subtle.importKey('raw', next, hmac, false, ['sign'])
             }}
-            return [hex(await crypto.subtle.sign('HMAC', key, text('string to sign'))), steps]"
+            return [hex(await crypto.subtle.sign({{ name: 'HMAC', seal: false }}, key, text('string to sign'))), steps]"
         ))
         .unwrap();
     // The same chain with the keys in hand.
@@ -648,6 +661,287 @@ fn a_chain_of_hmacs_keeps_its_intermediate_keys_in_the_host() {
     }
 }
 
+#[cfg(feature = "crypto")]
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn what_is_made_from_a_secret_comes_back_sealed_unless_the_program_says() {
+    let bench = bench(&[("PIN", "1234")]);
+    let got = bench
+        .run(&format!(
+            "{HEX}const text = (s) => new TextEncoder().encode(s)
+            const pin = env.get('PIN', {{ secret: true }})
+            const hmac = {{ name: 'HMAC', hash: 'SHA-256' }}
+            const plainKey = await crypto.subtle.importKey('raw', text('public'), hmac, false, ['sign'])
+            const secretKey = await crypto.subtle.importKey('raw', pin, hmac, false, ['sign'])
+            return {{
+              // Made from the secret: handles.
+              digest: await crypto.subtle.digest('SHA-256', pin),
+              again: await crypto.subtle.digest('SHA-256', pin),
+              around: await crypto.subtle.digest('SHA-256', 'pin=' + pin),
+              macOfSecret: await crypto.subtle.sign('HMAC', plainKey, pin),
+              macWithSecret: await crypto.subtle.sign('HMAC', secretKey, text('data')),
+              // Made from nothing secret: bytes, as the web has them.
+              plain: hex(await crypto.subtle.digest('SHA-256', text('1234'))),
+              plainMac: hex(await crypto.subtle.sign('HMAC', plainKey, text('data'))),
+              // What the program says: bytes, or a handle.
+              declassified: hex(await crypto.subtle.digest({{ name: 'SHA-256', seal: false }}, pin)),
+              kept: await crypto.subtle.digest({{ name: 'SHA-256', seal: true }}, text('1234')),
+            }}"
+        ))
+        .unwrap();
+    let digest_of_pin = hex_of(ring::digest::digest(&ring::digest::SHA256, b"1234").as_ref());
+    let handle = |name: &str| {
+        let value = got[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name} is a handle: {got}"));
+        assert!(value.starts_with("__secret_"), "{name}: {value}");
+        bench
+            .secrets
+            .reveal(value.as_bytes())
+            .unwrap()
+            .bytes
+            .to_vec()
+    };
+    assert_eq!(hex_of(&handle("digest")), digest_of_pin);
+    assert_eq!(hex_of(&handle("again")), digest_of_pin);
+    // Two digests of one secret are two handles: their text says nothing of whether they are equal.
+    assert_ne!(got["digest"], got["again"]);
+    assert_eq!(
+        hex_of(&handle("around")),
+        hex_of(ring::digest::digest(&ring::digest::SHA256, b"pin=1234").as_ref())
+    );
+    let mac = |key: &[u8], data: &[u8]| {
+        hex_of(ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data).as_ref())
+    };
+    assert_eq!(hex_of(&handle("macOfSecret")), mac(b"public", b"1234"));
+    assert_eq!(hex_of(&handle("macWithSecret")), mac(b"1234", b"data"));
+    assert_eq!(got["plain"], digest_of_pin);
+    assert_eq!(got["plainMac"], mac(b"public", b"data"));
+    assert_eq!(got["declassified"], digest_of_pin);
+    assert_eq!(hex_of(&handle("kept")), digest_of_pin);
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn a_sigv4_signing_key_stays_in_the_host_and_the_signature_comes_out_when_asked() {
+    // The example of AWS's "Create a signed AWS API request": its canonical request's hash, signing key and
+    // signature.
+    let bench = bench(&[("KEY", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")]);
+    let got = bench
+        .run(&format!(
+            "{HEX}const text = (s) => new TextEncoder().encode(s)
+            const hmac = {{ name: 'HMAC', hash: 'SHA-256' }}
+            let key = await crypto.subtle.importKey('raw', 'AWS4' + env.get('KEY', {{ secret: true }}), hmac, false, ['sign'])
+            const links = []
+            for (const part of ['20150830', 'us-east-1', 'iam', 'aws4_request']) {{
+              const next = await crypto.subtle.sign('HMAC', key, text(part))
+              links.push(next)
+              key = await crypto.subtle.importKey('raw', next, hmac, false, ['sign'])
+            }}
+            const canonical = ['GET', '/', 'Action=ListUsers&Version=2010-05-08',
+              'content-type:application/x-www-form-urlencoded; charset=utf-8', 'host:iam.amazonaws.com',
+              'x-amz-date:20150830T123600Z', '', 'content-type;host;x-amz-date',
+              'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'].join('\\n')
+            const hashed = hex(await crypto.subtle.digest('SHA-256', text(canonical)))
+            const toSign = ['AWS4-HMAC-SHA256', '20150830T123600Z', '20150830/us-east-1/iam/aws4_request', hashed].join('\\n')
+            const signature = hex(await crypto.subtle.sign({{ name: 'HMAC', seal: false }}, key, text(toSign)))
+            return {{ links, hashed, signature }}"
+        ))
+        .unwrap();
+    assert_eq!(
+        got["hashed"],
+        "f536975d06c0309214f805bb90ccff089219ecd68b2577efef23edd43b7e1a59"
+    );
+    assert_eq!(
+        got["signature"],
+        "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
+    );
+    // Every link of the chain stayed in the host without asking, the signing key last.
+    let links = got["links"].as_array().unwrap();
+    for link in links {
+        assert!(link.as_str().unwrap().starts_with("__secret_"), "{link}");
+    }
+    let signing_key = bench
+        .secrets
+        .reveal(links[3].as_str().unwrap().as_bytes())
+        .unwrap();
+    assert_eq!(
+        hex_of(&signing_key.bytes),
+        "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9"
+    );
+}
+
+#[cfg(all(feature = "crypto", feature = "fetch"))]
+#[test]
+fn a_body_is_hashed_as_fetch_sends_it() {
+    let (base, log) = serve(|_| Reply::text(200, "ok"));
+    // A secret with what JSON and forms escape in it.
+    let bench = bench(&[("API_KEY", "p\"a\\ss w&rd=é/#?\n")]);
+    let got = bench
+        .run_with(
+            &format!(
+                "{HEX}const key = env.get('API_KEY', {{ secret: true }})
+                const json = JSON.stringify({{ token: key, auth: 'Bearer ' + key, n: 1 }})
+                const form = 'user=app&password=' + key
+                await fetch(base + '/json', {{ method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: json }})
+                await fetch(base + '/form', {{ method: 'POST', headers: {{ 'content-type': 'application/x-www-form-urlencoded' }}, body: form }})
+                const sha = async (contentType, data) => hex(await crypto.subtle.digest({{ name: 'SHA-256', contentType, seal: false }}, data))
+                return [
+                  await sha('application/json; charset=utf-8', json),
+                  await sha('application/x-www-form-urlencoded', form),
+                  await sha(undefined, json),
+                ]"
+            ),
+            json!({ "base": base }),
+        )
+        .unwrap();
+    let seen = log.lock().unwrap();
+    let sha = |bytes: &[u8]| hex_of(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    assert_eq!(got[0], sha(&seen[0].body));
+    assert_eq!(got[1], sha(&seen[1].body));
+    // Without a content type the handle is its bytes as they are: not what went out in the JSON body.
+    assert_ne!(got[2], got[0]);
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn a_seal_crypto_cannot_read_is_an_error_and_never_bytes() {
+    let bench = bench(&[("PIN", "1234")]);
+    let got = bench
+        .run(
+            "const pin = env.get('PIN', { secret: true })
+            const key = await crypto.subtle.importKey('raw', pin, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+            const out = []
+            const attempt = async (work) => {
+              try {
+                out.push(await work())
+              } catch (error) {
+                out.push([error.name, error.message])
+              }
+            }
+            await attempt(() => crypto.subtle.digest({ name: 'SHA-256', seal: 'false' }, pin))
+            await attempt(() => crypto.subtle.digest({ name: 'SHA-256', seal: 0 }, pin))
+            await attempt(() => crypto.subtle.digest({ name: 'SHA-256', contentType: 7 }, pin))
+            await attempt(() => crypto.subtle.sign({ name: 'HMAC', seal: 'no' }, key, 'data'))
+            return out",
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        json!([
+            ["TypeError", "seal is true or false"],
+            ["TypeError", "seal is true or false"],
+            ["TypeError", "contentType is a string"],
+            ["TypeError", "seal is true or false"],
+        ])
+    );
+}
+
+#[cfg(all(feature = "crypto", feature = "labels"))]
+#[test]
+fn a_labeled_seal_is_refused_and_never_declassifies() {
+    use psychoscript::{Labels, Verdict};
+    let bench = bench(&[("PIN", "1234")]);
+    let runtime = bench.runtime().labels(|_| Ok(Verdict::Allow)).globals(|_| {
+        [(
+            "label",
+            HostValue::from(HostFunction::new(|args, _| {
+                args.first()
+                    .cloned()
+                    .unwrap_or_default()
+                    .labeled(Labels::new(["test"]))
+            })),
+        )]
+    });
+    let outcome = runtime.execute(
+        "const pin = env.get('PIN', { secret: true })
+        const out = []
+        for (const algorithm of [{ name: 'SHA-256', seal: label(false) }, label({ name: 'SHA-256', seal: false }), label('SHA-256')]) {
+          try {
+            out.push(await crypto.subtle.digest(algorithm, pin))
+          } catch (error) {
+            out.push(error.name)
+          }
+        }
+        // A key that is no secret: what it signs is bytes unless the algorithm seals it, which a label can't hide.
+        const plain = await crypto.subtle.importKey('raw', new TextEncoder().encode('plain-key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+        for (const algorithm of [label({ name: 'HMAC', seal: true }), { name: 'HMAC', seal: label(true) }, label('HMAC'), { name: label('HMAC') }]) {
+          try {
+            out.push(await crypto.subtle.sign(algorithm, plain, 'data'))
+          } catch (error) {
+            out.push(error.name)
+          }
+        }
+        return out",
+    );
+    assert_eq!(
+        json_of(&outcome),
+        json!([
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError"
+        ])
+    );
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn sign_takes_only_the_algorithm_its_key_was_made_for_and_a_seal_that_is_true_or_false() {
+    let bench = bench(&[]);
+    let pem = include_str!("fixtures/rsa-test-key.pem");
+    std::fs::write(bench.dir.join("rsa.pem"), pem).unwrap();
+    let got = bench
+        .run(
+            "const plain = await crypto.subtle.importKey('raw', new TextEncoder().encode('plain-key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+            const pss = await crypto.subtle.importKey('pkcs8', await fs.read('rsa.pem'), { name: 'RSA-PSS', hash: 'SHA-256' }, false, ['sign'])
+            const attempt = async (run) => {
+              try {
+                const made = await run()
+                return typeof made === 'string' ? 'handle' : 'bytes'
+              } catch (error) {
+                return error.name
+              }
+            }
+            return {
+              sealed: await attempt(() => crypto.subtle.sign({ name: 'HMAC', seal: true }, plain, 'data')),
+              open: await attempt(() => crypto.subtle.sign('HMAC', plain, 'data')),
+              sealNull: await attempt(() => crypto.subtle.sign({ name: 'HMAC', seal: null }, plain, 'data')),
+              digestSealNull: await attempt(() => crypto.subtle.digest({ name: 'SHA-256', seal: null }, 'data')),
+              otherName: await attempt(() => crypto.subtle.sign('RSA-PSS', plain, 'data')),
+              noName: await attempt(() => crypto.subtle.sign({ seal: true }, plain, 'data')),
+              nameNumber: await attempt(() => crypto.subtle.sign({ name: 1 }, plain, 'data')),
+              algorithmNumber: await attempt(() => crypto.subtle.sign(1, plain, 'data')),
+              rsaAsHmac: await attempt(() => crypto.subtle.sign('HMAC', pss, 'data')),
+              saltText: await attempt(() => crypto.subtle.sign({ name: 'RSA-PSS', saltLength: '32' }, pss, 'data')),
+              verifyOther: await attempt(() => crypto.subtle.verify('RSA-PSS', plain, new Uint8Array(32), 'data')),
+            }",
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        json!({
+            "sealed": "handle",
+            "open": "bytes",
+            "sealNull": "TypeError",
+            "digestSealNull": "TypeError",
+            "otherName": "InvalidAccessError",
+            "noName": "InvalidAccessError",
+            "nameNumber": "TypeError",
+            "algorithmNumber": "TypeError",
+            "rsaAsHmac": "InvalidAccessError",
+            "saltText": "TypeError",
+            "verifyOther": "InvalidAccessError",
+        })
+    );
+}
 #[cfg(feature = "crypto")]
 #[test]
 fn rsa_and_ecdsa_keys_sign_what_their_public_halves_verify() {

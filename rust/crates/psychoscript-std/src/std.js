@@ -1347,9 +1347,15 @@ function material(value, what) {
   return bytes
 }
 
+// What is made from a secret comes back as a secret handle and not as bytes, unless the algorithm says
+// { seal: false } (not a web option): a digest of data that holds a handle, a signature of such data or with an HMAC
+// key made from one. { seal: true } makes anything a handle.
 const subtle = {
+  // With { contentType } (not a web option) a handle in the data is written as fetch writes it into a body of that
+  // type, so a body is hashed as it is sent.
   async digest(algorithm, data) {
-    return buffer(call(__std.crypto.digest, algorithmOf(algorithm), material(data, "The data")))
+    const made = call(__std.crypto.digest, algorithmOf(algorithm), material(data, "The data"))
+    return typeof made === "string" ? made : buffer(made)
   },
   // The key stays in the host. Its material may be a secret handle, which is how a driver signs with a secret it
   // never holds.
@@ -1359,8 +1365,7 @@ const subtle = {
     const id = call(__std.crypto.importKey, String(format), material(keyData, "Key material"), normalized)
     return new CryptoKey(id, format === "raw" ? "secret" : "private", normalized, [...(usages ?? [])])
   },
-  // With { seal: true } in the algorithm (not a web option) the signature comes back as a secret handle and not as
-  // bytes: for a signature that is the next key of a chain.
+  // A signature with a key made from a secret, the next key of a chain of HMACs, comes back as a secret handle.
   async sign(algorithm, key, data) {
     if (!(key instanceof CryptoKey)) throw new TypeError("The key is a CryptoKey from importKey.")
     const signed = call(__std.crypto.sign, algorithmOf(algorithm), key._id, material(data, "The data"))
