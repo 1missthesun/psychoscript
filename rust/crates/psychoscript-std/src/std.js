@@ -1395,6 +1395,14 @@ const crypto = {
   randomSecret(length, alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") {
     return call(__std.crypto.randomSecret, length, String(alphabet))
   },
+  // Not a web function. Resolves with the message, which may hold secret handles, sealed to a 32-byte X25519 public
+  // key as libsodium's crypto_box_seal seals it: a Uint8Array only the private key's holder opens. GitHub takes the
+  // values of Actions secrets this way.
+  async sealedBox(publicKey, message) {
+    const key = view(publicKey)
+    if (key === undefined) throw new TypeError("The public key is an ArrayBuffer or a view of one.")
+    return call(__std.crypto.sealedBox, key, material(message, "The message"))
+  },
 }
 
 // ---- env, fs, process, time --------------------------------------------------------------------------------------

@@ -1082,6 +1082,125 @@ fn random_values_fill_an_array_and_a_random_secret_is_a_handle() {
     assert!(!got[3].as_str().unwrap().contains(password));
 }
 
+#[cfg(feature = "crypto")]
+#[test]
+fn a_secret_is_sealed_to_a_public_key_and_only_the_box_comes_back() {
+    use ring::agreement::{EphemeralPrivateKey, X25519};
+    let rng = ring::rand::SystemRandom::new();
+    let recipient = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
+    let public: Vec<u8> = recipient.compute_public_key().unwrap().as_ref().to_vec();
+    let bench = bench(&[("TOKEN", "hunter2")]);
+    let handle = bench.secrets.seal(zeroize::Zeroizing::new(b"x".to_vec()));
+    // A handle of the same shape with a number nothing was sealed under.
+    let forged = handle.replace("_0__", "_41__");
+    let got = bench
+        .run_with(
+            "const token = env.get('TOKEN', { secret: true })
+            const key = new Uint8Array(publicKey)
+            const box = await crypto.sealedBox(key, token)
+            const again = await crypto.sealedBox(key.buffer, token)
+            const errors = []
+            const attempt = async (work) => {
+              try {
+                errors.push(await work())
+              } catch (error) {
+                errors.push([error.name, error.message])
+              }
+            }
+            await attempt(() => crypto.sealedBox(btoa(String.fromCharCode(...key)), token))
+            await attempt(() => crypto.sealedBox(key.slice(1), token))
+            await attempt(() => crypto.sealedBox(new Uint8Array(32), token))
+            await attempt(() => crypto.sealedBox(key, 42))
+            await attempt(() => crypto.sealedBox(key, forged))
+            return { box: [...box], again: [...again], token, errors }",
+            json!({ "publicKey": public, "forged": forged }),
+        )
+        .unwrap();
+    let made: Vec<u8> = got["box"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|byte| byte.as_u64().unwrap() as u8)
+        .collect();
+    // The secret's 7 bytes went in, not the handle's text: the box is the sender's key, the tag and 7 bytes.
+    assert_eq!(made.len(), 32 + 16 + "hunter2".len());
+    assert!(!made.windows(7).any(|window| window == b"hunter2"));
+    assert_ne!(
+        got["box"], got["again"],
+        "each box has a key pair of its own"
+    );
+    assert!(!got.to_string().contains("hunter2"), "{got}");
+    assert_eq!(
+        got["errors"],
+        json!([
+            [
+                "TypeError",
+                "The public key is an ArrayBuffer or a view of one."
+            ],
+            [
+                "DataError",
+                "a sealed box's public key is the 32 bytes of an X25519 key"
+            ],
+            [
+                "DataError",
+                "the public key is a point of small order, which would let anyone open the box"
+            ],
+            [
+                "TypeError",
+                "The message is an ArrayBuffer, a view of one, or a string that holds a secret handle."
+            ],
+            ["TypeError", "the secret handle 41 has no value in this run"],
+        ])
+    );
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn a_sealed_box_checks_its_key_first_and_holds_at_most_a_mebibyte() {
+    use ring::agreement::{EphemeralPrivateKey, X25519};
+    let rng = ring::rand::SystemRandom::new();
+    let recipient = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
+    let public: Vec<u8> = recipient.compute_public_key().unwrap().as_ref().to_vec();
+    let big = "k".repeat(4096);
+    let bench = bench(&[("BIG", big.as_str())]);
+    let handle = bench.secrets.seal(zeroize::Zeroizing::new(b"x".to_vec()));
+    let forged = handle.replace("_0__", "_41__");
+    let got = bench
+        .run_with(
+            "const key = new Uint8Array(publicKey)
+            const big = env.get('BIG', { secret: true })
+            const out = []
+            const attempt = async (work) => {
+              try {
+                const made = await work()
+                out.push(made.length)
+              } catch (error) {
+                out.push([error.name, error.message])
+              }
+            }
+            // A key that can't seal is the error, before the message's handles are looked at.
+            await attempt(() => crypto.sealedBox(key.slice(1), forged))
+            await attempt(() => crypto.sealedBox(new Uint8Array(33), forged))
+            // Too long as the program gave it, and too long once its handles are their bytes.
+            await attempt(() => crypto.sealedBox(key, 'x'.repeat(1024 * 1024 + 1)))
+            await attempt(() => crypto.sealedBox(key, new Uint8Array(1024 * 1024 + 1)))
+            await attempt(() => crypto.sealedBox(key, big.repeat(257)))
+            await attempt(() => crypto.sealedBox(key, big.repeat(256)))
+            return out",
+            json!({ "publicKey": public, "forged": forged }),
+        )
+        .unwrap();
+    let key_error = json!([
+        "DataError",
+        "a sealed box's public key is the 32 bytes of an X25519 key"
+    ]);
+    let quota = json!(["QuotaExceededError", "a sealed box holds at most 1 MiB"]);
+    assert_eq!(
+        got,
+        json!([key_error, key_error, quota, quota, quota, 1024 * 1024 + 48])
+    );
+}
+
 // ---- fs and process ----------------------------------------------------------------------------------------------
 
 #[test]

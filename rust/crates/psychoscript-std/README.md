@@ -13,7 +13,8 @@ above HTTP and no credential format: what JavaScript can do, a driver does in Ja
   `TextDecoderStream`, shaped after the WinterTC Minimum Common API: HTTP and HTTPS, streaming request and
   response bodies, and forms as multipart bodies.
 - **crypto**: `crypto.getRandomValues`, `crypto.randomUUID` and `crypto.subtle` (digest, HMAC, RSA and ECDSA
-  signing and verification), with keys the VM never holds.
+  signing and verification), with keys the VM never holds, and libsodium's sealed boxes (`crypto.sealedBox`), which
+  encrypt a secret to a public key in the host.
 - **CompressionStream** and **DecompressionStream** (gzip, deflate, deflate-raw) and `zip` archives.
 - **env**, **fs** (`read`, `write`, `list`, `stat`, `remove`), **process** (`exec`) and **time** (`now`,
   `sleep`), which have no web standard and stay as small as they can.
@@ -181,7 +182,7 @@ snapshots. A program that means to see a secret can still test guesses at a weak
 | Feature | Default | What it adds |
 | --- | --- | --- |
 | `fetch` | yes | `fetch`, `Request`, `Response`, `Blob`, `File`, `FormData`, `AbortController` and streams over HTTP and HTTPS (ureq, rustls, url) |
-| `crypto` | yes | `crypto.getRandomValues`, `crypto.randomUUID` and `crypto.subtle`, and the random tag of in-memory secret handles (ring) |
+| `crypto` | yes | `crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle` and `crypto.sealedBox`, and the random tag of in-memory secret handles (ring) |
 | `compression` | yes | `CompressionStream`, `DecompressionStream` and `zip` (flate2) |
 
 `env`, `fs`, `process` and `time` are always there; without `crypto` a host still gets in-memory secrets, from
@@ -192,6 +193,28 @@ the standard library's randomness instead of ring. With `--no-default-features` 
 [dependencies]
 psychoscript-std = { version = "0.1", default-features = false, features = ["fetch"] }
 ```
+
+## Sealed boxes
+
+`crypto.sealedBox(publicKey, message)` seals a message to a 32-byte X25519 public key as libsodium's
+`crypto_box_seal` does, and resolves with the box as a `Uint8Array`: only the holder of the private key opens it, with
+`crypto_box_seal_open` or any library that opens libsodium's sealed boxes. A handle in the message is its bytes only
+on the way into the box, so a secret is sealed to a service's key without entering the VM. GitHub takes the value of an
+Actions secret this way:
+
+```js
+const { key_id, key } = await (await fetch(`${api}/repos/${repo}/actions/secrets/public-key`, { headers })).json()
+const publicKey = Uint8Array.from(atob(key), (c) => c.charCodeAt(0))
+const box = await crypto.sealedBox(publicKey, env.get("DEPLOY_TOKEN", { secret: true }))
+const encrypted_value = btoa(String.fromCharCode(...box))
+await fetch(`${api}/repos/${repo}/actions/secrets/DEPLOY_TOKEN`, { method: "PUT", headers, body: JSON.stringify({ encrypted_value, key_id }) })
+```
+
+Each box is made with a key pair of its own, which is dropped once the box is made. A key that isn't 32 bytes, or a
+point of small order (whose box anyone could open), is a `DataError`, checked before the message is read. A message
+longer than 1 MiB, as given or once its handles are their bytes, is a `QuotaExceededError`. The box is 48 bytes longer than the message, so
+its length says the message's. The box is the program's to send where it likes: sealed to a key whose private half
+the program holds, a secret is the program's to open.
 
 ## License
 

@@ -16,7 +16,7 @@ exclude = ["tests/"]
 default = ["fetch", "crypto", "compression", "modules"]
 # fetch, Request, Response, Blob, File, FormData, AbortController and streams over HTTP and HTTPS.
 fetch = ["dep:ureq", "dep:rustls", "dep:url"]
-# crypto.getRandomValues, crypto.randomUUID and crypto.subtle (digest, HMAC, RSA and ECDSA signing).
+# crypto.getRandomValues, crypto.randomUUID, crypto.subtle (digest, HMAC, RSA and ECDSA signing) and sealed boxes.
 crypto = ["dep:ring"]
 # CompressionStream, DecompressionStream and zip archives.
 compression = ["dep:flate2"]
