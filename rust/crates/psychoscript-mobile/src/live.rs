@@ -1360,11 +1360,13 @@ impl Control {
             self.resolved(at);
             return Poll::Ready(Ok(HostValue::Undefined));
         }
-        let left = Duration::from_secs_f64(((sleep.deadline - now) / 1000.0).max(0.0));
+        let remaining_ms = sleep.deadline - now;
         sleep.waker = Some(cx.waker().clone());
         drop(sleeps);
-        // Paused: no timer; resuming wakes the sleep to schedule the rest.
-        if !paused {
+        // Paused or infinite deadline: no timer; resuming or stopping wakes the sleep.
+        // Long finite sleeps clamp to one hour and re-arm on wake to avoid Duration/Instant overflow.
+        if !paused && remaining_ms.is_finite() {
+            let left = Duration::from_secs_f64((remaining_ms / 1000.0).clamp(0.0, 3600.0));
             timer::schedule(Instant::now() + left, Fire::Wake(cx.waker().clone()));
         }
         self.pending(at);
@@ -1522,6 +1524,7 @@ impl Control {
     }
 
     fn sleeps_data(&self) -> Data {
+        // Infinite deadlines serialize as null, are skipped on restore, and replay as now + Infinity.
         Data::Object(
             lock(&self.sleeps)
                 .iter()

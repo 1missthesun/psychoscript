@@ -124,6 +124,41 @@ fn sleeps() {
 }
 
 #[test]
+fn infinite_and_huge_sleeps_do_not_panic_and_stop_cleanly() {
+    for expr in ["Infinity", "1e300", "1e22"] {
+        let source = format!(
+            r#"__host.post("ready"); await __host.sleep({expr}); __host.post("unreachable")"#
+        );
+        let program = Program::new(source, "__input".into()).unwrap();
+        let (h, rx) = handler();
+        let run = program
+            .start_live("null".into(), h, LiveOptions::default(), None, None)
+            .unwrap();
+        assert_eq!(post(&rx), "ready");
+        std::thread::sleep(Duration::from_millis(20));
+        run.pause().unwrap();
+        let snap = run.snapshot().unwrap();
+        run.resume().unwrap();
+        run.stop();
+        assert!(matches!(next(&rx), Event::Exit(LiveExit::Stopped)));
+
+        let (h2, rx2) = handler();
+        let restored = LiveRun::restore(
+            snap,
+            h2,
+            "__input".into(),
+            LiveOptions::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        restored.stop();
+        assert!(matches!(next(&rx2), Event::Exit(LiveExit::Stopped)));
+    }
+}
+
+#[test]
 fn errors_and_budgets() {
     let (run, rx) = start_run(LiveOptions {
         slice_budget_ms: 30,
