@@ -42,7 +42,7 @@ path = "src/bin/uniffi-bindgen-swift.rs"
 required-features = ["cli"]
 
 [dependencies]
-psychoscript = { version = "0.7", path = "../psychoscript", default-features = false }
+psychoscript = { version = "0.7", path = "../psychoscript", default-features = false, features = ["compiler"] }
 psychoscript-gpu = { version = "0.1.2", path = "../psychoscript-gpu", optional = true }
 libc = "0.2"
 serde = "1"

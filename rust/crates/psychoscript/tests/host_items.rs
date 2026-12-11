@@ -1,6 +1,8 @@
 //! Host-items objects (\`HostCtx::host_items\`): keys an object and its prototypes lack are the host's, so a host can
 //! give keyed and indexed access to its collections (\`items["name"]\`, \`items[0]\`) without a \`Proxy\`.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

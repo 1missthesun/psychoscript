@@ -799,6 +799,7 @@ impl Walk<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "compiler")]
     use crate::{ProgramOptions, Runtime};
 
     #[test]
@@ -850,6 +851,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn measure_empty_lazy_builtins_allocates_zero_own_bytes() {
         let rt = Runtime::make();
@@ -898,6 +900,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn measure_populated_lazy_builtins_and_weak_ephemerons() {
         let rt = Runtime::make();

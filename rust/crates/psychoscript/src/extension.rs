@@ -99,6 +99,19 @@ pub(crate) fn boot_modules_digest(modules: &[CompiledModule]) -> String {
         if m.is_typescript() {
             h = fnv(h, b"ts");
         }
+        // Stripped modules omit source text (`code == ""`), so fold full bytecode, constant values,
+        // and strings to prevent identity collisions between stripped boot modules.
+        if m.is_source_stripped() {
+            h = fnv(h, b"stripped");
+            if m.line_offset() > 0 {
+                h = fnv(h, &m.line_offset().to_le_bytes());
+            }
+            let (program, atoms) = m.parts();
+            h = fnv(
+                h,
+                crate::snapshot::stripped_module_hash(program, atoms).as_bytes(),
+            );
+        }
     }
     format!("{h:016x}")
 }
@@ -235,7 +248,7 @@ fn install_exports(vm: &mut Vm, id: Id) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
 
@@ -292,6 +305,52 @@ mod tests {
         assert_ne!(
             boot_modules_digest(&[a.clone(), b.clone()]),
             boot_modules_digest(&[b, a])
+        );
+    }
+
+    #[test]
+    fn stripped_boot_modules_differing_only_in_string_constants_have_distinct_digests() {
+        let red_full = module("return { color: \"red\" };", "theme.js");
+        let tan_full = module("return { color: \"tan\" };", "theme.js");
+        let red = CompiledModule::from_bytes(&red_full.to_bytes_stripped()).expect("red stripped");
+        let tan = CompiledModule::from_bytes(&tan_full.to_bytes_stripped()).expect("tan stripped");
+        assert!(red.is_source_stripped());
+        assert!(tan.is_source_stripped());
+        assert_eq!(red.code(), "");
+        assert_eq!(tan.code(), "");
+
+        let d_red = boot_modules_digest(std::slice::from_ref(&red));
+        let d_tan = boot_modules_digest(std::slice::from_ref(&tan));
+        assert_eq!(d_red, boot_modules_digest(std::slice::from_ref(&red)));
+        assert_ne!(
+            d_red, d_tan,
+            "stripped boot modules differing only in string constants must not collide"
+        );
+        // Stripped vs unstripped of the same module also stay distinct.
+        assert_ne!(d_red, boot_modules_digest(&[red_full]));
+
+        // Snapshot saved under stripped `red` boot module must be refused by stripped `tan` runtime.
+        let rt_red = crate::Runtime::make().boot_modules([red.clone()]);
+        let rt_tan = crate::Runtime::make().boot_modules([tan]);
+        let (sess_red, init) = rt_red.session(
+            "return { get: () => color };",
+            &crate::ProgramOptions::new(),
+        );
+        assert!(init.result.is_ok(), "init: {init:?}");
+        let snap = sess_red.save().expect("save with stripped boot module");
+        let bytes = crate::to_bytes(&snap);
+        let decoded = crate::from_bytes(&bytes).expect("decode snapshot");
+
+        let mut restored_same = rt_red
+            .restore_session(&decoded)
+            .expect("restore under identical stripped boot module");
+        assert_eq!(
+            restored_same.call("get", &[]).json().expect("call get"),
+            serde_json::json!("red")
+        );
+        assert!(
+            rt_tan.restore_session(&decoded).is_err(),
+            "restore under different stripped boot module must fail hosts_id check"
         );
     }
 

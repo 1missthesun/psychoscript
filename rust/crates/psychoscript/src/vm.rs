@@ -8,8 +8,9 @@ use std::time::Duration;
 use rustc_hash::FxHashMap;
 
 use crate::accessors::Read;
-use crate::bytecode::{Arith, Capture, FuncProto, Op, Program, TemplateSite};
-use crate::compiler::{DELEGATE_ASYNC, DELEGATE_NO_ARG};
+use crate::bytecode::{
+    Arith, Capture, DELEGATE_ASYNC, DELEGATE_NO_ARG, FuncProto, Op, Program, TemplateSite,
+};
 use crate::conversion::code;
 use crate::object::*;
 use crate::strings::{StrId, Strings};
@@ -1606,7 +1607,7 @@ impl Vm {
     #[cold]
     fn unsupported_syntax(&mut self, kind: &str) -> Value {
         let p = self.realm.syntax_error_proto;
-        let help = crate::compiler::SUPPORTED_SYNTAX;
+        let help = crate::bytecode::SUPPORTED_SYNTAX;
         // The reference's messages for the features that have one, and a message of its own after `!`.
         let msg = match kind {
             "PrivateIdentifier" => {
@@ -8785,6 +8786,7 @@ mod fast_index_tests {
 
 #[cfg(test)]
 mod string_ic_tests {
+    #[cfg(feature = "compiler")]
     use std::sync::atomic::Ordering::Relaxed;
 
     use crate::Limits;
@@ -8792,10 +8794,13 @@ mod string_ic_tests {
     use crate::host::RunHost;
     use std::sync::Arc;
 
+    #[cfg(feature = "compiler")]
     use crate::object::{Closure, FastMath, Kind, Obj};
     use crate::strings::Strings;
+    #[cfg(feature = "compiler")]
     use crate::value::{Slot, Value};
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn string_proto_char_code_at_uses_fast_math_and_method_ic() {
         let mut vm = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
@@ -8862,6 +8867,7 @@ mod string_ic_tests {
         assert_eq!(slots[ic_slot].load(Relaxed) as usize, expected_slot);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn proto_meta_shared_across_vms_compact_ic_and_no_upvals_reuse() {
         let src = r#"
@@ -9056,6 +9062,7 @@ mod string_ic_tests {
         assert!(std::mem::size_of::<crate::bytecode::FuncProto>() <= 72);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn psbc_and_snapshot_round_trip_preserves_meta_and_ic() {
         let src = r#"
@@ -9174,6 +9181,7 @@ mod string_ic_tests {
         assert_eq!(code[65_540], Op::GetMethod(10, 65_538));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn shape_id_ic_hit_miss_and_invalidation() {
         let src = r#"
@@ -9227,6 +9235,7 @@ mod string_ic_tests {
         assert_eq!(out, serde_json::json!([30, 7, 105, 37, true, 110, 110, 42]));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn cow_builtin_prototype_first_write_via_ic_write_persists() {
         // Direct first write to a built-in prototype in a fresh VM (`Base::Shared` image holds
@@ -9267,6 +9276,7 @@ mod string_ic_tests {
         assert!(matches!(vm_b.char_strs, std::borrow::Cow::Borrowed(_)));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn live_session_reclaims_saturated_shapes_on_gc_and_trim_idle() {
         let rt = crate::Runtime::make();
@@ -9352,6 +9362,7 @@ mod string_ic_tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn fast_math_array_map_set_parity_and_bailouts() {
         let src = r#"

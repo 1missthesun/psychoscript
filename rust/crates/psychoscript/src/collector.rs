@@ -4021,19 +4021,19 @@ impl Vm {
         self.gc_start();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn gc_step_one_for_test(&mut self) -> bool {
         self.gc.debt = 1;
         self.gc_step();
         self.gc.phase == Phase::Idle
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn gc_in_sweep_past(&self, id: Id) -> bool {
         self.gc.phase == Phase::Sweep && (id as usize) < self.gc.obj_sweep.0
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn gc_is_idle(&self) -> bool {
         self.gc.phase == Phase::Idle
     }
@@ -5686,9 +5686,11 @@ mod tests {
         vm.pop(); // anchor
     }
 
+    #[cfg(feature = "compiler")]
     const CODE: &str = "return 1";
 
     /// A VM as a run of `CODE` starts, which a snapshot of it restores into.
+    #[cfg(feature = "compiler")]
     fn program_vm() -> (Vm, String) {
         let mut atoms = Strings::fresh();
         let Ok(program) = crate::run::compile(CODE, false, &mut atoms, CODE.len()) else {
@@ -5704,6 +5706,7 @@ mod tests {
 
     /// 100 small arrays `[i]` in an array on the stack, then a spike that dies; steps until the trim has freed some
     /// chunks and has more to free.
+    #[cfg(feature = "compiler")]
     fn trimming() -> (Vm, String) {
         let (mut vm, hash) = program_vm();
         let items = (0..100)
@@ -5728,6 +5731,7 @@ mod tests {
     }
 
     /// The 100 arrays `trimming` keeps are there, each with its number.
+    #[cfg(feature = "compiler")]
     fn kept(vm: &Vm) -> bool {
         let Some(Value::Obj(holder)) = vm.stack.last().map(|s| s.get()) else {
             return false;
@@ -5745,6 +5749,7 @@ mod tests {
             })
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn a_trim_step_frees_a_few_chunks_while_the_program_allocates() {
         let (mut vm, _) = trimming();
@@ -5774,6 +5779,7 @@ mod tests {
         assert!(vm.heap.len() <= vm.snapshot_base.heap + 101 + made.len());
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn a_run_saved_while_it_trims_resumes() {
         let (mut vm, hash) = trimming();
@@ -6114,6 +6120,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn trim_preserves_snapshot_base_and_round_trips_snapshot() {
         let (mut vm, hash) = program_vm();
@@ -6681,6 +6688,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn a_run_saved_while_aux_trim_runs_resumes() {
         #[derive(Clone, Copy, Debug)]
@@ -6955,6 +6963,7 @@ mod tests {
     /// reverse-ordered chain kept by its first key. The run saves at `pause`; resumed, it churns entries whose keys
     /// die and reports what it finds at `probe`. `DEAD` adds entries whose keys die with no safe point after them,
     /// so no cycle can have deleted them by `pause`, even in the stress mode.
+    #[cfg(feature = "compiler")]
     const WEAK_RESUME: &str = r#"
         function setup() {
           const wm = new WeakMap()
@@ -6999,6 +7008,7 @@ mod tests {
 
     /// `pause` waits for good in the run that saves and returns at once in the resumed one; `probe` keeps what it
     /// gets and waits for good.
+    #[cfg(feature = "compiler")]
     fn weak_runtime(resumed: bool, seen: Arc<Mutex<Option<String>>>) -> crate::Runtime {
         use crate::{HostFunction, HostValue};
         crate::Runtime::make().globals(move |_| {
@@ -7031,9 +7041,11 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "compiler")]
     use std::sync::{Arc, Mutex};
 
     /// Where in a cycle the run is saved.
+    #[cfg(feature = "compiler")]
     #[derive(Clone, Copy, Debug)]
     enum Stop {
         /// Marking, partway through a `WeakMap`'s entries, with values waiting for their keys.
@@ -7046,6 +7058,7 @@ mod tests {
         Sweep,
     }
 
+    #[cfg(feature = "compiler")]
     const STOPS: [Stop; 4] = [
         Stop::MarkScan,
         Stop::MarkReleased,
@@ -7053,6 +7066,7 @@ mod tests {
         Stop::Sweep,
     ];
 
+    #[cfg(feature = "compiler")]
     fn reached(vm: &Vm, stop: Stop) -> bool {
         let w = vm.gc.weak.as_deref();
         let marking = vm.gc.phase == Phase::Mark && vm.heap.marking;
@@ -7087,6 +7101,7 @@ mod tests {
     }
 
     /// Ends the cycle in progress, then runs a whole one.
+    #[cfg(feature = "compiler")]
     fn full_cycle(vm: &mut Vm) {
         for _ in 0..2 {
             step(vm, usize::MAX / 2);
@@ -7097,6 +7112,7 @@ mod tests {
     }
 
     /// The live entries of the run's `WeakMap` and of its `WeakSet`.
+    #[cfg(feature = "compiler")]
     fn weak_sizes(vm: &Vm) -> (usize, usize) {
         let (mut map, mut set) = (0, 0);
         for o in vm.heap.iter() {
@@ -7112,6 +7128,7 @@ mod tests {
     /// A run saved in the middle of each phase that touches weak tables resumes in another process: the live entries
     /// are all there, chain and values, and the next cycle deletes the dead ones. The run that saved goes on just as
     /// well. With `PSYCHOSCRIPT_GC_STRESS=1` the resumed runs collect at every safe point.
+    #[cfg(feature = "compiler")]
     #[test]
     fn weak_maps_resume_from_the_middle_of_a_cycle() {
         if let Some(dir) = std::env::var_os("PSYCHOSCRIPT_TEST_WEAK_RESUME") {
@@ -7176,6 +7193,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     fn resume_saved(dir: &std::path::Path) {
         for stop in STOPS {
             let bytes = std::fs::read(dir.join(format!("{stop:?}"))).unwrap();
@@ -7500,6 +7518,7 @@ mod tests {
         vm.gc.shrink_mode = GcShrinkMode::Compute;
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn standalone_program_host_wait_keeps_idle_shrink_mode_behavior() {
         if stress() {
@@ -7926,6 +7945,7 @@ mod tests {
         assert!(!big.should_shrink(FULL_AUX_SHRINK_FLOOR));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn shared_base_skip_preserves_weakmap_boot_cells_and_mid_mark_own_base() {
         // 1. BootImage with a mutable closure cell + boot key object: shared base stays immutable
@@ -8288,6 +8308,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn shape_seen_dedup_code_root_cache_and_string_word_sweep() {
         // 1. Per-cycle `shape_seen` dedup, `Heap::marks_bytes()` accounting, multi-chunk shaped

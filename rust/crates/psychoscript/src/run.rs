@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 
-use crate::bytecode::{ModuleSource, Program};
-use crate::compiler::{self, CompileError};
+use crate::bytecode::{FuncProto, ModuleSource, Op, PosTable, Program, ProtoMeta};
+#[cfg(feature = "compiler")]
+use crate::compiler;
 use crate::convert;
 use crate::host::{self, RunHost};
+#[cfg(feature = "compiler")]
 use crate::nesting;
 use crate::object::{Closure, Kind, Obj};
 use crate::program::Running;
@@ -18,9 +20,18 @@ use crate::value::{Slot, Value};
 use crate::vm::Vm;
 use crate::{Data, Diagnostic, DiagnosticKind, HostString, Limits, Outcome, Runtime};
 
+/// Internal error produced while compiling a program or module.
+#[derive(Debug)]
+pub(crate) struct CompileError {
+    pub kind: DiagnosticKind,
+    pub message: String,
+    pub offset: Option<u32>,
+}
+
 /// Native stack that parsing and compiling may use per unit of [`nesting::bound`], measured with
 /// `bench/examples/stack_probe.rs`, with headroom. The costliest form per unit is a chain of prefix operators: 819 B a
 /// level in release builds and 12.9 KB in debug builds.
+#[cfg(feature = "compiler")]
 pub const COMPILE_STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
     16 << 10
 } else {
@@ -36,6 +47,7 @@ pub(crate) const THREAD_STACK_BASE: usize = 256 << 10;
 /// of `{` took 961 MiB and 0.6 s in a release build), for a program the compiler then refuses past 2,000 levels.
 /// The bound counts a level for each token of the longest item at each depth, so this is far above what a program
 /// that compiles needs: of 35 minified bundles, up to 1.1 MB, the deepest was bounded at 591.
+#[cfg(feature = "compiler")]
 pub const MAX_COMPILE_LEVELS: usize = 1 << 16;
 
 /// A program compiled once to run many times: its bytecode and the strings it interned, which every run starts from
@@ -52,6 +64,56 @@ pub(crate) struct CompiledProgram {
 }
 
 impl Compiled {
+    /// Returns a prebuilt no-op compiled program (`;`) without invoking the JavaScript compiler.
+    ///
+    /// Useful for starting a [`LiveSession`](crate::LiveSession) or [`Session`](crate::Session)
+    /// that loads precompiled [`CompiledModule`] artifacts when built without the `compiler`
+    /// feature.
+    pub fn empty() -> Self {
+        let mut atoms = Strings::fresh();
+        let name = atoms.intern("");
+        let proto = FuncProto {
+            ic: crate::bytecode::Ic::default(),
+            code: Arc::from([Op::Undef, Op::Return]),
+            meta: Arc::new(ProtoMeta {
+                pos: PosTable::from_dense(vec![0, 0]),
+                captures: Box::new([]),
+                callees: Box::new([]),
+                sites: Box::new([]),
+                text: None,
+                ic_len: 0,
+                length: 0,
+                is_module_entry: false,
+                implicit: false,
+            }),
+            name,
+            nparams: 0,
+            nlocals: 0,
+            source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
+            is_async: true,
+            is_generator: false,
+            is_arrow: false,
+            is_program: true,
+            class: 0,
+            home: false,
+            needs_extra: false,
+        };
+        Compiled(Arc::new(CompiledProgram {
+            code: Arc::from(";"),
+            program: Program {
+                protos: vec![Arc::new(proto)],
+                consts: Vec::new(),
+                bigints: Vec::new(),
+                globals: Vec::new(),
+                templates: Vec::new(),
+                names_constructor: false,
+            },
+            atoms,
+            typescript: false,
+            line_offset: 0,
+        }))
+    }
+
     /// The program's source.
     pub fn code(&self) -> &str {
         &self.0.code
@@ -149,6 +211,11 @@ impl CompiledModule {
         self.0.source.line_offset
     }
 
+    /// Whether this module's JavaScript source text was stripped via [`CompiledModule::to_bytes_stripped`].
+    pub fn is_source_stripped(&self) -> bool {
+        self.0.source.source_stripped
+    }
+
     pub(crate) fn source_arc(&self) -> Arc<ModuleSource> {
         self.0.source.clone()
     }
@@ -174,6 +241,18 @@ impl CompiledModule {
     /// re-parsing or re-compiling its JavaScript source.
     pub fn to_bytes(&self) -> Vec<u8> {
         crate::module_bytes::encode(self)
+    }
+
+    /// Like [`CompiledModule::to_bytes`], but omits the embedded JavaScript source text (serializing
+    /// an empty source string and clearing per-function source spans) while keeping the module name,
+    /// full `PosTable`, callee names, and bytecode intact.
+    ///
+    /// Restored via [`CompiledModule::from_bytes`], stripped modules execute identically and report
+    /// module and function names in stack traces, while `Function.prototype.toString` falls back to
+    /// the `[native code]` form and durable snapshot restore (which recompiles module source) is
+    /// unavailable.
+    pub fn to_bytes_stripped(&self) -> Vec<u8> {
+        crate::module_bytes::encode_stripped(self)
     }
 
     /// Decodes a compiled module previously produced by [`CompiledModule::to_bytes`] in the same
@@ -245,7 +324,7 @@ pub fn compile_program(
 
 /// Parses and compiles a synchronous named module once, tagging it with `name` for per-module
 /// `file:line:col` stack traces and `Function.prototype.toString`.
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 pub fn compile_module(
     code: &str,
     name: &str,
@@ -323,6 +402,7 @@ pub(crate) fn compile_module_with_budget(
         code: Arc::from(code),
         typescript,
         line_offset,
+        source_stripped: false,
     });
     let atoms = ModuleStrings::from_strings(&atoms);
     Ok(CompiledModule(Arc::new(CompiledModuleInner {
@@ -383,6 +463,7 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 /// unsupported, programs exceeding `RUN_STACK_BUDGET` return an error instead of attempting to spawn or overflowing
 /// the wasm stack.
 /// Minimum free native stack required to compile inline when nested inside a running VM.
+#[cfg(feature = "compiler")]
 const COMPILE_NESTED_BASE: usize = 64 << 10;
 
 pub fn compile(
@@ -401,6 +482,7 @@ pub fn compile(
     )
 }
 
+#[cfg(feature = "compiler")]
 fn compile_with_budget(
     code: &str,
     typescript: bool,
@@ -472,6 +554,22 @@ fn compile_with_budget(
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })
     }
+}
+
+#[cfg(not(feature = "compiler"))]
+fn compile_with_budget(
+    _code: &str,
+    _typescript: bool,
+    _atoms: &mut Strings,
+    _max_source_bytes: usize,
+    _budget: usize,
+    _sync_module: bool,
+) -> Result<Program, CompileError> {
+    Err(CompileError {
+        kind: DiagnosticKind::ParseError,
+        message: "runtime JS compilation is disabled (compiled without `compiler` feature)".into(),
+        offset: None,
+    })
 }
 
 /// The outcome of a run, or for an interrupted one, an `ExecutionFailure` that says so.

@@ -488,6 +488,135 @@ pub fn bytecode_hash(program: &crate::bytecode::Program) -> String {
     hex(hash(text.as_bytes()))
 }
 
+/// Full content hash of a source-stripped compiled module: bytecode, positions, prototype metadata,
+/// constant values (including resolved string texts and BigInts), globals, template strings, and
+/// delta string/atom tables. Used by `extension::boot_modules_digest` when source text is absent so
+/// stripped boot modules differing only in constants or string literals never collide.
+pub(crate) fn stripped_module_hash(
+    program: &crate::bytecode::Program,
+    atoms: &crate::strings::ModuleStrings,
+) -> String {
+    use std::io::Write;
+
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    h.n(u64::from(program.names_constructor));
+
+    // Delta string & atom tables (binds every StrId/Atom operand in `code` to its exact text).
+    h.text(atoms.delta_text());
+    let delta_ends = atoms.delta_ends();
+    h.n(delta_ends.len() as u64);
+    for &end in delta_ends {
+        h.n(u64::from(end));
+    }
+    let delta_atoms = atoms.delta_atom_str();
+    h.n(delta_atoms.len() as u64);
+    for &id in delta_atoms {
+        h.n(u64::from(id));
+    }
+
+    // Constant pool values (with string text resolved so `"red"` vs `"tan"` never collide).
+    h.n(program.consts.len() as u64);
+    for s in &program.consts {
+        let v = s.get();
+        h.val(&v);
+        if let Value::Str(id) = v {
+            h.text(atoms.get(id));
+        }
+    }
+
+    // BigInt constants.
+    h.n(program.bigints.len() as u64);
+    for (idx, n) in &program.bigints {
+        h.n(u64::from(*idx));
+        let (sign, mag) = n.to_bytes_le();
+        h.n(match sign {
+            num_bigint::Sign::NoSign => 0,
+            num_bigint::Sign::Plus => 1,
+            num_bigint::Sign::Minus => 2,
+        });
+        h.n(mag.len() as u64);
+        h.0 = fnv(h.0, &mag);
+    }
+
+    // Referenced globals by name.
+    h.n(program.globals.len() as u64);
+    for &a in &program.globals {
+        h.text(atoms.text(a));
+    }
+
+    // Tagged template sites.
+    h.n(program.templates.len() as u64);
+    for site in &program.templates {
+        h.n(site.cooked.len() as u64);
+        for item in &site.cooked {
+            match item {
+                None => h.n(0),
+                Some(Value::Str(id)) => {
+                    h.n(1);
+                    h.text(atoms.get(*id));
+                }
+                Some(v) => {
+                    h.n(2);
+                    h.val(v);
+                }
+            }
+        }
+        h.n(site.raw.len() as u64);
+        for v in &site.raw {
+            h.val(v);
+            if let Value::Str(id) = *v {
+                h.text(atoms.get(id));
+            }
+        }
+    }
+
+    // Prototypes: metadata, captures, logical opcodes, positions, callees, and member sites.
+    h.n(program.protos.len() as u64);
+    for p in &program.protos {
+        h.text(atoms.text(p.name));
+        h.n(u64::from(p.nparams));
+        h.n(u64::from(p.meta.length));
+        h.n(u64::from(p.nlocals));
+        let flags: u8 = u8::from(p.is_async)
+            | (u8::from(p.is_generator) << 1)
+            | (u8::from(p.is_arrow) << 2)
+            | (u8::from(p.is_program) << 3)
+            | (u8::from(p.meta.is_module_entry) << 4)
+            | (u8::from(p.home) << 5)
+            | (u8::from(p.needs_extra) << 6)
+            | (u8::from(p.meta.implicit) << 7);
+        h.n(u64::from(flags));
+        h.n(u64::from(p.class));
+        h.n(p.meta.captures.len() as u64);
+        for cap in &p.meta.captures {
+            match *cap {
+                crate::bytecode::Capture::Cell(i) => {
+                    h.n(0);
+                    h.n(u64::from(i));
+                }
+                crate::bytecode::Capture::Upval(i) => {
+                    h.n(1);
+                    h.n(u64::from(i));
+                }
+            }
+        }
+        let _ = write!(h, "{:?}|{:?};", LogicalCode(&p.code), p.meta.pos);
+        h.n(p.meta.callees.len() as u64);
+        for (pc, name) in &p.meta.callees {
+            h.n(u64::from(*pc));
+            h.text(name);
+        }
+        h.n(p.meta.sites.len() as u64);
+        for &(pc, [obj_off, key_off]) in &p.meta.sites {
+            h.n(u64::from(pc));
+            h.n(u64::from(obj_off));
+            h.n(u64::from(key_off));
+        }
+    }
+
+    hex(h.0)
+}
+
 // ---------- values ----------
 
 fn num(n: f64) -> J {
@@ -982,6 +1111,23 @@ impl Enc<'_> {
             && (loaded.sources.len() > boot_sources
                 || (boot_sources > 0 && !loaded.loads.is_empty()))
         {
+            let stripped = loaded.sources[boot_sources..]
+                .iter()
+                .find(|s| s.source_stripped)
+                .or_else(|| {
+                    loaded.loads.iter().flatten().find_map(|&idx| {
+                        loaded
+                            .sources
+                            .get(idx as usize)
+                            .filter(|s| s.source_stripped)
+                    })
+                });
+            if let Some(stripped) = stripped {
+                return Err(SnapshotError::new(format!(
+                    "The run can't be saved because module {} was loaded without source text.",
+                    stripped.name
+                )));
+            }
             state["modules"] = json!({
                 "sources": loaded.sources[boot_sources..]
                     .iter()
@@ -3580,6 +3726,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 code: Arc::from(string(at(pair, 1)?)?),
                 typescript,
                 line_offset,
+                source_stripped: false,
             }));
         }
         let loads: Vec<Option<u32>> = field_list(mods, "loads")?
@@ -4276,6 +4423,7 @@ mod tests {
         assert_eq!(read, (depth, leaf()));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn weak_collection_with_namespace_key_is_refused_on_restore() {
         use std::sync::mpsc;
@@ -4452,6 +4600,7 @@ mod tests {
         assert!(!plain_arg(&located_field));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn discarded_temporary_token_does_not_block_session_save_and_restored_regexps_share_compiled() {
         let rt = crate::Runtime::make().globals(|_| {
@@ -4499,6 +4648,52 @@ mod tests {
         assert_eq!(
             out.result.unwrap().to_json(),
             serde_json::json!([5, 0, "abc_2"])
+        );
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn session_save_rejects_dynamically_loaded_stripped_module() {
+        let rt = crate::Runtime::make();
+        let compiled = rt
+            .compile_module("return { answer: () => 42 };", "stripped_dyn.js")
+            .expect("compile_module");
+        let stripped =
+            crate::CompiledModule::from_bytes(&compiled.to_bytes_stripped()).expect("from_bytes");
+        assert!(stripped.is_source_stripped());
+
+        let (mut session, init) = rt.session("return {};", &crate::ProgramOptions::new());
+        assert!(init.result.is_ok(), "session init: {init:?}");
+        let eval = session.eval_compiled(&stripped);
+        assert!(eval.result.is_ok(), "eval_compiled: {eval:?}");
+
+        let err = session
+            .save()
+            .expect_err("saving a session with a dynamically loaded stripped module must fail");
+        assert!(
+            err.message.contains("stripped_dyn.js") && err.message.contains("without source text"),
+            "unexpected save refusal message: {}",
+            err.message
+        );
+
+        // Re-evaluating a stripped boot module dynamically also refuses save.
+        let boot_rt = crate::Runtime::make().boot_modules([stripped.clone()]);
+        let (mut boot_session, boot_init) = boot_rt.session(
+            "return { get: () => answer() };",
+            &crate::ProgramOptions::new(),
+        );
+        assert!(boot_init.result.is_ok(), "boot session init: {boot_init:?}");
+        // Saving with only the immutable boot module succeeds.
+        assert!(boot_session.save().is_ok());
+        // Dynamically re-evaluating the stripped module records a load entry and refuses save.
+        assert!(boot_session.eval_compiled(&stripped).result.is_ok());
+        let err2 = boot_session
+            .save()
+            .expect_err("re-evaluating a stripped boot module dynamically must refuse save");
+        assert!(
+            err2.message.contains("stripped_dyn.js"),
+            "unexpected save refusal message: {}",
+            err2.message
         );
     }
 }

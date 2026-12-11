@@ -2,6 +2,8 @@
 //! and module names, against the reference's behaviour recorded in `conformance/boundary.json` by
 //! `bun conformance/boundary.ts`. The globals are the generator's.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::{Arc, Mutex};
 
 use psychoscript::{

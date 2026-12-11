@@ -1580,6 +1580,7 @@ dependencies = [
  "icu_locale_core",
  "icu_time",
  "idna_adapter",
+ "js-sys",
  "libc",
  "memchr",
  "num-bigint",

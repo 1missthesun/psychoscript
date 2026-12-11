@@ -1,5 +1,7 @@
 //! Host-facing behavior the conformance cases do not cover: limits, diagnostics and the data boundary.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;

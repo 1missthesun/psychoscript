@@ -1,6 +1,8 @@
 //! The language layer on its own: host functions, namespaces, failures, per-run state and translation, mirroring the
 //! reference's `test/language.test.ts`.
 
+#![cfg(feature = "compiler")]
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex};

@@ -1,6 +1,8 @@
 //! Integration tests for `LiveSession`, `Root`, `HostCtx::local_fn`, typed thread-local data,
 //! and zero-copy `HostCtx` inspection/mutation primitives.
 
+#![cfg(feature = "compiler")]
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;

@@ -1,6 +1,8 @@
 //! Embedder safety and per-call limits: a deterministic step budget, limits set for one live-session entry, a runtime's
 //! compile stack budget, and panics turned into diagnostics at the public entry points.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

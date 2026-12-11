@@ -3,6 +3,8 @@
 //! `compile_module_with`, sessions, live sessions, boot images, compiled-module durability, and snapshot
 //! backwards compatibility. Everything here is deterministic and runs under the GC-stress and round-trip modes.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 

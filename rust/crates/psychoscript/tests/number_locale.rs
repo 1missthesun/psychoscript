@@ -3,7 +3,7 @@
 //! valid (an invalid value fails as the reference fails, which `conformance/number-locale.json` pins). The options
 //! that only shape those styles are accepted with the decimal style, as the reference ignores them there.
 
-#![cfg(feature = "locale")]
+#![cfg(all(feature = "locale", feature = "compiler"))]
 
 use psychoscript::{Json, Runtime};
 use serde_json::json;

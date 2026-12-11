@@ -1475,20 +1475,39 @@ fn order_value(order: std::cmp::Ordering) -> Value {
     })
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn normalize_text(text: &str, form: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    match form {
+        "NFC" => text.nfc().collect(),
+        "NFD" => text.nfd().collect(),
+        "NFKC" => text.nfkc().collect(),
+        "NFKD" => text.nfkd().collect(),
+        _ => unreachable!("validated normalization form"),
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn normalize_text(text: &str, form: &str) -> String {
+    // Carrier escapes for lone surrogates use starter code points that Unicode normalization
+    // leaves intact, so delegating the run's UTF-8 text to JS `String.prototype.normalize`
+    // preserves lone surrogates while dropping `unicode-normalization` tables from browser wasm.
+    String::from(js_sys::JsString::from(text).normalize(form))
+}
+
 /// `localeCompare` without locale data (`FallbackLocale`): the NFC forms' UTF-16 code units, of two run texts.
 pub(crate) fn nfc_order(a: &str, b: &str) -> std::cmp::Ordering {
-    use unicode_normalization::UnicodeNormalization;
     if a.is_ascii() && b.is_ascii() {
         a.cmp(b)
     } else if !crate::strings::has_mark(a) && !crate::strings::has_mark(b) {
-        let na: String = a.nfc().collect();
-        let nb: String = b.nfc().collect();
+        let na = normalize_text(a, "NFC");
+        let nb = normalize_text(b, "NFC");
         na.encode_utf16().cmp(nb.encode_utf16())
     } else {
         // Carrier escapes for lone surrogates use starter code points that NFC leaves intact;
         // decode them back to UTF-16 code units after normalization.
-        let na: String = a.nfc().collect();
-        let nb: String = b.nfc().collect();
+        let na = normalize_text(a, "NFC");
+        let nb = normalize_text(b, "NFC");
         crate::strings::units_of(&na).cmp(&crate::strings::units_of(&nb))
     }
 }
@@ -1566,7 +1585,6 @@ fn s_normalize(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 }
 
 fn normalize(vm: &mut Vm, s: StrId, args: &[Value]) -> Res {
-    use unicode_normalization::UnicodeNormalization;
     let form = match arg(args, 0) {
         Value::Undef => "NFC".to_owned(),
         _ => {
@@ -1574,20 +1592,18 @@ fn normalize(vm: &mut Vm, s: StrId, args: &[Value]) -> Res {
             vm.text(f).to_owned()
         }
     };
+    if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+        let mut q = String::new();
+        crate::convert::quote(&mut q, &form);
+        return Err(vm.range_error(&format!(
+            "String.normalize expects the form \"NFC\", \"NFD\", \"NFKC\", or \"NFKD\" (got {q})."
+        )));
+    }
     let text = vm.text(s);
-    let out: String = match form.as_str() {
-        "NFC" => text.nfc().collect(),
-        "NFD" => text.nfd().collect(),
-        "NFKC" => text.nfkc().collect(),
-        "NFKD" => text.nfkd().collect(),
-        _ => {
-            let mut q = String::new();
-            crate::convert::quote(&mut q, &form);
-            return Err(vm.range_error(&format!(
-                "String.normalize expects the form \"NFC\", \"NFD\", \"NFKC\", or \"NFKD\" (got {q})."
-            )));
-        }
-    };
+    if text.is_ascii() {
+        return Ok(Value::Str(s));
+    }
+    let out = normalize_text(text, &form);
     if out == text {
         return Ok(Value::Str(s));
     }
@@ -2398,7 +2414,7 @@ pub(crate) fn collate(
     collator.compare_utf16(&a.utf16(), &b.utf16())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
 

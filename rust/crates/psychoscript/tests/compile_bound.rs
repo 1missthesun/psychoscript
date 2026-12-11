@@ -1,6 +1,8 @@
 //! A program nested past what the parser is given stack for (`MAX_COMPILE_LEVELS`) is refused before it is parsed,
 //! and a regular expression literal is checked when its program compiles, not compiled.
 
+#![cfg(feature = "compiler")]
+
 use psychoscript::{DiagnosticKind, Runtime};
 
 /// The parser recurses once a level and has no guard, so each of these took stack and time by its depth to parse

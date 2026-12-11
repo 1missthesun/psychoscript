@@ -39,6 +39,7 @@ mod builtins;
 mod bytecode;
 mod classes;
 mod collector;
+#[cfg(feature = "compiler")]
 mod compiler;
 mod conversion;
 mod convert;
@@ -63,6 +64,7 @@ pub mod locale;
 mod mem_stats;
 mod module_bytes;
 mod native;
+#[cfg(feature = "compiler")]
 mod nesting;
 mod object;
 mod offload;
@@ -88,7 +90,7 @@ mod time;
 mod value;
 mod vm;
 
-pub use compiler::{DEFAULT_MAX_SOURCE_BYTES, trim_thread_caches};
+pub use bytecode::DEFAULT_MAX_SOURCE_BYTES;
 pub use convert::MAX_VALUE_DEPTH_LIMIT;
 pub use data::Data;
 pub use diagnostic::{Clock, Diagnostic, DiagnosticKind, Interrupted, Limits};
@@ -127,6 +129,18 @@ pub use session::{Args, HostCtx, Session, Val};
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};
 pub use streaming::{HttpBody, StreamingResponse};
 pub use value::TOKEN_MASK;
+
+/// Releases thread-local scratch caches held by PsychoScript on the calling thread, including the
+/// cached Oxc parser/analysis bump arena (up to 256 KiB, when built with the `compiler` feature)
+/// and the JSON stringifier scratch buffer.
+///
+/// Subsequent compiles or stringifications transparently re-allocate on demand. Safe to call at
+/// any time, including during thread teardown or on `wasm32`.
+pub fn trim_thread_caches() {
+    #[cfg(feature = "compiler")]
+    compiler::trim_arena();
+    convert::trim_scratch();
+}
 
 /// The names bound in every program before its host globals, the reference's `globalNames`.
 pub fn global_names() -> &'static [&'static str] {

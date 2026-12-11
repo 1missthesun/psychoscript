@@ -706,11 +706,21 @@ define_op_codec! {
 // ---------- encode ----------
 
 pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
+    encode_with(module, true)
+}
+
+pub(crate) fn encode_stripped(module: &CompiledModule) -> Vec<u8> {
+    encode_with(module, false)
+}
+
+fn encode_with(module: &CompiledModule, include_source: bool) -> Vec<u8> {
     let source = module.source_arc();
     let (program, atoms) = module.parts();
+    let source_stripped = !include_source || source.source_stripped;
+    let source_code = if source_stripped { "" } else { &*source.code };
 
     let mut out =
-        Vec::with_capacity(256 + source.name.len() + source.code.len() + program.protos.len() * 64);
+        Vec::with_capacity(256 + source.name.len() + source_code.len() + program.protos.len() * 64);
 
     // Header: magic (4) + version (4) + format_id (8) + payload_checksum (8, filled below)
     out.extend_from_slice(&MAGIC);
@@ -719,15 +729,19 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
     out.extend_from_slice(&0u64.to_le_bytes());
     debug_assert_eq!(out.len(), HEADER_LEN);
 
-    // ModuleSource: a flags byte, then the wrapper line offset when it is not zero.
+    // ModuleSource: a flags byte (0x01 typescript, 0x02 line_offset, 0x04 source_stripped),
+    // followed by the wrapper line offset when 0x02 is set.
     write_str(&mut out, &source.name);
-    write_str(&mut out, &source.code);
+    write_str(&mut out, source_code);
     let mut flags = 0u8;
     if source.typescript {
         flags |= 0x01;
     }
     if source.line_offset > 0 {
         flags |= 0x02;
+    }
+    if source_stripped {
+        flags |= 0x04;
     }
     out.push(flags);
     if source.line_offset > 0 {
@@ -840,7 +854,7 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
             | (u8::from(p.meta.implicit) << 7);
         write_u8(&mut out, flags);
         write_u8(&mut out, p.class);
-        match p.meta.text {
+        match p.meta.text.filter(|_| !source_stripped) {
             None => write_u8(&mut out, 0),
             Some([start, end]) => {
                 write_u8(&mut out, 1);
@@ -935,7 +949,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     let name = r.read_str()?;
     let code = r.read_str()?;
     let flags = r.read_u8()?;
-    if flags & !0x03 != 0 {
+    if flags & !0x07 != 0 {
         return Err(DecodeError::new(
             "Invalid module bytes: unknown module source flags.",
         ));
@@ -946,11 +960,18 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     } else {
         0
     };
+    let source_stripped = (flags & 0x04) != 0;
+    if source_stripped && !code.is_empty() {
+        return Err(DecodeError::new(
+            "Invalid module bytes: source_stripped flag set with non-empty source.",
+        ));
+    }
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
         code: Arc::from(code),
         typescript,
         line_offset,
+        source_stripped,
     });
 
     // Delta Strings (contiguous UTF-8 blob + cumulative end offsets + delta atom StrIds)
@@ -1345,7 +1366,6 @@ const SLOT_CELL_USE: u8 = 4;
 /// Exhaustive match on [`Op`]: adding a new opcode forces validation here too.
 fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: usize) -> R<()> {
     let (_, total_atoms) = atoms.counts();
-    let max_new_object_props = source_code_len.clamp(64, MAX_NEW_OBJECT_PROPS) as u32;
     let check_atom = |a: Atom| -> R<()> {
         if (a as usize) < total_atoms && atoms.atom_str(a) != crate::strings::NO_ATOM {
             Ok(())
@@ -1386,6 +1406,14 @@ fn validate_program(program: &Program, atoms: &ModuleStrings, source_code_len: u
     let mut slot_flags: Vec<u8> = Vec::new();
     for proto in &program.protos {
         let code_len = proto.code.len();
+        // Stripped `.psbc` blobs omit source text (`source_code_len == 0`); bound `NewObject(n)`
+        // by this prototype's bytecode length (each literal property emits at least one defining
+        // op), preserving OOM protection while allowing object literals with >64 properties.
+        let max_new_object_props = if source_code_len > 0 {
+            source_code_len.clamp(64, MAX_NEW_OBJECT_PROPS) as u32
+        } else {
+            code_len.clamp(64, MAX_NEW_OBJECT_PROPS) as u32
+        };
         let nlocals = proto.nlocals;
         let nupvals = proto.meta.captures.len() as u32;
         if !matches!(proto.code.last(), Some(Op::Return | Op::Throw)) {
@@ -1827,16 +1855,104 @@ mod tests {
 
         assert_ne!(bytecode_format_id(), 0);
 
-        let compiled = crate::run::compile_module(
-            "const sum = (a, b) => a + b; return { sum };",
-            "test.js",
-            false,
-            0,
-            1024,
-        )
-        .expect("compile_module");
-        let bytes = compiled.to_bytes();
-        let decoded = CompiledModule::from_bytes(&bytes).expect("from_bytes");
-        assert_eq!(decoded.to_bytes(), bytes);
+        #[cfg(feature = "compiler")]
+        {
+            let compiled = crate::run::compile_module(
+                "const sum = (a, b) => a + b; return { sum };",
+                "test.js",
+                false,
+                0,
+                1024,
+            )
+            .expect("compile_module");
+            assert!(!compiled.is_source_stripped());
+            let bytes = compiled.to_bytes();
+            let decoded = CompiledModule::from_bytes(&bytes).expect("from_bytes");
+            assert!(!decoded.is_source_stripped());
+            assert_eq!(decoded.to_bytes(), bytes);
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn to_bytes_stripped_omits_source_preserves_pos_table_and_executes() {
+        use std::fmt::Write;
+        let mut props = String::from("const big = {");
+        for i in 0..100 {
+            let _ = write!(props, " k{i}: {i},");
+        }
+        props.push_str(" };");
+        let src = format!(
+            "// padding comment to make source text significantly larger than bytecode\n             {props}\n             function sumBig() {{\n                 return big.k0 + big.k50 + big.k99;\n             }}\n             function boom() {{\n                 return null.x;\n             }}\n             return {{ sumBig, boom, desc: () => sumBig.toString() }};"
+        );
+        let compiled =
+            crate::run::compile_module(&src, "stripped_mod.js", false, 2, src.len() + 64)
+                .expect("compile_module");
+        let full = compiled.to_bytes();
+        let stripped = compiled.to_bytes_stripped();
+        assert!(
+            stripped.len() + src.len() / 2 < full.len(),
+            "stripped ({}) should omit source ({} B) vs full ({})",
+            stripped.len(),
+            src.len(),
+            full.len()
+        );
+
+        let decoded = CompiledModule::from_bytes(&stripped).expect("from_bytes stripped");
+        assert_eq!(decoded.name(), "stripped_mod.js");
+        assert_eq!(decoded.code(), "");
+        assert!(decoded.is_source_stripped());
+        assert_eq!(decoded.line_offset(), 2);
+        assert!(!decoded.is_typescript());
+        assert_eq!(decoded.to_bytes(), stripped);
+        assert_eq!(decoded.to_bytes_stripped(), stripped);
+        // Re-decoding via to_bytes() keeps source_stripped = true.
+        assert!(
+            CompiledModule::from_bytes(&decoded.to_bytes())
+                .expect("re-decode")
+                .is_source_stripped()
+        );
+
+        // PosTable is preserved verbatim while Function.prototype.toString spans are cleared.
+        let orig_protos = &compiled.parts().0.protos;
+        let dec_protos = &decoded.parts().0.protos;
+        assert_eq!(orig_protos.len(), dec_protos.len());
+        for (orig, dec) in orig_protos.iter().zip(dec_protos.iter()) {
+            assert_eq!(
+                orig.meta.pos.iter().collect::<Vec<_>>(),
+                dec.meta.pos.iter().collect::<Vec<_>>()
+            );
+            assert!(dec.meta.text.is_none());
+        }
+
+        // Executes cleanly via LiveSession::start_boot_only (including >64-prop object literal).
+        let rt = crate::Runtime::make().boot_modules([decoded]);
+        let mut session = crate::LiveSession::start_boot_only(&rt, &crate::ProgramOptions::new())
+            .expect("start_boot_only");
+        session
+            .enter(|ctx| {
+                let sum_fn = ctx.get_global("sumBig").unwrap();
+                let sum = ctx.call(sum_fn, crate::Val::undefined(), &[]).unwrap();
+                assert_eq!(sum.as_f64(), Some(149.0));
+
+                let desc_fn = ctx.get_global("desc").unwrap();
+                let desc = ctx.call(desc_fn, crate::Val::undefined(), &[]).unwrap();
+                assert_eq!(
+                    ctx.text(desc).as_deref(),
+                    Some("function sumBig() { [native code] }")
+                );
+
+                let boom_fn = ctx.get_global("boom").unwrap();
+                let err = ctx
+                    .call(boom_fn, crate::Val::undefined(), &[])
+                    .expect_err("boom throws TypeError");
+                let stack = ctx.get(err, "stack").unwrap();
+                let stack_text = ctx.text(stack).unwrap_or_default();
+                assert!(
+                    stack_text.contains("boom (stripped_mod.js:"),
+                    "expected module and function name in stack, got: {stack_text}"
+                );
+            })
+            .expect("enter");
     }
 }

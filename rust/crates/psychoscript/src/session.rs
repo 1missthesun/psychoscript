@@ -125,7 +125,7 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn vm_ref(&self) -> Option<&Vm> {
         self.program.session_vm_ref()
     }
@@ -1815,7 +1815,7 @@ const _: () = {
     owned::<Session>();
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
 

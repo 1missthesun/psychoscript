@@ -13,7 +13,20 @@ categories = ["compilers"]
 exclude = ["tests/"]
 
 [features]
-default = ["locale", "preserve-order"]
+default = ["compiler", "locale", "preserve-order"]
+# JavaScript/TypeScript parser, semantic analyzer, and bytecode compiler (Oxc crates + compiler).
+# Disable (`default-features = false`) for lean precompiled-bytecode-only builds (`CompiledModule::from_bytes`).
+compiler = [
+    "dep:oxc_allocator",
+    "dep:oxc_ast",
+    "dep:oxc_ast_visit",
+    "dep:oxc_diagnostics",
+    "dep:oxc_parser",
+    "dep:oxc_semantic",
+    "dep:oxc_span",
+    "dep:oxc_str",
+    "dep:oxc_syntax",
+]
 # Locale-aware `Date/Number/BigInt.prototype.toLocale*String` and `String.prototype.localeCompare` via ICU4X
 # compiled CLDR data. Disable (`default-features = false`) for lean embedded builds.
 locale = [
@@ -29,7 +42,7 @@ locale = [
 # sorted maps build without it (`default-features = false`); Cargo would otherwise turn it on in every crate of theirs.
 preserve-order = ["serde_json/preserve_order"]
 # The test262 harness globals, for the parity runner in test262/ only.
-test262 = []
+test262 = ["compiler"]
 # Per-run heap counts and collection pauses through `Run::heap_stats`, for the memory benchmarks in bench/ only.
 gc-stats = []
 # Value labels and the control-flow hook (`Runtime::labels`, see rust/LABELS.md). Off, the VM builds as without them,
@@ -49,7 +62,7 @@ hashbrown = { version = "0.17", default-features = false, features = ["inline-mo
 # Substring search for `includes`, `indexOf`, `split` and `replace`; already a dependency of regress and oxc.
 memchr = "2"
 # Validates the locale tags the locale-sensitive methods take, with or without `locale`; already a dependency of oxc.
-icu_locale_core = { version = "2.4", default-features = false }
+icu_locale_core = { version = "2.4", default-features = false, features = ["alloc"] }
 # Time zone inputs (`ZonedDateTime`, `ZoneNameTimestamp`) for `icu_datetime`.
 icu_time = { version = "2.4", default-features = false, optional = true }
 writeable = { version = "0.6", optional = true }
@@ -58,22 +71,29 @@ idna_adapter = ">=1.0, <1.2"
 # BigInt arithmetic; already a dependency of oxc.
 num-bigint = "0.5"
 num-traits = "0.2"
-oxc_allocator = "0.159"
-oxc_ast = "0.159"
-oxc_ast_visit = "0.159"
-oxc_diagnostics = "0.159"
-oxc_parser = { version = "0.159", default-features = false }
-oxc_semantic = "0.159"
-oxc_span = "0.159"
-oxc_str = "0.159"
-oxc_syntax = "0.159"
+oxc_allocator = { version = "0.159", optional = true }
+oxc_ast = { version = "0.159", optional = true }
+oxc_ast_visit = { version = "0.159", optional = true }
+oxc_diagnostics = { version = "0.159", optional = true }
+oxc_parser = { version = "0.159", default-features = false, optional = true }
+oxc_semantic = { version = "0.159", optional = true }
+oxc_span = { version = "0.159", optional = true }
+oxc_str = { version = "0.159", optional = true }
+oxc_syntax = { version = "0.159", optional = true }
 regress = { version = "0.12.0", default-features = false, features = ["std", "utf16"] }
 rustc-hash = "2"
 # `float_roundtrip`: a saved state's numbers read back from `to_bytes` exactly, not to the nearest few ulps.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tz-rs = "0.7"
-unicode-normalization = "0.1"
 url = "2.5"
+
+# Unicode normalization for `String.prototype.normalize` and `FallbackLocale::compare`.
+# On browser `wasm32-unknown-unknown`, `js-sys` delegates to the host's `String.prototype.normalize`.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+unicode-normalization = "0.1"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = "0.3"
 
 # A thread's CPU time, for `Clock::ThreadCpu` (src/thread_clock.rs, the one module here with `unsafe`, each block one
 # OS call).

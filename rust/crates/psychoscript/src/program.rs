@@ -1008,7 +1008,7 @@ fn done_or_suspended(o: RunOutcome) -> Outcome {
 }
 
 /// Rebuilds a suspended run in a fresh VM of this runtime.
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 impl Program {
     /// Polls the run once on this thread; whether it is waiting rather than finished.
     pub(crate) fn poll_once(&mut self) -> bool {

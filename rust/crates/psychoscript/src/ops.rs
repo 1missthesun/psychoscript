@@ -3654,7 +3654,7 @@ pub(crate) fn symbol_shown(s: Atom) -> &'static str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     #[test]
     fn shaped_spread_own_keys_entries_and_json_preserve_flags_and_order() {

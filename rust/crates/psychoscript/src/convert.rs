@@ -2627,9 +2627,11 @@ pub fn holds_runtime_reference(vm: &Vm, v: &Value) -> bool {
 mod tests {
     use super::*;
     use crate::Limits;
+    #[cfg(feature = "compiler")]
     use crate::Runtime;
     use crate::host::RunHost;
     use crate::strings::Strings;
+    #[cfg(feature = "compiler")]
     use serde_json::json;
 
     fn fresh_vm() -> Vm {
@@ -2693,6 +2695,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn shape_predicted_parse_handles_prefix_fallback_duplicates_and_proto() {
         let rt = Runtime::make();
@@ -2753,6 +2756,7 @@ mod tests {
         assert_eq!(vm.text(sid), text);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn fast_number_and_string_lexing_preserve_edge_cases() {
         let rt = Runtime::make();
@@ -2779,6 +2783,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn stringify_fast_walk_respects_proto_to_json_bigint_getters_and_index_order() {
         let rt = Runtime::make();
@@ -2876,6 +2881,7 @@ mod tests {
         assert_eq!(scratch_capacity(), 0);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn overwritten_date_to_json_restarts_before_running_user_code() {
         let rt = Runtime::make();
@@ -2922,6 +2928,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn error_object_name_or_message_restarts_native_stringify() {
         let rt = Runtime::make();
@@ -2988,6 +2995,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn shape_predicted_parse_handles_single_slot_duplicate_and_unpaired_surrogate_key() {
         let rt = Runtime::make();

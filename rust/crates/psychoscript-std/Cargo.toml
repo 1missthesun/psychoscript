@@ -31,7 +31,7 @@ modules = [
 ]
 
 [dependencies]
-psychoscript = { version = "0.7", path = "../psychoscript", default-features = false }
+psychoscript = { version = "0.7", path = "../psychoscript", default-features = false, features = ["compiler"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 thiserror = "2"
 zeroize = "1.9"

@@ -1,5 +1,7 @@
 //! What the collector must keep that the conformance cases do not reach.
 
+#![cfg(feature = "compiler")]
+
 use psychoscript::Runtime;
 
 /// A closure only the heap holds swaps the value out of its cell while a cycle marks, so the cell no longer refers to
