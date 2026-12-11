@@ -561,6 +561,15 @@ impl Surfaces {
         }
     }
 
+    /// Forgets a removed canvas's cached frame so it isn't retained or re-presented.
+    pub(crate) fn remove(&self, key: &str) {
+        let mut q = lock(&self.queue);
+        let removed = q.latest.remove(key);
+        q.dirty.remove(key);
+        drop(q);
+        drop(removed);
+    }
+
     /// Forgets the images (a device loss made them stale).
     pub(crate) fn clear(&self) {
         let mut q = lock(&self.queue);
@@ -696,10 +705,13 @@ fn present_loop(surfaces: std::sync::Weak<Surfaces>) {
             }
             match shown {
                 Ok(Shown::Yes | Shown::Hidden | Shown::Outdated) => {}
-                // It waited for a texture already: try again, unless a newer image came.
+                // It waited for a texture already: try again, unless a newer image came or the canvas was removed.
                 Ok(Shown::Timeout) => {
                     drop(attached);
-                    lock(&s.queue).dirty.insert(key);
+                    let mut q = lock(&s.queue);
+                    if q.latest.contains_key(&key) {
+                        q.dirty.insert(key);
+                    }
                 }
                 Err(why) => {
                     // A surface that fails is dropped; attaching it again tries again.

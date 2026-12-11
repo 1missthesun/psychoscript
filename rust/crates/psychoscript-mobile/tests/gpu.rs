@@ -381,3 +381,54 @@ fn a_batch_error_is_at_the_programs_post() {
     );
     r.run.stop();
 }
+
+#[test]
+fn removing_a_canvas_releases_its_latest_frame() {
+    let source = r#"post({ canvases: ["c"] })
+let handle = 1
+const draw = (rgba) => {
+  const c = handle
+  handle += 2
+  const ops = [["context", c, "c", gpu.format, "opaque"], view(c + 1, c), clear(c + 1, rgba), ["end"], ["submit"]]
+  post({ frame: true, gpu: { ops, bytes: none } })
+}
+for (;;) {
+  const m = await next()
+  if (m.type === "frame") draw([1, 0, 0, 1])
+  if (m.type === "remove") {
+    post({ canvases: [] })
+    post({ send: "removed" })
+  }
+  if (m.type === "add") {
+    post({ canvases: ["c"] })
+    draw([0, 1, 0, 1])
+    post({ send: "added" })
+  }
+}
+"#;
+    let mut r = start(&hand_made(source), json!({}), Vec::new());
+    r.run.deliver(canvas("c", 16, 16)).unwrap();
+    r.run.deliver(frame(0)).unwrap();
+    r.live("c");
+    let (w, h, p) = r.run.gpu_pixels("c").expect("drawn canvas has an image");
+    assert_eq!((w, h), (16, 16));
+    assert!(p.chunks(4).all(|px| px == [255, 0, 0, 255]));
+
+    r.run
+        .deliver(json!({ "type": "remove" }).to_string())
+        .unwrap();
+    assert_eq!(r.sent(), "removed");
+    assert!(
+        r.run.gpu_pixels("c").is_none(),
+        "removed canvas must not keep a cached frame in Surfaces::latest"
+    );
+
+    // Re-adding the same canvas key renders fresh pixels and signals Live again.
+    r.run.deliver(json!({ "type": "add" }).to_string()).unwrap();
+    assert_eq!(r.sent(), "added");
+    r.live("c");
+    let (w, h, p) = r.run.gpu_pixels("c").expect("re-added canvas has an image");
+    assert_eq!((w, h), (16, 16));
+    assert!(p.chunks(4).all(|px| px == [0, 255, 0, 255]));
+    r.run.stop();
+}

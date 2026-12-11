@@ -360,7 +360,7 @@ impl LiveGpu {
                         lose_at_frame_end(g);
                     }
                 }
-                Held::Canvases(keys) => canvases_in(st, &keys),
+                Held::Canvases(keys) => canvases_in(st, &self.surfaces, &keys),
                 Held::Resize(key, w, h) => resize_in(st, &key, w, h),
             }
         }
@@ -496,23 +496,24 @@ fn lose_at_frame_end(gpu: &mut Gpu) {
     }
 }
 
-fn canvases_in(st: &mut State, keys: &[String]) {
-    let Some(gpu) = st.gpu.as_mut() else {
-        st.keys = keys.to_vec();
-        return;
-    };
+fn canvases_in(st: &mut State, surfaces: &Surfaces, keys: &[String]) {
+    st.versions.retain(|k, _| keys.contains(k));
     for k in &st.keys {
         if !keys.contains(k) {
-            gpu.remove(k);
+            surfaces.remove(k);
+            if let Some(gpu) = st.gpu.as_mut() {
+                gpu.remove(k);
+            }
         }
     }
-    for k in keys {
-        if !st.keys.contains(k) {
-            let (w, h) = st.sizes.get(k).copied().unwrap_or((0, 0));
-            gpu.resize(k, w, h);
+    if let Some(gpu) = st.gpu.as_mut() {
+        for k in keys {
+            if !st.keys.contains(k) {
+                let (w, h) = st.sizes.get(k).copied().unwrap_or((0, 0));
+                gpu.resize(k, w, h);
+            }
         }
     }
-    st.versions.retain(|k, _| keys.contains(k));
     st.keys = keys.to_vec();
 }
 
@@ -580,7 +581,7 @@ impl LiveGpu {
         let mut st = lock(&self.state);
         match st.held.as_mut() {
             Some(held) => held.push(Held::Canvases(keys.to_vec())),
-            None => canvases_in(&mut st, keys),
+            None => canvases_in(&mut st, &self.surfaces, keys),
         }
     }
 
