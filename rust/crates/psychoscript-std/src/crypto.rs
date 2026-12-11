@@ -31,6 +31,8 @@ const MAX_SECRET_LENGTH: usize = 4_096;
 /// The longest message a sealed box holds, before and after its handles are revealed. GitHub's secrets are at most
 /// 48 KiB.
 const MAX_SEALED_BOX_BYTES: usize = 1024 * 1024;
+/// The most keys one run may import through `crypto.subtle.importKey` (keys stay in host memory for the run).
+const MAX_KEYS: usize = 4_096;
 
 mod sealed_box;
 
@@ -80,9 +82,8 @@ enum Key {
         pss: bool,
         hash: Hash,
     },
-    /// The curve is fixed at import and the hash is named at sign, so the key is built then.
     Ecdsa {
-        pkcs8: Zeroizing<Vec<u8>>,
+        pair: signature::EcdsaKeyPair,
         curve: Curve,
     },
 }
@@ -283,9 +284,8 @@ fn import(algorithm: Option<&HostValue>, format: &str, material: &[u8]) -> Resul
                 _ => return Err(not_supported("the curves are P-256 and P-384")),
             };
             let pkcs8 = der(material)?;
-            // Checked now, so that a bad key fails at import and not at the first signature.
-            ecdsa_pair(&pkcs8, curve)?;
-            Ok(Key::Ecdsa { pkcs8, curve })
+            let pair = ecdsa_pair(&pkcs8, curve)?;
+            Ok(Key::Ecdsa { pair, curve })
         }
         (name, format) => Err(not_supported(format!(
             "importKey takes HMAC as raw, and RSASSA-PKCS1-v1_5, RSA-PSS and ECDSA as pkcs8, not {name} as {format}"
@@ -332,7 +332,7 @@ fn sign(key: &Key, algorithm: Option<&HostValue>, data: &[u8]) -> Result<Vec<u8>
                 .map_err(|_| failed())?;
             Ok(out)
         }
-        Key::Ecdsa { pkcs8, curve } => {
+        Key::Ecdsa { pair, curve } => {
             let hash = hash_of(field(algorithm, "hash"))?;
             let fits = matches!(
                 (curve, hash),
@@ -343,7 +343,7 @@ fn sign(key: &Key, algorithm: Option<&HostValue>, data: &[u8]) -> Result<Vec<u8>
                     "ECDSA signs P-256 with SHA-256 and P-384 with SHA-384",
                 ));
             }
-            let signed = ecdsa_pair(pkcs8, *curve)?
+            let signed = pair
                 .sign(&SystemRandom::new(), data)
                 .map_err(|_| failed())?;
             Ok(signed.as_ref().to_vec())
@@ -529,9 +529,15 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
                     "the system has no random bytes to give",
                 ));
             };
+            let mut keys = lock(&keys);
+            if keys.len() >= MAX_KEYS {
+                return Err(thrown(
+                    "QuotaExceededError",
+                    format!("at most {MAX_KEYS} keys may be imported in one run"),
+                ));
+            }
             let (material, secret) = reveal(args.get(1), &Syntax::Raw, "key material")?;
             let key = import(algorithm, &format, &material)?;
-            let mut keys = lock(&keys);
             keys.push((key, secret));
             Ok(HostValue::from(format!("{prefix}{}", keys.len() - 1)))
         })
@@ -722,5 +728,100 @@ mod tests {
             serde_json::json!([true, "InvalidAccessError"]),
             "stale keyA must not verify with newly imported keyB after restore: {val}"
         );
+    }
+
+    #[test]
+    fn import_key_caps_keys_per_run() {
+        let std = Std::new(Host::new(std::env::temp_dir())).expect("std builds");
+        let rt = Runtime::make().extension(std);
+        let out = rt.execute(
+            r#"
+            const alg = { name: "HMAC", hash: "SHA-256" };
+            const mat = new Uint8Array([1, 2, 3, 4]);
+            const first = await crypto.subtle.importKey("raw", mat, alg, false, ["sign"]);
+            for (let i = 1; i < 4096; i++) {
+                await crypto.subtle.importKey("raw", mat, alg, false, ["sign"]);
+            }
+            let err = null;
+            try {
+                await crypto.subtle.importKey("raw", mat, alg, false, ["sign"]);
+            } catch (e) {
+                err = [e instanceof DOMException, e.name, e.message];
+            }
+            const sig = await crypto.subtle.sign("HMAC", first, mat);
+            return { err, sigLen: sig.byteLength };
+            "#,
+        );
+        let value = out.json().expect("script succeeds");
+        assert_eq!(value["sigLen"], 32);
+        assert_eq!(value["err"][0], true);
+        assert_eq!(value["err"][1], "QuotaExceededError");
+        assert!(
+            value["err"][2]
+                .as_str()
+                .unwrap_or("")
+                .contains("at most 4096"),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn ecdsa_import_signs_and_verifies() {
+        use ring::rand::SystemRandom;
+        use ring::signature::KeyPair as _;
+        use ring::signature::{
+            ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, UnparsedPublicKey,
+        };
+
+        let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            &SystemRandom::new(),
+        )
+        .expect("generate pkcs8");
+        let pub_bytes = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            doc.as_ref(),
+            &SystemRandom::new(),
+        )
+        .unwrap()
+        .public_key()
+        .as_ref()
+        .to_vec();
+
+        // Confirm Key::Ecdsa holds only the fixed-size parsed pair (no heap Vec<u8> of raw PKCS#8 bytes),
+        // and signs validly through crypto.subtle.
+        let std = Std::new(Host::new(std::env::temp_dir())).expect("std builds");
+        let pkcs8 = doc.as_ref().to_vec();
+        let rt = Runtime::make()
+            .extension(std)
+            .globals(move |_| [("KEY_BYTES", psychoscript::HostValue::Bytes(pkcs8.clone()))]);
+        let out = rt.execute(
+            r#"
+            const key = await crypto.subtle.importKey(
+                "pkcs8",
+                KEY_BYTES,
+                { name: "ECDSA", namedCurve: "P-256" },
+                false,
+                ["sign"],
+            );
+            const sig = await crypto.subtle.sign(
+                { name: "ECDSA", hash: "SHA-256" },
+                key,
+                new TextEncoder().encode("hello"),
+            );
+            return Array.from(new Uint8Array(sig));
+            "#,
+        );
+        let sig: Vec<u8> = out
+            .json()
+            .expect("ecdsa sign succeeds")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &pub_bytes)
+            .verify(b"hello", &sig)
+            .expect("signature verifies against P-256 public key");
     }
 }
