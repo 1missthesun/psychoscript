@@ -20,6 +20,9 @@ fetch = ["dep:ureq", "dep:rustls", "dep:url"]
 crypto = ["dep:ring"]
 # CompressionStream, DecompressionStream and zip archives.
 compression = ["dep:flate2"]
+# psychoscript's value labels (rust/LABELS.md), for the tests of what the library does with a labeled value: an option
+# that keeps a secret refuses one rather than reading as if it weren't there.
+labels = ["psychoscript/labels"]
 # ES module system: embedder-extensible loader, parallel graph compilation, live bindings, TLA, dynamic import.
 modules = [
     "dep:oxc_allocator",
@@ -33,6 +36,8 @@ modules = [
 [dependencies]
 psychoscript = { version = "0.7", path = "../psychoscript", default-features = false, features = ["compiler"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
+# The patterns a `seal` finds secrets with: psychoscript's own RegExp engine, already a dependency of it.
+regress = { version = "0.12.0", default-features = false, features = ["std"] }
 thiserror = "2"
 zeroize = "1.9"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"], optional = true }

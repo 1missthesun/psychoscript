@@ -1652,6 +1652,7 @@ dependencies = [
  "oxc_semantic",
  "oxc_span",
  "psychoscript",
+ "regress",
  "ring",
  "rustls",
  "serde_json",

@@ -47,6 +47,7 @@ mod fs;
 pub mod modules;
 mod process;
 mod scope;
+mod seal;
 mod secrets;
 mod task;
 mod time;

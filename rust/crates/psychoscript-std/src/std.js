@@ -50,6 +50,20 @@ async function wait(fn, ...args) {
   }
 }
 
+// Options as the host reads them: an object's own enumerable data properties. One of "names" that is inherited, not
+// enumerable or a getter would read as not there, so it is an error instead.
+function own(options, names, what) {
+  if (options === null || typeof options !== "object") return options
+  for (const name of names) {
+    if (!(name in options)) continue
+    const found = Object.getOwnPropertyDescriptor(options, name)
+    if (found === undefined || !found.enumerable || !("value" in found)) {
+      throw new TypeError(`${what}'s ${name} is an own, enumerable property of its options, not inherited or a getter`)
+    }
+  }
+  return options
+}
+
 // ---- bytes -------------------------------------------------------------------------------------------------------
 
 const encoder = new TextEncoder()
@@ -1112,7 +1126,8 @@ class Request {
     this.headers = new Headers(init.headers ?? (from !== null ? from.headers : undefined))
     this.redirect = init.redirect ?? (from !== null ? from.redirect : "follow")
     this.signal = init.signal ?? (from !== null ? from.signal : null)
-    // Not a web option. The JSON paths of the response that come back as secret handles.
+    // Not a web option. Where the secrets of the response are, which come back as secret handles: JSON paths, or a
+    // RegExp (as fs.read takes them).
     hide(this, "_seal", init.seal ?? (from !== null ? from._seal : undefined))
     let body
     if (init.body !== undefined && init.body !== null) body = bodyOf(init.body)
@@ -1385,8 +1400,11 @@ const env = {
 }
 
 const fs = {
-  // Bytes, text with "utf8" or { encoding: "utf8" }, or a secret handle with { secret: true }.
-  read: (path, options) => wait(__std.fs.read, String(path), options),
+  // Bytes, text with "utf8" or { encoding: "utf8" }, or a secret handle with { secret: true }. With { seal } the
+  // file's secrets come back as handles and the rest as text: { seal: ["$.token"] } seals the values at those paths
+  // of a JSON file (written again), and { seal: /key = (.+)/m } what each match's groups capture in a text file (its
+  // whole match without groups).
+  read: async (path, options) => wait(__std.fs.read, String(path), own(options, ["encoding", "secret", "seal"], "fs.read")),
   // Text or bytes, written through a temporary file. { mode } sets the file's mode.
   write: (path, data, options) => wait(__std.fs.write, String(path), typeof data === "string" ? data : chunkBytes(data), options),
   // [{ name, type }], sorted by name.

@@ -9,7 +9,8 @@
 //! A handle in the URL, in a header or in the body goes out as its bytes, written the way the text around it takes
 //! them: percent-encoded in the URL, and in the body as the request's Content-Type says (crate::secrets::Syntax).
 //! A streamed body goes out chunk by chunk, with its handles' bytes as they are. With the "seal" option the named
-//! paths of a JSON response come back as handles, so a secret an API returns never enters the VM either.
+//! paths of a JSON response, or what a pattern finds in a text one, come back as handles (crate::seal), so a secret
+//! an API returns never enters the VM either.
 //!
 //! Redirects are followed one hop at a time here, not inside the client, so that every hop is checked against the
 //! request's [HttpScope](crate::HttpScope) before a byte of it leaves: a redirect cannot lead a request out of the
@@ -28,7 +29,6 @@ use std::time::{Duration, Instant};
 use psychoscript::{
     HostFunction, HostResult, HostValue, HttpBody, Returned, StreamingResponse, SuspendGuard,
 };
-use serde_json::Value;
 use ureq::config::Config;
 use ureq::tls::{TlsConfig, TlsProvider};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver as UreqResolver};
@@ -38,6 +38,7 @@ use zeroize::Zeroizing;
 
 use crate::HttpScope;
 use crate::convert::{bytes, field, items, number, object, text, thrown, type_error};
+use crate::seal::Seal;
 use crate::secrets::{Secrets, Syntax};
 use crate::task::{Promise, Resolver, promise};
 
@@ -53,8 +54,6 @@ const MAX_REDIRECTS: u32 = 20;
 const BODY_CHUNK: usize = 64 * 1024;
 /// How many pieces of a body wait between the socket and the program, each way, before the faster side waits.
 const BODY_QUEUE: usize = 8;
-/// The largest response whose paths can be sealed: it is parsed as a whole.
-const MAX_SEALED_BODY: u64 = 64 * 1024 * 1024;
 /// How often a thread that waits for room in a queue looks whether anyone still wants the body.
 const QUEUE_POLL: Duration = Duration::from_millis(100);
 /// Where an embedder's proxy is read from, in the order they are looked at.
@@ -429,8 +428,8 @@ struct Request {
     headers: Vec<(String, Zeroizing<Vec<u8>>)>,
     redirect: Redirect,
     timeout: Option<Duration>,
-    /// The paths of a JSON response that come back as handles.
-    seal: Vec<Vec<Step>>,
+    /// Where the secrets of the response are, which come back as handles.
+    seal: Option<Seal>,
 }
 
 /// How an exchange failed before it had a response.
@@ -442,77 +441,6 @@ enum Failed {
 }
 
 type Head = Result<StreamingResponse, Failed>;
-
-/// One step of a path into a JSON document: "$.a.b[0].*".
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Step {
-    Key(String),
-    Index(usize),
-    Any,
-}
-
-fn parse_path(path: &str) -> Option<Vec<Step>> {
-    let mut steps = Vec::new();
-    let rest = path.strip_prefix('$')?;
-    for part in rest.split('.').skip(1) {
-        let (name, indexes) = match part.find('[') {
-            Some(at) => part.split_at(at),
-            None => (part, ""),
-        };
-        match name {
-            "" if indexes.is_empty() => return None,
-            "" => {}
-            "*" => steps.push(Step::Any),
-            key => steps.push(Step::Key(key.to_owned())),
-        }
-        for index in indexes.split('[').skip(1) {
-            match index.strip_suffix(']')? {
-                "*" => steps.push(Step::Any),
-                number => steps.push(Step::Index(number.parse().ok()?)),
-            }
-        }
-    }
-    Some(steps)
-}
-
-/// Seals every string at or under a path.
-fn seal_at(value: &mut Value, path: &[Step], secrets: &dyn Secrets) {
-    let Some((step, rest)) = path.split_first() else {
-        match value {
-            Value::String(text) => {
-                let secret = Zeroizing::new(std::mem::take(text).into_bytes());
-                *text = secrets.seal(secret);
-            }
-            Value::Array(items) => items
-                .iter_mut()
-                .for_each(|item| seal_at(item, &[], secrets)),
-            Value::Object(map) => map
-                .values_mut()
-                .for_each(|item| seal_at(item, &[], secrets)),
-            _ => {}
-        }
-        return;
-    };
-    match (step, value) {
-        (Step::Key(key), Value::Object(map)) => {
-            if let Some(inner) = map.get_mut(key) {
-                seal_at(inner, rest, secrets);
-            }
-        }
-        (Step::Index(index), Value::Array(items)) => {
-            if let Some(inner) = items.get_mut(*index) {
-                seal_at(inner, rest, secrets);
-            }
-        }
-        (Step::Any, Value::Object(map)) => map
-            .values_mut()
-            .for_each(|inner| seal_at(inner, rest, secrets)),
-        (Step::Any, Value::Array(items)) => items
-            .iter_mut()
-            .for_each(|inner| seal_at(inner, rest, secrets)),
-        _ => {}
-    }
-}
 
 fn failure(error: &ureq::Error) -> Failed {
     match error {
@@ -713,7 +641,7 @@ fn exchange(
                             &safe_url,
                             redirected,
                             response,
-                            &request.seal,
+                            request.seal.as_ref(),
                             secrets,
                             head,
                             queue,
@@ -782,7 +710,7 @@ fn exchange(
             &safe_url,
             redirected,
             response,
-            &request.seal,
+            request.seal.as_ref(),
             secrets,
             head,
             queue,
@@ -801,7 +729,7 @@ fn answer(
     url: &str,
     redirected: bool,
     response: http::Response<ureq::Body>,
-    seal: &[Vec<Step>],
+    seal: Option<&Seal>,
     secrets: &dyn Secrets,
     head: Resolver<Head>,
     queue: Arc<Queue>,
@@ -809,7 +737,7 @@ fn answer(
 ) {
     let (parts, incoming) = response.into_parts();
     let status = parts.status.as_u16();
-    let sealing = !seal.is_empty();
+    let sealing = seal.is_some();
     let body: Option<Box<dyn HttpBody>> = if bodiless(method, status) {
         None
     } else {
@@ -834,26 +762,18 @@ fn answer(
         return;
     }
     let mut reader = incoming.into_reader();
-    if sealing {
+    if let Some(seal) = seal {
         let mut whole = Vec::new();
         let read = (&mut reader)
-            .take(MAX_SEALED_BODY + 1)
+            .take(crate::seal::MAX_SEALED as u64 + 1)
             .read_to_end(&mut whole);
+        // Secrets were asked to be sealed and can't be found: the body is withheld, not passed on.
         let sealed = match read {
             Err(error) => Err(error.to_string()),
-            Ok(_) if whole.len() as u64 > MAX_SEALED_BODY => {
-                Err("the response is too large to seal paths of".to_owned())
-            }
-            Ok(_) => match serde_json::from_slice::<Value>(&whole) {
-                Ok(mut document) => {
-                    for path in seal {
-                        seal_at(&mut document, path, secrets);
-                    }
-                    Ok(document.to_string().into_bytes())
-                }
-                // Secrets were asked to be sealed and can't be found: the body is withheld, not passed on.
-                Err(_) => Err("the response is not JSON, so its paths can't be sealed".to_owned()),
-            },
+            Ok(_) => seal
+                .apply(&whole, secrets)
+                .map(String::into_bytes)
+                .map_err(|why| why.message("the response")),
         };
         whole.fill(0);
         match sealed {
@@ -964,15 +884,7 @@ pub(crate) fn namespace(agent: &Agent, secrets: &Arc<dyn Secrets>, scope: &HttpS
                 .map_or(Syntax::Raw, |(_, value)| {
                     Syntax::of_content_type(&String::from_utf8_lossy(value))
                 });
-            let mut seal = Vec::new();
-            for path in items(field(given, "seal")) {
-                let path = text(Some(path)).unwrap_or_default();
-                seal.push(parse_path(&path).ok_or_else(|| {
-                    type_error(format!(
-                        "{path:?} is not a path such as $.a.b[0] or $.items[*].secret"
-                    ))
-                })?);
-            }
+            let seal = Seal::of(field(given, "seal"))?;
             let request = Request {
                 method: text(field(given, "method")).unwrap_or_else(|| "GET".to_owned()),
                 url: Zeroizing::new(url),
@@ -1146,49 +1058,6 @@ pub(crate) fn namespace(agent: &Agent, secrets: &Arc<dyn Secrets>, scope: &HttpS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secrets::MemorySecrets;
-
-    #[test]
-    fn a_path_names_keys_indexes_and_wildcards() {
-        assert_eq!(
-            parse_path("$.a.b[0].*"),
-            Some(vec![
-                Step::Key("a".to_owned()),
-                Step::Key("b".to_owned()),
-                Step::Index(0),
-                Step::Any
-            ])
-        );
-        assert_eq!(parse_path("$"), Some(Vec::new()));
-        assert_eq!(
-            parse_path("$.items[*].secret").map(|steps| steps.len()),
-            Some(3)
-        );
-        assert_eq!(parse_path("a.b"), None);
-        assert_eq!(parse_path("$.a[x]"), None);
-    }
-
-    #[test]
-    fn sealing_replaces_every_string_under_a_path_and_nothing_else() {
-        let secrets = MemorySecrets::new();
-        let mut document: Value = serde_json::from_str(
-            r#"{"id":"we_1","secret":"whsec_abc","keys":[{"value":"k1","n":1},{"value":"k2","n":2}],"fields":{"a":"x","b":{"c":"y"}}}"#,
-        )
-        .unwrap();
-        for path in ["$.secret", "$.keys[*].value", "$.fields"] {
-            seal_at(&mut document, &parse_path(path).unwrap(), &secrets);
-        }
-        let text = document.to_string();
-        for plain in ["whsec_abc", "k1", "k2", "\"x\"", "\"y\""] {
-            assert!(!text.contains(plain), "{plain} is still in {text}");
-        }
-        assert_eq!(document["id"], "we_1");
-        assert_eq!(document["keys"][1]["n"], 2);
-        let revealed = secrets
-            .reveal(document["secret"].as_str().unwrap().as_bytes())
-            .unwrap();
-        assert_eq!(revealed.bytes.as_slice(), b"whsec_abc");
-    }
 
     #[test]
     fn cancel_wakes_a_pending_poll_chunk_and_ends_the_body() {
