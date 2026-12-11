@@ -931,11 +931,11 @@ impl LiveSession {
     /// limit/error occurred (which also sticks for all subsequent entries).
     ///
     /// Garbage collection does not run while `f(&mut ctx)` executes (so unrooted [`Val`] locals
-    /// on the Rust stack stay valid, bounded by `MAX_OBJECTS` per single entry). On normal
+    /// on the Rust stack stay valid, bounded by `Limits::max_objects` per single entry). On normal
     /// low-allocation entries with no queued microtasks, exit GC executes at most one bounded
     /// incremental step immediately after `f` returns; queued microtasks may also trigger
     /// incremental steps during draining, and high-allocation bursts that cross the GC trigger (or
-    /// approach `MAX_OBJECTS` / `MAX_STRINGS`) pay down proportional debt to keep heap growth
+    /// approach `Limits::max_objects` / `Limits::max_strings`) pay down proportional debt to keep heap growth
     /// bounded. Call [`LiveSession::collect_garbage`] when entering a rest period where a full
     /// collection cycle is desired. In long-lived render loops, call [`LiveSession::take_logs`]
     /// and [`LiveSession::take_unhandled_rejections`] periodically so buffered logs and rejected
@@ -1013,6 +1013,7 @@ impl LiveSession {
             None
         };
         *vm.limits = *limits;
+        vm.gc.apply_caps(limits);
 
         // Restores the limits, heap meter, clock/slice state, and step budget the session had (and resets the
         // per-entry `CpuMeter` without folding discarded exit totals) however the entry ends, and poisons the VM on
@@ -1029,6 +1030,7 @@ impl LiveSession {
         impl Drop for EnterGuard<'_> {
             fn drop(&mut self) {
                 *self.vm.limits = self.previous;
+                self.vm.gc.apply_caps(&self.previous);
                 if let Some(saved) = self.saved_heap.take() {
                     self.vm.restore_heap_limit(saved);
                 }

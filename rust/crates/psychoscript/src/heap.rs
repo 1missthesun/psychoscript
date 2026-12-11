@@ -294,10 +294,9 @@ impl Vm {
     /// allocator sees it, and the limit's error ends the run instead.
     #[cold]
     #[inline(never)]
-    pub(crate) fn heap_admit(&mut self, bytes: usize) -> bool {
+    pub(crate) fn heap_admit(&mut self, bytes: u64) -> bool {
         let Some((limit, needs_measure)) = self.heap_meter.as_deref().and_then(|m| {
             let limit = m.limit?;
-            let bytes = bytes as u64;
             let needs_measure = m
                 .live
                 .is_none_or(|live| live.saturating_add(m.debt).saturating_add(bytes) > limit);
@@ -308,7 +307,6 @@ impl Vm {
         if self.fatal.is_some() {
             return false;
         }
-        let bytes = bytes as u64;
         if !needs_measure {
             return true;
         }
@@ -318,9 +316,11 @@ impl Vm {
             return false;
         }
         let live = self.heap_meter.as_deref().and_then(|m| m.live).unwrap_or(0);
-        if live.saturating_add(bytes) <= limit {
+        let projected = live.saturating_add(bytes);
+        if projected <= limit {
             return true;
         }
+        self.host.run.set_heap_bytes(projected);
         self.heap_over(limit);
         false
     }
@@ -462,7 +462,7 @@ fn log_line_bytes(line: &str) -> u64 {
 /// A zero-filled storage buffer of `len` bytes: the heap limit admits it before it is allocated, and reserving it
 /// fails into `ExecutionFailure` rather than aborting the process when the allocator cannot provide it.
 pub(crate) fn storage_zeroed(vm: &mut Vm, len: usize) -> Result<Vec<u8>, Value> {
-    if !vm.heap_admit(len) {
+    if !vm.heap_admit(len as u64) {
         return Err(Value::Undef);
     }
     let mut data = Vec::new();
@@ -472,6 +472,24 @@ pub(crate) fn storage_zeroed(vm: &mut Vm, len: usize) -> Result<Vec<u8>, Value> 
     }
     data.resize(len, 0);
     Ok(data)
+}
+
+/// A hole-filled array backing of `len` slots: the heap limit admits it before it is allocated, and reserving it
+/// fails into `ExecutionFailure` rather than aborting the process when the allocator cannot provide it.
+pub(crate) fn slots_uninit(vm: &mut Vm, len: usize) -> Result<Vec<crate::value::Slot>, Value> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if vm.heap_meter.is_some() && !vm.heap_admit(len as u64 * ELEMENT_BYTES) {
+        return Err(Value::Undef);
+    }
+    let mut slots = Vec::new();
+    if slots.try_reserve_exact(len).is_err() {
+        vm.out_of_memory();
+        return Err(Value::Undef);
+    }
+    slots.resize(len, crate::value::Slot::UNINIT);
+    Ok(slots)
 }
 
 /// Size of a heap BigInt in the shared model, independent of internal storage: `BIGINT_BYTES` plus its

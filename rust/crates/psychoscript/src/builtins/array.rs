@@ -3,7 +3,7 @@
 use super::{arg, fuel, to_index};
 use crate::native::{FOR_OF_SLOTS, Flow, ForOf, Frame, Input, Step, enter_for_of};
 use crate::object::*;
-use crate::ops::{Hint, MAX_ARRAY_LEN, without_holes};
+use crate::ops::{Hint, without_holes};
 use crate::strings::StrId;
 use crate::value::{Id, Slot, Value, to_integer};
 use crate::vm::{Res, Vm};
@@ -247,10 +247,11 @@ fn array_ctor(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     if args.len() == 1
         && let Value::Num(n) = args[0]
     {
-        if n < 0.0 || n.fract() != 0.0 || n > MAX_ARRAY_LEN as f64 {
+        if n < 0.0 || n.fract() != 0.0 || n > vm.gc.max_array_len as f64 {
             return Err(vm.range_error("Invalid array length."));
         }
-        return Ok(vm.new_array_marked_slots(vec![Slot::UNINIT; n as usize]));
+        let slots = crate::heap::slots_uninit(vm, n as usize)?;
+        return Ok(vm.new_array_marked_slots(slots));
     }
     Ok(vm.new_array(args.to_vec()))
 }
@@ -278,7 +279,7 @@ impl ForOf for ArrayFromIterable {
     fn item(vm: &mut Vm, fr: Frame, x: Value) -> Result<Flow, Value> {
         let out = fr.slot(vm, FROM_OUT).obj().unwrap_or(0);
         let n = len(vm, out);
-        if n >= MAX_ARRAY_LEN {
+        if n >= vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length."));
         }
         let mapper = fr.slot(vm, FROM_MAPPER);
@@ -358,7 +359,7 @@ fn array_from(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     let lk = vm.names.length;
     let lv = vm.get_obj(id, lk);
     let n = to_integer(vm.number_of(&lv)?).max(0.0);
-    if n > MAX_ARRAY_LEN as f64 {
+    if n > vm.gc.max_array_len as f64 {
         return Err(vm.range_error("Invalid array length."));
     }
     let n = n as usize;
@@ -916,7 +917,7 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             vm.heap.mark_contained(val);
         }
         if let Kind::Array(items) = &mut vm.heap[id as usize].kind {
-            if items.len() >= MAX_ARRAY_LEN {
+            if items.len() >= vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length."));
             }
             items.push(Slot::pack(val));
@@ -935,8 +936,9 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     if is_sparse(vm, id) {
         return push_sparse(vm, id, args);
     }
+    let max = vm.gc.max_array_len as usize;
     let items = array_items(vm, id)?;
-    if items.len() + args.len() > MAX_ARRAY_LEN {
+    if items.len().saturating_add(args.len()) > max {
         return Err(vm.range_error("Invalid array length."));
     }
     items.extend(args.iter().copied().map(Slot::pack));
@@ -961,8 +963,9 @@ pub(crate) fn push_slow(vm: &mut Vm, id: Id, val: Value) -> Res {
     if is_sparse(vm, id) {
         return push_sparse(vm, id, &[val]);
     }
+    let max = vm.gc.max_array_len as usize;
     let items = array_items(vm, id)?;
-    if items.len() >= MAX_ARRAY_LEN {
+    if items.len() >= max {
         return Err(vm.range_error("Invalid array length."));
     }
     items.push(Slot::pack(val));
@@ -1018,6 +1021,9 @@ fn a_shift(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 fn a_unshift(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let id = dense_id(vm, &this, callee)?;
     check_mutable(vm, id, Some(args.len() as i64))?;
+    if len(vm, id).saturating_add(args.len()) > vm.gc.max_array_len as usize {
+        return Err(vm.range_error("Invalid array length"));
+    }
     charge_growth(vm, args.len() as i64);
     for a in args {
         if a.may_hold_obj() {
@@ -1049,10 +1055,10 @@ fn a_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 /// `slice` of a sparse array: the elements it holds in the range, with holes between them.
 fn slice_sparse(vm: &mut Vm, id: Id, s: usize, e: usize) -> Res {
-    if e - s > MAX_ARRAY_LEN {
+    if e - s > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Invalid array length."));
     }
-    let mut out = vec![Slot::UNINIT; e - s];
+    let mut out = crate::heap::slots_uninit(vm, e - s)?;
     let dense = items(vm, id);
     for (i, &v) in dense.iter().enumerate().take(e).skip(s) {
         out[i - s] = v;
@@ -1080,6 +1086,9 @@ fn a_splice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     integers(vm, args, &[0, 1], |vm, args| {
         let n = len(vm, id);
         let (start, count) = splice_args(vm, args, n)?;
+        if (n - count).saturating_add(args.len().saturating_sub(2)) > vm.gc.max_array_len as usize {
+            return Err(vm.range_error("Invalid array length"));
+        }
         let insert: Vec<Value> = args.iter().skip(2).cloned().collect();
         for a in &insert {
             if a.may_hold_obj() {
@@ -1102,6 +1111,9 @@ fn a_to_spliced(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     integers(vm, args, &[0, 1], |vm, args| {
         let n = len(vm, id);
         let (start, count) = splice_args(vm, args, n)?;
+        if (n - count).saturating_add(args.len().saturating_sub(2)) > vm.gc.max_array_len as usize {
+            return Err(vm.range_error("Invalid array length"));
+        }
         let mut out = crate::ops::without_holes_slots(items(vm, id));
         if args.len() > 2 {
             vm.heap.mark_contained_slice(&args[2..]);
@@ -1138,7 +1150,7 @@ fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             }
         }
         if fast {
-            if total > MAX_ARRAY_LEN {
+            if total > vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length."));
             }
             let mut out = Vec::with_capacity(total);
@@ -1159,7 +1171,7 @@ fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         }
     }
     let id = dense_id(vm, &this, callee)?;
-    if items(vm, id).len() > MAX_ARRAY_LEN {
+    if items(vm, id).len() > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Invalid array length."));
     }
     let mut out = items(vm, id).to_vec();
@@ -1174,7 +1186,7 @@ fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 out.push(Slot::pack(*v));
             }
         }
-        if out.len() > MAX_ARRAY_LEN {
+        if out.len() > vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length."));
         }
     }
@@ -2110,7 +2122,7 @@ fn a_filter(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 fn a_map(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     fuel::method(vm);
     let id = arr_id(vm, &this, callee)?;
-    if len(vm, id) > MAX_ARRAY_LEN {
+    if len(vm, id) > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Invalid array length."));
     }
     // Skipped indexes stay holes.
@@ -2708,7 +2720,7 @@ fn merge_sort<T: Clone>(
 /// Makes `this` dense for a sort, which fails as the reference's host does when it cannot copy the elements.
 fn sort_id(vm: &mut Vm, this: &Value, callee: Id) -> Result<Id, Value> {
     let id = arr_id(vm, this, callee)?;
-    if len(vm, id) > MAX_ARRAY_LEN {
+    if len(vm, id) > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Out of memory"));
     }
     vm.densify(id)?;
@@ -2752,8 +2764,8 @@ fn a_to_sorted(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     Ok(vm.new_array_marked(sorted))
 }
 
-/// Flattens `list` into `out`, dropping holes at every level.
-fn flatten(vm: &Vm, out: &mut Vec<Slot>, list: &[Slot], depth: f64) {
+/// Flattens `list` into `out`, dropping holes at every level. Returns `false` if the result would exceed `max`.
+fn flatten(vm: &Vm, out: &mut Vec<Slot>, list: &[Slot], depth: f64, max: usize) -> bool {
     for &s in list {
         if s.is_uninit() {
             continue;
@@ -2767,25 +2779,35 @@ fn flatten(vm: &Vm, out: &mut Vec<Slot>, list: &[Slot], depth: f64) {
             && let Kind::Array(_) = &vm.heap[o as usize].kind
         {
             vm.label_seen(set);
-            flatten(vm, out, &[Slot::pack(Value::Obj(o))], depth);
+            if !flatten(vm, out, &[Slot::pack(Value::Obj(o))], depth, max) {
+                return false;
+            }
             continue;
         }
         if depth >= 1.0
             && let Some(o) = s.obj()
             && let Kind::Array(inner) = &vm.heap[o as usize].kind
         {
-            flatten(vm, out, inner, depth - 1.0);
+            if !flatten(vm, out, inner, depth - 1.0, max) {
+                return false;
+            }
             // A sparse array's far elements follow its items; its holes are dropped anyway.
             let tail: Vec<Slot> = vm
                 .sparse_tail(o)
                 .into_iter()
                 .map(|(_, v)| Slot::pack(v))
                 .collect();
-            flatten(vm, out, &tail, depth - 1.0);
+            if !flatten(vm, out, &tail, depth - 1.0, max) {
+                return false;
+            }
             continue;
+        }
+        if out.len() >= max {
+            return false;
         }
         out.push(s);
     }
+    true
 }
 
 fn a_flat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -2796,8 +2818,11 @@ fn a_flat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             v => to_integer(vm.number_of(&v)?),
         };
         let list = items(vm, id).to_vec();
+        let max = vm.gc.max_array_len as usize;
         let mut out = Vec::new();
-        flatten(vm, &mut out, &list, depth.min(64.0));
+        if !flatten(vm, &mut out, &list, depth.min(64.0), max) {
+            return Err(vm.range_error("Invalid array length"));
+        }
         Ok(vm.new_array_marked_slots(out))
     })
 }
@@ -2846,6 +2871,8 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
     let (mut k, mut walked) = (fr.index(vm, 3), fr.index(vm, 5));
     match input {
         Input::Returned(r) => {
+            let max = vm.gc.max_array_len as usize;
+            let existing = len(vm, out);
             let mut flat = Vec::new();
             let r = r.get();
             // A labeled array is flattened too: what the result holds then depends on it, so its labels are met.
@@ -2869,6 +2896,9 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
                         j += 1;
                         holes(vm, &mut inner_walked, at);
                         if let Some(v) = present(vm, inner, at) {
+                            if existing.saturating_add(flat.len()) >= max {
+                                return Err(vm.range_error("Invalid array length"));
+                            }
                             flat.push(v);
                         }
                         fuel::step(vm);
@@ -2877,10 +2907,18 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
                     let end = len(vm, inner).min(m);
                     holes(vm, &mut inner_walked, end);
                 }
-                r => flat.push(r),
+                r => {
+                    if existing >= max {
+                        return Err(vm.range_error("Invalid array length"));
+                    }
+                    flat.push(r);
+                }
             }
             vm.heap.mark_contained_slice(&flat);
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
+                if items.len().saturating_add(flat.len()) > max {
+                    return Err(vm.range_error("Invalid array length"));
+                }
                 items.extend(flat.into_iter().map(Slot::pack));
             }
             fuel::step(vm);

@@ -114,6 +114,7 @@ pub use labels::{
 pub use live_session::{LiveSession, Root};
 pub use mem_stats::AllocatedBytes;
 pub use module_bytes::DecodeError;
+pub use ops::DEFAULT_MAX_ARRAY_LENGTH;
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
 pub use providers::{
     ClockProvider, DisabledClock, DisabledRandom, FixedClock, RandomProvider, SeededRandom,
@@ -129,6 +130,7 @@ pub use session::{Args, HostCtx, Session, Val};
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};
 pub use streaming::{HttpBody, StreamingResponse};
 pub use value::TOKEN_MASK;
+pub use vm::{DEFAULT_MAX_OBJECTS, DEFAULT_MAX_STRINGS, LIMIT_CEILING};
 
 /// Releases thread-local scratch caches held by PsychoScript on the calling thread, including the
 /// cached Oxc parser/analysis bump arena (up to 256 KiB, when built with the `compiler` feature)

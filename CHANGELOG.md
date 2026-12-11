@@ -13,6 +13,12 @@
   otherwise. Without the option nothing changes, and snapshots keep their format. Rust: not supported yet;
   `Runtime::global_object` panics with "globalObject isn't supported by the Rust engine yet."
 
+- Rust: the caps on live objects (2,000,000), live strings (4,000,000) and array length (10,000,000) are
+  `Limits::max_objects`, `Limits::max_strings` and `Limits::max_array_length`, with those defaults. A run past the
+  first two stops with the new kinds `ObjectLimitExceeded` and `StringLimitExceeded`, whose messages name the limit,
+  its value and the live count; before, both ended as `ExecutionFailure` "Execution exceeded its memory limit.",
+  whatever `max_heap_bytes` allowed. Array length still throws the reference's `RangeError`.
+
 - Syntax errors name the unexpected token as V8 does (`Unexpected token '}'`, `Unexpected identifier 'name'`,
   `Unexpected string`, `Unexpected end of input`) where they used to say only `Unexpected token`, and every located
   `ParseError` ends with the source there: the line before and the error's line, numbered, with a `^` under the

@@ -982,7 +982,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     let (base_bufs, base_atoms) = crate::builtins::image().atoms.counts();
     let total_bufs = base_bufs
         .checked_add(delta_bufs)
-        .filter(|&n| n <= crate::vm::MAX_STRINGS && u32::try_from(n).is_ok())
+        .filter(|&n| n <= crate::vm::DEFAULT_MAX_STRINGS && u32::try_from(n).is_ok())
         .ok_or_else(|| DecodeError::new("Invalid module bytes: string table exceeds capacity."))?;
     let mut ends = Vec::with_capacity(delta_bufs.min(MAX_PREALLOC));
     let mut cur_end: u32 = 0;
@@ -1004,7 +1004,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     let delta_atoms = r.read_count(1)?;
     let total_atoms = base_atoms
         .checked_add(delta_atoms)
-        .filter(|&n| n <= crate::vm::MAX_STRINGS && u32::try_from(n).is_ok())
+        .filter(|&n| n <= crate::vm::DEFAULT_MAX_STRINGS && u32::try_from(n).is_ok())
         .ok_or_else(|| DecodeError::new("Invalid module bytes: atom table exceeds capacity."))?;
     let mut atom_str = Vec::with_capacity(delta_atoms.min(MAX_PREALLOC));
     for _ in 0..delta_atoms {

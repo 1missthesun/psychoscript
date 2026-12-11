@@ -1147,7 +1147,7 @@ impl<'a> HostCtx<'a> {
                 .map_err(|e| self.failure(e))?;
         }
         if let Kind::Array(items) = &self.vm.heap[id as usize].kind
-            && items.len() >= crate::ops::MAX_ARRAY_LEN
+            && items.len() >= self.vm.gc.max_array_len as usize
         {
             return Err(Val::of(self.vm.range_error("Invalid array length.")));
         }

@@ -1213,7 +1213,7 @@ impl ForOf for Consume {
             TO_ARRAY => {
                 let out = fr.slot(vm, USE_ACC).obj().unwrap_or(0);
                 if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                    if items.len() >= crate::ops::MAX_ARRAY_LEN {
+                    if items.len() >= vm.gc.max_array_len as usize {
                         return Err(vm.range_error("Invalid array length"));
                     }
                     items.push(Slot::pack(x));

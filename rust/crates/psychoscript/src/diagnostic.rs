@@ -36,6 +36,20 @@ pub struct Limits {
     /// start of a run, of a session's call, or of a live session's entry, and kept across a suspend and resume.
     /// `None` (the default) is no limit, and leaves the interpreter's loop with no extra work at all.
     pub max_steps: Option<u64>,
+    /// The most objects the run may hold live at once (arrays, functions, closures' environments and the like); freed
+    /// slots are reused first. A run past it stops with [`DiagnosticKind::ObjectLimitExceeded`]. `None` (the default)
+    /// is [`DEFAULT_MAX_OBJECTS`](crate::DEFAULT_MAX_OBJECTS) (2,000,000); at most
+    /// [`LIMIT_CEILING`](crate::LIMIT_CEILING). Independent of `max_heap_bytes`, which bounds their size.
+    pub max_objects: Option<usize>,
+    /// The most strings the run may hold live at once; freed slots are reused first. A run past it stops with
+    /// [`DiagnosticKind::StringLimitExceeded`]. `None` (the default) is
+    /// [`DEFAULT_MAX_STRINGS`](crate::DEFAULT_MAX_STRINGS) (4,000,000); at most [`LIMIT_CEILING`](crate::LIMIT_CEILING).
+    pub max_strings: Option<usize>,
+    /// The longest array a built-in or an index may make or grow, and (times 8 bytes) the largest `ArrayBuffer`.
+    /// Going past it throws a `RangeError` the program may catch, as in the reference. `None` (the default) is
+    /// [`DEFAULT_MAX_ARRAY_LENGTH`](crate::DEFAULT_MAX_ARRAY_LENGTH) (10,000,000); at most
+    /// [`LIMIT_CEILING`](crate::LIMIT_CEILING).
+    pub max_array_length: Option<usize>,
 }
 
 impl Limits {
@@ -67,6 +81,18 @@ impl Limits {
         }
         if self.max_steps == Some(0) {
             return Err("max_steps must be at least 1.".into());
+        }
+        for (name, set) in [
+            ("max_objects", self.max_objects),
+            ("max_strings", self.max_strings),
+            ("max_array_length", self.max_array_length),
+        ] {
+            if set.is_some_and(|n| n == 0 || n > crate::LIMIT_CEILING) {
+                return Err(format!(
+                    "{name} must be from 1 to {}.",
+                    crate::LIMIT_CEILING
+                ));
+            }
         }
         Ok(())
     }
@@ -101,6 +127,10 @@ pub enum DiagnosticKind {
     MemoryLimitExceeded,
     /// The run took more steps than `max_steps`.
     StepExceeded,
+    /// The run held `max_objects` live objects and needed another.
+    ObjectLimitExceeded,
+    /// The run held `max_strings` live strings and needed another.
+    StringLimitExceeded,
     ExecutionFailure,
     /// Warning only: additional warnings were omitted by `max_output_bytes`.
     Truncated,
@@ -119,6 +149,8 @@ impl DiagnosticKind {
             DiagnosticKind::SliceExceeded => "SliceExceeded",
             DiagnosticKind::MemoryLimitExceeded => "MemoryLimitExceeded",
             DiagnosticKind::StepExceeded => "StepExceeded",
+            DiagnosticKind::ObjectLimitExceeded => "ObjectLimitExceeded",
+            DiagnosticKind::StringLimitExceeded => "StringLimitExceeded",
             DiagnosticKind::ExecutionFailure => "ExecutionFailure",
             DiagnosticKind::Truncated => "Truncated",
             DiagnosticKind::Host(name) => name,
@@ -135,6 +167,8 @@ impl DiagnosticKind {
             "SliceExceeded" => DiagnosticKind::SliceExceeded,
             "MemoryLimitExceeded" => DiagnosticKind::MemoryLimitExceeded,
             "StepExceeded" => DiagnosticKind::StepExceeded,
+            "ObjectLimitExceeded" => DiagnosticKind::ObjectLimitExceeded,
+            "StringLimitExceeded" => DiagnosticKind::StringLimitExceeded,
             "ExecutionFailure" => DiagnosticKind::ExecutionFailure,
             "Truncated" => DiagnosticKind::Truncated,
             other => DiagnosticKind::Host(other.into()),

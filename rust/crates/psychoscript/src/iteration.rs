@@ -966,7 +966,7 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
             Ok(Some(v)) => {
                 let out = fr.slot(vm, OUT).obj().unwrap_or(0);
                 if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                    if items.len() >= crate::ops::MAX_ARRAY_LEN {
+                    if items.len() >= vm.gc.max_array_len as usize {
                         return Err(vm.range_error("Invalid array length"));
                     }
                     items.push(Slot::pack(v));
@@ -985,7 +985,7 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         let out = fr.slot(vm, OUT).obj().unwrap_or(0);
         while let Some(v) = vm.iter_step_with(&itv, nextv)? {
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                if items.len() >= crate::ops::MAX_ARRAY_LEN {
+                if items.len() >= vm.gc.max_array_len as usize {
                     return Err(vm.range_error("Invalid array length"));
                 }
                 items.push(Slot::pack(v));
