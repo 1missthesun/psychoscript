@@ -119,8 +119,8 @@ pub use providers::{
 };
 pub use run::{Code, Compiled, CompiledModule};
 pub use runtime::{
-    CompileOptions, Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions,
-    TranslatePromises,
+    CompileOptions, GlobalObject, Outcome, ProgramOptions, Run, Runtime, Translate,
+    TranslateFunctions, TranslatePromises, UndeclaredAssignment,
 };
 pub use serde_json::Value as Json;
 pub use session::{Args, HostCtx, Session, Val};

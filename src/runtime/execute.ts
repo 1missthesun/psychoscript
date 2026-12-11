@@ -145,6 +145,10 @@ export type Setup<R> = {
    * `Options.reuse`); absent when every run makes its own.
    */
   readonly idle?: Array<Interpreter<unknown>> | undefined
+  /** The runtime's global object (see `Options.globalObject`): its name, what it starts with, and `"create"`. */
+  readonly globalObject?:
+    | { readonly name: string; readonly properties: Readonly<Record<string, Json>>; readonly create: boolean }
+    | undefined
 }
 
 /** Turns a suspended outcome into a failure, for callers that only run programs to their end. */
@@ -251,6 +255,7 @@ export const startProgram = <R>(
     if (!compiled.ok) return { ok: false, error: compiled.error, metadata: null }
     const run: Run = { id: runId, metadata: null }
     const runtime = acquire(setup, run, bindings)
+    if (setup.globalObject !== undefined) bindGlobalObject(runtime, setup.globalObject)
     runtime.vm.hosts.runId = runId
     runtime.vm.start(compiled.value.source, compiled.value.codes)
     return [runtime, run] as const
@@ -328,7 +333,16 @@ export const instantiate = <R>(
   if (roundTrip && !cell) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
   ctx.vm.markFunctions = setup.translate?.functions === "mark"
+  ctx.vm.globalObject = setup.globalObject
   return ctx
+}
+
+/** A new run's global object, bound beside its host globals, which it may not shadow. */
+const bindGlobalObject = <R>(ctx: Interpreter<R>, option: NonNullable<Setup<R>["globalObject"]>): void => {
+  if (ctx.globalScope.has(option.name)) {
+    throw new RangeError(`globalObject.name '${option.name}' is already a global: a host global or a binding.`)
+  }
+  ctx.globalScope.set(option.name, { value: fromJson(ctx, option.properties) })
 }
 
 // What binds a runtime to one run: the host globals made for it, its module names and its bindings.
@@ -366,6 +380,7 @@ const acquire = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<string
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   ctx.vm.valueDepth = setup.limits.maxValueDepth ?? DEFAULT_VALUE_DEPTH
   ctx.vm.markFunctions = setup.translate?.functions === "mark"
+  ctx.vm.globalObject = setup.globalObject
   return ctx
 }
 

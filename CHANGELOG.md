@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `globalObject` (runtime option, off by default): an ordinary object bound to a name such as `"globalThis"`, like
+  Node's `vm.createContext` context object. A name no scope declares and no host global, built-in or session binding
+  has is looked up among its own data properties: after `globalThis.x = 1`, `x` reads 1, `typeof x` is `"number"` and
+  `x = 2` sets it. Assigning a name it doesn't have still fails with `Unknown identifier`, or adds it with
+  `undeclaredAssignment: "create"`; `properties` gives what it starts with, as JSON. Bare names don't reach its accessor
+  properties. A run makes it when it starts and saves it with its state. A session makes it once, as a `const` binding
+  saved with the session that no cell may declare again; restoring a session that already has a binding of that name
+  takes it as the global object when it holds a plain object (a host's seeded `const globalThis = {}`), and fails
+  otherwise. Without the option nothing changes, and snapshots keep their format. Rust: not supported yet;
+  `Runtime::global_object` panics with "globalObject isn't supported by the Rust engine yet."
+
 - Syntax errors name the unexpected token as V8 does (`Unexpected token '}'`, `Unexpected identifier 'name'`,
   `Unexpected string`, `Unexpected end of input`) where they used to say only `Unexpected token`, and every located
   `ParseError` ends with the source there: the line before and the error's line, numbered, with a `^` under the

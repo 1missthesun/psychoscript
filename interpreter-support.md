@@ -34,6 +34,12 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
 - [x] Live Date, RegExp, Map, Set, URL, URLSearchParams, Headers, ArrayBuffer, DataView, and Uint8Array values inside
       psychoscript.
 - [x] Host access only through the globals a host provides with `Runtime.make`.
+- [x] No global object by default. The `globalObject` runtime option binds an ordinary object to a name (such as
+      `globalThis`); a name no scope declares and no host global, built-in or session binding has reads, `typeof`s and
+      assigns its own data properties (`undeclaredAssignment: "create"` adds a missing one). Accessor properties aren't
+      reached by bare names. Runs save it with their state; sessions keep it as a `const` binding and adopt a restored
+      plain-object binding of the same name.
+- [ ] The Rust engine doesn't support `globalObject` yet: `Runtime::global_object` panics.
 - [x] Imports of globals by Node module name: `import x from "m"`, `import { a, b as c } from "m"`,
       `import * as m from "m"`, `import "m"`, `require("m")`, and `await import("m")`, with `node:fs` naming the
       same module as `fs` and `fs/promises`, `url`, `util`, and `buffer` mapped to their globals. Imports load before

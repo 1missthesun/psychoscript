@@ -94,6 +94,8 @@ Only TypeScript has:
   `"scientific"`, `"engineering"` or `"compact"` (so `currency`, `currencyDisplay`, `currencySign`, `unit`,
   `unitDisplay` and `compactDisplay` only take effect in TypeScript; Rust validates them and leaves the decimal style as
   it is).
+- The `globalObject` runtime option (an object whose own properties names no scope declares fall back to). Rust's
+  `Runtime::global_object` panics with "globalObject isn't supported by the Rust engine yet." until it is ported.
 - A host failure thrown inside a built-in the reference writes as bytecode with handlers (`Map.prototype.forEach`, the
   iterator helpers) becomes an ordinary error there; Rust's native built-ins keep its host kind.
 

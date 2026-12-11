@@ -1105,6 +1105,9 @@ const read = (slot: Slot, receiver: Value, key: PropertyKey): Value => {
 
 export const hasOwn = (target: Obj, key: PropertyKey): boolean => own(target, key) !== undefined
 
+/** An ordinary object, as an object literal makes: not an array, function, collection or any other kind. */
+export const isPlainObject = (value: unknown): value is Obj => value instanceof Obj && value.constructor === Obj
+
 export const getOwn = (target: Obj, key: PropertyKey): Value => {
   const slot = own(target, key)
   return slot === undefined ? undefined : read(slot, target, key)

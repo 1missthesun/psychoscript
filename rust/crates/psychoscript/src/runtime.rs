@@ -260,6 +260,39 @@ impl ProgramOptions {
     }
 }
 
+/// The reference's `globalObject` option: an ordinary object bound to `name`, whose own data properties names no scope
+/// declares fall back to. Not supported by this engine yet: [`Runtime::global_object`] refuses it.
+#[derive(Clone, Debug)]
+pub struct GlobalObject {
+    /// The name it is bound to, such as `"globalThis"`.
+    pub name: String,
+    /// What it holds when it is made.
+    pub properties: Vec<(HostString, Data)>,
+    /// What assigning a name nothing declares, and the global object doesn't have, does.
+    pub undeclared_assignment: UndeclaredAssignment,
+}
+
+impl GlobalObject {
+    /// A global object bound to `name`, empty, refusing undeclared assignments.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            properties: Vec::new(),
+            undeclared_assignment: UndeclaredAssignment::default(),
+        }
+    }
+}
+
+/// The reference's `globalObject.undeclaredAssignment`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UndeclaredAssignment {
+    /// Fails with `Unknown identifier`, as without a global object.
+    #[default]
+    Throw,
+    /// Adds the name to the global object.
+    Create,
+}
+
 type GlobalsFn = dyn Fn(&Run) -> Vec<(String, HostValue)> + Send + Sync;
 
 /// Where a runtime's globals come from, one entry per registration, in the order they were added.
@@ -603,6 +636,16 @@ impl Runtime {
     pub fn translate(mut self, translate: Translate) -> Self {
         Arc::make_mut(&mut self.setup).translate = translate;
         self
+    }
+
+    /// The reference's `globalObject` option, which only the TypeScript engine supports so far.
+    ///
+    /// # Panics
+    ///
+    /// Always: `globalObject isn't supported by the Rust engine yet.`
+    pub fn global_object(self, global: GlobalObject) -> Self {
+        let _ = global;
+        panic!("globalObject isn't supported by the Rust engine yet.");
     }
 
     /// The lines of the source that are the program's own, `first` to `last` (1-based, inclusive); the rest is the

@@ -45,6 +45,7 @@ import {
   own,
   hasOwn,
   HostNamespace,
+  isPlainObject,
   IteratorObj,
   Bytes,
   changed,
@@ -57,6 +58,7 @@ import {
   PromiseObj,
   readonly,
   remove,
+  type Slot,
   type Value,
 } from "./runtime/objects.js"
 import {
@@ -321,6 +323,11 @@ export class Vm {
   valueDepth = DEFAULT_VALUE_DEPTH
   /** The runtime's `translate: { functions: "mark" }`: a function in the result is `Host.functionMarker`. */
   markFunctions = false
+  /**
+   * The runtime's `globalObject`: the binding that holds it (a session binding, or the run's global binding) and whether
+   * assigning an undeclared name creates its property. Names no scope declares fall back to its own properties.
+   */
+  globalObject: { readonly name: string; readonly create: boolean } | undefined = undefined
   /** Persistent top-level bindings for a session so unresolved reads from earlier cells can see names declared later. */
   sessionCells: ReadonlyMap<string, { readonly cell: Cell }> | undefined = undefined
   /** Number of session binding cells currently holding an `UnloadedCell` placeholder. */
@@ -933,6 +940,8 @@ export class Vm {
                 continue
               }
             }
+            // An assignment (mode 2) goes to `execWide`.
+            if ((w & 0xff00) === 0x200) break
             regs[sp++] = this.execGetGlobal(frame, (w >>> 8) & 0xff, name, pc, sp)
             pc++
             continue
@@ -1879,15 +1888,11 @@ export class Vm {
     throw typeError(`Cannot assign to constant '${name}'.`, frame.code.siteAt(pc))
   }
 
+  // A read (mode 0) or `typeof` (mode 1) of a name the compiler couldn't resolve: a host global or built-in, a
+  // session binding declared later, or an own property of the global object.
   private execGetGlobal(frame: Frame, mode: number, name: string, pc: number, sp: number): Value {
     const fcode = frame.code
     const global = this.ctx.globalScope.get(name)
-    if (mode === 2) {
-      frame.pc = pc
-      frame.sp = sp - 1
-      if (global === undefined) throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
-      throw typeError(`Cannot assign to constant '${name}'.`, fcode.siteAt(pc))
-    }
     if (global !== undefined) return mode === 1 ? typeofValue(global.value) : global.value
     const cell = this.sessionCells?.get(name)?.cell
     if (cell === undefined || cell.v === HOLE) {
@@ -1895,6 +1900,13 @@ export class Vm {
         frame.pc = pc
         frame.sp = sp
         throw referenceError(this.tdzMessage(name), fcode.siteAt(pc))
+      }
+      if (this.globalObject !== undefined) {
+        const slot = own(this.globalTarget(frame, pc, sp), name)
+        if (slot !== undefined) {
+          const value = this.globalProperty(slot, frame, name, pc, sp)
+          return mode === 1 ? typeofValue(value) : value
+        }
       }
       if (mode === 1) return "undefined"
       frame.pc = pc
@@ -1908,6 +1920,65 @@ export class Vm {
     }
     if (cell.used < this.currentCell) cell.used = this.currentCell
     return mode === 1 ? typeofValue(cell.v as Value) : (cell.v as Value)
+  }
+
+  // An assignment to a name the compiler couldn't resolve, with the value on top of the stack for the caller to pop. Only
+  // the global object can take it: an own property it has, or a new one under `undeclaredAssignment: "create"`.
+  private execPutGlobal(frame: Frame, name: string, pc: number, sp: number): void {
+    const fcode = frame.code
+    const global = this.ctx.globalScope.get(name)
+    if (global === undefined && this.globalObject !== undefined && this.sessionCells?.get(name) === undefined) {
+      const target = this.globalTarget(frame, pc, sp)
+      const slot = own(target, name)
+      if (slot !== undefined || this.globalObject.create) {
+        frame.pc = pc
+        frame.sp = sp - 1
+        if (slot !== undefined && !("value" in slot)) throw this.globalAccessor(name, fcode, pc)
+        if (assignToReference(target, name, frame.regs[sp - 1] as Value, fcode.siteAt(pc)) !== undefined) {
+          throw this.globalAccessor(name, fcode, pc)
+        }
+        return
+      }
+    }
+    frame.pc = pc
+    frame.sp = sp - 1
+    if (global === undefined) throw referenceError(`Unknown identifier '${name}'.`, fcode.siteAt(pc))
+    throw typeError(`Cannot assign to constant '${name}'.`, fcode.siteAt(pc))
+  }
+
+  // The global object: its session binding (loaded first when unloaded), or the run's global binding.
+  private globalTarget(frame: Frame, pc: number, sp: number): Obj {
+    const name = this.globalObject!.name
+    const cell = this.sessionCells?.get(name)?.cell
+    const value = cell === undefined ? this.ctx.globalScope.get(name)?.value : cell.v
+    if (cell !== undefined) {
+      if (this.unloadedCount > 0 && value instanceof UnloadedCell) {
+        frame.pc = instructionStart(frame.code.code, pc)
+        frame.sp = sp
+        throw value
+      }
+      if (cell.used < this.currentCell) cell.used = this.currentCell
+    }
+    if (isPlainObject(value)) return value
+    frame.pc = pc
+    frame.sp = sp
+    throw typeError(`The global object '${name}' isn't a plain object.`, frame.code.siteAt(pc))
+  }
+
+  // A data property's value; bare names don't reach accessors, which would run program code in the middle of the op.
+  private globalProperty(slot: Slot, frame: Frame, name: string, pc: number, sp: number): Value {
+    if ("value" in slot) return slot.value
+    frame.pc = pc
+    frame.sp = sp
+    throw this.globalAccessor(name, frame.code, pc)
+  }
+
+  private globalAccessor(name: string, fcode: Code, pc: number) {
+    const holder = this.globalObject!.name
+    return typeError(
+      `'${name}' is an accessor property of ${holder}; use ${holder}.${name} to reach it.`,
+      fcode.siteAt(pc),
+    )
   }
 
   private execArgs(frame: Frame, kind: number, bx: number): unknown {
@@ -3612,6 +3683,11 @@ export class Vm {
         return pc + 1
       }
       case Op.GET_GLOBAL:
+        if (a === 2) {
+          this.execPutGlobal(frame, consts[bx] as string, pc, sp)
+          frame.sp = sp - 1
+          return pc + 1
+        }
         regs[sp] = this.execGetGlobal(frame, a, consts[bx] as string, pc, sp)
         frame.sp = sp + 1
         return pc + 1
