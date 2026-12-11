@@ -336,11 +336,12 @@ the layout of `Error.stack`. An unrecognized engine gets the wider warm-up.
 
 Making a run's built-ins (`Object.prototype`, `Array`, `JSON` and the rest) is most of a short run's cost. A run hands
 them to the next run, of its runtime or any other in the process, when it left every one of them as made, and only then:
-a run that changed a built-in, failed, timed out, was aborted or suspended, was resumed, or returned with host work
-still running keeps its own, and the next run gets new ones. Everything else (globals, bindings, host globals, logs, console state,
-imported modules, promises, host calls) is made again for every run, so a run sees nothing of an earlier one, and each
-run gets its own runtime's limits, host globals and options. The process keeps at most 8 idle sets, about 0.5 MB each.
-`Runtime.make({ reuse: false })` makes new built-ins for every run.
+a run that changed a built-in, timed out, was aborted or suspended, was resumed, or returned or failed with host work
+still running keeps its own, and the next run gets new ones. A run that failed hands them on like one that returned.
+Everything else (globals, bindings, host globals, logs, console state, imported modules, promises, host calls) is made
+again for every run, so a run sees nothing of an earlier one, and each run gets its own runtime's limits, host globals
+and options. The process keeps at most 8 idle sets, about 0.5 MB each. `Runtime.make({ reuse: false })` makes new
+built-ins for every run.
 
 Runs of the same source text, and runs restored from it, share its parse and bytecode, as runs of one
 `runtime.compile` result do. One cache holds them for the whole process: the last 64 texts of up to 100,000 characters

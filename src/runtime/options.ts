@@ -82,8 +82,8 @@ export type Options<G extends Globals = Globals> = {
   /**
    * Whether a run may start from the built-ins an earlier run used, of this runtime or any other in the process that
    * reuses them, instead of making them again (most of a short run's cost). Only built-ins no program changed are handed
-   * on, and only by a run that returned with no host work left running; the next run sees nothing of the earlier one.
-   * `false` makes them for every run. Default `true`.
+   * on, and only by a run that returned or failed with no host work left running; the next run sees nothing of the
+   * earlier one. `false` makes them for every run. Default `true`.
    */
   readonly reuse?: boolean | undefined
   /**

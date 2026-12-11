@@ -7,6 +7,11 @@
   8 MiB of bytes took about 1.5 ms instead of 75 ms on Bun 1.4.4. The text is the same, so snapshots and the format
   don't change; engines without them use the old loop.
 
+- A run that fails (a throw, a rejected `await`, a `TypeError`) hands its built-ins to the next run when it changed none
+  of them and left no host work running, as a run that returns does. Before, every failed run dropped them, so the next
+  run made new ones: about 150 µs where a reused set costs 4 µs. A failed run that changed a built-in still keeps its
+  own.
+
 - `globalObject` (runtime option, off by default): an ordinary object bound to a name such as `"globalThis"`, like
   Node's `vm.createContext` context object. A name no scope declares and no host global, built-in or session binding
   has is looked up among its own data properties: after `globalThis.x = 1`, `x` reads 1, `typeof x` is `"number"` and
