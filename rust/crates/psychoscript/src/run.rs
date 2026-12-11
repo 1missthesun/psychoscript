@@ -482,29 +482,16 @@ pub fn compile(
     )
 }
 
+/// Runs `work` with enough native stack to parse and walk `code` under `budget`: inline when
+/// [`nesting::bound`] fits within `budget`, else on a scoped helper thread sized to what the nesting
+/// needs. Refuses inputs nested past [`MAX_COMPILE_LEVELS`] unparsed.
 #[cfg(feature = "compiler")]
-fn compile_with_budget(
+pub(crate) fn run_with_compile_stack<T: Send>(
     code: &str,
     typescript: bool,
-    atoms: &mut Strings,
-    max_source_bytes: usize,
     budget: usize,
-    sync_module: bool,
-) -> Result<Program, CompileError> {
-    if code.len() > max_source_bytes {
-        return Err(CompileError {
-            kind: DiagnosticKind::ParseError,
-            message: format!("Program is larger than {max_source_bytes} bytes."),
-            offset: None,
-        });
-    }
-    let run_compile = |code: &str, atoms: &mut Strings| {
-        if sync_module {
-            compiler::compile_module(code, typescript, atoms)
-        } else {
-            compiler::compile(code, typescript, atoms)
-        }
-    };
+    work: impl FnOnce() -> T + Send,
+) -> Result<T, CompileError> {
     let headroom = if budget < RUN_STACK_BUDGET {
         COMPILE_NESTED_BASE
     } else {
@@ -518,7 +505,7 @@ fn compile_with_budget(
         false => nesting::bound(code, typescript).saturating_mul(COMPILE_STACK_PER_LEVEL),
     };
     if budget >= headroom && need <= inline_budget {
-        return run_compile(code, atoms);
+        return Ok(work());
     }
     if need > MAX_COMPILE_LEVELS.saturating_mul(COMPILE_STACK_PER_LEVEL) {
         return Err(CompileError {
@@ -542,18 +529,47 @@ fn compile_with_budget(
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(stack_size)
-                .spawn_scoped(s, || run_compile(code, atoms))
+                .spawn_scoped(s, work)
                 .map_err(|_| CompileError {
                     kind: DiagnosticKind::ExecutionFailure,
                     message:
                         "The program is nested too deeply to compile: no thread with enough stack."
                             .into(),
                     offset: None,
-                })?
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
         })
     }
+}
+
+#[cfg(feature = "compiler")]
+fn compile_with_budget(
+    code: &str,
+    typescript: bool,
+    atoms: &mut Strings,
+    max_source_bytes: usize,
+    budget: usize,
+    sync_module: bool,
+) -> Result<Program, CompileError> {
+    if code.len() > max_source_bytes {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: format!("Program is larger than {max_source_bytes} bytes."),
+            offset: None,
+        });
+    }
+    let run_compile = |code: &str, atoms: &mut Strings| {
+        if sync_module {
+            compiler::compile_module(code, typescript, atoms)
+        } else {
+            compiler::compile(code, typescript, atoms)
+        }
+    };
+    run_with_compile_stack(code, typescript, budget, || run_compile(code, atoms))?
 }
 
 #[cfg(not(feature = "compiler"))]

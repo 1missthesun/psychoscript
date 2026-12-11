@@ -862,6 +862,26 @@ impl Runtime {
         )
     }
 
+    /// Runs `work` under this runtime's compile stack budget and nesting guard, moving to a sized
+    /// helper thread when `code`'s nesting exceeds `compile_stack_bytes` and refusing inputs nested
+    /// past `MAX_COMPILE_LEVELS` unparsed. Shared with `psychoscript-std`'s module lowering.
+    #[cfg(feature = "compiler")]
+    #[doc(hidden)]
+    pub fn with_compile_stack<T: Send>(
+        &self,
+        code: &str,
+        typescript: bool,
+        work: impl FnOnce() -> T + Send,
+    ) -> Result<T, Diagnostic> {
+        crate::run::run_with_compile_stack(code, typescript, self.setup.compile_stack_bytes, work)
+            .map_err(|error| Diagnostic {
+                kind: error.kind,
+                message: error.message.into(),
+                location: None,
+                suggestions: Vec::new(),
+            })
+    }
+
     /// A program continuing a suspended run, from its state. It keeps the limits it was saved with, and its globals
     /// are made again for the run with its saved id and metadata. Fails with a [`SnapshotError`] when the state was
     /// saved by another build, with other host globals, from a source that no longer compiles the same, or is

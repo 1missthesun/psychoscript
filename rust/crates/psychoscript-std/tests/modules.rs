@@ -3578,6 +3578,66 @@ fn with_limits_refuses_invalid_limits_as_the_runtime_does() {
 }
 
 #[test]
+fn deeply_nested_modules_do_not_overflow_stack_during_lowering() {
+    // 1) Over MAX_COMPILE_LEVELS (65,536) but well under the 256 KiB source limit: refused unparsed.
+    let extreme = format!("export const v = {};", "(".repeat(70_000));
+    let err = Modules::precompile(&extreme, "extreme.js", false)
+        .expect_err("70,000 nested parens must be refused before oxc parses");
+    let diag = err.diagnostic().expect("parse diagnostic");
+    assert_eq!(diag.kind, DiagnosticKind::ParseError);
+    assert!(
+        diag.message_lossy().contains("nested too deeply"),
+        "{}",
+        diag.message_lossy()
+    );
+
+    let modules = Modules::new(MemoryLoader::new().with_source("extreme.js", extreme));
+    let err = modules
+        .prepare_entry(
+            r#"import { v } from "./extreme.js"; return v;"#,
+            "entry.js",
+            false,
+        )
+        .expect_err("deeply nested imported module must be refused");
+    assert_eq!(
+        err.diagnostic().expect("parse diagnostic").kind,
+        DiagnosticKind::ParseError
+    );
+
+    // 2) Over MAX_NESTING (2,000) AST levels: refused cleanly after parsing on a sized stack, before semantic/lowering.
+    let over_ast = format!(
+        "export const v = {}1{};",
+        "(".repeat(2_100),
+        ")".repeat(2_100)
+    );
+    let err = Modules::precompile(&over_ast, "over_ast.js", false)
+        .expect_err("2,100 nested parens must be refused");
+    let diag = err.diagnostic().expect("parse diagnostic");
+    assert_eq!(diag.kind, DiagnosticKind::ParseError);
+    assert!(
+        diag.message_lossy()
+            .contains("nested more than 2000 levels deep"),
+        "{}",
+        diag.message_lossy()
+    );
+
+    // 3) Deep but valid modules on a 512 KiB driving thread (both parens and a tight unary-op chain):
+    // lowering must move to a sized helper thread instead of overflowing the caller's stack.
+    let budget = 64 << 10;
+    let deep_parens = format!("export const v = {}1{};", "(".repeat(600), ")".repeat(600));
+    let modules = Modules::new(MemoryLoader::new().with_source("deep.js", deep_parens))
+        .with_compile_stack_bytes(budget);
+    let rt = Runtime::make().extension(modules.clone());
+    assert_eq!(run_on_a_small_stack(modules, rt), json!(1));
+
+    let deep_unary = format!("export const v = {}true;", "!".repeat(1_800));
+    let modules = Modules::new(MemoryLoader::new().with_source("deep.js", deep_unary))
+        .with_compile_stack_bytes(budget);
+    let rt = Runtime::make().extension(modules.clone());
+    assert_eq!(run_on_a_small_stack(modules, rt), json!(true));
+}
+
+#[test]
 fn line_one_exported_function_reports_the_exact_column() {
     let dir = TempDir::new("lines-line1-export");
     let bench = module_bench(

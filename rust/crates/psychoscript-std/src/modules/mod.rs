@@ -467,9 +467,10 @@ impl Modules {
     ) -> Result<PrecompiledModule, ModuleError> {
         let config = CompileConfig::for_modules(None, None, None);
         config.check_source_limit(code, name)?;
-        let analysis = lower::analyze_module(code, name, typescript)?;
+        let analysis = lower::analyze_module(config.runtime(), code, name, typescript)?;
         let has_tla = analysis.local_has_tla || force_tla;
         let lowered = lower::lower_module(
+            config.runtime(),
             code,
             name,
             typescript,

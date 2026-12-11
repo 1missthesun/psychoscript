@@ -82,6 +82,10 @@ impl CompileConfig {
 
     /// Refuses a source over the known raw-source limit before it is parsed, as `Runtime::compile` would after:
     /// parsing costs memory and time by a source's size, so an oversized one should not reach the parser at all.
+    pub(crate) fn runtime(&self) -> &Runtime {
+        &self.base
+    }
+
     pub(crate) fn check_source_limit(&self, code: &str, name: &str) -> Result<(), ModuleError> {
         let Some(limit) = self.pre_oxc_source_limit else {
             return Ok(());
@@ -285,7 +289,7 @@ fn build(
     root_compiled: bool,
 ) -> Result<ResolvedGraph, ModuleError> {
     config.check_source_limit(root_code, root_name)?;
-    let analysis = lower::analyze_module(root_code, root_name, root_typescript)?;
+    let analysis = lower::analyze_module(&config.base, root_code, root_name, root_typescript)?;
     let root_local_tla = analysis.local_has_tla;
 
     let mut state = Discovery::default();
@@ -445,6 +449,7 @@ fn build(
     } else {
         let is_tla = |specifier: &str| dep_tla(&state.edges, root_referrer, specifier);
         Some(lower::lower_module(
+            &config.base,
             root_code,
             root_name,
             root_typescript,
@@ -644,6 +649,7 @@ fn compile_source(
 ) -> Result<CompiledModule, ModuleError> {
     let is_tla = |specifier: &str| dep_tla(edges, id, specifier);
     let lowered = lower::lower_module(
+        &config.base,
         &source.code,
         id,
         source.typescript,
@@ -999,7 +1005,7 @@ fn load_edge(
             })),
         ) => {
             config.check_source_limit(&code, &id)?;
-            let analysis = lower::analyze_module(&code, &id, typescript)?;
+            let analysis = lower::analyze_module(&config.base, &code, &id, typescript)?;
             Ok(LoadedEdge {
                 id: Some(id),
                 children: analysis.static_imports,

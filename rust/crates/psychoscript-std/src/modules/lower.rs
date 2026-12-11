@@ -13,9 +13,13 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser, ParserReturn};
 use oxc_semantic::{ScopeFlags, Scoping, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
-use psychoscript::{Diagnostic, DiagnosticKind};
+use psychoscript::{Diagnostic, DiagnosticKind, Runtime};
 
 use super::{ImportKind, ModuleError};
+
+/// Deepest AST nesting a module may have during lowering (same 2,000-level ceiling as `psychoscript`'s
+/// compiler, and here also counting `TSType` nodes and `ParenthesizedExpression`s since lowering keeps parens).
+const MAX_NESTING: u32 = 2_000;
 
 /// One static import of a module: the specifier and what the module asks for it to be.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -59,6 +63,19 @@ pub(crate) struct LoweredCode {
 
 /// What the analysis of a module needs, without lowering it.
 pub(crate) fn analyze_module(
+    runtime: &Runtime,
+    code: &str,
+    name: &str,
+    typescript: bool,
+) -> Result<StaticAnalysis, ModuleError> {
+    runtime
+        .with_compile_stack(code, typescript, || {
+            analyze_module_inner(code, name, typescript)
+        })
+        .map_err(|diagnostic| map_stack_error(name, diagnostic))?
+}
+
+fn analyze_module_inner(
     code: &str,
     name: &str,
     typescript: bool,
@@ -195,6 +212,24 @@ pub(crate) fn analyze_module(
 
 /// Lowers one module or entry to plain JavaScript the module runtime and the compiler accept.
 pub(crate) fn lower_module<F>(
+    runtime: &Runtime,
+    code: &str,
+    name: &str,
+    typescript: bool,
+    kind: LowerKind,
+    dep_is_tla: F,
+) -> Result<LoweredCode, ModuleError>
+where
+    F: Fn(&str) -> bool + Send,
+{
+    runtime
+        .with_compile_stack(code, typescript, || {
+            lower_module_inner(code, name, typescript, kind, dep_is_tla)
+        })
+        .map_err(|diagnostic| map_stack_error(name, diagnostic))?
+}
+
+fn lower_module_inner<F>(
     code: &str,
     name: &str,
     typescript: bool,
@@ -254,7 +289,85 @@ fn parse<'a>(
     if parsed.fatal_error {
         return Err(parse_failure(name, code, "Unexpected token", 0));
     }
+    let mut depth = DepthCheck::default();
+    depth.visit_program(&parsed.program);
+    if let Some(offset) = depth.deepest {
+        return Err(parse_failure(
+            name,
+            code,
+            &format!("Program is nested more than {MAX_NESTING} levels deep."),
+            offset,
+        ));
+    }
     Ok(parsed)
+}
+
+fn map_stack_error(name: &str, diagnostic: Diagnostic) -> ModuleError {
+    match diagnostic.kind {
+        DiagnosticKind::ParseError => ModuleError::Parse {
+            name: name.to_owned(),
+            diagnostic,
+        },
+        _ => ModuleError::Compile {
+            name: name.to_owned(),
+            diagnostic,
+        },
+    }
+}
+
+/// Measures AST nesting without recursing past `MAX_NESTING`, guarding semantic analysis and lowering.
+#[derive(Default)]
+struct DepthCheck {
+    depth: u32,
+    deepest: Option<u32>,
+}
+
+impl DepthCheck {
+    fn enter(&mut self, offset: u32) -> bool {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            self.deepest.get_or_insert(offset);
+            return false;
+        }
+        true
+    }
+}
+
+impl<'a> Visit<'a> for DepthCheck {
+    fn visit_expression(&mut self, it: &Expression<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_expression(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_statement(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_binding_pattern(&mut self, it: &BindingPattern<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_binding_pattern(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_assignment_target(&mut self, it: &AssignmentTarget<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_assignment_target(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_ts_type(&mut self, it: &TSType<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_ts_type(self, it);
+        }
+        self.depth -= 1;
+    }
 }
 
 /// The error a parse failure becomes, located at the first byte of what oxc names.
