@@ -18,11 +18,11 @@ const error = async (code: string) => {
 }
 
 describe("source syntax", () => {
-  test("reports a syntax error with its location and what code must look like", async () => {
+  test("reports a syntax error with its location, what code must look like and the source there", async () => {
     expect(await error(`const = 1`)).toEqual({
       kind: "ParseError",
       message:
-        "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:1:7",
+        "SyntaxError: Unexpected token '='. Code must be plain JavaScript written as a program body.\n    at <program>:1:7\n\n> 1 | const = 1\n    |       ^",
       location: { line: 1, column: 7 },
     })
   })
@@ -30,7 +30,8 @@ describe("source syntax", () => {
   test("explains that exports aren't available", async () => {
     expect(await error(`const x = 1\nexport { x }`)).toEqual({
       kind: "ParseError",
-      message: "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:2:1",
+      message:
+        "SyntaxError: Exports aren't available. Return the result instead.\n    at <program>:2:1\n\n  1 | const x = 1\n> 2 | export { x }\n    | ^",
       location: { line: 2, column: 1 },
     })
   })
@@ -38,16 +39,49 @@ describe("source syntax", () => {
   test("rejects TypeScript-only syntax", async () => {
     const failure = await error(`const value: number = 1; return value`)
     expect(failure.kind).toBe("ParseError")
-    expect(failure.message).toEndWith("Code must be plain JavaScript written as a program body.\n    at <program>:1:12")
+    expect(failure.message).toStartWith("SyntaxError: Unexpected token ':'. Code must be plain JavaScript")
     expect(failure.location).toEqual({ line: 1, column: 12 })
   })
 
   test("locates a syntax error on a later line", async () => {
     const failure = await error("const a = 1\nconst b = 2\nreturn a +* b")
     expect(failure.message).toBe(
-      "SyntaxError: Unexpected token. Code must be plain JavaScript written as a program body.\n    at <program>:3:11",
+      "SyntaxError: Unexpected token '*'. Code must be plain JavaScript written as a program body.\n    at <program>:3:11\n\n  2 | const b = 2\n> 3 | return a +* b\n    |           ^",
     )
     expect(failure.location).toEqual({ line: 3, column: 11 })
+  })
+
+  test("names the unexpected token", async () => {
+    const reasons = await Promise.all(
+      ["return 1 +", "x = 1 'a'", "const `a`", "x = 1 2", "x = 1 .5", "x = 1 if", "x = 1 été", "f(>>>= 1)", "a ) b"].map(
+        async (code) => (await error(code)).message.split(". Code must")[0],
+      ),
+    )
+    expect(reasons).toEqual([
+      "SyntaxError: Unexpected end of input",
+      "SyntaxError: Unexpected string",
+      "SyntaxError: Unexpected template string",
+      "SyntaxError: Unexpected number",
+      "SyntaxError: Unexpected number",
+      "SyntaxError: Unexpected token 'if'",
+      "SyntaxError: Unexpected identifier 'été'",
+      "SyntaxError: Unexpected token '>>>='",
+      "SyntaxError: Unexpected token ')'",
+    ])
+  })
+
+  test("shows the 120 units of a long line around the error", async () => {
+    const failure = await error(`const a = 1\n\t${"x".repeat(200)} ) ${"y".repeat(200)}`)
+    expect(failure.message.split("\n").slice(3)).toEqual([
+      `> 2 | …${"x".repeat(59)} ) ${"y".repeat(58)}…`,
+      `    | ${" ".repeat(61)}^`,
+    ])
+    const start = await error(`const a = 1\n\tfoo bar${"z".repeat(200)}`)
+    expect(start.message.split("\n").slice(3)).toEqual([
+      "  1 | const a = 1",
+      `> 2 | \tfoo bar${"z".repeat(112)}…`,
+      "    | \t    ^",
+    ])
   })
 
   test("rejects empty code", async () => {

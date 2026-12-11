@@ -22,7 +22,7 @@ mod uri;
 pub mod web;
 
 use crate::object::*;
-use crate::value::{Id, Value};
+use crate::value::{Id, Slot, Value};
 use crate::vm::{NativeFn, Res, Vm};
 
 /// The fresh runtime, made once for the process: what `Vm::new_scratch` and `Vm::setup` make before any program or
@@ -30,17 +30,23 @@ use crate::vm::{NativeFn, Res, Vm};
 /// a short program cost. Its strings come first in every run's (`Strings::fresh`), so its atoms and string ids are
 /// the same in all of them.
 pub(crate) struct Image {
-    pub atoms: crate::strings::Strings,
+    pub atoms: std::sync::Arc<crate::strings::BaseStrings>,
     pub heap: crate::collector::Heap,
     pub realm: crate::vm::Realm,
     pub names: crate::vm::Names,
     pub global_map: rustc_hash::FxHashMap<Atom, Value>,
     pub char_strs: Vec<crate::strings::StrId>,
+    /// Native function pointers for `Array.isArray`, `Array.prototype.push`, `Array.prototype.pop`
+    /// so `fast_math_of` can restore their `FastMath` tags without touching `builtins/array.rs`.
+    pub array_fast: Option<(NativeFn, NativeFn, NativeFn)>,
 }
 
 impl Image {
     /// Whether `atoms` started as this image's: its strings and atoms are the first of them.
     pub fn seeds(&self, atoms: &crate::strings::Strings) -> bool {
+        if atoms.has_base(&self.atoms) {
+            return true;
+        }
         let (bufs, count) = self.atoms.counts();
         let (have_bufs, have) = atoms.counts();
         have_bufs >= bufs
@@ -53,21 +59,102 @@ impl Image {
 pub(crate) fn image() -> &'static Image {
     static IMAGE: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
     IMAGE.get_or_init(|| {
+        let mut atoms = crate::strings::Strings::new();
+        atoms.gc_limit = usize::MAX;
         let mut vm = Vm::new_scratch(
             crate::host::RunHost::bare(),
             crate::Limits::default(),
-            crate::strings::Strings::new(),
+            atoms,
         );
+        vm.disable_gc();
         vm.setup();
+        let array_fast = extract_array_fast_fns(&vm);
+        vm.heap.freeze_for_image(&vm.shapes);
         Image {
-            atoms: std::mem::replace(&mut vm.atoms, crate::strings::Strings::new()),
+            atoms: std::mem::replace(&mut vm.atoms, crate::strings::Strings::new()).into_base(),
             heap: std::mem::replace(&mut vm.heap, crate::collector::Heap::with_capacity(0)),
             realm: vm.realm.clone(),
             names: vm.names.clone(),
             global_map: std::mem::take(&mut vm.global_map),
-            char_strs: std::mem::take(&mut vm.char_strs),
+            char_strs: std::mem::replace(&mut vm.char_strs, std::borrow::Cow::Borrowed(&[]))
+                .into_owned(),
+            array_fast,
         }
     })
+}
+
+fn tag_native_prop(vm: &mut Vm, holder: Id, name: &str, tag: FastMath) {
+    let Some(key) = vm.atoms.lookup(name) else {
+        return;
+    };
+    if let Some(Value::Obj(id)) = vm.heap[holder as usize].props.get(key, &vm.shapes)
+        && let Kind::Native { fast, .. } = &mut vm.heap[id as usize].kind
+    {
+        *fast = tag;
+    }
+}
+
+fn tag_array_fast_methods(vm: &mut Vm) {
+    if let Some(array_key) = vm.atoms.lookup("Array")
+        && let Some(&Value::Obj(array_ctor)) = vm.global_map.get(&array_key)
+    {
+        tag_native_prop(vm, array_ctor, "isArray", FastMath::ArrayIsArray);
+    }
+    let ap = vm.realm.array_proto;
+    tag_native_prop(vm, ap, "push", FastMath::ArrayPush);
+    tag_native_prop(vm, ap, "pop", FastMath::ArrayPop);
+}
+
+fn native_fn_prop(vm: &Vm, holder: Id, name: &str) -> Option<NativeFn> {
+    let key = vm.atoms.lookup(name)?;
+    let Value::Obj(id) = vm.heap[holder as usize].props.get(key, &vm.shapes)? else {
+        return None;
+    };
+    match &vm.heap[id as usize].kind {
+        Kind::Native { f, .. } => Some(*f),
+        _ => None,
+    }
+}
+
+fn extract_array_fast_fns(vm: &Vm) -> Option<(NativeFn, NativeFn, NativeFn)> {
+    let array_key = vm.atoms.lookup("Array")?;
+    let &Value::Obj(array_ctor) = vm.global_map.get(&array_key)? else {
+        return None;
+    };
+    let is_array = native_fn_prop(vm, array_ctor, "isArray")?;
+    let ap = vm.realm.array_proto;
+    let push = native_fn_prop(vm, ap, "push")?;
+    let pop = native_fn_prop(vm, ap, "pop")?;
+    Some((is_array, push, pop))
+}
+
+/// Restores the `FastMath` tag for any built-in native function (used on snapshot restore).
+pub(crate) fn fast_math_of(f: NativeFn) -> FastMath {
+    let fast = string::fast_math_of(f);
+    if fast != FastMath::None {
+        return fast;
+    }
+    if std::ptr::fn_addr_eq(f, collections::MAP_GET) {
+        return FastMath::MapGet;
+    }
+    if std::ptr::fn_addr_eq(f, collections::MAP_HAS) {
+        return FastMath::MapHas;
+    }
+    if std::ptr::fn_addr_eq(f, collections::SET_HAS) {
+        return FastMath::SetHas;
+    }
+    if let Some((is_array, push, pop)) = image().array_fast {
+        if std::ptr::fn_addr_eq(f, is_array) {
+            return FastMath::ArrayIsArray;
+        }
+        if std::ptr::fn_addr_eq(f, push) {
+            return FastMath::ArrayPush;
+        }
+        if std::ptr::fn_addr_eq(f, pop) {
+            return FastMath::ArrayPop;
+        }
+    }
+    FastMath::None
 }
 
 /// Prototypes of the standard-library kinds beyond the core ones in `Realm`.
@@ -206,7 +293,17 @@ pub fn ensure(vm: &mut Vm, bit: u16) {
     }
     vm.realm.std.loaded |= bit;
     if let Some((_, _, setup)) = LAZY.iter().find(|(b, _, _)| *b == bit) {
+        // The group's built-ins take their label classes as they are made (`Vm::classify_natives`): the objects
+        // `making_builtins` notes.
+        #[cfg(feature = "labels")]
+        let before = vm.lazy_builtins.len();
         vm.making_builtins(*setup);
+        #[cfg(feature = "labels")]
+        if vm.labels.is_some() {
+            let made: rustc_hash::FxHashSet<_> =
+                vm.lazy_builtins[before..].iter().copied().collect();
+            vm.classify_natives(Some(&made));
+        }
     }
 }
 
@@ -306,7 +403,7 @@ impl Vm {
             Some(proto),
             Kind::Native {
                 f,
-                data,
+                data: Slot::pack(data),
                 name,
                 length,
                 ctor: false,
@@ -351,7 +448,9 @@ impl Vm {
     pub(crate) fn constant(&mut self, target: Id, name: &'static str, v: Value) {
         let key = self.atoms.intern_static(name);
         self.heap.mark_contained(v);
-        self.heap[target as usize].props.insert(key, v, FIXED);
+        self.heap[target as usize]
+            .props
+            .insert(key, v, FIXED, &mut self.shapes);
     }
 
     /// A constructor whose `prototype` is `proto`; `data` reaches the native as its callee data.
@@ -362,7 +461,7 @@ impl Vm {
             Some(fp),
             Kind::Native {
                 f,
-                data,
+                data: Slot::pack(data),
                 name: name_atom,
                 length,
                 ctor: true,
@@ -372,7 +471,7 @@ impl Vm {
         let (pk, ck) = (self.names.prototype, self.names.constructor);
         self.heap[c as usize]
             .props
-            .insert(pk, Value::Obj(proto), FIXED);
+            .insert(pk, Value::Obj(proto), FIXED, &mut self.shapes);
         self.define_hidden(proto, ck, Value::Obj(c));
         self.global(name, Value::Obj(c));
         c
@@ -389,7 +488,7 @@ impl Vm {
 
     pub fn native_data(&self, callee: Id) -> Value {
         match &self.heap[callee as usize].kind {
-            Kind::Native { data, .. } => *data,
+            Kind::Native { data, .. } => data.get(),
             _ => Value::Undef,
         }
     }
@@ -399,9 +498,19 @@ impl Vm {
         let id = self.new_object();
         let (vk, dk) = (self.names.value, self.names.done);
         self.heap.mark_contained(value);
-        let props = &mut self.heap[id as usize].props;
-        props.push_new(vk, value, DEFAULT_FLAGS);
-        props.push_new(dk, Value::Bool(done), DEFAULT_FLAGS);
+        let slot = Slot::pack(value);
+        if !slot.is_uninit()
+            && let Some(shape) = self.shapes.iter_result_shape(vk, dk)
+        {
+            self.heap[id as usize].props = Props::Shaped2 {
+                values: Box::new([slot, Slot::pack(Value::Bool(done))]),
+                shape,
+            };
+        } else {
+            let props = &mut self.heap[id as usize].props;
+            props.push_new(vk, value, DEFAULT_FLAGS, &mut self.shapes);
+            props.push_new(dk, Value::Bool(done), DEFAULT_FLAGS, &mut self.shapes);
+        }
         Value::Obj(id)
     }
 
@@ -418,7 +527,7 @@ impl Vm {
             Some(object_proto),
             Kind::Native {
                 f: function_proto_call,
-                data: Value::Undef,
+                data: Slot::UNDEF,
                 name,
                 length: 0,
                 ctor: false,
@@ -452,12 +561,13 @@ impl Vm {
         let (gp, ck) = (self.realm.generator_proto, self.names.constructor);
         self.heap[gp as usize]
             .props
-            .push_new(ck, Value::Obj(gfp), 0);
+            .push_new(ck, Value::Obj(gfp), 0, &mut self.shapes);
         let values = self.native_fn("argumentsValues", 0, arguments_values, Value::Undef);
         self.realm.arguments_values = values.as_obj().unwrap_or(0);
 
         object::setup(self);
         array::setup(self);
+        tag_array_fast_methods(self);
         string::setup(self);
         collections::setup(self);
         iterator::setup(self);
@@ -524,12 +634,12 @@ pub fn builtin_string(vm: &mut Vm, v: &Value) -> Result<String, Value> {
         Kind::Array(items) => {
             let items = items.clone();
             let mut out = String::new();
-            for (i, item) in items.iter().enumerate() {
+            for (i, &item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                if !matches!(item, Value::Undef | Value::Null | Value::Uninit) {
-                    out.push_str(&builtin_string(vm, item)?);
+                if !item.is_nullish() && !item.is_uninit() {
+                    out.push_str(&builtin_string(vm, &item.get())?);
                 }
                 if out.len() > crate::ops::MAX_STRING_LEN {
                     return Err(vm.range_error("Invalid string length"));
@@ -601,6 +711,7 @@ pub fn describe_value(vm: &Vm, v: &Value) -> String {
     let tag = match v {
         Value::Undef | Value::Uninit => return "undefined".into(),
         Value::Null => return "null".into(),
+        Value::Token(_) => return "an opaque host token".into(),
         Value::Obj(id) => match &vm.heap[*id as usize].kind {
             Kind::Array(_) => return "an array".into(),
             Kind::Namespace(_) => return "a namespace reference".into(),
@@ -675,7 +786,9 @@ pub fn unsupported_callable(vm: &mut Vm, name: &str, role: &str, example: &str) 
 fn accessors(vm: &mut Vm, proto: Id, names: &[&'static str]) {
     for name in names {
         let k = vm.atoms.intern_static(name);
-        vm.heap[proto as usize].props.insert(k, Value::Uninit, 0);
+        vm.heap[proto as usize]
+            .props
+            .insert(k, Value::Uninit, 0, &mut vm.shapes);
     }
 }
 
@@ -711,10 +824,13 @@ pub fn accessor_error(vm: &mut Vm, this: Id, key: Atom) -> Value {
     let (pk, nk) = (vm.names.constructor, vm.names.name);
     let mut owner = Some(this);
     while let Some(o) = owner {
-        if matches!(vm.heap[o as usize].props.get(key), Some(Value::Uninit)) {
+        if matches!(
+            vm.heap[o as usize].props.get(key, &vm.shapes),
+            Some(Value::Uninit)
+        ) {
             break;
         }
-        owner = vm.heap[o as usize].proto;
+        owner = vm.heap[o as usize].proto();
     }
     let ctor = match owner.map(|o| vm.get_obj(o, pk)) {
         Some(Value::Obj(c)) => match vm.get_obj(c, nk) {

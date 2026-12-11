@@ -16,6 +16,7 @@ pub enum Ref {
     Str(StrId),
     Cell(u32),
     Atom(Atom),
+    Shape(crate::shape::ShapeId),
 }
 
 /// Every reference the VM holds outside its heap objects and cells: stacks, frames, globals, constants, the realm's
@@ -27,6 +28,46 @@ pub fn roots(vm: &Vm, visit: &mut impl FnMut(Ref)) {
 /// [`roots`], without the compiled program's constants when `measuring`: a heap measurement counts a literal
 /// only where the program stored it.
 pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
+    roots_non_code(vm, visit);
+    if !measuring {
+        roots_code_from(vm, (0, 0, 0), visit);
+    }
+}
+
+/// Every reference held by loaded bytecode tails starting at `(protos, consts, templates)`, always
+/// skipping the immutable `BootImage` prefix (`boot_protos_len`, `boot_consts_len`).
+pub fn roots_code_from(
+    vm: &Vm,
+    (from_protos, from_consts, from_templates): (usize, usize, usize),
+    visit: &mut impl FnMut(Ref),
+) {
+    let mut t = Tracer(visit);
+    // Built-in code (`Array.fromAsync`, no positions) and dynamically loaded named modules
+    // (`p.source != 0`): their atoms were made after the permanent ones, so they live by their
+    // code, without billing the run's heap limit.
+    let p_start = from_protos.max(vm.boot_protos_len as usize);
+    let protos_slice = vm.protos.get(p_start..).unwrap_or_default();
+    for p in protos_slice
+        .iter()
+        .filter(|p| p.meta.pos.is_empty() || p.source() != 0)
+    {
+        for a in p.atoms() {
+            t.atom(a);
+        }
+    }
+    let c_start = from_consts.max(vm.boot_consts_len as usize);
+    let consts_slice = vm.consts.get(c_start..).unwrap_or_default();
+    t.slot_vals(consts_slice);
+    let templates_slice = vm.templates_ref().get(from_templates..).unwrap_or_default();
+    for site in templates_slice {
+        t.vals(site.cooked.iter().flatten());
+        t.vals(site.raw.iter());
+    }
+}
+
+/// Every non-bytecode root the VM holds outside its heap objects and cells (all of [`roots`] except
+/// `vm.protos`, `vm.consts`, and `vm.templates`).
+pub fn roots_non_code(vm: &Vm, visit: &mut impl FnMut(Ref)) {
     let mut t = Tracer(visit);
     t.slots(&vm.stack);
     for f in &vm.frames {
@@ -37,7 +78,9 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
         t.vals(s.exports.iter());
     }
     if let Some(live) = &vm.live {
-        t.vals(live.values());
+        for s in live.slots() {
+            t.slot_val(s);
+        }
     }
     for &(store, _) in &vm.lends {
         t.id(store);
@@ -52,25 +95,6 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     if let Some(resolved) = &vm.resolved_globals {
         for a in resolved.iter() {
             t.atom(*a);
-        }
-    }
-    if !measuring {
-        // Built-in code (`Array.fromAsync`, no positions) and dynamically loaded named modules
-        // (`p.source != 0`): their atoms were made after the permanent ones, so they live by their
-        // code, without billing the run's heap limit.
-        for p in vm
-            .protos
-            .iter()
-            .filter(|p| p.meta.pos.is_empty() || p.source() != 0)
-        {
-            for a in p.atoms() {
-                t.atom(a);
-            }
-        }
-        t.vals(vm.consts.iter());
-        for site in vm.templates_ref() {
-            t.vals(site.cooked.iter().flatten());
-            t.vals(site.raw.iter());
         }
     }
     let std = &vm.realm.std;
@@ -104,9 +128,11 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
     }
     for j in &vm.jobs {
         match j {
-            Job::Reaction(r, o, _) => {
-                t.reaction(r);
-                t.outcome(o);
+            Job::Reaction {
+                reaction, value, ..
+            } => {
+                t.reaction(reaction);
+                t.slot_val(*value);
             }
             Job::Thenable {
                 promise,
@@ -114,13 +140,33 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
                 then,
             } => {
                 t.id(*promise);
-                t.val(thenable);
-                t.val(then);
+                t.slot_val(*thenable);
+                t.slot_val(*then);
             }
         }
     }
     for (p, _) in &vm.inbox {
         t.id(*p);
+    }
+    // The built-ins the run's labels class, and the atoms they are named by (`label_vm.rs`): one the program deleted
+    // stays, so the table never names an object or an atom the collector freed or made again.
+    #[cfg(feature = "labels")]
+    if let Some(l) = vm.labels.as_deref() {
+        for id in l.classes.borrow().keys() {
+            t.id(*id);
+        }
+        for name in l.names.borrow().values() {
+            match name {
+                crate::label_vm::NameOf::Global(a) | crate::label_vm::NameOf::Member(_, a) => {
+                    t.atom(*a)
+                }
+                crate::label_vm::NameOf::Of(g, _, k) => {
+                    t.atom(*g);
+                    t.atom(*k);
+                }
+                crate::label_vm::NameOf::Text(_) => {}
+            }
+        }
     }
     for c in &vm.coroutines {
         if let Some(s) = &c.saved {
@@ -195,54 +241,231 @@ pub fn roots_but(vm: &Vm, measuring: bool, visit: &mut impl FnMut(Ref)) {
 }
 
 /// Every reference an object holds: its prototype, its properties, and what its kind keeps.
-pub fn children(o: &Obj, visit: &mut impl FnMut(Ref)) {
+#[allow(dead_code)]
+pub fn children(o: &Obj, shapes: &crate::shape::ShapeTable, visit: &mut impl FnMut(Ref)) {
     head(o, visit);
-    bulk(o, 0, usize::MAX, visit);
+    bulk_of::<true>(o, shapes, 0, usize::MAX, visit);
 }
 
-/// What `o` holds apart from its [`bulk`]: a bounded number of references, unless its kind keeps a list (a bound
+/// Every reference an object holds, for the GC write barrier (`Heap::barrier`) which has no
+/// `&ShapeTable`: emits `Ref::Shape(shape)` for shaped objects so `Marker::propagate` marks their
+/// property key atoms, and traces all property value slots and kind entries immediately.
+pub fn barrier_children(o: &Obj, visit: &mut impl FnMut(Ref)) {
+    head(o, visit);
+    let mut t = Tracer(visit);
+    match &o.props {
+        Props::Empty => {}
+        Props::Inline1 { value, key, .. } => {
+            t.atom(*key);
+            t.slot_val(*value);
+        }
+        Props::Shaped2 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::Shaped4 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::Shaped8 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::Shaped16 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::Shaped32 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::Shaped64 { shape, values } => {
+            if !shape.is_empty() {
+                (t.0)(Ref::Shape(*shape));
+                t.slot_vals(&values[..]);
+            }
+        }
+        Props::Shared(d) => {
+            for p in &d.items {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+        }
+        Props::Boot(b) => {
+            for p in &b.items {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+        }
+        Props::Dict(d) => {
+            for p in &d.items {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+        }
+    }
+    bulk_kind::<true>(&mut t, &o.kind, 0, usize::MAX);
+}
+
+/// What `o` holds apart from its [`bulk_of`]: a bounded number of references, unless its kind keeps a list (a bound
 /// function's arguments, a promise's reactions, a generator's saved stack).
 pub fn head(o: &Obj, visit: &mut impl FnMut(Ref)) {
     Tracer(visit).head(o);
 }
 
-/// The slots of `o` from `from` to `to`, of the [`bulk_len_of::<true>`] there are: its properties (key and value), then its
-/// elements or entries. These are what may be long, which the collector traces a range at a time.
-pub fn bulk(o: &Obj, from: usize, to: usize, visit: &mut impl FnMut(Ref)) {
-    bulk_of::<true>(o, from, to, visit)
-}
-
-/// [`bulk`], with `WeakMap` and `WeakSet` entries traced as a Map's unless `EPHEMERONS`: the collector's marking
-/// traces so in a run that has made no weak table, where it is the same thing, at what tracing cost before weak tables.
+/// The slots of `o` from `from` to `to`, with `WeakMap` and `WeakSet` entries traced as a Map's unless `EPHEMERONS`:
+/// the collector's marking traces so in a run that has made no weak table, where it is the same thing, at what
+/// tracing cost before weak tables.
 pub fn bulk_of<const EPHEMERONS: bool>(
     o: &Obj,
+    shapes: &crate::shape::ShapeTable,
     from: usize,
     to: usize,
     visit: &mut impl FnMut(Ref),
 ) {
     let mut t = Tracer(visit);
-    let props = &o.props.items;
-    for p in range(props, from, to) {
-        t.atom(p.key);
-        t.val(&p.value());
+    o.props.trace_range(shapes, from, to, &mut |k, v| {
+        t.atom(k);
+        t.slot_val(v);
+    });
+    let plen = o.props.len(shapes);
+    let (from, to) = (from.saturating_sub(plen), to.saturating_sub(plen));
+    bulk_kind::<EPHEMERONS>(&mut t, &o.kind, from, to);
+}
+
+/// Like [`bulk_of`], for GC marking and heap measurement: for `Props::Shaped*` with a non-empty
+/// shape, emits `Ref::Shape(*shape)` once when `from == 0` and traces only the value slots in
+/// `from..to`, letting callers deduplicate per-shape property-key atom visits.
+pub fn gc_bulk_of<const EPHEMERONS: bool>(
+    o: &Obj,
+    shapes: &crate::shape::ShapeTable,
+    from: usize,
+    to: usize,
+    visit: &mut impl FnMut(Ref),
+) {
+    let mut t = Tracer(visit);
+    let plen = match &o.props {
+        Props::Empty => 0,
+        Props::Inline1 { value, key, .. } => {
+            if from == 0 && to > 0 {
+                t.atom(*key);
+                t.slot_val(*value);
+            }
+            1
+        }
+        Props::Shaped2 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shaped4 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shaped8 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shaped16 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shaped32 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shaped64 { shape, values } => {
+            trace_shaped(&mut t, *shape, &values[..], shapes, from, to)
+        }
+        Props::Shared(d) => {
+            for p in range(&d.items, from, to) {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+            d.items.len()
+        }
+        Props::Boot(b) => {
+            for p in range(&b.items, from, to) {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+            b.items.len()
+        }
+        Props::Dict(d) => {
+            for p in range(&d.items, from, to) {
+                t.atom(p.key);
+                t.slot_val(p.slot());
+            }
+            d.items.len()
+        }
+    };
+    let (from, to) = (from.saturating_sub(plen), to.saturating_sub(plen));
+    bulk_kind::<EPHEMERONS>(&mut t, &o.kind, from, to);
+}
+
+#[inline(always)]
+fn trace_shaped(
+    t: &mut Tracer<'_, impl FnMut(Ref)>,
+    shape: crate::shape::ShapeId,
+    values: &[Slot],
+    shapes: &crate::shape::ShapeTable,
+    from: usize,
+    to: usize,
+) -> usize {
+    if shape.is_empty() {
+        return 0;
     }
-    let (from, to) = (
-        from.saturating_sub(props.len()),
-        to.saturating_sub(props.len()),
-    );
-    match &o.kind {
-        Kind::Array(items) | Kind::Arguments(items) => t.vals(range(items, from, to)),
+    if from == 0 {
+        (t.0)(Ref::Shape(shape));
+    }
+    let plen = shapes.len_of(shape);
+    let start = from.min(plen);
+    let end = to.min(plen);
+    t.slot_vals(&values[start..end]);
+    plen
+}
+
+fn bulk_kind<const EPHEMERONS: bool>(
+    t: &mut Tracer<'_, impl FnMut(Ref)>,
+    kind: &Kind,
+    from: usize,
+    to: usize,
+) {
+    match kind {
+        Kind::Array(items) | Kind::Arguments(items) => t.slot_vals(range(items, from, to)),
         Kind::ListIter { items, .. } => t.vals(range(items, from, to)),
-        Kind::Map(m) | Kind::Set(m) => {
-            for (k, v) in range(m.slots(), from, to).iter().flatten() {
-                t.val(k);
-                t.val(v);
+        Kind::Map(m) => {
+            for &(k, v) in range(m.slots(), from, to) {
+                if !k.is_tombstone() {
+                    t.slot_val(k);
+                    t.slot_val(v);
+                }
             }
         }
-        Kind::WeakMap(m) | Kind::WeakSet(m) if !EPHEMERONS => {
-            for (k, v) in range(m.slots(), from, to).iter().flatten() {
-                t.val(k);
-                t.val(v);
+        Kind::Set(s) => {
+            for &k in range(s.slots(), from, to) {
+                if !k.is_tombstone() {
+                    t.slot_val(k);
+                }
+            }
+        }
+        Kind::WeakMap(m) if !EPHEMERONS => {
+            for &(k, v) in range(m.slots(), from, to) {
+                if !k.is_tombstone() {
+                    t.slot_val(k);
+                    t.slot_val(v);
+                }
+            }
+        }
+        Kind::WeakSet(s) if !EPHEMERONS => {
+            for &k in range(s.slots(), from, to) {
+                if !k.is_tombstone() {
+                    t.slot_val(k);
+                }
             }
         }
         // WeakMap and WeakSet entries are ephemerons, traced by the collector and heap meter.
@@ -251,13 +474,15 @@ pub fn bulk_of<const EPHEMERONS: bool>(
 }
 
 /// How many slots [`bulk_of`] has for `o`.
-pub fn bulk_len_of<const EPHEMERONS: bool>(o: &Obj) -> usize {
-    o.props.items.len()
+pub fn bulk_len_of<const EPHEMERONS: bool>(o: &Obj, shapes: &crate::shape::ShapeTable) -> usize {
+    o.props.len(shapes)
         + match &o.kind {
             Kind::Array(items) | Kind::Arguments(items) => items.len(),
             Kind::ListIter { items, .. } => items.len(),
-            Kind::Map(m) | Kind::Set(m) => m.slots().len(),
-            Kind::WeakMap(m) | Kind::WeakSet(m) if !EPHEMERONS => m.slots().len(),
+            Kind::Map(m) => m.slots().len(),
+            Kind::Set(s) => s.slots().len(),
+            Kind::WeakMap(m) if !EPHEMERONS => m.slots().len(),
+            Kind::WeakSet(s) if !EPHEMERONS => s.slots().len(),
             _ => 0,
         }
 }
@@ -282,6 +507,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
         match v {
             Value::Big(id) if !crate::builtins::bigint::on_heap(*id) => {}
             Value::Obj(id) | Value::Big(id) => (self.0)(Ref::Obj(*id)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(id) => (self.0)(Ref::Obj(*id)),
             Value::Str(s) => (self.0)(Ref::Str(*s)),
             _ => {}
         }
@@ -293,12 +520,28 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
         }
     }
 
-    fn slots(&mut self, slots: &[Slot]) {
-        for s in slots {
-            if let Ok(c) = u32::try_from(s.0) {
-                (self.0)(Ref::Cell(c));
-            }
+    #[inline(always)]
+    fn slot_val(&mut self, s: Slot) {
+        if !s.is_num() {
             self.val(&s.get());
+        }
+    }
+
+    fn slot_vals(&mut self, slots: &[Slot]) {
+        for &s in slots {
+            self.slot_val(s);
+        }
+    }
+
+    fn slots(&mut self, slots: &[Slot]) {
+        for &s in slots {
+            if s.is_num() {
+                if let Ok(c) = u32::try_from(s.0) {
+                    (self.0)(Ref::Cell(c));
+                }
+            } else {
+                self.val(&s.get());
+            }
         }
     }
 
@@ -345,8 +588,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 on_rej,
                 derived,
             } => {
-                self.val(on_ful);
-                self.val(on_rej);
+                self.slot_val(*on_ful);
+                self.slot_val(*on_rej);
                 self.id(*derived);
             }
             Reaction::Await(_) | Reaction::Program => {}
@@ -354,12 +597,12 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
             Reaction::Resolve(t) => self.id(*t),
             Reaction::Comb { comb, .. } => self.id(*comb),
             Reaction::Finally { cleanup, derived } => {
-                self.val(cleanup);
+                self.slot_val(*cleanup);
                 self.id(*derived);
             }
-            Reaction::Restore { derived, outcome } => {
+            Reaction::Restore { derived, value, .. } => {
                 self.id(*derived);
-                self.outcome(outcome);
+                self.slot_val(*value);
             }
             Reaction::AwaitGen(g) | Reaction::GenReturn(g) => self.id(*g),
             Reaction::FromSync { made, close, .. } => {
@@ -368,11 +611,13 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                     self.id(*c);
                 }
             }
+            #[cfg(feature = "labels")]
+            Reaction::Relabel { target, .. } => self.id(*target),
         }
     }
 
     fn head(&mut self, o: &Obj) {
-        if let Some(p) = o.proto {
+        if let Some(p) = o.proto() {
             self.id(p);
         }
         match &o.kind {
@@ -406,31 +651,32 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 }
             }
             Kind::Closure(c) => {
-                self.val(&c.this);
-                self.val(&c.home);
-                self.val(&c.fields);
+                self.slot_val(c.this);
+                self.slot_val(c.home);
+                self.slot_val(c.fields);
                 for cell in c.upvals.iter() {
                     (self.0)(Ref::Cell(*cell));
                 }
             }
             Kind::Native { data, name, .. } => {
                 self.atom(*name);
-                self.val(data);
+                self.slot_val(*data);
             }
             Kind::Bound(b) => {
                 self.val(&b.0);
                 self.val(&b.1);
                 self.vals(b.2.iter());
             }
-            Kind::Promise(p) => {
-                match &p.state {
-                    PromiseState::Pending => {}
-                    PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => self.val(v),
+            Kind::Promise(p) => match &p.reactions {
+                PromiseState::PendingNone => {}
+                PromiseState::PendingOne(r) => self.reaction(r),
+                PromiseState::PendingMany(list) => {
+                    for r in &list.0 {
+                        self.reaction(r);
+                    }
                 }
-                for r in &p.reactions {
-                    self.reaction(r);
-                }
-            }
+                PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => self.slot_val(*v),
+            },
             Kind::Generator(g) => self.gen_state(g),
             Kind::ArrayIter { target, .. }
             | Kind::MapIter { target, .. }
@@ -459,6 +705,8 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                         }
                     }
                     HelperOp::Wrap | HelperOp::Take(_) | HelperOp::Drop(_) => {}
+                    #[cfg(feature = "labels")]
+                    HelperOp::Label(_) => {}
                 }
             }
             Kind::Url(u) => self.id(u.params),
@@ -475,12 +723,23 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                 }
             }
             Kind::Accessor(a) => {
-                self.val(&a.get);
-                self.val(&a.set);
+                self.slot_val(a.get);
+                self.slot_val(a.set);
             }
             Kind::AsyncFromSync { sync, next } => {
                 self.id(*sync);
-                self.val(next);
+                self.slot_val(*next);
+            }
+            #[cfg(feature = "labels")]
+            Kind::Labeled { value, .. } => self.val(value),
+            #[cfg(feature = "labels")]
+            Kind::LabeledText(t) => self.val(&t.value),
+            #[cfg(feature = "labels")]
+            Kind::LabeledFrom(f) => {
+                self.val(&f.value);
+                for (v, _) in f.inputs.iter() {
+                    self.val(v);
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 import type { Json } from "../data.js"
 import { type Engine, engines, preferEngine } from "../engine.js"
 import type { Run, Setup } from "./execute.js"
+import { globalNames } from "./globals.js"
 import type { Interpreter } from "./interpreter.js"
 import { MAX_VALUE_DEPTH_LIMIT } from "./limits.js"
 
@@ -42,6 +43,19 @@ export type Translate = {
   readonly promises?: "error" | "await" | undefined
 }
 
+/** A runtime's global object; see `Options.globalObject`. */
+export type GlobalObject = {
+  /** The name it is bound to, such as `"globalThis"`: an identifier no built-in or host global has. */
+  readonly name: string
+  /** What it holds when it is made, as JSON data. */
+  readonly properties?: Readonly<Record<string, Json>> | undefined
+  /**
+   * What assigning a name nothing declares, and the global object doesn't have, does: `"throw"` (the default) fails with
+   * `Unknown identifier`, as without a global object; `"create"` adds it to the global object.
+   */
+  readonly undeclaredAssignment?: "throw" | "create" | undefined
+}
+
 /** A runtime's host globals for one run: `Host.fn`, `Host.durableFn`, `Host.namespace`, and plain values of them. */
 export type Globals = Readonly<Record<string, unknown>>
 
@@ -72,6 +86,14 @@ export type Options<G extends Globals = Globals> = {
    * `false` makes them for every run. Default `true`.
    */
   readonly reuse?: boolean | undefined
+  /**
+   * An ordinary object bound to `globalObject.name`, as `globalThis` is in JavaScript; none by default. A name no scope
+   * declares and no host global, built-in or session binding has is looked up among its own data properties, for a read,
+   * `typeof` or an assignment. A run makes it when it starts, and saves it with its state. A session makes it once, as a
+   * `const` binding saved with the session that no cell may declare again; a restored session that already has a binding
+   * of that name takes it as the global object when it holds a plain object, and fails otherwise.
+   */
+  readonly globalObject?: GlobalObject | undefined
 }
 
 /** Options for `Runtime.program`. */
@@ -107,12 +129,26 @@ export const makeSetup = <R>(options: Options<Globals>): Setup<R> => {
       promises: options.translate?.promises ?? "error",
     },
     idle: options.reuse === false ? undefined : idle,
+    globalObject: validateGlobalObject(options.globalObject),
   }
   if (options.engine !== undefined) {
     if (!engines.includes(options.engine)) throw new RangeError(`engine must be one of ${engines.join(", ")}.`)
     preferEngine(options.engine)
   }
   return setup
+}
+
+const validateGlobalObject = (option: GlobalObject | undefined): Setup<unknown>["globalObject"] => {
+  if (option === undefined) return undefined
+  if (typeof option.name !== "string" || !/^[A-Za-z_$][\w$]*$/.test(option.name)) {
+    throw new RangeError("globalObject.name must be an identifier.")
+  }
+  if (globalNames.has(option.name)) throw new RangeError(`globalObject.name '${option.name}' is a built-in global.`)
+  const assignment = option.undeclaredAssignment ?? "throw"
+  if (assignment !== "throw" && assignment !== "create") {
+    throw new RangeError('globalObject.undeclaredAssignment must be "throw" or "create".')
+  }
+  return { name: option.name, properties: option.properties ?? {}, create: assignment === "create" }
 }
 
 const validateLimit = (name: string, value: number | undefined, minimum: number, maximum?: number): number | undefined => {

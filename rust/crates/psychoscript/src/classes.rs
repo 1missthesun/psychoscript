@@ -90,10 +90,10 @@ impl Vm {
         };
         let proto = self.alloc(Obj::new(proto_of_proto, Kind::Ordinary));
         if let Some(p) = parent {
-            self.heap[ctor as usize].proto = Some(p);
+            self.heap[ctor as usize].set_proto(Some(p));
         }
         if let Kind::Closure(c) = &mut self.heap[ctor as usize].kind {
-            c.home = Value::Obj(proto);
+            c.home = Slot::pack(Value::Obj(proto));
         }
         let (pk, ck) = (self.names.prototype, self.names.constructor);
         self.define_flags(ctor, pk, Value::Obj(proto), FIXED);
@@ -142,14 +142,9 @@ impl Vm {
     /// Sets a property's value and attributes, replacing whatever was there (the reference's `define`).
     pub(crate) fn define_flags(&mut self, id: Id, key: Atom, val: Value, flags: u8) {
         self.heap.mark_contained(val);
-        let o = &mut self.heap[id as usize];
-        match o.props.find(key) {
-            Some(i) => {
-                o.props.items[i].set_value(val);
-                o.props.items[i].flags = flags;
-            }
-            None => o.props.push_new(key, val, flags),
-        }
+        self.heap[id as usize]
+            .props
+            .define_with_flags(key, val, flags, &mut self.shapes);
     }
 
     /// `Op::DefineMethod`.
@@ -166,7 +161,7 @@ impl Vm {
         let home = self.stack[at].get().as_obj().unwrap_or(0);
         let Value::Obj(fid) = f else { return Ok(()) };
         if let Kind::Closure(c) = &mut self.heap[fid as usize].kind {
-            c.home = Value::Obj(home);
+            c.home = Slot::pack(Value::Obj(home));
         }
         if key == self.names.prototype && self.class_of(&Value::Obj(home)) != 0 {
             return Err(
@@ -226,21 +221,21 @@ impl Vm {
         }
         self.heap[fid as usize]
             .props
-            .prop(self.names.name)
+            .prop(self.names.name, &self.shapes)
             .is_some_and(|p| p.flags & ACCESSOR != 0 || !matches!(p.value(), Value::Str(_)))
     }
 
     /// `Op::SetFields`.
     pub(crate) fn set_fields(&mut self) {
-        let f = self.pop();
+        let f = self.stack.pop().unwrap_or(Slot::UNDEF);
         let n = self.stack.len();
-        let (ctor, proto) = (self.stack[n - 2].get(), self.stack[n - 1].get());
-        if let Value::Obj(fid) = f
+        let (ctor, proto) = (self.stack[n - 2], self.stack[n - 1]);
+        if let Some(fid) = f.obj()
             && let Kind::Closure(c) = &mut self.heap[fid as usize].kind
         {
             c.home = proto;
         }
-        if let Value::Obj(cid) = ctor
+        if let Some(cid) = ctor.obj()
             && let Kind::Closure(c) = &mut self.heap[cid as usize].kind
         {
             c.fields = f;
@@ -250,20 +245,20 @@ impl Vm {
     /// `Op::InitFields` in the frame whose callee is at `callee`: calls the class's field initializer on `this` (on
     /// top), or gives undefined when it has none. Whether a frame was pushed.
     pub(crate) fn init_fields(&mut self, callee: Value) -> Result<bool, Value> {
-        let this = self.pop();
+        let this = self.stack.pop().unwrap_or(Slot::UNDEF);
         let fields = match callee {
             Value::Obj(id) => match &self.heap[id as usize].kind {
                 Kind::Closure(c) => c.fields,
-                _ => Value::Undef,
+                _ => Slot::UNDEF,
             },
-            _ => Value::Undef,
+            _ => Slot::UNDEF,
         };
-        if let Value::Undef = fields {
-            self.push(Value::Undef);
+        if fields.is_undef() {
+            self.stack.push(Slot::UNDEF);
             return Ok(false);
         }
-        self.push(fields);
-        self.push(this);
+        self.stack.push(fields);
+        self.stack.push(this);
         self.call_op(0)
     }
 
@@ -274,7 +269,7 @@ impl Vm {
         if let Value::Obj(fid) = f
             && let Kind::Closure(c) = &mut self.heap[fid as usize].kind
         {
-            c.home = ctor;
+            c.home = Slot::pack(ctor);
         }
         self.push(f);
         self.push(ctor);
@@ -298,7 +293,7 @@ impl Vm {
         };
         let new_target = self.stack[base + nt as usize].get().as_obj().unwrap_or(0);
         let callee = self.stack[base - 2].get().as_obj().unwrap_or(0);
-        let parent = self.heap[callee as usize].proto;
+        let parent = self.heap[callee as usize].proto();
         let fpos = self.stack.len();
         self.push(Value::Undef);
         self.push(Value::Undef);
@@ -339,7 +334,7 @@ impl Vm {
     fn super_base(&mut self, home: Value) -> Result<Id, Value> {
         match home {
             Value::Obj(h) => {
-                match self.heap[h as usize].proto {
+                match self.heap[h as usize].proto() {
                     Some(p) => Ok(p),
                     None => Err(self
                         .type_error("Cannot use 'super' here: the home object has no prototype.")),
@@ -355,8 +350,18 @@ impl Vm {
         key: Atom,
         flags: u8,
     ) -> Result<Option<(Value, Value)>, Value> {
+        // A labeled key decides which property is read (`Vm::key_through`): what is read carries its labels.
+        #[cfg(feature = "labels")]
+        let mut key_set = 0;
         let key = if flags & 2 != 0 {
             let k = self.pop();
+            // `Op::ToKey` asked about it already (`DecisionKind::Key`).
+            #[cfg(feature = "labels")]
+            let k = {
+                let (inner, set) = self.unlabel(&k);
+                key_set = set;
+                inner
+            };
             self.key_of(&k)?
         } else {
             key
@@ -374,6 +379,8 @@ impl Vm {
             }
             return Ok(Some((g, this)));
         }
+        #[cfg(feature = "labels")]
+        let v = self.relabel(v, key_set);
         self.push(v);
         if flags & 1 != 0 {
             self.push(this);
@@ -386,7 +393,7 @@ impl Vm {
     fn read_with_receiver(&mut self, proto: Id, key: Atom, receiver: Value) -> Value {
         let mut cur = Some(proto);
         while let Some(c) = cur {
-            if let Some(p) = self.heap[c as usize].props.prop(key) {
+            if let Some(p) = self.heap[c as usize].props.prop(key, &self.shapes) {
                 if p.flags & ACCESSOR == 0 {
                     if let Value::Uninit = p.value() {
                         // A built-in accessor serves the receiver if it is of its kind.
@@ -403,7 +410,7 @@ impl Vm {
             if self.has_own(c, key) {
                 return self.get_obj(c, key);
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         Value::Undef
     }
@@ -464,7 +471,7 @@ impl Vm {
     fn slot_on_chain(&self, id: Id, key: Atom) -> Option<(Value, bool)> {
         let mut cur = Some(id);
         while let Some(c) = cur {
-            if let Some(p) = self.heap[c as usize].props.prop(key) {
+            if let Some(p) = self.heap[c as usize].props.prop(key, &self.shapes) {
                 if p.flags & ACCESSOR != 0 {
                     return Some((p.value(), false));
                 }
@@ -473,7 +480,7 @@ impl Vm {
             if self.has_own(c, key) {
                 return None;
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         None
     }
@@ -535,7 +542,7 @@ impl Vm {
     pub(crate) fn home_of(&self, callee: Value) -> Value {
         match callee {
             Value::Obj(id) => match &self.heap[id as usize].kind {
-                Kind::Closure(c) => c.home,
+                Kind::Closure(c) => c.home.get(),
                 _ => Value::Undef,
             },
             _ => Value::Undef,
@@ -560,7 +567,7 @@ impl Vm {
             n if n.is_empty() => "(anonymous)".to_owned(),
             n => n,
         };
-        let parent = match self.heap[id as usize].proto {
+        let parent = match self.heap[id as usize].proto() {
             Some(p)
                 if self.class_of(&Value::Obj(id)) == CLASS_DERIVED
                     && self.heap[p as usize].is_callable() =>
@@ -578,11 +585,11 @@ impl Vm {
 
     /// The class an instance was made by, from its prototype's own `constructor`, without running program code.
     pub(crate) fn instance_class_name(&mut self, id: Id) -> Option<String> {
-        let proto = self.heap[id as usize].proto?;
+        let proto = self.heap[id as usize].proto()?;
         let ck = self.names.constructor;
         let ctor = self.heap[proto as usize]
             .props
-            .prop(ck)
+            .prop(ck, &self.shapes)
             .filter(|p| p.flags & ACCESSOR == 0)
             .map(|p| p.value())?;
         if self.class_of(&ctor) == 0 {

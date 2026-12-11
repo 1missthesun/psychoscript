@@ -2069,9 +2069,21 @@ fn compile_options_line_offset_shifts_errors_stacks_calls_and_locations() {
     assert_eq!(compile_error.kind, DiagnosticKind::ParseError);
     assert_eq!(compile_error.location, Some((1, 7)));
     assert!(
-        compile_error.message_lossy().contains("<program>:1:7"),
+        compile_error
+            .message_lossy()
+            .ends_with("<program>:1:7\n\n> 1 | const = ;\n    |       ^"),
         "message: {}",
         compile_error.message_lossy()
+    );
+    let later = rt
+        .compile_with("\nconst a = 1\nconst = ;", &options)
+        .expect_err("a compile error is reported");
+    assert!(
+        later
+            .message_lossy()
+            .ends_with("<program>:2:7\n\n  1 | const a = 1\n> 2 | const = ;\n    |       ^"),
+        "message: {}",
+        later.message_lossy()
     );
 
     let compiled = rt

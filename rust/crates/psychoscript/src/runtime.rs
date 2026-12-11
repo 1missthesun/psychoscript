@@ -260,6 +260,39 @@ impl ProgramOptions {
     }
 }
 
+/// The reference's `globalObject` option: an ordinary object bound to `name`, whose own data properties names no scope
+/// declares fall back to. Not supported by this engine yet: [`Runtime::global_object`] refuses it.
+#[derive(Clone, Debug)]
+pub struct GlobalObject {
+    /// The name it is bound to, such as `"globalThis"`.
+    pub name: String,
+    /// What it holds when it is made.
+    pub properties: Vec<(HostString, Data)>,
+    /// What assigning a name nothing declares, and the global object doesn't have, does.
+    pub undeclared_assignment: UndeclaredAssignment,
+}
+
+impl GlobalObject {
+    /// A global object bound to `name`, empty, refusing undeclared assignments.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            properties: Vec::new(),
+            undeclared_assignment: UndeclaredAssignment::default(),
+        }
+    }
+}
+
+/// The reference's `globalObject.undeclaredAssignment`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UndeclaredAssignment {
+    /// Fails with `Unknown identifier`, as without a global object.
+    #[default]
+    Throw,
+    /// Adds the name to the global object.
+    Create,
+}
+
 type GlobalsFn = dyn Fn(&Run) -> Vec<(String, HostValue)> + Send + Sync;
 
 /// Where a runtime's globals come from, one entry per registration, in the order they were added.
@@ -277,7 +310,8 @@ enum ModuleSource {
 }
 
 /// The boot image a runtime's boot modules made, once something needs it.
-type BootCache = Arc<std::sync::OnceLock<Result<Arc<crate::extension::BootImage>, Diagnostic>>>;
+type BootCacheCell = std::sync::OnceLock<Result<Arc<crate::extension::BootImage>, Diagnostic>>;
+type BootCache = Arc<BootCacheCell>;
 
 /// What a runtime shares with every run it starts.
 #[derive(Clone)]
@@ -294,6 +328,12 @@ pub(crate) struct Setup {
     pub locale: Option<Arc<dyn crate::locale::LocaleProvider>>,
     pub clock: Option<Arc<dyn crate::providers::ClockProvider>>,
     pub random: Option<Arc<dyn crate::providers::RandomProvider>>,
+    /// The hook of `Runtime::labels`, which turns labels on.
+    #[cfg(feature = "labels")]
+    pub labels: Option<Arc<crate::labels::LabelHook>>,
+    /// What `Runtime::derivations` picks, and its hook.
+    #[cfg(feature = "labels")]
+    pub derivations: Option<Arc<crate::labels::Derivations>>,
     pub measure_heap: bool,
     pub offload: bool,
     /// Native stack given to compiling a program or module in place; below the run budget, deeper programs move to a
@@ -316,6 +356,10 @@ impl Default for Setup {
             locale: None,
             clock: None,
             random: None,
+            #[cfg(feature = "labels")]
+            labels: None,
+            #[cfg(feature = "labels")]
+            derivations: None,
             measure_heap: false,
             offload: true,
             compile_stack_bytes: crate::run::RUN_STACK_BUDGET,
@@ -384,6 +428,84 @@ impl Setup {
                 .get_or_init(|| crate::extension::BootImage::build(&self.boot_modules))
                 .clone(),
         )
+    }
+
+    pub(crate) fn boot_cache_addr(&self) -> usize {
+        Arc::as_ptr(&self.boot_cache) as usize
+    }
+
+    pub(crate) fn boot_cache_entry(
+        &self,
+    ) -> Option<&Result<Arc<crate::extension::BootImage>, Diagnostic>> {
+        self.boot_cache.get()
+    }
+
+    pub(crate) fn boot_cache_slot_bytes() -> usize {
+        std::mem::size_of::<BootCacheCell>()
+    }
+
+    pub(crate) fn config_table_bytes(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        let mut bytes = crate::mem_stats::vec_bytes(&self.globals_sources)
+            .saturating_add(crate::mem_stats::vec_bytes(&self.module_sources));
+        for source in &self.globals_sources {
+            match source {
+                GlobalsSource::Direct(f) => {
+                    let addr = Arc::as_ptr(f).cast::<()>() as usize;
+                    if seen_shared.insert(addr) {
+                        bytes = bytes
+                            .saturating_add(crate::mem_stats::arc_overhead())
+                            .saturating_add(std::mem::size_of_val(&**f));
+                    }
+                }
+                GlobalsSource::Extension(ext) => {
+                    let addr = Arc::as_ptr(ext).cast::<()>() as usize;
+                    if seen_shared.insert(addr) {
+                        bytes = bytes
+                            .saturating_add(crate::mem_stats::arc_overhead())
+                            .saturating_add(std::mem::size_of_val(&**ext));
+                    }
+                }
+            }
+        }
+        for source in &self.module_sources {
+            let entries = match source {
+                ModuleSource::Direct(entries) | ModuleSource::Extension(entries) => entries,
+            };
+            bytes = bytes.saturating_add(crate::mem_stats::vec_bytes(entries));
+            for (k, v) in entries {
+                bytes = bytes
+                    .saturating_add(k.capacity())
+                    .saturating_add(v.capacity());
+            }
+        }
+        if let Some(locale) = &self.locale {
+            let addr = Arc::as_ptr(locale).cast::<()>() as usize;
+            if seen_shared.insert(addr) {
+                bytes = bytes
+                    .saturating_add(crate::mem_stats::arc_overhead())
+                    .saturating_add(std::mem::size_of_val(&**locale));
+            }
+        }
+        if let Some(clock) = &self.clock {
+            let addr = Arc::as_ptr(clock).cast::<()>() as usize;
+            if seen_shared.insert(addr) {
+                bytes = bytes
+                    .saturating_add(crate::mem_stats::arc_overhead())
+                    .saturating_add(std::mem::size_of_val(&**clock));
+            }
+        }
+        if let Some(random) = &self.random {
+            let addr = Arc::as_ptr(random).cast::<()>() as usize;
+            if seen_shared.insert(addr) {
+                bytes = bytes
+                    .saturating_add(crate::mem_stats::arc_overhead())
+                    .saturating_add(std::mem::size_of_val(&**random));
+            }
+        }
+        bytes
     }
 }
 
@@ -516,6 +638,16 @@ impl Runtime {
         self
     }
 
+    /// The reference's `globalObject` option, which only the TypeScript engine supports so far.
+    ///
+    /// # Panics
+    ///
+    /// Always: `globalObject isn't supported by the Rust engine yet.`
+    pub fn global_object(self, global: GlobalObject) -> Self {
+        let _ = global;
+        panic!("globalObject isn't supported by the Rust engine yet.");
+    }
+
     /// The lines of the source that are the program's own, `first` to `last` (1-based, inclusive); the rest is the
     /// host's code around it (a prelude, an entry call). An error raised in the host's code, or by a host function
     /// called from it, is located at the nearest frame of the program on the stack (for an asynchronous host function,
@@ -579,6 +711,47 @@ impl Runtime {
     /// provider.
     pub fn random(mut self, provider: impl crate::providers::RandomProvider + 'static) -> Self {
         Arc::make_mut(&mut self.setup).random = Some(Arc::new(provider));
+        self
+    }
+
+    /// Turns on value labels (Rust only, the `labels` feature, see `rust/LABELS.md`): a host function's result may
+    /// carry labels ([`HostValue::Labeled`]), what the program computes from a labeled value carries its labels, a host
+    /// function gets its arguments with theirs, and `hook` answers each control-flow decision a labeled value would
+    /// make: a [`Verdict`](crate::Verdict) lets it go on (or ends the run), a [`Failure`](crate::Failure) is thrown
+    /// there, located, as a host function's would be.
+    /// Off by default: a run makes no labeled value, and a host value with labels fails its crossing. On, a run that
+    /// never holds a labeled value runs its built-ins as with labels off.
+    #[cfg(feature = "labels")]
+    pub fn labels(
+        mut self,
+        hook: impl Fn(&crate::Decision<'_>) -> Result<crate::Verdict, crate::Failure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Arc::make_mut(&mut self.setup).labels = Some(Arc::new(hook));
+        self
+    }
+
+    /// With labels on ([`Runtime::labels`]), asks `hook` about each value an operation derives from labeled ones when
+    /// one of them carries a label `pick` picks (see `rust/LABELS.md`, "Derivations"): an operator's result, a
+    /// built-in's, a member of a labeled string. The [`Derivation`](crate::Derivation) names the operation and gives
+    /// what it took and gave; the hook lets the result carry the labels, gives another value in its place, ends the
+    /// run, or fails there with a [`Failure`](crate::Failure) the program can catch. `pick` is asked once for each set
+    /// of labels a run makes; a value without a picked label never asks.
+    #[cfg(feature = "labels")]
+    pub fn derivations(
+        mut self,
+        pick: impl Fn(&crate::Label) -> bool + Send + Sync + 'static,
+        hook: impl Fn(&crate::Derivation<'_>) -> Result<crate::Derived, crate::Failure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Arc::make_mut(&mut self.setup).derivations = Some(Arc::new(crate::labels::Derivations {
+            pick: Box::new(pick),
+            hook: Box::new(hook),
+        }));
         self
     }
 
@@ -735,6 +908,24 @@ impl Runtime {
     pub fn resume_bytes(&self, bytes: &[u8]) -> Result<Program, SnapshotError> {
         let state = from_bytes(bytes)?;
         Program::resume(self, &state)
+    }
+
+    /// Approximate heap bytes retained by this runtime's shared setup, boot modules, and cached
+    /// boot image (when already initialized), deduplicating shared `Arc` allocations (`Setup`,
+    /// `BootImage`, `FuncProto`, `ProtoMeta`, `ModuleSource`, `Arc<str>`, module aliases, and
+    /// scope IDs) against `seen_shared` using the same pointer keys as
+    /// [`LiveSession::allocated_bytes_dedup`](crate::LiveSession::allocated_bytes_dedup) and
+    /// [`Session::allocated_bytes_dedup`](crate::Session::allocated_bytes_dedup).
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured values alive
+    /// until the pass finishes so freed heap addresses are never reused mid-pass.
+    ///
+    /// Read-only: never builds or initializes an uninitialized boot image cache.
+    pub fn retained_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        crate::mem_stats::runtime_retained_bytes(&self.setup, seen_shared)
     }
 
     pub(crate) fn setup(&self) -> &Setup {

@@ -16,7 +16,7 @@ use crate::host_function::{
 use crate::object::*;
 use crate::runtime::{Run, Translate, TranslateFunctions, TranslatePromises};
 use crate::strings::Atom;
-use crate::value::{Id, Value};
+use crate::value::{Id, Slot, Value};
 use crate::vm::{NativeFn, Res, Vm};
 use crate::{Data, DiagnosticKind};
 
@@ -406,6 +406,12 @@ pub struct RunHost {
 pub(crate) struct HostProviders {
     pub(crate) clock: Option<Arc<dyn crate::providers::ClockProvider>>,
     pub(crate) random: Option<Arc<dyn crate::providers::RandomProvider>>,
+    /// The hook of `Runtime::labels`, which turns labels on.
+    #[cfg(feature = "labels")]
+    pub(crate) labels: Option<Arc<crate::labels::LabelHook>>,
+    /// What `Runtime::derivations` picks, and its hook.
+    #[cfg(feature = "labels")]
+    pub(crate) derivations: Option<Arc<crate::labels::Derivations>>,
 }
 
 /// The extra state a runtime built from extensions hands every run: its capability scope digests and the boot image
@@ -530,10 +536,56 @@ impl RunHost {
         random: Option<Arc<dyn crate::providers::RandomProvider>>,
     ) {
         self.providers = if clock.is_some() || random.is_some() {
-            Some(Box::new(HostProviders { clock, random }))
+            Some(Box::new(HostProviders {
+                clock,
+                random,
+                #[cfg(feature = "labels")]
+                labels: None,
+                #[cfg(feature = "labels")]
+                derivations: None,
+            }))
         } else {
             None
         };
+    }
+
+    /// Turns labels on for the run with `hook` (`Runtime::labels`), and the derivations `Runtime::derivations` asks
+    /// about; the VM made with this host takes them.
+    #[cfg(feature = "labels")]
+    pub(crate) fn set_labels(
+        &mut self,
+        hook: Option<Arc<crate::labels::LabelHook>>,
+        derivations: Option<Arc<crate::labels::Derivations>>,
+    ) {
+        let Some(hook) = hook else { return };
+        match &mut self.providers {
+            Some(p) => {
+                p.labels = Some(hook);
+                p.derivations = derivations;
+            }
+            None => {
+                self.providers = Some(Box::new(HostProviders {
+                    clock: None,
+                    random: None,
+                    labels: Some(hook),
+                    derivations,
+                }))
+            }
+        }
+    }
+
+    /// The hook of `Runtime::labels`, when labels are on.
+    #[cfg(feature = "labels")]
+    pub(crate) fn label_hook(&self) -> Option<Arc<crate::labels::LabelHook>> {
+        self.providers.as_deref().and_then(|p| p.labels.clone())
+    }
+
+    /// What `Runtime::derivations` set, when labels are on.
+    #[cfg(feature = "labels")]
+    pub(crate) fn derivations(&self) -> Option<Arc<crate::labels::Derivations>> {
+        self.providers
+            .as_deref()
+            .and_then(|p| p.derivations.clone())
     }
 
     #[inline]
@@ -799,7 +851,7 @@ pub(crate) fn native(vm: &mut Vm, name: &str, length: u8, f: NativeFn, data: Val
         Some(proto),
         Kind::Native {
             f,
-            data,
+            data: Slot::pack(data),
             name,
             length,
             ctor: false,
@@ -966,7 +1018,7 @@ fn locate_settled(
     }
 }
 
-fn failure_value(
+pub(crate) fn failure_value(
     vm: &mut Vm,
     kind: DiagnosticKind,
     message: HostString,
@@ -1048,7 +1100,7 @@ fn template_raw(vm: &mut Vm, args: &[Value]) -> Option<Vec<HostString>> {
     }
     let key = vm.atoms.intern_static("raw");
     let props = &vm.heap[*id as usize].props;
-    let Value::Obj(raw) = props.items[props.find(key)?].value() else {
+    let Value::Obj(raw) = props.get(key, &vm.shapes)? else {
         return None;
     };
     let Kind::Array(items) = &vm.heap[raw as usize].kind else {
@@ -1056,10 +1108,7 @@ fn template_raw(vm: &mut Vm, args: &[Value]) -> Option<Vec<HostString>> {
     };
     items
         .iter()
-        .map(|v| match v {
-            Value::Str(s) => Some(HostString::from_run_text(vm.text(*s))),
-            _ => None,
-        })
+        .map(|s| s.str_id().map(|id| HostString::from_run_text(vm.text(id))))
         .collect()
 }
 
@@ -1719,10 +1768,10 @@ pub fn restart(vm: &mut Vm, r: Restart) {
 fn promise_like(vm: &mut Vm, v: Value) -> Value {
     if let Value::Obj(id) = v
         && matches!(vm.heap[id as usize].kind, Kind::Ordinary)
-        && vm.heap[id as usize].proto == Some(vm.realm.object_proto)
+        && vm.heap[id as usize].proto() == Some(vm.realm.object_proto)
     {
         let proto = promise_like_proto(vm);
-        vm.heap[id as usize].proto = Some(proto);
+        vm.heap[id as usize].set_proto(Some(proto));
     }
     v
 }
@@ -1767,17 +1816,17 @@ fn promise_like_method(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> 
     let (first, second) = (crate::builtins::arg(args, 0), crate::builtins::arg(args, 1));
     let reaction = match vm.text(name) {
         "then" => crate::vm::Reaction::Then {
-            on_ful: first,
-            on_rej: second,
+            on_ful: Slot::pack(first),
+            on_rej: Slot::pack(second),
             derived,
         },
         "catch" => crate::vm::Reaction::Then {
-            on_ful: Value::Undef,
-            on_rej: first,
+            on_ful: Slot::UNDEF,
+            on_rej: Slot::pack(first),
             derived,
         },
         _ if vm.is_callable(&first) => crate::vm::Reaction::Finally {
-            cleanup: first,
+            cleanup: Slot::pack(first),
             derived,
         },
         _ => crate::vm::Reaction::Resolve(derived),
@@ -1890,18 +1939,13 @@ impl ToHost<'_> {
 /// function that takes functions. The functions among the globals don't: what the host runs around their calls runs
 /// only when the program calls them.
 fn hosted(vm: &Vm, id: Id) -> Option<HostFunction> {
-    let Kind::Native {
-        f,
-        data: Value::Num(index),
-        ..
-    } = &vm.heap[id as usize].kind
-    else {
+    let Kind::Native { f, data, .. } = &vm.heap[id as usize].kind else {
         return None;
     };
-    if !std::ptr::fn_addr_eq(*f, host_native as crate::vm::NativeFn) {
+    if !data.is_num() || !std::ptr::fn_addr_eq(*f, host_native as crate::vm::NativeFn) {
         return None;
     }
-    let entry = vm.host.functions.get(*index as usize)?;
+    let entry = vm.host.functions.get(data.f() as usize)?;
     match &entry.f {
         Callee::Fn(f) if !entry.installed => Some(f.clone()),
         _ => None,
@@ -1954,20 +1998,17 @@ pub(crate) fn suspend_blockers(vm: &Vm) -> SuspendBlockers {
                 }
             }
         }
-        Ref::Str(_) | Ref::Atom(_) => {}
+        Ref::Str(_) | Ref::Atom(_) | Ref::Shape(_) => {}
     };
     crate::reach::roots(vm, &mut |r| see(r, &mut work));
     while let Some(id) = work.pop() {
         let o = &vm.heap[id as usize];
-        if let Kind::Native {
-            f,
-            data: Value::Num(index),
-            ..
-        } = &o.kind
+        if let Kind::Native { f, data, .. } = &o.kind
+            && data.is_num()
             && std::ptr::fn_addr_eq(*f, host_native as crate::vm::NativeFn)
             && let Some(FnEntry {
                 f: Callee::Fn(hf), ..
-            }) = vm.host.functions.get(*index as usize)
+            }) = vm.host.functions.get(data.f() as usize)
             && let Some(guard) = &hf.suspend_guard
             && guard.is_active()
         {
@@ -1983,7 +2024,7 @@ pub(crate) fn suspend_blockers(vm: &Vm) -> SuspendBlockers {
         }
         let mut found = Vec::new();
         crate::reach::head(o, &mut |r| found.push(r));
-        crate::reach::bulk_of::<false>(o, 0, usize::MAX, &mut |r| found.push(r));
+        crate::reach::bulk_of::<false>(o, &vm.shapes, 0, usize::MAX, &mut |r| found.push(r));
         for r in found {
             see(r, &mut work);
         }
@@ -1995,6 +2036,7 @@ pub(crate) fn suspend_blockers(vm: &Vm) -> SuspendBlockers {
 pub(crate) fn describe(vm: &Vm, v: &Value) -> &'static str {
     match v {
         Value::Sym(_) => "a symbol",
+        Value::Token(_) => "an object",
         Value::Obj(id) => match &vm.heap[*id as usize].kind {
             Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_) => "a function",
             Kind::Namespace(_) => "a namespace reference",
@@ -2067,6 +2109,19 @@ enum Visit {
     Await(Id, Value),
 }
 
+/// A labeled value copied out: its value's copy with its labels. Apart, so the frames of an unlabeled value's levels
+/// stay as they were.
+#[cfg(feature = "labels")]
+#[cold]
+#[inline(never)]
+fn labeled_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<Visit, Value> {
+    let (inner, set) = vm.lbl(id);
+    let labels = vm.labels_of(set);
+    let parts = vm.host_parts(&Value::Lbl(id));
+    to_host(vm, &inner, depth, cx)
+        .map(|out| Visit::Done(out.map(|v| v.labeled(labels).with_parts(parts))))
+}
+
 // Apart in a debug build, to keep the frames of a deep value small; inlined in a release build.
 #[cfg_attr(debug_assertions, inline(never))]
 fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit, Value> {
@@ -2102,6 +2157,9 @@ fn visit(vm: &mut Vm, v: &Value, depth: usize, cx: &mut ToHost) -> Result<Visit,
                 format_args!("contains a bigint, which cannot be passed to the host."),
             ));
         }
+        Value::Token(payload) => return Ok(Visit::Done(Some(HostValue::Token(*payload)))),
+        #[cfg(feature = "labels")]
+        Value::Lbl(id) => return labeled_to_host(vm, *id, depth, cx),
         Value::Obj(id) => *id,
     };
     let o = &vm.heap[id as usize];
@@ -2163,11 +2221,11 @@ fn visit_other(vm: &mut Vm, v: &Value, id: Id, cx: &mut ToHost) -> Result<Visit,
     if vm.host.translate.promises == TranslatePromises::Await
         && let Kind::Promise(p) = &vm.heap[id as usize].kind
     {
-        let PromiseState::Fulfilled(result) = p.state else {
+        let PromiseState::Fulfilled(result) = p.reactions else {
             cx.waiting.push(*v);
             return Ok(Visit::Done(Some(HostValue::Undefined)));
         };
-        return Ok(Visit::Await(id, result));
+        return Ok(Visit::Await(id, result.get()));
     }
     let o = &vm.heap[id as usize];
     if o.is_callable() || crate::cross::opaque(&o.kind) {
@@ -2268,11 +2326,10 @@ fn simple_object_len(vm: &Vm, id: Id) -> Option<usize> {
     if matches!(o.kind, Kind::Ordinary)
         && o.flags & ACCESSORS == 0
         && o.props
-            .items
-            .iter()
+            .iter(&vm.shapes)
             .all(|p| vm.atoms.index(p.key).is_none() && p.flags & ACCESSOR == 0)
     {
-        Some(o.props.items.len())
+        Some(o.props.len(&vm.shapes))
     } else {
         None
     }
@@ -2400,7 +2457,9 @@ fn write_plain_val(
             write_plain_str(text, out);
             true
         }
-        Value::Sym(_) | Value::Big(_) => false,
+        Value::Sym(_) | Value::Big(_) | Value::Token(_) => false,
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => false,
         Value::Obj(id) => {
             if seen.contains(&id) {
                 return false;
@@ -2414,7 +2473,7 @@ fn write_plain_val(
                     seen.push(id);
                     out.push('{');
                     let mut first = true;
-                    for p in o.props.items.iter() {
+                    for p in o.props.iter(&vm.shapes) {
                         if p.flags & (ACCESSOR | PENDING_STACK) != 0 {
                             seen.pop();
                             return false;
@@ -2467,9 +2526,9 @@ fn write_plain_val(
                         if i > 0 {
                             out.push(',');
                         }
-                        if matches!(item, Value::Uninit) {
+                        if item.is_uninit() {
                             out.push_str("null");
-                        } else if !write_plain_val(vm, item, depth + 1, max_depth, seen, out) {
+                        } else if !write_plain_val(vm, item.get(), depth + 1, max_depth, seen, out) {
                             seen.pop();
                             return false;
                         }
@@ -2499,7 +2558,7 @@ fn array_to_host_len(vm: &mut Vm, id: Id) -> Result<usize, Value> {
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn array_item_at(vm: &Vm, id: Id, i: usize) -> Value {
     match &vm.heap[id as usize].kind {
-        Kind::Array(items) => items[i],
+        Kind::Array(items) => items[i].get(),
         _ => Value::Uninit,
     }
 }
@@ -2507,7 +2566,7 @@ fn array_item_at(vm: &Vm, id: Id, i: usize) -> Value {
 #[cfg_attr(debug_assertions, inline(never))]
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn simple_prop_at(vm: &Vm, id: Id, i: usize) -> Option<(Atom, Value)> {
-    let p = &vm.heap[id as usize].props.items[i];
+    let p = vm.heap[id as usize].props.get_at(i, &vm.shapes)?;
     if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST || vm.atoms.text(p.key) == "__proto__" {
         return None;
     }
@@ -2601,8 +2660,8 @@ fn collection_to_host(
     cx: &mut ToHost,
 ) -> Result<HostValue, Value> {
     let (is_map, entries): (bool, Vec<(Value, Value)>) = match &vm.heap[id as usize].kind {
-        Kind::Map(m) => (true, m.iter().copied().collect()),
-        Kind::Set(m) => (false, m.iter().copied().collect()),
+        Kind::Map(m) => (true, m.iter().collect()),
+        Kind::Set(s) => (false, s.iter().map(|k| (k, Value::Undef)).collect()),
         _ => (false, Vec::new()),
     };
     let mut kept =
@@ -2625,7 +2684,7 @@ fn collection_to_host(
 
 #[inline(never)]
 fn error_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<HostValue, Value> {
-    let (name, message) = crate::convert::error_parts(vm, id);
+    let (name, message, _set) = crate::convert::error_parts_labeled(vm, id);
     let name = crate::cross::host_error_name(vm, id, name);
     let mut error = HostError::named(
         HostString::from_run_text(&name),
@@ -2662,7 +2721,14 @@ fn error_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<H
             error.fields.push((key, item));
         }
     }
-    Ok(HostValue::Error(Box::new(error)))
+    let error = HostValue::Error(Box::new(error));
+    // Made of labeled values, it reaches the host labeled.
+    #[cfg(feature = "labels")]
+    if _set != 0 {
+        let labels = vm.labels_of(_set);
+        return Ok(error.labeled(labels));
+    }
+    Ok(error)
 }
 
 /// A value that holds no others it copies.
@@ -2671,8 +2737,8 @@ fn leaf_to_host(vm: &mut Vm, id: Id, _: usize, _: &mut ToHost) -> Result<HostVal
     Ok(match &vm.heap[id as usize].kind {
         Kind::Date(t) => HostValue::Date(*t),
         Kind::RegExp(r) => HostValue::RegExp {
-            source: HostString::from_run_text(&r.source),
-            flags: r.flags.clone(),
+            source: HostString::from_run_text(r.source()),
+            flags: r.flags().to_owned(),
         },
         Kind::Url(_) => HostValue::Url(crate::builtins::web::url_href(vm, id)),
         Kind::SearchParams(p) => HostValue::SearchParams(p.list.clone()),
@@ -2777,7 +2843,8 @@ fn insert_prim_from_host(vm: &mut Vm, id: Id, k: &HostString, v: &HostValue) -> 
         return false;
     };
     let key = intern_host_key(&mut vm.atoms, k);
-    vm.heap[id as usize].props.insert(key, val, DEFAULT_FLAGS);
+    let Vm { heap, shapes, .. } = vm;
+    heap[id as usize].props.insert(key, val, DEFAULT_FLAGS, shapes);
     true
 }
 
@@ -2801,8 +2868,38 @@ fn from_host(
             collection_from_host(vm, v, label, place, depth, max)
         }
         HostValue::Error(e) | HostValue::Located(e) => error_from_host(vm, e, label, depth, max),
+        #[cfg(feature = "labels")]
+        HostValue::Labeled(l) => {
+            labeled_from_host(vm, l.value(), l.labels(), label, place, depth, max)
+        }
         _ => leaf_from_host(vm, v, label, place, depth, max),
     }
+}
+
+/// A labeled host value: the value, labeled in the run. A run with labels off refuses it, so a host can't lose labels
+/// it means the program to keep.
+#[cfg(feature = "labels")]
+#[cold]
+#[inline(never)]
+fn labeled_from_host(
+    vm: &mut Vm,
+    inner: &HostValue,
+    labels: &crate::Labels,
+    label: &Label<'_>,
+    place: &Place,
+    depth: usize,
+    max: usize,
+) -> Result<Value, Value> {
+    if vm.labels_on() {
+        let v = from_host(vm, inner, label, place, depth, max)?;
+        let set = vm.intern_labels(labels);
+        return Ok(vm.relabel(v, set));
+    }
+    let msg = format!(
+        "{} produced a labeled value, which a runtime without labels (Runtime::labels) cannot hold.",
+        label.format()
+    );
+    Err(vm.type_error(&msg))
 }
 
 /// `label exceeds the maximum value depth of N.`
@@ -2974,8 +3071,8 @@ fn collection_from_host(
                 let k = from_host(vm, item, label, child_place, depth + 1, max)?;
                 let mk = vm.map_key(&k);
                 let entry_key = vm.map_entry_key(mk, k);
-                if let Kind::Set(m) = &mut vm.heap[id as usize].kind {
-                    m.set(mk, entry_key, Value::Undef);
+                if let Kind::Set(s) = &mut vm.heap[id as usize].kind {
+                    s.add(mk, entry_key);
                 }
             }
             Value::Obj(id)
@@ -3089,6 +3186,7 @@ fn leaf_from_host(
         HostValue::Null => Value::Null,
         HostValue::Bool(b) => Value::Bool(*b),
         HostValue::Number(n) => Value::Num(*n),
+        HostValue::Token(payload) => Value::Token(*payload & crate::value::TOKEN_MASK),
         HostValue::String(s) => vm.host_str_val(s),
         HostValue::Function(f) => {
             let at = label;
@@ -3176,6 +3274,8 @@ fn leaf_from_host(
         | HostValue::Set(_)
         | HostValue::Error(_)
         | HostValue::Located(_) => Value::Undef,
+        #[cfg(feature = "labels")]
+        HostValue::Labeled(_) => Value::Undef,
     })
 }
 
@@ -3339,7 +3439,7 @@ fn reader_closed(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res 
         return Ok(Value::Undef);
     };
     let (watch, cached) = match &vm.heap[data as usize].kind {
-        Kind::Array(items) if items.len() == 2 => (items[0], items[1]),
+        Kind::Array(items) if items.len() == 2 => (items[0].get(), items[1].get()),
         _ => return Ok(Value::Undef),
     };
     if let Value::Obj(_) = cached {
@@ -3353,7 +3453,7 @@ fn reader_closed(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res 
         && vm.is_promise(p)
         && let Kind::Array(items) = &mut vm.heap[data as usize].kind
     {
-        items[1] = got;
+        items[1] = Slot::pack(got);
     }
     Ok(got)
 }
@@ -3379,6 +3479,15 @@ fn live_accessor(
 /// A streaming response's method, which never saves with snapshot hooks: a live response can't be kept.
 fn response_fn(vm: &mut Vm, f: HostFunction, label: &str, place: &Place) -> Value {
     wrap(vm, Callee::Fn(f), label, &place.child(None), None)
+}
+
+/// What the derivation hook gives in place of an operation's result (`Derived::Give`), copied in as a host call's
+/// result is.
+#[cfg(feature = "labels")]
+pub(crate) fn given_from_host(vm: &mut Vm, mut v: HostValue) -> Result<Value, Value> {
+    let out = result_from_host(vm, &mut v, "The derivation hook's value", None);
+    v.discard();
+    out
 }
 
 /// A host call's result copied in. When it is saved by an owner's `snapshot` hooks and holds functions, the value is
@@ -3513,7 +3622,12 @@ pub(crate) fn host_native(vm: &mut Vm, this: Value, args: &[Value], callee: Id) 
     let Value::Num(index) = vm.native_data(callee) else {
         return Ok(Value::Undef);
     };
-    let entry = &vm.host.functions[index as usize];
+    let Some(entry) = (index >= 0.0)
+        .then(|| vm.host.functions.get(index as usize))
+        .flatten()
+    else {
+        return Err(vm.type_error("Local host function has been reclaimed."));
+    };
     match &entry.f {
         Callee::Local {
             live_id,

@@ -34,6 +34,12 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
 - [x] Live Date, RegExp, Map, Set, URL, URLSearchParams, Headers, ArrayBuffer, DataView, and Uint8Array values inside
       psychoscript.
 - [x] Host access only through the globals a host provides with `Runtime.make`.
+- [x] No global object by default. The `globalObject` runtime option binds an ordinary object to a name (such as
+      `globalThis`); a name no scope declares and no host global, built-in or session binding has reads, `typeof`s and
+      assigns its own data properties (`undeclaredAssignment: "create"` adds a missing one). Accessor properties aren't
+      reached by bare names. Runs save it with their state; sessions keep it as a `const` binding and adopt a restored
+      plain-object binding of the same name.
+- [ ] The Rust engine doesn't support `globalObject` yet: `Runtime::global_object` panics.
 - [x] Imports of globals by Node module name: `import x from "m"`, `import { a, b as c } from "m"`,
       `import * as m from "m"`, `import "m"`, `require("m")`, and `await import("m")`, with `node:fs` naming the
       same module as `fs` and `fs/promises`, `url`, `util`, and `buffer` mapped to their globals. Imports load before
@@ -845,11 +851,16 @@ Host functions a host opts in through `Host.fn`, `Host.getter`, `Host.durableFn`
       failure sees the identical value, so `a === b` holds after awaiting the same rejected promise twice.
 - [x] Rethrowing an interpreter failure keeps its diagnostic: `catch (e) { throw e }` still reports the original
       kind and source location.
-- [x] A failed run's diagnostic message is what Node prints for an uncaught error, without its source excerpt:
+- [x] A failed run's diagnostic message is what Node prints for an uncaught error, without a source excerpt:
       `name: message` and the stack, whoever raised it, as `err.stack` gives it (`Error: x`, then
       `    at f (<program>:3:3)` lines). A program Error reports its `stack`, so a rethrown one names where it was
       made, as in V8; a `stack` the program replaced is reported as it is, with the throw's line added when it names
-      no frame. A syntax error has one `at <program>:line:col` line, as in QuickJS. Another thrown value reports as
+      no frame. A syntax error has one `at <program>:line:col` line, as in QuickJS, then a blank line and the source
+      there, as Babel shows it: the line before and the error's line, numbered, and a `^` under the column (a line
+      longer than 120 UTF-16 units shows the 120 around the column, with `…` where it is cut, and no line before).
+      Where acorn only says `Unexpected token`, the message names it as V8 does: `Unexpected token '}'`,
+      `Unexpected identifier 'name'`, `Unexpected string`, `Unexpected template string`, `Unexpected number` or
+      `Unexpected end of input`. Another thrown value reports as
       `Uncaught <value>` and the stack of the `throw`, as a browser console does; Node prints only the value, with no
       location. A host function's failure, `Host.fail` included, reports as an `Error` with the stack of the call and
       keeps its `kind`; where Node would show no program frame or the host's own, the call says where the program

@@ -147,15 +147,24 @@ fn to_data_inner(
     key: Key,
     stack: &mut Vec<Id>,
 ) -> Result<Option<Data>, Value> {
+    if_labels! {
+        let v = &vm.crossed(*v);
+    }
     let v = apply_to_json(vm, v, key, None)?;
     let v = crate::builtins::exotic::json_value(vm, &v, true)?;
+    if_labels! {
+        let v = vm.crossed(v);
+    }
     Ok(Some(match &v {
         Value::Null => Data::Null,
         Value::Bool(b) => Data::Bool(*b),
         Value::Num(n) => data_number(*n),
         Value::Str(s) => host_data(vm, *s),
         Value::Undef | Value::Uninit | Value::Sym(_) => return Ok(None),
+        Value::Token(_) => Data::Object(Vec::new()),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => return Ok(None),
         Value::Obj(id) => {
             let id = *id;
             if vm.heap[id as usize].is_callable() {
@@ -174,15 +183,16 @@ fn to_data_inner(
                 Kind::Array(items) => {
                     let items = items.clone();
                     let mut out = Vec::with_capacity(items.len());
-                    for (i, item) in items.iter().enumerate() {
+                    for (i, &item) in items.iter().enumerate() {
                         out.push(
-                            to_data_inner(vm, item, Key::Index(i), stack)?.unwrap_or(Data::Null),
+                            to_data_inner(vm, &item.get(), Key::Index(i), stack)?
+                                .unwrap_or(Data::Null),
                         );
                     }
                     Data::Array(out)
                 }
-                Kind::Set(m) => {
-                    let items: Vec<Value> = m.iter().map(|(k, _)| *k).collect();
+                Kind::Set(s) => {
+                    let items: Vec<Value> = s.iter().collect();
                     let mut out = Vec::with_capacity(items.len());
                     for (i, item) in items.iter().enumerate() {
                         out.push(
@@ -193,7 +203,10 @@ fn to_data_inner(
                 }
                 Kind::Error(_) => {
                     let mut map = Vec::new();
-                    let (name, message) = error_parts(vm, id);
+                    // What it is made of crosses as the rest of the result does (`Vm::crossed`).
+                    let (name, message, _set) = error_parts_labeled(vm, id);
+                    #[cfg(feature = "labels")]
+                    vm.crossed_set(_set);
                     map.push((
                         "name".into(),
                         Data::String(HostString::from_run_text(&name)),
@@ -258,9 +271,9 @@ fn apply_to_json(vm: &mut Vm, v: &Value, key: Key, mode: Option<&Mode>) -> Res {
     if let Value::Big(_) = v {
         let k = vm.names.to_json;
         let f = vm.get(v, k)?;
-        if vm.is_callable(&f) {
+        if vm.callable_through(&f) {
             let kv = key_value(vm, key);
-            return vm.call(&f, *v, &[kv]);
+            return vm.call_through(&f, *v, &[kv]);
         }
         return Ok(*v);
     }
@@ -276,7 +289,7 @@ fn apply_to_json(vm: &mut Vm, v: &Value, key: Key, mode: Option<&Mode>) -> Res {
     {
         let k = vm.names.to_json;
         let f = vm.get_obj(*id, k);
-        if vm.is_callable(&f) {
+        if vm.callable_through(&f) {
             // The native walk calls only Date's and URL's own; any other makes it start over as the internal walk.
             if let Some(mode) = mode
                 && !native_to_json(vm, &f)
@@ -285,28 +298,59 @@ fn apply_to_json(vm: &mut Vm, v: &Value, key: Key, mode: Option<&Mode>) -> Res {
                 return Ok(Value::Undef);
             }
             let kv = key_value(vm, key);
-            return vm.call(&f, *v, &[kv]);
+            return vm.call_through(&f, *v, &[kv]);
         }
     }
     Ok(*v)
 }
 
 pub fn error_parts(vm: &mut Vm, id: Id) -> (String, String) {
+    let (name, message, _set) = error_parts_labeled(vm, id);
+    // Shown in label mode (`console`, `JSON.stringify`, a diagnostic), the labels of what it is made of are met.
+    #[cfg(feature = "labels")]
+    if vm.in_label_mode() {
+        vm.label_seen(_set);
+    }
+    (name, message)
+}
+
+/// An error's name and message, and the labels of the values they are made of (0 without labels).
+pub fn error_parts_labeled(vm: &mut Vm, id: Id) -> (String, String, u32) {
     let (nk, mk) = (vm.names.name, vm.names.message);
-    let name = match vm.peek(id, nk) {
+    let (name, message) = (vm.peek(id, nk), vm.peek(id, mk));
+    // A labeled part is its value's text. One that is an object converts as a labeled value does (`Vm::convert_through`):
+    // in label mode the program's `toString` gets it labeled, and elsewhere it calls nothing and is empty.
+    #[cfg(feature = "labels")]
+    let ((name, a), (message, b)) = {
+        let part = |vm: &Vm, v: Value| match vm.unlabel(&v) {
+            (Value::Obj(_), set) => (v, set),
+            plain => plain,
+        };
+        (part(vm, name), part(vm, message))
+    };
+    #[cfg(feature = "labels")]
+    let set = vm.union(a, b);
+    #[cfg(not(feature = "labels"))]
+    let set = 0;
+    let name = match name {
         Value::Undef => "Error".to_owned(),
         v => vm.quiet_string(&v),
     };
-    let message = match vm.peek(id, mk) {
+    let message = match message {
         Value::Undef => String::new(),
         v => vm.quiet_string(&v),
     };
-    (name, message)
+    (name, message, set)
 }
 
 /// `Error.prototype.toString`.
 pub fn error_to_string(vm: &mut Vm, id: Id) -> String {
     let (name, message) = error_parts(vm, id);
+    error_text(name, message)
+}
+
+/// An error's text of its name and message, as `Error.prototype.toString` makes it.
+pub fn error_text(name: String, message: String) -> String {
     if message.is_empty() {
         return name;
     }
@@ -337,6 +381,14 @@ struct Mode {
     revisits: std::cell::Cell<u32>,
     /// The run's value depth, past which the walk stops.
     max: usize,
+    /// `Object.prototype` and its chain have neither `toJSON` nor any program accessor.
+    clean_obj_proto: bool,
+    /// `Array.prototype` and its chain have neither `toJSON` nor any program accessor.
+    clean_arr_proto: bool,
+    /// Whether `BigInt.prototype` (or `Object.prototype` before lazy init) has `toJSON`.
+    has_bigint_to_json: bool,
+    /// Whether any exotic JSON-form built-in group (`bytes`, `typed`, `web`) is loaded.
+    may_have_exotic_forms: bool,
 }
 
 /// The visits of objects seen already the reference's native walk allows (its `VISIT_BUDGET`): it gives up at the
@@ -345,12 +397,27 @@ const REVISITS: u32 = 2048;
 
 impl Mode {
     fn new(vm: &mut Vm) -> Self {
+        let tk = vm.names.to_json;
+        let obj_proto = vm.realm.object_proto;
+        let arr_proto = vm.realm.array_proto;
+        let clean_obj_proto = !vm.accessors_on_chain(obj_proto) && !vm.has_key(obj_proto, tk);
+        let clean_arr_proto = !vm.accessors_on_chain(arr_proto) && !vm.has_key(arr_proto, tk);
+        let has_bigint_to_json = if vm.realm.std.bigint != 0 {
+            vm.has_key(vm.realm.std.bigint, tk)
+        } else {
+            vm.has_key(obj_proto, tk)
+        };
+        let may_have_exotic_forms = crate::builtins::exotic::may_have_json_forms(vm);
         Self {
             restart: std::cell::Cell::new(false),
             stamp: vm.start_json_walk().unwrap_or(0),
             seen: Default::default(),
             revisits: std::cell::Cell::new(REVISITS),
             max: vm.value_depth(),
+            clean_obj_proto,
+            clean_arr_proto,
+            has_bigint_to_json,
+            may_have_exotic_forms,
         }
     }
 
@@ -358,7 +425,9 @@ impl Mode {
     /// makes the walk give up anyway.
     #[inline(always)]
     fn revisited(&self, vm: &mut Vm, id: Id) -> bool {
-        let first = if self.stamp != 0 {
+        let first = if self.stamp != 0
+            && !((id as usize) < vm.heap.base_len() && vm.heap.is_base_shared())
+        {
             let o = &mut vm.heap[id as usize];
             std::mem::replace(&mut o.visit, self.stamp) != self.stamp
         } else {
@@ -383,13 +452,9 @@ impl Mode {
     }
 }
 
-/// `JSON.stringify` on the reference's native walk: its result (`None` for undefined), or `None` when it needs the
-/// internal walk (`enter_stringify`).
-pub fn stringify(
-    vm: &mut Vm,
-    v: &Value,
-    opts: &Stringify,
-) -> Result<Option<Option<String>>, Value> {
+/// `JSON.stringify` on the reference's native walk: its result (`Value::Str` or `Value::Undef`), or `None` when it
+/// needs the internal walk (`enter_stringify`).
+pub fn stringify(vm: &mut Vm, v: &Value, opts: &Stringify) -> Result<Option<Value>, Value> {
     if opts.replacer_fn.is_some() || opts.allow.is_some() {
         return Ok(None);
     }
@@ -400,30 +465,66 @@ pub fn stringify(
     Ok(if mode.restart.get() { None } else { Some(out) })
 }
 
-fn stringify_in(
-    vm: &mut Vm,
-    v: &Value,
-    opts: &Stringify,
-    mode: &Mode,
-) -> Result<Option<String>, Value> {
-    let mut out = String::new();
+fn stringify_in(vm: &mut Vm, v: &Value, opts: &Stringify, mode: &Mode) -> Result<Value, Value> {
+    let mut out = SCRATCH.take();
+    out.clear();
     let mut stack = Vec::new();
     // The holder `{ "": v }` the reference makes, though nothing here reads it.
     let holder = vm.new_object();
     let empty = vm.atoms.intern_static("");
     vm.define(holder, empty, *v);
-    let ok = write_json(vm, &mut out, Key::Empty, *v, opts, mode, &mut stack, "")?;
-    Ok(if ok { Some(out) } else { None })
+    let r = write_json(vm, &mut out, Key::Empty, *v, opts, mode, &mut stack, "");
+    match r {
+        Ok(true) if !mode.restart.get() => {
+            if out.capacity() <= SCRATCH_CAP {
+                let val = vm.string_of_str(&out);
+                out.clear();
+                SCRATCH.set(out);
+                Ok(val)
+            } else {
+                Ok(vm.string_val(out))
+            }
+        }
+        Ok(_) => {
+            restore_scratch(out);
+            Ok(Value::Undef)
+        }
+        Err(e) => {
+            restore_scratch(out);
+            Err(e)
+        }
+    }
 }
 
-/// Whether `f` is Date's or URL's own `toJSON`, which the reference's native walk applies itself.
+/// Whether `f` is Date's or URL's own built-in `Kind::Native` `toJSON` (never a program or host
+/// replacement assigned to `Date.prototype.toJSON` / `URL.prototype.toJSON`), which the native
+/// walk applies directly without executing program code.
 fn native_to_json(vm: &mut Vm, f: &Value) -> bool {
+    let Value::Obj(fn_id) = *f else {
+        return false;
+    };
     let k = vm.names.to_json;
+    let expected_len = match &vm.heap[fn_id as usize].kind {
+        Kind::Native {
+            f: func,
+            data,
+            name,
+            length,
+            ctor: false,
+            ..
+        } if *name == k
+            && *data == Slot::UNDEF
+            && !std::ptr::fn_addr_eq(*func, crate::host::host_native as crate::vm::NativeFn) =>
+        {
+            *length
+        }
+        _ => return false,
+    };
     let (date, url) = (vm.realm.std.date, vm.realm.std.url);
-    [date, url]
+    [(date, 1u8), (url, 0u8)]
         .into_iter()
-        .filter(|p| *p != 0)
-        .any(|p| matches!((vm.get_obj(p, k), f), (Value::Obj(a), Value::Obj(b)) if a == *b))
+        .filter(|&(p, len)| p != 0 && len == expected_len)
+        .any(|(p, _)| matches!(vm.get_obj(p, k), Value::Obj(a) if a == fn_id))
 }
 
 /// The native walk: writes `v` (`holder[key]`) and says whether it wrote anything.
@@ -447,11 +548,17 @@ fn write_json(
         Err(e) => return Err(e),
     };
     stack.push(id);
-    let inner = format!("{gap}{}", opts.indent);
-    let r = if matches!(vm.heap[id as usize].kind, Kind::Array(_)) {
-        write_items(vm, out, id, opts, mode, stack, gap, &inner)
+    let inner_owned: String;
+    let inner: &str = if opts.indent.is_empty() {
+        ""
     } else {
-        write_fields(vm, out, id, opts, mode, stack, gap, &inner)
+        inner_owned = format!("{gap}{}", opts.indent);
+        &inner_owned
+    };
+    let r = if matches!(vm.heap[id as usize].kind, Kind::Array(_)) {
+        write_items(vm, out, id, opts, mode, stack, gap, inner)
+    } else {
+        write_fields(vm, out, id, opts, mode, stack, gap, inner)
     };
     if let Err(e) = r {
         return Err(e);
@@ -470,8 +577,10 @@ enum Written {
 }
 
 #[allow(clippy::too_many_arguments)]
-// Apart in a debug build, to keep the frames of a deep value small; inlined in a release build.
+// Apart in a debug build, to keep the frames of a deep value small; inlined in a release build, where with labels it
+// grows past what the inliner takes on its own.
 #[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(all(feature = "labels", not(debug_assertions)), inline(always))]
 fn write_head(
     vm: &mut Vm,
     out: &mut String,
@@ -485,39 +594,120 @@ fn write_head(
     if mode.restart.get() {
         return Ok(Written::Done(false));
     }
+    // A labeled value is written as its value, its labels going to the text.
+    if_labels! {
+        let v = vm.seen(v);
+    }
     // Every value is checked, a primitive too: the native walk stops past the run's value depth.
     if stack.len() > mode.max {
         let msg = format!("Value exceeds the maximum depth of {}.", mode.max);
         return Err(vm.range_error(&msg));
     }
-    // A BigInt's `toJSON` is the program's, which the internal walk calls.
-    if let Value::Big(_) = v {
-        if crate::builtins::bigint::has_to_json(vm) {
-            mode.restart.set(true);
-            return Ok(Written::Done(false));
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        Value::Num(n) => write_number(out, n),
+        Value::Str(s) => quote_str(vm, out, s),
+        // The reference's walk takes a symbol for an object with no fields.
+        Value::Sym(_) | Value::Token(_) => out.push_str("{}"),
+        Value::Undef | Value::Uninit => return Ok(Written::Done(false)),
+        // A BigInt's `toJSON` is the program's, which the internal walk calls.
+        Value::Big(_) => {
+            if mode.has_bigint_to_json {
+                mode.restart.set(true);
+                return Ok(Written::Done(false));
+            }
+            return Err(crate::builtins::bigint::json_error(vm, false));
         }
-        return Err(crate::builtins::bigint::json_error(vm, false));
+        // Seen through above: a labeled value never holds another.
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => unreachable!("a labeled value holds no labeled value"),
+        Value::Obj(id) => {
+            if mode.revisited(vm, id) {
+                mode.restart.set(true);
+                return Ok(Written::Done(false));
+            }
+            let tk = vm.names.to_json;
+            let o = &vm.heap[id as usize];
+            let clean_proto = match (&o.kind, o.proto()) {
+                (Kind::Ordinary, Some(p)) => p == vm.realm.object_proto && mode.clean_obj_proto,
+                (Kind::Array(_), Some(p)) => p == vm.realm.array_proto && mode.clean_arr_proto,
+                (Kind::Ordinary | Kind::Array(_), None) => true,
+                _ => false,
+            };
+            if clean_proto && o.flags & ACCESSORS == 0 && o.props.find(tk, &vm.shapes).is_none() {
+                let is_array = matches!(o.kind, Kind::Array(_));
+                if stack.contains(&id) {
+                    return Err(vm.type_error("Converting circular structure to JSON"));
+                }
+                if stack.len() > 512 {
+                    return Err(vm.range_error("Maximum call stack size exceeded"));
+                }
+                if is_array {
+                    vm.densify(id)?;
+                }
+                return Ok(Written::Open(id));
+            }
+            return write_head_obj_slow(vm, out, key, id, opts, mode, stack, gap);
+        }
     }
-    if let Value::Obj(id) = v
-        && mode.revisited(vm, id)
+    if out.len() > crate::ops::MAX_STRING_LEN {
+        return Err(vm.range_error("Invalid string length"));
+    }
+    Ok(Written::Done(true))
+}
+
+/// Whether `id` (`Kind::Error`) has an object-valued `name` or `message` that could invoke program
+/// `toString` or `[Symbol.toPrimitive]` inside `error_parts_labeled -> vm.quiet_string`.
+fn error_has_object_part(vm: &mut Vm, id: Id) -> bool {
+    let (nk, mk) = (vm.names.name, vm.names.message);
+    for k in [nk, mk] {
+        let v = vm.peek(id, k);
+        if_labels! {
+            let v = vm.unlabel(&v).0;
+        }
+        if matches!(v, Value::Obj(_)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn write_head_obj_slow(
+    vm: &mut Vm,
+    out: &mut String,
+    key: Key,
+    id: Id,
+    opts: &Stringify,
+    mode: &Mode,
+    stack: &mut Vec<Id>,
+    gap: &str,
+) -> Result<Written, Value> {
+    // Program getters (and object-valued Error `name`/`message`, whose conversion could run user
+    // `toString`/`[Symbol.toPrimitive]`) run in the internal walk so native `write_json` never
+    // executes program code.
+    let (tk, nk, mk) = (vm.names.to_json, vm.names.name, vm.names.message);
+    if vm.heap[id as usize].flags & ACCESSORS != 0
+        || vm.has_program_getter(id, tk)
+        || (matches!(vm.heap[id as usize].kind, Kind::Error(_))
+            && (vm.has_program_getter(id, nk)
+                || vm.has_program_getter(id, mk)
+                || error_has_object_part(vm, id)))
     {
         mode.restart.set(true);
         return Ok(Written::Done(false));
     }
-    // Program getters run in the internal walk, as the reference's fast path leaves them to its prelude walk.
-    if let Value::Obj(id) = v {
-        let (tk, nk, mk) = (vm.names.to_json, vm.names.name, vm.names.message);
-        if vm.heap[id as usize].flags & ACCESSORS != 0
-            || vm.has_program_getter(id, tk)
-            || (matches!(vm.heap[id as usize].kind, Kind::Error(_))
-                && (vm.has_program_getter(id, nk) || vm.has_program_getter(id, mk)))
-        {
-            mode.restart.set(true);
-            return Ok(Written::Done(false));
-        }
-    }
+    let v = Value::Obj(id);
     let mut v = apply_to_json(vm, &v, key, Some(mode))?;
-    if crate::builtins::exotic::may_have_json_forms(vm) {
+    // `toJSON` gave a labeled value: written as its value, its labels going to the text.
+    #[cfg(feature = "labels")]
+    {
+        v = vm.seen(v);
+    }
+    if mode.may_have_exotic_forms {
         let headers =
             matches!(v, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Headers(_)));
         v = crate::builtins::exotic::json_value(vm, &v, false)?;
@@ -536,9 +726,12 @@ fn write_head(
         Value::Num(n) => write_number(out, *n),
         Value::Str(s) => quote_str(vm, out, *s),
         // The reference's walk takes a symbol for an object with no fields.
-        Value::Sym(_) => out.push_str("{}"),
+        Value::Sym(_) | Value::Token(_) => out.push_str("{}"),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, false)),
         Value::Undef | Value::Uninit => return Ok(Written::Done(false)),
+        // Seen through above: a labeled value never holds another.
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => unreachable!("a labeled value holds no labeled value"),
         Value::Obj(id) => {
             let id = *id;
             if vm.heap[id as usize].is_callable() {
@@ -600,6 +793,9 @@ fn write_items(
             Ok(false) => out.push_str("null"),
             Err(e) => return Err(e),
         }
+        if mode.restart.get() {
+            break;
+        }
     }
     if !opts.indent.is_empty() {
         out.push('\n');
@@ -607,6 +803,50 @@ fn write_items(
     }
     out.push(']');
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn write_field(
+    vm: &mut Vm,
+    out: &mut String,
+    k: Atom,
+    val: Value,
+    opts: &Stringify,
+    mode: &Mode,
+    stack: &mut Vec<Id>,
+    inner: &str,
+    first: &mut bool,
+) -> Result<(), Value> {
+    let mark = out.len();
+    if !*first {
+        out.push(',');
+    }
+    if !opts.indent.is_empty() {
+        out.push('\n');
+        out.push_str(inner);
+    }
+    quote_str(vm, out, vm.atoms.atom_str(k));
+    out.push(':');
+    if !opts.indent.is_empty() {
+        out.push(' ');
+    }
+    match write_json(vm, out, Key::Atom(k), val, opts, mode, stack, inner) {
+        Ok(true) => *first = false,
+        Ok(false) => out.truncate(mark),
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Reads the `i`-th slot of a `Props::Shaped*` object if it is an enumerable string property.
+#[inline(always)]
+fn shaped_enumerable_slot(vm: &Vm, id: Id, i: usize) -> Option<(Atom, Value)> {
+    let p = vm.heap[id as usize].props.get_at(i, &vm.shapes)?;
+    if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
+        return None;
+    }
+    Some((p.key, p.value()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -620,27 +860,99 @@ fn write_fields(
     gap: &str,
     inner: &str,
 ) -> Result<(), Value> {
+    if opts.allow.is_none() && matches!(vm.heap[id as usize].kind, Kind::Ordinary) {
+        match &vm.heap[id as usize].props {
+            Props::Empty => {
+                out.push_str("{}");
+                return Ok(());
+            }
+            Props::Inline1 { key, value, flags } => {
+                if *flags & ENUMERABLE == 0 || *key <= SYM_LAST {
+                    out.push_str("{}");
+                    return Ok(());
+                }
+                if *flags & (ACCESSOR | PENDING_STACK) == 0 && !value.is_uninit() {
+                    let (k, val) = (*key, value.get());
+                    out.push('{');
+                    let mut first = true;
+                    write_field(vm, out, k, val, opts, mode, stack, inner, &mut first)?;
+                    if !first && !opts.indent.is_empty() {
+                        out.push('\n');
+                        out.push_str(gap);
+                    }
+                    out.push('}');
+                    return Ok(());
+                }
+            }
+            Props::Shaped2 { shape, .. }
+            | Props::Shaped4 { shape, .. }
+            | Props::Shaped8 { shape, .. }
+            | Props::Shaped16 { shape, .. }
+            | Props::Shaped32 { shape, .. }
+            | Props::Shaped64 { shape, .. } => {
+                let shape = *shape;
+                if shape.is_empty() {
+                    out.push_str("{}");
+                    return Ok(());
+                }
+                let desc = vm.shapes.get(shape);
+                let len = desc.len();
+                let mut plain = true;
+                for (i, &(k, ())) in desc.keys.iter().enumerate() {
+                    if desc.flags_at(i) & ENUMERABLE == 0 || k <= SYM_LAST {
+                        continue;
+                    }
+                    if vm.atoms.index(k).is_some() {
+                        plain = false;
+                        break;
+                    }
+                }
+                if plain {
+                    out.push('{');
+                    let mut first = true;
+                    for i in 0..len {
+                        let Some((k, val)) = shaped_enumerable_slot(vm, id, i) else {
+                            continue;
+                        };
+                        write_field(vm, out, k, val, opts, mode, stack, inner, &mut first)?;
+                        if mode.restart.get() {
+                            break;
+                        }
+                    }
+                    if !first && !opts.indent.is_empty() {
+                        out.push('\n');
+                        out.push_str(gap);
+                    }
+                    out.push('}');
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    write_fields_slow(vm, out, id, opts, mode, stack, gap, inner)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn write_fields_slow(
+    vm: &mut Vm,
+    out: &mut String,
+    id: Id,
+    opts: &Stringify,
+    mode: &Mode,
+    stack: &mut Vec<Id>,
+    gap: &str,
+    inner: &str,
+) -> Result<(), Value> {
     let entries = json_entries(vm, id, opts.allow.as_deref());
     out.push('{');
     let mut first = true;
     for (k, val) in entries {
-        let mark = out.len();
-        if !first {
-            out.push(',');
-        }
-        if !opts.indent.is_empty() {
-            out.push('\n');
-            out.push_str(inner);
-        }
-        quote_str(vm, out, vm.atoms.atom_str(k));
-        out.push(':');
-        if !opts.indent.is_empty() {
-            out.push(' ');
-        }
-        match write_json(vm, out, Key::Atom(k), val, opts, mode, stack, inner) {
-            Ok(true) => first = false,
-            Ok(false) => out.truncate(mark),
-            Err(e) => return Err(e),
+        write_field(vm, out, k, val, opts, mode, stack, inner, &mut first)?;
+        if mode.restart.get() {
+            break;
         }
     }
     if !first && !opts.indent.is_empty() {
@@ -690,8 +1002,8 @@ fn digits(buf: &mut [u8; 20], n: u64) -> &str {
 fn array_item(vm: &Vm, id: Id, i: usize) -> Value {
     match &vm.heap[id as usize].kind {
         Kind::Array(items) => match items.get(i) {
-            Some(Value::Uninit) | None => Value::Undef,
-            Some(v) => *v,
+            Some(&s) if !s.is_uninit() => s.get(),
+            _ => Value::Undef,
         },
         _ => Value::Undef,
     }
@@ -747,15 +1059,50 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
         }
         Kind::Ordinary | Kind::HostItems(_) => {
             // Without index keys, the own keys are the enumerable string-keyed properties in their order.
-            let props = &vm.heap[id as usize].props.items;
-            if props.iter().all(|p| vm.atoms.index(p.key).is_none()) {
-                vm.stack.extend(
-                    props
-                        .iter()
-                        .filter(|p| p.flags & ENUMERABLE != 0 && p.key > SYM_LAST)
-                        .map(|p| key_slot(&vm.atoms, p.key)),
-                );
-            } else {
+            let mut has_int = false;
+            match &vm.heap[id as usize].props {
+                Props::Empty => {}
+                Props::Inline1 { key, flags, .. } => {
+                    if *flags & ENUMERABLE != 0 && *key > SYM_LAST {
+                        vm.stack.push(key_slot(&vm.atoms, *key));
+                    }
+                }
+                Props::Shaped2 { shape, .. }
+                | Props::Shaped4 { shape, .. }
+                | Props::Shaped8 { shape, .. }
+                | Props::Shaped16 { shape, .. }
+                | Props::Shaped32 { shape, .. }
+                | Props::Shaped64 { shape, .. } => {
+                    if !shape.is_empty() {
+                        let desc = vm.shapes.get(*shape);
+                        vm.stack.reserve(desc.len());
+                        for (i, &(k, ())) in desc.keys.iter().enumerate() {
+                            if desc.flags_at(i) & ENUMERABLE == 0 || k <= SYM_LAST {
+                                continue;
+                            }
+                            if vm.atoms.index(k).is_some() {
+                                has_int = true;
+                                break;
+                            }
+                            vm.stack.push(key_slot(&vm.atoms, k));
+                        }
+                    }
+                }
+                props => {
+                    for p in props.iter(&vm.shapes) {
+                        if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
+                            continue;
+                        }
+                        if vm.atoms.index(p.key).is_some() {
+                            has_int = true;
+                            break;
+                        }
+                        vm.stack.push(key_slot(&vm.atoms, p.key));
+                    }
+                }
+            }
+            if has_int {
+                vm.stack.truncate(start);
                 let keys = vm.own_keys(id);
                 vm.stack
                     .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
@@ -772,12 +1119,8 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
     if let Some(allow) = allow {
         let own = vm.stack.split_off(start);
         if let Kind::Array(listed) = &vm.heap[allow as usize].kind {
-            vm.stack.extend(
-                listed
-                    .iter()
-                    .map(|k| Slot::pack(*k))
-                    .filter(|k| own.contains(k)),
-            );
+            vm.stack
+                .extend(listed.iter().copied().filter(|k| own.contains(k)));
         }
     }
     vm.stack.len() - start
@@ -889,7 +1232,7 @@ fn call_to_json(
     out: &mut String,
     f: Value,
 ) -> Result<Option<crate::native::Step>, Value> {
-    if !vm.is_callable(&f) {
+    if !vm.callable_through(&f) {
         return Ok(None);
     }
     let kv = walk_key(vm, fr);
@@ -900,6 +1243,41 @@ fn call_to_json(
         .map(Some)
 }
 
+/// Maximum capacity retained in the thread-local JSON scratch buffer (`64 KiB`).
+const SCRATCH_CAP: usize = 64 * 1024;
+
+// Reusable buffer across `JSON.stringify` (`stringify_in`, `stringify_step`) and non-reviver
+// `JSON.parse` (`parse_str_id`); capped at `SCRATCH_CAP` and released by `trim_scratch`.
+thread_local! {
+    static SCRATCH: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+}
+
+#[inline]
+fn restore_scratch(mut buf: String) {
+    if buf.capacity() <= SCRATCH_CAP {
+        buf.clear();
+        SCRATCH.set(buf);
+    }
+}
+
+pub(crate) fn trim_scratch() {
+    let _ = SCRATCH.try_with(|cell| {
+        drop(cell.take());
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn scratch_capacity() -> usize {
+    SCRATCH
+        .try_with(|cell| {
+            let s = cell.take();
+            let cap = s.capacity();
+            cell.set(s);
+            cap
+        })
+        .unwrap_or(0)
+}
+
 /// The step of the internal walk: it writes what it can, and keeps what it wrote in its slots before each call of a
 /// `toJSON` or the replacer. A key and its separator are written only once the value under it is known to be written,
 /// so nothing written has to be taken back.
@@ -908,15 +1286,10 @@ pub(crate) fn stringify_step(
     fr: crate::native::Frame,
     input: crate::native::Input,
 ) -> Result<crate::native::Step, Value> {
-    // The text a step writes before it keeps it in the frame's buffer; its capacity is reused by the next step, as a
-    // replacer makes a step per value.
-    thread_local! {
-        static SCRATCH: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
-    }
     let mut out = SCRATCH.take();
-    let r = stringify_walk(vm, fr, input, &mut out);
     out.clear();
-    SCRATCH.set(out);
+    let r = stringify_walk(vm, fr, input, &mut out);
+    restore_scratch(out);
     r
 }
 
@@ -984,6 +1357,10 @@ fn stringify_walk(
             }
             Stage::Check => {
                 let v = fr.get(vm, J_VAL);
+                // A labeled value's `toJSON` is its value's, called on it labeled; its labels go to the text.
+                if_labels! {
+                    let v = vm.seen(v);
+                }
                 if matches!(v, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Promise(_)))
                 {
                     return Err(vm.invalid_data(
@@ -1121,7 +1498,9 @@ fn plain_prop(
     if depth == 0 || !matches!(o.kind, Kind::Ordinary) {
         return None;
     }
-    let p = o.props.items.get(fr.index(vm, top(vm, fr) + L_I))?;
+    let p = o
+        .props
+        .get_at(fr.index(vm, top(vm, fr) + L_I), &vm.shapes)?;
     (p.key == atom && p.flags & ACCESSOR == 0 && !matches!(p.value(), Value::Uninit))
         .then_some(p.value())
 }
@@ -1216,10 +1595,17 @@ fn emit(
     depth: usize,
 ) -> Result<Stage, Value> {
     let mut v = fr.get(vm, J_VAL);
+    // A labeled value is written as its value, its labels going to the text.
+    if_labels! {
+        v = vm.seen(v);
+    }
     if crate::builtins::exotic::may_have_json_forms(vm) {
         let headers =
             matches!(v, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Headers(_)));
         v = crate::builtins::exotic::json_value(vm, &v, false)?;
+        if_labels! {
+            v = vm.seen(v);
+        }
         // Headers are JSON of their own in the reference, a record of their entries: neither the replacer nor the
         // walk reaches inside, though a property list still picks among them. They are written on the native walk.
         if headers {
@@ -1235,8 +1621,12 @@ fn emit(
         Value::Str(s) => out_value(vm, fr, out, indent, depth, |vm, out| quote_str(vm, out, s)),
         Value::Undef | Value::Uninit => Ok(Stage::After(false)),
         // `$JsonSpecial` of a value that is not an object: an empty object.
-        Value::Sym(_) => out_value(vm, fr, out, indent, depth, |_, out| out.push_str("{}")),
+        Value::Sym(_) | Value::Token(_) => {
+            out_value(vm, fr, out, indent, depth, |_, out| out.push_str("{}"))
+        }
         Value::Big(_) => Err(crate::builtins::bigint::json_error(vm, false)),
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => Ok(Stage::After(false)),
         Value::Obj(id) => {
             if vm.heap[id as usize].is_callable() {
                 return Ok(Stage::After(false));
@@ -1301,10 +1691,7 @@ fn allow_list(vm: &mut Vm, fr: crate::native::Frame) -> Option<Vec<Atom>> {
     };
     Some(
         keys.iter()
-            .filter_map(|k| match k {
-                Value::Str(s) => Some(vm.atoms.intern_id(*s)),
-                _ => None,
-            })
+            .filter_map(|k| k.str_id().map(|s| vm.atoms.intern_id(s)))
             .collect(),
     )
 }
@@ -1479,6 +1866,11 @@ fn quote_units(out: &mut String, s: &str) {
 
 // ---------- JSON.parse ----------
 
+/// Nesting depths tracked by `Parser::predicted_shapes`.
+const PREDICT_DEPTH: usize = 32;
+/// Maximum slot count materialized directly by the shape-predicted object fast path (`Inline1` + `Shaped2..=16`).
+const PREDICT_SLOTS: usize = 16;
+
 struct Parser<'s> {
     s: &'s [u8],
     text: &'s str,
@@ -1487,10 +1879,23 @@ struct Parser<'s> {
     /// Whether to record each value's snapshot in `snapshot`, for a reviver.
     snapshots: bool,
     snapshot: Value,
+    /// Last non-empty shape (`1..=16` slots) seen at each nesting depth (`depth - 1`), predicted for sibling objects.
+    predicted_shapes: [crate::shape::ShapeId; PREDICT_DEPTH],
 }
 
 pub fn parse(vm: &mut Vm, text: &str) -> Res {
     parse_with(vm, text, false).map(|(v, _)| v)
+}
+
+/// Parses a VM string by `StrId` without reviver snapshots, reusing the thread-local `SCRATCH` buffer so repeated
+/// `JSON.parse` calls avoid allocating a fresh `String` copy per call.
+pub(crate) fn parse_str_id(vm: &mut Vm, id: crate::strings::StrId) -> Res {
+    let mut buf = SCRATCH.take();
+    buf.clear();
+    buf.push_str(vm.text(id));
+    let r = parse(vm, &buf);
+    restore_scratch(buf);
+    r
 }
 
 /// `parse`, and the parsed value's snapshot for a reviver (the reference's `revivable`): `[object, its children's
@@ -1507,6 +1912,7 @@ fn parse_with(vm: &mut Vm, text: &str, snapshots: bool) -> Result<(Value, Value)
         depth: 0,
         snapshots,
         snapshot: Value::Undef,
+        predicted_shapes: [crate::shape::ShapeId::EMPTY; PREDICT_DEPTH],
     };
     p.ws();
     let v = p.value(vm)?;
@@ -1515,6 +1921,74 @@ fn parse_with(vm: &mut Vm, text: &str, snapshots: bool) -> Result<(Value, Value)
         return Err(p.error(vm));
     }
     Ok((v, p.snapshot))
+}
+
+/// Scans an unescaped run of JSON string bytes starting at `start`, stopping at `"`, `\`, a control byte `< 0x20`,
+/// or EOF, while tracking whether every scanned byte is ASCII (`< 0x80`).
+#[inline(always)]
+fn scan_str_run(s: &[u8], start: usize) -> (usize, bool) {
+    let mut ascii = true;
+    for (offset, &b) in s[start..].iter().enumerate() {
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            return (start + offset, ascii);
+        }
+        ascii &= b < 0x80;
+    }
+    (s.len(), ascii)
+}
+
+/// Walks `shapes.parent_of` from `shape` (of length `shape_len`) down to its `len`-slot prefix.
+#[inline]
+fn shape_prefix(
+    shapes: &crate::shape::ShapeTable,
+    mut shape: crate::shape::ShapeId,
+    shape_len: usize,
+    len: usize,
+) -> crate::shape::ShapeId {
+    debug_assert!(len <= shape_len);
+    for _ in len..shape_len {
+        shape = shapes.parent_of(shape);
+    }
+    debug_assert_eq!(shapes.len_of(shape), len);
+    shape
+}
+
+/// Materializes `slots` with `shape` directly into `vm.heap[id].props` (`Inline1` or `Shaped2..=16`), shading every
+/// shape atom whenever an incremental GC cycle is active (`Mark`, `SweepWeak`, or `Sweep`).
+#[inline]
+fn materialize_shaped(vm: &mut Vm, id: Id, shape: crate::shape::ShapeId, slots: &[Slot]) {
+    for i in 0..slots.len() {
+        let k = vm.shapes.slots(shape)[i].0;
+        vm.gc_shade_atom(k);
+    }
+    let props = match slots.len() {
+        1 => Props::Inline1 {
+            value: slots[0],
+            key: vm.shapes.slots(shape)[0].0,
+            flags: DEFAULT_FLAGS,
+        },
+        2 => Props::Shaped2 {
+            values: Box::new([slots[0], slots[1]]),
+            shape,
+        },
+        3..=4 => {
+            let mut values = Box::new([Slot::UNDEF; 4]);
+            values[..slots.len()].copy_from_slice(slots);
+            Props::Shaped4 { values, shape }
+        }
+        5..=8 => {
+            let mut values = Box::new([Slot::UNDEF; 8]);
+            values[..slots.len()].copy_from_slice(slots);
+            Props::Shaped8 { values, shape }
+        }
+        9..=16 => {
+            let mut values = Box::new([Slot::UNDEF; 16]);
+            values[..slots.len()].copy_from_slice(slots);
+            Props::Shaped16 { values, shape }
+        }
+        _ => unreachable!("predicted shape length is always 1..=16"),
+    };
+    vm.heap[id as usize].props = props;
 }
 
 impl<'s> Parser<'s> {
@@ -1580,15 +2054,19 @@ impl<'s> Parser<'s> {
         let id = vm.new_object_contained(self.depth > 1);
         let children = self.children(vm);
         self.ws();
-        if self.s.get(self.i) != Some(&b'}') {
-            // Its count is not known yet: room for four, which most parsed objects fill without growing again.
-            vm.heap[id as usize].props.reserve_exact(4);
-        }
         if self.s.get(self.i) == Some(&b'}') {
             self.i += 1;
             self.depth -= 1;
             return Ok(self.snapshot_of(vm, Value::Obj(id), children));
         }
+        if !self.snapshots
+            && self.depth <= PREDICT_DEPTH
+            && !self.predicted_shapes[self.depth - 1].is_empty()
+        {
+            return self.object_predicted(vm, id);
+        }
+        // Its count is not known yet: room for four, which most parsed objects fill without growing again.
+        vm.heap[id as usize].props.reserve_exact(4);
         loop {
             self.ws();
             if self.s.get(self.i) != Some(&b'"') {
@@ -1612,8 +2090,126 @@ impl<'s> Parser<'s> {
                 Some(b',') => self.i += 1,
                 Some(b'}') => {
                     self.i += 1;
+                    if !self.snapshots
+                        && self.depth <= PREDICT_DEPTH
+                        && let Some(shape) = vm.heap[id as usize].props.shape_id()
+                        && vm.shapes.len_of(shape) <= PREDICT_SLOTS
+                    {
+                        self.predicted_shapes[self.depth - 1] = shape;
+                    }
                     self.depth -= 1;
                     return Ok(self.snapshot_of(vm, Value::Obj(id), children));
+                }
+                _ => return Err(self.error(vm)),
+            }
+        }
+    }
+
+    /// Shape-predicted fast path for `!self.snapshots && self.depth <= PREDICT_DEPTH`: matches unescaped keys by raw
+    /// bytes against `predicted_shapes[depth - 1]` into a stack `[Slot; 16]` buffer and materializes exact
+    /// `Props::{Inline1, Shaped2..=16}` at `}`, falling back via `parent_of` prefix + `define_marked` on any mismatch,
+    /// escape, extra key, or duplicate key.
+    #[inline(never)]
+    fn object_predicted(&mut self, vm: &mut Vm, id: Id) -> Res {
+        let pred = self.predicted_shapes[self.depth - 1];
+        let pred_len = vm.shapes.len_of(pred);
+        debug_assert!((1..=PREDICT_SLOTS).contains(&pred_len));
+
+        let mut slots = [Slot::UNDEF; PREDICT_SLOTS];
+        let mut matched = 0usize;
+
+        loop {
+            if matched > 0 {
+                self.ws();
+            }
+            if self.s.get(self.i) != Some(&b'"') {
+                return Err(self.error(vm));
+            }
+            if matched < pred_len {
+                let key_start = self.i + 1;
+                let (key_end, ascii) = scan_str_run(self.s, key_start);
+                if self.s.get(key_end) == Some(&b'"') {
+                    let raw = &self.s[key_start..key_end];
+                    let expected = vm.shapes.slots(pred)[matched].0;
+                    let expected_str = vm.atoms.atom_str(expected);
+                    let key_matches = if ascii {
+                        raw == vm.atoms.get(expected_str).as_bytes()
+                    } else {
+                        !vm.atoms.is_wtf(expected_str)
+                            && !crate::strings::has_mark(&self.text[key_start..key_end])
+                            && raw == vm.atoms.get(expected_str).as_bytes()
+                    };
+                    if key_matches {
+                        self.i = key_end + 1;
+                        self.ws();
+                        if self.s.get(self.i) != Some(&b':') {
+                            return Err(self.error(vm));
+                        }
+                        self.i += 1;
+                        self.ws();
+                        let v = self.value(vm)?;
+                        slots[matched] = Slot::pack(v);
+                        matched += 1;
+                        self.ws();
+                        match self.s.get(self.i) {
+                            Some(b',') => {
+                                self.i += 1;
+                                continue;
+                            }
+                            Some(b'}') => {
+                                self.i += 1;
+                                let final_shape = shape_prefix(&vm.shapes, pred, pred_len, matched);
+                                materialize_shaped(vm, id, final_shape, &slots[..matched]);
+                                self.predicted_shapes[self.depth - 1] = final_shape;
+                                self.depth -= 1;
+                                return Ok(Value::Obj(id));
+                            }
+                            _ => return Err(self.error(vm)),
+                        }
+                    }
+                }
+            }
+
+            if matched > 0 {
+                let prefix_shape = shape_prefix(&vm.shapes, pred, pred_len, matched);
+                materialize_shaped(vm, id, prefix_shape, &slots[..matched]);
+            } else {
+                vm.heap[id as usize].props.reserve_exact(4);
+            }
+            return self.object_fallback(vm, id);
+        }
+    }
+
+    /// Finishes parsing an object after `object_predicted` flushed any matched prefix onto `id`.
+    #[inline(never)]
+    fn object_fallback(&mut self, vm: &mut Vm, id: Id) -> Res {
+        loop {
+            self.ws();
+            if self.s.get(self.i) != Some(&b'"') {
+                return Err(self.error(vm));
+            }
+            let k = self.string(vm)?;
+            self.ws();
+            if self.s.get(self.i) != Some(&b':') {
+                return Err(self.error(vm));
+            }
+            self.i += 1;
+            self.ws();
+            let v = self.value(vm)?;
+            let a = vm.atoms.intern(&k);
+            vm.define_marked(id, a, v);
+            self.ws();
+            match self.s.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    if let Some(shape) = vm.heap[id as usize].props.shape_id()
+                        && vm.shapes.len_of(shape) <= PREDICT_SLOTS
+                    {
+                        self.predicted_shapes[self.depth - 1] = shape;
+                    }
+                    self.depth -= 1;
+                    return Ok(Value::Obj(id));
                 }
                 _ => return Err(self.error(vm)),
             }
@@ -1628,19 +2224,19 @@ impl<'s> Parser<'s> {
             return Err(vm.range_error("Maximum call stack size exceeded"));
         }
         self.i += 1;
-        let mut items = Vec::new();
+        let mut items: Vec<Slot> = Vec::new();
         let children = self.children(vm);
         self.ws();
         if self.s.get(self.i) == Some(&b']') {
             self.i += 1;
             let nested = self.depth > 1;
             self.depth -= 1;
-            let a = vm.new_array_marked_contained(items, nested);
+            let a = vm.new_array_marked_contained_slots(items, nested);
             return Ok(self.snapshot_of(vm, a, children));
         }
         loop {
             self.ws();
-            items.push(self.value(vm)?);
+            items.push(Slot::pack(self.value(vm)?));
             if let Some(c) = children {
                 let a = vm.atoms.intern(&(items.len() - 1).to_string());
                 vm.define(c, a, self.snapshot);
@@ -1652,7 +2248,7 @@ impl<'s> Parser<'s> {
                     self.i += 1;
                     let nested = self.depth > 1;
                     self.depth -= 1;
-                    let a = vm.new_array_marked_contained(items, nested);
+                    let a = vm.new_array_marked_contained_slots(items, nested);
                     return Ok(self.snapshot_of(vm, a, children));
                 }
                 _ => return Err(self.error(vm)),
@@ -1682,17 +2278,32 @@ impl<'s> Parser<'s> {
             }
             b'-' | b'0'..=b'9' => {
                 let start = self.i;
-                if self.s[self.i] == b'-' {
+                let neg = self.s[self.i] == b'-';
+                if neg {
                     self.i += 1;
                 }
                 let int_start = self.i;
-                while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                let mut acc: u64 = 0;
+                while self.i < self.s.len() {
+                    let d = self.s[self.i].wrapping_sub(b'0');
+                    if d > 9 {
+                        break;
+                    }
+                    if self.i - int_start < 15 {
+                        acc = acc * 10 + d as u64;
+                    }
                     self.i += 1;
                 }
-                if self.i == int_start || (self.s[int_start] == b'0' && self.i - int_start > 1) {
+                let digits = self.i - int_start;
+                if digits == 0 || (self.s[int_start] == b'0' && digits > 1) {
                     return Err(self.error(vm));
                 }
-                if self.s.get(self.i) == Some(&b'.') {
+                let next = self.s.get(self.i).copied();
+                if !matches!(next, Some(b'.' | b'e' | b'E')) && digits <= 15 {
+                    let n = if neg { -(acc as f64) } else { acc as f64 };
+                    return Ok(Value::Num(n));
+                }
+                if next == Some(b'.') {
                     self.i += 1;
                     let f = self.i;
                     while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
@@ -1727,61 +2338,81 @@ impl<'s> Parser<'s> {
     /// reading it allocates nothing.
     fn string(&mut self, vm: &mut Vm) -> Result<std::borrow::Cow<'s, str>, Value> {
         self.i += 1;
+        let start = self.i;
+        let (mut i, _) = scan_str_run(self.s, start);
+        match self.s.get(i).copied() {
+            Some(b'"') => {
+                let rest = &self.text[start..i];
+                self.i = i + 1;
+                return Ok(std::borrow::Cow::Borrowed(rest));
+            }
+            Some(b'\\') => {}
+            _ => {
+                self.i = i;
+                return Err(self.error(vm));
+            }
+        }
         let mut out = String::new();
-        let mut escaped = false;
-        let mut start = self.i;
+        let mut run_start = start;
         loop {
-            let Some(&c) = self.s.get(self.i) else {
+            out.push_str(&self.text[run_start..i]);
+            i += 1;
+            let Some(&e) = self.s.get(i) else {
+                self.i = i;
                 return Err(self.error(vm));
             };
-            match c {
-                b'"' => {
-                    let text: &'s str = self.text;
-                    let rest = &text[start..self.i];
-                    self.i += 1;
-                    if !escaped {
-                        return Ok(std::borrow::Cow::Borrowed(rest));
+            i += 1;
+            match e {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{8}'),
+                b'f' => out.push('\u{c}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    self.i = i;
+                    let first = self.hex4(vm)?;
+                    if (0xd800..0xdc00).contains(&first)
+                        && self.s.get(self.i) == Some(&b'\\')
+                        && self.s.get(self.i + 1) == Some(&b'u')
+                    {
+                        let mut units = vec![first];
+                        while (0xd800..0xdc00).contains(units.last().unwrap_or(&0))
+                            && self.s.get(self.i) == Some(&b'\\')
+                            && self.s.get(self.i + 1) == Some(&b'u')
+                        {
+                            self.i += 2;
+                            units.push(self.hex4(vm)?);
+                        }
+                        out.push_str(&crate::strings::from_units(&units));
+                    } else if let Some(ch) = char::from_u32(first as u32) {
+                        crate::strings::push_char(&mut out, ch);
+                    } else {
+                        out.push_str(&crate::strings::from_units(&[first]));
                     }
-                    out.push_str(rest);
+                    i = self.i;
+                }
+                _ => {
+                    self.i = i - 1;
+                    return Err(self.error(vm));
+                }
+            }
+            run_start = i;
+            let (next_i, _) = scan_str_run(self.s, run_start);
+            i = next_i;
+            match self.s.get(i).copied() {
+                Some(b'"') => {
+                    out.push_str(&self.text[run_start..i]);
+                    self.i = i + 1;
                     return Ok(std::borrow::Cow::Owned(out));
                 }
-                b'\\' => {
-                    escaped = true;
-                    out.push_str(&self.text[start..self.i]);
-                    self.i += 1;
-                    let Some(&e) = self.s.get(self.i) else {
-                        return Err(self.error(vm));
-                    };
-                    self.i += 1;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let mut units = vec![self.hex4(vm)?];
-                            while (0xd800..0xdc00).contains(units.last().unwrap_or(&0))
-                                && self.s.get(self.i) == Some(&b'\\')
-                                && self.s.get(self.i + 1) == Some(&b'u')
-                            {
-                                self.i += 2;
-                                units.push(self.hex4(vm)?);
-                            }
-                            out.push_str(&crate::strings::from_units(&units));
-                        }
-                        _ => {
-                            self.i -= 1;
-                            return Err(self.error(vm));
-                        }
-                    }
-                    start = self.i;
+                Some(b'\\') => {}
+                _ => {
+                    self.i = i;
+                    return Err(self.error(vm));
                 }
-                0..=0x1f => return Err(self.error(vm)),
-                _ => self.i += 1,
             }
         }
     }
@@ -1839,12 +2470,22 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
         return;
     }
     match v {
+        // A labeled value shows as its value; `console` asks the hook before it writes the text (`Vm::log_check`).
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => {
+            let (inner, set) = vm.unlabel(v);
+            if vm.in_label_mode() {
+                vm.label_seen(set);
+            }
+            format_inner(vm, out, &inner, seen)
+        }
         Value::Undef => out.push_str("undefined"),
         Value::Uninit | Value::Null => out.push_str("null"),
         Value::Str(s) => quote_str(vm, out, *s),
         Value::Num(n) => write_num(out, *n),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Sym(s) => out.push_str(crate::ops::symbol_text(*s)),
+        Value::Token(_) => out.push_str("{}"),
         Value::Big(id) => {
             out.push_str(&vm.big_text(*id));
             out.push('n');
@@ -1869,13 +2510,13 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                         _ => items,
                     };
                     out.push('[');
-                    for (i, item) in items.iter().enumerate() {
+                    for (i, &item) in items.iter().enumerate() {
                         if i > 0 {
                             out.push(',');
                         }
                         // A hole prints as nothing, as in an array literal.
-                        if !matches!(item, Value::Uninit) {
-                            format_inner(vm, out, item, seen);
+                        if !item.is_uninit() {
+                            format_inner(vm, out, &item.get(), seen);
                         }
                     }
                     // An array too long to lay out shows the elements it starts with.
@@ -1913,28 +2554,29 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                     let s = error_to_string(vm, id);
                     out.push_str(&s);
                 }
-                Kind::Map(m) | Kind::Set(m) => {
-                    let is_set = matches!(vm.heap[id as usize].kind, Kind::Set(_));
-                    let entries: Vec<(Value, Value)> = m.iter().cloned().collect();
-                    let _ = write!(
-                        out,
-                        "{}({}) [",
-                        if is_set { "Set" } else { "Map" },
-                        entries.len()
-                    );
+                Kind::Map(m) => {
+                    let entries: Vec<(Value, Value)> = m.iter().collect();
+                    let _ = write!(out, "Map({}) [", entries.len());
                     for (i, (k, val)) in entries.iter().enumerate() {
                         if i > 0 {
                             out.push(',');
                         }
-                        if is_set {
-                            format_inner(vm, out, k, seen);
-                        } else {
-                            out.push('[');
-                            format_inner(vm, out, k, seen);
+                        out.push('[');
+                        format_inner(vm, out, k, seen);
+                        out.push(',');
+                        format_inner(vm, out, val, seen);
+                        out.push(']');
+                    }
+                    out.push(']');
+                }
+                Kind::Set(s) => {
+                    let entries: Vec<Value> = s.iter().collect();
+                    let _ = write!(out, "Set({}) [", entries.len());
+                    for (i, k) in entries.iter().enumerate() {
+                        if i > 0 {
                             out.push(',');
-                            format_inner(vm, out, val, seen);
-                            out.push(']');
                         }
+                        format_inner(vm, out, k, seen);
                     }
                     out.push(']');
                 }
@@ -1966,16 +2608,422 @@ pub fn holds_runtime_reference(vm: &Vm, v: &Value) -> bool {
         let o = &vm.heap[id as usize];
         match &o.kind {
             Kind::Ordinary => {}
-            Kind::Array(items) | Kind::Arguments(items) => pending.extend(items.iter().copied()),
+            Kind::Array(items) | Kind::Arguments(items) => {
+                pending.extend(items.iter().map(|s| s.get()));
+            }
             _ => return true,
         }
         pending.extend(
             o.props
-                .items
-                .iter()
+                .iter(&vm.shapes)
                 .filter(|p| p.flags & ACCESSOR == 0)
                 .map(|p| p.value()),
         );
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Limits;
+    use crate::Runtime;
+    use crate::host::RunHost;
+    use crate::strings::Strings;
+    use serde_json::json;
+
+    fn fresh_vm() -> Vm {
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        vm.setup();
+        vm
+    }
+
+    #[test]
+    fn shape_predicted_parse_materializes_inline1_and_shaped_variants() {
+        let mut vm = fresh_vm();
+        // Arities 1, 2, 4, 8, 16: the second sibling hits `object_predicted` and materializes the
+        // exact `Inline1` / `Shaped2..=16` storage variant sharing the predicted `ShapeId`.
+        for arity in [1usize, 2, 4, 8, 16] {
+            let fields: Vec<String> = (0..arity).map(|i| format!("\"k{i}\":{i}")).collect();
+            let obj = format!("{{{}}}", fields.join(","));
+            let json = format!("[{obj},{obj}]");
+            let arr = parse(&mut vm, &json).expect("parse homogeneous array");
+            let Value::Obj(arr_id) = arr else {
+                panic!("expected array");
+            };
+            let (first_id, second_id) = match &vm.heap[arr_id as usize].kind {
+                Kind::Array(items) => (
+                    items[0].obj().expect("first obj"),
+                    items[1].obj().expect("second obj"),
+                ),
+                _ => panic!("expected array"),
+            };
+            let props = &vm.heap[second_id as usize].props;
+            let exact = match arity {
+                1 => matches!(props, Props::Inline1 { .. }),
+                2 => matches!(props, Props::Shaped2 { .. }),
+                4 => matches!(props, Props::Shaped4 { .. }),
+                8 => matches!(props, Props::Shaped8 { .. }),
+                16 => matches!(props, Props::Shaped16 { .. }),
+                _ => unreachable!(),
+            };
+            assert!(
+                exact,
+                "arity {arity} expected exact Props variant on predicted sibling"
+            );
+            if arity >= 2 {
+                assert_eq!(
+                    vm.heap[first_id as usize].props.shape_id(),
+                    vm.heap[second_id as usize].props.shape_id(),
+                    "arity {arity} siblings should share ShapeId"
+                );
+            }
+            let opts = Stringify {
+                indent: String::new(),
+                replacer_fn: None,
+                allow: None,
+            };
+            let out = stringify(&mut vm, &arr, &opts)
+                .expect("stringify")
+                .expect("native walk");
+            let Value::Str(sid) = out else {
+                panic!("expected string");
+            };
+            assert_eq!(vm.text(sid), json);
+        }
+    }
+
+    #[test]
+    fn shape_predicted_parse_handles_prefix_fallback_duplicates_and_proto() {
+        let rt = Runtime::make();
+        let outcome = rt.execute(
+            r#"
+            // Shorter prefix, longer extension, key mismatch, duplicates, escaped keys, and __proto__.
+            const a = JSON.parse('[{"a":1,"b":2,"c":3},{"a":10,"b":20},{"a":100},{"a":1,"b":2,"c":3,"d":4}]');
+            const b = JSON.parse('[{"a":1,"b":2},{"a":1,"a":2},{"a":1,"b":2,"a":9},{"x":5,"y":6}]');
+            const c = JSON.parse('[{"ab":1,"café":2},{"a\\u0062":3,"café":4}]');
+            const d = JSON.parse('[{"__proto__":1,"k":2},{"__proto__":3,"k":4}]');
+            const protoOk = Object.getPrototypeOf(d[1]) === Object.prototype
+                && Object.prototype.hasOwnProperty.call(d[1], "__proto__")
+                && d[1]["__proto__"] === 3
+                && d[1].k === 4;
+            return [
+                JSON.stringify(a),
+                JSON.stringify(b),
+                JSON.stringify(c),
+                protoOk,
+                JSON.stringify(d)
+            ];
+            "#,
+        );
+        assert_eq!(
+            outcome.json().expect("eval"),
+            json!([
+                r#"[{"a":1,"b":2,"c":3},{"a":10,"b":20},{"a":100},{"a":1,"b":2,"c":3,"d":4}]"#,
+                r#"[{"a":1,"b":2},{"a":2},{"a":9,"b":2},{"x":5,"y":6}]"#,
+                r#"[{"ab":1,"café":2},{"ab":3,"café":4}]"#,
+                true,
+                r#"[{"__proto__":1,"k":2},{"__proto__":3,"k":4}]"#,
+            ])
+        );
+    }
+
+    #[test]
+    fn shape_predicted_parse_shades_atoms_during_incremental_gc_marking() {
+        let mut vm = fresh_vm();
+        vm.gc_start_for_test();
+        assert!(vm.heap.marking, "expected active GC marking phase");
+        let text =
+            r#"[{"alpha":1,"beta":"two","gamma":true},{"alpha":3,"beta":"four","gamma":false}]"#;
+        let parsed = parse(&mut vm, text).expect("parse during marking");
+        vm.stack.push(Slot::pack(parsed));
+        vm.gc_collect_full();
+        let root = vm.stack.pop().expect("root").get();
+        let opts = Stringify {
+            indent: String::new(),
+            replacer_fn: None,
+            allow: None,
+        };
+        let s = stringify(&mut vm, &root, &opts)
+            .expect("stringify")
+            .expect("native");
+        let Value::Str(sid) = s else {
+            panic!("expected string");
+        };
+        assert_eq!(vm.text(sid), text);
+    }
+
+    #[test]
+    fn fast_number_and_string_lexing_preserve_edge_cases() {
+        let rt = Runtime::make();
+        let outcome = rt.execute(
+            r#"
+            const negZero = Object.is(JSON.parse("-0"), -0);
+            const posZero = Object.is(JSON.parse("0"), 0);
+            const negFloatZero = Object.is(JSON.parse("-0.0"), -0);
+            const max15 = JSON.parse("999999999999999") === 999999999999999;
+            const min15 = JSON.parse("-999999999999999") === -999999999999999;
+            const big16 = JSON.parse("9007199254740993") === 9007199254740992;
+            const sci = JSON.parse("-1.5e-2") === -0.015;
+            const esc = JSON.parse('"a\\nb\\tc\\"\\\\\\/\\u0041\\u00e9\\uD83D\\uDE00"') === 'a\nb\tc"\\/Aé😀';
+            const lone = JSON.parse('"\\uD800"').charCodeAt(0) === 0xd800;
+            const bad = ["01", "-01", "1.", "1e", "-", "\"a\nb\"", "\"\\x\""].every(s => {
+                try { JSON.parse(s); return false; } catch (_) { return true; }
+            });
+            return [negZero, posZero, negFloatZero, max15, min15, big16, sci, esc, lone, bad];
+            "#,
+        );
+        assert_eq!(
+            outcome.json().expect("eval"),
+            json!([true, true, true, true, true, true, true, true, true, true])
+        );
+    }
+
+    #[test]
+    fn stringify_fast_walk_respects_proto_to_json_bigint_getters_and_index_order() {
+        let rt = Runtime::make();
+        let outcome = rt.execute(
+            r#"
+            // Empty, Inline1, Shaped, index keys, non-enumerable, symbol, indent, null proto.
+            const nullProto = Object.create(null);
+            nullProto.a = 1;
+            const indexed = { b: 1, "2": "two", "0": "zero", a: 2 };
+            const nonEnum = { a: 1 };
+            Object.defineProperty(nonEnum, "secret", { value: 2, enumerable: false });
+            nonEnum[Symbol.toStringTag] = "tag";
+            const pretty = JSON.stringify({ a: [1, { b: 2 }] }, null, 2);
+
+            // Clean prototype cache must invalidate when Object.prototype / Array.prototype / BigInt.prototype has toJSON.
+            const base = [
+                JSON.stringify({}),
+                JSON.stringify({ x: 1 }),
+                JSON.stringify(nullProto),
+                JSON.stringify(indexed),
+                JSON.stringify(nonEnum),
+                pretty,
+                JSON.stringify({ a: 1, toJSON() { return 42; } }),
+                JSON.stringify({ get g() { return 7; } }),
+            ];
+
+            BigInt.prototype.toJSON = function() { return this.toString(); };
+            const bigStr = JSON.stringify({ n: 123n });
+            delete BigInt.prototype.toJSON;
+
+            Object.prototype.toJSON = function() { return "obj"; };
+            const objProtoStr = JSON.stringify({ a: 1 });
+            const arrInheritedStr = JSON.stringify([1, 2]);
+            delete Object.prototype.toJSON;
+
+            Array.prototype.toJSON = function() { return "arr"; };
+            const arrProtoStr = JSON.stringify([1, 2]);
+            delete Array.prototype.toJSON;
+
+            return [...base, bigStr, objProtoStr, arrInheritedStr, arrProtoStr];
+            "#,
+        );
+        assert_eq!(
+            outcome.json().expect("eval"),
+            json!([
+                "{}",
+                r#"{"x":1}"#,
+                r#"{"a":1}"#,
+                r#"{"0":"zero","2":"two","b":1,"a":2}"#,
+                r#"{"a":1}"#,
+                "{\n  \"a\": [\n    1,\n    {\n      \"b\": 2\n    }\n  ]\n}",
+                "42",
+                r#"{"g":7}"#,
+                r#"{"n":"123"}"#,
+                "\"obj\"",
+                "\"obj\"",
+                "\"arr\"",
+            ])
+        );
+    }
+
+    #[test]
+    fn scratch_buffer_is_reused_and_capped_at_64_kib() {
+        trim_scratch();
+        assert_eq!(scratch_capacity(), 0);
+
+        let mut vm = fresh_vm();
+        let small = vm.string_of_str(r#"{"a":1,"b":"hello"}"#);
+        let Value::Str(small_id) = small else {
+            panic!("expected string");
+        };
+        let parsed = parse_str_id(&mut vm, small_id).expect("parse small");
+        assert!(scratch_capacity() > 0 && scratch_capacity() <= SCRATCH_CAP);
+
+        let opts = Stringify {
+            indent: String::new(),
+            replacer_fn: None,
+            allow: None,
+        };
+        let _ = stringify(&mut vm, &parsed, &opts).expect("stringify small");
+        assert!(scratch_capacity() > 0 && scratch_capacity() <= SCRATCH_CAP);
+
+        // Payloads larger than `SCRATCH_CAP` must not retain oversized capacity in TLS.
+        let big_payload = format!("\"{}\"", "x".repeat(SCRATCH_CAP + 4096));
+        let big = vm.string_val(big_payload);
+        let Value::Str(big_id) = big else {
+            panic!("expected string");
+        };
+        let big_parsed = parse_str_id(&mut vm, big_id).expect("parse big");
+        assert!(scratch_capacity() <= SCRATCH_CAP);
+        let _ = stringify(&mut vm, &big_parsed, &opts).expect("stringify big");
+        assert!(scratch_capacity() <= SCRATCH_CAP);
+
+        trim_scratch();
+        assert_eq!(scratch_capacity(), 0);
+    }
+
+    #[test]
+    fn overwritten_date_to_json_restarts_before_running_user_code() {
+        let rt = Runtime::make();
+        let outcome = rt.execute(
+            r#"
+            const origDateToJson = Date.prototype.toJSON;
+            let calls = 0;
+            const parent = { d: new Date(0), o: { k: 1 }, b: 2, n: 5n };
+            Date.prototype.toJSON = function () {
+                calls += 1;
+                Object.prototype.toJSON = function () { return "patched-obj"; };
+                BigInt.prototype.toJSON = function () { return "patched-big-" + this.toString(); };
+                parent.b = 99;
+                return "patched-date";
+            };
+            const first = JSON.stringify(parent);
+            Date.prototype.toJSON = origDateToJson;
+            delete Object.prototype.toJSON;
+            delete BigInt.prototype.toJSON;
+
+            // Also verify deleting a property from an enclosing Shaped* parent inside overwritten Date.prototype.toJSON.
+            let delCalls = 0;
+            const parent2 = { d: new Date(0), dropMe: 1, keep: 2 };
+            Date.prototype.toJSON = function () {
+                delCalls += 1;
+                delete parent2.dropMe;
+                parent2.keep = 42;
+                return "ok";
+            };
+            const second = JSON.stringify(parent2);
+            Date.prototype.toJSON = origDateToJson;
+
+            return [calls, first, delCalls, second];
+            "#,
+        );
+        assert_eq!(
+            outcome.json().expect("eval"),
+            json!([
+                1,
+                r#"{"d":"patched-date","o":"patched-obj","b":99,"n":"patched-big-5"}"#,
+                1,
+                r#"{"d":"ok","keep":42}"#,
+            ])
+        );
+    }
+
+    #[test]
+    fn error_object_name_or_message_restarts_native_stringify() {
+        let rt = Runtime::make();
+        let outcome = rt.execute(
+            r#"
+            // An Error whose message is an object with `toString` must restart into the internal walk
+            // (never running `toString` during native `write_json`).
+            let toStringRan = false;
+            const err1 = new Error("init");
+            const parent1 = { e: err1, b: 1 };
+            err1.message = {
+                toString() {
+                    toStringRan = true;
+                    BigInt.prototype.toJSON = function () { return this.toString(); };
+                    parent1.b = 99;
+                    return "mutated";
+                },
+            };
+            const out1 = JSON.stringify(parent1);
+
+            // An Error whose message object has `toJSON` mutating `BigInt.prototype.toJSON` and the
+            // enclosing Shaped* parent object must run cleanly in the internal walk once.
+            let toJsonCalls = 0;
+            const err2 = new Error("init");
+            const parent2 = { e: err2, b: 1, n: 5n };
+            err2.message = {
+                toString() {
+                    toStringRan = true;
+                    return "unexpected";
+                },
+                toJSON() {
+                    toJsonCalls += 1;
+                    BigInt.prototype.toJSON = function () { return "big-" + this.toString(); };
+                    parent2.b = 99;
+                    return "from-tojson";
+                },
+            };
+            const out2 = JSON.stringify(parent2);
+            delete BigInt.prototype.toJSON;
+
+            // Object-valued `name` also restarts cleanly.
+            const err3 = new Error("msg");
+            const parent3 = { e: err3, x: 1 };
+            err3.name = {
+                toJSON() {
+                    parent3.x = 42;
+                    return "CustomErr";
+                },
+            };
+            const out3 = JSON.stringify(parent3);
+
+            return [toStringRan, out1, toJsonCalls, out2, out3];
+            "#,
+        );
+        assert_eq!(
+            outcome.json().expect("eval"),
+            json!([
+                false,
+                r#"{"e":{"name":"Error","message":{}},"b":1}"#,
+                1,
+                r#"{"e":{"name":"Error","message":"from-tojson"},"b":99,"n":"big-5"}"#,
+                r#"{"e":{"name":"CustomErr","message":"msg"},"x":42}"#,
+            ])
+        );
+    }
+
+    #[test]
+    fn shape_predicted_parse_handles_single_slot_duplicate_and_unpaired_surrogate_key() {
+        let rt = Runtime::make();
+        let outcome = rt.execute(
+            r#"
+            // 1-slot predicted shape followed by a duplicate key on the second sibling.
+            const dup = JSON.parse('[{"a":1},{"a":1,"a":2}]');
+            const dupKeys = Object.keys(dup[1]);
+
+            // Escaped and raw carrier unpaired-surrogate keys (`\uD800`) across predicted siblings.
+            const escSurr = JSON.parse('[{"\\uD800":1,"k":2},{"\\uD800":3,"k":4}]');
+            const rawText = '[{"' + "\uD800" + '":1,"k":2},{"' + "\uD800" + '":3,"k":4}]';
+            const rawSurr = JSON.parse(rawText);
+            const escKeyCode = Object.keys(escSurr[1])[0].charCodeAt(0);
+            const rawKeyCode = Object.keys(rawSurr[1])[0].charCodeAt(0);
+
+            return [
+                JSON.stringify(dup),
+                dupKeys,
+                escKeyCode === 0xd800 && escSurr[1]["\uD800"] === 3 && escSurr[1].k === 4,
+                rawKeyCode === 0xd800 && rawSurr[1]["\uD800"] === 3 && rawSurr[1].k === 4,
+                JSON.stringify(escSurr),
+                JSON.stringify(rawSurr),
+            ];
+            "#,
+        );
+        assert_eq!(
+            outcome.json().expect("eval"),
+            json!([
+                r#"[{"a":1},{"a":2}]"#,
+                ["a"],
+                true,
+                true,
+                r#"[{"\ud800":1,"k":2},{"\ud800":3,"k":4}]"#,
+                r#"[{"\ud800":1,"k":2},{"\ud800":3,"k":4}]"#,
+            ])
+        );
+    }
 }

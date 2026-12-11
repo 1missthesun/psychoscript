@@ -22,15 +22,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{CachedPrefix, PREFIX_MIN_BYTES, PrefixBinding, match_cached_prefix, store_cached_prefix};
 use crate::bytecode::{
-    CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, Ic, Op, PROGRAM_SOURCE_TAG, Program, ProtoMeta, TemplateSite,
-    assign_ic_slots,
+    CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, Ic, Op, PROGRAM_SOURCE_TAG, PosTable, Program, ProtoMeta,
+    TemplateSite, assign_ic_slots,
 };
 use crate::module_bytes::{
     DecodeError, Reader, bytecode_format_id, decode_op, encode_op, fnv64, validate_protos, write_bool, write_len,
     write_str, write_u8, write_var_i32, write_var_u32,
 };
 use crate::strings::{Atom, NO_ATOM, SavedStr, StrId, Strings};
-use crate::value::Value;
+use crate::value::{Slot, Value};
 
 type D<T> = Result<T, DecodeError>;
 
@@ -39,7 +39,10 @@ const TAIL_MAGIC: [u8; 4] = *b"PSTL";
 /// This file's own layout; `bytecode_format_id` covers the instructions, the base strings and the crate version.
 /// 2: functions keep their metadata in a shared `ProtoMeta` and their inline-cache slots are dense (given again on
 /// decode), and a program's bytes carry its `line_offset`.
-const VERSION: u32 = 2;
+/// 3: upstream 0.7's layout: shared `Arc<[Op]>` code with lazily made inline caches, `Slot` constants, run-length
+/// source positions (kept here per instruction and packed again on decode), and a function's `length`,
+/// `implicit` and module-entry flag in its `ProtoMeta`; strings sit on the shared boot strings (`BaseStrings`).
+const VERSION: u32 = 3;
 const HEADER_LEN: usize = 24;
 const MAX_LOCALS: u32 = 65_535;
 const MAX_PREALLOC: usize = 4096;
@@ -96,7 +99,7 @@ fn prefix_hash(entry: &CachedPrefix) -> u64 {
 }
 
 fn atom_ok(atoms: &Strings) -> impl Fn(Atom) -> bool + '_ {
-    move |a| atoms.atom_str.get(a as usize).is_some_and(|&s| s != NO_ATOM)
+    move |a| atoms.atom_str_get(a).is_some_and(|s| s != NO_ATOM)
 }
 
 // ---------- pieces ----------
@@ -130,18 +133,18 @@ fn read_strings(r: &mut Reader<'_>, atoms: &mut Strings) -> D<()> {
     for _ in 0..m {
         ids.push(r.read_var_u32()?.checked_sub(1));
     }
-    if atoms.bufs.len().saturating_add(texts.len()) > crate::vm::MAX_STRINGS
-        || atoms.atom_str.len().saturating_add(ids.len()) > crate::vm::MAX_STRINGS
+    if atoms.bufs_len().saturating_add(texts.len()) > crate::vm::MAX_STRINGS
+        || atoms.atoms_len().saturating_add(ids.len()) > crate::vm::MAX_STRINGS
     {
         return Err(bad("string table exceeds capacity"));
     }
     atoms.restore(texts, ids).map_err(bad)
 }
 
-fn write_consts(out: &mut Vec<u8>, consts: &[Value]) {
+fn write_consts(out: &mut Vec<u8>, consts: &[Slot]) {
     write_len(out, consts.len());
     for &v in consts {
-        match v {
+        match v.get() {
             Value::Undef => write_u8(out, 0),
             Value::Null => write_u8(out, 1),
             Value::Bool(false) => write_u8(out, 2),
@@ -164,11 +167,11 @@ fn read_str_id(r: &mut Reader<'_>, bufs: usize) -> D<StrId> {
     if (id as usize) < bufs { Ok(id) } else { Err(bad(format!("string {id} out of bounds"))) }
 }
 
-fn read_consts(r: &mut Reader<'_>, bufs: usize, into: &mut Vec<Value>) -> D<()> {
+fn read_consts(r: &mut Reader<'_>, bufs: usize, into: &mut Vec<Slot>) -> D<()> {
     let n = r.read_count(1)?;
     into.reserve(n.min(MAX_PREALLOC));
     for _ in 0..n {
-        into.push(match r.read_u8()? {
+        into.push(Slot::pack(match r.read_u8()? {
             0 => Value::Undef,
             1 => Value::Null,
             2 => Value::Bool(false),
@@ -176,7 +179,7 @@ fn read_consts(r: &mut Reader<'_>, bufs: usize, into: &mut Vec<Value>) -> D<()> 
             4 => Value::Num(r.read_f64_le()?),
             5 => Value::Str(read_str_id(r, bufs)?),
             t => return Err(bad(format!("const tag {t}"))),
-        });
+        }));
     }
     Ok(())
 }
@@ -198,11 +201,11 @@ fn write_bigints(out: &mut Vec<u8>, bigints: &[(u32, BigInt)]) {
 }
 
 /// Reads BigInt constants into `into`, each at an empty (`Undef`) slot of `consts` past the last one `into` has.
-fn read_bigints(r: &mut Reader<'_>, consts: &[Value], into: &mut Vec<(u32, BigInt)>) -> D<()> {
+fn read_bigints(r: &mut Reader<'_>, consts: &[Slot], into: &mut Vec<(u32, BigInt)>) -> D<()> {
     let n = r.read_count(2)?;
     for _ in 0..n {
         let idx = r.read_var_u32()?;
-        if into.last().is_some_and(|(p, _)| idx <= *p) || !matches!(consts.get(idx as usize), Some(Value::Undef)) {
+        if into.last().is_some_and(|(p, _)| idx <= *p) || consts.get(idx as usize) != Some(&Slot::UNDEF) {
             return Err(bad(format!("BigInt const index {idx}")));
         }
         let value = match r.read_u8()? {
@@ -294,15 +297,15 @@ fn read_templates(r: &mut Reader<'_>, bufs: usize, into: &mut Vec<TemplateSite>)
     Ok(())
 }
 
-/// Code and its source offsets (delta from `pos_base`).
-fn write_code(out: &mut Vec<u8>, code: &[Op], pos: &[u32]) {
+/// Code and its source offsets, one per instruction (each a delta from the one before).
+fn write_code(out: &mut Vec<u8>, code: &[Op], pos: impl ExactSizeIterator<Item = u32>) {
     debug_assert_eq!(code.len(), pos.len());
     write_len(out, code.len());
     for &op in code {
         encode_op(out, op);
     }
     let mut prev: u32 = 0;
-    for &p in pos {
+    for p in pos {
         write_var_i32(out, p.wrapping_sub(prev) as i32);
         prev = p;
     }
@@ -368,17 +371,17 @@ fn read_sites(r: &mut Reader<'_>, code_len: usize, into: &mut Vec<(u32, [u32; 2]
 
 /// A function of the program (never its top level, which goes by parts).
 fn write_proto(out: &mut Vec<u8>, p: &FuncProto) {
-    debug_assert!(!p.is_program && !p.is_module_entry && p.source_tag == PROGRAM_SOURCE_TAG);
+    debug_assert!(!p.is_program && !p.meta.is_module_entry && p.source_tag == PROGRAM_SOURCE_TAG);
     write_var_u32(out, p.name);
     write_var_u32(out, p.nparams);
-    write_var_u32(out, p.length);
+    write_var_u32(out, p.meta.length);
     write_var_u32(out, p.nlocals);
     let flags: u8 = u8::from(p.is_async)
         | (u8::from(p.is_generator) << 1)
         | (u8::from(p.is_arrow) << 2)
         | (u8::from(p.home) << 3)
         | (u8::from(p.needs_extra) << 4)
-        | (u8::from(p.implicit) << 5);
+        | (u8::from(p.meta.implicit) << 5);
     write_u8(out, flags);
     write_u8(out, p.class);
     match p.meta.text {
@@ -402,7 +405,7 @@ fn write_proto(out: &mut Vec<u8>, p: &FuncProto) {
             }
         }
     }
-    write_code(out, &p.code, &p.meta.pos);
+    write_code(out, &p.code, p.meta.pos.iter());
     write_callees(out, &p.meta.callees);
     write_sites(out, &p.meta.sites);
 }
@@ -459,30 +462,30 @@ fn read_proto(r: &mut Reader<'_>, ok: &impl Fn(Atom) -> bool, code_text: &str) -
     // The bytes keep no inline-cache slots: they are given again as the compiler gave them.
     let ic_len = assign_ic_slots(&mut code);
     Ok(FuncProto {
-        ic: Ic::new(ic_len as usize),
-        code: code.into_boxed_slice(),
+        ic: Ic::default(),
+        code: Arc::from(code),
         meta: Arc::new(ProtoMeta {
-            pos: pos.into_boxed_slice(),
+            pos: PosTable::from_dense(pos),
             captures: captures.into_boxed_slice(),
             callees: callees.into_boxed_slice(),
             sites: sites.into_boxed_slice(),
             text,
             ic_len,
+            length,
+            is_module_entry: false,
+            implicit: flags & (1 << 5) != 0,
         }),
         name,
         nparams,
-        length,
         nlocals,
         source_tag: PROGRAM_SOURCE_TAG,
         is_async: flags & 1 != 0,
         is_generator: flags & (1 << 1) != 0,
         is_arrow: flags & (1 << 2) != 0,
         is_program: false,
-        is_module_entry: false,
         class,
         home: flags & (1 << 3) != 0,
         needs_extra: flags & (1 << 4) != 0,
-        implicit: flags & (1 << 5) != 0,
     })
 }
 
@@ -548,7 +551,7 @@ pub(crate) fn export_prefix(code: &str) -> Option<Vec<u8>> {
     write_map(&mut out, &e.big_consts, |o, k| write_str(o, k));
     write_map(&mut out, &e.global_of, |o, k| write_var_u32(o, *k));
     write_var_u32(&mut out, e.top_nlocals);
-    write_code(&mut out, &e.top_code, &e.top_pos);
+    write_code(&mut out, &e.top_code, e.top_pos.iter().copied());
     write_callees(&mut out, &e.top_callees);
     write_sites(&mut out, &e.top_sites);
     write_len(&mut out, e.protos.len());
@@ -594,7 +597,7 @@ pub(crate) fn import_prefix(bytes: &[u8], code: &str) -> D<usize> {
     }
     let mut atoms = Strings::fresh();
     read_strings(&mut r, &mut atoms)?;
-    let bufs = atoms.bufs.len();
+    let bufs = atoms.bufs_len();
     let ok = atom_ok(&atoms);
     let names_constructor = r.read_bool()?;
     let mut consts = Vec::new();
@@ -684,30 +687,30 @@ fn top_proto(
 ) -> FuncProto {
     let ic_len = assign_ic_slots(&mut code);
     FuncProto {
-        ic: Ic::new(ic_len as usize),
-        code: code.into_boxed_slice(),
+        ic: Ic::default(),
+        code: Arc::from(code),
         meta: Arc::new(ProtoMeta {
-            pos: pos.into_boxed_slice(),
+            pos: PosTable::from_dense(pos),
             captures: Box::new([]),
             callees: callees.into_boxed_slice(),
             sites: sites.into_boxed_slice(),
             text: None,
             ic_len,
+            length: 0,
+            is_module_entry: false,
+            implicit: false,
         }),
         name: atoms.lookup("").unwrap_or(0),
         nparams: 0,
-        length: 0,
         nlocals,
         source_tag: PROGRAM_SOURCE_TAG,
         is_async: true,
         is_generator: false,
         is_arrow: false,
         is_program: true,
-        is_module_entry: false,
         class: 0,
         home: false,
         needs_extra: false,
-        implicit: false,
     }
 }
 
@@ -731,8 +734,8 @@ pub(crate) fn encode_tail(code: &str, program: &Program, atoms: &Strings, line_o
         || program.bigints.len() < e.bigints.len()
         || program.globals.len() < e.globals.len()
         || program.templates.len() < e.templates.len()
-        || atoms.bufs.len() < e.atoms.bufs.len()
-        || atoms.atom_str.len() < e.atoms.atom_str.len()
+        || atoms.bufs_len() < e.atoms.bufs_len()
+        || atoms.atoms_len() < e.atoms.atoms_len()
     {
         return None;
     }
@@ -743,7 +746,7 @@ pub(crate) fn encode_tail(code: &str, program: &Program, atoms: &Strings, line_o
     write_len(&mut out, tail.len());
     out.extend_from_slice(&fnv64(tail.as_bytes()).to_le_bytes());
     write_var_u32(&mut out, line_offset);
-    write_strings(&mut out, atoms, e.atoms.bufs.len(), e.atoms.atom_str.len());
+    write_strings(&mut out, atoms, e.atoms.bufs_len(), e.atoms.atoms_len());
     write_bool(&mut out, program.names_constructor);
     write_consts(&mut out, &program.consts[e.consts.len()..]);
     write_bigints(&mut out, &program.bigints[e.bigints.len()..]);
@@ -752,7 +755,10 @@ pub(crate) fn encode_tail(code: &str, program: &Program, atoms: &Strings, line_o
     write_var_u32(&mut out, top.name);
     write_var_u32(&mut out, top.nlocals);
     let at = e.top_code.len();
-    write_code(&mut out, &top.code[at..], &top.meta.pos[at..]);
+    if top.meta.pos.expanded_len() != top.code.len() {
+        return None;
+    }
+    write_code(&mut out, &top.code[at..], top.meta.pos.iter().skip(at));
     write_callees(&mut out, &top.meta.callees[e.top_callees.len()..]);
     write_sites(&mut out, &top.meta.sites[e.top_sites.len()..]);
     write_len(&mut out, program.protos.len() - 1 - n);
@@ -780,7 +786,7 @@ pub(crate) fn decode_tail(code: &str, bytes: &[u8]) -> D<(Program, Strings, u32)
     let line_offset = r.read_var_u32()?;
     let mut atoms = e.atoms.clone();
     read_strings(&mut r, &mut atoms)?;
-    let bufs = atoms.bufs.len();
+    let bufs = atoms.bufs_len();
     let ok = atom_ok(&atoms);
     let names_constructor = r.read_bool()?;
     let mut consts = e.consts.clone();

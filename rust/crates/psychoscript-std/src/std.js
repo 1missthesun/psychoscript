@@ -305,8 +305,18 @@ class ReadableStream {
     return streamCancel(this, reason)
   }
   async pipeTo(destination, options = {}) {
-    const reader = this.getReader()
+    if (this._locked) throw new TypeError("The stream is locked to another reader.")
+    if (destination === null || typeof destination !== "object" || typeof destination.getWriter !== "function") {
+      throw new TypeError("The destination is not a WritableStream.")
+    }
     const writer = destination.getWriter()
+    let reader
+    try {
+      reader = this.getReader()
+    } catch (error) {
+      writer.releaseLock()
+      throw error
+    }
     try {
       for (;;) {
         const { value, done } = await reader.read()
@@ -324,8 +334,23 @@ class ReadableStream {
     }
   }
   pipeThrough(transform, options) {
-    this.pipeTo(transform.writable, options).catch(() => undefined)
-    return transform.readable
+    if (this._locked) throw new TypeError("The stream is locked to another reader.")
+    if (transform === null || typeof transform !== "object") {
+      throw new TypeError("A transform has a readable and a writable stream.")
+    }
+    const { writable, readable } = transform
+    if (
+      writable === null
+      || typeof writable !== "object"
+      || typeof writable.getWriter !== "function"
+      || readable === null
+      || typeof readable !== "object"
+    ) {
+      throw new TypeError("A transform has a readable and a writable stream.")
+    }
+    if (writable.locked) throw new TypeError("The stream is locked to another writer.")
+    this.pipeTo(writable, options).catch(() => undefined)
+    return readable
   }
   tee() {
     const reader = this.getReader()
@@ -910,28 +935,111 @@ function setBody(owner, body) {
   hide(owner, "_bytes", body.bytes)
   hide(owner, "_stream", body.stream)
   hide(owner, "_native", null)
+  hide(owner, "_abort", null)
   hide(owner, "_used", false)
+}
+
+function erroredStream(reason) {
+  return new ReadableStream({
+    start(controller) {
+      controller.error(reason)
+    },
+  })
+}
+
+function watchBodyAbort(signal, handle) {
+  // Hold no reference to the Response or native body while unread so dropping an unread
+  // response does not pin its SuspendGuard on a long-lived AbortController.
+  let activeHandle = handle
+  let target = { state: "unread" }
+  const detach = () => {
+    if (target.state === "done") return
+    target = { state: "done" }
+    activeHandle = null
+    signal.removeEventListener("abort", onAbort)
+  }
+  const onAbort = () => {
+    const current = target
+    const open = activeHandle
+    detach()
+    if (current.state === "streaming") {
+      // Cancel the host reader before handle.abort() so StreamingResponse releases its SuspendGuard.
+      current.release(true)
+      try {
+        open.abort()
+      } catch {}
+      for (const stream of current.streams) streamError(stream, signal.reason)
+    } else {
+      try {
+        open.abort()
+      } catch {}
+    }
+  }
+  signal.addEventListener("abort", onAbort)
+  return {
+    signal,
+    consuming() {
+      if (target.state === "unread") target = { state: "consuming" }
+    },
+    streaming(stream, release) {
+      if (target.state === "unread") target = { state: "streaming", streams: [stream], release }
+    },
+    track(stream) {
+      if (target.state === "streaming") target.streams.push(stream)
+    },
+    detach,
+  }
 }
 
 function bodyStream(owner) {
   if (owner._stream !== null) return owner._stream
   if (owner._native !== null) {
     if (owner._native.body === null || owner._native.body === undefined) return null
-    const reader = owner._native.body.getReader()
-    owner._stream = new ReadableStream({
+    const native = owner._native
+    const abort = owner._abort
+    owner._native = null
+    if (abort !== null && abort.signal.aborted) {
+      owner._abort = null
+      native.body.cancel().catch(() => undefined)
+      abort.detach()
+      owner._stream = erroredStream(abort.signal.reason)
+      return owner._stream
+    }
+    let reader = native.body.getReader()
+    const release = (cancel) => {
+      const current = reader
+      reader = null
+      if (current !== null && cancel) current.cancel().catch(() => undefined)
+    }
+    const stream = new ReadableStream({
       async pull(controller) {
         try {
-          const { value, done } = await reader.read()
-          if (done) controller.close()
-          else controller.enqueue(value)
+          const current = reader
+          if (current === null) return
+          const { value, done } = await current.read()
+          if (done) {
+            release(false)
+            if (abort !== null) abort.detach()
+            controller.close()
+          } else {
+            controller.enqueue(value)
+          }
         } catch (error) {
-          controller.error(fix(error))
+          release(false)
+          if (abort !== null) abort.detach()
+          controller.error(abort !== null && abort.signal.aborted ? abort.signal.reason : fix(error))
         }
       },
-      cancel: (reason) => reader.cancel(reason),
+      cancel(reason) {
+        if (abort !== null) abort.detach()
+        const current = reader
+        reader = null
+        return current === null ? undefined : current.cancel(reason)
+      },
     })
-    owner._native = null
-    return owner._stream
+    owner._stream = stream
+    if (abort !== null) abort.streaming(stream, release)
+    return stream
   }
   if (owner._bytes === null) return null
   const bytes = owner._bytes
@@ -948,7 +1056,28 @@ async function bodyBytes(owner) {
   if (owner._used) throw new TypeError("The body was already read.")
   owner._used = true
   // A response nothing touched yet is read by the host in one go.
-  if (owner._stream === null && owner._native !== null) return wait(owner._native.bytes)
+  if (owner._stream === null && owner._native !== null) {
+    const native = owner._native
+    const abort = owner._abort
+    owner._native = null
+    owner._abort = null
+    if (abort !== null && abort.signal.aborted) {
+      if (native.body !== null && native.body !== undefined) native.body.cancel().catch(() => undefined)
+      abort.detach()
+      throw abort.signal.reason
+    }
+    if (abort !== null) abort.consuming()
+    try {
+      const bytes = await wait(native.bytes)
+      if (abort !== null && abort.signal.aborted) throw abort.signal.reason
+      return bytes
+    } catch (error) {
+      if (abort !== null && abort.signal.aborted) throw abort.signal.reason
+      throw error
+    } finally {
+      if (abort !== null) abort.detach()
+    }
+  }
   if (owner._stream === null) return owner._bytes === null ? new Uint8Array(0) : owner._bytes
   const chunks = []
   const reader = owner._stream.getReader()
@@ -1086,6 +1215,11 @@ class Response {
       const [mine, theirs] = stream.tee()
       this._stream = mine
       copy._stream = theirs
+      if (this._abort !== null) {
+        copy._abort = this._abort
+        this._abort.track(mine)
+        this._abort.track(theirs)
+      }
     }
     return copy
   }
@@ -1103,20 +1237,26 @@ class Response {
 }
 
 // The host's live response as a Response.
-function received(native) {
+function received(native, signal, handle) {
   const response = new Response(null, { status: 200, statusText: native.statusText, headers: native.headers })
   response.status = native.status
   response.type = native.type
   response.url = native.url
   response.redirected = native.redirected
   response._native = native
+  if (signal !== null && native.body !== null && native.body !== undefined) {
+    response._abort = watchBodyAbort(signal, handle)
+  }
   return response
 }
 
 async function fetch(input, init) {
   const request = new Request(input, init)
   const signal = request.signal
-  if (signal !== null && signal.aborted) throw signal.reason
+  if (signal !== null && signal.aborted) {
+    if (request._stream !== null) request._stream.cancel(signal.reason).catch(() => undefined)
+    throw signal.reason
+  }
   const streamed = request._stream !== null
   const handle = call(__std.fetch.open, {
     method: request.method,
@@ -1128,13 +1268,19 @@ async function fetch(input, init) {
     body: streamed || request._bytes === null ? undefined : request._bytes,
   })
   request._used = true
-  const stop = () => handle.abort()
+  let uploadReader = null
+  const stop = () => {
+    handle.abort()
+    if (uploadReader !== null) uploadReader.cancel(signal.reason).catch(() => undefined)
+  }
   if (signal !== null) signal.addEventListener("abort", stop)
+  let native
   try {
     let pumped
     if (streamed) {
+      uploadReader = request._stream.getReader()
+      const reader = uploadReader
       pumped = (async () => {
-        const reader = request._stream.getReader()
         try {
           for (;;) {
             const { value, done } = await reader.read()
@@ -1145,17 +1291,23 @@ async function fetch(input, init) {
         } catch (error) {
           handle.abort()
           throw error
+        } finally {
+          uploadReader = null
         }
       })()
     }
-    const [native] = await Promise.all([wait(handle.head), pumped])
-    return received(native)
+    ;[native] = await Promise.all([wait(handle.head), pumped])
   } catch (error) {
     if (signal !== null && signal.aborted) throw signal.reason
     throw error
   } finally {
     if (signal !== null) signal.removeEventListener("abort", stop)
   }
+  if (signal !== null && signal.aborted) {
+    if (native.body !== null && native.body !== undefined) native.body.cancel().catch(() => undefined)
+    throw signal.reason
+  }
+  return received(native, signal, handle)
 }
 
 // ---- crypto ------------------------------------------------------------------------------------------------------

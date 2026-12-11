@@ -113,16 +113,16 @@ fn flat(vm: &Vm, v: &Value) -> Option<Data> {
     let Value::Obj(id) = v else { return None };
     let o = &vm.heap[*id as usize];
     if !matches!(o.kind, Kind::Ordinary)
-        || o.proto != Some(vm.realm.object_proto)
-        || o.props.items.len() > 4
-        || o.props.find(vm.names.to_json).is_some()
+        || o.proto() != Some(vm.realm.object_proto)
+        || o.props.len(&vm.shapes) > 4
+        || o.props.find(vm.names.to_json, &vm.shapes).is_some()
         || o.flags & ACCESSORS != 0
-        || o.props.items.iter().any(|p| p.flags & ACCESSOR != 0)
+        || o.props.iter(&vm.shapes).any(|p| p.flags & ACCESSOR != 0)
     {
         return None;
     }
     let mut out = Vec::new();
-    for p in &o.props.items {
+    for p in o.props.iter(&vm.shapes) {
         if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
             continue;
         }
@@ -197,10 +197,17 @@ impl FastWalk {
             Value::Null => return Ok(Visited::Done(Some(Data::Null))),
             Value::Bool(b) => return Ok(Visited::Done(Some(Data::Bool(*b)))),
             Value::Str(s) => return Ok(Visited::Done(Some(crate::convert::host_data(vm, *s)))),
-            Value::Sym(_) => return Ok(Visited::Done(Some(Data::Object(Vec::new())))),
+            Value::Sym(_) | Value::Token(_) => {
+                return Ok(Visited::Done(Some(Data::Object(Vec::new()))));
+            }
             // A BigInt crosses only through the program's `toJSON`, which the walk calls.
             Value::Big(_) if crate::builtins::bigint::has_to_json(vm) => return Ok(Visited::Walk),
             Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => {
+                let inner = vm.crossed(*cur);
+                return self.step(vm, &inner, depth);
+            }
             Value::Obj(id) => *id,
         };
         if vm.heap[id as usize].is_callable() {
@@ -226,12 +233,12 @@ impl FastWalk {
         }
         let plain = is_plain(vm, id);
         let tj = vm.names.to_json;
-        let to_json = if plain && vm.heap[id as usize].props.find(tj).is_none() {
+        let to_json = if plain && vm.heap[id as usize].props.find(tj, &vm.shapes).is_none() {
             Value::Undef
         } else {
             vm.get(cur, tj)?
         };
-        if vm.is_callable(&to_json) {
+        if vm.callable_through(&to_json) {
             return Ok(match builtin_to_json(vm, id, &to_json) {
                 Some(j) => Visited::Done(Some(j)),
                 None => Visited::Walk,
@@ -266,12 +273,9 @@ impl FastWalk {
         let items: Vec<Value> = match &vm.heap[id as usize].kind {
             Kind::Array(items) => items
                 .iter()
-                .map(|v| match v {
-                    Value::Uninit => Value::Undef,
-                    v => *v,
-                })
+                .map(|&s| if s.is_uninit() { Value::Undef } else { s.get() })
                 .collect(),
-            Kind::Set(m) => m.iter().map(|(k, _)| *k).collect(),
+            Kind::Set(s) => s.iter().collect(),
             _ => Vec::new(),
         };
         let mut out = Vec::with_capacity(items.len());
@@ -332,7 +336,7 @@ pub(crate) fn marked(vm: &Vm) -> Option<Data> {
 /// An object `{}` makes: an ordinary object whose prototype is `Object.prototype`.
 fn is_plain(vm: &Vm, id: Id) -> bool {
     let o = &vm.heap[id as usize];
-    matches!(o.kind, Kind::Ordinary) && o.proto == Some(vm.realm.object_proto)
+    matches!(o.kind, Kind::Ordinary) && o.proto() == Some(vm.realm.object_proto)
 }
 
 /// The JSON of a Date or URL `id` whose `toJSON` `f` is its prototype's, which the fast path makes itself without
@@ -371,15 +375,15 @@ fn plain_json(vm: &Vm, v: &Value) -> Option<Data> {
     Some(match &vm.heap[id as usize].kind {
         Kind::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
-            for i in items {
-                out.push(plain_json(vm, i).unwrap_or(Data::Null));
+            for &i in items {
+                out.push(plain_json(vm, &i.get()).unwrap_or(Data::Null));
             }
             Data::Array(out)
         }
         _ if vm.heap[id as usize].is_callable() => Data::FunctionMarker,
         _ => {
             let mut out = Vec::new();
-            for p in &vm.heap[id as usize].props.items {
+            for p in vm.heap[id as usize].props.iter(&vm.shapes) {
                 if p.flags & ENUMERABLE == 0 || p.key <= SYM_LAST {
                     continue;
                 }
@@ -401,7 +405,9 @@ fn plain_scalar(vm: &Vm, v: &Value) -> Option<Data> {
         Value::Bool(b) => Data::Bool(*b),
         Value::Num(n) => crate::convert::data_number(*n),
         Value::Str(s) => crate::convert::host_data(vm, *s),
-        Value::Sym(_) | Value::Obj(_) | Value::Big(_) => Data::Object(Vec::new()),
+        Value::Sym(_) | Value::Obj(_) | Value::Big(_) | Value::Token(_) => Data::Object(Vec::new()),
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => return plain_scalar(vm, &vm.crossed(*v)),
     })
 }
 
@@ -451,7 +457,7 @@ fn thenable(vm: &mut Vm, v: &Value) -> bool {
         return true;
     }
     let t = vm.get_obj(*id, then);
-    vm.is_callable(&t)
+    vm.callable_through(&t)
 }
 
 /// Makes a walk over `roots` as a heap object.
@@ -626,13 +632,11 @@ fn call_to_json(vm: &mut Vm, fr: crate::native::Frame) -> Result<crate::native::
 /// snapshot names it with the host's natives (`host::snapshot_natives`): the heap may still hold one when the run
 /// suspends.
 pub(crate) fn park(vm: &mut Vm, _this: Value, _args: &[Value], callee: Id) -> Res {
-    if let Kind::Native {
-        data: Value::Num(c),
-        ..
-    } = vm.heap[callee as usize].kind
+    if let Kind::Native { data, .. } = vm.heap[callee as usize].kind
+        && data.is_num()
     {
         vm.park = true;
-        vm.park_coroutine = c as u32;
+        vm.park_coroutine = data.f() as u32;
     }
     vm.bytecode_builtin();
     Ok(Value::Undef)
@@ -764,6 +768,14 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 Act::Got(val)
             }
             Act::Got(val) => {
+                // A labeled promise is awaited, its labels crossed with the result (`Vm::crossed`).
+                #[cfg(feature = "labels")]
+                let val = match val {
+                    Value::Lbl(_) if vm.as_promise(&vm.see_through(val)).is_some() => {
+                        vm.crossed(val)
+                    }
+                    val => val,
+                };
                 if matches!(val, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Promise(_)))
                 {
                     if std::mem::take(&mut c.owed) {
@@ -775,36 +787,47 @@ fn run(vm: &mut Vm, c: &mut Cross, mut act: Act, mut root_awaited: bool) -> Resu
                 Act::Value(val)
             }
             Act::Value(val) => {
-                if let Value::Obj(_) | Value::Big(_) = val {
+                // A labeled value's `toJSON` is its value's, called on it labeled; its labels cross with the result
+                // whatever it gives (`Vm::crossed`).
+                #[cfg(feature = "labels")]
+                let target = vm.crossed(val);
+                #[cfg(not(feature = "labels"))]
+                let target = val;
+                if let Value::Obj(_) | Value::Big(_) = target {
                     let tj = vm.names.to_json;
-                    let f = vm.get(&val, tj)?;
-                    if vm.is_callable(&f) {
+                    let f = vm.get(&target, tj)?;
+                    if vm.callable_through(&f) {
                         let key = c.stack.last().expect("visit").key;
                         return Ok(Pause::Call([f, val, key]));
                     }
                 }
                 Act::Classify(val)
             }
-            Act::Classify(val) => match classify(vm, &val, &c.ancestors)? {
-                Class::Undefined => Act::Return(Value::Undef),
-                Class::Data => Act::Return(val),
-                Class::Null => Act::Return(Value::Null),
-                Class::Special => Act::Return(special(vm, &val)?),
-                Class::Set | Class::Object => {
-                    let target = match val {
-                        Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Set(_)) => {
-                            let items = match &vm.heap[id as usize].kind {
-                                Kind::Set(m) => m.iter().map(|(k, _)| *k).collect(),
-                                _ => Vec::new(),
-                            };
-                            vm.new_array(items)
-                        }
-                        v => v,
-                    };
-                    c.ancestors.push(target);
-                    enter(vm, c, target)?
+            Act::Classify(val) => {
+                // What a labeled value is made of crosses as its value (`Vm::crossed`).
+                #[cfg(feature = "labels")]
+                let val = vm.crossed(val);
+                match classify(vm, &val, &c.ancestors)? {
+                    Class::Undefined => Act::Return(Value::Undef),
+                    Class::Data => Act::Return(val),
+                    Class::Null => Act::Return(Value::Null),
+                    Class::Special => Act::Return(special(vm, &val)?),
+                    Class::Set | Class::Object => {
+                        let target = match val {
+                            Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Set(_)) => {
+                                let items = match &vm.heap[id as usize].kind {
+                                    Kind::Set(s) => s.iter().collect(),
+                                    _ => Vec::new(),
+                                };
+                                vm.new_array(items)
+                            }
+                            v => v,
+                        };
+                        c.ancestors.push(target);
+                        enter(vm, c, target)?
+                    }
                 }
-            },
+            }
             Act::Return(v) => {
                 c.stack.pop();
                 if c.stack.is_empty() {
@@ -905,8 +928,8 @@ fn returned(vm: &mut Vm, c: &mut Cross, v: Value) -> Result<Act, Value> {
                 v
             };
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
-                items.resize(at, Value::Null);
-                items.push(v);
+                items.resize(at, Slot::NULL);
+                items.push(Slot::pack(v));
                 vm.heap.mark_contained(v);
             }
             *i += 1;
@@ -955,8 +978,13 @@ fn classify(vm: &mut Vm, v: &Value, ancestors: &[Value]) -> Result<Class, Value>
             });
         }
         Value::Null | Value::Str(_) | Value::Bool(_) => return Ok(Class::Data),
-        Value::Sym(_) => return Ok(Class::Special),
+        Value::Sym(_) | Value::Token(_) => return Ok(Class::Special),
         Value::Big(_) => return Err(crate::builtins::bigint::json_error(vm, true)),
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => {
+            let inner = vm.crossed(*v);
+            return classify(vm, &inner, ancestors);
+        }
         Value::Obj(id) => *id,
     };
     if vm.heap[id as usize].is_callable() {
@@ -1130,7 +1158,7 @@ fn await_for(vm: &mut Vm, state: Id, v: Value) {
 /// The awaited promise of an `async` host function's wait settled.
 fn resume_wait(vm: &mut Vm, state: Id, outcome: Result<Value, Value>) -> Result<(), Value> {
     let item = |vm: &Vm, i: usize| match &vm.heap[state as usize].kind {
-        Kind::Array(items) => items.get(i).copied().unwrap_or(Value::Undef),
+        Kind::Array(items) => items.get(i).copied().unwrap_or_default().get(),
         _ => Value::Undef,
     };
     let Value::Obj(p) = item(vm, 4) else {
@@ -1149,7 +1177,7 @@ fn resume_wait(vm: &mut Vm, state: Id, outcome: Result<Value, Value>) -> Result<
     let promises = list(vm, item(vm, 0));
     if let Some(&awaited) = promises.get(next) {
         if let Kind::Array(items) = &mut vm.heap[state as usize].kind {
-            items[1] = Value::Num(next as f64);
+            items[1] = Slot::index(next);
         }
         await_for(vm, state, awaited);
         return Ok(());
@@ -1177,7 +1205,7 @@ fn resume_wait(vm: &mut Vm, state: Id, outcome: Result<Value, Value>) -> Result<
 fn list(vm: &Vm, v: Value) -> Vec<Value> {
     match v {
         Value::Obj(id) => match &vm.heap[id as usize].kind {
-            Kind::Array(items) => items.clone(),
+            Kind::Array(items) => items.iter().map(|s| s.get()).collect(),
             _ => Vec::new(),
         },
         _ => Vec::new(),

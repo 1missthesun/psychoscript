@@ -152,6 +152,9 @@ pub fn describe(v: &HostValue) -> Json {
         HostValue::Object(fields) => json!({
             "object": fields.iter().map(|(k, x)| json!([text(k), describe(x)])).collect::<Vec<_>>()
         }),
+        // Only with psychoscript's `labels` feature, which no recording turns on.
+        #[allow(unreachable_patterns)]
+        _ => json!({ "unrecorded": true }),
     }
 }
 

@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use psychoscript::{
-    HostError, HostFunction, HostValue, Json, Limits, ProgramOptions, Runtime, Translate,
-    TranslateFunctions, TranslatePromises,
+    GlobalObject, HostError, HostFunction, HostValue, Json, Limits, ProgramOptions, Runtime,
+    Translate, TranslateFunctions, TranslatePromises,
 };
 use serde_json::json;
 
@@ -655,4 +655,11 @@ fn global_names_lists_every_builtin_as_immutable_and_excludes_unbound_names() {
         failure(&host_rt, "explicitUndef = 1"),
         "TypeError: Cannot assign to constant 'explicitUndef'.\n    at <program>:1:1"
     );
+}
+
+/// The reference's `globalObject` option isn't ported yet: asking for it fails at once rather than running without it.
+#[test]
+#[should_panic(expected = "globalObject isn't supported by the Rust engine yet.")]
+fn a_global_object_is_refused() {
+    let _ = Runtime::make().global_object(GlobalObject::new("globalThis"));
 }

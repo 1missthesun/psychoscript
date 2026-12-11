@@ -18,6 +18,7 @@ pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
         (Value::Obj(x), Value::Obj(y)) | (Value::Big(x), Value::Big(y)) => x == y,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Sym(x), Value::Sym(y)) => x == y,
+        (Value::Token(x), Value::Token(y)) => x == y,
         (Value::Undef, Value::Undef)
         | (Value::Null, Value::Null)
         | (Value::Uninit, Value::Uninit) => true,
@@ -126,7 +127,7 @@ impl Vm {
     /// A frame's site for `stack`: none for a native frame, built-in code, an implicit constructor, or the host's
     /// lines.
     fn frame_site(&self, f: &crate::vm::Frame) -> Option<u32> {
-        if matches!(f.kind, FrameKind::Native(..)) || f.func.implicit {
+        if matches!(f.kind, FrameKind::Native(..)) || f.func.meta.implicit {
             return None;
         }
         let site = f.func.meta.pos.get(f.pc.saturating_sub(1)).copied()?;
@@ -160,7 +161,7 @@ impl Vm {
         func: &crate::bytecode::FuncProto,
         callee: Option<Value>,
     ) -> Option<String> {
-        if func.is_program || func.is_module_entry {
+        if func.is_program || func.meta.is_module_entry {
             return None;
         }
         let name = match callee {
@@ -247,7 +248,7 @@ impl Vm {
         let text = self.string_val(trace);
         self.heap[id as usize]
             .props
-            .push_new(sk, text, HIDDEN | PENDING_STACK);
+            .push_new(sk, text, HIDDEN | PENDING_STACK, &mut self.shapes);
     }
 
     /// Locates a host failure made at a call, at `site`, and gives it the program's stack there (see
@@ -266,9 +267,11 @@ impl Vm {
             f.trace = Some(line.clone());
         }
         let sk = self.names.stack;
-        if let Some(i) = self.heap[id as usize].props.find(sk) {
+        if let Some(i) = self.heap[id as usize].props.find(sk, &self.shapes) {
             let text = self.string_val(line);
-            self.heap[id as usize].props.items[i].set_value(text);
+            self.heap[id as usize]
+                .props
+                .set_value_at(i, text, &self.shapes);
         }
     }
 
@@ -352,8 +355,10 @@ impl Vm {
     /// they are undefined, which reads as none.
     pub(crate) fn stack_at_handler(&mut self, id: Id) {
         let sk = self.names.stack;
-        if let Some(i) = self.heap[id as usize].props.find(sk) {
-            self.heap[id as usize].props.items[i].set_value(Value::Undef);
+        if let Some(i) = self.heap[id as usize].props.find(sk, &self.shapes) {
+            self.heap[id as usize]
+                .props
+                .set_value_at(i, Value::Undef, &self.shapes);
         }
     }
 
@@ -365,10 +370,13 @@ impl Vm {
             return;
         }
         let sk = self.names.stack;
-        let Some(i) = self.heap[id as usize].props.find(sk) else {
+        let Some(i) = self.heap[id as usize].props.find(sk, &self.shapes) else {
             return;
         };
-        let p = &self.heap[id as usize].props.items[i];
+        let p = self.heap[id as usize]
+            .props
+            .get_at(i, &self.shapes)
+            .unwrap();
         if p.flags & PENDING_STACK == 0 || !matches!(p.value(), Value::Undef) {
             return;
         }
@@ -382,7 +390,9 @@ impl Vm {
             .map(|o| self.stack_line(o, None, source))
             .unwrap_or_default();
         let text = self.string_val(line);
-        self.heap[id as usize].props.items[i].set_value(text);
+        self.heap[id as usize]
+            .props
+            .set_value_at(i, text, &self.shapes);
     }
 
     /// Points the lines of a failure's `stack` not read yet at the site `offset` it failed at, once it has one.
@@ -399,11 +409,17 @@ impl Vm {
         settled: Option<Id>,
     ) {
         let sk = self.names.stack;
-        let slot = self.heap[id as usize].props.find(sk).filter(|&i| {
-            let p = &self.heap[id as usize].props.items[i];
-            p.flags & PENDING_STACK != 0
-                && matches!(p.value(), Value::Str(s) if self.text(s).is_empty())
-        });
+        let slot = self.heap[id as usize]
+            .props
+            .find(sk, &self.shapes)
+            .filter(|&i| {
+                let p = self.heap[id as usize]
+                    .props
+                    .get_at(i, &self.shapes)
+                    .unwrap();
+                p.flags & PENDING_STACK != 0
+                    && matches!(p.value(), Value::Str(s) if self.text(s).is_empty())
+            });
         let traced =
             matches!(&self.heap[id as usize].kind, Kind::Error(Some(f)) if f.trace.is_none());
         if slot.is_none() && !traced {
@@ -415,26 +431,37 @@ impl Vm {
         }
         if let Some(i) = slot {
             let text = self.string_val(line);
-            self.heap[id as usize].props.items[i].set_value(text);
+            self.heap[id as usize]
+                .props
+                .set_value_at(i, text, &self.shapes);
         }
     }
 
     /// The `stack` of `id` at its first read: its header, the error's name and message read as display reads them
     /// (a program getter runs no code and reads as undefined), then its lines, from now on its value.
     pub(crate) fn fix_stack(&mut self, id: Id, key: Atom) -> Value {
-        let Some(i) = self.heap[id as usize].props.find(key) else {
+        let Some(i) = self.heap[id as usize].props.find(key, &self.shapes) else {
             return Value::Undef;
         };
         // Undefined lines are a host failure's no handler caught.
-        let trace = match self.heap[id as usize].props.items[i].value() {
+        let trace = match self.heap[id as usize]
+            .props
+            .get_at(i, &self.shapes)
+            .unwrap()
+            .value()
+        {
             Value::Str(s) => self.text(s).to_owned(),
             _ => String::new(),
         };
-        let header = crate::convert::error_to_string(self, id);
+        let (name, message, _set) = crate::convert::error_parts_labeled(self, id);
+        let header = crate::convert::error_text(name, message);
         let text = self.string_val(format!("{header}{trace}"));
-        let p = &mut self.heap[id as usize].props.items[i];
-        p.set_value(text);
-        p.flags &= !PENDING_STACK;
+        // Made of labeled values, it carries their labels.
+        #[cfg(feature = "labels")]
+        let text = self.relabel(text, _set);
+        self.heap[id as usize]
+            .props
+            .set_value_clear_pending_at(i, text, &self.shapes);
         text
     }
 }

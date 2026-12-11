@@ -12,11 +12,11 @@ pub fn setup(vm: &mut Vm) {
     let mp = vm.realm.map_proto;
     vm.ctor("Map", 0, map_ctor, mp, Value::Undef);
     super::accessors(vm, mp, &["size"]);
+    vm.fast_method(mp, "get", 1, map_get, FastMath::MapGet);
+    vm.fast_method(mp, "has", 1, map_has::<false>, FastMath::MapHas);
     vm.methods(
         mp,
         &[
-            ("get", 1, map_get),
-            ("has", 1, map_has::<false>),
             ("set", 2, map_set),
             ("getOrInsert", 2, super::sets::map_get_or_insert),
             (
@@ -39,10 +39,10 @@ pub fn setup(vm: &mut Vm) {
     let sp = vm.realm.set_proto;
     vm.ctor("Set", 0, set_ctor, sp, Value::Undef);
     super::accessors(vm, sp, &["size"]);
+    vm.fast_method(sp, "has", 1, map_has::<true>, FastMath::SetHas);
     vm.methods(
         sp,
         &[
-            ("has", 1, map_has::<true>),
             ("add", 1, set_add),
             ("delete", 1, map_delete::<true>),
             ("clear", 0, map_clear::<true>),
@@ -138,17 +138,33 @@ fn map_of<const SET: bool>(vm: &mut Vm, this: &Value, what: &str) -> Result<Id, 
 }
 
 #[inline(always)]
-fn table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
+fn map_table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
     match &mut vm.heap[id as usize].kind {
-        Kind::Map(m) | Kind::Set(m) => m,
+        Kind::Map(m) => m,
         _ => unreachable!("checked by map_of"),
     }
 }
 
 #[inline(always)]
-fn table_ref(vm: &Vm, id: Id) -> &OrderedMap {
+fn map_table_ref(vm: &Vm, id: Id) -> &OrderedMap {
     match &vm.heap[id as usize].kind {
-        Kind::Map(m) | Kind::Set(m) => m,
+        Kind::Map(m) => m,
+        _ => unreachable!("checked by map_of"),
+    }
+}
+
+#[inline(always)]
+fn set_table(vm: &mut Vm, id: Id) -> &mut OrderedSet {
+    match &mut vm.heap[id as usize].kind {
+        Kind::Set(s) => s,
+        _ => unreachable!("checked by map_of"),
+    }
+}
+
+#[inline(always)]
+fn set_table_ref(vm: &Vm, id: Id) -> &OrderedSet {
+    match &vm.heap[id as usize].kind {
+        Kind::Set(s) => s,
         _ => unreachable!("checked by map_of"),
     }
 }
@@ -163,7 +179,7 @@ impl ForOf for FillCollection {
         if matches!(vm.heap[id as usize].kind, Kind::Set(_)) {
             let key = vm.map_key(&x);
             let entry_key = vm.map_entry_key(key, x);
-            table(vm, id).set(key, entry_key, Value::Undef);
+            set_table(vm, id).add(key, entry_key);
             fuel::native(vm);
             return Ok(Flow::Next);
         }
@@ -194,7 +210,7 @@ impl ForOf for FillCollection {
 fn map_entry(vm: &mut Vm, id: Id, k: Value, v: Value) -> Flow {
     let key = vm.map_key(&k);
     let entry_key = vm.map_entry_key(key, k);
-    table(vm, id).set(key, entry_key, v);
+    map_table(vm, id).set(key, entry_key, v);
     fuel::native(vm);
     Flow::Next
 }
@@ -236,14 +252,14 @@ fn map_get(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
         return Ok(Value::Undef);
     };
-    Ok(table_ref(vm, id).get(key).unwrap_or_default())
+    Ok(map_table_ref(vm, id).get(key).unwrap_or_default())
 }
 
 fn map_set(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<false>(vm, &this, "set")?;
     let key = vm.map_key(&arg(args, 0));
     let entry_key = vm.map_entry_key(key, arg(args, 0));
-    table(vm, id).set(key, entry_key, arg(args, 1));
+    map_table(vm, id).set(key, entry_key, arg(args, 1));
     Ok(this)
 }
 
@@ -251,20 +267,26 @@ fn set_add(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<true>(vm, &this, "add")?;
     let key = vm.map_key(&arg(args, 0));
     let entry_key = vm.map_entry_key(key, arg(args, 0));
-    table(vm, id).set(key, entry_key, Value::Undef);
+    set_table(vm, id).add(key, entry_key);
     Ok(this)
 }
 
-/// `Set.prototype.has` and `Map.prototype.has`, which the Set methods may call directly (see `sets::builtin_has`).
+/// `Set.prototype.has`, `Map.prototype.has`, and `Map.prototype.get` (used by `sets::builtin_has` and `fast_math_of`).
 pub(crate) const SET_HAS: crate::vm::NativeFn = map_has::<true>;
 pub(crate) const MAP_HAS: crate::vm::NativeFn = map_has::<false>;
+pub(crate) const MAP_GET: crate::vm::NativeFn = map_get;
 
 fn map_has<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = map_of::<SET>(vm, &this, "has")?;
     let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
         return Ok(Value::Bool(false));
     };
-    Ok(Value::Bool(table_ref(vm, id).has(key)))
+    let found = if SET {
+        set_table_ref(vm, id).has(key)
+    } else {
+        map_table_ref(vm, id).has(key)
+    };
+    Ok(Value::Bool(found))
 }
 
 fn map_delete<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
@@ -272,12 +294,21 @@ fn map_delete<const SET: bool>(vm: &mut Vm, this: Value, args: &[Value], _: Id) 
     let Some(key) = vm.lookup_map_key(&arg(args, 0)) else {
         return Ok(Value::Bool(false));
     };
-    Ok(Value::Bool(table(vm, id).delete(key)))
+    let deleted = if SET {
+        set_table(vm, id).delete(key)
+    } else {
+        map_table(vm, id).delete(key)
+    };
+    Ok(Value::Bool(deleted))
 }
 
 fn map_clear<const SET: bool>(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
     let id = map_of::<SET>(vm, &this, "clear")?;
-    table(vm, id).clear();
+    if SET {
+        set_table(vm, id).clear();
+    } else {
+        map_table(vm, id).clear();
+    }
     Ok(Value::Undef)
 }
 
@@ -315,10 +346,13 @@ pub(crate) fn map_for_each_step(
         Input::Threw(e) => return Err(e),
         Input::Start | Input::Finished(_) => {}
     }
-    let is_set = matches!(vm.heap[id as usize].kind, Kind::Set(_));
-    if let Some((k, v)) = table(vm, id).next_entry(&mut at) {
+    let next = match &vm.heap[id as usize].kind {
+        Kind::Map(m) => m.next_entry(&mut at),
+        Kind::Set(s) => s.next_entry(&mut at).map(|k| (k, k)),
+        _ => None,
+    };
+    if let Some((k, v)) = next {
         fr.set_index(vm, 2, at as usize);
-        let v = if is_set { k } else { v };
         let (f, this_arg) = (fr.slot(vm, 0), fr.slot(vm, 1));
         return fr.call_slots(vm, f, this_arg, [Slot::pack(v), Slot::pack(k), this]);
     }
@@ -521,7 +555,9 @@ pub(crate) fn combine_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step,
         }
         Input::Returned(r) => {
             let list = match r.obj().map(|id| &mut vm.heap[id as usize].kind) {
-                Some(Kind::Array(items)) => std::mem::take(items),
+                Some(Kind::Array(items)) => {
+                    std::mem::take(items).into_iter().map(Slot::get).collect()
+                }
                 _ => Vec::new(),
             };
             vm.bytecode_builtin();
@@ -550,7 +586,7 @@ impl ForOf for Collect {
         if let Some(list) = fr.slot(vm, FOR_OF_SLOTS).obj()
             && let Kind::Array(items) = &mut vm.heap[list as usize].kind
         {
-            items.push(x);
+            items.push(Slot::pack(x));
         }
         Ok(Flow::Next)
     }
@@ -711,14 +747,16 @@ fn this_promise(vm: &mut Vm, this: &Value, method: &str) -> Result<Id, Value> {
 
 fn promise_then(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = this_promise(vm, &this, "then")?;
+    #[cfg(feature = "labels")]
+    let p = vm.reacting_promise(p);
     let on_ful = reaction_handler(vm, arg(args, 0), "then")?;
     let on_rej = reaction_handler(vm, arg(args, 1), "then")?;
     let derived = vm.new_promise();
     vm.perform_then(
         p,
         Reaction::Then {
-            on_ful,
-            on_rej,
+            on_ful: Slot::pack(on_ful),
+            on_rej: Slot::pack(on_rej),
             derived,
         },
     );
@@ -727,13 +765,15 @@ fn promise_then(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 
 fn promise_catch(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = this_promise(vm, &this, "catch")?;
+    #[cfg(feature = "labels")]
+    let p = vm.reacting_promise(p);
     let on_rej = reaction_handler(vm, arg(args, 0), "catch")?;
     let derived = vm.new_promise();
     vm.perform_then(
         p,
         Reaction::Then {
-            on_ful: Value::Undef,
-            on_rej,
+            on_ful: Slot::UNDEF,
+            on_rej: Slot::pack(on_rej),
             derived,
         },
     );
@@ -760,10 +800,18 @@ fn reaction_handler(vm: &mut Vm, f: Value, method: &str) -> Res {
 
 fn promise_finally(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = this_promise(vm, &this, "finally")?;
+    #[cfg(feature = "labels")]
+    let p = vm.reacting_promise(p);
     let cleanup = reaction_handler(vm, arg(args, 0), "finally")?;
     let derived = vm.new_promise();
     if vm.is_callable(&cleanup) {
-        vm.perform_then(p, Reaction::Finally { cleanup, derived });
+        vm.perform_then(
+            p,
+            Reaction::Finally {
+                cleanup: Slot::pack(cleanup),
+                derived,
+            },
+        );
     } else {
         vm.perform_then(p, Reaction::Resolve(derived));
     }

@@ -6,7 +6,7 @@ Rules and verification gates for `rust/`. Complements the repository root `AGENT
 
 - **Generic crates stay generic:** `psychoscript`, `psychoscript-mobile`, and `psychoscript-gpu` are generic language/embedding crates — zero widget-specific or app-specific code (host/widget glue belongs in consumers like `opencode`).
 - **Unsafe code:** `#![deny(unsafe_code)]` across `psychoscript`; only `src/thread_clock.rs` is exempt (one documented OS thread-CPU syscall per block). `psychoscript-mobile` allows `SAFETY`-commented FFI/JNI/surface blocks only.
-- **Toolchain & features:** Rust toolchain is pinned by `rust/rust-toolchain.toml` (`1.99.1`). Avoid new dependencies without strong justification. `psychoscript` enables `locale` by default and must always build and lint with default features, `--no-default-features`, and `wasm32-unknown-unknown`.
+- **Toolchain & features:** Rust toolchain is pinned by `rust/rust-toolchain.toml` (`1.99.1`). Avoid new dependencies without strong justification. `psychoscript` enables `locale` by default and must always build and lint with default features, `--no-default-features`, `--features labels`, and `wasm32-unknown-unknown`.
 - **No TypeScript mode:** never add TypeScript syntax stripping to PsychoScript (`oxc` type stripping belongs in hosts).
 - **Untrusted input:** never panic on user input; unsupported syntax throws `UnsupportedSyntax` with a source location.
 
@@ -16,12 +16,12 @@ Rules and verification gates for `rust/`. Complements the repository root `AGENT
 - **No workarounds:** fix root causes cleanly.
 - **Correctness first, then performance.**
 - **Fixes in their own PR:** any agent-observable language behavior fix goes in **both** `src/` (TS) and `rust/` in one dedicated PR. Code Mode (`src/`) must never degrade — any TS change Code Mode could observe must be opt-in.
-- **TS/Rust alignment:** port only observable language behavior (ECMA-262 semantics, error messages/stacks, limits), never TS internals or platform quirks. Rust keeps its own typed-array design (always on, shared `Storage`, zero-copy lend to sync hosts) and Rust-only embedder APIs (`Session`, `LiveSession`, `CompiledModule`, `HostFunction::direct`/`HostCtx`, `Limits::{max_heap_bytes, max_source_bytes, clock, slice_ms}`, `Runtime::{locale, offload, measure_heap}`).
+- **TS/Rust alignment:** port only observable language behavior (ECMA-262 semantics, error messages/stacks, limits), never TS internals or platform quirks. Rust keeps its own typed-array design (always on, shared `Storage`, zero-copy lend to sync hosts) and Rust-only embedder APIs (`Session`, `LiveSession`, `CompiledModule`, `HostFunction::direct`/`HostCtx`, `Limits::{max_heap_bytes, max_source_bytes, clock, slice_ms}`, `Runtime::{locale, offload, measure_heap}`, the `labels` feature's `Runtime::labels` and `HostValue::Labeled`).
 - **PR hygiene:** squash-merge into `dev`; keep PR descriptions short and include the empirical Pre-PR verification matrix from root `AGENTS.md`. Any `.github/` change requires `@thdxr`.
 
 ## Durability & Portability
 
-- **Pause/resume anywhere:** any run or `Session` can pause/save at any point, serialize via `to_bytes`/`from_bytes`, move to another machine/architecture, and resume cleanly in the same build (`build_id()`, `snapshot::FORMAT` = 4; bump `FORMAT` when snapshot wire shape changes).
+- **Pause/resume anywhere:** any run or `Session` can pause/save at any point, serialize via `to_bytes`/`from_bytes`, move to another machine/architecture, and resume cleanly in the same build (`build_id()`, `snapshot::FORMAT` = 4, `LABELED_FORMAT` = 7 for a state that holds labels; bump `FORMAT` when snapshot wire shape changes).
 - **No GC state in snapshots:** resume starts a fresh GC cycle; never block pause waiting for GC to finish.
 - **Locale-provider independent:** `Runtime::locale` is host configuration — never hash it into `build_id()` or save it in snapshots.
 - **Limits & budgets carry across resume:** preserve `activeUs`/`activeMs`, `stretchUs`/`stretchTotalUs`, `totalUs`, and `waitedUs`, and record initialized lazy built-ins regardless of metering so save-without / resume-with matches.
@@ -47,6 +47,7 @@ Run from `rust/` unless noted.
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked -p psychoscript --no-default-features --all-targets -- -D warnings
+cargo clippy --locked -p psychoscript --features labels --all-targets -- -D warnings
 cargo clippy --locked --target wasm32-unknown-unknown -p psychoscript --all-targets -- -D warnings
 ```
 
@@ -58,6 +59,8 @@ cargo test --locked --workspace --no-fail-fast --exclude psychoscript-gpu --excl
 cargo test --locked --no-fail-fast -p psychoscript-gpu --lib
 cargo test --locked --no-fail-fast -p psychoscript-mobile --no-default-features --features locale
 cargo test --locked -p psychoscript --no-default-features --test locale_fallback
+# Value labels (LABELS.md), compiled only with the feature; also with PSYCHOSCRIPT_ROUNDTRIP=1 and PSYCHOSCRIPT_GC_STRESS=1
+cargo test --locked -p psychoscript --features labels --test labels
 
 # GC stress & durability round-trip
 PSYCHOSCRIPT_GC_STRESS=1 cargo test --locked -p psychoscript

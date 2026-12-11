@@ -156,7 +156,9 @@ describe("BigInt", () => {
     for (const huge of [`0x${"f".repeat(300_000)}n`, `1${"0".repeat(330_000)}n`]) {
       const error = await failure(`function never() { return ${huge} }\nreturn 1`)
       expect(error.kind).toBe("ParseError")
-      expect(error.message).toBe("RangeError: Maximum BigInt size exceeded\n    at <program>:1:27")
+      expect(error.message).toStartWith(
+        "RangeError: Maximum BigInt size exceeded\n    at <program>:1:27\n\n> 1 | function never() { return ",
+      )
     }
     expect(await value(`return 0x${"f".repeat(max / 4)}n === ${top}`)).toBe(true)
   })

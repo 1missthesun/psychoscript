@@ -14,7 +14,7 @@ use crate::object::{Closure, Kind, Obj};
 use crate::program::Running;
 use crate::runtime::{ProgramOptions, Run};
 use crate::strings::{ModuleStrings, StrTable, Strings};
-use crate::value::Value;
+use crate::value::{Slot, Value};
 use crate::vm::Vm;
 use crate::{Data, Diagnostic, DiagnosticKind, HostString, Limits, Outcome, Runtime};
 
@@ -43,12 +43,12 @@ pub const MAX_COMPILE_LEVELS: usize = 1 << 16;
 #[derive(Clone)]
 pub struct Compiled(Arc<CompiledProgram>);
 
-struct CompiledProgram {
-    code: Arc<str>,
-    program: Program,
-    atoms: Strings,
-    typescript: bool,
-    line_offset: u32,
+pub(crate) struct CompiledProgram {
+    pub(crate) code: Arc<str>,
+    pub(crate) program: Program,
+    pub(crate) atoms: Strings,
+    pub(crate) typescript: bool,
+    pub(crate) line_offset: u32,
 }
 
 impl Compiled {
@@ -98,6 +98,21 @@ impl Compiled {
     /// Number of wrapper lines prepended before the body, subtracted when reporting a position.
     pub fn line_offset(&self) -> u32 {
         self.0.line_offset
+    }
+
+    /// Approximate heap bytes retained by this compiled program (source text, bytecode
+    /// prototypes, metadata, constants, and interned atoms), deduplicating shared `Arc`
+    /// allocations against `seen_shared` using the same pointer keys as
+    /// [`LiveSession::allocated_bytes_dedup`](crate::LiveSession::allocated_bytes_dedup) and
+    /// [`Session::allocated_bytes_dedup`](crate::Session::allocated_bytes_dedup).
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured values alive
+    /// until the pass finishes so freed heap addresses are never reused mid-pass.
+    pub fn retained_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        crate::mem_stats::compiled_retained_bytes(&self.0, seen_shared)
     }
 }
 
@@ -162,10 +177,10 @@ impl<'a> From<&'a Compiled> for Code<'a> {
 #[derive(Clone)]
 pub struct CompiledModule(Arc<CompiledModuleInner>);
 
-struct CompiledModuleInner {
-    source: Arc<ModuleSource>,
-    program: Program,
-    atoms: ModuleStrings,
+pub(crate) struct CompiledModuleInner {
+    pub(crate) source: Arc<ModuleSource>,
+    pub(crate) program: Program,
+    pub(crate) atoms: ModuleStrings,
 }
 
 impl CompiledModule {
@@ -228,6 +243,21 @@ impl CompiledModule {
     /// compiled from source via [`Runtime::compile_module`](crate::Runtime::compile_module).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::DecodeError> {
         crate::module_bytes::decode(bytes)
+    }
+
+    /// Approximate heap bytes retained by this compiled module (module source, bytecode
+    /// prototypes, metadata, constants, and delta string table), deduplicating shared `Arc`
+    /// allocations against `seen_shared` using the same pointer keys as
+    /// [`LiveSession::allocated_bytes_dedup`](crate::LiveSession::allocated_bytes_dedup) and
+    /// [`Session::allocated_bytes_dedup`](crate::Session::allocated_bytes_dedup).
+    ///
+    /// Pass a fresh `seen_shared` set for each measurement pass and keep all measured values alive
+    /// until the pass finishes so freed heap addresses are never reused mid-pass.
+    pub fn retained_bytes_dedup(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        crate::mem_stats::compiled_module_retained_bytes(&self.0, seen_shared)
     }
 }
 
@@ -408,8 +438,12 @@ fn compile_diagnostic(
     e: CompileError,
 ) -> Diagnostic {
     let location = e.offset.map(|o| line_col_with_offset(code, o, line_offset));
+    let excerpt = match (&e.kind, e.offset) {
+        (DiagnosticKind::ParseError, Some(o)) => code_frame(code, o, line_offset),
+        _ => String::new(),
+    };
     let message = format!(
-        "{}{}",
+        "{}{}{excerpt}",
         e.message,
         frame_line_for(name.unwrap_or("<program>"), location)
     );
@@ -577,7 +611,7 @@ pub(crate) fn init_boot_vm(
     program: &crate::bytecode::Program,
     program_atoms: &Strings,
 ) -> Result<(Vm, usize, usize), &'static str> {
-    let mut vm = Vm::from_boot(host, limits, boot)?;
+    let mut vm = Vm::from_boot(host, limits, boot);
     vm.start_cpu_meter();
     vm.ensure_program_atoms(program, program_atoms);
     // The boot image's own globals and the program's, each defined once: the boot image's atoms are this VM's.
@@ -596,6 +630,9 @@ pub(crate) fn init_boot_vm(
     }
     vm.sync_boot_globals(boot.globals.len());
     let (entry_proto, global_base) = vm.append_program_after_boot(program, program_atoms)?;
+    if_labels! {
+        vm.classify_natives(None);
+    }
     Ok((vm, entry_proto, global_base))
 }
 
@@ -641,6 +678,8 @@ pub fn start(
         };
         let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
         host.set_providers(setup.clock.clone(), setup.random.clone());
+        #[cfg(feature = "labels")]
+        host.set_labels(setup.labels.clone(), setup.derivations.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
         let (mut vm, entry_proto, global_base) =
             match init_boot_vm(host, setup.limits, &boot, &program, &atoms) {
@@ -677,12 +716,17 @@ pub fn start(
     }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
+    #[cfg(feature = "labels")]
+    host.set_labels(setup.labels.clone(), setup.derivations.clone());
     host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, setup.limits, atoms);
     vm.start_cpu_meter();
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
     host::install(&mut vm, &program.globals);
+    if_labels! {
+        vm.classify_natives(None);
+    }
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(false, setup.measure_heap);
@@ -752,6 +796,8 @@ pub fn start_for_resume(
     if let Some(boot) = boot {
         let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
         host.set_providers(setup.clock.clone(), setup.random.clone());
+        #[cfg(feature = "labels")]
+        host.set_labels(setup.labels.clone(), setup.derivations.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
         let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
             .map_err(crate::snapshot::SnapshotError::new)?;
@@ -772,6 +818,8 @@ pub fn start_for_resume(
     }
     let mut host = RunHost::new(globals, setup.modules.clone(), setup.translate, run);
     host.set_providers(setup.clock.clone(), setup.random.clone());
+    #[cfg(feature = "labels")]
+    host.set_labels(setup.labels.clone(), setup.derivations.clone());
     host.set_extra(setup.scope_ids.clone(), None);
     let mut vm = Vm::new(host, restored.limits, atoms);
     // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
@@ -781,6 +829,9 @@ pub fn start_for_resume(
     vm.setup();
     crate::builtins::ensure_program(&mut vm, &program);
     host::install(&mut vm, &program.globals);
+    if_labels! {
+        vm.classify_natives(None);
+    }
     vm.load_bigints(&mut program);
     vm.snapshot_base = crate::snapshot::Base::of(&vm);
     vm.start_heap_meter(true, setup.measure_heap);
@@ -821,9 +872,9 @@ pub fn call_main(vm: &mut Vm, entry: usize) {
         Kind::Closure(Box::new(Closure {
             proto,
             upvals: vm.no_upvals.clone(),
-            this: Value::Undef,
-            home: Value::Undef,
-            fields: Value::Undef,
+            this: Slot::UNDEF,
+            home: Slot::UNDEF,
+            fields: Slot::UNDEF,
         })),
     )));
     vm.resumable_run = true;
@@ -858,7 +909,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
                 Err(e) => Err(diagnose(vm, &e, code)),
             },
         },
-        (None, Some(Err(e))) => Err(diagnose(vm, &e, code)),
+        (None, Some(Err(e))) => Err(diagnose_uncaught(vm, &e, code, "")),
         (None, None) => Err(diagnostic(
             DiagnosticKind::ExecutionFailure,
             "The program did not finish.".into(),
@@ -868,10 +919,28 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
         (Some((kind, message)), Ok(_)) => Err(diagnostic(kind, message)),
         (_, r) => r,
     };
+    // A result that held labeled values crosses as data without them once the hook allows it (`label_vm.rs`).
+    #[cfg(feature = "labels")]
+    let result = match result {
+        Ok(d) if vm.labels.is_some() => match vm.result_crossing() {
+            Ok(()) => Ok(d),
+            Err(e) => Err(diagnose(vm, &e, code)),
+        },
+        r => {
+            vm.take_crossed();
+            r
+        }
+    };
     let warnings = if result.is_ok() {
         warnings(vm, code)
     } else {
         Vec::new()
+    };
+    // The hook ended the run (`Verdict::Abort`), here or before: that is its outcome, where the decision was.
+    #[cfg(feature = "labels")]
+    let (result, warnings) = match vm.take_label_abort() {
+        Some(d) => (Err(d), Vec::new()),
+        None => (result, warnings),
     };
     let (logged, dropped) = vm.take_logs();
     let logs = logged
@@ -909,7 +978,7 @@ fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
                 Kind::Promise(d) => d.thrown.as_ref().map(|t| Box::new((reason, (**t).clone()))),
                 _ => None,
             };
-            diagnose_with(
+            diagnose_uncaught(
                 vm,
                 &reason,
                 code,
@@ -917,6 +986,16 @@ fn warnings(vm: &mut Vm, code: &str) -> Vec<Diagnostic> {
             )
         })
         .collect()
+}
+
+/// The diagnostic for a value the run didn't catch, its message after `prefix`: with labels on, once the hook allows
+/// what it is made from to reach the host (`Vm::diagnose_crossing`).
+fn diagnose_uncaught(vm: &mut Vm, e: &Value, code: &str, prefix: &str) -> Diagnostic {
+    #[cfg(feature = "labels")]
+    if vm.labels.is_some() {
+        return vm.diagnose_crossing(e, |vm, e| diagnose_with(vm, e, code, prefix));
+    }
+    diagnose_with(vm, e, code, prefix)
 }
 
 /// The JSON text a diagnostic crosses the reference's boundary as, for the output budget.
@@ -952,6 +1031,12 @@ pub(crate) fn diagnostic(kind: DiagnosticKind, message: String) -> Diagnostic {
 
 /// The diagnostic for an uncaught value.
 pub(crate) fn diagnose(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
+    diagnose_uncaught(vm, e, code, "")
+}
+
+/// The diagnostic for an uncaught value, as `diagnose` makes it but without asking about its labels.
+#[cfg(feature = "labels")]
+pub(crate) fn diagnose_plain(vm: &mut Vm, e: &Value, code: &str) -> Diagnostic {
     diagnose_with(vm, e, code, "")
 }
 
@@ -1014,11 +1099,20 @@ fn diagnose_text(vm: &mut Vm, e: &Value, code: &str) -> Diagnosed {
         // Read as display reads it: its header formatted if not yet, a program getter not run.
         let pending = vm.heap[id as usize]
             .props
-            .prop(sk)
+            .prop(sk, &vm.shapes)
             .is_some_and(|p| p.flags & crate::object::PENDING_STACK != 0);
         let stack = match pending {
             true => vm.fix_stack(id, sk),
             false => vm.peek(id, sk),
+        };
+        // A labeled one shows as its text, its labels met (`Vm::diagnose_crossing`).
+        #[cfg(feature = "labels")]
+        let stack = {
+            let (inner, set) = vm.unlabel(&stack);
+            if vm.in_label_mode() {
+                vm.label_seen(set);
+            }
+            inner
         };
         let text = match stack {
             Value::Str(s) if !vm.text(s).is_empty() => vm.text(s).to_owned(),
@@ -1146,6 +1240,81 @@ pub(crate) fn line_col(code: &str, offset: u32) -> (u32, u32) {
     let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
     let col = before[line_start..].encode_utf16().count() as u32 + 1;
     (line, col)
+}
+
+/// The source around a parse error at byte `offset`, as Babel shows it: the line before, the error's line and a caret
+/// under its column, numbered as `line_col_with_offset` numbers them. A long line shows the 120 UTF-16 units around the
+/// column, and the line before only when it starts at its start.
+fn code_frame(code: &str, offset: u32, line_offset: u32) -> String {
+    const WIDTH: usize = 120;
+    let (raw, col) = line_col(code, offset);
+    let line = raw.saturating_sub(line_offset).max(1);
+    let text_of = |n: u32| -> Vec<u16> {
+        let text = code.split('\n').nth(n as usize - 1).unwrap_or("");
+        text.strip_suffix('\r')
+            .unwrap_or(text)
+            .encode_utf16()
+            .collect()
+    };
+    let text = text_of(raw);
+    let column = col as usize - 1;
+    let (start, end) = match text.len() > WIDTH {
+        true => {
+            let from = column.saturating_sub(WIDTH / 2).min(text.len() - WIDTH);
+            let to = from + WIDTH;
+            (
+                from + usize::from(is_low_surrogate(text[from])),
+                to - usize::from(is_high_surrogate(text[to - 1])),
+            )
+        }
+        false => (0, text.len()),
+    };
+    let mut shown = Vec::with_capacity(end - start + 2);
+    if start > 0 {
+        shown.push(ELLIPSIS);
+    }
+    shown.extend_from_slice(&text[start..end]);
+    if end < text.len() {
+        shown.push(ELLIPSIS);
+    }
+    let caret = (column + usize::from(start > 0))
+        .saturating_sub(start)
+        .min(shown.len());
+    let padding: String = shown[..caret]
+        .iter()
+        .map(|&u| if u == u16::from(b'\t') { '\t' } else { ' ' })
+        .collect();
+    let width = line.to_string().len();
+    let previous = match line > 1 && start == 0 {
+        true => {
+            let mut before = text_of(raw - 1);
+            if before.len() > WIDTH {
+                before.truncate(WIDTH - usize::from(is_high_surrogate(before[WIDTH - 1])));
+                before.push(ELLIPSIS);
+            }
+            format!(
+                "  {:>width$} | {}\n",
+                line - 1,
+                String::from_utf16_lossy(&before)
+            )
+        }
+        false => String::new(),
+    };
+    format!(
+        "\n\n{previous}> {line:>width$} | {}\n  {:width$} | {padding}^",
+        String::from_utf16_lossy(&shown),
+        ""
+    )
+}
+
+const ELLIPSIS: u16 = 0x2026;
+
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xd800..=0xdbff).contains(&unit)
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xdc00..=0xdfff).contains(&unit)
 }
 
 /// `line_col` with the wrapper lines a lowered source was prepended with removed from the line.

@@ -29,8 +29,8 @@ impl Vm {
         (
             (self.heap.len() - objects) as u64,
             (self.cells.len() - cells) as u64,
-            (self.atoms.bufs.len() - self.atoms.bufs_free_len()) as u64,
-            (self.atoms.atom_str.len() - self.atoms.atom_free_len()) as u64,
+            (self.atoms.bufs_len() - self.atoms.bufs_free_len()) as u64,
+            (self.atoms.atoms_len() - self.atoms.atom_free_len()) as u64,
         )
     }
 

@@ -29,12 +29,12 @@ use crate::bytecode::{
     Arith, CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE,
     ITER_FOR_AWAIT, ITER_FOR_OF, ITER_SPREAD, Ic, LOCAL_OP_ADD, LOCAL_OP_ADD_I, LOCAL_OP_DIV,
     LOCAL_OP_DIV_I, LOCAL_OP_GET_ELEM, LOCAL_OP_MUL, LOCAL_OP_MUL_I, LOCAL_OP_SUB, LOCAL_OP_SUB_I,
-    LOCAL_OP_SUB_IMM, ModuleSource, Op, PROGRAM_SOURCE_TAG, Program, ProtoMeta, TemplateSite,
-    assign_ic_slots,
+    LOCAL_OP_SUB_IMM, ModuleSource, Op, PROGRAM_SOURCE_TAG, PosTable, Program, ProtoMeta,
+    TemplateSite, assign_ic_slots,
 };
 use crate::run::CompiledModule;
 use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
-use crate::value::Value;
+use crate::value::{Slot, Value};
 
 const MAGIC: [u8; 4] = *b"PSBC";
 const FORMAT_VERSION: u32 = 3;
@@ -755,8 +755,8 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
 
     // Consts
     write_len(&mut out, program.consts.len());
-    for &v in &program.consts {
-        match v {
+    for &s in &program.consts {
+        match s.get() {
             Value::Undef => write_u8(&mut out, 0),
             Value::Null => write_u8(&mut out, 1),
             Value::Bool(false) => write_u8(&mut out, 2),
@@ -828,16 +828,16 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
     for p in &program.protos {
         write_var_u32(&mut out, p.name);
         write_var_u32(&mut out, p.nparams);
-        write_var_u32(&mut out, p.length);
+        write_var_u32(&mut out, p.meta.length);
         write_var_u32(&mut out, p.nlocals);
         let flags: u8 = u8::from(p.is_async)
             | (u8::from(p.is_generator) << 1)
             | (u8::from(p.is_arrow) << 2)
             | (u8::from(p.is_program) << 3)
-            | (u8::from(p.is_module_entry) << 4)
+            | (u8::from(p.meta.is_module_entry) << 4)
             | (u8::from(p.home) << 5)
             | (u8::from(p.needs_extra) << 6)
-            | (u8::from(p.implicit) << 7);
+            | (u8::from(p.meta.implicit) << 7);
         write_u8(&mut out, flags);
         write_u8(&mut out, p.class);
         match p.meta.text {
@@ -865,13 +865,13 @@ pub(crate) fn encode(module: &CompiledModule) -> Vec<u8> {
         }
 
         // Code + delta-encoded pos (same length)
-        debug_assert_eq!(p.code.len(), p.meta.pos.len());
+        debug_assert_eq!(p.code.len(), p.meta.pos.expanded_len());
         write_len(&mut out, p.code.len());
-        for &op in &p.code {
+        for &op in p.code.iter() {
             encode_op(&mut out, op);
         }
         let mut prev_pos: u32 = 0;
-        for &pos in &p.meta.pos {
+        for pos in p.meta.pos.iter() {
             write_var_i32(&mut out, pos.wrapping_sub(prev_pos) as i32);
             prev_pos = pos;
         }
@@ -1028,12 +1028,12 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     let mut consts = Vec::with_capacity(const_count.min(MAX_PREALLOC));
     for _ in 0..const_count {
         let v = match r.read_u8()? {
-            0 => Value::Undef,
-            1 => Value::Null,
-            2 => Value::Bool(false),
-            3 => Value::Bool(true),
-            4 => Value::Num(r.read_f64_le()?),
-            5 => Value::Str(check_str(r.read_var_u32()?)?),
+            0 => Slot::UNDEF,
+            1 => Slot::NULL,
+            2 => Slot::FALSE,
+            3 => Slot::TRUE,
+            4 => Slot::num(r.read_f64_le()?),
+            5 => Slot::pack(Value::Str(check_str(r.read_var_u32()?)?)),
             t => {
                 return Err(DecodeError::new(format!(
                     "Invalid module bytes: unknown const tag {t}."
@@ -1060,7 +1060,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
                 "Invalid module bytes: BigInt const index {idx} out of bounds."
             )));
         };
-        if !matches!(slot, Value::Undef) {
+        if !slot.is_undef() {
             return Err(DecodeError::new(format!(
                 "Invalid module bytes: BigInt const slot {idx} is not empty."
             )));
@@ -1288,28 +1288,28 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         let ic_len = assign_ic_slots(&mut code_ops);
         protos.push(Arc::new(FuncProto {
             ic: Ic::default(),
-            code: code_ops.into_boxed_slice(),
+            code: Arc::from(code_ops),
             meta: Arc::new(ProtoMeta {
-                pos: pos.into_boxed_slice(),
+                pos: PosTable::from_dense(pos),
                 captures: captures.into_boxed_slice(),
                 callees: callees.into_boxed_slice(),
                 sites: sites.into_boxed_slice(),
                 text,
                 ic_len,
+                length,
+                is_module_entry,
+                implicit,
             }),
             name,
             nparams,
-            length,
             nlocals,
             source_tag: PROGRAM_SOURCE_TAG,
             is_async,
             is_generator,
             is_arrow,
             is_program,
-            is_module_entry,
             home,
             needs_extra,
-            implicit,
             class,
         }));
     }

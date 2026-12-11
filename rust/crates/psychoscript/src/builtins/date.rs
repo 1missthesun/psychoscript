@@ -1005,7 +1005,7 @@ pub(crate) fn read_locale_args(
             // A real array's items are the tags.
             Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Array(_)) => {
                 if let Kind::Array(items) = &vm.heap[id as usize].kind {
-                    tags.extend(items.iter().cloned());
+                    tags.extend(items.iter().map(|s| s.get()));
                 }
             }
             // A non-array object is array-like to Intl, so its elements are the tags.

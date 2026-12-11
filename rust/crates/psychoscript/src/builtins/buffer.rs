@@ -53,6 +53,8 @@ fn node_error(vm: &mut Vm, kind: &str, message: &str, code: &str) -> Value {
 /// How Node's argument errors show the value they received.
 fn received(vm: &mut Vm, v: &Value) -> String {
     match v {
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => "a labeled value".into(),
         Value::Undef | Value::Uninit => "undefined".into(),
         Value::Null => "null".into(),
         Value::Str(s) => {
@@ -86,6 +88,7 @@ fn received(vm: &mut Vm, v: &Value) -> String {
             }
         }
         Value::Sym(s) => format!("type symbol ({})", crate::ops::symbol_text(*s)),
+        Value::Token(_) => "an instance of Object".into(),
     }
 }
 
@@ -172,7 +175,7 @@ pub fn setup(vm: &mut Vm) {
     // Buffer's statics inherit Uint8Array's (fromHex, fromBase64, BYTES_PER_ELEMENT), made first.
     let ck = vm.names.constructor;
     if let Value::Obj(uint8) = vm.get_obj(up, ck) {
-        vm.heap[ctor as usize].proto = Some(uint8);
+        vm.heap[ctor as usize].set_proto(Some(uint8));
     }
     vm.methods(
         ctor,
@@ -286,8 +289,8 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
         if let Kind::Array(items) = &vm.heap[id as usize].kind {
             let items = items.clone();
             let mut out = Vec::with_capacity(items.len());
-            for v in items {
-                out.push(to_u8(vm.number_of(&v)?));
+            for s in items {
+                out.push(to_u8(vm.number_of(&s.get())?));
             }
             return Ok(out);
         }
@@ -308,8 +311,8 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
             if let Kind::Array(items) = &vm.heap[did as usize].kind {
                 let items = items.clone();
                 let mut out = Vec::with_capacity(items.len());
-                for v in items {
-                    out.push(to_u8(vm.number_of(&v)?));
+                for s in items {
+                    out.push(to_u8(vm.number_of(&s.get())?));
                 }
                 return Ok(out);
             }
@@ -547,11 +550,12 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     // Only the views here: copying each part before the total is checked would let one buffer listed many times
     // fill the host's memory.
     let mut parts = Vec::with_capacity(items.len());
-    for item in &items {
-        match as_bytes(vm, item) {
+    for &item in &items {
+        let item = item.get();
+        match as_bytes(vm, &item) {
             Some(b) => parts.push(b),
             None => {
-                let d = describe_value(vm, item);
+                let d = describe_value(vm, &item);
                 return Err(vm.type_error(&format!(
                     "Buffer.concat expects an array of Buffers, received {d} in it."
                 )));

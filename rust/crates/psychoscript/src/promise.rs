@@ -84,6 +84,9 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
         }
         Input::Returned(r) if kind == SESSION_GET => {
             let f = r.get();
+            // A getter may give a labeled function: the session's function, as the value it is.
+            #[cfg(feature = "labels")]
+            let f = vm.see_through(f);
             if vm.is_callable(&f) {
                 fr.set_index(vm, SETTLE_KIND, TRY);
                 let (this, argc) = (fr.slot(vm, SETTLE_THIS), fr.index(vm, SETTLE_ARGC));
@@ -105,7 +108,7 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
         Input::Returned(r) if kind == THENABLE_GET => {
             let then = r.get();
             let res = target;
-            if vm.is_callable(&then) {
+            if vm.callable_through(&then) {
                 fr.set_index(vm, SETTLE_KIND, THENABLE);
                 let (this, rej) = (fr.slot(vm, SETTLE_THIS), fr.slot(vm, SETTLE_B));
                 return Ok(fr.catching_list(
@@ -136,11 +139,8 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
         (FINALLY, Ok(r)) => {
             // As the spec chains `then(valueThunk)` onto the cleanup's promise, the reference passes its outcome
             // through one more promise, a job later.
-            let value = fr.get(vm, SETTLE_B);
-            let restored = match fr.index(vm, SETTLE_A) {
-                0 => Ok(value),
-                _ => Err(value),
-            };
+            let value = fr.slot(vm, SETTLE_B);
+            let ok = fr.index(vm, SETTLE_A) == 0;
             let q = vm.promise_resolve(r);
             let cleaned = vm.new_promise();
             vm.perform_then(q, Reaction::Resolve(cleaned));
@@ -148,7 +148,8 @@ pub(crate) fn settle_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, 
                 cleaned,
                 Reaction::Restore {
                     derived: p,
-                    outcome: restored,
+                    value,
+                    ok,
                 },
             );
         }
@@ -182,8 +183,7 @@ impl Vm {
         self.alloc(Obj::new(
             Some(proto),
             Kind::Promise(Box::new(PromiseData {
-                state: PromiseState::Pending,
-                reactions: Vec::new(),
+                reactions: PromiseState::PendingNone,
                 site,
                 thrown: None,
             })),
@@ -198,21 +198,26 @@ impl Vm {
     }
 
     pub fn is_pending(&self, p: Id) -> bool {
-        matches!(&self.heap[p as usize].kind, Kind::Promise(d) if matches!(d.state, PromiseState::Pending))
+        matches!(&self.heap[p as usize].kind, Kind::Promise(d) if d.reactions.is_pending())
     }
 
     pub fn settle(&mut self, p: Id, outcome: Result<Value, Value>) {
         let Kind::Promise(d) = &mut self.heap[p as usize].kind else {
             return;
         };
-        if !matches!(d.state, PromiseState::Pending) {
+        if !d.reactions.is_pending() {
             return;
         }
-        d.state = match &outcome {
-            Ok(v) => PromiseState::Fulfilled(*v),
-            Err(e) => PromiseState::Rejected(*e),
+        let (ok, val_slot) = match &outcome {
+            Ok(v) => (true, Slot::pack(*v)),
+            Err(e) => (false, Slot::pack(*e)),
         };
-        let reactions = std::mem::take(&mut d.reactions);
+        let next_state = if ok {
+            PromiseState::Fulfilled(val_slot)
+        } else {
+            PromiseState::Rejected(val_slot)
+        };
+        let prev = std::mem::replace(&mut d.reactions, next_state);
         let site = d.site;
         let thrown = match &outcome {
             Ok(_) => None,
@@ -222,13 +227,31 @@ impl Vm {
             d.thrown = thrown.clone();
         }
         if let Err(e) = outcome
-            && reactions.is_empty()
+            && !prev.has_reactions()
         {
             crate::host::unhandled(self, p, e);
         }
-        for r in reactions {
-            self.jobs
-                .push_back(Job::Reaction(r, outcome, thrown.clone()));
+        match prev {
+            PromiseState::PendingNone => {}
+            PromiseState::PendingOne(r) => {
+                self.jobs.push_back(Job::Reaction {
+                    reaction: *r,
+                    value: val_slot,
+                    thrown,
+                    ok,
+                });
+            }
+            PromiseState::PendingMany(list) => {
+                for r in list.0 {
+                    self.jobs.push_back(Job::Reaction {
+                        reaction: r,
+                        value: val_slot,
+                        thrown: thrown.clone(),
+                        ok,
+                    });
+                }
+            }
+            PromiseState::Fulfilled(_) | PromiseState::Rejected(_) => unreachable!(),
         }
     }
 
@@ -244,26 +267,36 @@ impl Vm {
         let Kind::Promise(d) = &mut self.heap[p as usize].kind else {
             return;
         };
-        let outcome = match &d.state {
-            PromiseState::Pending => {
+        let (ok, val_slot) = match &d.reactions {
+            PromiseState::PendingNone
+            | PromiseState::PendingOne(_)
+            | PromiseState::PendingMany(_) => {
                 d.reactions.push(reaction);
                 return;
             }
-            PromiseState::Fulfilled(v) => Ok(*v),
-            PromiseState::Rejected(e) => Err(*e),
+            PromiseState::Fulfilled(v) => (true, *v),
+            PromiseState::Rejected(e) => (false, *e),
         };
         let thrown = d.thrown.clone();
-        if outcome.is_err() {
+        if !ok {
             crate::host::handled(self, p);
         }
-        self.jobs
-            .push_back(Job::Reaction(reaction, outcome, thrown));
+        self.jobs.push_back(Job::Reaction {
+            reaction,
+            value: val_slot,
+            thrown,
+            ok,
+        });
     }
 
     /// A promise's resolve function: adopts thenables through a job, fulfills with anything else.
     pub fn resolve_promise(&mut self, p: Id, v: Value) {
         if !self.is_pending(p) {
             return;
+        }
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(_) = v {
+            return self.resolve_labeled(p, v);
         }
         if let Value::Obj(id) = v {
             if id == p {
@@ -277,8 +310,8 @@ impl Vm {
             if !namespace && self.has_program_getter(id, then_key) {
                 self.jobs.push_back(Job::Thenable {
                     promise: p,
-                    thenable: v,
-                    then: Value::Undef,
+                    thenable: Slot::pack(v),
+                    then: Slot::UNDEF,
                 });
                 return;
             }
@@ -287,11 +320,11 @@ impl Vm {
             } else {
                 self.get_obj(id, then_key)
             };
-            if self.is_callable(&then) {
+            if self.callable_through(&then) {
                 self.jobs.push_back(Job::Thenable {
                     promise: p,
-                    thenable: v,
-                    then,
+                    thenable: Slot::pack(v),
+                    then: Slot::pack(then),
                 });
                 return;
             }
@@ -339,14 +372,10 @@ impl Vm {
 
     /// Marks a resolver pair used; returns its promise if this is the first use.
     pub(crate) fn take_resolver(&mut self, callee: Id) -> Option<Id> {
-        let Kind::Native {
-            data: Value::Obj(state),
-            ..
-        } = &self.heap[callee as usize].kind
-        else {
+        let Kind::Native { data, .. } = &self.heap[callee as usize].kind else {
             return None;
         };
-        let state = *state;
+        let state = data.obj()?;
         match &mut self.heap[state as usize].kind {
             Kind::Resolvers { promise, done } if !*done => {
                 *done = true;
@@ -363,10 +392,17 @@ impl Vm {
                 thenable,
                 then,
             } => {
+                let thenable = thenable.get();
+                let then = then.get();
                 if let Value::Undef = then {
                     // A program `then` getter (see `resolve_promise`).
                     let (res, rej) = self.create_resolvers(promise);
-                    let getter = match thenable {
+                    // A labeled thenable's getter is its value's, called on it labeled (`Vm::resolve_labeled`).
+                    #[cfg(feature = "labels")]
+                    let holder = self.see_through(thenable);
+                    #[cfg(not(feature = "labels"))]
+                    let holder = thenable;
+                    let getter = match holder {
                         Value::Obj(id) => self
                             .accessor_on_chain(id, self.names.then)
                             .map_or(Value::Undef, |a| a.get),
@@ -404,7 +440,17 @@ impl Vm {
                 )?;
                 self.run_job_frame()
             }
-            Job::Reaction(reaction, outcome, thrown) => {
+            Job::Reaction {
+                reaction,
+                value,
+                thrown,
+                ok,
+            } => {
+                let outcome = if ok {
+                    Ok(value.get())
+                } else {
+                    Err(value.get())
+                };
                 // A rejection goes on as thrown where it was first thrown.
                 if let (Err(e), Some(t)) = (&outcome, thrown) {
                     self.thrown = Some(Box::new((*e, *t)));
@@ -426,8 +472,8 @@ impl Vm {
                 derived,
             } => {
                 let (handler, arg, ok) = match outcome {
-                    Ok(v) => (on_ful, v, true),
-                    Err(e) => (on_rej, e, false),
+                    Ok(v) => (on_ful.get(), v, true),
+                    Err(e) => (on_rej.get(), e, false),
                 };
                 if self.is_callable(&handler) {
                     // A program's rejection handler receives the reason; a promise adopting another passes it on.
@@ -481,18 +527,22 @@ impl Vm {
                     d,
                     Value::Num(failed),
                     value,
-                    cleanup,
+                    cleanup.get(),
                     Value::Undef,
                     &[],
                 )?;
                 self.run_job_frame()
             }
-            Reaction::Restore {
-                derived,
-                outcome: original,
-            } => {
+            Reaction::Restore { derived, value, ok } => {
                 match outcome {
-                    Ok(_) => self.settle(derived, original),
+                    Ok(_) => {
+                        let original = if ok {
+                            Ok(value.get())
+                        } else {
+                            Err(value.get())
+                        };
+                        self.settle(derived, original);
+                    }
                     Err(e) => self.reject(derived, e),
                 }
                 Ok(())
@@ -536,6 +586,15 @@ impl Vm {
                 if self.outcome.is_none() {
                     self.outcome = Some(outcome);
                 }
+                Ok(())
+            }
+            #[cfg(feature = "labels")]
+            Reaction::Relabel { target, set } => {
+                let outcome = match outcome {
+                    Ok(v) => Ok(self.relabel(v, set)),
+                    Err(e) => Err(self.relabel(e, set)),
+                };
+                self.settle(target, outcome);
                 Ok(())
             }
         }
@@ -666,7 +725,7 @@ impl Vm {
         let ck = self.names.constructor;
         self.heap[agp as usize]
             .props
-            .push_new(ck, Value::Obj(agfp), 0);
+            .push_new(ck, Value::Obj(agfp), 0, &mut self.shapes);
         self.method(agp, "next", 1, async_gen_next);
         self.method(agp, "return", 1, async_gen_return);
         self.method(agp, "throw", 1, async_gen_throw);
@@ -679,14 +738,16 @@ impl Vm {
             self.realm.generator_function_proto,
             self.realm.generator_proto,
         );
-        self.heap[gfp as usize].props.insert(pk, Value::Obj(gp), 0);
+        self.heap[gfp as usize]
+            .props
+            .insert(pk, Value::Obj(gp), 0, &mut self.shapes);
         let (agfp, agp) = (
             self.realm.async_generator_function_proto,
             self.realm.async_generator_proto,
         );
         self.heap[agfp as usize]
             .props
-            .insert(pk, Value::Obj(agp), 0);
+            .insert(pk, Value::Obj(agp), 0, &mut self.shapes);
     }
 
     fn async_gen(&mut self, g: Id) -> Option<&mut AsyncGen> {

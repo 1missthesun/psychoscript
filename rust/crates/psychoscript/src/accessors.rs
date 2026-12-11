@@ -78,7 +78,10 @@ impl Vm {
     pub(crate) fn pair(&self, v: Value) -> Accessor {
         match v {
             Value::Obj(id) => match &self.heap[id as usize].kind {
-                Kind::Accessor(a) => **a,
+                Kind::Accessor(a) => Accessor {
+                    get: a.get.get(),
+                    set: a.set.get(),
+                },
                 _ => Accessor {
                     get: Value::Undef,
                     set: Value::Undef,
@@ -94,7 +97,10 @@ impl Vm {
     pub(crate) fn new_pair(&mut self, get: Value, set: Value) -> Value {
         Value::Obj(self.alloc(Obj::new(
             None,
-            Kind::Accessor(Box::new(Accessor { get, set })),
+            Kind::Accessor(AccessorSlots {
+                get: Slot::pack(get),
+                set: Slot::pack(set),
+            }),
         )))
     }
 
@@ -185,10 +191,14 @@ impl Vm {
             if c == self.realm.symbol_proto {
                 return true;
             }
-            if self.heap[c as usize].props.find(key).is_some() {
+            if self.heap[c as usize]
+                .props
+                .find(key, &self.shapes)
+                .is_some()
+            {
                 return false;
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         false
     }
@@ -207,10 +217,12 @@ impl Vm {
             return Value::Uninit;
         };
         let kind = &self.heap[id as usize].kind;
-        if let Kind::Map(m) | Kind::Set(m) = kind
-            && key == self.names.size
-        {
-            return Value::Num(m.live as f64);
+        if key == self.names.size {
+            match kind {
+                Kind::Map(m) => return Value::Num(m.live as f64),
+                Kind::Set(s) => return Value::Num(s.live as f64),
+                _ => {}
+            }
         }
         if crate::builtins::exotic::is_exotic(kind)
             && let Some(v) = crate::builtins::exotic::get(self, id, key)
@@ -229,8 +241,17 @@ impl Vm {
     }
 
     /// A native's result, failed instead when it reached a program accessor it cannot call.
-    #[inline]
+    #[cfg_attr(not(feature = "labels"), inline)]
+    #[cfg_attr(feature = "labels", inline(always))]
     pub(crate) fn checked_native(&mut self, r: Res) -> Res {
+        // A built-in not in label mode that read a labeled value fails rather than drop its labels (`label_vm.rs`).
+        if_labels! {
+            if self.label_fault_pending()
+                && let Some(e) = self.take_label_fault()
+            {
+                return Err(e);
+            }
+        }
         match self.reads.fault.take() {
             None => r,
             Some(key) => Err(self.unreachable_accessor(key)),
@@ -274,7 +295,7 @@ impl Vm {
     ) {
         let current = self.heap[id as usize]
             .props
-            .prop(key)
+            .prop(key, &self.shapes)
             .filter(|p| p.flags & ACCESSOR != 0)
             .map(|p| self.pair(p.value()));
         let mut a = current.unwrap_or(Accessor {
@@ -290,13 +311,8 @@ impl Vm {
         let flags = ACCESSOR | if enumerable { ENUMERABLE } else { 0 };
         let o = &mut self.heap[id as usize];
         o.flags |= ACCESSORS;
-        match o.props.find(key) {
-            Some(i) => {
-                o.props.items[i].set_value(pair);
-                o.props.items[i].flags = flags;
-            }
-            None => o.props.push_new(key, pair, flags),
-        }
+        o.props
+            .define_with_flags(key, pair, flags, &mut self.shapes);
         self.guard(id, key);
     }
 
@@ -308,7 +324,7 @@ impl Vm {
             if o.flags & ACCESSORS != 0 {
                 return true;
             }
-            cur = o.proto;
+            cur = o.proto();
         }
         false
     }
@@ -318,13 +334,13 @@ impl Vm {
         let mut cur = Some(id);
         while let Some(c) = cur {
             let o = &self.heap[c as usize];
-            if let Some(p) = o.props.prop(key) {
+            if let Some(p) = o.props.prop(key, &self.shapes) {
                 return (p.flags & ACCESSOR != 0).then(|| self.pair(p.value()));
             }
             if self.has_own(c, key) {
                 return None;
             }
-            cur = o.proto;
+            cur = o.proto();
         }
         None
     }
@@ -359,7 +375,7 @@ impl Vm {
             .map(|k| {
                 let label = self.heap[id as usize]
                     .props
-                    .prop(k)
+                    .prop(k, &self.shapes)
                     .filter(|p| p.flags & ACCESSOR != 0)
                     .map(|p| p.value())
                     .filter(|pair| self.is_program_accessor(*pair))
@@ -376,7 +392,7 @@ impl Vm {
     pub(crate) fn shown_property(&mut self, id: Id, key: Atom) -> Result<Value, &'static str> {
         let mut cur = Some(id);
         while let Some(c) = cur {
-            if let Some(p) = self.heap[c as usize].props.prop(key) {
+            if let Some(p) = self.heap[c as usize].props.prop(key, &self.shapes) {
                 if p.flags & ACCESSOR != 0 && self.is_program_accessor(p.value()) {
                     return Err(self.accessor_label(p.value()));
                 }
@@ -385,7 +401,7 @@ impl Vm {
             if self.has_own(c, key) {
                 break;
             }
-            cur = self.heap[c as usize].proto;
+            cur = self.heap[c as usize].proto();
         }
         Ok(self.peek(id, key))
     }
@@ -572,7 +588,7 @@ fn copy_value(vm: &mut Vm, fr: Frame, v: Value) -> Result<Option<Step>, Value> {
                 v
             };
             if let Kind::Array(items) = &mut vm.heap[t as usize].kind {
-                items.push(item);
+                items.push(Slot::pack(item));
                 vm.heap.mark_contained(item);
             }
         }
@@ -621,7 +637,7 @@ fn excluded(vm: &mut Vm, fr: Frame, k: Atom) -> Result<bool, Value> {
 
 fn internal_item(vm: &Vm, list: Value, i: usize) -> Option<Value> {
     match &vm.heap[list.as_obj()? as usize].kind {
-        Kind::Array(items) => items.get(i).copied(),
+        Kind::Array(items) => items.get(i).map(|s| s.get()),
         _ => None,
     }
 }
@@ -820,13 +836,13 @@ impl Vm {
         let mut cur = Some(id);
         while let Some(c) = cur {
             let o = &self.heap[c as usize];
-            if let Some(p) = o.props.prop(key) {
+            if let Some(p) = o.props.prop(key, &self.shapes) {
                 return p.flags & ACCESSOR != 0 && self.is_program_half(&self.pair(p.value()).get);
             }
             if self.has_own(c, key) {
                 return false;
             }
-            cur = o.proto;
+            cur = o.proto();
         }
         false
     }
@@ -944,12 +960,12 @@ pub(crate) fn companion_set(vm: &mut Vm, this: Value, args: &[Value], callee: Id
 /// Whether `owner` is on `v`'s prototype chain: the kind of receiver a built-in accessor of `owner` serves.
 fn inherits(vm: &Vm, v: &Value, owner: Id) -> bool {
     let Value::Obj(id) = v else { return false };
-    let mut cur = vm.heap[*id as usize].proto;
+    let mut cur = vm.heap[*id as usize].proto();
     while let Some(p) = cur {
         if p == owner {
             return true;
         }
-        cur = vm.heap[p as usize].proto;
+        cur = vm.heap[p as usize].proto();
     }
     false
 }
@@ -958,7 +974,7 @@ fn inherits(vm: &Vm, v: &Value, owner: Id) -> bool {
 fn companion_of(vm: &Vm, callee: Id) -> (Id, Atom) {
     match &vm.heap[callee as usize].kind {
         Kind::Native { data, name, .. } => {
-            let owner = data.as_obj().unwrap_or(0);
+            let owner = data.obj().unwrap_or(0);
             let text = vm.atoms.text(*name);
             let key = text.get(4..).and_then(|k| vm.atoms.lookup(k)).unwrap_or(0);
             (owner, key)
@@ -999,12 +1015,12 @@ impl Vm {
             Kind::Array(items) => {
                 let (w, e, c) = self.element_attrs(id);
                 if let Some(i) = index {
-                    if let Some(v) = items.get(i as usize) {
-                        if matches!(v, Value::Uninit) {
+                    if let Some(&s) = items.get(i as usize) {
+                        if s.is_uninit() {
                             return None;
                         }
                         return Some(OwnSlot {
-                            value: SlotValue::Data(*v),
+                            value: SlotValue::Data(s.get()),
                             writable: w,
                             enumerable: e,
                             configurable: c,
@@ -1024,11 +1040,11 @@ impl Vm {
             }
             Kind::Arguments(items) => {
                 if let Some(i) = index
-                    && let Some(v) = items.get(i as usize)
-                    && !matches!(v, Value::Uninit)
+                    && let Some(&s) = items.get(i as usize)
+                    && !s.is_uninit()
                 {
                     return Some(OwnSlot {
-                        value: SlotValue::Data(*v),
+                        value: SlotValue::Data(s.get()),
                         writable: !frozen,
                         enumerable: true,
                         configurable: !fixed_all,
@@ -1036,7 +1052,10 @@ impl Vm {
                 }
             }
             Kind::Closure(_) | Kind::Native { .. }
-                if self.heap[id as usize].props.find(key).is_none()
+                if self.heap[id as usize]
+                    .props
+                    .find(key, &self.shapes)
+                    .is_none()
                     && ((key == self.names.name && flags & NAME_DELETED == 0)
                         || (key == self.names.length && flags & LENGTH_DELETED == 0)) =>
             {
@@ -1059,18 +1078,25 @@ impl Vm {
             }
             _ => {}
         }
-        let i = self.heap[id as usize].props.find(key)?;
-        if self.heap[id as usize].props.items[i].flags & PENDING_STACK != 0 {
+        let i = self.heap[id as usize].props.find(key, &self.shapes)?;
+        if self.heap[id as usize]
+            .props
+            .get_at(i, &self.shapes)
+            .is_some_and(|p| p.flags & PENDING_STACK != 0)
+        {
             self.fix_stack(id, key);
         }
-        let p = self.heap[id as usize].props.items[i].clone();
+        let p = self.heap[id as usize]
+            .props
+            .get_at(i, &self.shapes)
+            .unwrap();
         if let Value::Uninit = p.value() {
             // A built-in accessor: from now on its halves are its companions.
             let (get, set) = self.companions(id, key);
             let pair = self.new_pair(get, set);
-            let o = &mut self.heap[id as usize];
-            o.props.items[i].set_value(pair);
-            o.props.items[i].flags = ACCESSOR;
+            self.heap[id as usize]
+                .props
+                .set_value_and_flags_at(i, pair, ACCESSOR, &self.shapes);
             return Some(OwnSlot {
                 value: SlotValue::Accessor(get, set),
                 writable: false,
@@ -1111,7 +1137,7 @@ impl Vm {
                 Some(fp),
                 Kind::Native {
                     f,
-                    data: Value::Obj(owner),
+                    data: Slot::pack(Value::Obj(owner)),
                     name: n,
                     length,
                     ctor: false,
@@ -1143,9 +1169,7 @@ impl Vm {
         match &self.heap[id as usize].kind {
             Kind::Array(items) | Kind::Arguments(items) => {
                 let n = items.len();
-                let present: Vec<usize> = (0..n)
-                    .filter(|i| !matches!(items[*i], Value::Uninit))
-                    .collect();
+                let present: Vec<usize> = (0..n).filter(|i| !items[*i].is_uninit()).collect();
                 for i in present {
                     out.push(self.atoms.intern(&i.to_string()));
                 }
@@ -1160,10 +1184,10 @@ impl Vm {
             }
             Kind::Closure(_) | Kind::Native { .. } => {
                 let props = &self.heap[id as usize].props;
-                if flags & LENGTH_DELETED == 0 || props.find(length).is_some() {
+                if flags & LENGTH_DELETED == 0 || props.find(length, &self.shapes).is_some() {
                     leading.push(length);
                 }
-                if flags & NAME_DELETED == 0 || props.find(name).is_some() {
+                if flags & NAME_DELETED == 0 || props.find(name, &self.shapes).is_some() {
                     leading.push(name);
                 }
             }
@@ -1184,7 +1208,7 @@ impl Vm {
         let mut ints = Vec::new();
         let mut strs = Vec::new();
         let mut syms = Vec::new();
-        for p in &props.items {
+        for p in props.iter(&self.shapes) {
             if leading.contains(&p.key) {
                 continue;
             }
@@ -1271,10 +1295,10 @@ impl Vm {
                 x
             };
             match i {
-                0 => desc.enumerable = Some(self.truthy(&x)),
-                1 => desc.configurable = Some(self.truthy(&x)),
+                0 => desc.enumerable = Some(self.truthy_kept(&x)?),
+                1 => desc.configurable = Some(self.truthy_kept(&x)?),
                 2 => desc.value = Some(x),
-                3 => desc.writable = Some(self.truthy(&x)),
+                3 => desc.writable = Some(self.truthy_kept(&x)?),
                 _ => {
                     let callable = matches!(x, Value::Obj(f) if self.heap[f as usize].is_callable() && !self.is_namespace(f));
                     if !matches!(x, Value::Undef) && !callable {
@@ -1305,7 +1329,9 @@ impl Vm {
         key: Atom,
         desc: &Descriptor,
     ) -> Result<(), Value> {
-        if let Some(v @ Value::Obj(_)) = desc.value {
+        if let Some(v) = desc.value
+            && v.may_hold_obj()
+        {
             let label = if matches!(self.heap[id as usize].kind, Kind::Array(_)) {
                 "Array assignment result"
             } else {
@@ -1354,11 +1380,7 @@ impl Vm {
                 return self.define_byte(id, index.unwrap_or_default() as usize, key, desc);
             }
             Kind::Arguments(items)
-                if index.is_some_and(|i| {
-                    items
-                        .get(i as usize)
-                        .is_some_and(|v| !matches!(v, Value::Uninit))
-                }) =>
+                if index.is_some_and(|i| items.get(i as usize).is_some_and(|s| !s.is_uninit())) =>
             {
                 // An argument with other attributes, or made an accessor, becomes an ordinary property.
                 let i = index.unwrap_or_default() as usize;
@@ -1370,12 +1392,12 @@ impl Vm {
                 if let (true, SlotValue::Data(v)) = (plain, slot.value)
                     && let Kind::Arguments(items) = &mut self.heap[id as usize].kind
                 {
-                    items[i] = v;
+                    items[i] = Slot::pack(v);
                     self.heap.mark_contained(v);
                     return Ok(true);
                 }
                 if let Kind::Arguments(items) = &mut self.heap[id as usize].kind {
-                    items[i] = Value::Uninit;
+                    items[i] = Slot::UNINIT;
                 }
                 self.write_slot(id, key, slot);
                 return Ok(true);
@@ -1495,14 +1517,9 @@ impl Vm {
         if flags & ACCESSOR == 0 {
             self.heap.mark_contained(value);
         }
-        let o = &mut self.heap[id as usize];
-        match o.props.find(key) {
-            Some(i) => {
-                o.props.items[i].set_value(value);
-                o.props.items[i].flags = flags;
-            }
-            None => o.props.push_new(key, value, flags),
-        }
+        self.heap[id as usize]
+            .props
+            .define_with_flags(key, value, flags, &mut self.shapes);
         self.guard(id, key);
     }
 

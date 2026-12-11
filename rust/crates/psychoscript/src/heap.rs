@@ -149,7 +149,7 @@ impl Vm {
                 debt: 0,
                 live: if restored { None } else { Some(0) },
                 objects: self.heap.len(),
-                strings: self.atoms.bufs.len(),
+                strings: self.atoms.bufs_len(),
                 due_at: match limit {
                     Some(limit) if !restored => limit,
                     Some(_) => 0,
@@ -178,7 +178,7 @@ impl Vm {
                 debt: 0,
                 live: None,
                 objects: self.heap.len(),
-                strings: self.atoms.bufs.len(),
+                strings: self.atoms.bufs_len(),
                 due_at: 0,
                 uncollected: 0,
             }));
@@ -229,7 +229,7 @@ impl Vm {
                 meter.live = None;
                 meter.debt = 0;
                 meter.objects = self.heap.len();
-                meter.strings = self.atoms.bufs.len();
+                meter.strings = self.atoms.bufs_len();
                 meter.rearm();
                 self.heap_meter = Some(meter);
                 self.atoms.metered = atoms_metered;
@@ -261,7 +261,7 @@ impl Vm {
         let len = self.heap.len();
         let outer = self.gc.record_made();
         // Its strings go at the end, as built-in names do, so they are the ones past `str_len`: freed slots wait.
-        let str_len = self.atoms.bufs.len();
+        let str_len = self.atoms.bufs_len();
         let str_free = self.atoms.pause_free();
         setup(self);
         // Only a collection step frees strings, and steps run only at safe points, never inside setup.
@@ -269,7 +269,7 @@ impl Vm {
         let made = self.gc.made(outer);
         self.lazy_builtins.extend(made);
         self.lazy_builtins.extend(len as Id..self.heap.len() as Id);
-        for id in str_len..self.atoms.bufs.len() {
+        for id in str_len..self.atoms.bufs_len() {
             self.atoms.set_builtin(id as StrId);
         }
     }
@@ -382,7 +382,7 @@ impl Vm {
 
     /// Charges the heap meter with the own properties `id` gained since it had `before`.
     pub(crate) fn charge_props(&mut self, id: Id, before: usize) {
-        let now = self.heap[id as usize].props.len();
+        let now = self.heap[id as usize].props.len(&self.shapes);
         self.charge_heap(now.saturating_sub(before) as u64 * PROPERTY_BYTES);
     }
 
@@ -393,7 +393,7 @@ impl Vm {
         };
         let (objects, strings, reused) = (
             self.heap.len(),
-            self.atoms.bufs.len(),
+            self.atoms.bufs_len(),
             self.atoms.take_reused(),
         );
         m.debt += objects.saturating_sub(m.objects) as u64 * OBJECT_BYTES
@@ -547,15 +547,16 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
         vm,
         objects: BitSet::new(vm.heap.len()),
         cells: BitSet::new(vm.cells.len()),
-        strings: BitSet::new(vm.atoms.bufs.len()),
-        atoms: BitSet::new(vm.atoms.atom_str.len()),
+        strings: BitSet::new(vm.atoms.bufs_len()),
+        atoms: BitSet::new(vm.atoms.atoms_len()),
+        shapes: BitSet::new(vm.shapes.slot_count()),
         work: Vec::new(),
         weak: Vec::new(),
         bytes: 0,
     };
     crate::reach::roots_but(vm, true, &mut |r| w.see(r));
-    let stack = vm.atoms.map.get("stack");
-    let named = [Some(&vm.names.name), Some(&vm.names.length)];
+    let stack = vm.atoms.lookup("stack");
+    let named = [Some(vm.names.name), Some(vm.names.length)];
     let base = vm.snapshot_base.heap;
     let base_strings = vm.snapshot_base.bufs;
     let own = lazy_builtin_bitset(vm, base);
@@ -580,7 +581,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             if (id as usize) < base || own.get(id as usize - base) {
                 // A built-in: what the program stored on it counts, its own names and texts do not. A string is the
                 // runtime's own when it is a base one or its lazy setup marked it, and the program's otherwise.
-                crate::reach::children(o, &mut |r| {
+                let mut visit = |r| {
                     let builtin = match r {
                         Ref::Str(s) => (s as usize) < base_strings || vm.atoms.is_builtin(s),
                         _ => false,
@@ -588,7 +589,9 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                     if !builtin {
                         w.see(r)
                     }
-                });
+                };
+                crate::reach::head(o, &mut visit);
+                crate::reach::gc_bulk_of::<true>(o, &vm.shapes, 0, usize::MAX, &mut visit);
                 continue;
             }
             if matches!(o.kind, Kind::WeakMap(_) | Kind::WeakSet(_)) {
@@ -600,18 +603,19 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
                 w.bytes += data.len() as u64;
             }
             // An error's `stack` text counts as part of the error, a function's `name` and `length` as part of it.
-            let skip: &[Option<&Atom>] = match &o.kind {
+            let skip: &[Option<Atom>] = match &o.kind {
                 Kind::Error(_) => &[stack, stack],
                 Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_) => &named,
                 _ => &[],
             };
             if skip.is_empty() {
-                crate::reach::children(o, &mut |r| w.see(r));
+                crate::reach::head(o, &mut |r| w.see(r));
+                crate::reach::gc_bulk_of::<true>(o, &vm.shapes, 0, usize::MAX, &mut |r| w.see(r));
                 continue;
             }
             crate::reach::head(o, &mut |r| w.see(r));
-            for p in &o.props.items {
-                if !skip.contains(&Some(&p.key)) {
+            for p in o.props.iter(&vm.shapes) {
+                if !skip.contains(&Some(p.key)) {
                     w.see(Ref::Atom(p.key));
                     w.value(p.value());
                 }
@@ -624,7 +628,7 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
             let id = w.weak[scanned_weak];
             scanned_weak += 1;
             if let Kind::WeakMap(m) = &vm.heap[id as usize].kind {
-                for &(k, v) in m.iter() {
+                for (k, v) in m.iter() {
                     let Value::Obj(kid) = k else {
                         w.value(k);
                         w.value(v);
@@ -643,19 +647,37 @@ pub(crate) fn measure(vm: &Vm) -> u64 {
         }
     }
     for &id in &w.weak {
-        if let Kind::WeakMap(m) | Kind::WeakSet(m) = &vm.heap[id as usize].kind {
-            let live = m
-                .iter()
-                .filter(|(k, _)| match *k {
-                    Value::Obj(kid) => w.objects.get(kid as usize),
-                    _ => true,
-                })
-                .count();
-            w.bytes += ENTRY_BYTES * live as u64;
+        match &vm.heap[id as usize].kind {
+            Kind::WeakMap(m) => {
+                let live = m
+                    .iter()
+                    .filter(|(k, _)| match *k {
+                        Value::Obj(kid) => w.objects.get(kid as usize),
+                        _ => true,
+                    })
+                    .count();
+                w.bytes += ENTRY_BYTES * live as u64;
+            }
+            Kind::WeakSet(s) => {
+                let live = s
+                    .iter()
+                    .filter(|k| match *k {
+                        Value::Obj(kid) => w.objects.get(kid as usize),
+                        _ => true,
+                    })
+                    .count();
+                w.bytes += ENTRY_BYTES * live as u64;
+            }
+            _ => {}
         }
     }
-    // The console lines the run keeps live in the VM, outside the heap, and count as they are logged.
-    w.bytes + vm.log_bytes
+    // The console lines the run keeps live in the VM, outside the heap, and count as they are logged; so do the run's
+    // label sets.
+    #[cfg(feature = "labels")]
+    let labels = vm.label_bytes();
+    #[cfg(not(feature = "labels"))]
+    let labels = 0;
+    w.bytes + vm.log_bytes + labels
 }
 
 fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
@@ -663,11 +685,10 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
         // A function's own `name` and `length` count as part of it.
         Kind::Closure(_) | Kind::Native { .. } | Kind::Bound(_) => o
             .props
-            .items
-            .iter()
+            .iter(&vm.shapes)
             .filter(|p| p.key != vm.names.name && p.key != vm.names.length)
             .count(),
-        _ => o.props.len(),
+        _ => o.props.len(&vm.shapes),
     };
     let own = OBJECT_BYTES + PROPERTY_BYTES * props as u64;
     match &o.kind {
@@ -677,8 +698,13 @@ fn object_bytes(vm: &Vm, o: &Obj) -> u64 {
         // The program's body, which the reference runs with no function object.
         Kind::Closure(c) if vm.protos.first().is_some_and(|p| Arc::ptr_eq(p, &c.proto)) => 0,
         Kind::Array(items) | Kind::Arguments(items) => own + ELEMENT_BYTES * items.len() as u64,
-        Kind::Map(m) | Kind::Set(m) => own + ENTRY_BYTES * m.live as u64,
+        Kind::Map(m) => own + ENTRY_BYTES * m.live as u64,
+        Kind::Set(s) => own + ENTRY_BYTES * s.live as u64,
         Kind::WeakMap(_) | Kind::WeakSet(_) => own,
+        #[cfg(feature = "labels")]
+        Kind::LabeledText(t) => own + ELEMENT_BYTES * t.parts.len() as u64,
+        #[cfg(feature = "labels")]
+        Kind::LabeledFrom(f) => own + ELEMENT_BYTES * f.inputs.len() as u64 + f.op.len() as u64,
 
         _ => own,
     }
@@ -759,6 +785,7 @@ struct Walk<'v> {
     cells: BitSet,
     strings: BitSet,
     atoms: BitSet,
+    shapes: BitSet,
     work: Vec<Id>,
     weak: Vec<Id>,
     bytes: u64,
@@ -779,6 +806,13 @@ impl Walk<'_> {
                 }
             }
             Ref::Atom(a) => self.atom(a),
+            Ref::Shape(shape) => {
+                if !shape.is_empty() && self.shapes.insert(shape.0 as usize - 1) {
+                    for &(a, _) in self.vm.shapes.slots(shape) {
+                        self.atom(a);
+                    }
+                }
+            }
         }
     }
 
@@ -786,13 +820,13 @@ impl Walk<'_> {
         if (a as usize) < self.vm.snapshot_base.atoms || !self.atoms.insert(a as usize) {
             return;
         }
-        let Some(&s) = self.vm.atoms.atom_str.get(a as usize) else {
+        let Some(s) = self.vm.atoms.atom_str_get(a) else {
             return;
         };
         if s == crate::strings::NO_ATOM {
             return;
         }
-        if s as usize >= self.vm.atoms.bufs.len() || self.vm.atoms.is_builtin(s) {
+        if s as usize >= self.vm.atoms.bufs_len() || self.vm.atoms.is_builtin(s) {
             return;
         }
         self.string(s);
@@ -801,6 +835,8 @@ impl Walk<'_> {
     fn value(&mut self, v: Value) {
         match v {
             Value::Obj(id) => self.see(Ref::Obj(id)),
+            #[cfg(feature = "labels")]
+            Value::Lbl(id) => self.see(Ref::Obj(id)),
             Value::Big(id) if crate::builtins::bigint::on_heap(id) => self.see(Ref::Obj(id)),
             Value::Str(s) => self.string(s),
             _ => {}

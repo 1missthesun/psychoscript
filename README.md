@@ -42,7 +42,8 @@ A result is `{ ok: true, value }` or `{ ok: false, error: { kind, message, locat
 from `console`, `warnings`, and the run's `metadata`. The value crosses as `JSON.stringify` would serialize it (details
 in [`interpreter-support.md`](interpreter-support.md)). A failure's `message` reads as Node prints an uncaught error:
 `name: message` and the program's stack, such as `Error: No file c.txt\n    at <program>:1:1`; `location` is the
-line and column of its innermost frame.
+line and column of its innermost frame. A syntax error's `message` also shows the source there, with a `^` under the
+column.
 
 `execute(code, { signal })` and `program.run({ signal })` stop when the signal aborts: every host call's `call.signal`
 aborts, and the run rejects with a `DOMException` named `"AbortError"` (its `cause` is the signal's reason). A host
@@ -350,6 +351,25 @@ parses it only once. Every run of the script and the cache share that tree: read
 such as host globals, bindings and built-ins (`console`, `undefined`). A name only read by `typeof` is left out. A host
 can check it before keeping a program to run later, for a name no run will have. It is worked out the first time it is
 read.
+
+### Global object
+
+There is no global object by default: `globalThis` is an unknown name, and a name nothing declares fails with
+`Unknown identifier`. `Runtime.make({ globalObject: { name: "globalThis" } })` binds an ordinary object to that name,
+as Node's `vm.createContext` does with its context object. A name no scope declares and no host global, built-in or
+session binding has is looked up among its own data properties, so host globals and declarations always win:
+
+```ts
+const runtime = Runtime.make({ globalObject: { name: "globalThis", properties: { region: "eu" } } })
+await runtime.execute("globalThis.count = 1; count += 1; [region, count, typeof missing]") // ["eu", 2, "undefined"]
+```
+
+Assigning a name the object doesn't have fails with `Unknown identifier`; `undeclaredAssignment: "create"` adds it
+instead. `properties` is JSON. Bare names don't reach its accessor properties (`globalThis.x` does). Each run makes a
+new one and saves it with its state. A session makes it once, as a `const` binding no cell may declare again, saved,
+unloaded and restored like any binding; restoring a session that already has a binding of that name takes it as the
+global object when it holds a plain object (as `const globalThis = {}` does) and fails otherwise. The name can't be a
+built-in or host global. Only the TypeScript engine has it so far.
 
 ## Security model
 

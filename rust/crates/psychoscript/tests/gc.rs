@@ -452,3 +452,334 @@ fn transient_arena_spike_survives_gc_and_snapshot_round_trip() {
     assert_eq!(call(&mut session, "check"), expected);
     assert_eq!(call(&mut restored, "check"), expected);
 }
+
+#[test]
+fn slot_packed_arrays_arguments_maps_sets_gc_and_snapshot_roundtrip() {
+    use psychoscript::{Data, Limits, ProgramOptions, from_bytes, to_bytes};
+
+    let code = r#"
+        function captureArgs() {
+            return arguments;
+        }
+        const obj = { tag: "alive" };
+        const str = "slot_" + "packed";
+        const dense = [NaN, -0, obj, str, , 42];
+        const sparse = [];
+        sparse[0] = "head";
+        sparse[10000001] = "far";
+        const argsObj = captureArgs(NaN, -0, obj, str);
+        delete argsObj[1];
+
+        const map = new Map();
+        map.set(-0, "neg_zero");
+        map.set(NaN, "nan_val");
+        map.set("a", 1);
+        map.set("b", 2);
+        map.set("c", 3);
+        map.delete("b");
+        map.set("b", 20);
+
+        const set = new Set();
+        set.add(-0);
+        set.add(NaN);
+        set.add("x");
+        set.add("y");
+        set.add("z");
+        set.delete("y");
+        set.add("y");
+
+        // Live iterator mutation during for..of on both Map and Set.
+        const mapWalk = [];
+        for (const [k, v] of map) {
+            mapWalk.push(String(k) + ":" + v);
+            if (k === "a") {
+                map.delete("c");
+                map.set("d", 4);
+            }
+        }
+        const setWalk = [];
+        for (const v of set) {
+            setWalk.push(String(v));
+            if (v === "x") {
+                set.delete("z");
+                set.add("w");
+            }
+        }
+
+        const ws = new WeakSet();
+        const keptWeak = { id: 7 };
+        ws.add(keptWeak);
+        for (let i = 0; i < 4000; i++) {
+            ws.add({ tmp: i });
+        }
+
+        return {
+            churn() {
+                for (let i = 0; i < 6000; i++) {
+                    const a = [i, "t_" + i, { i }];
+                    if (a.length !== 3) throw new Error("bad");
+                }
+                return true;
+            },
+            verify() {
+                return [
+                    Number.isNaN(dense[0]),
+                    Object.is(dense[1], -0),
+                    dense[2].tag,
+                    dense[3],
+                    !(4 in dense),
+                    dense[5],
+                    sparse.length,
+                    sparse[0],
+                    sparse[10000001],
+                    Number.isNaN(argsObj[0]),
+                    !(1 in argsObj),
+                    argsObj[2].tag,
+                    argsObj[3],
+                    map.get(0),
+                    map.get(NaN),
+                    map.get("b"),
+                    map.has("c"),
+                    map.get("d"),
+                    mapWalk.join(","),
+                    set.has(0),
+                    set.has(NaN),
+                    set.has("y"),
+                    set.has("z"),
+                    set.has("w"),
+                    setWalk.join(","),
+                    ws.has(keptWeak),
+                ];
+            },
+        };
+    "#;
+
+    let rt = Runtime::make().limits(Limits {
+        timeout_ms: Some(30_000),
+        ..Limits::default()
+    });
+    let (mut session, started) = rt.session(code, &ProgramOptions::new());
+    started.result.unwrap();
+    let call = |s: &mut psychoscript::Session, name: &str| {
+        s.call(name, &[] as &[Data]).result.unwrap().to_json()
+    };
+
+    assert_eq!(call(&mut session, "churn"), serde_json::json!(true));
+    let expected = serde_json::json!([
+        true,
+        true,
+        "alive",
+        "slot_packed",
+        true,
+        42,
+        10_000_002,
+        "head",
+        "far",
+        true,
+        true,
+        "alive",
+        "slot_packed",
+        "neg_zero",
+        "nan_val",
+        20,
+        false,
+        4,
+        "0:neg_zero,NaN:nan_val,a:1,b:20,d:4",
+        true,
+        true,
+        true,
+        false,
+        true,
+        "0,NaN,x,y,w",
+        true,
+    ]);
+    assert_eq!(call(&mut session, "verify"), expected);
+
+    let bytes = to_bytes(&session.save().unwrap());
+    let restored_state = from_bytes(&bytes).unwrap();
+    let mut restored = rt.restore_session(&restored_state).unwrap();
+    assert_eq!(call(&mut restored, "verify"), expected);
+}
+
+#[test]
+fn slot_packed_containers_preserve_tokens_across_gc() {
+    use psychoscript::{ProgramOptions, Val};
+
+    let rt = Runtime::make();
+    let mut session = rt
+        .live_session("undefined;", &ProgramOptions::new())
+        .expect("live session");
+
+    let tok_a = 0x0000_1234_5678_9abc;
+    let tok_b = Val::MAX_TOKEN;
+
+    let root = session
+        .enter(|ctx| {
+            ctx.set_global("TOK_A", Val::token(tok_a)).unwrap();
+            ctx.set_global("TOK_B", Val::token(tok_b)).unwrap();
+            let api = ctx
+                .eval_module(
+                    r#"
+                    function argsWithTokens() { return arguments; }
+                    const arr = [TOK_A, , TOK_B];
+                    const args = argsWithTokens(TOK_A, TOK_B);
+                    const map = new Map([[TOK_A, TOK_B], [TOK_B, TOK_A]]);
+                    map.delete(TOK_A);
+                    map.set(TOK_A, TOK_B);
+                    const set = new Set([TOK_A, TOK_B]);
+                    set.delete(TOK_A);
+                    set.add(TOK_A);
+                    return {
+                        arr,
+                        args,
+                        mapGetA() { return map.get(TOK_A); },
+                        mapGetB() { return map.get(TOK_B); },
+                        setList() { return [...set]; },
+                        setHas() { return set.has(TOK_A) && set.has(TOK_B) && set.size === 2; },
+                    };
+                    "#,
+                    "tokens.js",
+                )
+                .unwrap();
+            ctx.root(api).unwrap()
+        })
+        .unwrap();
+
+    session.collect_garbage();
+    session.collect_garbage();
+
+    session
+        .enter(|ctx| {
+            let api = ctx.get_root(root).unwrap();
+            let arr = ctx.get(api, "arr").unwrap();
+            assert_eq!(ctx.get_index(arr, 0).unwrap().as_token(), Some(tok_a));
+            assert!(ctx.get_index(arr, 1).unwrap().is_undefined());
+            assert_eq!(ctx.get_index(arr, 2).unwrap().as_token(), Some(tok_b));
+
+            let args = ctx.get(api, "args").unwrap();
+            assert_eq!(ctx.get_index(args, 0).unwrap().as_token(), Some(tok_a));
+            assert_eq!(ctx.get_index(args, 1).unwrap().as_token(), Some(tok_b));
+
+            let map_get_a = ctx.get(api, "mapGetA").unwrap();
+            let map_get_b = ctx.get(api, "mapGetB").unwrap();
+            assert_eq!(
+                ctx.call(map_get_a, api, &[]).unwrap().as_token(),
+                Some(tok_b)
+            );
+            assert_eq!(
+                ctx.call(map_get_b, api, &[]).unwrap().as_token(),
+                Some(tok_a)
+            );
+
+            let set_has = ctx.get(api, "setHas").unwrap();
+            assert_eq!(ctx.call(set_has, api, &[]).unwrap().as_bool(), Some(true));
+
+            let set_list = ctx.get(api, "setList").unwrap();
+            let list = ctx.call(set_list, api, &[]).unwrap();
+            // TOK_A was deleted and re-added, so insertion order is [TOK_B, TOK_A].
+            assert_eq!(ctx.get_index(list, 0).unwrap().as_token(), Some(tok_b));
+            assert_eq!(ctx.get_index(list, 1).unwrap().as_token(), Some(tok_a));
+        })
+        .unwrap();
+
+    session.unroot(&[root]);
+}
+
+#[test]
+fn inline1_shaped_and_dict_props_survive_gc_and_snapshot_roundtrip() {
+    let code = r#"
+        // 1. Inline1 objects holding dynamic string keys and nested heap references.
+        const inline1List = [];
+        for (let i = 0; i < 64; i++) {
+            inline1List.push({ [`k_${i}`]: { val: "s_" + i } });
+        }
+
+        // 2. Shaped2, Shaped4, Shaped8, ShapedVec objects sharing hidden classes + IC hot reads/writes.
+        const s2 = [];
+        const s4 = [];
+        const s8 = [];
+        const s16 = [];
+        for (let i = 0; i < 40; i++) {
+            s2.push({ value: "v" + i, done: i % 2 === 0 });
+            s4.push({ a: i, b: i + 1, c: "c" + i, d: { n: i } });
+            s8.push({ f0: i, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: "end" + i });
+            const o16 = {};
+            for (let j = 0; j < 16; j++) o16["p" + j] = i * 100 + j;
+            s16.push(o16);
+        }
+
+        // 3. Delete + re-insert (Shaped -> Dict), defineProperty flag changes, and accessors.
+        const mutated = { x: 1, y: 2, z: 3 };
+        delete mutated.y;
+        mutated.y = 20;
+        Object.defineProperty(mutated, "x", { writable: false });
+
+        let accBacking = 10;
+        const withAcc = { a: 1, b: 2 };
+        Object.defineProperty(withAcc, "c", {
+            get() { return accBacking; },
+            set(v) { accBacking = v + 1; },
+            enumerable: true,
+            configurable: true,
+        });
+        withAcc.c = 41;
+
+        // 4. Adversarial dynamic-key objects exceeding shape caps fall back cleanly to Dict.
+        const wide = {};
+        for (let i = 0; i < 80; i++) wide["w_" + i] = i;
+
+        // Churn transient garbage to force GC cycles while live objects are mutated (SATB barrier).
+        for (let i = 0; i < 2000; i++) {
+            const tmp = { t0: i, t1: "tmp_" + i, t2: [i] };
+            tmp.t0 = i + 1;
+            if (i % 10 === 0) {
+                s4[i % s4.length].a += 1;
+                s2[i % s2.length].value = "u" + i;
+            }
+        }
+
+        return {
+            verify() {
+                let s4Sum = 0;
+                for (let i = 0; i < s4.length; i++) s4Sum += s4[i].a + s4[i].d.n;
+                return {
+                    inline0: inline1List[0].k_0.val,
+                    inline63: inline1List[63].k_63.val,
+                    s2Done: s2[0].done,
+                    s2LastVal: s2[39].value,
+                    s4Sum,
+                    s8Last: s8[39].f7,
+                    s16Check: s16[10].p15,
+                    mutatedKeys: Object.keys(mutated),
+                    mutatedDescWritable: Object.getOwnPropertyDescriptor(mutated, "x").writable,
+                    accVal: withAcc.c,
+                    wideLen: Object.keys(wide).length,
+                    wide79: wide.w_79,
+                };
+            }
+        };
+    "#;
+
+    let rt = Runtime::make();
+    let (mut session, init) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(init.result.is_ok(), "init failed: {:?}", init.result);
+
+    let before = session.call("verify", &[]).json().expect("verify before");
+    let saved = session.save().expect("save session");
+    let bytes = psychoscript::to_bytes(&saved);
+    let decoded = psychoscript::from_bytes(&bytes).expect("decode snapshot");
+    let mut restored = rt.restore_session(&decoded).expect("restore session");
+    let after = restored.call("verify", &[]).json().expect("verify after");
+
+    assert_eq!(before, after);
+    assert_eq!(after["inline0"], serde_json::json!("s_0"));
+    assert_eq!(after["inline63"], serde_json::json!("s_63"));
+    assert_eq!(after["s2Done"], serde_json::json!(true));
+    assert_eq!(after["s8Last"], serde_json::json!("end39"));
+    assert_eq!(after["s16Check"], serde_json::json!(1015));
+    assert_eq!(after["mutatedKeys"], serde_json::json!(["x", "z", "y"]));
+    assert_eq!(after["mutatedDescWritable"], serde_json::json!(false));
+    assert_eq!(after["accVal"], serde_json::json!(42));
+    assert_eq!(after["wideLen"], serde_json::json!(80));
+    assert_eq!(after["wide79"], serde_json::json!(79));
+}

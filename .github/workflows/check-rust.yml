@@ -46,7 +46,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/dev' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Value labels (rust/LABELS.md) build only with psychoscript's `labels` feature.
+      - run: cargo clippy --locked -p psychoscript --features labels --all-targets -- -D warnings
       # GPU tests run locally, not in CI: psychoscript-gpu's need a device, psychoscript-mobile's its `gpu` feature.
       - run: cargo test --locked --workspace --no-fail-fast --exclude psychoscript-gpu --exclude psychoscript-mobile
       - run: cargo test --locked --no-fail-fast -p psychoscript-gpu --lib
       - run: cargo test --locked --no-fail-fast -p psychoscript-mobile --no-default-features --features locale
+      - run: cargo test --locked --no-fail-fast -p psychoscript --features labels --test labels

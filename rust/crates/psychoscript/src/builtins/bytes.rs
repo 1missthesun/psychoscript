@@ -615,7 +615,7 @@ pub fn new_typed(vm: &mut Vm, data: Vec<u8>, elem: Elem) -> Value {
     let b = Bytes::whole(store, bytes, elem, false);
     let id = vm.alloc(Obj::new(Some(proto), Kind::Bytes(Box::new(b))));
     if elem == Elem::ArrayBuffer {
-        vm.heap[store as usize].proto = Some(id);
+        vm.heap[store as usize].set_proto(Some(id));
     }
     Value::Obj(id)
 }
@@ -740,7 +740,7 @@ pub fn group_of(elem: Elem) -> u16 {
 /// The `ArrayBuffer` object of a typed array's buffer, made the first time it is needed.
 pub fn array_buffer_of(vm: &mut Vm, id: Id) -> Id {
     let store = bytes_ref(vm, id).store;
-    if let Some(owner) = vm.heap[store as usize].proto {
+    if let Some(owner) = vm.heap[store as usize].proto() {
         return owner;
     }
     super::ensure(vm, super::LAZY_TYPED);
@@ -748,7 +748,7 @@ pub fn array_buffer_of(vm: &mut Vm, id: Id) -> Id {
     let proto = vm.realm.std.array_buffer;
     let b = Bytes::whole(store, len, Elem::ArrayBuffer, false);
     let owner = vm.alloc(Obj::new(Some(proto), Kind::Bytes(Box::new(b))));
-    vm.heap[store as usize].proto = Some(owner);
+    vm.heap[store as usize].set_proto(Some(owner));
     owner
 }
 
@@ -1367,13 +1367,16 @@ impl ForOf for Collect {
             .obj()
             .map(|o| &mut vm.heap[o as usize].kind)
         {
-            values.push(x);
+            values.push(Slot::pack(x));
         }
         Ok(Flow::Next)
     }
 
     fn finish(vm: &mut Vm, fr: Frame) -> Res {
-        let values = values_of(vm, fr.slot(vm, COL_VALUES)).to_vec();
+        let values: Vec<Value> = values_of(vm, fr.slot(vm, COL_VALUES))
+            .iter()
+            .map(|s| s.get())
+            .collect();
         let into = match fr.get(vm, COL_TARGET) {
             Value::Obj(target) => Sink::Set {
                 target,
@@ -1403,7 +1406,7 @@ impl ForOf for Collect {
                     .map(|o| &mut vm.heap[o as usize].kind)
                     && let Some(v) = values.get_mut(k)
                 {
-                    *v = r.get();
+                    *v = r;
                 }
                 fuel::step(vm);
                 collect_map(vm, fr, k + 1)
@@ -1421,10 +1424,10 @@ fn collect_map(vm: &mut Vm, fr: Frame, k: usize) -> Result<Step, Value> {
     };
     fr.set_index(vm, COL_K, k);
     let (f, this_arg) = (fr.slot(vm, COL_MAPPER), fr.slot(vm, COL_THIS));
-    fr.call_slots(vm, f, this_arg, [Slot::pack(v), Slot::index(k)])
+    fr.call_slots(vm, f, this_arg, [v, Slot::index(k)])
 }
 
-fn values_of(vm: &Vm, s: Slot) -> &[Value] {
+fn values_of(vm: &Vm, s: Slot) -> &[Slot] {
     match s.obj().map(|o| &vm.heap[o as usize].kind) {
         Some(Kind::Array(values)) => values,
         _ => &[],
@@ -1919,7 +1922,7 @@ fn u_to_base64(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
             Some(o) => {
                 let k = vm.atoms.intern_static("omitPadding");
                 let v = vm.get_obj(o, k);
-                vm.truthy(&v)
+                vm.truthy_kept(&v)?
             }
             None => false,
         };
@@ -2260,6 +2263,14 @@ fn walk_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     match input {
         Input::Start | Input::Finished(_) => {}
         Input::Returned(r) => {
+            // A callback's labeled answer decides what `filter` keeps and where `some`, `every` and the `find`
+            // methods stop (`label_vm.rs`).
+            #[cfg(feature = "labels")]
+            let r = if mode >= FILTER && r.is_lbl() {
+                Slot::pack(vm.callback_decides(r.get(), walk_name(mode))?)
+            } else {
+                r
+            };
             if let Some(done) = walk_visit(vm, fr, mode, r.get()) {
                 vm.bytecode_builtin();
                 return Ok(Step::Done(done));
@@ -2283,6 +2294,20 @@ fn walk_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     fr.set_index(vm, WALK_I, i);
     let (f, this_arg) = (fr.slot(vm, WALK_F), fr.slot(vm, WALK_THIS));
     fr.call_slots(vm, f, this_arg, [v, Slot::index(i), this])
+}
+
+/// A typed array method that a callback's answer decides, for `Decision::detail`.
+#[cfg(feature = "labels")]
+fn walk_name(mode: usize) -> &'static str {
+    match mode {
+        FILTER => "TypedArray.prototype.filter",
+        SOME => "TypedArray.prototype.some",
+        EVERY => "TypedArray.prototype.every",
+        FIND => "TypedArray.prototype.find",
+        FIND_INDEX => "TypedArray.prototype.findIndex",
+        FIND_LAST => "TypedArray.prototype.findLast",
+        _ => "TypedArray.prototype.findLastIndex",
+    }
 }
 
 /// What the callback's result `r` does: the method's result when it stops the walk.
@@ -2315,7 +2340,7 @@ fn push_out(vm: &mut Vm, fr: Frame, v: Value) {
         .obj()
         .map(|o| &mut vm.heap[o as usize].kind)
     {
-        out.push(v);
+        out.push(Slot::pack(v));
     }
 }
 
@@ -2334,8 +2359,8 @@ fn walk_end(vm: &mut Vm, fr: Frame, mode: usize) -> Result<Step, Value> {
                 return Err(vm.range_error("Invalid array length"));
             }
             let mut data = Vec::with_capacity(values.len() * size);
-            for v in &values {
-                data.extend_from_slice(&element_bytes(vm, source.elem, v)?[..size]);
+            for &s in &values {
+                data.extend_from_slice(&element_bytes(vm, source.elem, &s.get())?[..size]);
             }
             fuel::native(vm);
             Some(match source.elem {
@@ -2561,18 +2586,18 @@ fn decoder_ctor(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
             "The \"{label}\" encoding is not supported; only UTF-8 is."
         )));
     }
-    let mut flag = |name: &'static str| -> bool {
+    let mut flag = |name: &'static str| -> Result<bool, Value> {
         match arg(args, 1) {
             Value::Obj(o) => {
                 let k = vm.atoms.intern_static(name);
                 let v = vm.get_obj(o, k);
-                vm.truthy(&v)
+                vm.truthy_kept(&v)
             }
-            _ => false,
+            _ => Ok(false),
         }
     };
-    let fatal = flag("fatal");
-    let ignore_bom = flag("ignoreBOM");
+    let fatal = flag("fatal")?;
+    let ignore_bom = flag("ignoreBOM")?;
     let proto = vm.realm.std.text_decoder;
     let d = Decoder {
         fatal,
@@ -2685,7 +2710,7 @@ fn decoder_decode(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         Value::Obj(o) => {
             let k = vm.atoms.intern_static("stream");
             let v = vm.get_obj(o, k);
-            vm.truthy(&v)
+            vm.truthy_kept(&v)?
         }
         Value::Null => false,
         _ => return Err(vm.type_error("TextDecoder.decode expects an options object.")),

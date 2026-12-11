@@ -154,7 +154,7 @@ pub(crate) mod code {
     pub const FOR_LOOP_INC: u8 = 47;
 }
 
-const ARITHS: [Arith; 11] = [
+pub(crate) const ARITHS: [Arith; 11] = [
     Arith::Add,
     Arith::Sub,
     Arith::Mul,
@@ -170,6 +170,19 @@ const ARITHS: [Arith; 11] = [
 
 pub(crate) fn arith_code(a: Arith) -> u32 {
     ARITHS.iter().position(|x| *x == a).unwrap_or(0) as u32
+}
+
+/// Whether frame `fi` converts what a built-in's `new` takes (`Vm::convert_native` constructing).
+#[cfg(feature = "labels")]
+pub(crate) fn constructing(vm: &Vm, fi: usize) -> bool {
+    let f = &vm.frames[fi];
+    matches!(
+        f.kind,
+        crate::vm::FrameKind::Native(NativeOp::Convert, NATIVE)
+    ) && matches!(
+        vm.frame_slot(fi, f.base + CONSTRUCTING),
+        Some(Value::Bool(true))
+    )
 }
 
 /// What a replay rewinds: the step budget and the meter.
@@ -244,7 +257,7 @@ impl Vm {
                 };
                 return items
                     .iter()
-                    .any(|e| self.converts_by_call_at(e, Hint::String, depth + 1));
+                    .any(|e| self.converts_by_call_at(&e.get(), Hint::String, depth + 1));
             }
             self.is_callable(&f) && !matches!(&f, Value::Obj(m) if matches!(self.heap[*m as usize].kind, Kind::Native { .. }))
         })
@@ -306,7 +319,7 @@ impl Vm {
                 self.end_replay(true);
             }
             let list = match a.as_obj().map(|id| &self.heap[id as usize].kind) {
-                Some(Kind::Array(items)) => items.clone(),
+                Some(Kind::Array(items)) => items.iter().map(|s| s.get()).collect(),
                 _ => values.to_vec(),
             };
             return Some(Ok(list));
@@ -471,6 +484,27 @@ impl Vm {
         extra2: u32,
     ) -> Res {
         use code::*;
+        // A labeled operand: the operation on the values, labeled (`label_vm.rs`). Member accesses take their labeled
+        // base or key themselves.
+        if_labels! {
+            if (a.is_lbl() || b.is_lbl() || c.is_lbl() || d.is_lbl())
+                && !matches!(
+                    code,
+                    GET_ELEM
+                        | SET_ELEM
+                        | DEL_ELEM
+                        | DEFINE_ELEM
+                        | TO_KEY
+                        | WRITE_KEY
+                        | GET_ELEM_OFF
+                        | SET_ELEM_OFF
+                        | PREP_ELEM_OFF
+                        | GET_ELEM_LOCAL
+                )
+            {
+                return self.labeled_op(code, a, b, c, d, extra, extra2);
+            }
+        }
         Ok(match code {
             SUB..=USHR => {
                 self.data_operands(&a, &b)?;
@@ -973,7 +1007,7 @@ fn answered(vm: &mut Vm, sub: u16, fr: Frame, r: Value) -> Result<Step, Value> {
         }
     };
     if let Kind::Array(items) = &mut vm.heap[answers as usize].kind {
-        items.push(r);
+        items.push(Slot::pack(r));
     }
     if sub == OP {
         return run_op(vm, fr);
@@ -987,7 +1021,7 @@ fn answers_of(vm: &Vm, fr: Frame) -> Vec<Value> {
         .as_obj()
         .map(|a| &vm.heap[a as usize].kind)
     {
-        Some(Kind::Array(items)) => items.clone(),
+        Some(Kind::Array(items)) => items.iter().map(|s| s.get()).collect(),
         _ => Vec::new(),
     }
 }
@@ -1049,7 +1083,7 @@ fn read_pair(vm: &mut Vm, fr: Frame) -> Option<(Value, Atom)> {
     let i = fr.index(vm, READ_I);
     let list = fr.get(vm, READ_PAIRS).as_obj()?;
     let (r, k) = match &vm.heap[list as usize].kind {
-        Kind::Array(items) => (*items.get(2 * i)?, *items.get(2 * i + 1)?),
+        Kind::Array(items) => (items.get(2 * i)?.get(), items.get(2 * i + 1)?.get()),
         _ => return None,
     };
     let key = match k {
@@ -1074,7 +1108,7 @@ fn read_one(vm: &mut Vm, fr: Frame, v: Value) {
         }
     };
     if let Kind::Array(items) = &mut vm.heap[reads as usize].kind {
-        items.extend([r, kv, v]);
+        items.extend([Slot::pack(r), Slot::pack(kv), Slot::pack(v)]);
     }
     let i = fr.index(vm, READ_I);
     fr.set_index(vm, READ_I, i + 1);
@@ -1109,8 +1143,11 @@ fn reads_of(vm: &Vm, fr: Frame) -> Vec<(Value, Atom, Value)> {
     items
         .chunks(3)
         .filter_map(|c| match c {
-            [r, Value::Sym(s), v] => Some((*r, *s, *v)),
-            [r, Value::Str(s), v] => Some((*r, vm.atoms.lookup(vm.text(*s))?, *v)),
+            [r, k, v] => match k.get() {
+                Value::Sym(s) => Some((r.get(), s, v.get())),
+                Value::Str(s) => Some((r.get(), vm.atoms.lookup(vm.text(s))?, v.get())),
+                _ => None,
+            },
             _ => None,
         })
         .collect()
@@ -1123,7 +1160,7 @@ fn next_listed(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
         let i = fr.index(vm, LIST_I);
         let list = fr.get(vm, LIST).as_obj().unwrap_or(0);
         let item = match &vm.heap[list as usize].kind {
-            Kind::Array(items) => items.get(i).copied(),
+            Kind::Array(items) => items.get(i).map(|s| s.get()),
             _ => None,
         };
         let Some(v) = item else {
@@ -1161,7 +1198,7 @@ fn push_listed(vm: &mut Vm, fr: Frame, p: Value, hint: usize) -> Result<(), Valu
         .as_obj()
         .map(|o| &mut vm.heap[o as usize].kind)
     {
-        out.push(p);
+        out.push(Slot::pack(p));
     }
     crate::builtins::fuel::step(vm);
     let i = fr.index(vm, LIST_I);
@@ -1349,9 +1386,16 @@ fn finish_op(
                 fr.set(vm, LISTING, Value::Bool(false));
                 return run_op(vm, fr);
             }
-            let r = vm
-                .arith(cmp, v, lv)
-                .map_err(|e| vm.at_site(e, crate::bytecode::Site::Key))?;
+            // As `FOR_LOOP_CMP` compares: a labeled index or limit through `labeled_op` (a derivation, then a branch).
+            let r = vm.op_slow(
+                code::FOR_LOOP_CMP,
+                v,
+                lv,
+                Value::Undef,
+                Value::Undef,
+                ac,
+                extra2,
+            )?;
             if vm.truthy(&r) && (extra2 as usize) < vm.frames[caller].func.code.len() {
                 vm.frames[caller].pc = extra2 as usize;
             }
@@ -1374,7 +1418,11 @@ fn finish_op(
         }
         code::DEFINE_ELEM => {
             let (k, val) = (v.as_num() as u32, fr.get(vm, B));
-            if let Some(id) = vm.stack[fr.base() - 3].obj() {
+            let target = vm.stack[fr.base() - 3].get();
+            // A literal a labeled spread labeled defines on its object (`Vm::label_literal`).
+            #[cfg(feature = "labels")]
+            let target = vm.see_through(target);
+            if let Value::Obj(id) = target {
                 vm.define(id, k, val);
             }
             Ok(Step::DoneEmpty)

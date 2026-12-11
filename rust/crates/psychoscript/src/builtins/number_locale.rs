@@ -694,6 +694,9 @@ pub(crate) fn to_locale_string(
         )?;
         let mut options: Vec<Option<Prim>> = NUMBER_OPTIONS.iter().map(|_| None).collect();
         for (at, value) in opted {
+            if_labels! {
+                let value = vm.seen(value);
+            }
             options[at] = match value {
                 Value::Undef | Value::Uninit => None,
                 Value::Null => Some(Prim::Null),
@@ -703,10 +706,12 @@ pub(crate) fn to_locale_string(
                 Value::Big(id) => Some(Prim::Big(vm.big_text(id))),
                 Value::Sym(_) => Some(Prim::Sym),
                 // An opaque value the conversion kept, which the host reads by its text.
-                Value::Obj(_) => {
+                Value::Obj(_) | Value::Token(_) => {
                     let s = vm.string_of(&value)?;
                     Some(Prim::Obj(vm.text(s).to_owned()))
                 }
+                #[cfg(feature = "labels")]
+                Value::Lbl(_) => None,
             };
         }
         let request = Request {

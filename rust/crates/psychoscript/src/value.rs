@@ -22,7 +22,13 @@ pub enum Value {
     Sym(u32),
     /// A BigInt: a `Kind::BigInt` heap object, which programs never see as an object.
     Big(Id),
+    /// An opaque 48-bit host token packed inline into a NaN-boxed `Slot` (zero heap allocation).
+    Token(u64),
     Uninit,
+    /// A labeled value (Rust only, the `labels` feature, see `labels.rs`): a `Kind::Labeled` heap object holding the
+    /// value and its labels, which programs never see as an object. Only a run with labels on makes one.
+    #[cfg(feature = "labels")]
+    Lbl(Id),
 }
 
 impl Value {
@@ -45,6 +51,26 @@ impl Value {
             Value::Obj(id) => Some(*id),
             _ => None,
         }
+    }
+
+    /// Whether it may hold an object, for the checks that keep a value from referring to itself: an object, or a
+    /// labeled value, whose value may be one.
+    #[inline(always)]
+    pub fn may_hold_obj(&self) -> bool {
+        matches!(self, Value::Obj(_)) || self.is_lbl()
+    }
+
+    /// Whether it is a labeled value (see `labels.rs`): never, without the `labels` feature.
+    #[cfg(feature = "labels")]
+    #[inline(always)]
+    pub fn is_lbl(&self) -> bool {
+        matches!(self, Value::Lbl(_))
+    }
+
+    #[cfg(not(feature = "labels"))]
+    #[inline(always)]
+    pub fn is_lbl(&self) -> bool {
+        false
     }
 }
 
@@ -622,8 +648,18 @@ mod tests {
     }
 }
 
+/// Bitmask for the 48-bit immediate payload of [`Value::Token`].
+pub const TOKEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
 const QNAN: u64 = 0x7ff8_0000_0000_0000;
-const TAGGED: u64 = 0xfff8_0000_0000_0000;
+#[cfg(not(feature = "labels"))]
+const TAGGED: u64 = 0xfff7_0000_0000_0000;
+/// With labels, one more tag below the others: a negative NaN that `Slot::num` never makes.
+#[cfg(feature = "labels")]
+const TAGGED: u64 = 0xfff6_0000_0000_0000;
+#[cfg(feature = "labels")]
+const T_LBL: u64 = 0xfff6;
+const T_TOKEN: u64 = 0xfff7;
 const T_BIG: u64 = 0xfff8;
 const T_UNDEF: u64 = 0xfff9;
 const T_NULL: u64 = 0xfffa;
@@ -633,8 +669,9 @@ const T_OBJ: u64 = 0xfffd;
 const T_SYM: u64 = 0xfffe;
 const T_UNINIT: u64 = 0xffff;
 
-/// A value packed into one word (NaN-boxing), for the VM stack and closure cells. Numbers are their own bits, with
-/// every NaN canonicalized; other values live in the negative quiet-NaN space with a 32-bit payload.
+/// A value packed into one word (NaN-boxing), for the VM stack and closure cells. Numbers are
+/// their own bits, with every NaN canonicalized; other values live in the negative quiet-NaN space
+/// with a 32-bit payload, except [`Value::Token`], which carries a 48-bit immediate payload.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Slot(pub u64);
 
@@ -646,13 +683,39 @@ impl Default for Slot {
 
 impl Slot {
     pub const UNDEF: Slot = Slot(T_UNDEF << 48);
+    pub const NULL: Slot = Slot(T_NULL << 48);
     pub const UNINIT: Slot = Slot(T_UNINIT << 48);
+    /// Internal negative quiet-NaN sentinel for deleted `OrderedMap` / `OrderedSet` entries
+    /// (`0xffff_0000_0000_0001`). Never exposed as a JS `Value`; disjoint from every
+    /// packed/canonicalized number produced by `Slot::num` / `Slot::finite`, canonical `QNAN`,
+    /// `-Inf`, `Slot::UNINIT`, `T_TOKEN` (48-bit payload), and `T_LBL`.
+    pub const TOMBSTONE: Slot = Slot((T_UNINIT << 48) | 1);
     pub const FALSE: Slot = Slot::bool(false);
     pub const TRUE: Slot = Slot::bool(true);
 
     #[inline(always)]
     pub const fn bool(b: bool) -> Slot {
         Slot((T_BOOL << 48) | b as u64)
+    }
+
+    #[inline(always)]
+    pub const fn is_tombstone(self) -> bool {
+        self.0 == Self::TOMBSTONE.0
+    }
+
+    #[inline(always)]
+    pub const fn is_uninit(self) -> bool {
+        self.0 == Self::UNINIT.0
+    }
+
+    #[inline(always)]
+    pub const fn is_undef(self) -> bool {
+        self.0 == Self::UNDEF.0
+    }
+
+    #[inline(always)]
+    pub const fn is_nullish(self) -> bool {
+        self.0 == Self::UNDEF.0 || self.0 == Self::NULL.0
     }
 
     #[inline(always)]
@@ -686,6 +749,36 @@ impl Slot {
         self.0 >> 48 == T_STR
     }
 
+    /// The string id this holds.
+    #[inline(always)]
+    pub fn str_id(self) -> Option<StrId> {
+        (self.0 >> 48 == T_STR).then_some(self.0 as u32)
+    }
+
+    #[inline(always)]
+    pub fn is_big(self) -> bool {
+        self.0 >> 48 == T_BIG
+    }
+
+    /// The number this holds, or NaN.
+    #[inline(always)]
+    pub fn as_num(self) -> f64 {
+        if self.is_num() { self.f() } else { f64::NAN }
+    }
+
+    /// Whether it is a labeled value (see `labels.rs`): never, without the `labels` feature.
+    #[cfg(feature = "labels")]
+    #[inline(always)]
+    pub fn is_lbl(self) -> bool {
+        self.0 >> 48 == T_LBL
+    }
+
+    #[cfg(not(feature = "labels"))]
+    #[inline(always)]
+    pub fn is_lbl(self) -> bool {
+        false
+    }
+
     /// The object this holds.
     #[inline(always)]
     pub fn obj(self) -> Option<Id> {
@@ -714,7 +807,10 @@ impl Slot {
             Value::Obj(o) => Slot(T_OBJ << 48 | o as u64),
             Value::Sym(s) => Slot(T_SYM << 48 | s as u64),
             Value::Big(b) => Slot(T_BIG << 48 | b as u64),
+            Value::Token(t) => Slot((T_TOKEN << 48) | (t & TOKEN_MASK)),
             Value::Uninit => Slot::UNINIT,
+            #[cfg(feature = "labels")]
+            Value::Lbl(l) => Slot(T_LBL << 48 | l as u64),
         }
     }
 
@@ -723,6 +819,10 @@ impl Slot {
         if self.0 < TAGGED {
             return Value::Num(f64::from_bits(self.0));
         }
+        debug_assert!(
+            !self.is_tombstone(),
+            "tombstone slot must never be exposed as a Value"
+        );
         let p = self.0 as u32;
         match self.0 >> 48 {
             T_UNDEF => Value::Undef,
@@ -732,6 +832,9 @@ impl Slot {
             T_OBJ => Value::Obj(p),
             T_SYM => Value::Sym(p),
             T_BIG => Value::Big(p),
+            T_TOKEN => Value::Token(self.0 & TOKEN_MASK),
+            #[cfg(feature = "labels")]
+            T_LBL => Value::Lbl(p),
             _ => Value::Uninit,
         }
     }
@@ -797,6 +900,12 @@ mod slot_tests {
             Value::Str(7),
             Value::Obj(u32::MAX),
             Value::Big(3),
+            Value::Token(0),
+            Value::Token(1),
+            Value::Token(0x1234_5678_9abc),
+            Value::Token(TOKEN_MASK),
+            #[cfg(feature = "labels")]
+            Value::Lbl(9),
         ] {
             assert_eq!(format!("{:?}", Slot::pack(v).get()), format!("{v:?}"));
         }
@@ -806,6 +915,105 @@ mod slot_tests {
             Value::Bool(true)
         ));
         assert!(matches!(Slot::UNINIT.get(), Value::Uninit));
+        assert!(Slot::pack(Value::Num(f64::NEG_INFINITY)).is_num());
+        assert!(!Slot::pack(Value::Token(0)).is_num());
+        assert!(!Slot::pack(Value::Token(TOKEN_MASK)).is_num());
+        assert!(matches!(
+            Slot::pack(Value::Token(u64::MAX)).get(),
+            Value::Token(TOKEN_MASK)
+        ));
+        #[cfg(feature = "labels")]
+        {
+            let lbl_zero = Slot::pack(Value::Lbl(0));
+            let lbl_max = Slot::pack(Value::Lbl(u32::MAX));
+            let tok_zero = Slot::pack(Value::Token(0));
+            assert!(!lbl_zero.is_num());
+            assert!(lbl_zero.is_lbl());
+            assert!(!tok_zero.is_lbl());
+            assert_ne!(lbl_zero.0, tok_zero.0);
+            assert!(matches!(lbl_max.get(), Value::Lbl(u32::MAX)));
+        }
+    }
+
+    #[test]
+    fn tombstone_never_collides_with_any_value_or_tag() {
+        assert_eq!(std::mem::size_of::<Slot>(), 8);
+        assert_eq!(std::mem::size_of::<(Slot, Slot)>(), 16);
+        assert!(Slot::TOMBSTONE.is_tombstone());
+        assert!(!Slot::TOMBSTONE.is_num());
+        assert!(!Slot::TOMBSTONE.is_uninit());
+        assert!(!Slot::TOMBSTONE.is_undef());
+        assert!(!Slot::TOMBSTONE.is_nullish());
+        assert!(!Slot::TOMBSTONE.is_str());
+        assert!(!Slot::TOMBSTONE.is_big());
+        assert!(!Slot::TOMBSTONE.is_lbl());
+        assert_eq!(Slot::TOMBSTONE.obj(), None);
+        assert_eq!(Slot::TOMBSTONE.str_id(), None);
+        // Quiet-NaN bit pattern (sign=1, exp=0x7ff, quiet bit 51=1).
+        assert_eq!(
+            Slot::TOMBSTONE.0 & 0xfff8_0000_0000_0000,
+            0xfff8_0000_0000_0000
+        );
+        assert_ne!(Slot::TOMBSTONE.0, QNAN);
+
+        let samples = [
+            Value::Undef,
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Num(0.0),
+            Value::Num(-0.0),
+            Value::Num(1.0),
+            Value::Num(-1.0),
+            Value::Num(f64::NAN),
+            Value::Num(f64::from_bits(0xffff_0000_0000_0001)),
+            Value::Num(f64::from_bits(0xffff_ffff_ffff_ffff)),
+            Value::Num(f64::from_bits(0x7ff8_0000_0000_0001)),
+            Value::Num(f64::INFINITY),
+            Value::Num(f64::NEG_INFINITY),
+            Value::Num(f64::MAX),
+            Value::Num(f64::MIN),
+            Value::Num(f64::MIN_POSITIVE),
+            Value::Num(f64::from_bits(1)),
+            Value::Str(0),
+            Value::Str(1),
+            Value::Str(u32::MAX),
+            Value::Obj(0),
+            Value::Obj(1),
+            Value::Obj(u32::MAX),
+            Value::Sym(0),
+            Value::Sym(1),
+            Value::Sym(u32::MAX),
+            Value::Big(0),
+            Value::Big(1),
+            Value::Big(u32::MAX),
+            Value::Token(0),
+            Value::Token(1),
+            Value::Token(0x1234_5678_9abc),
+            Value::Token(TOKEN_MASK),
+            Value::Token(u64::MAX),
+            Value::Uninit,
+            #[cfg(feature = "labels")]
+            Value::Lbl(0),
+            #[cfg(feature = "labels")]
+            Value::Lbl(1),
+            #[cfg(feature = "labels")]
+            Value::Lbl(u32::MAX),
+        ];
+        for v in samples {
+            let s = Slot::pack(v);
+            assert!(
+                !s.is_tombstone(),
+                "Slot::pack({v:?}) collided with Slot::TOMBSTONE ({:#018x})",
+                s.0
+            );
+            assert_ne!(s.0, Slot::TOMBSTONE.0);
+        }
+        assert!(!Slot::UNINIT.is_tombstone());
+        assert!(!Slot::UNDEF.is_tombstone());
+        assert!(!Slot::NULL.is_tombstone());
+        assert!(!Slot::FALSE.is_tombstone());
+        assert!(!Slot::TRUE.is_tombstone());
     }
 
     impl Slot {

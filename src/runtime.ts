@@ -45,7 +45,15 @@ export type {
   TrimResult,
   UnloadResult,
 }
-export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "./runtime/options.js"
+export type {
+  GlobalObject,
+  Globals,
+  Limits,
+  Options,
+  ProgramOptions,
+  SuspendOptions,
+  Translate,
+} from "./runtime/options.js"
 
 /** How one run is stopped: aborting `signal` makes it reject with an `AbortError`. */
 export type RunOptions = {

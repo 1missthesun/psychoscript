@@ -34,7 +34,7 @@ import {
 } from "./execute.js"
 import type { Interpreter } from "./interpreter.js"
 import { type Binding, type Diagnostic, PendingThrow } from "./model.js"
-import { Arr, ArrayBufferObj, Bytes, DataViewObj, MapObj, Obj, SetObj, type Value } from "./objects.js"
+import { Arr, ArrayBufferObj, Bytes, DataViewObj, isPlainObject, MapObj, Obj, SetObj, type Value } from "./objects.js"
 import type { ProgramOptions, SuspendOptions } from "./options.js"
 import { typeofValue } from "./references.js"
 import { type Completion, Interruption } from "./signals.js"
@@ -216,7 +216,32 @@ export class CellSession<R = never> {
   static create<R>(setup: Setup<R>, options?: SessionOptions): CellSession<R> {
     const run = { id: options?.runId ?? crypto.randomUUID(), metadata: null as Json }
     const hostNames = new Set<string>()
-    return new CellSession(setup, run, instantiate(setup, run, options?.bindings, true, hostNames), hostNames, options?.store)
+    const session = new CellSession(setup, run, instantiate(setup, run, options?.bindings, true, hostNames), hostNames, options?.store)
+    session.bindGlobalObject()
+    return session
+  }
+
+  /**
+   * Makes the session's global object (`Options.globalObject`) its `const` binding, saved with the session. A binding of
+   * that name a restored session already has becomes it when it holds a plain object; an unloaded one is checked when
+   * the VM loads it.
+   */
+  private bindGlobalObject(): void {
+    const option = this.setup.globalObject
+    if (option === undefined) return
+    if (this.hostNames.has(option.name) || this.ctx.globalScope.has(option.name)) {
+      throw new RangeError(`globalObject.name '${option.name}' is already a global: a host global or a binding.`)
+    }
+    const existing = this.bindingsMap.get(option.name)
+    if (existing === undefined) {
+      const value = fromJson(this.ctx, option.properties)
+      this.bindingsMap.set(option.name, { kind: "const", cell: new Cell(value), cellId: "cell-0", lastCell: 0, lastUsedCell: 0 })
+      return
+    }
+    if (!(existing.cell.v instanceof UnloadedCell) && !isPlainObject(existing.cell.v)) {
+      throw new SnapshotError(`The session's '${option.name}' binding can't be the global object: it isn't a plain object.`)
+    }
+    existing.kind = "const"
   }
 
   private static openSnapshot<R>(
@@ -261,6 +286,7 @@ export class CellSession<R = never> {
       session.sources.set(source.id, { id: source.id, code: source.code, textHash: source.hash, outer: source.outer! })
     }
     session.nextSource = snapshot.header.session!.nextSource
+    session.bindGlobalObject()
     return { session, ctx, hostNames, freshGlobals, pending }
   }
 
@@ -423,6 +449,12 @@ export class CellSession<R = never> {
           return failed({
             kind: "ParseError",
             message: `Cannot declare top-level '${name}' because it is a host global.`,
+          })
+        }
+        if (name === this.setup.globalObject?.name) {
+          return failed({
+            kind: "ParseError",
+            message: `Cannot declare top-level '${name}' because it is the global object.`,
           })
         }
         if (cellBindingNames?.has(name)) {

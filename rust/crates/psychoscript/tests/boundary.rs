@@ -156,6 +156,9 @@ fn constructor(v: &HostValue) -> &'static str {
         HostValue::Buffer(_) => "Buffer",
         HostValue::TypedArray(t) => t.kind().name(),
         HostValue::Response(_) => "StreamingResponse",
+        #[cfg(feature = "labels")]
+        HostValue::Labeled(l) => constructor(l.value()),
+        _ => "unknown",
     }
 }
 

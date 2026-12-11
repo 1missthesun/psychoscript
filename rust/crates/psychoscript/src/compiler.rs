@@ -18,11 +18,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::DiagnosticKind;
 use crate::bytecode::{
     Arith, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT, ITER_FOR_OF, Op,
-    Program, ProtoMeta, TemplateSite, assign_ic_slots,
+    PosTable, Program, ProtoMeta, TemplateSite, assign_ic_slots,
 };
 use crate::bytecode::{CLASS_BASE, CLASS_DERIVED};
 use crate::strings::{Atom, Strings};
-use crate::value::{Value, num_to_string};
+use crate::value::{Slot, Value, num_to_string};
 use crate::vm::{REQ_NEXT, REQ_RETURN, REQ_THROW};
 
 pub struct CompileError {
@@ -128,7 +128,7 @@ struct CachedPrefix {
     top_nlocals: u32,
     top_callees: Vec<(u32, Box<str>)>,
     top_sites: Vec<(u32, [u32; 2])>,
-    consts: Vec<Value>,
+    consts: Vec<Slot>,
     str_consts: FxHashMap<String, u32>,
     num_consts: FxHashMap<u64, u32>,
     big_consts: FxHashMap<String, u32>,
@@ -255,6 +255,33 @@ fn shift_offset(o: u32, stub_len: u32, prefix_len: u32) -> u32 {
     }
 }
 
+thread_local! {
+    /// The arena the parser and the analysis allocate in, kept from one compile to the next on the thread:
+    /// a short program's compile then allocates no arena of its own.
+    static ARENA: std::cell::RefCell<Allocator> = std::cell::RefCell::new(Allocator::default());
+}
+
+/// Releases thread-local scratch caches held by PsychoScript on the calling thread, including the
+/// cached Oxc parser/analysis bump arena (up to 256 KiB) and the JSON stringifier scratch buffer.
+///
+/// Subsequent compiles or stringifications transparently re-allocate on demand. Safe to call at
+/// any time, including during thread teardown or on `wasm32`.
+pub fn trim_thread_caches() {
+    let _ = ARENA.try_with(|arena| {
+        if let Ok(mut arena) = arena.try_borrow_mut() {
+            *arena = Allocator::default();
+        }
+    });
+    crate::convert::trim_scratch();
+}
+
+#[cfg(test)]
+pub(crate) fn arena_capacity() -> usize {
+    ARENA
+        .try_with(|arena| arena.try_borrow().map_or(0, |a| a.capacity()))
+        .unwrap_or(0)
+}
+
 fn compile_as(
     source: &str,
     typescript: bool,
@@ -262,11 +289,6 @@ fn compile_as(
     internal: bool,
     sync_module: bool,
 ) -> R<Program> {
-    thread_local! {
-        /// The arena the parser and the analysis allocate in, kept from one compile to the next on the thread:
-        /// a short program's compile then allocates no arena of its own.
-        static ARENA: std::cell::RefCell<Allocator> = std::cell::RefCell::new(Allocator::default());
-    }
     ARENA.with(|arena| match arena.try_borrow_mut() {
         Ok(mut arena) => {
             let r = compile_in(&arena, source, typescript, atoms, internal, sync_module);
@@ -562,11 +584,13 @@ fn compile_prefix(prefix_src: &str) -> Option<Arc<CachedPrefix>> {
     }
     let mut protos = c.protos;
     for p in &mut protos {
-        for op in &mut p.code {
+        let mut code = p.code.to_vec();
+        for op in &mut code {
             if let Op::Closure(i) = op {
                 *i += 1;
             }
         }
+        p.code = Arc::from(code);
     }
     let unbound_names: FxHashSet<String> = scoping
         .root_unresolved_references()
@@ -819,16 +843,20 @@ fn compile_tail(
 
     let mut tail_protos = c.protos;
     for proto in &mut tail_protos {
-        for op in proto.code.iter_mut() {
+        // Just made by this compile, so neither the code nor the metadata is shared yet and `make_mut` copies
+        // neither.
+        for op in Arc::make_mut(&mut proto.code).iter_mut() {
             if let Op::Closure(i) = op {
                 *i += closure_shift;
             }
         }
-        // Just made by this compile, so the metadata isn't shared yet and `make_mut` doesn't copy it.
         let meta = Arc::make_mut(&mut proto.meta);
-        for p in meta.pos.iter_mut() {
-            *p = shift_offset(*p, stub_u32, pref_u32);
-        }
+        meta.pos = PosTable::from_dense(
+            meta.pos
+                .iter()
+                .map(|p| shift_offset(p, stub_u32, pref_u32))
+                .collect(),
+        );
         for (_, pair) in meta.sites.iter_mut() {
             pair[0] = shift_offset(pair[0], stub_u32, pref_u32);
             pair[1] = shift_offset(pair[1], stub_u32, pref_u32);
@@ -844,30 +872,30 @@ fn compile_tail(
     // gives them once the top level is done.
     let ic_len = assign_ic_slots(&mut f.code);
     final_protos.push(Arc::new(FuncProto {
-        ic: crate::bytecode::Ic::new(ic_len as usize),
-        code: f.code.into_boxed_slice(),
+        ic: crate::bytecode::Ic::default(),
+        code: Arc::from(f.code),
         meta: Arc::new(ProtoMeta {
-            pos: f.pos.into_boxed_slice(),
+            pos: PosTable::from_dense(f.pos),
             captures: Box::new([]),
             callees: f.callees.into_boxed_slice(),
             sites: f.sites.into_boxed_slice(),
             text: None,
             ic_len,
+            length: 0,
+            is_module_entry: false,
+            implicit: false,
         }),
         name,
         nparams: 0,
-        length: 0,
         nlocals: f.nlocals,
         source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
         is_async: true,
         is_generator: false,
         is_arrow: false,
         is_program: true,
-        is_module_entry: false,
         class: 0,
         home: false,
         needs_extra: false,
-        implicit: false,
     }));
     final_protos.extend(prefix.protos.iter().cloned());
     final_protos.extend(tail_protos.into_iter().map(Arc::new));
@@ -1245,6 +1273,10 @@ fn parse_error(
     d: &oxc_diagnostics::OxcDiagnostic,
 ) -> CompileError {
     let (reason, offset) = acorn_error(source, program, d);
+    let reason = match offset {
+        Some(at) if reason == "Unexpected token" => unexpected_token(source, at),
+        _ => reason,
+    };
     CompileError {
         kind: DiagnosticKind::ParseError,
         message: parse_message(&reason),
@@ -1263,6 +1295,52 @@ fn parse_message(reason: &str) -> String {
     }
     let dot = if reason.ends_with('.') { "" } else { "." };
     format!("SyntaxError: {reason}{dot} Code must be plain JavaScript written as a program body.")
+}
+
+/// Names what acorn finds unexpected at byte `at` the way V8 does, so a reader can tell which token it means.
+fn unexpected_token(source: &str, at: u32) -> String {
+    const KEYWORDS: &str = "break case catch class const continue debugger default delete do else export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with";
+    // Longest first, so the first match is the longest.
+    const PUNCTUATORS: &[&str] = &[
+        ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==",
+        "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=",
+        "|=", "^=", "**", "<<", ">>", "{", "}", "(", ")", "[", "]", ";", ",", "<", ">", "+", "-",
+        "*", "/", "%", "&", "|", "^", "!", "~", "?", ":", "=", ".", "#",
+    ];
+    if at as usize >= source.len() {
+        return "Unexpected end of input".to_owned();
+    }
+    let Some(rest) = source.get(at as usize..) else {
+        return "Unexpected token".to_owned();
+    };
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some('"' | '\'') => "Unexpected string".to_owned(),
+        Some('`') => "Unexpected template string".to_owned(),
+        // Acorn reads no decorators, so an `@` is never a token to it, wherever it is.
+        Some('@') => "Unexpected character '@'".to_owned(),
+        Some('0'..='9') => "Unexpected number".to_owned(),
+        Some('.') if chars.next().is_some_and(|c| c.is_ascii_digit()) => {
+            "Unexpected number".to_owned()
+        }
+        Some(c) if c == '$' || c == '_' || c.is_alphabetic() => {
+            let end = rest
+                .find(|c: char| !(c == '$' || c == '_' || c.is_alphanumeric()))
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            match KEYWORDS.split(' ').any(|k| k == word) {
+                true => format!("Unexpected token '{word}'"),
+                false => format!("Unexpected identifier '{word}'"),
+            }
+        }
+        _ => PUNCTUATORS
+            .iter()
+            .find(|p| rest.starts_with(**p))
+            .map_or_else(
+                || "Unexpected token".to_owned(),
+                |p| format!("Unexpected token '{p}'"),
+            ),
+    }
 }
 
 /// oxc reports these where acorn, parsing a script that allows imports and exports anywhere, reads on: an import
@@ -1978,7 +2056,7 @@ struct Compiler<'a, 's> {
     const_vals: FxHashMap<SymbolId, ConstPrim>,
     captured: FxHashSet<SymbolId>,
     protos: Vec<FuncProto>,
-    consts: Vec<Value>,
+    consts: Vec<Slot>,
     str_consts: FxHashMap<String, u32>,
     num_consts: FxHashMap<u64, u32>,
     /// BigInt literals' constants, by decimal text, made when the program loads (see `Program::bigints`).
@@ -2356,7 +2434,7 @@ impl<'a, 's> Compiler<'a, 's> {
             Some(a) => self.atoms.atom_str(a),
             None => self.atoms.alloc(s.to_owned()),
         };
-        self.consts.push(Value::Str(id));
+        self.consts.push(Slot::pack(Value::Str(id)));
         self.str_consts.insert(s.to_owned(), i);
         i
     }
@@ -2371,7 +2449,7 @@ impl<'a, 's> Compiler<'a, 's> {
             Some(i) => *i,
             None => {
                 let i = self.consts.len() as u32;
-                self.consts.push(Value::Num(n));
+                self.consts.push(Slot::num(n));
                 self.num_consts.insert(bits, i);
                 i
             }
@@ -2407,7 +2485,7 @@ impl<'a, 's> Compiler<'a, 's> {
             return;
         }
         let i = self.consts.len() as u32;
-        self.consts.push(Value::Undef);
+        self.consts.push(Slot::UNDEF);
         self.bigints.push((i, n));
         self.big_consts.insert(digits.to_owned(), i);
         self.emit(Op::Const(i));
@@ -3750,46 +3828,50 @@ impl<'a, 's> Compiler<'a, 's> {
         self.emit(Op::Return);
         let mut f = self.fns.pop().expect("program state");
         let ic_len = assign_ic_slots(&mut f.code);
-        let ic = if self.sync_module {
-            crate::bytecode::Ic::default()
-        } else {
-            crate::bytecode::Ic::new(ic_len as usize)
-        };
         self.protos.insert(
             0,
             FuncProto {
-                ic,
-                code: f.code.into_boxed_slice(),
+                ic: crate::bytecode::Ic::default(),
+                code: std::sync::Arc::from(f.code),
                 meta: std::sync::Arc::new(ProtoMeta {
-                    pos: f.pos.into_boxed_slice(),
+                    pos: PosTable::from_dense(f.pos),
                     captures: Box::new([]),
                     callees: f.callees.into_boxed_slice(),
                     sites: f.sites.into_boxed_slice(),
                     text: None,
                     ic_len,
+                    length: 0,
+                    is_module_entry: self.sync_module,
+                    implicit: false,
                 }),
                 name,
                 nparams: 0,
-                length: 0,
                 nlocals: f.nlocals,
                 source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
                 is_async: !self.sync_module,
                 is_generator: false,
                 is_arrow: false,
                 is_program: !self.sync_module,
-                is_module_entry: self.sync_module,
                 class: 0,
                 home: false,
                 needs_extra: false,
-                implicit: false,
             },
         );
         // Closure instructions index `protos` assuming the program is not in the list; shift them.
-        for p in self.protos.iter_mut() {
-            for op in p.code.iter_mut() {
+        let shift_closures = |code: &mut [Op]| {
+            for op in code.iter_mut() {
                 if let Op::Closure(i) = op {
                     *i += 1;
                 }
+            }
+        };
+        for p in self.protos.iter_mut() {
+            if let Some(code) = std::sync::Arc::get_mut(&mut p.code) {
+                shift_closures(code);
+            } else {
+                let mut owned = p.code.to_vec();
+                shift_closures(&mut owned);
+                p.code = std::sync::Arc::from(owned);
             }
         }
         Ok(())
@@ -4031,37 +4113,32 @@ impl<'a, 's> Compiler<'a, 's> {
         self.pos = saved_pos;
         let name = self.atom(spec.name);
         let ic_len = assign_ic_slots(&mut f.code);
-        let ic = if self.sync_module {
-            crate::bytecode::Ic::default()
-        } else {
-            crate::bytecode::Ic::new(ic_len as usize)
-        };
         self.protos.push(FuncProto {
-            ic,
-            code: f.code.into_boxed_slice(),
+            ic: crate::bytecode::Ic::default(),
+            code: std::sync::Arc::from(f.code),
             meta: std::sync::Arc::new(ProtoMeta {
-                pos: f.pos.into_boxed_slice(),
+                pos: PosTable::from_dense(f.pos),
                 captures: f.captures.into_boxed_slice(),
                 callees: f.callees.into_boxed_slice(),
                 sites: f.sites.into_boxed_slice(),
                 // A prelude built-in's offsets are in its own source, not the program's.
                 text: spec.text.filter(|_| !self.internal),
                 ic_len,
+                length,
+                is_module_entry: false,
+                implicit,
             }),
             name,
             nparams,
-            length,
             nlocals: f.nlocals,
             source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
             is_async: spec.is_async,
             is_generator: spec.is_generator,
             is_arrow: spec.is_arrow,
             is_program: false,
-            is_module_entry: false,
             class: spec.class,
             home: spec.is_arrow && f.home,
             needs_extra: f.needs_extra,
-            implicit,
         });
         Ok(self.protos.len() as u32 - 1)
     }
@@ -5617,7 +5694,7 @@ impl<'a, 's> Compiler<'a, 's> {
             .map(|q| {
                 q.value.cooked.as_ref().map(|c| {
                     let i = self.str_const(&js_str(c));
-                    self.consts[i as usize]
+                    self.consts[i as usize].get()
                 })
             })
             .collect();
@@ -5627,7 +5704,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 let i = self.str_const(&crate::strings::external_text(
                     q.value.raw.as_str().to_owned(),
                 ));
-                self.consts[i as usize]
+                self.consts[i as usize].get()
             })
             .collect();
         self.templates.push(TemplateSite { cooked, raw });
@@ -7420,7 +7497,7 @@ mod tests {
 
         // Neither `update` nor `paint` may emit `GetUpvalChk` for any folded numeric `const`.
         for proto in [update, paint] {
-            for op in &proto.code {
+            for op in proto.code.iter() {
                 if let Op::GetUpvalChk(_, name) = *op {
                     let text = atoms.text(name);
                     assert!(
@@ -7483,7 +7560,7 @@ mod tests {
         assert!(
             prog.consts
                 .iter()
-                .any(|v| matches!(v, Value::Num(n) if n.to_bits() == expected_bits))
+                .any(|v| matches!(v.get(), Value::Num(n) if n.to_bits() == expected_bits))
         );
     }
 
@@ -7512,7 +7589,7 @@ mod tests {
         assert!(
             prog.consts
                 .iter()
-                .any(|v| matches!(v, Value::Num(n) if n.to_bits() == f64::NAN.to_bits()))
+                .any(|v| matches!(v.get(), Value::Num(n) if n.is_nan()))
         );
     }
 

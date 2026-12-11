@@ -628,7 +628,7 @@ pub(crate) fn setup(vm: &mut Vm) {
     let (pk, ck) = (vm.names.prototype, vm.names.constructor);
     vm.heap[c as usize]
         .props
-        .insert(pk, Value::Obj(proto), FIXED);
+        .insert(pk, Value::Obj(proto), FIXED, &mut vm.shapes);
     vm.define_hidden(proto, ck, Value::Obj(c));
     let a = vm.atoms.intern_static("BigInt");
     vm.global_map.insert(a, Value::Obj(c));

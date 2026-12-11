@@ -10,6 +10,30 @@
 
 #![deny(unsafe_code)]
 
+/// Code only a build with the `labels` feature has (see `labels.rs`): a build without it never sees these tokens.
+#[cfg(feature = "labels")]
+macro_rules! if_labels {
+    ($($t:tt)*) => { $($t)* };
+}
+#[cfg(not(feature = "labels"))]
+macro_rules! if_labels {
+    ($($t:tt)*) => {};
+}
+
+/// `lbl!(cond => { labeled } else { plain })`: the branch with the `labels` feature, only `plain` without it.
+#[cfg(feature = "labels")]
+macro_rules! lbl {
+    ($c:expr => $l:block else $e:block) => {
+        if $c $l else $e
+    };
+}
+#[cfg(not(feature = "labels"))]
+macro_rules! lbl {
+    ($c:expr => $l:block else $e:block) => {
+        $e
+    };
+}
+
 mod accessors;
 mod builtins;
 mod bytecode;
@@ -30,6 +54,10 @@ mod heap;
 mod host;
 mod host_function;
 mod iteration;
+#[cfg(feature = "labels")]
+mod label_vm;
+#[cfg(feature = "labels")]
+mod labels;
 mod live_session;
 pub mod locale;
 mod mem_stats;
@@ -46,6 +74,7 @@ mod reach;
 mod run;
 mod runtime;
 mod session;
+mod shape;
 mod snapshot;
 mod stack;
 mod streaming;
@@ -59,7 +88,7 @@ mod time;
 mod value;
 mod vm;
 
-pub use compiler::DEFAULT_MAX_SOURCE_BYTES;
+pub use compiler::{DEFAULT_MAX_SOURCE_BYTES, trim_thread_caches};
 pub use convert::MAX_VALUE_DEPTH_LIMIT;
 pub use data::Data;
 pub use diagnostic::{Clock, Diagnostic, DiagnosticKind, Interrupted, Limits};
@@ -73,6 +102,13 @@ pub use host_function::{
     HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, SuspendGuard, TypedArray,
     TypedKind,
 };
+#[cfg(feature = "labels")]
+pub use host_function::{LabeledPart, LabeledValue};
+#[cfg(feature = "labels")]
+pub use labels::{
+    Decision, DecisionKind, Derivation, DeriveHook, Derived, Label, LabelHook, Labels, Origin,
+    Verdict,
+};
 pub use live_session::{LiveSession, Root};
 pub use mem_stats::AllocatedBytes;
 pub use module_bytes::DecodeError;
@@ -83,13 +119,14 @@ pub use providers::{
 };
 pub use run::{Code, Compiled, CompiledModule, prelude_bytes};
 pub use runtime::{
-    CompileOptions, Outcome, ProgramOptions, Run, Runtime, Translate, TranslateFunctions,
-    TranslatePromises,
+    CompileOptions, GlobalObject, Outcome, ProgramOptions, Run, Runtime, Translate,
+    TranslateFunctions, TranslatePromises, UndeclaredAssignment,
 };
 pub use serde_json::Value as Json;
 pub use session::{Args, HostCtx, Session, Val};
 pub use snapshot::{Snapshot, SnapshotError, from_bytes, to_bytes};
 pub use streaming::{HttpBody, StreamingResponse};
+pub use value::TOKEN_MASK;
 
 /// The names bound in every program before its host globals, the reference's `globalNames`.
 pub fn global_names() -> &'static [&'static str] {

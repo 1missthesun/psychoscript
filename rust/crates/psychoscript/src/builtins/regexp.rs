@@ -4,6 +4,12 @@
 //! UTF-8, where byte offsets are code-unit offsets; other text is matched as UTF-16, so offsets, `lastIndex` and
 //! non-unicode patterns see code units exactly as JavaScript does.
 
+use std::borrow::Borrow;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+
 use super::arg;
 use super::regexp_syntax::{self, Mode};
 use crate::object::*;
@@ -12,26 +18,149 @@ use crate::strings::StrId;
 use crate::value::{Id, Value, to_integer};
 use crate::vm::{Res, Vm};
 
+/// Maximum entries retained in a VM's compiled RegExp cache before clearing.
+const REGEXP_CACHE_LIMIT: usize = 64;
+/// Maximum pattern byte length cached in [`RegExpCache`]; larger dynamic patterns bypass the cache
+/// so giant automatons are not pinned across incremental GC cycles.
+const REGEXP_CACHE_MAX_PATTERN_BYTES: usize = 4096;
+
+/// Immutable compiled regular expression shared across [`RegExpData`] instances and the VM cache.
+pub struct CompiledRegExp {
+    pub source: Box<str>,
+    pub flags: Box<str>,
+    pub regex: regress::Regex,
+}
+
 #[derive(Clone)]
 pub struct RegExpData {
-    pub source: String,
-    pub flags: String,
-    pub regex: regress::Regex,
+    pub compiled: Arc<CompiledRegExp>,
     pub last_index: f64,
 }
 
 impl RegExpData {
-    fn has(&self, flag: char) -> bool {
-        self.flags.contains(flag)
+    #[inline]
+    pub(crate) fn source(&self) -> &str {
+        &self.compiled.source
     }
-    fn global(&self) -> bool {
+    #[inline]
+    pub(crate) fn flags(&self) -> &str {
+        &self.compiled.flags
+    }
+    #[inline]
+    pub(crate) fn regex(&self) -> &regress::Regex {
+        &self.compiled.regex
+    }
+    fn has(&self, flag: char) -> bool {
+        self.compiled.flags.contains(flag)
+    }
+    pub(crate) fn global(&self) -> bool {
         self.has('g')
     }
-    fn sticky(&self) -> bool {
+    pub(crate) fn sticky(&self) -> bool {
         self.has('y')
     }
     fn full_unicode(&self) -> bool {
         self.has('u') || self.has('v')
+    }
+}
+
+trait CacheKey {
+    fn parts(&self) -> (&str, &str);
+}
+
+impl PartialEq for dyn CacheKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn CacheKey + '_ {}
+
+impl Hash for dyn CacheKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+struct OwnedRegExpKey(Box<str>, Box<str>);
+
+impl CacheKey for OwnedRegExpKey {
+    fn parts(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl PartialEq for OwnedRegExpKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for OwnedRegExpKey {}
+
+impl Hash for OwnedRegExpKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn CacheKey + 'a> for OwnedRegExpKey {
+    fn borrow(&self) -> &(dyn CacheKey + 'a) {
+        self
+    }
+}
+
+struct BorrowedRegExpKey<'a>(&'a str, &'a str);
+
+impl CacheKey for BorrowedRegExpKey<'_> {
+    fn parts(&self) -> (&str, &str) {
+        (self.0, self.1)
+    }
+}
+
+/// Bounded per-VM cache of compiled regular expressions, keyed by raw `(pattern, flags)` strings.
+/// Cleared on full GC / `trim_idle()`.
+#[derive(Default)]
+pub(crate) struct RegExpCache {
+    map: FxHashMap<OwnedRegExpKey, Arc<CompiledRegExp>>,
+}
+
+impl RegExpCache {
+    pub(crate) fn get(&self, pattern: &str, flags: &str) -> Option<Arc<CompiledRegExp>> {
+        let key = BorrowedRegExpKey(pattern, flags);
+        self.map.get(&key as &dyn CacheKey).cloned()
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        pattern: Box<str>,
+        flags: Box<str>,
+        compiled: Arc<CompiledRegExp>,
+    ) {
+        if self.map.len() >= REGEXP_CACHE_LIMIT {
+            self.map.clear();
+        }
+        self.map.insert(OwnedRegExpKey(pattern, flags), compiled);
+    }
+
+    pub(crate) fn heap_bytes(&self, seen_shared: &mut std::collections::HashSet<usize>) -> usize {
+        let mut bytes = std::mem::size_of::<Self>().saturating_add(
+            crate::mem_stats::hash_table_bytes::<(OwnedRegExpKey, Arc<CompiledRegExp>)>(
+                self.map.capacity(),
+            ),
+        );
+        for (k, v) in &self.map {
+            bytes = bytes
+                .saturating_add(k.0.len())
+                .saturating_add(k.1.len())
+                .saturating_add(crate::mem_stats::compiled_regexp_bytes(v, seen_shared));
+        }
+        bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
     }
 }
 
@@ -323,31 +452,104 @@ pub fn setup(vm: &mut Vm) {
     );
 }
 
+fn regexp_syntax_error(vm: &mut Vm, err: CompileError, pattern: &str, flags: &str) -> Value {
+    match err {
+        CompileError::Flags => vm.syntax_error(&format!(
+            "new RegExp(...) received invalid flags {} (Invalid flags supplied to RegExp constructor.). Valid flags are d, g, i, m, s, u, v, and y.",
+            quote_json(flags)
+        )),
+        CompileError::Pattern(reason) => vm.syntax_error(&format!(
+            "new RegExp(...) received {}, which is not a valid regular expression pattern ({reason}). {ESCAPE_HINT}",
+            quote_json(pattern)
+        )),
+    }
+}
+
+fn compile_and_cache(
+    cache: &mut Option<Box<RegExpCache>>,
+    pattern: &str,
+    flags: &str,
+    preserve_source: bool,
+) -> Result<Arc<CompiledRegExp>, CompileError> {
+    if pattern.len() <= REGEXP_CACHE_MAX_PATTERN_BYTES
+        && let Some(hit) = cache.as_deref().and_then(|c| c.get(pattern, flags))
+        && (!preserve_source || hit.source.as_ref() == pattern)
+    {
+        return Ok(hit);
+    }
+    let (regex, ordered_flags) = compile(pattern, flags)?;
+    let source = if preserve_source {
+        pattern.into()
+    } else {
+        escape_source(pattern).into_boxed_str()
+    };
+    let compiled = Arc::new(CompiledRegExp {
+        source,
+        flags: ordered_flags.into_boxed_str(),
+        regex,
+    });
+    if pattern.len() <= REGEXP_CACHE_MAX_PATTERN_BYTES {
+        let cache = cache.get_or_insert_default();
+        cache.insert(pattern.into(), flags.into(), Arc::clone(&compiled));
+    }
+    Ok(compiled)
+}
+
+fn compile_cached(
+    vm: &mut Vm,
+    pattern: &str,
+    flags: &str,
+) -> Result<Arc<CompiledRegExp>, CompileError> {
+    compile_and_cache(&mut vm.regexp_cache, pattern, flags, false)
+}
+
+/// Compiles or reuses a cached [`CompiledRegExp`] during snapshot restore, preserving `source`
+/// verbatim while sharing automatons across restored instances.
+pub(crate) fn compile_cached_restored(
+    vm: &mut Vm,
+    source: &str,
+    flags: &str,
+) -> Result<Arc<CompiledRegExp>, CompileError> {
+    compile_and_cache(&mut vm.regexp_cache, source, flags, true)
+}
+
+fn alloc_regexp(vm: &mut Vm, compiled: Arc<CompiledRegExp>) -> Id {
+    let proto = vm.realm.std.regexp;
+    let data = RegExpData {
+        compiled,
+        last_index: 0.0,
+    };
+    vm.alloc(Obj::new(Some(proto), Kind::RegExp(Box::new(data))))
+}
+
 /// A new RegExp object, or the program's `SyntaxError` when the pattern or flags are invalid.
 pub fn new_regexp(vm: &mut Vm, pattern: &str, flags: &str) -> Res {
     super::ensure(vm, super::LAZY_REGEXP);
-    match compile(pattern, flags) {
-        Ok((regex, flags)) => {
-            let proto = vm.realm.std.regexp;
-            let data = RegExpData {
-                source: escape_source(pattern),
-                flags,
-                regex,
-                last_index: 0.0,
-            };
-            Ok(Value::Obj(
-                vm.alloc(Obj::new(Some(proto), Kind::RegExp(Box::new(data)))),
-            ))
-        }
-        Err(CompileError::Flags) => Err(vm.syntax_error(&format!(
-            "new RegExp(...) received invalid flags {} (Invalid flags supplied to RegExp constructor.). Valid flags are d, g, i, m, s, u, v, and y.",
-            quote_json(flags)
-        ))),
-        Err(CompileError::Pattern(reason)) => Err(vm.syntax_error(&format!(
-            "new RegExp(...) received {}, which is not a valid regular expression pattern ({reason}). {ESCAPE_HINT}",
-            quote_json(pattern)
-        ))),
+    let compiled = compile_cached(vm, pattern, flags)
+        .map_err(|err| regexp_syntax_error(vm, err, pattern, flags))?;
+    Ok(Value::Obj(alloc_regexp(vm, compiled)))
+}
+
+/// Evaluates a RegExp literal from interned string ids without cloning `pattern` or `flags` on a
+/// cache hit.
+pub fn new_regexp_ids(vm: &mut Vm, pattern: StrId, flags: StrId) -> Res {
+    if vm.realm.std.loaded & super::LAZY_REGEXP == 0 {
+        let (p, f) = (
+            vm.atoms.get(pattern).to_owned(),
+            vm.atoms.get(flags).to_owned(),
+        );
+        return new_regexp(vm, &p, &f);
     }
+    let p_str = vm.atoms.get(pattern);
+    let f_str = vm.atoms.get(flags);
+    let compiled = match compile_and_cache(&mut vm.regexp_cache, p_str, f_str, false) {
+        Ok(compiled) => compiled,
+        Err(err) => {
+            let (p, f) = (p_str.to_owned(), f_str.to_owned());
+            return Err(regexp_syntax_error(vm, err, &p, &f));
+        }
+    };
+    Ok(Value::Obj(alloc_regexp(vm, compiled)))
 }
 
 /// Checks a regular expression literal at compile time: its flags and its syntax, which take time by its length.
@@ -419,11 +621,11 @@ pub fn get_prop(vm: &mut Vm, id: Id, key: Atom) -> Option<Value> {
     let flag = match name {
         "lastIndex" => return Some(Value::Num(r.last_index)),
         "source" => {
-            let s = r.source.clone();
+            let s = r.source().to_owned();
             return Some(vm.string_val(s));
         }
         "flags" => {
-            let s = r.flags.clone();
+            let s = r.flags().to_owned();
             return Some(vm.string_val(s));
         }
         "hasIndices" => 'd',
@@ -463,15 +665,13 @@ pub fn set_prop(vm: &mut Vm, id: Id, key: Atom, val: Value) -> Option<Result<(),
 
 pub fn inspect(vm: &Vm, id: Id) -> String {
     let r = data(vm, id);
-    format!("/{}/{}", r.source, r.flags)
+    format!("/{}/{}", r.source(), r.flags())
 }
 
 pub fn clone_regexp(vm: &mut Vm, id: Id) -> Value {
-    let r = data(vm, id);
+    let compiled = Arc::clone(&data(vm, id).compiled);
     let copy = RegExpData {
-        source: r.source.clone(),
-        flags: r.flags.clone(),
-        regex: r.regex.clone(),
+        compiled,
         last_index: 0.0,
     };
     let proto = vm.realm.std.regexp;
@@ -557,7 +757,7 @@ fn exec_raw(vm: &mut Vm, id: Id, subject: &Subject) -> Result<Option<regress::Ma
         return Ok(None);
     }
     let start = start as usize;
-    let m = find(&data(vm, id).regex, unicode, subject, start);
+    let m = find(data(vm, id).regex(), unicode, subject, start);
     let m = match m {
         Some(m) if !sticky || m.start() == start => m,
         _ => {
@@ -696,8 +896,12 @@ fn regexp_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     }
     let pattern = match as_regexp(vm, &first) {
         Some(id) => {
-            let src = data(vm, id).source.clone();
-            if src == "(?:)" { String::new() } else { src }
+            let src = data(vm, id).source();
+            if src == "(?:)" {
+                String::new()
+            } else {
+                src.to_owned()
+            }
         }
         None => match first {
             Value::Undef => String::new(),
@@ -706,7 +910,7 @@ fn regexp_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     };
     let flags = match arg(args, 1) {
         Value::Undef => match as_regexp(vm, &first) {
-            Some(id) => data(vm, id).flags.clone(),
+            Some(id) => data(vm, id).flags().to_owned(),
             None => String::new(),
         },
         Value::Str(s) => vm.text(s).to_owned(),
@@ -810,13 +1014,11 @@ fn pattern_arg(vm: &mut Vm, v: &Value, method: &str, flags: &str) -> Result<Id, 
             vm.text(s).to_owned()
         }
     };
-    match compile(&source, flags) {
-        Ok((regex, flags)) => {
+    match compile_cached(vm, &source, flags) {
+        Ok(compiled) => {
             let proto = vm.realm.std.regexp;
             let data = RegExpData {
-                source: escape_source(&source),
-                flags,
-                regex,
+                compiled,
                 last_index: 0.0,
             };
             Ok(vm.alloc(Obj::new(Some(proto), Kind::RegExp(Box::new(data)))))
@@ -869,7 +1071,8 @@ pub fn string_match_all(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     if !r.global() {
         let msg = format!(
             "String.matchAll requires a regular expression with the global (g) flag: write /{}/{}g, or use String.match for a single match.",
-            r.source, r.flags
+            r.source(),
+            r.flags()
         );
         return Err(vm.type_error(&msg));
     }
@@ -912,7 +1115,7 @@ pub fn string_search(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     let subject = Subject::new(vm, s);
     let r = data(vm, id);
     let (sticky, unicode) = (r.sticky(), r.full_unicode());
-    let m = find(&r.regex, unicode, &subject, 0);
+    let m = find(r.regex(), unicode, &subject, 0);
     Ok(Value::Num(match m {
         Some(m) if !sticky || m.start() == 0 => m.start() as f64,
         _ => -1.0,
@@ -1074,7 +1277,8 @@ pub fn string_replace(
     if all && !r.global() {
         let msg = format!(
             "String.replaceAll requires a regular expression with the global (g) flag: write /{}/{}g, or use String.replace to replace only the first match.",
-            r.source, r.flags
+            r.source(),
+            r.flags()
         );
         return Err(vm.type_error(&msg));
     }
@@ -1168,14 +1372,14 @@ pub fn string_split(vm: &mut Vm, s: StrId, re: Id, limit: Value) -> Res {
     let subject = Subject::new(vm, s);
     let r = data(vm, re);
     let unicode = r.full_unicode();
-    let regex = r.regex.clone();
+    let compiled = Arc::clone(&r.compiled);
     let mut out: Vec<Value> = Vec::new();
     if lim == 0 {
         return Ok(vm.new_array(out));
     }
     let size = subject.len();
     if size == 0 {
-        if find(&regex, unicode, &subject, 0).is_some_and(|m| m.start() == 0) {
+        if find(&compiled.regex, unicode, &subject, 0).is_some_and(|m| m.start() == 0) {
             return Ok(vm.new_array(out));
         }
         return Ok(vm.new_array(vec![Value::Str(s)]));
@@ -1186,7 +1390,7 @@ pub fn string_split(vm: &mut Vm, s: StrId, re: Id, limit: Value) -> Res {
     while q < size {
         super::budget_point(vm, iter, 255)?;
         iter += 1;
-        let Some(m) = find(&regex, unicode, &subject, q) else {
+        let Some(m) = find(&compiled.regex, unicode, &subject, q) else {
             break;
         };
         if m.start() >= size {

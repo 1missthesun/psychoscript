@@ -4,7 +4,7 @@ use super::{arg, fuel, this_obj};
 use crate::convert;
 use crate::object::*;
 use crate::ops::Hint;
-use crate::value::{Id, Value, parse_float_prefix, to_int32};
+use crate::value::{Id, Slot, Value, parse_float_prefix, to_int32};
 use crate::vm::{Res, Vm};
 
 pub fn setup(vm: &mut Vm) {
@@ -74,7 +74,9 @@ pub fn setup(vm: &mut Vm) {
         let s = vm.native_fn(set, 1, restricted, Value::Undef);
         let pair = vm.new_pair(g, s);
         let k = vm.atoms.intern_static(key);
-        vm.heap[fp as usize].props.push_new(k, pair, ACCESSOR);
+        vm.heap[fp as usize]
+            .props
+            .push_new(k, pair, ACCESSOR, &mut vm.shapes);
     }
     // So a write to a function's `caller` or `arguments` finds the accessor (see `Vm::inherited_accessor`).
     vm.heap[fp as usize].flags |= ACCESSORS;
@@ -105,7 +107,7 @@ pub fn setup(vm: &mut Vm) {
             error_ctor_id = c;
             vm.method(c, "isError", 1, error_is_error);
         } else {
-            vm.heap[c as usize].proto = Some(error_ctor_id);
+            vm.heap[c as usize].set_proto(Some(error_ctor_id));
         }
     }
     for name in ["EvalError", "URIError"] {
@@ -115,7 +117,7 @@ pub fn setup(vm: &mut Vm) {
         vm.define_hidden(proto, nk, n);
         vm.define_hidden(proto, mk, m);
         let c = vm.ctor(name, 1, error_ctor, proto, Value::Obj(proto));
-        vm.heap[c as usize].proto = Some(error_ctor_id);
+        vm.heap[c as usize].set_proto(Some(error_ctor_id));
         if name == "URIError" {
             vm.realm.std.uri_error = proto;
         }
@@ -142,7 +144,7 @@ pub fn setup(vm: &mut Vm) {
     let (pk, ck) = (vm.names.prototype, vm.names.constructor);
     vm.heap[symbol as usize]
         .props
-        .insert(pk, Value::Obj(sp), FIXED);
+        .insert(pk, Value::Obj(sp), FIXED, &mut vm.shapes);
     vm.define_hidden(sp, ck, Value::Obj(symbol));
     vm.global("Symbol", Value::Obj(symbol));
     vm.heap[symbol as usize].flags |= NOT_CALLBACK;
@@ -190,6 +192,7 @@ fn object_ctor(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     match arg(args, 0) {
         Value::Undef | Value::Null => Ok(Value::Obj(vm.new_object())),
         Value::Obj(id) if !vm.is_namespace(id) => Ok(Value::Obj(id)),
+        v @ Value::Token(_) => Ok(v),
         // The reference names the host's typeof, which is "object" for a namespace.
         v => {
             let t = match v {
@@ -331,7 +334,7 @@ fn object_assign(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         let sources = args.iter().skip(1).copied().collect();
         return vm.copy_by_frame(crate::accessors::COPY_ASSIGN, target, sources, &[]);
     }
-    let before = vm.heap[t as usize].props.len();
+    let before = vm.heap[t as usize].props.len(&vm.shapes);
     let copied = assign_sources(vm, t, args);
     vm.charge_props(t, before);
     copied?;
@@ -799,7 +802,7 @@ fn object_get_own_property_symbols(vm: &mut Vm, _this: Value, args: &[Value], _:
 fn object_get_prototype_of(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     Ok(match arg(args, 0) {
         Value::Obj(id) if !vm.is_namespace(id) => vm.heap[id as usize]
-            .proto
+            .proto()
             .map(Value::Obj)
             .unwrap_or(Value::Null),
         Value::Str(_) => Value::Obj(vm.realm.string_proto),
@@ -807,6 +810,7 @@ fn object_get_prototype_of(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> 
         Value::Bool(_) => Value::Obj(vm.realm.boolean_proto),
         Value::Big(_) => Value::Obj(vm.bigint_proto()),
         Value::Sym(_) => Value::Obj(vm.realm.symbol_proto),
+        Value::Token(_) => Value::Obj(vm.realm.object_proto),
         v => {
             let d = super::describe_value(vm, &v);
             return Err(vm.type_error(&format!(
@@ -874,8 +878,18 @@ fn proto_has_own_property(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Re
     )
 }
 
+/// `tag_of` of a labeled value's value, its labels seen; apart, so `tag_of` doesn't call itself.
+#[cfg(feature = "labels")]
+#[cold]
+#[inline(never)]
+fn tag_of_labeled(vm: &Vm, v: &Value) -> &'static str {
+    tag_of(vm, &vm.seen(*v))
+}
+
 pub fn tag_of(vm: &Vm, v: &Value) -> &'static str {
     match v {
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => tag_of_labeled(vm, v),
         Value::Undef | Value::Uninit => "Undefined",
         Value::Null => "Null",
         Value::Num(_) => "Number",
@@ -883,6 +897,7 @@ pub fn tag_of(vm: &Vm, v: &Value) -> &'static str {
         Value::Bool(_) => "Boolean",
         Value::Sym(_) => "Symbol",
         Value::Big(_) => "BigInt",
+        Value::Token(_) => "Object",
         Value::Obj(id) => match &vm.heap[*id as usize].kind {
             Kind::Array(_) => "Array",
             Kind::Arguments(_) => "Arguments",
@@ -944,7 +959,7 @@ pub fn class_tag(vm: &Vm, v: &Value) -> &'static str {
         if let Some((_, tag)) = tags.iter().find(|(t, _)| *t == Some(c)) {
             return tag;
         }
-        cur = vm.heap[c as usize].proto;
+        cur = vm.heap[c as usize].proto();
     }
     match &vm.heap[id as usize].kind {
         Kind::Error(_) => "Error",
@@ -1001,14 +1016,16 @@ fn proto_value_of(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
 
 fn proto_is_prototype_of(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = object_receiver(vm, &this, "isPrototypeOf")?;
-    let Value::Obj(mut cur) = arg(args, 0) else {
-        return Ok(Value::Bool(false));
+    let mut cur = match arg(args, 0) {
+        Value::Obj(id) => vm.heap[id as usize].proto(),
+        Value::Token(_) => Some(vm.realm.object_proto),
+        _ => None,
     };
-    while let Some(next) = vm.heap[cur as usize].proto {
+    while let Some(next) = cur {
         if next == p {
             return Ok(Value::Bool(true));
         }
-        cur = next;
+        cur = vm.heap[next as usize].proto();
     }
     Ok(Value::Bool(false))
 }
@@ -1022,15 +1039,13 @@ fn proto_property_is_enumerable(vm: &mut Vm, this: Value, args: &[Value], _: Id)
         // A sparse array's far elements are properties, read below.
         if let Kind::Array(items) = &o.kind
             && let Some(i) = vm.atoms.index(k)
-            && items
-                .get(i as usize)
-                .is_some_and(|v| !matches!(v, Value::Uninit))
+            && items.get(i as usize).is_some_and(|s| !s.is_uninit())
         {
             return true;
         }
         o.props
-            .find(k)
-            .is_some_and(|i| o.props.items[i].flags & ENUMERABLE != 0)
+            .prop(k, &vm.shapes)
+            .is_some_and(|p| p.flags & ENUMERABLE != 0)
     })
 }
 
@@ -1128,6 +1143,13 @@ pub(crate) fn invoke_step(
 
 fn function_apply(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     function_receiver(vm, &this, "apply")?;
+    // A labeled argument list: how many arguments there are is its labels' (`label_vm.rs`).
+    if_labels! {
+        if arg(args, 1).is_lbl() {
+            let list = vm.apply_list_labeled(arg(args, 1))?;
+            return invoke(vm, callee, this, arg(args, 0), &list);
+        }
+    }
     let list = match arg(args, 1) {
         Value::Undef | Value::Null => Vec::new(),
         Value::Obj(id) if !vm.is_namespace(id) => {
@@ -1154,6 +1176,9 @@ pub fn array_like(vm: &mut Vm, v: &Value) -> Result<Vec<Value>, Value> {
     }
     let lk = vm.names.length;
     let len = vm.get_obj(*id, lk);
+    if_labels! {
+        let len = vm.count_labeled(len, "Function.prototype.apply")?;
+    }
     let n = crate::value::to_integer(vm.number_of(&len)?)
         .clamp(0.0, crate::ops::MAX_ARRAY_LEN as f64) as usize;
     let mut out = Vec::with_capacity(n);
@@ -1185,8 +1210,12 @@ fn function_bind(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         Kind::Bound(Box::new((this, arg(args, 0), rest))),
     ));
     let name = vm.string_val(name);
-    vm.heap[id as usize].props.insert(lk, Value::Num(length), 0);
-    vm.heap[id as usize].props.insert(nk, name, 0);
+    vm.heap[id as usize]
+        .props
+        .insert(lk, Value::Num(length), 0, &mut vm.shapes);
+    vm.heap[id as usize]
+        .props
+        .insert(nk, name, 0, &mut vm.shapes);
     Ok(Value::Obj(id))
 }
 
@@ -1225,7 +1254,10 @@ fn error_proto(vm: &mut Vm, callee: Id, fallback: Id) -> Id {
     let Some(nt) = vm.new_target.take() else {
         return proto;
     };
-    match vm.heap[nt as usize].props.prop(vm.names.prototype) {
+    match vm.heap[nt as usize]
+        .props
+        .prop(vm.names.prototype, &vm.shapes)
+    {
         Some(p) if p.flags & ACCESSOR == 0 => p.value().as_obj().unwrap_or(proto),
         _ => proto,
     }
@@ -1294,7 +1326,7 @@ impl crate::native::ForOf for Aggregate {
         if let Some(errors) = errors
             && let Kind::Array(items) = &mut vm.heap[errors as usize].kind
         {
-            items.push(x);
+            items.push(Slot::pack(x));
             vm.heap.mark_contained(x);
         }
         Ok(crate::native::Flow::Next)
@@ -1421,7 +1453,9 @@ pub(crate) fn setup_symbols(vm: &mut Vm) {
     let to_primitive = vm.native_fn("[Symbol.toPrimitive]", 1, symbol_to_primitive, Value::Undef);
     vm.define_flags(sp, SYM_TO_PRIMITIVE, to_primitive, 0);
     let tag = vm.static_str("Symbol");
-    vm.heap[sp as usize].props.insert(SYM_TO_STRING_TAG, tag, 0);
+    vm.heap[sp as usize]
+        .props
+        .insert(SYM_TO_STRING_TAG, tag, 0, &mut vm.shapes);
     // `Object.getOwnPropertySymbols` in its place, before `getOwnPropertyNames`, as the reference orders them.
     let op = vm.realm.object_proto;
     if let Value::Obj(object) = vm.get_obj(op, ck) {
@@ -1437,7 +1471,7 @@ pub(crate) fn setup_symbols(vm: &mut Vm) {
         );
         vm.heap[object as usize]
             .props
-            .insert_before(before, key, f, HIDDEN);
+            .insert_before(before, key, f, HIDDEN, &mut vm.shapes);
     }
 }
 
@@ -1483,12 +1517,12 @@ fn parse(vm: &mut Vm, c: &mut fuel::Conversions, args: &[Value], callee: Id) -> 
     }
     let mut text = [arg(args, 0)];
     c.convert(vm, &[Hint::String], &mut text, false)?;
-    let text = vm.string_of(&text[0])?;
-    let text = vm.text(text).to_owned();
+    let text_id = vm.string_of(&text[0])?;
     let reviver = arg(args, 1);
     if vm.type_of(&reviver) != "function" {
-        return convert::parse(vm, &text);
+        return convert::parse_str_id(vm, text_id);
     }
+    let text = vm.text(text_id).to_owned();
     let (v, snapshot) = convert::parse_revivable(vm, &text)?;
     let reviver = super::require_callback(vm, &reviver, "JSON.parse")?;
     let holder = vm.new_object();
@@ -1535,7 +1569,7 @@ fn push_level(vm: &mut Vm, holder: Value, key: Value, snapshot: Value) {
 /// The two items of a snapshot (an internal array).
 fn snapshot_items(vm: &Vm, snapshot: &Value) -> Option<(Value, Value)> {
     match &vm.heap[snapshot.as_obj()? as usize].kind {
-        Kind::Array(items) if items.len() == 2 => Some((items[0], items[1])),
+        Kind::Array(items) if items.len() == 2 => Some((items[0].get(), items[1].get())),
         _ => None,
     }
 }
@@ -1568,7 +1602,7 @@ pub(crate) fn revive_step(
             let keys = fr.get(vm, at(depth, L_KEYS)).as_obj().unwrap_or(0);
             let i = fr.index(vm, at(depth, L_I));
             let k = match &vm.heap[keys as usize].kind {
-                Kind::Array(items) => items.get(i).copied().unwrap_or_default(),
+                Kind::Array(items) => items.get(i).copied().unwrap_or_default().get(),
                 _ => Value::Undef,
             };
             let k = vm.key_of(&k)?;
@@ -1618,7 +1652,7 @@ pub(crate) fn revive_step(
             .as_obj()
             .map(|k| &vm.heap[k as usize].kind)
         {
-            Some(Kind::Array(items)) => items.get(fr.index(vm, at(depth, L_I))).copied(),
+            Some(Kind::Array(items)) => items.get(fr.index(vm, at(depth, L_I))).map(|s| s.get()),
             _ => None,
         };
         let snapshot = fr.get(vm, at(depth, L_SNAP));
@@ -1626,7 +1660,10 @@ pub(crate) fn revive_step(
             let child = match snapshot {
                 Value::Obj(children) => {
                     let a = vm.key_of(&k)?;
-                    vm.heap[children as usize].props.get(a).unwrap_or_default()
+                    vm.heap[children as usize]
+                        .props
+                        .get(a, &vm.shapes)
+                        .unwrap_or_default()
                 }
                 _ => Value::Undef,
             };
@@ -1675,7 +1712,12 @@ fn json_stringify(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res 
     {
         let items = items.clone();
         let mut allow = Vec::new();
-        for i in items {
+        for s in items {
+            let i = s.get();
+            // A labeled key picks a property: the text carries its labels (`label_vm.rs`).
+            if_labels! {
+                let i = vm.seen(i);
+            }
             if matches!(i, Value::Str(_) | Value::Num(_)) {
                 let a = vm.key_of(&i)?;
                 if !allow.contains(&a) {
@@ -1692,8 +1734,7 @@ fn json_stringify(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res 
     }
     let v = arg(args, 0);
     match convert::stringify(vm, &v, &opts)? {
-        Some(Some(s)) => Ok(vm.string_val(s)),
-        Some(None) => Ok(Value::Undef),
+        Some(val) => Ok(val),
         None => convert::enter_stringify(vm, callee, v, opts),
     }
 }
@@ -1715,6 +1756,10 @@ fn console_state(vm: &mut Vm) -> &mut ConsoleState {
 
 /// Logs `prefix` and `message`, each of the message's lines indented by the groups open.
 fn push_log(vm: &mut Vm, prefix: &str, message: &str) -> Res {
+    // A message made from labeled values is written once the hook allows it.
+    if_labels! {
+        vm.log_check()?;
+    }
     let indent = vm.console.as_ref().map_or("", |c| c.indent.as_str());
     let mut line = String::from(prefix);
     if indent.is_empty() {
@@ -1775,10 +1820,14 @@ fn log_line(vm: &mut Vm, prefix: &str, args: &[Value]) -> Res {
 
 /// A count's or timer's label: `default` when omitted.
 fn console_label(vm: &mut Vm, args: &[Value]) -> Result<String, Value> {
-    match arg(args, 0) {
-        Value::Undef => Ok("default".to_owned()),
-        v => super::builtin_string(vm, &v),
-    }
+    let name = match arg(args, 0) {
+        Value::Undef => "default".to_owned(),
+        v => super::builtin_string(vm, &v)?,
+    };
+    // A label made of labeled values names a counter or a timer once the hook allows it, as a line it writes is.
+    #[cfg(feature = "labels")]
+    vm.log_check()?;
+    Ok(name)
 }
 
 fn console_assert(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
@@ -2035,8 +2084,8 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             Kind::Array(items) => {
                 let items = items.clone();
                 let mut cols = Vec::with_capacity(items.len());
-                for i in items {
-                    cols.push(super::builtin_string(vm, &i)?);
+                for s in items {
+                    cols.push(super::builtin_string(vm, &s.get())?);
                 }
                 Some(cols)
             }
@@ -2052,7 +2101,7 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
                 items
                     .iter()
                     .enumerate()
-                    .map(|(i, item)| (i.to_string(), table_values(vm, item, &columns)))
+                    .map(|(i, &item)| (i.to_string(), table_values(vm, &item.get(), &columns)))
                     .collect()
             }
             _ => {

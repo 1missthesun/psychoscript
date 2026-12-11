@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap;
 use crate::accessors::Read;
 use crate::bytecode::{FuncProto, ModuleSource, TemplateSite};
 use crate::object::{Atom, Obj, SYM_LAST};
-use crate::strings::{StrId, Strings};
+use crate::strings::{BaseStrings, StrId, Strings};
 use crate::value::{Id, Slot, Value};
 use crate::vm::{Names, Realm, Vm};
 use crate::{CompiledModule, Diagnostic, DiagnosticKind, HostValue, Limits, Run};
@@ -46,18 +46,19 @@ pub trait Extension: Send + Sync {
     }
 }
 
-/// The VM state a run of the boot modules left behind, cached once per runtime and cloned into every run's heap.
+/// The VM state a run of the boot modules left behind, cached once per runtime and shared
+/// copy-on-write across runs (`Arc<BaseStrings>` and `Arc<[Obj]>`).
 pub(crate) struct BootImage {
-    pub atoms: Strings,
-    pub heap_objs: Vec<Obj>,
+    pub atoms: Arc<BaseStrings>,
+    pub heap_objs: Arc<[Obj]>,
     pub heap_weak: bool,
     pub cells: Vec<Slot>,
     pub realm: Realm,
     pub names: Names,
     pub global_map: FxHashMap<Atom, Value>,
-    pub char_strs: Vec<StrId>,
+    pub char_strs: std::borrow::Cow<'static, [StrId]>,
     pub protos: Vec<Arc<FuncProto>>,
-    pub consts: Vec<Value>,
+    pub consts: Vec<Slot>,
     pub templates: Vec<TemplateSite>,
     pub template_objs: Vec<Option<Id>>,
     pub globals: Vec<Value>,
@@ -105,15 +106,12 @@ pub(crate) fn boot_modules_digest(modules: &[CompiledModule]) -> String {
 impl BootImage {
     /// Runs `modules` synchronously in a fresh VM and caches the state they leave behind.
     pub(crate) fn build(modules: &[CompiledModule]) -> Result<Arc<BootImage>, Diagnostic> {
-        let mut vm = Vm::new(
-            crate::host::RunHost::bare(),
-            Limits::default(),
-            Strings::fresh(),
-        );
-        vm.setup();
+        let mut atoms = Strings::fresh();
+        atoms.gc_limit = usize::MAX;
+        let mut vm = Vm::new(crate::host::RunHost::bare(), Limits::default(), atoms);
         // Prevent incremental GC from running mid-boot so the cached boot heap is dense and idle.
-        vm.gc.obj_limit = usize::MAX;
-        vm.gc.cell_limit = usize::MAX;
+        vm.disable_gc();
+        vm.setup();
         // Deep JS in a boot module needs a valid stack guard, as a run's own driver sets up.
         let probe = 0u8;
         vm.stack_base = &probe as *const u8 as usize;
@@ -159,23 +157,26 @@ impl BootImage {
             });
         }
 
-        let heap_objs = vm.heap.flatten_for_boot().map_err(|msg| Diagnostic {
-            kind: DiagnosticKind::ExecutionFailure,
-            message: msg.into(),
-            location: None,
-            suggestions: Vec::new(),
-        })?;
+        let heap_objs = vm
+            .heap
+            .flatten_for_boot(&vm.shapes)
+            .map_err(|msg| Diagnostic {
+                kind: DiagnosticKind::ExecutionFailure,
+                message: msg.into(),
+                location: None,
+                suggestions: Vec::new(),
+            })?;
         let heap_weak = vm.heap.weak;
         let loaded_sources = vm.loaded_code.take().map(|s| s.sources).unwrap_or_default();
         Ok(Arc::new(BootImage {
-            atoms: std::mem::replace(&mut vm.atoms, Strings::new()),
+            atoms: std::mem::replace(&mut vm.atoms, Strings::new()).into_base(),
             heap_objs,
             heap_weak,
             cells: std::mem::take(&mut vm.cells),
             realm: std::mem::take(&mut vm.realm),
             names: vm.names.clone(),
             global_map: std::mem::take(&mut vm.global_map),
-            char_strs: std::mem::take(&mut vm.char_strs),
+            char_strs: std::mem::replace(&mut vm.char_strs, std::borrow::Cow::Borrowed(&[])),
             protos: std::mem::take(&mut vm.protos),
             consts: std::mem::take(&mut vm.consts),
             templates: vm.templates_ref().to_vec(),
@@ -199,9 +200,9 @@ fn module_entry(vm: &mut Vm, entry_idx: usize) -> Value {
         crate::object::Kind::Closure(Box::new(crate::object::Closure {
             proto,
             upvals: vm.no_upvals.clone(),
-            this: Value::Undef,
-            home: Value::Undef,
-            fields: Value::Undef,
+            this: Slot::UNDEF,
+            home: Slot::UNDEF,
+            fields: Slot::UNDEF,
         })),
     )))
 }
@@ -259,9 +260,9 @@ mod tests {
                 .is_none_or(|k| !img.global_map.contains_key(&k))
         );
 
-        // The cached heap clones cleanly into independent runs.
-        let one = crate::collector::Heap::from_boot(&img.heap_objs, img.heap_weak).unwrap();
-        let two = crate::collector::Heap::from_boot(&img.heap_objs, img.heap_weak).unwrap();
+        // The cached heap shares copy-on-write across independent runs.
+        let one = crate::collector::Heap::from_boot(&img.heap_objs, img.heap_weak);
+        let two = crate::collector::Heap::from_boot(&img.heap_objs, img.heap_weak);
         assert_eq!(one.len(), img.heap_objs.len());
         assert_eq!(two.len(), one.len());
     }
@@ -291,6 +292,215 @@ mod tests {
         assert_ne!(
             boot_modules_digest(&[a.clone(), b.clone()]),
             boot_modules_digest(&[b, a])
+        );
+    }
+
+    #[test]
+    fn cow_boot_heap_shares_until_write_and_preserves_props_sharing() {
+        let boot_src = r#"
+            const bigConfig = {};
+            const untouched = {};
+            for (let i = 0; i < 20; i++) {
+                bigConfig["k" + i] = i;
+                untouched["u" + i] = i * 10;
+            }
+            const joined = "boot_" + "value";
+            const lone = "\uD800";
+            return { bigConfig, untouched, joined, lone };
+        "#;
+        let boot_mod = module(boot_src, "cow_boot.js");
+        let img = BootImage::build(std::slice::from_ref(&boot_mod)).unwrap();
+
+        let big_atom = img.atoms.lookup("bigConfig").expect("bigConfig atom");
+        let unt_atom = img.atoms.lookup("untouched").expect("untouched atom");
+        let Value::Obj(big_id) = img.global_map[&big_atom] else {
+            panic!("expected bigConfig object");
+        };
+        let Value::Obj(unt_id) = img.global_map[&unt_atom] else {
+            panic!("expected untouched object");
+        };
+
+        // Frozen boot objects store non-empty (2+ prop) properties as Props::Boot(Arc<BootProps>).
+        assert!(matches!(
+            img.heap_objs[big_id as usize].props,
+            crate::object::Props::Boot(_)
+        ));
+        let boot_big_idx = img.heap_objs[big_id as usize]
+            .props
+            .index_ptr()
+            .expect("bigConfig has hash index");
+        let boot_unt_idx = img.heap_objs[unt_id as usize]
+            .props
+            .index_ptr()
+            .expect("untouched has hash index");
+        let boot_unt_props = match &img.heap_objs[unt_id as usize].props {
+            crate::object::Props::Boot(arc) => Arc::clone(arc),
+            _ => panic!("expected Props::Boot on untouched"),
+        };
+
+        // Two heaps share the exact same Arc<[Obj]> until one calls slot_mut(i < base).
+        let mut one = crate::collector::Heap::from_boot(&img.heap_objs, img.heap_weak);
+        let two = crate::collector::Heap::from_boot(&img.heap_objs, img.heap_weak);
+        assert!(Arc::ptr_eq(
+            one.boot_base().expect("one shares Base::Boot"),
+            &img.heap_objs
+        ));
+        assert!(Arc::ptr_eq(
+            two.boot_base().expect("two shares Base::Boot"),
+            &img.heap_objs
+        ));
+
+        let mut shapes = crate::shape::ShapeTable::default();
+        // Immutable reads keep Base::Boot shared.
+        assert_eq!(one[big_id as usize].props.len(&shapes), 20);
+        assert!(one.boot_base().is_some());
+
+        // Writing to a base object materializes Base::Own on `one` only, while `untouched`
+        // keeps sharing Props::Boot via Arc and `two` stays Base::Boot.
+        let extra_atom = img.atoms.lookup("joined").expect("joined atom");
+        one[big_id as usize].props.insert(
+            extra_atom,
+            Value::Num(999.0),
+            crate::object::DEFAULT_FLAGS,
+            &mut shapes,
+        );
+        assert!(one.boot_base().is_none());
+        assert!(Arc::ptr_eq(
+            two.boot_base().expect("two still shares Base::Boot"),
+            &img.heap_objs
+        ));
+        assert!(matches!(
+            one[big_id as usize].props,
+            crate::object::Props::Dict(_)
+        ));
+        assert_ne!(one[big_id as usize].props.index_ptr(), Some(boot_big_idx));
+        assert_eq!(one[big_id as usize].props.len(&shapes), 21);
+        assert_eq!(two[big_id as usize].props.len(&shapes), 20);
+        assert_eq!(img.heap_objs[big_id as usize].props.len(&shapes), 20);
+        match &one[unt_id as usize].props {
+            crate::object::Props::Boot(arc) => assert!(Arc::ptr_eq(arc, &boot_unt_props)),
+            _ => panic!("untouched should still share Props::Boot after own_base"),
+        }
+        assert_eq!(one[unt_id as usize].props.index_ptr(), Some(boot_unt_idx));
+
+        // End-to-end: JS execution, JSON.stringify, CompiledModule loading, and snapshot
+        // save/restore stay isolated and consistent across runs sharing the BootImage.
+        let rt = crate::Runtime::make().boot_modules([boot_mod]);
+        let helper = rt
+            .compile_module(
+                r#"const tag = "mod_tag"; return [tag, bigConfig.k5 + untouched.u2];"#,
+                "helper.js",
+            )
+            .expect("compile helper");
+        let (mut s1, init1) = rt.session(
+            r#"
+            bigConfig.k0 = 777;
+            const snapStr = JSON.stringify(untouched);
+            return {
+                check() {
+                    return [
+                        bigConfig.k0,
+                        joined,
+                        lone.charCodeAt(0),
+                        snapStr.includes('"u19":190'),
+                    ];
+                },
+            };
+            "#,
+            &crate::ProgramOptions::new(),
+        );
+        assert!(init1.result.is_ok());
+        let eval_out = s1.eval_compiled(&helper).json().expect("eval helper");
+        assert_eq!(eval_out, serde_json::json!(["mod_tag", 25]));
+
+        let saved = s1.save().expect("save session");
+        let bytes = crate::to_bytes(&saved);
+        let decoded = crate::from_bytes(&bytes).expect("decode snapshot");
+        let mut restored = rt.restore_session(&decoded).expect("restore session");
+        let r1 = restored.call("check", &[]).json().expect("restored check");
+        assert_eq!(r1, serde_json::json!([777, "boot_value", 0xD800, true]));
+
+        // A second independent run sees the original unmutated boot objects and clean JSON walk.
+        let out2 = rt
+            .execute(r#"return [bigConfig.k0, JSON.stringify(bigConfig).includes('"k0":0')];"#)
+            .json()
+            .expect("independent run");
+        assert_eq!(out2, serde_json::json!([0, true]));
+    }
+
+    #[test]
+    fn boot_weak_map_gc_json_stringify_rollover_and_sealed_arena_keep_boot_shared() {
+        let boot_src = r#"
+            const bootKey = { tag: "k" };
+            const wm = new WeakMap();
+            wm.set(bootKey, { val: 42 });
+            const cfg = { a: 1, b: [2, 3], nested: { c: 4 } };
+            return { bootKey, wm, cfg };
+        "#;
+        let boot_mod = module(boot_src, "boot_shared.js");
+        let rt = crate::Runtime::make().boot_modules([boot_mod]);
+
+        let mut session = rt
+            .live_session(
+                r#"const entry = "entry_lit"; return entry;"#,
+                &crate::ProgramOptions::new(),
+            )
+            .expect("live session");
+
+        // Entry short literals are sealed off so runtime allocations never grow and pin grow[0].
+        assert!(session.vm().heap.boot_base().is_some());
+        assert_eq!(session.vm().atoms.arena, crate::strings::NO_GROW);
+
+        // Full GC (including SweepWeak over boot WeakMap) must not materialize Base::Own.
+        session.collect_garbage();
+        assert!(
+            session.vm().heap.boot_base().is_some(),
+            "full GC with boot WeakMap must keep Base::Boot shared"
+        );
+        let wm_val = session
+            .enter(|ctx| {
+                let v = ctx
+                    .eval_module("return wm.get(bootKey).val;", "check_wm.js")
+                    .expect("eval wm");
+                v.as_f64()
+            })
+            .expect("enter wm");
+        assert_eq!(wm_val, Some(42.0));
+        assert!(session.vm().heap.boot_base().is_some());
+
+        // JSON.stringify on boot objects (including revisits) keeps Base::Boot shared.
+        let s1 = session
+            .enter(|ctx| {
+                let v = ctx
+                    .eval_module("return JSON.stringify([cfg, cfg]);", "stringify1.js")
+                    .expect("eval stringify1");
+                ctx.text(v).map(|s| s.into_owned())
+            })
+            .expect("enter stringify1");
+        assert_eq!(
+            s1.as_deref(),
+            Some(r#"[{"a":1,"b":[2,3],"nested":{"c":4}},{"a":1,"b":[2,3],"nested":{"c":4}}]"#)
+        );
+        assert!(
+            session.vm().heap.boot_base().is_some(),
+            "JSON.stringify on boot objects must keep Base::Boot shared"
+        );
+
+        // Stamp rollover at json_walks == u32::MAX also keeps Base::Boot shared.
+        session.vm_mut().json_walks = u32::MAX;
+        let s2 = session
+            .enter(|ctx| {
+                let v = ctx
+                    .eval_module("return JSON.stringify(cfg);", "stringify2.js")
+                    .expect("eval stringify2");
+                ctx.text(v).map(|s| s.into_owned())
+            })
+            .expect("enter stringify2");
+        assert_eq!(s2.as_deref(), Some(r#"{"a":1,"b":[2,3],"nested":{"c":4}}"#));
+        assert_eq!(session.vm().json_walks, 1);
+        assert!(
+            session.vm().heap.boot_base().is_some(),
+            "JSON.stringify rollover at u32::MAX must keep Base::Boot shared"
         );
     }
 }

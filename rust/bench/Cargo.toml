@@ -12,7 +12,13 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 [features]
 # Per-run heap counts for the memory benchmarks (`examples/gc_bench.rs`).
 gc-stats = ["psychoscript/gc-stats"]
+# Value labels (`--labels`, `examples/labels_bench.rs`).
+labels = ["psychoscript/labels"]
 
 [[example]]
 name = "gc_bench"
 required-features = ["gc-stats"]
+
+[[example]]
+name = "labels_bench"
+required-features = ["labels"]

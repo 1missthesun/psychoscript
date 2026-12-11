@@ -7,7 +7,7 @@ use crate::object::*;
 use crate::ops::{Hint, MAX_STRING_LEN};
 use crate::strings::{StrId, StrRef};
 use crate::value::{
-    Id, Value, is_js_whitespace, num_to_fixed, num_to_string, to_integer, to_uint32,
+    Id, Slot, Value, is_js_whitespace, num_to_fixed, num_to_string, to_integer, to_uint32,
 };
 use crate::vm::{Res, Vm};
 
@@ -443,6 +443,16 @@ fn find16(hay: StrRef, needle: StrRef, from: usize) -> Option<usize> {
 }
 
 fn rfind16(hay: StrRef, needle: StrRef, from: usize) -> Option<usize> {
+    if hay.ascii && needle.ascii {
+        if needle.s.is_empty() {
+            return Some(from.min(hay.s.len()));
+        }
+        if needle.s.len() > hay.s.len() {
+            return None;
+        }
+        let end = from.saturating_add(needle.s.len()).min(hay.s.len());
+        return memchr::memmem::rfind(&hay.s.as_bytes()[..end], needle.s.as_bytes());
+    }
     let h = hay.utf16();
     let n = needle.utf16();
     if n.len() > h.len() {
@@ -453,6 +463,10 @@ fn rfind16(hay: StrRef, needle: StrRef, from: usize) -> Option<usize> {
 }
 
 fn s_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        let r = find16(vm.atoms.sref(s), vm.atoms.sref(*n), 0);
+        return Ok(Value::Num(r.map_or(-1.0, |i| i as f64)));
+    }
     simple(
         vm,
         callee,
@@ -464,12 +478,16 @@ fn s_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             let len = vm.atoms.sref(s).len16() as f64;
             let from = pos_arg(vm, "indexOf", args, 1)?.clamp(0.0, len) as usize;
             let r = find16(vm.atoms.sref(s), vm.atoms.sref(n), from);
-            Ok(Value::Num(r.map(|i| i as f64).unwrap_or(-1.0)))
+            Ok(Value::Num(r.map_or(-1.0, |i| i as f64)))
         },
     )
 }
 
 fn s_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        let r = rfind16(vm.atoms.sref(s), vm.atoms.sref(*n), usize::MAX);
+        return Ok(Value::Num(r.map_or(-1.0, |i| i as f64)));
+    }
     simple(
         vm,
         callee,
@@ -488,7 +506,7 @@ fn s_last_index_of(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res 
                 to_integer(pos).max(0.0) as usize
             };
             let r = rfind16(vm.atoms.sref(s), vm.atoms.sref(n), from);
-            Ok(Value::Num(r.map(|i| i as f64).unwrap_or(-1.0)))
+            Ok(Value::Num(r.map_or(-1.0, |i| i as f64)))
         },
     )
 }
@@ -504,6 +522,11 @@ fn reject_regexp(vm: &mut Vm, args: &[Value], name: &str) -> Result<(), Value> {
 }
 
 fn s_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        return Ok(Value::Bool(
+            find16(vm.atoms.sref(s), vm.atoms.sref(*n), 0).is_some(),
+        ));
+    }
     simple(vm, callee, this, args, &[], |vm, c, s, args| {
         reject_regexp(vm, args, "includes")?;
         let listed = &args[..args.len().min(2)];
@@ -518,6 +541,14 @@ fn s_includes(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 }
 
 fn s_starts_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        let (h, n) = (vm.atoms.sref(s), vm.atoms.sref(*n));
+        if h.ascii && n.ascii {
+            return Ok(Value::Bool(h.s.starts_with(n.s)));
+        }
+        let (h, n) = (h.utf16(), n.utf16());
+        return Ok(Value::Bool(h.starts_with(&n)));
+    }
     simple(vm, callee, this, args, &[], |vm, c, s, args| {
         reject_regexp(vm, args, "startsWith")?;
         let listed = &args[..args.len().min(2)];
@@ -537,6 +568,14 @@ fn s_starts_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 }
 
 fn s_ends_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
+    if let (Value::Str(s), [Value::Str(n)]) = (this, args) {
+        let (h, n) = (vm.atoms.sref(s), vm.atoms.sref(*n));
+        if h.ascii && n.ascii {
+            return Ok(Value::Bool(h.s.ends_with(n.s)));
+        }
+        let (h, n) = (h.utf16(), n.utf16());
+        return Ok(Value::Bool(h.ends_with(&n)));
+    }
     simple(vm, callee, this, args, &[], |vm, c, s, args| {
         reject_regexp(vm, args, "endsWith")?;
         let listed = &args[..args.len().min(2)];
@@ -547,12 +586,65 @@ fn s_ends_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             Value::Undef => len,
             v => to_integer(vm.number_of(&v)?).clamp(0.0, len as f64) as usize,
         };
-        let h = vm.atoms.sref(s).utf16();
-        let n = vm.atoms.sref(n).utf16();
+        let (h, n) = (vm.atoms.sref(s), vm.atoms.sref(n));
+        if h.ascii && n.ascii {
+            return Ok(Value::Bool(h.s[..end].ends_with(n.s)));
+        }
+        let (h, n) = (h.utf16(), n.utf16());
         Ok(Value::Bool(
             end >= n.len() && h[end - n.len()..end] == n[..],
         ))
     })
+}
+
+/// Returns a JS string for valid UTF-8 byte range `lo..hi` of `s`. Reuses `s` on a full-range
+/// no-op (after clearing its builder flag so an aliased `+=` local cannot mutate it in place),
+/// `static_str("")` on empty, `char_str` on 1-byte ASCII, and a stack buffer + `string_of_str` on
+/// short ASCII slices (`< 64` bytes, matching `Strings::alloc_str`'s shared-arena threshold).
+fn subslice_str(vm: &mut Vm, s: StrId, lo: usize, hi: usize, ascii_slice: bool) -> Value {
+    let text_len = vm.text(s).len();
+    if lo == 0 && hi == text_len {
+        vm.atoms.clear_builder(s);
+        return Value::Str(s);
+    }
+    if lo >= hi {
+        return vm.static_str("");
+    }
+    let n = hi - lo;
+    if ascii_slice {
+        if n == 1 {
+            let b = vm.text(s).as_bytes()[lo];
+            return vm.char_str(b as u16);
+        }
+        if n < 64 {
+            let mut buf = [0u8; 64];
+            buf[..n].copy_from_slice(&vm.text(s).as_bytes()[lo..hi]);
+            if let Ok(sub) = std::str::from_utf8(&buf[..n]) {
+                return vm.string_of_str(sub);
+            }
+        }
+    }
+    let out = vm.text(s)[lo..hi].to_owned();
+    vm.string_val(out)
+}
+
+/// Slices UTF-16 code-unit range `start..end` of `s` (whose UTF-16 length is `len`), reusing `s`
+/// on `0..len` (with `clear_builder`), `static_str("")` on empty, and ASCII arena reuse on ASCII.
+fn slice_str(vm: &mut Vm, s: StrId, start: usize, end: usize, len: usize) -> Value {
+    let lo = start.min(len);
+    let hi = end.min(len);
+    if lo == 0 && hi == len {
+        vm.atoms.clear_builder(s);
+        return Value::Str(s);
+    }
+    if lo >= hi {
+        return vm.static_str("");
+    }
+    if vm.atoms.is_ascii(s) {
+        return subslice_str(vm, s, lo, hi, true);
+    }
+    let out = vm.atoms.sref(s).slice16(lo, hi);
+    vm.string_val(out)
 }
 
 fn s_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -568,11 +660,7 @@ fn s_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             let start = to_index(vm, &start, len, 0)?;
             let end = data_arg(vm, "slice", args, 1)?;
             let end = to_index(vm, &end, len, len)?;
-            if start == 0 && end >= len {
-                return Ok(Value::Str(s));
-            }
-            let out = vm.atoms.sref(s).slice16(start, end);
-            Ok(vm.string_val(out))
+            Ok(slice_str(vm, s, start, end, len))
         },
     )
 }
@@ -585,14 +673,14 @@ fn s_substring(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         args,
         &[Hint::Number, Hint::Number],
         |vm, _, s, args| {
-            let len = vm.atoms.sref(s).len16() as f64;
-            let a = pos_arg(vm, "substring", args, 0)?.clamp(0.0, len) as usize;
+            let len = vm.atoms.sref(s).len16();
+            let len_f = len as f64;
+            let a = pos_arg(vm, "substring", args, 0)?.clamp(0.0, len_f) as usize;
             let b = match data_arg(vm, "substring", args, 1)? {
-                Value::Undef => len as usize,
-                v => to_integer(vm.number_of(&v)?).clamp(0.0, len) as usize,
+                Value::Undef => len,
+                v => to_integer(vm.number_of(&v)?).clamp(0.0, len_f) as usize,
             };
-            let out = vm.atoms.sref(s).slice16(a.min(b), a.max(b));
-            Ok(vm.string_val(out))
+            Ok(slice_str(vm, s, a.min(b), a.max(b), len))
         },
     )
 }
@@ -612,42 +700,103 @@ fn s_substr(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 Value::Undef => len,
                 v => to_integer(vm.number_of(&v)?).max(0.0) as usize,
             };
-            let out = vm.atoms.sref(s).slice16(start, start.saturating_add(count));
-            Ok(vm.string_val(out))
+            Ok(slice_str(vm, s, start, start.saturating_add(count), len))
         },
     )
 }
 
-fn map_text(vm: &mut Vm, callee: Id, this: &Value, f: fn(&str) -> String) -> Res {
-    simple(vm, callee, *this, &[], &[], |vm, _, s, _| {
-        let out = f(vm.text(s));
+fn s_to_upper(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
+    simple(vm, callee, this, &[], &[], |vm, _, s, _| {
+        if vm.atoms.is_ascii(s) {
+            let bytes = vm.text(s).as_bytes();
+            if !bytes.iter().any(u8::is_ascii_lowercase) {
+                vm.atoms.clear_builder(s);
+                return Ok(Value::Str(s));
+            }
+            let n = bytes.len();
+            if n == 1 {
+                let b = bytes[0].to_ascii_uppercase();
+                return Ok(vm.char_str(b as u16));
+            }
+            if n < 64 {
+                let mut buf = [0u8; 64];
+                for (dst, &src) in buf[..n].iter_mut().zip(bytes) {
+                    *dst = src.to_ascii_uppercase();
+                }
+                return Ok(match std::str::from_utf8(&buf[..n]) {
+                    Ok(upper) => vm.string_of_str(upper),
+                    Err(_) => vm.string_val(vm.text(s).to_ascii_uppercase()),
+                });
+            }
+            let out = vm.text(s).to_ascii_uppercase();
+            return Ok(vm.string_val(out));
+        }
+        let out = vm.text(s).to_uppercase();
         Ok(vm.string_val(out))
     })
 }
 
-fn s_to_upper(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    map_text(vm, callee, &this, str::to_uppercase)
-}
-
 fn s_to_lower(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    map_text(vm, callee, &this, str::to_lowercase)
+    simple(vm, callee, this, &[], &[], |vm, _, s, _| {
+        if vm.atoms.is_ascii(s) {
+            let bytes = vm.text(s).as_bytes();
+            if !bytes.iter().any(u8::is_ascii_uppercase) {
+                vm.atoms.clear_builder(s);
+                return Ok(Value::Str(s));
+            }
+            let n = bytes.len();
+            if n == 1 {
+                let b = bytes[0].to_ascii_lowercase();
+                return Ok(vm.char_str(b as u16));
+            }
+            if n < 64 {
+                let mut buf = [0u8; 64];
+                for (dst, &src) in buf[..n].iter_mut().zip(bytes) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                return Ok(match std::str::from_utf8(&buf[..n]) {
+                    Ok(lower) => vm.string_of_str(lower),
+                    Err(_) => vm.string_val(vm.text(s).to_ascii_lowercase()),
+                });
+            }
+            let out = vm.text(s).to_ascii_lowercase();
+            return Ok(vm.string_val(out));
+        }
+        let out = vm.text(s).to_lowercase();
+        Ok(vm.string_val(out))
+    })
 }
 
 fn s_trim(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    map_text(vm, callee, &this, |s| {
-        s.trim_matches(is_js_whitespace).to_owned()
+    simple(vm, callee, this, &[], &[], |vm, _, s, _| {
+        let text = vm.text(s);
+        let after_start = text.trim_start_matches(is_js_whitespace);
+        let lo = text.len() - after_start.len();
+        let trimmed = after_start.trim_end_matches(is_js_whitespace);
+        let hi = lo + trimmed.len();
+        let ascii_slice = vm.atoms.is_ascii(s) || trimmed.is_ascii();
+        Ok(subslice_str(vm, s, lo, hi, ascii_slice))
     })
 }
 
 fn s_trim_start(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    map_text(vm, callee, &this, |s| {
-        s.trim_start_matches(is_js_whitespace).to_owned()
+    simple(vm, callee, this, &[], &[], |vm, _, s, _| {
+        let text = vm.text(s);
+        let trimmed = text.trim_start_matches(is_js_whitespace);
+        let lo = text.len() - trimmed.len();
+        let hi = text.len();
+        let ascii_slice = vm.atoms.is_ascii(s) || trimmed.is_ascii();
+        Ok(subslice_str(vm, s, lo, hi, ascii_slice))
     })
 }
 
 fn s_trim_end(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
-    map_text(vm, callee, &this, |s| {
-        s.trim_end_matches(is_js_whitespace).to_owned()
+    simple(vm, callee, this, &[], &[], |vm, _, s, _| {
+        let text = vm.text(s);
+        let trimmed = text.trim_end_matches(is_js_whitespace);
+        let hi = trimmed.len();
+        let ascii_slice = vm.atoms.is_ascii(s) || trimmed.is_ascii();
+        Ok(subslice_str(vm, s, 0, hi, ascii_slice))
     })
 }
 
@@ -746,14 +895,23 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
         Value::Undef => u32::MAX as usize,
         v => to_uint32(vm.number_of(&v)?) as usize,
     };
-    let parts: Vec<Value> = match arg(args, 0) {
+    let parts: Vec<Slot> = match arg(args, 0) {
         Value::Undef if limit == 0 => Vec::new(),
-        Value::Undef => vec![Value::Str(s)],
+        Value::Undef => {
+            vm.atoms.clear_builder(s);
+            vec![Slot::pack(Value::Str(s))]
+        }
         _ => {
             let sep = arg_str(vm, "split", &listed[1..], 0)?;
-            if vm.text(sep).is_empty() {
+            if limit == 0 {
+                Vec::new()
+            } else if vm.text(sep).is_empty() {
                 let units = vm.atoms.sref(s).utf16();
-                units.iter().take(limit).map(|c| vm.char_str(*c)).collect()
+                units
+                    .iter()
+                    .take(limit)
+                    .map(|c| Slot::pack(vm.char_str(*c)))
+                    .collect()
             } else if vm.atoms.is_wtf(s) || vm.atoms.is_wtf(sep) {
                 // A separator can cut a pair, so carriers split by code units.
                 let (h, n) = (vm.atoms.sref(s).utf16(), vm.atoms.sref(sep).utf16());
@@ -773,31 +931,67 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                 }
                 pieces
                     .iter()
-                    .map(|p| Value::Str(vm.atoms.alloc_units(p)))
+                    .map(|p| Slot::pack(Value::Str(vm.atoms.alloc_units(p))))
                     .collect()
             } else {
-                // One copy of the text and one searcher for the separator, then each piece is a short string.
-                let (text, sep) = (vm.text(s).to_owned(), vm.text(sep).to_owned());
-                let finder = memchr::memmem::Finder::new(sep.as_bytes());
-                let mut pieces = Vec::new();
-                let mut from = 0;
-                while pieces.len() < limit {
-                    let at = finder.find(&text.as_bytes()[from..]).map(|i| from + i);
-                    pieces.push(vm.string_of_str(&text[from..at.unwrap_or(text.len())]));
-                    match at {
-                        Some(at) => from = at + sep.len(),
-                        None => break,
+                let sep_len = vm.text(sep).len();
+                let sep_byte = vm.text(sep).as_bytes()[0];
+                let first = {
+                    let text = vm.text(s).as_bytes();
+                    if sep_len == 1 {
+                        memchr::memchr(sep_byte, text)
+                    } else {
+                        memchr::memmem::find(text, vm.text(sep).as_bytes())
+                    }
+                };
+                let Some(first) = first else {
+                    vm.atoms.clear_builder(s);
+                    return Ok(vm.new_array_marked_slots(vec![Slot::pack(Value::Str(s))]));
+                };
+                if limit == 1 {
+                    let piece = subslice_str(vm, s, 0, first, vm.atoms.is_ascii(s));
+                    return Ok(vm.new_array_marked_slots(vec![Slot::pack(piece)]));
+                }
+                // One copy of the text (and the separator only when multi-byte), then each piece
+                // packs straight into the final `Vec<Slot>`.
+                let text = vm.text(s).to_owned();
+                let mut pieces = Vec::with_capacity(limit.min(4));
+                pieces.push(Slot::pack(vm.string_of_str(&text[..first])));
+                let mut from = first + sep_len;
+                if sep_len == 1 {
+                    while pieces.len() < limit {
+                        let at =
+                            memchr::memchr(sep_byte, &text.as_bytes()[from..]).map(|i| from + i);
+                        pieces.push(Slot::pack(
+                            vm.string_of_str(&text[from..at.unwrap_or(text.len())]),
+                        ));
+                        match at {
+                            Some(at) => from = at + 1,
+                            None => break,
+                        }
+                    }
+                } else {
+                    let sep_owned = vm.text(sep).to_owned();
+                    let finder = memchr::memmem::Finder::new(sep_owned.as_bytes());
+                    while pieces.len() < limit {
+                        let at = finder.find(&text.as_bytes()[from..]).map(|i| from + i);
+                        pieces.push(Slot::pack(
+                            vm.string_of_str(&text[from..at.unwrap_or(text.len())]),
+                        ));
+                        match at {
+                            Some(at) => from = at + sep_len,
+                            None => break,
+                        }
                     }
                 }
                 pieces
             }
         }
     };
-    Ok(vm.new_array(parts))
+    Ok(vm.new_array_marked_slots(parts))
 }
 
-fn expand_replacement(template: &str, matched: &str, pos: usize, subject: &str) -> String {
-    let mut out = String::new();
+fn expand_replacement(out: &mut String, template: &str, matched: &str, pos: usize, subject: &str) {
     let mut chars = template.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '$' {
@@ -824,7 +1018,6 @@ fn expand_replacement(template: &str, matched: &str, pos: usize, subject: &str) 
             _ => out.push('$'),
         }
     }
-    out
 }
 
 fn replace(vm: &mut Vm, callee: Id, this: Value, args: &[Value], all: bool) -> Res {
@@ -870,69 +1063,127 @@ fn replace_in(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value], all: b
     }
     let pat = arg_str(vm, name, &listed, 0)?;
     let rep = if callable { rep } else { listed[1] };
-    let template = if callable {
+    let template_id = if callable {
         None
     } else {
-        let t = arg_str(vm, name, &listed, 1)?;
-        Some(vm.text(t).to_owned())
+        Some(arg_str(vm, name, &listed, 1)?)
     };
     if !(vm.atoms.sref(s).ascii && vm.atoms.sref(pat).ascii) {
+        let template = template_id.map(|t| vm.text(t).to_owned());
         return replace16(vm, c, s, pat, &rep, template, all);
     }
+    let first = {
+        let subject = vm.text(s);
+        let needle = vm.text(pat);
+        if needle.is_empty() {
+            Some(0)
+        } else {
+            find_text(subject, needle)
+        }
+    };
+    let Some(first) = first else {
+        // With a callback, the reference finds the matches, then hands them to its prelude's `replaceWith`.
+        if callable {
+            c.handoff(vm);
+            vm.bytecode_builtin();
+        }
+        vm.atoms.clear_builder(s);
+        return Ok(Value::Str(s));
+    };
+    if let Some(t_id) = template_id {
+        let out = {
+            let subject = vm.text(s);
+            let needle = vm.text(pat);
+            let template = vm.text(t_id);
+            let has_dollar = memchr::memchr(b'$', template.as_bytes()).is_some();
+            let mut out = String::with_capacity(subject.len());
+            if needle.is_empty() {
+                if all {
+                    for pos in 0..=subject.len() {
+                        if pos > 0 {
+                            out.push_str(&subject[pos - 1..pos]);
+                        }
+                        if has_dollar {
+                            expand_replacement(&mut out, template, "", pos, subject);
+                        } else {
+                            out.push_str(template);
+                        }
+                    }
+                } else {
+                    if has_dollar {
+                        expand_replacement(&mut out, template, "", 0, subject);
+                    } else {
+                        out.push_str(template);
+                    }
+                    out.push_str(subject);
+                }
+            } else if !all {
+                out.push_str(&subject[..first]);
+                if has_dollar {
+                    expand_replacement(&mut out, template, needle, first, subject);
+                } else {
+                    out.push_str(template);
+                }
+                out.push_str(&subject[first + needle.len()..]);
+            } else {
+                let mut last = 0;
+                {
+                    let mut emit = |pos: usize| {
+                        out.push_str(&subject[last..pos]);
+                        if has_dollar {
+                            expand_replacement(&mut out, template, needle, pos, subject);
+                        } else {
+                            out.push_str(template);
+                        }
+                        last = pos + needle.len();
+                    };
+                    emit(first);
+                    let tail_start = first + needle.len();
+                    for rel in memchr::memmem::find_iter(
+                        &subject.as_bytes()[tail_start..],
+                        needle.as_bytes(),
+                    ) {
+                        emit(tail_start + rel);
+                    }
+                }
+                out.push_str(&subject[last..]);
+            }
+            out
+        };
+        return Ok(vm.string_val(out));
+    }
+    // With a callback, the reference finds the matches, then hands them to its prelude's `replaceWith`.
+    c.handoff(vm);
     let subject = vm.text(s).to_owned();
     let needle = vm.text(pat).to_owned();
     let mut positions = Vec::new();
     if needle.is_empty() {
         if all {
-            positions.extend(subject.char_indices().map(|(i, _)| i));
-            positions.push(subject.len());
+            positions.extend(0..=subject.len());
         } else {
             positions.push(0);
         }
     } else {
-        let mut from = 0;
-        while let Some(i) = find_text(&subject[from..], &needle) {
-            positions.push(from + i);
-            from += i + needle.len();
-            if !all {
-                break;
+        positions.push(first);
+        if all {
+            let tail_start = first + needle.len();
+            for rel in
+                memchr::memmem::find_iter(&subject.as_bytes()[tail_start..], needle.as_bytes())
+            {
+                positions.push(tail_start + rel);
             }
         }
     }
-    // With a callback, the reference finds the matches, then hands them to its prelude's `replaceWith`.
-    if callable {
-        c.handoff(vm);
-    }
-    if positions.is_empty() {
-        if callable {
-            vm.bytecode_builtin();
-        }
-        return Ok(Value::Str(s));
-    }
-    if callable {
-        let mut gaps = Vec::with_capacity(positions.len());
-        let mut calls = Vec::with_capacity(positions.len());
-        let mut last = 0;
-        for pos in positions {
-            gaps.push(vm.str_val(&subject[last..pos]));
-            let offset = subject[..pos].encode_utf16().count() as f64;
-            calls.push(vec![Value::Str(pat), Value::Num(offset), Value::Str(s)]);
-            last = pos + needle.len();
-        }
-        let tail = vm.str_val(&subject[last..]);
-        return enter_replace_with(vm, rep, gaps, calls, tail, false);
-    }
-    let mut out = String::new();
+    let mut gaps = Vec::with_capacity(positions.len());
+    let mut calls = Vec::with_capacity(positions.len());
     let mut last = 0;
     for pos in positions {
-        out.push_str(&subject[last..pos]);
-        if let Some(t) = &template {
-            out.push_str(&expand_replacement(t, &needle, pos, &subject));
-        }
+        gaps.push(vm.str_val(&subject[last..pos]));
+        calls.push(vec![Value::Str(pat), Value::Num(pos as f64), Value::Str(s)]);
         last = pos + needle.len();
     }
-    out.push_str(&subject[last..]);
-    Ok(vm.string_val(out))
+    let tail = vm.str_val(&subject[last..]);
+    enter_replace_with(vm, rep, gaps, calls, tail, false)
 }
 
 // The slots of a `replace` frame with a callback: the callback, the text so far, the next match, how many there are,
@@ -1042,8 +1293,7 @@ pub(crate) fn replace_with_step(
     };
     let f = fr.slot(vm, REP_F);
     vm.stack.extend_from_slice(&[f, crate::value::Slot::UNDEF]);
-    vm.stack
-        .extend(args.iter().map(|v| crate::value::Slot::pack(*v)));
+    vm.stack.extend_from_slice(&args);
     vm.native_call(args.len())
 }
 
@@ -1090,6 +1340,7 @@ fn replace16(
         if callable {
             vm.bytecode_builtin();
         }
+        vm.atoms.clear_builder(s);
         return Ok(Value::Str(s));
     }
     if callable {
@@ -1717,7 +1968,7 @@ impl crate::native::ForOf for SumPrecise {
         if items.len() >= crate::ops::MAX_ARRAY_LEN {
             return Err(vm.range_error("Invalid array length"));
         }
-        items.push(x);
+        items.push(crate::value::Slot::pack(x));
         Ok(crate::native::Flow::Next)
     }
 
@@ -1727,7 +1978,7 @@ impl crate::native::ForOf for SumPrecise {
             .as_obj()
             .unwrap_or(0);
         let values: Vec<f64> = match &vm.heap[values as usize].kind {
-            Kind::Array(items) => items.iter().map(Value::as_num).collect(),
+            Kind::Array(items) => items.iter().map(|s| s.as_num()).collect(),
             _ => Vec::new(),
         };
         super::fuel::native(vm);
@@ -2145,4 +2396,118 @@ pub(crate) fn collate(
         return a.cmp16(b);
     };
     collator.compare_utf16(&a.utf16(), &b.utf16())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noop_trim_case_and_slice_reuse_str_id_and_clear_builder() {
+        let rt = crate::Runtime::make();
+        let mut session = rt
+            .live_session("return undefined;", &crate::ProgramOptions::new())
+            .unwrap();
+        session
+            .enter(|ctx| {
+                // End-to-end JS: no-op trim/case/slice preserve exact StrId.
+                let arr = ctx
+                    .eval_module(
+                        r#"
+                        const lower = "hello_world_123";
+                        const upper = "HELLO_WORLD_123";
+                        return [
+                            lower,
+                            lower.trim(),
+                            lower.trimStart(),
+                            lower.trimEnd(),
+                            lower.toLowerCase(),
+                            lower.slice(0),
+                            lower.substring(0),
+                            lower.substr(0),
+                            upper,
+                            upper.toUpperCase(),
+                        ];
+                        "#,
+                        "noop_str.js",
+                    )
+                    .unwrap();
+                let mut str_id = |i: u32| match ctx.get_index(arr, i).unwrap().v {
+                    Value::Str(id) => id,
+                    other => panic!("expected Str at {i}, got {other:?}"),
+                };
+                let base_id = str_id(0);
+                for i in 1..=7 {
+                    assert_eq!(str_id(i), base_id, "no-op at index {i} should reuse StrId");
+                }
+                let upper_id = str_id(8);
+                assert_eq!(str_id(9), upper_id, "no-op toUpperCase should reuse StrId");
+
+                // End-to-end JS: `+=` builder mutation must not corrupt returned no-op aliases.
+                let aliased = ctx
+                    .eval_module(
+                        r#"
+                        let b = "alpha";
+                        for (let i = 0; i < 32; i++) b += "a";
+                        const t1 = b.trim();
+                        const t2 = b.trimStart();
+                        const t3 = b.trimEnd();
+                        const t4 = b.toLowerCase();
+                        const t5 = b.slice(0);
+                        const t6 = b.substring(0);
+                        const t7 = b.substr(0);
+                        b += "_MUTATED";
+                        return [
+                            t1.endsWith("_MUTATED"),
+                            t2.endsWith("_MUTATED"),
+                            t3.endsWith("_MUTATED"),
+                            t4.endsWith("_MUTATED"),
+                            t5.endsWith("_MUTATED"),
+                            t6.endsWith("_MUTATED"),
+                            t7.endsWith("_MUTATED"),
+                            b.endsWith("_MUTATED"),
+                            t1 === t2 && t2 === t3 && t3 === t4 && t4 === t5 && t5 === t6 && t6 === t7,
+                        ];
+                        "#,
+                        "builder_alias.js",
+                    )
+                    .unwrap();
+                for i in 0..7 {
+                    assert_eq!(ctx.get_index(aliased, i).unwrap().as_bool(), Some(false));
+                }
+                assert_eq!(ctx.get_index(aliased, 7).unwrap().as_bool(), Some(true));
+                assert_eq!(ctx.get_index(aliased, 8).unwrap().as_bool(), Some(true));
+
+                // Direct VM check: builder flag is cleared on every no-op fast path.
+                let vm = ctx.vm_mut();
+                let Value::Str(low_id) = vm.string_val("builder_lower".to_owned()) else {
+                    panic!("expected Str");
+                };
+                let fns: [crate::vm::NativeFn; 7] = [
+                    s_trim,
+                    s_trim_start,
+                    s_trim_end,
+                    s_to_lower,
+                    s_slice,
+                    s_substring,
+                    s_substr,
+                ];
+                for f in fns {
+                    vm.atoms.set_builder(low_id);
+                    assert!(vm.atoms.is_builder(low_id));
+                    let out = f(vm, Value::Str(low_id), &[], 0).unwrap();
+                    assert!(matches!(out, Value::Str(id) if id == low_id));
+                    assert!(!vm.atoms.is_builder(low_id));
+                }
+                let Value::Str(up_id) = vm.string_val("BUILDER_UPPER".to_owned()) else {
+                    panic!("expected Str");
+                };
+                vm.atoms.set_builder(up_id);
+                assert!(vm.atoms.is_builder(up_id));
+                let out = s_to_upper(vm, Value::Str(up_id), &[], 0).unwrap();
+                assert!(matches!(out, Value::Str(id) if id == up_id));
+                assert!(!vm.atoms.is_builder(up_id));
+            })
+            .unwrap();
+    }
 }

@@ -670,20 +670,223 @@ pub(crate) fn assign_ic_slots(code: &mut [Op]) -> u32 {
 /// One inline-cache word per property-access instruction: where a member instruction last found its
 /// key in the holder's properties. A hint only, checked on every use, so a stale or shared one is
 /// never wrong.
+///
+/// Allocated lazily on first property access inside the function so uncalled functions and
+/// compiled templates hold zero IC heap bytes. Shared `BootImage`/`Compiled` `Arc<FuncProto>`s
+/// initialize their lazy IC once on first use across sharing VMs (preserving prior sharing at
+/// zero idle bytes).
 #[derive(Debug, Default)]
-pub(crate) struct Ic(pub(crate) Box<[std::sync::atomic::AtomicU32]>);
+pub(crate) struct Ic(std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>>);
 
 impl Ic {
-    pub(crate) fn new(n: usize) -> Ic {
-        Ic((0..n)
-            .map(|_| std::sync::atomic::AtomicU32::new(0))
-            .collect())
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&[std::sync::atomic::AtomicU32]> {
+        self.0.get().map(Box::as_ref)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn init(&self, n: usize) -> &[std::sync::atomic::AtomicU32] {
+        self.0.get_or_init(|| {
+            (0..n)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect()
+        })
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn is_init(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// Heap bytes currently allocated by this inline cache (`0` until lazily initialized).
+    #[inline(always)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.0.get().map_or(0, |slots| {
+            slots
+                .len()
+                .saturating_mul(std::mem::size_of::<std::sync::atomic::AtomicU32>())
+        })
     }
 }
 
 impl Clone for Ic {
     fn clone(&self) -> Ic {
-        Ic::new(self.0.len())
+        Ic::default()
+    }
+}
+
+/// Run-length encoded per-instruction source-offset table.
+///
+/// Consecutive identical offsets are stored as `[end_pc_0, offset_0, end_pc_1, offset_1, ...]`
+/// where each `end_pc` is an exclusive instruction index (`dense == false`). Whenever RLE would
+/// not strictly shrink the table (`runs * 2 >= pos.len()`), the raw 1:1 per-`pc` slice is kept
+/// (`dense == true`), guaranteeing `words.len() <= pos.len()` in all cases.
+#[derive(Clone, Default)]
+pub struct PosTable {
+    words: Box<[u32]>,
+    dense: bool,
+}
+
+impl PosTable {
+    /// Compresses a dense per-`pc` offset vector into RLE pairs when strictly smaller, or keeps it
+    /// dense otherwise.
+    pub fn from_dense(pos: Vec<u32>) -> Self {
+        if pos.is_empty() {
+            return Self::default();
+        }
+        let mut runs: usize = 1;
+        let mut prev = pos[0];
+        for &p in &pos[1..] {
+            if p != prev {
+                runs += 1;
+                prev = p;
+            }
+        }
+        if runs.saturating_mul(2) >= pos.len() || u32::try_from(pos.len()).is_err() {
+            return Self {
+                words: pos.into_boxed_slice(),
+                dense: true,
+            };
+        }
+        let mut words = Vec::with_capacity(runs * 2);
+        let mut cur = pos[0];
+        for (i, &p) in pos.iter().enumerate().skip(1) {
+            if p != cur {
+                words.push(i as u32);
+                words.push(cur);
+                cur = p;
+            }
+        }
+        words.push(pos.len() as u32);
+        words.push(cur);
+        debug_assert_eq!(words.len(), runs * 2);
+        Self {
+            words: words.into_boxed_slice(),
+            dense: false,
+        }
+    }
+
+    /// Number of stored `u32` words in the backing buffer (distinct from [`Self::expanded_len`],
+    /// which returns the per-`pc` instruction count). Used by `mem_stats` for exact heap
+    /// accounting.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    /// Whether the table holds no positions at all.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Number of instructions represented by this table (the expanded per-`pc` length).
+    #[inline]
+    pub fn expanded_len(&self) -> usize {
+        if self.dense {
+            self.words.len()
+        } else if self.words.len() >= 2 {
+            self.words[self.words.len() - 2] as usize
+        } else {
+            0
+        }
+    }
+
+    /// Returns the source offset at instruction index `pc`, or `None` if out of bounds.
+    #[inline]
+    pub fn get(&self, pc: usize) -> Option<&u32> {
+        if self.dense {
+            return self.words.get(pc);
+        }
+        let Ok(pc) = u32::try_from(pc) else {
+            return None;
+        };
+        let n = self.words.len() / 2;
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.words[mid * 2] <= pc {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < n {
+            Some(&self.words[lo * 2 + 1])
+        } else {
+            None
+        }
+    }
+
+    /// Iterates over the expanded per-`pc` source offsets in instruction order.
+    #[inline]
+    pub fn iter(&self) -> PosTableIter<'_> {
+        PosTableIter {
+            words: &self.words,
+            dense: self.dense,
+            idx: 0,
+            pc: 0,
+            total: self.expanded_len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dense(&self) -> bool {
+        self.dense
+    }
+}
+
+/// Iterator over the expanded per-`pc` source offsets of a [`PosTable`].
+#[derive(Clone)]
+pub struct PosTableIter<'a> {
+    words: &'a [u32],
+    dense: bool,
+    idx: usize,
+    pc: u32,
+    total: usize,
+}
+
+impl Iterator for PosTableIter<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.dense {
+            let v = *self.words.get(self.idx)?;
+            self.idx += 1;
+            return Some(v);
+        }
+        while self.idx + 1 < self.words.len() {
+            let end_pc = self.words[self.idx];
+            if self.pc < end_pc {
+                let pos = self.words[self.idx + 1];
+                self.pc += 1;
+                return Some(pos);
+            }
+            self.idx += 2;
+        }
+        None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = if self.dense {
+            self.total - self.idx
+        } else {
+            self.total - self.pc as usize
+        };
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for PosTableIter<'_> {}
+
+impl std::fmt::Debug for PosTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -692,7 +895,7 @@ impl Clone for Ic {
 #[derive(Clone, Debug, Default)]
 pub struct ProtoMeta {
     /// Source offset of each instruction, for diagnostics.
-    pub pos: Box<[u32]>,
+    pub pos: PosTable,
     pub captures: Box<[Capture]>,
     /// How each call or `new` names its callee in errors (`o.f`, `f(...)`), by the instruction's index, ascending.
     /// A callee that cannot be named is not listed.
@@ -705,6 +908,13 @@ pub struct ProtoMeta {
     pub text: Option<[u32; 2]>,
     /// Number of dense inline-cache slots referenced by property-access instructions in `code`.
     pub(crate) ic_len: u32,
+    /// Function `length` property (number of formal parameters before the first default or rest).
+    pub length: u32,
+    /// Top-level entry prototype of a synchronous [`CompiledModule`](crate::CompiledModule).
+    pub(crate) is_module_entry: bool,
+    /// A class's implicit constructor, which the program didn't write: its frame never shows in a stack, as in the
+    /// reference.
+    pub implicit: bool,
 }
 
 impl ProtoMeta {
@@ -717,11 +927,10 @@ impl ProtoMeta {
 #[derive(Clone, Debug)]
 pub struct FuncProto {
     pub(crate) ic: Ic,
-    pub code: Box<[Op]>,
+    pub code: Arc<[Op]>,
     pub meta: Arc<ProtoMeta>,
     pub name: Atom,
     pub nparams: u32,
-    pub length: u32,
     pub nlocals: u32,
     /// Loaded module source tag (`1` = `Vm::code`, `source + 1` for a loaded module).
     pub(crate) source_tag: std::num::NonZeroU32,
@@ -729,20 +938,24 @@ pub struct FuncProto {
     pub is_generator: bool,
     pub is_arrow: bool,
     pub is_program: bool,
-    /// Top-level entry prototype of a synchronous [`CompiledModule`](crate::CompiledModule).
-    pub(crate) is_module_entry: bool,
     /// A class constructor: `CLASS_BASE` or `CLASS_DERIVED`, else 0. Only `new` may call it.
     pub class: u8,
     /// An arrow that reads its method's home object (`super`): it takes it when it is made.
     pub home: bool,
     /// Keeps arguments beyond `nparams` for rest parameters and `arguments`.
     pub needs_extra: bool,
-    /// A class's implicit constructor, which the program didn't write: its frame never shows in a stack, as in the
-    /// reference.
-    pub implicit: bool,
 }
 
 impl FuncProto {
+    /// Returns this function's inline-cache slots, allocating them lazily on first access.
+    #[inline(always)]
+    pub(crate) fn ic_slots(&self) -> &[std::sync::atomic::AtomicU32] {
+        if let Some(slots) = self.ic.get() {
+            return slots;
+        }
+        self.ic.init(self.meta.ic_len as usize)
+    }
+
     /// Loaded module source index (`0` = `Vm::code`, `1..` = 1-based index into `Vm::loaded_code`).
     #[inline(always)]
     pub(crate) fn source(&self) -> u32 {
@@ -812,7 +1025,7 @@ pub enum Site {
 #[derive(Clone)]
 pub struct Program {
     pub protos: Vec<Arc<FuncProto>>,
-    pub consts: Vec<crate::value::Value>,
+    pub consts: Vec<crate::value::Slot>,
     /// The BigInt constants, by their index in `consts`, which holds them once the program loads (`Vm::load_bigints`).
     pub bigints: Vec<(u32, num_bigint::BigInt)>,
     /// Global names referenced by `GetGlobal`, by slot.
@@ -829,4 +1042,109 @@ pub struct Program {
 pub struct TemplateSite {
     pub cooked: Vec<Option<crate::value::Value>>,
     pub raw: Vec<crate::value::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    use super::{Ic, PosTable};
+
+    #[test]
+    fn lazy_ic_starts_empty_initializes_once_and_clones_empty() {
+        let ic = Ic::default();
+        assert!(!ic.is_init());
+        assert!(ic.get().is_none());
+        assert_eq!(ic.heap_bytes(), 0);
+
+        let slots = ic.init(4);
+        assert!(ic.is_init());
+        assert_eq!(slots.len(), 4);
+        assert_eq!(ic.heap_bytes(), 4 * size_of::<AtomicU32>());
+        slots[2].store(17, Relaxed);
+        assert_eq!(ic.get().expect("initialized")[2].load(Relaxed), 17);
+
+        // Cloning a populated IC yields a fresh uninitialized IC holding zero heap bytes.
+        let cloned = ic.clone();
+        assert!(!cloned.is_init());
+        assert!(cloned.get().is_none());
+        assert_eq!(cloned.heap_bytes(), 0);
+    }
+
+    fn assert_pos_table_parity(dense: &[u32], table: &PosTable) {
+        assert!(
+            table.len() <= dense.len(),
+            "PosTable ({} words) must never exceed dense length ({})",
+            table.len(),
+            dense.len()
+        );
+        assert_eq!(table.is_empty(), dense.is_empty());
+        assert_eq!(table.expanded_len(), dense.len());
+        for pc in 0..=dense.len() + 3 {
+            assert_eq!(
+                table.get(pc),
+                dense.get(pc),
+                "get({pc}) mismatch for {dense:?}"
+            );
+        }
+        assert_eq!(table.get(usize::MAX), None);
+        let iter = table.iter();
+        assert_eq!(iter.len(), dense.len());
+        assert_eq!(iter.collect::<Vec<_>>(), dense);
+        assert_eq!(format!("{table:?}"), format!("{dense:?}"));
+        assert_eq!(format!("{table:#?}"), format!("{dense:#?}"));
+    }
+
+    #[test]
+    fn pos_table_empty() {
+        let default = PosTable::default();
+        assert_pos_table_parity(&[], &default);
+        let from_empty = PosTable::from_dense(Vec::new());
+        assert_pos_table_parity(&[], &from_empty);
+    }
+
+    #[test]
+    fn pos_table_rle_compression_and_parity() {
+        let mut dense = Vec::new();
+        dense.extend(std::iter::repeat_n(10u32, 8));
+        dense.extend(std::iter::repeat_n(42u32, 5));
+        dense.extend(std::iter::repeat_n(100u32, 12));
+        // Non-monotonic offsets (compiler saves/restores spans across expressions).
+        dense.extend(std::iter::repeat_n(42u32, 4));
+        dense.extend(std::iter::repeat_n(u32::MAX, 20));
+
+        let table = PosTable::from_dense(dense.clone());
+        assert!(!table.is_dense(), "5 runs over 49 ops should use RLE");
+        assert_eq!(table.len(), 5 * 2);
+        assert!(table.len() * 4 < dense.len());
+        assert_pos_table_parity(&dense, &table);
+    }
+
+    #[test]
+    fn pos_table_dense_fallback_and_boundaries() {
+        // Strictly unique high-entropy sequence falls back to dense 1:1 storage.
+        let unique: Vec<u32> = (0..32).collect();
+        let unique_table = PosTable::from_dense(unique.clone());
+        assert!(unique_table.is_dense());
+        assert_eq!(unique_table.len(), unique.len());
+        assert_pos_table_parity(&unique, &unique_table);
+
+        // Exact RLE threshold boundaries: RLE only when `runs * 2 < pos.len()`.
+        let cases: &[(&[u32], bool, usize)] = &[
+            (&[7], true, 1),
+            (&[7, 7], true, 2),
+            (&[7, 7, 7], false, 2),
+            (&[10, 10, 20, 20], true, 4),
+            (&[10, 10, 20, 20, 20], false, 4),
+            (&[1, 2, 1, 2, 1, 2], true, 6),
+            (&[0, 0, 0, 1, 0, 0, 0], false, 6),
+        ];
+        for &(seq, expect_dense, expect_words) in cases {
+            let table = PosTable::from_dense(seq.to_vec());
+            assert_eq!(table.is_dense(), expect_dense, "dense flag for {seq:?}");
+            assert_eq!(table.len(), expect_words, "word len for {seq:?}");
+            assert_pos_table_parity(seq, &table);
+        }
+    }
 }

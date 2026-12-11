@@ -60,12 +60,12 @@ pub fn setup(vm: &mut Vm) {
 
 fn table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
     match &mut vm.heap[id as usize].kind {
-        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => m,
+        Kind::Map(m) | Kind::WeakMap(m) => m,
         _ => unreachable!("checked by the receiver test"),
     }
 }
 
-/// A `WeakMap`'s or `WeakSet`'s table, to insert into.
+/// A `WeakMap`'s table, to insert into.
 fn weak_table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
     let m = table(vm, id);
     m.compact_before_growing();
@@ -74,7 +74,28 @@ fn weak_table(vm: &mut Vm, id: Id) -> &mut OrderedMap {
 
 fn table_ref(vm: &Vm, id: Id) -> &OrderedMap {
     match &vm.heap[id as usize].kind {
-        Kind::Map(m) | Kind::Set(m) | Kind::WeakMap(m) | Kind::WeakSet(m) => m,
+        Kind::Map(m) | Kind::WeakMap(m) => m,
+        _ => unreachable!("checked by the receiver test"),
+    }
+}
+
+fn set_table(vm: &mut Vm, id: Id) -> &mut OrderedSet {
+    match &mut vm.heap[id as usize].kind {
+        Kind::Set(s) | Kind::WeakSet(s) => s,
+        _ => unreachable!("checked by the receiver test"),
+    }
+}
+
+/// A `WeakSet`'s table, to insert into.
+fn weak_set_table(vm: &mut Vm, id: Id) -> &mut OrderedSet {
+    let s = set_table(vm, id);
+    s.compact_before_growing();
+    s
+}
+
+fn set_table_ref(vm: &Vm, id: Id) -> &OrderedSet {
+    match &vm.heap[id as usize].kind {
+        Kind::Set(s) | Kind::WeakSet(s) => s,
         _ => unreachable!("checked by the receiver test"),
     }
 }
@@ -242,7 +263,7 @@ impl ForOf for GroupBy {
             Some(Kind::Array(items)) => items.clone(),
             _ => Vec::new(),
         };
-        let pairs = pairs.chunks(2).map(|p| (p[0], p[1]));
+        let pairs = pairs.chunks(2).map(|p| (p[0].get(), p[1].get()));
         if fr.index(vm, GROUP_OBJECT) != 0 {
             return object_groups(vm, pairs);
         }
@@ -257,7 +278,7 @@ fn add_to_group(vm: &mut Vm, fr: Frame, key: Value) -> Result<Flow, Value> {
     if let Some(pairs) = fr.slot(vm, GROUP_PAIRS).obj()
         && let Kind::Array(items) = &mut vm.heap[pairs as usize].kind
     {
-        items.extend([key, item]);
+        items.extend([Slot::pack(key), Slot::pack(item)]);
     }
     Ok(Flow::Next)
 }
@@ -301,7 +322,7 @@ fn map_groups(vm: &mut Vm, pairs: impl Iterator<Item = (Value, Value)>) -> Value
         match table(vm, id).get(key) {
             Some(Value::Obj(arr)) => {
                 if let Kind::Array(items) = &mut vm.heap[arr as usize].kind {
-                    items.push(item);
+                    items.push(Slot::pack(item));
                     vm.heap.mark_contained(item);
                 }
             }
@@ -319,10 +340,10 @@ fn object_groups(vm: &mut Vm, pairs: impl Iterator<Item = (Value, Value)>) -> Re
     let id = vm.alloc(Obj::new(None, Kind::Ordinary));
     for (k, item) in pairs {
         let atom = vm.key_of(&k)?;
-        match vm.heap[id as usize].props.get(atom) {
+        match vm.heap[id as usize].props.get(atom, &vm.shapes) {
             Some(Value::Obj(arr)) => {
                 if let Kind::Array(items) = &mut vm.heap[arr as usize].kind {
-                    items.push(item);
+                    items.push(Slot::pack(item));
                     vm.heap.mark_contained(item);
                 }
             }
@@ -361,13 +382,13 @@ fn new_set(vm: &mut Vm, entries: Vec<Value>) -> Id {
     for v in entries {
         let key = vm.map_key(&v);
         let entry_key = vm.map_entry_key(key, v);
-        table(vm, id).set(key, entry_key, Value::Undef);
+        set_table(vm, id).add(key, entry_key);
     }
     id
 }
 
-fn live_values(vm: &mut Vm, id: Id) -> Vec<Value> {
-    table(vm, id).iter().map(|e| e.0).collect()
+fn live_values(vm: &Vm, id: Id) -> Vec<Value> {
+    set_table_ref(vm, id).iter().collect()
 }
 
 fn set_method(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -417,7 +438,7 @@ fn set_method(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             "Set.{name} expects callable 'has' and 'keys' methods."
         )));
     }
-    let own = table(vm, target).live as f64;
+    let own = set_table_ref(vm, target).live as f64;
     fuel::native(vm);
     if (name == "isSubsetOf" && own > size) || (name == "isSupersetOf" && own < size) {
         vm.bytecode_builtin();
@@ -508,7 +529,7 @@ fn set_method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
         Input::Start => {}
         Input::Returned(r) => match phase {
             ASKING => {
-                let found = vm.truthy(&r.get());
+                let found = set_answer(vm, r.get(), name)?;
                 let item = fr.get(vm, SM_ITEM);
                 if answer(vm, name, result, item, found) {
                     return set_done(vm, Value::Bool(false));
@@ -560,7 +581,7 @@ fn set_method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
             target
         };
         let mut at = fr.index(vm, SM_AT) as u64;
-        if let Some((item, _)) = table(vm, walk).next_entry(&mut at) {
+        if let Some(item) = set_table_ref(vm, walk).next_entry(&mut at) {
             fr.set_index(vm, SM_AT, at as usize);
             fr.set(vm, SM_ITEM, item);
             let (has, other) = (fr.slot(vm, SM_HAS), fr.slot(vm, SM_OTHER));
@@ -616,9 +637,9 @@ fn ask_builtin(
     };
     // A logical position (see `OrderedMap`): `difference` deletes from the Set it walks, which may compact it.
     let mut at = 0;
-    while let Some((item, _)) = table(vm, walk).next_entry(&mut at) {
+    while let Some(item) = set_table_ref(vm, walk).next_entry(&mut at) {
         let r = vm.call_counted(&has, other, &[item])?;
-        let found = vm.truthy(&r);
+        let found = set_answer(vm, r, name)?;
         if answer(vm, name, result, item, found) {
             vm.bytecode_builtin();
             return Ok(Value::Bool(false));
@@ -629,6 +650,19 @@ fn ask_builtin(
     Ok(set_result(result))
 }
 
+/// Whether `has(item)` said yes: a labeled answer decides what the method gives, which the hook is asked about
+/// (`DecisionKind::Branch`, `label_vm.rs`).
+#[inline]
+fn set_answer(vm: &mut Vm, r: Value, _name: &str) -> Result<bool, Value> {
+    #[cfg(feature = "labels")]
+    if r.is_lbl() {
+        let what = format!("Set.prototype.{_name}");
+        let decided = vm.callback_decides(r, &what)?;
+        return Ok(vm.truthy(&decided));
+    }
+    Ok(vm.truthy(&r))
+}
+
 /// What `has(item)` answered, for the methods that ask: whether that decides the result as `false`.
 fn answer(vm: &mut Vm, name: &str, result: Option<Id>, item: Value, found: bool) -> bool {
     match (name, result) {
@@ -636,7 +670,7 @@ fn answer(vm: &mut Vm, name: &str, result: Option<Id>, item: Value, found: bool)
             if found {
                 let key = vm.map_key(&item);
                 let entry_key = vm.map_entry_key(key, item);
-                table(vm, res).set(key, entry_key, Value::Undef);
+                set_table(vm, res).add(key, entry_key);
                 fuel::native(vm);
             }
             false
@@ -644,7 +678,7 @@ fn answer(vm: &mut Vm, name: &str, result: Option<Id>, item: Value, found: bool)
         ("difference", Some(res)) => {
             if found {
                 let key = vm.map_key(&item);
-                table(vm, res).delete(key);
+                set_table(vm, res).delete(key);
                 fuel::native(vm);
             }
             false
@@ -712,31 +746,31 @@ fn take_key(
 ) -> Result<Option<Step>, Value> {
     let item = normalize(item);
     let key = vm.map_key(&item);
-    let found = table(vm, target).has(key);
+    let found = set_table_ref(vm, target).has(key);
     fuel::native(vm);
     match (name, result) {
         ("union", Some(res)) => {
             let entry_key = vm.map_entry_key(key, item);
-            table(vm, res).set(key, entry_key, Value::Undef);
+            set_table(vm, res).add(key, entry_key);
             fuel::native(vm);
         }
         ("intersection", Some(res)) => {
             if found {
                 let entry_key = vm.map_entry_key(key, item);
-                table(vm, res).set(key, entry_key, Value::Undef);
+                set_table(vm, res).add(key, entry_key);
                 fuel::native(vm);
             }
         }
         ("difference", Some(res)) => {
-            table(vm, res).delete(key);
+            set_table(vm, res).delete(key);
             fuel::native(vm);
         }
         ("symmetricDifference", Some(res)) => {
             if found {
-                table(vm, res).delete(key);
+                set_table(vm, res).delete(key);
             } else {
                 let entry_key = vm.map_entry_key(key, item);
-                table(vm, res).set(key, entry_key, Value::Undef);
+                set_table(vm, res).add(key, entry_key);
             }
             fuel::native(vm);
         }
@@ -848,7 +882,7 @@ impl ForOf for WeakFill {
             weak_key(vm, &item, "in weak set")?;
             let key = vm.map_key(&item);
             let entry_key = vm.map_entry_key(key, item);
-            weak_table(vm, id).set(key, entry_key, Value::Undef);
+            weak_set_table(vm, id).add(key, entry_key);
         }
         fuel::native(vm);
         Ok(Flow::Next)
@@ -949,7 +983,12 @@ fn weak_has(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         return Ok(Value::Bool(false));
     }
     let key = vm.map_key(&k);
-    Ok(Value::Bool(table_ref(vm, id).has(key)))
+    let found = match &vm.heap[id as usize].kind {
+        Kind::WeakMap(m) => m.has(key),
+        Kind::WeakSet(s) => s.has(key),
+        _ => unreachable!("checked by weak_either"),
+    };
+    Ok(Value::Bool(found))
 }
 
 fn weak_delete(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
@@ -959,7 +998,12 @@ fn weak_delete(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
         return Ok(Value::Bool(false));
     }
     let key = vm.map_key(&k);
-    Ok(Value::Bool(table(vm, id).delete(key)))
+    let deleted = match &mut vm.heap[id as usize].kind {
+        Kind::WeakMap(m) => m.delete(key),
+        Kind::WeakSet(s) => s.delete(key),
+        _ => unreachable!("checked by weak_either"),
+    };
+    Ok(Value::Bool(deleted))
 }
 
 fn weak_add(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
@@ -970,7 +1014,7 @@ fn weak_add(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     weak_key(vm, &k, "in weak set")?;
     let key = vm.map_key(&k);
     let entry_key = vm.map_entry_key(key, k);
-    weak_table(vm, id).set(key, entry_key, Value::Undef);
+    weak_set_table(vm, id).add(key, entry_key);
     Ok(this)
 }
 
@@ -1002,7 +1046,7 @@ const GET_OR_INSERT: u16 = 0;
 /// A Set composition method given a Set-like object.
 const SET_METHOD: u16 = 1;
 /// `new WeakMap(iterable)` and `new WeakSet(iterable)`.
-const WEAK_FILL: u16 = 2;
+pub(crate) const WEAK_FILL: u16 = 2;
 /// A generator's `next`, `return` or `throw` called as a native.
 pub(crate) const GEN_RESUME: u16 = 3;
 /// `Promise.all`, `allSettled`, `any` and `race` over an input they iterate in a frame.

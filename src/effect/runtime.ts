@@ -47,7 +47,15 @@ export type {
   TrimResult,
   UnloadResult,
 }
-export type { Globals, Limits, Options, ProgramOptions, SuspendOptions, Translate } from "../runtime/options.js"
+export type {
+  GlobalObject,
+  Globals,
+  Limits,
+  Options,
+  ProgramOptions,
+  SuspendOptions,
+  Translate,
+} from "../runtime/options.js"
 
 /** A reusable confined runtime over host globals. */
 export type Runtime<R = never> = {
