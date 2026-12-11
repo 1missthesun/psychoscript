@@ -217,4 +217,167 @@ describe("in a session", () => {
       "The session's 'globalThis' binding can't be the global object: it isn't a plain object.",
     )
   })
+
+  test("faulting an unloaded global object preserves live stack operands on read, typeof, and write", async () => {
+    const store = memoryStore()
+    const session = runtime.experimental.session({ store })
+    await ok(session.eval("globalThis.x = 7"))
+    expect((await session.unload(["globalThis"])).unloaded).toEqual(["globalThis"])
+    expect(await ok(session.eval("10 + (20 + x)"))).toBe(37)
+    expect((await session.unload(["globalThis"])).unloaded).toEqual(["globalThis"])
+    expect(await ok(session.eval("const pair = (a, b) => [a, b]; pair(1, typeof x)"))).toEqual([1, "number"])
+    expect((await session.unload(["globalThis"])).unloaded).toEqual(["globalThis"])
+    expect(await ok(session.eval("10 + (x = 9)"))).toBe(19)
+    expect(await ok(session.eval("x"))).toBe(9)
+  })
+
+  test("an unloaded non-plain legacy global binding is refused when faulted in directly", async () => {
+    const store = memoryStore()
+    const plain = Runtime.make().experimental.session({ store })
+    await ok(plain.eval("let globalThis = [1, 2]"))
+    expect((await plain.unload(["globalThis"])).unloaded).toEqual(["globalThis"])
+    const adopted = runtime.experimental.restore(toBytes(plain.save()), { store })
+    expect(adopted.bindings().find((b) => b.name === "globalThis")?.loaded).toBe(false)
+    await expect(adopted.eval("globalThis.length")).rejects.toThrow(SnapshotError)
+    await expect(adopted.eval("globalThis.length")).rejects.toThrow(
+      "The session's 'globalThis' binding can't be the global object: it isn't a plain object.",
+    )
+    expect(adopted.bindings().find((b) => b.name === "globalThis")?.loaded).toBe(false)
+  })
+
+  test("a legacy closure or queued redeclaration cannot overwrite an adopted const global object binding", async () => {
+    const plain = Runtime.make().experimental.session()
+    await ok(plain.eval("let globalThis = { kept: 1 }; const replace = (v) => { globalThis = v }"))
+    const adopted = runtime.experimental.restore(toBytes(plain.save()))
+    expect(await failure(adopted.eval("replace([])"))).toContain("Cannot assign to constant 'globalThis'.")
+    expect(await ok(adopted.eval("kept"))).toBe(1)
+
+    // Queued var/function redeclaration in a suspended legacy cell emits PUT_UPVAL INIT.
+    const started = Promise.withResolvers<void>()
+    const legacy = Runtime.make({
+      globals: () => ({
+        wait: Host.fn(
+          () => {
+            started.resolve()
+            return new Promise(() => {})
+          },
+          { type: "async", idempotent: true },
+        ),
+      }),
+    }).experimental.session()
+    await ok(legacy.eval("var globalThis = { kept: 7 }"))
+    void legacy.program("await wait(); var globalThis = []").run()
+    await started.promise
+    const suspended = await legacy.suspend()
+    const resumed = waiting(true).runtime.experimental.resume(toBytes(suspended.state))
+    const outcome = await resumed.program.run()
+    expect(outcome.ok).toBe(false)
+    if (outcome.ok !== false) throw new Error("expected failure")
+    expect(outcome.error.message).toContain("Cannot assign to constant 'globalThis'.")
+    expect(await ok(resumed.session.eval("kept"))).toBe(7)
+    expect(resumed.session.bindings().find((b) => b.name === "globalThis")?.kind).toBe("const")
+  })
+
+  test(
+    "cold VM warmup runs isolated from unloaded globalThis, caller globals, tagged templates, and pending promises",
+    async () => {
+      const blobs: Record<string, string> = {}
+      let next = 0
+      const store: Runtime.SessionStore = {
+        put: (bytes) => {
+          const key = `blob_${++next}`
+          blobs[key] = Buffer.from(bytes).toString("base64")
+          return key
+        },
+        get: (key) => new Uint8Array(Buffer.from(blobs[key]!, "base64")),
+      }
+      const plain = Runtime.make().experimental.session({ store })
+      await ok(
+        plain.eval(
+          "const globalThis = {}; globalThis.kept = 42; const tag = (s) => s; const getTpl = () => tag`hello`; const firstTpl = getTpl(); let resolvePending; const pending = new Promise((r) => { resolvePending = r })",
+        ),
+      )
+      await ok(plain.eval("const other = 1"))
+      await plain.trim({ all: true })
+      expect(plain.bindings().find((b) => b.name === "globalThis")?.loaded).toBe(false)
+      const saved = Buffer.from(toBytes(plain.save())).toString("base64")
+
+      // Run (1) and (2) in separate cold Bun processes so each exercises cold warmup (warmed === false).
+      const runChild = async (code: string) => {
+        const child = Bun.spawn(["bun", "-e", code], {
+          env: { ...process.env, SNAP: JSON.stringify({ saved, blobs }) },
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+        const timer = setTimeout(() => child.kill(), 5000)
+        const [stdout, stderr, codeExit] = await Promise.all([
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+          child.exited,
+        ])
+        clearTimeout(timer)
+        expect({ code: codeExit, stderr }).toMatchObject({ code: 0 })
+        return JSON.parse(stdout)
+      }
+
+      const hostCheck = await runChild(`
+        import { Host, Runtime } from "${new URL("../src/index.ts", import.meta.url).href}"
+        let hostCalls = 0
+        const rt = Runtime.make({
+          globals: () => ({
+            String: { fromCharCode: Host.fn(() => { hostCalls++; return "x" }) },
+          }),
+        })
+        const res = await rt.execute("21")
+        console.log(JSON.stringify({ hostCalls, res }))
+      `)
+      expect(hostCheck).toMatchObject({ hostCalls: 0, res: { ok: true, value: 21 } })
+
+      const restoreCheck = await runChild(`
+        import { Runtime } from "${new URL("../src/index.ts", import.meta.url).href}"
+        const payload = JSON.parse(process.env.SNAP!)
+        let storeGets = 0
+        const store = {
+          get: (k) => { storeGets++; return new Uint8Array(Buffer.from(payload.blobs[k], "base64")) },
+          put: () => "unused",
+        }
+        const rt = Runtime.make({ globalObject: { name: "globalThis" } })
+        const session = rt.experimental.restore(new Uint8Array(Buffer.from(payload.saved, "base64")), { store })
+        const beforeLoaded = session.bindings().find((b) => b.name === "globalThis")?.loaded
+        const a = await session.eval("1 + 1")
+        const afterArithLoaded = session.bindings().find((b) => b.name === "globalThis")?.loaded
+        const getsAfterArith = storeGets
+        const tplSame = await session.eval("getTpl() === firstTpl")
+        const pendingSettled = await session.eval("resolvePending(99); await pending")
+        const snapAfter = session.save() as unknown as { records: Array<{ t?: string; f?: Array<unknown> }> }
+        const schedRec = snapAfter.records.find((r) => r.t === "VmScheduler")
+        const b = await session.eval("10 + kept")
+        console.log(JSON.stringify({
+          beforeLoaded,
+          a,
+          afterArithLoaded,
+          getsAfterArith,
+          tplSame,
+          pendingSettled,
+          schedFields: schedRec?.f,
+          b,
+          getsAtEnd: storeGets,
+        }))
+      `)
+      expect(restoreCheck).toMatchObject({
+        beforeLoaded: false,
+        a: { ok: true, value: 2 },
+        afterArithLoaded: false,
+        getsAfterArith: 0,
+        tplSame: { ok: true, value: true },
+        pendingSettled: { ok: true, value: 99 },
+        b: { ok: true, value: 52 },
+      })
+      // VmScheduler fields: [intrinsicThen, queue, parked, head, pending, nextID, ...]
+      expect(restoreCheck.schedFields[4]).toBe(0)
+      expect(restoreCheck.schedFields[5]).toBeGreaterThanOrEqual(1)
+      expect(restoreCheck.getsAtEnd).toBeGreaterThanOrEqual(1)
+    },
+    15_000,
+  )
 })
