@@ -30,6 +30,8 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const EXEC_POLL: Duration = Duration::from_millis(5);
 /// The most of each output stream that is kept. What is past it is dropped, and the result says so.
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Extra bytes kept past `MAX_OUTPUT_BYTES` while draining so a secret straddling the cap is still found whole.
+const MAX_LOOKAHEAD_BYTES: usize = 64 * 1024;
 /// What stands where a secret was in a command's output.
 const REDACTED: &[u8] = b"[secret]";
 
@@ -85,25 +87,60 @@ fn signal_of(_: std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-/// Reads a pipe to its end on a thread of its own, keeping at most the cap, and sends what it kept.
-fn drain(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainCut {
+    /// Stream fit within `MAX_OUTPUT_BYTES`.
+    Whole,
+    /// Stream exceeded `MAX_OUTPUT_BYTES`, but fit within `MAX_OUTPUT_BYTES + lookahead`.
+    WithinLookahead,
+    /// Stream exceeded `MAX_OUTPUT_BYTES + lookahead`.
+    BeyondBuffer,
+}
+
+impl DrainCut {
+    fn truncated(self) -> bool {
+        !matches!(self, DrainCut::Whole)
+    }
+}
+
+struct Drained {
+    bytes: Zeroizing<Vec<u8>>,
+    cut: DrainCut,
+}
+
+/// Reads a pipe to its end on a thread of its own, keeping up to `MAX_OUTPUT_BYTES + lookahead`, and sends what it kept.
+fn drain(
+    mut pipe: impl Read + Send + 'static,
+    lookahead: usize,
+) -> std::sync::mpsc::Receiver<Drained> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut truncated = false;
-        let mut chunk = [0u8; 16 * 1024];
+        let cap = MAX_OUTPUT_BYTES.saturating_add(lookahead);
+        let mut kept = Zeroizing::new(Vec::new());
+        let mut total = 0usize;
+        let mut chunk = Zeroizing::new([0u8; 16 * 1024]);
         loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+            match pipe.read(&mut chunk[..]) {
+                Ok(0) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
                 Ok(read) => {
-                    let room = MAX_OUTPUT_BYTES.saturating_sub(kept.len());
+                    let room = cap.saturating_sub(kept.len());
                     kept.extend_from_slice(&chunk[..read.min(room)]);
-                    truncated |= read > room;
+                    total = total.saturating_add(read);
                 }
             }
         }
+        let cut = if total > cap {
+            DrainCut::BeyondBuffer
+        } else if total > MAX_OUTPUT_BYTES {
+            DrainCut::WithinLookahead
+        } else {
+            DrainCut::Whole
+        };
+        let drained = Drained { bytes: kept, cut };
         // Nobody is listening when the command ran past its timeout.
-        drop(sender.send((kept, truncated)));
+        drop(sender.send(drained));
     });
     receiver
 }
@@ -178,6 +215,61 @@ fn redact(output: &[u8], needles: &[Zeroizing<Vec<u8>>], kept: &[Range<usize>]) 
     out
 }
 
+/// Redacts `needles` from a drained output stream capped at `cap` visible bytes. `output` may hold up to
+/// `lookahead` extra bytes past `cap` so a secret straddling `cap` is matched whole and replaced before trimming
+/// to `cap`. Under `DrainCut::BeyondBuffer`, any trailing prefix of a needle longer than the lookahead is also
+/// redacted so even a secret larger than `MAX_LOOKAHEAD_BYTES` cannot leak across the cut.
+fn redact_capped(
+    output: &[u8],
+    cap: usize,
+    cut: DrainCut,
+    needles: &[Zeroizing<Vec<u8>>],
+) -> Vec<u8> {
+    let visible = output.len().min(cap);
+    if needles.is_empty() {
+        return output[..visible].to_vec();
+    }
+    let mut ranges = found(output, needles);
+    ranges.retain(|range| range.start < visible);
+    if cut == DrainCut::BeyondBuffer {
+        let lookahead = output.len().saturating_sub(visible);
+        let mut partial_start: Option<usize> = None;
+        for needle in needles {
+            let max_tail = needle.len().saturating_sub(1);
+            if max_tail <= lookahead {
+                continue;
+            }
+            let first_possible = output.len().saturating_sub(max_tail);
+            for start in first_possible..visible {
+                if partial_start.is_some_and(|best| start >= best) {
+                    break;
+                }
+                if needle.starts_with(&output[start..]) {
+                    partial_start = Some(start);
+                    break;
+                }
+            }
+        }
+        if let Some(mut start) = partial_start {
+            while ranges.last().is_some_and(|last| start <= last.end) {
+                if let Some(last) = ranges.pop() {
+                    start = start.min(last.start);
+                }
+            }
+            ranges.push(start..output.len());
+        }
+    }
+    let mut out = Vec::with_capacity(visible);
+    let mut at = 0;
+    for range in ranges {
+        out.extend_from_slice(&output[at..range.start]);
+        out.extend_from_slice(REDACTED);
+        at = range.end.min(visible);
+    }
+    out.extend_from_slice(&output[at..visible]);
+    out
+}
+
 fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
     let Some((program, arguments)) = spec.argv.split_first() else {
         return Err(std::io::Error::new(
@@ -198,9 +290,16 @@ fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let needles = needles(&spec.secrets);
+    let lookahead = needles
+        .iter()
+        .map(|needle| needle.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0)
+        .min(MAX_LOOKAHEAD_BYTES);
     let mut child = command.spawn()?;
-    let stdout = child.stdout.take().map(drain);
-    let stderr = child.stderr.take().map(drain);
+    let stdout = child.stdout.take().map(|pipe| drain(pipe, lookahead));
+    let stderr = child.stderr.take().map(|pipe| drain(pipe, lookahead));
     if let (Some(input), Some(mut pipe)) = (spec.stdin, child.stdin.take()) {
         // A child that exits without reading its input closes the pipe: that is its business, not a failure.
         std::thread::spawn(move || drop(pipe.write_all(&input)));
@@ -227,25 +326,35 @@ fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
         std::thread::sleep(EXEC_POLL);
     };
     // A pipe stays open as long as anything the command started still holds it, which the timeout bounds too.
-    let collect = |pipe: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>| match pipe {
+    let collect = |pipe: Option<std::sync::mpsc::Receiver<Drained>>| match pipe {
         Some(pipe) => pipe
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .ok(),
-        None => Some((Vec::new(), false)),
+        None => Some(Drained {
+            bytes: Zeroizing::new(Vec::new()),
+            cut: DrainCut::Whole,
+        }),
     };
-    let (Some((stdout, cut_out)), Some((stderr, cut_err))) = (collect(stdout), collect(stderr))
-    else {
+    let (Some(stdout_drained), Some(stderr_drained)) = (collect(stdout), collect(stderr)) else {
         return Ok(timed_out());
     };
     // The output is sealed as the command printed it, before what went in is taken out of it: a secret the command
     // was given and prints where the seal names is sealed as it is, not as "[secret]". What went in is then taken out
     // of the rest, and never out of a handle the seal made: for paths out of each value and key of the document before
     // it is written again, so the document stays JSON, and for a pattern out of the text around its handles.
-    let needles = needles(&spec.secrets);
+    let cut_out = stdout_drained.cut.truncated();
+    let cut_err = stderr_drained.cut.truncated();
     let (stdout, withheld) = match &spec.seal {
-        None => (redact(&stdout, &needles, &[]), None),
+        None => (
+            redact_capped(
+                &stdout_drained.bytes,
+                MAX_OUTPUT_BYTES,
+                stdout_drained.cut,
+                &needles,
+            ),
+            None,
+        ),
         Some(seal) => {
-            let printed = Zeroizing::new(stdout);
             if cut_out {
                 (Vec::new(), Some(Withheld::Cut))
             } else {
@@ -253,7 +362,12 @@ fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
                     let kept = redact(text, &needles, &[]);
                     (kept != text).then_some(kept)
                 };
-                match seal.apply_near(&printed, secrets, &found(&printed, &needles), &keep_out) {
+                match seal.apply_near(
+                    &stdout_drained.bytes,
+                    secrets,
+                    &found(&stdout_drained.bytes, &needles),
+                    &keep_out,
+                ) {
                     Ok(sealed) if matches!(seal, Seal::Paths(_)) => {
                         (sealed.text.into_bytes(), None)
                     }
@@ -270,7 +384,12 @@ fn run(spec: Spec, secrets: &dyn Secrets) -> std::io::Result<Ran> {
         code: status.code(),
         signal: signal_of(status),
         stdout,
-        stderr: redact(&stderr, &needles, &[]),
+        stderr: redact_capped(
+            &stderr_drained.bytes,
+            MAX_OUTPUT_BYTES,
+            stderr_drained.cut,
+            &needles,
+        ),
         truncated: cut_out || cut_err,
         timed_out: false,
         withheld,
@@ -478,4 +597,117 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, fs_scope: &FsSco
         }))
     });
     object([("exec", HostValue::from(exec))])
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn z(s: &[u8]) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(s.to_vec())
+    }
+
+    #[test]
+    fn redact_capped_redacts_secret_straddling_cap_without_false_positives() {
+        let needles = [z(b"sk_live_0123456789")];
+        // Straddling cap = 16 with full lookahead present.
+        let raw = b"0123456789sk_live_0123456789trailing";
+        assert_eq!(
+            redact_capped(raw, 16, DrainCut::BeyondBuffer, &needles),
+            b"0123456789[secret]"
+        );
+
+        // Non-secret output ending in "sk_" followed by "nope" in lookahead must NOT be falsely redacted.
+        let benign = b"0123456789012sk_nope_extra_bytes_here";
+        assert_eq!(
+            redact_capped(benign, 16, DrainCut::BeyondBuffer, &needles),
+            b"0123456789012sk_"
+        );
+
+        // Secret starting right at cap is outside visible bytes and emits no trailing marker.
+        let after = b"0123456789abcdefsk_live_0123456789";
+        assert_eq!(
+            redact_capped(after, 16, DrainCut::WithinLookahead, &needles),
+            b"0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn redact_capped_backstop_handles_secret_larger_than_lookahead() {
+        // cap = 16, lookahead = 4 (buffer len 20), secret len = 10 > lookahead + 1.
+        let needles = [z(b"ABCDEFGHIJ"), z(b"XYZ")];
+        // Secret starts at 14, truncated inside buffer at 20 -> "ABCDEF" in buffer, cut beyond buffer.
+        let raw = b"01234567890123ABCDEF";
+        assert_eq!(
+            redact_capped(raw, 16, DrainCut::BeyondBuffer, &needles),
+            b"01234567890123[secret]"
+        );
+
+        // Earlier complete match inside a giant partial match merges cleanly into one [secret].
+        let raw_overlap = b"01234567890ABCDEFGHI";
+        let needles_overlap = [z(b"DEFG"), z(b"ABCDEFGHIJK")];
+        assert_eq!(
+            redact_capped(raw_overlap, 16, DrainCut::BeyondBuffer, &needles_overlap),
+            b"01234567890[secret]"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::secrets::MemorySecrets;
+
+    #[test]
+    fn secret_split_across_truncation_boundary_is_not_leaked() {
+        let secret = b"sk_live_0123456789abcdef";
+        let prefix_len = 8;
+        let pad = MAX_OUTPUT_BYTES - prefix_len;
+        let secrets = MemorySecrets::new();
+
+        for (stream_name, cmd) in [
+            (
+                "stdout",
+                format!("head -c {pad} /dev/zero | tr '\\0' 'x'; printf %s \"$SECRET\""),
+            ),
+            (
+                "stderr",
+                format!("(head -c {pad} /dev/zero | tr '\\0' 'x'; printf %s \"$SECRET\") >&2"),
+            ),
+        ] {
+            let spec = Spec {
+                argv: vec![
+                    Zeroizing::new(b"/bin/sh".to_vec()),
+                    Zeroizing::new(b"-c".to_vec()),
+                    Zeroizing::new(cmd.into_bytes()),
+                ],
+                env: vec![
+                    ("PATH".into(), Zeroizing::new(b"/usr/bin:/bin".to_vec())),
+                    ("SECRET".into(), Zeroizing::new(secret.to_vec())),
+                ],
+                cwd: std::env::temp_dir(),
+                stdin: None,
+                timeout: Duration::from_secs(10),
+                secrets: vec![Zeroizing::new(secret.to_vec())],
+                seal: None,
+            };
+            let ran = run(spec, &secrets).expect("command runs");
+            assert!(ran.truncated, "{stream_name} must report truncated");
+            let out = if stream_name == "stdout" {
+                &ran.stdout
+            } else {
+                &ran.stderr
+            };
+            assert!(
+                !out.ends_with(&secret[..prefix_len]),
+                "{stream_name} leaked the first {prefix_len} bytes of the secret across the truncation boundary"
+            );
+            assert_eq!(out.len(), pad + REDACTED.len());
+            assert!(
+                out.ends_with(REDACTED),
+                "{stream_name} should end with [secret], got tail {:?}",
+                String::from_utf8_lossy(&out[out.len().saturating_sub(32)..])
+            );
+        }
+    }
 }
