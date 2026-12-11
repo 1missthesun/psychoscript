@@ -1147,3 +1147,102 @@ fn an_uncaught_fetch_denial_has_its_kind_at_the_programs_line() {
         );
     }
 }
+
+#[test]
+fn fetch_rejects_embedded_ipv4_and_reserved_ipv6_addresses() {
+    for blocked in [
+        // RFC 6052 well-known NAT64 prefix embedding non-public IPv4
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b::169.254.169.254",
+        // RFC 8215 local-use NAT64 prefix
+        "64:ff9b:1::8.8.8.8",
+        // 6to4 embedding non-public IPv4
+        "2002:7f00:0001::1",
+        "2002:a9fe:a9fe::1",
+        // Teredo (2001::/32)
+        "2001::1",
+        // RFC 6666 discard-only (100::/64)
+        "100::1",
+        // Deprecated IPv4-compatible and RFC 2765 IPv4-translated embedding non-public IPv4
+        "::10.0.0.1",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:10.0.0.1",
+        // Existing non-public IPv6 ranges (ULA, deprecated site-local, multicast, documentation)
+        "fc00::1",
+        "fec0::1",
+        "ff02::1",
+        "2001:db8::1",
+    ] {
+        assert!(
+            !is_public_address(blocked.into()),
+            "{blocked} should not be public"
+        );
+    }
+
+    for allowed in [
+        "64:ff9b::8.8.8.8",
+        "2002:0808:0808::1",
+        "::ffff:0:8.8.8.8",
+        "100:0:0:1::1",
+        // Fake-IP range used by mobile VPN/proxy apps (Surge, Clash, Shadowrocket, sing-box).
+        "198.18.0.2",
+    ] {
+        assert!(
+            is_public_address(allowed.into()),
+            "{allowed} should remain public"
+        );
+    }
+
+    let fake = Arc::new(Fake {
+        answer: Box::new(|_| Ok(ok(200, &[], b"ok"))),
+        seen: Default::default(),
+        delay: Duration::ZERO,
+    });
+    let (run, rx) = start_fetching(Some(&["*"]), fake.clone());
+
+    for url in [
+        "https://[64:ff9b::169.254.169.254]/latest/meta-data/",
+        "https://[64:ff9b:1::8.8.8.8]/",
+        "https://[2002:7f00:0001::1]/",
+        "https://[2001::1]/",
+        "https://[100::1]/",
+        "https://[::ffff:0:127.0.0.1]/",
+    ] {
+        let got = fetch(&run, &rx, serde_json::json!({ "url": url }));
+        assert_eq!(got["kind"], "CapabilityDenied", "{url} -> {got:?}");
+    }
+    assert!(
+        fake.seen.lock().unwrap().is_empty(),
+        "blocked addresses must never reach transport"
+    );
+
+    // Public NAT64 destination remains reachable (required on IPv6-only cellular networks).
+    let got = fetch(
+        &run,
+        &rx,
+        serde_json::json!({ "url": "https://[64:ff9b::8.8.8.8]/ok" }),
+    );
+    assert_eq!(got["response"]["status"], 200, "{got:?}");
+
+    run.stop();
+
+    // A transport reporting a connected NAT64 address that embeds a non-public IPv4 is rejected.
+    let rebind = Arc::new(Fake {
+        answer: Box::new(|_| {
+            let mut r = ok(200, &[], b"secret");
+            r.remote_address = Some("[64:ff9b::169.254.169.254]".into());
+            Ok(r)
+        }),
+        seen: Default::default(),
+        delay: Duration::ZERO,
+    });
+    let (run, rx) = start_fetching(Some(&["*"]), rebind);
+    let got = fetch(
+        &run,
+        &rx,
+        serde_json::json!({ "url": "https://93.184.215.14/rebind" }),
+    );
+    assert_eq!(got["kind"], "CapabilityDenied", "{got:?}");
+    run.stop();
+}

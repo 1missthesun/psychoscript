@@ -132,15 +132,21 @@ pub fn is_public_address(address: String) -> bool {
 fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => public_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => public_v4(v4),
-            None => public_v6(v6),
-        },
+        IpAddr::V6(v6) => public_v6(v6),
     }
 }
 
+fn v4_of(high: u16, low: u16) -> Ipv4Addr {
+    let [a, b] = high.to_be_bytes();
+    let [c, d] = low.to_be_bytes();
+    Ipv4Addr::new(a, b, c, d)
+}
+
+// Keep in step with `psychoscript-std/src/scope.rs` (`private_v4` / `private_v6`), except mobile
+// intentionally allows 198.18.0.0/15 because common iOS/Android VPN/proxy apps (Surge, Clash,
+// Shadowrocket, sing-box) return fake-IP addresses from that range for every DNS lookup.
 fn public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     !(ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
@@ -150,20 +156,50 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || a == 0
         || (a == 100 && (64..128).contains(&b))
-        || (a == 192 && b == 0 && ip.octets()[2] == 0)
+        || (a == 192 && b == 0 && c == 0)
         || a >= 240)
 }
 
 fn public_v6(ip: Ipv6Addr) -> bool {
-    let first = ip.segments()[0];
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (first & 0xfe00) == 0xfc00
-        || (first & 0xffc0) == 0xfe80
-        || (first & 0xffc0) == 0xfec0
-        || (first == 0x2001 && ip.segments()[1] == 0x0db8)
-        || ip.to_ipv4().is_some_and(|v4| !public_v4(v4)))
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return public_v4(v4);
+    }
+    let segments = ip.segments();
+    // ULA (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10).
+    if (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] & 0xffc0) == 0xfec0
+    {
+        return false;
+    }
+    // Documentation (2001:db8::/32), Teredo (2001::/32), and RFC 6666 discard-only (100::/64).
+    if (segments[0] == 0x2001 && (segments[1] == 0x0db8 || segments[1] == 0))
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
+    {
+        return false;
+    }
+    // Deprecated IPv4-compatible (::a.b.c.d) and RFC 2765 IPv4-translated (::ffff:0:a.b.c.d).
+    if segments[0..6] == [0, 0, 0, 0, 0, 0] || segments[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return public_v4(v4_of(segments[6], segments[7]));
+    }
+    // NAT64: RFC 6052 well-known prefix (64:ff9b::/96) checks the embedded IPv4; RFC 8215
+    // local-use (64:ff9b:1::/48) is always non-public.
+    if segments[0] == 0x0064 && segments[1] == 0xff9b {
+        if segments[2] == 1 {
+            return false;
+        }
+        if segments[2..6] == [0, 0, 0, 0] {
+            return public_v4(v4_of(segments[6], segments[7]));
+        }
+    }
+    // 6to4 (2002::/16) embeds an IPv4 address in segments 1..=2.
+    if segments[0] == 0x2002 {
+        return public_v4(v4_of(segments[1], segments[2]));
+    }
+    true
 }
 
 /// A loopback, private (RFC 1918, CGNAT, IPv6 unique local) or link-local address: what dev mode adds.
