@@ -192,14 +192,29 @@ enum Read {
 }
 
 /// A file to seal, read no further than one byte past what a seal takes, so a larger one is never read whole.
-fn read_to_seal(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
-    let file = std::fs::File::open(path)?;
+fn read_to_seal(path: &Path) -> std::io::Result<Result<Zeroizing<Vec<u8>>, Unsealable>> {
+    read_to_seal_file(std::fs::File::open(path)?)
+}
+
+fn read_to_seal_file(
+    file: std::fs::File,
+) -> std::io::Result<Result<Zeroizing<Vec<u8>>, Unsealable>> {
     let limit = MAX_SEALED as u64 + 1;
+    let size = match file.metadata() {
+        Ok(meta) if meta.is_file() && meta.len() > MAX_SEALED as u64 => {
+            return Ok(Err(Unsealable::TooLarge));
+        }
+        Ok(meta) if meta.is_file() => meta.len() as usize,
+        // Only trust `st_size` on regular files; pipes, FIFOs and devices stream up to `limit`.
+        _ => 0,
+    };
     // Room for all of it up front, as far as its size says, so the bytes aren't left behind in a smaller buffer.
-    let size = file.metadata().map_or(0, |meta| meta.len()).min(limit);
-    let mut data = Zeroizing::new(Vec::with_capacity(size as usize + 1));
+    let mut data = Zeroizing::new(Vec::with_capacity(size + 1));
     file.take(limit).read_to_end(&mut data)?;
-    Ok(data)
+    if data.len() > MAX_SEALED {
+        return Ok(Err(Unsealable::TooLarge));
+    }
+    Ok(Ok(data))
 }
 
 pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, scope: &FsScope) -> HostValue {
@@ -223,9 +238,9 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, scope: &FsScope)
                     // are zeroed and gone before the answer goes back.
                     let read = match &seal {
                         None => Read::Whole(std::fs::read(&path).map(Zeroizing::new)),
-                        Some(seal) => Read::Sealed(
-                            read_to_seal(&path).map(|data| seal.apply(&data, sealer.as_ref())),
-                        ),
+                        Some(seal) => Read::Sealed(read_to_seal(&path).map(|result| {
+                            result.and_then(|data| seal.apply(&data, sealer.as_ref()))
+                        })),
                     };
                     (read, path)
                 },
@@ -500,5 +515,32 @@ mod tests {
             .filter(|name| name.starts_with("occupied.tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn read_to_seal_rejects_oversized_regular_file_without_reading() {
+        use std::io::Seek as _;
+
+        let dir = Scratch::new("seal-oversized");
+        let path = dir.path("sparse.bin");
+        let sparse = std::fs::File::create(&path).unwrap();
+        sparse.set_len(MAX_SEALED as u64 + 1).unwrap();
+        drop(sparse);
+
+        let file = std::fs::File::open(&path).unwrap();
+        let mut cursor = file.try_clone().unwrap();
+        let result = read_to_seal_file(file).unwrap();
+        assert_eq!(result.err(), Some(Unsealable::TooLarge));
+        assert_eq!(
+            cursor.stream_position().unwrap(),
+            0,
+            "oversized regular file must be rejected from metadata before reading any bytes"
+        );
+
+        // Regular files within MAX_SEALED still read cleanly.
+        let small = dir.path("small.json");
+        std::fs::write(&small, br#"{"k":"v"}"#).unwrap();
+        let data = read_to_seal(&small).unwrap().unwrap();
+        assert_eq!(&*data, br#"{"k":"v"}"#);
     }
 }
