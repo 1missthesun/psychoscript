@@ -202,6 +202,65 @@ fn marked_functions_cross_as_markers_and_leave_json() {
 }
 
 #[test]
+fn syntax_errors_name_the_token_and_show_the_source() {
+    let rt = Runtime::make();
+    let reason = |code: &str| {
+        let d = run(&rt, code).result.unwrap_err();
+        let message = d.message_lossy();
+        message.split(". Code must").next().unwrap().to_owned()
+    };
+    let reasons: Vec<String> = [
+        "return 1 +",
+        "x = 1 'a'",
+        "const `a`",
+        "x = 1 2",
+        "x = 1 .5",
+        "x = 1 if",
+        "x = 1 été",
+        "f(>>>= 1)",
+        "a ) b",
+    ]
+    .into_iter()
+    .map(reason)
+    .collect();
+    assert_eq!(
+        reasons,
+        [
+            "SyntaxError: Unexpected end of input",
+            "SyntaxError: Unexpected string",
+            "SyntaxError: Unexpected template string",
+            "SyntaxError: Unexpected number",
+            "SyntaxError: Unexpected number",
+            "SyntaxError: Unexpected token 'if'",
+            "SyntaxError: Unexpected identifier 'été'",
+            "SyntaxError: Unexpected token '>>>='",
+            "SyntaxError: Unexpected token ')'",
+        ]
+    );
+    let d = run(&rt, "const a = 1\nconst b = 2\nreturn a +* b")
+        .result
+        .unwrap_err();
+    assert_eq!(
+        d.message,
+        "SyntaxError: Unexpected token '*'. Code must be plain JavaScript written as a program body.\n    at <program>:3:11\n\n  2 | const b = 2\n> 3 | return a +* b\n    |           ^"
+    );
+    // A long line shows the 120 UTF-16 units around the error, and the line before only when they start at its start.
+    let long = format!("const a = 1\n\t{} ) {}", "x".repeat(200), "y".repeat(200));
+    let d = run(&rt, &long).result.unwrap_err();
+    let message = d.message_lossy();
+    let frame: Vec<&str> = message.split('\n').skip(3).collect();
+    let line = format!("> 2 | …{} ) {}…", "x".repeat(59), "y".repeat(58));
+    let caret = format!("    | {}^", " ".repeat(61));
+    assert_eq!(frame, [line.as_str(), caret.as_str()]);
+    let start = format!("const a = 1\n\tfoo bar{}", "z".repeat(200));
+    let d = run(&rt, &start).result.unwrap_err();
+    let message = d.message_lossy();
+    let frame: Vec<&str> = message.split('\n').skip(3).collect();
+    let line = format!("> 2 | \tfoo bar{}…", "z".repeat(112));
+    assert_eq!(frame, ["  1 | const a = 1", line.as_str(), "    | \t    ^"]);
+}
+
+#[test]
 fn unsupported_syntax_has_a_location() {
     let d = run(
         &Runtime::make(),

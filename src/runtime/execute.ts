@@ -656,7 +656,7 @@ export const parseProgram = (
         ok: false,
         error: {
           kind: "ParseError",
-          message: `SyntaxError: Exports aren't available. Return the result instead.${formatLocation(location)}`,
+          message: `SyntaxError: Exports aren't available. Return the result instead.${formatLocation(location)}${codeFrame(code, location)}`,
           location,
         },
       }
@@ -665,7 +665,7 @@ export const parseProgram = (
   } catch (error) {
     // Only acorn's own syntax errors become a located ParseError; anything else keeps the generic failure path.
     if (!(error instanceof SyntaxError) || !isAcornError(error)) throw error
-    return { ok: false, error: parseDiagnostic(error) }
+    return { ok: false, error: parseDiagnostic(error, code) }
   }
 }
 
@@ -694,8 +694,13 @@ const BigIntLimitParser = Parser.extend((Base) => {
   return Limited
 })
 
-// Acorn appends ` (line:column)` to its messages; its lines are 1-based and its columns 0-based.
-type AcornError = { readonly message: string; readonly loc: { readonly line: number; readonly column: number } }
+// Acorn appends ` (line:column)` to its messages; its lines are 1-based and its columns 0-based. `pos` is the offset, in
+// UTF-16 units, it stopped at.
+type AcornError = {
+  readonly message: string
+  readonly pos: number
+  readonly loc: { readonly line: number; readonly column: number }
+}
 
 const isAcornError = (error: SyntaxError): error is SyntaxError & AcornError => {
   const loc: unknown = (error as { loc?: unknown }).loc
@@ -707,18 +712,86 @@ const isAcornError = (error: SyntaxError): error is SyntaxError & AcornError => 
   )
 }
 
-const parseDiagnostic = (error: AcornError): Diagnostic => {
+const parseDiagnostic = (error: AcornError, code: string): Diagnostic => {
   const location = { line: error.loc.line, column: error.loc.column + 1 }
-  const reason = error.message.replace(/ \(\d+:\d+\)$/, "")
-  if (reason === BIGINT_TOO_LARGE) return { kind: "ParseError", message: `RangeError: ${reason}${formatLocation(location)}`, location }
+  const where = `${formatLocation(location)}${codeFrame(code, location)}`
+  const acornReason = error.message.replace(/ \(\d+:\d+\)$/, "")
+  if (acornReason === BIGINT_TOO_LARGE) return { kind: "ParseError", message: `RangeError: ${acornReason}${where}`, location }
+  const reason = acornReason === "Unexpected token" ? unexpectedToken(code, error.pos) : acornReason
   const feature = reason === "Unexpected character '@'"
     ? "Decorators are not supported."
     : /^Private field '#/.test(reason)
       ? "Private class members (#name) are not supported. Use a regular property instead."
       : undefined
   const text = feature ?? `${reason.endsWith(".") ? reason : `${reason}.`} Code must be plain JavaScript written as a program body.`
-  return { kind: "ParseError", message: `SyntaxError: ${text}${formatLocation(location)}`, location }
+  return { kind: "ParseError", message: `SyntaxError: ${text}${where}`, location }
 }
+
+// Names what acorn found unexpected at `pos` the way V8 does, so a reader can tell which token it means.
+const unexpectedToken = (code: string, pos: number): string => {
+  if (pos >= code.length) return "Unexpected end of input"
+  const char = code[pos]!
+  if (char === '"' || char === "'") return "Unexpected string"
+  if (char === "`") return "Unexpected template string"
+  if (/[0-9]|\.[0-9]/y.test(code.slice(pos, pos + 2))) return "Unexpected number"
+  const word = /[\p{Alphabetic}$_][\p{Alphabetic}\p{N}$_]*/uy
+  word.lastIndex = pos
+  const name = word.exec(code)?.[0]
+  if (name !== undefined) return KEYWORDS.has(name) ? `Unexpected token '${name}'` : `Unexpected identifier '${name}'`
+  const punctuator = PUNCTUATORS.find((candidate) => code.startsWith(candidate, pos))
+  return punctuator === undefined ? "Unexpected token" : `Unexpected token '${punctuator}'`
+}
+
+const KEYWORDS = new Set(
+  (
+    "break case catch class const continue debugger default delete do else export extends false finally for function if " +
+    "import in instanceof new null return super switch this throw true try typeof var void while with"
+  ).split(" "),
+)
+
+// Longest first, so the first match is the longest.
+const PUNCTUATORS = [
+  ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&",
+  "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>",
+  ..."{}()[];,<>+-*/%&|^!~?:=.#",
+]
+
+const FRAME_WIDTH = 120
+
+// The source around a parse error, as Babel shows it: the line before, the error's line and a caret under its column.
+// A long line shows the 120 UTF-16 units around the column, and the line before only when it starts at its start.
+const codeFrame = (code: string, location: { readonly line: number; readonly column: number }): string => {
+  const lines = code.split(/\r\n?|[\n\u2028\u2029]/)
+  const text = lines[location.line - 1] ?? ""
+  const window = text.length > FRAME_WIDTH ? frameWindow(text, location.column - 1) : { start: 0, end: text.length }
+  const shown = `${window.start > 0 ? "…" : ""}${text.slice(window.start, window.end)}${window.end < text.length ? "…" : ""}`
+  const caret = Math.min(location.column - 1 - window.start + (window.start > 0 ? 1 : 0), shown.length)
+  const width = String(location.line).length
+  const gutter = (line: number) => String(line).padStart(width)
+  const previous =
+    location.line > 1 && window.start === 0 ? `  ${gutter(location.line - 1)} | ${clip(lines[location.line - 2]!)}\n` : ""
+  return `\n\n${previous}> ${gutter(location.line)} | ${shown}\n  ${" ".repeat(width)} | ${shown.slice(0, caret).replace(/[^\t]/g, " ")}^`
+}
+
+// The 120 units of a long line around `column` (0-based), never splitting a surrogate pair.
+const frameWindow = (text: string, column: number): { readonly start: number; readonly end: number } => {
+  const from = Math.max(0, Math.min(column - FRAME_WIDTH / 2, text.length - FRAME_WIDTH))
+  const to = from + FRAME_WIDTH
+  return {
+    start: isLowSurrogate(text.charCodeAt(from)) ? from + 1 : from,
+    end: isHighSurrogate(text.charCodeAt(to - 1)) ? to - 1 : to,
+  }
+}
+
+// A long line before the error's line, cut to its first 120 units.
+const clip = (text: string): string => {
+  if (text.length <= FRAME_WIDTH) return text
+  const end = isHighSurrogate(text.charCodeAt(FRAME_WIDTH - 1)) ? FRAME_WIDTH - 1 : FRAME_WIDTH
+  return `${text.slice(0, end)}…`
+}
+
+const isHighSurrogate = (unit: number) => unit >= 0xd800 && unit <= 0xdbff
+const isLowSurrogate = (unit: number) => unit >= 0xdc00 && unit <= 0xdfff
 
 const utf8ByteLength = (value: string): number => new TextEncoder().encode(value).byteLength
 

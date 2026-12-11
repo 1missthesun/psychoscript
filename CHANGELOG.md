@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Syntax errors name the unexpected token as V8 does (`Unexpected token '}'`, `Unexpected identifier 'name'`,
+  `Unexpected string`, `Unexpected end of input`) where they used to say only `Unexpected token`, and every located
+  `ParseError` ends with the source there: the line before and the error's line, numbered, with a `^` under the
+  column, and a line longer than 120 characters cut to the 120 around it. Runtime failures are unchanged.
+
 - Fix: a write inside an object held in a host global array (`seed[0].n = 7`) is saved. Host arrays' elements are
   now named like their properties, so the write marks the element changed; before, a snapshot saved the array by name
   and restoring it brought back the original element.

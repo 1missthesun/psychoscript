@@ -627,6 +627,10 @@ fn parse_error(
     d: &oxc_diagnostics::OxcDiagnostic,
 ) -> CompileError {
     let (reason, offset) = acorn_error(source, program, d);
+    let reason = match offset {
+        Some(at) if reason == "Unexpected token" => unexpected_token(source, at),
+        _ => reason,
+    };
     CompileError {
         kind: DiagnosticKind::ParseError,
         message: parse_message(&reason),
@@ -645,6 +649,52 @@ fn parse_message(reason: &str) -> String {
     }
     let dot = if reason.ends_with('.') { "" } else { "." };
     format!("SyntaxError: {reason}{dot} Code must be plain JavaScript written as a program body.")
+}
+
+/// Names what acorn finds unexpected at byte `at` the way V8 does, so a reader can tell which token it means.
+fn unexpected_token(source: &str, at: u32) -> String {
+    const KEYWORDS: &str = "break case catch class const continue debugger default delete do else export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with";
+    // Longest first, so the first match is the longest.
+    const PUNCTUATORS: &[&str] = &[
+        ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==",
+        "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=",
+        "|=", "^=", "**", "<<", ">>", "{", "}", "(", ")", "[", "]", ";", ",", "<", ">", "+", "-",
+        "*", "/", "%", "&", "|", "^", "!", "~", "?", ":", "=", ".", "#",
+    ];
+    if at as usize >= source.len() {
+        return "Unexpected end of input".to_owned();
+    }
+    let Some(rest) = source.get(at as usize..) else {
+        return "Unexpected token".to_owned();
+    };
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some('"' | '\'') => "Unexpected string".to_owned(),
+        Some('`') => "Unexpected template string".to_owned(),
+        // Acorn reads no decorators, so an `@` is never a token to it, wherever it is.
+        Some('@') => "Unexpected character '@'".to_owned(),
+        Some('0'..='9') => "Unexpected number".to_owned(),
+        Some('.') if chars.next().is_some_and(|c| c.is_ascii_digit()) => {
+            "Unexpected number".to_owned()
+        }
+        Some(c) if c == '$' || c == '_' || c.is_alphabetic() => {
+            let end = rest
+                .find(|c: char| !(c == '$' || c == '_' || c.is_alphanumeric()))
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            match KEYWORDS.split(' ').any(|k| k == word) {
+                true => format!("Unexpected token '{word}'"),
+                false => format!("Unexpected identifier '{word}'"),
+            }
+        }
+        _ => PUNCTUATORS
+            .iter()
+            .find(|p| rest.starts_with(**p))
+            .map_or_else(
+                || "Unexpected token".to_owned(),
+                |p| format!("Unexpected token '{p}'"),
+            ),
+    }
 }
 
 /// oxc reports these where acorn, parsing a script that allows imports and exports anywhere, reads on: an import

@@ -42,7 +42,8 @@ A result is `{ ok: true, value }` or `{ ok: false, error: { kind, message, locat
 from `console`, `warnings`, and the run's `metadata`. The value crosses as `JSON.stringify` would serialize it (details
 in [`interpreter-support.md`](interpreter-support.md)). A failure's `message` reads as Node prints an uncaught error:
 `name: message` and the program's stack, such as `Error: No file c.txt\n    at <program>:1:1`; `location` is the
-line and column of its innermost frame.
+line and column of its innermost frame. A syntax error's `message` also shows the source there, with a `^` under the
+column.
 
 `execute(code, { signal })` and `program.run({ signal })` stop when the signal aborts: every host call's `call.signal`
 aborts, and the run rejects with a `DOMException` named `"AbortError"` (its `cause` is the signal's reason). A host

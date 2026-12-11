@@ -355,8 +355,12 @@ fn compile_diagnostic(
     e: CompileError,
 ) -> Diagnostic {
     let location = e.offset.map(|o| line_col_with_offset(code, o, line_offset));
+    let excerpt = match (&e.kind, e.offset) {
+        (DiagnosticKind::ParseError, Some(o)) => code_frame(code, o, line_offset),
+        _ => String::new(),
+    };
     let message = format!(
-        "{}{}",
+        "{}{}{excerpt}",
         e.message,
         frame_line_for(name.unwrap_or("<program>"), location)
     );
@@ -1138,6 +1142,81 @@ pub(crate) fn line_col(code: &str, offset: u32) -> (u32, u32) {
     let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
     let col = before[line_start..].encode_utf16().count() as u32 + 1;
     (line, col)
+}
+
+/// The source around a parse error at byte `offset`, as Babel shows it: the line before, the error's line and a caret
+/// under its column, numbered as `line_col_with_offset` numbers them. A long line shows the 120 UTF-16 units around the
+/// column, and the line before only when it starts at its start.
+fn code_frame(code: &str, offset: u32, line_offset: u32) -> String {
+    const WIDTH: usize = 120;
+    let (raw, col) = line_col(code, offset);
+    let line = raw.saturating_sub(line_offset).max(1);
+    let text_of = |n: u32| -> Vec<u16> {
+        let text = code.split('\n').nth(n as usize - 1).unwrap_or("");
+        text.strip_suffix('\r')
+            .unwrap_or(text)
+            .encode_utf16()
+            .collect()
+    };
+    let text = text_of(raw);
+    let column = col as usize - 1;
+    let (start, end) = match text.len() > WIDTH {
+        true => {
+            let from = column.saturating_sub(WIDTH / 2).min(text.len() - WIDTH);
+            let to = from + WIDTH;
+            (
+                from + usize::from(is_low_surrogate(text[from])),
+                to - usize::from(is_high_surrogate(text[to - 1])),
+            )
+        }
+        false => (0, text.len()),
+    };
+    let mut shown = Vec::with_capacity(end - start + 2);
+    if start > 0 {
+        shown.push(ELLIPSIS);
+    }
+    shown.extend_from_slice(&text[start..end]);
+    if end < text.len() {
+        shown.push(ELLIPSIS);
+    }
+    let caret = (column + usize::from(start > 0))
+        .saturating_sub(start)
+        .min(shown.len());
+    let padding: String = shown[..caret]
+        .iter()
+        .map(|&u| if u == u16::from(b'\t') { '\t' } else { ' ' })
+        .collect();
+    let width = line.to_string().len();
+    let previous = match line > 1 && start == 0 {
+        true => {
+            let mut before = text_of(raw - 1);
+            if before.len() > WIDTH {
+                before.truncate(WIDTH - usize::from(is_high_surrogate(before[WIDTH - 1])));
+                before.push(ELLIPSIS);
+            }
+            format!(
+                "  {:>width$} | {}\n",
+                line - 1,
+                String::from_utf16_lossy(&before)
+            )
+        }
+        false => String::new(),
+    };
+    format!(
+        "\n\n{previous}> {line:>width$} | {}\n  {:width$} | {padding}^",
+        String::from_utf16_lossy(&shown),
+        ""
+    )
+}
+
+const ELLIPSIS: u16 = 0x2026;
+
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xd800..=0xdbff).contains(&unit)
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xdc00..=0xdfff).contains(&unit)
 }
 
 /// `line_col` with the wrapper lines a lowered source was prepended with removed from the line.
