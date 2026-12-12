@@ -918,7 +918,12 @@ impl LiveSession {
         vm.publish_stats();
 
         if let Some((kind, message)) = &vm.fatal {
-            return Err(crate::run::diagnostic(kind.clone(), message.clone()));
+            return Err(crate::run::fatal_diagnostic(
+                vm,
+                &vm.code,
+                kind.clone(),
+                message.clone(),
+            ));
         }
         Ok(result)
     }
@@ -941,8 +946,14 @@ impl LiveSession {
     /// and [`LiveSession::take_unhandled_rejections`] periodically so buffered logs and rejected
     /// promises do not accumulate.
     pub fn enter<R>(&mut self, f: impl FnOnce(&mut HostCtx<'_>) -> R) -> Result<R, Diagnostic> {
-        if let Some((kind, message)) = &self.vm().fatal {
-            return Err(crate::run::diagnostic(kind.clone(), message.clone()));
+        let vm = self.vm();
+        if let Some((kind, message)) = &vm.fatal {
+            return Err(crate::run::fatal_diagnostic(
+                vm,
+                &vm.code,
+                kind.clone(),
+                message.clone(),
+            ));
         }
         let probe = 0u8;
         let vm = self.vm_mut();
@@ -991,8 +1002,14 @@ impl LiveSession {
                 message,
             ));
         }
-        if let Some((kind, message)) = &self.vm().fatal {
-            return Err(crate::run::diagnostic(kind.clone(), message.clone()));
+        let vm = self.vm();
+        if let Some((kind, message)) = &vm.fatal {
+            return Err(crate::run::fatal_diagnostic(
+                vm,
+                &vm.code,
+                kind.clone(),
+                message.clone(),
+            ));
         }
         let probe = 0u8;
         let previous = *self.vm().limits;
@@ -1012,7 +1029,17 @@ impl LiveSession {
         } else {
             None
         };
-        *vm.limits = *limits;
+        *vm.limits = Limits {
+            names: crate::LimitNames {
+                max_objects: limits.names.max_objects.or(previous.names.max_objects),
+                max_strings: limits.names.max_strings.or(previous.names.max_strings),
+                max_heap_bytes: limits
+                    .names
+                    .max_heap_bytes
+                    .or(previous.names.max_heap_bytes),
+            },
+            ..*limits
+        };
         vm.gc.apply_caps(limits);
 
         // Restores the limits, heap meter, clock/slice state, and step budget the session had (and resets the

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Rust: an `ObjectLimitExceeded` or `StringLimitExceeded` stop has the location of the program line it happened on, as
+  a thrown error has (`MemoryLimitExceeded` stays unlocated, as the reference's is). `Limits::names` (`LimitNames`) lets the embedder name the setting
+  behind each limit, so the message says `raise max_objects.` where the setting is the embedder's; unset, the messages
+  are as before. The names are host configuration: never saved, a resumed run takes the resuming runtime's.
+  `OBJECT_BYTES` (64) and `STRING_BYTES` (16), what one object and one string count toward `max_heap_bytes`, are
+  public, so an embedder can derive `max_objects` and `max_strings` from a byte budget.
+
 - **Breaking (speed only):** the VM no longer warms up implicitly in the first run of a process. Call
   `await Runtime.warmup()` (in `psychoscript/effect`, the `Runtime.warmup` effect) once at startup: it runs the
   warm-up program on a scratch runtime of its own, off any run or session. A long-lived Bun host that skips it can run

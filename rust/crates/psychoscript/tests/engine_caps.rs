@@ -6,8 +6,8 @@
 
 use psychoscript::{
     DEFAULT_MAX_ARRAY_LENGTH, DEFAULT_MAX_OBJECTS, DEFAULT_MAX_STRINGS, Diagnostic, DiagnosticKind,
-    HostFunction, HostValue, LIMIT_CEILING, Limits, Outcome, ProgramOptions, Runtime, from_bytes,
-    to_bytes,
+    HostFunction, HostValue, LIMIT_CEILING, LimitNames, Limits, OBJECT_BYTES, Outcome,
+    ProgramOptions, Runtime, STRING_BYTES, from_bytes, to_bytes,
 };
 use serde_json::json;
 
@@ -466,5 +466,376 @@ fn huge_array_allocation_with_raised_cap_fails_with_memory_limit_not_oom() {
             "{code}: {}",
             e.message_lossy()
         );
+    }
+}
+
+/// The program `keep_arrays` and `keep_strings` run, on two lines so its stop has a line to be located at.
+const GROW_OBJECTS: &str =
+    "const keep = [];\nfor (let i = 0; i < 100000; i++) keep.push([i]);\nreturn keep.length;";
+const GROW_STRINGS: &str =
+    "const keep = [];\nfor (let i = 0; i < 100000; i++) keep.push('s' + i);\nreturn keep.length;";
+
+fn named() -> LimitNames {
+    LimitNames {
+        max_objects: Some("max_objects"),
+        max_strings: Some("max_strings"),
+        max_heap_bytes: Some("max_heap_mb"),
+    }
+}
+
+#[test]
+fn a_limit_stop_names_the_embedders_setting() {
+    let caps = Limits {
+        max_objects: Some(60_000),
+        max_strings: Some(60_000),
+        ..Limits::default()
+    };
+    let cases = [
+        (
+            GROW_OBJECTS,
+            caps,
+            "; raise max_objects.",
+            "; raise Limits::max_objects.",
+        ),
+        (
+            GROW_STRINGS,
+            caps,
+            "; raise max_strings.",
+            "; raise Limits::max_strings.",
+        ),
+        (
+            GROW_OBJECTS,
+            Limits {
+                max_heap_bytes: Some(1 << 20),
+                ..Limits::default()
+            },
+            "of 1048576 bytes; raise max_heap_mb.",
+            "of 1048576 bytes.",
+        ),
+    ];
+    for (code, limits, with_names, by_default) in cases {
+        let out = Runtime::make()
+            .limits(Limits {
+                names: named(),
+                ..limits
+            })
+            .execute(code);
+        let message = failed(&out).message_lossy();
+        assert!(message.ends_with(with_names), "{message}");
+        let out = Runtime::make().limits(limits).execute(code);
+        let message = failed(&out).message_lossy();
+        assert!(message.ends_with(by_default), "{message}");
+    }
+}
+
+#[test]
+fn an_object_or_string_limit_stop_is_located_at_its_program_line() {
+    let cases = [
+        (
+            GROW_OBJECTS,
+            Limits {
+                max_objects: Some(60_000),
+                ..Limits::default()
+            },
+            DiagnosticKind::ObjectLimitExceeded,
+        ),
+        (
+            GROW_STRINGS,
+            Limits {
+                max_strings: Some(60_000),
+                ..Limits::default()
+            },
+            DiagnosticKind::StringLimitExceeded,
+        ),
+    ];
+    for (code, limits, kind) in cases {
+        let out = Runtime::make().limits(limits).execute(code);
+        let e = failed(&out);
+        assert_eq!(e.kind, kind);
+        let (line, column) = e
+            .location
+            .unwrap_or_else(|| panic!("{kind:?} has no location"));
+        assert_eq!(line, 2, "{kind:?} at {line}:{column}");
+        assert!(column > 1, "{kind:?} at {line}:{column}");
+    }
+    // The memory limit stop is unlocated, as the reference's is.
+    let out = Runtime::make()
+        .limits(Limits {
+            max_heap_bytes: Some(1 << 20),
+            ..Limits::default()
+        })
+        .execute(GROW_OBJECTS);
+    assert_eq!(failed(&out).kind, DiagnosticKind::MemoryLimitExceeded);
+    assert_eq!(failed(&out).location, None);
+}
+
+#[test]
+fn limit_names_are_the_resuming_runtimes_and_never_saved() {
+    let limits = Limits {
+        max_objects: Some(60_000),
+        ..Limits::default()
+    };
+    let saving = Runtime::make().limits(Limits {
+        names: LimitNames {
+            max_objects: Some("saved_name"),
+            ..LimitNames::default()
+        },
+        ..limits
+    });
+    let (session, start) = saving.session(
+        "return { grow() { const keep = []; for (let i = 0; i < 100000; i++) keep.push([i]); return keep.length; } };",
+        &ProgramOptions::default(),
+    );
+    start.result.expect("session start");
+    let bytes = to_bytes(&session.save().expect("save"));
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains("saved_name"),
+        "a snapshot holds no setting names"
+    );
+    let resuming = Runtime::make().limits(Limits {
+        names: LimitNames {
+            max_objects: Some("resumed_name"),
+            ..LimitNames::default()
+        },
+        ..Limits::default()
+    });
+    let mut restored = resuming
+        .restore_session(&from_bytes(&bytes).expect("decodes"))
+        .expect("restores");
+    let out = restored.call("grow", &[]);
+    let message = failed(&out).message_lossy();
+    assert!(message.ends_with("; raise resumed_name."), "{message}");
+    assert!(message.contains("live object limit of 60000"), "{message}");
+}
+
+#[test]
+fn the_per_item_sizes_bound_what_a_byte_budget_holds() {
+    assert_eq!((OBJECT_BYTES, STRING_BYTES), (64, 16));
+    // Caps derived from the budget never stop a run before the budget does.
+    let budget: u64 = 8 << 20;
+    for code in [GROW_OBJECTS, GROW_STRINGS] {
+        let out = Runtime::make()
+            .limits(Limits {
+                max_heap_bytes: Some(budget),
+                max_objects: Some((budget / OBJECT_BYTES) as usize),
+                max_strings: Some((budget / STRING_BYTES) as usize),
+                ..Limits::default()
+            })
+            .execute(&code.replace("100000", "1000000"));
+        assert_eq!(failed(&out).kind, DiagnosticKind::MemoryLimitExceeded);
+    }
+}
+
+#[test]
+fn inline_allocating_ops_report_exact_limit_location() {
+    let obj_cap = Limits {
+        max_objects: Some(60_000),
+        ..Limits::default()
+    };
+    let str_cap = Limits {
+        max_strings: Some(60_000),
+        ..Limits::default()
+    };
+    let cases = [
+        (
+            "const keep = [];\nfor (let i = 0; i < 100000; i++) {\n  keep[i] = [i];\n}",
+            obj_cap,
+            DiagnosticKind::ObjectLimitExceeded,
+            3u32,
+        ),
+        (
+            "Math.abs(1);\nconst keep = [];\nfor (let i = 0; i < 100000; i++) {\n  keep[i] = { i };\n}",
+            obj_cap,
+            DiagnosticKind::ObjectLimitExceeded,
+            4u32,
+        ),
+        (
+            "const keep = [];\nfor (let i = 0; i < 100000; i++) {\n  const x = [i];\n  keep.push(x);\n}",
+            obj_cap,
+            DiagnosticKind::ObjectLimitExceeded,
+            3u32,
+        ),
+        (
+            "const keep = [];\nfor (let i = 0; i < 100000; i++) {\n  keep[i] = `s${i}`;\n}",
+            str_cap,
+            DiagnosticKind::StringLimitExceeded,
+            3u32,
+        ),
+        (
+            "const src = '[' + '{}'.repeat(0) + Array.from({ length: 70000 }, () => '{}').join(',') + ']';\nMath.abs(1);\nconst parsed = JSON.parse(src);\nconst after = {};\nreturn [parsed.length, after];",
+            obj_cap,
+            DiagnosticKind::ObjectLimitExceeded,
+            3u32,
+        ),
+    ];
+    for (code, limits, kind, expected_line) in cases {
+        let out = Runtime::make().limits(limits).execute(code);
+        let e = failed(&out);
+        assert_eq!(e.kind, kind, "code:\n{code}");
+        let (line, column) = e
+            .location
+            .unwrap_or_else(|| panic!("{kind:?} has no location for:\n{code}"));
+        assert_eq!(
+            line, expected_line,
+            "{kind:?} at {line}:{column}, expected line {expected_line} for:\n{code}"
+        );
+        assert!(column >= 1, "{kind:?} at {line}:{column}");
+    }
+}
+
+#[test]
+fn live_session_enter_and_enter_with_preserve_location_and_limit_names() {
+    let rt = Runtime::make().limits(Limits {
+        max_objects: Some(60_000),
+        names: LimitNames {
+            max_objects: Some("host_max_objects"),
+            max_strings: Some("host_max_strings"),
+            max_heap_bytes: Some("host_max_heap_bytes"),
+        },
+        ..Limits::default()
+    });
+    let mut session = rt
+        .live_session(
+            "return {\n  grow() {\n    const keep = [];\n    for (let i = 0; i < 100000; i++) {\n      keep[i] = [i];\n    }\n  }\n};",
+            &ProgramOptions::new(),
+        )
+        .expect("live session should start");
+
+    // Per-entry limits that leave `names` unset inherit the runtime's configured names,
+    // and restore the session's previous limits afterwards.
+    let ok = session
+        .enter_with(
+            &Limits {
+                max_objects: Some(80_000),
+                ..Limits::default()
+            },
+            |_ctx| 42,
+        )
+        .expect("enter_with within cap succeeds");
+    assert_eq!(ok, 42);
+
+    // Trigger ObjectLimitExceeded inside enter_with without repeating `names`.
+    let err = session
+        .enter_with(
+            &Limits {
+                max_objects: Some(60_000),
+                ..Limits::default()
+            },
+            |ctx| {
+                let api = ctx.eval_module(
+                    "return {\n  boom() {\n    const keep = [];\n    for (let i = 0; i < 100000; i++) {\n      keep[i] = [i];\n    }\n  }\n};",
+                    "grow.js",
+                );
+                if let Ok(obj) = api
+                    && let Ok(boom) = ctx.get(obj, "boom")
+                {
+                    let _ = ctx.call(boom, obj, &[]);
+                }
+            },
+        )
+        .expect_err("enter_with should fail with ObjectLimitExceeded");
+    assert_eq!(err.kind, DiagnosticKind::ObjectLimitExceeded);
+    assert!(
+        err.message_lossy().ends_with("; raise host_max_objects."),
+        "inherited name missing: {}",
+        err.message_lossy()
+    );
+    let (line, _) = err
+        .location
+        .expect("enter_with fatal should carry location");
+    assert_eq!(
+        line, 5,
+        "expected line 5 in grow.js, got {:?}",
+        err.location
+    );
+
+    // Sticky fatal returns on subsequent `enter` and `enter_with` preserve location too.
+    let sticky_enter = session.enter(|_| ()).expect_err("sticky fatal on enter");
+    assert_eq!(sticky_enter.kind, DiagnosticKind::ObjectLimitExceeded);
+    assert_eq!(sticky_enter.location, err.location);
+
+    let sticky_enter_with = session
+        .enter_with(&Limits::default(), |_| ())
+        .expect_err("sticky fatal on enter_with");
+    assert_eq!(sticky_enter_with.kind, DiagnosticKind::ObjectLimitExceeded);
+    assert_eq!(sticky_enter_with.location, err.location);
+
+    // Also verify plain `LiveSession::enter` directly preserves location and setting names.
+    let mut session2 = rt
+        .live_session("return { ok: true };", &ProgramOptions::new())
+        .expect("live session2 should start");
+    let err2 = session2
+        .enter(|ctx| {
+            let obj = ctx
+                .eval_module(
+                    "const keep = [];\nfor (let i = 0; i < 100000; i++) {\n  keep[i] = { i };\n}\nreturn keep.length;",
+                    "direct.js",
+                );
+            let _ = obj;
+        })
+        .expect_err("enter should fail with ObjectLimitExceeded");
+    assert_eq!(err2.kind, DiagnosticKind::ObjectLimitExceeded);
+    assert!(
+        err2.message_lossy().ends_with("; raise host_max_objects."),
+        "{}",
+        err2.message_lossy()
+    );
+    let (line2, _) = err2.location.expect("enter fatal should carry location");
+    assert_eq!(
+        line2, 3,
+        "expected line 3 in direct.js, got {:?}",
+        err2.location
+    );
+}
+
+#[test]
+fn empty_and_whitespace_limit_names_fall_back_to_unset() {
+    for blank in [Some(""), Some("   "), Some("\t\n")] {
+        let blank_names = LimitNames {
+            max_objects: blank,
+            max_strings: blank,
+            max_heap_bytes: blank,
+        };
+        let obj_out = Runtime::make()
+            .limits(Limits {
+                max_objects: Some(60_000),
+                names: blank_names,
+                ..Limits::default()
+            })
+            .execute(GROW_OBJECTS);
+        let obj_msg = failed(&obj_out).message_lossy();
+        assert!(
+            obj_msg.ends_with("; raise Limits::max_objects."),
+            "blank {blank:?} produced: {obj_msg}"
+        );
+        assert!(!obj_msg.contains("; raise ."), "{obj_msg}");
+
+        let str_out = Runtime::make()
+            .limits(Limits {
+                max_strings: Some(60_000),
+                names: blank_names,
+                ..Limits::default()
+            })
+            .execute(GROW_STRINGS);
+        let str_msg = failed(&str_out).message_lossy();
+        assert!(
+            str_msg.ends_with("; raise Limits::max_strings."),
+            "blank {blank:?} produced: {str_msg}"
+        );
+        assert!(!str_msg.contains("; raise ."), "{str_msg}");
+
+        let heap_out = Runtime::make()
+            .limits(Limits {
+                max_heap_bytes: Some(1 << 20),
+                names: blank_names,
+                ..Limits::default()
+            })
+            .execute(GROW_OBJECTS);
+        let heap_msg = failed(&heap_out).message_lossy();
+        assert!(
+            heap_msg.ends_with("of 1048576 bytes."),
+            "blank {blank:?} produced: {heap_msg}"
+        );
+        assert!(!heap_msg.contains("; raise"), "{heap_msg}");
     }
 }

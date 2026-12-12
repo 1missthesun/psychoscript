@@ -135,7 +135,7 @@ impl BootImage {
                 Ok(idx) => idx,
                 Err(e) => {
                     if let Some((kind, message)) = vm.fatal.take() {
-                        return Err(crate::run::diagnostic(kind, message));
+                        return Err(crate::run::fatal_diagnostic(&vm, "", kind, message));
                     }
                     return Err(crate::run::diagnose(&mut vm, &e, ""));
                 }
@@ -145,13 +145,13 @@ impl BootImage {
                 Ok(v) => v,
                 Err(e) => {
                     if let Some((kind, message)) = vm.fatal.take() {
-                        return Err(crate::run::diagnostic(kind, message));
+                        return Err(crate::run::fatal_diagnostic(&vm, "", kind, message));
                     }
                     return Err(crate::run::diagnose(&mut vm, &e, ""));
                 }
             };
             if let Some((kind, message)) = vm.fatal.take() {
-                return Err(crate::run::diagnostic(kind, message));
+                return Err(crate::run::fatal_diagnostic(&vm, "", kind, message));
             }
             // A boot module that returns an object binds its own enumerable string properties as globals.
             if let Value::Obj(id) = result {
@@ -159,7 +159,7 @@ impl BootImage {
             }
         }
         if let Some((kind, message)) = vm.fatal.take() {
-            return Err(crate::run::diagnostic(kind, message));
+            return Err(crate::run::fatal_diagnostic(&vm, "", kind, message));
         }
         if !vm.jobs.is_empty() {
             return Err(Diagnostic {

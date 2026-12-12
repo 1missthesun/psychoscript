@@ -815,8 +815,17 @@ pub fn start_for_resume(
         #[cfg(feature = "labels")]
         host.set_labels(setup.labels.clone(), setup.derivations.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
-        let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
-            .map_err(crate::snapshot::SnapshotError::new)?;
+        let (mut vm, entry_proto, _) = init_boot_vm(
+            host,
+            crate::Limits {
+                names: setup.limits.names,
+                ..restored.limits
+            },
+            &boot,
+            &program,
+            &atoms,
+        )
+        .map_err(crate::snapshot::SnapshotError::new)?;
         // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
         vm.host.meter.steps = restored.steps;
         vm.rebudget();
@@ -837,7 +846,14 @@ pub fn start_for_resume(
     #[cfg(feature = "labels")]
     host.set_labels(setup.labels.clone(), setup.derivations.clone());
     host.set_extra(setup.scope_ids.clone(), None);
-    let mut vm = Vm::new(host, restored.limits, atoms);
+    let mut vm = Vm::new(
+        host,
+        crate::Limits {
+            names: setup.limits.names,
+            ..restored.limits
+        },
+        atoms,
+    );
     // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
     vm.host.meter.steps = restored.steps;
     vm.rebudget();
@@ -917,7 +933,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
         vm.heap_final();
     }
     let result = match (vm.fatal.clone(), vm.outcome.take()) {
-        (Some((kind, message)), _) => Err(diagnostic(kind, message)),
+        (Some((kind, message)), _) => Err(fatal_diagnostic(vm, code, kind, message)),
         (None, Some(Ok(v))) => match vm.result_data.take() {
             Some(d) => Ok(d),
             None => match convert::to_data(vm, &v) {
@@ -932,7 +948,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
         )),
     };
     let result = match (vm.fatal.clone(), result) {
-        (Some((kind, message)), Ok(_)) => Err(diagnostic(kind, message)),
+        (Some((kind, message)), Ok(_)) => Err(fatal_diagnostic(vm, code, kind, message)),
         (_, r) => r,
     };
     // A result that held labeled values crosses as data without them once the hook allows it (`label_vm.rs`).
@@ -1033,6 +1049,26 @@ fn diagnostic_json(d: &Diagnostic) -> String {
         ));
     }
     Data::Object(fields).to_json_string()
+}
+
+/// The diagnostic for the run's fatal stop: a limit stop is located at the site it was raised at.
+pub(crate) fn fatal_diagnostic(
+    vm: &Vm,
+    code: &str,
+    kind: DiagnosticKind,
+    message: String,
+) -> Diagnostic {
+    let mut d = diagnostic(kind, message);
+    d.location = vm.fatal_site.map(|site| {
+        let (src_code, line_offset) = if site.source() == 0 {
+            (code, vm.line_offset)
+        } else {
+            let (_, src_code, line_offset) = vm.source_info(site.source());
+            (src_code, line_offset)
+        };
+        line_col_with_offset(src_code, site.offset(), line_offset)
+    });
+    d
 }
 
 /// A diagnostic whose message is a run's text (see `strings`), which keeps unpaired surrogates.

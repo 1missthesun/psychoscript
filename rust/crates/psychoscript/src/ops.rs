@@ -2473,7 +2473,7 @@ impl Vm {
                     return Ok(self.char_strs[b'0' as usize + *n as usize]);
                 }
                 if self.atoms.bufs_len() >= self.gc.max_strings as usize {
-                    self.strings_full();
+                    self.strings_full_err()?;
                 }
                 self.atoms.alloc_num(*n)
             }
@@ -2485,6 +2485,9 @@ impl Vm {
             Value::Token(_) => return Ok(self.static_id("[object Object]")),
             Value::Big(id) => {
                 let s = self.big_text(*id);
+                if self.atoms.bufs_len() >= self.gc.max_strings as usize {
+                    self.strings_full_err()?;
+                }
                 return Ok(match self.string_val(s) {
                     Value::Str(s) => s,
                     _ => self.static_id(""),
@@ -2496,6 +2499,9 @@ impl Vm {
                 if self.is_opaque_operand(v) {
                     if self.heap[*id as usize].is_callable() && !self.is_namespace(*id) {
                         let text = crate::builtins::object::function_text(self, *id);
+                        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
+                            self.strings_full_err()?;
+                        }
                         return Ok(match self.string_val(text) {
                             Value::Str(s) => s,
                             _ => self.static_id(""),
@@ -2708,6 +2714,9 @@ impl Vm {
         let mut s = String::with_capacity(x.len() + y.len());
         s.push_str(x);
         s.push_str(y);
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
+            self.strings_full_err()?;
+        }
         Ok(self.string_val(s))
     }
 
@@ -2715,7 +2724,11 @@ impl Vm {
         if self.atoms.get(x).len() + self.atoms.get(y).len() > MAX_STRING_LEN {
             return Err(self.range_error("Invalid string length"));
         }
-        Ok(self.concat_strs(&[x, y]))
+        let v = self.concat_strs_checked(&[x, y]);
+        if matches!(v, Value::Uninit) {
+            return Err(Value::Undef);
+        }
+        Ok(v)
     }
 
     #[inline(never)]

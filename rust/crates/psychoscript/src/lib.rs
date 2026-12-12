@@ -93,12 +93,13 @@ mod vm;
 pub use bytecode::DEFAULT_MAX_SOURCE_BYTES;
 pub use convert::MAX_VALUE_DEPTH_LIMIT;
 pub use data::Data;
-pub use diagnostic::{Clock, Diagnostic, DiagnosticKind, Interrupted, Limits};
+pub use diagnostic::{Clock, Diagnostic, DiagnosticKind, Interrupted, LimitNames, Limits};
 pub use exec::BoxFuture;
 pub use extension::Extension;
 #[cfg(feature = "gc-stats")]
 #[doc(hidden)]
 pub use gc::HeapStats;
+pub use heap::{OBJECT_BYTES, STRING_BYTES};
 pub use host_function::{
     Call, CallType, DurableCall, DurableFunction, Failure, HostError, HostFunction, HostResult,
     HostString, HostValue, Namespace, Resolved, Returned, SnapshotHooks, SuspendGuard, TypedArray,

@@ -3622,6 +3622,8 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
             max_objects: cap("maxObjects", "the live object limit")?,
             max_strings: cap("maxStrings", "the live string limit")?,
             max_array_length: cap("maxArrayLength", "the array length limit")?,
+            // Host configuration, never saved: the runtime that resumes the run gives its own.
+            names: crate::LimitNames::default(),
             slice_ms: limits.get("sliceMs").and_then(J::as_u64),
             clock: match limits.get("clock").and_then(J::as_str) {
                 Some("threadCpu") => crate::Clock::ThreadCpu,

@@ -330,11 +330,17 @@ pub struct Vm {
     /// suspend requests, both kept in `host.meter`.
     budget: i32,
     pub fatal: Option<(DiagnosticKind, String)>,
+    /// Where an object or string limit stop in `fatal` happened: the innermost program frame's site when it was raised.
+    /// (The reference has neither limit; its memory limit stop, which Rust matches, has no location.)
+    pub(crate) fatal_site: Option<crate::bytecode::CallSite>,
     pub outcome: Option<Result<Value, Value>>,
     /// The program's result once it has crossed to the host.
     pub result_data: Option<crate::Data>,
     /// A host call waiting for promises in its arguments parks its frames (see `park_frames`) with this coroutine.
     pub(crate) park: bool,
+    /// Set when an inline dispatch-loop op triggers `object_limit`/`string_limit` before flushing `frames[fi].pc`:
+    /// `handle_throw` refreshes `fatal_site` once `throw!` has flushed `pc`.
+    pub(crate) fatal_site_stale: bool,
     pub(crate) park_coroutine: u32,
     pub(crate) native_depth: usize,
     /// Address near the bottom of the native stack this run started on, and how much of it calls may use.
@@ -627,9 +633,11 @@ impl Vm {
             start: Instant::now(),
             budget: HANDOVER_FUEL,
             fatal: None,
+            fatal_site: None,
             outcome: None,
             result_data: None,
             park: false,
+            fatal_site_stale: false,
             park_coroutine: 0,
             native_depth: 0,
             json_walk: 0,
@@ -1268,6 +1276,33 @@ impl Vm {
         (self.heap.len() - 1) as Id
     }
 
+    #[cold]
+    #[inline(never)]
+    fn fatal_inline_id(&mut self) -> Id {
+        self.fatal_site_stale = true;
+        Id::MAX
+    }
+
+    /// `alloc` for inline dispatch-loop instructions whose `pc` has not been flushed: returns `Id::MAX` (never a valid
+    /// object id, as `LIMIT_CEILING < Id::MAX`) only when this allocation itself transitions `self.fatal` from `None`
+    /// to `Some`, so the caller unwinds through `throw!` and records the exact instruction site without clobbering an
+    /// earlier flushed site.
+    #[inline]
+    fn alloc_checked(&mut self, obj: Obj) -> Id {
+        if self.heap.len() >= self.gc.obj_limit {
+            let was_fatal = self.fatal.is_some();
+            if let Some(id) = self.gc_alloc() {
+                self.heap.put(id as usize, obj);
+                return id;
+            }
+            if !was_fatal && self.fatal.is_some() {
+                return self.fatal_inline_id();
+            }
+        }
+        self.heap.push(obj);
+        (self.heap.len() - 1) as Id
+    }
+
     #[inline(always)]
     fn new_cell(&mut self) -> u64 {
         if self.cells.len() >= self.gc.cell_limit {
@@ -1297,6 +1332,22 @@ impl Vm {
         }
     }
 
+    /// `strings_full` returning `Err` when this call itself raises `StringLimitExceeded`, so an inline op's `tri!`
+    /// flushes `frames[fi].pc` and records the exact site.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn strings_full_err(&mut self) -> Result<(), Value> {
+        if self.atoms.at_limit(self.gc.max_strings as usize) {
+            let was_fatal = self.fatal.is_some();
+            self.string_limit();
+            if !was_fatal && self.fatal.is_some() {
+                self.fatal_site_stale = true;
+                return Err(Value::Undef);
+            }
+        }
+        Ok(())
+    }
+
     /// A run that can allocate no more is stopped here: it ends at its next fuel check.
     #[cold]
     pub fn out_of_memory(&mut self) {
@@ -1315,12 +1366,18 @@ impl Vm {
     pub(crate) fn object_limit(&mut self) {
         if self.fatal.is_none() {
             let (limit, live) = (self.gc.max_objects, self.heap.len() - self.gc.free_len());
+            let setting = self
+                .limits
+                .names
+                .max_objects()
+                .unwrap_or("Limits::max_objects");
             self.fatal = Some((
                 DiagnosticKind::ObjectLimitExceeded,
                 format!(
-                    "Execution reached its live object limit of {limit} ({live} live objects); raise Limits::max_objects."
+                    "Execution reached its live object limit of {limit} ({live} live objects); raise {setting}."
                 ),
             ));
+            self.fatal_site = self.call_location();
             self.stop_soon();
         }
     }
@@ -1331,12 +1388,18 @@ impl Vm {
     pub(crate) fn string_limit(&mut self) {
         if self.fatal.is_none() {
             let (limit, live) = (self.gc.max_strings, self.atoms.live_len());
+            let setting = self
+                .limits
+                .names
+                .max_strings()
+                .unwrap_or("Limits::max_strings");
             self.fatal = Some((
                 DiagnosticKind::StringLimitExceeded,
                 format!(
-                    "Execution reached its live string limit of {limit} ({live} live strings); raise Limits::max_strings."
+                    "Execution reached its live string limit of {limit} ({live} live strings); raise {setting}."
                 ),
             ));
+            self.fatal_site = self.call_location();
             self.stop_soon();
         }
     }
@@ -1353,6 +1416,13 @@ impl Vm {
     pub fn new_object(&mut self) -> Id {
         let proto = self.realm.object_proto;
         self.alloc(Obj::new(Some(proto), Kind::Ordinary))
+    }
+
+    // Kept out of the dispatch loop, signaling a freshly raised `object_limit` via `Id::MAX`.
+    #[inline(never)]
+    fn new_object_op(&mut self) -> Id {
+        let proto = self.realm.object_proto;
+        self.alloc_checked(Obj::new(Some(proto), Kind::Ordinary))
     }
 
     /// Creates a new ordinary object with its initial `contained` flag set.
@@ -1413,7 +1483,7 @@ impl Vm {
 
     /// Builds a new array directly from the top `n` stack slots, marking any objects contained in one pass.
     #[inline(never)]
-    fn new_array_from_stack(&mut self, n: usize) -> Value {
+    fn new_array_from_stack(&mut self, n: usize) -> Id {
         let start = self.stack.len() - n;
         let Vm { stack, heap, .. } = self;
         let mut items = Vec::with_capacity(n);
@@ -1429,7 +1499,11 @@ impl Vm {
         if self.labels_live() {
             self.heap.mark_contained_slots(&items);
         }
-        self.new_array_slots_inner(items, false)
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += crate::heap::ELEMENT_BYTES * items.len() as u64;
+        }
+        let proto = self.realm.array_proto;
+        self.alloc_checked(Obj::new_contained(Some(proto), Kind::Array(items), false))
     }
 
     pub fn char_str(&mut self, c: u16) -> Value {
@@ -1445,6 +1519,19 @@ impl Vm {
     pub fn concat_strs(&mut self, parts: &[StrId]) -> Value {
         if self.atoms.bufs_len() >= self.gc.max_strings as usize {
             self.strings_full();
+        }
+        if self.heap_meter.is_some() {
+            self.charge_concat(parts);
+        }
+        Value::Str(self.atoms.concat(parts))
+    }
+
+    /// `concat_strs` returning `Value::Uninit` when this call itself raises `StringLimitExceeded`.
+    #[inline(never)]
+    pub(crate) fn concat_strs_checked(&mut self, parts: &[StrId]) -> Value {
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize && self.strings_full_err().is_err()
+        {
+            return Value::Uninit;
         }
         if self.heap_meter.is_some() {
             self.charge_concat(parts);
@@ -3893,6 +3980,10 @@ impl Vm {
     /// Unwinds to the nearest handler. `Err` carries what `run` must return when the base frame is left.
     #[inline(never)]
     fn handle_throw(&mut self, e: Value) -> Result<(), Result<Exit, Value>> {
+        if self.fatal_site_stale {
+            self.fatal_site_stale = false;
+            self.fatal_site = self.call_location();
+        }
         // Not a throw: an `EntryPause` frame stopping the run (`Step::Pause`).
         if let Value::Uninit = e {
             return Err(Ok(Exit::Suspend));
@@ -5061,7 +5152,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    fn make_closure(&mut self, idx: u32) -> Value {
+    fn make_closure(&mut self, idx: u32) -> Id {
         let proto = self.protos[idx as usize].clone();
         let f = self.frames.last().expect("frame");
         let upvals: Arc<[u32]> = if proto.meta.captures.is_empty() {
@@ -5095,7 +5186,7 @@ impl Vm {
             (false, false) => self.realm.function_proto,
         };
         let generator = proto.is_generator.then_some(proto.is_async);
-        let id = self.alloc(Obj::new(
+        let id = self.alloc_checked(Obj::new(
             Some(fp),
             Kind::Closure(Box::new(Closure {
                 proto,
@@ -5105,6 +5196,9 @@ impl Vm {
                 fields: Slot::UNDEF,
             })),
         ));
+        if id == Id::MAX {
+            return Id::MAX;
+        }
         // A generator function has its own `prototype`, which its generators inherit from.
         if let Some(is_async) = generator {
             let parent = if is_async {
@@ -5112,13 +5206,16 @@ impl Vm {
             } else {
                 self.realm.generator_proto
             };
-            let p = self.alloc(Obj::new(Some(parent), Kind::Ordinary));
+            let p = self.alloc_checked(Obj::new(Some(parent), Kind::Ordinary));
+            if p == Id::MAX {
+                return Id::MAX;
+            }
             let pk = self.names.prototype;
             self.heap[id as usize]
                 .props
                 .push_new(pk, Value::Obj(p), WRITABLE, &mut self.shapes);
         }
-        Value::Obj(id)
+        id
     }
 
     /// Out-of-line slow path for `ForLoopLt` / `ForLoopLe` when `idx` or `limit` is non-numeric.
@@ -6452,15 +6549,21 @@ impl Vm {
                         }
                     }
                     Op::NewObject(n) => {
-                        let id = self.new_object();
+                        let id = self.new_object_op();
+                        if id == Id::MAX {
+                            throw!(Value::Undef);
+                        }
                         if n != 0 {
                             self.heap[id as usize].props.reserve_exact(n as usize);
                         }
                         self.push(Value::Obj(id));
                     }
                     Op::NewArray(n) => {
-                        let a = self.new_array_from_stack(n as usize);
-                        self.push(a);
+                        let id = self.new_array_from_stack(n as usize);
+                        if id == Id::MAX {
+                            throw!(Value::Undef);
+                        }
+                        self.push(Value::Obj(id));
                     }
                     Op::ArrayPush => {
                         let v = self.stack.pop().unwrap_or(Slot::UNDEF);
@@ -6564,8 +6667,8 @@ impl Vm {
                         for k in &keys {
                             excluded.push(tri!(self.key_of(k)));
                         }
-                        let id = self.new_object();
                         self.frames[fi].pc = pc;
+                        let id = self.new_object();
                         tri!(self.rest_props(id, &src, &excluded));
                         // Its getters are called from a frame, which pushes the object.
                         if std::mem::take(&mut self.entered) {
@@ -6884,13 +6987,19 @@ impl Vm {
                         }
                         self.stack.truncate(start);
                         let len: usize = parts.iter().map(|p| self.atoms.get(*p).len()).sum();
-                        let v =
-                            (len <= crate::ops::MAX_STRING_LEN).then(|| self.concat_strs(&parts));
+                        let v = if len <= crate::ops::MAX_STRING_LEN {
+                            self.concat_strs_checked(&parts)
+                        } else {
+                            Value::Uninit
+                        };
                         parts.clear();
                         self.concat_parts = parts;
-                        let Some(v) = v else {
+                        if matches!(v, Value::Uninit) {
+                            if self.fatal.is_some() {
+                                throw!(Value::Undef);
+                            }
                             throw!(self.range_error("Invalid string length"));
-                        };
+                        }
                         self.push(v);
                     }
                     Op::Template(i) => {
@@ -7250,8 +7359,11 @@ impl Vm {
                     }
 
                     Op::Closure(idx) => {
-                        let c = self.make_closure(idx);
-                        self.push(c);
+                        let id = self.make_closure(idx);
+                        if id == Id::MAX {
+                            throw!(Value::Undef);
+                        }
+                        self.push(Value::Obj(id));
                     }
                     Op::Call(argc) => {
                         self.frames[fi].pc = pc;
@@ -7408,8 +7520,8 @@ impl Vm {
                         } else {
                             self.realm.generator_proto
                         });
-                        let g = self.alloc(Obj::new(Some(proto), Kind::Generator(GenState::Done)));
                         self.frames[fi].pc = pc;
+                        let g = self.alloc(Obj::new(Some(proto), Kind::Generator(GenState::Done)));
                         let mut frame = self.frames.pop().expect("frame");
                         frame.kind = FrameKind::Generator(g, Resume::Iter);
                         frame.yield_pc = NO_YIELD;
