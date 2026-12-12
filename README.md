@@ -401,7 +401,7 @@ async generators and `for await`), classes (fields, static members, getters and 
 literal getters and setters, labels, `try`/`finally`, top-level `await` and `return`, and `import`/`require` of host
 globals by module name. Built-ins: `Object`, `Array`, `String`, `Number`, `BigInt`, `Math`, `JSON`, `Date`, `RegExp`, `Map`,
 `Set`, `Promise`, `Iterator` helpers, errors, `URL`, `URLSearchParams`, `Headers`, `TextEncoder`/`TextDecoder`,
-`atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `DataView`, `Uint8Array`, Node's `Buffer`, and
+`atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `DataView`, typed arrays, Node's `Buffer`, and
 `console`.
 
 [`interpreter-support.md`](interpreter-support.md) is the detailed support matrix.
@@ -437,9 +437,14 @@ Unsupported syntax fails before the program runs, with a hint.
   and host functions marked `constructible` can be constructed).
 - **Symbols:** `Symbol()` (only `Symbol.iterator`, `Symbol.asyncIterator`, `Symbol.toPrimitive`, and
   `Symbol.toStringTag` exist).
-- **Binary and weak-reference built-ins:** typed arrays other than `Uint8Array`, resizable or shared
+- **Binary and weak-reference built-ins:** resizable or shared
   buffers, `WeakRef`, and `FinalizationRegistry`.
-- **TypeScript syntax:** programs must be plain JavaScript.
+- **Non-erasable TypeScript syntax:** pass `{ typescript: true }` to `Runtime.make`, `execute`, `program`,
+  `compile`, `parseProgram`, `experimental.session`, or `session.eval` to run erasable TypeScript (type annotations,
+  `interface`, `type`, `as`, `satisfies`, `!`, generics, `import type`/`export type`, `declare`, type-only
+  `namespace`, overload signatures, and class member modifiers are erased at compile time). Syntax with runtime meaning
+  (`enum`, `namespace` with values, parameter properties, decorators, `import x = require`, `export =`, and
+  `<T>expr` assertions) is refused with `UnsupportedSyntax` at its line.
 
 ## Determinism
 

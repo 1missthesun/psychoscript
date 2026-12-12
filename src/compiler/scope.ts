@@ -127,10 +127,39 @@ const plainKey = (key: Expression | PrivateIdentifier): boolean =>
  * Pass 1: walks the AST to build lexical/var scopes, assign pre-order function indices,
  * resolve all identifier and `this` references, mark captured bindings, and assign local/upvalue slots.
  */
-// The offset of the first token after a class element's leading `static`.
-const skipStatic = (code: string, start: number): number => {
-  let at = start + "static".length
-  while (at < code.length && /\s/.test(code[at]!)) at++
+const METHOD_MODIFIERS = new Set(["static", "public", "private", "protected", "override", "readonly", "abstract", "declare"])
+
+// The offset of the first token after a class element's leading modifiers (`static`, TS access/override modifiers).
+// TypeScript sources also skip comments between them; JavaScript keeps its existing text.
+const skipMethodModifiers = (code: string, start: number, keyStart: number, comments: boolean): number => {
+  let at = start
+  while (at < keyStart) {
+    at = skipTrivia(code, at, keyStart, comments)
+    const wordStart = at
+    while (at < keyStart && /[a-z]/.test(code[at]!)) at++
+    if (at === wordStart || (at < code.length && /[\w$]/.test(code[at]!))) return wordStart
+    if (!METHOD_MODIFIERS.has(code.slice(wordStart, at))) return wordStart
+    at = skipTrivia(code, at, keyStart, comments)
+  }
+  return at
+}
+
+const skipTrivia = (code: string, start: number, end: number, comments: boolean): number => {
+  let at = start
+  while (at < end) {
+    if (/\s/.test(code[at]!)) {
+      at++
+      continue
+    }
+    if (!comments || code[at] !== "/") return at
+    if (code[at + 1] === "*") {
+      const close = code.indexOf("*/", at + 2)
+      at = close < 0 || close + 2 > end ? end : close + 2
+      continue
+    }
+    if (code[at + 1] !== "/") return at
+    while (at < end && !/[\n\r\u2028\u2029]/.test(code[at]!)) at++
+  }
   return at
 }
 
@@ -598,8 +627,12 @@ export const analyzeScopes = (source: Source, internal = false, outerBindings?: 
       if (m.kind === "constructor") continue
       const method = visitFunction(m.value, classScope, fnInfo.index)
       method.flags |= CodeFlags.METHOD
-      // `static` belongs to the class element, not the method, so the text starts after it.
-      method.text = { start: m.static ? skipStatic(source.code, m.start) : m.start, end: m.end }
+      // `static` and TypeScript modifiers belong to the class element, not the method, so the text starts after them.
+      method.text = {
+        start:
+          m.static || source.typescript ? skipMethodModifiers(source.code, m.start, m.key.start, source.typescript) : m.start,
+        end: m.end,
+      }
     }
     const fields = node.body.body.filter((m) => m.type === "PropertyDefinition")
     const instance = fieldInit(

@@ -28,6 +28,8 @@ import {
   keys,
   Arr,
   Bytes,
+  type HostTypedArray,
+  typedArray,
   Callable,
   DateObj,
   ErrorObj,
@@ -483,6 +485,10 @@ export const hostGlobals = <R>(
       if (typeof Buffer !== "undefined" && Buffer.isBuffer(value))
         return new BufferObj(builtins.Buffer, new Uint8Array(value))
       if (value instanceof Uint8Array) return new Bytes(builtins.Uint8Array, new Uint8Array(value))
+      if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+        const array = value as HostTypedArray
+        return typedArray(builtins[array[Symbol.toStringTag]], array.slice())
+      }
       if (value instanceof ArrayBuffer) {
         const view = new Uint8Array(value)
         // Only a real buffer has bytes to view; anything else would be read as array-like and lose them silently.

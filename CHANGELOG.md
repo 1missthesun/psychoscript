@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- Opt-in erasable TypeScript stripping in the TypeScript engine: pass `{ typescript: true }` to `Runtime.make`,
+  `execute`, `program`, `compile`, `parseProgram`, `experimental.session`, `experimental.restore`,
+  `experimental.resume`, or `session.eval`/`session.program` to erase type-only syntax (annotations, `interface`,
+  `type`, `as`, `satisfies`, `!`, generics, `import type`/`export type`, `declare`, type-only `namespace`, overload
+  signatures, and class member modifiers) at compile time while keeping original line numbers and source slices.
+  Non-erasable syntax with runtime meaning (`enum`, `namespace` with values, constructor parameter properties,
+  decorators, `import x = require`, `export =`, and `<T>expr` assertions) fails at compile time with
+  `UnsupportedSyntax` at its line. Snapshots and unloaded session islands record `typescript: true` on saved sources so
+  TypeScript runs and sessions suspend, restore, and reload cleanly.
+
+- The typed arrays: `Int8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`,
+  `Float16Array`, `Float32Array`, `Float64Array`, `BigInt64Array` and `BigUint64Array`, beside `Uint8Array`, with the
+  methods `Uint8Array` has (but the base64 and hex ones), as the Rust implementation has them. Views of any kind over
+  one buffer see each other's writes, also after a resume. A host function gets a copy of the same kind, and a host's
+  typed array comes in as one. `crypto.getRandomValues` takes any integer typed array, and `Buffer.copyBytesFrom` any
+  typed array. `ArrayBuffer.isView` is true for every kind.
+
+- Fix (`globalObject`, sessions): looking up a name the global object doesn't have (`typeof missing`, a failed read or
+  assignment) no longer counts as a use of its binding. Before, a miss on a resident global object kept `trim()` from
+  unloading it, so a host re-saved the whole object every cell, and made a fresh one look used (`lastUsedCell` > 0). A
+  name it has, or an assignment it takes, still counts.
+
+- Rust: `Limits::max_result_bytes` gives the run's result a limit of its own. Set, a result up to it comes back whole
+  whatever `max_output_bytes` is, which then bounds the logs alone, and a larger one fails the run with the new kind
+  `ResultLimitExceeded` ("The result is N bytes of JSON, over its limit of M bytes") instead of becoming a truncated
+  string, with `LimitNames::max_result_bytes` naming the embedder's setting. Unset (the default), nothing changes: the
+  result shares `max_output_bytes` with the logs, as in the reference. Saved with a run when set.
+
 - Rust: an `ObjectLimitExceeded` or `StringLimitExceeded` stop has the location of the program line it happened on, as
   a thrown error has (`MemoryLimitExceeded` stays unlocated, as the reference's is). `Limits::names` (`LimitNames`) lets the embedder name the setting
   behind each limit, so the message says `raise max_objects.` where the setting is the embedder's; unset, the messages

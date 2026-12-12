@@ -331,6 +331,39 @@ describe("in a session", () => {
     expect(await ok(session.eval("other"))).toBe(6)
   })
 
+  test("misses on a resident global object don't keep trim from unloading it", async () => {
+    const blobs = memoryStore()
+    let gets = 0
+    const store: Runtime.SessionStore = { put: blobs.put, get: (key) => (gets++, blobs.get(key)) }
+    const session = runtime.experimental.session({ store })
+    const loaded = () => session.bindings().find((binding) => binding.name === "globalThis")?.loaded
+    await ok(session.eval("globalThis.big = 'x'.repeat(100_000)"))
+    // A hit is a use: the global object stays.
+    expect(await ok(session.eval("big.length"))).toBe(100_000)
+    await session.trim()
+    expect(loaded()).toBe(true)
+    // Misses aren't: after one idle cell of them, trim unloads it, and later misses don't load it again.
+    for (let i = 0; i < 3; i++) {
+      expect(await ok(session.eval("[typeof missing, typeof other]"))).toEqual(["undefined", "undefined"])
+      expect(await failure(session.eval("missing"))).toContain("Unknown identifier 'missing'.")
+      expect(await failure(session.eval("missing = 1"))).toContain("Unknown identifier 'missing'.")
+      await session.trim()
+      expect([i, loaded()]).toEqual([i, false])
+    }
+    expect(gets).toBe(0)
+  })
+
+  test("a fresh global object hit only by misses stays unused", async () => {
+    const session = runtime.experimental.session()
+    const lastUsed = () => session.bindings().find((binding) => binding.name === "globalThis")?.lastUsedCell
+    expect(await ok(session.eval("typeof missing"))).toBe("undefined")
+    expect(await failure(session.eval("missing"))).toContain("Unknown identifier 'missing'.")
+    expect(await failure(session.eval("missing = 1"))).toContain("Unknown identifier 'missing'.")
+    expect(lastUsed()).toBe(0)
+    expect(await ok(session.eval("seed"))).toBe(1)
+    expect(lastUsed()).toBe(4)
+  })
+
   test("a restored session takes its plain-object binding of that name as the global object", async () => {
     const plain = Runtime.make().experimental.session()
     await ok(plain.eval("const globalThis = {}"))

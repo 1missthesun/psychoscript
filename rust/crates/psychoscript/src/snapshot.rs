@@ -815,6 +815,10 @@ pub fn capture(vm: &Vm, c: &Capture) -> Result<Snapshot, Refusal> {
     if let Some(n) = limits.max_heap_bytes {
         header["limits"]["maxHeapBytes"] = json!(n);
     }
+    // Omitted when unset, so other snapshots stay byte-for-byte as they were.
+    if let Some(n) = limits.max_result_bytes {
+        header["limits"]["maxResultBytes"] = json!(n);
+    }
     // Each omitted when unset, so a snapshot of a run with the default caps stays byte-for-byte as it was.
     for (key, set) in [
         ("maxObjects", limits.max_objects),
@@ -3618,6 +3622,15 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
         limits: Limits {
             timeout_ms: opt("timeoutMs")?,
             max_output_bytes: opt("maxOutputBytes")?.map(|n| n as usize),
+            max_result_bytes: match limits.get("maxResultBytes") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .filter(|&n| n > 0)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| invalid("the result limit is out of range."))?,
+                ),
+            },
             max_heap_bytes: limits.get("maxHeapBytes").and_then(J::as_u64),
             max_objects: cap("maxObjects", "the live object limit")?,
             max_strings: cap("maxStrings", "the live string limit")?,

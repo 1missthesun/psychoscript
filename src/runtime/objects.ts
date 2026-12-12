@@ -15,6 +15,7 @@ import { type Cell, CodeFlags } from "../opcodes.js"
 import type { Reaction, Resolving } from "../scheduler.js"
 import type { Frame } from "../vm.js"
 import { OrderedTable, type TableCursor } from "./table.js"
+import { toBigInt } from "../stdlib/number.js"
 
 /** Property attributes, as in a JS property descriptor. */
 export type Attributes = {
@@ -635,7 +636,7 @@ export type IterationKind = "keys" | "values" | "entries"
 /** What a built-in iterator walks: a collection, a string, or a fixed list of values. */
 export type PositionSource =
   | Arr
-  | Bytes
+  | TypedArrayObj
   | MapObj
   | SetObj
   | HeadersObj
@@ -687,7 +688,7 @@ export class Position implements TableCursor {
       this.index++
       return this.yield(entry[0], entry[1])
     }
-    const items = source instanceof Arr ? source.items : source instanceof Bytes ? source.bytes : source
+    const items = source instanceof Arr ? source.items : source instanceof TypedArrayObj ? source.array : source
     if (this.index >= items.length) return this.finish()
     const at = this.index++
     return this.yield(at, items[at])
@@ -945,72 +946,149 @@ export class DataViewObj extends Wrapper {
   }
 }
 
+/** The typed array kinds, each stored by the host typed array of the same name. */
+export const typedArrayNames = [
+  "Int8Array",
+  "Uint8Array",
+  "Uint8ClampedArray",
+  "Int16Array",
+  "Uint16Array",
+  "Int32Array",
+  "Uint32Array",
+  "Float16Array",
+  "Float32Array",
+  "Float64Array",
+  "BigInt64Array",
+  "BigUint64Array",
+] as const
+
+export type TypedArrayKind = (typeof typedArrayNames)[number]
+
+export type HostTypedArray =
+  | Int8Array
+  | Uint8Array
+  | Uint8ClampedArray
+  | Int16Array
+  | Uint16Array
+  | Int32Array
+  | Uint32Array
+  | Float16Array
+  | Float32Array
+  | Float64Array
+  | BigInt64Array
+  | BigUint64Array
+
+type HostKind = {
+  new (length: number): HostTypedArray
+  new (source: HostTypedArray): HostTypedArray
+  new (buffer: ArrayBuffer, byteOffset: number, length: number): HostTypedArray
+  readonly BYTES_PER_ELEMENT: number
+}
+
+/** The host constructor of a typed array kind. */
+export const hostKind = (kind: TypedArrayKind): HostKind => globalThis[kind] as unknown as HostKind
+
 /**
- * A `Uint8Array`: the host array does the byte clamping and ignores out-of-range writes, as JS does. It owns its
- * memory, unless it was made as a view over an `ArrayBuffer` the program has, which is then its `buffer`.
+ * A typed array: the host array of its kind converts what is written (wrapping, clamping, rounding) and ignores
+ * out-of-range writes, as JS does. It owns its memory, unless it was made as a view over an `ArrayBuffer` the program
+ * has, which is then its `buffer`.
  */
-export class Bytes extends Wrapper {
-  override readonly tag = "Uint8Array"
-  readonly bytes: Uint8Array
+export class TypedArrayObj extends Wrapper {
+  override readonly tag: TypedArrayKind
+  readonly array: HostTypedArray
   /** The program's `ArrayBuffer` for this memory, once one exists: views that share memory share it. */
   buffer: ArrayBufferObj | undefined
-  constructor(proto: Obj, bytes: Uint8Array, buffer?: ArrayBufferObj) {
+  constructor(proto: Obj, array: HostTypedArray, buffer?: ArrayBufferObj) {
     super(proto)
+    // Uint8Arrays, by far the most common, skip the host's tag getter and constructor lookup.
+    const bytes = array instanceof Uint8Array
+    this.tag = bytes ? "Uint8Array" : array[Symbol.toStringTag]
     // A host array that is a view (a pooled Buffer, a subarray) would otherwise expose memory the program can't see.
     const exclusive =
       buffer !== undefined ||
-      (bytes.constructor === Uint8Array &&
-        bytes.byteOffset === 0 &&
-        bytes.byteLength === bytes.buffer.byteLength &&
-        bytes.buffer instanceof ArrayBuffer)
-    this.bytes = exclusive ? bytes : new Uint8Array(bytes)
+      (array.constructor === (bytes ? Uint8Array : hostKind(this.tag)) &&
+        array.byteOffset === 0 &&
+        array.byteLength === array.buffer.byteLength &&
+        array.buffer instanceof ArrayBuffer)
+    this.array = exclusive ? array : new (hostKind(this.tag))(array)
     this.buffer = buffer
   }
   get memory(): ArrayBuffer {
-    return this.bytes.buffer as ArrayBuffer
+    return this.array.buffer as ArrayBuffer
   }
   /** The program `ArrayBuffer` for this memory, made when first asked for. */
   bufferObj(builtins: Builtins): ArrayBufferObj {
     return (this.buffer ??= new ArrayBufferObj(builtins.ArrayBuffer, this.memory))
   }
-  /** A view of `count` bytes from `start` on this one's memory, of this one's kind. */
-  view(builtins: Builtins, start: number, count: number): Bytes {
-    return this.derive(
-      builtins,
-      new Uint8Array(this.memory, this.bytes.byteOffset + start, count),
-      this.bufferObj(builtins),
-    )
+  /** The elements joined by `separator`, refused before joining when the text could not fit the string limit. */
+  join(separator: string): string {
+    const length = this.array.length
+    if (length > 0) checkStringLength(length + (length - 1) * separator.length)
+    const joined = this.array.join(separator)
+    checkStringLength(joined.length)
+    return joined
   }
   override toString() {
-    return this.bytes.join(",")
+    return this.join(",")
   }
   override inspect() {
-    return `Uint8Array(${this.bytes.length}) [${this.bytes.join(",")}]`
+    const array = this.array
+    // A BigInt kind's elements show with their `n`.
+    const big = array instanceof BigInt64Array || array instanceof BigUint64Array
+    const text = big && array.length > 0 ? `${this.join("n,")}n` : this.join(",")
+    return `${this.tag}(${array.length}) [${text}]`
   }
+  /** Host functions get a copy of the same kind. */
   override toHost() {
-    return new Uint8Array(this.bytes)
+    return this.array.slice()
   }
   override iterator(builtins: Builtins) {
     if (!builtins.Array.guard!.protector.intact) return undefined
     return new Position(this, "values", builtins.Array)
   }
   /**
-   * New bytes of this one's kind, as `slice`, `subarray`, `map` and `filter` make them (a Buffer's are a Buffer);
-   * `buffer` when they view this one's memory.
+   * A new typed array of this one's kind, as `slice`, `subarray`, `map` and `filter` make them (a Buffer's are a
+   * Buffer); `buffer` when it views this one's memory.
    */
-  derive(builtins: Builtins, bytes: Uint8Array, buffer?: ArrayBufferObj): Bytes {
-    return new Bytes(builtins.Uint8Array, bytes, buffer)
+  derive(builtins: Builtins, array: HostTypedArray, buffer?: ArrayBufferObj): TypedArrayObj {
+    return typedArray(builtins[this.tag], array, buffer)
   }
 }
 
-/** The memory an ArrayBuffer holds or a Uint8Array or DataView views, as bytes (not a copy); undefined for others. */
+/** A `Uint8Array` (or a `Buffer`), the kind with methods of its own. */
+export class Bytes extends TypedArrayObj {
+  declare readonly array: Uint8Array
+  get bytes(): Uint8Array {
+    return this.array
+  }
+  override derive(builtins: Builtins, array: HostTypedArray, buffer?: ArrayBufferObj): TypedArrayObj {
+    return new Bytes(builtins.Uint8Array, array, buffer)
+  }
+}
+
+/** A typed array over `array`, with prototype `proto`: a `Bytes` for a Uint8Array. */
+export const typedArray = (proto: Obj, array: HostTypedArray, buffer?: ArrayBufferObj): TypedArrayObj =>
+  array instanceof Uint8Array ? new Bytes(proto, array, buffer) : new TypedArrayObj(proto, array, buffer)
+
+/** A value as an element of `array` (ToBigInt for a BigInt array, otherwise ToNumber), without program methods. */
+export const toElement = (array: HostTypedArray, value: Value): number | bigint => {
+  if (!(array instanceof BigInt64Array || array instanceof BigUint64Array)) {
+    return typeof value === "number" ? value : coerceToNumber(value)
+  }
+  return toBigInt(value instanceof Obj ? value.toPrimitive("number") : value)
+}
+
+/** Writes an element of a host typed array, converting the value as an element write does. */
+export const setElement = (array: HostTypedArray, at: number, value: Value): void => {
+  ;(array as unknown as Array<number | bigint>)[at] = toElement(array, value)
+}
+
+/** The memory an ArrayBuffer holds or a typed array or DataView views, as bytes (not a copy); undefined for others. */
 export const binaryBytes = (value: Value): Uint8Array | undefined => {
   if (value instanceof ArrayBufferObj) return new Uint8Array(value.data)
   if (value instanceof Bytes) return value.bytes
-  if (value instanceof DataViewObj) {
-    return new Uint8Array(value.view.buffer, value.view.byteOffset, value.view.byteLength)
-  }
-  return undefined
+  const view = value instanceof TypedArrayObj ? value.array : value instanceof DataViewObj ? value.view : undefined
+  return view === undefined ? undefined : new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
 }
 
 /**
@@ -1065,11 +1143,11 @@ export const parseArrayIndex = (key: string | number): number | undefined => {
 const canonical = (key: PropertyKey): string | symbol => (typeof key === "symbol" ? key : String(key))
 
 /** Objects whose integer keys are live elements rather than own property slots. */
-type Indexed = Arr | Bytes
+type Indexed = Arr | TypedArrayObj
 
-const isIndexed = (target: Obj): target is Indexed => target instanceof Arr || target instanceof Bytes
+const isIndexed = (target: Obj): target is Indexed => target instanceof Arr || target instanceof TypedArrayObj
 
-const elements = (target: Indexed): Array<Value> | Uint8Array => (target instanceof Arr ? target.items : target.bytes)
+const elements = (target: Indexed): Array<Value> | HostTypedArray => (target instanceof Arr ? target.items : target.array)
 
 const index = (target: Obj, key: string | number | symbol): number | undefined =>
   isIndexed(target) && typeof key !== "symbol" ? parseArrayIndex(key) : undefined
@@ -1222,8 +1300,8 @@ export const hasPrototype = (value: Value, proto: Obj): boolean => {
 const writeElement = (target: Indexed, name: string | number | symbol, value: Value): boolean | undefined => {
   const at = index(target, name)
   if (at !== undefined) {
-    if (target instanceof Bytes) {
-      target.bytes[at] = typeof value === "number" ? value : coerceToNumber(value)
+    if (target instanceof TypedArrayObj) {
+      setElement(target.array, at, value)
       return true
     }
     if (!(at in target.items)) rejectAddition(target, at)
@@ -1452,7 +1530,7 @@ const defineElement = (target: Indexed, at: number, current: Slot | undefined, d
   if (isAccessorDescriptor(desc)) {
     throw typeError("Accessor properties are not supported on array elements; store the value or use a plain object.")
   }
-  if (target instanceof Bytes && at >= target.bytes.length) return false
+  if (target instanceof TypedArrayObj && at >= target.array.length) return false
   const shared = target instanceof Arr ? target.elements : data
   // An element's own() slot is always data.
   const base = (current as Attributes | undefined) ?? { writable: false, enumerable: false, configurable: false }
@@ -1466,7 +1544,7 @@ const defineElement = (target: Indexed, at: number, current: Slot | undefined, d
   }
   if (current === undefined || "value" in desc) {
     changed(target)
-    if (target instanceof Bytes) target.bytes[at] = coerceToNumber(desc.value)
+    if (target instanceof TypedArrayObj) setElement(target.array, at, desc.value)
     else target.items[at] = desc.value
   }
   return true
@@ -1490,7 +1568,7 @@ export const remove = (target: Obj, key: PropertyKey): boolean => {
   if (isIndexed(target)) {
     const at = index(target, name)
     if (at !== undefined) {
-      if (target instanceof Bytes) return !(at in target.bytes)
+      if (target instanceof TypedArrayObj) return !(at in target.array)
       if (at in target.items && !target.elements.configurable) return false
       changed(target)
       return delete target.items[at]

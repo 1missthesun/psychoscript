@@ -9,6 +9,8 @@ import {
   binaryBytes,
   Bytes,
   define,
+  type HostTypedArray,
+  TypedArrayObj,
   get,
   hidden,
   Obj,
@@ -28,8 +30,8 @@ export class BufferObj extends Bytes {
   override toHost() {
     return Buffer.from(this.bytes)
   }
-  override derive(builtins: Builtins, bytes: Uint8Array, buffer?: ArrayBufferObj) {
-    return new BufferObj(builtins.Buffer, bytes, buffer)
+  override derive(builtins: Builtins, bytes: HostTypedArray, buffer?: ArrayBufferObj) {
+    return new BufferObj(builtins.Buffer, bytes as Uint8Array, buffer)
   }
   override inspect() {
     const shown = Array.from(this.bytes.subarray(0, 50), (byte) => byte.toString(16).padStart(2, "0")).join(" ")
@@ -236,14 +238,14 @@ export const bufferGlobal = <R>(ctx: Interpreter<R>) => {
       3,
       (_, args) => {
         const view = args[0]
-        if (!(view instanceof Bytes)) {
+        if (!(view instanceof TypedArrayObj)) {
           throw fail(
             "TypeError",
             `The "view" argument must be an instance of TypedArray. Received ${describeValue(view)}`,
             "ERR_INVALID_ARG_TYPE",
           )
         }
-        return wrap(new Uint8Array(attempt(() => Buffer.copyBytesFrom(view.bytes, ...(args.slice(1, 3).map(argument) as [number?, number?])))))
+        return wrap(new Uint8Array(attempt(() => Buffer.copyBytesFrom(view.array, ...(args.slice(1, 3).map(argument) as [number?, number?])))))
       },
     ],
     ["from", 3, (_, args) => withReads(() => make(proto, args))],

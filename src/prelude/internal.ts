@@ -7,8 +7,9 @@ import { invalidData, rangeError, typeError } from "../runtime/model.js"
 import {
   Arr,
   Builtin,
-  ArrayBufferObj,
   binaryBytes,
+  Bytes,
+  TypedArrayObj,
   Callable,
   coerceToNumber,
   coerceToString,
@@ -46,10 +47,17 @@ import { builtinCodes } from "../prelude/bytecode.js"
 import { type Vm, VmInternalFn } from "../vm.js"
 
 /** The failure for bytes reaching the result boundary, which takes text. */
-const binaryAtBoundary = (value: Obj) =>
-  invalidData(
-    `${value instanceof ArrayBufferObj ? "An ArrayBuffer" : `A ${value.tag}`} cannot cross to the host; pass text instead, e.g. \`new TextDecoder().decode(bytes)\` or \`bytes.toBase64()\`.`,
+const binaryAtBoundary = (value: Obj) => {
+  const what = value.describe.replace(/^a/, "A")
+  if (value instanceof TypedArrayObj && !(value instanceof Bytes)) {
+    return invalidData(
+      `${what} cannot cross to the host as data; pass it to a host function, or its values, e.g. \`Array.from(values)\`.`,
+    )
+  }
+  return invalidData(
+    `${what} cannot cross to the host; pass text instead, e.g. \`new TextDecoder().decode(bytes)\` or \`bytes.toBase64()\`.`,
   )
+}
 
 /**
  * Lightweight internal callable for VM-only `$` intrinsics. Does not extend `Obj` or `Native`,

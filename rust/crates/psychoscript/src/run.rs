@@ -1031,6 +1031,12 @@ pub fn finish(r: Running) -> Outcome {
 
 /// The outcome of the run's program, or of a session's call, copied out of the VM: its result, warnings and logs.
 pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
+    outcome_for(vm, code, true)
+}
+
+/// Like [`outcome`], optionally skipping `Limits::max_result_bytes` (used for synthetic `Session::start` /
+/// `LiveSession::start` initialization whose outcome is always `Value::Undef` / `"null"`).
+pub(crate) fn outcome_for(vm: &mut Vm, code: &str, enforce_result_limit: bool) -> Outcome {
     if vm.outcome.is_some() {
         vm.heap_final();
     }
@@ -1065,6 +1071,27 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
             r
         }
     };
+    let result = match (result, vm.limits.max_result_bytes) {
+        (Ok(d), Some(limit)) if enforce_result_limit => {
+            let bytes = d.to_json_string().len();
+            if bytes > limit {
+                let setting = vm
+                    .limits
+                    .names
+                    .max_result_bytes()
+                    .unwrap_or("Limits::max_result_bytes");
+                Err(diagnostic(
+                    DiagnosticKind::ResultLimitExceeded,
+                    format!(
+                        "The result is {bytes} bytes of JSON, over its limit of {limit} bytes; raise {setting}."
+                    ),
+                ))
+            } else {
+                Ok(d)
+            }
+        }
+        (r, _) => r,
+    };
     let warnings = if result.is_ok() {
         warnings(vm, code)
     } else {
@@ -1091,6 +1118,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
             metadata,
         },
         vm.limits.max_output_bytes,
+        vm.limits.max_result_bytes.is_some(),
         dropped,
     )
 }
@@ -1478,11 +1506,17 @@ pub(crate) fn line_col_with_offset(code: &str, offset: u32, line_offset: u32) ->
 }
 
 /// Keeps the result and logs within `max_output_bytes`, the way the reference does. `dropped` counts the log
-/// lines the VM no longer kept once they passed the limit, so the report still names how many there were.
-fn bound_output(mut outcome: Outcome, max: Option<usize>, dropped: usize) -> Outcome {
+/// lines the VM no longer kept once they passed the limit, so the report still names how many there were. With
+/// `max_result_bytes` the result is held to that alone, whole or not at all, and the logs have `max_output_bytes`.
+fn bound_output(
+    mut outcome: Outcome,
+    max: Option<usize>,
+    separate_result: bool,
+    dropped: usize,
+) -> Outcome {
     let Some(max) = max else { return outcome };
     let mut value_bytes = 0;
-    if let Ok(v) = &outcome.result {
+    if !separate_result && let Ok(v) = &outcome.result {
         let text = v.to_json_string();
         value_bytes = text.len();
         if value_bytes > max {
