@@ -1,6 +1,6 @@
 [package]
 name = "psychoscript-std"
-version = "0.6.0"
+version = "0.6.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -34,7 +34,7 @@ modules = [
 ]
 
 [dependencies]
-psychoscript = { version = "0.8", path = "../psychoscript", default-features = false, features = ["compiler"] }
+psychoscript = { version = "0.8.1", path = "../psychoscript", default-features = false, features = ["compiler"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # The patterns a `seal` finds secrets with: psychoscript's own RegExp engine, already a dependency of it.
 regress = { version = "0.12.0", default-features = false, features = ["std"] }
