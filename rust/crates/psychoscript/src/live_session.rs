@@ -804,7 +804,7 @@ impl LiveSession {
         options: &ProgramOptions,
     ) -> Result<Self, Diagnostic> {
         let mut program = Program::live_session(rt, code, options);
-        let outcome = program.drive_session_guarded(|_| {});
+        let outcome = program.drive_session_start_guarded();
         match outcome.result {
             Ok(_) => {
                 // LiveSession does not expose durable Session::call exports; drop SessionState
@@ -1037,6 +1037,10 @@ impl LiveSession {
                     .names
                     .max_heap_bytes
                     .or(previous.names.max_heap_bytes),
+                max_result_bytes: limits
+                    .names
+                    .max_result_bytes
+                    .or(previous.names.max_result_bytes),
             },
             ..*limits
         };

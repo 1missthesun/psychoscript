@@ -621,9 +621,10 @@ impl Runtime {
     ///
     /// # Panics
     ///
-    /// When `timeout_ms`, `max_heap_bytes`, `max_source_bytes` or `max_steps` is `Some(0)`, or `max_value_depth` is `Some(0)` or
-    /// more than [`MAX_VALUE_DEPTH_LIMIT`](crate::MAX_VALUE_DEPTH_LIMIT), which the reference refuses with a
-    /// `RangeError`.
+    /// When `timeout_ms`, `max_result_bytes`, `max_heap_bytes`, `max_source_bytes` or `max_steps` is `Some(0)`, or
+    /// `max_value_depth` is `Some(0)` or more than [`MAX_VALUE_DEPTH_LIMIT`](crate::MAX_VALUE_DEPTH_LIMIT), or
+    /// `max_objects`, `max_strings` or `max_array_length` is `Some(0)` or more than
+    /// [`LIMIT_CEILING`](crate::LIMIT_CEILING), which the reference refuses with a `RangeError`.
     pub fn limits(mut self, limits: Limits) -> Self {
         if let Err(message) = limits.validate() {
             panic!("{message}");

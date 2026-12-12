@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Rust: `Limits::max_result_bytes` gives the run's result a limit of its own. Set, a result up to it comes back whole
+  whatever `max_output_bytes` is, which then bounds the logs alone, and a larger one fails the run with the new kind
+  `ResultLimitExceeded` ("The result is N bytes of JSON, over its limit of M bytes") instead of becoming a truncated
+  string, with `LimitNames::max_result_bytes` naming the embedder's setting. Unset (the default), nothing changes: the
+  result shares `max_output_bytes` with the logs, as in the reference. Saved with a run when set.
+
 - Rust: an `ObjectLimitExceeded` or `StringLimitExceeded` stop has the location of the program line it happened on, as
   a thrown error has (`MemoryLimitExceeded` stays unlocated, as the reference's is). `Limits::names` (`LimitNames`) lets the embedder name the setting
   behind each limit, so the message says `raise max_objects.` where the setting is the embedder's; unset, the messages

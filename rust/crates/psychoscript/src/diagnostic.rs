@@ -4,9 +4,10 @@
 use std::fmt;
 
 /// What the embedder calls the settings behind [`Limits`]: a limit stop's message names the setting that raises it.
-/// `None` (the default, or an empty/whitespace-only string) names the `Limits` field (`Limits::max_objects`), and
-/// `MemoryLimitExceeded` then names none. Host configuration, like [`Runtime::locale`](crate::Runtime::locale): never
-/// saved with a run, so a resumed run or restored session takes the names of the runtime that resumes it.
+/// `None` (the default, or an empty/whitespace-only string) names the `Limits` field (`Limits::max_objects`,
+/// `Limits::max_result_bytes`), and `MemoryLimitExceeded` then names none. Host configuration, like
+/// [`Runtime::locale`](crate::Runtime::locale): never saved with a run, so a resumed run or restored session takes the
+/// names of the runtime that resumes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LimitNames {
     /// The setting [`Limits::max_objects`] comes from, as in `"raise max_objects"`.
@@ -15,6 +16,8 @@ pub struct LimitNames {
     pub max_strings: Option<&'static str>,
     /// The setting [`Limits::max_heap_bytes`] comes from.
     pub max_heap_bytes: Option<&'static str>,
+    /// The setting [`Limits::max_result_bytes`] comes from.
+    pub max_result_bytes: Option<&'static str>,
 }
 
 impl LimitNames {
@@ -29,12 +32,21 @@ impl LimitNames {
     pub(crate) fn max_heap_bytes(self) -> Option<&'static str> {
         self.max_heap_bytes.filter(|s| !s.trim().is_empty())
     }
+
+    pub(crate) fn max_result_bytes(self) -> Option<&'static str> {
+        self.max_result_bytes.filter(|s| !s.trim().is_empty())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Limits {
     pub timeout_ms: Option<u64>,
     pub max_output_bytes: Option<usize>,
+    /// The most bytes of JSON the run's result may be, on its own: a result over it fails the run with
+    /// [`DiagnosticKind::ResultLimitExceeded`], and `max_output_bytes` then bounds the logs alone. `None` (the default)
+    /// is the reference's behaviour: the result shares `max_output_bytes` with the logs and a result over it is cut into
+    /// a string. Rust-only, as `max_source_bytes` is.
+    pub max_result_bytes: Option<usize>,
     /// The most bytes the run's heap may hold: everything it can still reach, in the size model the reference
     /// shares (see `heap.rs`), not the process's memory. A run over it stops with `MemoryLimitExceeded`.
     pub max_heap_bytes: Option<u64>,
@@ -112,6 +124,9 @@ impl Limits {
         if self.max_steps == Some(0) {
             return Err("max_steps must be at least 1.".into());
         }
+        if self.max_result_bytes == Some(0) {
+            return Err("max_result_bytes must be at least 1.".into());
+        }
         for (name, set) in [
             ("max_objects", self.max_objects),
             ("max_strings", self.max_strings),
@@ -157,6 +172,8 @@ pub enum DiagnosticKind {
     MemoryLimitExceeded,
     /// The run took more steps than `max_steps`.
     StepExceeded,
+    /// The run's result is more JSON than `max_result_bytes`.
+    ResultLimitExceeded,
     /// The run held `max_objects` live objects and needed another.
     ObjectLimitExceeded,
     /// The run held `max_strings` live strings and needed another.
@@ -179,6 +196,7 @@ impl DiagnosticKind {
             DiagnosticKind::SliceExceeded => "SliceExceeded",
             DiagnosticKind::MemoryLimitExceeded => "MemoryLimitExceeded",
             DiagnosticKind::StepExceeded => "StepExceeded",
+            DiagnosticKind::ResultLimitExceeded => "ResultLimitExceeded",
             DiagnosticKind::ObjectLimitExceeded => "ObjectLimitExceeded",
             DiagnosticKind::StringLimitExceeded => "StringLimitExceeded",
             DiagnosticKind::ExecutionFailure => "ExecutionFailure",
@@ -197,6 +215,7 @@ impl DiagnosticKind {
             "SliceExceeded" => DiagnosticKind::SliceExceeded,
             "MemoryLimitExceeded" => DiagnosticKind::MemoryLimitExceeded,
             "StepExceeded" => DiagnosticKind::StepExceeded,
+            "ResultLimitExceeded" => DiagnosticKind::ResultLimitExceeded,
             "ObjectLimitExceeded" => DiagnosticKind::ObjectLimitExceeded,
             "StringLimitExceeded" => DiagnosticKind::StringLimitExceeded,
             "ExecutionFailure" => DiagnosticKind::ExecutionFailure,

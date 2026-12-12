@@ -257,6 +257,9 @@ pub struct Program {
     move_away: bool,
     /// A session's run, which stays when it stops, for the session's next call (`session.rs`).
     session: bool,
+    /// True while driving `Session::start` / `LiveSession::start` top-level initialization, whose synthetic
+    /// `Value::Undef` (`"null"`) outcome never returns a user JSON result and skips `Limits::max_result_bytes`.
+    session_starting: bool,
 }
 
 impl Program {
@@ -283,6 +286,7 @@ impl Program {
             worker: None,
             move_away: false,
             session: false,
+            session_starting: false,
         }
     }
 
@@ -392,6 +396,16 @@ impl Program {
         if r.vm.fatal.is_none() {
             r.vm.gc_idle();
         }
+        outcome
+    }
+
+    /// Drives a session's synthetic startup (`Session::start` / `LiveSession::start`), skipping
+    /// `Limits::max_result_bytes` on its synthetic `Value::Undef` (`"null"`) outcome while still enforcing it on
+    /// subsequent calls and module evaluations.
+    pub(crate) fn drive_session_start_guarded(&mut self) -> Outcome {
+        self.session_starting = true;
+        let outcome = self.drive_session_guarded(|_| {});
+        self.session_starting = false;
         outcome
     }
 
@@ -780,7 +794,11 @@ impl Program {
             let State::Running(r) = &mut self.state else {
                 unreachable!()
             };
-            return Poll::Ready(Ok(RunOutcome::Done(run::outcome(&mut r.vm, &r.code))));
+            return Poll::Ready(Ok(RunOutcome::Done(run::outcome_for(
+                &mut r.vm,
+                &r.code,
+                !self.session_starting,
+            ))));
         }
         let State::Running(r) = std::mem::replace(&mut self.state, State::Done) else {
             unreachable!()

@@ -34,7 +34,7 @@ pub struct Session {
 impl Session {
     pub(crate) fn start(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> (Self, Outcome) {
         let mut program = Program::session(rt, code, options);
-        let outcome = program.drive_session_guarded(|_| {});
+        let outcome = program.drive_session_start_guarded();
         if let (Err(failed), Some(vm)) = (&outcome.result, program.session_vm()) {
             vm.fatal
                 .get_or_insert_with(|| (failed.kind.clone(), failed.message.to_run_text()));
