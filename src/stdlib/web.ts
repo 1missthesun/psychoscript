@@ -11,7 +11,9 @@ import {
   isRuntimeReference,
   Arr,
   ArrayBufferObj,
-  Bytes,
+  hostKind,
+  typedArray,
+  TypedArrayObj,
   DataViewObj,
   DateObj,
   ErrorObj,
@@ -82,11 +84,11 @@ export const structuredCloneGlobal = <R>(ctx: Interpreter<R>) =>
       }
       // Views keep sharing memory in the copy: each buffer is copied once.
       if (value instanceof ArrayBufferObj) return remember(new ArrayBufferObj(builtins.ArrayBuffer, memory(value.data)))
-      if (value instanceof Bytes) {
-        const bytes = value.bytes
-        const copy = new Uint8Array(memory(value.memory), bytes.byteOffset, bytes.length)
+      if (value instanceof TypedArrayObj) {
+        const array = value.array
+        const copy = new (hostKind(value.tag))(memory(value.memory), array.byteOffset, array.length)
         const buffer = value.buffer === undefined ? undefined : (clone(value.buffer) as ArrayBufferObj)
-        return remember(new Bytes(builtins.Uint8Array, copy, buffer))
+        return remember(typedArray(builtins[value.tag], copy, buffer))
       }
       if (value instanceof DataViewObj) {
         const buffer = clone(value.buffer) as ArrayBufferObj
@@ -136,10 +138,12 @@ export const cryptoGlobal = <R>(ctx: Interpreter<R>) => {
       "getRandomValues",
       1,
       (_, args) => {
-        if (!(args[0] instanceof Bytes)) {
-          throw typeError(`crypto.getRandomValues expects a Uint8Array, received ${describeValue(args[0])}.`)
+        const target = args[0]
+        if (!(target instanceof TypedArrayObj) || /^Float/.test(target.tag)) {
+          const expected = target instanceof TypedArrayObj ? "an integer typed array" : "a Uint8Array"
+          throw typeError(`crypto.getRandomValues expects ${expected}, received ${describeValue(target)}.`)
         }
-        crypto.getRandomValues(args[0].bytes)
+        crypto.getRandomValues(target.array as Uint8Array)
         return args[0]
       },
     ],

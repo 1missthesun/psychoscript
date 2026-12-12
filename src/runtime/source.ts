@@ -16,6 +16,7 @@ export class Source {
     readonly id: string,
     readonly code: string,
     program: Program | (() => Program),
+    readonly typescript = false,
   ) {
     this.tree = program
     if (typeof program !== "function") this.numbered = numberNodes(program, this)

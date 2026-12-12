@@ -480,6 +480,7 @@ fn named() -> LimitNames {
         max_objects: Some("max_objects"),
         max_strings: Some("max_strings"),
         max_heap_bytes: Some("max_heap_mb"),
+        ..LimitNames::default()
     }
 }
 
@@ -691,6 +692,7 @@ fn live_session_enter_and_enter_with_preserve_location_and_limit_names() {
             max_objects: Some("host_max_objects"),
             max_strings: Some("host_max_strings"),
             max_heap_bytes: Some("host_max_heap_bytes"),
+            ..LimitNames::default()
         },
         ..Limits::default()
     });
@@ -795,6 +797,7 @@ fn empty_and_whitespace_limit_names_fall_back_to_unset() {
             max_objects: blank,
             max_strings: blank,
             max_heap_bytes: blank,
+            max_result_bytes: blank,
         };
         let obj_out = Runtime::make()
             .limits(Limits {

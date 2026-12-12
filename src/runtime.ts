@@ -16,7 +16,14 @@ import {
   SuspendError,
   type Suspended,
 } from "./runtime/execute.js"
-import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "./runtime/options.js"
+import {
+  type CompileOptions,
+  type Globals,
+  makeSetup,
+  type Options,
+  type ProgramOptions,
+  type SuspendOptions,
+} from "./runtime/options.js"
 import {
   CellSession,
   type RestoreSessionOptions,
@@ -47,6 +54,7 @@ export type {
   UnloadResult,
 }
 export type {
+  CompileOptions,
   GlobalObject,
   Globals,
   Limits,
@@ -79,6 +87,7 @@ export type Runtime = {
    */
   readonly compile: (
     code: string,
+    options?: CompileOptions,
   ) => { readonly ok: true; readonly value: Script } | { readonly ok: false; readonly error: Diagnostic }
   /**
    * A suspended run (its `state`, or that state as bytes) as a program to continue in this runtime, which must be the
@@ -167,12 +176,15 @@ export const warmup = (): Promise<void> => warmupVm()
 export const make = <const G extends Globals = {}>(options: Options<G> = {}): Runtime => {
   const setup = makeSetup<never>(options)
   const start = (code: string | Script, programOptions?: ProgramOptions) =>
-    makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId))
+    makeProgram(() =>
+      startProgram(setup, code, programOptions?.bindings, programOptions?.runId, programOptions?.typescript),
+    )
   return {
     execute: (code, executeOptions) =>
       aborting(finishExecution(start(code, executeOptions).run({ signal: executeOptions?.signal })), executeOptions?.signal),
     program: (code, programOptions) => wrap(start(code, programOptions)),
-    compile: compileProgram,
+    compile: (code, compileOptions) =>
+      compileProgram(code, { typescript: compileOptions?.typescript ?? setup.typescript }),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))),
     experimental: {
       session: (sessionOptions) => wrapSession(CellSession.create(setup, sessionOptions)),

@@ -18,7 +18,14 @@ import {
   SuspendError,
   type Suspended,
 } from "../runtime/execute.js"
-import { type Globals, makeSetup, type Options, type ProgramOptions, type SuspendOptions } from "../runtime/options.js"
+import {
+  type CompileOptions,
+  type Globals,
+  makeSetup,
+  type Options,
+  type ProgramOptions,
+  type SuspendOptions,
+} from "../runtime/options.js"
 import {
   CellSession,
   type RestoreSessionOptions,
@@ -49,6 +56,7 @@ export type {
   UnloadResult,
 }
 export type {
+  CompileOptions,
   GlobalObject,
   Globals,
   Limits,
@@ -70,6 +78,7 @@ export type Runtime<R = never> = {
    */
   readonly compile: (
     code: string,
+    options?: CompileOptions,
   ) => { readonly ok: true; readonly value: Script } | { readonly ok: false; readonly error: Diagnostic }
   /**
    * A suspended run (its `state`, or that state as bytes) as a program to continue in this runtime, which must be the
@@ -180,13 +189,19 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
   type R = Services<G>
   const setup = { ...makeSetup<R>(options), adapt }
   const program = (code: string | Script, programOptions?: ProgramOptions): Program<R> =>
-    wrap(makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)))
+    wrap(
+      makeProgram(() =>
+        startProgram(setup, code, programOptions?.bindings, programOptions?.runId, programOptions?.typescript),
+      ),
+    )
   return {
     execute: (code, programOptions) =>
       Effect.flatMap(Effect.context<R>(), (services) =>
         fromPromise((signal) =>
           finishExecution(
-            makeProgram(() => startProgram(setup, code, programOptions?.bindings, programOptions?.runId)).run({
+            makeProgram(() =>
+              startProgram(setup, code, programOptions?.bindings, programOptions?.runId, programOptions?.typescript),
+            ).run({
               signal,
               context: services,
             }),
@@ -194,7 +209,8 @@ export const make = <const G extends Globals = {}>(options: Options<G> = {}): Ru
         ),
       ) as Effect.Effect<Result, never, R>,
     program,
-    compile: compileProgram,
+    compile: (code, compileOptions) =>
+      compileProgram(code, { typescript: compileOptions?.typescript ?? setup.typescript }),
     resume: (state) => wrap(makeProgram(() => resumeProgram(setup, state))) as Program<R, SnapshotError>,
     experimental: {
       session: (sessionOptions) => wrapSession(CellSession.create(setup, sessionOptions)),

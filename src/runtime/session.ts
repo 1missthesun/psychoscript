@@ -26,7 +26,7 @@ import {
   instantiate,
   missingGlobalObject,
   type Outcome,
-  parseProgram,
+  parseSource,
   type Result,
   type RunOptions,
   savedGlobalObject,
@@ -36,7 +36,7 @@ import {
 } from "./execute.js"
 import type { Interpreter } from "./interpreter.js"
 import { type Binding, type Diagnostic, PendingThrow } from "./model.js"
-import { Arr, ArrayBufferObj, Bytes, DataViewObj, isPlainObject, MapObj, Obj, ownKeys, SetObj, type Value } from "./objects.js"
+import { Arr, ArrayBufferObj, DataViewObj, isPlainObject, MapObj, Obj, ownKeys, SetObj, TypedArrayObj, type Value } from "./objects.js"
 import type { ProgramOptions, SuspendOptions } from "./options.js"
 import { typeofValue } from "./references.js"
 import { type Completion, Interruption } from "./signals.js"
@@ -59,6 +59,11 @@ export type SessionOptions = ProgramOptions & {
 export type RestoreSessionOptions = {
   /** Required when the saved session contains unloaded bindings. */
   readonly store?: SessionStore | undefined
+  /**
+   * Whether the restored session's new cells default to erasable TypeScript (see `CompileOptions.typescript`).
+   * Defaults to the restoring runtime's `typescript` option. Saved cells keep the mode they were written in.
+   */
+  readonly typescript?: boolean | undefined
 }
 
 export type UnloadResult = {
@@ -141,6 +146,7 @@ export class CellSession<R = never> {
   private readonly run: { id: string; metadata: Json }
   private readonly hostNames: ReadonlySet<string>
   private readonly store: SessionStore | undefined
+  private readonly typescript: boolean
   private driver: Driver | undefined = undefined
   private appliedTag: number | undefined = undefined
   private nextSource = 0
@@ -161,6 +167,7 @@ export class CellSession<R = never> {
     ctx: Interpreter<R>,
     hostNames: ReadonlySet<string>,
     store: SessionStore | undefined,
+    typescript: boolean,
   ) {
     this.setup = setup
     this.run = run
@@ -169,6 +176,7 @@ export class CellSession<R = never> {
     this.idleLogs = ctx.logs
     this.hostNames = hostNames
     this.store = store
+    this.typescript = typescript
     ctx.vm.sessionCells = this.bindingsMap
     ctx.vm.hosts.runId = run.id
     ctx.vm.onTagChange = (tag) => this.switchTag(tag)
@@ -218,7 +226,15 @@ export class CellSession<R = never> {
   static create<R>(setup: Setup<R>, options?: SessionOptions): CellSession<R> {
     const run = { id: options?.runId ?? crypto.randomUUID(), metadata: null as Json }
     const hostNames = new Set<string>()
-    const session = new CellSession(setup, run, instantiate(setup, run, options?.bindings, true, hostNames), hostNames, options?.store)
+    const typescript = options?.typescript ?? setup.typescript
+    const session = new CellSession(
+      setup,
+      run,
+      instantiate(setup, run, options?.bindings, true, hostNames),
+      hostNames,
+      options?.store,
+      typescript,
+    )
     session.bindGlobalObject()
     return session
   }
@@ -277,7 +293,8 @@ export class CellSession<R = never> {
     const hostNames = new Set<string>()
     const ctx = instantiate(resumed, run, undefined, true, hostNames)
     const freshGlobals = allowSuspended ? undefined : new Map(ctx.globalScope)
-    const session = new CellSession(resumed, run, ctx, hostNames, options?.store)
+    const typescript = options?.typescript ?? setup.typescript
+    const session = new CellSession(resumed, run, ctx, hostNames, options?.store, typescript)
     const pending = allowSuspended ? new Map<string, unknown>() : undefined
     const snapshot = ctx.vm.restore(state, {
       parse: parseSavedSource,
@@ -290,7 +307,13 @@ export class CellSession<R = never> {
       },
     })
     for (const source of snapshot.header.sources) {
-      session.sources.set(source.id, { id: source.id, code: source.code, textHash: source.hash, outer: source.outer! })
+      session.sources.set(source.id, {
+        id: source.id,
+        code: source.code,
+        textHash: source.hash,
+        outer: source.outer!,
+        ...(source.typescript ? { typescript: true as const } : {}),
+      })
     }
     session.nextSource = snapshot.header.session!.nextSource
     // Keys recorded by a version that saves the global object in the header. A state without it was last saved by a
@@ -513,7 +536,8 @@ export class CellSession<R = never> {
     const failed = (error: Diagnostic): Result => ({ ok: false, error, metadata: this.run.metadata })
     if (code.trim().length === 0) return failed({ kind: "ParseError", message: "Code cannot be empty." })
     const id = nextCellId(ctx, this.nextSource)
-    const parsed = parseProgram(code, id.name)
+    const typescript = options?.typescript ?? this.typescript
+    const parsed = parseSource(code, id.name, typescript)
     if (!parsed.ok) return failed(parsed.error)
     try {
       const cellBindings = buildCellBindings(ctx, this.hostNames, options?.bindings)
@@ -594,7 +618,13 @@ export class CellSession<R = never> {
       const tag = this.nextTag++
       const runId = options?.runId ?? this.baseRunId
       this.nextSource = id.counter
-      this.sources.set(id.name, { id: id.name, code, textHash, outer: compiled.outer })
+      this.sources.set(id.name, {
+        id: id.name,
+        code,
+        textHash,
+        outer: compiled.outer,
+        ...(typescript ? { typescript: true as const } : {}),
+      })
       ctx.vm.hosts.cellRunIds.set(tag, runId)
       ctx.vm.hosts.cellNextIds.set(tag, 0)
       ctx.vm.startCell(tag, parsed.source, compiled.codes, cells)
@@ -1335,8 +1365,8 @@ const encodePendingCells = (
     ],
   ])
 
-const parseSavedSource = (code: string, id: string) => {
-  const parsed = parseProgram(code, id)
+const parseSavedSource = (code: string, id: string, typescript?: boolean) => {
+  const parsed = parseSource(code, id, typescript === true)
   if (!parsed.ok) throw new SnapshotError(`A saved source no longer parses: ${parsed.error.message}`)
   return parsed.source
 }
@@ -1382,7 +1412,7 @@ const encodedBytes = (item: Value, size: number): number => {
   if (item instanceof Arr) return 120 + size
   if (item instanceof MapObj) return 200 + 2 * size
   if (item instanceof SetObj) return 200 + size
-  if (item instanceof ArrayBufferObj || item instanceof DataViewObj || item instanceof Bytes) return 100 + (size * 4) / 3
+  if (item instanceof ArrayBufferObj || item instanceof DataViewObj || item instanceof TypedArrayObj) return 100 + (size * 4) / 3
   return 70 + 4 * size
 }
 
@@ -1416,7 +1446,7 @@ const ownSize = (value: Obj): number => {
   if (value instanceof SetObj) return value.set.size
   if (value instanceof ArrayBufferObj) return value.data.byteLength
   if (value instanceof DataViewObj) return value.view.byteLength
-  if (value instanceof Bytes) return value.bytes.byteLength
+  if (value instanceof TypedArrayObj) return value.array.byteLength
   return value.props.size
 }
 
