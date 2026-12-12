@@ -4963,3 +4963,33 @@ fn a_session_round_trips_a_json_import() {
         .expect("the session restores");
     assert_eq!(call(&mut restored), json!([41, 2]));
 }
+
+#[test]
+fn a_call_of_an_import_that_starts_a_statement_keeps_automatic_semicolon_insertion() {
+    let dir = TempDir::new("asi-call");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source(
+            "m.js",
+            "export function a() { return 1 }\nexport function b() { return 2 }\nexport function t(s) { return s.raw[0] }",
+        )),
+        dir.path(),
+    );
+    // No semicolon after `a()`: a line can't go on with an identifier, so ASI ends the statement there and `b()`
+    // is a statement of its own, as in Node and the reference.
+    assert_eq!(
+        bench.ok("import {a,b} from './m.js'\nconst x=a()\nb()\nreturn x\n"),
+        json!(1)
+    );
+    // The same for a tagged template, a call that goes on (`b().toFixed`), and statement positions without braces.
+    assert_eq!(
+        bench.ok(
+            "import {a,b,t} from './m.js'\nlet n = 0\nconst x=a()\nt`k`\nb().toFixed()\nif (x) b()\nelse n = 9\nfor (const i of [1]) b()\nreturn [x, n]\n"
+        ),
+        json!([1, 0])
+    );
+    // A call of an import that starts a statement after an assignment leaves the assignment alone.
+    assert_eq!(
+        bench.ok("import {a} from './m.js'\nlet v\nv = 0\na()\nreturn v\n"),
+        json!(0)
+    );
+}

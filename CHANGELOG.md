@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Rust (std modules): a call of a named import that starts a statement after a line with no semicolon
+  (`const x = a()` then `b()`) is a statement of its own, as automatic semicolon insertion makes it in the reference and
+  Node. The lowering rewrote `b()` to `(0, ns.b)()`, which went on from the line before as `a()(0, ns.b)()` and failed
+  with "The called value is not a function".
+
 - Snapshots write and read the bytes of an `ArrayBuffer` (and the typed arrays and `DataView`s over it) with the
   engine's `Uint8Array.prototype.toBase64` and `Uint8Array.fromBase64` where it has them: saving a session that holds
   8 MiB of bytes took about 1.5 ms instead of 75 ms on Bun 1.4.4. The text is the same, so snapshots and the format

@@ -1380,6 +1380,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             id: &self.id,
             edits: &mut self.edits,
             consumed: HashSet::new(),
+            statement_starts: HashSet::new(),
         };
         visitor.visit_program(program);
     }
@@ -1481,6 +1482,8 @@ struct Rewrite<'s> {
     id: &'s str,
     edits: &'s mut Vec<Edit>,
     consumed: HashSet<u32>,
+    /// Where expression statements start: a call target rewritten there must not start with `(`.
+    statement_starts: HashSet<u32>,
 }
 
 impl Rewrite<'_> {
@@ -1497,10 +1500,18 @@ impl Rewrite<'_> {
         self.bound(reference).map(ImportBinding::access)
     }
 
-    /// What a direct call or tag becomes: `(0, ns.x)` keeps its this undefined, a namespace stays itself.
+    /// What a direct call or tag becomes: `(0, ns.x)` keeps its this undefined, a namespace stays itself. At the start
+    /// of an expression statement it is `void 0,(0, ns.x)`: a statement starting with `(` would go on from a previous
+    /// line that has no semicolon (`a()\n(0, ns.b)()` is one call), where the identifier it replaces ends that line
+    /// by automatic semicolon insertion. The comma keeps the statement's value, also as the body of an `if`.
     fn call_target(&self, reference: &IdentifierReference<'_>) -> Option<String> {
         let binding = self.bound(reference)?;
         Some(match binding {
+            ImportBinding::Property { .. }
+                if self.statement_starts.contains(&reference.span.start) =>
+            {
+                format!("void 0,(0,{})", binding.access())
+            }
             ImportBinding::Property { .. } => format!("(0,{})", binding.access()),
             ImportBinding::Namespace { module_var } => module_var.clone(),
         })
@@ -1610,6 +1621,11 @@ impl<'a> Visit<'a> for Rewrite<'_> {
             );
         }
         walk::walk_assignment_target_property_identifier(self, property);
+    }
+
+    fn visit_expression_statement(&mut self, statement: &ExpressionStatement<'a>) {
+        self.statement_starts.insert(statement.span.start);
+        walk::walk_expression_statement(self, statement);
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
