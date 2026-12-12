@@ -215,6 +215,39 @@ fn redact(output: &[u8], needles: &[Zeroizing<Vec<u8>>], kept: &[Range<usize>]) 
     out
 }
 
+/// Returns the length of the longest proper prefix of `needle` that is a suffix of `tail`,
+/// in O(tail.len()) time via the KMP prefix function.
+///
+/// Callers guarantee `tail.len() < needle.len()`, so any prefix of `needle` matching a suffix of
+/// `tail` lies within `needle[..tail.len()]` and is strictly shorter than `needle`.
+fn longest_prefix_suffix(tail: &[u8], needle: &[u8]) -> usize {
+    let pattern = &needle[..tail.len()];
+    if pattern.is_empty() {
+        return 0;
+    }
+    let mut pi = vec![0usize; pattern.len()];
+    let mut k = 0usize;
+    for i in 1..pattern.len() {
+        while k > 0 && pattern[k] != pattern[i] {
+            k = pi[k - 1];
+        }
+        if pattern[k] == pattern[i] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+    let mut matched = 0usize;
+    for &byte in tail {
+        while matched > 0 && pattern[matched] != byte {
+            matched = pi[matched - 1];
+        }
+        if pattern[matched] == byte {
+            matched += 1;
+        }
+    }
+    matched
+}
+
 /// Redacts `needles` from a drained output stream capped at `cap` visible bytes. `output` may hold up to
 /// `lookahead` extra bytes past `cap` so a secret straddling `cap` is matched whole and replaced before trimming
 /// to `cap`. Under `DrainCut::BeyondBuffer`, any trailing prefix of a needle longer than the lookahead is also
@@ -240,14 +273,13 @@ fn redact_capped(
                 continue;
             }
             let first_possible = output.len().saturating_sub(max_tail);
-            for start in first_possible..visible {
-                if partial_start.is_some_and(|best| start >= best) {
-                    break;
-                }
-                if needle.starts_with(&output[start..]) {
-                    partial_start = Some(start);
-                    break;
-                }
+            if partial_start.is_some_and(|best| first_possible >= best) {
+                continue;
+            }
+            let matched = longest_prefix_suffix(&output[first_possible..], needle);
+            if matched > lookahead {
+                let start = output.len() - matched;
+                partial_start = Some(partial_start.map_or(start, |best| best.min(start)));
             }
         }
         if let Some(mut start) = partial_start {
@@ -649,6 +681,53 @@ mod unit_tests {
         assert_eq!(
             redact_capped(raw_overlap, 16, DrainCut::BeyondBuffer, &needles_overlap),
             b"01234567890[secret]"
+        );
+
+        // Periodic prefix fallback: "ABABABAB" against "ABABACDEF" falls back to border "ABAB" at index 7.
+        let raw_periodic = b"xxxABABABAB";
+        let needles_periodic = [z(b"ABABACDEF")];
+        assert_eq!(
+            redact_capped(raw_periodic, 10, DrainCut::BeyondBuffer, &needles_periodic),
+            b"xxxABAB[secret]"
+        );
+    }
+
+    #[test]
+    fn redact_capped_backstop_is_linear_and_exact_for_large_secrets() {
+        // Adversarial repetitive input: 'A' * M needle against 'A' * (cap + lookahead - 1) + 'B'
+        // would take O(cap * M) with naive scanning, but completes in linear time with KMP.
+        let cap = 64 * 1024;
+        let lookahead = MAX_LOOKAHEAD_BYTES;
+        let needle_len = cap + lookahead;
+        let needle = vec![b'A'; needle_len];
+        let mut raw = vec![b'A'; cap + lookahead - 1];
+        raw.push(b'B');
+        let start = Instant::now();
+        let redacted = redact_capped(&raw, cap, DrainCut::BeyondBuffer, &[z(&needle)]);
+        let elapsed = start.elapsed();
+        assert_eq!(redacted.len(), cap);
+        assert!(redacted.iter().all(|&b| b == b'A'));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "KMP backstop took unexpectedly long: {elapsed:?}"
+        );
+
+        // Exact redaction on a split > 64 KiB secret straddling cap + MAX_LOOKAHEAD_BYTES.
+        let mut big_secret = Vec::with_capacity(MAX_LOOKAHEAD_BYTES + 16 * 1024);
+        big_secret.extend_from_slice(b"SECRET_PREFIX_");
+        big_secret.resize(MAX_LOOKAHEAD_BYTES + 16 * 1024 - 4, b'S');
+        big_secret.extend_from_slice(b"_END");
+        let secret_visible_prefix = 1024;
+        let leading = vec![b'x'; cap - secret_visible_prefix];
+        let mut split_raw = Vec::with_capacity(cap + lookahead);
+        split_raw.extend_from_slice(&leading);
+        let split_secret_bytes = secret_visible_prefix + lookahead;
+        assert!(split_secret_bytes < big_secret.len());
+        split_raw.extend_from_slice(&big_secret[..split_secret_bytes]);
+        let expected = [leading.as_slice(), REDACTED].concat();
+        assert_eq!(
+            redact_capped(&split_raw, cap, DrainCut::BeyondBuffer, &[z(&big_secret)]),
+            expected
         );
     }
 }

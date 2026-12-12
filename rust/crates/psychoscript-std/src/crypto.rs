@@ -455,7 +455,14 @@ fn key_prefix() -> Option<Arc<str>> {
 }
 
 fn key_index(value: Option<&HostValue>, prefix: Option<&str>) -> Option<usize> {
-    value?.as_str()?.strip_prefix(prefix?)?.parse().ok()
+    let rest = value?.as_str()?.strip_prefix(prefix?)?;
+    if rest.is_empty()
+        || !rest.bytes().all(|byte| byte.is_ascii_digit())
+        || (rest.len() > 1 && rest.starts_with('0'))
+    {
+        return None;
+    }
+    rest.parse().ok()
 }
 
 pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
@@ -823,5 +830,70 @@ mod tests {
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &pub_bytes)
             .verify(b"hello", &sig)
             .expect("signature verifies against P-256 public key");
+    }
+
+    #[test]
+    fn key_index_rejects_non_canonical_numeric_suffixes() {
+        use super::key_index;
+        use psychoscript::HostValue;
+
+        let prefix = Some("0123456789abcdef0123456789abcdef:");
+        let h = |s: &str| HostValue::from(format!("0123456789abcdef0123456789abcdef:{s}"));
+        assert_eq!(key_index(Some(&h("0")), prefix), Some(0));
+        assert_eq!(key_index(Some(&h("1")), prefix), Some(1));
+        assert_eq!(key_index(Some(&h("42")), prefix), Some(42));
+        for bad in ["", "+0", "+1", "-0", "00", "01", "007", " 0", "0 ", "0a"] {
+            assert_eq!(
+                key_index(Some(&h(bad)), prefix),
+                None,
+                "non-canonical suffix {bad:?} must be rejected"
+            );
+        }
+
+        // End-to-end: forging prefix + "+0" or prefix + "00" on a CryptoKey fails with InvalidAccessError.
+        let std = Std::new(Host::new(std::env::temp_dir())).expect("std builds");
+        let rt = Runtime::make().extension(std);
+        let out = rt.execute(
+            r#"
+            const alg = { name: "HMAC", hash: "SHA-256" };
+            const enc = (s) => new TextEncoder().encode(s);
+            const key = await crypto.subtle.importKey("raw", enc("secret"), alg, false, ["sign", "verify"]);
+            const msg = enc("payload");
+            const sig = await crypto.subtle.sign("HMAC", key, msg);
+            const prefix = key._id.slice(0, key._id.lastIndexOf(":") + 1);
+            const results = [];
+            for (const suffix of ["+0", "00"]) {
+                const forged = Object.create(Object.getPrototypeOf(key));
+                forged._id = prefix + suffix;
+                let signErr = "succeeded";
+                try {
+                    await crypto.subtle.sign("HMAC", forged, msg);
+                } catch (e) {
+                    signErr = [e instanceof DOMException, e.name];
+                }
+                let verifyErr = "succeeded";
+                try {
+                    await crypto.subtle.verify("HMAC", forged, sig, msg);
+                } catch (e) {
+                    verifyErr = [e instanceof DOMException, e.name];
+                }
+                results.push({ suffix, signErr, verifyErr });
+            }
+            return results;
+            "#,
+        );
+        let val = out.json().expect("script succeeds");
+        for entry in val.as_array().expect("array result") {
+            assert_eq!(
+                entry["signErr"],
+                serde_json::json!([true, "InvalidAccessError"]),
+                "forged sign must fail: {entry}"
+            );
+            assert_eq!(
+                entry["verifyErr"],
+                serde_json::json!([true, "InvalidAccessError"]),
+                "forged verify must fail: {entry}"
+            );
+        }
     }
 }

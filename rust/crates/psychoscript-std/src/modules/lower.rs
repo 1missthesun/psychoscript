@@ -368,6 +368,20 @@ impl<'a> Visit<'a> for DepthCheck {
         }
         self.depth -= 1;
     }
+
+    fn visit_ts_qualified_name(&mut self, it: &TSQualifiedName<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_ts_qualified_name(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_ts_namespace_declaration(self, it);
+        }
+        self.depth -= 1;
+    }
 }
 
 /// The error a parse failure becomes, located at the first byte of what oxc names.
