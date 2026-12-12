@@ -48,6 +48,8 @@ const ps = (await import(base + (bun ? "index.ts" : "index.js"))) as {
   toBytes: (snapshot: Snapshot) => Uint8Array
 }
 const VmClass = ((await import(base + (bun ? "vm.ts" : "vm.js"))) as { Vm: typeof Vm }).Vm
+// A host warms the VM up at startup; a checkout from before `Runtime.warmup` does it in its first run instead.
+await (ps.Runtime as { warmup?: () => Promise<void> }).warmup?.()
 const importMs = performance.now() - t0
 const exec = VmClass.prototype["exec"] as () => number
 const jsc = bun ? await import("bun:jsc") : undefined

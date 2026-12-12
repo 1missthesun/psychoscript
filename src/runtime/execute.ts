@@ -2,12 +2,13 @@ import { Parser, type Program } from "acorn"
 import { fromJson, type Json } from "../data.js"
 import type { CaptureOptions } from "../snapshot.js"
 import { type Call, DurableFn, Interrupted } from "./contract.js"
-import { fromBytes, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
+import { fromBytes, type Header, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { normalizeError } from "./errors.js"
+import { globalObjectNameProblem } from "./options.js"
 import { hostGlobals } from "./extensions.js"
 import { createBuiltins } from "./intrinsics.js"
 import { Interpreter } from "./interpreter.js"
-import type { Value } from "./objects.js"
+import { isPlainObject, type Value } from "./objects.js"
 import { type Diagnostic, formatLocation, sourceLocation } from "./model.js"
 import { CANCELLED, Driver, SUSPENDED } from "./driver.js"
 import { DEFAULT_VALUE_DEPTH, fitsBigIntSize } from "./limits.js"
@@ -287,15 +288,41 @@ export const resumeProgram = <R>(
           maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
           maxValueDepth: saw.limits.maxValueDepth,
         },
+        globalObject: savedGlobalObject(setup, saw),
       }
       const run: Run = { id: saw.runId, metadata: saw.metadata }
-      const fresh = instantiate(resumed, run)
+      const hostNames = new Set<string>()
+      const fresh = instantiate(resumed, run, undefined, false, hostNames)
       const snapshot = restoreInto(state, fresh.vm)
       checkDurableCalls(fresh)
+      if (resumed.globalObject !== undefined) {
+        resumeGlobalObject(fresh, resumed.globalObject, hostNames, saw.globalObject !== undefined)
+      }
       return new Running(resumed, snapshot.header.budget.activeMs, () => [fresh, run] as const, true)
   } catch (error) {
     throw error instanceof SnapshotError ? error : new SnapshotError(String(error))
   }
+}
+
+/**
+ * The global object a restored state runs with: the one it was saved with, which the restoring runtime's own option
+ * must match in name and `undeclaredAssignment`, or the runtime's own when it was saved without one.
+ */
+export const savedGlobalObject = <R>(setup: Setup<R>, saw: Header): Setup<R>["globalObject"] => {
+  const saved = saw.globalObject
+  const option = setup.globalObject
+  if (saved === undefined) return option
+  const problem = globalObjectNameProblem(saved.name)
+  if (problem !== undefined) throw new SnapshotError(`This state's ${problem}`)
+  if (option === undefined) return { name: saved.name, properties: {}, create: saved.undeclaredAssignment === "create" }
+  const assignment = option.create ? "create" : "throw"
+  if (option.name !== saved.name || assignment !== saved.undeclaredAssignment) {
+    throw new SnapshotError(
+      `This state was saved with globalObject { name: '${saved.name}', undeclaredAssignment: '${saved.undeclaredAssignment}' }, ` +
+        `but this runtime's is { name: '${option.name}', undeclaredAssignment: '${assignment}' }.`,
+    )
+  }
+  return option
 }
 
 /** Verifies every in-flight `started` durable call still resolves to a durable function on `ctx`. */
@@ -336,6 +363,33 @@ export const instantiate = <R>(
   ctx.vm.globalObject = setup.globalObject
   return ctx
 }
+
+/**
+ * A resumed run's global object: the one it was saved with, which must still be a plain object no host global shadows,
+ * or a new one when it was saved without one (by a runtime without `globalObject`, or a version before it), as a new
+ * run would get. The program never saw one then, so it can't depend on its contents. A state whose header names the
+ * global object (`inHeader`) must have that binding.
+ */
+const resumeGlobalObject = <R>(
+  ctx: Interpreter<R>,
+  option: NonNullable<Setup<R>["globalObject"]>,
+  hostNames: ReadonlySet<string>,
+  inHeader: boolean,
+): void => {
+  if (hostNames.has(option.name)) {
+    throw new SnapshotError(`globalObject.name '${option.name}' is already a global: a host global.`)
+  }
+  const saved = ctx.globalScope.get(option.name)
+  if (saved === undefined && inHeader) throw missingGlobalObject(option.name)
+  if (saved === undefined) return bindGlobalObject(ctx, option)
+  if (!isPlainObject(saved.value)) {
+    throw new SnapshotError(`The run's '${option.name}' binding can't be the global object: it isn't a plain object.`)
+  }
+}
+
+/** A state whose header names a global object it has no binding for. */
+export const missingGlobalObject = (name: string) =>
+  new SnapshotError(`This state was saved with the global object '${name}', but has no binding of that name.`)
 
 /** A new run's global object, bound beside its host globals, which it may not shadow. */
 const bindGlobalObject = <R>(ctx: Interpreter<R>, option: NonNullable<Setup<R>["globalObject"]>): void => {

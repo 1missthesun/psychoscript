@@ -74,8 +74,8 @@ export type Options<G extends Globals = Globals> = {
   readonly translate?: Translate | undefined
   /**
    * The JavaScript engine running psychoscript: `"jsc"` (Bun, Safari), `"v8"` (Node, Chrome) or `"spidermonkey"`
-   * (Firefox). Only a speed hint: it picks the program that warms the VM up when the process's first run starts, so
-   * the first runtime made with it decides. Without one: `"jsc"` on Bun, `"v8"` on Node and Deno, and elsewhere a
+   * (Firefox). Only a speed hint: it picks the program `Runtime.warmup()` runs, so the first runtime made with it
+   * decides. Without one: `"jsc"` on Bun, `"v8"` on Node and Deno, and elsewhere a
    * guess from `Error.stack`'s layout.
    */
   readonly engine?: Engine | undefined
@@ -138,12 +138,17 @@ export const makeSetup = <R>(options: Options<Globals>): Setup<R> => {
   return setup
 }
 
+/** What makes `name` unusable as `globalObject.name`, as "globalObject.name …", or undefined when it's fine. */
+export const globalObjectNameProblem = (name: unknown): string | undefined => {
+  if (typeof name !== "string" || !/^[A-Za-z_$][\w$]*$/.test(name)) return "globalObject.name must be an identifier."
+  if (globalNames.has(name)) return `globalObject.name '${name}' is a built-in global.`
+  return undefined
+}
+
 const validateGlobalObject = (option: GlobalObject | undefined): Setup<unknown>["globalObject"] => {
   if (option === undefined) return undefined
-  if (typeof option.name !== "string" || !/^[A-Za-z_$][\w$]*$/.test(option.name)) {
-    throw new RangeError("globalObject.name must be an identifier.")
-  }
-  if (globalNames.has(option.name)) throw new RangeError(`globalObject.name '${option.name}' is a built-in global.`)
+  const problem = globalObjectNameProblem(option.name)
+  if (problem !== undefined) throw new RangeError(problem)
   const assignment = option.undeclaredAssignment ?? "throw"
   if (assignment !== "throw" && assignment !== "create") {
     throw new RangeError('globalObject.undeclaredAssignment must be "throw" or "create".')

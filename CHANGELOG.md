@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- **Breaking (speed only):** the VM no longer warms up implicitly in the first run of a process. Call
+  `await Runtime.warmup()` (in `psychoscript/effect`, the `Runtime.warmup` effect) once at startup: it runs the
+  warm-up program on a scratch runtime of its own, off any run or session. A long-lived Bun host that skips it can run
+  some programs 2-4x slower after it has run many others; nothing else changes.
+
+- `globalObject` fix: a snapshot records the global object's name and `undeclaredAssignment` in
+  `header.globalObject`. Restoring or resuming it on a runtime without the option uses that global object, where bare
+  names used to stop resolving to it; a runtime whose option has another name or `undeclaredAssignment` fails with a
+  `SnapshotError` (`This state was saved with globalObject { name: 'globalThis', undeclaredAssignment: 'create' }, but
+  this runtime's is ...`), where a session used to get a second global object beside the saved one. A header whose
+  name is a built-in global (`Math`), or names a global object the state has no binding for, fails with a
+  `SnapshotError` too; only a state without `header.globalObject` gets a new global object made for it. Snapshots of
+  runtimes without the option are unchanged.
+
+- `globalObject` fixes: a one-shot run suspended without a global object (by a runtime without the option, or an
+  earlier version) and resumed with it gets a new one, where reading an undeclared name used to fail with `The global
+  object 'globalThis' isn't a plain object`; one whose binding of that name isn't a plain object, or that a host global
+  shadows, fails to resume with a `SnapshotError`. A name an unloaded session global object doesn't have resolves without
+  loading it: unloading records the object's own keys with the binding (saved in snapshots as `globalKeys`; older
+  snapshots without it load the object as before). Restoring a state without `header.globalObject` drops recorded keys,
+  since a version that doesn't save the header doesn't keep them up to date either. Closure writes are as fast as before
+  0.17.1 again.
+
+- Fix (sessions): a load from `SessionStore` that leaves the binding unloaded fails the cell with a `SnapshotError`
+  (`Loading the session binding 'x' from the store left it unloaded, so the cell can't continue.`) instead of loading
+  it again forever, and a run of loads the store answers at once (or from an `async` wrapper that settles in
+  microtasks) yields to the event loop, so `timeoutMs` and abort signals still stop it. A cell that redeclares unloaded
+  bindings loads them in batches of 16 concurrent reads and is prepared once more after, where it used to parse and
+  compile again after each one (180 bindings: 0.5-3 s of a blocked event loop, now ~15 ms). Loading counts toward its
+  `timeoutMs`: before each batch it checks its abort signal and deadline (so a cell whose parse and compile used up its
+  time reads nothing), between batches it yields to the event loop, and a cell that expires while it's prepared again
+  fails before it starts, so neither a store that answers at once nor one that never answers holds it past them.
+  A store that throws for one read while another fails or is still pending fails the cell with every read observed (no
+  unhandled rejection), and a read that settles later loads nothing. Reads a failed cell gave up on are never joined by
+  a later fault, even while other cells keep the session busy: the next fault reads the store again. A cell after one that timed out on a store read that never settles reads the store again, where it
+  used to wait on the same read.
+
 - Rust (std modules): a call of a named import that starts a statement after a line with no semicolon
   (`const x = a()` then `b()`) is a statement of its own, as automatic semicolon insertion makes it in the reference and
   Node. The lowering rewrote `b()` to `(0, ns.b)()`, which went on from the line before as `a()(0, ns.b)()` and failed

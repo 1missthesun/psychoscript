@@ -1,9 +1,9 @@
-import { parse, type AwaitExpression, type Expression, type MemberExpression, type NewExpression } from "acorn"
+import { type AwaitExpression, type Expression, type MemberExpression, type NewExpression } from "acorn"
 import type { Diagnostic } from "./runtime/model.js"
 import { conversions, isSupportedCallback } from "./runtime/callback.js"
 import { isHostStackOverflow, locate, materialize, stackFrame, traceFailure } from "./runtime/errors.js"
 import type { Interpreter } from "./runtime/interpreter.js"
-import { type Builtins, createBuiltins, createErrorValue, isErrorType } from "./runtime/intrinsics.js"
+import { type Builtins, createErrorValue, isErrorType } from "./runtime/intrinsics.js"
 import {
   checkArrayLength,
   checkStringLength,
@@ -100,7 +100,6 @@ import {
   Resume,
 } from "./runtime/signals.js"
 import { Source, sourceOf } from "./runtime/source.js"
-import { currentEngine } from "./engine.js"
 import type { HostCall, Reaction, Resolving, Stop } from "./scheduler.js"
 import { compiledPrelude } from "./prelude/prelude.js"
 import { constructRegExp } from "./stdlib/regexp.js"
@@ -177,6 +176,10 @@ const INITIAL_FUEL = 10_000
  */
 const NATIVE_FUEL = 50
 const SLICE_MS = 1
+
+// An unloaded global object's recorded keys (`globalKeys`) as a set, made on the first miss. A new unload records a
+// new array, so an entry never goes stale.
+const globalKeySets = new WeakMap<ReadonlyArray<string>, ReadonlySet<string>>()
 
 export const Mode = {
   CALLER: 0,
@@ -284,7 +287,11 @@ export class VmInternalFn {
  *   - `slice`: the time slice is over; yield to the host scheduler and call `run()` again;
  *   - `done(completion)`: the program's body ended; host calls may still be running (`diagnostics()` reports
  *     unhandled rejections);
- *   - `stuck(node)`: nothing is queued or running, and the body awaits something that can never settle.
+ *   - `stuck(node)`: nothing is queued or running, and the body awaits something that can never settle;
+ *   - `fault(unloaded)`: the job on the stack needs an unloaded session binding; load it and call `run()` again,
+ *     which runs the faulting op again from its start.
+ *
+ *   `Driver.run` is the only loop over `run()`; it handles every kind of `Stop`.
  * - **Host calls.** `complete(id, completion)` reports how a handed-over call ended, at any time between `run()`s: a
  *   blocking call's outcome continues the job that made it; a concurrent call's waits in the inbox and settles its
  *   promise in a later job, in completion order. Unknown or completed ids are ignored. `call(id)`/`calls()` list the
@@ -328,13 +335,30 @@ export class Vm {
    * assigning an undeclared name creates its property. Names no scope declares fall back to its own properties.
    */
   globalObject: { readonly name: string; readonly create: boolean } | undefined = undefined
-  /** Persistent top-level bindings for a session so unresolved reads from earlier cells can see names declared later. */
-  sessionCells: ReadonlyMap<string, { readonly cell: Cell }> | undefined = undefined
+  /**
+   * Persistent top-level bindings for a session so unresolved reads from earlier cells can see names declared later.
+   * `globalKeys` is set on the global object's binding while it is unloaded (see `mayHaveGlobal`).
+   */
+  sessionCells: ReadonlyMap<string, { readonly cell: Cell; readonly globalKeys?: ReadonlyArray<string> }> | undefined =
+    undefined
+  /**
+   * The cell of the session binding that holds the global object, which no write may replace. Set when the session binds
+   * or adopts it; the cell stays the same for the session's life (faulting in replaces its value, not the cell).
+   */
+  globalCell: Cell | undefined = undefined
   /** Number of session binding cells currently holding an `UnloadedCell` placeholder. */
   unloadedCount = 0
   /** The session cell running now, which every binding read or write stamps on its `Cell` (`Cell.used`). */
   currentCell = 0
-  /** Pending cell fault when `exec()` paused before an upvalue op. */
+  /**
+   * Pending cell fault when `exec()` paused before an upvalue op.
+   *
+   * Faults are restartable: an op that can fault (return `EXEC_FAULT`, or throw an `UnloadedCell` from a helper) must
+   * not change registers, `sp` or any other state before its fault point. It saves `frame.pc` at its own start and
+   * `frame.sp` as the op found it, and the whole op runs again once the binding is loaded. `regs[sp++] = helper(…)`
+   * breaks this: `sp` moves before the helper faults, and the saved stack keeps a stray slot.
+   * `test/unload-fuzz.test.ts` checks it against a session that never unloads.
+   */
   fault: UnloadedCell | undefined = undefined
   /**
    * The reads an iterator op replays while it runs again after a getter (`Mode.REDO`). It never outlives the
@@ -375,7 +399,6 @@ export class Vm {
 
   /** Queues the program's body as the root frame, from its bytecode (`compileCodes`) when it is compiled already. */
   start(source: Source, compiled?: ReadonlyArray<Code> | RangeError, cells = EMPTY_CELLS): void {
-    if (!warmed) warmupVm(this.ctx)
     this.ctx.sources.set(source.id, source)
     const codes = compiled ?? compileCodes(source)
     // A program nested deeper than the compiler's host stack fails the run, as running it would.
@@ -408,7 +431,6 @@ export class Vm {
 
   /** Enqueues a concurrent session cell's root frame under `tag` without disturbing any currently running stack. */
   startCell(tag: number, source: Source, compiled: ReadonlyArray<Code>, cells: ReadonlyArray<Cell>): void {
-    if (!warmed) warmupVm(this.ctx)
     this.ctx.sources.set(source.id, source)
     this.sourceCodes.set(source.id, compiled)
     const progCode = compiled[0]!
@@ -920,7 +942,7 @@ export class Vm {
             const cell = cells[idx]!
             if (
               (kind !== 1 && (cell.v === hole || kind === 2)) ||
-              (this.globalObject !== undefined && cell === this.sessionCells?.get(this.globalObject.name)?.cell)
+              cell === this.globalCell
             ) {
               this.failPut(frame, fcode.upvalNames[idx]!, cell.v, pc, sp)
             }
@@ -1905,7 +1927,7 @@ export class Vm {
         frame.sp = sp
         throw referenceError(this.tdzMessage(name), fcode.siteAt(pc))
       }
-      if (this.globalObject !== undefined) {
+      if (this.globalObject !== undefined && this.mayHaveGlobal(name)) {
         const slot = own(this.globalTarget(frame, pc, sp), name)
         if (slot !== undefined) {
           const value = this.globalProperty(slot, frame, name, pc, sp)
@@ -1931,7 +1953,12 @@ export class Vm {
   private execPutGlobal(frame: Frame, name: string, pc: number, sp: number): void {
     const fcode = frame.code
     const global = this.ctx.globalScope.get(name)
-    if (global === undefined && this.globalObject !== undefined && this.sessionCells?.get(name) === undefined) {
+    if (
+      global === undefined &&
+      this.globalObject !== undefined &&
+      this.sessionCells?.get(name) === undefined &&
+      (this.globalObject.create || this.mayHaveGlobal(name))
+    ) {
       const target = this.globalTarget(frame, pc, sp)
       const slot = own(target, name)
       if (slot !== undefined || this.globalObject.create) {
@@ -1950,10 +1977,21 @@ export class Vm {
     throw typeError(`Cannot assign to constant '${name}'.`, fcode.siteAt(pc))
   }
 
+  // Whether the global object may have own property `name`, so a miss never loads it: an unloaded one answers from the
+  // keys recorded when it was unloaded. One unloaded by an older version has no record, and only loading it tells.
+  private mayHaveGlobal(name: string): boolean {
+    if (!(this.globalCell?.v instanceof UnloadedCell)) return true
+    const keys = this.sessionCells!.get(this.globalObject!.name)!.globalKeys
+    if (keys === undefined) return true
+    let set = globalKeySets.get(keys)
+    if (set === undefined) globalKeySets.set(keys, (set = new Set(keys)))
+    return set.has(name)
+  }
+
   // The global object: its session binding (loaded first when unloaded), or the run's global binding.
   private globalTarget(frame: Frame, pc: number, sp: number): Obj {
     const name = this.globalObject!.name
-    const cell = this.sessionCells?.get(name)?.cell
+    const cell = this.globalCell
     const value = cell === undefined ? this.ctx.globalScope.get(name)?.value : cell.v
     if (cell !== undefined) {
       if (this.unloadedCount > 0 && value instanceof UnloadedCell) {
@@ -3650,9 +3688,7 @@ export class Vm {
         const cell = op === Op.PUT_CELL ? (regs[bx] as Cell) : cells[bx]!
         if (
           (a !== PutKind.INIT && (cell.v === HOLE || a === PutKind.CONST)) ||
-          (op === Op.PUT_UPVAL &&
-            this.globalObject !== undefined &&
-            cell === this.sessionCells?.get(this.globalObject.name)?.cell)
+          (op === Op.PUT_UPVAL && cell === this.globalCell)
         ) {
           this.failPut(frame, (op === Op.PUT_CELL ? fcode.localNames : fcode.upvalNames)[bx]!, cell.v, pc, sp)
         }
@@ -4227,9 +4263,7 @@ const normalizeItems = (value: unknown) => {
   value.items[0] = first
 }
 
-let warmed = false
-
-// The first run in a process starts with this program, so the VM's main loop is first compiled from most of its
+// `Runtime.warmup()` runs this program on a scratch VM, so the VM's main loop is first compiled from most of its
 // instructions and kinds of values, not only from what the first program happens to run.
 export const warmupSource = (wide: boolean) =>
   [
@@ -4321,25 +4355,3 @@ const WIDE_ROUND = [
   '    try { const s = "s"; s.x = r } catch {}',
 ]
 
-const warmupVm = (ctx: Interpreter<unknown>): void => {
-  warmed = true
-  const source = warmupSource(currentEngine() !== "v8")
-  try {
-    // Warm up the shared Vm.exec code on a disposable interpreter with fresh built-ins and no
-    // host globals, session cells, or globalObject so caller/restored state is never touched.
-    const Scratch = ctx.constructor as new (options: { readonly builtins: Builtins }) => Interpreter<unknown>
-    const scratch = new Scratch({ builtins: createBuiltins() })
-    const ast = parse(source, {
-      ecmaVersion: "latest",
-      sourceType: "script",
-      allowReturnOutsideFunction: true,
-    })
-    const warmup = new Source("<warmup>", source, ast)
-    scratch.vm.start(warmup)
-    for (;;) {
-      const stop = scratch.vm.run()
-      if (stop.kind !== "slice") break
-    }
-  } catch {
-  }
-}

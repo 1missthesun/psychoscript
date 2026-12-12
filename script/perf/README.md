@@ -7,7 +7,7 @@ cannot see that, so the runner has six cells:
 
 | cell | what one process does | answers |
 |---|---|---|
-| `cold` | import psychoscript, `Runtime.make`, first `execute` of one target (`empty`, `agent`) | startup cost |
+| `cold` | import psychoscript and `Runtime.warmup()` (timed together as import), `Runtime.make`, first `execute` of one target (`empty`, `agent`) | startup cost |
 | `warm` | one target: 3 untimed runs, then `--iters` timed runs | the best case, a fresh process per program |
 | `polluted` | the fixed history (`corpus/history.ts`, 52 programs) twice in one order, then every target timed | the long-lived host; compare to warm |
 | `mixed` | 30 agent-style bodies (`corpus/agents.ts`), each with unique source text, round after round in one Runtime | the typical small run, parse and compile included |

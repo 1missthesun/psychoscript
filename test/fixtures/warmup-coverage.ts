@@ -4,7 +4,8 @@ import { codeCoverageForFile } from "bun:jsc"
 import path from "node:path"
 import { Runtime } from "../../src/index.js"
 
-await Runtime.make({ engine: "jsc" }).execute("return 1")
+Runtime.make({ engine: "jsc" })
+await Runtime.warmup()
 const file = path.join(import.meta.dir, "../../src/vm.ts")
 const source = (await Bun.file(file).text()).split("\n")
 const start = source.indexOf("  private exec(): number {") + 1

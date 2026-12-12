@@ -42,6 +42,11 @@ export type SavedCellBinding = {
   /** As of the last save (`Cell.used` has later uses); absent in snapshots made before it was saved. */
   lastUsedCell?: number
   summary?: BindingSummary
+  /**
+   * While the binding holding the global object is unloaded, the object's own string keys, so a lookup of a name it
+   * doesn't have needn't load it. Absent in snapshots made before it was saved, and on every other binding.
+   */
+  globalKeys?: ReadonlyArray<string>
 }
 
 export type SavedCellSource = {
@@ -95,7 +100,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       ctor: Vm,
       anchor: "vm",
       fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome", "activeTag", "cellOutcomes"],
-      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "globalObject", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner", "currentCell"],
+      skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "globalObject", "globalCell", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner", "currentCell"],
       reset: restoreStack,
     },
     {
@@ -307,6 +312,14 @@ export const captureVm = (
       limits: options.limits ?? { timeoutMs: null, maxOutputBytes: null },
       budget: { activeMs: options.activeMs ?? 0 },
       metadata: options.metadata ?? null,
+      ...(vm.globalObject === undefined
+        ? {}
+        : {
+            globalObject: {
+              name: vm.globalObject.name,
+              undeclaredAssignment: vm.globalObject.create ? ("create" as const) : ("throw" as const),
+            },
+          }),
       ...(session === undefined
         ? {}
         : {
@@ -522,6 +535,12 @@ const checkSavedBinding = (entry: unknown): SavedCellBinding => {
     ) {
       return invalid("invalid session binding summary.")
     }
+  }
+  if (
+    entry.globalKeys !== undefined &&
+    (!Array.isArray(entry.globalKeys) || !entry.globalKeys.every((key) => typeof key === "string"))
+  ) {
+    return invalid("invalid session binding global keys.")
   }
   return entry as unknown as SavedCellBinding
 }
