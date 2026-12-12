@@ -37,8 +37,9 @@ struct State {
     keys: Vec<String>,
     /// The canvas sizes the program received.
     sizes: HashMap<String, (u32, u32)>,
-    /// Each canvas's version last presented, and whether it was opaque.
-    versions: HashMap<String, (u64, bool)>,
+    /// Each canvas's last seen version, and the `opaque` state last told as `Live` (`None` for a
+    /// pre-removal baseline).
+    versions: HashMap<String, (u64, Option<bool>)>,
     /// After a loss, until the new device (or until the first device is made): what the program posts meanwhile.
     held: Option<Vec<Held>>,
     /// The program was told it has a GPU while the device was still being made.
@@ -427,11 +428,11 @@ impl LiveGpu {
                 continue;
             }
             let Some(c) = gpu.canvas(key) else { continue };
-            let opaque = c.alpha == psychoscript_gpu::AlphaMode::Opaque;
-            let seen = st.versions.insert(key.clone(), (c.version, opaque));
-            if seen.is_some_and(|(v, _)| v == c.version) {
+            if st.versions.get(key).is_some_and(|&(v, _)| v == c.version) {
                 continue;
             }
+            let opaque = c.alpha == psychoscript_gpu::AlphaMode::Opaque;
+            let seen = st.versions.insert(key.clone(), (c.version, Some(opaque)));
             self.surfaces.frame(
                 key,
                 Frame {
@@ -440,7 +441,7 @@ impl LiveGpu {
                     dev: dev.clone(),
                 },
             );
-            if seen.is_none_or(|(_, o)| o != opaque) {
+            if seen.and_then(|(_, o)| o) != Some(opaque) {
                 self.tell(Some(key), GpuCanvasState::Live { opaque });
             }
         }
@@ -511,6 +512,9 @@ fn canvases_in(st: &mut State, surfaces: &Surfaces, keys: &[String]) {
             if !st.keys.contains(k) {
                 let (w, h) = st.sizes.get(k).copied().unwrap_or((0, 0));
                 gpu.resize(k, w, h);
+                if let Some(c) = gpu.canvas(k) {
+                    st.versions.insert(k.clone(), (c.version, None));
+                }
             }
         }
     }

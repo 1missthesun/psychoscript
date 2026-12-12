@@ -478,6 +478,13 @@ enum At {
 
 /// How long a probed run thread has to answer: wake, and poll its pending calls.
 const PROBE_GRACE: Duration = Duration::from_millis(30);
+/// Ceiling for `LiveOptions::slice_budget_ms` so `Instant::now() + budget` cannot overflow on
+/// iOS/macOS (`mach_absolute_time` u64 ns) or 32-bit Android.
+const MAX_SLICE_BUDGET_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
+fn slice_budget(ms: u64) -> Duration {
+    Duration::from_millis(ms.clamp(1, MAX_SLICE_BUDGET_MS))
+}
 
 /// One wake-up's posts: JSON, or an encoder's bytes.
 #[derive(Default)]
@@ -982,7 +989,7 @@ impl Control {
     }
 
     fn budget(&self) -> Duration {
-        Duration::from_millis(self.options.slice_budget_ms.max(1))
+        slice_budget(self.options.slice_budget_ms)
     }
 
     /// Host code starts on the run's thread: its time isn't the VM's.
@@ -1544,5 +1551,21 @@ fn set_field(meta: &mut Data, name: &str, value: Data) {
             Some((_, v)) => *v = value,
             None => fields.push((HostString::from(name), value)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slice_budget_is_clamped_to_safe_bounds() {
+        assert_eq!(slice_budget(0), Duration::from_millis(1));
+        assert_eq!(slice_budget(50), Duration::from_millis(50));
+        assert_eq!(
+            slice_budget(u64::MAX),
+            Duration::from_millis(MAX_SLICE_BUDGET_MS)
+        );
+        assert!(Instant::now().checked_add(slice_budget(u64::MAX)).is_some());
     }
 }

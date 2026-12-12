@@ -161,43 +161,39 @@ fn public_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn public_v6(ip: Ipv6Addr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-        return false;
-    }
     if let Some(v4) = ip.to_ipv4_mapped() {
         return public_v4(v4);
     }
-    let segments = ip.segments();
-    // ULA (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10).
-    if (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfe80
-        || (segments[0] & 0xffc0) == 0xfec0
-    {
+    let s = ip.segments();
+    // NAT64 well-known prefix (RFC 6052, 64:ff9b::/96): check the embedded IPv4 (required on
+    // IPv6-only cellular networks).
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+        return public_v4(v4_of(s[6], s[7]));
+    }
+    // Allowlist global unicast (2000::/3); everything else (0000::/8, 0100::/8, 5f00::/16,
+    // 64:ff9b:1::/48, fe00::/9, ULA, link-local, site-local, multicast, unassigned) is blocked.
+    if (s[0] & 0xe000) != 0x2000 {
         return false;
-    }
-    // Documentation (2001:db8::/32), Teredo (2001::/32), and RFC 6666 discard-only (100::/64).
-    if (segments[0] == 0x2001 && (segments[1] == 0x0db8 || segments[1] == 0))
-        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
-    {
-        return false;
-    }
-    // Deprecated IPv4-compatible (::a.b.c.d) and RFC 2765 IPv4-translated (::ffff:0:a.b.c.d).
-    if segments[0..6] == [0, 0, 0, 0, 0, 0] || segments[0..6] == [0, 0, 0, 0, 0xffff, 0] {
-        return public_v4(v4_of(segments[6], segments[7]));
-    }
-    // NAT64: RFC 6052 well-known prefix (64:ff9b::/96) checks the embedded IPv4; RFC 8215
-    // local-use (64:ff9b:1::/48) is always non-public.
-    if segments[0] == 0x0064 && segments[1] == 0xff9b {
-        if segments[2] == 1 {
-            return false;
-        }
-        if segments[2..6] == [0, 0, 0, 0] {
-            return public_v4(v4_of(segments[6], segments[7]));
-        }
     }
     // 6to4 (2002::/16) embeds an IPv4 address in segments 1..=2.
-    if segments[0] == 0x2002 {
-        return public_v4(v4_of(segments[1], segments[2]));
+    if s[0] == 0x2002 && !public_v4(v4_of(s[1], s[2])) {
+        return false;
+    }
+    // Non-globally-reachable ranges inside 2000::/3: Teredo (2001::/32), benchmarking
+    // (2001:2::/48), ORCHID (2001:10::/28), ORCHIDv2 (2001:20::/28), Drone Remote ID
+    // (2001:30::/28), and documentation (2001:db8::/32, 3fff::/20).
+    if (s[0] == 0x2001
+        && (s[1] == 0
+            || (s[1] == 0x0002 && s[2] == 0)
+            || matches!(s[1] & 0xfff0, 0x0010 | 0x0020 | 0x0030)
+            || s[1] == 0x0db8))
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+    {
+        return false;
+    }
+    // ISATAP (RFC 5214) embeds an IPv4 address in the lower 32 bits.
+    if (s[4] & 0xfcff) == 0 && s[5] == 0x5efe {
+        return public_v4(v4_of(s[6], s[7]));
     }
     true
 }
