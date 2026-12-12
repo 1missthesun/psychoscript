@@ -54,6 +54,7 @@ export type SavedCellSource = {
   readonly code: string
   readonly textHash: string
   readonly outer: ReadonlyArray<readonly [string, CellBindingKind]>
+  readonly typescript?: true
 }
 
 export type CaptureOptions = {
@@ -78,7 +79,7 @@ export type CaptureOptions = {
 
 export type RestoreOptions = {
   /** Parses a saved program source (cached by text for single-run snapshots). */
-  readonly parse: (code: string, id: string) => Source
+  readonly parse: (code: string, id: string, typescript?: boolean) => Source
   readonly interruption: () => Interruption
   /** Target maps filled in place when restoring a session snapshot. */
   readonly session?: {
@@ -292,6 +293,7 @@ export const captureVm = (
           code: source.code,
           hash: hash(source.code),
           bytecode: vm.sourceCodes.get(source.id)![0]!.source.hash,
+          ...(source.typescript ? { typescript: true } : {}),
         }))
       : [...session.sources.values()]
           .filter((source) => usedSources!.has(source.id))
@@ -300,6 +302,7 @@ export const captureVm = (
             code: source.code,
             hash: source.textHash,
             bytecode: vm.sourceCodes.get(source.id)![0]!.source.hash,
+            ...(source.typescript ? { typescript: true } : {}),
             outer: source.outer,
           }))
   const snapshot: Snapshot = {
@@ -377,7 +380,7 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
   }
   for (const source of header.sources) {
     if (hash(source.code) !== source.hash) throw new SnapshotError(`Source ${source.id} does not match its hash.`)
-    const parsed = options.parse(source.code, source.id)
+    const parsed = options.parse(source.code, source.id, source.typescript)
     if (parsed.id !== source.id || vm.sourceCodes.has(source.id)) {
       throw new SnapshotError(`Source ${source.id} is not a program source.`)
     }
@@ -993,6 +996,7 @@ export const captureIsland = (
       code: source.code,
       hash: source.textHash,
       bytecode: vm.sourceCodes.get(source.id)![0]!.source.hash,
+      ...(source.typescript ? { typescript: true } : {}),
       outer: source.outer,
     }))
   return utf8Encoder.encode(
@@ -1018,7 +1022,7 @@ export const restoreIsland = (
     readonly bindings: ReadonlyMap<string, SavedCellBinding>
     readonly orphans: ReadonlyMap<string, ReadonlyMap<CellBindingKind, Cell>>
     readonly sources: Map<string, SavedCellSource>
-    readonly parse: (code: string, id: string) => Source
+    readonly parse: (code: string, id: string, typescript?: boolean) => Source
     readonly interruption: () => Interruption
   },
 ): ReadonlyArray<unknown> => {
@@ -1073,12 +1077,14 @@ export const restoreIsland = (
     const textHash = s.hash
     const bytecode = s.bytecode
     const rawOuter = s.outer
+    const rawTypescript = s.typescript
     if (
       typeof id !== "string" ||
       typeof code !== "string" ||
       typeof textHash !== "string" ||
       typeof bytecode !== "string" ||
-      !Array.isArray(rawOuter)
+      !Array.isArray(rawOuter) ||
+      (rawTypescript !== undefined && typeof rawTypescript !== "boolean")
     ) {
       return invalid("invalid island source fields.")
     }
@@ -1103,7 +1109,7 @@ export const restoreIsland = (
       continue
     }
     if (stagedCodes.has(id)) return invalid(`duplicate island source ${id}.`)
-    const parsed = options.parse(code, id)
+    const parsed = options.parse(code, id, rawTypescript)
     if (parsed.id !== id) throw new SnapshotError(`Source ${id} is not a program source.`)
     const codes = compileCell(parsed, new Map(outer.map(([name, kind]) => [name, { kind }]))).codes
     if (codes[0]!.source.hash !== bytecode) {
@@ -1111,7 +1117,12 @@ export const restoreIsland = (
     }
     stagedCodes.set(id, codes)
     stagedSources.set(id, parsed)
-    staged.push({ id, parsed, codes, meta: { id, code, textHash, outer } })
+    staged.push({
+      id,
+      parsed,
+      codes,
+      meta: { id, code, textHash, outer, ...(rawTypescript ? { typescript: true as const } : {}) },
+    })
   }
 
   const sources = sourcesOf(vm)

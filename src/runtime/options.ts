@@ -94,10 +94,27 @@ export type Options<G extends Globals = Globals> = {
    * of that name takes it as the global object when it holds a plain object, and fails otherwise.
    */
   readonly globalObject?: GlobalObject | undefined
+  /**
+   * Whether programs and sessions default to erasable TypeScript mode (see `CompileOptions.typescript`).
+   * Individual `compile`, `execute`, `program`, `session`, and `session.eval` calls can override this default.
+   * Defaults to `false` (plain JavaScript).
+   */
+  readonly typescript?: boolean | undefined
+}
+
+/** Options for compiling or parsing a source. */
+export type CompileOptions = {
+  /**
+   * Parse the source as TypeScript and erase type-only syntax (annotations, `interface`, `type`, `as`, `satisfies`,
+   * `!`, generics, `import type`/`export type`, `declare`, and class member modifiers). Non-erasable syntax
+   * (`enum`, `namespace` with values, parameter properties, decorators, `import x = require`) fails with
+   * `UnsupportedSyntax`. Defaults to `false` (plain JavaScript).
+   */
+  readonly typescript?: boolean | undefined
 }
 
 /** Options for `Runtime.program`. */
-export type ProgramOptions = {
+export type ProgramOptions = CompileOptions & {
   /** Read-only JSON values bound in the program's outer scope (shadowable by top-level declarations). */
   readonly bindings?: Readonly<Record<string, Json>> | undefined
   /** Names this run's host calls (`<runId>:<callId>`); a random UUID by default. */
@@ -130,6 +147,7 @@ export const makeSetup = <R>(options: Options<Globals>): Setup<R> => {
     },
     idle: options.reuse === false ? undefined : idle,
     globalObject: validateGlobalObject(options.globalObject),
+    typescript: options.typescript === true,
   }
   if (options.engine !== undefined) {
     if (!engines.includes(options.engine)) throw new RangeError(`engine must be one of ${engines.join(", ")}.`)

@@ -30,7 +30,7 @@ type Frontmatter = {
   negative?: { phase: "parse" | "resolution" | "runtime"; type: string }
 }
 
-const setup: Setup<never> = { limits: { timeoutMs: 5000, maxOutputBytes: undefined } }
+const setup: Setup<never> = { limits: { timeoutMs: 5000, maxOutputBytes: undefined }, typescript: false }
 
 // One line, on the line of the "use strict" directive, so the test's own line numbers stay as they are.
 const prelude = [

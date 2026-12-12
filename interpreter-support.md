@@ -15,7 +15,15 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
 ## Source and execution model
 
 - [x] JavaScript parsed with the latest syntax accepted by Acorn, then restricted by the interpreter allowlist.
-      TypeScript-only syntax is rejected rather than stripped before execution.
+- [x] Optional erasable TypeScript (`{ typescript: true }` on `Runtime.make`, `execute`, `program`, `compile`,
+      `parseProgram`, `experimental.session`, and `session.eval`/`session.program`, or `CompileOptions::typescript(true)` /
+      `ProgramOptions::typescript(true)` in Rust): type-only syntax (annotations, `interface`, `type`, `as`,
+      `satisfies`, `!`, generics, `import type`/`export type`, `declare`, type-only `namespace`, overload
+      signatures, and class member modifiers) is erased at compile time; non-erasable syntax with runtime meaning
+      (`enum`, `namespace` with values, constructor parameter properties, decorators, `import =`, `export =`, and
+      `<T>expr` assertions) fails at compile time with `UnsupportedSyntax` at its line. Snapshots and unloaded
+      session islands record `typescript: true` on saved sources so TypeScript runs and sessions suspend, restore,
+      and reload cleanly.
 - [x] Top-level `await` and `return` through the program's implicit async-function scope.
 - [x] Explicit `return`, final top-level expression as a REPL-style result, and `null` when no value is produced.
 - [x] The result boundary is `JSON.stringify` plus a short table. The program result crosses as
