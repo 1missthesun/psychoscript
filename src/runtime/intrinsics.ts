@@ -1,4 +1,16 @@
-import { define, hidden, Native, Arr, ErrorObj, Obj, readonly, StackSlot, type Value } from "./objects.js"
+import {
+  define,
+  hidden,
+  Native,
+  Arr,
+  ErrorObj,
+  Obj,
+  readonly,
+  StackSlot,
+  typedArrayNames,
+  type TypedArrayKind,
+  type Value,
+} from "./objects.js"
 
 export const errorTypes = [
   "Error",
@@ -35,7 +47,6 @@ const builtins = [
   "Headers",
   "ArrayBuffer",
   "DataView",
-  "Uint8Array",
   "Buffer",
   "TextEncoder",
   "TextDecoder",
@@ -56,7 +67,7 @@ const builtins = [
  * The built-in prototype objects of one runtime, allocated empty in dependency order. The globals populate them
  * and attach their constructors when the runtime is built.
  */
-export type Builtins = Readonly<Record<(typeof builtins)[number] | ErrorType, Obj>>
+export type Builtins = Readonly<Record<(typeof builtins)[number] | TypedArrayKind | ErrorType, Obj>>
 
 /** A new error; its `stack` is `name: message` as of its first read, then `trace`, the `    at` lines where it was made. */
 export const createErrorValue = (prototype: Obj, message: string | undefined, trace = ""): ErrorObj => {
@@ -123,7 +134,9 @@ export const createBuiltins = (): Builtins => {
     Headers: plain(),
     ArrayBuffer: plain(),
     DataView: plain(),
-    Uint8Array: uint8Array,
+    ...(Object.fromEntries(
+      typedArrayNames.map((kind) => [kind, kind === "Uint8Array" ? uint8Array : plain()]),
+    ) as Record<TypedArrayKind, Obj>),
     /** Node's Buffer: a Uint8Array whose text conversions default to UTF-8. */
     Buffer: new Obj(uint8Array),
     TextEncoder: plain(),

@@ -1,5 +1,5 @@
 import type { Interpreter } from "../runtime/interpreter.js"
-import { define, Fn, get, hidden, Obj, type Value } from "../runtime/objects.js"
+import { define, Fn, get, hidden, Obj, typedArrayNames, type Value } from "../runtime/objects.js"
 import { builtinCodes } from "./bytecode.js"
 import { helpers } from "./helpers.js"
 import { code } from "./source.js"
@@ -45,6 +45,11 @@ export class Prelude {
       this.scope.set(name, fn)
       define(this.functions, name, fn, hidden)
       if (path.length === 1) continue
+      // `TypedArray$prototype$map` goes on every typed array kind's prototype but Uint8Array's, which has its own.
+      if (path[0] === "TypedArray") {
+        for (const kind of typedArrayNames) if (kind !== "Uint8Array") define(builtins[kind], path.at(-1)!, fn, hidden)
+        continue
+      }
       const owner = path.slice(1, -1).reduce((value, key) => get(value as Obj, key), this.scope.get(path[0]!))
       define(owner as Obj, path.at(-1)!, fn, hidden)
     }

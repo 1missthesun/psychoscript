@@ -321,6 +321,8 @@ built-ins/Array/prototype/findLastIndex/return-abrupt-from-this-length.js  # Exp
 built-ins/Array/prototype/flat/array-like-objects.js  # TypeError: Array.prototype.flat called on incompatible receiver an Arguments.
 built-ins/Array/prototype/flat/call-with-boolean.js  # TypeError: Array.prototype.flat called on incompatible receiver a boolean.
 built-ins/Array/prototype/flat/non-object-ctor-throws.js  # null value Expected a TypeError to be thrown but no exception was thrown at all
+built-ins/Array/prototype/flatMap/array-like-objects-nested.js  # TypeError: Array.prototype.flatMap called on incompatible receiver a data object.
+built-ins/Array/prototype/flatMap/array-like-objects-typedarrays.js  # TypeError: Array.prototype.flatMap called on incompatible receiver an Int32Array.
 built-ins/Array/prototype/flatMap/array-like-objects.js  # TypeError: Array.prototype.flatMap called on incompatible receiver a data object.
 built-ins/Array/prototype/flatMap/call-with-boolean.js  # TypeError: Array.prototype.flatMap called on incompatible receiver a boolean.
 built-ins/Array/prototype/forEach/15.4.4.18-1-10.js  # TypeError: Array.prototype.forEach called on incompatible receiver a data object.
@@ -1478,6 +1480,7 @@ built-ins/Array/prototype/with/length-exceeding-array-length-limit.js  # Expecte
 built-ins/Array/prototype/with/length-tolength.js  # TypeError: Array.prototype.with called on incompatible receiver a data object.
 built-ins/Array/prototype/with/this-value-boolean.js  # TypeError: Array.prototype.with called on incompatible receiver a boolean.
 built-ins/ArrayBuffer/isView/arg-is-dataview-subclass-instance.js  # TypeError: Extending the built-in DataView is not supported. Only classes and Error types can be ext
+built-ins/ArrayBuffer/isView/arg-is-typedarray-subclass-instance.js  # TypeError: Extending the built-in Float64Array is not supported. Only classes and Error types can be
 built-ins/AsyncFunction/AsyncFunction-construct.js  # TypeError: The Function constructor is not supported; write the function inline.
 built-ins/AsyncFunction/instance-construct-throws.js  # TypeError: The Function constructor is not supported; write the function inline.
 built-ins/AsyncGeneratorFunction/has-instance.js  # TypeError: The Function constructor is not supported; write the function inline.
@@ -2294,6 +2297,408 @@ built-ins/ThrowTypeError/property-order.js  # TypeError: Cannot read properties 
 built-ins/ThrowTypeError/throws-type-error.js  # TypeError: Cannot read properties of undefined (reading '…').
 built-ins/ThrowTypeError/unique-per-realm-non-simple.js  # TypeError: Cannot read properties of undefined (reading '…').
 built-ins/ThrowTypeError/unique-per-realm-unmapped-args.js  # TypeError: Cannot read properties of undefined (reading '…').
+built-ins/TypedArray/from/arylk-get-length-error.js  # Test262Error: Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/arylk-to-length-error.js  # Test262Error: Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/iter-access-error.js  # Test262Error: Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/iter-invoke-error.js  # Test262Error: Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/iter-next-error.js  # Test262Error: Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/iter-next-value-error.js  # Test262Error: Expected a Test262Error but got a TypeError
+built-ins/TypedArray/from/iterated-array-changed-by-tonumber.js  # Test262Error: Expected SameValue(«0», «100») to be true
+built-ins/TypedArray/invoked.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all
+built-ins/TypedArray/prototype/at/index-argument-tointeger.js  # TypeError: Cannot read properties of undefined (reading 'at').
+built-ins/TypedArray/prototype/at/index-non-numeric-argument-tointeger.js  # TypeError: Cannot read properties of undefined (reading 'at').
+built-ins/TypedArray/prototype/at/return-abrupt-from-this.js  # TypeError: Cannot read properties of undefined (reading 'at').
+built-ins/TypedArray/prototype/at/returns-item-relative-index.js  # TypeError: Cannot read properties of undefined (reading 'at').
+built-ins/TypedArray/prototype/at/returns-item.js  # TypeError: Cannot read properties of undefined (reading 'at').
+built-ins/TypedArray/prototype/at/returns-undefined-for-holes-in-sparse-arrays.js  # TypeError: Cannot read properties of undefined (reading 'at').
+built-ins/TypedArray/prototype/at/returns-undefined-for-out-of-range-index.js  # TypeError: Cannot read properties of undefined (reading 'at').
+built-ins/TypedArray/prototype/buffer/invoked-as-func.js  # TypeError: Object.getOwnPropertyDescriptor cannot convert undefined to an object.
+built-ins/TypedArray/prototype/buffer/this-has-no-typedarrayname-internal.js  # TypeError: Object.getOwnPropertyDescriptor cannot convert undefined to an object.
+built-ins/TypedArray/prototype/byteLength/invoked-as-func.js  # TypeError: Object.getOwnPropertyDescriptor cannot convert undefined to an object.
+built-ins/TypedArray/prototype/byteLength/this-has-no-typedarrayname-internal.js  # TypeError: Object.getOwnPropertyDescriptor cannot convert undefined to an object.
+built-ins/TypedArray/prototype/byteOffset/invoked-as-func.js  # TypeError: Object.getOwnPropertyDescriptor cannot convert undefined to an object.
+built-ins/TypedArray/prototype/byteOffset/this-has-no-typedarrayname-internal.js  # TypeError: Object.getOwnPropertyDescriptor cannot convert undefined to an object.
+built-ins/TypedArray/prototype/copyWithin/BigInt/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/copyWithin/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/copyWithin/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'copyWithin').
+built-ins/TypedArray/prototype/copyWithin/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'copyWithin').
+built-ins/TypedArray/prototype/copyWithin/return-abrupt-from-end.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/copyWithin/return-abrupt-from-start.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/copyWithin/return-abrupt-from-target.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/copyWithin/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'copyWithin').
+built-ins/TypedArray/prototype/entries/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'entries').
+built-ins/TypedArray/prototype/entries/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'entries').
+built-ins/TypedArray/prototype/entries/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'entries').
+built-ins/TypedArray/prototype/every/BigInt/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/every/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/every/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'every').
+built-ins/TypedArray/prototype/every/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'every').
+built-ins/TypedArray/prototype/every/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'every').
+built-ins/TypedArray/prototype/fill/BigInt/fill-values-conversion-once.js  # SyntaxError: Cannot convert "[object Object]" to a BigInt.
+built-ins/TypedArray/prototype/fill/BigInt/fill-values-non-numeric.js  # SyntaxError: Cannot convert "[object Object]" to a BigInt.
+built-ins/TypedArray/prototype/fill/BigInt/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/fill/BigInt/return-abrupt-from-end.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/fill/BigInt/return-abrupt-from-set-value.js  # Test262Error: Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePass
+built-ins/TypedArray/prototype/fill/BigInt/return-abrupt-from-start.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/fill/fill-values-conversion-once.js  # Test262Error: additional unexpected ToNumber() calls Expected SameValue(«1», «2») to be true (Testin
+built-ins/TypedArray/prototype/fill/fill-values-non-numeric.js  # Test262Error: object valueOf conversion before toString Expected SameValue(«NaN», «7») to be true (T
+built-ins/TypedArray/prototype/fill/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/fill/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'fill').
+built-ins/TypedArray/prototype/fill/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'fill').
+built-ins/TypedArray/prototype/fill/return-abrupt-from-end.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/fill/return-abrupt-from-set-value.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/fill/return-abrupt-from-start.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/fill/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'fill').
+built-ins/TypedArray/prototype/filter/BigInt/arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/filter/BigInt/speciesctor-get-ctor-abrupt.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/filter/BigInt/speciesctor-get-ctor-inherited.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/filter/BigInt/speciesctor-get-ctor.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/filter/arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/filter/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'filter').
+built-ins/TypedArray/prototype/filter/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'filter').
+built-ins/TypedArray/prototype/filter/speciesctor-get-ctor-abrupt.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/filter/speciesctor-get-ctor-inherited.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/filter/speciesctor-get-ctor.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/filter/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'filter').
+built-ins/TypedArray/prototype/find/BigInt/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/find/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/find/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'find').
+built-ins/TypedArray/prototype/find/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'find').
+built-ins/TypedArray/prototype/find/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'find').
+built-ins/TypedArray/prototype/findIndex/BigInt/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/findIndex/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/findIndex/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'findIndex').
+built-ins/TypedArray/prototype/findIndex/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'findIndex').
+built-ins/TypedArray/prototype/findIndex/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'findIndex').
+built-ins/TypedArray/prototype/findLast/BigInt/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/findLast/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/findLast/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'findLast').
+built-ins/TypedArray/prototype/findLast/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'findLast').
+built-ins/TypedArray/prototype/findLast/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'findlast').
+built-ins/TypedArray/prototype/findLastIndex/BigInt/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/findLastIndex/get-length-ignores-length-prop.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/findLastIndex/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'findLastIndex').
+built-ins/TypedArray/prototype/findLastIndex/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'findLastIndex').
+built-ins/TypedArray/prototype/findLastIndex/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'findLastIndex').
+built-ins/TypedArray/prototype/forEach/BigInt/arraylength-internal.js  # Test262Error: data descriptor Expected SameValue(«1», «42») to be true (Testing with BigInt64Array a
+built-ins/TypedArray/prototype/forEach/arraylength-internal.js  # Test262Error: data descriptor Expected SameValue(«1», «42») to be true (Testing with Float64Array an
+built-ins/TypedArray/prototype/forEach/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'forEach').
+built-ins/TypedArray/prototype/forEach/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'forEach').
+built-ins/TypedArray/prototype/forEach/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'forEach').
+built-ins/TypedArray/prototype/includes/BigInt/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/includes/BigInt/return-abrupt-tointeger-fromindex.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/includes/BigInt/tointeger-fromindex.js  # Test262Error: object [0] Expected SameValue(«true», «false») to be true (Testing with BigInt64Array 
+built-ins/TypedArray/prototype/includes/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/includes/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'includes').
+built-ins/TypedArray/prototype/includes/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'includes').
+built-ins/TypedArray/prototype/includes/return-abrupt-tointeger-fromindex.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/includes/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'includes').
+built-ins/TypedArray/prototype/includes/tointeger-fromindex.js  # Test262Error: object [0] Expected SameValue(«true», «false») to be true (Testing with Float64Array a
+built-ins/TypedArray/prototype/indexOf/BigInt/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/indexOf/BigInt/return-abrupt-tointeger-fromindex.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/indexOf/BigInt/tointeger-fromindex.js  # Test262Error: object [0] Expected SameValue(«0», «-1») to be true (Testing with BigInt64Array and ma
+built-ins/TypedArray/prototype/indexOf/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/indexOf/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'indexOf').
+built-ins/TypedArray/prototype/indexOf/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'indexOf').
+built-ins/TypedArray/prototype/indexOf/return-abrupt-tointeger-fromindex.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/indexOf/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'indexOf').
+built-ins/TypedArray/prototype/indexOf/tointeger-fromindex.js  # Test262Error: object [0] Expected SameValue(«0», «-1») to be true (Testing with Float64Array and mak
+built-ins/TypedArray/prototype/join/BigInt/custom-separator-result-from-tostring-on-each-simple-value.js  # Test262Error: Expected SameValue(«"1[object Object]0[object Object]2[object Object]3[object Object]4
+built-ins/TypedArray/prototype/join/BigInt/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/join/BigInt/return-abrupt-from-separator.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/join/custom-separator-result-from-tostring-on-each-simple-value.js  # Test262Error: Expected SameValue(«"1[object Object]0[object Object]2[object Object]3[object Object]4
+built-ins/TypedArray/prototype/join/custom-separator-result-from-tostring-on-each-value.js  # Test262Error: using: foo Expected SameValue(«"-2[object Object]Infinity[object Object]NaN[object Obj
+built-ins/TypedArray/prototype/join/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/join/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'join').
+built-ins/TypedArray/prototype/join/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'join').
+built-ins/TypedArray/prototype/join/return-abrupt-from-separator.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/join/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'join').
+built-ins/TypedArray/prototype/keys/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'keys').
+built-ins/TypedArray/prototype/keys/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'keys').
+built-ins/TypedArray/prototype/keys/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'keys').
+built-ins/TypedArray/prototype/lastIndexOf/BigInt/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/lastIndexOf/BigInt/return-abrupt-tointeger-fromindex.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/lastIndexOf/BigInt/tointeger-fromindex.js  # Test262Error: object [1] Expected SameValue(«-1», «1») to be true (Testing with BigInt64Array and ma
+built-ins/TypedArray/prototype/lastIndexOf/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/lastIndexOf/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'lastIndexOf').
+built-ins/TypedArray/prototype/lastIndexOf/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'lastIndexOf').
+built-ins/TypedArray/prototype/lastIndexOf/return-abrupt-tointeger-fromindex.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/lastIndexOf/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'lastIndexOf').
+built-ins/TypedArray/prototype/lastIndexOf/tointeger-fromindex.js  # Test262Error: object [1] Expected SameValue(«-1», «1») to be true (Testing with Float64Array and mak
+built-ins/TypedArray/prototype/length/invoked-as-func.js  # TypeError: Object.getOwnPropertyDescriptor cannot convert undefined to an object.
+built-ins/TypedArray/prototype/length/this-has-no-typedarrayname-internal.js  # TypeError: Object.getOwnPropertyDescriptor cannot convert undefined to an object.
+built-ins/TypedArray/prototype/map/BigInt/arraylength-internal.js  # Test262Error: data descriptor Expected SameValue(«1», «42») to be true (Testing with BigInt64Array a
+built-ins/TypedArray/prototype/map/BigInt/speciesctor-get-ctor-abrupt.js  # Test262Error: Expected a Test262Error but got a TypeError (Testing with BigInt64Array and makePassth
+built-ins/TypedArray/prototype/map/BigInt/speciesctor-get-ctor-inherited.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/map/BigInt/speciesctor-get-ctor.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/map/arraylength-internal.js  # Test262Error: data descriptor Expected SameValue(«1», «42») to be true (Testing with Float64Array an
+built-ins/TypedArray/prototype/map/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'map').
+built-ins/TypedArray/prototype/map/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'map').
+built-ins/TypedArray/prototype/map/speciesctor-get-ctor-abrupt.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/map/speciesctor-get-ctor-inherited.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/map/speciesctor-get-ctor.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/map/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'map').
+built-ins/TypedArray/prototype/reduce/BigInt/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/reduce/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/reduce/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'reduce').
+built-ins/TypedArray/prototype/reduce/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'reduce').
+built-ins/TypedArray/prototype/reduce/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'reduce').
+built-ins/TypedArray/prototype/reduceRight/BigInt/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/reduceRight/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/reduceRight/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'reduceRight').
+built-ins/TypedArray/prototype/reduceRight/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'reduceRight').
+built-ins/TypedArray/prototype/reduceRight/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'reduceRight').
+built-ins/TypedArray/prototype/reverse/BigInt/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/reverse/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/reverse/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'reverse').
+built-ins/TypedArray/prototype/reverse/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'reverse').
+built-ins/TypedArray/prototype/reverse/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'reverse').
+built-ins/TypedArray/prototype/set/BigInt/array-arg-offset-tointeger.js  # Test262Error: valueOf (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/BigInt/array-arg-return-abrupt-from-src-get-value.js  # Test262Error: values are set until exception (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/BigInt/array-arg-return-abrupt-from-src-length.js  # Test262Error: valueOf Expected a Test262Error to be thrown but no exception was thrown at all (Testi
+built-ins/TypedArray/prototype/set/BigInt/array-arg-return-abrupt-from-src-tonumber-value.js  # Test262Error: Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePass
+built-ins/TypedArray/prototype/set/BigInt/array-arg-return-abrupt-from-tointeger-offset.js  # Test262Error: abrupt from valueOf Expected a Test262Error to be thrown but no exception was thrown a
+built-ins/TypedArray/prototype/set/BigInt/array-arg-set-values-in-order.js  # Test262Error: values are set in order (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/BigInt/array-arg-src-tonumber-value-type-conversions.js  # SyntaxError: Cannot convert "[object Object]" to a BigInt.
+built-ins/TypedArray/prototype/set/BigInt/array-arg-target-arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/set/BigInt/typedarray-arg-offset-tointeger.js  # Test262Error: valueOf (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/BigInt/typedarray-arg-return-abrupt-from-tointeger-offset.js  # Test262Error: abrupt from valueOf Expected a Test262Error to be thrown but no exception was thrown a
+built-ins/TypedArray/prototype/set/BigInt/typedarray-arg-src-arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/set/BigInt/typedarray-arg-src-byteoffset-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/set/BigInt/typedarray-arg-target-arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/set/BigInt/typedarray-arg-target-byteoffset-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/set/array-arg-offset-tointeger.js  # Test262Error: valueOf (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/array-arg-return-abrupt-from-src-get-value.js  # Test262Error: values are set until exception (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/array-arg-return-abrupt-from-src-length.js  # Test262Error: valueOf Expected a Test262Error to be thrown but no exception was thrown at all (Testi
+built-ins/TypedArray/prototype/set/array-arg-return-abrupt-from-src-tonumber-value.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/set/array-arg-return-abrupt-from-tointeger-offset.js  # Test262Error: abrupt from valueOf Expected a Test262Error to be thrown but no exception was thrown a
+built-ins/TypedArray/prototype/set/array-arg-set-values-in-order.js  # Test262Error: values are set in order (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/array-arg-src-tonumber-value-type-conversions.js  # Test262Error: sample: [1,0,0,1,0,NaN,NaN,0,1], expected: [1,0,0,1,0,42,42,0,1] (Testing with Float64
+built-ins/TypedArray/prototype/set/array-arg-target-arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/set/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'set').
+built-ins/TypedArray/prototype/set/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'set').
+built-ins/TypedArray/prototype/set/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'set').
+built-ins/TypedArray/prototype/set/typedarray-arg-offset-tointeger.js  # Test262Error: valueOf (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/set/typedarray-arg-return-abrupt-from-tointeger-offset.js  # Test262Error: abrupt from valueOf Expected a Test262Error to be thrown but no exception was thrown a
+built-ins/TypedArray/prototype/set/typedarray-arg-src-arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/set/typedarray-arg-src-byteoffset-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/set/typedarray-arg-target-arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/set/typedarray-arg-target-byteoffset-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/slice/BigInt/arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/slice/BigInt/return-abrupt-from-end.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/slice/BigInt/return-abrupt-from-start.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/slice/BigInt/speciesctor-get-ctor-abrupt.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/slice/BigInt/speciesctor-get-ctor-inherited.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/slice/BigInt/speciesctor-get-ctor.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/slice/BigInt/tointeger-end.js  # Test262Error: object (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/slice/BigInt/tointeger-start.js  # Test262Error: object (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/slice/arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/slice/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'slice').
+built-ins/TypedArray/prototype/slice/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'slice').
+built-ins/TypedArray/prototype/slice/return-abrupt-from-end.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/slice/return-abrupt-from-start.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/slice/speciesctor-get-ctor-abrupt.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/slice/speciesctor-get-ctor-inherited.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/slice/speciesctor-get-ctor.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/slice/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'slice').
+built-ins/TypedArray/prototype/slice/tointeger-end.js  # Test262Error: object (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/slice/tointeger-start.js  # Test262Error: object (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/some/BigInt/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/some/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/some/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'some').
+built-ins/TypedArray/prototype/some/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'some').
+built-ins/TypedArray/prototype/some/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'some').
+built-ins/TypedArray/prototype/sort/BigInt/arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/sort/arraylength-internal.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/sort/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'sort').
+built-ins/TypedArray/prototype/sort/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'sort').
+built-ins/TypedArray/prototype/sort/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'sort').
+built-ins/TypedArray/prototype/subarray/BigInt/return-abrupt-from-begin.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/subarray/BigInt/return-abrupt-from-end.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/subarray/BigInt/speciesctor-get-ctor-abrupt.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/subarray/BigInt/speciesctor-get-ctor-inherited.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/subarray/BigInt/speciesctor-get-ctor.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/subarray/BigInt/tointeger-begin.js  # Test262Error: object (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/subarray/BigInt/tointeger-end.js  # Test262Error: object (Testing with BigInt64Array and makePassthrough.)
+built-ins/TypedArray/prototype/subarray/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'subarray').
+built-ins/TypedArray/prototype/subarray/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'subarray').
+built-ins/TypedArray/prototype/subarray/return-abrupt-from-begin.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/subarray/return-abrupt-from-end.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/subarray/speciesctor-get-ctor-abrupt.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/subarray/speciesctor-get-ctor-inherited.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/subarray/speciesctor-get-ctor.js  # Test262Error: called custom ctor get accessor once Expected SameValue(«0», «1») to be true (Testing 
+built-ins/TypedArray/prototype/subarray/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'subarray').
+built-ins/TypedArray/prototype/subarray/tointeger-begin.js  # Test262Error: object (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/subarray/tointeger-end.js  # Test262Error: object (Testing with Float64Array and makePassthrough.)
+built-ins/TypedArray/prototype/toLocaleString/BigInt/calls-tolocalestring-from-each-value.js  # Test262Error: returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Tes
+built-ins/TypedArray/prototype/toLocaleString/BigInt/calls-tostring-from-each-value.js  # Test262Error: returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Tes
+built-ins/TypedArray/prototype/toLocaleString/BigInt/calls-valueof-from-each-value.js  # Test262Error: returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Tes
+built-ins/TypedArray/prototype/toLocaleString/BigInt/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-firstelement-tolocalestring.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-firstelement-tostring.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-firstelement-valueof.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-nextelement-tolocalestring.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-nextelement-tostring.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/BigInt/return-abrupt-from-nextelement-valueof.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/calls-tolocalestring-from-each-value.js  # Test262Error: returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Tes
+built-ins/TypedArray/prototype/toLocaleString/calls-tostring-from-each-value.js  # Test262Error: returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Tes
+built-ins/TypedArray/prototype/toLocaleString/calls-valueof-from-each-value.js  # Test262Error: returns expected value Expected SameValue(«"42,0"», «"hacks1,hacks2"») to be true (Tes
+built-ins/TypedArray/prototype/toLocaleString/get-length-uses-internal-arraylength.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/toLocaleString/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'toLocaleString').
+built-ins/TypedArray/prototype/toLocaleString/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'toLocaleString').
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-firstelement-tolocalestring.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-firstelement-tostring.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-firstelement-valueof.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-nextelement-tolocalestring.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-nextelement-tostring.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/return-abrupt-from-nextelement-valueof.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArray/prototype/toLocaleString/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'toLocaleString').
+built-ins/TypedArray/prototype/toReversed/length-property-ignored.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/toSorted/length-property-ignored.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArray/prototype/values/invoked-as-func.js  # TypeError: Cannot read properties of undefined (reading 'values').
+built-ins/TypedArray/prototype/values/invoked-as-method.js  # TypeError: Cannot read properties of undefined (reading 'values').
+built-ins/TypedArray/prototype/values/this-is-not-typedarray-instance.js  # TypeError: Cannot read properties of undefined (reading 'values').
+built-ins/TypedArrayConstructors/BigInt64Array/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/BigUint64Array/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/Float32Array/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/Float64Array/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/Int16Array/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/Int32Array/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/Int8Array/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/Uint16Array/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/Uint32Array/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/Uint8Array/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/Uint8ClampedArray/prototype/proto.js  # Test262Error: Expected SameValue(«object», «undefined») to be true
+built-ins/TypedArrayConstructors/ctors-bigint/object-arg/throws-setting-obj-tostring.js  # Test262Error: abrupt completion from ToBigInt(sample) Expected a Test262Error to be thrown but no ex
+built-ins/TypedArrayConstructors/ctors-bigint/object-arg/throws-setting-obj-valueof-typeerror.js  # Test262Error: abrupt completion from ToBigInt(sample) Expected a TypeError to be thrown but no excep
+built-ins/TypedArrayConstructors/ctors-bigint/object-arg/throws-setting-obj-valueof.js  # Test262Error: abrupt completion from ToBigInt(sample) Expected a Test262Error to be thrown but no ex
+built-ins/TypedArrayConstructors/ctors-bigint/object-arg/throws-setting-property.js  # Test262Error: Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePass
+built-ins/TypedArrayConstructors/ctors/object-arg/iterated-array-changed-by-tonumber.js  # Test262Error: Expected SameValue(«NaN», «100») to be true (Testing with Float64Array and makePassthr
+built-ins/TypedArrayConstructors/ctors/object-arg/throws-setting-obj-tostring.js  # Test262Error: abrupt completion from ToNumber(sample) Expected a Test262Error to be thrown but no ex
+built-ins/TypedArrayConstructors/ctors/object-arg/throws-setting-obj-valueof-typeerror.js  # Test262Error: abrupt completion from ToNumber(sample) Expected a TypeError to be thrown but no excep
+built-ins/TypedArrayConstructors/ctors/object-arg/throws-setting-obj-valueof.js  # Test262Error: abrupt completion from ToNumber(sample) Expected a Test262Error to be thrown but no ex
+built-ins/TypedArrayConstructors/ctors/object-arg/throws-setting-property.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/from/BigInt/arylk-to-length-error.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/from/BigInt/custom-ctor-does-not-instantiate-ta-throws.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Big
+built-ins/TypedArrayConstructors/from/BigInt/custom-ctor-returns-other-instance.js  # TypeError: Cannot read properties of undefined (reading 'call').
+built-ins/TypedArrayConstructors/from/BigInt/custom-ctor-returns-smaller-instance-throws.js  # Test262Error: source is using iterator Expected a TypeError to be thrown but no exception was thrown
+built-ins/TypedArrayConstructors/from/BigInt/custom-ctor.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/from/BigInt/inherited.js  # Test262Error: method is inherited %TypedArray%.from Expected SameValue(«from», «undefined») to be tr
+built-ins/TypedArrayConstructors/from/BigInt/invoked-as-func.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Big
+built-ins/TypedArrayConstructors/from/BigInt/new-instance-using-custom-ctor.js  # Test262Error: Expected SameValue(«0», «1») to be true (Testing with BigInt64Array and makePassthroug
+built-ins/TypedArrayConstructors/from/BigInt/set-value-abrupt-completion.js  # Test262Error: Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePass
+built-ins/TypedArrayConstructors/from/BigInt/this-is-not-constructor.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Big
+built-ins/TypedArrayConstructors/from/arylk-to-length-error.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/from/custom-ctor-does-not-instantiate-ta-throws.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Flo
+built-ins/TypedArrayConstructors/from/custom-ctor-returns-other-instance.js  # TypeError: Cannot read properties of undefined (reading 'call').
+built-ins/TypedArrayConstructors/from/custom-ctor-returns-smaller-instance-throws.js  # Test262Error: source is using iterator Expected a TypeError to be thrown but no exception was thrown
+built-ins/TypedArrayConstructors/from/custom-ctor.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/from/inherited.js  # Test262Error: method is inherited %TypedArray%.from Expected SameValue(«from», «undefined») to be tr
+built-ins/TypedArrayConstructors/from/invoked-as-func.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Flo
+built-ins/TypedArrayConstructors/from/new-instance-using-custom-ctor.js  # Test262Error: Expected SameValue(«0», «1») to be true (Testing with Float64Array and makePassthrough
+built-ins/TypedArrayConstructors/from/set-value-abrupt-completion.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/from/this-is-not-constructor.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Flo
+built-ins/TypedArrayConstructors/internals/DefineOwnProperty/BigInt/desc-value-throws.js  # Test262Error: Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePass
+built-ins/TypedArrayConstructors/internals/DefineOwnProperty/BigInt/key-is-not-numeric-index-throws.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Big
+built-ins/TypedArrayConstructors/internals/DefineOwnProperty/desc-value-throws.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/internals/DefineOwnProperty/key-is-not-numeric-index-throws.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Flo
+built-ins/TypedArrayConstructors/internals/Delete/BigInt/indexed-value-ab-strict.js  # TypeError: Object.defineProperties called on non-object
+built-ins/TypedArrayConstructors/internals/Delete/BigInt/key-is-not-canonical-index-strict.js  # TypeError: Cannot read properties of undefined (reading '1.0').
+built-ins/TypedArrayConstructors/internals/Delete/BigInt/key-is-not-minus-zero-strict.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Delete/BigInt/key-is-not-numeric-index-strict.js  # TypeError: Cannot read properties of undefined (reading 'baz').
+built-ins/TypedArrayConstructors/internals/Delete/BigInt/key-is-out-of-bounds-strict.js  # TypeError: Object.defineProperties called on non-object
+built-ins/TypedArrayConstructors/internals/Delete/indexed-value-ab-strict.js  # TypeError: Object.defineProperties called on non-object
+built-ins/TypedArrayConstructors/internals/Delete/key-is-not-canonical-index-strict.js  # TypeError: Cannot read properties of undefined (reading '1.0').
+built-ins/TypedArrayConstructors/internals/Delete/key-is-not-integer.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Delete/key-is-not-minus-zero-strict.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Delete/key-is-not-numeric-index-strict.js  # TypeError: Cannot read properties of undefined (reading 'baz').
+built-ins/TypedArrayConstructors/internals/Delete/key-is-out-of-bounds-strict.js  # TypeError: Object.defineProperties called on non-object
+built-ins/TypedArrayConstructors/internals/Get/BigInt/indexed-value.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Get/BigInt/key-is-not-canonical-index.js  # TypeError: Cannot read properties of undefined (reading '1.0').
+built-ins/TypedArrayConstructors/internals/Get/BigInt/key-is-not-integer.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Get/BigInt/key-is-not-minus-zero.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Get/BigInt/key-is-not-numeric-index.js  # TypeError: Cannot read properties of undefined (reading 'baz').
+built-ins/TypedArrayConstructors/internals/Get/BigInt/key-is-out-of-bounds.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Get/indexed-value.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Get/key-is-not-canonical-index.js  # TypeError: Cannot read properties of undefined (reading '1.0').
+built-ins/TypedArrayConstructors/internals/Get/key-is-not-integer.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Get/key-is-not-minus-zero.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Get/key-is-not-numeric-index.js  # TypeError: Cannot read properties of undefined (reading 'baz').
+built-ins/TypedArrayConstructors/internals/Get/key-is-out-of-bounds.js  # TypeError: Object.defineProperty called on non-object
+built-ins/TypedArrayConstructors/internals/Set/BigInt/tonumber-value-throws.js  # Test262Error: `sample["0"] = obj` throws Test262Error Expected a Test262Error but got a SyntaxError 
+built-ins/TypedArrayConstructors/internals/Set/tonumber-value-throws.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/of/BigInt/argument-number-value-throws.js  # Test262Error: Expected a Test262Error but got a SyntaxError (Testing with BigInt64Array and makePass
+built-ins/TypedArrayConstructors/of/BigInt/custom-ctor-does-not-instantiate-ta-throws.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Big
+built-ins/TypedArrayConstructors/of/BigInt/custom-ctor-returns-other-instance.js  # TypeError: Cannot read properties of undefined (reading 'call').
+built-ins/TypedArrayConstructors/of/BigInt/custom-ctor.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/of/BigInt/inherited.js  # Test262Error: method is inherited %TypedArray%.of Expected SameValue(«of», «undefined») to be true (
+built-ins/TypedArrayConstructors/of/BigInt/invoked-as-func.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Big
+built-ins/TypedArrayConstructors/of/BigInt/new-instance-using-custom-ctor.js  # Test262Error: Expected SameValue(«0», «1») to be true (Testing with BigInt64Array and makePassthroug
+built-ins/TypedArrayConstructors/of/BigInt/this-is-not-constructor.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Big
+built-ins/TypedArrayConstructors/of/argument-number-value-throws.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/of/custom-ctor-does-not-instantiate-ta-throws.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Flo
+built-ins/TypedArrayConstructors/of/custom-ctor-returns-other-instance.js  # TypeError: Cannot read properties of undefined (reading 'call').
+built-ins/TypedArrayConstructors/of/custom-ctor.js  # Test262Error: Expected a Test262Error to be thrown but no exception was thrown at all (Testing with 
+built-ins/TypedArrayConstructors/of/inherited.js  # Test262Error: method is inherited %TypedArray%.of Expected SameValue(«of», «undefined») to be true (
+built-ins/TypedArrayConstructors/of/invoked-as-func.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Flo
+built-ins/TypedArrayConstructors/of/new-instance-using-custom-ctor.js  # Test262Error: Expected SameValue(«0», «1») to be true (Testing with Float64Array and makePassthrough
+built-ins/TypedArrayConstructors/of/this-is-not-constructor.js  # Test262Error: Expected a TypeError to be thrown but no exception was thrown at all (Testing with Flo
+built-ins/TypedArrayConstructors/prototype/Symbol.iterator.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/bigint-Symbol.iterator.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/buffer/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/buffer/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/byteLength/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/byteLength/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/byteOffset/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/byteOffset/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/copyWithin/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/copyWithin/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/entries/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/entries/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/every/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/every/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/fill/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/fill/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/filter/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/filter/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/find/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/find/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/findIndex/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/findIndex/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/forEach/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/forEach/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/indexOf/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/indexOf/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/join/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/join/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/keys/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/keys/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/lastIndexOf/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/lastIndexOf/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/length/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/length/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/map/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/map/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/reduce/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/reduce/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/reduceRight/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/reduceRight/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/reverse/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/reverse/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/set/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/set/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/slice/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/slice/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/some/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/some/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/sort/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/sort/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/subarray/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/subarray/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/toString/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/toString/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
+built-ins/TypedArrayConstructors/prototype/values/bigint-inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with BigInt64Array and makePas
+built-ins/TypedArrayConstructors/prototype/values/inherited.js  # Test262Error: Expected SameValue(«true», «false») to be true (Testing with Float64Array and makePass
 built-ins/WeakMap/get-set-method-failure.js  # Expected a Test262Error to be thrown but no exception was thrown at all
 built-ins/WeakMap/iterable-with-object-keys.js  # Called WeakMap#set for each object Expected SameValue(«0», «2») to be true
 built-ins/WeakMap/iterator-close-after-set-failure.js  # Expected a Test262Error but got a TypeError
@@ -2369,8 +2774,17 @@ language/expressions/bitwise-xor/S11.10.2_A3_T1.5.js  # TypeError: Binary operat
 language/expressions/class/elements/fields-run-once-on-double-super.js  # Expected a ReferenceError but got a SyntaxError
 language/expressions/class/scope-name-lex-open-heritage.js  # TypeError: Class extends value a function is not a constructor or null.
 language/expressions/class/subclass-builtins/subclass-Array.js  # TypeError: Extending the built-in Array is not supported. Only classes and Error types can be extend
+language/expressions/class/subclass-builtins/subclass-ArrayBuffer.js  # TypeError: Extending the built-in ArrayBuffer is not supported. Only classes and Error types can be 
+language/expressions/class/subclass-builtins/subclass-BigInt64Array.js  # TypeError: Extending the built-in BigInt64Array is not supported. Only classes and Error types can b
+language/expressions/class/subclass-builtins/subclass-BigUint64Array.js  # TypeError: Extending the built-in BigUint64Array is not supported. Only classes and Error types can 
 language/expressions/class/subclass-builtins/subclass-Boolean.js  # TypeError: Class extends value a function is not a constructor or null.
+language/expressions/class/subclass-builtins/subclass-DataView.js  # TypeError: Extending the built-in DataView is not supported. Only classes and Error types can be ext
 language/expressions/class/subclass-builtins/subclass-Date.js  # TypeError: Extending the built-in Date is not supported. Only classes and Error types can be extende
+language/expressions/class/subclass-builtins/subclass-Float32Array.js  # TypeError: Extending the built-in Float32Array is not supported. Only classes and Error types can be
+language/expressions/class/subclass-builtins/subclass-Float64Array.js  # TypeError: Extending the built-in Float64Array is not supported. Only classes and Error types can be
+language/expressions/class/subclass-builtins/subclass-Int16Array.js  # TypeError: Extending the built-in Int16Array is not supported. Only classes and Error types can be e
+language/expressions/class/subclass-builtins/subclass-Int32Array.js  # TypeError: Extending the built-in Int32Array is not supported. Only classes and Error types can be e
+language/expressions/class/subclass-builtins/subclass-Int8Array.js  # TypeError: Extending the built-in Int8Array is not supported. Only classes and Error types can be ex
 language/expressions/class/subclass-builtins/subclass-Map.js  # TypeError: Extending the built-in Map is not supported. Only classes and Error types can be extended
 language/expressions/class/subclass-builtins/subclass-Number.js  # TypeError: Class extends value a function is not a constructor or null.
 language/expressions/class/subclass-builtins/subclass-Object.js  # TypeError: Extending the built-in Object is not supported. Only classes and Error types can be exten
@@ -2378,6 +2792,10 @@ language/expressions/class/subclass-builtins/subclass-Promise.js  # TypeError: E
 language/expressions/class/subclass-builtins/subclass-RegExp.js  # TypeError: Extending the built-in RegExp is not supported. Only classes and Error types can be exten
 language/expressions/class/subclass-builtins/subclass-Set.js  # TypeError: Extending the built-in Set is not supported. Only classes and Error types can be extended
 language/expressions/class/subclass-builtins/subclass-String.js  # TypeError: Class extends value a function is not a constructor or null.
+language/expressions/class/subclass-builtins/subclass-Uint16Array.js  # TypeError: Extending the built-in Uint16Array is not supported. Only classes and Error types can be 
+language/expressions/class/subclass-builtins/subclass-Uint32Array.js  # TypeError: Extending the built-in Uint32Array is not supported. Only classes and Error types can be 
+language/expressions/class/subclass-builtins/subclass-Uint8Array.js  # TypeError: Extending the built-in Uint8Array is not supported. Only classes and Error types can be e
+language/expressions/class/subclass-builtins/subclass-Uint8ClampedArray.js  # TypeError: Extending the built-in Uint8ClampedArray is not supported. Only classes and Error types c
 language/expressions/class/subclass-builtins/subclass-WeakMap.js  # TypeError: Extending the built-in WeakMap is not supported. Only classes and Error types can be exte
 language/expressions/class/subclass-builtins/subclass-WeakSet.js  # TypeError: Extending the built-in WeakSet is not supported. Only classes and Error types can be exte
 language/expressions/compound-assignment/S11.13.2_A7.10_T1.js  # Expected a DummyError but got a TypeError
@@ -2527,8 +2945,17 @@ language/statements/class/poisoned-underscore-proto.js  # TypeError: Extending t
 language/statements/class/scope-name-lex-open-heritage.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/strict-mode/arguments-callee.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/subclass-builtins/subclass-Array.js  # TypeError: Extending the built-in Array is not supported. Only classes and Error types can be extend
+language/statements/class/subclass-builtins/subclass-ArrayBuffer.js  # TypeError: Extending the built-in ArrayBuffer is not supported. Only classes and Error types can be 
+language/statements/class/subclass-builtins/subclass-BigInt64Array.js  # TypeError: Extending the built-in BigInt64Array is not supported. Only classes and Error types can b
+language/statements/class/subclass-builtins/subclass-BigUint64Array.js  # TypeError: Extending the built-in BigUint64Array is not supported. Only classes and Error types can 
 language/statements/class/subclass-builtins/subclass-Boolean.js  # TypeError: Class extends value a function is not a constructor or null.
+language/statements/class/subclass-builtins/subclass-DataView.js  # TypeError: Extending the built-in DataView is not supported. Only classes and Error types can be ext
 language/statements/class/subclass-builtins/subclass-Date.js  # TypeError: Extending the built-in Date is not supported. Only classes and Error types can be extende
+language/statements/class/subclass-builtins/subclass-Float32Array.js  # TypeError: Extending the built-in Float32Array is not supported. Only classes and Error types can be
+language/statements/class/subclass-builtins/subclass-Float64Array.js  # TypeError: Extending the built-in Float64Array is not supported. Only classes and Error types can be
+language/statements/class/subclass-builtins/subclass-Int16Array.js  # TypeError: Extending the built-in Int16Array is not supported. Only classes and Error types can be e
+language/statements/class/subclass-builtins/subclass-Int32Array.js  # TypeError: Extending the built-in Int32Array is not supported. Only classes and Error types can be e
+language/statements/class/subclass-builtins/subclass-Int8Array.js  # TypeError: Extending the built-in Int8Array is not supported. Only classes and Error types can be ex
 language/statements/class/subclass-builtins/subclass-Map.js  # TypeError: Extending the built-in Map is not supported. Only classes and Error types can be extended
 language/statements/class/subclass-builtins/subclass-Number.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/subclass-builtins/subclass-Object.js  # TypeError: Extending the built-in Object is not supported. Only classes and Error types can be exten
@@ -2536,6 +2963,10 @@ language/statements/class/subclass-builtins/subclass-Promise.js  # TypeError: Ex
 language/statements/class/subclass-builtins/subclass-RegExp.js  # TypeError: Extending the built-in RegExp is not supported. Only classes and Error types can be exten
 language/statements/class/subclass-builtins/subclass-Set.js  # TypeError: Extending the built-in Set is not supported. Only classes and Error types can be extended
 language/statements/class/subclass-builtins/subclass-String.js  # TypeError: Class extends value a function is not a constructor or null.
+language/statements/class/subclass-builtins/subclass-Uint16Array.js  # TypeError: Extending the built-in Uint16Array is not supported. Only classes and Error types can be 
+language/statements/class/subclass-builtins/subclass-Uint32Array.js  # TypeError: Extending the built-in Uint32Array is not supported. Only classes and Error types can be 
+language/statements/class/subclass-builtins/subclass-Uint8Array.js  # TypeError: Extending the built-in Uint8Array is not supported. Only classes and Error types can be e
+language/statements/class/subclass-builtins/subclass-Uint8ClampedArray.js  # TypeError: Extending the built-in Uint8ClampedArray is not supported. Only classes and Error types c
 language/statements/class/subclass-builtins/subclass-WeakMap.js  # TypeError: Extending the built-in WeakMap is not supported. Only classes and Error types can be exte
 language/statements/class/subclass-builtins/subclass-WeakSet.js  # TypeError: Extending the built-in WeakSet is not supported. Only classes and Error types can be exte
 language/statements/class/subclass/binding.js  # TypeError: new f(...) is not supported; call f(...) without new instead.
@@ -2570,6 +3001,8 @@ language/statements/class/subclass/builtin-objects/Set/regular-subclassing.js  #
 language/statements/class/subclass/builtin-objects/Set/super-must-be-called.js  # TypeError: Extending the built-in Set is not supported. Only classes and Error types can be extended
 language/statements/class/subclass/builtin-objects/String/regular-subclassing.js  # TypeError: Class extends value a function is not a constructor or null.
 language/statements/class/subclass/builtin-objects/String/super-must-be-called.js  # TypeError: Class extends value a function is not a constructor or null.
+language/statements/class/subclass/builtin-objects/TypedArray/regular-subclassing.js  # TypeError: Extending the built-in Float64Array is not supported. Only classes and Error types can be
+language/statements/class/subclass/builtin-objects/TypedArray/super-must-be-called.js  # TypeError: Extending the built-in Float64Array is not supported. Only classes and Error types can be
 language/statements/class/subclass/builtin-objects/WeakMap/regular-subclassing.js  # TypeError: Extending the built-in WeakMap is not supported. Only classes and Error types can be exte
 language/statements/class/subclass/builtin-objects/WeakMap/super-must-be-called.js  # TypeError: Extending the built-in WeakMap is not supported. Only classes and Error types can be exte
 language/statements/class/subclass/builtin-objects/WeakSet/regular-subclassing.js  # TypeError: Extending the built-in WeakSet is not supported. Only classes and Error types can be exte

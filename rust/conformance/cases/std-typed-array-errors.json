@@ -1,0 +1,59 @@
+{
+  "bindings": {},
+  "ok": true,
+  "value": [
+    "TypeError: TypedArray.map expects a function callback.",
+    "TypeError: TypedArray.forEach expects a function callback.",
+    "TypeError: TypedArray.reduce of an empty array with no initial value.",
+    "TypeError: TypedArray.reduceRight of an empty array with no initial value.",
+    "TypeError: TypedArray.sort expects a function callback.",
+    "TypeError: TypedArray.toSorted expects a function callback.",
+    "RangeError: Invalid typed array index",
+    "RangeError: Invalid typed array index",
+    "TypeError: Int16Array.prototype.at called on incompatible receiver an array.",
+    "TypeError: %TypedArray%.prototype.sort called on incompatible receiver an array.",
+    "TypeError: %TypedArray%.prototype.map called on incompatible receiver an array.",
+    "TypeError: Int16Array.prototype.length called on incompatible receiver a data object.",
+    "TypeError: Float64Array.from expects a function callback.",
+    "TypeError: Do not know how to serialize a BigInt; convert it first, e.g. `String(n)`.",
+    "{\"a\":{\"0\":1,\"1\":2}}",
+    "0",
+    "TypeError: crypto.getRandomValues expects an integer typed array, received a Float32Array.",
+    "TypeError: crypto.getRandomValues expects a Uint8Array, received an array.",
+    "TypeError: Cannot set property 'length' of an Int8Array which has only a getter.",
+    null,
+    "TypeError: Cannot delete property '0'.",
+    0,
+    {
+      "value": 4,
+      "writable": true,
+      "enumerable": true,
+      "configurable": true
+    },
+    true,
+    true,
+    true,
+    "function",
+    1,
+    1,
+    1,
+    2,
+    "1,9,3",
+    "3,4,3,4",
+    [
+      "index 1",
+      "value",
+      "index 0",
+      "index 2",
+      "index 5",
+      "late value"
+    ],
+    "RangeError",
+    [
+      "index 5",
+      "late value"
+    ]
+  ],
+  "logs": [],
+  "metadata": null
+}

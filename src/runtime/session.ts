@@ -36,7 +36,7 @@ import {
 } from "./execute.js"
 import type { Interpreter } from "./interpreter.js"
 import { type Binding, type Diagnostic, PendingThrow } from "./model.js"
-import { Arr, ArrayBufferObj, Bytes, DataViewObj, isPlainObject, MapObj, Obj, ownKeys, SetObj, type Value } from "./objects.js"
+import { Arr, ArrayBufferObj, DataViewObj, isPlainObject, MapObj, Obj, ownKeys, SetObj, TypedArrayObj, type Value } from "./objects.js"
 import type { ProgramOptions, SuspendOptions } from "./options.js"
 import { typeofValue } from "./references.js"
 import { type Completion, Interruption } from "./signals.js"
@@ -1382,7 +1382,7 @@ const encodedBytes = (item: Value, size: number): number => {
   if (item instanceof Arr) return 120 + size
   if (item instanceof MapObj) return 200 + 2 * size
   if (item instanceof SetObj) return 200 + size
-  if (item instanceof ArrayBufferObj || item instanceof DataViewObj || item instanceof Bytes) return 100 + (size * 4) / 3
+  if (item instanceof ArrayBufferObj || item instanceof DataViewObj || item instanceof TypedArrayObj) return 100 + (size * 4) / 3
   return 70 + 4 * size
 }
 
@@ -1416,7 +1416,7 @@ const ownSize = (value: Obj): number => {
   if (value instanceof SetObj) return value.set.size
   if (value instanceof ArrayBufferObj) return value.data.byteLength
   if (value instanceof DataViewObj) return value.view.byteLength
-  if (value instanceof Bytes) return value.bytes.byteLength
+  if (value instanceof TypedArrayObj) return value.array.byteLength
   return value.props.size
 }
 

@@ -47,8 +47,8 @@ import {
   HostNamespace,
   isPlainObject,
   IteratorObj,
-  Bytes,
   changed,
+  TypedArrayObj,
   MapObj,
   SetObj,
   Native,
@@ -1545,7 +1545,7 @@ export class Vm {
     // though dense built-in allocations stay under MAX_ARRAY_LENGTH.
     const end = kind === Each.from ? MAX_SPARSE_ARRAY_LENGTH : length
     if (
-      !(array instanceof Arr || (array instanceof Bytes && kind !== Each.from)) ||
+      !(array instanceof Arr || (array instanceof TypedArrayObj && kind !== Each.from)) ||
       !Number.isSafeInteger(length) ||
       length < 0 ||
       length > MAX_SPARSE_ARRAY_LENGTH ||
@@ -1621,7 +1621,7 @@ export class Vm {
       }
     }
     index += step
-    const items = array instanceof Arr ? array.items : (array as Bytes).bytes
+    const items = array instanceof Arr ? array.items : (array as TypedArrayObj).array
     const stop = kind === Each.from ? items.length : length
     let holes = 0
     // Holes are skipped; Array.from reads one as undefined.

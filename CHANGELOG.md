@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The typed arrays: `Int8Array`, `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`,
+  `Float16Array`, `Float32Array`, `Float64Array`, `BigInt64Array` and `BigUint64Array`, beside `Uint8Array`, with the
+  methods `Uint8Array` has (but the base64 and hex ones), as the Rust implementation has them. Views of any kind over
+  one buffer see each other's writes, also after a resume. A host function gets a copy of the same kind, and a host's
+  typed array comes in as one. `crypto.getRandomValues` takes any integer typed array, and `Buffer.copyBytesFrom` any
+  typed array. `ArrayBuffer.isView` is true for every kind.
+
 - Fix (`globalObject`, sessions): looking up a name the global object doesn't have (`typeof missing`, a failed read or
   assignment) no longer counts as a use of its binding. Before, a miss on a resident global object kept `trim()` from
   unloading it, so a host re-saved the whole object every cell, and made a fresh one look used (`lastUsedCell` > 0). A
