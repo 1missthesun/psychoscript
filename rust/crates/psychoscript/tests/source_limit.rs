@@ -1,5 +1,7 @@
 //! `Limits::max_source_bytes`: defaults to `DEFAULT_MAX_SOURCE_BYTES` (256 KiB) and survives suspend/resume.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::mpsc;
 
 use psychoscript::{

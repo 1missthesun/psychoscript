@@ -326,21 +326,28 @@ program. There is no separate memory or step-count limit: bound runs with `timeo
 ### Engine
 
 `Runtime.make({ engine })` names the JavaScript engine running psychoscript: `"jsc"` (Bun, Safari), `"v8"` (Node,
-Chrome) or `"spidermonkey"` (Firefox). It is only a speed hint. The first run in a process warms the VM's main loop up
-with a short program, a wider one on JavaScriptCore and SpiderMonkey so a process that runs many different programs
-stays fast, a smaller one on V8, which doesn't need it. The first runtime made with `engine` decides; without one, the
-engine comes from the host: Bun is JavaScriptCore, Node and Deno are V8, and elsewhere (a browser) it is guessed from
-the layout of `Error.stack`. An unrecognized engine gets the wider warm-up.
+Chrome) or `"spidermonkey"` (Firefox). It is only a speed hint: it picks the program `Runtime.warmup()` runs. The first
+runtime made with `engine` decides; without one, the engine comes from the host: Bun is JavaScriptCore, Node and Deno
+are V8, and elsewhere (a browser) it is guessed from the layout of `Error.stack`. An unrecognized engine gets the wider
+warm-up.
+
+`await Runtime.warmup()` (`Runtime.warmup`, an `Effect`, in `psychoscript/effect`) warms the VM's main loop up
+with a short program on a scratch runtime of its own, once per process: a wider one on JavaScriptCore and SpiderMonkey,
+so a process that runs many different programs stays fast, a smaller one on V8, which doesn't need it. A long-lived host
+should call it at startup, before its first run: on Bun, a process that skips it and then runs many kinds of programs
+runs later ones up to about 4x slower. It takes about 35 ms, never touches a runtime or session, and never fails.
+Nothing runs it implicitly.
 
 ### Reusing built-ins
 
 Making a run's built-ins (`Object.prototype`, `Array`, `JSON` and the rest) is most of a short run's cost. A run hands
 them to the next run, of its runtime or any other in the process, when it left every one of them as made, and only then:
-a run that changed a built-in, failed, timed out, was aborted or suspended, was resumed, or returned with host work
-still running keeps its own, and the next run gets new ones. Everything else (globals, bindings, host globals, logs, console state,
-imported modules, promises, host calls) is made again for every run, so a run sees nothing of an earlier one, and each
-run gets its own runtime's limits, host globals and options. The process keeps at most 8 idle sets, about 0.5 MB each.
-`Runtime.make({ reuse: false })` makes new built-ins for every run.
+a run that changed a built-in, timed out, was aborted or suspended, was resumed, or returned or failed with host work
+still running keeps its own, and the next run gets new ones. A run that failed hands them on like one that returned.
+Everything else (globals, bindings, host globals, logs, console state, imported modules, promises, host calls) is made
+again for every run, so a run sees nothing of an earlier one, and each run gets its own runtime's limits, host globals
+and options. The process keeps at most 8 idle sets, about 0.5 MB each. `Runtime.make({ reuse: false })` makes new
+built-ins for every run.
 
 Runs of the same source text, and runs restored from it, share its parse and bytecode, as runs of one
 `runtime.compile` result do. One cache holds them for the whole process: the last 64 texts of up to 100,000 characters
@@ -368,8 +375,12 @@ Assigning a name the object doesn't have fails with `Unknown identifier`; `undec
 instead. `properties` is JSON. Bare names don't reach its accessor properties (`globalThis.x` does). Each run makes a
 new one and saves it with its state. A session makes it once, as a `const` binding no cell may declare again, saved,
 unloaded and restored like any binding; restoring a session that already has a binding of that name takes it as the
-global object when it holds a plain object (as `const globalThis = {}` does) and fails otherwise. The name can't be a
-built-in or host global. Only the TypeScript engine has it so far.
+global object when it holds a plain object (as `const globalThis = {}` does) and fails otherwise. While it is unloaded,
+the session keeps the names of its own properties, so looking up a name it doesn't have (`typeof missing`) never loads
+it. A snapshot's `header.globalObject` records the name and `undeclaredAssignment`: a runtime without the option that
+restores or resumes it uses that global object, and one whose option has another name or `undeclaredAssignment` is
+refused with a `SnapshotError`. A run suspended without one (by a runtime without the option) gets a new one when it
+resumes. The name can't be a built-in or host global. Only the TypeScript engine has it so far.
 
 ## Security model
 

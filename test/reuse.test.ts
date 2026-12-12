@@ -270,10 +270,29 @@ describe("runtimes share the process's built-ins, and nothing else", () => {
   })
 })
 
-describe("a run that can't vouch for its built-ins keeps them", () => {
-  test("a failed run, with or without a change", async () => {
-    expect(await pair("throw new Error('x')")).toEqual({ ok: false, handedOn: false })
-    expect(await pair("Object.prototype.polluted = 1; throw new Error('x')")).toEqual({ ok: false, handedOn: false })
+describe("a failed run hands on its built-ins only when it changed none of them", () => {
+  test.each([
+    ["a throw", "throw new Error('x')"],
+    ["a TypeError from the VM", "null.x"],
+    ["a throw from a sort comparator, mid-sort", "[3, 1, 2].sort(() => { throw new Error('x') })"],
+    ["a throw from a callback of a built-in", "[1, 2].map(() => { throw new RangeError('x') })"],
+    ["a rejected await", "await Promise.reject(new Error('x'))"],
+    ["running out of stack", "const f = () => f(); f()"],
+    ["a throw after its own objects changed", "const o = { a: 1 }; o.a = 2; class A {}; A.prototype.x = 1; throw o"],
+  ])("unchanged: %s", async (_, attack) => {
+    // In round-trip mode a run that slices is restored into a new runtime, which is never handed on.
+    const result = await pair(attack)
+    expect(result.ok).toBe(false)
+    if (process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1") expect(result.handedOn).toBe(true)
+  })
+
+  test.each([
+    ["Object.prototype", "Object.prototype.polluted = 1; throw new Error('x')"],
+    ["a static", "Math.polluted = 1; null.x"],
+    ["a method, then a throw from inside it", "Array.prototype.map = function () { throw new Error('x') }; [1].map((x) => x)"],
+    ["a frozen built-in", "Object.freeze(JSON); throw new Error('x')"],
+  ])("changed: %s", async (_, attack) => {
+    expect(await pair(attack)).toEqual({ ok: false, handedOn: false })
   })
 
   test.each([
@@ -281,8 +300,58 @@ describe("a run that can't vouch for its built-ins keeps them", () => {
     ["a __proto__ chain write", "({}).__proto__.polluted = 1"],
     ["Reflect", "Reflect.set(Object.prototype, 'polluted', 1)"],
     ["globalThis", "globalThis.polluted = 1"],
-  ])("an unsupported operation (%s) fails the run", async (_, attack) => {
-    expect(await pair(attack)).toEqual({ ok: false, handedOn: false })
+  ])("an unsupported operation (%s) fails the run and changes nothing", async (_, attack) => {
+    expect(await pair(attack)).toEqual({ ok: false, handedOn: true })
+  })
+})
+
+describe("a run that can't vouch for its built-ins keeps them", () => {
+  test("a failed run with host work running, which ends later", async () => {
+    const rt = runtime()
+    await rt.run("return 1")
+    const before = rt.idle()[0]
+    const started = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const ended = Promise.withResolvers<void>()
+    const setup: Setup<never> = makeSetup({
+      globals: () => ({
+        ...globals(),
+        wait: Host.fn(
+          () => {
+            started.resolve()
+            return gate.promise.then(() => 1).finally(() => ended.resolve())
+          },
+          { type: "async" },
+        ),
+      }),
+      limits: { timeoutMs: 2000 },
+    })
+    const failed = await finishExecution(
+      startProgram(setup, "wait().then(() => { Object.prototype.late = 1 }); throw new Error('x')").run(),
+    )
+    expect(failed).toMatchObject({ ok: false })
+    await started.promise
+    expect(rt.idle()).toEqual([])
+    gate.resolve()
+    await ended.promise
+    // Let whatever the call's settling queued run before looking.
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(before?.clean).toBe(true)
+    expect(await rt.run(probe)).toEqual(expected)
+  })
+
+  test("a clean throw with a promise reaction still queued, with globalObject on", async () => {
+    const rt = runtime({ globalObject: { name: "globalThis", undeclaredAssignment: "create" } })
+    await rt.run("return 1")
+    const before = rt.idle()[0]!
+    const attack =
+      "globalThis.leak = 1; created = 2; Promise.resolve().then(() => { Object.prototype.late = 1; globalThis.late = 1 }); throw new Error('x')"
+    expect(await rt.run(attack)).toMatchObject({ ok: false })
+    if (process.env.PSYCHOSCRIPT_ROUNDTRIP !== "1") expect(rt.idle()[0]).toBe(before)
+    expect(digestDifference(fresh, realmDigest(before))).toBeUndefined()
+    expect(
+      await rt.run("return [typeof leak, typeof created, typeof late, Object.keys(globalThis), ({}).late, typeof Promise.resolve]"),
+    ).toMatchObject({ ok: true, value: ["undefined", "undefined", "undefined", [], null, "function"] })
   })
 
   test("a run that returned with host work running, which ends later", async () => {
@@ -399,7 +468,7 @@ test("each field of a runtime and its VM is either built-ins, checked by clean, 
   // A VM is never reused: each run gets a new one, so all of its fields are the run's. A new field still needs a
   // look: it must not hold anything shared with the built-ins that the run could change.
   expect(Object.keys(ctx.vm).sort()).toEqual(
-    ["activeTag", "cellOutcomes", "cellTdzOwner", "ctx", "currentCell", "depth", "fault", "frames", "fuel", "hosts", "intrinsics", "onTagChange", "outcome", "pool", "redo", "scheduler", "sessionCells", "sliceStart", "sliced", "sourceCodes", "templates", "tripEvery", "unloadedCount", "valueDepth", "markFunctions", "globalObject"].sort(),
+    ["activeTag", "cellOutcomes", "cellTdzOwner", "ctx", "currentCell", "depth", "fault", "frames", "fuel", "hosts", "intrinsics", "onTagChange", "outcome", "pool", "redo", "scheduler", "sessionCells", "sliceStart", "sliced", "sourceCodes", "templates", "tripEvery", "unloadedCount", "valueDepth", "markFunctions", "globalObject", "globalCell"].sort(),
   )
   expect(ctx.vm).toBeInstanceOf(Vm)
 })
@@ -419,7 +488,8 @@ test("the intrinsics hold their state only in what `changed` marks", () => {
 })
 
 test("a finished program holds only its outcome, not the runtime a later run is using", async () => {
-  // Each run's host globals hold a closure of their own; a later run that fails keeps its runtime, with them in it.
+  // Each run's host globals hold a closure of their own; a later run that fails after changing a built-in keeps its
+  // runtime, with them in it.
   const closures: Array<WeakRef<object>> = []
   const rt = Runtime.make({
     globals: () => {
@@ -430,7 +500,7 @@ test("a finished program holds only its outcome, not the runtime a later run is 
   })
   const first = rt.program("return mine()")
   expect(await first.run()).toMatchObject({ ok: true, value: "mine" })
-  expect(await rt.execute("mine(); throw new Error('b')")).toMatchObject({ ok: false })
+  expect(await rt.execute("mine(); Math.touched = 1; throw new Error('b')")).toMatchObject({ ok: false })
   // A later run, so nothing holds the failed run as the most recent one.
   expect(await rt.execute("return 1")).toMatchObject({ ok: true })
   // A JIT compile still running on another thread can hold the failed run's VM for a moment: collect until it ends.

@@ -1,6 +1,8 @@
 //! `Runtime::program_lines` (Rust only): an error raised in the host's code around the program, or by a host function
 //! it calls, is located at the nearest frame of the program; `Call::location` too. Without it, nothing changes.
 
+#![cfg(feature = "compiler")]
+
 use psychoscript::{Diagnostic, HostError, HostFunction, HostValue, Runtime};
 use serde_json::json;
 

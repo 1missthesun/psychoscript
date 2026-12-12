@@ -1,6 +1,6 @@
 //! Value labels (Rust only, the `labels` feature, `Runtime::labels`): propagation, the control-flow hook, and
 //! snapshots.
-#![cfg(feature = "labels")]
+#![cfg(all(feature = "labels", feature = "compiler"))]
 #![expect(clippy::unwrap_used, reason = "tests")]
 
 use std::sync::{Arc, Mutex};

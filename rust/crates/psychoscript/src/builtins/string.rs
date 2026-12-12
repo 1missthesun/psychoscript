@@ -310,7 +310,7 @@ fn raw_parts(vm: &mut Vm, args: &[Value]) -> Result<Vec<Value>, Value> {
     let lk = vm.names.length;
     let len = vm.get(&raw, lk)?;
     let count = to_integer(vm.number_of(&len)?).max(0.0);
-    if count > crate::ops::MAX_ARRAY_LEN as f64 {
+    if count > vm.gc.max_array_len as f64 {
         return Err(vm.range_error("Invalid array length"));
     }
     let count = count as usize;
@@ -895,6 +895,7 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
         Value::Undef => u32::MAX as usize,
         v => to_uint32(vm.number_of(&v)?) as usize,
     };
+    let max = vm.gc.max_array_len as usize;
     let parts: Vec<Slot> = match arg(args, 0) {
         Value::Undef if limit == 0 => Vec::new(),
         Value::Undef => {
@@ -907,9 +908,13 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                 Vec::new()
             } else if vm.text(sep).is_empty() {
                 let units = vm.atoms.sref(s).utf16();
+                let take = units.len().min(limit);
+                if take > max {
+                    return Err(vm.range_error("Invalid array length"));
+                }
                 units
                     .iter()
-                    .take(limit)
+                    .take(take)
                     .map(|c| Slot::pack(vm.char_str(*c)))
                     .collect()
             } else if vm.atoms.is_wtf(s) || vm.atoms.is_wtf(sep) {
@@ -919,6 +924,9 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                 let (mut start, mut i) = (0, 0);
                 while pieces.len() < limit && i + n.len() <= h.len() {
                     if h[i..i + n.len()] == n[..] {
+                        if pieces.len() >= max {
+                            return Err(vm.range_error("Invalid array length"));
+                        }
                         pieces.push(h[start..i].to_vec());
                         i += n.len();
                         start = i;
@@ -927,6 +935,9 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                     }
                 }
                 if pieces.len() < limit {
+                    if pieces.len() >= max {
+                        return Err(vm.range_error("Invalid array length"));
+                    }
                     pieces.push(h[start..].to_vec());
                 }
                 pieces
@@ -960,6 +971,9 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                 let mut from = first + sep_len;
                 if sep_len == 1 {
                     while pieces.len() < limit {
+                        if pieces.len() >= max {
+                            return Err(vm.range_error("Invalid array length"));
+                        }
                         let at =
                             memchr::memchr(sep_byte, &text.as_bytes()[from..]).map(|i| from + i);
                         pieces.push(Slot::pack(
@@ -974,6 +988,9 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                     let sep_owned = vm.text(sep).to_owned();
                     let finder = memchr::memmem::Finder::new(sep_owned.as_bytes());
                     while pieces.len() < limit {
+                        if pieces.len() >= max {
+                            return Err(vm.range_error("Invalid array length"));
+                        }
                         let at = finder.find(&text.as_bytes()[from..]).map(|i| from + i);
                         pieces.push(Slot::pack(
                             vm.string_of_str(&text[from..at.unwrap_or(text.len())]),
@@ -1475,20 +1492,39 @@ fn order_value(order: std::cmp::Ordering) -> Value {
     })
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn normalize_text(text: &str, form: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    match form {
+        "NFC" => text.nfc().collect(),
+        "NFD" => text.nfd().collect(),
+        "NFKC" => text.nfkc().collect(),
+        "NFKD" => text.nfkd().collect(),
+        _ => unreachable!("validated normalization form"),
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn normalize_text(text: &str, form: &str) -> String {
+    // Carrier escapes for lone surrogates use starter code points that Unicode normalization
+    // leaves intact, so delegating the run's UTF-8 text to JS `String.prototype.normalize`
+    // preserves lone surrogates while dropping `unicode-normalization` tables from browser wasm.
+    String::from(js_sys::JsString::from(text).normalize(form))
+}
+
 /// `localeCompare` without locale data (`FallbackLocale`): the NFC forms' UTF-16 code units, of two run texts.
 pub(crate) fn nfc_order(a: &str, b: &str) -> std::cmp::Ordering {
-    use unicode_normalization::UnicodeNormalization;
     if a.is_ascii() && b.is_ascii() {
         a.cmp(b)
     } else if !crate::strings::has_mark(a) && !crate::strings::has_mark(b) {
-        let na: String = a.nfc().collect();
-        let nb: String = b.nfc().collect();
+        let na = normalize_text(a, "NFC");
+        let nb = normalize_text(b, "NFC");
         na.encode_utf16().cmp(nb.encode_utf16())
     } else {
         // Carrier escapes for lone surrogates use starter code points that NFC leaves intact;
         // decode them back to UTF-16 code units after normalization.
-        let na: String = a.nfc().collect();
-        let nb: String = b.nfc().collect();
+        let na = normalize_text(a, "NFC");
+        let nb = normalize_text(b, "NFC");
         crate::strings::units_of(&na).cmp(&crate::strings::units_of(&nb))
     }
 }
@@ -1566,7 +1602,6 @@ fn s_normalize(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 }
 
 fn normalize(vm: &mut Vm, s: StrId, args: &[Value]) -> Res {
-    use unicode_normalization::UnicodeNormalization;
     let form = match arg(args, 0) {
         Value::Undef => "NFC".to_owned(),
         _ => {
@@ -1574,20 +1609,18 @@ fn normalize(vm: &mut Vm, s: StrId, args: &[Value]) -> Res {
             vm.text(f).to_owned()
         }
     };
+    if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+        let mut q = String::new();
+        crate::convert::quote(&mut q, &form);
+        return Err(vm.range_error(&format!(
+            "String.normalize expects the form \"NFC\", \"NFD\", \"NFKC\", or \"NFKD\" (got {q})."
+        )));
+    }
     let text = vm.text(s);
-    let out: String = match form.as_str() {
-        "NFC" => text.nfc().collect(),
-        "NFD" => text.nfd().collect(),
-        "NFKC" => text.nfkc().collect(),
-        "NFKD" => text.nfkd().collect(),
-        _ => {
-            let mut q = String::new();
-            crate::convert::quote(&mut q, &form);
-            return Err(vm.range_error(&format!(
-                "String.normalize expects the form \"NFC\", \"NFD\", \"NFKC\", or \"NFKD\" (got {q})."
-            )));
-        }
-    };
+    if text.is_ascii() {
+        return Ok(Value::Str(s));
+    }
+    let out = normalize_text(text, &form);
     if out == text {
         return Ok(Value::Str(s));
     }
@@ -1965,7 +1998,7 @@ impl crate::native::ForOf for SumPrecise {
         let Kind::Array(items) = &mut vm.heap[values as usize].kind else {
             return Ok(crate::native::Flow::Next);
         };
-        if items.len() >= crate::ops::MAX_ARRAY_LEN {
+        if items.len() >= vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         items.push(crate::value::Slot::pack(x));
@@ -2144,7 +2177,7 @@ fn collator_options(
                 Value::Num(n) if n == f64::INFINITY => n,
                 _ => 0.0,
             };
-            if len > crate::ops::MAX_ARRAY_LEN as f64 {
+            if len > vm.gc.max_array_len as f64 {
                 return Err(vm.range_error("Invalid array length"));
             }
             for i in 0..len as usize {
@@ -2398,7 +2431,7 @@ pub(crate) fn collate(
     collator.compare_utf16(&a.utf16(), &b.utf16())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
 

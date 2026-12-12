@@ -2236,8 +2236,13 @@ impl Vm {
         self.decide(DecisionKind::Iterate, set, None)?;
         let items = self.iterate_to_vec(&inner)?;
         let items = self.labeled_items(src, items, set)?;
-        self.charge_heap(items.len() as u64 * crate::heap::ELEMENT_BYTES);
         if let Value::Obj(id) = self.top() {
+            if let Kind::Array(arr) = &self.heap[id as usize].kind
+                && arr.len().saturating_add(items.len()) > self.gc.max_array_len as usize
+            {
+                return Err(self.range_error("Invalid array length"));
+            }
+            self.charge_heap(items.len() as u64 * crate::heap::ELEMENT_BYTES);
             self.heap.mark_contained_slice(&items);
             if let Kind::Array(arr) = &mut self.heap[id as usize].kind {
                 arr.extend(items.into_iter().map(Slot::pack));

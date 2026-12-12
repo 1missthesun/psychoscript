@@ -5,7 +5,8 @@
 //!
 //! - fetch, with Request, Response, FormData, Blob, File, AbortController and streams: HTTP and HTTPS with
 //!   streaming bodies, and forms as multipart bodies;
-//! - crypto: getRandomValues, randomUUID and a subset of crypto.subtle (digest, HMAC, RSA and ECDSA signing);
+//! - crypto: getRandomValues, randomUUID, a subset of crypto.subtle (digest, HMAC, RSA and ECDSA signing) and
+//!   libsodium's sealed boxes;
 //! - CompressionStream and DecompressionStream, and zip archives;
 //! - env.get, fs (read, list, stat, write, remove), process.exec and time (now, sleep), which have no web
 //!   standard and stay as small as they can.
@@ -47,6 +48,7 @@ mod fs;
 pub mod modules;
 mod process;
 mod scope;
+mod seal;
 mod secrets;
 mod task;
 mod time;
@@ -174,6 +176,11 @@ pub enum Part {
     #[cfg(feature = "fetch")]
     Fetch,
     /// crypto.
+    ///
+    /// `crypto.sealedBox` seals a message, secrets in it too, to any public key the program gives it, and the box is
+    /// the program's to send where it likes: a secret sealed to a key whose private half the program holds is the
+    /// program's to open. An embedder whose programs must not see a secret leaves this part out, or gives them no
+    /// handle of it.
     #[cfg(feature = "crypto")]
     Crypto,
     /// env.

@@ -381,3 +381,129 @@ fn a_batch_error_is_at_the_programs_post() {
     );
     r.run.stop();
 }
+
+#[test]
+fn removing_a_canvas_releases_its_latest_frame() {
+    let source = r#"post({ canvases: ["c"] })
+let handle = 1
+const draw = (rgba) => {
+  const c = handle
+  handle += 2
+  const ops = [["context", c, "c", gpu.format, "opaque"], view(c + 1, c), clear(c + 1, rgba), ["end"], ["submit"]]
+  post({ frame: true, gpu: { ops, bytes: none } })
+}
+for (;;) {
+  const m = await next()
+  if (m.type === "frame") draw([1, 0, 0, 1])
+  if (m.type === "remove") {
+    post({ canvases: [] })
+    post({ send: "removed" })
+  }
+  if (m.type === "add") {
+    post({ canvases: ["c"] })
+    draw([0, 1, 0, 1])
+    post({ send: "added" })
+  }
+}
+"#;
+    let mut r = start(&hand_made(source), json!({}), Vec::new());
+    r.run.deliver(canvas("c", 16, 16)).unwrap();
+    r.run.deliver(frame(0)).unwrap();
+    r.live("c");
+    let (w, h, p) = r.run.gpu_pixels("c").expect("drawn canvas has an image");
+    assert_eq!((w, h), (16, 16));
+    assert!(p.chunks(4).all(|px| px == [255, 0, 0, 255]));
+
+    r.run
+        .deliver(json!({ "type": "remove" }).to_string())
+        .unwrap();
+    assert_eq!(r.sent(), "removed");
+    assert!(
+        r.run.gpu_pixels("c").is_none(),
+        "removed canvas must not keep a cached frame in Surfaces::latest"
+    );
+
+    // Re-adding the same canvas key renders fresh pixels and signals Live again.
+    r.run.deliver(json!({ "type": "add" }).to_string()).unwrap();
+    assert_eq!(r.sent(), "added");
+    r.live("c");
+    let (w, h, p) = r.run.gpu_pixels("c").expect("re-added canvas has an image");
+    assert_eq!((w, h), (16, 16));
+    assert!(p.chunks(4).all(|px| px == [0, 255, 0, 255]));
+    r.run.stop();
+}
+
+#[test]
+fn readding_a_canvas_does_not_resurrect_its_stale_frame() {
+    let source = r#"post({ canvases: ["a", "b"] })
+let handle = 1
+const draw = (key, rgba) => {
+  const c = handle
+  handle += 2
+  const ops = [["context", c, key, gpu.format, "opaque"], view(c + 1, c), clear(c + 1, rgba), ["end"], ["submit"]]
+  post({ frame: true, gpu: { ops, bytes: none } })
+}
+for (;;) {
+  const m = await next()
+  if (m.type === "frame") {
+    draw("a", [1, 0, 0, 1])
+    draw("b", [0, 0, 1, 1])
+  }
+  if (m.type === "remove-a") {
+    post({ canvases: ["b"] })
+    post({ send: "removed" })
+  }
+  if (m.type === "readd-a-draw-b") {
+    post({ canvases: ["a", "b"] })
+    draw("b", [0, 1, 0, 1])
+    post({ send: "drawn-b" })
+  }
+  if (m.type === "draw-a") {
+    draw("a", [1, 1, 0, 1])
+    post({ send: "drawn-a" })
+  }
+}
+"#;
+    let mut r = start(&hand_made(source), json!({}), Vec::new());
+    r.run.deliver(canvas("a", 16, 16)).unwrap();
+    r.run.deliver(canvas("b", 16, 16)).unwrap();
+    r.run.deliver(frame(0)).unwrap();
+    r.live("a");
+    r.live("b");
+    let (_, _, pa) = r.run.gpu_pixels("a").expect("a has initial red frame");
+    assert!(pa.chunks(4).all(|px| px == [255, 0, 0, 255]));
+    let (_, _, pb) = r.run.gpu_pixels("b").expect("b has initial blue frame");
+    assert!(pb.chunks(4).all(|px| px == [0, 0, 255, 255]));
+
+    r.run
+        .deliver(json!({ "type": "remove-a" }).to_string())
+        .unwrap();
+    assert_eq!(r.sent(), "removed");
+    assert!(r.run.gpu_pixels("a").is_none());
+
+    r.seen.clear();
+    r.run
+        .deliver(json!({ "type": "readd-a-draw-b" }).to_string())
+        .unwrap();
+    assert_eq!(r.sent(), "drawn-b");
+    let (_, _, pb) = r.run.gpu_pixels("b").expect("b updated to green");
+    assert!(pb.chunks(4).all(|px| px == [0, 255, 0, 255]));
+    assert!(
+        r.run.gpu_pixels("a").is_none(),
+        "re-adding a without drawing to it must not resurrect its stale pre-removal frame"
+    );
+    assert!(
+        r.gpu_events().is_empty(),
+        "re-adding a without drawing to it must not emit a spurious Live event: {:?}",
+        r.gpu_events()
+    );
+
+    r.run
+        .deliver(json!({ "type": "draw-a" }).to_string())
+        .unwrap();
+    assert_eq!(r.sent(), "drawn-a");
+    r.live("a");
+    let (_, _, pa) = r.run.gpu_pixels("a").expect("a has new yellow frame");
+    assert!(pa.chunks(4).all(|px| px == [255, 255, 0, 255]));
+    r.run.stop();
+}

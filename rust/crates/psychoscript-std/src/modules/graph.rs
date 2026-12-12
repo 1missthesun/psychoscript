@@ -23,6 +23,10 @@ use super::{
 const AUTO_PARALLEL_MODULES: usize = 4;
 /// How many bytes of source need lowering and compiling before threads pay for the threads.
 const AUTO_PARALLEL_BYTES: usize = 16 * 1024;
+/// Fixed byte allowance added on top of `max_source_bytes` for module lowering wrappers (factory prologue,
+/// import loads, export getters), bounding quadratic expansion while still permitting normal modules right
+/// at `max_source_bytes`.
+const LOWERING_BASE_OVERHEAD: usize = 4096;
 
 /// How a graph's modules are compiled: the runtime that carries the compile stack budget and limits, and what is
 /// known about the raw source limit to enforce before parsing.
@@ -82,7 +86,11 @@ impl CompileConfig {
 
     /// Refuses a source over the known raw-source limit before it is parsed, as `Runtime::compile` would after:
     /// parsing costs memory and time by a source's size, so an oversized one should not reach the parser at all.
-    fn check_source_limit(&self, code: &str, name: &str) -> Result<(), ModuleError> {
+    pub(crate) fn runtime(&self) -> &Runtime {
+        &self.base
+    }
+
+    pub(crate) fn check_source_limit(&self, code: &str, name: &str) -> Result<(), ModuleError> {
         let Some(limit) = self.pre_oxc_source_limit else {
             return Ok(());
         };
@@ -100,11 +108,39 @@ impl CompileConfig {
         })
     }
 
+    /// Refuses lowered code whose expansion over its raw source exceeds the bounded lowering allowance.
+    pub(crate) fn check_lowered_limit(
+        &self,
+        lowered: &str,
+        raw_len: usize,
+        name: &str,
+    ) -> Result<(), ModuleError> {
+        let Some(limit) = self.pre_oxc_source_limit else {
+            return Ok(());
+        };
+        let max_overhead = limit.saturating_add(LOWERING_BASE_OVERHEAD);
+        let overhead = lowered.len().saturating_sub(raw_len);
+        if overhead <= max_overhead {
+            return Ok(());
+        }
+        let max_lowered = raw_len.saturating_add(max_overhead);
+        Err(ModuleError::Parse {
+            name: name.to_owned(),
+            diagnostic: Diagnostic {
+                kind: DiagnosticKind::ParseError,
+                message: format!("Lowered program is larger than {max_lowered} bytes.").into(),
+                location: None,
+                suggestions: Vec::new(),
+            },
+        })
+    }
+
     /// Compiles lowered code whose raw source already passed `check_source_limit`.
     ///
     /// Lowering wraps a module in a factory, so its output is larger than its source: a module right at the limit
     /// would then be refused for bytes lowering added, not for its own size. The limit handed to the compiler
-    /// carries exactly that overhead, so the boundary stays where the raw source put it.
+    /// carries that overhead up to `limit + LOWERING_BASE_OVERHEAD`, keeping normal modules at the raw-source
+    /// boundary while rejecting pathological lowering expansion.
     pub(crate) fn compile_lowered(
         &self,
         lowered: &str,
@@ -113,6 +149,7 @@ impl CompileConfig {
         typescript: bool,
         line_offset: u32,
     ) -> Result<CompiledModule, ModuleError> {
+        self.check_lowered_limit(lowered, raw_len, name)?;
         let compiler = match (self.pre_oxc_source_limit, self.known_limits) {
             (Some(limit), Some(mut limits)) => {
                 let overhead = lowered.len().saturating_sub(raw_len);
@@ -285,7 +322,7 @@ fn build(
     root_compiled: bool,
 ) -> Result<ResolvedGraph, ModuleError> {
     config.check_source_limit(root_code, root_name)?;
-    let analysis = lower::analyze_module(root_code, root_name, root_typescript)?;
+    let analysis = lower::analyze_module(&config.base, root_code, root_name, root_typescript)?;
     let root_local_tla = analysis.local_has_tla;
 
     let mut state = Discovery::default();
@@ -444,13 +481,16 @@ fn build(
         None
     } else {
         let is_tla = |specifier: &str| dep_tla(&state.edges, root_referrer, specifier);
-        Some(lower::lower_module(
+        let lowered = lower::lower_module(
+            &config.base,
             root_code,
             root_name,
             root_typescript,
             LowerKind::Entry,
             is_tla,
-        )?)
+        )?;
+        config.check_lowered_limit(&lowered.code, root_code.len(), root_name)?;
+        Some(lowered)
     };
 
     Ok(ResolvedGraph {
@@ -644,6 +684,7 @@ fn compile_source(
 ) -> Result<CompiledModule, ModuleError> {
     let is_tla = |specifier: &str| dep_tla(edges, id, specifier);
     let lowered = lower::lower_module(
+        &config.base,
         &source.code,
         id,
         source.typescript,
@@ -999,7 +1040,7 @@ fn load_edge(
             })),
         ) => {
             config.check_source_limit(&code, &id)?;
-            let analysis = lower::analyze_module(&code, &id, typescript)?;
+            let analysis = lower::analyze_module(&config.base, &code, &id, typescript)?;
             Ok(LoadedEdge {
                 id: Some(id),
                 children: analysis.static_imports,

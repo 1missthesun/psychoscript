@@ -163,6 +163,7 @@ type Settles = {
  *   it completes). With no calls, the VM waits for host work already running to complete.
  * - `slice`: the step budget is used up; let the host run, then continue.
  * - `stuck`: nothing can run or settle any more; `node` is the `await` that waits forever, when one is known.
+ * - `fault`: the job on the stack needs `unloaded`, an unloaded session binding group; load it, then continue.
  */
 export type Stop =
   | { readonly kind: "done"; readonly completion: Completion; readonly tag?: number }

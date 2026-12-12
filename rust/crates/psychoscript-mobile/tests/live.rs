@@ -124,6 +124,64 @@ fn sleeps() {
 }
 
 #[test]
+fn infinite_and_huge_sleeps_do_not_panic_and_stop_cleanly() {
+    for expr in ["Infinity", "1e300", "1e22"] {
+        let source = format!(
+            r#"__host.post("ready"); await __host.sleep({expr}); __host.post("unreachable")"#
+        );
+        let program = Program::new(source, "__input".into()).unwrap();
+        let (h, rx) = handler();
+        let run = program
+            .start_live("null".into(), h, LiveOptions::default(), None, None)
+            .unwrap();
+        assert_eq!(post(&rx), "ready");
+        std::thread::sleep(Duration::from_millis(20));
+        run.pause().unwrap();
+        let snap = run.snapshot().unwrap();
+        run.resume().unwrap();
+        run.stop();
+        assert!(matches!(next(&rx), Event::Exit(LiveExit::Stopped)));
+
+        let (h2, rx2) = handler();
+        let restored = LiveRun::restore(
+            snap,
+            h2,
+            "__input".into(),
+            LiveOptions::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        restored.stop();
+        assert!(matches!(next(&rx2), Event::Exit(LiveExit::Stopped)));
+    }
+}
+
+#[test]
+fn huge_slice_budget_ms_does_not_panic() {
+    let program = Program::new(r#"__host.post("ok"); 42"#.into(), "__input".into()).unwrap();
+    let (h, rx) = handler();
+    let _run = program
+        .start_live(
+            "null".into(),
+            h,
+            LiveOptions {
+                slice_budget_ms: u64::MAX,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(post(&rx), "ok");
+    assert!(matches!(
+        next(&rx),
+        Event::Exit(LiveExit::Finished { ref result_json }) if result_json == "42"
+    ));
+}
+
+#[test]
 fn errors_and_budgets() {
     let (run, rx) = start_run(LiveOptions {
         slice_budget_ms: 30,
@@ -1111,4 +1169,120 @@ fn an_uncaught_fetch_denial_has_its_kind_at_the_programs_line() {
             "{reason}"
         );
     }
+}
+
+#[test]
+fn fetch_rejects_embedded_ipv4_and_reserved_ipv6_addresses() {
+    for blocked in [
+        // RFC 6052 well-known NAT64 prefix embedding non-public IPv4
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b::169.254.169.254",
+        // RFC 8215 local-use NAT64 prefix and other non-well-known 64:ff9b:: addresses
+        "64:ff9b:1::8.8.8.8",
+        "64:ff9b:0:1::1",
+        // 6to4 embedding non-public IPv4
+        "2002:7f00:0001::1",
+        "2002:a9fe:a9fe::1",
+        // ISATAP (RFC 5214) embedding non-public IPv4
+        "::5efe:127.0.0.1",
+        "2001:4860::5efe:127.0.0.1",
+        "2001:4860::200:5efe:169.254.169.254",
+        // Non-globally-reachable ranges inside 2000::/3
+        "2001::1",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:20::1",
+        "2001:30::1",
+        "2001:db8::1",
+        "3fff::1",
+        // Outside global unicast (0000::/8, 0100::/8, 5f00::/16, fe00::/9, ULA, site-local, multicast)
+        "100::1",
+        "100:0:0:1::1",
+        "5f00::1",
+        "fe00::1",
+        "::10.0.0.1",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:10.0.0.1",
+        "::ffff:0:8.8.8.8",
+        "fc00::1",
+        "fec0::1",
+        "ff02::1",
+    ] {
+        assert!(
+            !is_public_address(blocked.into()),
+            "{blocked} should not be public"
+        );
+    }
+
+    for allowed in [
+        "2606:4700:4700::1111",
+        "64:ff9b::8.8.8.8",
+        "2002:0101:0101::1",
+        "2002:0808:0808::1",
+        // Fake-IP range used by mobile VPN/proxy apps (Surge, Clash, Shadowrocket, sing-box).
+        "198.18.0.2",
+        "::ffff:198.18.0.1",
+        "64:ff9b::198.18.0.1",
+    ] {
+        assert!(
+            is_public_address(allowed.into()),
+            "{allowed} should remain public"
+        );
+    }
+
+    let fake = Arc::new(Fake {
+        answer: Box::new(|_| Ok(ok(200, &[], b"ok"))),
+        seen: Default::default(),
+        delay: Duration::ZERO,
+    });
+    let (run, rx) = start_fetching(Some(&["*"]), fake.clone());
+
+    for url in [
+        "https://[64:ff9b::169.254.169.254]/latest/meta-data/",
+        "https://[64:ff9b:1::8.8.8.8]/",
+        "https://[2002:7f00:0001::1]/",
+        "https://[2001:4860::200:5efe:169.254.169.254]/",
+        "https://[2001::1]/",
+        "https://[100::1]/",
+        "https://[100:0:0:1::1]/",
+        "https://[5f00::1]/",
+        "https://[::ffff:0:127.0.0.1]/",
+    ] {
+        let got = fetch(&run, &rx, serde_json::json!({ "url": url }));
+        assert_eq!(got["kind"], "CapabilityDenied", "{url} -> {got:?}");
+    }
+    assert!(
+        fake.seen.lock().unwrap().is_empty(),
+        "blocked addresses must never reach transport"
+    );
+
+    // Public NAT64 destination remains reachable (required on IPv6-only cellular networks).
+    let got = fetch(
+        &run,
+        &rx,
+        serde_json::json!({ "url": "https://[64:ff9b::8.8.8.8]/ok" }),
+    );
+    assert_eq!(got["response"]["status"], 200, "{got:?}");
+
+    run.stop();
+
+    // A transport reporting a connected NAT64 address that embeds a non-public IPv4 is rejected.
+    let rebind = Arc::new(Fake {
+        answer: Box::new(|_| {
+            let mut r = ok(200, &[], b"secret");
+            r.remote_address = Some("[64:ff9b::169.254.169.254]".into());
+            Ok(r)
+        }),
+        seen: Default::default(),
+        delay: Duration::ZERO,
+    });
+    let (run, rx) = start_fetching(Some(&["*"]), rebind);
+    let got = fetch(
+        &run,
+        &rx,
+        serde_json::json!({ "url": "https://93.184.215.14/rebind" }),
+    );
+    assert_eq!(got["kind"], "CapabilityDenied", "{got:?}");
+    run.stop();
 }

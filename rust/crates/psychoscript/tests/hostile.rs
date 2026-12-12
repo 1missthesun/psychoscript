@@ -3,6 +3,8 @@
 //! states. Deterministic: a fixed seed, and `HOSTILE_ROUNDS` mutations per case (default 2). `HOSTILE_TEST262` names
 //! a test262 checkout to mutate its tests too, after its harness; `HOSTILE_VERBOSE` names each run and the slow ones.
 
+#![cfg(feature = "compiler")]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex};

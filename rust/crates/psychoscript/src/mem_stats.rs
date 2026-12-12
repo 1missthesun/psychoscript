@@ -1304,7 +1304,7 @@ pub(crate) fn runtime_retained_bytes(
     bytes
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use std::collections::HashSet;
     use std::mem::size_of;

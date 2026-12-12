@@ -1016,7 +1016,7 @@ pub(crate) fn read_locale_args(
                     Value::Num(n) if n == f64::INFINITY => n,
                     _ => 0.0,
                 };
-                if len > crate::ops::MAX_ARRAY_LEN as f64 {
+                if len > vm.gc.max_array_len as f64 {
                     return Err(vm.range_error("Invalid array length"));
                 }
                 for i in 0..len.max(0.0) as usize {

@@ -2,6 +2,8 @@
 //! Composable host `Extension`s, the pre-booted `Runtime` image cache, grant-scope digests and suspend guards,
 //! against the reference's extension surface.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;

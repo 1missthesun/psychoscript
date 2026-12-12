@@ -1,6 +1,8 @@
 //! Typed arrays and `ArrayBuffer`: their semantics (the programs of `tests/cases/typed-array-*.js` and the typed-array
 //! bench programs), the heap cap, and the host's zero-copy access to their bytes (`HostValue::TypedArray`).
 
+#![cfg(feature = "compiler")]
+
 use std::sync::{Arc, Mutex};
 
 use psychoscript::{

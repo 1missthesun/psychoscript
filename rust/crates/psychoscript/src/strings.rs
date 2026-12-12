@@ -1422,6 +1422,7 @@ impl Strings {
 
     /// Like [`lookup`], shading the atom's string if an incremental GC cycle is active so callers
     /// that retain its `StrId` uphold the write barrier.
+    #[cfg(feature = "compiler")]
     pub fn lookup_shaded(&mut self, s: &str) -> Option<Atom> {
         let a = self.lookup(s)?;
         Some(self.found(a))

@@ -133,8 +133,8 @@ fn read_strings(r: &mut Reader<'_>, atoms: &mut Strings) -> D<()> {
     for _ in 0..m {
         ids.push(r.read_var_u32()?.checked_sub(1));
     }
-    if atoms.bufs_len().saturating_add(texts.len()) > crate::vm::MAX_STRINGS
-        || atoms.atoms_len().saturating_add(ids.len()) > crate::vm::MAX_STRINGS
+    if atoms.bufs_len().saturating_add(texts.len()) > crate::vm::DEFAULT_MAX_STRINGS
+        || atoms.atoms_len().saturating_add(ids.len()) > crate::vm::DEFAULT_MAX_STRINGS
     {
         return Err(bad("string table exceeds capacity"));
     }

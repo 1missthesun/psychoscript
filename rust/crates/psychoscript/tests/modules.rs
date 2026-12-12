@@ -1,3 +1,5 @@
+#![cfg(feature = "compiler")]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -2156,12 +2158,12 @@ fn compiled_module_bytes_round_trip_preserves_line_offset() {
         .expect_err("the module throws on its first line");
     assert_eq!(diagnosis.location, Some((1, 23)));
 
-    // A flagged byte beyond the two known bits is refused before it can be read as an offset.
+    // A flagged byte beyond the three known bits is refused before it can be read as an offset.
     let plain = rt
         .compile_module("return 1;", "flags.js")
         .expect("compile")
         .to_bytes();
-    for flags in [0x04u8, 0x08, 0x80] {
+    for flags in [0x08u8, 0x10, 0x80] {
         let payload = [0u8, 0u8, flags];
         let signed = psbc_with_checksum(&plain[..16], &payload);
         let error = CompiledModule::from_bytes(&signed).expect_err("unknown flags are refused");
@@ -2171,6 +2173,15 @@ fn compiled_module_bytes_round_trip_preserves_line_offset() {
             error.message()
         );
     }
+    // Setting source_stripped (0x04) alongside non-empty source text is also rejected.
+    let bad_stripped = psbc_with_checksum(&plain[..16], &[0u8, 1u8, b'x', 0x04u8]);
+    let stripped_err =
+        CompiledModule::from_bytes(&bad_stripped).expect_err("stripped flag with code is refused");
+    assert!(
+        stripped_err.message().contains("source_stripped"),
+        "message: {}",
+        stripped_err.message()
+    );
 }
 
 #[test]

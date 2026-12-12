@@ -125,7 +125,7 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn vm_ref(&self) -> Option<&Vm> {
         self.program.session_vm_ref()
     }
@@ -1147,7 +1147,7 @@ impl<'a> HostCtx<'a> {
                 .map_err(|e| self.failure(e))?;
         }
         if let Kind::Array(items) = &self.vm.heap[id as usize].kind
-            && items.len() >= crate::ops::MAX_ARRAY_LEN
+            && items.len() >= self.vm.gc.max_array_len as usize
         {
             return Err(Val::of(self.vm.range_error("Invalid array length.")));
         }
@@ -1816,7 +1816,7 @@ const _: () = {
     owned::<Session>();
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
 

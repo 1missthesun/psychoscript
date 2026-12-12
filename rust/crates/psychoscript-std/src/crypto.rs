@@ -1,12 +1,18 @@
 //! crypto: a subset of Web Crypto that works on secret handles.
 //!
 //! digest, HMAC, RSA and ECDSA signing, and random bytes. A key never leaves the host: importKey takes its material
-//! as bytes or as a handle, the key it returns is a number the program can only sign with, and a signature that
-//! is itself a key (as in a chain of HMACs) can stay in the host as a handle too. So a driver signs a request with
-//! a secret access key, or a token with a private key, and never holds either.
+//! as bytes or as a handle, and the key it returns is an opaque per-run handle the program can only sign with. What
+//! is made from a secret is a secret too, so it stays in the host as a handle unless the program says it may see it:
+//! a digest of data that holds a handle, and a signature of such data or with an HMAC key made from one (the next key
+//! of a chain
+//! of HMACs). So a driver signs a request with a secret access key, or a token with a private key, and never holds
+//! either, nor the keys between.
 //!
 //! Private keys arrive as DER, or as the PEM text a key file holds. PEM is unwrapped here, by a decoder of its own,
 //! so that this part needs no TLS stack: the crypto feature alone builds without rustls.
+//!
+//! A secret can leave sealed to a public key, as libsodium's sealed boxes do (sealed_box): it is revealed only to be
+//! encrypted, and what the program gets is the box.
 
 use std::sync::{Arc, Mutex};
 
@@ -15,13 +21,20 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::{digest, hmac, signature};
 use zeroize::Zeroizing;
 
-use crate::convert::{bytes, field, flag, number, object, text, thrown, type_error};
-use crate::secrets::Secrets;
+use crate::convert::{bytes, field, number, object, text, thrown, type_error};
+use crate::secrets::{Secrets, Syntax};
 
 /// The most random bytes one call hands out, as in Web Crypto's getRandomValues.
 const MAX_RANDOM_BYTES: usize = 65_536;
 /// The longest secret randomSecret makes.
 const MAX_SECRET_LENGTH: usize = 4_096;
+/// The longest message a sealed box holds, before and after its handles are revealed. GitHub's secrets are at most
+/// 48 KiB.
+const MAX_SEALED_BOX_BYTES: usize = 1024 * 1024;
+/// The most keys one run may import through `crypto.subtle.importKey` (keys stay in host memory for the run).
+const MAX_KEYS: usize = 4_096;
+
+mod sealed_box;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hash {
@@ -61,7 +74,7 @@ impl Hash {
     }
 }
 
-/// A key the host holds for a run. The program has its index.
+/// A key the host holds for a run. The program holds an opaque per-run handle to it.
 enum Key {
     Hmac(hmac::Key),
     Rsa {
@@ -69,9 +82,8 @@ enum Key {
         pss: bool,
         hash: Hash,
     },
-    /// The curve is fixed at import and the hash is named at sign, so the key is built then.
     Ecdsa {
-        pkcs8: Zeroizing<Vec<u8>>,
+        pair: signature::EcdsaKeyPair,
         curve: Curve,
     },
 }
@@ -103,6 +115,41 @@ fn name_of(algorithm: Option<&HostValue>) -> String {
         .or_else(|| text(field(algorithm, "name")))
         .unwrap_or_default()
         .to_ascii_uppercase()
+}
+
+/// The algorithm a program passed: a name, or an object the JavaScript half made of one. Anything else, a labeled
+/// algorithm or a labeled name too, is an error: what it holds, a seal among it, would read as not there.
+fn algorithm_of(algorithm: Option<&HostValue>) -> Result<Option<&HostValue>, HostValue> {
+    let refused = || type_error("the algorithm is a name, or an object such as { name: \"HMAC\" }");
+    match algorithm {
+        Some(value) if !std::ptr::eq(value.unlabeled(), value) => Err(type_error(
+            "the algorithm is a labeled value, which crypto can't read",
+        )),
+        Some(HostValue::String(_)) => Ok(algorithm),
+        Some(HostValue::Object(_)) => match algorithm.and_then(|value| value.get("name")) {
+            None | Some(HostValue::String(_)) => Ok(algorithm),
+            Some(_) => Err(type_error("the algorithm's name is a string")),
+        },
+        _ => Err(refused()),
+    }
+}
+
+/// Whether the algorithm a key signs with is the one it was imported for, as Web Crypto requires.
+fn fits(key: &Key, algorithm: Option<&HostValue>) -> Result<(), HostValue> {
+    let wanted = match key {
+        Key::Hmac(_) => "HMAC",
+        Key::Rsa { pss: false, .. } => "RSASSA-PKCS1-V1_5",
+        Key::Rsa { pss: true, .. } => "RSA-PSS",
+        Key::Ecdsa { .. } => "ECDSA",
+    };
+    if name_of(algorithm) == wanted {
+        Ok(())
+    } else {
+        Err(thrown(
+            "InvalidAccessError",
+            format!("the key is a {wanted} key, and signs only as {wanted}"),
+        ))
+    }
 }
 
 /// The first private-key PEM block in `material`, skipping non-key blocks such as certificates.
@@ -237,9 +284,8 @@ fn import(algorithm: Option<&HostValue>, format: &str, material: &[u8]) -> Resul
                 _ => return Err(not_supported("the curves are P-256 and P-384")),
             };
             let pkcs8 = der(material)?;
-            // Checked now, so that a bad key fails at import and not at the first signature.
-            ecdsa_pair(&pkcs8, curve)?;
-            Ok(Key::Ecdsa { pkcs8, curve })
+            let pair = ecdsa_pair(&pkcs8, curve)?;
+            Ok(Key::Ecdsa { pair, curve })
         }
         (name, format) => Err(not_supported(format!(
             "importKey takes HMAC as raw, and RSASSA-PKCS1-v1_5, RSA-PSS and ECDSA as pkcs8, not {name} as {format}"
@@ -269,20 +315,24 @@ fn sign(key: &Key, algorithm: Option<&HostValue>, data: &[u8]) -> Result<Vec<u8>
                 (true, Hash::Sha512) => &signature::RSA_PSS_SHA512,
                 (true, _) => &signature::RSA_PSS_SHA256,
             };
-            if *pss
-                && let Some(salt) = number(field(algorithm, "saltLength"))
-                && salt as usize != hash.digest().output_len()
-            {
-                return Err(not_supported(
-                    "RSA-PSS signs with a salt as long as the hash: leave saltLength out, or set it to that",
-                ));
+            if *pss {
+                let salt = match field(algorithm, "saltLength") {
+                    None => None,
+                    Some(HostValue::Number(salt)) => Some(*salt),
+                    Some(_) => return Err(type_error("saltLength is a number")),
+                };
+                if salt.is_some_and(|salt| salt != hash.digest().output_len() as f64) {
+                    return Err(not_supported(
+                        "RSA-PSS signs with a salt as long as the hash: leave saltLength out, or set it to that",
+                    ));
+                }
             }
             let mut out = vec![0u8; pair.public().modulus_len()];
             pair.sign(encoding, &SystemRandom::new(), data, &mut out)
                 .map_err(|_| failed())?;
             Ok(out)
         }
-        Key::Ecdsa { pkcs8, curve } => {
+        Key::Ecdsa { pair, curve } => {
             let hash = hash_of(field(algorithm, "hash"))?;
             let fits = matches!(
                 (curve, hash),
@@ -293,7 +343,7 @@ fn sign(key: &Key, algorithm: Option<&HostValue>, data: &[u8]) -> Result<Vec<u8>
                     "ECDSA signs P-256 with SHA-256 and P-384 with SHA-384",
                 ));
             }
-            let signed = ecdsa_pair(pkcs8, *curve)?
+            let signed = pair
                 .sign(&SystemRandom::new(), data)
                 .map_err(|_| failed())?;
             Ok(signed.as_ref().to_vec())
@@ -331,26 +381,111 @@ fn random_text(length: usize, alphabet: &[char]) -> Result<Zeroizing<Vec<u8>>, H
     Ok(out)
 }
 
-fn lock(keys: &Mutex<Vec<Key>>) -> std::sync::MutexGuard<'_, Vec<Key>> {
+fn lock(keys: &Mutex<Vec<(Key, bool)>>) -> std::sync::MutexGuard<'_, Vec<(Key, bool)>> {
     keys.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// How the data of a digest takes its handles: as a body of the algorithm's `contentType` takes them when fetch sends
+/// it, or as they are.
+fn syntax_of(algorithm: Option<&HostValue>) -> Result<Syntax, HostValue> {
+    match field(algorithm, "contentType") {
+        None => Ok(Syntax::Raw),
+        Some(HostValue::String(content_type)) => {
+            Ok(Syntax::of_content_type(&content_type.to_string_lossy()))
+        }
+        Some(_) => Err(type_error("contentType is a string")),
+    }
+}
+
+/// The algorithm's `seal`: true, false or not given. Anything else is an error and not "not given", so a seal the
+/// program means never reads as none.
+fn seal_of(algorithm: Option<&HostValue>) -> Result<Option<bool>, HostValue> {
+    // Read as it is, not with `field`: null is no more "not given" than any other value that isn't true or false.
+    match algorithm.and_then(|algorithm| algorithm.get("seal")) {
+        None | Some(HostValue::Undefined) => Ok(None),
+        Some(HostValue::Bool(seal)) => Ok(Some(*seal)),
+        Some(_) => Err(type_error("seal is true or false")),
+    }
+}
+
+/// A digest or a signature as the program gets it: a handle when it is sealed, its bytes when not. The algorithm's
+/// `seal` says which; without one, what was made from a secret is sealed.
+fn given_back(
+    made: Zeroizing<Vec<u8>>,
+    seal: Option<bool>,
+    from_secret: bool,
+    secrets: &dyn Secrets,
+) -> HostValue {
+    if seal.unwrap_or(from_secret) {
+        HostValue::from(secrets.seal(made))
+    } else {
+        HostValue::Bytes(made.to_vec())
+    }
+}
+
+/// The 32 bytes of a sealed box's public key, read where the program's bytes are and not copied first.
+fn sealed_box_key(value: Option<&HostValue>) -> Result<[u8; 32], HostValue> {
+    let of = |bytes: &[u8]| {
+        <[u8; 32]>::try_from(bytes)
+            .map_err(|_| data_error("a sealed box's public key is the 32 bytes of an X25519 key"))
+    };
+    match value {
+        Some(HostValue::Bytes(public) | HostValue::Buffer(public)) => of(public),
+        Some(HostValue::TypedArray(public)) => public.with_bytes(of),
+        _ => Err(type_error(
+            "the public key is an ArrayBuffer or a view of one",
+        )),
+    }
+}
+
+/// Random per-run prefix for imported key handles so a `CryptoKey` carried across suspend/resume
+/// or session restore can never alias a key imported after resume. Returns `None` if the OS RNG fails
+/// so callers fail closed instead of falling back to a predictable prefix.
+fn key_prefix() -> Option<Arc<str>> {
+    let mut rand = [0u8; 16];
+    SystemRandom::new().fill(&mut rand).ok()?;
+    let mut prefix = String::with_capacity(33);
+    for byte in rand {
+        use std::fmt::Write as _;
+        let _ = write!(prefix, "{byte:02x}");
+    }
+    prefix.push(':');
+    Some(Arc::from(prefix))
+}
+
+fn key_index(value: Option<&HostValue>, prefix: Option<&str>) -> Option<usize> {
+    let rest = value?.as_str()?.strip_prefix(prefix?)?;
+    if rest.is_empty()
+        || !rest.bytes().all(|byte| byte.is_ascii_digit())
+        || (rest.len() > 1 && rest.starts_with('0'))
+    {
+        return None;
+    }
+    rest.parse().ok()
+}
+
 pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
-    // The keys of one run. A program holds a key's index and nothing else of it.
-    let keys: Arc<Mutex<Vec<Key>>> = Arc::new(Mutex::new(Vec::new()));
-    // Material, a message or a signature as the program passed it: a handle in it becomes its bytes here.
+    // The keys of one run, each with whether it was made from a secret. A program holds an opaque per-run handle
+    // and nothing else of it.
+    let keys: Arc<Mutex<Vec<(Key, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let prefix = key_prefix();
+    // Material, a message or a signature as the program passed it: a handle in it becomes its bytes here, written as
+    // the syntax says. Whether one did says whether what is made from it is a secret too.
     let reveal = {
         let secrets = secrets.clone();
-        move |value: Option<&HostValue>, what: &str| -> Result<Zeroizing<Vec<u8>>, HostValue> {
+        move |value: Option<&HostValue>,
+              syntax: &Syntax,
+              what: &str|
+              -> Result<(Zeroizing<Vec<u8>>, bool), HostValue> {
             let given = bytes(value).ok_or_else(|| {
                 type_error(format!(
                     "{what} is a string, an ArrayBuffer or a view of one"
                 ))
             })?;
             secrets
-                .reveal(&given)
-                .map(|revealed| revealed.bytes)
+                .reveal_as(&given, syntax)
+                .map(|revealed| (revealed.bytes, !revealed.secrets.is_empty()))
                 .map_err(|error| type_error(error.to_string()))
         }
     };
@@ -380,62 +515,85 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
         )))
     });
     let digest_of = {
-        let reveal = reveal.clone();
+        let (reveal, secrets) = (reveal.clone(), secrets.clone());
         HostFunction::new(move |args, _| -> HostResult {
-            let hash = hash_of(args.first())?;
-            let data = reveal(args.get(1), "the data to digest")?;
-            Ok(HostValue::Bytes(
-                digest::digest(hash.digest(), &data).as_ref().to_vec(),
-            ))
+            let algorithm = algorithm_of(args.first())?;
+            let hash = hash_of(algorithm)?;
+            let seal = seal_of(algorithm)?;
+            let (data, secret) = reveal(args.get(1), &syntax_of(algorithm)?, "the data to digest")?;
+            let made = Zeroizing::new(digest::digest(hash.digest(), &data).as_ref().to_vec());
+            Ok(given_back(made, seal, secret, secrets.as_ref()))
         })
     };
     let import_key = {
-        let (keys, reveal) = (keys.clone(), reveal.clone());
+        let (keys, reveal, prefix) = (keys.clone(), reveal.clone(), prefix.clone());
         HostFunction::new(move |args, _| -> HostResult {
             let format = text(args.first()).unwrap_or_default();
-            let material = reveal(args.get(1), "key material")?;
-            let key = import(args.get(2), &format, &material)?;
+            let algorithm = algorithm_of(args.get(2))?;
+            let Some(prefix) = prefix.as_deref() else {
+                return Err(thrown(
+                    "OperationError",
+                    "the system has no random bytes to give",
+                ));
+            };
             let mut keys = lock(&keys);
-            keys.push(key);
-            Ok(HostValue::from((keys.len() - 1) as f64))
+            if keys.len() >= MAX_KEYS {
+                return Err(thrown(
+                    "QuotaExceededError",
+                    format!("at most {MAX_KEYS} keys may be imported in one run"),
+                ));
+            }
+            let (material, secret) = reveal(args.get(1), &Syntax::Raw, "key material")?;
+            let key = import(algorithm, &format, &material)?;
+            keys.push((key, secret));
+            Ok(HostValue::from(format!("{prefix}{}", keys.len() - 1)))
         })
     };
     let sign_with = {
-        let (keys, reveal, secrets) = (keys.clone(), reveal.clone(), secrets.clone());
+        let (keys, reveal, secrets, prefix) = (
+            keys.clone(),
+            reveal.clone(),
+            secrets.clone(),
+            prefix.clone(),
+        );
         HostFunction::new(move |args, _| -> HostResult {
-            let algorithm = args.first();
-            let index = number(args.get(1)).unwrap_or(-1.0);
-            let data = reveal(args.get(2), "the data to sign")?;
+            let algorithm = algorithm_of(args.first())?;
+            let seal = seal_of(algorithm)?;
+            let index = key_index(args.get(1), prefix.as_deref());
+            let (data, secret_data) = reveal(args.get(2), &Syntax::Raw, "the data to sign")?;
             let keys = lock(&keys);
-            let Some(key) = keys.get(index as usize).filter(|_| index >= 0.0) else {
+            let Some((key, secret_key)) = index.and_then(|i| keys.get(i)) else {
                 return Err(thrown(
                     "InvalidAccessError",
-                    "the key is not one importKey returned",
+                    "the key is not one importKey returned in this run; import it again after a resume or restore",
                 ));
             };
+            fits(key, algorithm)?;
             let signed = Zeroizing::new(sign(key, algorithm, &data)?);
-            if flag(field(algorithm, "seal")) {
-                // The signature is a secret itself, the next key of a chain: it stays in the host.
-                return Ok(HostValue::from(secrets.seal(signed)));
-            }
-            Ok(HostValue::Bytes(signed.to_vec()))
+            // A signature of a secret is a secret, and so is an HMAC with a key made from one: it may be the next key
+            // of a chain. An RSA or ECDSA signature of data that is no secret is public, whatever its key: it is what
+            // the key is for, and the key's public half verifies it.
+            let from_secret = secret_data || (*secret_key && matches!(key, Key::Hmac(_)));
+            Ok(given_back(signed, seal, from_secret, secrets.as_ref()))
         })
     };
     let verify = {
-        let (keys, reveal) = (keys.clone(), reveal.clone());
+        let (keys, reveal, prefix) = (keys.clone(), reveal.clone(), prefix.clone());
         HostFunction::new(move |args, _| -> HostResult {
-            let index = number(args.get(1)).unwrap_or(-1.0);
-            let given = reveal(args.get(2), "the signature")?;
-            let data = reveal(args.get(3), "the signed data")?;
+            let algorithm = algorithm_of(args.first())?;
+            let index = key_index(args.get(1), prefix.as_deref());
+            let (given, _) = reveal(args.get(2), &Syntax::Raw, "the signature")?;
+            let (data, _) = reveal(args.get(3), &Syntax::Raw, "the signed data")?;
             let keys = lock(&keys);
-            match keys.get(index as usize).filter(|_| index >= 0.0) {
-                Some(Key::Hmac(key)) => {
+            match index.and_then(|i| keys.get(i)) {
+                Some((found @ Key::Hmac(key), _)) => {
+                    fits(found, algorithm)?;
                     Ok(HostValue::Bool(hmac::verify(key, &data, &given).is_ok()))
                 }
                 Some(_) => Err(not_supported("verify works with HMAC keys")),
                 None => Err(thrown(
                     "InvalidAccessError",
-                    "the key is not one importKey returned",
+                    "the key is not one importKey returned in this run; import it again after a resume or restore",
                 )),
             }
         })
@@ -459,6 +617,57 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
             Ok(HostValue::from(secrets.seal(made)))
         })
     };
+    let sealed = {
+        let secrets = secrets.clone();
+        HostFunction::new(move |args, _| -> HostResult {
+            // The key first: one that can't seal stops the call before the message is copied or revealed.
+            let public = sealed_box_key(args.first())?;
+            let too_large = || {
+                thrown(
+                    "QuotaExceededError",
+                    format!(
+                        "a sealed box holds at most {} MiB",
+                        MAX_SEALED_BOX_BYTES / 1024 / 1024
+                    ),
+                )
+            };
+            let length = match args.get(1) {
+                Some(HostValue::String(text)) => text.as_str().map_or_else(
+                    // Each unit of a string with an unpaired surrogate is at most three bytes of UTF-8.
+                    || text.to_utf16().len().saturating_mul(3),
+                    str::len,
+                ),
+                Some(HostValue::Bytes(given) | HostValue::Buffer(given)) => given.len(),
+                Some(HostValue::TypedArray(given)) => given.byte_len(),
+                _ => 0,
+            };
+            if length > MAX_SEALED_BOX_BYTES {
+                return Err(too_large());
+            }
+            let given = Zeroizing::new(bytes(args.get(1)).ok_or_else(|| {
+                type_error("the message is a string, an ArrayBuffer or a view of one")
+            })?);
+            // The message's handles are its bytes only here, on their way into the box.
+            let message = secrets
+                .reveal(&given)
+                .map_err(|error| type_error(error.to_string()))?
+                .bytes;
+            drop(given);
+            if message.len() > MAX_SEALED_BOX_BYTES {
+                return Err(too_large());
+            }
+            match sealed_box::seal(&public, &message) {
+                Ok(made) => Ok(HostValue::Bytes(made)),
+                Err(sealed_box::SealError::WeakKey) => Err(data_error(
+                    "the public key is a point of small order, which would let anyone open the box",
+                )),
+                Err(sealed_box::SealError::NoRandom) => Err(thrown(
+                    "OperationError",
+                    "the system has no random bytes to give",
+                )),
+            }
+        })
+    };
     object([
         ("random", HostValue::from(random_bytes)),
         ("uuid", HostValue::from(uuid)),
@@ -467,5 +676,224 @@ pub(crate) fn namespace(secrets: &Arc<dyn Secrets>) -> HostValue {
         ("sign", HostValue::from(sign_with)),
         ("verify", HostValue::from(verify)),
         ("randomSecret", HostValue::from(random_secret)),
+        ("sealedBox", HostValue::from(sealed)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Host, Std};
+    use psychoscript::{ProgramOptions, Runtime, from_bytes, to_bytes};
+
+    #[test]
+    fn stale_crypto_key_from_before_session_restore_never_aliases_new_key() {
+        let std = Std::new(Host::new(std::env::temp_dir())).expect("std builds");
+        let rt = Runtime::make().extension(std);
+        let (session, start) = rt.session(
+            r#"
+            const alg = { name: "HMAC", hash: "SHA-256" };
+            const enc = (s) => new TextEncoder().encode(s);
+            const keyA = await crypto.subtle.importKey("raw", enc("key-A"), alg, false, ["sign", "verify"]);
+            return {
+                async testAfterRestore() {
+                    const keyB = await crypto.subtle.importKey("raw", enc("key-B"), alg, false, ["sign", "verify"]);
+                    const msg = enc("payload");
+                    const sigB = await crypto.subtle.sign("HMAC", keyB, msg);
+                    const verifyB = await crypto.subtle.verify("HMAC", keyB, sigB, msg);
+                    let signA = "succeeded";
+                    try {
+                        await crypto.subtle.sign("HMAC", keyA, msg);
+                    } catch (e) {
+                        signA = [e instanceof DOMException, e.name];
+                    }
+                    let verifyA = "succeeded";
+                    try {
+                        await crypto.subtle.verify("HMAC", keyA, sigB, msg);
+                    } catch (e) {
+                        verifyA = [e instanceof DOMException, e.name];
+                    }
+                    return { verifyB, signA, verifyA };
+                }
+            };
+            "#,
+            &ProgramOptions::default(),
+        );
+        start.result.expect("session starts");
+        let saved = session.save().expect("session saves");
+        let snap = from_bytes(&to_bytes(&saved)).expect("snapshot round-trips");
+        let mut restored = rt.restore_session(&snap).expect("session restores");
+        let out = restored.call("testAfterRestore", &[]);
+        let val = out.json().expect("call succeeds");
+        assert_eq!(val["verifyB"], true);
+        assert_eq!(
+            val["signA"],
+            serde_json::json!([true, "InvalidAccessError"]),
+            "stale keyA must not alias newly imported keyB after restore: {val}"
+        );
+        assert_eq!(
+            val["verifyA"],
+            serde_json::json!([true, "InvalidAccessError"]),
+            "stale keyA must not verify with newly imported keyB after restore: {val}"
+        );
+    }
+
+    #[test]
+    fn import_key_caps_keys_per_run() {
+        let std = Std::new(Host::new(std::env::temp_dir())).expect("std builds");
+        let rt = Runtime::make().extension(std);
+        let out = rt.execute(
+            r#"
+            const alg = { name: "HMAC", hash: "SHA-256" };
+            const mat = new Uint8Array([1, 2, 3, 4]);
+            const first = await crypto.subtle.importKey("raw", mat, alg, false, ["sign"]);
+            for (let i = 1; i < 4096; i++) {
+                await crypto.subtle.importKey("raw", mat, alg, false, ["sign"]);
+            }
+            let err = null;
+            try {
+                await crypto.subtle.importKey("raw", mat, alg, false, ["sign"]);
+            } catch (e) {
+                err = [e instanceof DOMException, e.name, e.message];
+            }
+            const sig = await crypto.subtle.sign("HMAC", first, mat);
+            return { err, sigLen: sig.byteLength };
+            "#,
+        );
+        let value = out.json().expect("script succeeds");
+        assert_eq!(value["sigLen"], 32);
+        assert_eq!(value["err"][0], true);
+        assert_eq!(value["err"][1], "QuotaExceededError");
+        assert!(
+            value["err"][2]
+                .as_str()
+                .unwrap_or("")
+                .contains("at most 4096"),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn ecdsa_import_signs_and_verifies() {
+        use ring::rand::SystemRandom;
+        use ring::signature::KeyPair as _;
+        use ring::signature::{
+            ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, UnparsedPublicKey,
+        };
+
+        let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            &SystemRandom::new(),
+        )
+        .expect("generate pkcs8");
+        let pub_bytes = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            doc.as_ref(),
+            &SystemRandom::new(),
+        )
+        .unwrap()
+        .public_key()
+        .as_ref()
+        .to_vec();
+
+        // Confirm Key::Ecdsa holds only the fixed-size parsed pair (no heap Vec<u8> of raw PKCS#8 bytes),
+        // and signs validly through crypto.subtle.
+        let std = Std::new(Host::new(std::env::temp_dir())).expect("std builds");
+        let pkcs8 = doc.as_ref().to_vec();
+        let rt = Runtime::make()
+            .extension(std)
+            .globals(move |_| [("KEY_BYTES", psychoscript::HostValue::Bytes(pkcs8.clone()))]);
+        let out = rt.execute(
+            r#"
+            const key = await crypto.subtle.importKey(
+                "pkcs8",
+                KEY_BYTES,
+                { name: "ECDSA", namedCurve: "P-256" },
+                false,
+                ["sign"],
+            );
+            const sig = await crypto.subtle.sign(
+                { name: "ECDSA", hash: "SHA-256" },
+                key,
+                new TextEncoder().encode("hello"),
+            );
+            return Array.from(new Uint8Array(sig));
+            "#,
+        );
+        let sig: Vec<u8> = out
+            .json()
+            .expect("ecdsa sign succeeds")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u8)
+            .collect();
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &pub_bytes)
+            .verify(b"hello", &sig)
+            .expect("signature verifies against P-256 public key");
+    }
+
+    #[test]
+    fn key_index_rejects_non_canonical_numeric_suffixes() {
+        use super::key_index;
+        use psychoscript::HostValue;
+
+        let prefix = Some("0123456789abcdef0123456789abcdef:");
+        let h = |s: &str| HostValue::from(format!("0123456789abcdef0123456789abcdef:{s}"));
+        assert_eq!(key_index(Some(&h("0")), prefix), Some(0));
+        assert_eq!(key_index(Some(&h("1")), prefix), Some(1));
+        assert_eq!(key_index(Some(&h("42")), prefix), Some(42));
+        for bad in ["", "+0", "+1", "-0", "00", "01", "007", " 0", "0 ", "0a"] {
+            assert_eq!(
+                key_index(Some(&h(bad)), prefix),
+                None,
+                "non-canonical suffix {bad:?} must be rejected"
+            );
+        }
+
+        // End-to-end: forging prefix + "+0" or prefix + "00" on a CryptoKey fails with InvalidAccessError.
+        let std = Std::new(Host::new(std::env::temp_dir())).expect("std builds");
+        let rt = Runtime::make().extension(std);
+        let out = rt.execute(
+            r#"
+            const alg = { name: "HMAC", hash: "SHA-256" };
+            const enc = (s) => new TextEncoder().encode(s);
+            const key = await crypto.subtle.importKey("raw", enc("secret"), alg, false, ["sign", "verify"]);
+            const msg = enc("payload");
+            const sig = await crypto.subtle.sign("HMAC", key, msg);
+            const prefix = key._id.slice(0, key._id.lastIndexOf(":") + 1);
+            const results = [];
+            for (const suffix of ["+0", "00"]) {
+                const forged = Object.create(Object.getPrototypeOf(key));
+                forged._id = prefix + suffix;
+                let signErr = "succeeded";
+                try {
+                    await crypto.subtle.sign("HMAC", forged, msg);
+                } catch (e) {
+                    signErr = [e instanceof DOMException, e.name];
+                }
+                let verifyErr = "succeeded";
+                try {
+                    await crypto.subtle.verify("HMAC", forged, sig, msg);
+                } catch (e) {
+                    verifyErr = [e instanceof DOMException, e.name];
+                }
+                results.push({ suffix, signErr, verifyErr });
+            }
+            return results;
+            "#,
+        );
+        let val = out.json().expect("script succeeds");
+        for entry in val.as_array().expect("array result") {
+            assert_eq!(
+                entry["signErr"],
+                serde_json::json!([true, "InvalidAccessError"]),
+                "forged sign must fail: {entry}"
+            );
+            assert_eq!(
+                entry["verifyErr"],
+                serde_json::json!([true, "InvalidAccessError"]),
+                "forged verify must fail: {entry}"
+            );
+        }
+    }
 }

@@ -1,6 +1,8 @@
 //! `Limits::clock`: a timeout on the wall clock (the default) or on the CPU time of the threads running the program,
 //! which a loaded machine doesn't use up, with waits on host calls counted on the wall clock against a backstop.
 
+#![cfg(feature = "compiler")]
+
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

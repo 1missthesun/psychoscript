@@ -1,6 +1,8 @@
 //! Sessions (`Runtime::session`) and direct host functions (`HostFunction::direct`): Rust-only, so their expected
 //! results are written here.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

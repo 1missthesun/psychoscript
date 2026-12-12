@@ -1,11 +1,13 @@
 //! fs: the files of the machine. read, list, stat, write and remove, and nothing else.
 //!
 //! There is no web standard for files, so this stays as small as it can. A relative path is relative to the
-//! directory the embedder names. A write is atomic: the data goes to a temporary file beside the target, which
-//! is then renamed over it. Which paths are in reach is the [`FsScope`] the embedder picked: every one, as the
-//! trusted driver that first had this library wants, or the roots it names.
+//! directory the embedder names. A read can bring a secret in as a handle: the whole file, or with a seal
+//! (crate::seal) the values at the paths of a JSON file, or what a pattern finds in a text one. A write is atomic:
+//! the data goes to a temporary file beside the target, which is then renamed over it. Which paths are in reach is
+//! the [`FsScope`] the embedder picked: every one, as the trusted driver that first had this library wants, or the
+//! roots it names.
 
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +15,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use psychoscript::{HostFunction, HostResult, HostValue, Returned};
 use zeroize::Zeroizing;
 
-use crate::convert::{bytes, field, flag, io_error, number, object, text, type_error};
+use crate::convert::{
+    bytes, choice, field, flag, io_error, labeled, number, object, text, thrown, type_error,
+};
 use crate::scope::FsScope;
+use crate::seal::{MAX_SEALED, Seal, Unsealable};
 use crate::secrets::Secrets;
 use crate::task::blocking;
 
@@ -137,6 +142,81 @@ fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<
     write_via_temp(path, &temp, data, mode)
 }
 
+/// What fs.read's options ask for: an encoding, the whole file as a handle, or a seal of some of it. An option that
+/// keeps a secret and can't be read is an error, never a read of the file as it is.
+fn read_options(
+    options: Option<&HostValue>,
+) -> Result<(Option<String>, bool, Option<Seal>), HostValue> {
+    if options.is_some_and(labeled) {
+        return Err(type_error(
+            "the options of fs.read are a labeled value, which it can't read",
+        ));
+    }
+    // An encoding's name or an object of options. Anything else, a list of paths or a RegExp given as the options
+    // and not as their seal too, would read as no options at all.
+    let encoding = match options {
+        None | Some(HostValue::Undefined | HostValue::Null) => None,
+        Some(HostValue::String(_)) => text(options),
+        Some(HostValue::Object(_)) => match field(options, "encoding") {
+            None => None,
+            Some(HostValue::String(name)) => Some(name.to_string_lossy().into_owned()),
+            Some(_) => {
+                return Err(type_error(
+                    "fs.read's encoding is a string, such as \"utf8\"",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(type_error(
+                "the options of fs.read are an encoding, such as \"utf8\", or an object, such as { seal: [\"$.token\"] }",
+            ));
+        }
+    };
+    let secret = choice(field(options, "secret"), "fs.read's secret")?.unwrap_or(false);
+    let seal = Seal::of(field(options, "seal"))?;
+    if secret && seal.is_some() {
+        return Err(type_error(
+            "fs.read seals the whole file ({ secret: true }) or some of it ({ seal }), not both",
+        ));
+    }
+    if seal.is_some() && !matches!(encoding.as_deref(), None | Some("utf8" | "utf-8")) {
+        return Err(type_error("a file read with a seal is text, in utf8"));
+    }
+    Ok((encoding, secret, seal))
+}
+
+/// What fs.read's worker read: the whole file, or what a seal made of it.
+enum Read {
+    Whole(std::io::Result<Zeroizing<Vec<u8>>>),
+    Sealed(std::io::Result<Result<String, Unsealable>>),
+}
+
+/// A file to seal, read no further than one byte past what a seal takes, so a larger one is never read whole.
+fn read_to_seal(path: &Path) -> std::io::Result<Result<Zeroizing<Vec<u8>>, Unsealable>> {
+    read_to_seal_file(std::fs::File::open(path)?)
+}
+
+fn read_to_seal_file(
+    file: std::fs::File,
+) -> std::io::Result<Result<Zeroizing<Vec<u8>>, Unsealable>> {
+    let limit = MAX_SEALED as u64 + 1;
+    let size = match file.metadata() {
+        Ok(meta) if meta.is_file() && meta.len() > MAX_SEALED as u64 => {
+            return Ok(Err(Unsealable::TooLarge));
+        }
+        Ok(meta) if meta.is_file() => meta.len() as usize,
+        // Only trust `st_size` on regular files; pipes, FIFOs and devices stream up to `limit`.
+        _ => 0,
+    };
+    // Room for all of it up front, as far as its size says, so the bytes aren't left behind in a smaller buffer.
+    let mut data = Zeroizing::new(Vec::with_capacity(size + 1));
+    file.take(limit).read_to_end(&mut data)?;
+    if data.len() > MAX_SEALED {
+        return Ok(Err(Unsealable::TooLarge));
+    }
+    Ok(Ok(data))
+}
+
 pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, scope: &FsScope) -> HostValue {
     let read = {
         let (cwd, secrets, scope) = (cwd.to_path_buf(), secrets.clone(), scope.clone());
@@ -147,20 +227,40 @@ pub(crate) fn namespace(cwd: &Path, secrets: &Arc<dyn Secrets>, scope: &FsScope)
                 Ok(path) => path,
                 Err(error) => return Returned::Now(Err(error)),
             };
-            let options = args.get(1);
-            let encoding = text(options).or_else(|| text(field(options, "encoding")));
-            let secret = flag(field(options, "secret"));
-            let secrets = secrets.clone();
+            let (encoding, secret, seal) = match read_options(args.get(1)) {
+                Ok(options) => options,
+                Err(error) => return Returned::Now(Err(error)),
+            };
+            let (sealer, secrets) = (secrets.clone(), secrets.clone());
             pending(
-                move || (std::fs::read(&path), path),
+                move || {
+                    // A seal is applied here, off the run's thread, to no more than it can seal: the file's bytes
+                    // are zeroed and gone before the answer goes back.
+                    let read = match &seal {
+                        None => Read::Whole(std::fs::read(&path).map(Zeroizing::new)),
+                        Some(seal) => Read::Sealed(read_to_seal(&path).map(|result| {
+                            result.and_then(|data| seal.apply(&data, sealer.as_ref()))
+                        })),
+                    };
+                    (read, path)
+                },
                 move |(read, path)| {
-                    let data =
-                        read.map_err(|error| io_error(&error, &path.display().to_string()))?;
+                    let what = path.display().to_string();
+                    let read = match read {
+                        Read::Whole(read) => read,
+                        Read::Sealed(sealed) => {
+                            return sealed
+                                .map_err(|error| io_error(&error, &what))?
+                                .map(HostValue::from)
+                                .map_err(|why| thrown("Error", why.message(&what)));
+                        }
+                    };
+                    let mut data = read.map_err(|error| io_error(&error, &what))?;
                     if secret {
-                        return Ok(HostValue::from(secrets.seal(Zeroizing::new(data))));
+                        return Ok(HostValue::from(secrets.seal(data)));
                     }
                     match encoding.as_deref() {
-                        None => Ok(HostValue::Bytes(data)),
+                        None => Ok(HostValue::Bytes(std::mem::take(&mut *data))),
                         Some("utf8" | "utf-8") => {
                             Ok(HostValue::from(String::from_utf8_lossy(&data).into_owned()))
                         }
@@ -415,5 +515,32 @@ mod tests {
             .filter(|name| name.starts_with("occupied.tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn read_to_seal_rejects_oversized_regular_file_without_reading() {
+        use std::io::Seek as _;
+
+        let dir = Scratch::new("seal-oversized");
+        let path = dir.path("sparse.bin");
+        let sparse = std::fs::File::create(&path).unwrap();
+        sparse.set_len(MAX_SEALED as u64 + 1).unwrap();
+        drop(sparse);
+
+        let file = std::fs::File::open(&path).unwrap();
+        let mut cursor = file.try_clone().unwrap();
+        let result = read_to_seal_file(file).unwrap();
+        assert_eq!(result.err(), Some(Unsealable::TooLarge));
+        assert_eq!(
+            cursor.stream_position().unwrap(),
+            0,
+            "oversized regular file must be rejected from metadata before reading any bytes"
+        );
+
+        // Regular files within MAX_SEALED still read cleanly.
+        let small = dir.path("small.json");
+        std::fs::write(&small, br#"{"k":"v"}"#).unwrap();
+        let data = read_to_seal(&small).unwrap().unwrap();
+        assert_eq!(&*data, br#"{"k":"v"}"#);
     }
 }

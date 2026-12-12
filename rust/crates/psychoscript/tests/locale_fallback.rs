@@ -1,6 +1,6 @@
 //! Fallback behavior of `toLocale*String` and `localeCompare` when the `locale` feature is disabled.
 
-#![cfg(not(feature = "locale"))]
+#![cfg(all(not(feature = "locale"), feature = "compiler"))]
 
 use psychoscript::{Json, Runtime};
 use serde_json::json;
