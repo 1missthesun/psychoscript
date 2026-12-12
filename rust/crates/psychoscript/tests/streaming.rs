@@ -2,6 +2,8 @@
 //! response or waits in a crossing, against the reference's behaviour recorded in `conformance/streaming.json` by
 //! `bun conformance/streaming.ts` (the reference has no tests of its own for them). The globals are the generator's.
 
+#![cfg(feature = "compiler")]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};

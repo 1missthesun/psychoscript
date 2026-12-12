@@ -63,7 +63,7 @@ impl Interned {
 }
 
 /// Set in the id of a `Value::Big` that holds its integer, of under 31 bits, in its other bits. Heap ids stay far
-/// below it (`MAX_OBJECTS`).
+/// below it (`DEFAULT_MAX_OBJECTS`).
 pub const INLINE: Id = 1 << 31;
 const INLINE_MIN: i128 = -(1 << 30);
 const INLINE_MAX: i128 = (1 << 30) - 1;

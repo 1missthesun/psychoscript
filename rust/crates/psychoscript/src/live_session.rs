@@ -455,7 +455,7 @@ pub(crate) fn trim_live_store_direct(live_id: u64, floor: usize) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 pub(crate) fn live_store_caps(live_id: u64) -> (usize, usize, usize) {
     LIVE_STORES
         .try_with(|cell| {
@@ -670,7 +670,7 @@ impl LiveRoots {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn caps(&self) -> (usize, usize, usize, usize) {
         (
             self.pinned.len(),
@@ -789,6 +789,15 @@ pub struct LiveSession {
 }
 
 impl LiveSession {
+    /// Starts a live session using only `rt`'s precompiled boot modules (no top-level JavaScript
+    /// source compilation), ready for [`LiveSession::enter`] and [`LiveSession::eval_compiled`].
+    ///
+    /// Works identically whether `psychoscript` is built with or without the `compiler` feature.
+    pub fn start_boot_only(rt: &Runtime, options: &ProgramOptions) -> Result<Self, Diagnostic> {
+        let empty = crate::Compiled::empty();
+        Self::start(rt, Code::Compiled(&empty), options)
+    }
+
     pub(crate) fn start(
         rt: &Runtime,
         code: Code<'_>,
@@ -909,7 +918,12 @@ impl LiveSession {
         vm.publish_stats();
 
         if let Some((kind, message)) = &vm.fatal {
-            return Err(crate::run::diagnostic(kind.clone(), message.clone()));
+            return Err(crate::run::fatal_diagnostic(
+                vm,
+                &vm.code,
+                kind.clone(),
+                message.clone(),
+            ));
         }
         Ok(result)
     }
@@ -922,18 +936,24 @@ impl LiveSession {
     /// limit/error occurred (which also sticks for all subsequent entries).
     ///
     /// Garbage collection does not run while `f(&mut ctx)` executes (so unrooted [`Val`] locals
-    /// on the Rust stack stay valid, bounded by `MAX_OBJECTS` per single entry). On normal
+    /// on the Rust stack stay valid, bounded by `Limits::max_objects` per single entry). On normal
     /// low-allocation entries with no queued microtasks, exit GC executes at most one bounded
     /// incremental step immediately after `f` returns; queued microtasks may also trigger
     /// incremental steps during draining, and high-allocation bursts that cross the GC trigger (or
-    /// approach `MAX_OBJECTS` / `MAX_STRINGS`) pay down proportional debt to keep heap growth
+    /// approach `Limits::max_objects` / `Limits::max_strings`) pay down proportional debt to keep heap growth
     /// bounded. Call [`LiveSession::collect_garbage`] when entering a rest period where a full
     /// collection cycle is desired. In long-lived render loops, call [`LiveSession::take_logs`]
     /// and [`LiveSession::take_unhandled_rejections`] periodically so buffered logs and rejected
     /// promises do not accumulate.
     pub fn enter<R>(&mut self, f: impl FnOnce(&mut HostCtx<'_>) -> R) -> Result<R, Diagnostic> {
-        if let Some((kind, message)) = &self.vm().fatal {
-            return Err(crate::run::diagnostic(kind.clone(), message.clone()));
+        let vm = self.vm();
+        if let Some((kind, message)) = &vm.fatal {
+            return Err(crate::run::fatal_diagnostic(
+                vm,
+                &vm.code,
+                kind.clone(),
+                message.clone(),
+            ));
         }
         let probe = 0u8;
         let vm = self.vm_mut();
@@ -982,8 +1002,14 @@ impl LiveSession {
                 message,
             ));
         }
-        if let Some((kind, message)) = &self.vm().fatal {
-            return Err(crate::run::diagnostic(kind.clone(), message.clone()));
+        let vm = self.vm();
+        if let Some((kind, message)) = &vm.fatal {
+            return Err(crate::run::fatal_diagnostic(
+                vm,
+                &vm.code,
+                kind.clone(),
+                message.clone(),
+            ));
         }
         let probe = 0u8;
         let previous = *self.vm().limits;
@@ -1003,7 +1029,18 @@ impl LiveSession {
         } else {
             None
         };
-        *vm.limits = *limits;
+        *vm.limits = Limits {
+            names: crate::LimitNames {
+                max_objects: limits.names.max_objects.or(previous.names.max_objects),
+                max_strings: limits.names.max_strings.or(previous.names.max_strings),
+                max_heap_bytes: limits
+                    .names
+                    .max_heap_bytes
+                    .or(previous.names.max_heap_bytes),
+            },
+            ..*limits
+        };
+        vm.gc.apply_caps(limits);
 
         // Restores the limits, heap meter, clock/slice state, and step budget the session had (and resets the
         // per-entry `CpuMeter` without folding discarded exit totals) however the entry ends, and poisons the VM on
@@ -1020,6 +1057,7 @@ impl LiveSession {
         impl Drop for EnterGuard<'_> {
             fn drop(&mut self) {
                 *self.vm.limits = self.previous;
+                self.vm.gc.apply_caps(&self.previous);
                 if let Some(saved) = self.saved_heap.take() {
                     self.vm.restore_heap_limit(saved);
                 }
@@ -1336,8 +1374,10 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "compiler")]
     use crate::object::{FROZEN, Kind, Obj};
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn doomed_values_rejected_in_sweep_weak_and_sweep() {
         let rt = Runtime::make();
@@ -1440,6 +1480,7 @@ mod tests {
         session.unroot(&[live_root, wm_root]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn enter_without_microtasks_runs_single_gc_step() {
         if std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1") {
@@ -1483,6 +1524,7 @@ mod tests {
         session.unroot(&[keep_root]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn spare_frames_are_capped_and_clear_extra_on_return() {
         let rt = Runtime::make();
@@ -1534,6 +1576,7 @@ mod tests {
         assert_eq!(session.vm().spare_frames.capacity(), 0);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn trim_idle_reclaims_chunks_vm_tables_live_tables_and_preserves_aba_safety() {
         let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");
@@ -1685,6 +1728,7 @@ mod tests {
         assert_eq!(live_store_caps(session.live_id()), (0, 0, 0));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn trim_idle_collects_graph_unrooted_after_settled_gc() {
         let rt = Runtime::make();
@@ -1728,6 +1772,7 @@ mod tests {
         assert_eq!(session.vm().live.as_deref().unwrap().caps(), (0, 0, 0, 0));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn trim_idle_invoked_mid_gc_cycle_reaches_full_floors_and_collects_mid_cycle_unroot() {
         let rt = Runtime::make();
@@ -1777,6 +1822,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn trim_idle_invoked_mid_gc_cycle_collects_floating_garbage() {
         let rt = Runtime::make();
@@ -2038,6 +2084,7 @@ mod tests {
         assert_eq!(store.fns.len(), 1);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn regexp_cache_shares_compiled_automaton_dedups_and_clears_on_trim_idle() {
         use std::collections::HashSet;
@@ -2194,6 +2241,7 @@ mod tests {
         session.unroot(&[root_a, root_b, root_c]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn host_ctx_pre_sized_constructors_and_o1_array_len() {
         let rt = Runtime::make();
@@ -2282,6 +2330,7 @@ mod tests {
         session.unroot(&[obj_root, arr_root]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn opaque_token_round_trip_js_semantics_gc_safety_and_snapshot_rejection() {
         use crate::{HostFunction, HostValue};
@@ -2508,6 +2557,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn live_exit_shrinks_burst_to_live_exit_budget_and_keeps_regexp_cache_warm() {
         let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");
@@ -2648,6 +2698,7 @@ mod tests {
         session.unroot(&[keep_root]);
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn live_exit_steady_turns_do_not_thrash_chunks() {
         let stress = std::env::var_os("PSYCHOSCRIPT_GC_STRESS").is_some_and(|v| v == "1");
@@ -2753,5 +2804,19 @@ mod tests {
         assert_eq!(session.allocated_bytes().heap_chunks, after_burst_bytes);
 
         session.unroot(&[keep_root]);
+    }
+
+    #[test]
+    fn start_boot_only_runs_without_source_compilation() {
+        let rt = Runtime::make();
+        let mut session =
+            LiveSession::start_boot_only(&rt, &ProgramOptions::new()).expect("start_boot_only");
+        session
+            .enter(|ctx| {
+                let obj = ctx.object();
+                ctx.set(obj, "n", Val::num(42.0)).unwrap();
+                assert_eq!(ctx.get(obj, "n").unwrap().as_f64(), Some(42.0));
+            })
+            .expect("enter");
     }
 }

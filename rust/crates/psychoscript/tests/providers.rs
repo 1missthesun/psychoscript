@@ -3,6 +3,8 @@
 //! host's own `RandomProvider`; both are host configuration, so a resumed run, a restored `Session` and a
 //! `LiveSession` use the runtime they run under. It also checks how `std:*` modules resolve, or say why they can't.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

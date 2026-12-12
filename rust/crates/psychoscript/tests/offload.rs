@@ -1,5 +1,7 @@
 //! A run driven as a future moves long stretches of compute to a worker thread; host code never runs there.
 
+#![cfg(feature = "compiler")]
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};

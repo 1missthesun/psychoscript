@@ -33,6 +33,12 @@ pub(crate) fn io_error(error: &std::io::Error, what: &str) -> HostValue {
     ))
 }
 
+/// Whether a value is labeled (psychoscript's `labels`). The library reads none of what a labeled value holds: an
+/// option of one would read as not there.
+pub(crate) fn labeled(value: &HostValue) -> bool {
+    !std::ptr::eq(value.unlabeled(), value)
+}
+
 pub(crate) fn field<'a>(value: Option<&'a HostValue>, key: &str) -> Option<&'a HostValue> {
     match value?.get(key)? {
         HostValue::Undefined | HostValue::Null => None,
@@ -53,6 +59,16 @@ pub(crate) fn number(value: Option<&HostValue>) -> Option<f64> {
 
 pub(crate) fn flag(value: Option<&HostValue>) -> bool {
     matches!(value, Some(HostValue::Bool(true)))
+}
+
+/// An option that is true, false or not there (undefined or null). Anything else is an error and not false, so an
+/// option that asks for a secret to be kept never reads as not asking.
+pub(crate) fn choice(value: Option<&HostValue>, what: &str) -> Result<Option<bool>, HostValue> {
+    match value {
+        None => Ok(None),
+        Some(HostValue::Bool(set)) => Ok(Some(*set)),
+        Some(_) => Err(type_error(format!("{what} is true or false"))),
+    }
 }
 
 /// The bytes of a string (as UTF-8), a Uint8Array, a Buffer or any other view.

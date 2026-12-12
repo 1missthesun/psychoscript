@@ -314,6 +314,16 @@ pub const ITER_DELEGATE: u8 = 2;
 pub const ITER_SPREAD: u8 = 3;
 pub const ITER_FOR_AWAIT: u8 = 4;
 
+/// The largest program accepted when [`Limits::max_source_bytes`](crate::Limits::max_source_bytes) is `None`
+/// (256 KiB); `run::compile` refuses a larger one.
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 256 * 1024;
+/// The `DelegateCall` flag for an async generator's `yield*`, whose results are awaited.
+pub const DELEGATE_ASYNC: u8 = 4;
+/// The `DelegateCall` flag for `for await`, which calls `next()` without an argument.
+pub const DELEGATE_NO_ARG: u8 = 8;
+/// The reference's orientation to the supported subset, which unsupported syntax reports and suggests.
+pub const SUPPORTED_SYNTAX: &str = "This is a restricted JavaScript-like language. Supported: plain and async functions, data literals, destructuring, standard control flow, await and Promise, and built-ins such as Array, Object, Math, JSON, Date, RegExp, Map, Set, and URL. Unsupported: private class members and custom Symbols.";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Arith {
     Add,
@@ -329,6 +339,7 @@ pub enum Arith {
     StrictNe,
 }
 
+#[cfg(feature = "compiler")]
 impl Arith {
     pub fn is_comparison(self) -> bool {
         !matches!(
@@ -374,6 +385,9 @@ pub struct ModuleSource {
     pub typescript: bool,
     /// Wrapper lines prepended before the body, subtracted when reporting a position.
     pub line_offset: u32,
+    /// Whether the module's source text was stripped during `.psbc` serialization
+    /// (`CompiledModule::to_bytes_stripped`).
+    pub source_stripped: bool,
 }
 
 /// Source tag for `Vm::code` (`source == 0`), stored as `1` so `Option<CallSite>` uses niche `0`

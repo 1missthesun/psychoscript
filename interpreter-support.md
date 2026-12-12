@@ -38,7 +38,8 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       `globalThis`); a name no scope declares and no host global, built-in or session binding has reads, `typeof`s and
       assigns its own data properties (`undeclaredAssignment: "create"` adds a missing one). Accessor properties aren't
       reached by bare names. Runs save it with their state; sessions keep it as a `const` binding and adopt a restored
-      plain-object binding of the same name.
+      plain-object binding of the same name. A name an unloaded session global object doesn't have resolves without
+      loading it. Snapshots record its name and `undeclaredAssignment`, which a restoring runtime takes or must match.
 - [ ] The Rust engine doesn't support `globalObject` yet: `Runtime::global_object` panics.
 - [x] Imports of globals by Node module name: `import x from "m"`, `import { a, b as c } from "m"`,
       `import * as m from "m"`, `import "m"`, `require("m")`, and `await import("m")`, with `node:fs` naming the

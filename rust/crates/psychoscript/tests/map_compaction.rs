@@ -2,6 +2,8 @@
 //! past deletes and inserts, skip what was deleted before they reached it, see what was added, and continue after
 //! `clear()`, also across a suspend in the middle of a walk. The expected values are what JavaScript engines give.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;

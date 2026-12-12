@@ -15,7 +15,7 @@ import {
 } from "../snapshot.js"
 import { fromBytes, hash, header, type Snapshot, SnapshotError, toBytes } from "../snapshot/snapshot.js"
 import { Interrupted } from "./contract.js"
-import { Driver } from "./driver.js"
+import { Driver, stillUnloaded, yieldToHost } from "./driver.js"
 import { normalizeError } from "./errors.js"
 import {
   boundOutput,
@@ -24,17 +24,19 @@ import {
   checkMaxBytes,
   finishExecution,
   instantiate,
+  missingGlobalObject,
   type Outcome,
   parseProgram,
   type Result,
   type RunOptions,
+  savedGlobalObject,
   type Setup,
   type Suspended,
   SuspendError,
 } from "./execute.js"
 import type { Interpreter } from "./interpreter.js"
 import { type Binding, type Diagnostic, PendingThrow } from "./model.js"
-import { Arr, ArrayBufferObj, Bytes, DataViewObj, isPlainObject, MapObj, Obj, SetObj, type Value } from "./objects.js"
+import { Arr, ArrayBufferObj, Bytes, DataViewObj, isPlainObject, MapObj, Obj, ownKeys, SetObj, type Value } from "./objects.js"
 import type { ProgramOptions, SuspendOptions } from "./options.js"
 import { typeofValue } from "./references.js"
 import { type Completion, Interruption } from "./signals.js"
@@ -224,9 +226,10 @@ export class CellSession<R = never> {
   /**
    * Makes the session's global object (`Options.globalObject`) its `const` binding, saved with the session. A binding of
    * that name a restored session already has becomes it when it holds a plain object; an unloaded one is checked when
-   * the VM loads it.
+   * the VM loads it. A state whose header names the global object (`saved`) must have that binding; only one saved
+   * before the header recorded it (or without the option) gets a new object.
    */
-  private bindGlobalObject(): void {
+  private bindGlobalObject(saved = false): void {
     const option = this.setup.globalObject
     if (option === undefined) return
     if (this.hostNames.has(option.name) || this.ctx.globalScope.has(option.name)) {
@@ -234,14 +237,17 @@ export class CellSession<R = never> {
     }
     const existing = this.bindingsMap.get(option.name)
     if (existing === undefined) {
-      const value = fromJson(this.ctx, option.properties)
-      this.bindingsMap.set(option.name, { kind: "const", cell: new Cell(value), cellId: "cell-0", lastCell: 0, lastUsedCell: 0 })
+      if (saved) throw missingGlobalObject(option.name)
+      const cell = new Cell(fromJson(this.ctx, option.properties))
+      this.bindingsMap.set(option.name, { kind: "const", cell, cellId: "cell-0", lastCell: 0, lastUsedCell: 0 })
+      this.ctx.vm.globalCell = cell
       return
     }
     if (!(existing.cell.v instanceof UnloadedCell) && !isPlainObject(existing.cell.v)) {
       throw new SnapshotError(`The session's '${option.name}' binding can't be the global object: it isn't a plain object.`)
     }
     existing.kind = "const"
+    this.ctx.vm.globalCell = existing.cell
   }
 
   private static openSnapshot<R>(
@@ -265,6 +271,7 @@ export class CellSession<R = never> {
         maxOutputBytes: saw.limits.maxOutputBytes ?? undefined,
         maxValueDepth: saw.limits.maxValueDepth,
       },
+      globalObject: savedGlobalObject(setup, saw),
     }
     const run = { id: saw.runId, metadata: saw.metadata }
     const hostNames = new Set<string>()
@@ -286,7 +293,11 @@ export class CellSession<R = never> {
       session.sources.set(source.id, { id: source.id, code: source.code, textHash: source.hash, outer: source.outer! })
     }
     session.nextSource = snapshot.header.session!.nextSource
-    session.bindGlobalObject()
+    // Keys recorded by a version that saves the global object in the header. A state without it was last saved by a
+    // version that doesn't keep them up to date (it may have loaded and changed the object since), so they're dropped
+    // before anything reads or saves them; the object is loaded for a miss instead.
+    if (saw.globalObject === undefined) for (const binding of session.bindingsMap.values()) delete binding.globalKeys
+    session.bindGlobalObject(saw.globalObject !== undefined)
     return { session, ctx, hostNames, freshGlobals, pending }
   }
 
@@ -345,16 +356,19 @@ export class CellSession<R = never> {
 
   /** Returns a one-shot suspendable program that executes one cell against this session's bindings. */
   cellProgram(code: string, options?: ProgramOptions): CellProgramHandle {
-    return this.programHandle(undefined, () => {
+    return this.programHandle(undefined, (stop) => {
       if (this.suspended) {
         throw new Error("This session was suspended; resume its snapshot with runtime.experimental.resume().")
       }
       if (this.unloading) throw new Error("The session can't run a cell while unloading bindings.")
-      return this.prepareCell(code, options)
+      return this.prepareCell(code, options, stop)
     })
   }
 
-  private programHandle(resumed: LiveCell | undefined, resolveCell: () => PrepareOutcome): CellProgramHandle {
+  private programHandle(
+    resumed: LiveCell | undefined,
+    resolveCell: (stop: (() => void) | undefined) => PrepareOutcome,
+  ): CellProgramHandle {
     let claimed = false
     let cell = resumed
     let immediate: Outcome | undefined
@@ -377,21 +391,45 @@ export class CellSession<R = never> {
           }
           throw new Interrupted()
         }
+        // The cell's time starts now: loading the bindings it redeclares counts toward its `timeoutMs`.
+        const startedAt = Date.now()
+        const timeoutMs = this.setup.limits.timeoutMs
+        const signal = runOptions?.signal
+        const deadline = timeoutMs === undefined ? undefined : startedAt + timeoutMs
+        // Checked once the bindings are loaded, right before the cell starts: loading may have used up its time.
+        const stop = () => {
+          if (signal?.aborted) throw new Interrupted()
+          if (deadline !== undefined && Date.now() >= deadline) throw new PreparationTimeout()
+        }
+        let loaded: ReadonlySet<string> | undefined
         let target: PrepareOutcome
         try {
           while (true) {
-            target = resolveCell()
-            if (!("fault" in target)) break
+            try {
+              target = resolveCell(loaded === undefined ? undefined : stop)
+            } catch (error) {
+              if (!(error instanceof PreparationTimeout)) throw error
+              target = timedOut(timeoutMs!, this.run.metadata)
+              break
+            }
+            if (!("unloaded" in target)) break
+            // Preparing again after loading found a group still unloaded: loading it again would change nothing.
+            const again = target.unloaded.find((unloaded) => loaded?.has(unloaded.key))
+            if (again !== undefined) throw stillUnloaded(again)
+            loaded = new Set(target.unloaded.map((unloaded) => unloaded.key))
             this.preparingFaults++
             try {
-              await raceAbort(target.fault, runOptions?.signal)
+              await this.loadGroups(target.unloaded, target.currentCell, signal, deadline)
             } catch (error) {
               if (this.active.size === 0 && this.preparingFaults === 1) {
                 this.faultEpoch++
                 this.inflightFaults.clear()
               }
               if (error instanceof Interrupted || error instanceof SnapshotError) throw error
-              target = { ok: false, error: normalizeError(error), metadata: this.run.metadata }
+              target =
+                error instanceof PreparationTimeout
+                  ? timedOut(timeoutMs!, this.run.metadata)
+                  : { ok: false, error: normalizeError(error), metadata: this.run.metadata }
               break
             } finally {
               this.preparingFaults--
@@ -408,7 +446,7 @@ export class CellSession<R = never> {
         }
         cell = target
         this.active.set(cell.tag, cell)
-        this.attachCell(cell, runOptions)
+        this.attachCell(cell, runOptions, startedAt)
         ready.resolve()
         const driver = this.ensureDriver()
         if (resumed !== undefined) driver.resume(cell.tag)
@@ -429,7 +467,48 @@ export class CellSession<R = never> {
     }
   }
 
-  private prepareCell(code: string, options: ProgramOptions | undefined): PrepareOutcome {
+  /**
+   * Loads the groups a cell redeclares, `LOAD_BATCH` at a time. Between batches the event loop runs and the cell's
+   * abort signal and deadline are checked, so neither a store that answers at once nor one that never answers holds the
+   * cell past them. A store's synchronous throw joins the batch's promise like a rejection, so every failure is observed.
+   */
+  private async loadGroups(
+    groups: ReadonlyArray<UnloadedCell>,
+    currentCell: number,
+    signal: AbortSignal | undefined,
+    deadline: number | undefined,
+  ): Promise<void> {
+    const epoch = this.faultEpoch
+    const reads: Array<readonly [string, Promise<void>]> = []
+    try {
+      for (let start = 0; start < groups.length; start += LOAD_BATCH) {
+        // Preparing the cell (parsing and compiling it) or the last batch may have used up its time.
+        if (signal?.aborted) throw new Interrupted()
+        if (deadline !== undefined && Date.now() >= deadline) throw new PreparationTimeout()
+        const batch = groups.slice(start, start + LOAD_BATCH).map((group) => {
+          try {
+            const read = this.faultIn(group, epoch, currentCell)
+            if (read === undefined) return Promise.resolve()
+            reads.push([group.key, read])
+            return read
+          } catch (error) {
+            return Promise.reject(error)
+          }
+        })
+        await raceStop(Promise.all(batch).then(() => {}), signal, deadline)
+        // A store that answers in microtasks never lets the event loop run: let it, so timers and aborts fire.
+        await yieldToHost()
+      }
+    } catch (error) {
+      // Reads this cell gave up on, such as one that never settles, must not be joined by a later fault, which would
+      // wait on them too: drop them, so the next fault reads the store again. One a running cell already joined keeps
+      // that waiter; a read that settles later and finds its group still unloaded loads it.
+      for (const [key, read] of reads) if (this.inflightFaults.get(key) === read) this.inflightFaults.delete(key)
+      throw error
+    }
+  }
+
+  private prepareCell(code: string, options: ProgramOptions | undefined, stop: (() => void) | undefined): PrepareOutcome {
     const ctx = this.ctx
     const failed = (error: Diagnostic): Result => ({ ok: false, error, metadata: this.run.metadata })
     if (code.trim().length === 0) return failed({ kind: "ParseError", message: "Code cannot be empty." })
@@ -464,15 +543,21 @@ export class CellSession<R = never> {
           })
         }
       }
-      // Fault in any unloaded binding before replacing it so live closures never hold a detached UnloadedCell.
-      for (const [name, kind] of compiled.declarations) {
-        const existing = this.bindingsMap.get(name)
-        if (existing === undefined || (isHoistedKind(existing.kind) && isHoistedKind(kind))) continue
-        if (existing.cell.v instanceof UnloadedCell) {
-          const fault = this.faultIn(existing.cell.v, this.faultEpoch, id.counter)
-          if (fault instanceof Promise) return { fault }
-        }
-      }
+      // Load any unloaded binding before replacing it so live closures never hold a detached UnloadedCell. The caller
+      // loads them all (`loadGroups`), then prepares the cell again against the bindings as they are then.
+      const unloaded = [
+        ...new Set(
+          [...compiled.declarations].flatMap(([name, kind]) => {
+            const existing = this.bindingsMap.get(name)
+            if (existing === undefined || (isHoistedKind(existing.kind) && isHoistedKind(kind))) return []
+            return existing.cell.v instanceof UnloadedCell ? [existing.cell.v] : []
+          }),
+        ),
+      ]
+      if (unloaded.length > 0) return { unloaded, currentCell: id.counter }
+      const textHash = hash(code)
+      // The last check before the cell changes any binding or starts: after every expensive step of preparing it.
+      stop?.()
       const added: Array<AddedEntry> = []
       const rekinded: Array<RekindedEntry> = []
       for (const [name, kind] of compiled.declarations) {
@@ -509,7 +594,7 @@ export class CellSession<R = never> {
       const tag = this.nextTag++
       const runId = options?.runId ?? this.baseRunId
       this.nextSource = id.counter
-      this.sources.set(id.name, { id: id.name, code, textHash: hash(code), outer: compiled.outer })
+      this.sources.set(id.name, { id: id.name, code, textHash, outer: compiled.outer })
       ctx.vm.hosts.cellRunIds.set(tag, runId)
       ctx.vm.hosts.cellNextIds.set(tag, 0)
       ctx.vm.startCell(tag, parsed.source, compiled.codes, cells)
@@ -525,19 +610,20 @@ export class CellSession<R = never> {
         activeBefore: 0,
       })
     } catch (error) {
-      if (error instanceof Interrupted || error instanceof SnapshotError) throw error
+      if (error instanceof Interrupted || error instanceof SnapshotError || error instanceof PreparationTimeout) throw error
       return failed(normalizeError(error))
     }
   }
 
-  private attachCell(cell: LiveCell, options: RunOptions | undefined): void {
+  private attachCell(cell: LiveCell, options: RunOptions | undefined, startedAt: number): void {
     cell.attached = true
     cell.context = options?.context
     cell.signal = options?.signal
-    cell.startedAt = Date.now()
+    cell.startedAt = startedAt
     const timeoutMs = this.setup.limits.timeoutMs
     if (timeoutMs !== undefined) {
-      cell.timer = setTimeout(() => void this.settleCell(cell, { kind: "timeout" }, true), Math.max(0, timeoutMs - cell.activeBefore))
+      const left = timeoutMs - cell.activeBefore - (Date.now() - startedAt)
+      cell.timer = setTimeout(() => void this.settleCell(cell, { kind: "timeout" }, true), Math.max(0, left))
     }
     if (options?.signal !== undefined) {
       cell.onAbort = () => void this.settleCell(cell, { kind: "interrupt" }, true)
@@ -694,6 +780,7 @@ export class CellSession<R = never> {
   private cleanupCell(cell: LiveCell, succeeded: boolean): void {
     if (!succeeded) {
       for (const item of cell.rekinded) {
+        if (item.name === this.setup.globalObject?.name) continue
         const binding = this.bindingsMap.get(item.name)
         if (binding !== item.binding) continue
         const cur = binding.cell.v
@@ -731,11 +818,17 @@ export class CellSession<R = never> {
       }
     }
     for (const binding of this.bindingsMap.values()) {
-      if (!(binding.cell.v instanceof UnloadedCell) && binding.summary !== undefined) delete binding.summary
+      if (binding.cell.v instanceof UnloadedCell) continue
+      delete binding.summary
+      delete binding.globalKeys
     }
     this.ctx.vm.cancelCell(cell.tag)
     if (this.active.size === 0) {
-      if (this.preparingFaults === 0) this.faultEpoch++
+      // Loads still in flight belong to the old epoch and fail once they settle: later cells start their own.
+      if (this.preparingFaults === 0) {
+        this.faultEpoch++
+        this.inflightFaults.clear()
+      }
       this.ctx.vm.finishCell()
       this.idleLogs.length = 0
       this.ctx.logs = this.idleLogs
@@ -804,6 +897,7 @@ export class CellSession<R = never> {
     }
     this.suspended = true
     this.faultEpoch++
+    this.inflightFaults.clear()
     for (const cell of live) {
       this.clearCellHooks(cell)
       cell.done = true
@@ -938,6 +1032,11 @@ export class CellSession<R = never> {
     for (const name of island) {
       const entry = this.bindingsMap.get(name)!
       entry.summary = summarize(entry.cell.v as Value)
+      // The global object's own keys, so a name it doesn't have resolves without loading it (`Vm.mayHaveGlobal`).
+      // Nothing can change it until it's loaded again, which drops them.
+      if (name === this.setup.globalObject?.name) {
+        entry.globalKeys = ownKeys(entry.cell.v as Obj).filter((key) => typeof key === "string")
+      }
       entry.cell.v = token
     }
     this.ctx.vm.unloadedCount += island.length
@@ -1059,6 +1158,15 @@ export class CellSession<R = never> {
         parse: parseSavedSource,
         interruption: () => new Interruption(),
       })
+      const globalName = this.setup.globalObject?.name
+      if (globalName !== undefined) {
+        const idx = unloaded.names.indexOf(globalName)
+        if (idx !== -1 && !isPlainObject(values[idx])) {
+          throw new SnapshotError(
+            `The session's '${globalName}' binding can't be the global object: it isn't a plain object.`,
+          )
+        }
+      }
       this.reloads++
       for (let i = 0; i < unloaded.names.length; i++) {
         const entry = this.bindingsMap.get(unloaded.names[i]!)!
@@ -1066,6 +1174,7 @@ export class CellSession<R = never> {
         this.ctx.vm.unloadedCount--
         entry.cell.v = values[i]
         delete entry.summary
+        delete entry.globalKeys
         entry.lastCell = Math.max(entry.lastCell, currentCell)
       }
     }
@@ -1104,24 +1213,45 @@ const isHoistedKind = (kind: CellBindingKind): boolean => kind === "var" || kind
 const lastUsed = (binding: SavedCellBinding): number =>
   Math.max(binding.lastUsedCell ?? binding.lastCell, binding.cell.used)
 
-type PrepareOutcome = LiveCell | Result | { readonly fault: Promise<void> }
+type PrepareOutcome =
+  | LiveCell
+  | Result
+  | { readonly unloaded: ReadonlyArray<UnloadedCell>; readonly currentCell: number }
 
-const raceAbort = (promise: Promise<void>, signal: AbortSignal | undefined): Promise<void> => {
+// How many groups a cell that redeclares unloaded bindings loads between yields to the event loop.
+const LOAD_BATCH = 16
+
+// A cell's `timeoutMs` passing while it waits on the store to load the bindings it redeclares.
+class PreparationTimeout extends Error {}
+
+const timedOut = (timeoutMs: number, metadata: Json): Result => ({
+  ok: false,
+  error: { kind: "TimeoutExceeded", message: `Execution timed out after ${timeoutMs}ms.` },
+  metadata,
+})
+
+// Waits on `promise` unless `signal` aborts first (`Interrupted`) or `deadline` (a `Date.now()` time) passes first
+// (`PreparationTimeout`).
+const raceStop = (promise: Promise<void>, signal: AbortSignal | undefined, deadline?: number): Promise<void> => {
   promise.catch(() => {})
-  if (signal === undefined) return promise
-  if (signal.aborted) return Promise.reject(new Interrupted())
+  if (signal === undefined && deadline === undefined) return promise
+  if (signal?.aborted) return Promise.reject(new Interrupted())
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(new Interrupted())
-    signal.addEventListener("abort", onAbort, { once: true })
+    // Whichever comes first settles it and removes the others, so no listener or timer outlives the wait.
+    const settle = (outcome: () => void) => {
+      signal?.removeEventListener("abort", onAbort)
+      if (timer !== undefined) clearTimeout(timer)
+      outcome()
+    }
+    const onAbort = () => settle(() => reject(new Interrupted()))
+    const timer =
+      deadline === undefined
+        ? undefined
+        : setTimeout(() => settle(() => reject(new PreparationTimeout())), Math.max(0, deadline - Date.now()))
+    signal?.addEventListener("abort", onAbort, { once: true })
     promise.then(
-      () => {
-        signal.removeEventListener("abort", onAbort)
-        resolve()
-      },
-      (error) => {
-        signal.removeEventListener("abort", onAbort)
-        reject(error)
-      },
+      () => settle(resolve),
+      (error) => settle(() => reject(error)),
     )
   })
 }

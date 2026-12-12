@@ -17,27 +17,19 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::DiagnosticKind;
 use crate::bytecode::{
-    Arith, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT, ITER_FOR_OF, Op,
-    PosTable, Program, ProtoMeta, TemplateSite, assign_ic_slots,
+    Arith, CLASS_BASE, CLASS_DERIVED, Capture, DELEGATE_ASYNC, DELEGATE_NO_ARG, FuncProto,
+    ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT, ITER_FOR_OF, Op, PosTable, Program, ProtoMeta,
+    TemplateSite, assign_ic_slots,
 };
-use crate::bytecode::{CLASS_BASE, CLASS_DERIVED};
+use crate::run::CompileError;
 use crate::strings::{Atom, Strings};
 use crate::value::{Slot, Value, num_to_string};
 use crate::vm::{REQ_NEXT, REQ_RETURN, REQ_THROW};
-
-pub struct CompileError {
-    pub kind: DiagnosticKind,
-    pub message: String,
-    pub offset: Option<u32>,
-}
 
 type R<T> = Result<T, CompileError>;
 
 /// Deepest syntactic nesting a program may have; it bounds the recursion of analysis and compilation.
 const MAX_NESTING: u32 = 2_000;
-/// The largest program accepted when [`Limits::max_source_bytes`](crate::Limits::max_source_bytes) is `None`
-/// (256 KiB); `run::compile` refuses a larger one.
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 256 * 1024;
 
 pub fn compile(source: &str, typescript: bool, atoms: &mut Strings) -> R<Program> {
     compile_as(source, typescript, atoms, false, false)
@@ -52,6 +44,7 @@ pub(crate) fn compile_module(source: &str, typescript: bool, atoms: &mut Strings
 /// Compiles a built-in the reference writes in its bytecode prelude, from the reference's source: its `$Call(f,
 /// thisArg, ...args)` is a call of `f` with that receiver and `$ArraySet(array, index, value)` an element write, as
 /// the reference lowers them; any other `$` helper is a global the caller binds.
+#[cfg(test)]
 pub(crate) fn compile_internal(source: &str, atoms: &mut Strings) -> R<Program> {
     compile_as(source, false, atoms, true, false)
 }
@@ -261,18 +254,13 @@ thread_local! {
     static ARENA: std::cell::RefCell<Allocator> = std::cell::RefCell::new(Allocator::default());
 }
 
-/// Releases thread-local scratch caches held by PsychoScript on the calling thread, including the
-/// cached Oxc parser/analysis bump arena (up to 256 KiB) and the JSON stringifier scratch buffer.
-///
-/// Subsequent compiles or stringifications transparently re-allocate on demand. Safe to call at
-/// any time, including during thread teardown or on `wasm32`.
-pub fn trim_thread_caches() {
+/// Releases the cached thread-local Oxc parser/analysis bump arena (called by `crate::trim_thread_caches`).
+pub(crate) fn trim_arena() {
     let _ = ARENA.try_with(|arena| {
         if let Ok(mut arena) = arena.try_borrow_mut() {
             *arena = Allocator::default();
         }
     });
-    crate::convert::trim_scratch();
 }
 
 #[cfg(test)]
@@ -1935,9 +1923,6 @@ fn in_method(program: &oxc_ast::ast::Program, at: u32) -> bool {
     f.visit_program(program);
     f.inner.is_some_and(|s| f.methods.contains(&s.start))
 }
-
-/// The reference's orientation to the supported subset, which unsupported syntax reports and suggests.
-pub const SUPPORTED_SYNTAX: &str = "This is a restricted JavaScript-like language. Supported: plain and async functions, data literals, destructuring, standard control flow, await and Promise, and built-ins such as Array, Object, Math, JSON, Date, RegExp, Map, Set, and URL. Unsupported: private class members and custom Symbols.";
 
 fn unsupported(what: &str, span: oxc_span::Span) -> CompileError {
     CompileError {
@@ -6262,11 +6247,6 @@ impl<'a, 's> Compiler<'a, 's> {
         }
     }
 }
-
-/// The `DelegateCall` flag for an async generator's `yield*`, whose results are awaited.
-pub const DELEGATE_ASYNC: u8 = 4;
-/// The `DelegateCall` flag for `for await`, which calls `next()` without an argument.
-pub const DELEGATE_NO_ARG: u8 = 8;
 
 enum KeyRef {
     Static(String),

@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 
-use crate::bytecode::{ModuleSource, Program};
-use crate::compiler::{self, CompileError};
+use crate::bytecode::{FuncProto, ModuleSource, Op, PosTable, Program, ProtoMeta};
+#[cfg(feature = "compiler")]
+use crate::compiler;
 use crate::convert;
 use crate::host::{self, RunHost};
+#[cfg(feature = "compiler")]
 use crate::nesting;
 use crate::object::{Closure, Kind, Obj};
 use crate::program::Running;
@@ -18,9 +20,18 @@ use crate::value::{Slot, Value};
 use crate::vm::Vm;
 use crate::{Data, Diagnostic, DiagnosticKind, HostString, Limits, Outcome, Runtime};
 
+/// Internal error produced while compiling a program or module.
+#[derive(Debug)]
+pub(crate) struct CompileError {
+    pub kind: DiagnosticKind,
+    pub message: String,
+    pub offset: Option<u32>,
+}
+
 /// Native stack that parsing and compiling may use per unit of [`nesting::bound`], measured with
 /// `bench/examples/stack_probe.rs`, with headroom. The costliest form per unit is a chain of prefix operators: 819 B a
 /// level in release builds and 12.9 KB in debug builds.
+#[cfg(feature = "compiler")]
 pub const COMPILE_STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
     16 << 10
 } else {
@@ -36,6 +47,7 @@ pub(crate) const THREAD_STACK_BASE: usize = 256 << 10;
 /// of `{` took 961 MiB and 0.6 s in a release build), for a program the compiler then refuses past 2,000 levels.
 /// The bound counts a level for each token of the longest item at each depth, so this is far above what a program
 /// that compiles needs: of 35 minified bundles, up to 1.1 MB, the deepest was bounded at 591.
+#[cfg(feature = "compiler")]
 pub const MAX_COMPILE_LEVELS: usize = 1 << 16;
 
 /// A program compiled once to run many times: its bytecode and the strings it interned, which every run starts from
@@ -52,6 +64,56 @@ pub(crate) struct CompiledProgram {
 }
 
 impl Compiled {
+    /// Returns a prebuilt no-op compiled program (`;`) without invoking the JavaScript compiler.
+    ///
+    /// Useful for starting a [`LiveSession`](crate::LiveSession) or [`Session`](crate::Session)
+    /// that loads precompiled [`CompiledModule`] artifacts when built without the `compiler`
+    /// feature.
+    pub fn empty() -> Self {
+        let mut atoms = Strings::fresh();
+        let name = atoms.intern("");
+        let proto = FuncProto {
+            ic: crate::bytecode::Ic::default(),
+            code: Arc::from([Op::Undef, Op::Return]),
+            meta: Arc::new(ProtoMeta {
+                pos: PosTable::from_dense(vec![0, 0]),
+                captures: Box::new([]),
+                callees: Box::new([]),
+                sites: Box::new([]),
+                text: None,
+                ic_len: 0,
+                length: 0,
+                is_module_entry: false,
+                implicit: false,
+            }),
+            name,
+            nparams: 0,
+            nlocals: 0,
+            source_tag: crate::bytecode::PROGRAM_SOURCE_TAG,
+            is_async: true,
+            is_generator: false,
+            is_arrow: false,
+            is_program: true,
+            class: 0,
+            home: false,
+            needs_extra: false,
+        };
+        Compiled(Arc::new(CompiledProgram {
+            code: Arc::from(";"),
+            program: Program {
+                protos: vec![Arc::new(proto)],
+                consts: Vec::new(),
+                bigints: Vec::new(),
+                globals: Vec::new(),
+                templates: Vec::new(),
+                names_constructor: false,
+            },
+            atoms,
+            typescript: false,
+            line_offset: 0,
+        }))
+    }
+
     /// The program's source.
     pub fn code(&self) -> &str {
         &self.0.code
@@ -64,6 +126,7 @@ impl Compiled {
     /// `None` for a program compiled without such a prelude.
     ///
     /// Host-trusted bytes, like [`CompiledModule::to_bytes`]'s: kept by the host, read back by this build.
+    #[cfg(feature = "compiler")]
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
         if self.0.typescript {
             return None;
@@ -79,6 +142,7 @@ impl Compiled {
     /// The program [`Compiled::to_bytes`] gave for the source `code`, which must be the same source. Fails when the
     /// bytes are another build's, another program's, damaged, or need a prelude this process hasn't cached; the host
     /// then compiles `code` instead.
+    #[cfg(feature = "compiler")]
     pub fn from_bytes(code: &str, bytes: &[u8]) -> Result<Compiled, crate::DecodeError> {
         let (program, atoms, line_offset) = compiler::program_bytes::decode_tail(code, bytes)?;
         Ok(Compiled(Arc::new(CompiledProgram {
@@ -119,6 +183,7 @@ impl Compiled {
 /// The long preludes a process compiled once to reuse for every program that starts with one
 /// ([`Runtime::compile_after_prelude`](crate::Runtime::compile_after_prelude)), as bytes a host keeps between
 /// processes, so its first program after a restart skips compiling the prelude too.
+#[cfg(feature = "compiler")]
 pub mod prelude_bytes {
     /// The compiled prelude `program` starts with, as bytes, once this process has compiled (or imported) it.
     pub fn export(program: &str) -> Option<Vec<u8>> {
@@ -204,6 +269,11 @@ impl CompiledModule {
         self.0.source.line_offset
     }
 
+    /// Whether this module's JavaScript source text was stripped via [`CompiledModule::to_bytes_stripped`].
+    pub fn is_source_stripped(&self) -> bool {
+        self.0.source.source_stripped
+    }
+
     pub(crate) fn source_arc(&self) -> Arc<ModuleSource> {
         self.0.source.clone()
     }
@@ -229,6 +299,18 @@ impl CompiledModule {
     /// re-parsing or re-compiling its JavaScript source.
     pub fn to_bytes(&self) -> Vec<u8> {
         crate::module_bytes::encode(self)
+    }
+
+    /// Like [`CompiledModule::to_bytes`], but omits the embedded JavaScript source text (serializing
+    /// an empty source string and clearing per-function source spans) while keeping the module name,
+    /// full `PosTable`, callee names, and bytecode intact.
+    ///
+    /// Restored via [`CompiledModule::from_bytes`], stripped modules execute identically and report
+    /// module and function names in stack traces, while `Function.prototype.toString` falls back to
+    /// the `[native code]` form and durable snapshot restore (which recompiles module source) is
+    /// unavailable.
+    pub fn to_bytes_stripped(&self) -> Vec<u8> {
+        crate::module_bytes::encode_stripped(self)
     }
 
     /// Decodes a compiled module previously produced by [`CompiledModule::to_bytes`] in the same
@@ -328,7 +410,7 @@ pub fn compile_program_after_prelude(
 
 /// Parses and compiles a synchronous named module once, tagging it with `name` for per-module
 /// `file:line:col` stack traces and `Function.prototype.toString`.
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 pub fn compile_module(
     code: &str,
     name: &str,
@@ -406,6 +488,7 @@ pub(crate) fn compile_module_with_budget(
         code: Arc::from(code),
         typescript,
         line_offset,
+        source_stripped: false,
     });
     let atoms = ModuleStrings::from_strings(&atoms);
     Ok(CompiledModule(Arc::new(CompiledModuleInner {
@@ -466,6 +549,7 @@ pub fn execute(rt: &Runtime, code: Code<'_>, options: &ProgramOptions) -> Outcom
 /// unsupported, programs exceeding `RUN_STACK_BUDGET` return an error instead of attempting to spawn or overflowing
 /// the wasm stack.
 /// Minimum free native stack required to compile inline when nested inside a running VM.
+#[cfg(feature = "compiler")]
 const COMPILE_NESTED_BASE: usize = 64 << 10;
 
 pub fn compile(
@@ -484,28 +568,17 @@ pub fn compile(
     )
 }
 
-fn compile_with_budget(
+/// Runs `work` with enough native stack to parse and walk `code` under `budget`: inline when
+/// [`nesting::bound`] fits within `budget`, else on a scoped helper thread sized to what the nesting
+/// needs. Refuses inputs nested past [`MAX_COMPILE_LEVELS`] unparsed.
+#[cfg(feature = "compiler")]
+pub(crate) fn run_with_compile_stack<T: Send>(
     code: &str,
     typescript: bool,
-    atoms: &mut Strings,
-    max_source_bytes: usize,
     budget: usize,
-    sync_module: bool,
-) -> Result<Program, CompileError> {
-    if code.len() > max_source_bytes {
-        return Err(CompileError {
-            kind: DiagnosticKind::ParseError,
-            message: format!("Program is larger than {max_source_bytes} bytes."),
-            offset: None,
-        });
-    }
-    let run_compile = |code: &str, atoms: &mut Strings| {
-        if sync_module {
-            compiler::compile_module(code, typescript, atoms)
-        } else {
-            compiler::compile(code, typescript, atoms)
-        }
-    };
+    use_cached_prefix: bool,
+    work: impl FnOnce() -> T + Send,
+) -> Result<T, CompileError> {
     let headroom = if budget < RUN_STACK_BUDGET {
         COMPILE_NESTED_BASE
     } else {
@@ -517,7 +590,7 @@ fn compile_with_budget(
     let need = match fits(code.len()) {
         true => 0,
         false => {
-            let levels = if !sync_module
+            let levels = if use_cached_prefix
                 && !typescript
                 && let Some((prefix_len, prefix_levels)) = compiler::cached_prefix_nesting(code)
             {
@@ -534,7 +607,7 @@ fn compile_with_budget(
         }
     };
     if budget >= headroom && need <= inline_budget {
-        return run_compile(code, atoms);
+        return Ok(work());
     }
     if need > MAX_COMPILE_LEVELS.saturating_mul(COMPILE_STACK_PER_LEVEL) {
         return Err(CompileError {
@@ -558,18 +631,63 @@ fn compile_with_budget(
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(stack_size)
-                .spawn_scoped(s, || run_compile(code, atoms))
+                .spawn_scoped(s, work)
                 .map_err(|_| CompileError {
                     kind: DiagnosticKind::ExecutionFailure,
                     message:
                         "The program is nested too deeply to compile: no thread with enough stack."
                             .into(),
                     offset: None,
-                })?
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
         })
     }
+}
+
+#[cfg(feature = "compiler")]
+fn compile_with_budget(
+    code: &str,
+    typescript: bool,
+    atoms: &mut Strings,
+    max_source_bytes: usize,
+    budget: usize,
+    sync_module: bool,
+) -> Result<Program, CompileError> {
+    if code.len() > max_source_bytes {
+        return Err(CompileError {
+            kind: DiagnosticKind::ParseError,
+            message: format!("Program is larger than {max_source_bytes} bytes."),
+            offset: None,
+        });
+    }
+    let run_compile = |code: &str, atoms: &mut Strings| {
+        if sync_module {
+            compiler::compile_module(code, typescript, atoms)
+        } else {
+            compiler::compile(code, typescript, atoms)
+        }
+    };
+    run_with_compile_stack(code, typescript, budget, !sync_module, || run_compile(code, atoms))?
+}
+
+#[cfg(not(feature = "compiler"))]
+fn compile_with_budget(
+    _code: &str,
+    _typescript: bool,
+    _atoms: &mut Strings,
+    _max_source_bytes: usize,
+    _budget: usize,
+    _sync_module: bool,
+) -> Result<Program, CompileError> {
+    Err(CompileError {
+        kind: DiagnosticKind::ParseError,
+        message: "runtime JS compilation is disabled (compiled without `compiler` feature)".into(),
+        offset: None,
+    })
 }
 
 /// The outcome of a run, or for an interrupted one, an `ExecutionFailure` that says so.
@@ -799,8 +917,17 @@ pub fn start_for_resume(
         #[cfg(feature = "labels")]
         host.set_labels(setup.labels.clone(), setup.derivations.clone());
         host.set_extra(setup.scope_ids.clone(), Some(boot.clone()));
-        let (mut vm, entry_proto, _) = init_boot_vm(host, restored.limits, &boot, &program, &atoms)
-            .map_err(crate::snapshot::SnapshotError::new)?;
+        let (mut vm, entry_proto, _) = init_boot_vm(
+            host,
+            crate::Limits {
+                names: setup.limits.names,
+                ..restored.limits
+            },
+            &boot,
+            &program,
+            &atoms,
+        )
+        .map_err(crate::snapshot::SnapshotError::new)?;
         // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
         vm.host.meter.steps = restored.steps;
         vm.rebudget();
@@ -821,7 +948,14 @@ pub fn start_for_resume(
     #[cfg(feature = "labels")]
     host.set_labels(setup.labels.clone(), setup.derivations.clone());
     host.set_extra(setup.scope_ids.clone(), None);
-    let mut vm = Vm::new(host, restored.limits, atoms);
+    let mut vm = Vm::new(
+        host,
+        crate::Limits {
+            names: setup.limits.names,
+            ..restored.limits
+        },
+        atoms,
+    );
     // A run with a step budget goes on from the steps it had taken, so a suspend doesn't hand it a fresh one.
     vm.host.meter.steps = restored.steps;
     vm.rebudget();
@@ -901,7 +1035,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
         vm.heap_final();
     }
     let result = match (vm.fatal.clone(), vm.outcome.take()) {
-        (Some((kind, message)), _) => Err(diagnostic(kind, message)),
+        (Some((kind, message)), _) => Err(fatal_diagnostic(vm, code, kind, message)),
         (None, Some(Ok(v))) => match vm.result_data.take() {
             Some(d) => Ok(d),
             None => match convert::to_data(vm, &v) {
@@ -916,7 +1050,7 @@ pub fn outcome(vm: &mut Vm, code: &str) -> Outcome {
         )),
     };
     let result = match (vm.fatal.clone(), result) {
-        (Some((kind, message)), Ok(_)) => Err(diagnostic(kind, message)),
+        (Some((kind, message)), Ok(_)) => Err(fatal_diagnostic(vm, code, kind, message)),
         (_, r) => r,
     };
     // A result that held labeled values crosses as data without them once the hook allows it (`label_vm.rs`).
@@ -1017,6 +1151,26 @@ fn diagnostic_json(d: &Diagnostic) -> String {
         ));
     }
     Data::Object(fields).to_json_string()
+}
+
+/// The diagnostic for the run's fatal stop: a limit stop is located at the site it was raised at.
+pub(crate) fn fatal_diagnostic(
+    vm: &Vm,
+    code: &str,
+    kind: DiagnosticKind,
+    message: String,
+) -> Diagnostic {
+    let mut d = diagnostic(kind, message);
+    d.location = vm.fatal_site.map(|site| {
+        let (src_code, line_offset) = if site.source() == 0 {
+            (code, vm.line_offset)
+        } else {
+            let (_, src_code, line_offset) = vm.source_info(site.source());
+            (src_code, line_offset)
+        };
+        line_col_with_offset(src_code, site.offset(), line_offset)
+    });
+    d
 }
 
 /// A diagnostic whose message is a run's text (see `strings`), which keeps unpaired surrogates.

@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use super::arg;
 use super::regexp_syntax::{self, Mode};
 use crate::object::*;
-use crate::ops::{MAX_ARRAY_LEN, MAX_STRING_LEN};
+use crate::ops::MAX_STRING_LEN;
 use crate::strings::StrId;
 use crate::value::{Id, Value, to_integer};
 use crate::vm::{Res, Vm};
@@ -158,7 +158,7 @@ impl RegExpCache {
         bytes
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
@@ -555,6 +555,7 @@ pub fn new_regexp_ids(vm: &mut Vm, pattern: StrId, flags: StrId) -> Res {
 /// Checks a regular expression literal at compile time: its flags and its syntax, which take time by its length.
 /// It is not compiled: that takes time by what a pattern holds (0.7 s for 240 KB of `[\S\W]` under `iv`), and a
 /// program compiles outside any run, with no limit to end it. The program compiles it where it evaluates it.
+#[cfg(feature = "compiler")]
 pub fn validate_literal(pattern: &str, flags: &str) -> Result<(), String> {
     match literal_syntax(pattern, flags) {
         Ok(_) => Ok(()),
@@ -566,6 +567,7 @@ pub fn validate_literal(pattern: &str, flags: &str) -> Result<(), String> {
 }
 
 /// The first error in a literal's flags or in its syntax.
+#[cfg(feature = "compiler")]
 fn literal_syntax(pattern: &str, flags: &str) -> Result<(), CompileError> {
     // The flags are checked by a compile of nothing.
     compile("", flags)?;
@@ -1049,7 +1051,7 @@ pub fn string_match(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     while let Some(m) = exec_raw(vm, id, &subject)? {
         super::budget_point(vm, iter, 255)?;
         iter += 1;
-        if out.len() >= MAX_ARRAY_LEN {
+        if out.len() >= vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         let v = subject.slice(m.start(), m.end());
@@ -1088,7 +1090,7 @@ pub fn string_match_all(vm: &mut Vm, s: StrId, pat: &Value) -> Res {
     while let Some(m) = exec_raw(vm, cid, &subject)? {
         super::budget_point(vm, iter, 255)?;
         iter += 1;
-        if out.len() >= MAX_ARRAY_LEN {
+        if out.len() >= vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         out.push(match_array(vm, &subject, s, &m, indices));
@@ -1414,7 +1416,7 @@ pub fn string_split(vm: &mut Vm, s: StrId, re: Id, limit: Value) -> Res {
                 return Ok(vm.new_array(out));
             }
         }
-        if out.len() >= MAX_ARRAY_LEN {
+        if out.len() >= vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         p = e;

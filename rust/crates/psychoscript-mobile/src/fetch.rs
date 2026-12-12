@@ -132,15 +132,21 @@ pub fn is_public_address(address: String) -> bool {
 fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => public_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => public_v4(v4),
-            None => public_v6(v6),
-        },
+        IpAddr::V6(v6) => public_v6(v6),
     }
 }
 
+fn v4_of(high: u16, low: u16) -> Ipv4Addr {
+    let [a, b] = high.to_be_bytes();
+    let [c, d] = low.to_be_bytes();
+    Ipv4Addr::new(a, b, c, d)
+}
+
+// Keep in step with `psychoscript-std/src/scope.rs` (`private_v4` / `private_v6`), except mobile
+// intentionally allows 198.18.0.0/15 because common iOS/Android VPN/proxy apps (Surge, Clash,
+// Shadowrocket, sing-box) return fake-IP addresses from that range for every DNS lookup.
 fn public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     !(ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
@@ -150,20 +156,46 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || a == 0
         || (a == 100 && (64..128).contains(&b))
-        || (a == 192 && b == 0 && ip.octets()[2] == 0)
+        || (a == 192 && b == 0 && c == 0)
         || a >= 240)
 }
 
 fn public_v6(ip: Ipv6Addr) -> bool {
-    let first = ip.segments()[0];
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (first & 0xfe00) == 0xfc00
-        || (first & 0xffc0) == 0xfe80
-        || (first & 0xffc0) == 0xfec0
-        || (first == 0x2001 && ip.segments()[1] == 0x0db8)
-        || ip.to_ipv4().is_some_and(|v4| !public_v4(v4)))
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return public_v4(v4);
+    }
+    let s = ip.segments();
+    // NAT64 well-known prefix (RFC 6052, 64:ff9b::/96): check the embedded IPv4 (required on
+    // IPv6-only cellular networks).
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+        return public_v4(v4_of(s[6], s[7]));
+    }
+    // Allowlist global unicast (2000::/3); everything else (0000::/8, 0100::/8, 5f00::/16,
+    // 64:ff9b:1::/48, fe00::/9, ULA, link-local, site-local, multicast, unassigned) is blocked.
+    if (s[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // 6to4 (2002::/16) embeds an IPv4 address in segments 1..=2.
+    if s[0] == 0x2002 && !public_v4(v4_of(s[1], s[2])) {
+        return false;
+    }
+    // Non-globally-reachable ranges inside 2000::/3: Teredo (2001::/32), benchmarking
+    // (2001:2::/48), ORCHID (2001:10::/28), ORCHIDv2 (2001:20::/28), Drone Remote ID
+    // (2001:30::/28), and documentation (2001:db8::/32, 3fff::/20).
+    if (s[0] == 0x2001
+        && (s[1] == 0
+            || (s[1] == 0x0002 && s[2] == 0)
+            || matches!(s[1] & 0xfff0, 0x0010 | 0x0020 | 0x0030)
+            || s[1] == 0x0db8))
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+    {
+        return false;
+    }
+    // ISATAP (RFC 5214) embeds an IPv4 address in the lower 32 bits.
+    if (s[4] & 0xfcff) == 0 && s[5] == 0x5efe {
+        return public_v4(v4_of(s[6], s[7]));
+    }
+    true
 }
 
 /// A loopback, private (RFC 1918, CGNAT, IPv6 unique local) or link-local address: what dev mode adds.

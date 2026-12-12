@@ -2,6 +2,8 @@
 //! `locale` feature, while PsychoScript still reads and validates the locales and options; it checks a time zone itself
 //! and fails with a RangeError; and a resumed run uses the resuming runtime's.
 
+#![cfg(feature = "compiler")]
+
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;

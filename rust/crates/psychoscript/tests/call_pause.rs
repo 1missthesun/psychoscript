@@ -1,5 +1,7 @@
 //! A suspend lands at a function's entry too, so recursion without loops can be paused and resumed from bytes.
 
+#![cfg(feature = "compiler")]
+
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 use std::thread;

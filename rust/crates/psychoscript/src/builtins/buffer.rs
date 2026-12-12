@@ -6,7 +6,6 @@ use super::bytes::{
 };
 use super::{arg, describe_value};
 use crate::object::*;
-use crate::ops::MAX_ARRAY_LEN;
 use crate::value::{Id, Value, num_to_string, to_integer};
 use crate::vm::{Res, Vm};
 
@@ -269,7 +268,7 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
     if let Value::Str(s) = value {
         let enc = encoding(vm, second)?.unwrap_or(Enc::Utf8);
         let r = vm.atoms.sref(*s);
-        if byte_length(r, enc) > MAX_ARRAY_LEN {
+        if byte_length(r, enc) > vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         return Ok(encode(r, enc));
@@ -281,7 +280,7 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
     if let Value::Obj(id) = value {
         let id = *id;
         if matches!(vm.heap[id as usize].kind, Kind::Array(_)) {
-            if vm.array_len(id) > MAX_ARRAY_LEN {
+            if vm.array_len(id) > vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length"));
             }
             vm.densify(id)?;
@@ -304,7 +303,7 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
             && vm.text(t) == "Buffer"
             && matches!(vm.heap[did as usize].kind, Kind::Array(_))
         {
-            if vm.array_len(did) > MAX_ARRAY_LEN {
+            if vm.array_len(did) > vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length"));
             }
             vm.densify(did)?;
@@ -320,7 +319,7 @@ fn bytes_from(vm: &mut Vm, value: &Value, second: &Value) -> Result<Vec<u8>, Val
         let lk = vm.names.length;
         if let Value::Num(n) = vm.get_obj(id, lk) {
             let n = to_integer(n).max(0.0);
-            if n > MAX_ARRAY_LEN as f64 {
+            if n > vm.gc.max_array_len as f64 {
                 return Err(vm.range_error("Invalid array length"));
             }
             let n = n as usize;
@@ -392,7 +391,7 @@ fn buffer_copy_bytes_from(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> R
     }
     let size = b.elem.size();
     let byte_len = end.saturating_sub(start).saturating_mul(size);
-    if byte_len > MAX_ARRAY_LEN {
+    if byte_len > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Invalid array length"));
     }
     let data = b.data(vm)[start * size..end * size].to_vec();
@@ -448,7 +447,7 @@ fn safe_integer(vm: &mut Vm, v: &Value, name: &str) -> Result<usize, Value> {
 
 fn size(vm: &mut Vm, v: &Value) -> Result<usize, Value> {
     let n = vm.number_of(v)?;
-    if n.fract() != 0.0 || !n.is_finite() || n < 0.0 || n > MAX_ARRAY_LEN as f64 {
+    if n.fract() != 0.0 || !n.is_finite() || n < 0.0 || n > vm.gc.max_array_len as f64 {
         let s = vm.string_of(v)?;
         let s = vm.text(s).to_owned();
         return Err(node_error(
@@ -529,7 +528,7 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     if let Value::Obj(id) = list
         && matches!(vm.heap[id as usize].kind, Kind::Array(_))
     {
-        if vm.array_len(id) > MAX_ARRAY_LEN {
+        if vm.array_len(id) > vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length"));
         }
         vm.densify(id)?;
@@ -568,7 +567,7 @@ fn buffer_concat(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
             .fold(0usize, |sum, part| sum.saturating_add(part.byte_len())),
         v => size(vm, &v)?,
     };
-    if total > MAX_ARRAY_LEN {
+    if total > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Invalid array length"));
     }
     let mut out: Vec<u8> = Vec::with_capacity(total);

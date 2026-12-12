@@ -1,6 +1,8 @@
 //! Suspending a run, saving its state, and resuming it in a brand-new runtime, mirroring the reference's
 //! `suspend.test.ts` on the language layer: host functions instead of tools.
 
+#![cfg(feature = "compiler")]
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex};

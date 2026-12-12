@@ -13,9 +13,13 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser, ParserReturn};
 use oxc_semantic::{ScopeFlags, Scoping, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
-use psychoscript::{Diagnostic, DiagnosticKind};
+use psychoscript::{Diagnostic, DiagnosticKind, Runtime};
 
 use super::{ImportKind, ModuleError};
+
+/// Deepest AST nesting a module may have during lowering (same 2,000-level ceiling as `psychoscript`'s
+/// compiler, and here also counting `TSType` nodes and `ParenthesizedExpression`s since lowering keeps parens).
+const MAX_NESTING: u32 = 2_000;
 
 /// One static import of a module: the specifier and what the module asks for it to be.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -59,6 +63,19 @@ pub(crate) struct LoweredCode {
 
 /// What the analysis of a module needs, without lowering it.
 pub(crate) fn analyze_module(
+    runtime: &Runtime,
+    code: &str,
+    name: &str,
+    typescript: bool,
+) -> Result<StaticAnalysis, ModuleError> {
+    runtime
+        .with_compile_stack(code, typescript, || {
+            analyze_module_inner(code, name, typescript)
+        })
+        .map_err(|diagnostic| map_stack_error(name, diagnostic))?
+}
+
+fn analyze_module_inner(
     code: &str,
     name: &str,
     typescript: bool,
@@ -195,6 +212,24 @@ pub(crate) fn analyze_module(
 
 /// Lowers one module or entry to plain JavaScript the module runtime and the compiler accept.
 pub(crate) fn lower_module<F>(
+    runtime: &Runtime,
+    code: &str,
+    name: &str,
+    typescript: bool,
+    kind: LowerKind,
+    dep_is_tla: F,
+) -> Result<LoweredCode, ModuleError>
+where
+    F: Fn(&str) -> bool + Send,
+{
+    runtime
+        .with_compile_stack(code, typescript, || {
+            lower_module_inner(code, name, typescript, kind, dep_is_tla)
+        })
+        .map_err(|diagnostic| map_stack_error(name, diagnostic))?
+}
+
+fn lower_module_inner<F>(
     code: &str,
     name: &str,
     typescript: bool,
@@ -254,7 +289,99 @@ fn parse<'a>(
     if parsed.fatal_error {
         return Err(parse_failure(name, code, "Unexpected token", 0));
     }
+    let mut depth = DepthCheck::default();
+    depth.visit_program(&parsed.program);
+    if let Some(offset) = depth.deepest {
+        return Err(parse_failure(
+            name,
+            code,
+            &format!("Program is nested more than {MAX_NESTING} levels deep."),
+            offset,
+        ));
+    }
     Ok(parsed)
+}
+
+fn map_stack_error(name: &str, diagnostic: Diagnostic) -> ModuleError {
+    match diagnostic.kind {
+        DiagnosticKind::ParseError => ModuleError::Parse {
+            name: name.to_owned(),
+            diagnostic,
+        },
+        _ => ModuleError::Compile {
+            name: name.to_owned(),
+            diagnostic,
+        },
+    }
+}
+
+/// Measures AST nesting without recursing past `MAX_NESTING`, guarding semantic analysis and lowering.
+#[derive(Default)]
+struct DepthCheck {
+    depth: u32,
+    deepest: Option<u32>,
+}
+
+impl DepthCheck {
+    fn enter(&mut self, offset: u32) -> bool {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            self.deepest.get_or_insert(offset);
+            return false;
+        }
+        true
+    }
+}
+
+impl<'a> Visit<'a> for DepthCheck {
+    fn visit_expression(&mut self, it: &Expression<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_expression(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_statement(&mut self, it: &Statement<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_statement(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_binding_pattern(&mut self, it: &BindingPattern<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_binding_pattern(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_assignment_target(&mut self, it: &AssignmentTarget<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_assignment_target(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_ts_type(&mut self, it: &TSType<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_ts_type(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_ts_qualified_name(&mut self, it: &TSQualifiedName<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_ts_qualified_name(self, it);
+        }
+        self.depth -= 1;
+    }
+
+    fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'a>) {
+        if self.enter(it.span().start) {
+            walk::walk_ts_namespace_declaration(self, it);
+        }
+        self.depth -= 1;
+    }
 }
 
 /// The error a parse failure becomes, located at the first byte of what oxc names.
@@ -1267,6 +1394,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             id: &self.id,
             edits: &mut self.edits,
             consumed: HashSet::new(),
+            statement_starts: HashSet::new(),
         };
         visitor.visit_program(program);
     }
@@ -1368,6 +1496,8 @@ struct Rewrite<'s> {
     id: &'s str,
     edits: &'s mut Vec<Edit>,
     consumed: HashSet<u32>,
+    /// Where expression statements start: a call target rewritten there must not start with `(`.
+    statement_starts: HashSet<u32>,
 }
 
 impl Rewrite<'_> {
@@ -1384,10 +1514,18 @@ impl Rewrite<'_> {
         self.bound(reference).map(ImportBinding::access)
     }
 
-    /// What a direct call or tag becomes: `(0, ns.x)` keeps its this undefined, a namespace stays itself.
+    /// What a direct call or tag becomes: `(0, ns.x)` keeps its this undefined, a namespace stays itself. At the start
+    /// of an expression statement it is `void 0,(0, ns.x)`: a statement starting with `(` would go on from a previous
+    /// line that has no semicolon (`a()\n(0, ns.b)()` is one call), where the identifier it replaces ends that line
+    /// by automatic semicolon insertion. The comma keeps the statement's value, also as the body of an `if`.
     fn call_target(&self, reference: &IdentifierReference<'_>) -> Option<String> {
         let binding = self.bound(reference)?;
         Some(match binding {
+            ImportBinding::Property { .. }
+                if self.statement_starts.contains(&reference.span.start) =>
+            {
+                format!("void 0,(0,{})", binding.access())
+            }
             ImportBinding::Property { .. } => format!("(0,{})", binding.access()),
             ImportBinding::Namespace { module_var } => module_var.clone(),
         })
@@ -1497,6 +1635,11 @@ impl<'a> Visit<'a> for Rewrite<'_> {
             );
         }
         walk::walk_assignment_target_property_identifier(self, property);
+    }
+
+    fn visit_expression_statement(&mut self, statement: &ExpressionStatement<'a>) {
+        self.statement_starts.insert(statement.span.start);
+        walk::walk_expression_statement(self, statement);
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {

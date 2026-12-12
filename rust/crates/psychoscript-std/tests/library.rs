@@ -592,8 +592,11 @@ fn a_key_made_from_a_handle_signs_without_its_bytes_entering_the_vm() {
         .run(&format!(
             "{HEX}const secret = env.get('KEY', {{ secret: true }})
             const key = await crypto.subtle.importKey('raw', secret, {{ name: 'HMAC', hash: 'SHA-256' }}, false, ['sign'])
-            const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode('what do ya want for nothing?'))
-            return [hex(mac), secret]"
+            const data = new TextEncoder().encode('what do ya want for nothing?')
+            // An HMAC with a key made from a secret is a handle, unless the program says it may see it.
+            const sealed = await crypto.subtle.sign('HMAC', key, data)
+            const mac = await crypto.subtle.sign({{ name: 'HMAC', seal: false }}, key, data)
+            return [hex(mac), secret, sealed]"
         ))
         .unwrap();
     assert_eq!(
@@ -601,6 +604,16 @@ fn a_key_made_from_a_handle_signs_without_its_bytes_entering_the_vm() {
         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     );
     assert!(!got[1].as_str().unwrap().contains("Jefe"));
+    let sealed = got[2].as_str().unwrap();
+    let mac: String = bench
+        .secrets
+        .reveal(sealed.as_bytes())
+        .unwrap()
+        .bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(mac, got[0].as_str().unwrap());
 }
 
 #[cfg(feature = "crypto")]
@@ -619,7 +632,7 @@ fn a_chain_of_hmacs_keeps_its_intermediate_keys_in_the_host() {
               steps.push(next)
               key = await crypto.subtle.importKey('raw', next, hmac, false, ['sign'])
             }}
-            return [hex(await crypto.subtle.sign('HMAC', key, text('string to sign'))), steps]"
+            return [hex(await crypto.subtle.sign({{ name: 'HMAC', seal: false }}, key, text('string to sign'))), steps]"
         ))
         .unwrap();
     // The same chain with the keys in hand.
@@ -648,6 +661,287 @@ fn a_chain_of_hmacs_keeps_its_intermediate_keys_in_the_host() {
     }
 }
 
+#[cfg(feature = "crypto")]
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn what_is_made_from_a_secret_comes_back_sealed_unless_the_program_says() {
+    let bench = bench(&[("PIN", "1234")]);
+    let got = bench
+        .run(&format!(
+            "{HEX}const text = (s) => new TextEncoder().encode(s)
+            const pin = env.get('PIN', {{ secret: true }})
+            const hmac = {{ name: 'HMAC', hash: 'SHA-256' }}
+            const plainKey = await crypto.subtle.importKey('raw', text('public'), hmac, false, ['sign'])
+            const secretKey = await crypto.subtle.importKey('raw', pin, hmac, false, ['sign'])
+            return {{
+              // Made from the secret: handles.
+              digest: await crypto.subtle.digest('SHA-256', pin),
+              again: await crypto.subtle.digest('SHA-256', pin),
+              around: await crypto.subtle.digest('SHA-256', 'pin=' + pin),
+              macOfSecret: await crypto.subtle.sign('HMAC', plainKey, pin),
+              macWithSecret: await crypto.subtle.sign('HMAC', secretKey, text('data')),
+              // Made from nothing secret: bytes, as the web has them.
+              plain: hex(await crypto.subtle.digest('SHA-256', text('1234'))),
+              plainMac: hex(await crypto.subtle.sign('HMAC', plainKey, text('data'))),
+              // What the program says: bytes, or a handle.
+              declassified: hex(await crypto.subtle.digest({{ name: 'SHA-256', seal: false }}, pin)),
+              kept: await crypto.subtle.digest({{ name: 'SHA-256', seal: true }}, text('1234')),
+            }}"
+        ))
+        .unwrap();
+    let digest_of_pin = hex_of(ring::digest::digest(&ring::digest::SHA256, b"1234").as_ref());
+    let handle = |name: &str| {
+        let value = got[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name} is a handle: {got}"));
+        assert!(value.starts_with("__secret_"), "{name}: {value}");
+        bench
+            .secrets
+            .reveal(value.as_bytes())
+            .unwrap()
+            .bytes
+            .to_vec()
+    };
+    assert_eq!(hex_of(&handle("digest")), digest_of_pin);
+    assert_eq!(hex_of(&handle("again")), digest_of_pin);
+    // Two digests of one secret are two handles: their text says nothing of whether they are equal.
+    assert_ne!(got["digest"], got["again"]);
+    assert_eq!(
+        hex_of(&handle("around")),
+        hex_of(ring::digest::digest(&ring::digest::SHA256, b"pin=1234").as_ref())
+    );
+    let mac = |key: &[u8], data: &[u8]| {
+        hex_of(ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data).as_ref())
+    };
+    assert_eq!(hex_of(&handle("macOfSecret")), mac(b"public", b"1234"));
+    assert_eq!(hex_of(&handle("macWithSecret")), mac(b"1234", b"data"));
+    assert_eq!(got["plain"], digest_of_pin);
+    assert_eq!(got["plainMac"], mac(b"public", b"data"));
+    assert_eq!(got["declassified"], digest_of_pin);
+    assert_eq!(hex_of(&handle("kept")), digest_of_pin);
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn a_sigv4_signing_key_stays_in_the_host_and_the_signature_comes_out_when_asked() {
+    // The example of AWS's "Create a signed AWS API request": its canonical request's hash, signing key and
+    // signature.
+    let bench = bench(&[("KEY", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")]);
+    let got = bench
+        .run(&format!(
+            "{HEX}const text = (s) => new TextEncoder().encode(s)
+            const hmac = {{ name: 'HMAC', hash: 'SHA-256' }}
+            let key = await crypto.subtle.importKey('raw', 'AWS4' + env.get('KEY', {{ secret: true }}), hmac, false, ['sign'])
+            const links = []
+            for (const part of ['20150830', 'us-east-1', 'iam', 'aws4_request']) {{
+              const next = await crypto.subtle.sign('HMAC', key, text(part))
+              links.push(next)
+              key = await crypto.subtle.importKey('raw', next, hmac, false, ['sign'])
+            }}
+            const canonical = ['GET', '/', 'Action=ListUsers&Version=2010-05-08',
+              'content-type:application/x-www-form-urlencoded; charset=utf-8', 'host:iam.amazonaws.com',
+              'x-amz-date:20150830T123600Z', '', 'content-type;host;x-amz-date',
+              'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'].join('\\n')
+            const hashed = hex(await crypto.subtle.digest('SHA-256', text(canonical)))
+            const toSign = ['AWS4-HMAC-SHA256', '20150830T123600Z', '20150830/us-east-1/iam/aws4_request', hashed].join('\\n')
+            const signature = hex(await crypto.subtle.sign({{ name: 'HMAC', seal: false }}, key, text(toSign)))
+            return {{ links, hashed, signature }}"
+        ))
+        .unwrap();
+    assert_eq!(
+        got["hashed"],
+        "f536975d06c0309214f805bb90ccff089219ecd68b2577efef23edd43b7e1a59"
+    );
+    assert_eq!(
+        got["signature"],
+        "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
+    );
+    // Every link of the chain stayed in the host without asking, the signing key last.
+    let links = got["links"].as_array().unwrap();
+    for link in links {
+        assert!(link.as_str().unwrap().starts_with("__secret_"), "{link}");
+    }
+    let signing_key = bench
+        .secrets
+        .reveal(links[3].as_str().unwrap().as_bytes())
+        .unwrap();
+    assert_eq!(
+        hex_of(&signing_key.bytes),
+        "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9"
+    );
+}
+
+#[cfg(all(feature = "crypto", feature = "fetch"))]
+#[test]
+fn a_body_is_hashed_as_fetch_sends_it() {
+    let (base, log) = serve(|_| Reply::text(200, "ok"));
+    // A secret with what JSON and forms escape in it.
+    let bench = bench(&[("API_KEY", "p\"a\\ss w&rd=é/#?\n")]);
+    let got = bench
+        .run_with(
+            &format!(
+                "{HEX}const key = env.get('API_KEY', {{ secret: true }})
+                const json = JSON.stringify({{ token: key, auth: 'Bearer ' + key, n: 1 }})
+                const form = 'user=app&password=' + key
+                await fetch(base + '/json', {{ method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: json }})
+                await fetch(base + '/form', {{ method: 'POST', headers: {{ 'content-type': 'application/x-www-form-urlencoded' }}, body: form }})
+                const sha = async (contentType, data) => hex(await crypto.subtle.digest({{ name: 'SHA-256', contentType, seal: false }}, data))
+                return [
+                  await sha('application/json; charset=utf-8', json),
+                  await sha('application/x-www-form-urlencoded', form),
+                  await sha(undefined, json),
+                ]"
+            ),
+            json!({ "base": base }),
+        )
+        .unwrap();
+    let seen = log.lock().unwrap();
+    let sha = |bytes: &[u8]| hex_of(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    assert_eq!(got[0], sha(&seen[0].body));
+    assert_eq!(got[1], sha(&seen[1].body));
+    // Without a content type the handle is its bytes as they are: not what went out in the JSON body.
+    assert_ne!(got[2], got[0]);
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn a_seal_crypto_cannot_read_is_an_error_and_never_bytes() {
+    let bench = bench(&[("PIN", "1234")]);
+    let got = bench
+        .run(
+            "const pin = env.get('PIN', { secret: true })
+            const key = await crypto.subtle.importKey('raw', pin, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+            const out = []
+            const attempt = async (work) => {
+              try {
+                out.push(await work())
+              } catch (error) {
+                out.push([error.name, error.message])
+              }
+            }
+            await attempt(() => crypto.subtle.digest({ name: 'SHA-256', seal: 'false' }, pin))
+            await attempt(() => crypto.subtle.digest({ name: 'SHA-256', seal: 0 }, pin))
+            await attempt(() => crypto.subtle.digest({ name: 'SHA-256', contentType: 7 }, pin))
+            await attempt(() => crypto.subtle.sign({ name: 'HMAC', seal: 'no' }, key, 'data'))
+            return out",
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        json!([
+            ["TypeError", "seal is true or false"],
+            ["TypeError", "seal is true or false"],
+            ["TypeError", "contentType is a string"],
+            ["TypeError", "seal is true or false"],
+        ])
+    );
+}
+
+#[cfg(all(feature = "crypto", feature = "labels"))]
+#[test]
+fn a_labeled_seal_is_refused_and_never_declassifies() {
+    use psychoscript::{Labels, Verdict};
+    let bench = bench(&[("PIN", "1234")]);
+    let runtime = bench.runtime().labels(|_| Ok(Verdict::Allow)).globals(|_| {
+        [(
+            "label",
+            HostValue::from(HostFunction::new(|args, _| {
+                args.first()
+                    .cloned()
+                    .unwrap_or_default()
+                    .labeled(Labels::new(["test"]))
+            })),
+        )]
+    });
+    let outcome = runtime.execute(
+        "const pin = env.get('PIN', { secret: true })
+        const out = []
+        for (const algorithm of [{ name: 'SHA-256', seal: label(false) }, label({ name: 'SHA-256', seal: false }), label('SHA-256')]) {
+          try {
+            out.push(await crypto.subtle.digest(algorithm, pin))
+          } catch (error) {
+            out.push(error.name)
+          }
+        }
+        // A key that is no secret: what it signs is bytes unless the algorithm seals it, which a label can't hide.
+        const plain = await crypto.subtle.importKey('raw', new TextEncoder().encode('plain-key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+        for (const algorithm of [label({ name: 'HMAC', seal: true }), { name: 'HMAC', seal: label(true) }, label('HMAC'), { name: label('HMAC') }]) {
+          try {
+            out.push(await crypto.subtle.sign(algorithm, plain, 'data'))
+          } catch (error) {
+            out.push(error.name)
+          }
+        }
+        return out",
+    );
+    assert_eq!(
+        json_of(&outcome),
+        json!([
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError",
+            "TypeError"
+        ])
+    );
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn sign_takes_only_the_algorithm_its_key_was_made_for_and_a_seal_that_is_true_or_false() {
+    let bench = bench(&[]);
+    let pem = include_str!("fixtures/rsa-test-key.pem");
+    std::fs::write(bench.dir.join("rsa.pem"), pem).unwrap();
+    let got = bench
+        .run(
+            "const plain = await crypto.subtle.importKey('raw', new TextEncoder().encode('plain-key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+            const pss = await crypto.subtle.importKey('pkcs8', await fs.read('rsa.pem'), { name: 'RSA-PSS', hash: 'SHA-256' }, false, ['sign'])
+            const attempt = async (run) => {
+              try {
+                const made = await run()
+                return typeof made === 'string' ? 'handle' : 'bytes'
+              } catch (error) {
+                return error.name
+              }
+            }
+            return {
+              sealed: await attempt(() => crypto.subtle.sign({ name: 'HMAC', seal: true }, plain, 'data')),
+              open: await attempt(() => crypto.subtle.sign('HMAC', plain, 'data')),
+              sealNull: await attempt(() => crypto.subtle.sign({ name: 'HMAC', seal: null }, plain, 'data')),
+              digestSealNull: await attempt(() => crypto.subtle.digest({ name: 'SHA-256', seal: null }, 'data')),
+              otherName: await attempt(() => crypto.subtle.sign('RSA-PSS', plain, 'data')),
+              noName: await attempt(() => crypto.subtle.sign({ seal: true }, plain, 'data')),
+              nameNumber: await attempt(() => crypto.subtle.sign({ name: 1 }, plain, 'data')),
+              algorithmNumber: await attempt(() => crypto.subtle.sign(1, plain, 'data')),
+              rsaAsHmac: await attempt(() => crypto.subtle.sign('HMAC', pss, 'data')),
+              saltText: await attempt(() => crypto.subtle.sign({ name: 'RSA-PSS', saltLength: '32' }, pss, 'data')),
+              verifyOther: await attempt(() => crypto.subtle.verify('RSA-PSS', plain, new Uint8Array(32), 'data')),
+            }",
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        json!({
+            "sealed": "handle",
+            "open": "bytes",
+            "sealNull": "TypeError",
+            "digestSealNull": "TypeError",
+            "otherName": "InvalidAccessError",
+            "noName": "InvalidAccessError",
+            "nameNumber": "TypeError",
+            "algorithmNumber": "TypeError",
+            "rsaAsHmac": "InvalidAccessError",
+            "saltText": "TypeError",
+            "verifyOther": "InvalidAccessError",
+        })
+    );
+}
 #[cfg(feature = "crypto")]
 #[test]
 fn rsa_and_ecdsa_keys_sign_what_their_public_halves_verify() {
@@ -788,6 +1082,125 @@ fn random_values_fill_an_array_and_a_random_secret_is_a_handle() {
     assert!(!got[3].as_str().unwrap().contains(password));
 }
 
+#[cfg(feature = "crypto")]
+#[test]
+fn a_secret_is_sealed_to_a_public_key_and_only_the_box_comes_back() {
+    use ring::agreement::{EphemeralPrivateKey, X25519};
+    let rng = ring::rand::SystemRandom::new();
+    let recipient = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
+    let public: Vec<u8> = recipient.compute_public_key().unwrap().as_ref().to_vec();
+    let bench = bench(&[("TOKEN", "hunter2")]);
+    let handle = bench.secrets.seal(zeroize::Zeroizing::new(b"x".to_vec()));
+    // A handle of the same shape with a number nothing was sealed under.
+    let forged = handle.replace("_0__", "_41__");
+    let got = bench
+        .run_with(
+            "const token = env.get('TOKEN', { secret: true })
+            const key = new Uint8Array(publicKey)
+            const box = await crypto.sealedBox(key, token)
+            const again = await crypto.sealedBox(key.buffer, token)
+            const errors = []
+            const attempt = async (work) => {
+              try {
+                errors.push(await work())
+              } catch (error) {
+                errors.push([error.name, error.message])
+              }
+            }
+            await attempt(() => crypto.sealedBox(btoa(String.fromCharCode(...key)), token))
+            await attempt(() => crypto.sealedBox(key.slice(1), token))
+            await attempt(() => crypto.sealedBox(new Uint8Array(32), token))
+            await attempt(() => crypto.sealedBox(key, 42))
+            await attempt(() => crypto.sealedBox(key, forged))
+            return { box: [...box], again: [...again], token, errors }",
+            json!({ "publicKey": public, "forged": forged }),
+        )
+        .unwrap();
+    let made: Vec<u8> = got["box"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|byte| byte.as_u64().unwrap() as u8)
+        .collect();
+    // The secret's 7 bytes went in, not the handle's text: the box is the sender's key, the tag and 7 bytes.
+    assert_eq!(made.len(), 32 + 16 + "hunter2".len());
+    assert!(!made.windows(7).any(|window| window == b"hunter2"));
+    assert_ne!(
+        got["box"], got["again"],
+        "each box has a key pair of its own"
+    );
+    assert!(!got.to_string().contains("hunter2"), "{got}");
+    assert_eq!(
+        got["errors"],
+        json!([
+            [
+                "TypeError",
+                "The public key is an ArrayBuffer or a view of one."
+            ],
+            [
+                "DataError",
+                "a sealed box's public key is the 32 bytes of an X25519 key"
+            ],
+            [
+                "DataError",
+                "the public key is a point of small order, which would let anyone open the box"
+            ],
+            [
+                "TypeError",
+                "The message is an ArrayBuffer, a view of one, or a string that holds a secret handle."
+            ],
+            ["TypeError", "the secret handle 41 has no value in this run"],
+        ])
+    );
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn a_sealed_box_checks_its_key_first_and_holds_at_most_a_mebibyte() {
+    use ring::agreement::{EphemeralPrivateKey, X25519};
+    let rng = ring::rand::SystemRandom::new();
+    let recipient = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
+    let public: Vec<u8> = recipient.compute_public_key().unwrap().as_ref().to_vec();
+    let big = "k".repeat(4096);
+    let bench = bench(&[("BIG", big.as_str())]);
+    let handle = bench.secrets.seal(zeroize::Zeroizing::new(b"x".to_vec()));
+    let forged = handle.replace("_0__", "_41__");
+    let got = bench
+        .run_with(
+            "const key = new Uint8Array(publicKey)
+            const big = env.get('BIG', { secret: true })
+            const out = []
+            const attempt = async (work) => {
+              try {
+                const made = await work()
+                out.push(made.length)
+              } catch (error) {
+                out.push([error.name, error.message])
+              }
+            }
+            // A key that can't seal is the error, before the message's handles are looked at.
+            await attempt(() => crypto.sealedBox(key.slice(1), forged))
+            await attempt(() => crypto.sealedBox(new Uint8Array(33), forged))
+            // Too long as the program gave it, and too long once its handles are their bytes.
+            await attempt(() => crypto.sealedBox(key, 'x'.repeat(1024 * 1024 + 1)))
+            await attempt(() => crypto.sealedBox(key, new Uint8Array(1024 * 1024 + 1)))
+            await attempt(() => crypto.sealedBox(key, big.repeat(257)))
+            await attempt(() => crypto.sealedBox(key, big.repeat(256)))
+            return out",
+            json!({ "publicKey": public, "forged": forged }),
+        )
+        .unwrap();
+    let key_error = json!([
+        "DataError",
+        "a sealed box's public key is the 32 bytes of an X25519 key"
+    ]);
+    let quota = json!(["QuotaExceededError", "a sealed box holds at most 1 MiB"]);
+    assert_eq!(
+        got,
+        json!([key_error, key_error, quota, quota, quota, 1024 * 1024 + 48])
+    );
+}
+
 // ---- fs and process ----------------------------------------------------------------------------------------------
 
 #[test]
@@ -864,6 +1277,762 @@ fn a_secret_given_to_a_command_reaches_it_and_does_not_come_back() {
     assert_eq!(
         std::fs::read_to_string(bench.dir.join("seen.txt")).unwrap(),
         "postgres://app:s3cr3t-pa55@db/app"
+    );
+}
+
+#[test]
+fn exec_seals_the_paths_of_what_a_command_prints_and_what_a_pattern_finds() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", "s3cr3t-given")]);
+    // A credential_process: its keys as JSON on stdout, a note on stderr. The session token is one the command was
+    // given, as a process that refreshes a token prints it back.
+    std::fs::write(
+        bench.dir.join("credentials.sh"),
+        "printf '{\"Version\":1,\"AccessKeyId\":\"AKIDPROCESS\",\"SecretAccessKey\":\"wJalr/process+key\",\"SessionToken\":\"%s\",\"Expiration\":\"2026-12-11T16:00:00Z\",\"Echo\":\"%s\"}' \"$TOKEN\" \"$TOKEN\"\necho 'refreshed' >&2\n",
+    )
+    .unwrap();
+    let got = bench
+        .run(
+            "const vars = { PATH: env.get('PATH'), TOKEN: env.get('GIVEN', { secret: true }) }
+            const json = await process.exec(['sh', 'credentials.sh'], { env: vars, seal: ['$.SecretAccessKey', '$.SessionToken'] })
+            const keys = JSON.parse(json.stdout)
+            const text = await process.exec(['sh', '-c', 'echo export AWS_ACCESS_KEY_ID=AKIDENV; echo export AWS_SECRET_ACCESS_KEY=env/secret+key'], {
+              env: vars,
+              seal: /^export AWS_SECRET_ACCESS_KEY=(.+)$/m,
+            })
+            return { json: { ...json, stdout: undefined }, keys, text }",
+        )
+        .unwrap();
+    let shown = got.to_string();
+    for secret in ["wJalr/process+key", "s3cr3t-given", "env/secret+key"] {
+        assert!(
+            !shown.contains(secret),
+            "{secret} reached the program: {shown}"
+        );
+    }
+    assert_eq!(got["json"]["code"], 0);
+    assert_eq!(got["json"]["stderr"], "refreshed\n");
+    assert_eq!(got["keys"]["AccessKeyId"], "AKIDPROCESS");
+    assert_eq!(got["keys"]["Expiration"], "2026-12-11T16:00:00Z");
+    assert_eq!(
+        bench.reveal(got["keys"]["SecretAccessKey"].as_str().unwrap()),
+        "wJalr/process+key"
+    );
+    // Sealed as the command printed it: the token it was given, not "[secret]".
+    assert_eq!(
+        bench.reveal(got["keys"]["SessionToken"].as_str().unwrap()),
+        "s3cr3t-given"
+    );
+    // Where the seal names nothing, what went in is taken out as before.
+    assert_eq!(got["keys"]["Echo"], "[secret]");
+    let text = got["text"]["stdout"].as_str().unwrap();
+    let handle = text
+        .strip_prefix("export AWS_ACCESS_KEY_ID=AKIDENV\nexport AWS_SECRET_ACCESS_KEY=")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .unwrap();
+    assert_eq!(bench.reveal(handle), "env/secret+key");
+}
+
+#[test]
+fn output_exec_cannot_seal_is_an_error_and_never_comes_back() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin")]);
+    let got = bench
+        .run(
+            "const vars = { PATH: env.get('PATH') }
+            const attempt = async (command, options) => {
+              try {
+                return { ran: await process.exec(command, { env: vars, ...options }) }
+              } catch (error) {
+                return [error.name, error.message]
+              }
+            }
+            return {
+              notJson: await attempt(['sh', '-c', 'echo SecretAccessKey=sk_live_text; exit 2'], { seal: ['$.SecretAccessKey'] }),
+              notText: await attempt(['sh', '-c', 'printf \"key=\\\\377sk_live_binary\"'], { seal: /key=(.*)/ }),
+              cut: await attempt(['sh', '-c', 'printf \"{\\\\\"k\\\\\":\\\\\"sk_live_cut\"; head -c 5000000 /dev/zero | tr \"\\\\0\" a'], { seal: ['$.k'] }),
+              onePath: await attempt(['sh', '-c', 'echo ran > ran.txt'], { seal: '$.k' }),
+              // A command that fails without printing shows why.
+              failed: await attempt(['sh', '-c', 'echo denied >&2; exit 3'], { seal: ['$.k'] }),
+            }",
+        )
+        .unwrap();
+    assert!(
+        !got.to_string().contains("sk_live"),
+        "a secret reached the program: {got}"
+    );
+    assert_eq!(
+        got["notJson"],
+        json!([
+            "Error",
+            "what sh printed is not JSON, so its paths can't be sealed (it ended with exit code 2)"
+        ])
+    );
+    assert_eq!(
+        got["notText"],
+        json!([
+            "Error",
+            "what sh printed is not UTF-8 text, so a pattern can't seal it (it ended with exit code 0)"
+        ])
+    );
+    assert_eq!(
+        got["cut"],
+        json!([
+            "Error",
+            "sh printed more than 4 MiB, so what it printed can't be sealed (it ended with exit code 0)"
+        ])
+    );
+    // A seal it can't read stops the command before it runs.
+    assert_eq!(got["onePath"][0], "TypeError");
+    assert!(!bench.dir.join("ran.txt").exists());
+    assert_eq!(
+        got["failed"]["ran"],
+        json!({ "code": 3, "signal": null, "stdout": "", "stderr": "denied\n", "truncated": false })
+    );
+}
+
+#[cfg(feature = "labels")]
+#[test]
+fn a_labeled_option_of_exec_is_refused_and_the_command_does_not_run() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin")]);
+    let outcome = labeled_runtime(&bench).execute(
+        "const vars = { PATH: env.get('PATH') }
+        const command = ['sh', '-c', 'echo ran >> ran.txt; echo {}']
+        const out = []
+        for (const options of [label({ env: vars, seal: ['$.k'] }), { env: vars, seal: label(['$.k']) }]) {
+          try {
+            out.push(await process.exec(command, options))
+          } catch (error) {
+            out.push(error.message)
+          }
+        }
+        return out",
+    );
+    assert_eq!(
+        json_of(&outcome),
+        json!([
+            "the options of process.exec are a labeled value, which it can't read",
+            "seal is a list of JSON paths, such as [\"$.token\"], or a RegExp",
+        ])
+    );
+    assert!(!bench.dir.join("ran.txt").exists());
+}
+
+#[cfg(feature = "labels")]
+#[test]
+fn a_labeled_env_cwd_stdin_or_timeout_of_exec_is_refused_and_the_command_does_not_run() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin")]);
+    std::fs::create_dir(bench.dir.join("sub")).unwrap();
+    let outcome = labeled_runtime(&bench).execute(
+        "const vars = { PATH: env.get('PATH') }
+        const command = ['/bin/sh', '-c', 'echo ran >> ran.txt']
+        const out = []
+        for (const options of [{ env: label(vars) }, { env: vars, cwd: label('sub') }, { env: vars, stdin: label('in') }, { env: vars, timeoutMs: label(1) }]) {
+          try {
+            out.push(await process.exec(command, options))
+          } catch (error) {
+            out.push([error.name, error.message])
+          }
+        }
+        return out",
+    );
+    assert_eq!(
+        json_of(&outcome),
+        json!([
+            [
+                "TypeError",
+                "process.exec's env is an object of names and string values"
+            ],
+            ["TypeError", "process.exec's cwd is a string"],
+            [
+                "TypeError",
+                "process.exec's stdin is a string, an ArrayBuffer or a view of one"
+            ],
+            [
+                "TypeError",
+                "process.exec's timeoutMs is a finite number of milliseconds"
+            ],
+        ])
+    );
+    assert!(!bench.dir.join("ran.txt").exists());
+    assert!(!bench.dir.join("sub").join("ran.txt").exists());
+}
+
+#[test]
+fn exec_options_it_cannot_read_stop_the_command_before_it_runs() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin")]);
+    let got = bench
+        .run(
+            "const command = ['/bin/sh', '-c', 'echo k=sk_live_options; echo ran >> ran.txt']
+            const attempts = {
+              paths: ['$.k'],
+              pattern: /k=(.+)/,
+              text: 'utf8',
+              yes: true,
+              cwdNumber: { cwd: 123 },
+              timeoutText: { timeoutMs: '1' },
+              timeoutNaN: { timeoutMs: NaN },
+              envText: { env: 'PATH=/bin' },
+              stdinNumber: { stdin: 5 },
+              inheritedSeal: Object.create({ seal: /k=(.+)/ }),
+              hiddenSeal: Object.defineProperty({}, 'seal', { value: /k=(.+)/ }),
+            }
+            const out = {}
+            for (const [name, options] of Object.entries(attempts)) {
+              try {
+                out[name] = { ran: await process.exec(command, options) }
+              } catch (error) {
+                out[name] = [error.name, error.message]
+              }
+            }
+            // null is no options, as undefined is.
+            out.none = (await process.exec(['/bin/sh', '-c', 'echo none'], null)).stdout
+            return out",
+        )
+        .unwrap();
+    assert!(
+        !got.to_string().contains("sk_live_options"),
+        "a command ran unsealed: {got}"
+    );
+    for name in [
+        "paths",
+        "pattern",
+        "text",
+        "yes",
+        "cwdNumber",
+        "timeoutText",
+        "timeoutNaN",
+        "envText",
+        "stdinNumber",
+        "inheritedSeal",
+        "hiddenSeal",
+    ] {
+        assert_eq!(got[name][0], "TypeError", "{name}: {}", got[name]);
+    }
+    assert!(!bench.dir.join("ran.txt").exists());
+    assert_eq!(got["none"], "none\n");
+}
+
+#[test]
+fn what_went_in_is_taken_out_of_the_output_and_never_out_of_a_handle() {
+    // Secrets that are part of every handle MemorySecrets makes: "secret", "__", and digits of the handles' numbers.
+    for given in ["secret", "1", "__", "_"] {
+        let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", given)]);
+        std::fs::write(
+            bench.dir.join("keys.sh"),
+            "printf '{\"SecretAccessKey\":\"wJalr/process+key\",\"Echo\":\"%s\"}' \"$IN\"\necho\necho \"key=other/key $IN\" >&2\n",
+        )
+        .unwrap();
+        let got = bench
+            .run(
+                "const vars = { PATH: env.get('PATH'), IN: env.get('GIVEN', { secret: true }) }
+                // Some handles first, so the ones the seal makes have more than one digit.
+                for (let i = 0; i < 12; i++) env.get('GIVEN', { secret: true })
+                const json = await process.exec(['sh', 'keys.sh'], { env: vars, seal: ['$.SecretAccessKey'] })
+                const text = await process.exec(['sh', '-c', 'echo \"key=$KEY\"'], { env: { ...vars, KEY: 'wJalr/text+key' }, seal: /key=(.+)/ })
+                return { keys: JSON.parse(json.stdout), text: text.stdout }",
+            )
+            .unwrap();
+        assert_eq!(
+            bench.reveal(got["keys"]["SecretAccessKey"].as_str().unwrap()),
+            "wJalr/process+key",
+            "{given}: {got}"
+        );
+        assert_eq!(got["keys"]["Echo"], "[secret]", "{given}: {got}");
+        let handle = got["text"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("key=")
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .unwrap();
+        assert_eq!(bench.reveal(handle), "wJalr/text+key", "{given}: {got}");
+    }
+}
+
+#[test]
+fn a_secret_that_json_escapes_is_taken_out_of_a_sealed_document() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", "sk_live_\"q\\b\n")]);
+    // The command prints the secret it was given in a field the seal doesn't name, as JSON writes it.
+    std::fs::write(
+        bench.dir.join("keys.sh"),
+        r#"printf '%s' '{"k":"sk_live_sealed","echo":"sk_live_\"q\\b\n"}'"#,
+    )
+    .unwrap();
+    let got = bench
+        .run(
+            "const vars = { PATH: env.get('PATH'), IN: env.get('GIVEN', { secret: true }) }
+            const sealed = await process.exec(['sh', 'keys.sh'], { env: vars, seal: ['$.k'] })
+            const plain = await process.exec(['sh', 'keys.sh'], { env: vars })
+            return { sealed: JSON.parse(sealed.stdout), plain: plain.stdout }",
+        )
+        .unwrap();
+    assert!(
+        !got.to_string().contains("sk_live_\\\"q"),
+        "the secret reached the program: {got}"
+    );
+    assert_eq!(got["sealed"]["echo"], "[secret]");
+    assert_eq!(
+        bench.reveal(got["sealed"]["k"].as_str().unwrap()),
+        "sk_live_sealed"
+    );
+    assert_eq!(got["plain"], r#"{"k":"sk_live_sealed","echo":"[secret]"}"#);
+}
+
+#[test]
+fn a_secret_that_went_in_is_taken_out_of_a_sealed_document_and_it_stays_json() {
+    // What went in, the document the command prints, and what the program reads of one field of it.
+    let cases: [(&str, &str, &str, Value); 10] = [
+        (
+            ":",
+            r#"{"k":"sk","a":"x:y","n":2}"#,
+            "a",
+            json!("x[secret]y"),
+        ),
+        (
+            "\"",
+            r#"{"k":"sk","q":"say \"hi\""}"#,
+            "q",
+            json!("say [secret]hi[secret]"),
+        ),
+        (
+            "1",
+            r#"{"k":"sk","Count":1,"Other":2}"#,
+            "Count",
+            json!("[secret]"),
+        ),
+        (
+            "foo\\",
+            r#"{"k":"sk","p":"foo\"bar"}"#,
+            "p",
+            json!("foo\"bar"),
+        ),
+        (
+            "foo\\",
+            r#"{"k":"sk","p":"foo\\bar"}"#,
+            "p",
+            json!("[secret]bar"),
+        ),
+        (
+            ",",
+            r#"{"k":"sk","list":"a,b"}"#,
+            "list",
+            json!("a[secret]b"),
+        ),
+        ("}", r#"{"k":"sk","obj":"{x}"}"#, "obj", json!("{x[secret]")),
+        (
+            "é€",
+            r#"{"k":"sk","u":"\u00e9\u20ac!"}"#,
+            "u",
+            json!("[secret]!"),
+        ),
+        (
+            "a\u{1}b",
+            r#"{"k":"sk","c":"a\u0001b"}"#,
+            "c",
+            json!("[secret]"),
+        ),
+        (
+            "sk_key",
+            r#"{"k":"sk","sk_key":"v"}"#,
+            "[secret]",
+            json!("v"),
+        ),
+    ];
+    for (given, document, name, expected) in cases {
+        let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", given)]);
+        std::fs::write(bench.dir.join("doc.json"), document).unwrap();
+        let got = bench
+            .run(
+                "const vars = { PATH: env.get('PATH'), IN: env.get('GIVEN', { secret: true }) }
+                const ran = await process.exec(['cat', 'doc.json'], { env: vars, seal: ['$.k'] })
+                return JSON.parse(ran.stdout)",
+            )
+            .unwrap_or_else(|error| panic!("{given:?}: {error}"));
+        assert_eq!(got[name], expected, "{given:?}: {got}");
+        assert_eq!(
+            bench.reveal(got["k"].as_str().unwrap()),
+            "sk",
+            "{given:?}: {got}"
+        );
+        let shown: Vec<String> = got
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| *key != "k")
+            .flat_map(|(key, value)| [key.clone(), value.to_string()])
+            .collect();
+        for text in shown {
+            let text: String = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or(text);
+            assert!(
+                !text.contains(given),
+                "{given:?} reached the program: {got}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_capture_that_takes_part_of_a_secret_that_went_in_seals_all_of_it() {
+    let bench = bench(&[("PATH", "/usr/bin:/bin"), ("GIVEN", "hunter2")]);
+    let got = bench
+        .run(
+            "const vars = { PATH: env.get('PATH'), PW: env.get('GIVEN', { secret: true }) }
+            return (await process.exec(['sh', '-c', 'echo \"pw=$PW\"'], { env: vars, seal: /pw=hunter(\\d)/ })).stdout",
+        )
+        .unwrap();
+    let text = got.as_str().unwrap();
+    assert!(!text.contains("hunter"), "{text}");
+    let handle = text
+        .strip_prefix("pw=")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .unwrap();
+    assert_eq!(bench.reveal(handle), "hunter2");
+}
+
+#[test]
+fn fs_read_seals_the_paths_of_a_json_file_and_what_a_pattern_finds_in_text() {
+    let bench = bench(&[]);
+    // A login cache: the token and the client's secret are secrets, where it signs in and when it expires aren't. The
+    // token has what JSON escapes in it.
+    let token = "aoaAAAAAGZ\"to\\ken\u{e9}\n";
+    let login = json!({
+        "startUrl": "https://example.awsapps.com/start",
+        "region": "us-east-1",
+        "accessToken": token,
+        "expiresAt": "2026-12-11T15:00:00Z",
+        "clientSecret": "eyJraWQiOiJrZXktMTU2",
+        "registration": { "expiresIn": 7_776_000 },
+    });
+    std::fs::write(
+        bench.dir.join("sso.json"),
+        serde_json::to_string_pretty(&login).unwrap(),
+    )
+    .unwrap();
+    // A shared credentials file: the keys' IDs are plain, the secret keys and the session token are secrets.
+    std::fs::write(
+        bench.dir.join("credentials"),
+        "[default]\naws_access_key_id = AKIDEXAMPLE\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY\n\n[ci]\naws_access_key_id=AKIDCI\naws_secret_access_key=ci/secret+key\naws_session_token = FwoGZXIvYXdzE\n",
+    )
+    .unwrap();
+    let got = bench
+        .run(
+            "const login = JSON.parse(await fs.read('sso.json', { seal: ['$.accessToken', '$.clientSecret'], encoding: 'utf8' }))
+            const ini = await fs.read('credentials', { seal: /^\\s*(?:aws_secret_access_key|aws_session_token)\\s*=\\s*(.+?)\\s*$/m })
+            return { login, ini }",
+        )
+        .unwrap();
+    let shown = got.to_string();
+    for secret in [
+        "aoaAAAAAGZ",
+        "eyJraWQiOiJrZXktMTU2",
+        "wJalrXUtnFEMI",
+        "ci/secret+key",
+        "FwoGZXIvYXdzE",
+    ] {
+        assert!(
+            !shown.contains(secret),
+            "{secret} reached the program: {shown}"
+        );
+    }
+    assert_eq!(got["login"]["expiresAt"], "2026-12-11T15:00:00Z");
+    assert_eq!(
+        got["login"]["startUrl"],
+        "https://example.awsapps.com/start"
+    );
+    assert_eq!(got["login"]["registration"]["expiresIn"], 7_776_000);
+    // The handle stands for the value the JSON string holds, its escapes undone.
+    assert_eq!(
+        bench.reveal(got["login"]["accessToken"].as_str().unwrap()),
+        token
+    );
+    assert_eq!(
+        bench.reveal(got["login"]["clientSecret"].as_str().unwrap()),
+        "eyJraWQiOiJrZXktMTU2"
+    );
+    // The text keeps everything but the captures, which are handles.
+    let ini = got["ini"].as_str().unwrap();
+    assert!(
+        ini.contains(
+            "[default]\naws_access_key_id = AKIDEXAMPLE\naws_secret_access_key = __secret_"
+        )
+    );
+    assert!(ini.contains("[ci]\naws_access_key_id=AKIDCI\naws_secret_access_key=__secret_"));
+    let values: Vec<String> = ini
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(_, value)| value.trim())
+        .filter(|value| value.starts_with("__secret_"))
+        .map(|handle| bench.reveal(handle))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            "ci/secret+key",
+            "FwoGZXIvYXdzE"
+        ]
+    );
+}
+
+#[test]
+fn a_seal_fs_read_cannot_keep_is_an_error_and_never_the_file() {
+    let bench = bench(&[]);
+    std::fs::write(
+        bench.dir.join("token.json"),
+        r#"{"token":"sk_live_json","n":1}"#,
+    )
+    .unwrap();
+    std::fs::write(bench.dir.join("notes.txt"), "token = sk_live_notjson\n").unwrap();
+    std::fs::write(bench.dir.join("plain.json"), r#"{"n":1}"#).unwrap();
+    std::fs::write(bench.dir.join("binary.bin"), b"token=\xffsk_live_binary").unwrap();
+    std::fs::write(
+        bench.dir.join("escape.json"),
+        "{\"token\": \"sk_live_esc\\u0000ape\", \"bad\": \"sk_live_bad\u{1}\"}",
+    )
+    .unwrap();
+    let got = bench
+        .run(
+            "const attempts = {
+              notJson: ['notes.txt', { seal: ['$.token'] }],
+              badJson: ['escape.json', { seal: ['$.token'] }],
+              notText: ['binary.bin', { seal: /token=(.*)/ }],
+              onePath: ['token.json', { seal: '$.token' }],
+              notAPath: ['token.json', { seal: ['token'] }],
+              notAString: ['token.json', { seal: ['$.token', 7] }],
+              aHole: ['token.json', { seal: [, '$.token'] }],
+              anObject: ['token.json', { seal: { pattern: 'token\":\"(.*?)\"' } }],
+              secretAsText: ['token.json', { secret: 'yes' }],
+              secretAsOne: ['token.json', { secret: 1 }],
+              both: ['token.json', { secret: true, seal: ['$.token'] }],
+              notUtf8: ['token.json', { seal: ['$.token'], encoding: 'latin1' }],
+              // Options that aren't an encoding or an object, and seals the host can't see, once read as none.
+              pathsAsOptions: ['token.json', ['$.token']],
+              patternAsOptions: ['token.json', /token\":\"([^\"]+)\"/],
+              trueAsOptions: ['token.json', true],
+              inheritedSeal: ['token.json', Object.create({ seal: ['$.token'] })],
+              inheritedSecret: ['token.json', Object.create({ secret: true })],
+              hiddenSeal: ['token.json', Object.defineProperty({}, 'seal', { value: ['$.token'] })],
+              getterSeal: ['token.json', { get seal() { return ['$.token'] } }],
+              encodingAsNumber: ['token.json', { encoding: 5 }],
+              noPaths: ['token.json', { seal: [] }],
+              afterDollar: ['token.json', { seal: ['$foo.token'] }],
+            }
+            const out = {}
+            for (const [name, [path, options]] of Object.entries(attempts)) {
+              try {
+                out[name] = { read: await fs.read(path, options) }
+              } catch (error) {
+                out[name] = [error.name, error.message]
+              }
+            }
+            // A path that names nothing seals nothing, and the rest comes in.
+            out.nothing = JSON.parse(await fs.read('plain.json', { seal: ['$.missing'] }))
+            return out",
+        )
+        .unwrap();
+    let shown = got.to_string();
+    assert!(
+        !shown.contains("sk_live_json")
+            && !shown.contains("sk_live_notjson")
+            && !shown.contains("sk_live_binary")
+            && !shown.contains("sk_live_esc")
+            && !shown.contains("sk_live_bad"),
+        "a secret reached the program: {shown}"
+    );
+    for (name, kind) in [
+        ("notJson", "Error"),
+        ("badJson", "Error"),
+        ("notText", "Error"),
+        ("onePath", "TypeError"),
+        ("notAPath", "TypeError"),
+        ("notAString", "TypeError"),
+        ("aHole", "TypeError"),
+        ("anObject", "TypeError"),
+        ("secretAsText", "TypeError"),
+        ("secretAsOne", "TypeError"),
+        ("both", "TypeError"),
+        ("notUtf8", "TypeError"),
+        ("pathsAsOptions", "TypeError"),
+        ("patternAsOptions", "TypeError"),
+        ("trueAsOptions", "TypeError"),
+        ("inheritedSeal", "TypeError"),
+        ("inheritedSecret", "TypeError"),
+        ("hiddenSeal", "TypeError"),
+        ("getterSeal", "TypeError"),
+        ("encodingAsNumber", "TypeError"),
+        ("noPaths", "TypeError"),
+        ("afterDollar", "TypeError"),
+    ] {
+        assert_eq!(got[name][0], kind, "{name}: {}", got[name]);
+    }
+    assert_eq!(
+        got["notJson"][1],
+        format!(
+            "{} is not JSON, so its paths can't be sealed",
+            bench.dir.join("notes.txt").display()
+        )
+    );
+    assert_eq!(
+        got["notText"][1],
+        format!(
+            "{} is not UTF-8 text, so a pattern can't seal it",
+            bench.dir.join("binary.bin").display()
+        )
+    );
+    // Nothing sealed: the plain fields read as they are.
+    assert_eq!(got["nothing"]["n"], 1);
+}
+
+#[test]
+fn fs_read_seals_paths_into_an_array_and_each_value_once() {
+    let bench = bench(&[]);
+    std::fs::write(
+        bench.dir.join("arr.json"),
+        r#"[{"secret":"ROOT_ARR_SECRET_0","id":"a"},{"secret":"ROOT_ARR_SECRET_1","id":"b"}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bench.dir.join("login.json"),
+        r#"{"credentials":{"accessToken":"sk_live_overlap"},"a":"sk_live_twice"}"#,
+    )
+    .unwrap();
+    std::fs::write(bench.dir.join("plain.txt"), "nothing to seal").unwrap();
+    let got = bench
+        .run(
+            "const every = JSON.parse(await fs.read('arr.json', { seal: ['$[*].secret'] }))
+            const first = JSON.parse(await fs.read('arr.json', { seal: ['$[0].secret'] }))
+            const overlap = JSON.parse(await fs.read('login.json', { seal: ['$.credentials', '$.credentials.accessToken', '$.a', '$.a'] }))
+            return { every, first, overlap, empty: await fs.read('plain.txt', { seal: /(.*?)/ }) }",
+        )
+        .unwrap();
+    let shown = got.to_string();
+    assert!(
+        !shown.contains("ROOT_ARR_SECRET_0") && !shown.contains("sk_live_"),
+        "a secret reached the program: {shown}"
+    );
+    assert_eq!(
+        bench.reveal(got["every"][0]["secret"].as_str().unwrap()),
+        "ROOT_ARR_SECRET_0"
+    );
+    assert_eq!(
+        bench.reveal(got["every"][1]["secret"].as_str().unwrap()),
+        "ROOT_ARR_SECRET_1"
+    );
+    assert_eq!(got["every"][1]["id"], "b");
+    assert_eq!(got["first"][1]["secret"], "ROOT_ARR_SECRET_1");
+    // Sealed once: the handle stands for the value, never for another handle.
+    assert_eq!(
+        bench.reveal(
+            got["overlap"]["credentials"]["accessToken"]
+                .as_str()
+                .unwrap()
+        ),
+        "sk_live_overlap"
+    );
+    assert_eq!(
+        bench.reveal(got["overlap"]["a"].as_str().unwrap()),
+        "sk_live_twice"
+    );
+    // A pattern that matches nothing at every offset seals nothing.
+    assert_eq!(got["empty"], "nothing to seal");
+}
+
+/// A file larger than a seal takes is read no further than that: a FIFO a writer keeps filling finds its reader gone.
+#[cfg(unix)]
+#[test]
+fn fs_read_with_a_seal_stops_reading_past_what_it_can_seal() {
+    let bench = bench(&[]);
+    let fifo = bench.dir.join("big.fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let writer = {
+        let fifo = fifo.clone();
+        thread::spawn(move || {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            let chunk = vec![b'x'; 1024 * 1024];
+            let mut written = 0usize;
+            for _ in 0..70 {
+                if std::io::Write::write_all(&mut file, &chunk).is_err() {
+                    break;
+                }
+                written += chunk.len();
+            }
+            written
+        })
+    };
+    let got = bench
+        .run(
+            "try { await fs.read('big.fifo', { seal: /(x)/ }); return 'read' } catch (error) { return error.message }",
+        )
+        .unwrap();
+    assert_eq!(
+        got,
+        format!(
+            "{} is larger than 64 MiB, so it can't be sealed",
+            fifo.display()
+        )
+    );
+    assert!(
+        writer.join().unwrap() < 70 * 1024 * 1024,
+        "the whole FIFO was read"
+    );
+}
+
+/// A runtime with labels on, and a host function `label(value)` that gives the value back labeled.
+#[cfg(feature = "labels")]
+fn labeled_runtime(bench: &Bench) -> Runtime {
+    use psychoscript::{Labels, Verdict};
+    bench.runtime().labels(|_| Ok(Verdict::Allow)).globals(|_| {
+        [(
+            "label",
+            HostValue::from(HostFunction::new(|args, _| {
+                args.first()
+                    .cloned()
+                    .unwrap_or_default()
+                    .labeled(Labels::new(["test"]))
+            })),
+        )]
+    })
+}
+
+#[cfg(feature = "labels")]
+#[test]
+fn a_labeled_option_that_keeps_a_secret_is_refused_and_not_read_past() {
+    let bench = bench(&[]);
+    std::fs::write(
+        bench.dir.join("token.json"),
+        r#"{"token":"sk_live_labeled"}"#,
+    )
+    .unwrap();
+    let outcome = labeled_runtime(&bench).execute(
+        "const out = []
+        const attempts = [label({ seal: ['$.token'] }), { seal: label(['$.token']) }, { seal: [label('$.token')] }, { secret: label(true) }, { encoding: label('utf8') }]
+        for (const options of attempts) {
+          try {
+            out.push(await fs.read('token.json', options))
+          } catch (error) {
+            out.push(error.message)
+          }
+        }
+        return out",
+    );
+    // Without the labels, each would read the file as it is.
+    let got = json_of(&outcome);
+    assert_eq!(
+        got,
+        json!([
+            "the options of fs.read are a labeled value, which it can't read",
+            "seal is a list of JSON paths, such as [\"$.token\"], or a RegExp",
+            "seal is a list of JSON paths, such as [\"$.token\"], or a RegExp",
+            "fs.read's secret is true or false",
+            "fs.read's encoding is a string, such as \"utf8\"",
+        ])
     );
 }
 
@@ -1682,6 +2851,73 @@ fn a_handle_goes_out_as_its_bytes_and_a_sealed_path_comes_back_as_a_handle() {
     assert_eq!(
         seen[0].headers.get("content-length").unwrap(),
         &seen[0].body.len().to_string()
+    );
+}
+
+#[cfg(feature = "fetch")]
+#[test]
+fn fetch_refuses_a_seal_it_cannot_read_and_seals_what_a_pattern_finds() {
+    let (base, log) = serve(|_| Reply::text(200, "client_id=app\nclient_secret=cs_live_abc\n"));
+    let bench = bench(&[]);
+    let got = bench
+        .run_with(
+            "let refused
+            try { await fetch(base, { seal: '$.client_secret' }) } catch (error) { refused = [error.name, error.message] }
+            const text = await (await fetch(base, { seal: /client_secret=(.+)/ })).text()
+            let withheld
+            try { await (await fetch(base, { seal: ['$.client_secret'] })).text() } catch (error) { withheld = error.message }
+            let rootless
+            try { await fetch(base, { seal: ['$client_secret'] }) } catch (error) { rootless = error.name }
+            return { refused, text, withheld, rootless }",
+            json!({ "base": base }),
+        )
+        .unwrap();
+    assert!(
+        !got.to_string().contains("cs_live_abc"),
+        "the secret reached the program: {got}"
+    );
+    // A path whose first step doesn't follow "$" used to read as "$", or as a path to something else.
+    assert_eq!(got["rootless"], "TypeError");
+    // A seal that isn't a list or a RegExp used to be no seal, and the answer came in as it is.
+    assert_eq!(got["refused"][0], "TypeError");
+    let text = got["text"].as_str().unwrap();
+    let handle = text
+        .strip_prefix("client_id=app\nclient_secret=")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .unwrap();
+    assert_eq!(bench.reveal(handle), "cs_live_abc");
+    assert!(
+        got["withheld"]
+            .as_str()
+            .unwrap()
+            .contains("the response is not JSON, so its paths can't be sealed"),
+        "{got}"
+    );
+    // The refused ones never left.
+    assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+#[cfg(feature = "fetch")]
+#[test]
+fn fetch_seals_a_path_into_a_response_that_is_an_array() {
+    let (base, _log) = serve(|_| Reply::text(200, r#"[{"secret":"ROOT_ARR_SECRET_0","id":"a"}]"#));
+    let bench = bench(&[]);
+    let got = bench
+        .run_with(
+            "const every = await (await fetch(base, { seal: ['$[*].secret'] })).json()
+            const first = await (await fetch(base, { seal: ['$[0].secret'] })).json()
+            return { every, first }",
+            json!({ "base": base }),
+        )
+        .unwrap();
+    assert!(
+        !got.to_string().contains("ROOT_ARR_SECRET_0"),
+        "the secret reached the program: {got}"
+    );
+    assert_eq!(got["every"][0]["id"], "a");
+    assert_eq!(
+        bench.reveal(got["first"][0]["secret"].as_str().unwrap()),
+        "ROOT_ARR_SECRET_0"
     );
 }
 

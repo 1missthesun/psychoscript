@@ -2,6 +2,8 @@
 //! pre-offload, post-offload, `Runtime::offload(false)`, error/interrupt/timeout/drop handling,
 //! `Suspender` refusal, `Clock::Wall`/`Clock::ThreadCpu` `slice_ms`, and `TypedArray` zero-copy lends.
 
+#![cfg(feature = "compiler")]
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

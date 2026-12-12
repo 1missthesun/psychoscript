@@ -5,6 +5,8 @@
 //! features at the end of this file, whose expected results are written here: located host errors, function markers,
 //! typed arrays, the heap limit and the value depth limit.
 
+#![cfg(feature = "compiler")]
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

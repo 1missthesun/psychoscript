@@ -2920,9 +2920,10 @@ fn array_from_host(
     depth: usize,
     max: usize,
 ) -> Result<Value, Value> {
-    if items.len() > 10_000_000 {
+    let max_len = vm.gc.max_array_len as usize;
+    if items.len() > max_len {
         let msg = format!(
-            "{} produced an array of {} items; at most 10000000 can cross.",
+            "{} produced an array of {} items; at most {max_len} can cross.",
             label.format(),
             items.len()
         );

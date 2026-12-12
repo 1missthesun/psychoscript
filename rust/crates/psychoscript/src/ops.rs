@@ -11,7 +11,8 @@ use crate::vm::{NATIVE_FUEL, REQ_NEXT, REQ_RETURN, Res, Vm};
 pub const MAX_STRING_LEN: usize = 1 << 24;
 const UNAWAITED: &str =
     "This value is an un-awaited Promise; await it first - e.g. `const result = await load(...)`.";
-pub const MAX_ARRAY_LEN: usize = 10_000_000;
+/// [`Limits::max_array_length`](crate::Limits::max_array_length)'s default.
+pub const DEFAULT_MAX_ARRAY_LENGTH: usize = 10_000_000;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hint {
@@ -1094,7 +1095,7 @@ impl Vm {
                         items[i] = Slot::pack(val);
                         return Ok(());
                     }
-                    if flags & SPARSE != 0 || i >= MAX_ARRAY_LEN {
+                    if flags & SPARSE != 0 || i >= self.gc.max_array_len as usize {
                         self.sparse_set(id, key, i, val);
                         return Ok(());
                     }
@@ -1114,15 +1115,35 @@ impl Vm {
                         Value::Num(n) => n,
                         _ => crate::builtins::builtin_number(self, &val)?,
                     };
-                    if n < 0.0 || n.fract() != 0.0 || n as usize > MAX_ARRAY_LEN {
+                    if n < 0.0 || n.fract() != 0.0 || n > self.gc.max_array_len as f64 {
                         return Err(self.range_error("Invalid array length"));
                     }
+                    let new_len = n as usize;
                     if flags & SPARSE != 0 {
-                        self.unsparse(id, n as usize);
-                    } else if let Kind::Array(items) = &mut self.heap[id as usize].kind {
-                        let grown = (n as usize).saturating_sub(items.len()) as u64;
-                        items.resize(n as usize, Slot::UNINIT);
-                        self.charge_heap(grown * crate::heap::ELEMENT_BYTES);
+                        self.unsparse(id, new_len)?;
+                    } else {
+                        let old_len = match &self.heap[id as usize].kind {
+                            Kind::Array(items) => items.len(),
+                            _ => 0,
+                        };
+                        let grown = new_len.saturating_sub(old_len);
+                        if grown > 0 {
+                            if self.heap_meter.is_some()
+                                && !self.heap_admit(grown as u64 * crate::heap::ELEMENT_BYTES)
+                            {
+                                return Err(Value::Undef);
+                            }
+                            if let Kind::Array(items) = &mut self.heap[id as usize].kind {
+                                if items.try_reserve(grown).is_err() {
+                                    self.out_of_memory();
+                                    return Err(Value::Undef);
+                                }
+                                items.resize(new_len, Slot::UNINIT);
+                            }
+                            self.charge_heap(grown as u64 * crate::heap::ELEMENT_BYTES);
+                        } else if let Kind::Array(items) = &mut self.heap[id as usize].kind {
+                            items.truncate(new_len);
+                        }
                     }
                     return Ok(());
                 }
@@ -1303,7 +1324,7 @@ impl Vm {
                 _ => None,
             };
             if let Some((len, present)) = dense
-                && (present || (i == len && i < MAX_ARRAY_LEN && !self.accessors_on_chain(*id)))
+                && (present || (i == len && i < self.gc.max_array_len as usize && !self.accessors_on_chain(*id)))
             {
                 if let Kind::Array(items) = &mut self.heap[*id as usize].kind {
                     if present {
@@ -1380,7 +1401,7 @@ impl Vm {
             let i = i as usize;
             if i < items.len() {
                 items[i] = Slot::pack(val);
-            } else if i < MAX_ARRAY_LEN && o.flags & SPARSE == 0 {
+            } else if i < self.gc.max_array_len as usize && o.flags & SPARSE == 0 {
                 if i == items.len() {
                     items.push(Slot::pack(val));
                 } else {
@@ -1702,10 +1723,28 @@ impl Vm {
         tail
     }
 
-    /// Makes a sparse array of length `n` (at most `MAX_ARRAY_LEN`) dense again, dropping elements at `n` and past.
+    /// Makes a sparse array of length `n` (at most `self.gc.max_array_len`) dense again, dropping elements at `n` and past.
     #[cold]
     #[inline(never)]
-    pub(crate) fn unsparse(&mut self, id: Id, n: usize) {
+    pub(crate) fn unsparse(&mut self, id: Id, n: usize) -> Result<(), Value> {
+        let old_len = match &self.heap[id as usize].kind {
+            Kind::Array(items) => items.len(),
+            _ => 0,
+        };
+        let grown = n.saturating_sub(old_len);
+        if grown > 0 {
+            if self.heap_meter.is_some()
+                && !self.heap_admit(grown as u64 * crate::heap::ELEMENT_BYTES)
+            {
+                return Err(Value::Undef);
+            }
+            if let Kind::Array(items) = &mut self.heap[id as usize].kind
+                && items.try_reserve(grown).is_err()
+            {
+                self.out_of_memory();
+                return Err(Value::Undef);
+            }
+        }
         let tail = self.sparse_tail(id);
         let lk = self.names.length;
         let o = &mut self.heap[id as usize];
@@ -1727,6 +1766,10 @@ impl Vm {
                 }
             }
         }
+        if grown > 0 {
+            self.charge_heap(grown as u64 * crate::heap::ELEMENT_BYTES);
+        }
+        Ok(())
     }
 
     /// Makes an array dense for code that walks its items, which fails when it is longer than an array may be.
@@ -1742,11 +1785,10 @@ impl Vm {
     #[inline(never)]
     fn densify_sparse(&mut self, id: Id) -> Result<(), Value> {
         let n = self.array_len(id);
-        if n > MAX_ARRAY_LEN {
+        if n > self.gc.max_array_len as usize {
             return Err(self.range_error("Invalid array length."));
         }
-        self.unsparse(id, n);
-        Ok(())
+        self.unsparse(id, n)
     }
 
     /// Own enumerable string keys in JavaScript order: integer keys ascending, then insertion order.
@@ -2447,8 +2489,8 @@ impl Vm {
                 if *n >= 0.0 && *n < 10.0 && n.fract() == 0.0 {
                     return Ok(self.char_strs[b'0' as usize + *n as usize]);
                 }
-                if self.atoms.bufs_len() >= crate::vm::MAX_STRINGS {
-                    self.strings_full();
+                if self.atoms.bufs_len() >= self.gc.max_strings as usize {
+                    self.strings_full_err()?;
                 }
                 self.atoms.alloc_num(*n)
             }
@@ -2460,6 +2502,9 @@ impl Vm {
             Value::Token(_) => return Ok(self.static_id("[object Object]")),
             Value::Big(id) => {
                 let s = self.big_text(*id);
+                if self.atoms.bufs_len() >= self.gc.max_strings as usize {
+                    self.strings_full_err()?;
+                }
                 return Ok(match self.string_val(s) {
                     Value::Str(s) => s,
                     _ => self.static_id(""),
@@ -2471,6 +2516,9 @@ impl Vm {
                 if self.is_opaque_operand(v) {
                     if self.heap[*id as usize].is_callable() && !self.is_namespace(*id) {
                         let text = crate::builtins::object::function_text(self, *id);
+                        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
+                            self.strings_full_err()?;
+                        }
                         return Ok(match self.string_val(text) {
                             Value::Str(s) => s,
                             _ => self.static_id(""),
@@ -2660,17 +2708,17 @@ impl Vm {
         self.primitive_of(v, hint)
     }
 
-    /// Whether freed string slots leave no room under `MAX_STRINGS`; out of line, as strings past it are rare.
+    /// Whether freed string slots leave no room under `Limits::max_strings`; out of line, as strings past it are rare.
     #[cold]
     #[inline(never)]
     fn strings_at_limit(&self) -> bool {
-        self.atoms.at_limit(crate::vm::MAX_STRINGS)
+        self.atoms.at_limit(self.gc.max_strings as usize)
     }
 
     /// `Strings::concat_num`, counted against the strings a run may make.
     #[inline]
     fn concat_num(&mut self, s: StrId, n: f64, num_first: bool) -> Option<Value> {
-        if self.atoms.bufs_len() >= crate::vm::MAX_STRINGS && self.strings_at_limit() {
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize && self.strings_at_limit() {
             return None;
         }
         self.atoms.concat_num(s, n, num_first).map(Value::Str)
@@ -2683,6 +2731,9 @@ impl Vm {
         let mut s = String::with_capacity(x.len() + y.len());
         s.push_str(x);
         s.push_str(y);
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
+            self.strings_full_err()?;
+        }
         Ok(self.string_val(s))
     }
 
@@ -2690,7 +2741,11 @@ impl Vm {
         if self.atoms.get(x).len() + self.atoms.get(y).len() > MAX_STRING_LEN {
             return Err(self.range_error("Invalid string length"));
         }
-        Ok(self.concat_strs(&[x, y]))
+        let v = self.concat_strs_checked(&[x, y]);
+        if matches!(v, Value::Uninit) {
+            return Err(Value::Undef);
+        }
+        Ok(v)
     }
 
     #[inline(never)]
@@ -2878,7 +2933,7 @@ impl Vm {
         {
             let b = **b;
             // Past the array length limit, the iterator's own steps throw the `RangeError`, as before.
-            if b.len < MAX_ARRAY_LEN && self.walks(v) && matches!(self.peek(*id, SYM_ITERATOR), Value::Obj(m) if m == values) {
+            if b.len < self.gc.max_array_len as usize && self.walks(v) && matches!(self.peek(*id, SYM_ITERATOR), Value::Obj(m) if m == values) {
                 let size = b.elem.size();
                 return Ok(b.data(self).chunks_exact(size).map(|c| Value::Num(b.elem.read(c))).collect());
             }
@@ -2887,7 +2942,7 @@ impl Vm {
             match &self.heap[*id as usize].kind {
                 Kind::Array(_) if !self.array_walked(*id) => {}
                 Kind::Array(_) if self.heap[*id as usize].flags & SPARSE != 0 => {
-                    if self.array_len(*id) > MAX_ARRAY_LEN {
+                    if self.array_len(*id) > self.gc.max_array_len as usize {
                         return Err(self.range_error("Invalid array length"));
                     }
                     self.densify(*id)?;
@@ -2918,7 +2973,7 @@ impl Vm {
         let next = self.record_next_of(v, &it)?;
         let mut out = Vec::new();
         while let Some(x) = self.iter_step_with(&it, next)? {
-            if out.len() >= MAX_ARRAY_LEN {
+            if out.len() >= self.gc.max_array_len as usize {
                 return Err(self.range_error("Invalid array length"));
             }
             out.push(x);
@@ -3687,7 +3742,7 @@ pub(crate) fn symbol_shown(s: Atom) -> &'static str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     #[test]
     fn shaped_spread_own_keys_entries_and_json_preserve_flags_and_order() {

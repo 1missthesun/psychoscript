@@ -37,6 +37,28 @@ describe("warm-up", () => {
     expect(unrun.map((block) => block.map((line) => `${line.line}: ${line.text}`).join("\n"))).toEqual([])
   })
 
+  // Setting a timer throws in Cloudflare Workers' global scope; clearing one could too. A child process each, since the
+  // warm-up runs once per process.
+  for (const broken of ["setTimeout", "clearTimeout"]) {
+    test(`Runtime.warmup never fails, even where ${broken} throws`, async () => {
+      const code = `
+        const original = globalThis.${broken}
+        globalThis.${broken} = () => { throw new Error("no timers here") }
+        const { Runtime } = await import(${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)})
+        const first = Runtime.warmup()
+        const settled = await first.then(() => "resolved", (error) => "rejected: " + error)
+        const again = Runtime.warmup() === first
+        globalThis.${broken} = original
+        const run = await Runtime.make().execute("1 + 1")
+        console.log(JSON.stringify({ settled, again, value: run.ok ? run.value : run.error.message }))
+      `
+      const child = Bun.spawn(["bun", "-e", code], { stdout: "pipe", stderr: "pipe" })
+      const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
+      expect({ code: await child.exited, stderr }).toEqual({ code: 0, stderr: "" })
+      expect(JSON.parse(stdout)).toEqual({ settled: "resolved", again: true, value: 2 })
+    })
+  }
+
   test("both warm-up programs run to their end", async () => {
     for (const wide of [false, true]) {
       const result = await Runtime.make().execute(warmupSource(wide))

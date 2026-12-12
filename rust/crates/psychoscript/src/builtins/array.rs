@@ -3,7 +3,7 @@
 use super::{arg, fuel, to_index};
 use crate::native::{FOR_OF_SLOTS, Flow, ForOf, Frame, Input, Step, enter_for_of};
 use crate::object::*;
-use crate::ops::{Hint, MAX_ARRAY_LEN, without_holes};
+use crate::ops::{Hint, without_holes};
 use crate::strings::StrId;
 use crate::value::{Id, Slot, Value, to_integer};
 use crate::vm::{Res, Vm};
@@ -247,10 +247,11 @@ fn array_ctor(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     if args.len() == 1
         && let Value::Num(n) = args[0]
     {
-        if n < 0.0 || n.fract() != 0.0 || n > MAX_ARRAY_LEN as f64 {
+        if n < 0.0 || n.fract() != 0.0 || n > vm.gc.max_array_len as f64 {
             return Err(vm.range_error("Invalid array length."));
         }
-        return Ok(vm.new_array_marked_slots(vec![Slot::UNINIT; n as usize]));
+        let slots = crate::heap::slots_uninit(vm, n as usize)?;
+        return Ok(vm.new_array_marked_slots(slots));
     }
     Ok(vm.new_array(args.to_vec()))
 }
@@ -278,7 +279,7 @@ impl ForOf for ArrayFromIterable {
     fn item(vm: &mut Vm, fr: Frame, x: Value) -> Result<Flow, Value> {
         let out = fr.slot(vm, FROM_OUT).obj().unwrap_or(0);
         let n = len(vm, out);
-        if n >= MAX_ARRAY_LEN {
+        if n >= vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length."));
         }
         let mapper = fr.slot(vm, FROM_MAPPER);
@@ -358,7 +359,7 @@ fn array_from(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     let lk = vm.names.length;
     let lv = vm.get_obj(id, lk);
     let n = to_integer(vm.number_of(&lv)?).max(0.0);
-    if n > MAX_ARRAY_LEN as f64 {
+    if n > vm.gc.max_array_len as f64 {
         return Err(vm.range_error("Invalid array length."));
     }
     let n = n as usize;
@@ -392,8 +393,9 @@ fn array_from(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     Ok(vm.new_array(out))
 }
 
-/// The reference's `Array.fromAsync`, an async function of its bytecode prelude (`src/prelude/source.ts`), compiled
-/// from the same source the first time it is called (see `from_async_code`).
+/// The reference's `Array.fromAsync` source (`src/prelude/source.ts`), kept for parity testing against
+/// the compiler-independent bytecode builder in `build_from_async`.
+#[cfg(all(test, feature = "compiler"))]
 const FROM_ASYNC: &str = r#"async function Array$fromAsync(items, mapper = undefined, thisArg = undefined) {
   if (mapper !== undefined) $Callback(mapper, "Array.fromAsync")
   if (items === null || items === undefined) $Throw("TypeError", "Array.fromAsync expects an iterable or array-like value.")
@@ -473,11 +475,321 @@ pub(crate) fn is_from_async(vm: &Vm, id: Id) -> bool {
         if std::ptr::fn_addr_eq(f, array_from_async as crate::vm::NativeFn))
 }
 
-/// Compiles `FROM_ASYNC` into the run's code, after the program's, and gives where its function is. Its code has no
-/// source positions: its failures and `stack` lines point at the program's call. Its `$` helpers are globals only it
-/// reads, bound here for a `live` run; a restored run gets them back with the other globals.
+struct FromAsyncEmit {
+    code: Vec<crate::bytecode::Op>,
+    callees: Vec<(u32, Box<str>)>,
+}
+
+impl FromAsyncEmit {
+    fn new() -> Self {
+        Self {
+            code: Vec::with_capacity(112),
+            callees: Vec::with_capacity(6),
+        }
+    }
+
+    fn here(&self) -> u32 {
+        self.code.len() as u32
+    }
+
+    fn emit(&mut self, op: crate::bytecode::Op) -> usize {
+        let at = self.code.len();
+        self.code.push(op);
+        at
+    }
+
+    fn emit_call(&mut self, op: crate::bytecode::Op, name: &str) {
+        let at = self.emit(op);
+        self.callees.push((at as u32, name.into()));
+    }
+
+    fn patch(&mut self, at: usize) {
+        use crate::bytecode::Op;
+        let target = self.here();
+        match &mut self.code[at] {
+            Op::Jump(t)
+            | Op::JumpIfFalse(t)
+            | Op::JumpIfTrueKeep(t)
+            | Op::DelegateResult(t, _)
+            | Op::PushFinally(t)
+            | Op::PushCatch(t)
+            | Op::AsyncClose(_, t) => *t = target,
+            _ => unreachable!("unpatchable opcode in build_from_async"),
+        }
+    }
+}
+
+/// Builds the bytecode for `Array.fromAsync` directly without invoking the JS compiler so
+/// `Array.fromAsync` works identically with or without the `compiler` feature and produces the
+/// exact same `snapshot::build_id()` and `module_bytes::bytecode_format_id()` across both builds.
+fn build_from_async(atoms: &mut crate::strings::Strings) -> crate::bytecode::Program {
+    use crate::bytecode::{
+        DELEGATE_ASYNC, DELEGATE_NO_ARG, FuncProto, ITER_FOR_AWAIT, Ic, Op, PROGRAM_SOURCE_TAG,
+        PosTable, Program, ProtoMeta, assign_ic_slots,
+    };
+    use crate::vm::REQ_NEXT;
+
+    const L_ITEMS: u32 = 0;
+    const L_MAPPER: u32 = 1;
+    const L_THIS_ARG: u32 = 2;
+    const L_INDEX: u32 = 3;
+    const L_RESULT: u32 = 4;
+    const L_ITER: u32 = 5; // occupies slots 5 (iterator) and 6 (next)
+    const L_ITEM: u32 = 7;
+    const L_EXC: u32 = 8;
+    const L_LENGTH: u32 = 9;
+    const NLOCALS: u32 = 10;
+
+    const C_FROM_ASYNC: u32 = 0;
+    const C_TYPE_ERROR: u32 = 1;
+    const C_EXPECTS_ITER: u32 = 2;
+
+    const G_CALLBACK: u32 = 0;
+    const G_THROW: u32 = 1;
+    const G_SYMBOL: u32 = 2;
+    const G_MATH: u32 = 3;
+    const G_NUMBER: u32 = 4;
+    const G_ARRAY: u32 = 5;
+
+    let c_from_async = atoms.alloc("Array.fromAsync".to_owned());
+    let c_type_error = atoms.alloc("TypeError".to_owned());
+    let c_expects_iter =
+        atoms.alloc("Array.fromAsync expects an iterable or array-like value.".to_owned());
+    let consts = vec![
+        Slot::pack(Value::Str(c_from_async)),
+        Slot::pack(Value::Str(c_type_error)),
+        Slot::pack(Value::Str(c_expects_iter)),
+    ];
+    let globals = vec![
+        atoms.intern("$Callback"),
+        atoms.intern("$Throw"),
+        atoms.intern("Symbol"),
+        atoms.intern("Math"),
+        atoms.intern("Number"),
+        atoms.intern("Array"),
+    ];
+
+    let fn_name = atoms.intern("Array$fromAsync");
+    let a_async_iterator = atoms.intern("asyncIterator");
+    let a_iterator = atoms.intern("iterator");
+    let a_length = atoms.intern("length");
+    let a_min = atoms.intern("min");
+    let a_max = atoms.intern("max");
+    let a_trunc = atoms.intern("trunc");
+    let a_max_safe_int = atoms.intern("MAX_SAFE_INTEGER");
+
+    let mut e = FromAsyncEmit::new();
+
+    // $ArraySet(result, index, mapper === undefined ? item : await $Call(mapper, thisArg, item, index))
+    let emit_array_set_mapped = |e: &mut FromAsyncEmit| {
+        e.emit(Op::GetLocal(L_RESULT));
+        e.emit(Op::GetLocal(L_INDEX));
+        e.emit(Op::WriteKey);
+        e.emit(Op::GetLocal(L_MAPPER));
+        e.emit(Op::Undef);
+        e.emit(Op::StrictEq);
+        let j_has_mapper = e.emit(Op::JumpIfFalse(0));
+        e.emit(Op::GetLocal(L_ITEM));
+        let j_val_done = e.emit(Op::Jump(0));
+        e.patch(j_has_mapper);
+        e.emit(Op::GetLocal(L_MAPPER));
+        e.emit(Op::GetLocal(L_THIS_ARG));
+        e.emit(Op::GetLocal(L_ITEM));
+        e.emit(Op::GetLocal(L_INDEX));
+        e.emit(Op::Call(2));
+        e.emit(Op::Await);
+        e.patch(j_val_done);
+        e.emit(Op::SetElem);
+        e.emit(Op::Pop);
+    };
+
+    // if (mapper !== undefined) $Callback(mapper, "Array.fromAsync")
+    e.emit(Op::GetLocal(L_MAPPER));
+    e.emit(Op::Undef);
+    e.emit(Op::StrictNe);
+    let j_no_cb = e.emit(Op::JumpIfFalse(0));
+    e.emit(Op::GetGlobal(G_CALLBACK));
+    e.emit(Op::Undef);
+    e.emit(Op::GetLocal(L_MAPPER));
+    e.emit(Op::Const(C_FROM_ASYNC));
+    e.emit_call(Op::Call(2), "$Callback");
+    e.emit(Op::Pop);
+    e.patch(j_no_cb);
+
+    // if (items === null || items === undefined) $Throw("TypeError", "Array.fromAsync expects ...")
+    e.emit(Op::GetLocal(L_ITEMS));
+    e.emit(Op::Null);
+    e.emit(Op::StrictEq);
+    let j_is_null = e.emit(Op::JumpIfTrueKeep(0));
+    e.emit(Op::GetLocal(L_ITEMS));
+    e.emit(Op::Undef);
+    e.emit(Op::StrictEq);
+    e.patch(j_is_null);
+    let j_not_nullish = e.emit(Op::JumpIfFalse(0));
+    e.emit(Op::GetGlobal(G_THROW));
+    e.emit(Op::Undef);
+    e.emit(Op::Const(C_TYPE_ERROR));
+    e.emit(Op::Const(C_EXPECTS_ITER));
+    e.emit_call(Op::Call(2), "$Throw");
+    e.emit(Op::Pop);
+    e.patch(j_not_nullish);
+
+    // let index = 0
+    e.emit(Op::Int(0));
+    e.emit(Op::SetLocal(L_INDEX));
+
+    // if (items[Symbol.asyncIterator] != null || items[Symbol.iterator] != null) { ... }
+    e.emit(Op::GetLocal(L_ITEMS));
+    e.emit(Op::GetGlobal(G_SYMBOL));
+    e.emit(Op::GetProp(a_async_iterator, 0));
+    e.emit(Op::GetElem);
+    e.emit(Op::Null);
+    e.emit(Op::Ne);
+    let j_has_async_iter = e.emit(Op::JumpIfTrueKeep(0));
+    e.emit(Op::GetLocal(L_ITEMS));
+    e.emit(Op::GetGlobal(G_SYMBOL));
+    e.emit(Op::GetProp(a_iterator, 0));
+    e.emit(Op::GetElem);
+    e.emit(Op::Null);
+    e.emit(Op::Ne);
+    e.patch(j_has_async_iter);
+    let j_not_iterable = e.emit(Op::JumpIfFalse(0));
+
+    // const result = []
+    e.emit(Op::NewArray(0));
+    e.emit(Op::SetLocal(L_RESULT));
+
+    // for await (const item of items) { ... }
+    e.emit(Op::GetLocal(L_ITEMS));
+    e.emit(Op::GetAsyncIter(L_ITER, ITER_FOR_AWAIT));
+    let iter_top = e.here();
+    e.emit(Op::Undef);
+    e.emit(Op::DelegateCall(
+        L_ITER,
+        DELEGATE_ASYNC | DELEGATE_NO_ARG,
+        0,
+    ));
+    e.emit(Op::Await);
+    let iter_exit = e.emit(Op::DelegateResult(0, REQ_NEXT));
+    e.emit(Op::SetLocal(L_ITEM));
+    let iter_handler = e.emit(Op::PushFinally(0));
+    emit_array_set_mapped(&mut e);
+    e.emit(Op::IncLocal(L_INDEX));
+    e.emit(Op::PopTry);
+    e.emit(Op::Jump(iter_top));
+
+    e.patch(iter_handler);
+    e.emit(Op::SetLocal(L_EXC));
+    let swallow = e.emit(Op::PushCatch(0));
+    let skip_close = e.emit(Op::AsyncClose(L_ITER, 0));
+    e.emit(Op::Await);
+    e.emit(Op::Pop);
+    e.patch(skip_close);
+    e.emit(Op::PopTry);
+    let rethrow = e.emit(Op::Jump(0));
+    e.patch(swallow);
+    e.emit(Op::Pop);
+    e.patch(rethrow);
+    e.emit(Op::GetLocal(L_EXC));
+    e.emit(Op::Throw);
+
+    e.patch(iter_exit);
+    e.emit(Op::Pop);
+    e.emit(Op::GetLocal(L_RESULT));
+    e.emit(Op::Return);
+
+    // Array-like path:
+    // const length = Math.min(Math.max(Math.trunc(+items.length) || 0, 0), Number.MAX_SAFE_INTEGER)
+    e.patch(j_not_iterable);
+    e.emit(Op::GetGlobal(G_MATH));
+    e.emit(Op::GetMethod(a_min, 0));
+    e.emit(Op::GetGlobal(G_MATH));
+    e.emit(Op::GetMethod(a_max, 0));
+    e.emit(Op::GetGlobal(G_MATH));
+    e.emit(Op::GetMethod(a_trunc, 0));
+    e.emit(Op::GetLocal(L_ITEMS));
+    e.emit(Op::GetProp(a_length, 0));
+    e.emit(Op::ToNumber);
+    e.emit_call(Op::Call(1), "Math.trunc");
+    let j_trunc_truthy = e.emit(Op::JumpIfTrueKeep(0));
+    e.emit(Op::Int(0));
+    e.patch(j_trunc_truthy);
+    e.emit(Op::Int(0));
+    e.emit_call(Op::Call(2), "Math.max");
+    e.emit(Op::GetGlobal(G_NUMBER));
+    e.emit(Op::GetProp(a_max_safe_int, 0));
+    e.emit_call(Op::Call(2), "Math.min");
+    e.emit(Op::SetLocal(L_LENGTH));
+
+    // const result = new Array(length)
+    e.emit(Op::GetGlobal(G_ARRAY));
+    e.emit(Op::Undef);
+    e.emit(Op::GetLocal(L_LENGTH));
+    e.emit_call(Op::New(1), "Array");
+    e.emit(Op::SetLocal(L_RESULT));
+
+    // while (index < length) { ... }
+    let while_top = e.here();
+    e.emit(Op::GetLocal(L_INDEX));
+    e.emit(Op::GetLocal(L_LENGTH));
+    e.emit(Op::Lt);
+    let while_exit = e.emit(Op::JumpIfFalse(0));
+    e.emit(Op::GetLocal(L_ITEMS));
+    e.emit(Op::GetLocal(L_INDEX));
+    e.emit(Op::GetElem);
+    e.emit(Op::Await);
+    e.emit(Op::SetLocal(L_ITEM));
+    emit_array_set_mapped(&mut e);
+    e.emit(Op::IncLocal(L_INDEX));
+    e.emit(Op::Jump(while_top));
+
+    e.patch(while_exit);
+    e.emit(Op::GetLocal(L_RESULT));
+    e.emit(Op::Return);
+
+    let ic_len = assign_ic_slots(&mut e.code);
+    let proto = FuncProto {
+        ic: Ic::default(),
+        code: std::sync::Arc::from(e.code),
+        meta: std::sync::Arc::new(ProtoMeta {
+            pos: PosTable::default(),
+            captures: Box::new([]),
+            callees: e.callees.into_boxed_slice(),
+            sites: Box::new([]),
+            text: None,
+            ic_len,
+            length: 1,
+            is_module_entry: false,
+            implicit: false,
+        }),
+        name: fn_name,
+        nparams: 3,
+        nlocals: NLOCALS,
+        source_tag: PROGRAM_SOURCE_TAG,
+        is_async: true,
+        is_generator: false,
+        is_arrow: false,
+        is_program: false,
+        home: false,
+        needs_extra: false,
+        class: 0,
+    };
+    Program {
+        protos: vec![std::sync::Arc::new(proto)],
+        consts,
+        bigints: Vec::new(),
+        globals,
+        templates: Vec::new(),
+        names_constructor: false,
+    }
+}
+
+/// Appends `Array.fromAsync`'s prebuilt bytecode into the run's code, after the program's, and gives where its
+/// function is. Its code has no source positions: its failures and `stack` lines point at the program's call. Its
+/// `$` helpers are globals only it reads, bound here for a `live` run; a restored run gets them back with the other
+/// globals.
 pub(crate) fn from_async_code(vm: &mut Vm, live: bool) -> Option<usize> {
-    let program = crate::compiler::compile_internal(FROM_ASYNC, &mut vm.atoms).ok()?;
+    let program = build_from_async(&mut vm.atoms);
     if !program.templates.is_empty() || !program.bigints.is_empty() {
         return None;
     }
@@ -605,7 +917,7 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             vm.heap.mark_contained(val);
         }
         if let Kind::Array(items) = &mut vm.heap[id as usize].kind {
-            if items.len() >= MAX_ARRAY_LEN {
+            if items.len() >= vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length."));
             }
             items.push(Slot::pack(val));
@@ -624,8 +936,9 @@ fn a_push(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     if is_sparse(vm, id) {
         return push_sparse(vm, id, args);
     }
+    let max = vm.gc.max_array_len as usize;
     let items = array_items(vm, id)?;
-    if items.len() + args.len() > MAX_ARRAY_LEN {
+    if items.len().saturating_add(args.len()) > max {
         return Err(vm.range_error("Invalid array length."));
     }
     items.extend(args.iter().copied().map(Slot::pack));
@@ -650,8 +963,9 @@ pub(crate) fn push_slow(vm: &mut Vm, id: Id, val: Value) -> Res {
     if is_sparse(vm, id) {
         return push_sparse(vm, id, &[val]);
     }
+    let max = vm.gc.max_array_len as usize;
     let items = array_items(vm, id)?;
-    if items.len() >= MAX_ARRAY_LEN {
+    if items.len() >= max {
         return Err(vm.range_error("Invalid array length."));
     }
     items.push(Slot::pack(val));
@@ -707,6 +1021,9 @@ fn a_shift(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 fn a_unshift(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     let id = dense_id(vm, &this, callee)?;
     check_mutable(vm, id, Some(args.len() as i64))?;
+    if len(vm, id).saturating_add(args.len()) > vm.gc.max_array_len as usize {
+        return Err(vm.range_error("Invalid array length"));
+    }
     charge_growth(vm, args.len() as i64);
     for a in args {
         if a.may_hold_obj() {
@@ -738,10 +1055,10 @@ fn a_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 
 /// `slice` of a sparse array: the elements it holds in the range, with holes between them.
 fn slice_sparse(vm: &mut Vm, id: Id, s: usize, e: usize) -> Res {
-    if e - s > MAX_ARRAY_LEN {
+    if e - s > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Invalid array length."));
     }
-    let mut out = vec![Slot::UNINIT; e - s];
+    let mut out = crate::heap::slots_uninit(vm, e - s)?;
     let dense = items(vm, id);
     for (i, &v) in dense.iter().enumerate().take(e).skip(s) {
         out[i - s] = v;
@@ -769,6 +1086,9 @@ fn a_splice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     integers(vm, args, &[0, 1], |vm, args| {
         let n = len(vm, id);
         let (start, count) = splice_args(vm, args, n)?;
+        if (n - count).saturating_add(args.len().saturating_sub(2)) > vm.gc.max_array_len as usize {
+            return Err(vm.range_error("Invalid array length"));
+        }
         let insert: Vec<Value> = args.iter().skip(2).cloned().collect();
         for a in &insert {
             if a.may_hold_obj() {
@@ -792,6 +1112,9 @@ fn a_to_spliced(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     integers(vm, args, &[0, 1], |vm, args| {
         let n = len(vm, id);
         let (start, count) = splice_args(vm, args, n)?;
+        if (n - count).saturating_add(args.len().saturating_sub(2)) > vm.gc.max_array_len as usize {
+            return Err(vm.range_error("Invalid array length"));
+        }
         let mut out = crate::ops::without_holes_slots(items(vm, id));
         if args.len() > 2 {
             vm.heap.mark_contained_slice(&args[2..]);
@@ -828,7 +1151,7 @@ fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             }
         }
         if fast {
-            if total > MAX_ARRAY_LEN {
+            if total > vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length."));
             }
             let mut out = Vec::with_capacity(total);
@@ -849,7 +1172,7 @@ fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         }
     }
     let id = dense_id(vm, &this, callee)?;
-    if items(vm, id).len() > MAX_ARRAY_LEN {
+    if items(vm, id).len() > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Invalid array length."));
     }
     let mut out = items(vm, id).to_vec();
@@ -864,7 +1187,7 @@ fn a_concat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 out.push(Slot::pack(*v));
             }
         }
-        if out.len() > MAX_ARRAY_LEN {
+        if out.len() > vm.gc.max_array_len as usize {
             return Err(vm.range_error("Invalid array length."));
         }
     }
@@ -1801,7 +2124,7 @@ fn a_filter(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 fn a_map(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     fuel::method(vm);
     let id = arr_id(vm, &this, callee)?;
-    if len(vm, id) > MAX_ARRAY_LEN {
+    if len(vm, id) > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Invalid array length."));
     }
     // Skipped indexes stay holes.
@@ -2435,7 +2758,7 @@ fn merge_sort<T: Clone>(
 /// Makes `this` dense for a sort, which fails as the reference's host does when it cannot copy the elements.
 fn sort_id(vm: &mut Vm, this: &Value, callee: Id) -> Result<Id, Value> {
     let id = arr_id(vm, this, callee)?;
-    if len(vm, id) > MAX_ARRAY_LEN {
+    if len(vm, id) > vm.gc.max_array_len as usize {
         return Err(vm.range_error("Out of memory"));
     }
     vm.densify(id)?;
@@ -2479,8 +2802,8 @@ fn a_to_sorted(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
     Ok(vm.new_array_marked(sorted))
 }
 
-/// Flattens `list` into `out`, dropping holes at every level.
-fn flatten(vm: &Vm, out: &mut Vec<Slot>, list: &[Slot], depth: f64) {
+/// Flattens `list` into `out`, dropping holes at every level. Returns `false` if the result would exceed `max`.
+fn flatten(vm: &Vm, out: &mut Vec<Slot>, list: &[Slot], depth: f64, max: usize) -> bool {
     for &s in list {
         if s.is_uninit() {
             continue;
@@ -2494,25 +2817,35 @@ fn flatten(vm: &Vm, out: &mut Vec<Slot>, list: &[Slot], depth: f64) {
             && let Kind::Array(_) = &vm.heap[o as usize].kind
         {
             vm.label_seen(set);
-            flatten(vm, out, &[Slot::pack(Value::Obj(o))], depth);
+            if !flatten(vm, out, &[Slot::pack(Value::Obj(o))], depth, max) {
+                return false;
+            }
             continue;
         }
         if depth >= 1.0
             && let Some(o) = s.obj()
             && let Kind::Array(inner) = &vm.heap[o as usize].kind
         {
-            flatten(vm, out, inner, depth - 1.0);
+            if !flatten(vm, out, inner, depth - 1.0, max) {
+                return false;
+            }
             // A sparse array's far elements follow its items; its holes are dropped anyway.
             let tail: Vec<Slot> = vm
                 .sparse_tail(o)
                 .into_iter()
                 .map(|(_, v)| Slot::pack(v))
                 .collect();
-            flatten(vm, out, &tail, depth - 1.0);
+            if !flatten(vm, out, &tail, depth - 1.0, max) {
+                return false;
+            }
             continue;
+        }
+        if out.len() >= max {
+            return false;
         }
         out.push(s);
     }
+    true
 }
 
 fn a_flat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -2523,8 +2856,11 @@ fn a_flat(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             v => to_integer(vm.number_of(&v)?),
         };
         let list = items(vm, id).to_vec();
+        let max = vm.gc.max_array_len as usize;
         let mut out = Vec::new();
-        flatten(vm, &mut out, &list, depth.min(64.0));
+        if !flatten(vm, &mut out, &list, depth.min(64.0), max) {
+            return Err(vm.range_error("Invalid array length"));
+        }
         Ok(vm.new_array_marked_slots(out))
     })
 }
@@ -2573,6 +2909,8 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
     let (mut k, mut walked) = (fr.index(vm, 3), fr.index(vm, 5));
     match input {
         Input::Returned(r) => {
+            let max = vm.gc.max_array_len as usize;
+            let existing = len(vm, out);
             let mut flat = Vec::new();
             let r = r.get();
             // A labeled array is flattened too: what the result holds then depends on it, so its labels are met.
@@ -2596,6 +2934,9 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
                         j += 1;
                         holes(vm, &mut inner_walked, at);
                         if let Some(v) = present(vm, inner, at) {
+                            if existing.saturating_add(flat.len()) >= max {
+                                return Err(vm.range_error("Invalid array length"));
+                            }
                             flat.push(v);
                         }
                         fuel::step(vm);
@@ -2604,10 +2945,18 @@ pub(crate) fn flat_map_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step
                     let end = len(vm, inner).min(m);
                     holes(vm, &mut inner_walked, end);
                 }
-                r => flat.push(r),
+                r => {
+                    if existing >= max {
+                        return Err(vm.range_error("Invalid array length"));
+                    }
+                    flat.push(r);
+                }
             }
             vm.heap.mark_contained_slice(&flat);
             if let Kind::Array(items) = &mut vm.heap[out as usize].kind {
+                if items.len().saturating_add(flat.len()) > max {
+                    return Err(vm.range_error("Invalid array length"));
+                }
                 items.extend(flat.into_iter().map(Slot::pack));
             }
             fuel::step(vm);
@@ -2807,14 +3156,17 @@ fn a_entries(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "compiler")]
     use serde_json::json;
 
     use super::{slot_find_fwd, slot_find_rev};
+    use crate::Limits;
+    #[cfg(feature = "compiler")]
+    use crate::Runtime;
     use crate::host::RunHost;
     use crate::strings::Strings;
     use crate::value::{Slot, Value};
     use crate::vm::Vm;
-    use crate::{Limits, Runtime};
 
     #[test]
     fn slot_find_direct_edges() {
@@ -2883,6 +3235,7 @@ mod tests {
         assert_eq!(slot_find_rev(&vm, &nums, 2, Value::Num(f64::NAN)), Ok(None));
     }
 
+    #[cfg(feature = "compiler")]
     #[test]
     fn slot_array_builtins_semantics() {
         let rt = Runtime::make();
@@ -2982,6 +3335,124 @@ mod tests {
                 "try { Object.freeze([1, 2]).fill(0); return false; } catch (e) { return e instanceof TypeError; }"
             ),
             json!(true)
+        );
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn from_async_prebuilt_bytecode_covers_all_paths_and_matches_reference() {
+        let mut atoms = Strings::fresh();
+        let ref_prog = crate::compiler::compile_internal(super::FROM_ASYNC, &mut atoms)
+            .expect("reference FROM_ASYNC compiles");
+        let ref_fn = ref_prog
+            .protos
+            .iter()
+            .find(|p| p.is_async && !p.is_program)
+            .expect("reference async proto");
+        let mut built_atoms = Strings::fresh();
+        let built_prog = super::build_from_async(&mut built_atoms);
+        assert_eq!(built_prog.protos.len(), 1);
+        let built_fn = &built_prog.protos[0];
+        assert_eq!(built_fn.nparams, ref_fn.nparams);
+        assert_eq!(built_fn.meta.length, ref_fn.meta.length);
+        assert_eq!(built_fn.is_async, ref_fn.is_async);
+        assert_eq!(built_fn.is_program, ref_fn.is_program);
+        assert_eq!(built_atoms.text(built_fn.name), atoms.text(ref_fn.name));
+
+        let rt = Runtime::make();
+        let eval = |code: &str| rt.execute(code).json().expect("script succeeds");
+
+        // Sync iterable, promises, mapper + thisArg, async mapper.
+        assert_eq!(
+            eval("return await Array.fromAsync([1, Promise.resolve(2), 3])"),
+            json!([1, 2, 3])
+        );
+        assert_eq!(
+            eval(
+                r#"
+                const ctx = { mul: 10 };
+                return await Array.fromAsync(
+                    new Set([2, 3]),
+                    async function(v, i) { return v * this.mul + i; },
+                    ctx,
+                );
+                "#,
+            ),
+            json!([20, 31])
+        );
+
+        // Async iterable + mapper throw triggers AsyncIteratorClose (original error wins even if return() throws).
+        assert_eq!(
+            eval(
+                r#"
+                let closed = false;
+                const src = {
+                    [Symbol.asyncIterator]() {
+                        let n = 0;
+                        return {
+                            async next() {
+                                return n < 3 ? { value: ++n, done: false } : { value: undefined, done: true };
+                            },
+                            async return() {
+                                closed = true;
+                                throw new Error('close-err');
+                            },
+                        };
+                    },
+                };
+                let msg = '';
+                try {
+                    await Array.fromAsync(src, (v) => {
+                        if (v === 2) throw new Error('map-err');
+                        return v;
+                    });
+                } catch (e) {
+                    msg = e.message;
+                }
+                return [closed, msg];
+                "#,
+            ),
+            json!([true, "map-err"])
+        );
+
+        // Array-like with promises, fractional/negative/NaN lengths, and mapper.
+        assert_eq!(
+            eval(
+                r#"
+                const like = { length: 3.9, 0: Promise.resolve(5), 1: 6, 2: Promise.resolve(7) };
+                return await Array.fromAsync(like, (v, i) => v + i);
+                "#,
+            ),
+            json!([5, 7, 9])
+        );
+        assert_eq!(
+            eval(
+                "return [await Array.fromAsync({ length: -4 }), await Array.fromAsync({ length: NaN })]"
+            ),
+            json!([[], []])
+        );
+
+        // Validation errors: non-callable mapper checked before null/undefined items.
+        assert_eq!(
+            eval(
+                r#"
+                const errs = [];
+                for (const call of [
+                    () => Array.fromAsync(null),
+                    () => Array.fromAsync(undefined),
+                    () => Array.fromAsync([1], 42),
+                ]) {
+                    try {
+                        await call();
+                        errs.push('ok');
+                    } catch (e) {
+                        errs.push(e.name);
+                    }
+                }
+                return errs;
+                "#,
+            ),
+            json!(["TypeError", "TypeError", "TypeError"])
         );
     }
 }

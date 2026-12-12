@@ -2,6 +2,8 @@
 //! direction and the runtime configurations the reference records are replayed from `conformance/boundary.json`;
 //! these cover the rest.
 
+#![cfg(feature = "compiler")]
+
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 

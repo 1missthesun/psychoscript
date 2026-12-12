@@ -1179,8 +1179,8 @@ pub fn array_like(vm: &mut Vm, v: &Value) -> Result<Vec<Value>, Value> {
     if_labels! {
         let len = vm.count_labeled(len, "Function.prototype.apply")?;
     }
-    let n = crate::value::to_integer(vm.number_of(&len)?)
-        .clamp(0.0, crate::ops::MAX_ARRAY_LEN as f64) as usize;
+    let n = crate::value::to_integer(vm.number_of(&len)?).clamp(0.0, vm.gc.max_array_len as f64)
+        as usize;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         out.push(vm.get_elem(v, &Value::Num(i as f64))?);

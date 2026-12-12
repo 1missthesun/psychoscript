@@ -3,6 +3,8 @@
 //! a native stack overflow aborts this test process instead of failing a test. `bench/examples/value_stack_probe.rs`
 //! measures what each needs per level.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;

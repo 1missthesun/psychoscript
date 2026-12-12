@@ -1256,7 +1256,7 @@ impl Props {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn index_ptr(&self) -> Option<usize> {
         match self {
             Props::Boot(b) => b.index.as_ref().map(|m| std::ptr::from_ref(m) as usize),
@@ -1266,7 +1266,7 @@ impl Props {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     pub(crate) fn capacity(&self) -> usize {
         match self {
             Props::Empty | Props::Shared(_) | Props::Boot(_) => 0,

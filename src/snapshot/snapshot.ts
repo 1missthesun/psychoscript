@@ -119,6 +119,11 @@ export type Header = {
   readonly budget: { readonly activeMs: number }
   /** The host's own state for the run (`run.metadata`), given back on resume. */
   readonly metadata: Json
+  /**
+   * The runtime's `globalObject` when it had one: its name and `undeclaredAssignment`, which a restoring runtime takes
+   * when it has none and must match when it has one.
+   */
+  readonly globalObject?: { readonly name: string; readonly undeclaredAssignment: "throw" | "create" }
   /** Present only on session snapshots (`runtime.experimental.session`). */
   readonly session?: {
     readonly nextSource: number
@@ -207,6 +212,18 @@ export const validate = (saved: unknown): Snapshot => {
             ...(raw.suspended === true ? { suspended: true as const } : {}),
           }
         })()
+  const globalObject =
+    header.globalObject === undefined
+      ? undefined
+      : (() => {
+          const raw = object(header.globalObject, "the global object")
+          const name = string(raw.name, "globalObject.name")
+          if (!/^[A-Za-z_$][\w$]*$/.test(name)) fail("globalObject.name is not an identifier.")
+          if (raw.undeclaredAssignment !== "throw" && raw.undeclaredAssignment !== "create") {
+            fail('globalObject.undeclaredAssignment is not "throw" or "create".')
+          }
+          return { name, undeclaredAssignment: raw.undeclaredAssignment as "throw" | "create" }
+        })()
   const checked: Header = {
     build: string(header.build, "the build"),
     hosts: string(header.hosts, "the host globals"),
@@ -229,6 +246,7 @@ export const validate = (saved: unknown): Snapshot => {
     },
     budget: { activeMs: number(budget.activeMs, "the active time") },
     metadata: json(header.metadata, "the metadata"),
+    ...(globalObject === undefined ? {} : { globalObject }),
     ...(session === undefined ? {} : { session }),
   }
   const roots = array(root.roots, "the roots")

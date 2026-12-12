@@ -1,6 +1,8 @@
 //! `Limits::max_heap_bytes`: a run stops with `MemoryLimitExceeded` once what it can still reach is over the limit,
 //! in the size model it shares with the reference (`heap.rs`, `src/runtime/heap.ts` in the reference); garbage never counts.
 
+#![cfg(feature = "compiler")]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -50,6 +50,20 @@ async function wait(fn, ...args) {
   }
 }
 
+// Options as the host reads them: an object's own enumerable data properties. One of "names" that is inherited, not
+// enumerable or a getter would read as not there, so it is an error instead.
+function own(options, names, what) {
+  if (options === null || typeof options !== "object") return options
+  for (const name of names) {
+    if (!(name in options)) continue
+    const found = Object.getOwnPropertyDescriptor(options, name)
+    if (found === undefined || !found.enumerable || !("value" in found)) {
+      throw new TypeError(`${what}'s ${name} is an own, enumerable property of its options, not inherited or a getter`)
+    }
+  }
+  return options
+}
+
 // ---- bytes -------------------------------------------------------------------------------------------------------
 
 const encoder = new TextEncoder()
@@ -1112,7 +1126,8 @@ class Request {
     this.headers = new Headers(init.headers ?? (from !== null ? from.headers : undefined))
     this.redirect = init.redirect ?? (from !== null ? from.redirect : "follow")
     this.signal = init.signal ?? (from !== null ? from.signal : null)
-    // Not a web option. The JSON paths of the response that come back as secret handles.
+    // Not a web option. Where the secrets of the response are, which come back as secret handles: JSON paths, or a
+    // RegExp (as fs.read takes them).
     hide(this, "_seal", init.seal ?? (from !== null ? from._seal : undefined))
     let body
     if (init.body !== undefined && init.body !== null) body = bodyOf(init.body)
@@ -1332,9 +1347,15 @@ function material(value, what) {
   return bytes
 }
 
+// What is made from a secret comes back as a secret handle and not as bytes, unless the algorithm says
+// { seal: false } (not a web option): a digest of data that holds a handle, a signature of such data or with an HMAC
+// key made from one. { seal: true } makes anything a handle.
 const subtle = {
+  // With { contentType } (not a web option) a handle in the data is written as fetch writes it into a body of that
+  // type, so a body is hashed as it is sent.
   async digest(algorithm, data) {
-    return buffer(call(__std.crypto.digest, algorithmOf(algorithm), material(data, "The data")))
+    const made = call(__std.crypto.digest, algorithmOf(algorithm), material(data, "The data"))
+    return typeof made === "string" ? made : buffer(made)
   },
   // The key stays in the host. Its material may be a secret handle, which is how a driver signs with a secret it
   // never holds.
@@ -1344,8 +1365,7 @@ const subtle = {
     const id = call(__std.crypto.importKey, String(format), material(keyData, "Key material"), normalized)
     return new CryptoKey(id, format === "raw" ? "secret" : "private", normalized, [...(usages ?? [])])
   },
-  // With { seal: true } in the algorithm (not a web option) the signature comes back as a secret handle and not as
-  // bytes: for a signature that is the next key of a chain.
+  // A signature with a key made from a secret, the next key of a chain of HMACs, comes back as a secret handle.
   async sign(algorithm, key, data) {
     if (!(key instanceof CryptoKey)) throw new TypeError("The key is a CryptoKey from importKey.")
     const signed = call(__std.crypto.sign, algorithmOf(algorithm), key._id, material(data, "The data"))
@@ -1375,6 +1395,14 @@ const crypto = {
   randomSecret(length, alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") {
     return call(__std.crypto.randomSecret, length, String(alphabet))
   },
+  // Not a web function. Resolves with the message, which may hold secret handles, sealed to a 32-byte X25519 public
+  // key as libsodium's crypto_box_seal seals it: a Uint8Array only the private key's holder opens. GitHub takes the
+  // values of Actions secrets this way.
+  async sealedBox(publicKey, message) {
+    const key = view(publicKey)
+    if (key === undefined) throw new TypeError("The public key is an ArrayBuffer or a view of one.")
+    return call(__std.crypto.sealedBox, key, material(message, "The message"))
+  },
 }
 
 // ---- env, fs, process, time --------------------------------------------------------------------------------------
@@ -1385,8 +1413,11 @@ const env = {
 }
 
 const fs = {
-  // Bytes, text with "utf8" or { encoding: "utf8" }, or a secret handle with { secret: true }.
-  read: (path, options) => wait(__std.fs.read, String(path), options),
+  // Bytes, text with "utf8" or { encoding: "utf8" }, or a secret handle with { secret: true }. With { seal } the
+  // file's secrets come back as handles and the rest as text: { seal: ["$.token"] } seals the values at those paths
+  // of a JSON file (written again), and { seal: /key = (.+)/m } what each match's groups capture in a text file (its
+  // whole match without groups).
+  read: async (path, options) => wait(__std.fs.read, String(path), own(options, ["encoding", "secret", "seal"], "fs.read")),
   // Text or bytes, written through a temporary file. { mode } sets the file's mode.
   write: (path, data, options) => wait(__std.fs.write, String(path), typeof data === "string" ? data : chunkBytes(data), options),
   // [{ name, type }], sorted by name.
@@ -1399,10 +1430,16 @@ const fs = {
 
 const process = {
   // Runs [program, ...arguments] and resolves with { code, signal, stdout, stderr, truncated }. The child gets
-  // exactly the environment of { env }. { cwd, stdin, timeoutMs } are optional.
-  exec: (command, options = {}) => {
-    const given = options.stdin === undefined || typeof options.stdin === "string" ? options : { ...options, stdin: chunkBytes(options.stdin) }
-    return wait(__std.process.exec, [...command].map(String), given)
+  // exactly the environment of { env }. { cwd, stdin, timeoutMs } are optional. With { seal }, as fs.read takes it,
+  // the secrets of what the command prints come back in stdout as handles: { seal: ["$.SecretAccessKey"] } for JSON,
+  // a RegExp for text.
+  exec: async (command, options) => {
+    own(options, ["env", "cwd", "stdin", "timeoutMs", "seal"], "process.exec")
+    // Input that isn't text goes as bytes, beside the options and not in a copy of them, which would read as other
+    // options than the program gave.
+    const stdin = options?.stdin
+    const input = stdin === undefined || stdin === null || typeof stdin === "string" ? undefined : chunkBytes(stdin)
+    return wait(__std.process.exec, [...command].map(String), options, input)
   },
 }
 
