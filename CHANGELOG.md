@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fix (`globalObject`, sessions): looking up a name the global object doesn't have (`typeof missing`, a failed read or
+  assignment) no longer counts as a use of its binding. Before, a miss on a resident global object kept `trim()` from
+  unloading it, so a host re-saved the whole object every cell, and made a fresh one look used (`lastUsedCell` > 0). A
+  name it has, or an assignment it takes, still counts.
+
 - Rust: `Limits::max_result_bytes` gives the run's result a limit of its own. Set, a result up to it comes back whole
   whatever `max_output_bytes` is, which then bounds the logs alone, and a larger one fails the run with the new kind
   `ResultLimitExceeded` ("The result is N bytes of JSON, over its limit of M bytes") instead of becoming a truncated

@@ -1930,6 +1930,7 @@ export class Vm {
       if (this.globalObject !== undefined && this.mayHaveGlobal(name)) {
         const slot = own(this.globalTarget(frame, pc, sp), name)
         if (slot !== undefined) {
+          this.useGlobal()
           const value = this.globalProperty(slot, frame, name, pc, sp)
           return mode === 1 ? typeofValue(value) : value
         }
@@ -1962,6 +1963,7 @@ export class Vm {
       const target = this.globalTarget(frame, pc, sp)
       const slot = own(target, name)
       if (slot !== undefined || this.globalObject.create) {
+        this.useGlobal()
         frame.pc = pc
         frame.sp = sp - 1
         if (slot !== undefined && !("value" in slot)) throw this.globalAccessor(name, fcode, pc)
@@ -1988,23 +1990,28 @@ export class Vm {
     return set.has(name)
   }
 
-  // The global object: its session binding (loaded first when unloaded), or the run's global binding.
+  // The global object: its session binding (loaded first when unloaded), or the run's global binding. Looking in it
+  // isn't a use of the binding: only finding the name (`useGlobal`) is, so a session's misses never keep it from
+  // being unloaded or make a fresh one look used.
   private globalTarget(frame: Frame, pc: number, sp: number): Obj {
     const name = this.globalObject!.name
     const cell = this.globalCell
     const value = cell === undefined ? this.ctx.globalScope.get(name)?.value : cell.v
-    if (cell !== undefined) {
-      if (this.unloadedCount > 0 && value instanceof UnloadedCell) {
-        frame.pc = instructionStart(frame.code.code, pc)
-        frame.sp = sp
-        throw value
-      }
-      if (cell.used < this.currentCell) cell.used = this.currentCell
+    if (cell !== undefined && this.unloadedCount > 0 && value instanceof UnloadedCell) {
+      frame.pc = instructionStart(frame.code.code, pc)
+      frame.sp = sp
+      throw value
     }
     if (isPlainObject(value)) return value
     frame.pc = pc
     frame.sp = sp
     throw typeError(`The global object '${name}' isn't a plain object.`, frame.code.siteAt(pc))
+  }
+
+  // A bare name found on the global object, or assigned to it: a use of the session binding that holds it.
+  private useGlobal(): void {
+    const cell = this.globalCell
+    if (cell !== undefined && cell.used < this.currentCell) cell.used = this.currentCell
   }
 
   // A data property's value; bare names don't reach accessors, which would run program code in the middle of the op.
