@@ -24,8 +24,7 @@ export type Limits = {
 }
 
 /**
- * How a host call's arguments carry program values the host can't hold. Every host function in the runtime gets its
- * arguments this way; the run's result only takes `functions: "mark"`.
+ * How values cross between the program and host functions. The run's result only takes `functions: "mark"`.
  */
 export type Translate = {
   /**
@@ -41,6 +40,8 @@ export type Translate = {
    * to settle and use its value. A rejection fails the call with its reason.
    */
   readonly promises?: "error" | "await" | undefined
+  /** Copy ArrayBuffers in both directions as Uint8Arrays (the default) or preserve their type. */
+  readonly arrayBuffers?: "bytes" | "preserve" | undefined
 }
 
 /** A runtime's global object; see `Options.globalObject`. */
@@ -70,7 +71,7 @@ export type Options<G extends Globals = Globals> = {
   readonly modules?: Readonly<Record<string, string>> | undefined
   /** Budgets every run gets; none by default. */
   readonly limits?: Limits | undefined
-  /** How host calls receive program functions and promises inside arguments; both fail the call by default. */
+  /** How functions, promises and ArrayBuffers cross the host boundary. */
   readonly translate?: Translate | undefined
   /**
    * The JavaScript engine running psychoscript: `"jsc"` (Bun, Safari), `"v8"` (Node, Chrome) or `"spidermonkey"`
@@ -144,6 +145,7 @@ export const makeSetup = <R>(options: Options<Globals>): Setup<R> => {
     translate: {
       functions: options.translate?.functions ?? "error",
       promises: options.translate?.promises ?? "error",
+      arrayBuffers: options.translate?.arrayBuffers ?? "bytes",
     },
     idle: options.reuse === false ? undefined : idle,
     globalObject: validateGlobalObject(options.globalObject),

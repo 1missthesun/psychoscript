@@ -246,6 +246,30 @@ describe("the host boundary", () => {
       }),
     ).toEqual([true, 3, 3])
   })
+
+  test("preserving ArrayBuffers copies their memory in both directions", async () => {
+    const source = new Uint8Array([1, 2])
+    const runtime = Runtime.make({
+      translate: { arrayBuffers: "preserve" },
+      globals: () => ({
+        give: async () => source.buffer,
+        take: (buffer: ArrayBuffer) => {
+          const view = new DataView(buffer)
+          view.setUint8(1, 4)
+          return buffer
+        },
+      }),
+    })
+    const result = await runtime.execute(`
+      const buffer = await give()
+      const view = new DataView(buffer)
+      view.setUint8(0, 3)
+      const copy = take(buffer)
+      return [buffer instanceof ArrayBuffer, copy instanceof ArrayBuffer, [...new Uint8Array(buffer)], [...new Uint8Array(copy)]]
+    `)
+    expect(result).toMatchObject({ ok: true, value: [true, true, [3, 2], [3, 4]] })
+    expect([...source]).toEqual([1, 2])
+  })
 })
 
 describe("snapshots", () => {
@@ -279,14 +303,23 @@ describe("snapshots", () => {
   })
 
   test("survive a suspend to bytes and a resume in a fresh runtime", async () => {
+    const started = Promise.withResolvers<void>()
     const make = (hang: boolean) =>
       Runtime.make({
+        translate: { arrayBuffers: "preserve" },
         globals: () => ({
-          wait: Host.fn(() => (hang ? new Promise(() => {}) : null), { type: "async", idempotent: true }),
+          give: () => new ArrayBuffer(4),
+          wait: Host.fn(
+            () => {
+              started.resolve()
+              return hang ? new Promise(() => {}) : null
+            },
+            { type: "async", idempotent: true },
+          ),
         }),
       })
     const program = make(true).program(
-      `const buffer = new ArrayBuffer(4)
+      `const buffer = give()
        const bytes = new Uint8Array(buffer)
        const tail = bytes.subarray(2)
        await wait()
@@ -295,7 +328,7 @@ describe("snapshots", () => {
       { runId: "r" },
     )
     const running = program.run()
-    await Bun.sleep(5)
+    await started.promise
     const suspended = await program.suspend()
     await running
     if (!("state" in suspended)) throw new Error("expected a suspended run")

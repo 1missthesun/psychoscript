@@ -919,7 +919,7 @@ export class ArrayBufferObj extends Wrapper {
   override inspect() {
     return `ArrayBuffer { byteLength: ${this.data.byteLength} }`
   }
-  /** Host functions get bytes as a Uint8Array, whatever holds them. */
+  /** The default host representation, unless the runtime preserves ArrayBuffers. */
   override toHost() {
     return new Uint8Array(this.data.slice(0))
   }

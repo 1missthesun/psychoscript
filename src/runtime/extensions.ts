@@ -27,6 +27,7 @@ import {
   hidden,
   keys,
   Arr,
+  ArrayBufferObj,
   Bytes,
   type HostTypedArray,
   typedArray,
@@ -92,7 +93,7 @@ const setterOnly = (slot: Slot): boolean => !("value" in slot) && slot.get === u
 export const hostGlobals = <R>(
   ctx: Interpreter<R>,
   globals: Readonly<Record<string, unknown>>,
-  translate: Required<Translate> = { functions: "error", promises: "error" },
+  translate: Required<Translate> = { functions: "error", promises: "error", arrayBuffers: "bytes" },
   adapt?: (value: unknown, call: Call) => unknown,
   // The runtime's `limits.maxValueDepth`.
   maxDepth = DEFAULT_VALUE_DEPTH,
@@ -159,6 +160,7 @@ export const hostGlobals = <R>(
     if (!(value instanceof Obj) || isOpaque(value)) {
       throw typeError(`${label} contains ${describeValue(value)}, which cannot be passed to the host.`)
     }
+    if (translate.arrayBuffers === "preserve" && value instanceof ArrayBufferObj) return value.data.slice(0)
     seen.add(value)
     const next = (item: Value) => {
       const copied = toHost(item, label, depth + 1, seen, waiting, back)
@@ -494,7 +496,8 @@ export const hostGlobals = <R>(
         // Only a real buffer has bytes to view; anything else would be read as array-like and lose them silently.
         if (view.buffer !== value)
           throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)
-        return new Bytes(builtins.Uint8Array, new Uint8Array(view))
+        const bytes = new Bytes(builtins.Uint8Array, new Uint8Array(view))
+        return translate.arrayBuffers === "preserve" ? bytes.bufferObj(builtins) : bytes
       }
       if (value instanceof Error) {
         if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
