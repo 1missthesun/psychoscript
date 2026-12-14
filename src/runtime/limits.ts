@@ -15,7 +15,7 @@ export const MAX_PENDING_PROMISES = 10_000
  * Deepest nesting a value may have when it crosses to or from the host, or `JSON.stringify` copies it on its fast path,
  * unless `limits.maxValueDepth` says otherwise.
  */
-export const DEFAULT_VALUE_DEPTH = 32
+export const DEFAULT_VALUE_DEPTH = 256
 /** The most `limits.maxValueDepth` may be: those copies recurse once a level. */
 export const MAX_VALUE_DEPTH_LIMIT = 256
 /** The depth the prelude walk (a result holding a promise or a `toJSON`, `JSON.stringify` with a replacer) allows, at the least. */

@@ -753,9 +753,9 @@ programs.push(
     doc + "; const t = { x: [1, 2, { toJSON: () => 7 }], y: doc }",
     "JSON.stringify(t); JSON.stringify([doc, { toJSON() { return 1 } }])",
   ),
-  // Past depth 100 the internal walk throws through `$Throw`.
+  // Past the depth limit the internal walk throws through `$Throw`.
   after(
-    "let deep = 1; for (let i = 0; i < 101; i++) deep = { deep }",
+    "let deep = 1; for (let i = 0; i < 257; i++) deep = { deep }",
     "for (let j = 0; j < 37; j++) try { JSON.stringify(deep, (k, v) => v) } catch {}",
   ),
   // The native walk gives up at its 2,048th visit of an object it has seen already.
@@ -796,9 +796,9 @@ programs.push(
   `return await send({ p: Promise.resolve(1), t: { toJSON() { throw new TypeError('tj') } } }).catch((e) => [e.name, e.message])`,
   `return await send({ p: Promise.resolve(1), b: new Uint8Array(1) }).catch((e) => [e.name, e.message])`,
   `const a = { p: Promise.resolve(1) }; const b = { a }; return await send({ x: [b, b] })`,
-  `let o = 1; for (let i = 0; i < 40; i++) o = { o }; return await send({ p: Promise.resolve(1), o }).then((r) => { let n = 0; while (r.o) { r = r.o; n++ } return n }, (e) => [e.name, e.message])`,
-  `let o = 1; for (let i = 0; i < 120; i++) o = { o }; return await send({ p: Promise.resolve(1), o }).catch((e) => [e.name, e.message])`,
-  `let o = Promise.resolve(1); for (let i = 0; i < 40; i++) o = { o }; return await send(o).catch((e) => [e.name, e.message])`,
+  `let o = 1; for (let i = 0; i < 260; i++) o = { o }; return await send({ p: Promise.resolve(1), o }).then((r) => { let n = 0; while (r.o) { r = r.o; n++ } return n }, (e) => [e.name, e.message])`,
+  `let o = 1; for (let i = 0; i < 300; i++) o = { o }; return await send({ p: Promise.resolve(1), o }).catch((e) => [e.name, e.message])`,
+  `let o = Promise.resolve(1); for (let i = 0; i < 260; i++) o = { o }; return await send(o).catch((e) => [e.name, e.message])`,
   `return await send(1, Promise.resolve(2)).catch((e) => [e.name, e.message])`,
   `const log = []; const p = send({ a: { toJSON(k) { log.push('toJSON ' + k); return 1 } }, p: Promise.resolve(2) }); log.push('after'); return [log, await p]`,
   `const log = []; const p = send({ p: Promise.resolve(1), t: { toJSON() { log.push('late'); return 2 } } }); log.push('after'); await p; return log`,
@@ -812,8 +812,8 @@ programs.push(
   `return { then(done) { done({ y: Promise.resolve(2) }) } }`,
   `return { a: Promise.reject(new TypeError('rejected')) }`,
   `return { a: Promise.resolve(1), t: { toJSON() { throw new RangeError('tj') } } }`,
-  `let o = Promise.resolve(1); for (let i = 0; i < 40; i++) o = { o }; return o`,
-  `let o = 1; for (let i = 0; i < 120; i++) o = { o }; return { p: Promise.resolve(1), o }`,
+  `let o = Promise.resolve(1); for (let i = 0; i < 260; i++) o = { o }; return o`,
+  `let o = 1; for (let i = 0; i < 300; i++) o = { o }; return { p: Promise.resolve(1), o }`,
   `const log = []; Promise.resolve().then(() => log.push('job')); return { log, p: Promise.resolve(1).then(() => log.push('then')) }`,
   `return hold({ query: Promise.resolve('echo') }).items.length`,
   `function f() { return hold({ query: Promise.resolve('echo') }).items.length } return f()`,
@@ -894,7 +894,7 @@ programs.push(
   after("", "for (let j = 0; j < 37; j++) await Promise.resolve(j).finally(() => 0)"),
   after("", "for (let j = 0; j < 37; j++) await Promise.try(() => j)"),
   after(
-    "let o = 1; for (let i = 0; i < 101; i++) o = { o }",
+    "let o = 1; for (let i = 0; i < 257; i++) o = { o }",
     "for (let j = 0; j < 37; j++) await send({ p: Promise.resolve(1), o }).catch(() => 0)",
   ),
   during(

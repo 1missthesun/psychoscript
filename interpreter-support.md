@@ -56,7 +56,7 @@ the ultimate source of truth. Upstream test262 files run verbatim from `test/tes
       Node presents a CommonJS module. Anything else throws, and `import()` of it rejects. `export` is a parse error,
       and an import below the top level throws.
 - [x] Cooperative timeout, output bounding, and unrestricted host-call concurrency.
-- [x] `limits.maxValueDepth` (32 by default, 1 to 256): how deep a value may nest where it crosses between the program
+- [x] `limits.maxValueDepth` (256 by default, 1 to 256): how deep a value may nest where it crosses between the program
       and the host, in either direction, and where `JSON.stringify` copies it. Deeper fails with a `TypeError` naming
       where (`Argument 1 to f`), a `RangeError` for the result and `JSON.stringify`. The walk a result takes when it
       holds a promise or a program `toJSON` (and `JSON.stringify` with a replacer) allows the larger of the limit and

@@ -6,6 +6,9 @@
   directions across the JavaScript host boundary, including `StreamingResponse.arrayBuffer()`. The default still
   copies them as `Uint8Array`s.
 
+- `limits.maxValueDepth` defaults to 256, the most it may be, instead of 32, in both engines. Values nested 33 to 256
+  levels deep now cross to and from the host and through `JSON.stringify`; set `maxValueDepth: 32` for the old limit.
+
 - Opt-in erasable TypeScript stripping in the TypeScript engine: pass `{ typescript: true }` to `Runtime.make`,
   `execute`, `program`, `compile`, `parseProgram`, `experimental.session`, `experimental.restore`,
   `experimental.resume`, or `session.eval`/`session.program` to erase type-only syntax (annotations, `interface`,

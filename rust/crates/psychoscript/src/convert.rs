@@ -11,7 +11,7 @@ use crate::{Data, DiagnosticKind, HostString};
 
 /// The deepest nesting a value may have where it crosses between the program and the host, and `JSON.stringify`
 /// copies on its fast path, unless [`Limits::max_value_depth`](crate::Limits::max_value_depth) says otherwise.
-pub const DEFAULT_VALUE_DEPTH: usize = 32;
+pub const DEFAULT_VALUE_DEPTH: usize = 256;
 /// The most [`Limits::max_value_depth`](crate::Limits::max_value_depth) may be. The copies recurse on the native stack
 /// once a level; at this depth they fit the stack a run has (measured in `tests/value_depth.rs`).
 pub const MAX_VALUE_DEPTH_LIMIT: usize = 256;
