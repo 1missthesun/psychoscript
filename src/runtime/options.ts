@@ -16,7 +16,7 @@ export type Limits = {
   readonly maxOutputBytes?: number
   /**
    * The deepest nesting a value may have where it crosses between the program and the host: the result, a host call's
-   * arguments and what it returns. `JSON.stringify` copies to the same depth. 32 by default; from 1 to 256, as the
+   * arguments and what it returns. `JSON.stringify` copies to the same depth. 256 by default; from 1 to 256, as the
    * copies recurse once a level. A value nested deeper fails with a `TypeError` (a `RangeError` for the result and
    * `JSON.stringify`).
    */

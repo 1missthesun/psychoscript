@@ -313,7 +313,7 @@ defects become an `ExecutionFailure`.
 | ---------------- | ------- | -------------------------------------------------------------------------------------------- |
 | `timeoutMs`      | none    | Active time a run may take, summed across resumes; checked between VM steps.                 |
 | `maxOutputBytes` | none    | UTF-8 bytes kept from the result and logs (warnings get an equal budget); the rest is cut.    |
-| `maxValueDepth`  | 32      | How deep a value may nest where it crosses to or from the host, and in `JSON.stringify`; 1 to 256. |
+| `maxValueDepth`  | 256     | How deep a value may nest where it crosses to or from the host, and in `JSON.stringify`; 1 to 256. |
 
 A value nested deeper than `maxValueDepth` fails with a `TypeError` in a host call's arguments or what it returns, and
 a `RangeError` in the result and `JSON.stringify`. The walk a result takes when it holds a promise or a `toJSON` (and

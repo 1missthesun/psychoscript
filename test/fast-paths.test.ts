@@ -18,19 +18,19 @@ describe("plain host results", () => {
   test("a primitive past the depth limit fails as an object there would", async () => {
     expect(
       await fromHost(
-        nested(32, 1),
+        nested(256, 1),
         "let v = got(); let n = 0; while (typeof v === 'object') { v = v.a; n++ } return [n, v]",
       ),
-    ).toMatchObject({ ok: true, value: [32, 1] });
+    ).toMatchObject({ ok: true, value: [256, 1] });
     for (const leaf of [1, { b: 1 }]) {
-      const result = await fromHost(nested(33, leaf));
+      const result = await fromHost(nested(257, leaf));
       expect(result).toMatchObject({ ok: false });
       if (!result.ok)
         expect(result.error.message).toContain(
-          "exceeds the maximum value depth of 32",
+          "exceeds the maximum value depth of 256",
         );
     }
-    const array = await fromHost([nested(32, [1])]);
+    const array = await fromHost([nested(256, [1])]);
     expect(array).toMatchObject({ ok: false });
   });
 

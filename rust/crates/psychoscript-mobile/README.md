@@ -56,7 +56,7 @@ knows nothing of the format. An encoder is Rust: a host's own crate that links t
 (with `EncodeStep` for a step and `EncodePosts` for a live run's posts), wraps it with `ValueEncoder::new`, and exports
 a function returning it. Runs with an encoder pass program functions to the host as
 markers (psychoscript `translate: { functions: "mark" }`), and run with the encoder's boundary value depth
-(`EncodeValues::max_value_depth`, else the language's 32).
+(`EncodeValues::max_value_depth`, else the language's 256).
 
 - **Checked before running.** `runBytes` and `startLive` with an encoder first let it check the program's first line
   (`EncodeValues::check`); a refused program doesn't run, and the call fails with `Runtime` of the encoder's kind and
