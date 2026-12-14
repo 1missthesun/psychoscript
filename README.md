@@ -208,7 +208,9 @@ template's host tag receives both the cooked strings and their original `raw` st
   promises. `functions: "mark"` puts `Host.functionMarker` where each function was, in arguments and in the run's
   result, so the host sees where they were; it can't call them, and can't pass a marker back. `functions: "source"`
   puts the function's text in its place, the string `fn.toString()` gives (`function name() { [native code] }` for a
-  built-in, bound or host function); the run's result still leaves functions out.
+  built-in, bound or host function); the run's result still leaves functions out. `arrayBuffers: "preserve"` copies
+  `ArrayBuffer`s as `ArrayBuffer`s in both directions, including `StreamingResponse.arrayBuffer()` results. By
+  default (`"bytes"`) they cross as `Uint8Array`s.
 
 ```ts
 import { Host, Runtime } from "psychoscript"

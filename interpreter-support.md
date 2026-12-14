@@ -808,10 +808,10 @@ Host functions a host opts in through `Host.fn`, `Host.getter`, `Host.durableFn`
       has the run's context.
 - [x] Every value crossing in either direction is converted, never shared: plain objects and arrays are copied,
       `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`, `Map`, `Set`, and `Uint8Array` become fresh copies with
-      their contents converted (a program `ArrayBuffer` or `DataView` reaches a host function as a `Uint8Array` copy
-      of exactly the bytes it holds or views, a typed array as a copy of its kind, a `Buffer` as a `Buffer`; a host
-      `ArrayBuffer` comes in as a `Uint8Array`, a host typed array as a copy of its kind),
-      errors cross as errors with their name, message, `cause`, and own enumerable data, and a `__proto__` key is
+      their contents converted. Typed arrays keep their kind, including `Buffer`. An `ArrayBuffer` crosses in either
+      direction as a `Uint8Array` by default or as an `ArrayBuffer` with `translate: { arrayBuffers: "preserve" }`.
+      A program `DataView` reaches a host function as a `Uint8Array` copy of exactly the bytes it views.
+      Errors cross as errors with their name, message, `cause`, and own enumerable data, and a `__proto__` key is
       dropped. Functions, generators,
       un-awaited promises, and symbols cannot be passed in; a class instance, a symbol, or a BigInt cannot come out.
 - [x] A host function inside a result becomes a program function whose calls cross the same way, so a result can
