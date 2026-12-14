@@ -13,16 +13,16 @@ const t = (f) => {
 const obj = (o) => ({ o })
 const arr = (o) => [o]
 return [
-  t(() => JSON.stringify(nest(32, 1, obj)).length),
-  t(() => JSON.stringify(nest(33, 1, obj)).length),
-  t(() => JSON.stringify(nest(32, {}, obj)).length),
-  t(() => JSON.stringify(nest(33, {}, obj)).length),
-  t(() => JSON.stringify(nest(32, 1, arr)).length),
-  t(() => JSON.stringify(nest(33, 1, arr)).length),
-  t(() => JSON.stringify(nest(33, undefined, obj)).length),
-  t(() => JSON.stringify(nest(100, 1, obj), (k, v) => v).length),
-  t(() => JSON.stringify(nest(101, 1, obj), (k, v) => v).length),
-  t(() => JSON.stringify(nest(40, 1, obj), null, 1).length),
-  t(() => JSON.stringify(nest(40, { toJSON: () => 1 }, obj)).length),
-  t(() => JSON.stringify([nest(20, { toJSON: () => 1 }, obj), nest(40, 1, obj)]).length),
+  t(() => JSON.stringify(nest(256, 1, obj)).length),
+  t(() => JSON.stringify(nest(257, 1, obj)).length),
+  t(() => JSON.stringify(nest(256, {}, obj)).length),
+  t(() => JSON.stringify(nest(257, {}, obj)).length),
+  t(() => JSON.stringify(nest(256, 1, arr)).length),
+  t(() => JSON.stringify(nest(257, 1, arr)).length),
+  t(() => JSON.stringify(nest(257, undefined, obj)).length),
+  t(() => JSON.stringify(nest(256, 1, obj), (k, v) => v).length),
+  t(() => JSON.stringify(nest(257, 1, obj), (k, v) => v).length),
+  t(() => JSON.stringify(nest(260, 1, obj), null, 1).length),
+  t(() => JSON.stringify(nest(260, { toJSON: () => 1 }, obj)).length),
+  t(() => JSON.stringify([nest(20, { toJSON: () => 1 }, obj), nest(250, 1, obj)]).length),
 ]

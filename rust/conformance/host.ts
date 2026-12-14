@@ -331,7 +331,10 @@ return [thrown instanceof RangeError, thrown.message, sent instanceof Promise, a
     limits: { maxValueDepth: 4 },
   },
   // A result that holds a promise takes a walk, which allows at least 100 levels.
-  { code: `const deep = (n) => { let v = 0; for (let i = 0; i < n; i++) v = i % 2 ? [v] : { c: v }; return v }; return [Promise.resolve(1), deep(101)]` },
+  {
+    code: `const deep = (n) => { let v = 0; for (let i = 0; i < n; i++) v = i % 2 ? [v] : { c: v }; return v }; return [Promise.resolve(1), deep(101)]`,
+    limits: { maxValueDepth: 4 },
+  },
   // Warnings: rejections nothing handled.
   { code: `Promise.reject(new Error("x")); return 1` },
   { code: `const p = Promise.reject(1); await null; p.catch(() => 0); return 2` },

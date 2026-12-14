@@ -29,8 +29,27 @@ const runtime = (limits?: Runtime.Limits) => {
 const message = (result: Runtime.Result | Runtime.Outcome) => (result.ok === false ? result.error.message : undefined)
 
 describe("limits.maxValueDepth", () => {
-  test("the default is 32, with the same errors as before", async () => {
+  test("the default is 256", async () => {
     for (const limits of [undefined, {}]) {
+      const { run, taken } = runtime(limits)
+      // 128 nodes: 255 deep; 129 nodes: 257.
+      expect(await run(`${view(128)} take(v); give(128); JSON.stringify(v); return [Promise.resolve(v)]`)).toMatchObject({
+        ok: true,
+      })
+      expect(taken).toEqual([hostView(128)])
+      expect(message(await run(`${view(129)} take(v)`))).toStartWith(
+        "TypeError: Argument 1 to take exceeds the maximum value depth of 256.",
+      )
+      expect(message(await run(`give(129)`))).toContain("exceeds the maximum value depth of 256.")
+      expect(message(await run(`${view(129)} return v`))).toStartWith("RangeError: Value exceeds the maximum depth of 256.")
+      expect(message(await run(`${view(129)} JSON.stringify(v)`))).toStartWith(
+        "RangeError: Value exceeds the maximum depth of 256.",
+      )
+    }
+  })
+
+  test("32 gives the errors a shallow limit gives", async () => {
+    for (const limits of [{ maxValueDepth: 32 }]) {
       const { run, taken } = runtime(limits)
       // 16 nodes: 31 deep; 17 nodes: 33.
       expect(await run(`${view(16)} take(v); give(16); JSON.stringify(v); return v`)).toMatchObject({ ok: true })
@@ -111,10 +130,10 @@ describe("limits.maxValueDepth", () => {
     }
     const plain = await suspended()
     expect(plain.header.limits).toEqual({ timeoutMs: null, maxOutputBytes: null })
-    expect(message(plain.again)).toStartWith("RangeError: Value exceeds the maximum depth of 32.")
-    const deep = await suspended({ maxValueDepth: 202 })
-    expect(deep.header.limits).toEqual({ timeoutMs: null, maxOutputBytes: null, maxValueDepth: 202 })
-    expect(deep.again).toMatchObject({ ok: true, value: hostView(100) })
+    expect(plain.again).toMatchObject({ ok: true, value: hostView(100) })
+    const shallow = await suspended({ maxValueDepth: 32 })
+    expect(shallow.header.limits).toEqual({ timeoutMs: null, maxOutputBytes: null, maxValueDepth: 32 })
+    expect(message(shallow.again)).toStartWith("RangeError: Value exceeds the maximum depth of 32.")
   })
 })
 
