@@ -1026,6 +1026,9 @@ impl Heap {
         let mut heap = Heap::with_capacity(34);
         heap.len = objs.len();
         heap.base = Base::Boot(objs.clone());
+        // `slot`/`slot_mut` index the base by this cached length (D26); without it every boot object
+        // is looked up in the empty chunk list (rune-psychoscript starts its VMs from a BootImage).
+        heap.base_len = objs.len();
         heap.weak = weak;
         heap
     }
