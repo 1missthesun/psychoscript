@@ -3276,6 +3276,7 @@ impl<'a, 's> Compiler<'a, 's> {
             self_sym,
             text: Some([f.span.start, f.span.end]),
             min_call_pos,
+            node_pos: f.span.start,
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -3307,6 +3308,7 @@ impl<'a, 's> Compiler<'a, 's> {
             self_sym: None,
             text: Some([f.span.start, f.span.end]),
             min_call_pos: f.span.start,
+            node_pos: f.span.start,
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -3372,7 +3374,7 @@ impl<'a, 's> Compiler<'a, 's> {
             && let Some(captured) = spec.scope.and_then(|s| self.args_owner.get(&s).copied())
         {
             self.f().needs_extra = true;
-            self.emit(Op::Arguments);
+            self.emit_at(spec.node_pos, Op::Arguments);
             let store = if captured {
                 let c = self.new_cell();
                 self.emit(Op::NewCell(c));
@@ -3416,7 +3418,7 @@ impl<'a, 's> Compiler<'a, 's> {
             self.bind_pattern(&p.pattern, BindMode::Init)?;
         }
         if let Some(rest) = rest {
-            self.emit(Op::Rest(nparams));
+            self.emit_at(rest.rest.span.start, Op::Rest(nparams));
             self.bind_pattern(&rest.rest.argument, BindMode::Init)?;
         }
         if spec.is_generator {
@@ -5644,6 +5646,8 @@ struct FnSpec<'a, 'n> {
     text: Option<[u32; 2]>,
     /// Earliest source offset in the immediate parent function at which this closure can execute.
     min_call_pos: u32,
+    /// The function node's start offset, where its implicit `Op::Arguments` prologue points.
+    node_pos: u32,
 }
 
 impl<'a> FnState<'a> {
@@ -6086,6 +6090,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self_sym: None,
                     text: Some([c.span.start, c.span.end]),
                     min_call_pos: c.span.start,
+                    node_pos: d.span.start,
                 })?
             }
             None => self.compile_function(FnSpec {
@@ -6102,6 +6107,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 self_sym: None,
                 text: Some([c.span.start, c.span.end]),
                 min_call_pos: c.span.start,
+                node_pos: c.span.start,
             })?,
         };
         self.pos = c.span.start;
@@ -6151,7 +6157,7 @@ impl<'a, 's> Compiler<'a, 's> {
                         }
                         false => d.span.start,
                     };
-                    self.closure_for_method(&d.value, "", [start, d.span.end])?;
+                    self.closure_for_method(&d.value, "", [start, d.span.end], d.span.start)?;
                     self.pos = d.span.start;
                     self.emit(Op::DefineMethod(key, flags));
                 }
@@ -6173,6 +6179,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 self_sym: None,
                 text: None,
                 min_call_pos: c.span.start,
+                node_pos: c.span.start,
             })?;
             self.pos = c.span.start;
             self.emit(Op::Closure(idx));
@@ -6199,6 +6206,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 self_sym: None,
                 text: None,
                 min_call_pos: c.span.start,
+                node_pos: c.span.start,
             })?;
             self.pos = c.span.start;
             self.emit(Op::Dup);
@@ -6217,7 +6225,13 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     /// A method's closure: a function that may use `super`.
-    fn closure_for_method(&mut self, f: &'a Function<'a>, name: &str, text: [u32; 2]) -> R<()> {
+    fn closure_for_method(
+        &mut self,
+        f: &'a Function<'a>,
+        name: &str,
+        text: [u32; 2],
+        node_pos: u32,
+    ) -> R<()> {
         let Some(body) = &f.body else {
             return Err(unsupported("Function declarations without a body", f.span));
         };
@@ -6235,6 +6249,7 @@ impl<'a, 's> Compiler<'a, 's> {
             self_sym: None,
             text: Some(text),
             min_call_pos: f.span.start,
+            node_pos,
         })?;
         self.emit(Op::Closure(idx));
         Ok(())
@@ -6333,6 +6348,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self_sym: None,
                     text: Some(text),
                     min_call_pos: f.span.start,
+                    node_pos: text[0],
                 })?;
                 self.emit(Op::Closure(idx));
                 Ok(())

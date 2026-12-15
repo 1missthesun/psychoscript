@@ -1506,6 +1506,22 @@ impl Vm {
         self.alloc_checked(Obj::new_contained(Some(proto), Kind::Array(items), false))
     }
 
+    /// `new_array` for inline dispatch-loop instructions whose `pc` has not been flushed: returns `Id::MAX` only when
+    /// this allocation raises `ObjectLimitExceeded`, so `throw!` records the exact instruction site.
+    #[inline(never)]
+    fn new_array_op(&mut self, items: Vec<Value>) -> Id {
+        if !items.is_empty() {
+            self.heap.mark_contained_slice(&items);
+        }
+        let mut slots = Vec::with_capacity(items.len());
+        slots.extend(items.into_iter().map(Slot::pack));
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += crate::heap::ELEMENT_BYTES * slots.len() as u64;
+        }
+        let proto = self.realm.array_proto;
+        self.alloc_checked(Obj::new_contained(Some(proto), Kind::Array(slots), false))
+    }
+
     pub fn char_str(&mut self, c: u16) -> Value {
         match self.char_strs.get(c as usize) {
             Some(s) => Value::Str(*s),
@@ -5852,7 +5868,10 @@ impl Vm {
                         let proto = self.realm.object_proto;
                         let len = Value::Num(items.len() as f64);
                         self.heap.mark_contained_slots(&items);
-                        let id = self.alloc(Obj::new(Some(proto), Kind::Arguments(items)));
+                        let id = self.alloc_checked(Obj::new(Some(proto), Kind::Arguments(items)));
+                        if id == Id::MAX {
+                            throw!(Value::Undef);
+                        }
                         let lk = self.names.length;
                         self.define_hidden(id, lk, len);
                         let values = Value::Obj(self.realm.arguments_values);
@@ -5861,8 +5880,11 @@ impl Vm {
                     }
                     Op::Rest(_) => {
                         let extra = self.frames[fi].extra.to_vec();
-                        let a = self.new_array(extra);
-                        self.push(a);
+                        let id = self.new_array_op(extra);
+                        if id == Id::MAX {
+                            throw!(Value::Undef);
+                        }
+                        self.push(Value::Obj(id));
                     }
 
                     Op::GetProp(a, slot) => {
@@ -7970,6 +7992,7 @@ impl Vm {
                         }
                     }
                     Op::ForIn(slot) => {
+                        self.frames[fi].pc = pc;
                         let v = self.pop();
                         tri!(self.for_in_source(&v));
                         let keys = tri!(self.for_in_list(&v));
