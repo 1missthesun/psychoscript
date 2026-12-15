@@ -668,7 +668,7 @@ impl RunHost {
     pub(crate) fn call(
         &self,
         call: u64,
-        site: Option<(u32, u32, std::sync::Arc<str>)>,
+        site: Option<crate::host_function::SiteCode>,
     ) -> crate::host_function::Call {
         crate::host_function::Call::new(self.run.id.clone(), call, self.suspending.clone(), site)
     }

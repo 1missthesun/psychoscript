@@ -182,10 +182,11 @@ pub enum TranslatePromises {
 }
 
 /// Options for compiling source code with [`Runtime::compile_with`] or [`Runtime::compile_module_with`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompileOptions {
     pub(crate) typescript: bool,
     pub(crate) line_offset: u32,
+    pub(crate) positions: Option<std::sync::Arc<crate::PositionMap>>,
 }
 
 impl CompileOptions {
@@ -194,6 +195,7 @@ impl CompileOptions {
         Self {
             typescript: false,
             line_offset: 0,
+            positions: None,
         }
     }
 
@@ -217,6 +219,14 @@ impl CompileOptions {
     /// The line offset applied to diagnostics of this source.
     pub const fn get_line_offset(&self) -> u32 {
         self.line_offset
+    }
+
+    /// How a lowered source's positions map to the source as written, so every position the run reports (a
+    /// diagnostic's location, a `stack` line, a host call's location) is a line and column of the source as written.
+    /// Kept on the compiled program or module, and in its snapshots and module bytes.
+    pub fn positions(mut self, map: crate::PositionMap) -> Self {
+        self.positions = (!map.is_empty()).then(|| std::sync::Arc::new(map));
+        self
     }
 }
 
@@ -830,6 +840,7 @@ impl Runtime {
                 code,
                 options.typescript,
                 options.line_offset,
+                options.positions.clone(),
                 self.setup.limits.source_limit(),
                 self.setup.compile_stack_bytes,
             )
@@ -858,6 +869,7 @@ impl Runtime {
             name,
             options.typescript,
             options.line_offset,
+            options.positions.clone(),
             self.setup.limits.source_limit(),
             self.setup.compile_stack_bytes,
         )

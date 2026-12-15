@@ -379,8 +379,8 @@ pub struct Vm {
     /// The array-iteration protector: true until a program changes `Array.prototype[Symbol.iterator]` or the built-in
     /// iterators' `next` (see `Vm::guard`). Saved with the run.
     pub(crate) arrays_walked: bool,
-    /// The program's source, which `stack` lines locate sites in.
-    pub(crate) code: std::sync::Arc<str>,
+    /// The program's source text, line offset, and optional position map, behind one thin `Arc`.
+    pub(crate) source: Arc<crate::bytecode::SourceCode>,
     /// The byte offsets `[start, end)` of the program's own lines (`Runtime::program_lines`), the rest being the host's.
     pub(crate) program: Option<(u32, u32)>,
     /// The host's locale provider (`Runtime::locale`), not saved with the run.
@@ -451,8 +451,7 @@ pub struct Vm {
     /// The `console` lines past `max_output_bytes` that `logs` no longer keeps, for the final truncation report.
     /// Derived from `logs`, not saved with the run.
     pub(crate) log_dropped: usize,
-    /// Wrapper lines a lowered program (or loaded source) was prepended with, subtracted when reporting a position.
-    pub(crate) line_offset: u32,
+
     /// Immutable `BootImage` prefix lengths in `protos` and `consts`, skipped by `reach::roots_but`
     /// because all boot atoms, strings, and heap objects live in the permanent boot prefix.
     pub(crate) boot_protos_len: u32,
@@ -660,7 +659,7 @@ impl Vm {
             no_upvals: crate::native::empty_upvals(),
             entered: false,
             arrays_walked: true,
-            code: crate::native::empty_code(),
+            source: crate::native::empty_source(),
             program: None,
             locale: None,
             convert_ok: false,
@@ -697,7 +696,7 @@ impl Vm {
             cooperative_block: false,
             log_bytes: 0,
             log_dropped: 0,
-            line_offset: 0,
+
             boot_protos_len: 0,
             boot_consts_len: 0,
             shapes: crate::shape::ShapeTable::default(),
@@ -835,53 +834,71 @@ impl Vm {
         }
     }
 
-    /// Source name, text and line offset for `source` (`0` = `Vm::code`, `1..` = loaded module).
+    /// Source name, text, line offset and position map for `source` (`0` = `Vm::source`, `1..` = loaded module).
     #[inline]
-    pub(crate) fn source_info(&self, source: u32) -> (&str, &str, u32) {
+    pub(crate) fn source_info(
+        &self,
+        source: u32,
+    ) -> (&str, &str, u32, Option<&crate::PositionMap>) {
         if source == 0 {
-            return ("<program>", &self.code, self.line_offset);
+            return (
+                "<program>",
+                &self.source.text,
+                self.source.line_offset,
+                self.source.positions.as_deref(),
+            );
         }
         match self
             .loaded_code
             .as_deref()
             .and_then(|m| m.sources.get(source as usize - 1))
         {
-            Some(src) => (&src.name, &src.code, src.line_offset),
-            None => ("<program>", &self.code, self.line_offset),
+            Some(src) => (
+                &src.name,
+                &src.source.text,
+                src.source.line_offset,
+                src.source.positions.as_deref(),
+            ),
+            None => (
+                "<program>",
+                &self.source.text,
+                self.source.line_offset,
+                self.source.positions.as_deref(),
+            ),
         }
     }
 
-    /// Source text for `source` (`0` = `Vm::code`, `1..` = loaded module).
+    /// Source text for `source` (`0` = `Vm::source`, `1..` = loaded module).
     #[inline]
     pub(crate) fn source_code(&self, source: u32) -> &str {
         self.source_info(source).1
     }
 
-    /// Cloned `Arc<str>` of source text and line offset for a `CallSite`.
+    /// Cloned `Arc<SourceCode>` and byte offset for a `CallSite`.
     #[inline(always)]
     pub(crate) fn call_site_code(
         &self,
         site: Option<crate::bytecode::CallSite>,
-    ) -> Option<(u32, u32, Arc<str>)> {
+    ) -> Option<crate::host_function::SiteCode> {
         let s = site?;
-        let (code, line_offset) = if s.is_program() {
-            (self.code.clone(), self.line_offset)
+        let source = if s.is_program() {
+            self.source.clone()
         } else {
             self.module_source_code_arc(s.source())
         };
-        Some((s.offset(), line_offset, code))
+        Some((s.offset(), source))
     }
 
     #[cold]
     #[inline(never)]
-    fn module_source_code_arc(&self, source: u32) -> (Arc<str>, u32) {
+    fn module_source_code_arc(&self, source: u32) -> Arc<crate::bytecode::SourceCode> {
         match self
             .loaded_code
             .as_deref()
             .and_then(|m| m.sources.get(source as usize - 1))
         {
-            Some(src) => (src.code.clone(), src.line_offset),
-            None => (self.code.clone(), self.line_offset),
+            Some(src) => src.source.clone(),
+            None => self.source.clone(),
         }
     }
 
@@ -8867,6 +8884,7 @@ mod layout {
             assert_eq!(std::mem::size_of::<crate::object::Obj>(), 64);
             assert_eq!(std::mem::size_of::<crate::strings::StrBuf>(), 24);
             assert!(std::mem::size_of::<crate::object::PromiseData>() <= 32);
+            assert!(std::mem::size_of::<crate::Call>() <= 64);
         }
         #[cfg(target_pointer_width = "32")]
         assert!(std::mem::size_of::<crate::strings::StrBuf>() <= 16);
@@ -9019,6 +9037,7 @@ mod string_ic_tests {
             "string_ic.js",
             false,
             0,
+            None,
             1024,
         )
         .expect("compile failed");
@@ -9080,8 +9099,8 @@ mod string_ic_tests {
             return { pureMath, propOps, makeZeroCapture, makeWithCapture };
         "#;
 
-        let compiled =
-            crate::run::compile_module(src, "shared_meta.js", false, 0, 1 << 20).expect("compile");
+        let compiled = crate::run::compile_module(src, "shared_meta.js", false, 0, None, 1 << 20)
+            .expect("compile");
         let psbc = compiled.to_bytes();
         let decoded = crate::CompiledModule::from_bytes(&psbc).expect("from_bytes");
         assert_eq!(decoded.to_bytes(), psbc);
@@ -9458,7 +9477,7 @@ mod string_ic_tests {
         let vm_b = super::Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
         assert!(Arc::ptr_eq(&vm_a.native_proto, &vm_b.native_proto));
         assert!(Arc::ptr_eq(&vm_a.no_upvals, &vm_b.no_upvals));
-        assert!(Arc::ptr_eq(&vm_a.code, &vm_b.code));
+        assert!(Arc::ptr_eq(&vm_a.source, &vm_b.source));
         assert!(matches!(vm_a.char_strs, std::borrow::Cow::Borrowed(_)));
         assert!(matches!(vm_b.char_strs, std::borrow::Cow::Borrowed(_)));
     }

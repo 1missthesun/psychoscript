@@ -16,6 +16,9 @@ use crate::exec::BoxFuture;
 use crate::host::RunId;
 use crate::{Data, Json};
 
+/// A call site's offset and bundled source metadata, for reporting its location.
+pub(crate) type SiteCode = (u32, Arc<crate::bytecode::SourceCode>);
+
 /// A string crossing the boundary: any string a program can hold, including one with an unpaired surrogate, which
 /// has no UTF-8 form. It keeps such a string's UTF-16 code units, so a host sees and returns exactly what the program
 /// had; [`HostString::to_string_lossy`] gives a Rust `String` when one is wanted, with U+FFFD for each unpaired
@@ -1124,7 +1127,7 @@ pub struct Call {
     call: u64,
     suspending: Arc<AtomicBool>,
     /// The call's site, its line offset, and the source it is in.
-    site: Option<(u32, u32, Arc<str>)>,
+    site: Option<SiteCode>,
     raw: Option<Vec<HostString>>,
 }
 
@@ -1133,7 +1136,7 @@ impl Call {
         run_id: RunId,
         call: u64,
         suspending: Arc<AtomicBool>,
-        site: Option<(u32, u32, Arc<str>)>,
+        site: Option<SiteCode>,
     ) -> Self {
         Self {
             run_id,
@@ -1158,11 +1161,12 @@ impl Call {
     /// The 1-based line and column of the call in the program, or with
     /// [`Runtime::program_lines`](crate::Runtime::program_lines) of the nearest frame of the program when it was made.
     pub fn location(&self) -> Option<(u32, u32)> {
-        let (offset, line_offset, code) = self.site.as_ref()?;
+        let (offset, source) = self.site.as_ref()?;
         Some(crate::run::line_col_with_offset(
-            code,
+            &source.text,
             *offset,
-            *line_offset,
+            source.line_offset,
+            source.positions.as_deref(),
         ))
     }
 

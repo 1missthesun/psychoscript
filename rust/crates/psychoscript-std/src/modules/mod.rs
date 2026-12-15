@@ -266,6 +266,8 @@ pub struct PreparedEntry {
     pub code: String,
     /// Wrapper lines prepended before the body, subtracted when reporting a position.
     pub(crate) line_offset: u32,
+    /// The edits lowering made, so a position is reported at the column written.
+    pub(crate) positions: psychoscript::PositionMap,
     pub typescript: bool,
     /// Whether the entry has top-level await, directly or through an import.
     pub has_tla: bool,
@@ -304,7 +306,8 @@ impl PreparedEntry {
             &self.code,
             &CompileOptions::new()
                 .typescript(self.typescript)
-                .line_offset(self.line_offset),
+                .line_offset(self.line_offset)
+                .positions(self.positions.clone()),
         )
     }
 
@@ -483,6 +486,7 @@ impl Modules {
             name,
             typescript,
             lowered.prologue_lines,
+            &lowered.positions,
         )?;
         Ok(PrecompiledModule {
             id: name.to_owned(),
@@ -552,6 +556,7 @@ impl Modules {
             name: name.to_owned(),
             code: entry.code,
             line_offset: entry.prologue_lines,
+            positions: entry.positions,
             typescript,
             has_tla,
             static_imports: entry.static_imports,
@@ -577,7 +582,14 @@ impl Modules {
         }
         let config =
             CompileConfig::for_modules(self.inner.limits, self.inner.compile_stack_bytes, None);
-        config.compile_lowered(&entry.code, code.len(), name, typescript, entry.line_offset)
+        config.compile_lowered(
+            &entry.code,
+            code.len(),
+            name,
+            typescript,
+            entry.line_offset,
+            &entry.positions,
+        )
     }
 
     /// Prepares and compiles an entry program.

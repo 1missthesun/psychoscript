@@ -8006,7 +8006,7 @@ mod tests {
             return { bootKey, setCell, getCell };
         "#;
         let boot_mod =
-            crate::run::compile_module(boot_src, "shared_base_boot.js", false, 0, 1 << 20)
+            crate::run::compile_module(boot_src, "shared_base_boot.js", false, 0, None, 1 << 20)
                 .expect("compile boot module");
         let rt = crate::Runtime::make().boot_modules([boot_mod]);
         let mut session = rt

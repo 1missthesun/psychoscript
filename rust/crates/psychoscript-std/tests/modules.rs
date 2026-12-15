@@ -5122,3 +5122,301 @@ fn a_call_of_an_import_that_starts_a_statement_keeps_automatic_semicolon_inserti
         json!(0)
     );
 }
+
+/// Every rewrite the lowering makes keeps the positions an error reports at those of the source as written: each case is
+/// reported where the reference (`Runtime.execute`, which imports natively) reports it, and the throw across modules
+/// where Node does (`m.mjs:2:55`, `main.mjs:3:15`).
+#[test]
+fn errors_on_lines_with_rewritten_imports_report_the_written_columns() {
+    let dir = TempDir::new("lowered-positions");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source(
+                    "m.js",
+                    "export function a(v) { return v }\nexport function b() { return 2 }\nexport function t(s) { return s.raw[0] }",
+                )
+                .with_source("n.js", "export function a(v) { return v }")
+                .with_source(
+                    "x.js",
+                    "import {a} from './n.js'\nexport function boom() { const v = a(1) + a(2); throw new Error('boom ' + v) }",
+                )
+                .with_source(
+                    "d.js",
+                    "export default function () { return 1 }; export const z = null.x",
+                )
+                .with_source("a.js", "import {b} from './b.js'\nexport const x = 1\n")
+                .with_source(
+                    "b.js",
+                    "import {x} from './a.js'\nexport const b = 2; const k = 1 + x\n",
+                ),
+        ),
+        dir.path(),
+    );
+    let at = |code: &str| {
+        let d = bench.failed(code);
+        let message = d.message_lossy();
+        let frames: Vec<String> = message
+            .lines()
+            .skip(1)
+            .map(|line| line.trim().to_owned())
+            .collect();
+        (d.location, frames)
+    };
+    for (code, line, column) in [
+        // One rewritten call before the error.
+        ("import {a} from './m.js'\nconst y = a(1) + null.x\n", 2, 18),
+        // Several on one line: calls of two imports, three rewrites.
+        (
+            "import {a,b} from './m.js'\nconst y = a(1) + a(2) + b() + null.x\n",
+            2,
+            31,
+        ),
+        // A call that starts the statement after a line without a semicolon (`void 0,` before it).
+        ("import {a} from './m.js'\nlet n = 1\na(null.x)\n", 3, 3),
+        // The same call later in the statement (no prefix).
+        (
+            "import {a} from './m.js'\nlet n = 1\nn = a(1), null.x\n",
+            3,
+            11,
+        ),
+        // A statement over several lines, rewrites on each.
+        (
+            "import {a,b} from './m.js'\nconst y = a(1) +\n  b() + a(2) +\n  null.x\n",
+            4,
+            3,
+        ),
+        // Reads: a shorthand property and a plain reference.
+        (
+            "import {a} from './m.js'\nconst s = {a}, f = a; null.x\n",
+            2,
+            23,
+        ),
+        // A tagged template.
+        ("import {t} from './m.js'\nconst k = t`x` + null.x\n", 2, 18),
+        // A dynamic import, lowered to a call on the module runtime (Node: `x` at 39, `null` at 33).
+        (
+            "import {a} from './m.js'\nconst p = import('./m.js'), q = null.x\n",
+            2,
+            33,
+        ),
+        // After the import declaration it erases, on its own line (the reference's 39 with `'m'`, five
+        // characters shorter than `'./m.js'`).
+        ("import {a} from './m.js'; const y = a(1) + null.x\n", 1, 44),
+    ] {
+        let (location, frames) = at(code);
+        assert_eq!(location, Some((line, column)), "{code:?}: {frames:?}");
+        assert_eq!(
+            frames.first().map(String::as_str),
+            Some(format!("at <program>:{line}:{column}").as_str()),
+            "{code:?}"
+        );
+    }
+    // A throw inside an imported function that calls an import of its own: every frame at the written column.
+    let (location, frames) = at("import {boom} from './x.js'\nlet n = 1\nconst y = n + boom()\n");
+    assert_eq!(location, Some((2, 55)), "{frames:?}");
+    assert_eq!(
+        frames[..2],
+        [
+            "at boom (x.js:2:55)".to_owned(),
+            "at <program>:3:15".to_owned()
+        ],
+        "{frames:?}"
+    );
+    // After `export default function`, which the lowering ends with a `;` (Node: `x` at 64, `null` at 59). The
+    // entry's frame is its import declaration, not the load the lowering put in its prologue line.
+    let (location, frames) = at("let n = 1; import z from './d.js'\n");
+    assert_eq!(location, Some((1, 59)), "{frames:?}");
+    assert_eq!(
+        [frames[0].as_str(), frames[2].as_str()],
+        ["at <anonymous> (d.js:1:59)", "at <program>:1:12"],
+        "{frames:?}"
+    );
+    // A read of an export before it is initialized, in an import cycle: the export's getter is reported at its
+    // declaration and the read where it is written (Node: `b.js:2:35`), each import at its declaration.
+    let (location, frames) = at("\nimport {b} from './a.js'\n");
+    assert_eq!(location, Some((2, 1)), "{frames:?}");
+    assert_eq!(
+        frames,
+        [
+            "at get (a.js:2:1)",
+            "at <anonymous> (b.js:2:35)",
+            "at sync (std:modules:195:5)",
+            "at <anonymous> (a.js:1:1)",
+            "at sync (std:modules:195:5)",
+            "at <program>:2:1",
+        ],
+        "{frames:?}"
+    );
+}
+
+/// The position map is kept with a lowered module's bytes: a throw inside a precompiled module that calls its imports
+/// is reported at the column written.
+#[test]
+fn a_precompiled_module_reports_the_written_columns() {
+    let dir = TempDir::new("lowered-positions-psbc");
+    let loader = MemoryLoader::new().with_source("n.js", "export function a(v) { return v }");
+    let pre = Modules::precompile(
+        "import {a} from './n.js'\nexport function boom() { const v = a(1) + a(2); throw new Error('boom ' + v) }",
+        "x.js",
+        false,
+    )
+    .expect("precompiles");
+    let module = CompiledModule::from_bytes(&pre.bytes).expect("the bytes decode");
+    loader.insert_compiled("x.js", module, pre.has_tla);
+    let bench = module_bench(Modules::new(loader), dir.path());
+    let d = bench.failed("import {boom} from './x.js'\nlet n = 1\nconst y = n + boom()\n");
+    let message = d.message_lossy();
+    assert_eq!(d.location, Some((2, 55)), "{message}");
+    assert!(message.contains("at boom (x.js:2:55)"), "{message}");
+}
+
+/// The position map is kept in a suspended run's state, for the entry and for the modules it loaded: an error after
+/// the resume is reported at the column written.
+#[test]
+fn a_resumed_run_reports_the_written_columns() {
+    let dir = TempDir::new("lowered-positions-resume");
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_source("n.js", "export function a(v) { return v }")
+                .with_source(
+                    "x.js",
+                    "import {a} from './n.js'\nexport function boom() { const v = a(1) + a(2); throw new Error('boom ' + v) }",
+                ),
+        ),
+        dir.path(),
+    );
+    let gate = Gate::default();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let runtime = base_runtime(&bench)
+        .globals({
+            let gate = gate.clone();
+            let attempts = attempts.clone();
+            move |_| {
+                let gate = gate.clone();
+                let attempts = attempts.clone();
+                let host_double = HostFunction::new_async(move |args, _| {
+                    gate.mark();
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    let value = args.first().and_then(HostValue::as_f64).unwrap_or(0.0);
+                    async move {
+                        if attempt == 0 {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(HostValue::Number(value * 2.0))
+                    }
+                })
+                .idempotent();
+                vec![("hostDouble".to_owned(), HostValue::from(host_double))]
+            }
+        })
+        .limits(Limits {
+            timeout_ms: Some(30_000),
+            ..Limits::default()
+        });
+    let entry = bench
+        .modules
+        .prepare_entry(
+            "import {a} from './n.js'\nimport {boom} from './x.js'\nconst v = await hostDouble(a(1))\nconst y = a(v) + boom()\n",
+            "entry.js",
+            false,
+        )
+        .expect("prepares");
+    let compiled = entry.compile(&runtime).expect("compiles");
+    let program = runtime.program(
+        &compiled,
+        &ProgramOptions::new().run_id("positions-suspend"),
+    );
+    let state = suspend_to_snapshot(program, &gate);
+    let decoded =
+        psychoscript::from_bytes(&psychoscript::to_bytes(&state)).expect("the state reads back");
+    let outcome = runtime
+        .resume(&decoded)
+        .unwrap_or_else(|error| panic!("the state resumes: {error}"))
+        .run_resumable()
+        .expect("not interrupted");
+    let d = match outcome {
+        RunOutcome::Done(done) => err_json(done),
+        RunOutcome::Suspended(_) => panic!("the resumed run suspended again"),
+    };
+    let message = d.message_lossy();
+    assert_eq!(d.location, Some((2, 55)), "{message}");
+    assert!(message.contains("at boom (x.js:2:55)"), "{message}");
+    assert!(message.contains("at <program>:4:18"), "{message}");
+}
+
+/// A limit stop located at its site (`Limits::max_objects`) in a lowered entry is reported at the column written.
+#[test]
+fn a_located_limit_stop_reports_the_written_column() {
+    let dir = TempDir::new("lowered-positions-limit");
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("m.js", "export function a(v) { return v }")),
+        dir.path(),
+    );
+    let runtime = base_runtime(&bench).limits(Limits {
+        timeout_ms: Some(30_000),
+        max_objects: Some(10_000),
+        ..Limits::default()
+    });
+    let outcome = bench.modules.run_with(
+        &runtime,
+        "import {a} from './m.js'\nconst keep = []\nwhile (true) keep.push(a(1), {})\n",
+        "entry.js",
+        false,
+        &ProgramOptions::new(),
+    );
+    let d = err_json(outcome);
+    // `{}` is at 3:30 as written; the rewritten `a` before it on the line is 11 characters longer.
+    assert_eq!(d.location, Some((3, 30)), "{}", d.message_lossy());
+}
+
+/// UTF-8 multibyte text, astral emoji (2 UTF-16 code units), CRLF line endings, and erasable TypeScript
+/// annotations all report the exact 1-based line and UTF-16 column as written across lowered imports.
+#[test]
+fn utf8_astral_emoji_crlf_and_ts_stripping_report_written_columns() {
+    let dir = TempDir::new("lowered-positions-utf8-crlf-ts");
+    let dep = "export function fn1(v: string): string { return v; }\r\n";
+    let mid = concat!(
+        "import { fn1 } from \"./dep.ts\";\r\n",
+        "type Label = string;\r\n",
+        "export function boom(tag: Label = \"🔥🚀\"): number {\r\n",
+        "  const prefix: string = fn1(\"café 🚀\") + \"🚀\"; return null.x;\r\n",
+        "}\r\n",
+    );
+    let entry = concat!(
+        "import { boom } from \"./mid.ts\";\r\n",
+        "type Flag = boolean;\r\n",
+        "const ok: Flag = true; const s: string = \"café 🚀\"; const r: number = boom(s);\r\n",
+        "return r;\r\n",
+    );
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_ts("dep.ts", dep)
+                .with_ts("mid.ts", mid),
+        ),
+        dir.path(),
+    );
+    let d = bench.failed_ts(entry);
+    let message = d.message_lossy();
+    let mid_line4 = mid.lines().nth(3).unwrap();
+    let expected_mid_col = mid_line4[..mid_line4.find("null").unwrap()]
+        .encode_utf16()
+        .count() as u32
+        + 1;
+    let entry_line3 = entry.lines().nth(2).unwrap();
+    let expected_entry_col = entry_line3[..entry_line3.find("boom").unwrap()]
+        .encode_utf16()
+        .count() as u32
+        + 1;
+    assert_eq!(d.location, Some((4, expected_mid_col)), "{message}");
+    assert!(
+        message.contains(&format!("at boom (mid.ts:4:{expected_mid_col})")),
+        "expected mid.ts:4:{expected_mid_col} in {message}"
+    );
+    assert!(
+        message.contains(&format!("at <program>:3:{expected_entry_col}")),
+        "expected <program>:3:{expected_entry_col} in {message}"
+    );
+}

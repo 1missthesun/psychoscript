@@ -2158,12 +2158,37 @@ fn compiled_module_bytes_round_trip_preserves_line_offset() {
         .expect_err("the module throws on its first line");
     assert_eq!(diagnosis.location, Some((1, 23)));
 
-    // A flagged byte beyond the three known bits is refused before it can be read as an offset.
+    // A position map (0x08) is kept: `aaaa` on the third line was written `a`, so `null` is at 15 as written.
+    let lowered = "\nconst aaaa = 1;\nconst y = aaaa + null.x;";
+    let at = lowered.rfind("aaaa").unwrap() as u32;
+    let mapped = rt
+        .compile_module_with(
+            lowered,
+            "positions.js",
+            &CompileOptions::new()
+                .line_offset(1)
+                .positions(psychoscript::PositionMap::new(
+                    lowered,
+                    [(at..at + 4, "a")],
+                    std::iter::empty(),
+                )),
+        )
+        .expect("compile module");
+    let bytes = mapped.to_bytes();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("decode");
+    assert_eq!(decoded.to_bytes(), bytes);
+    let diagnosis = session
+        .eval_compiled(&decoded)
+        .result
+        .expect_err("the module throws on its second line");
+    assert_eq!(diagnosis.location, Some((2, 15)));
+
+    // A flagged byte beyond the four known bits is refused before it can be read as an offset.
     let plain = rt
         .compile_module("return 1;", "flags.js")
         .expect("compile")
         .to_bytes();
-    for flags in [0x08u8, 0x10, 0x80] {
+    for flags in [0x10u8, 0x20, 0x80] {
         let payload = [0u8, 0u8, flags];
         let signed = psbc_with_checksum(&plain[..16], &payload);
         let error = CompiledModule::from_bytes(&signed).expect_err("unknown flags are refused");
@@ -2181,6 +2206,128 @@ fn compiled_module_bytes_round_trip_preserves_line_offset() {
         stripped_err.message().contains("source_stripped"),
         "message: {}",
         stripped_err.message()
+    );
+
+    // Stripped bytes of a module with a position map omit flag 0x08 and decode cleanly.
+    let stripped_mapped = mapped.to_bytes_stripped();
+    // Header is 24 bytes, then name ("positions.js": 1 len + 12 bytes), then empty code (1 len = 0), then flags.
+    let flags_offset = 24 + 1 + "positions.js".len() + 1;
+    let stripped_flags = stripped_mapped[flags_offset];
+    assert_eq!(stripped_flags & 0x04, 0x04, "source_stripped must be set");
+    assert_eq!(
+        stripped_flags & 0x08,
+        0,
+        "positions flag must be omitted when stripped"
+    );
+    let decoded_stripped = CompiledModule::from_bytes(&stripped_mapped).expect("decode stripped");
+    assert!(decoded_stripped.is_source_stripped());
+
+    // Setting both source_stripped (0x04) and positions (0x08) -> 0x0c is rejected.
+    let bad_combo = psbc_with_checksum(&plain[..16], &[0u8, 0u8, 0x0cu8]);
+    let combo_err = CompiledModule::from_bytes(&bad_combo)
+        .expect_err("source_stripped + positions flags together must be refused");
+    assert!(
+        combo_err.message().contains("source_stripped"),
+        "message: {}",
+        combo_err.message()
+    );
+
+    // Decreasing end_line across shifts is rejected in .psbc decode.
+    let mut bad_line_payload = Vec::new();
+    bad_line_payload.push(0); // name len = 0
+    bad_line_payload.push(10); // code len = 10
+    bad_line_payload.extend_from_slice(b"0123456789");
+    bad_line_payload.push(0x08); // positions flag
+    push_var_u32(&mut bad_line_payload, 2); // 2 shifts
+    // shift 0: start=0, end=2, end_line=2, delta=+1 (zz=2)
+    for v in [0, 2, 2, 2] {
+        push_var_u32(&mut bad_line_payload, v);
+    }
+    // shift 1: start=3, end=5, end_line=1 (decreasing!), delta=+1 (zz=2)
+    for v in [3, 5, 1, 2] {
+        push_var_u32(&mut bad_line_payload, v);
+    }
+    push_var_u32(&mut bad_line_payload, 0); // 0 anchors
+    let bad_line = psbc_with_checksum(&plain[..16], &bad_line_payload);
+    let err = CompiledModule::from_bytes(&bad_line)
+        .expect_err("decreasing shift end_line must be refused");
+    assert!(
+        err.message().contains("invalid position map"),
+        "{}",
+        err.message()
+    );
+
+    // Out-of-range shift end (> code.len()) is rejected in .psbc decode.
+    let mut bad_oob_shift = Vec::new();
+    bad_oob_shift.push(0); // name len = 0
+    bad_oob_shift.push(4); // code len = 4
+    bad_oob_shift.extend_from_slice(b"1234");
+    bad_oob_shift.push(0x08); // positions flag
+    push_var_u32(&mut bad_oob_shift, 1); // 1 shift
+    for v in [0, 99, 1, 2] {
+        push_var_u32(&mut bad_oob_shift, v);
+    }
+    push_var_u32(&mut bad_oob_shift, 0);
+    let err = CompiledModule::from_bytes(&psbc_with_checksum(&plain[..16], &bad_oob_shift))
+        .expect_err("out-of-range shift offset must be refused");
+    assert!(
+        err.message().contains("invalid position map"),
+        "{}",
+        err.message()
+    );
+
+    // Out-of-range anchor target `to` (> code.len()) is rejected in .psbc decode.
+    let mut bad_oob_anchor = Vec::new();
+    bad_oob_anchor.push(0); // name len = 0
+    bad_oob_anchor.push(4); // code len = 4
+    bad_oob_anchor.extend_from_slice(b"1234");
+    bad_oob_anchor.push(0x08); // positions flag
+    push_var_u32(&mut bad_oob_anchor, 0); // 0 shifts
+    push_var_u32(&mut bad_oob_anchor, 1); // 1 anchor
+    for v in [0, 2, 99] {
+        push_var_u32(&mut bad_oob_anchor, v);
+    }
+    let err = CompiledModule::from_bytes(&psbc_with_checksum(&plain[..16], &bad_oob_anchor))
+        .expect_err("out-of-range anchor target must be refused");
+    assert!(
+        err.message().contains("invalid position map"),
+        "{}",
+        err.message()
+    );
+}
+
+#[test]
+fn compiled_module_psbc_with_25k_anchors_decodes_in_n_log_n() {
+    let rt = Runtime::make();
+    // 50,000 spaces in a comment + `return 1;` so 25,000 disjoint 1-byte anchors + targets all fit.
+    let n = 25_000u32;
+    let mut lowered = String::with_capacity(n as usize * 2 + 32);
+    lowered.push_str("//");
+    for _ in 0..(n * 2) {
+        lowered.push(' ');
+    }
+    lowered.push_str("\nreturn 1;");
+    let target = (lowered.len() - 9) as u32;
+    let anchors = (0..n).map(|i| {
+        let s = 2 + i * 2;
+        (s..s + 1, target)
+    });
+    let map = psychoscript::PositionMap::new(&lowered, std::iter::empty(), anchors);
+    let compiled = rt
+        .compile_module_with(
+            &lowered,
+            "many_anchors.js",
+            &CompileOptions::new().positions(map),
+        )
+        .expect("compile");
+    let bytes = compiled.to_bytes();
+    let start = std::time::Instant::now();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("decode 25k anchors");
+    let elapsed = start.elapsed();
+    assert_eq!(decoded.to_bytes(), bytes);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "decoding 25k-anchor .psbc took {elapsed:?}, expected O(N log N)"
     );
 }
 
