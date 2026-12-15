@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { runInNewContext } from "node:vm"
 import { Host, Runtime, SnapshotError, toBytes } from "../src/index.js"
 import { runProgram } from "./run.js"
 
@@ -10,6 +11,8 @@ const value = async (code: string, globals: Runtime.Globals = {}) => {
 
 // The program's result, and what Bun gives for the same code.
 const both = async (code: string) => [await value(code), new Function(code)()]
+
+const realm = <T>(expression: string): T => runInNewContext(expression) as T
 
 const kinds = `[Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array,
   Float16Array, Float32Array, Float64Array]`
@@ -160,6 +163,213 @@ describe("typed arrays", () => {
     expect(result).toMatchObject({
       ok: false,
       error: { message: expect.stringContaining("An Int8Array cannot cross") },
+    })
+  })
+})
+
+describe("cross-realm host typed arrays and DataViews", () => {
+  test("a cross-realm DataView is refused with the same error as a same-realm one", async () => {
+    const refuse = (make: () => unknown) =>
+      Runtime.make({ globals: () => ({ give: Host.fn(make) }) }).execute("return give()")
+    const cross = await refuse(() => realm("new DataView(new ArrayBuffer(4))"))
+    const same = await refuse(() => new DataView(new ArrayBuffer(4)))
+    if (cross.ok || same.ok) throw new Error("expected both DataViews to be refused")
+    expect(same.error.message).toContain("cannot hold")
+    expect(cross.error.message).toContain("cannot hold")
+    expect(cross.error.message).toBe(same.error.message)
+  })
+
+  test("a cross-realm Uint8Array becomes a real Uint8Array holding its own copy", async () => {
+    const source = realm<Uint8Array>("new Uint8Array([1, 2, 3, 4])")
+    const give = Host.fn(() => source)
+    const result = await value(
+      `const a = give()
+       a[0] = 9
+       return [a instanceof Uint8Array, Object.prototype.toString.call(a), a.length, a.byteOffset, a.byteLength,
+         a.buffer instanceof ArrayBuffer, a.buffer.byteLength, String(a), String(a.slice(1, 3)), String(a.subarray(2)),
+         a.at(-1), a.includes(3), Buffer.isBuffer(a)]`,
+      { give },
+    )
+    expect(result).toEqual([true, "[object Uint8Array]", 4, 0, 4, true, 4, "9,2,3,4", "2,3", "3,4", 4, true, false])
+    expect([...source]).toEqual([1, 2, 3, 4])
+  })
+
+  test("cross-realm typed array subarrays copy their bytes into an exclusive current-realm array", async () => {
+    const sources = {
+      i16: realm<Int16Array>("new Int16Array([1, 2, -32768, 4]).subarray(1, 3)"),
+      f32: realm<Float32Array>("new Float32Array([0.5, 1.5, -0.25, NaN, Infinity]).subarray(1, 5)"),
+      bi64: realm<BigInt64Array>("new BigInt64Array([5n, 6n, 7n]).subarray(1, 3)"),
+      u8: realm<Uint8Array>("new Uint8Array([255, 0, 128, 7]).subarray(1, 3)"),
+    }
+    const give = Host.fn(([kind]) => sources[kind as keyof typeof sources])
+    const result = await value(
+      `const i16 = give("i16"), f32 = give("f32"), bi64 = give("bi64"), u8 = give("u8")
+       i16[0] = 99
+       u8[0] = 99
+       return [
+         i16 instanceof Int16Array, String(i16), i16.byteOffset, i16.byteLength, i16.buffer.byteLength,
+         f32 instanceof Float32Array, String(f32), f32.byteOffset, f32.byteLength, f32.buffer.byteLength,
+         bi64 instanceof BigInt64Array, String(bi64), bi64.byteOffset, bi64.byteLength, bi64.buffer.byteLength,
+         u8 instanceof Uint8Array, Buffer.isBuffer(u8), String(u8), u8.byteOffset, u8.byteLength, u8.buffer.byteLength,
+         i16.buffer === f32.buffer, i16.buffer === bi64.buffer, u8.buffer === i16.buffer,
+       ]`,
+      { give },
+    )
+    expect(result).toEqual([
+      true, "99,-32768", 0, 4, 4,
+      true, "1.5,-0.25,NaN,Infinity", 0, 16, 16,
+      true, "6,7", 0, 16, 16,
+      true, false, "99,128", 0, 2, 2,
+      false, false, false,
+    ])
+    // The host's arrays were read into fresh memory, never shared or changed.
+    expect([...sources.i16]).toEqual([2, -32768])
+    expect([...sources.u8]).toEqual([0, 128])
+    expect(Array.from(sources.f32, (x) => String(x))).toEqual(["1.5", "-0.25", "NaN", "Infinity"])
+    expect(Array.from(sources.bi64)).toEqual([6n, 7n])
+  })
+
+  test("a spoofed Symbol.toStringTag does not change a host typed array's kind", async () => {
+    const same = new Int16Array([3, -4])
+    Object.defineProperty(same, Symbol.toStringTag, { value: "Float64Array" })
+    const give = Host.fn(([cross]) =>
+      cross
+        ? realm(
+            "const a = new Int16Array([3, -4]); Object.defineProperty(a, Symbol.toStringTag, { value: 'Float64Array' }); a",
+          )
+        : same,
+    )
+    const result = await value(
+      `const a = give(true), b = give(false)
+       return [
+         a instanceof Int16Array, a instanceof Float64Array, String(a), a.byteLength, a.buffer.byteLength,
+         b instanceof Int16Array, b instanceof Float64Array, String(b), b.byteLength, b.buffer.byteLength,
+       ]`,
+      { give },
+    )
+    expect(result).toEqual([true, false, "3,-4", 4, 4, true, false, "3,-4", 4, 4])
+  })
+
+  test("forged prototypes and proxies over typed arrays or Buffers are refused without running host iterators", async () => {
+    let iterated = 0
+    const fakeU8 = Object.create(Uint8Array.prototype)
+    fakeU8[Symbol.iterator] = function* () {
+      iterated++
+      yield 42
+    }
+    const fakeBuf = Object.create(Buffer.prototype)
+    fakeBuf[Symbol.iterator] = function* () {
+      iterated++
+      yield 7
+    }
+    const fakeArrayLike = Object.create(Uint8Array.prototype, {
+      length: { value: 3 },
+      0: { value: 5 },
+      1: { value: 6 },
+      2: { value: 7 },
+    })
+    const proxyU8 = new Proxy(new Uint8Array([1, 2]), {})
+    const proxyProto = new Proxy({}, { getPrototypeOf: () => Uint8Array.prototype })
+    const forgedDataViewBuf = Object.setPrototypeOf(new DataView(new ArrayBuffer(4)), Buffer.prototype)
+
+    const cases = [fakeU8, fakeBuf, fakeArrayLike, proxyU8, proxyProto, forgedDataViewBuf]
+    for (const candidate of cases) {
+      const outcome = await Runtime.make({
+        globals: () => ({ give: Host.fn(() => candidate) }),
+      }).execute("return give()")
+      if (outcome.ok) throw new Error("expected forged view/proxy to be refused")
+      expect(outcome.error.message).toContain("cannot hold")
+    }
+    expect(iterated).toBe(0)
+  })
+
+  test("an out-of-bounds or detached view is rejected as a program TypeError and stripped from host Error fields", async () => {
+    const makeOob = () => {
+      const buf = new ArrayBuffer(8, { maxByteLength: 16 })
+      const view = new Int16Array(buf, 4, 2)
+      buf.resize(2)
+      return view
+    }
+    const makeDetached = () => {
+      const buf = new ArrayBuffer(8)
+      const view = new Uint8Array(buf)
+      structuredClone(buf, { transfer: [buf] })
+      return view
+    }
+    const makeDetachedBuf = () => {
+      const buf = new ArrayBuffer(8)
+      structuredClone(buf, { transfer: [buf] })
+      return buf
+    }
+    for (const makeView of [makeOob, makeDetached, makeDetachedBuf]) {
+      const direct = await Runtime.make({
+        globals: () => ({ give: Host.fn(makeView) }),
+      }).execute("return give()")
+      if (direct.ok) throw new Error("expected invalid view to fail")
+      expect(direct.error.message).toContain("TypeError")
+
+      const onError = await Runtime.make({
+        globals: () => ({
+          boom: Host.fn(() => {
+            const err = new Error("host failed", { cause: makeView() }) as Error & {
+              extra?: unknown
+              code?: string
+            }
+            err.extra = makeView()
+            err.code = "E_HOST"
+            throw err
+          }),
+        }),
+      }).execute(
+        `try { boom() } catch (e) { return [e.name, e.message, e.code, "extra" in e, "cause" in e] }`,
+      )
+      expect(onError).toMatchObject({ ok: true, value: ["Error", "host failed", "E_HOST", false, false] })
+    }
+  })
+
+  test("cross-realm typed arrays survive suspend and resume", async () => {
+    const expressions = {
+      u8: "new Uint8Array([1, 2, 3, 4])",
+      i16: "new Int16Array([7, 8, 9, 10]).subarray(1, 3)",
+      f32: "new Float32Array([0.5, 1.5, -0.25, NaN, Infinity]).subarray(1, 5)",
+      bi64: "new BigInt64Array([5n, 6n, 7n]).subarray(1, 3)",
+    } as const
+    const make = (hang: boolean) =>
+      Runtime.make({
+        globals: () => ({
+          give: Host.fn(([kind]) => realm(expressions[kind as keyof typeof expressions])),
+          wait: Host.fn(() => (hang ? new Promise(() => {}) : null), { type: "async", idempotent: true }),
+        }),
+      })
+    const program = make(true).program(
+      `const u8 = give("u8")
+       const i16 = give("i16")
+       const f32 = give("f32")
+       const bi64 = give("bi64")
+       await wait()
+       u8[1] = 9
+       i16[0] = i16[0] + 1
+       return [
+         u8 instanceof Uint8Array, String(u8), u8.byteOffset, u8.byteLength, u8.buffer.byteLength,
+         i16 instanceof Int16Array, String(i16), i16.byteOffset, i16.byteLength, i16.buffer.byteLength,
+         f32 instanceof Float32Array, String(f32), f32.byteOffset, f32.byteLength, f32.buffer.byteLength,
+         bi64 instanceof BigInt64Array, String(bi64), bi64.byteOffset, bi64.byteLength, bi64.buffer.byteLength,
+       ]`,
+      { runId: "cross-realm" },
+    )
+    const running = program.run()
+    await Bun.sleep(5)
+    const suspended = await program.suspend()
+    await running
+    if (!("state" in suspended)) throw new Error("expected a suspended run")
+    expect(await make(false).resume(toBytes(suspended.state)).run()).toMatchObject({
+      ok: true,
+      value: [
+        true, "1,9,3,4", 0, 4, 4,
+        true, "9,9", 0, 4, 4,
+        true, "1.5,-0.25,NaN,Infinity", 0, 16, 16,
+        true, "6,7", 0, 16, 16,
+      ],
     })
   })
 })
