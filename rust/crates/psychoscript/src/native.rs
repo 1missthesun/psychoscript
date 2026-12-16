@@ -210,10 +210,11 @@ pub(crate) fn empty_upvals() -> std::sync::Arc<[u32]> {
     std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::from([])))
 }
 
-/// Process-wide shared empty source string (`0` per-VM heap allocations).
-pub(crate) fn empty_code() -> std::sync::Arc<str> {
-    static EMPTY: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
-    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::from("")))
+/// Process-wide shared empty source metadata (`0` per-VM heap allocations).
+pub(crate) fn empty_source() -> std::sync::Arc<crate::bytecode::SourceCode> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<crate::bytecode::SourceCode>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| crate::bytecode::SourceCode::plain("")))
 }
 
 pub fn step(vm: &mut Vm, op: NativeOp, sub: u16, base: usize, input: Input) -> Result<Step, Value> {

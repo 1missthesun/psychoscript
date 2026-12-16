@@ -1,11 +1,14 @@
 //! Lowering an ES module into what the module runtime evaluates: a factory over (exports, runtime, id).
 //!
-//! The work is textual, over the spans oxc gives, so every line and column of the original source stays in place:
-//! a single-line prologue ends with a newline (reported via `prologue_lines` / `CompileOptions::line_offset`),
-//! edits preserve newlines and UTF-16 column widths, and a module body is wrapped in a factory. Imports become calls on the runtime, exports become live getters, and references to
+//! The work is textual, over the spans oxc gives, so every position reported stays that of the original source: a
+//! single-line prologue ends with a newline (reported via `prologue_lines` / `CompileOptions::line_offset`), edits
+//! preserve newlines, and the `PositionMap` lowering records (`positions` / `CompileOptions::positions`) turns back
+//! the columns an edit moves and reports the prologue's code at the declaration each part of it comes from. A module
+//! body is wrapped in a factory. Imports become calls on the runtime, exports become live getters, and references to
 //! imported bindings become property reads on the namespace of the module that declares them.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
@@ -13,7 +16,7 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser, ParserReturn};
 use oxc_semantic::{ScopeFlags, Scoping, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
-use psychoscript::{Diagnostic, DiagnosticKind, Runtime};
+use psychoscript::{Diagnostic, DiagnosticKind, PositionMap, Runtime};
 
 use super::{ImportKind, ModuleError};
 
@@ -52,6 +55,8 @@ pub(crate) struct LoweredCode {
     pub code: String,
     /// Wrapper lines prepended before the body, subtracted when reporting a position.
     pub prologue_lines: u32,
+    /// How `code`'s positions map to the source, so each is reported where it is written.
+    pub positions: PositionMap,
     pub static_imports: Vec<String>,
     /// Kept for a caller that inspects lowered code without compiling it.
     #[allow(dead_code)]
@@ -248,6 +253,7 @@ where
         return Ok(LoweredCode {
             code: code.to_owned(),
             prologue_lines: 0,
+            positions: PositionMap::default(),
             static_imports: Vec::new(),
             local_has_tla: top.has_await,
             has_exports: false,
@@ -831,22 +837,38 @@ struct Edit {
     text: String,
 }
 
-/// Applies edits in reverse offset order without letting two of them overlap.
-fn apply_edits(code: &str, mut edits: Vec<Edit>) -> String {
+/// An applied edit: the byte range of its text in the output, and of the source text it replaced.
+type Applied = (Range<u32>, Range<u32>);
+
+/// `code` with `edits` applied (one that overlaps an edit already applied is left out), and the edits applied, in
+/// source order.
+fn apply_edits(code: &str, mut edits: Vec<Edit>) -> (String, Vec<Applied>) {
     edits.sort_by_key(|edit| (std::cmp::Reverse(edit.start), std::cmp::Reverse(edit.end)));
-    let mut output = code.to_owned();
+    let mut kept = Vec::with_capacity(edits.len());
     let mut floor = usize::MAX;
     for edit in edits {
         let start = boundary(code, edit.start as usize);
         let end = boundary(code, edit.end as usize).max(start);
-        // A span that starts before an edit already applied would be overwritten twice: leave it alone.
+        // A span that starts before an edit already kept would be overwritten twice: leave it alone.
         if end > floor {
             continue;
         }
-        output.replace_range(start..end, &edit.text);
+        kept.push((start, end, edit.text));
         floor = start;
     }
-    output
+    let mut output =
+        String::with_capacity(code.len() + kept.iter().map(|k| k.2.len()).sum::<usize>());
+    let mut replaced = Vec::with_capacity(kept.len());
+    let mut at = 0;
+    for (start, end, text) in kept.into_iter().rev() {
+        output.push_str(&code[at..start]);
+        let from = output.len() as u32;
+        output.push_str(&text);
+        replaced.push((from..output.len() as u32, start as u32..end as u32));
+        at = end;
+    }
+    output.push_str(&code[at..]);
+    (output, replaced)
 }
 
 /// Where an imported binding lives.
@@ -887,9 +909,10 @@ struct Lowerer<'s, F> {
     default: String,
     next: usize,
     static_imports: Vec<String>,
-    getters: Vec<String>,
-    loads: Vec<String>,
-    star_reexports: Vec<String>,
+    /// Each with the source offset of the declaration it comes from, where the prologue reports it.
+    getters: Vec<(String, u32)>,
+    loads: Vec<(String, u32)>,
+    star_reexports: Vec<(String, u32)>,
     edits: Vec<Edit>,
     default_declaration: bool,
     has_exports: bool,
@@ -970,13 +993,35 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         self.edits.push(Edit { start, end, text });
     }
 
-    fn getter(&mut self, name: &str, value: &str) {
+    fn getter(&mut self, name: &str, value: &str, at: u32) {
         let target = self.exports.clone();
-        self.getters.push(format!(
-            "Object.defineProperty({target},{},{{enumerable:true,get(){{return {value};}}}});",
-            quote(name)
+        self.getters.push((
+            format!(
+                "Object.defineProperty({target},{},{{enumerable:true,get(){{return {value};}}}});",
+                quote(name)
+            ),
+            at,
         ));
         self.has_exports = true;
+    }
+
+    /// `runtime.reexportAll(exports, [...])` for the `export *` declarations, reported at the first.
+    fn reexport_all(&self, code: &mut String, added: &mut impl FnMut(&mut String, &str, u32)) {
+        let Some((_, at)) = self.star_reexports.first() else {
+            return;
+        };
+        let modules: Vec<&str> = self
+            .star_reexports
+            .iter()
+            .map(|(m, _)| m.as_str())
+            .collect();
+        let call = format!(
+            "{}.reexportAll({},[{}]);",
+            self.runtime,
+            self.exports,
+            modules.join(",")
+        );
+        added(code, &call, *at);
     }
 
     fn load_statement(
@@ -1084,7 +1129,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         let module_var = has_value_bindings.then(|| self.next_module_var());
         let load = self.load_statement(module_var.as_deref(), &specifier, kind);
         self.static_imports.push(specifier);
-        self.loads.push(load);
+        self.loads.push((load, declaration.span.start));
         if let (Some(module_var), Some(specifiers)) = (module_var, &declaration.specifiers) {
             for specifier in specifiers {
                 match specifier {
@@ -1137,19 +1182,19 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                     binding_names(&declarator.id, &mut names);
                 }
                 for name in names {
-                    self.getter(&name, &name);
+                    self.getter(&name, &name, declaration.span.start);
                 }
             }
             Declaration::FunctionDeclaration(function) => {
                 if let Some(id) = &function.id {
                     let name = id.name.as_str().to_owned();
-                    self.getter(&name, &name);
+                    self.getter(&name, &name, declaration.span.start);
                 }
             }
             Declaration::ClassDeclaration(class) => {
                 if let Some(id) = &class.id {
                     let name = id.name.as_str().to_owned();
-                    self.getter(&name, &name);
+                    self.getter(&name, &name, declaration.span.start);
                 }
             }
             _ => {}
@@ -1172,7 +1217,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                     Some(id) => {
                         let name = id.name.as_str().to_owned();
                         self.blank(declaration.span.start, function.span.start);
-                        self.getter("default", &name);
+                        self.getter("default", &name, declaration.span.start);
                     }
                     None => {
                         self.lower_default_expression(declaration.span.start, function.span.start);
@@ -1193,7 +1238,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                     Some(id) => {
                         let name = id.name.as_str().to_owned();
                         self.blank(declaration.span.start, class.span.start);
-                        self.getter("default", &name);
+                        self.getter("default", &name, declaration.span.start);
                     }
                     None => {
                         self.lower_default_expression(declaration.span.start, class.span.start);
@@ -1218,7 +1263,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
     fn lower_default_expression(&mut self, start: u32, expression_start: u32) {
         let default = self.default.clone();
         self.default_declaration = true;
-        self.getter("default", &default);
+        self.getter("default", &default, start);
         let prefix = format!("{default}=");
         let prefix_width = prefix.encode_utf16().count();
         let replaced = self.slice(start, expression_start);
@@ -1257,7 +1302,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             }
             let exported = module_export_name(&specifier.exported);
             let value = self.local_export_expression(&specifier.local)?;
-            self.getter(&exported, &value);
+            self.getter(&exported, &value, declaration.span.start);
         }
         Ok(())
     }
@@ -1322,7 +1367,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         let module_var = self.next_module_var();
         let load = self.load_statement(Some(&module_var), &specifier, kind);
         self.static_imports.push(specifier);
-        self.loads.push(load);
+        self.loads.push((load, declaration.span.start));
         for entry in &declaration.specifiers {
             if entry.export_kind.is_type() {
                 continue;
@@ -1330,7 +1375,7 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
             let exported = module_export_name(&entry.exported);
             let imported = module_export_name(&entry.local);
             let value = property_access(&module_var, &imported);
-            self.getter(&exported, &value);
+            self.getter(&exported, &value, declaration.span.start);
         }
         Ok(())
     }
@@ -1357,12 +1402,13 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         match &declaration.exported {
             Some(exported) => {
                 let name = module_export_name(exported);
-                self.loads.push(load);
-                self.getter(&name, &module_var);
+                self.loads.push((load, declaration.span.start));
+                self.getter(&name, &module_var, declaration.span.start);
             }
             None => {
-                self.loads.push(load);
-                self.star_reexports.push(module_var);
+                self.loads.push((load, declaration.span.start));
+                self.star_reexports
+                    .push((module_var, declaration.span.start));
                 self.has_exports = true;
             }
         }
@@ -1399,9 +1445,17 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
         visitor.visit_program(program);
     }
 
-    fn finish(self, has_return: bool, local_has_tla: bool) -> LoweredCode {
-        let body = apply_edits(self.code, self.edits);
+    fn finish(mut self, has_return: bool, local_has_tla: bool) -> LoweredCode {
+        let (body, replaced) = apply_edits(self.code, std::mem::take(&mut self.edits));
         let mut code = String::new();
+        let body_at;
+        // Prologue code, with the source offset of the declaration it comes from.
+        let mut anchors: Vec<(Range<u32>, u32)> = Vec::new();
+        let mut added = |code: &mut String, text: &str, at: u32| {
+            let start = code.len() as u32;
+            code.push_str(text);
+            anchors.push((start..code.len() as u32, at));
+        };
         match self.kind {
             LowerKind::Module { has_tla } => {
                 code.push_str("return (");
@@ -1420,21 +1474,15 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                     code.push_str(&self.default);
                     code.push(';');
                 }
-                for getter in &self.getters {
-                    code.push_str(getter);
+                for (getter, at) in &self.getters {
+                    added(&mut code, getter, *at);
                 }
-                for load in &self.loads {
-                    code.push_str(load);
+                for (load, at) in &self.loads {
+                    added(&mut code, load, *at);
                 }
-                if !self.star_reexports.is_empty() {
-                    code.push_str(&self.runtime);
-                    code.push_str(".reexportAll(");
-                    code.push_str(&self.exports);
-                    code.push_str(",[");
-                    code.push_str(&self.star_reexports.join(","));
-                    code.push_str("]);");
-                }
+                self.reexport_all(&mut code, &mut added);
                 code.push('\n');
+                body_at = code.len() as u32;
                 code.push_str(&body);
                 code.push_str("\n});");
             }
@@ -1453,22 +1501,16 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                     code.push_str("const ");
                     code.push_str(&self.exports);
                     code.push_str("=Object.create(null);");
-                    for getter in &self.getters {
-                        code.push_str(getter);
+                    for (getter, at) in &self.getters {
+                        added(&mut code, getter, *at);
                     }
                 }
-                for load in &self.loads {
-                    code.push_str(load);
+                for (load, at) in &self.loads {
+                    added(&mut code, load, *at);
                 }
-                if !self.star_reexports.is_empty() {
-                    code.push_str(&self.runtime);
-                    code.push_str(".reexportAll(");
-                    code.push_str(&self.exports);
-                    code.push_str(",[");
-                    code.push_str(&self.star_reexports.join(","));
-                    code.push_str("]);");
-                }
+                self.reexport_all(&mut code, &mut added);
                 code.push('\n');
+                body_at = code.len() as u32;
                 code.push_str(&body);
                 if self.has_exports && !has_return {
                     code.push_str("\nreturn ");
@@ -1477,9 +1519,36 @@ impl<'s, F: Fn(&str) -> bool> Lowerer<'s, F> {
                 }
             }
         }
+        // A source offset's place in `code`: past the edits before it, at the start of one it falls in.
+        let lowered = |at: u32| {
+            let before = replaced.partition_point(|(_, source)| source.end <= at);
+            let place = match replaced.get(before) {
+                Some((output, source)) if source.start <= at => output.start,
+                _ => match before.checked_sub(1).map(|i| &replaced[i]) {
+                    Some((output, source)) => output.end + (at - source.end),
+                    None => at,
+                },
+            };
+            place + body_at
+        };
+        let anchors: Vec<(Range<u32>, u32)> = anchors
+            .into_iter()
+            .map(|(range, at)| (range, lowered(at)))
+            .collect();
+        let positions = PositionMap::new(
+            &code,
+            replaced.iter().map(|(output, source)| {
+                (
+                    output.start + body_at..output.end + body_at,
+                    &self.code[source.start as usize..source.end as usize],
+                )
+            }),
+            anchors,
+        );
         LoweredCode {
             code,
             prologue_lines: 1,
+            positions,
             static_imports: self.static_imports,
             local_has_tla,
             has_exports: self.has_exports,

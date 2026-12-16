@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Rust (std modules): every error location and `stack` line in a module or entry that imports is a line and column of
+  the source as written. The lowering rewrites references to imports (`b()` to `(0,ns.b)()`, a read to `ns.b`,
+  `import()` to a call on the module runtime, declarations blanked or erased), and every column after such a rewrite
+  on its line was off by the difference in length: `const y = a(1) + null.x` failed at 2:29 instead of 2:18. The
+  loads and export getters it adds in a prologue line were reported on that line, at columns past the end of the
+  source's line (`at <program>:1:44` for a module that threw while it was imported); they are reported at the import
+  or export declaration they come from. The lowering records both in a `psychoscript::PositionMap`, handed to the
+  compiler with `CompileOptions::positions`; the map is kept with the compiled program or module, in module bytes and
+  in a suspended run's state. `CompileOptions` is no longer `Copy`.
+
 - `Runtime.make({ translate: { arrayBuffers: "preserve" } })` copies `ArrayBuffer`s as `ArrayBuffer`s in both
   directions across the JavaScript host boundary, including `StreamingResponse.arrayBuffer()`. The default still
   copies them as `Uint8Array`s.

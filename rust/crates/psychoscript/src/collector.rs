@@ -2080,8 +2080,9 @@ impl Strings {
     }
 
     /// The interner's barrier: an atom it gives out while a cycle runs survives the cycle, as the string of a new one
-    /// does. While sweeping, it needs it only until both the atoms' sweep, which runs first, and the strings' have
-    /// passed it.
+    /// does. While sweeping, it needs it only while the atom slot is still in the atoms' sweep range (which runs
+    /// first) or the string slot is still in the strings' sweep range; a slot the sweep already passed, or past the
+    /// sweep's end, must keep the colour the sweep or allocation gave it instead of turning `BLACK` behind the cursor.
     #[cold]
     #[inline(never)]
     pub(crate) fn shade_atom(&mut self, a: Atom) -> Atom {
@@ -2096,7 +2097,11 @@ impl Strings {
         let unswept = match gc.phase {
             Phase::Idle => false,
             Phase::Mark => true,
-            Phase::Sweep => a as usize >= gc.atom_sweep.0 || id >= gc.sweep.0,
+            Phase::Sweep => {
+                let a = a as usize;
+                (a >= gc.atom_sweep.0 && a < gc.atom_sweep.1)
+                    || (id >= gc.sweep.0 && id < gc.sweep.1)
+            }
         };
         if !unswept || !gc.color.transition_white(d, BLACK) {
             return a;
@@ -4632,6 +4637,15 @@ impl Vm {
                 }
             }
         }
+        debug_assert!(
+            {
+                let base_bufs = self.atoms.base_bufs as usize;
+                let delta_floor = self.snapshot_base.bufs.saturating_sub(base_bufs);
+                (delta_floor..self.atoms.gc.color.len())
+                    .all(|d| self.atoms.gc.color.get(d) != Some(BLACK))
+            },
+            "GC cycle left a BLACK string slot in the swept range"
+        );
         let finished_mode = self.gc.shrink_mode;
         self.atoms.gc.phase = Phase::Idle;
         self.gc.phase = Phase::Idle;
@@ -8102,7 +8116,7 @@ mod tests {
             return { bootKey, setCell, getCell };
         "#;
         let boot_mod =
-            crate::run::compile_module(boot_src, "shared_base_boot.js", false, 0, 1 << 20)
+            crate::run::compile_module(boot_src, "shared_base_boot.js", false, 0, None, 1 << 20)
                 .expect("compile boot module");
         let rt = crate::Runtime::make().boot_modules([boot_mod]);
         let mut session = rt
@@ -8666,5 +8680,270 @@ mod tests {
         for _ in 0..(live_strs.len() + 1) {
             vm.pop();
         }
+    }
+
+    #[test]
+    fn shade_atom_during_sweep_does_not_revive_swept_string_slot() {
+        let mut vm = test_vm();
+        let base_bufs = vm.atoms.base_bufs as usize;
+        let first = vm.atoms.bufs_len();
+        for i in 0..4 {
+            vm.atoms.alloc(format!("dead_shade_sweep_{i}"));
+        }
+        let part_a = vm.atoms.alloc("a".repeat(32));
+        let part_b = vm.atoms.alloc("b".repeat(32));
+        vm.push(Value::Str(part_a));
+        vm.push(Value::Str(part_b));
+        vm.atoms.gc_limit = 0;
+
+        vm.gc_start_for_test();
+        while vm.gc.phase != Phase::Sweep {
+            step(&mut vm, MAX_WORK);
+        }
+        assert_eq!(vm.atoms.gc.atom_sweep.0, vm.atoms.gc.atom_sweep.1);
+        // Each dead inline string costs 1 + FREE_WORK; stop right after all four are swept.
+        step(&mut vm, 4 * (1 + FREE_WORK));
+        assert!(vm.gc.phase == Phase::Sweep);
+        assert_eq!(vm.atoms.gc.sweep.0, first + 4);
+
+        let s = vm.atoms.concat(&[part_a, part_b]);
+        assert_eq!(s as usize, first + 3);
+        assert!((s as usize) < vm.atoms.gc.sweep.0);
+        let a = vm.atoms.intern_id(s);
+        vm.push(Value::Str(s));
+        finish_cycle(&mut vm);
+
+        let d = s as usize - base_bufs;
+        let color_after_cycle1 = vm.atoms.gc.color.get(d);
+
+        // Next cycle + Full trim: the bug dropped and truncated the string's grow buffer.
+        vm.gc_collect_full();
+        let text = vm.atoms.get(s).to_owned();
+        assert_eq!(text, format!("{}{}", "a".repeat(32), "b".repeat(32)));
+        assert_eq!(vm.atoms.text(a), text);
+        assert_eq!(
+            color_after_cycle1,
+            Some(WHITE),
+            "swept string slot stayed BLACK after cycle 1"
+        );
+        assert_eq!(vm.atoms.gc.color.get(d), Some(WHITE));
+        vm.pop(); // s
+        vm.pop(); // part_b
+        vm.pop(); // part_a
+    }
+
+    #[test]
+    fn shade_atom_during_sweep_does_not_revive_swept_live_string() {
+        let mut vm = test_vm();
+        let base_bufs = vm.atoms.base_bufs as usize;
+        let first = vm.atoms.bufs_len();
+        let part_a = vm.atoms.alloc("a".repeat(32));
+        let part_b = vm.atoms.alloc("b".repeat(32));
+        vm.push(Value::Str(part_a));
+        vm.push(Value::Str(part_b));
+        let s = vm.atoms.concat(&[part_a, part_b]);
+        assert_eq!(s as usize, first + 2);
+        vm.push(Value::Str(s));
+        vm.atoms.gc_limit = 0;
+
+        vm.gc_start_for_test();
+        while vm.gc.phase != Phase::Sweep {
+            step(&mut vm, MAX_WORK);
+        }
+        // Each swept BLACK string costs 1 work; stop right after `s`.
+        step(&mut vm, 3);
+        assert!(vm.gc.phase == Phase::Sweep);
+        assert_eq!(vm.atoms.gc.sweep.0, first + 3);
+        let d = s as usize - base_bufs;
+        assert_eq!(vm.atoms.gc.color.get(d), Some(WHITE));
+
+        let a = vm.atoms.intern_id(s);
+        finish_cycle(&mut vm);
+        let color_after_cycle1 = vm.atoms.gc.color.get(d);
+
+        vm.gc_collect_full();
+        let text = vm.atoms.get(s).to_owned();
+        assert_eq!(text, format!("{}{}", "a".repeat(32), "b".repeat(32)));
+        assert_eq!(vm.atoms.text(a), text);
+        assert_eq!(vm.atoms.atom_str_get(a), Some(s));
+        assert_eq!(
+            color_after_cycle1,
+            Some(WHITE),
+            "swept live string slot stayed BLACK after cycle 1"
+        );
+        assert_eq!(vm.atoms.gc.color.get(d), Some(WHITE));
+        vm.pop(); // s
+        vm.pop(); // part_b
+        vm.pop(); // part_a
+    }
+
+    #[test]
+    fn shade_atom_during_sweep_protects_unswept_atom_and_string() {
+        let mut vm = test_vm();
+        let text = "shade_atom_during_sweep_unswept_probe";
+        let a = vm.atoms.intern(text);
+        let id = vm.atoms.atom_str(a);
+        assert_eq!(vm.atoms.lookup(text), Some(a));
+        vm.atoms.gc_limit = 0;
+
+        vm.gc_start_for_test();
+        while vm.gc.phase != Phase::Sweep {
+            step(&mut vm, MAX_WORK);
+        }
+        let (at, end) = vm.atoms.gc.atom_sweep;
+        assert!(a as usize >= at && (a as usize) < end);
+        assert!((id as usize) >= vm.atoms.gc.sweep.0 && (id as usize) < vm.atoms.gc.sweep.1);
+        let d = id as usize - vm.atoms.base_bufs as usize;
+        assert_eq!(vm.atoms.gc.color.get(d), Some(WHITE));
+
+        // Re-interning it during Sweep must shade the still-unswept atom's string.
+        assert_eq!(vm.atoms.intern(text), a);
+        assert_eq!(vm.atoms.gc.color.get(d), Some(BLACK));
+
+        finish_cycle(&mut vm);
+        assert_eq!(vm.atoms.atom_str_get(a), Some(id));
+        assert_eq!(vm.atoms.text(a), text);
+        assert_eq!(vm.atoms.gc.color.get(d), Some(WHITE));
+    }
+
+    #[test]
+    fn shade_atom_during_sweep_protects_unswept_string_for_new_atom() {
+        let mut vm = test_vm();
+        let base_bufs = vm.atoms.base_bufs as usize;
+        let part_a = vm.atoms.alloc("p".repeat(32));
+        let part_b = vm.atoms.alloc("q".repeat(32));
+        vm.push(Value::Str(part_a));
+        vm.push(Value::Str(part_b));
+        // Unrooted Grow string: still WHITE when Sweep begins.
+        let s = vm.atoms.concat(&[part_a, part_b]);
+        vm.atoms.gc_limit = 0;
+
+        vm.gc_start_for_test();
+        while vm.gc.phase != Phase::Sweep {
+            step(&mut vm, MAX_WORK);
+        }
+        // atom_sweep is already done while `s` is strictly ahead of the string sweep cursor.
+        assert_eq!(vm.atoms.gc.atom_sweep.0, vm.atoms.gc.atom_sweep.1);
+        assert!((s as usize) >= vm.atoms.gc.sweep.0 && (s as usize) < vm.atoms.gc.sweep.1);
+        let d = s as usize - base_bufs;
+        assert_eq!(vm.atoms.gc.color.get(d), Some(WHITE));
+
+        // Interning `s` creates a brand-new atom past `atom_sweep.1`; clause 2 (`id` unswept) must
+        // shade `s` BLACK so `sweep_str` keeps it alive and resets it to WHITE.
+        let a = vm.atoms.intern_id(s);
+        assert!((a as usize) >= vm.atoms.gc.atom_sweep.1);
+        assert_eq!(vm.atoms.gc.color.get(d), Some(BLACK));
+        vm.push(Value::Str(s));
+
+        finish_cycle(&mut vm);
+        assert_eq!(vm.atoms.atom_str_get(a), Some(s));
+        assert_eq!(vm.atoms.gc.color.get(d), Some(WHITE));
+
+        vm.gc_collect_full();
+        let expected = format!("{}{}", "p".repeat(32), "q".repeat(32));
+        assert_eq!(vm.atoms.get(s), expected);
+        assert_eq!(vm.atoms.text(a), expected);
+        vm.pop(); // s
+        vm.pop(); // part_b
+        vm.pop(); // part_a
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn shade_atom_during_sweep_live_session_keeps_interned_concat_string() {
+        let rt = crate::Runtime::make();
+        let mut session = rt
+            .live_session("undefined;", &crate::ProgramOptions::new())
+            .expect("live session");
+        session
+            .enter(|ctx| {
+                let parts = ctx
+                    .eval_module(
+                        r#"return { a: "a".repeat(32), b: "b".repeat(32), target: {} };"#,
+                        "shade_sweep_setup.js",
+                    )
+                    .expect("setup");
+                ctx.set_global("__shade_sweep", parts)
+                    .expect("set __shade_sweep");
+            })
+            .expect("enter setup");
+        let assign = rt
+            .compile_module(
+                r#"const p = __shade_sweep; const s = p.a + p.b; p.saved = s; p.target[s] = 1;"#,
+                "shade_sweep_intern.js",
+            )
+            .expect("compile assign");
+        session.collect_garbage();
+
+        let base_bufs = session.vm().atoms.base_bufs as usize;
+        let dead_first = session.vm().atoms.bufs_len();
+        for i in 0..16_000 {
+            session
+                .vm_mut()
+                .atoms
+                .alloc(format!("dead_shade_sweep_{i}"));
+        }
+        let free_before = {
+            let vm = session.vm_mut();
+            vm.atoms.gc_limit = 0;
+            vm.gc_start_for_test();
+            vm.atoms.gc.free.len()
+        };
+        while session.vm().gc.phase != Phase::Sweep {
+            step(session.vm_mut(), MAX_WORK);
+        }
+        loop {
+            let ready = {
+                let vm = session.vm();
+                let (at, end) = vm.atoms.gc.atom_sweep;
+                vm.gc.phase == Phase::Sweep
+                    && at == end
+                    && vm.atoms.gc.sweep.0 > dead_first
+                    && vm.atoms.gc.free.len() > free_before
+                    && vm
+                        .atoms
+                        .gc
+                        .free
+                        .last()
+                        .is_some_and(|&id| (id as usize) < vm.atoms.gc.sweep.0)
+            };
+            if ready {
+                break;
+            }
+            assert!(session.vm().gc.phase == Phase::Sweep);
+            step(session.vm_mut(), 4096);
+        }
+
+        session
+            .enter(|ctx| {
+                if let Err(err) = ctx.eval_compiled(&assign) {
+                    panic!("assign failed: {err:?}");
+                }
+            })
+            .expect("enter assign");
+        let (saved, d) = {
+            let vm = session.vm();
+            let parts_atom = vm.atoms.lookup("__shade_sweep").expect("parts atom");
+            let parts = match vm.global_map.get(&parts_atom) {
+                Some(Value::Obj(id)) => *id,
+                _ => panic!("__shade_sweep must be an object"),
+            };
+            let saved_atom = vm.atoms.lookup("saved").expect("saved key atom");
+            let saved = match vm.heap[parts as usize].props.get(saved_atom, &vm.shapes) {
+                Some(Value::Str(id)) => id,
+                _ => panic!("p.saved must be a string"),
+            };
+            (saved, saved as usize - base_bufs)
+        };
+        assert!((saved as usize) < session.vm().atoms.gc.sweep.0);
+
+        session.collect_garbage();
+        session.trim_idle();
+        let vm = session.vm();
+        let text = vm.atoms.get(saved).to_owned();
+        assert_eq!(text, format!("{}{}", "a".repeat(32), "b".repeat(32)));
+        let key_atom = vm.atoms.lookup(&text).expect("interned property key atom");
+        assert_eq!(vm.atoms.text(key_atom), text);
+        assert_eq!(vm.atoms.gc.color.get(d), Some(WHITE));
     }
 }

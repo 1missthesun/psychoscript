@@ -639,12 +639,39 @@ fn job_bytes(job: &Job) -> usize {
     }
 }
 
+fn position_map_bytes(map: &Arc<crate::PositionMap>, seen_shared: &mut HashSet<usize>) -> usize {
+    if Arc::strong_count(map) == 1 || seen_shared.insert(arc_addr(map)) {
+        arc_overhead()
+            .saturating_add(size_of::<crate::PositionMap>())
+            .saturating_add(map.heap_bytes())
+    } else {
+        0
+    }
+}
+
+fn source_code_bytes(
+    src: &Arc<crate::bytecode::SourceCode>,
+    seen_shared: &mut HashSet<usize>,
+) -> usize {
+    if Arc::strong_count(src) == 1 || seen_shared.insert(arc_addr(src)) {
+        let mut bytes = arc_overhead()
+            .saturating_add(size_of::<crate::bytecode::SourceCode>())
+            .saturating_add(src.text.len());
+        if let Some(positions) = &src.positions {
+            bytes = bytes.saturating_add(position_map_bytes(positions, seen_shared));
+        }
+        bytes
+    } else {
+        0
+    }
+}
+
 fn module_source_bytes(src: &Arc<ModuleSource>, seen_shared: &mut HashSet<usize>) -> usize {
     if Arc::strong_count(src) == 1 || seen_shared.insert(arc_addr(src)) {
         arc_overhead()
             .saturating_add(size_of::<ModuleSource>())
             .saturating_add(arc_str_bytes(&src.name, seen_shared))
-            .saturating_add(arc_str_bytes(&src.code, seen_shared))
+            .saturating_add(source_code_bytes(&src.source, seen_shared))
     } else {
         0
     }
@@ -904,7 +931,7 @@ pub(crate) fn measure_allocated(vm: &Vm, seen_shared: &mut HashSet<usize>) -> Al
             std::borrow::Cow::Owned(v) => vec_bytes(v),
         })
         .saturating_add(arc_slice_bytes(&vm.no_upvals, seen_shared, true))
-        .saturating_add(arc_str_bytes(&vm.code, seen_shared))
+        .saturating_add(source_code_bytes(&vm.source, seen_shared))
         .saturating_add(deque_bytes(&vm.replay))
         .saturating_add(vec_bytes(&vm.reads.table))
         .saturating_add(vec_bytes(&vm.reads.missing))
@@ -1166,7 +1193,7 @@ pub(crate) fn compiled_retained_bytes(
     }
     arc_overhead()
         .saturating_add(size_of::<crate::run::CompiledProgram>())
-        .saturating_add(arc_str_bytes(&compiled.code, seen_shared))
+        .saturating_add(source_code_bytes(&compiled.source, seen_shared))
         .saturating_add(program_bytes(&compiled.program, seen_shared))
         .saturating_add(atoms_bytes(&compiled.atoms, seen_shared))
         .saturating_add(compiled.atoms.gc.table_bytes())

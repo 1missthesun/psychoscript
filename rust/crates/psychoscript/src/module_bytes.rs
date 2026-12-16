@@ -9,7 +9,7 @@
 //! must only load host-trusted artifacts and always compile untrusted JavaScript from source via
 //! [`Runtime::compile_module`](crate::Runtime::compile_module).
 //!
-//! Format (`PSBC` v3):
+//! Format (`PSBC` v4):
 //! - Header (24 bytes): 4-byte magic (`"PSBC"`), `u32` LE version, `u64` LE `bytecode_format_id()`
 //!   (hashes `snapshot::build_id()`, `builtins::image().atoms`, and the exhaustive `Op`/`Arith`
 //!   codec schema; never includes `Runtime::locale`), and `u64` LE FNV-1a checksum over the
@@ -30,14 +30,14 @@ use crate::bytecode::{
     ITER_FOR_AWAIT, ITER_FOR_OF, ITER_SPREAD, Ic, LOCAL_OP_ADD, LOCAL_OP_ADD_I, LOCAL_OP_DIV,
     LOCAL_OP_DIV_I, LOCAL_OP_GET_ELEM, LOCAL_OP_MUL, LOCAL_OP_MUL_I, LOCAL_OP_SUB, LOCAL_OP_SUB_I,
     LOCAL_OP_SUB_IMM, ModuleSource, Op, PROGRAM_SOURCE_TAG, PosTable, Program, ProtoMeta,
-    TemplateSite, assign_ic_slots,
+    SourceCode, TemplateSite, assign_ic_slots,
 };
 use crate::run::CompiledModule;
 use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
 use crate::value::{Slot, Value};
 
 const MAGIC: [u8; 4] = *b"PSBC";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 /// Header length in bytes: magic (4) + version (4) + format_id (8) + payload_checksum (8).
 const HEADER_LEN: usize = 24;
 /// Maximum locals allowed in a single decoded prototype.
@@ -717,7 +717,16 @@ fn encode_with(module: &CompiledModule, include_source: bool) -> Vec<u8> {
     let source = module.source_arc();
     let (program, atoms) = module.parts();
     let source_stripped = !include_source || source.source_stripped;
-    let source_code = if source_stripped { "" } else { &*source.code };
+    let source_code = if source_stripped {
+        ""
+    } else {
+        &*source.source.text
+    };
+    let positions = if source_stripped {
+        None
+    } else {
+        source.source.positions.as_deref()
+    };
 
     let mut out =
         Vec::with_capacity(256 + source.name.len() + source_code.len() + program.protos.len() * 64);
@@ -729,23 +738,43 @@ fn encode_with(module: &CompiledModule, include_source: bool) -> Vec<u8> {
     out.extend_from_slice(&0u64.to_le_bytes());
     debug_assert_eq!(out.len(), HEADER_LEN);
 
-    // ModuleSource: a flags byte (0x01 typescript, 0x02 line_offset, 0x04 source_stripped),
-    // followed by the wrapper line offset when 0x02 is set.
+    // ModuleSource: a flags byte (0x01 typescript, 0x02 line_offset, 0x04 source_stripped, 0x08 positions),
+    // followed by the wrapper line offset when 0x02 is set, then the position map when 0x08 is: a count and
+    // `start, end, end_line, delta` per replacement, a count and `start, end, to` per anchor.
     write_str(&mut out, &source.name);
     write_str(&mut out, source_code);
     let mut flags = 0u8;
     if source.typescript {
         flags |= 0x01;
     }
-    if source.line_offset > 0 {
+    if source.source.line_offset > 0 {
         flags |= 0x02;
     }
     if source_stripped {
         flags |= 0x04;
     }
+    if positions.is_some() {
+        flags |= 0x08;
+    }
     out.push(flags);
-    if source.line_offset > 0 {
-        write_var_u32(&mut out, source.line_offset);
+    if source.source.line_offset > 0 {
+        write_var_u32(&mut out, source.source.line_offset);
+    }
+    if let Some(positions) = positions {
+        let (shifts, anchors) = positions.to_parts();
+        write_len(&mut out, shifts.len());
+        for [start, end, end_line, delta] in shifts {
+            write_var_u32(&mut out, start as u32);
+            write_var_u32(&mut out, end as u32);
+            write_var_u32(&mut out, end_line as u32);
+            write_var_i32(&mut out, delta as i32);
+        }
+        write_len(&mut out, anchors.len());
+        for [start, end, to] in anchors {
+            write_var_u32(&mut out, start as u32);
+            write_var_u32(&mut out, end as u32);
+            write_var_u32(&mut out, to as u32);
+        }
     }
 
     // Delta Strings (relative to builtins::image().atoms):
@@ -949,9 +978,20 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     let name = r.read_str()?;
     let code = r.read_str()?;
     let flags = r.read_u8()?;
-    if flags & !0x07 != 0 {
+    if flags & !0x0f != 0 {
         return Err(DecodeError::new(
             "Invalid module bytes: unknown module source flags.",
+        ));
+    }
+    let source_stripped = (flags & 0x04) != 0;
+    if source_stripped && !code.is_empty() {
+        return Err(DecodeError::new(
+            "Invalid module bytes: source_stripped flag set with non-empty source.",
+        ));
+    }
+    if (flags & 0x0c) == 0x0c {
+        return Err(DecodeError::new(
+            "Invalid module bytes: source_stripped and positions flags cannot both be set.",
         ));
     }
     let typescript = (flags & 0x01) != 0;
@@ -960,17 +1000,37 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
     } else {
         0
     };
-    let source_stripped = (flags & 0x04) != 0;
-    if source_stripped && !code.is_empty() {
-        return Err(DecodeError::new(
-            "Invalid module bytes: source_stripped flag set with non-empty source.",
-        ));
-    }
+    let positions = if (flags & 0x08) != 0 {
+        let count = r.read_count(4)?;
+        let mut shifts = Vec::with_capacity(count.min(MAX_PREALLOC));
+        for _ in 0..count {
+            shifts.push([
+                i64::from(r.read_var_u32()?),
+                i64::from(r.read_var_u32()?),
+                i64::from(r.read_var_u32()?),
+                i64::from(r.read_var_i32()?),
+            ]);
+        }
+        let count = r.read_count(3)?;
+        let mut anchors = Vec::with_capacity(count.min(MAX_PREALLOC));
+        for _ in 0..count {
+            anchors.push([
+                i64::from(r.read_var_u32()?),
+                i64::from(r.read_var_u32()?),
+                i64::from(r.read_var_u32()?),
+            ]);
+        }
+        let map = crate::PositionMap::from_parts(&shifts, &anchors)
+            .filter(|m| m.fits_source(code.len()))
+            .ok_or_else(|| DecodeError::new("Invalid module bytes: invalid position map."))?;
+        Some(Arc::new(map))
+    } else {
+        None
+    };
     let source = Arc::new(ModuleSource {
         name: Arc::from(name),
-        code: Arc::from(code),
+        source: SourceCode::new(code, line_offset, positions),
         typescript,
-        line_offset,
         source_stripped,
     });
 
@@ -1220,9 +1280,9 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
                 let start = r.read_var_u32()?;
                 let end = r.read_var_u32()?;
                 if start > end
-                    || (end as usize) > source.code.len()
-                    || !source.code.is_char_boundary(start as usize)
-                    || !source.code.is_char_boundary(end as usize)
+                    || (end as usize) > source.source.text.len()
+                    || !source.source.text.is_char_boundary(start as usize)
+                    || !source.source.text.is_char_boundary(end as usize)
                 {
                     return Err(DecodeError::new(
                         "Invalid module bytes: function source span out of bounds.",
@@ -1350,7 +1410,7 @@ pub(crate) fn decode(bytes: &[u8]) -> R<CompiledModule> {
         templates,
         names_constructor,
     };
-    validate_program(&program, &atoms, source.code.len())?;
+    validate_program(&program, &atoms, source.source.text.len())?;
 
     Ok(CompiledModule::from_parts(source, program, atoms))
 }
@@ -1881,6 +1941,7 @@ mod tests {
                 "test.js",
                 false,
                 0,
+                None,
                 1024,
             )
             .expect("compile_module");
@@ -1905,7 +1966,7 @@ mod tests {
             "// padding comment to make source text significantly larger than bytecode\n             {props}\n             function sumBig() {{\n                 return big.k0 + big.k50 + big.k99;\n             }}\n             function boom() {{\n                 return null.x;\n             }}\n             return {{ sumBig, boom, desc: () => sumBig.toString() }};"
         );
         let compiled =
-            crate::run::compile_module(&src, "stripped_mod.js", false, 2, src.len() + 64)
+            crate::run::compile_module(&src, "stripped_mod.js", false, 2, None, src.len() + 64)
                 .expect("compile_module");
         let full = compiled.to_bytes();
         let stripped = compiled.to_bytes_stripped();

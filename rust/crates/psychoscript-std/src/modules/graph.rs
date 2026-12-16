@@ -148,6 +148,7 @@ impl CompileConfig {
         name: &str,
         typescript: bool,
         line_offset: u32,
+        positions: &psychoscript::PositionMap,
     ) -> Result<CompiledModule, ModuleError> {
         self.check_lowered_limit(lowered, raw_len, name)?;
         let compiler = match (self.pre_oxc_source_limit, self.known_limits) {
@@ -164,7 +165,8 @@ impl CompileConfig {
                 name,
                 &CompileOptions::new()
                     .typescript(typescript)
-                    .line_offset(line_offset),
+                    .line_offset(line_offset)
+                    .positions(positions.clone()),
             )
             .map_err(|diagnostic| ModuleError::Compile {
                 name: name.to_owned(),
@@ -697,6 +699,7 @@ fn compile_source(
         id,
         source.typescript,
         lowered.prologue_lines,
+        &lowered.positions,
     )
 }
 
@@ -950,7 +953,14 @@ fn compile_json_module(
     let factory = format!(
         "\"use strict\";return function(__ps_e,__ps_p,__ps_d){{const __ps_v=__ps_p({literal});__ps_d(__ps_e,\"default\",{{enumerable:true,configurable:false,get(){{return __ps_v;}}}});}};"
     );
-    config.compile_lowered(&factory, code.len(), id, false, 0)
+    config.compile_lowered(
+        &factory,
+        code.len(),
+        id,
+        false,
+        0,
+        &psychoscript::PositionMap::default(),
+    )
 }
 
 /// Loads one edge: the loader's answer, and for source, its static imports and local top-level await.
