@@ -12,8 +12,31 @@
  * one whose body it read to the end (with a body method, a reader or `for await`) or cancelled. An idle `session.save()` still saves a held response as lost, which throws when used after a restore.
  */
 export class StreamingResponse {
-  constructor(
-    readonly response: Response,
-    readonly redirected = response.redirected,
-  ) {}
+  readonly #response: Response
+  readonly #redirected: boolean
+  constructor(response: Response, redirected = response.redirected) {
+    this.#response = response
+    this.#redirected = redirected
+  }
+
+  get response(): Response {
+    return this.#response
+  }
+
+  get redirected(): boolean {
+    return this.#redirected
+  }
+
+  /** Whether a value is a genuine StreamingResponse, not a forged prototype or a Proxy. */
+  static is(value: unknown): value is StreamingResponse {
+    return typeof value === "object" && value !== null && #response in value
+  }
+
+  /** The private response and redirected values of a genuine StreamingResponse, or undefined for anything else. */
+  static unwrap(
+    value: unknown,
+  ): { readonly response: Response; readonly redirected: boolean } | undefined {
+    if (typeof value !== "object" || value === null || !(#response in value)) return undefined
+    return { response: value.#response, redirected: value.#redirected }
+  }
 }
