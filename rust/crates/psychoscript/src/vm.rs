@@ -128,7 +128,7 @@ pub struct Frame {
 pub const NO_YIELD: u32 = u32::MAX;
 
 /// A `SavedFrame::splits` entry first: the parked frames start with an async generator's, run on its own stack.
-const GENERATOR_FIRST: u32 = u32::MAX;
+pub(crate) const GENERATOR_FIRST: u32 = u32::MAX;
 
 /// Generator request kinds, as `DelegateCall` and async generator queues number them.
 pub const REQ_NEXT: u8 = 0;
@@ -4491,27 +4491,32 @@ impl Vm {
     /// `next(v)` request must push `v`: the generator waits at a `yield` whose result is used.
     fn enter_generator(&mut self, g: Id, resume: Resume, is_base: bool) -> bool {
         self.enter_generator_at(g, resume, is_base, true)
+            .unwrap_or(false)
     }
 
-    /// `enter_generator`, resuming the generator at its last `yield` (`from_yield`) or after an `await`.
+    /// `enter_generator`, resuming the generator at its last `yield` (`from_yield`) or after an `await`. Returns
+    /// `None` when the generator is not `Suspended` or holds no frame, or `Some(wants)` indicating whether a
+    /// `next(v)` request must push `v`.
     fn enter_generator_at(
         &mut self,
         g: Id,
         resume: Resume,
         is_base: bool,
         from_yield: bool,
-    ) -> bool {
+    ) -> Option<bool> {
         let state = match &mut self.heap[g as usize].kind {
             Kind::Generator(s) => s,
             Kind::AsyncGenerator(a) => &mut a.state,
-            _ => return false,
+            _ => return None,
         };
-        let GenState::Suspended(mut saved) = std::mem::replace(state, GenState::Done) else {
-            return false;
+        let mut saved = match std::mem::replace(state, GenState::Done) {
+            GenState::Suspended(saved) => saved,
+            other => {
+                *state = other;
+                return None;
+            }
         };
-        let Some(frame) = saved.frame.take() else {
-            return false;
-        };
+        let frame = saved.frame.take()?;
         std::mem::swap(&mut self.stack, &mut saved.stack);
         let hbase = self.handlers.len() as u32;
         if !saved.handlers.is_empty() {
@@ -4525,12 +4530,12 @@ impl Vm {
         f.is_base = is_base;
         f.hbase = hbase;
         let at = f.func.code.get(f.yield_pc as usize);
-        let pushes = f.yield_pc != NO_YIELD && !matches!(at, Some(Op::YieldDrop(_)));
+        let wants = f.yield_pc != NO_YIELD && !matches!(at, Some(Op::YieldDrop(_)));
         // The reference's `yield*` loops back through a back-edge each time it is resumed there.
         if from_yield && matches!(at, Some(Op::YieldStar(_))) {
             self.spend(1);
         }
-        pushes
+        Some(wants)
     }
 
     /// Switches back to the resumer's stack after the generator's frame was popped: suspended again with `frame`,
@@ -4749,7 +4754,9 @@ impl Vm {
         outcome: Result<Value, Value>,
         awaited: bool,
     ) -> Result<(), Value> {
-        let wants = self.enter_generator_at(g, Resume::Iter, true, !awaited);
+        let Some(wants) = self.enter_generator_at(g, Resume::Iter, true, !awaited) else {
+            return Ok(());
+        };
         let r = match (outcome, awaited) {
             (Ok(v), true) => {
                 self.push(v);
