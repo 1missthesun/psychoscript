@@ -253,7 +253,7 @@ mod tests {
     use super::*;
 
     fn module(code: &str, name: &str) -> CompiledModule {
-        crate::run::compile_module(code, name, false, 0, 1 << 20).unwrap()
+        crate::run::compile_module(code, name, false, 0, None, 1 << 20).unwrap()
     }
 
     #[test]

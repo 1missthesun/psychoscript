@@ -69,6 +69,7 @@ mod nesting;
 mod object;
 mod offload;
 mod ops;
+mod positions;
 mod program;
 mod promise;
 pub mod providers;
@@ -116,6 +117,7 @@ pub use live_session::{LiveSession, Root};
 pub use mem_stats::AllocatedBytes;
 pub use module_bytes::DecodeError;
 pub use ops::DEFAULT_MAX_ARRAY_LENGTH;
+pub use positions::PositionMap;
 pub use program::{Program, RunOutcome, RunningCall, SuspendError, Suspended, Suspender};
 pub use providers::{
     ClockProvider, DisabledClock, DisabledRandom, FixedClock, RandomProvider, SeededRandom,

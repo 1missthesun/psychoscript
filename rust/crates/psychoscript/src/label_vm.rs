@@ -1153,8 +1153,8 @@ impl Vm {
             self.fatal = Some((kind, message));
             // As an uncaught refusal would reach the host: its message, the stack where the decision was, its
             // location and suggestions.
-            let code = self.code.clone();
-            let d = crate::run::diagnose_plain(self, &e, &code);
+            let source = self.source.clone();
+            let d = crate::run::diagnose_plain(self, &e, &source.text);
             if let Some(l) = self.labels.as_deref() {
                 *l.aborted.borrow_mut() = Some(d);
             }
@@ -1349,8 +1349,13 @@ impl Vm {
         if let Some(lc) = state.sites.borrow().get(&key) {
             return Some(*lc);
         }
-        let (offset, line_offset, code) = self.call_site_code(Some(s))?;
-        let lc = crate::run::line_col_with_offset(&code, offset, line_offset);
+        let (offset, source) = self.call_site_code(Some(s))?;
+        let lc = crate::run::line_col_with_offset(
+            &source.text,
+            offset,
+            source.line_offset,
+            source.positions.as_deref(),
+        );
         let mut sites = state.sites.borrow_mut();
         if sites.len() >= MAX_SITES {
             sites.clear();

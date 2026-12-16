@@ -685,6 +685,75 @@ fn inline_allocating_ops_report_exact_limit_location() {
 }
 
 #[test]
+fn arguments_rest_and_for_in_report_exact_limit_location() {
+    let obj_cap = Limits {
+        max_objects: Some(60_000),
+        ..Limits::default()
+    };
+    // Each recursive call holds one ListIter in its for...in slot until the object limit trips, below MAX_DEPTH.
+    let for_in_cap = Limits {
+        max_objects: Some(9_000),
+        ..Limits::default()
+    };
+    let str_cap = Limits {
+        max_strings: Some(60_000),
+        ..Limits::default()
+    };
+    let cases = [
+        (
+            "Math.abs(1);\nfunction f() { return arguments; }\nconst keep = [];\nfor (let i = 0; i < 100000; i++) keep[i] = f();",
+            obj_cap,
+            DiagnosticKind::ObjectLimitExceeded,
+            2u32,
+            1u32,
+        ),
+        (
+            "Math.abs(1);\nfunction f(...rest) { return rest; }\nconst keep = [];\nfor (let i = 0; i < 100000; i++) keep[i] = f(1);",
+            obj_cap,
+            DiagnosticKind::ObjectLimitExceeded,
+            2u32,
+            12u32,
+        ),
+        (
+            "Math.abs(1);\nconst o = { a: 1 };\nfunction f() {\n  for (const k in o) {\n    f();\n  }\n}\nf();",
+            for_in_cap,
+            DiagnosticKind::ObjectLimitExceeded,
+            4u32,
+            19u32,
+        ),
+        (
+            "Math.abs(1);\nconst s = 'x'.repeat(1000);\nconst keep = [];\nfor (let i = 0; i < 200; i++) {\n  for (const k in s) keep.push(k);\n}",
+            str_cap,
+            DiagnosticKind::StringLimitExceeded,
+            5u32,
+            19u32,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (code, limits, expected_kind, expected_line, expected_column) in cases {
+        let out = Runtime::make().limits(limits).execute(code);
+        let e = failed(&out);
+        if e.kind != expected_kind {
+            failures.push(format!(
+                "expected {expected_kind:?}, got {:?} for:\n{code}",
+                e.kind
+            ));
+            continue;
+        }
+        match e.location {
+            Some((line, column)) if (line, column) == (expected_line, expected_column) => {}
+            Some((line, column)) => failures.push(format!(
+                "{expected_kind:?} at {line}:{column}, expected {expected_line}:{expected_column} for:\n{code}"
+            )),
+            None => failures.push(format!(
+                "{expected_kind:?} has no location, expected {expected_line}:{expected_column} for:\n{code}"
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
 fn live_session_enter_and_enter_with_preserve_location_and_limit_names() {
     let rt = Runtime::make().limits(Limits {
         max_objects: Some(60_000),

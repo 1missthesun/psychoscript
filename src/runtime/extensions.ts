@@ -30,7 +30,9 @@ import {
   ArrayBufferObj,
   Bytes,
   type HostTypedArray,
+  hostKind,
   typedArray,
+  typedArrayTag,
   Callable,
   DateObj,
   ErrorObj,
@@ -484,15 +486,31 @@ export const hostGlobals = <R>(
         return hold(result)
       }
       if (value instanceof RegExp) return new RegExpObj(builtins.RegExp, value.source, value.flags)
-      if (typeof Buffer !== "undefined" && Buffer.isBuffer(value))
-        return new BufferObj(builtins.Buffer, new Uint8Array(value))
-      if (value instanceof Uint8Array) return new Bytes(builtins.Uint8Array, new Uint8Array(value))
-      if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
-        const array = value as HostTypedArray
-        return typedArray(builtins[array[Symbol.toStringTag]], array.slice())
+      if (ArrayBuffer.isView(value)) {
+        const tag = typedArrayTag(value)
+        if (tag !== undefined) {
+          let copy: HostTypedArray
+          try {
+            // Construct through this realm's constructor from internal slots so forged prototypes/proxies fall through,
+            // spoofed properties are ignored, and a current-realm copy owns its buffer.
+            copy = new (hostKind(tag))(value as HostTypedArray)
+          } catch (reason) {
+            if (reason instanceof TypeError) throw typeError(reason.message)
+            throw reason
+          }
+          if (tag === "Uint8Array" && typeof Buffer !== "undefined" && Buffer.isBuffer(value))
+            return new BufferObj(builtins.Buffer, copy as Uint8Array)
+          return typedArray(builtins[tag], copy)
+        }
       }
       if (value instanceof ArrayBuffer) {
-        const view = new Uint8Array(value)
+        let view: Uint8Array
+        try {
+          view = new Uint8Array(value)
+        } catch (reason) {
+          if (reason instanceof TypeError) throw typeError(reason.message)
+          throw reason
+        }
         // Only a real buffer has bytes to view; anything else would be read as array-like and lose them silently.
         if (view.buffer !== value)
           throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)

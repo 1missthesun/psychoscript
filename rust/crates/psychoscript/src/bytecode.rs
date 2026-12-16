@@ -377,14 +377,41 @@ pub enum Capture {
 pub const CLASS_BASE: u8 = 1;
 pub const CLASS_DERIVED: u8 = 2;
 
+/// Source text bundled with its wrapper line offset and optional position map behind one `Arc`,
+/// so `Vm`, `ModuleSource`, `CompiledProgram`, and `Call` share it with a single thin pointer.
+#[derive(Debug)]
+pub(crate) struct SourceCode {
+    pub(crate) text: Box<str>,
+    /// Wrapper lines prepended before the body, subtracted when reporting a position.
+    pub(crate) line_offset: u32,
+    /// The positions of the source as written, when it was lowered (`CompileOptions::positions`).
+    pub(crate) positions: Option<Arc<crate::PositionMap>>,
+}
+
+impl SourceCode {
+    pub(crate) fn new(
+        text: impl Into<Box<str>>,
+        line_offset: u32,
+        positions: Option<Arc<crate::PositionMap>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            text: text.into(),
+            line_offset,
+            positions,
+        })
+    }
+
+    pub(crate) fn plain(text: impl Into<Box<str>>) -> Arc<Self> {
+        Self::new(text, 0, None)
+    }
+}
+
 /// Per-module source metadata attached to [`FuncProto`]s compiled as named modules.
 #[derive(Clone, Debug)]
 pub struct ModuleSource {
     pub name: Arc<str>,
-    pub code: Arc<str>,
+    pub(crate) source: Arc<SourceCode>,
     pub typescript: bool,
-    /// Wrapper lines prepended before the body, subtracted when reporting a position.
-    pub line_offset: u32,
     /// Whether the module's source text was stripped during `.psbc` serialization
     /// (`CompiledModule::to_bytes_stripped`).
     pub source_stripped: bool,

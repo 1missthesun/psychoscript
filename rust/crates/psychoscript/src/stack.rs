@@ -223,8 +223,8 @@ impl Vm {
         awaiting: bool,
         source: u32,
     ) -> String {
-        let (file, code, line_offset) = self.source_info(source);
-        let (line, column) = crate::run::line_col_with_offset(code, offset, line_offset);
+        let (file, code, line_offset, positions) = self.source_info(source);
+        let (line, column) = crate::run::line_col_with_offset(code, offset, line_offset, positions);
         let at = if awaiting { "async " } else { "" };
         match name {
             Some(n) => {
