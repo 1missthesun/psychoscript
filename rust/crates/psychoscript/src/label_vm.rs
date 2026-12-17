@@ -1090,6 +1090,11 @@ impl Vm {
         self.labels.as_deref().and_then(|l| l.signal.take())
     }
 
+    /// Whether `e` is the sentinel a conversion returns after `label_signal` met a labeled value.
+    pub(crate) fn is_label_signal(&self, e: &Value) -> bool {
+        matches!(e, Value::Lbl(id) if *id == SIGNAL_ID)
+    }
+
     /// Asks the hook about a decision of `kind` on a value of label set `set`: `Err` is the failure to throw, `Some`
     /// the answer the hook gave (`Decision::answer`).
     #[cold]

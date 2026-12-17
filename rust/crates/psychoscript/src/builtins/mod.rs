@@ -734,6 +734,17 @@ pub fn builtin_integer(vm: &mut Vm, v: &Value) -> Result<f64, Value> {
 
 /// How diagnostics refer to a value, as the reference's `describeValue` does: `a number`, `an array`, `a Date`.
 pub fn describe_value(vm: &Vm, v: &Value) -> String {
+    // A diagnostic must not see a labeled value as a built-in read: it describes its value, without latching a
+    // label fault or adding to a built-in's result labels.
+    #[cfg(feature = "labels")]
+    let inner;
+    #[cfg(feature = "labels")]
+    let v = if v.is_lbl() {
+        inner = vm.unlabel(v).0;
+        &inner
+    } else {
+        v
+    };
     let tag = match v {
         Value::Undef | Value::Uninit => return "undefined".into(),
         Value::Null => return "null".into(),
@@ -888,4 +899,33 @@ fn arguments_values(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
         pos: 0,
     };
     Ok(Value::Obj(vm.alloc(Obj::new(Some(proto), it))))
+}
+
+#[cfg(all(test, feature = "labels"))]
+mod label_descriptions {
+    use std::sync::Arc;
+
+    use crate::Limits;
+    use crate::host::RunHost;
+    use crate::label_vm::LabelState;
+    use crate::labels::{LabelHook, Labels, Verdict};
+    use crate::strings::Strings;
+    use crate::value::Value;
+    use crate::vm::Vm;
+
+    /// A diagnostic of a labeled value a caller like `Vm::describe_data` hands straight to `describe_value` must
+    /// not latch a label fault.
+    #[test]
+    fn a_diagnostic_of_a_labeled_value_latches_no_label_fault() {
+        let mut vm = Vm::new(RunHost::bare(), Limits::default(), Strings::fresh());
+        let hook: Arc<LabelHook> = Arc::new(|_| Ok(Verdict::Allow));
+        vm.labels = Some(Box::new(LabelState::new(hook, None)));
+        let set = vm.intern_labels(&Labels::new(["from:test"]));
+        let v = vm.relabel(Value::Num(1.0), set);
+        assert_eq!(vm.describe_data(&v), "a number");
+        if let Some(e) = vm.take_label_fault() {
+            let d = crate::run::diagnose_plain(&mut vm, &e, "");
+            panic!("{:?}: {}", d.kind, d.message);
+        }
+    }
 }

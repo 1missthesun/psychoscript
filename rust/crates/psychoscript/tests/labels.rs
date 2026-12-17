@@ -169,6 +169,90 @@ fn sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
     (sunk, seen, result)
 }
 
+/// Like `runtime`, with `lab(x)` labeling its argument in place (`from:lab`), so a function or class value can be
+/// labeled.
+fn lab_runtime(refuse: &'static [&'static str]) -> (Runtime, Seen, Sunk) {
+    let seen: Seen = Arc::default();
+    let sunk: Sunk = Arc::default();
+    let (s, k) = (seen.clone(), sunk.clone());
+    let rt = Runtime::make()
+        .labels(move |d: &Decision<'_>| {
+            let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+            s.lock().unwrap().push((d.kind, names.clone(), d.location));
+            if names
+                .iter()
+                .any(|n| refuse.iter().any(|r| n.starts_with(r)))
+            {
+                return Err(Failure::new(
+                    "LabelCut",
+                    format!("{:?} on {}", d.kind, names.join(",")),
+                ));
+            }
+            Ok(Verdict::Allow)
+        })
+        .globals(move |_| {
+            let k = k.clone();
+            [
+                (
+                    "known",
+                    HostValue::from(HostFunction::new(|args, _| {
+                        let name = args[0].as_str().unwrap_or("").to_owned();
+                        args.get(1)
+                            .cloned()
+                            .unwrap_or_default()
+                            .labeled(labels(&[&format!("from:{name}")]))
+                    })),
+                ),
+                (
+                    "lab",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        let v = args.get(0);
+                        Ok(ctx.label(v, &labels(&["from:lab"])))
+                    })),
+                ),
+                (
+                    "sink",
+                    HostValue::from(HostFunction::new(move |args, _| {
+                        k.lock()
+                            .unwrap()
+                            .push(args.into_iter().next().unwrap_or_default());
+                        HostValue::Undefined
+                    })),
+                ),
+            ]
+        });
+    (rt, seen, sunk)
+}
+
+fn lab_sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
+    let (rt, seen, sunk) = lab_runtime(refuse);
+    let out = rt.execute(code);
+    let result = out
+        .json()
+        .map_err(|d| format!("{:?}: {}", d.kind, d.message));
+    let sunk = sunk
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let labels = v
+                .all_labels()
+                .iter()
+                .map(|l| l.as_str().to_owned())
+                .collect();
+            let plain = v.clone().declassify(|_| true);
+            (plain.to_json().unwrap_or(serde_json::Value::Null), labels)
+        })
+        .collect();
+    let seen = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, l, _)| (*k, l.clone()))
+        .collect();
+    (sunk, seen, result)
+}
+
 fn one(code: &str) -> (serde_json::Value, Vec<String>) {
     let (sunk, seen, result) = sinks(&[], code);
     assert!(result.is_ok(), "{result:?}");
@@ -3147,4 +3231,538 @@ fn a_labeled_spread_s_object_decides_as_a_labeled_value() {
         (json!({ "a": 0, "b": 1 }), vec!["from:r".to_owned()])
     );
     assert_eq!(sunk[1], (json!({ "x": 1 }), vec![]));
+}
+
+/// An error message formatted for a labeled value must not leave a label fault latched: the next unrelated built-in
+/// or host call goes on as before.
+#[test]
+fn a_diagnostic_error_on_a_labeled_value_does_not_poison_a_later_built_in() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        try { class E extends known("x", 1) {} } catch (e) { sink(e.message) }
+        sink("after".toUpperCase())
+        sink(known("m", 2))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0],
+        (
+            json!("Class extends value a number is not a constructor or null."),
+            vec![]
+        )
+    );
+    assert_eq!(sunk[1], (json!("AFTER"), vec![]));
+    assert_eq!(sunk[2], (json!(2), vec!["from:m".to_owned()]));
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+/// `super` reads through a labeled receiver: a prototype method or data member carries only a labeled key's
+/// labels (a `super` call asks no spurious `Callee`), a program getter is called with the labeled receiver as
+/// `this`, and a companion accessor carries the receiver's labels too.
+#[test]
+fn a_super_read_on_a_labeled_receiver_keeps_key_labels_and_passes_labeled_this() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        class A {
+          get g() { return this.x }
+          m() { return 1 }
+        }
+        A.prototype.x = 5
+        class B extends A {
+          data() { return super.x }
+          keyed(k) { return super[k] }
+          getG() { return super.g }
+          callM() { return super.m() }
+        }
+        class Err extends Error {}
+        Object.defineProperty(Err.prototype, "size", Object.getOwnPropertyDescriptor(Map.prototype, "size"))
+        class Err2 extends Err {
+          s() { return super.size }
+          sk(k) { return super[k] }
+        }
+        const recv = known("r", Object.create(B.prototype))
+        recv.x = 7
+        sink(B.prototype.data.call(recv))
+        sink(B.prototype.keyed.call(recv, known("k", "x")))
+        sink(B.prototype.getG.call(recv))
+        sink(B.prototype.callM.call(recv))
+        const inner = new Map()
+        inner.set("a", 1)
+        const map = known("r", inner)
+        sink(Err2.prototype.s.call(map))
+        sink(Err2.prototype.sk.call(map, known("k", "size")))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(5), vec![]));
+    assert_eq!(sunk[1], (json!(5), vec!["from:k".to_owned()]));
+    assert_eq!(sunk[2], (json!(7), vec!["from:r".to_owned()]));
+    assert_eq!(sunk[3], (json!(1), vec![]));
+    assert_eq!(sunk[4], (json!(1), vec!["from:r".to_owned()]));
+    assert_eq!(
+        sunk[5],
+        (json!(1), vec!["from:k".to_owned(), "from:r".to_owned()])
+    );
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Key, vec!["from:k".to_owned()]),
+            (DecisionKind::Key, vec!["from:k".to_owned()])
+        ]
+    );
+}
+
+/// `super` writes through a labeled receiver reach its object, computed keys still decide `Key`, and a `super`
+/// setter is called with the labeled receiver as `this`.
+#[test]
+fn a_super_write_on_a_labeled_receiver_reaches_its_object() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        class A {}
+        Object.defineProperty(A.prototype, "s", {
+          set(v) { sink(this.marker); sink(v) }
+        })
+        class B extends A {
+          setX(v) { super.x = v }
+          setK(k, v) { super[k] = v }
+          setS(v) { super.s = v }
+        }
+        const recv = known("r", Object.create(B.prototype))
+        recv.marker = "m"
+        B.prototype.setX.call(recv, known("v", 3))
+        B.prototype.setK.call(recv, known("k", "y"), known("w", 9))
+        B.prototype.setS.call(recv, known("z", 1))
+        sink(recv.x)
+        sink(recv.y)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("m"), vec!["from:r".to_owned()]));
+    assert_eq!(sunk[1], (json!(1), vec!["from:z".to_owned()]));
+    assert_eq!(
+        sunk[2],
+        (json!(3), vec!["from:r".to_owned(), "from:v".to_owned()])
+    );
+    assert_eq!(
+        sunk[3],
+        (json!(9), vec!["from:r".to_owned(), "from:w".to_owned()])
+    );
+    assert_eq!(seen, [(DecisionKind::Key, vec!["from:k".to_owned()])]);
+}
+
+/// Constructor returns see through labels: a labeled object is returned with its labels, while labeled
+/// `undefined` or a non-object falls back to `this` with its labels too; a labeled primitive from a derived
+/// constructor is still refused.
+#[test]
+fn a_constructor_return_sees_through_labels() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        class Plain { constructor() { this.a = 1 } }
+        class BaseObj { constructor() { this.a = 1; return known("b", { b: 2 }) } }
+        class BaseUndef { constructor() { this.a = 1; return known("u", undefined) } }
+        class BasePrim { constructor() { this.a = 1; return known("p", 5) } }
+        class DerivedObj extends Plain {
+          constructor() { super(); return known("d", { d: 3 }) }
+        }
+        class DerivedUndef extends Plain {
+          constructor() { super(); return known("u", undefined) }
+        }
+        class DerivedFromBase extends BaseObj {
+          constructor() { super(); return known("u", undefined) }
+        }
+        class DerivedPrim extends Plain {
+          constructor() { super(); return known("p", 5) }
+        }
+        class DerivedEarly extends Plain {
+          constructor() { return known("u", undefined) }
+        }
+        sink(new BaseObj())
+        sink(new BaseUndef())
+        sink(new BasePrim())
+        sink(new DerivedObj())
+        sink(new DerivedUndef())
+        sink(new DerivedFromBase())
+        try { new DerivedPrim() } catch (e) { sink(e.message) }
+        try { new DerivedEarly() } catch (e) { sink(e.message) }
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!({ "b": 2 }), vec!["from:b".to_owned()]));
+    assert_eq!(sunk[1], (json!({ "a": 1 }), vec!["from:u".to_owned()]));
+    assert_eq!(sunk[2], (json!({ "a": 1 }), vec!["from:p".to_owned()]));
+    assert_eq!(sunk[3], (json!({ "d": 3 }), vec!["from:d".to_owned()]));
+    assert_eq!(sunk[4], (json!({ "a": 1 }), vec!["from:u".to_owned()]));
+    assert_eq!(
+        sunk[5],
+        (
+            json!({ "b": 2 }),
+            vec!["from:b".to_owned(), "from:u".to_owned()]
+        )
+    );
+    assert_eq!(
+        sunk[6],
+        (
+            json!("Derived constructors may only return object or undefined"),
+            vec![]
+        )
+    );
+    assert_eq!(
+        sunk[7],
+        (
+            json!(
+                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"
+            ),
+            vec![]
+        )
+    );
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+/// A class may extend a labeled constructor, asking `Callee` for it and carrying its labels on the class made;
+/// a labeled `null` is refused as plain `null` is, and a labeled non-constructor is described without leaving a
+/// label fault behind.
+#[test]
+fn a_class_extends_a_labeled_constructor_and_refuses_labeled_null_as_plain_null() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const C = lab(class { constructor() { this.a = 1 } })
+        class D extends C { constructor() { super(); this.b = 2 } }
+        const d = new D()
+        sink(d.a + d.b)
+        try { class E extends lab(null) {} } catch (e) { sink(e.message) }
+        try { class F extends lab(1) {} } catch (e) { sink(e.message) }
+        sink("after".toUpperCase())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(3), vec![]));
+    assert_eq!(
+        sunk[1],
+        (json!("Classes extending null are not supported."), vec![])
+    );
+    assert_eq!(
+        sunk[2],
+        (
+            json!("Class extends value a number is not a constructor or null."),
+            vec![]
+        )
+    );
+    assert_eq!(sunk[3], (json!("AFTER"), vec![]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()])
+        ]
+    );
+}
+
+/// Extending a labeled constructor asks `Callee` before the class is made: a refused call throws at `extends`
+/// and the class is never built.
+#[test]
+fn a_class_extending_a_labeled_constructor_asks_and_stops_when_callee_is_refused() {
+    let (sunk, seen, result) = lab_sinks(
+        &["from:lab"],
+        r#"
+        let built = false
+        try {
+          class D extends lab(class {}) { x = 1 }
+          built = true
+        } catch (e) { sink(e.message) }
+        sink(built)
+        sink("after".toUpperCase())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Callee on from:lab"), vec![]));
+    assert_eq!(sunk[1], (json!(false), vec![]));
+    assert_eq!(sunk[2], (json!("AFTER"), vec![]));
+    assert_eq!(seen, [(DecisionKind::Callee, vec!["from:lab".to_owned()])]);
+}
+
+/// A class extending a labeled constructor carries its labels on itself, its prototype chain and its static
+/// initializer's `this`, and its static/instance members, computed class name and Error parent all work.
+#[test]
+fn a_class_extends_a_labeled_constructor_with_members_and_computed_name() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const C = lab(class { static s = "c" })
+        class D extends C {
+          static s2 = this.s;
+          static m() { return 7 }
+          x = 2;
+          ["k"] = 3;
+        }
+        const d = new D()
+        sink(d.x + d.k)
+        sink(D.s)
+        sink(Object.getPrototypeOf(D).s)
+        sink(D.s2)
+        sink(D.m())
+        const name = "Named"
+        const o = { [name]: class extends C {} }
+        sink(o.Named.name)
+        class Err extends lab(Error) {}
+        const e = new Err("boom")
+        sink(e instanceof Error)
+        sink(e.message)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(5), vec![]));
+    assert_eq!(sunk[1], (json!("c"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[2], (json!("c"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[3], (json!("c"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[4], (json!(7), vec![]));
+    assert_eq!(sunk[5], (json!("Named"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[6], (json!(true), vec![]));
+    assert_eq!(sunk[7], (json!("boom"), vec![]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()])
+        ]
+    );
+}
+
+/// A derived class whose base constructor returns a labeled object defines all its instance fields on it, and
+/// reads through a labeled `this` in a field initializer carry its labels.
+#[test]
+fn a_derived_class_defines_fields_on_a_labeled_base_object() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        class P { constructor() { return lab({ p: 1 }) } }
+        class D extends P {
+          x = 1;
+          ["k"] = 2;
+          h = this.p;
+        }
+        const d = new D()
+        sink(Object.keys(d))
+        sink(d.x)
+        sink(d.k)
+        sink(d.h)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0],
+        (json!(["p", "x", "k", "h"]), vec!["from:lab".to_owned()])
+    );
+    assert_eq!(sunk[1], (json!(1), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[2], (json!(2), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[3], (json!(1), vec!["from:lab".to_owned()]));
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+/// A diagnostic `describe_value` makes of a labeled value must not leave a label fault latched: the next
+/// unrelated built-in goes on as before.
+#[test]
+fn a_diagnostic_on_a_labeled_value_does_not_poison_a_later_built_in() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        try { Object.defineProperty({}, "x", { get: lab(1) }) } catch (e) { sink(e.message) }
+        sink("after".toUpperCase())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0],
+        (json!("Getter must be a function: a number"), vec![])
+    );
+    assert_eq!(sunk[1], (json!("AFTER"), vec![]));
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+/// A class extending a labeled constructor stores its labeled constructor on its prototype: `D.prototype.constructor`
+/// carries the base's labels, so `new d.constructor()`, `class E extends d.constructor` and reads through them ask
+/// `Callee` and keep the labels.
+#[test]
+fn a_class_extending_a_labeled_constructor_labels_its_prototype_constructor() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const C = lab(class { static secret = "S" });
+        class D extends C {}
+        const d = new D();
+        new d.constructor();
+        class E extends d.constructor {}
+        sink(d.constructor.secret);
+        sink(Object.getPrototypeOf(d.constructor).secret);
+        sink(new E().constructor.secret);
+        sink(E.secret);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[1], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[2], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[3], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+        ]
+    );
+}
+
+/// An instance of a class extending a labeled constructor still shows its class name in `console.log`.
+#[test]
+fn an_instance_of_a_class_extending_a_labeled_constructor_shows_its_class_name() {
+    let (rt, _, _) = lab_runtime(&[]);
+    let out = rt.execute(
+        r#"
+        const C = lab(class {});
+        class D extends C {}
+        console.log(new D());
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert_eq!(out.log_lines(), ["D {}"]);
+}
+
+/// `super` in static methods and static initializers of a class extending a labeled constructor keeps the class's
+/// labels: `super.secret`, `super.sm()`, `super.ts()` (labeled `this`) and `super.x = 1` through a labeled home.
+#[test]
+fn a_static_super_of_a_class_extending_a_labeled_constructor_keeps_home_labels() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const C = lab(class {
+          static secret = "S";
+          static sm() { return "METHOD_SECRET" }
+          static ts() { return this.secret }
+          static get g() { return this.secret }
+        });
+        class D extends C {
+          static g = super.secret;
+          static read() { return super.secret }
+          static call() { return super.sm() }
+          static callThis() { return super.ts() }
+          static readG() { return super.g }
+          static write() { super.x = 1; return this.x }
+        }
+        const detached = D.read;
+        sink(C.sm());
+        sink(C.ts());
+        sink(C.g);
+        sink(D.g);
+        sink(D.read());
+        sink(D.call());
+        sink(D.callThis());
+        sink(D.write());
+        sink(D.x);
+        sink(detached());
+        sink(D.readG());
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("METHOD_SECRET"), vec![]));
+    assert_eq!(sunk[1], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[2], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[3], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[4], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[5], (json!("METHOD_SECRET"), vec![]));
+    assert_eq!(sunk[6], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[7], (json!(1), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[8], (json!(1), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[9], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[10], (json!("S"), vec!["from:lab".to_owned()]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+        ]
+    );
+}
+
+/// `HostCtx::type_of` reads a labeled value as its value and leaves no label fault: a built-in after it goes on as
+/// before.
+#[test]
+fn host_type_of_reads_a_labeled_value_without_poisoning_a_later_built_in() {
+    let rt = Runtime::make()
+        .labels(|_: &Decision<'_>| Ok(Verdict::Allow))
+        .globals(|_| {
+            [
+                (
+                    "known",
+                    HostValue::from(HostFunction::new(|args, _| {
+                        let name = args[0].as_str().unwrap_or("").to_owned();
+                        args.get(1)
+                            .cloned()
+                            .unwrap_or_default()
+                            .labeled(labels(&[&format!("from:{name}")]))
+                    })),
+                ),
+                (
+                    "typeOf",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        Ok(ctx.string(ctx.type_of(args.get(0))))
+                    })),
+                ),
+            ]
+        });
+    let out = rt.execute(
+        r#"
+        const t = typeOf(known("s", 123))
+        return [t, "after".toUpperCase()]
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert_eq!(out.json().unwrap(), json!(["number", "AFTER"]));
+}
+
+/// A class's labeled static `name` makes `quiet_string` fail closed without leaving a label signal behind: the thrown
+/// error and the next built-in go on as before.
+#[test]
+fn a_labeled_static_class_name_is_quiet_string_without_a_stale_signal() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        class C {}
+        Object.defineProperty(C, "name", { value: known("n", 5) })
+        try { C() } catch (e) { sink(e.message) }
+        sink("after".toUpperCase())
+        sink(known("m", 2))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0],
+        (
+            json!("Class constructor  cannot be invoked without 'new'"),
+            vec![]
+        )
+    );
+    assert_eq!(sunk[1], (json!("AFTER"), vec![]));
+    assert_eq!(sunk[2], (json!(2), vec!["from:m".to_owned()]));
+    assert!(seen.is_empty(), "{seen:?}");
 }
