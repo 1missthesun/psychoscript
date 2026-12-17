@@ -4,6 +4,12 @@ use std::sync::Arc;
 
 use crate::object::Atom;
 
+/// Maximum locals (and parameters) in one function prototype; the `.psbc` decoder rejects more.
+pub(crate) const MAX_LOCALS: u32 = 65_535;
+const _: () = assert!(MAX_LOCALS <= u16::MAX as u32);
+/// Maximum literal property preallocation emitted for `Op::NewObject(n)`; the `.psbc` decoder rejects more.
+pub(crate) const MAX_NEW_OBJECT_PROPS: usize = 65_536;
+
 /// One instruction. Operands are slot, constant, atom or jump-target indexes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {

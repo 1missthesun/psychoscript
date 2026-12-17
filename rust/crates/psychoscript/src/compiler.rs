@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
-use oxc_ast_visit::{Visit, walk};
+use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
 use oxc_parser::{ParseOptions, Parser, ParserReturn};
 use oxc_semantic::{AstNodes, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
@@ -18,8 +18,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::DiagnosticKind;
 use crate::bytecode::{
     Arith, CLASS_BASE, CLASS_DERIVED, Capture, DELEGATE_ASYNC, DELEGATE_NO_ARG, FuncProto,
-    ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT, ITER_FOR_OF, Op, PosTable, Program, ProtoMeta,
-    TemplateSite, assign_ic_slots,
+    ITER_DELEGATE, ITER_DESTRUCTURE, ITER_FOR_AWAIT, ITER_FOR_OF, MAX_LOCALS, MAX_NEW_OBJECT_PROPS,
+    Op, PosTable, Program, ProtoMeta, TemplateSite, assign_ic_slots,
 };
 use crate::run::CompileError;
 use crate::strings::{Atom, Strings};
@@ -364,7 +364,7 @@ fn compile_in(
     if let Some(d) = parsed
         .diagnostics
         .errors()
-        .find(|d| !accepted_by_reference(d))
+        .find(|d| !accepted_by_reference(d) && !(typescript && ignored_ts_namespace_diagnostic(d)))
     {
         return Err(parse_error(source, &parsed.program, d));
     }
@@ -403,8 +403,13 @@ fn compile_in(
     // Parsed as a module for top-level `await`, but bound as a script, like the reference: top-level functions and
     // `var`s share one scope, so redeclaring one as the other is allowed.
     parsed.program.source_type = script_st;
+    if typescript {
+        let builder = oxc_ast::builder::AstBuilder::new(allocator);
+        promote_ts_use_strict(&mut parsed.program, source, &builder);
+    }
     let program = &parsed.program;
     if typescript {
+        check_nested_default_interface_export(program)?;
         check_unsupported_ts(program)?;
     }
     if let Some(export) = program.body.iter().find(|s| {
@@ -436,7 +441,11 @@ fn compile_in(
         .with_check_syntax_error(true)
         .with_build_nodes(true)
         .build(program);
-    if let Some(d) = semantic.diagnostics.errors().next() {
+    if let Some(d) = semantic
+        .diagnostics
+        .errors()
+        .find(|d| !(typescript && ignored_ts_namespace_diagnostic(d)))
+    {
         return Err(parse_error(source, program, d));
     }
     let scoping = semantic.semantic.scoping();
@@ -444,6 +453,7 @@ fn compile_in(
     c.await_alias = await_alias;
     c.internal = internal;
     c.sync_module = sync_module;
+    c.max_locals = if sync_module { MAX_LOCALS } else { u32::MAX };
     c.typescript = typescript;
     c.source = program.source_text;
     c.apply_withs(&pre.withs);
@@ -544,7 +554,7 @@ fn compile_prefix(prefix_src: &str) -> Option<Arc<CachedPrefix>> {
     c.fns.push(FnState::new(false));
     c.f().is_async = true;
     let _ = c.atom("");
-    let syms = c.declare_scope(root_scope);
+    let syms = c.declare_scope(root_scope).ok()?;
     c.init_scope(&syms);
     for st in &program.body {
         if c.stmt(st).is_err() {
@@ -1339,6 +1349,22 @@ fn accepted_by_reference(d: &oxc_diagnostics::OxcDiagnostic) -> bool {
             == "'export statement' declaration can only be used at the top level of a module"
 }
 
+/// Oxc's TypeScript namespace-body restrictions are stricter than the reference's erasable-TS stripper.
+/// Those forms are validated by `check_unsupported_ts` instead, reporting `UnsupportedSyntax` (or erasing
+/// type-only ambient declarations).
+fn ignored_ts_namespace_diagnostic(d: &oxc_diagnostics::OxcDiagnostic) -> bool {
+    matches!(
+        d.message.as_ref(),
+        "Export declarations are not permitted in a namespace."
+            | "Import declarations in a namespace cannot reference a module."
+            | "A default export can only be used in an ECMAScript-style module."
+            | "Global module exports may only appear at top level."
+            | "Only ambient modules can use quoted names."
+            | "An export assignment cannot be used in a namespace."
+            | "Ambient modules cannot be nested in other modules or namespaces."
+    )
+}
+
 /// Acorn's message and offset for an oxc diagnostic. Where acorn stops at a later token than oxc names, the offset
 /// moves there; a diagnostic with no acorn counterpart keeps oxc's text.
 fn acorn_error(
@@ -1924,6 +1950,15 @@ fn in_method(program: &oxc_ast::ast::Program, at: u32) -> bool {
     f.inner.is_some_and(|s| f.methods.contains(&s.start))
 }
 
+/// A function's locals or parameters past the decoder's `.psbc` cap.
+fn too_many_locals(at: u32) -> CompileError {
+    CompileError {
+        kind: DiagnosticKind::ParseError,
+        message: format!("SyntaxError: Function has more than {MAX_LOCALS} locals."),
+        offset: Some(at),
+    }
+}
+
 fn unsupported(what: &str, span: oxc_span::Span) -> CompileError {
     CompileError {
         kind: DiagnosticKind::UnsupportedSyntax,
@@ -2080,6 +2115,9 @@ struct Compiler<'a, 's> {
     internal: bool,
     /// Compiling a synchronous named module (`is_async = false; is_program = false`).
     sync_module: bool,
+    /// Most locals a function may have: [`MAX_LOCALS`] when compiling a `.psbc`-serializable module, or no limit
+    /// for plain programs, which never serialize to `.psbc`.
+    max_locals: u32,
     /// Compiling a TypeScript source with type-only syntax erased.
     typescript: bool,
     /// The text the program was parsed from, which spans index.
@@ -2129,6 +2167,7 @@ impl<'a, 's> Compiler<'a, 's> {
             last_home: false,
             internal: false,
             sync_module: false,
+            max_locals: u32::MAX,
             typescript: false,
             source: "",
         }
@@ -2371,20 +2410,24 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     /// Two locals for an open iterator: the iterator, then its `next` method, read once when it opens.
-    fn iter_slot(&mut self) -> u32 {
-        let slot = self.new_local();
-        self.new_local();
-        slot
+    fn iter_slot(&mut self) -> R<u32> {
+        let slot = self.new_local()?;
+        self.new_local()?;
+        Ok(slot)
     }
 
-    fn new_local(&mut self) -> u32 {
+    /// Allocates a local slot, refusing past the decoder's `.psbc` limit so valid output always round-trips.
+    fn new_local(&mut self) -> R<u32> {
+        if self.f().nlocals >= self.max_locals {
+            return Err(too_many_locals(self.pos));
+        }
         let f = self.f();
         f.nlocals += 1;
-        f.nlocals - 1
+        Ok(f.nlocals - 1)
     }
 
     /// A local slot that holds a closure cell's index.
-    fn new_cell(&mut self) -> u32 {
+    fn new_cell(&mut self) -> R<u32> {
         self.new_local()
     }
 
@@ -2499,7 +2542,7 @@ impl<'a, 's> Compiler<'a, 's> {
     // ---------- scopes and bindings ----------
 
     /// Allocates storage for a scope's bindings and returns them in declaration order.
-    fn declare_scope(&mut self, scope: ScopeId) -> Vec<SymbolId> {
+    fn declare_scope(&mut self, scope: ScopeId) -> R<Vec<SymbolId>> {
         let mut syms: Vec<SymbolId> = self.scoping.get_bindings(scope).values().copied().collect();
         syms.sort();
         let switch_scoped = self.switch_scopes.contains(&scope);
@@ -2508,17 +2551,25 @@ impl<'a, 's> Compiler<'a, 's> {
             if self.syms.contains_key(s) {
                 continue;
             }
-            self.declare_symbol(*s, None, switch_scoped);
+            self.declare_symbol(*s, None, switch_scoped)?;
         }
-        syms
+        Ok(syms)
     }
 
-    fn declare_symbol(&mut self, s: SymbolId, param_slot: Option<u32>, switch_scoped: bool) {
+    fn declare_symbol(
+        &mut self,
+        s: SymbolId,
+        param_slot: Option<u32>,
+        switch_scoped: bool,
+    ) -> R<()> {
         let flags = self.scoping.symbol_flags(s);
         let store = if self.captured.contains(&s) {
-            Store::Cell(self.new_cell())
+            Store::Cell(self.new_cell()?)
         } else {
-            Store::Local(param_slot.unwrap_or_else(|| self.new_local()))
+            Store::Local(match param_slot {
+                Some(slot) => slot,
+                None => self.new_local()?,
+            })
         };
         let tdz = (flags.intersects(SymbolFlags::BlockScopedVariable | SymbolFlags::ConstVariable)
             && !flags.contains(SymbolFlags::Function))
@@ -2538,6 +2589,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 name,
             },
         );
+        Ok(())
     }
 
     fn decl_end(&self, s: SymbolId) -> u32 {
@@ -3779,7 +3831,7 @@ impl<'a, 's> Compiler<'a, 's> {
         self.f().is_async = !self.sync_module;
         let name = self.atom("");
         let syms = match program.scope_id.get() {
-            Some(scope) => self.declare_scope(scope),
+            Some(scope) => self.declare_scope(scope)?,
             None => Vec::new(),
         };
         self.init_scope(&syms);
@@ -3952,23 +4004,14 @@ impl<'a, 's> Compiler<'a, 's> {
             Some(p) => (&p.items[..], p.rest.as_deref()),
             None => (no_items, None),
         };
+        if items.len() > self.max_locals as usize {
+            return Err(too_many_locals(spec.node_pos));
+        }
         let nparams = items.len() as u32;
         self.f().nlocals = nparams;
         let length = items.iter().take_while(|p| p.initializer.is_none()).count() as u32;
         if rest.is_some() {
             self.f().needs_extra = true;
-        }
-        // A derived constructor gets its new target as `this`; its own `this` is unbound until `super()`.
-        if spec.class == CLASS_DERIVED {
-            let nt = self.new_local();
-            self.emit(Op::This);
-            self.emit(Op::SetLocal(nt));
-            let c = self.new_cell();
-            self.emit(Op::NewCell(c));
-            self.emit(Op::Uninit);
-            self.emit(Op::SetCell(c));
-            self.f().new_target = nt;
-            self.f().this_store = Some(Store::Cell(c));
         }
         // Simple parameters bind straight to their argument slot. With parameter expressions, every parameter is
         // bound in order instead, so one read before its turn is in its TDZ.
@@ -3976,38 +4019,59 @@ impl<'a, 's> Compiler<'a, 's> {
             && items.iter().all(|p| {
                 p.initializer.is_none() && matches!(p.pattern, BindingPattern::BindingIdentifier(_))
             });
-        for (i, p) in items.iter().enumerate() {
-            if let BindingPattern::BindingIdentifier(id) = &p.pattern
-                && let Some(s) = id.symbol_id.get()
-            {
-                if simple {
-                    self.declare_symbol(s, Some(i as u32), false);
-                } else {
-                    self.param_tdz.insert(s);
+        // Prologue allocations report a locals overflow at the function's own position; `self.pos` stays untouched so
+        // emitted bytecode positions are bit-identical.
+        let prologue = (|| -> R<()> {
+            // A derived constructor gets its new target as `this`; its own `this` is unbound until `super()`.
+            if spec.class == CLASS_DERIVED {
+                let nt = self.new_local()?;
+                self.emit(Op::This);
+                self.emit(Op::SetLocal(nt));
+                let c = self.new_cell()?;
+                self.emit(Op::NewCell(c));
+                self.emit(Op::Uninit);
+                self.emit(Op::SetCell(c));
+                self.f().new_target = nt;
+                self.f().this_store = Some(Store::Cell(c));
+            }
+            for (i, p) in items.iter().enumerate() {
+                if let BindingPattern::BindingIdentifier(id) = &p.pattern
+                    && let Some(s) = id.symbol_id.get()
+                {
+                    if simple {
+                        self.declare_symbol(s, Some(i as u32), false)?;
+                    } else {
+                        self.param_tdz.insert(s);
+                    }
                 }
             }
-        }
-        let syms = match spec.scope {
-            Some(scope) => self.declare_scope(scope),
-            None => Vec::new(),
-        };
-        self.init_scope(&syms);
-        if !spec.is_arrow
-            && let Some(captured) = spec.scope.and_then(|s| self.args_owner.get(&s).copied())
-        {
-            self.f().needs_extra = true;
-            self.emit_at(spec.node_pos, Op::Arguments);
-            let store = if captured {
-                let c = self.new_cell();
-                self.emit(Op::NewCell(c));
-                self.emit(Op::SetCell(c));
-                Store::Cell(c)
-            } else {
-                let l = self.new_local();
-                self.emit(Op::SetLocal(l));
-                Store::Local(l)
+            let syms = match spec.scope {
+                Some(scope) => self.declare_scope(scope)?,
+                None => Vec::new(),
             };
-            self.f().args_store = Some(store);
+            self.init_scope(&syms);
+            if !spec.is_arrow
+                && let Some(captured) = spec.scope.and_then(|s| self.args_owner.get(&s).copied())
+            {
+                self.f().needs_extra = true;
+                self.emit_at(spec.node_pos, Op::Arguments);
+                let store = if captured {
+                    let c = self.new_cell()?;
+                    self.emit(Op::NewCell(c));
+                    self.emit(Op::SetCell(c));
+                    Store::Cell(c)
+                } else {
+                    let l = self.new_local()?;
+                    self.emit(Op::SetLocal(l));
+                    Store::Local(l)
+                };
+                self.f().args_store = Some(store);
+            }
+            Ok(())
+        })();
+        if let Err(mut err) = prologue {
+            err.offset = Some(spec.node_pos);
+            return Err(err);
         }
         // A named function expression's own name is bound outside its parameters, so their defaults see it too.
         if let Some(s) = spec.self_sym
@@ -4141,7 +4205,7 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn block(&mut self, b: &'a BlockStatement<'a>) -> R<()> {
         let syms = match b.scope_id.get() {
-            Some(scope) => self.declare_scope(scope),
+            Some(scope) => self.declare_scope(scope)?,
             None => Vec::new(),
         };
         self.init_scope(&syms);
@@ -4384,7 +4448,7 @@ impl<'a, 's> Compiler<'a, 's> {
     fn yield_delegate(&mut self) -> R<()> {
         let is_async = self.f().is_async;
         let flag = if is_async { DELEGATE_ASYNC } else { 0 };
-        let it = self.iter_slot();
+        let it = self.iter_slot()?;
         self.emit(if is_async {
             Op::GetAsyncIter(it, ITER_DELEGATE)
         } else {
@@ -4492,7 +4556,7 @@ impl<'a, 's> Compiler<'a, 's> {
             self.emit(Op::Return);
             return Ok(());
         }
-        let tmp = self.new_local();
+        let tmp = self.new_local()?;
         self.emit(Op::SetLocal(tmp));
         let n = self.f().controls.len();
         self.unwind_to(0, n)?;
@@ -4644,7 +4708,7 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn for_loop(&mut self, f: &'a ForStatement<'a>, labels: Vec<&'a str>) -> R<()> {
         let syms = match f.scope_id.get() {
-            Some(scope) => self.declare_scope(scope),
+            Some(scope) => self.declare_scope(scope)?,
             None => Vec::new(),
         };
         self.init_scope(&syms);
@@ -4781,12 +4845,12 @@ impl<'a, 's> Compiler<'a, 's> {
             return self.for_await(f, labels);
         }
         let syms = match f.scope_id.get() {
-            Some(scope) => self.declare_scope(scope),
+            Some(scope) => self.declare_scope(scope)?,
             None => Vec::new(),
         };
         self.init_scope(&syms);
         self.loop_head_expr(&f.right, &syms)?;
-        let slot = self.iter_slot();
+        let slot = self.iter_slot()?;
         self.emit(Op::GetIter(slot, ITER_FOR_OF));
         let handler = self.emit(Op::PushFinally(0));
         let top = self.here();
@@ -4800,7 +4864,7 @@ impl<'a, 's> Compiler<'a, 's> {
         self.emit(Op::PopTry);
         let end = self.emit(Op::Jump(0));
         self.patch(handler);
-        let exc = self.new_local();
+        let exc = self.new_local()?;
         self.emit(Op::SetLocal(exc));
         self.emit(Op::IterCloseQuiet(slot));
         self.emit(Op::GetLocal(exc));
@@ -4816,12 +4880,12 @@ impl<'a, 's> Compiler<'a, 's> {
     /// iterator, while a throw from the binding or body closes it and awaits `return()`.
     fn for_await(&mut self, f: &'a ForOfStatement<'a>, labels: Vec<&'a str>) -> R<()> {
         let syms = match f.scope_id.get() {
-            Some(scope) => self.declare_scope(scope),
+            Some(scope) => self.declare_scope(scope)?,
             None => Vec::new(),
         };
         self.init_scope(&syms);
         self.loop_head_expr(&f.right, &syms)?;
-        let slot = self.iter_slot();
+        let slot = self.iter_slot()?;
         self.emit(Op::GetAsyncIter(slot, ITER_FOR_AWAIT));
         let top = self.here();
         self.emit(Op::Undef);
@@ -4837,7 +4901,7 @@ impl<'a, 's> Compiler<'a, 's> {
         self.emit(Op::Jump(top));
         let breaks = self.pop_loop_continues(cont);
         self.patch(handler);
-        let exc = self.new_local();
+        let exc = self.new_local()?;
         self.emit(Op::SetLocal(exc));
         let swallow = self.emit(Op::PushCatch(0));
         let skip = self.emit(Op::AsyncClose(slot, 0));
@@ -4883,12 +4947,12 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn for_in(&mut self, f: &'a ForInStatement<'a>, labels: Vec<&'a str>) -> R<()> {
         let syms = match f.scope_id.get() {
-            Some(scope) => self.declare_scope(scope),
+            Some(scope) => self.declare_scope(scope)?,
             None => Vec::new(),
         };
         self.init_scope(&syms);
         self.loop_head_expr(&f.right, &syms)?;
-        let slot = self.iter_slot();
+        let slot = self.iter_slot()?;
         self.pos = f.right.span().start;
         self.emit(Op::ForIn(slot));
         self.pos = f.span.start;
@@ -4950,12 +5014,12 @@ impl<'a, 's> Compiler<'a, 's> {
 
     fn switch(&mut self, s: &'a SwitchStatement<'a>, labels: Vec<&'a str>) -> R<()> {
         self.expr(&s.discriminant)?;
-        let tmp = self.new_local();
+        let tmp = self.new_local()?;
         self.emit(Op::SetLocal(tmp));
         let syms = match s.scope_id.get() {
             Some(scope) => {
                 self.switch_scopes.insert(scope);
-                self.declare_scope(scope)
+                self.declare_scope(scope)?
             }
             None => Vec::new(),
         };
@@ -5018,11 +5082,11 @@ impl<'a, 's> Compiler<'a, 's> {
                 let after = self.emit(Op::Jump(0));
                 self.patch(catch_at);
                 let mut syms = match h.scope_id.get() {
-                    Some(scope) => self.declare_scope(scope),
+                    Some(scope) => self.declare_scope(scope)?,
                     None => Vec::new(),
                 };
                 if let Some(scope) = h.body.scope_id.get() {
-                    syms.extend(self.declare_scope(scope));
+                    syms.extend(self.declare_scope(scope)?);
                 }
                 self.init_scope(&syms);
                 for s in &syms {
@@ -5056,7 +5120,7 @@ impl<'a, 's> Compiler<'a, 's> {
             self.block(fb)?;
             let end = self.emit(Op::Jump(0));
             self.patch(h);
-            let exc = self.new_local();
+            let exc = self.new_local()?;
             self.emit(Op::SetLocal(exc));
             self.block(fb)?;
             self.emit(Op::GetLocal(exc));
@@ -5116,7 +5180,7 @@ impl<'a, 's> Compiler<'a, 's> {
             BindingPattern::ArrayPattern(a) => {
                 let saved = self.pos;
                 self.pos = a.span.start;
-                let slot = self.iter_slot();
+                let slot = self.iter_slot()?;
                 self.emit(Op::GetIter(slot, ITER_DESTRUCTURE));
                 let guard = self.emit(Op::PushFinally(0));
                 self.f().controls.push(Control::Iter(slot));
@@ -5136,7 +5200,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.bind_pattern(&rest.argument, mode)?;
                 }
                 self.pos = a.span.start;
-                self.close_iter_guard(guard, slot);
+                self.close_iter_guard(guard, slot)?;
                 self.pos = saved;
                 Ok(())
             }
@@ -5166,7 +5230,7 @@ impl<'a, 's> Compiler<'a, 's> {
         self.emit(Op::ToKey);
         self.pos = span.start;
         let k = if keep {
-            let t = self.new_local();
+            let t = self.new_local()?;
             self.emit(Op::Dup);
             self.emit(Op::SetLocal(t));
             KeyRef::Local(t)
@@ -5179,18 +5243,19 @@ impl<'a, 's> Compiler<'a, 's> {
 
     /// Ends array destructuring guarded by the `PushFinally` at `guard`: closes the iterator, and on an abrupt
     /// completion closes it quietly and rethrows.
-    fn close_iter_guard(&mut self, guard: usize, slot: u32) {
+    fn close_iter_guard(&mut self, guard: usize, slot: u32) -> R<()> {
         self.f().controls.pop();
         self.emit(Op::PopTry);
         self.emit(Op::IterClose(slot));
         let end = self.emit(Op::Jump(0));
         self.patch(guard);
-        let exc = self.new_local();
+        let exc = self.new_local()?;
         self.emit(Op::SetLocal(exc));
         self.emit(Op::IterCloseQuiet(slot));
         self.emit(Op::GetLocal(exc));
         self.emit(Op::Throw);
         self.patch(end);
+        Ok(())
     }
 
     fn push_keys(&mut self, keys: &[KeyRef]) {
@@ -5210,7 +5275,7 @@ impl<'a, 's> Compiler<'a, 's> {
             AssignmentTarget::ArrayAssignmentTarget(a) => {
                 let saved = self.pos;
                 self.pos = a.span.start;
-                let slot = self.iter_slot();
+                let slot = self.iter_slot()?;
                 self.emit(Op::GetIter(slot, ITER_DESTRUCTURE));
                 let guard = self.emit(Op::PushFinally(0));
                 self.f().controls.push(Control::Iter(slot));
@@ -5230,7 +5295,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.assign_target(&rest.target)?;
                 }
                 self.pos = a.span.start;
-                self.close_iter_guard(guard, slot);
+                self.close_iter_guard(guard, slot)?;
                 self.pos = saved;
                 Ok(())
             }
@@ -5751,7 +5816,7 @@ impl<'a, 's> Compiler<'a, 's> {
         } else {
             named
         };
-        self.emit(Op::NewObject(cap as u32));
+        self.emit(Op::NewObject(cap.min(MAX_NEW_OBJECT_PROPS as usize) as u32));
         for p in &o.properties {
             match p {
                 ObjectPropertyKind::SpreadProperty(s) => {
@@ -6234,7 +6299,7 @@ impl<'a, 's> Compiler<'a, 's> {
                     self.emit(step);
                     self.emit_member(Op::SetElem, &m.object, Some(&m.expression));
                 } else {
-                    let t = self.new_local();
+                    let t = self.new_local()?;
                     self.emit(Op::ToNumeric);
                     self.emit(Op::Dup);
                     self.emit(Op::SetLocal(t));
@@ -6489,10 +6554,10 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     /// A binding the compiler makes, as a cell of the running function.
-    fn pseudo_binding(&mut self, name: &str, tdz: bool) -> (SymbolId, u32) {
+    fn pseudo_binding(&mut self, name: &str, tdz: bool) -> R<(SymbolId, u32)> {
         let s = SymbolId::from_usize(self.scoping.symbols_len() + self.pseudo);
         self.pseudo += 1;
-        let c = self.new_cell();
+        let c = self.new_cell()?;
         let name = self.atom(name);
         self.syms.insert(
             s,
@@ -6506,7 +6571,7 @@ impl<'a, 's> Compiler<'a, 's> {
                 name,
             },
         );
-        (s, c)
+        Ok((s, c))
     }
 
     /// `this`: a derived constructor's binding (also from its arrows), checked for `super()`, or the frame's.
@@ -6607,7 +6672,7 @@ impl<'a, 's> Compiler<'a, 's> {
         let mut restore = None;
         let inner = match &c.id {
             Some(id) => {
-                let (ps, cell) = self.pseudo_binding(id.name.as_str(), true);
+                let (ps, cell) = self.pseudo_binding(id.name.as_str(), true)?;
                 self.emit(Op::NewCell(cell));
                 self.emit(Op::Uninit);
                 self.emit(Op::SetCell(cell));
@@ -6627,7 +6692,7 @@ impl<'a, 's> Compiler<'a, 's> {
             if let ClassElement::PropertyDefinition(p) = m
                 && p.computed
             {
-                let (ps, cell) = self.pseudo_binding("%key", false);
+                let (ps, cell) = self.pseudo_binding("%key", false)?;
                 self.emit(Op::NewCell(cell));
                 self.field_keys.insert(p.span.start, ps);
             }
@@ -7034,13 +7099,16 @@ impl<'a, 's> Compiler<'a, 's> {
     }
 
     /// Stores `[home, this, (key)]` in locals for a read-modify-write of `super.x`.
-    fn super_save(&mut self, flags: u8) -> Vec<u32> {
+    fn super_save(&mut self, flags: u8) -> R<Vec<u32>> {
         let n = if flags & 2 != 0 { 3 } else { 2 };
-        let locals: Vec<u32> = (0..n).map(|_| self.new_local()).collect();
+        let mut locals = Vec::with_capacity(n);
+        for _ in 0..n {
+            locals.push(self.new_local()?);
+        }
         for l in locals.iter().rev() {
             self.emit(Op::SetLocal(*l));
         }
-        locals
+        Ok(locals)
     }
 
     fn super_load(&mut self, locals: &[u32]) {
@@ -7065,7 +7133,7 @@ impl<'a, 's> Compiler<'a, 's> {
             self.emit(Op::PutSuper(key, flags));
             return Ok(());
         }
-        let base = self.super_save(flags);
+        let base = self.super_save(flags)?;
         self.super_load(&base);
         self.pos = at;
         self.emit(Op::GetSuper(key, flags));
@@ -7075,7 +7143,7 @@ impl<'a, 's> Compiler<'a, 's> {
             AssignmentOperator::LogicalNullish => Some(Op::JumpIfNotNullishKeep(0)),
             _ => None,
         };
-        let v = self.new_local();
+        let v = self.new_local()?;
         if let Some(jop) = logical {
             let j = self.emit(jop);
             self.expr(&a.right)?;
@@ -7104,12 +7172,12 @@ impl<'a, 's> Compiler<'a, 's> {
             return Ok(());
         };
         let at = m.span().start;
-        let base = self.super_save(flags);
+        let base = self.super_save(flags)?;
         self.super_load(&base);
         self.pos = at;
         self.emit(Op::GetSuper(key, flags));
         self.emit(Op::ToNumeric);
-        let old = self.new_local();
+        let old = self.new_local()?;
         if !u.prefix {
             self.emit(Op::Dup);
             self.emit(Op::SetLocal(old));
@@ -7120,7 +7188,7 @@ impl<'a, 's> Compiler<'a, 's> {
         } else {
             Op::Dec
         });
-        let v = self.new_local();
+        let v = self.new_local()?;
         self.emit(Op::SetLocal(v));
         self.super_load(&base);
         self.emit(Op::GetLocal(v));
@@ -7158,6 +7226,127 @@ impl<'a, 's> Compiler<'a, 's> {
 }
 
 // ---------- erasable TypeScript ----------
+
+/// A leading `"use strict"` directive after erased TypeScript declarations enables strict mode, as the reference
+/// token-scanner does before parsing. `promote_ts_use_strict` adds a synthetic directive to the program or function
+/// body without removing its expression statement.
+fn promote_ts_use_strict<'a>(
+    program: &mut oxc_ast::ast::Program<'a>,
+    source: &str,
+    builder: &oxc_ast::builder::AstBuilder<'a>,
+) {
+    struct Promote<'s, 'a> {
+        source: &'s str,
+        builder: &'s oxc_ast::builder::AstBuilder<'a>,
+    }
+    impl<'a> VisitMut<'a> for Promote<'_, 'a> {
+        fn visit_program(&mut self, program: &mut oxc_ast::ast::Program<'a>) {
+            if !program.has_use_strict_directive()
+                && let Some(span) = leading_ts_use_strict(&program.body, self.source)
+            {
+                program
+                    .directives
+                    .push(use_strict_directive(span, self.builder));
+            }
+            walk_mut::walk_program(self, program);
+        }
+
+        fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+            if !body.has_use_strict_directive()
+                && let Some(span) = leading_ts_use_strict(&body.statements, self.source)
+            {
+                body.directives
+                    .push(use_strict_directive(span, self.builder));
+            }
+            walk_mut::walk_function_body(self, body);
+        }
+    }
+    Promote { source, builder }.visit_program(program);
+}
+
+fn leading_ts_use_strict<'a>(statements: &[Statement<'a>], source: &str) -> Option<oxc_span::Span> {
+    for st in statements {
+        if is_erased_stmt(st) {
+            continue;
+        }
+        let Statement::ExpressionStatement(e) = st else {
+            break;
+        };
+        let Expression::StringLiteral(lit) = &e.expression else {
+            break;
+        };
+        let start = st.span().start as usize;
+        if !matches!(source.as_bytes().get(start), Some(b'"' | b'\'')) {
+            break;
+        }
+        let raw = source
+            .get(lit.span.start as usize + 1..lit.span.end as usize - 1)
+            .unwrap_or("");
+        if raw == "use strict" {
+            return Some(st.span());
+        }
+    }
+    None
+}
+
+fn use_strict_directive<'a>(
+    span: oxc_span::Span,
+    builder: &oxc_ast::builder::AstBuilder<'a>,
+) -> Directive<'a> {
+    let expression = StringLiteral::new(
+        span,
+        oxc_str::JSStr::from("use strict"),
+        Some(oxc_str::Str::from("\"use strict\"")),
+        builder,
+    );
+    Directive::new(span, expression, "use strict", builder)
+}
+
+/// Rejects `export default interface` below top-level `program.body`: it is only erased at top level, matching
+/// the reference parser's `'import' and 'export' may only appear at the top level`.
+fn check_nested_default_interface_export(program: &oxc_ast::ast::Program) -> R<()> {
+    struct NestedDefaultInterface {
+        top_level: bool,
+        found: Option<u32>,
+    }
+    impl<'a> Visit<'a> for NestedDefaultInterface {
+        fn visit_statement(&mut self, it: &Statement<'a>) {
+            if self.found.is_some() {
+                return;
+            }
+            if !self.top_level
+                && let Statement::ExportDefaultDeclaration(d) = it
+                && matches!(
+                    d.declaration,
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+                )
+            {
+                self.found = Some(d.span.start);
+                return;
+            }
+            let prev = self.top_level;
+            self.top_level = false;
+            walk::walk_statement(self, it);
+            self.top_level = prev;
+        }
+    }
+    let mut check = NestedDefaultInterface {
+        top_level: true,
+        found: None,
+    };
+    for st in &program.body {
+        check.top_level = true;
+        check.visit_statement(st);
+        if let Some(at) = check.found {
+            return Err(CompileError {
+                kind: DiagnosticKind::ParseError,
+                message: parse_message("'import' and 'export' may only appear at the top level"),
+                offset: Some(at),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Rejects non-erasable TypeScript syntax (`enum`, `namespace` with values, parameter properties, decorators,
 /// `import =`, `export =`, angle-bracket type assertions) with `UnsupportedSyntax` at the earliest site.
@@ -7308,15 +7497,60 @@ fn is_type_only_namespace(m: &TSNamespaceDeclaration) -> bool {
     if m.declare {
         return true;
     }
-    match &m.body {
-        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => is_type_only_namespace(inner),
-        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
-            block.directives.is_empty()
-                && block
-                    .body
-                    .iter()
-                    .all(|st| matches!(st, Statement::EmptyStatement(_)) || is_erased_stmt(st))
+    namespace_body_is_type_only(&m.body, false)
+}
+
+fn namespace_body_is_type_only(body: &TSNamespaceDeclarationBody, ambient: bool) -> bool {
+    match body {
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+            namespace_body_is_type_only(&inner.body, ambient || inner.declare)
         }
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            module_block_is_type_only(block, ambient)
+        }
+    }
+}
+
+fn module_block_is_type_only(block: &TSModuleBlock, ambient: bool) -> bool {
+    block.directives.is_empty()
+        && block
+            .body
+            .iter()
+            .all(|st| is_type_only_namespace_member(st, ambient))
+}
+
+fn is_type_only_namespace_declaration(d: &Declaration, ambient: bool) -> bool {
+    match d {
+        Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_) => true,
+        Declaration::TSNamespaceDeclaration(m) => {
+            namespace_body_is_type_only(&m.body, ambient || m.declare)
+        }
+        Declaration::TSGlobalDeclaration(g) => {
+            g.declare && module_block_is_type_only(&g.body, true)
+        }
+        Declaration::TSExternalModuleDeclaration(m) => {
+            (m.declare || ambient)
+                && m.body
+                    .as_ref()
+                    .is_some_and(|b| module_block_is_type_only(b, true))
+        }
+        Declaration::TSEnumDeclaration(e) => e.r#const && (e.declare || ambient),
+        Declaration::VariableDeclaration(_)
+        | Declaration::FunctionDeclaration(_)
+        | Declaration::ClassDeclaration(_)
+        | Declaration::TSImportEqualsDeclaration(_) => false,
+    }
+}
+
+fn is_type_only_namespace_member(st: &Statement, ambient: bool) -> bool {
+    match st {
+        Statement::ImportDeclaration(d) => d.import_kind.is_type(),
+        Statement::ExportDeclaration(d) => {
+            is_type_only_namespace_declaration(&d.declaration, ambient)
+        }
+        _ => st
+            .as_declaration()
+            .is_some_and(|d| is_type_only_namespace_declaration(d, ambient)),
     }
 }
 
@@ -7342,6 +7576,10 @@ fn is_erased_stmt(st: &Statement) -> bool {
     }
     match st {
         Statement::TSNamespaceExportDeclaration(_) => true,
+        Statement::ExportDefaultDeclaration(d) => matches!(
+            d.declaration,
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+        ),
         Statement::ImportDeclaration(d) => {
             d.import_kind.is_type()
                 || d.specifiers.as_ref().is_some_and(|specs| {

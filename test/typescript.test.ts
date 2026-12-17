@@ -1723,4 +1723,254 @@ describe("erasable TypeScript review fixes", () => {
       ),
     ).toBe(1)
   })
+  test("keyof and readonly accept tuple types", async () => {
+    expect(
+      await value(
+        "type X = keyof [string, number]\n" +
+          "type Y = keyof [a: number, b: string]\n" +
+          "type Z = keyof [number?]\n" +
+          "type R = keyof [number, ...string[]]\n" +
+          "const v = 1 as keyof [number, string]\n" +
+          "v",
+      ),
+    ).toBe(1)
+  })
+
+  test("instantiation expressions follow tsc binary operators and line breaks", async () => {
+    const prefix = "function g<T>(x: T): T { return x }\nconst n = 6\n"
+    for (const op of ["*", "/", "%", "**", "&", "|", "^", "<<"]) {
+      expect(parseProgram(`${prefix} g<number> ${op} n`, { typescript: true }).ok, op).toBe(true)
+      expect(parseProgram(`${prefix} g<number>\n${op} n`, { typescript: true }).ok, `newline ${op}`).toBe(true)
+    }
+    expect(parseProgram(`${prefix} g<number> <= n`, { typescript: true }).ok).toBe(true)
+    expect(parseProgram(`${prefix} g<number>\n<= n`, { typescript: true }).ok).toBe(true)
+    for (const op of [">", ">=", ">>", ">>>", "<"]) {
+      expect(await kind(`${prefix} g<number> ${op} n`), op).toBe("ParseError")
+      expect(await kind(`${prefix} g<number>\n${op} n`), `newline ${op}`).toBe("ParseError")
+    }
+    expect(await value("const g = 10, number = 5\nreturn g<number>\n+ number")).toBe(false)
+    expect(await value("const g = 10, number = 5\nreturn g<number>\n- number")).toBe(true)
+    expect(await kind(`${prefix} g<number>.length`)).toBe("ParseError")
+    expect(await kind(`${prefix} g<number>?.call`)).toBe("ParseError")
+    expect(await kind(`${prefix} g<number>?.()`)).toBe("ok")
+    expect(await kind(`${prefix} g<number>?.[0]`)).toBe("ok")
+    expect(await kind(`${prefix} g<number>?.<number>(n)`)).toBe("ok")
+    expect(parseProgram(`${prefix} g<number>\nas\nany`, { typescript: true }).ok).toBe(true)
+    expect(parseProgram(`${prefix} g<number>\nsatisfies(1)`, { typescript: true }).ok).toBe(true)
+    expect(parseProgram(`${prefix} g<number>\nas = 5`, { typescript: true }).ok).toBe(true)
+    expect(parseProgram(`${prefix} g<number> as any`, { typescript: true }).ok).toBe(true)
+    expect(await kind(`${prefix} g<number>\nas any`)).toBe("ParseError")
+  })
+
+  test("valid TypeScript line breaks in types and predicates", async () => {
+    expect(await value("declare const s: unique\nsymbol\nconst v = 1\nv")).toBe(1)
+    expect(await value("type T<X> = X extends infer\nU ? U : never\nconst v = 2\nv")).toBe(2)
+    expect(await kind("function f(x: unknown): asserts x\nis string {}\nf(1)")).toBe("ok")
+    expect(await kind("function f(x: unknown): asserts\nx is string {}")).toBe("ParseError")
+    expect(await kind("function f(x: unknown): x\nis string { return true }")).toBe("ParseError")
+    expect(await value("type D = abstract\nnew () => object\nconst v = 3\nv")).toBe(3)
+  })
+
+  test("class modifiers separated by a newline are field names", async () => {
+    for (const modifier of ["public", "private", "protected", "readonly"]) {
+      expect(
+        await value(`class A { ${modifier}\nx: number = 1 }\nconst a = new A()\nconst r = ["${modifier}" in a, a.x]\nr`),
+        modifier,
+      ).toEqual([true, 1])
+    }
+    expect(
+      await value(
+        'class A { public\nm(): number { return 1 } }\nconst a = new A()\nconst r = ["public" in a, a.m()]\nr',
+      ),
+    ).toEqual([true, 1])
+    expect(await value('class A { static\nx: number = 1 }\nconst r = [A.x, "static" in new A()]\nr')).toEqual([1, false])
+    expect(
+      await value('class A { static\nstatic\nx = 1 }\nconst a = new A()\nconst r = ["static" in A, "static" in a, a.x]\nr'),
+    ).toEqual([true, false, 1])
+  })
+
+  test("use strict after erased statements enables strict mode", async () => {
+    const erased = [
+      "type X = number",
+      "interface I {}",
+      "declare const x: number",
+      "namespace N { type T = number }",
+      'import type { A } from "m"',
+    ]
+    for (const decl of erased) {
+      expect(await kind(`${decl}\n"use strict"\nreturn 010`), decl).toBe("ParseError")
+    }
+    const bodies = [
+      'function f() { type X = number; "use strict"; return 010 }\nf()',
+      'const f = () => { type X = number; "use strict"; return 010 }\nf()',
+      'function* f() { type X = number; "use strict"; return 010 }\nf().next().value',
+      'const o = { m() { type X = number; "use strict"; return 010 } }\no.m()',
+      'class A { m() { type X = number; "use strict"; return 010 } }\nnew A().m()',
+    ]
+    for (const body of bodies) {
+      expect(await kind(body), body).toBe("ParseError")
+    }
+    expect(await value('const x = 1\n"use strict"\nreturn 010')).toBe(8)
+    expect(await value('function f() { const x = 1; "use strict"; return 010 }\nf()')).toBe(8)
+    expect(await kind('"\\01"\ntype X = 1\n"use strict"\nvar a = 1')).toBe("ParseError")
+    expect(await kind('function f() { "\\01"; type X = 1; "use strict"; }\nf()')).toBe("ParseError")
+    expect(await kind('function f(): void;\n"use strict"\nreturn 010')).toBe("ParseError")
+    expect(await kind('function g() {\nfunction f(): void;\n"use strict";\nreturn 010\n}\ng()')).toBe("ParseError")
+    expect(await value('async function f(): Promise<void>;\n"use strict";\nreturn 7')).toBe(7)
+    expect(await kind("(a, a) => { namespace N { const x = 1 } }")).toBe("ParseError")
+    expect(
+      await value(
+        "type Box<T> = T\ndeclare const g = (a: number): number => { return a as Box<number> / 2 }\nconst v = 1\nv",
+      ),
+    ).toBe(1)
+    expect(
+      await value("function f() { declare const g = (a: number): number => { return a! / 2 }; return 1 }\nf()"),
+    ).toBe(1)
+  })
+
+  test("strict-directive lookahead stays linear and skips function bodies", () => {
+    const depth = 25
+    const shapes = [
+      '"a" + f(function(){'.repeat(depth) + "1" + "})".repeat(depth),
+      'import("m").then(() => {'.repeat(depth) + "1" + "})".repeat(depth),
+      "module.exports = function(){".repeat(depth) + "1" + "}".repeat(depth),
+      "type(() => {".repeat(depth) + "1" + "})".repeat(depth),
+      "declare const x = function(){".repeat(depth) + "1" + "}".repeat(depth),
+    ]
+    for (const code of shapes) {
+      const parsed = timed(code)
+      expect(parsed.ok, code).toBe(true)
+      expect(parsed.ms, code).toBeLessThan(500)
+    }
+  })
+
+  test("non-erasable namespace bodies are rejected", async () => {
+    const rejected = [
+      "namespace X { ; }",
+      "namespace X { export type T = number; ; }",
+      "namespace X { declare const x: number }",
+      "namespace X { export declare const x: number }",
+      "namespace X { declare function f(): void }",
+      "namespace X { declare class C {} }",
+      "namespace X { declare enum E { A } }",
+      "namespace Outer { namespace Inner { declare const x: number } }",
+      "namespace Outer { namespace Inner { ; } }",
+      "namespace X { declare namespace Y { const x: number } }",
+      "namespace X { declare global { var g: number } }",
+      'namespace X { declare module "m"; }',
+      'namespace X { declare module "m" }',
+      'namespace X { module "m" {} }',
+    ]
+    for (const code of rejected) {
+      expect(await kind(code), code).toBe("UnsupportedSyntax")
+    }
+    const erased = [
+      "namespace X {}",
+      "namespace X { export type T = number; export interface I { x: T } }",
+      "namespace X { declare type T = number; declare interface I {} }",
+      "namespace X { export declare type T = number; export declare interface I {} }",
+      "namespace X { namespace Y { export type T = number } }",
+      "namespace X { declare namespace Y { type T = number } }",
+      'namespace X { import type { A } from "m" }',
+      "namespace X { declare const enum E { A } }",
+      "namespace X { export declare const enum E { A } }",
+      "namespace X { declare namespace Y { const enum E { A } } }",
+      "namespace X { declare namespace Y { namespace Z { const enum E { A } } } }",
+      "namespace X { declare global {} }",
+      "namespace X { declare global { interface Foo {} } }",
+      'namespace X { declare module "m" {} }',
+    ]
+    for (const code of erased) {
+      expect(await kind(code), code).toBe("ok")
+    }
+  })
+
+  test("export default interface is erased and export import is unsupported", async () => {
+    expect(await value("export default interface A { x: number }\nreturn 1")).toBe(1)
+    expect(await value("export default\ninterface A<T> extends B<T> { x: T }\nreturn 2")).toBe(2)
+    expect(await kind("export import A = B.C\nreturn 1")).toBe("UnsupportedSyntax")
+    expect(await kind('export import A = require("m")\nreturn 1')).toBe("UnsupportedSyntax")
+    expect(await value("export default interface\nA { x: number }\nreturn 1")).toBe(1)
+    expect(await value("export default\ninterface\nA { x: number }\nreturn 2")).toBe(2)
+    expect(await kind("export default interface { x: number }")).toBe("ParseError")
+    expect(await kind("const interface = 1\nexport default\ninterface")).toBe("ParseError")
+    expect(await kind("export import type A = B.C\nreturn 1")).toBe("UnsupportedSyntax")
+    expect(await kind("export import type = B.C\nreturn 1")).toBe("UnsupportedSyntax")
+    expect(await kind('export import type A = require("m")\nreturn 1')).toBe("UnsupportedSyntax")
+  })
+
+  test("skipped bodies and parameter lists reset regexp state after TS terminators", async () => {
+    for (const code of [
+      'declare const g = (a: number): number => { return a! / 2 }\n"use strict"\nreturn 010',
+      'declare const g = (a: number): number => { return a as Box<number> / 2 }\n"use strict"\nreturn 010',
+      'declare const g = (a: number): number => { return a as void / 2 }\n"use strict"\nreturn 010',
+      'function f(x = a! / 2): void;\n"use strict"\nreturn 010',
+      'function f(a, a) { declare const g = (x: number): number => { return x! / 2 }; "use strict"; return [a, this === undefined] }\nreturn f(1, 2)',
+      'declare class C { m(x = a! / 2): void }\n"use strict"\nreturn 010',
+      'declare namespace N { const g = (x: number) => { return x! / 2 } }\n"use strict"\nreturn 010',
+      'declare const g = (a: number): number => { return a > /\\(/.source.length ? 1 : 0 }\n"use strict"\nreturn 010',
+      'declare const g = (a: number): number => { return void /[)]/ }\n"use strict"\nreturn 010',
+    ]) {
+      expect(await kind(code), code).toBe("ParseError")
+    }
+    expect(
+      await value(
+        'declare module "m" { const x = a > /}/; const s = "/; const leaked = 42; //"; }\nreturn typeof leaked',
+      ),
+    ).toBe("undefined")
+    expect(
+      await value(
+        'declare namespace N { const x = void /}/; const s = "/; const leaked = 42; //"; }\nreturn typeof leaked',
+      ),
+    ).toBe("undefined")
+    expect(await value("declare class C { m(x = void /[)]/): void }\nreturn 1")).toBe(1)
+  })
+
+  test("asserts predicates need their name and is clause on the same base line", async () => {
+    expect(await kind("interface I { f(x: unknown): asserts x\nis: number }")).toBe("ParseError")
+    expect(await kind("function f(x: unknown): asserts x\nis: number {}")).toBe("ParseError")
+    expect(await kind("function f(x: unknown): asserts x\nis string {}\nf(1)")).toBe("ok")
+    expect(await value("type asserts = number\nfunction f(): asserts { return 1 }\nreturn f()")).toBe(1)
+    expect(await value("function f(asserts: unknown): asserts is string { return typeof asserts === 'string' }\nreturn f('a')")).toBe(true)
+  })
+
+  test("namespace re-export forms are unsupported while type aliases erase", async () => {
+    for (const code of [
+      "namespace X { export type { A } }",
+      'namespace X { export type * from "m" }',
+      "namespace X { export { type A } }",
+      'namespace X { export { type A } from "m" }',
+    ]) {
+      expect(await kind(code), code).toBe("UnsupportedSyntax")
+    }
+    for (const code of [
+      "namespace X { export type T = number }",
+      "namespace X { export interface I { x: number } }",
+      "namespace X { declare const enum E { A } }",
+    ]) {
+      expect(await kind(code), code).toBe("ok")
+    }
+  })
+
+  test("wrapped use strict strings are not directives", async () => {
+    for (const code of [
+      '"use strict" as string\nreturn 010',
+      '"use strict"!\nreturn 010',
+      '"use strict" satisfies string\nreturn 010',
+      'function f() { "use strict" as string; return 010 }\nf()',
+      'function f() { "use strict"!; return 010 }\nf()',
+      'function f() { "use strict" satisfies string; return 010 }\nf()',
+    ]) {
+      expect(await value(code), code).toBe(8)
+    }
+    for (const expr of ["as string", "!", "satisfies string"]) {
+      const parsed = parseProgram(`"use strict" ${expr}\nreturn 1`, { typescript: true })
+      expect(parsed.ok, expr).toBe(true)
+      if (!parsed.ok) continue
+      expect((parsed.program.body[0] as { directive?: string }).directive, expr).toBeUndefined()
+    }
+    const strict = parseProgram('type X = 1\n"use strict"\nreturn 1', { typescript: true })
+    expect(strict.ok).toBe(true)
+    if (strict.ok) expect(strict.program.body[0]).toMatchObject({ directive: "use strict" })
+  })
 })
