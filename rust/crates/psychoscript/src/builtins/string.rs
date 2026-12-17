@@ -254,14 +254,14 @@ fn string_from_char_code(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Re
         && let Value::Num(n) = args[0]
     {
         let c = (to_uint32(n) & 0xffff) as u16;
-        return Ok(vm.char_str(c));
+        return vm.char_str_checked(c);
     }
     // Each argument converts without consulting its own methods (the reference's `coerceToNumber`).
     let mut units = Vec::with_capacity(args.len());
     for a in args {
         units.push((to_uint32(super::builtin_number(vm, a)?) & 0xffff) as u16);
     }
-    Ok(Value::Str(vm.atoms.alloc_units(&units)))
+    Ok(Value::Str(vm.string_id_units_checked(&units)?))
 }
 
 fn string_raw(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
@@ -276,7 +276,7 @@ fn string_raw(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
         if out.encode_utf16().count() > MAX_STRING_LEN {
             return Err(vm.range_error("Invalid string length"));
         }
-        Ok(vm.string_val(out))
+        Ok(Value::Str(vm.string_id_checked(out)?))
     })
 }
 
@@ -294,13 +294,28 @@ fn raw_parts(vm: &mut Vm, args: &[Value]) -> Result<Vec<Value>, Value> {
     let raw = match raw {
         Value::Str(s) => {
             let n = vm.atoms.sref(s).len16();
-            let units = (0..n)
-                .map(|i| match vm.atoms.sref(s).code_unit(i) {
-                    Some(c) => vm.char_str(c),
+            let mut units = Vec::with_capacity(n);
+            for i in 0..n {
+                super::budget_point_rooted(vm, i, 255, |vm| {
+                    vm.stack.push(Slot::pack(Value::Str(s)));
+                    for &v in &units {
+                        vm.stack.push(Slot::pack(v));
+                    }
+                })?;
+                let v = match vm.atoms.sref(s).code_unit(i) {
+                    Some(c) => vm.char_str_checked(c)?,
                     None => Value::Undef,
-                })
-                .collect();
-            vm.new_array(units)
+                };
+                units.push(v);
+            }
+            let arr = vm.new_array(units);
+            if vm.heap_meter.is_some() && vm.replay_meter.is_none() {
+                vm.heap_point_rooted(|vm| vm.stack.push(Slot::pack(arr)));
+                if vm.fatal.is_some() {
+                    return Err(Value::Undef);
+                }
+            }
+            arr
         }
         raw => raw,
     };
@@ -339,7 +354,9 @@ fn string_from_code_point(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> R
             }
         }
     }
-    Ok(vm.string_val(crate::strings::external_text(out)))
+    Ok(Value::Str(
+        vm.string_id_checked(crate::strings::external_text(out))?,
+    ))
 }
 
 fn pos_arg(vm: &mut Vm, name: &str, args: &[Value], i: usize) -> Result<f64, Value> {
@@ -601,50 +618,56 @@ fn s_ends_with(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
 /// no-op (after clearing its builder flag so an aliased `+=` local cannot mutate it in place),
 /// `static_str("")` on empty, `char_str` on 1-byte ASCII, and a stack buffer + `string_of_str` on
 /// short ASCII slices (`< 64` bytes, matching `Strings::alloc_str`'s shared-arena threshold).
-fn subslice_str(vm: &mut Vm, s: StrId, lo: usize, hi: usize, ascii_slice: bool) -> Value {
+fn subslice_str(
+    vm: &mut Vm,
+    s: StrId,
+    lo: usize,
+    hi: usize,
+    ascii_slice: bool,
+) -> Result<Value, Value> {
     let text_len = vm.text(s).len();
     if lo == 0 && hi == text_len {
         vm.atoms.clear_builder(s);
-        return Value::Str(s);
+        return Ok(Value::Str(s));
     }
     if lo >= hi {
-        return vm.static_str("");
+        return Ok(vm.static_str(""));
     }
     let n = hi - lo;
     if ascii_slice {
         if n == 1 {
             let b = vm.text(s).as_bytes()[lo];
-            return vm.char_str(b as u16);
+            return vm.char_str_checked(b as u16);
         }
         if n < 64 {
             let mut buf = [0u8; 64];
             buf[..n].copy_from_slice(&vm.text(s).as_bytes()[lo..hi]);
             if let Ok(sub) = std::str::from_utf8(&buf[..n]) {
-                return vm.string_of_str(sub);
+                return Ok(Value::Str(vm.string_of_str_checked(sub)?));
             }
         }
     }
     let out = vm.text(s)[lo..hi].to_owned();
-    vm.string_val(out)
+    Ok(Value::Str(vm.string_id_checked(out)?))
 }
 
 /// Slices UTF-16 code-unit range `start..end` of `s` (whose UTF-16 length is `len`), reusing `s`
 /// on `0..len` (with `clear_builder`), `static_str("")` on empty, and ASCII arena reuse on ASCII.
-fn slice_str(vm: &mut Vm, s: StrId, start: usize, end: usize, len: usize) -> Value {
+fn slice_str(vm: &mut Vm, s: StrId, start: usize, end: usize, len: usize) -> Result<Value, Value> {
     let lo = start.min(len);
     let hi = end.min(len);
     if lo == 0 && hi == len {
         vm.atoms.clear_builder(s);
-        return Value::Str(s);
+        return Ok(Value::Str(s));
     }
     if lo >= hi {
-        return vm.static_str("");
+        return Ok(vm.static_str(""));
     }
     if vm.atoms.is_ascii(s) {
         return subslice_str(vm, s, lo, hi, true);
     }
     let out = vm.atoms.sref(s).slice16(lo, hi);
-    vm.string_val(out)
+    Ok(Value::Str(vm.string_id_checked(out)?))
 }
 
 fn s_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -660,7 +683,7 @@ fn s_slice(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
             let start = to_index(vm, &start, len, 0)?;
             let end = data_arg(vm, "slice", args, 1)?;
             let end = to_index(vm, &end, len, len)?;
-            Ok(slice_str(vm, s, start, end, len))
+            slice_str(vm, s, start, end, len)
         },
     )
 }
@@ -680,7 +703,7 @@ fn s_substring(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 Value::Undef => len,
                 v => to_integer(vm.number_of(&v)?).clamp(0.0, len_f) as usize,
             };
-            Ok(slice_str(vm, s, a.min(b), a.max(b), len))
+            slice_str(vm, s, a.min(b), a.max(b), len)
         },
     )
 }
@@ -700,7 +723,7 @@ fn s_substr(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
                 Value::Undef => len,
                 v => to_integer(vm.number_of(&v)?).max(0.0) as usize,
             };
-            Ok(slice_str(vm, s, start, start.saturating_add(count), len))
+            slice_str(vm, s, start, start.saturating_add(count), len)
         },
     )
 }
@@ -775,7 +798,7 @@ fn s_trim(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
         let trimmed = after_start.trim_end_matches(is_js_whitespace);
         let hi = lo + trimmed.len();
         let ascii_slice = vm.atoms.is_ascii(s) || trimmed.is_ascii();
-        Ok(subslice_str(vm, s, lo, hi, ascii_slice))
+        subslice_str(vm, s, lo, hi, ascii_slice)
     })
 }
 
@@ -786,7 +809,7 @@ fn s_trim_start(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
         let lo = text.len() - trimmed.len();
         let hi = text.len();
         let ascii_slice = vm.atoms.is_ascii(s) || trimmed.is_ascii();
-        Ok(subslice_str(vm, s, lo, hi, ascii_slice))
+        subslice_str(vm, s, lo, hi, ascii_slice)
     })
 }
 
@@ -796,7 +819,7 @@ fn s_trim_end(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
         let trimmed = text.trim_end_matches(is_js_whitespace);
         let hi = trimmed.len();
         let ascii_slice = vm.atoms.is_ascii(s) || trimmed.is_ascii();
-        Ok(subslice_str(vm, s, 0, hi, ascii_slice))
+        subslice_str(vm, s, 0, hi, ascii_slice)
     })
 }
 
@@ -912,11 +935,15 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                 if take > max {
                     return Err(vm.range_error("Invalid array length"));
                 }
-                units
-                    .iter()
-                    .take(take)
-                    .map(|c| Slot::pack(vm.char_str(*c)))
-                    .collect()
+                let mut out = Vec::with_capacity(take);
+                for (i, c) in units.iter().take(take).enumerate() {
+                    super::budget_point_rooted(vm, i, 255, |vm| {
+                        vm.stack.push(Slot::pack(Value::Str(s)));
+                        vm.stack.extend_from_slice(&out);
+                    })?;
+                    out.push(Slot::pack(vm.char_str_checked(*c)?));
+                }
+                out
             } else if vm.atoms.is_wtf(s) || vm.atoms.is_wtf(sep) {
                 // A separator can cut a pair, so carriers split by code units.
                 let (h, n) = (vm.atoms.sref(s).utf16(), vm.atoms.sref(sep).utf16());
@@ -940,10 +967,15 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                     }
                     pieces.push(h[start..].to_vec());
                 }
-                pieces
-                    .iter()
-                    .map(|p| Slot::pack(Value::Str(vm.atoms.alloc_units(p))))
-                    .collect()
+                let mut out = Vec::with_capacity(pieces.len());
+                for (i, p) in pieces.iter().enumerate() {
+                    super::budget_point_rooted(vm, i, 255, |vm| {
+                        vm.stack.push(Slot::pack(Value::Str(s)));
+                        vm.stack.extend_from_slice(&out);
+                    })?;
+                    out.push(Slot::pack(Value::Str(vm.string_id_units_checked(p)?)));
+                }
+                out
             } else {
                 let sep_len = vm.text(sep).len();
                 let sep_byte = vm.text(sep).as_bytes()[0];
@@ -960,25 +992,31 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                     return Ok(vm.new_array_marked_slots(vec![Slot::pack(Value::Str(s))]));
                 };
                 if limit == 1 {
-                    let piece = subslice_str(vm, s, 0, first, vm.atoms.is_ascii(s));
+                    let piece = subslice_str(vm, s, 0, first, vm.atoms.is_ascii(s))?;
                     return Ok(vm.new_array_marked_slots(vec![Slot::pack(piece)]));
                 }
                 // One copy of the text (and the separator only when multi-byte), then each piece
                 // packs straight into the final `Vec<Slot>`.
                 let text = vm.text(s).to_owned();
                 let mut pieces = Vec::with_capacity(limit.min(4));
-                pieces.push(Slot::pack(vm.string_of_str(&text[..first])));
+                pieces.push(Slot::pack(Value::Str(
+                    vm.string_of_str_checked(&text[..first])?,
+                )));
                 let mut from = first + sep_len;
                 if sep_len == 1 {
                     while pieces.len() < limit {
+                        super::budget_point_rooted(vm, pieces.len(), 255, |vm| {
+                            vm.stack.push(Slot::pack(Value::Str(s)));
+                            vm.stack.extend_from_slice(&pieces);
+                        })?;
                         if pieces.len() >= max {
                             return Err(vm.range_error("Invalid array length"));
                         }
                         let at =
                             memchr::memchr(sep_byte, &text.as_bytes()[from..]).map(|i| from + i);
-                        pieces.push(Slot::pack(
-                            vm.string_of_str(&text[from..at.unwrap_or(text.len())]),
-                        ));
+                        pieces.push(Slot::pack(Value::Str(
+                            vm.string_of_str_checked(&text[from..at.unwrap_or(text.len())])?,
+                        )));
                         match at {
                             Some(at) => from = at + 1,
                             None => break,
@@ -988,13 +1026,17 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
                     let sep_owned = vm.text(sep).to_owned();
                     let finder = memchr::memmem::Finder::new(sep_owned.as_bytes());
                     while pieces.len() < limit {
+                        super::budget_point_rooted(vm, pieces.len(), 255, |vm| {
+                            vm.stack.push(Slot::pack(Value::Str(s)));
+                            vm.stack.extend_from_slice(&pieces);
+                        })?;
                         if pieces.len() >= max {
                             return Err(vm.range_error("Invalid array length"));
                         }
                         let at = finder.find(&text.as_bytes()[from..]).map(|i| from + i);
-                        pieces.push(Slot::pack(
-                            vm.string_of_str(&text[from..at.unwrap_or(text.len())]),
-                        ));
+                        pieces.push(Slot::pack(Value::Str(
+                            vm.string_of_str_checked(&text[from..at.unwrap_or(text.len())])?,
+                        )));
                         match at {
                             Some(at) => from = at + sep_len,
                             None => break,
@@ -1005,7 +1047,14 @@ fn split(vm: &mut Vm, c: &mut Conversions, s: StrId, args: &[Value]) -> Res {
             }
         }
     };
-    Ok(vm.new_array_marked_slots(parts))
+    let arr = vm.new_array_marked_slots(parts);
+    if vm.heap_meter.is_some() && vm.replay_meter.is_none() {
+        vm.heap_point_rooted(|vm| vm.stack.push(Slot::pack(arr)));
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+    }
+    Ok(arr)
 }
 
 fn expand_replacement(out: &mut String, template: &str, matched: &str, pos: usize, subject: &str) {
@@ -1365,11 +1414,11 @@ fn replace16(
         let mut calls = Vec::with_capacity(positions.len());
         let mut last = 0;
         for pos in positions {
-            gaps.push(Value::Str(vm.atoms.alloc_units(&subject[last..pos])));
+            gaps.push(Value::Str(vm.string_id_units_checked(&subject[last..pos])?));
             calls.push(vec![Value::Str(pat), Value::Num(pos as f64), Value::Str(s)]);
             last = pos + needle.len();
         }
-        let tail = Value::Str(vm.atoms.alloc_units(&subject[last..]));
+        let tail = Value::Str(vm.string_id_units_checked(&subject[last..])?);
         return enter_replace_with(vm, *rep, gaps, calls, tail, false);
     }
     let mut out: Vec<u16> = Vec::with_capacity(subject.len());
@@ -1382,7 +1431,7 @@ fn replace16(
         last = pos + needle.len();
     }
     out.extend_from_slice(&subject[last..]);
-    Ok(Value::Str(vm.atoms.alloc_units(&out)))
+    Ok(Value::Str(vm.string_id_units_checked(&out)?))
 }
 
 /// `expand_replacement` in code units.

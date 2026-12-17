@@ -1802,7 +1802,7 @@ fn promise_like_method(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> 
         return Err(vm.type_error("Method called on a non-object"));
     };
     let copy = vm.new_object();
-    for (k, v) in vm.own_entries(source) {
+    for (k, v) in vm.own_entries(source)? {
         vm.define(copy, k, v);
     }
     let p = vm.new_promise();
@@ -2635,7 +2635,7 @@ fn fields_to_host_slow(
     next_depth: usize,
     cx: &mut ToHost,
 ) -> Result<HostValue, Value> {
-    let entries = vm.own_entries(id);
+    let entries = vm.own_entries(id)?;
     let mut out = Vec::with_capacity(entries.len());
     for (k, val) in entries {
         if vm.atoms.text(k) == "__proto__" || vm.setter_only(id, k) {
@@ -2709,7 +2709,7 @@ fn error_to_host(vm: &mut Vm, id: Id, depth: usize, cx: &mut ToHost) -> Result<H
             error.cause = Some(Box::new(c));
         }
     }
-    for (k, val) in vm.own_entries(id) {
+    for (k, val) in vm.own_entries(id)? {
         let key = HostString::from_run_text(vm.atoms.text(k));
         if key.as_str().is_some_and(crate::cross::uncrossed)
             || k == cause_key
@@ -2805,6 +2805,14 @@ impl Label<'_> {
 
 /// Interns a `HostString` property key without allocating a temporary `String` when it holds plain UTF-8.
 #[inline]
+/// [`intern_host_key`] checked against `max_strings` and the heap meter, as upstream's `Vm::intern_key`.
+fn intern_host_key_checked(vm: &mut Vm, k: &HostString) -> Result<Atom, Value> {
+    match k.as_str() {
+        Some(s) if !crate::strings::has_mark(s) => vm.intern_key(s),
+        _ => vm.intern_key(&k.to_run_text()),
+    }
+}
+
 fn intern_host_key(atoms: &mut crate::strings::Strings, k: &HostString) -> Atom {
     match k.as_str() {
         Some(s) if !crate::strings::has_mark(s) => atoms.intern(s),
@@ -3000,10 +3008,10 @@ fn object_from_host(
             continue;
         }
         match from_host(vm, item, &Label::Field(label, k), place, depth + 1, max) {
-            Ok(val) => {
-                let key = intern_host_key(&mut vm.atoms, k);
-                vm.define(id, key, val);
-            }
+            Ok(val) => match intern_host_key_checked(vm, k) {
+                Ok(key) => vm.define(id, key, val),
+                Err(e) => return Err(e),
+            },
             Err(e) => return Err(e),
         }
     }
@@ -3166,7 +3174,9 @@ fn error_fields(
             depth + 1,
             max,
         ) {
-            let key = intern_host_key(&mut vm.atoms, k);
+            let Ok(key) = intern_host_key_checked(vm, k) else {
+                return;
+            };
             vm.define(id, key, val);
         }
     }
@@ -3215,7 +3225,7 @@ fn leaf_from_host(
         HostValue::Namespace(ns) => match &place.global {
             Some(global) => {
                 let label = label.format();
-                let name = vm.atoms.intern(&label);
+                let name = vm.intern_key(&label)?;
                 vm.host
                     .host_namespaces
                     .insert(name, (ns.clone(), global.clone()));
@@ -3360,7 +3370,7 @@ fn response_from_host(
             depth + 1,
             max,
         )?;
-        let key = vm.atoms.intern(key);
+        let key = vm.intern_key(key)?;
         vm.define(result, key, v);
     }
     let key = vm.atoms.intern_static("redirected");
@@ -3378,7 +3388,7 @@ fn response_from_host(
     );
     for (key, f) in surface.methods {
         let f = response_fn(vm, f, &format!("{label}.{key}"), place);
-        let key = vm.atoms.intern(key);
+        let key = vm.intern_key(key)?;
         vm.define(result, key, f);
     }
     Ok(Value::Obj(result))
@@ -3572,7 +3582,7 @@ fn own_properties(
             max,
         )
         .inspect_err(|_| shed_properties(vm, id))?;
-        let key = vm.atoms.intern(&k.to_run_text());
+        let key = vm.intern_key(&k.to_run_text())?;
         vm.define(id, key, val);
     }
     Ok(made)
@@ -3686,17 +3696,17 @@ fn module_name(specifier: &str) -> &str {
     specifier.strip_prefix("node:").unwrap_or(specifier)
 }
 
-fn global_value(vm: &mut Vm, name: &str) -> Option<Value> {
-    let a = vm.atoms.intern(name);
+fn global_value(vm: &mut Vm, name: &str) -> Result<Option<Value>, Value> {
+    let a = vm.intern_key(name)?;
     if !vm.global_map.contains_key(&a)
         && (has_host_global(vm, name) || !crate::builtins::ensure_global(vm, name))
     {
         define_host_global(vm, name);
     }
-    match vm.global_map.get(&a) {
+    Ok(match vm.global_map.get(&a) {
         Some(Value::Undef) | None => None,
         Some(v) => Some(*v),
-    }
+    })
 }
 
 /// A module, as `require` returns it and a default import binds it: a global, by its Node module name.
@@ -3711,10 +3721,10 @@ fn module(vm: &mut Vm, specifier: &str) -> Res {
         .iter()
         .find(|(m, _)| *m == name)
         .map(|(_, global)| global.as_str());
-    let found = match global_value(vm, &name) {
+    let found = match global_value(vm, &name)? {
         Some(v) => Some(v),
-        None => match named.and_then(|global| global_value(vm, global)) {
-            Some(v) => Some(v),
+        None => match named {
+            Some(global) => global_value(vm, global)?,
             None => alias(vm, &name)?,
         },
     };
@@ -3731,9 +3741,9 @@ fn module(vm: &mut Vm, specifier: &str) -> Res {
 /// The globals that provide Node's other names for them.
 fn alias(vm: &mut Vm, name: &str) -> Result<Option<Value>, Value> {
     Ok(match name {
-        "fs/promises" => match global_value(vm, "fs") {
+        "fs/promises" => match global_value(vm, "fs")? {
             Some(fs @ Value::Obj(_)) => {
-                let key = vm.atoms.intern("promises");
+                let key = vm.atoms.intern_static("promises");
                 match vm.get(&fs, key)? {
                     Value::Undef => None,
                     v => Some(v),
@@ -3741,9 +3751,9 @@ fn alias(vm: &mut Vm, name: &str) -> Result<Option<Value>, Value> {
             }
             _ => None,
         },
-        "url" => pick(vm, &["URL", "URLSearchParams"]),
-        "util" => pick(vm, &["TextEncoder", "TextDecoder"]),
-        "buffer" => pick(vm, &["Buffer", "atob", "btoa"]),
+        "url" => pick(vm, &["URL", "URLSearchParams"])?,
+        "util" => pick(vm, &["TextEncoder", "TextDecoder"])?,
+        "buffer" => pick(vm, &["Buffer", "atob", "btoa"])?,
         _ => None,
     })
 }
@@ -3816,20 +3826,22 @@ fn is_runtime_module(specifier: &str) -> bool {
         || CORE_MODULES.contains(&specifier.split('/').next().unwrap_or_default())
 }
 
-fn pick(vm: &mut Vm, names: &[&str]) -> Option<Value> {
-    let found: Vec<(&str, Value)> = names
-        .iter()
-        .filter_map(|n| global_value(vm, n).map(|v| (*n, v)))
-        .collect();
+fn pick(vm: &mut Vm, names: &[&'static str]) -> Result<Option<Value>, Value> {
+    let mut found = Vec::new();
+    for n in names {
+        if let Some(v) = global_value(vm, n)? {
+            found.push((*n, v));
+        }
+    }
     if found.is_empty() {
-        return None;
+        return Ok(None);
     }
     let id = vm.alloc(Obj::new(None, Kind::Ordinary));
     for (name, v) in found {
-        let key = vm.atoms.intern(name);
+        let key = vm.atoms.intern_static(name);
         vm.define(id, key, v);
     }
-    Some(Value::Obj(id))
+    Ok(Some(Value::Obj(id)))
 }
 
 /// What `import * as` and `import()` see: the module's own properties, and the module itself as `default`.
@@ -3841,11 +3853,11 @@ fn namespace(vm: &mut Vm, specifier: &str) -> Res {
     }
     let id = vm.alloc(Obj::new(None, Kind::Ordinary));
     if let Value::Obj(m) = module {
-        for (k, v) in vm.own_entries(m) {
+        for (k, v) in vm.own_entries(m)? {
             vm.define(id, k, v);
         }
     }
-    let key = vm.atoms.intern("default");
+    let key = vm.atoms.intern_static("default");
     vm.define(id, key, module);
     vm.host.namespaces.insert(name, Value::Obj(id));
     Ok(Value::Obj(id))
@@ -3884,7 +3896,7 @@ fn import_native(vm: &mut Vm, _this: Value, args: &[Value], _callee: Id) -> Res 
                 return Ok(Value::Undef);
             };
             let name = vm.text(*name).to_owned();
-            let key: Atom = vm.atoms.intern(&name);
+            let key: Atom = vm.intern_key(&name)?;
             let ns_id = ns.as_obj().unwrap_or(0);
             if !vm.has_own(ns_id, key) {
                 let msg = format!("\"{specifier}\" has no export named \"{name}\".");

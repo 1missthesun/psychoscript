@@ -1020,7 +1020,7 @@ pub(crate) fn read_locale_args(
                     return Err(vm.range_error("Invalid array length"));
                 }
                 for i in 0..len.max(0.0) as usize {
-                    let key = vm.atoms.intern(&i.to_string());
+                    let key = vm.intern_key(&i.to_string())?;
                     if vm.has_key(id, key) {
                         tags.push(vm.get_obj(id, key));
                     }

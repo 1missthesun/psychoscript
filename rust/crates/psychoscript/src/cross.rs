@@ -298,7 +298,7 @@ impl FastWalk {
                 entries.push((k, vm.get_obj(id, k)));
             }
         }
-        entries.extend(vm.own_entries(id));
+        entries.extend(vm.own_entries(id)?);
         let mut out: Vec<(HostString, Data)> = Vec::new();
         for (k, v) in entries {
             let name = vm.atoms.text(k);
@@ -869,7 +869,7 @@ fn enter(vm: &mut Vm, c: &mut Cross, target: Value) -> Result<Act, Value> {
         return Ok(if len > 0 { child(vm, c) } else { done(c) });
     }
     let out = vm.alloc(Obj::new(None, Kind::Ordinary));
-    let names = json_names(vm, &target);
+    let names = json_names(vm, &target)?;
     let any = !names.is_empty();
     c.stack.last_mut().expect("visit").step = Step::Object {
         target,
@@ -1033,9 +1033,9 @@ fn special(vm: &mut Vm, v: &Value) -> Res {
 
 /// The reference's `$JsonNames` at the boundary: an error's name and message first, then the own keys but
 /// `__proto__`.
-fn json_names(vm: &mut Vm, target: &Value) -> Vec<Value> {
+fn json_names(vm: &mut Vm, target: &Value) -> Result<Vec<Value>, Value> {
     let Value::Obj(id) = target else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let id = *id;
     let error = matches!(vm.heap[id as usize].kind, Kind::Error(_));
@@ -1045,13 +1045,13 @@ fn json_names(vm: &mut Vm, target: &Value) -> Vec<Value> {
         out.push(vm.atom_val(nk));
         out.push(vm.atom_val(mk));
     }
-    for k in vm.own_keys(id) {
+    for k in vm.own_keys(id)? {
         if (error && (k == nk || k == mk)) || vm.atoms.text(k) == "__proto__" {
             continue;
         }
         out.push(vm.atom_val(k));
     }
-    out
+    Ok(out)
 }
 
 /// The values a walk holds, for the snapshot's reach.

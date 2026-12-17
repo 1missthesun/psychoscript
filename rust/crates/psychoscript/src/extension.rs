@@ -223,7 +223,10 @@ fn module_entry(vm: &mut Vm, entry_idx: usize) -> Value {
 /// Binds `id`'s own enumerable string properties as globals, updating the global slots already made for them.
 fn install_exports(vm: &mut Vm, id: Id) -> Result<(), Diagnostic> {
     let target = Value::Obj(id);
-    for key in vm.own_keys(id) {
+    let keys = vm
+        .own_keys(id)
+        .map_err(|e| crate::run::diagnose(vm, &e, ""))?;
+    for key in keys {
         if key <= SYM_LAST {
             continue;
         }

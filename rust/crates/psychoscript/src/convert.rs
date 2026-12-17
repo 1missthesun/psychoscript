@@ -75,10 +75,19 @@ fn array_from_data(vm: &mut Vm, items: &[crate::Data], depth: usize) -> Res {
 #[allow(clippy::question_mark)]
 fn object_from_data(vm: &mut Vm, fields: &[(crate::HostString, crate::Data)], depth: usize) -> Res {
     let id = vm.new_object();
-    for (k, v) in fields {
+    for (iter, (k, v)) in fields.iter().enumerate() {
+        match crate::builtins::budget_point_rooted(vm, iter, 255, |vm| {
+            vm.stack.push(Slot::pack(Value::Obj(id)));
+        }) {
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
         match from_data_at(vm, v, depth + 1) {
             Ok(val) => {
-                let a = vm.atoms.intern(&k.to_run_text());
+                let a = match vm.intern_key(&k.to_run_text()) {
+                    Ok(a) => a,
+                    Err(e) => return Err(e),
+                };
                 vm.define(id, a, val);
             }
             Err(e) => return Err(e),
@@ -101,6 +110,10 @@ fn leaf_from_data(vm: &mut Vm, d: &crate::Data) -> Value {
 }
 
 /// Host data as a fresh program value, its strings exactly as the host gave them.
+///
+/// Host setup for a run (its bindings, before program code executes): it returns a bare `Value` with no error
+/// channel, so its object keys are interned without a limit check. Program-facing boundaries use
+/// `from_data_bounded`, whose `object_from_data` goes through `Vm::intern_key`.
 pub fn from_data(vm: &mut Vm, d: &crate::Data) -> Value {
     use crate::Data;
     match d {
@@ -215,7 +228,7 @@ fn to_data_inner(
                         "message".into(),
                         Data::String(HostString::from_run_text(&message)),
                     ));
-                    for (k, val) in vm.own_entries(id) {
+                    for (k, val) in vm.own_entries(id)? {
                         let ks = vm.atoms.text(k).to_owned();
                         if ks == "__proto__" || ks == "name" || ks == "message" {
                             continue;
@@ -228,7 +241,7 @@ fn to_data_inner(
                 }
                 Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => {
                     let mut map = Vec::new();
-                    for (k, val) in vm.own_entries(id) {
+                    for (k, val) in vm.own_entries(id)? {
                         if vm.atoms.text(k) == "__proto__" {
                             continue;
                         }
@@ -946,7 +959,7 @@ fn write_fields_slow(
     gap: &str,
     inner: &str,
 ) -> Result<(), Value> {
-    let entries = json_entries(vm, id, opts.allow.as_deref());
+    let entries = json_entries(vm, id, opts.allow.as_deref())?;
     out.push('{');
     let mut first = true;
     for (k, val) in entries {
@@ -1011,7 +1024,7 @@ fn array_item(vm: &Vm, id: Id, i: usize) -> Value {
 
 /// The properties an object serializes, in order: an error's name and message first, then its own entries; only the
 /// listed ones, in the list's order, when there is a property list.
-fn json_entries(vm: &mut Vm, id: Id, allow: Option<&[Atom]>) -> Vec<(Atom, Value)> {
+fn json_entries(vm: &mut Vm, id: Id, allow: Option<&[Atom]>) -> Result<Vec<(Atom, Value)>, Value> {
     let entries: Vec<(Atom, Value)> = match &vm.heap[id as usize].kind {
         Kind::Error(_) => {
             let (name, message) = error_parts(vm, id);
@@ -1019,22 +1032,22 @@ fn json_entries(vm: &mut Vm, id: Id, allow: Option<&[Atom]>) -> Vec<(Atom, Value
             let (name, message) = (vm.string_val(name), vm.string_val(message));
             let mut e = vec![(nk, name), (mk, message)];
             e.extend(
-                vm.own_entries(id)
+                vm.own_entries(id)?
                     .into_iter()
                     .filter(|(k, _)| *k != nk && *k != mk),
             );
             e
         }
-        Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => vm.own_entries(id),
+        Kind::Ordinary | Kind::HostItems(_) | Kind::Arguments(_) => vm.own_entries(id)?,
         _ => Vec::new(),
     };
-    match allow {
+    Ok(match allow {
         Some(allow) => allow
             .iter()
             .filter_map(|k| entries.iter().find(|(e, _)| e == k).cloned())
             .collect(),
         None => entries,
-    }
+    })
 }
 
 // ---------- JSON.stringify's internal walk ----------
@@ -1047,12 +1060,15 @@ fn atom_slot(a: Atom) -> Value {
 
 /// Pushes the reference's `$JsonNames` off the host boundary as atoms (an error's name and message first, then the own
 /// keys), or with a property list the listed ones it has, in the list's order: how many.
-fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
+fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> Result<usize, Value> {
     let (nk, mk) = (vm.names.name, vm.names.message);
     let start = vm.stack.len();
     match vm.heap[id as usize].kind {
         Kind::Error(_) => {
-            let rest = vm.own_keys(id).into_iter().filter(|k| *k != nk && *k != mk);
+            let rest = vm
+                .own_keys(id)?
+                .into_iter()
+                .filter(|k| *k != nk && *k != mk);
             let keys: Vec<Atom> = [nk, mk].into_iter().chain(rest).collect();
             vm.stack
                 .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
@@ -1103,13 +1119,13 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
             }
             if has_int {
                 vm.stack.truncate(start);
-                let keys = vm.own_keys(id);
+                let keys = vm.own_keys(id)?;
                 vm.stack
                     .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
             }
         }
         Kind::Arguments(_) => {
-            let keys = vm.own_keys(id);
+            let keys = vm.own_keys(id)?;
             vm.stack
                 .extend(keys.into_iter().map(|k| key_slot(&vm.atoms, k)));
         }
@@ -1123,7 +1139,7 @@ fn push_walk_keys(vm: &mut Vm, id: Id, allow: Option<Id>) -> usize {
                 .extend(listed.iter().copied().filter(|k| own.contains(k)));
         }
     }
-    vm.stack.len() - start
+    Ok(vm.stack.len() - start)
 }
 
 /// A key as the walk's slots keep it: its atom's string, which keeps the atom alive while the walk holds it.
@@ -1650,7 +1666,7 @@ fn emit(
                 (Slot::UNDEF, len)
             } else {
                 let allow = fr.slot(vm, J_ALLOW).obj();
-                let n = push_walk_keys(vm, id, allow);
+                let n = push_walk_keys(vm, id, allow)?;
                 out.push('{');
                 (Slot::index(1), n)
             };
@@ -1871,7 +1887,18 @@ const PREDICT_DEPTH: usize = 32;
 /// Maximum slot count materialized directly by the shape-predicted object fast path (`Inline1` + `Shaped2..=16`).
 const PREDICT_SLOTS: usize = 16;
 
-struct Parser<'s> {
+/// Whether a parsed value needs a temporary root while its container is open and the run meters its heap.
+#[inline]
+fn needs_parse_root(v: Value) -> bool {
+    match v {
+        Value::Obj(_) | Value::Str(_) | Value::Big(_) => true,
+        #[cfg(feature = "labels")]
+        Value::Lbl(_) => true,
+        _ => false,
+    }
+}
+
+struct Parser<'s, const METERED: bool, const BUDGET: bool> {
     s: &'s [u8],
     text: &'s str,
     i: usize,
@@ -1881,6 +1908,11 @@ struct Parser<'s> {
     snapshot: Value,
     /// Last non-empty shape (`1..=16` slots) seen at each nesting depth (`depth - 1`), predicted for sibling objects.
     predicted_shapes: [crate::shape::ShapeId; PREDICT_DEPTH],
+    /// Rooted open containers and in-progress array items while the run meters its heap; empty and never pushed
+    /// when not.
+    roots: Vec<Slot>,
+    /// Monotonic count of elements and properties parsed, for the parse's budget points.
+    budget_iter: usize,
 }
 
 pub fn parse(vm: &mut Vm, text: &str) -> Res {
@@ -1905,7 +1937,21 @@ pub fn parse_revivable(vm: &mut Vm, text: &str) -> Result<(Value, Value), Value>
 }
 
 fn parse_with(vm: &mut Vm, text: &str, snapshots: bool) -> Result<(Value, Value), Value> {
-    let mut p = Parser {
+    if vm.heap_meter.is_some() {
+        parse_with_metered::<true, true>(vm, text, snapshots)
+    } else if vm.limits.timeout_ms.is_some() || vm.limits.slice_ms.is_some() {
+        parse_with_metered::<false, true>(vm, text, snapshots)
+    } else {
+        parse_with_metered::<false, false>(vm, text, snapshots)
+    }
+}
+
+fn parse_with_metered<const METERED: bool, const BUDGET: bool>(
+    vm: &mut Vm,
+    text: &str,
+    snapshots: bool,
+) -> Result<(Value, Value), Value> {
+    let mut p = Parser::<METERED, BUDGET> {
         s: text.as_bytes(),
         text,
         i: 0,
@@ -1913,6 +1959,8 @@ fn parse_with(vm: &mut Vm, text: &str, snapshots: bool) -> Result<(Value, Value)
         snapshots,
         snapshot: Value::Undef,
         predicted_shapes: [crate::shape::ShapeId::EMPTY; PREDICT_DEPTH],
+        roots: Vec::new(),
+        budget_iter: 0,
     };
     p.ws();
     let v = p.value(vm)?;
@@ -1920,7 +1968,17 @@ fn parse_with(vm: &mut Vm, text: &str, snapshots: bool) -> Result<(Value, Value)
     if p.i < p.s.len() {
         return Err(p.error(vm));
     }
-    Ok((v, p.snapshot))
+    let snapshot = p.snapshot;
+    if METERED && vm.heap_meter.is_some() && vm.replay_meter.is_none() {
+        vm.heap_point_rooted(|vm| {
+            vm.stack.push(Slot::pack(v));
+            vm.stack.push(Slot::pack(snapshot));
+        });
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+    }
+    Ok((v, snapshot))
 }
 
 /// Scans an unescaped run of JSON string bytes starting at `start`, stopping at `"`, `\`, a control byte `< 0x20`,
@@ -1991,7 +2049,7 @@ fn materialize_shaped(vm: &mut Vm, id: Id, shape: crate::shape::ShapeId, slots: 
     vm.heap[id as usize].props = props;
 }
 
-impl<'s> Parser<'s> {
+impl<'s, const METERED: bool, const BUDGET: bool> Parser<'s, METERED, BUDGET> {
     fn ws(&mut self) {
         while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
             self.i += 1;
@@ -2005,16 +2063,45 @@ impl<'s> Parser<'s> {
     }
 
     fn value(&mut self, vm: &mut Vm) -> Res {
-        if !self.snapshots {
-            return self.token(vm);
+        if !METERED {
+            if !self.snapshots {
+                return self.token(vm);
+            }
+            let start = self.i;
+            let v = self.token(vm)?;
+            if !matches!(v, Value::Obj(_)) {
+                let source = Value::Str(vm.string_id_checked(self.text[start..self.i].to_owned())?);
+                self.snapshot = vm.new_array(vec![source, v]);
+            }
+            return Ok(v);
         }
         let start = self.i;
         let v = self.token(vm)?;
+        if !self.snapshots {
+            return Ok(v);
+        }
         if !matches!(v, Value::Obj(_)) {
-            let source = vm.string_val(self.text[start..self.i].to_owned());
+            let source = Value::Str(vm.string_id_checked(self.text[start..self.i].to_owned())?);
             self.snapshot = vm.new_array(vec![source, v]);
         }
         Ok(v)
+    }
+
+    /// A safe point inside a parse loop, with the open containers and array items parsed so far rooted for the heap
+    /// measurement.
+    #[inline(always)]
+    fn budget_point(&mut self, vm: &mut Vm) -> Res {
+        if !BUDGET {
+            return Ok(Value::Undef);
+        }
+        let iter = self.budget_iter;
+        self.budget_iter = iter.wrapping_add(1);
+        if !METERED {
+            return crate::builtins::budget_point(vm, iter, 255);
+        }
+        crate::builtins::budget_point_rooted(vm, iter, 255, |vm| {
+            vm.stack.extend_from_slice(&self.roots);
+        })
     }
 
     /// The children's snapshots of an object or array being parsed, when recording them.
@@ -2052,22 +2139,41 @@ impl<'s> Parser<'s> {
         }
         self.i += 1;
         let id = vm.new_object_contained(self.depth > 1);
+        let roots_base = if METERED {
+            let base = self.roots.len();
+            self.roots.push(Slot::pack(Value::Obj(id)));
+            base
+        } else {
+            0
+        };
         let children = self.children(vm);
+        if METERED && let Some(c) = children {
+            self.roots.push(Slot::pack(Value::Obj(c)));
+        }
         self.ws();
         if self.s.get(self.i) == Some(&b'}') {
             self.i += 1;
             self.depth -= 1;
-            return Ok(self.snapshot_of(vm, Value::Obj(id), children));
+            let v = self.snapshot_of(vm, Value::Obj(id), children);
+            if METERED {
+                self.roots.truncate(roots_base);
+            }
+            return Ok(v);
         }
         if !self.snapshots
             && self.depth <= PREDICT_DEPTH
             && !self.predicted_shapes[self.depth - 1].is_empty()
         {
-            return self.object_predicted(vm, id);
+            let r = self.object_predicted(vm, id);
+            if METERED {
+                self.roots.truncate(roots_base);
+            }
+            return r;
         }
         // Its count is not known yet: room for four, which most parsed objects fill without growing again.
         vm.heap[id as usize].props.reserve_exact(4);
         loop {
+            self.budget_point(vm)?;
             self.ws();
             if self.s.get(self.i) != Some(&b'"') {
                 return Err(self.error(vm));
@@ -2080,8 +2186,16 @@ impl<'s> Parser<'s> {
             self.i += 1;
             self.ws();
             let v = self.value(vm)?;
-            let a = vm.atoms.intern(&k);
+            let a = vm.intern_key(&k)?;
+            let before = if METERED {
+                vm.heap[id as usize].props.len(&vm.shapes)
+            } else {
+                0
+            };
             vm.define_marked(id, a, v);
+            if METERED {
+                vm.charge_props(id, before);
+            }
             if let Some(c) = children {
                 vm.define(c, a, self.snapshot);
             }
@@ -2098,7 +2212,11 @@ impl<'s> Parser<'s> {
                         self.predicted_shapes[self.depth - 1] = shape;
                     }
                     self.depth -= 1;
-                    return Ok(self.snapshot_of(vm, Value::Obj(id), children));
+                    let v = self.snapshot_of(vm, Value::Obj(id), children);
+                    if METERED {
+                        self.roots.truncate(roots_base);
+                    }
+                    return Ok(v);
                 }
                 _ => return Err(self.error(vm)),
             }
@@ -2119,6 +2237,7 @@ impl<'s> Parser<'s> {
         let mut matched = 0usize;
 
         loop {
+            self.budget_point(vm)?;
             if matched > 0 {
                 self.ws();
             }
@@ -2149,6 +2268,9 @@ impl<'s> Parser<'s> {
                         self.ws();
                         let v = self.value(vm)?;
                         slots[matched] = Slot::pack(v);
+                        if METERED && needs_parse_root(v) {
+                            self.roots.push(Slot::pack(v));
+                        }
                         matched += 1;
                         self.ws();
                         match self.s.get(self.i) {
@@ -2159,7 +2281,15 @@ impl<'s> Parser<'s> {
                             Some(b'}') => {
                                 self.i += 1;
                                 let final_shape = shape_prefix(&vm.shapes, pred, pred_len, matched);
+                                let before = if METERED {
+                                    vm.heap[id as usize].props.len(&vm.shapes)
+                                } else {
+                                    0
+                                };
                                 materialize_shaped(vm, id, final_shape, &slots[..matched]);
+                                if METERED {
+                                    vm.charge_props(id, before);
+                                }
                                 self.predicted_shapes[self.depth - 1] = final_shape;
                                 self.depth -= 1;
                                 return Ok(Value::Obj(id));
@@ -2172,7 +2302,15 @@ impl<'s> Parser<'s> {
 
             if matched > 0 {
                 let prefix_shape = shape_prefix(&vm.shapes, pred, pred_len, matched);
+                let before = if METERED {
+                    vm.heap[id as usize].props.len(&vm.shapes)
+                } else {
+                    0
+                };
                 materialize_shaped(vm, id, prefix_shape, &slots[..matched]);
+                if METERED {
+                    vm.charge_props(id, before);
+                }
             } else {
                 vm.heap[id as usize].props.reserve_exact(4);
             }
@@ -2184,6 +2322,7 @@ impl<'s> Parser<'s> {
     #[inline(never)]
     fn object_fallback(&mut self, vm: &mut Vm, id: Id) -> Res {
         loop {
+            self.budget_point(vm)?;
             self.ws();
             if self.s.get(self.i) != Some(&b'"') {
                 return Err(self.error(vm));
@@ -2196,8 +2335,16 @@ impl<'s> Parser<'s> {
             self.i += 1;
             self.ws();
             let v = self.value(vm)?;
-            let a = vm.atoms.intern(&k);
+            let a = vm.intern_key(&k)?;
+            let before = if METERED {
+                vm.heap[id as usize].props.len(&vm.shapes)
+            } else {
+                0
+            };
             vm.define_marked(id, a, v);
+            if METERED {
+                vm.charge_props(id, before);
+            }
             self.ws();
             match self.s.get(self.i) {
                 Some(b',') => self.i += 1,
@@ -2226,23 +2373,40 @@ impl<'s> Parser<'s> {
         self.i += 1;
         let mut items: Vec<Slot> = Vec::new();
         let children = self.children(vm);
+        let roots_base = if METERED {
+            let base = self.roots.len();
+            if let Some(c) = children {
+                self.roots.push(Slot::pack(Value::Obj(c)));
+            }
+            base
+        } else {
+            0
+        };
         self.ws();
         if self.s.get(self.i) == Some(&b']') {
             self.i += 1;
             let nested = self.depth > 1;
             self.depth -= 1;
             let a = vm.new_array_marked_contained_slots(items, nested);
-            return Ok(self.snapshot_of(vm, a, children));
+            let v = self.snapshot_of(vm, a, children);
+            if METERED {
+                self.roots.truncate(roots_base);
+            }
+            return Ok(v);
         }
         loop {
+            self.budget_point(vm)?;
             self.ws();
             let v = self.value(vm)?;
             if items.len() >= vm.gc.max_array_len as usize {
                 return Err(vm.range_error("Invalid array length"));
             }
             items.push(Slot::pack(v));
+            if METERED && needs_parse_root(v) {
+                self.roots.push(Slot::pack(v));
+            }
             if let Some(c) = children {
-                let a = vm.atoms.intern(&(items.len() - 1).to_string());
+                let a = vm.intern_key(&(items.len() - 1).to_string())?;
                 vm.define(c, a, self.snapshot);
             }
             self.ws();
@@ -2253,7 +2417,11 @@ impl<'s> Parser<'s> {
                     let nested = self.depth > 1;
                     self.depth -= 1;
                     let a = vm.new_array_marked_contained_slots(items, nested);
-                    return Ok(self.snapshot_of(vm, a, children));
+                    let v = self.snapshot_of(vm, a, children);
+                    if METERED {
+                        self.roots.truncate(roots_base);
+                    }
+                    return Ok(v);
                 }
                 _ => return Err(self.error(vm)),
             }
@@ -2265,8 +2433,8 @@ impl<'s> Parser<'s> {
     fn scalar(&mut self, vm: &mut Vm, c: u8) -> Res {
         match c {
             b'"' => Ok(match self.string(vm)? {
-                std::borrow::Cow::Borrowed(s) => vm.string_of_str(s),
-                std::borrow::Cow::Owned(s) => vm.string_val(s),
+                std::borrow::Cow::Borrowed(s) => Value::Str(vm.string_of_str_checked(s)?),
+                std::borrow::Cow::Owned(s) => Value::Str(vm.string_id_checked(s)?),
             }),
             b't' if self.s[self.i..].starts_with(b"true") => {
                 self.i += 4;
@@ -2441,7 +2609,16 @@ impl<'s> Parser<'s> {
 /// One value as `console.log` shows it, refused with the reference's RangeError past the string limit: shared parts
 /// show in full wherever they recur, so the text can be exponentially longer than the value.
 pub fn format_value_bounded(vm: &mut Vm, v: &Value) -> Result<String, Value> {
-    let text = format_value(vm, v);
+    let text = match v {
+        Value::Undef | Value::Uninit => "undefined".into(),
+        Value::Str(s) => vm.text(*s).to_owned(),
+        _ => {
+            let mut out = String::new();
+            let mut seen = Vec::new();
+            format_inner(vm, &mut out, v, &mut seen)?;
+            out
+        }
+    };
     if text_too_long(&text) {
         return Err(vm.range_error("Invalid string length"));
     }
@@ -2463,15 +2640,15 @@ pub fn format_value(vm: &mut Vm, v: &Value) -> String {
         _ => {
             let mut out = String::new();
             let mut seen = Vec::new();
-            format_inner(vm, &mut out, v, &mut seen);
+            let _ = format_inner(vm, &mut out, v, &mut seen);
             out
         }
     }
 }
 
-fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
+fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) -> Result<(), Value> {
     if out.len() > 3 * crate::ops::MAX_STRING_LEN {
-        return;
+        return Ok(());
     }
     match v {
         // A labeled value shows as its value; `console` asks the hook before it writes the text (`Vm::log_check`).
@@ -2481,7 +2658,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
             if vm.in_label_mode() {
                 vm.label_seen(set);
             }
-            format_inner(vm, out, &inner, seen)
+            return format_inner(vm, out, &inner, seen);
         }
         Value::Undef => out.push_str("undefined"),
         Value::Uninit | Value::Null => out.push_str("null"),
@@ -2498,11 +2675,11 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
             let id = *id;
             if seen.len() > MAX_CONSOLE_DEPTH {
                 out.push_str("...");
-                return;
+                return Ok(());
             }
             if seen.contains(&id) {
                 out.push_str("[Circular]");
-                return;
+                return Ok(());
             }
             seen.push(id);
             match &vm.heap[id as usize].kind {
@@ -2520,7 +2697,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                         }
                         // A hole prints as nothing, as in an array literal.
                         if !item.is_uninit() {
-                            format_inner(vm, out, &item.get(), seen);
+                            format_inner(vm, out, &item.get(), seen)?;
                         }
                     }
                     // An array too long to lay out shows the elements it starts with.
@@ -2540,14 +2717,14 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                         out.push(' ');
                     }
                     out.push('{');
-                    for (i, (k, val)) in vm.shown_entries(id).into_iter().enumerate() {
+                    for (i, (k, val)) in vm.shown_entries(id)?.into_iter().enumerate() {
                         if i > 0 {
                             out.push(',');
                         }
                         quote_str(vm, out, vm.atoms.atom_str(k));
                         out.push(':');
                         match val {
-                            Ok(val) => format_inner(vm, out, &val, seen),
+                            Ok(val) => format_inner(vm, out, &val, seen)?,
                             // Showing a value never runs program code: a program accessor shows what it is.
                             Err(label) => out.push_str(label),
                         }
@@ -2566,9 +2743,9 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                             out.push(',');
                         }
                         out.push('[');
-                        format_inner(vm, out, k, seen);
+                        format_inner(vm, out, k, seen)?;
                         out.push(',');
-                        format_inner(vm, out, val, seen);
+                        format_inner(vm, out, val, seen)?;
                         out.push(']');
                     }
                     out.push(']');
@@ -2580,7 +2757,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
                         if i > 0 {
                             out.push(',');
                         }
-                        format_inner(vm, out, k, seen);
+                        format_inner(vm, out, k, seen)?;
                     }
                     out.push(']');
                 }
@@ -2593,6 +2770,7 @@ fn format_inner(vm: &mut Vm, out: &mut String, v: &Value, seen: &mut Vec<Id>) {
             seen.pop();
         }
     }
+    Ok(())
 }
 
 /// Whether a value holds what is not data, at any depth: a function, a promise, a namespace, an iterator, or a built-in

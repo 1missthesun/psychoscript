@@ -639,12 +639,20 @@ impl Vm {
         let Kind::Combinator(c) = &mut self.heap[comb as usize].kind else {
             return;
         };
+        // A forged state can name an index or an outstanding count its result list cannot hold, or deliver the
+        // same reaction twice; an out-of-range step settles nothing rather than panicking.
+        if c.values.get_mut(index).is_none() {
+            return;
+        }
+        let Some(remaining) = c.remaining.checked_sub(1) else {
+            return;
+        };
         let promise = c.promise;
         let finished = match (c.kind, outcome) {
             (CombKind::All, Ok(v)) => {
                 c.values[index] = v;
-                c.remaining -= 1;
-                c.remaining == 0
+                c.remaining = remaining;
+                remaining == 0
             }
             (CombKind::All, Err(e)) => {
                 self.reject(promise, e);
@@ -652,8 +660,8 @@ impl Vm {
             }
             (CombKind::AllSettled, _) => {
                 c.values[index] = record.unwrap_or_default();
-                c.remaining -= 1;
-                c.remaining == 0
+                c.remaining = remaining;
+                remaining == 0
             }
             (CombKind::Any, Ok(v)) => {
                 self.resolve_promise(promise, v);
@@ -661,8 +669,8 @@ impl Vm {
             }
             (CombKind::Any, Err(e)) => {
                 c.values[index] = e;
-                c.remaining -= 1;
-                c.remaining == 0
+                c.remaining = remaining;
+                remaining == 0
             }
         };
         if !finished {

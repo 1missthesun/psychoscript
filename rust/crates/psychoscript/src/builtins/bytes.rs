@@ -883,7 +883,7 @@ pub fn json_value(vm: &mut Vm, id: Id, boundary: bool) -> Res {
     let o = vm.new_object();
     for i in 0..len {
         let v = b.value(vm, i).unwrap_or(Value::Undef);
-        let k = vm.atoms.intern(&i.to_string());
+        let k = vm.intern_key(&i.to_string())?;
         vm.define(o, k, v);
     }
     Ok(Value::Obj(o))
