@@ -475,7 +475,7 @@ fn read_pairs(
         return Ok(Some(Vec::new()));
     };
     let mut out = Vec::new();
-    for (k, v) in vm.own_entries(*id) {
+    for (k, v) in vm.own_entries(*id)? {
         let name = vm.atoms.text(k).to_owned();
         let value = builtin_string(vm, &v)?;
         out.push(usv_pair(headers, name, value));
@@ -1058,15 +1058,15 @@ fn h_entries(vm: &mut Vm, this: Value, _args: &[Value], _: Id) -> Res {
 }
 
 /// The `{ name: value }` object Headers serialize to.
-pub fn headers_object(vm: &mut Vm, id: Id) -> Value {
+pub fn headers_object(vm: &mut Vm, id: Id) -> Result<Value, Value> {
     let entries = header_entries(&headers_mut(vm, id).list);
     let o = vm.new_object();
     for (k, v) in entries {
-        let k = vm.atoms.intern(&k);
+        let k = vm.intern_key(&k)?;
         let v = js_text(vm, v);
         vm.define(o, k, v);
     }
-    Value::Obj(o)
+    Ok(Value::Obj(o))
 }
 
 pub fn headers_inspect(vm: &Vm, id: Id) -> String {
@@ -1349,7 +1349,7 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
             let copy = vm.new_array_marked_slots(vec![Slot::UNINIT; len]);
             let cid = copy.as_obj().unwrap_or(0);
             remember(vm, memo, cid);
-            for (k, val) in vm.own_entries(id) {
+            for (k, val) in vm.own_entries(id)? {
                 let val = clone_value(vm, &val, memo)?;
                 vm.define(cid, k, val);
             }
@@ -1365,7 +1365,7 @@ fn clone_value(vm: &mut Vm, v: &Value, memo: &mut FxHashMap<Id, Id>) -> Res {
         Plan::Object => {
             let copy = vm.new_object();
             remember(vm, memo, copy);
-            for (k, val) in vm.own_entries(id) {
+            for (k, val) in vm.own_entries(id)? {
                 let val = clone_value(vm, &val, memo)?;
                 vm.define(copy, k, val);
             }

@@ -35,6 +35,9 @@ pub(crate) struct Reads {
     pub fault: Option<Atom>,
 }
 
+/// One own enumerable property as display shows it: its key and its value, or a program accessor's label.
+pub(crate) type ShownEntry = (Atom, Result<Value, &'static str>);
+
 /// One own property as the descriptor built-ins see it.
 #[derive(Clone, Copy)]
 pub(crate) struct OwnSlot {
@@ -361,17 +364,18 @@ impl Vm {
 
     /// Own enumerable string entries for display, which runs no program code: a program accessor shows as its label
     /// (the reference's `shownEntries`), `Err` here.
-    pub(crate) fn shown_entries(&mut self, id: Id) -> Vec<(Atom, Result<Value, &'static str>)> {
+    pub(crate) fn shown_entries(&mut self, id: Id) -> Result<Vec<ShownEntry>, Value> {
         let has_accessors = self.heap[id as usize].flags & ACCESSORS != 0;
         if !has_accessors {
-            return self
-                .own_entries(id)
+            return Ok(self
+                .own_entries(id)?
                 .into_iter()
                 .map(|(k, v)| (k, Ok(v)))
-                .collect();
+                .collect());
         }
-        let keys = self.own_keys(id);
-        keys.into_iter()
+        let keys = self.own_keys(id)?;
+        Ok(keys
+            .into_iter()
             .map(|k| {
                 let label = self.heap[id as usize]
                     .props
@@ -385,7 +389,7 @@ impl Vm {
                     None => (k, Ok(self.peek(id, k))),
                 }
             })
-            .collect()
+            .collect())
     }
 
     /// A property as display shows it, own or inherited: a program accessor by its label (`shownProperty`).
@@ -533,7 +537,7 @@ pub(crate) fn copy_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
         };
         if matches!(fr.get(vm, C_KEYS), Value::Undef) {
             let keys: Vec<Value> = vm
-                .own_property_keys(s)
+                .own_property_keys(s)?
                 .into_iter()
                 .map(|k| crate::conversion::key_value(vm, k))
                 .collect();
@@ -1158,26 +1162,24 @@ impl Vm {
 
     /// Every own key of `id`, in the reference's `ownKeys` order: elements, an array's `length`, a function's `length`
     /// and `name`, then integer keys ascending, other strings in insertion order, and the iterator symbols.
-    pub(crate) fn own_property_keys(&mut self, id: Id) -> Vec<Atom> {
+    pub(crate) fn own_property_keys(&mut self, id: Id) -> Result<Vec<Atom>, Value> {
         if self.is_namespace(id) {
-            return self.namespace_names(id).unwrap_or_default();
+            return self.namespace_names(id);
         }
         let flags = self.heap[id as usize].flags;
         let (name, length) = (self.names.name, self.names.length);
         let mut out = Vec::new();
         let mut leading = Vec::new();
+        let mut present = Vec::new();
+        let mut sparse = Vec::new();
+        let mut exotic_len = 0;
         match &self.heap[id as usize].kind {
             Kind::Array(items) | Kind::Arguments(items) => {
                 let n = items.len();
-                let present: Vec<usize> = (0..n).filter(|i| !items[*i].is_uninit()).collect();
-                for i in present {
-                    out.push(self.atoms.intern(&i.to_string()));
-                }
+                present = (0..n).filter(|i| !items[*i].is_uninit()).collect();
                 if matches!(self.heap[id as usize].kind, Kind::Array(_)) {
                     if flags & SPARSE != 0 {
-                        for (i, _) in self.sparse_tail(id) {
-                            out.push(self.atoms.intern(&i.to_string()));
-                        }
+                        sparse = self.sparse_tail(id).into_iter().map(|(i, _)| i).collect();
                     }
                     leading.push(length);
                 }
@@ -1192,11 +1194,31 @@ impl Vm {
                 }
             }
             k if crate::builtins::exotic::is_exotic(k) => {
-                for i in 0..crate::builtins::exotic::index_len(self, id) {
-                    out.push(self.atoms.intern(&i.to_string()));
-                }
+                exotic_len = crate::builtins::exotic::index_len(self, id);
             }
             _ => {}
+        }
+        for (iter, i) in present.into_iter().chain(sparse).enumerate() {
+            crate::builtins::budget_point_rooted(self, iter, 255, |vm| {
+                vm.stack.push(crate::value::Slot::pack(Value::Obj(id)));
+                for &a in &out {
+                    let s = vm.atoms.atom_str(a);
+                    vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+                }
+            })?;
+            let a = self.intern_key(&i.to_string())?;
+            out.push(a);
+        }
+        for (iter, i) in (0..exotic_len).enumerate() {
+            crate::builtins::budget_point_rooted(self, iter, 255, |vm| {
+                vm.stack.push(crate::value::Slot::pack(Value::Obj(id)));
+                for &a in &out {
+                    let s = vm.atoms.atom_str(a);
+                    vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+                }
+            })?;
+            let a = self.intern_key(&i.to_string())?;
+            out.push(a);
         }
         let is_array = matches!(self.heap[id as usize].kind, Kind::Array(_));
         let is_fn = matches!(
@@ -1234,7 +1256,7 @@ impl Vm {
         }
         out.extend(strs);
         out.extend(syms);
-        out
+        Ok(out)
     }
 }
 
@@ -1548,7 +1570,7 @@ impl Vm {
             ));
         }
         if current.is_none() || desc.value.is_some() {
-            let key = self.atoms.intern(&i.to_string());
+            let key = self.intern_key(&i.to_string())?;
             self.define(id, key, desc.value.unwrap_or_default());
         }
         Ok(true)

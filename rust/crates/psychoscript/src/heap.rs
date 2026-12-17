@@ -378,6 +378,21 @@ impl Vm {
         }
     }
 
+    /// Measures the heap when due, with temporary roots a native loop holds only in Rust locals: `push_roots` puts
+    /// them on the VM stack for the measurement only, so values the walk cannot otherwise reach still count.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn heap_point_rooted(&mut self, push_roots: impl FnOnce(&mut Vm)) {
+        self.heap_charge(0);
+        let due = self.heap_meter.as_deref().is_some_and(HeapMeter::due);
+        if due {
+            let base = self.stack.len();
+            push_roots(self);
+            self.heap_measure();
+            self.stack.truncate(base);
+        }
+    }
+
     /// The body is returning `v`: the heap is measured once more, with the body's own bindings still on the stack, and
     /// `v` among them, as they are as it ends.
     #[cold]

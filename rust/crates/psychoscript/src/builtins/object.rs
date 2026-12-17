@@ -220,18 +220,28 @@ fn entries_of(vm: &mut Vm, label: &str, v: &Value) -> Result<Vec<(Value, Value)>
         }
         Value::Obj(id) => {
             let id = *id;
-            vm.own_entries(id)
+            vm.own_entries(id)?
                 .into_iter()
                 .map(|(k, v)| (Value::Str(vm.atoms.atom_str(k)), v))
                 .collect()
         }
         Value::Str(s) => {
             let units = vm.atoms.sref(*s).utf16();
-            units
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (vm.string_val(i.to_string()), vm.char_str(*c)))
-                .collect()
+            let mut out = Vec::with_capacity(units.len());
+            for (i, c) in units.iter().enumerate() {
+                crate::builtins::budget_point_rooted(vm, i, 255, |vm| {
+                    vm.stack.push(crate::value::Slot::pack(Value::Str(*s)));
+                    for &(k, v) in &out {
+                        vm.stack.push(crate::value::Slot::pack(k));
+                        vm.stack.push(crate::value::Slot::pack(v));
+                    }
+                })?;
+                let atom = vm.intern_key(&i.to_string())?;
+                let key = vm.atom_val(atom);
+                let value = vm.char_str_checked(*c)?;
+                out.push((key, value));
+            }
+            out
         }
         _ => Vec::new(),
     })
@@ -259,7 +269,7 @@ fn object_keys(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     {
         let keys = match vm.is_namespace(id) {
             true => vm.namespace_names(id)?,
-            false => vm.own_keys(id),
+            false => vm.own_keys(id)?,
         };
         let items = keys
             .into_iter()
@@ -299,12 +309,24 @@ fn object_entries(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
     ) {
         return r;
     }
-    let pairs = entries_of(vm, "Object.entries(...)", &arg(args, 0))?;
-    let items = pairs
-        .into_iter()
-        .map(|(k, v)| vm.new_array(vec![k, v]))
-        .collect();
-    Ok(vm.new_array(items))
+    let source = arg(args, 0);
+    let pairs = entries_of(vm, "Object.entries(...)", &source)?;
+    let mut out = Vec::with_capacity(pairs.len());
+    for i in 0..pairs.len() {
+        crate::builtins::budget_point_rooted(vm, i, 255, |vm| {
+            vm.stack.push(crate::value::Slot::pack(source));
+            for &p in &out {
+                vm.stack.push(crate::value::Slot::pack(p));
+            }
+            for &(k, v) in &pairs[i..] {
+                vm.stack.push(crate::value::Slot::pack(k));
+                vm.stack.push(crate::value::Slot::pack(v));
+            }
+        })?;
+        let (k, v) = pairs[i];
+        out.push(vm.new_array(vec![k, v]));
+    }
+    Ok(vm.new_array(out))
 }
 
 fn object_assign(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
@@ -348,7 +370,7 @@ fn assign_sources(vm: &mut Vm, t: Id, args: &[Value]) -> Result<(), Value> {
             continue;
         }
         if let Value::Obj(s) = src {
-            let mut entries = vm.own_entries(*s);
+            let mut entries = vm.own_entries(*s)?;
             entries.extend(vm.own_symbol_entries(*s));
             // The reference sets the fields as they are, on a promise too.
             let promise = vm.is_promise(t);
@@ -523,7 +545,7 @@ fn has_flags(vm: &mut Vm, args: &[Value], flags: u8, primitive: bool) -> Res {
             } else {
                 // Not extensible, and every own property as `freeze` or `seal` would leave it.
                 let frozen = flags == FROZEN;
-                let keys = vm.own_property_keys(id);
+                let keys = vm.own_property_keys(id)?;
                 keys.into_iter().all(|k| {
                     vm.own_slot(id, k).is_some_and(|s| {
                         !s.configurable
@@ -608,7 +630,7 @@ fn define_properties(vm: &mut Vm, id: Id, props: &Value) -> Res {
         }
         Value::Obj(p) if !vm.is_namespace(*p) => {
             let p = *p;
-            let keys = vm.own_property_keys(p);
+            let keys = vm.own_property_keys(p)?;
             let mut out = Vec::new();
             for key in keys {
                 if !vm.own_slot(p, key).is_some_and(|s| s.enumerable) {
@@ -630,11 +652,18 @@ fn define_properties(vm: &mut Vm, id: Id, props: &Value) -> Res {
             let n = vm.atoms.sref(s).len16();
             let mut out = Vec::new();
             for i in 0..n {
+                crate::builtins::budget_point_rooted(vm, i, 255, |vm| {
+                    vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+                    for &(k, _) in &out {
+                        let s = vm.atoms.atom_str(k);
+                        vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+                    }
+                })?;
                 let c = match vm.atoms.sref(s).code_unit(i) {
-                    Some(c) => vm.char_str(c),
+                    Some(c) => vm.char_str_checked(c)?,
                     None => Value::Undef,
                 };
-                let key = vm.atoms.intern(&i.to_string());
+                let key = vm.intern_key(&i.to_string())?;
                 out.push((key, vm.property_descriptor(&c)?));
             }
             out
@@ -721,12 +750,24 @@ fn primitive_slot(vm: &mut Vm, v: &Value, key: Atom) -> Option<crate::accessors:
     })
 }
 
-fn primitive_keys(vm: &mut Vm, v: &Value) -> Vec<Atom> {
-    let Value::Str(s) = v else { return Vec::new() };
+fn primitive_keys(vm: &mut Vm, v: &Value) -> Result<Vec<Atom>, Value> {
+    let Value::Str(s) = v else {
+        return Ok(Vec::new());
+    };
     let n = vm.atoms.sref(*s).len16();
-    let mut out: Vec<Atom> = (0..n).map(|i| vm.atoms.intern(&i.to_string())).collect();
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        crate::builtins::budget_point_rooted(vm, i, 255, |vm| {
+            vm.stack.push(crate::value::Slot::pack(Value::Str(*s)));
+            for &a in &out {
+                let s = vm.atoms.atom_str(a);
+                vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+            }
+        })?;
+        out.push(vm.intern_key(&i.to_string())?);
+    }
     out.push(vm.names.length);
-    out
+    Ok(out)
 }
 
 fn object_get_own_property_descriptor(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
@@ -745,18 +786,36 @@ fn object_get_own_property_descriptors(vm: &mut Vm, _this: Value, args: &[Value]
     require_coercible(vm, &v, "getOwnPropertyDescriptors")?;
     let result = vm.new_object();
     let keys = match v {
-        Value::Obj(id) => vm.own_property_keys(id),
-        _ => primitive_keys(vm, &v),
+        Value::Obj(id) => vm.own_property_keys(id)?,
+        _ => primitive_keys(vm, &v)?,
     };
-    for key in keys {
+    for (iter, &key) in keys.iter().enumerate() {
+        crate::builtins::budget_point_rooted(vm, iter, 255, |vm| {
+            vm.stack.push(crate::value::Slot::pack(Value::Obj(result)));
+            vm.stack.push(crate::value::Slot::pack(v));
+            for &k in &keys[iter..] {
+                let s = vm.atoms.atom_str(k);
+                vm.stack.push(crate::value::Slot::pack(Value::Str(s)));
+            }
+        })?;
         let slot = match v {
             Value::Obj(id) => vm.own_slot(id, key),
             _ => primitive_slot(vm, &v, key),
         };
         let d = vm.descriptor_object(slot);
         vm.define(result, key, d);
+        if let Some(m) = vm.heap_meter.as_deref_mut() {
+            m.debt += 5 * crate::heap::PROPERTY_BYTES;
+        }
     }
-    Ok(Value::Obj(result))
+    let out = Value::Obj(result);
+    if vm.heap_meter.is_some() && vm.replay_meter.is_none() {
+        vm.heap_point_rooted(|vm| vm.stack.push(crate::value::Slot::pack(out)));
+        if vm.fatal.is_some() {
+            return Err(Value::Undef);
+        }
+    }
+    Ok(out)
 }
 
 fn object_get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
@@ -773,8 +832,8 @@ fn object_get_own_property_names(vm: &mut Vm, _this: Value, args: &[Value], _: I
     }
     require_coercible(vm, &v, "getOwnPropertyNames")?;
     let keys = match v {
-        Value::Obj(id) => vm.own_property_keys(id),
-        _ => primitive_keys(vm, &v),
+        Value::Obj(id) => vm.own_property_keys(id)?,
+        _ => primitive_keys(vm, &v)?,
     };
     let names: Vec<Value> = keys
         .into_iter()
@@ -789,7 +848,7 @@ fn object_get_own_property_symbols(vm: &mut Vm, _this: Value, args: &[Value], _:
     require_coercible(vm, &v, "getOwnPropertySymbols")?;
     let symbols: Vec<Value> = match v {
         Value::Obj(id) => vm
-            .own_property_keys(id)
+            .own_property_keys(id)?
             .into_iter()
             .filter(|k| *k <= SYM_LAST)
             .map(Value::Sym)
@@ -1637,7 +1696,7 @@ pub(crate) fn revive_step(
                 };
                 fr.set(vm, at(depth, L_SNAP), children);
                 let keys: Vec<Value> = vm
-                    .own_keys(id)
+                    .own_keys(id)?
                     .into_iter()
                     .map(|a| vm.atom_val(a))
                     .collect();
@@ -2006,7 +2065,11 @@ fn is_opaque(vm: &Vm, v: &Value) -> bool {
 }
 
 /// A row's cells: an object's own entries (or the chosen columns), or the value itself under `Value`.
-fn table_values(vm: &mut Vm, v: &Value, columns: &Option<Vec<String>>) -> Vec<(String, Value)> {
+fn table_values(
+    vm: &mut Vm,
+    v: &Value,
+    columns: &Option<Vec<String>>,
+) -> Result<Vec<(String, Value)>, Value> {
     if let Value::Obj(id) = v
         && !matches!(vm.heap[*id as usize].kind, Kind::Array(_))
     {
@@ -2014,16 +2077,16 @@ fn table_values(vm: &mut Vm, v: &Value, columns: &Option<Vec<String>>) -> Vec<(S
             Some(cols) => cols
                 .iter()
                 .map(|c| {
-                    let k = vm.atoms.intern(c);
+                    let k = vm.intern_key(c)?;
                     let v = match vm.shown_property(*id, k) {
                         Ok(v) => v,
                         Err(label) => vm.str_val(label),
                     };
-                    (c.clone(), v)
+                    Ok((c.clone(), v))
                 })
                 .collect(),
-            None => vm
-                .shown_entries(*id)
+            None => Ok(vm
+                .shown_entries(*id)?
                 .into_iter()
                 .map(|(k, v)| {
                     let v = match v {
@@ -2032,10 +2095,10 @@ fn table_values(vm: &mut Vm, v: &Value, columns: &Option<Vec<String>>) -> Vec<(S
                     };
                     (vm.atoms.text(k).to_owned(), v)
                 })
-                .collect(),
+                .collect()),
         };
     }
-    vec![("Value".to_owned(), *v)]
+    Ok(vec![("Value".to_owned(), *v)])
 }
 
 /// Orders record keys as a JavaScript object would: array indexes ascending, then the rest as first seen.
@@ -2101,12 +2164,12 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
                 items
                     .iter()
                     .enumerate()
-                    .map(|(i, &item)| (i.to_string(), table_values(vm, &item.get(), &columns)))
-                    .collect()
+                    .map(|(i, &item)| Ok((i.to_string(), table_values(vm, &item.get(), &columns)?)))
+                    .collect::<Result<Vec<_>, Value>>()?
             }
             _ => {
                 let entries: Vec<(Atom, Value)> = vm
-                    .shown_entries(id)
+                    .shown_entries(id)?
                     .into_iter()
                     .map(|(k, v)| match v {
                         Ok(v) => (k, v),
@@ -2118,9 +2181,9 @@ fn console_table(vm: &mut Vm, _this: Value, args: &[Value], _: Id) -> Res {
                     .into_iter()
                     .map(|(k, item)| {
                         let k = vm.atoms.text(k).to_owned();
-                        (k, table_values(vm, &item, &columns))
+                        Ok((k, table_values(vm, &item, &columns)?))
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>, Value>>()?
             }
         },
         v => {

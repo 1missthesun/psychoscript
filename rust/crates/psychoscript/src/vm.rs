@@ -1546,6 +1546,17 @@ impl Vm {
         }
     }
 
+    /// `char_str` for a built-in returning `Res`: an ASCII character comes from the cached table, and any other
+    /// character is checked against `max_strings` and the heap meter, failing when this call raises the limit so the
+    /// built-in stops at once.
+    #[inline]
+    pub(crate) fn char_str_checked(&mut self, c: u16) -> Result<Value, Value> {
+        match self.char_strs.get(c as usize) {
+            Some(s) => Ok(Value::Str(*s)),
+            None => Ok(Value::Str(self.string_id_units_checked(&[c])?)),
+        }
+    }
+
     /// The concatenation of strings, appending in place to the first one's buffer when it can.
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
@@ -1598,6 +1609,72 @@ impl Vm {
             m.debt += 2 * s.len() as u64;
         }
         Value::Str(self.atoms.alloc(s))
+    }
+
+    /// A string made from program text for a built-in returning `Res`: checked against
+    /// [`Limits::max_strings`](crate::Limits::max_strings) and charged to the heap meter, failing when this call
+    /// raises the limit so the built-in stops at once.
+    #[inline]
+    pub(crate) fn string_id_checked(&mut self, s: String) -> Result<StrId, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Ok(self.atoms.alloc(s))
+    }
+
+    /// `string_id_checked` for UTF-16 code units that may hold lone surrogates (`Strings::alloc_units`).
+    #[inline]
+    pub(crate) fn string_id_units_checked(&mut self, units: &[u16]) -> Result<StrId, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * units.len() as u64;
+        }
+        Ok(self.atoms.alloc_units(units))
+    }
+
+    /// The max-string check a program string allocation makes before it starts; cold when full.
+    #[inline]
+    fn check_string_room(&mut self) -> Result<(), Value> {
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
+            self.strings_full_err()?;
+            if self.fatal.is_some() {
+                return Err(Value::Undef);
+            }
+        }
+        Ok(())
+    }
+
+    /// The atom for a key text a program made: an atom already in the interner costs nothing; a new one counts against
+    /// [`Limits::max_strings`](crate::Limits::max_strings) and the heap meter as a program string does, failing when
+    /// this call raises the limit so the instruction or built-in stops at once.
+    #[inline]
+    pub(crate) fn intern_key(&mut self, s: &str) -> Result<Atom, Value> {
+        if let Some(a) = self.atoms.lookup_found(s) {
+            return Ok(a);
+        }
+        self.intern_key_slow(s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intern_key_slow(&mut self, s: &str) -> Result<Atom, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Ok(self.atoms.intern(s))
+    }
+
+    /// `string_of_str` for a built-in returning `Res`: checked against `max_strings` and the heap meter, failing
+    /// when this call raises the limit so the built-in stops at once.
+    #[inline]
+    pub(crate) fn string_of_str_checked(&mut self, s: &str) -> Result<StrId, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Ok(self.atoms.alloc_inline_str(s))
     }
 
     /// `string_val` of borrowed text (`Strings::alloc_str`).
@@ -3629,7 +3706,7 @@ impl Vm {
                     .map(|k| Value::Str(self.atoms.atom_str(k)))
                     .collect())
             }
-            _ => Ok(self.for_in_keys(v)),
+            _ => self.for_in_keys(v),
         }
     }
 

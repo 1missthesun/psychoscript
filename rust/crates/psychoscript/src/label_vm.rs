@@ -1788,7 +1788,7 @@ impl Vm {
             // A labeled string's characters: copied through an object of them, each made of its text, as `s[i]` is.
             let chars = self.new_object();
             self.spread_props(chars, &inner)?;
-            for (k, x) in self.own_entries(chars) {
+            for (k, x) in self.own_entries(chars)? {
                 if !excluded.contains(&k) {
                     let key = self.atom_val(k);
                     let x = self.derived("get", &[*v, key], x, set)?;
@@ -1805,7 +1805,7 @@ impl Vm {
         } else {
             self.rest_props(target, &inner, excluded)?;
         }
-        for (k, _) in self.own_entries(src) {
+        for (k, _) in self.own_entries(src)? {
             if let Some(i) = self.heap[target as usize].props.find(k, &self.shapes) {
                 let v = self.heap[target as usize]
                     .props

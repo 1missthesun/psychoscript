@@ -1420,6 +1420,13 @@ impl Strings {
         self.lookup_hashed(s, hash_str(s))
     }
 
+    /// The atom for `s` if one was ever made, with the interner's barrier as `intern` gives an atom it finds.
+    #[inline]
+    pub(crate) fn lookup_found(&mut self, s: &str) -> Option<Atom> {
+        let a = self.lookup(s)?;
+        Some(self.found(a))
+    }
+
     pub fn intern_static(&mut self, s: &'static str) -> Atom {
         let hash = hash_str(s);
         if let Some(a) = self.lookup_hashed(s, hash) {
