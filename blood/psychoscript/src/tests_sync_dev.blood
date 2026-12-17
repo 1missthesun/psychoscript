@@ -1,0 +1,566 @@
+/// Regression tests for Rust `dev` sync (#407, #409, #406, #404, #392).
+namespace ps;
+
+priv fn tsd_eval_ts(code: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let rt: PsRuntime = rt_new()
+    rt_set_typescript(mut rt, true)
+    rt_eval(mut rt, code)
+}
+
+priv fn tsd_compile_ts(code: str) -> Result<u32, Diagnostic> needs { std.sys.Clock, std.sys.Time } {
+    let rt: PsRuntime = rt_new()
+    rt_set_typescript(mut rt, true)
+    rt_compile(mut rt, code)
+}
+
+// ---------------------------------------------------------------------------
+// #407: Erasable TypeScript stripping parity with tsc & Rust
+// ---------------------------------------------------------------------------
+
+test "sync_dev #407: core erasable TypeScript & export default interface" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        // Default mode rejects TypeScript
+        let rt_js: PsRuntime = rt_new()
+        let js_out: OutcomeData = rt_eval(mut rt_js, "const x: number = 42; return x;")
+        assert !js_out.ok && js_out.error.kind == DIAG_PARSE_ERROR
+
+        // Core TS annotations, generics, interfaces, type aliases, as, satisfies, non-null, arrows
+        let core: OutcomeData = tsd_eval_ts("interface Box<T> { v: T }\ntype Pair<A, B = number> = [A, B]\nfunction id<T>(this: unknown, x: T, y?: number): T { return x }\nconst f = <T>(x: T): T => x\nconst b: Box<number> = { v: 10 as number } satisfies Box<number>\nconst n!: number = id<number>(b.v!) + f<number>(5)\nreturn n")
+        if !core.ok || core.value_json != "15" {
+            assert "core:${core.ok}:${core.value_json}:${core.error.message}" == ""
+        }
+
+        // export default interface at top level (including newline variants)
+        let edi1: OutcomeData = tsd_eval_ts("export default interface A { x: number }\nreturn 7")
+        assert edi1.ok && edi1.value_json == "7"
+        let edi2: OutcomeData = tsd_eval_ts("export default\ninterface A<T> extends B<T> { x: T }\nreturn 2")
+        assert edi2.ok && edi2.value_json == "2"
+        let edi3: OutcomeData = tsd_eval_ts("export default interface\nA { x: number }\nreturn 1")
+        assert edi3.ok && edi3.value_json == "1"
+
+        // Nested & anonymous export default interface -> ParseError
+        let nested1: Result<u32, Diagnostic> = tsd_compile_ts("function f() { export default interface A {} return 2 }\nreturn f()")
+        assert nested1 is .Err(d) && d.kind == DIAG_PARSE_ERROR
+        let nested2: Result<u32, Diagnostic> = tsd_compile_ts("{ export default interface A {} }\nreturn 2")
+        assert nested2 is .Err(d) && d.kind == DIAG_PARSE_ERROR
+        let anon: Result<u32, Diagnostic> = tsd_compile_ts("export default interface { x: number }")
+        assert anon is .Err(d) && d.kind == DIAG_PARSE_ERROR
+
+        // export import = / export import type = -> UnsupportedSyntax
+        let ei_cases: Vec<str> = [
+            "export import A = B.C\nreturn 1",
+            "export import A = require(\"m\")\nreturn 1",
+            "export import type A = B.C\nreturn 1",
+            "export import type = B.C\nreturn 1",
+            "export import type A = require(\"m\")\nreturn 1",
+            "export = 1",
+            "enum E { A }",
+            "const enum E { A }",
+            "@dec class C {}",
+            "class C { constructor(public x: number) {} }",
+            "const x = <number>1",
+        ]
+        for i in 0..ei_cases.len() {
+            let r: Result<u32, Diagnostic> = tsd_compile_ts(ei_cases[i])
+            match r {
+                .Err(d) => {
+                    if d.kind != DIAG_UNSUPPORTED_SYNTAX {
+                        assert "unsupported[${i}]:${ei_cases[i]}:got=${diag_kind_name(d)}:${d.message}" == ""
+                    }
+                }
+                .Ok(_) => assert "must reject unsupported[${i}]:${ei_cases[i]}" == "",
+            }
+        }
+
+        // ps.RunSpec with typescript: true works through ps.run_pure
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.typescript = true
+        let pout: ps.Outcome = ps.run_pure(spec, ps.Script { name: "ok.ts", code: "type N = number; const x: N = 9; return x;" })
+        assert pout.result is ps.RunResult.Done
+    }
+}
+
+test "sync_dev #407: non-erasable namespace bodies rejected & type-only namespaces erased" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rejected: Vec<str> = [
+            "namespace X { ; }",
+            "namespace X { export type T = number; ; }",
+            "namespace X { declare const x: number }",
+            "namespace X { export declare const x: number }",
+            "namespace X { declare function f(): void }",
+            "namespace X { declare class C {} }",
+            "namespace X { declare enum E { A } }",
+            "namespace Outer { namespace Inner { declare const x: number } }",
+            "namespace Outer { namespace Inner { ; } }",
+            "namespace X { declare namespace Y { const x: number } }",
+            "namespace X { declare global { var g: number } }",
+            "namespace X { declare module \"m\"; }",
+            "namespace X { declare module \"m\" }",
+            "namespace X { module \"m\" {} }",
+            "namespace X { export type { A } }",
+            "namespace X { export type * from \"m\" }",
+            "namespace X { export { type A } }",
+            "namespace X { export { type A } from \"m\" }",
+            "namespace X { import { type A } from \"m\" }",
+            "namespace X { import A from \"m\" }",
+            "module \"m\" {}",
+        ]
+        assert rejected.len() == 21u64
+        for i in 0..rejected.len() {
+            let r: Result<u32, Diagnostic> = tsd_compile_ts(rejected[i])
+            assert r is .Err(_)
+            if r is .Err(d) {
+                assert d.kind == DIAG_UNSUPPORTED_SYNTAX
+            }
+        }
+        let erased: Vec<str> = [
+            "namespace X {}",
+            "namespace X { export type T = number; export interface I { x: T } }",
+            "namespace X { declare type T = number; declare interface I {} }",
+            "namespace X { export declare type T = number; export declare interface I {} }",
+            "namespace X { namespace Y { export type T = number } }",
+            "namespace X { declare namespace Y { type T = number } }",
+            "namespace X { import type { A } from \"m\" }",
+            "namespace X { declare const enum E { A } }",
+            "namespace X { export declare const enum E { A } }",
+            "namespace X { declare namespace Y { const enum E { A } } }",
+            "namespace X { declare namespace Y { namespace Z { const enum E { A } } } }",
+            "namespace X { declare global {} }",
+            "namespace X { declare global { interface Foo {} } }",
+            "namespace X { declare module \"m\" {} }",
+            "namespace X { declare module \"m\" { export type T = number } }",
+            "namespace X { declare namespace Y { module \"m\" {} } }",
+            "declare namespace N { const x: number }",
+            "declare module \"m\";",
+        ]
+        assert erased.len() == 18u64
+        for i in 0..erased.len() {
+            let out: OutcomeData = tsd_eval_ts("${erased[i]}\nreturn 3")
+            assert out.ok && out.value_json == "3"
+        }
+    }
+}
+
+test "sync_dev #407: use strict after erased decls, tsSkipBalanced, predicates, class modifiers, instantiation" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let strict_errs: Vec<str> = [
+            "type X = number\n\"use strict\"\nreturn 010",
+            "interface I {}\n\"use strict\"\nreturn 010",
+            "declare const x: number\n\"use strict\"\nreturn 010",
+            "namespace N { type T = number }\n\"use strict\"\nreturn 010",
+            "import type { A } from \"m\"\n\"use strict\"\nreturn 010",
+            "export default interface A {}\n\"use strict\"\nreturn 010",
+            "function f(): void;\n\"use strict\"\nreturn 010",
+            "function g() {\nfunction f(): void;\n\"use strict\";\nreturn 010\n}\ng()",
+            "function f() { type X = number; \"use strict\"; return 010 }\nf()",
+            "const f = () => { type X = number; \"use strict\"; return 010 }\nf()",
+            "function* f() { type X = number; \"use strict\"; return 010 }\nf().next().value",
+            "const o = { m() { type X = number; \"use strict\"; return 010 } }\no.m()",
+            "class A { m() { type X = number; \"use strict\"; return 010 } }\nnew A().m()",
+            "\"\\01\"\ntype X = 1\n\"use strict\"\nvar a = 1",
+            "function f() { \"\\01\"; type X = 1; \"use strict\"; }\nf()",
+            "type X = number\n\"use strict\"\nfunction f(a, a) { return a }\nreturn f(1, 2)",
+            "function f(a, a) { type X = number; \"use strict\"; return a }\nf(1, 2)",
+            "type X = number\n\"use strict\"\nwith ({}) {}",
+            "declare const g = (a: number): number => { return a! / 2 }\n\"use strict\"\nreturn 010",
+            "declare const g = (a: number): number => { return a as Box<number> / 2 }\n\"use strict\"\nreturn 010",
+            "declare const g = (a: number): number => { return a as void / 2 }\n\"use strict\"\nreturn 010",
+            "function f(x = a! / 2): void;\n\"use strict\"\nreturn 010",
+        ]
+        for i in 0..strict_errs.len() {
+            let r: Result<u32, Diagnostic> = tsd_compile_ts(strict_errs[i])
+            match r {
+                .Err(d) => {
+                    if d.kind != DIAG_PARSE_ERROR {
+                        assert "strict[${i}]:${strict_errs[i]}:got=${diag_kind_name(d)}:${d.message}" == ""
+                    }
+                }
+                .Ok(_) => assert "must reject strict[${i}]:${strict_errs[i]}" == "",
+            }
+        }
+
+        // Wrapped directives & non-leading directives stay sloppy
+        assert tsd_eval_ts("const x = 1\n\"use strict\"\nreturn 010").value_json == "8"
+        assert tsd_eval_ts("function f() { const x = 1; \"use strict\"; return 010 }\nreturn f()").value_json == "8"
+        assert tsd_eval_ts("\"use strict\" as string\nreturn 010").value_json == "8"
+        assert tsd_eval_ts("\"use strict\"!\nreturn 010").value_json == "8"
+        assert tsd_eval_ts("\"use strict\" satisfies string\nreturn 010").value_json == "8"
+        assert tsd_eval_ts("type X = 1\n\"use strict\"\nreturn 7").value_json == "7"
+        assert tsd_eval_ts("async function f(): Promise<void>;\n\"use strict\";\nreturn 7").value_json == "7"
+
+        // keyof / readonly tuples & line breaks in types/predicates
+        assert tsd_eval_ts("type X = keyof [string, number]\ntype Y = keyof [a: number, b: string]\ntype Z = keyof [number?]\ntype R = keyof [number, ...string[]]\nconst v = 1 as keyof [number, string]\nreturn v").value_json == "1"
+        assert tsd_eval_ts("declare const s: unique\nsymbol\nreturn 1").value_json == "1"
+        assert tsd_eval_ts("type T<X> = X extends infer\nU ? U : never\nreturn 2").value_json == "2"
+        assert tsd_eval_ts("type D = abstract\nnew () => object\nreturn 3").value_json == "3"
+        assert tsd_eval_ts("function f(x: unknown): asserts x\nis string {}\nf(1); return 4").value_json == "4"
+        assert tsd_eval_ts("function f(asserts: unknown): asserts is string { return true }\nreturn f(1)").value_json == "true"
+        assert tsd_compile_ts("function f(x: unknown): asserts\nx is string {}") is .Err(_)
+        assert tsd_compile_ts("function f(x: unknown): x\nis string { return true }") is .Err(_)
+
+        // Class modifiers separated by newline are field names (except `static`)
+        assert tsd_eval_ts("class A { public\nx: number = 1 }\nconst a = new A()\nreturn [\"public\" in a, a.x]").value_json == "[true,1]"
+        assert tsd_eval_ts("class A { readonly\nx: number = 1 }\nconst a = new A()\nreturn [\"readonly\" in a, a.x]").value_json == "[true,1]"
+        assert tsd_eval_ts("class A { static\nx: number = 1 }\nreturn [A.x, \"static\" in new A()]").value_json == "[1,false]"
+        assert tsd_eval_ts("class A { static\nstatic\nx = 1 }\nconst a = new A()\nreturn [\"static\" in A, \"static\" in a, a.x]").value_json == "[true,false,1]"
+
+        // Instantiation expressions
+        assert tsd_eval_ts("const g = 10, number = 5\nreturn g<number>\n+ number").value_json == "false"
+        assert tsd_eval_ts("const g = 10, number = 5\nreturn g<number>\n- number").value_json == "true"
+        assert tsd_eval_ts("function g<T>(x: T): T { return x }\nreturn [typeof g<number>?.(7), g<number>?.(7)]").value_json == "[\"number\",7]"
+        assert tsd_compile_ts("function g<T>(x: T): T { return x }\nreturn g<number>.length") is .Err(_)
+        assert tsd_compile_ts("function g<T>(x: T): T { return x }\nreturn g<number> > 1") is .Err(_)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #409: describe_value fault isolation & labeled class/super semantics
+// ---------------------------------------------------------------------------
+
+priv fn tsd_run_labeled(cfg: LabelConfig, code: str) -> (OutcomeData, Vec<DecisionRecord>, Vec<str>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let lim: VmLimits = diag_limits_default()
+    let vm: Vm = vm_new(lim, diag_translate_default())
+    vm.labels.cfg = lbl_config_clone(cfg)
+    vm_init_builtins(mut vm)
+    // Install `known(name, val)` and `lab(val)` as pure-Blood in-VM bindings via native host helpers
+    // using the `lval`/`lnum`/`lnull` pre-labeled bindings + `lab_class` closure labeling!
+    let bindings: str = "{\"lnum\":{\"__ps_labeled\":true,\"value\":1,\"labels\":[\"from:x\"]},\"lnull\":{\"__ps_labeled\":true,\"value\":null,\"labels\":[\"from:x\"]},\"lkey\":{\"__ps_labeled\":true,\"value\":\"x\",\"labels\":[\"from:k\"]},\"lksize\":{\"__ps_labeled\":true,\"value\":\"size\",\"labels\":[\"from:k\"]},\"lky\":{\"__ps_labeled\":true,\"value\":\"y\",\"labels\":[\"from:k\"]},\"lv3\":{\"__ps_labeled\":true,\"value\":3,\"labels\":[\"from:v\"]},\"lw9\":{\"__ps_labeled\":true,\"value\":9,\"labels\":[\"from:w\"]},\"lz1\":{\"__ps_labeled\":true,\"value\":1,\"labels\":[\"from:z\"]},\"lundef\":{\"__ps_labeled\":true,\"value\":null,\"labels\":[\"from:u\"]},\"lprim\":{\"__ps_labeled\":true,\"value\":5,\"labels\":[\"from:p\"]},\"lobj\":{\"__ps_labeled\":true,\"value\":{\"b\":2},\"labels\":[\"from:b\"]},\"lbase\":{\"__ps_labeled\":true,\"value\":{\"p\":1},\"labels\":[\"from:lab\"]}}"
+    let _ = host_install_all(mut vm, [], [], bindings)
+    // Also define a labeled `undefined` global `lu` and labeled class `LBase` & `LErr` directly in VM globals!
+    let set_u: u32 = lbl_intern(mut vm, ["from:u"])
+    let lu_slot: Slot = lbl_relabel(mut vm, SLOT_UNDEF, set_u)
+    vm_define_global(mut vm, "lu", lu_slot)
+    let set_lab: u32 = lbl_intern(mut vm, ["from:lab"])
+    let err_key: u32 = str_intern(mut vm.strs, "Error")
+    let err_ctor: Slot = vm.globals.lookup(err_key) ?? SLOT_UNDEF
+    let lerr_slot: Slot = lbl_relabel(mut vm, err_ctor, set_lab)
+    vm_define_global(mut vm, "LErr", lerr_slot)
+
+    let comp: CompileResult = comp_compile_with(code, "<lbl409>", lim.max_source_bytes, true, mut vm.strs)
+    if !comp.ok {
+        return (diag_outcome_err(comp.error.clone(), [], [], false, ""), [], [])
+    }
+    vm_load_program(mut vm, move comp.program)
+    vm_run_program(mut vm)
+    let logs: Vec<str> = vm.logs.clone()
+    let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
+    if vm.has_fatal {
+        return (diag_outcome_err(vm.fatal.clone(), logs.clone(), [], false, ""), decs, logs)
+    }
+    if vm.has_exception || vm.program_rejected {
+        let thrown: Slot = if vm.has_exception { vm.exception } else { vm.program_result }
+        let emsg: str = rt_show_err_msg(vm, thrown)
+        return (diag_outcome_err(diag_new(DIAG_EXECUTION_FAILURE, emsg), logs.clone(), [], false, ""), decs, logs)
+    }
+    let res: Slot = lbl_strip_and_collect(mut vm, vm.program_result, 0u32)
+    let j: Result<str, Diagnostic> = ops_value_to_json(mut vm, res, lim.max_value_depth)
+    let od: OutcomeData = match j {
+        .Ok(s) => diag_outcome_ok(s, logs.clone(), [], false, ""),
+        .Err(e) => diag_outcome_err(e, logs.clone(), [], false, ""),
+    }
+    (od, decs, logs)
+}
+
+test "sync_dev #409: describe_value and quiet_string do not poison later built-ins" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let cfg: LabelConfig = lbl_config_default()
+        cfg.enabled = true
+        cfg.record_events = true
+        let (out, decs, _) = tsd_run_labeled(cfg, "
+            const msgs = [];
+            try { class E extends lnum {} } catch (e) { msgs.push(e.message); }
+            msgs.push('after'.toUpperCase());
+            try { class E2 extends lnull {} } catch (e) { msgs.push(e.message); }
+            try { Object.defineProperty({}, 'x', { get: lnum }); } catch (e) { msgs.push(e.message); }
+            msgs.push('after2'.toUpperCase());
+            class C {}
+            Object.defineProperty(C, 'name', { value: lprim });
+            try { C(); } catch (e) { msgs.push(e.message); }
+            msgs.push('after3'.toUpperCase());
+            return msgs;
+        ")
+        if !out.ok {
+            assert "409_desc_fail:${out.error.message}" == ""
+        }
+        assert out.value_json == "[\"Class extends value a number is not a constructor or null.\",\"AFTER\",\"Classes extending null are not supported.\",\"Getter must be a function: a number\",\"AFTER2\",\"Class constructor  cannot be invoked without 'new'\",\"AFTER3\"]"
+        assert decs.len() == 0u64
+    }
+}
+
+test "sync_dev #409: labeled class extends, D.prototype.constructor, static super, ctor return, console.log" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let cfg: LabelConfig = lbl_config_default()
+        cfg.enabled = true
+        cfg.record_events = true
+        // 1. Constructor returns seeing through labels + derived fields on labeled base object
+        let (out1, decs1, _) = tsd_run_labeled(cfg, "
+            class Plain { constructor() { this.a = 1; } }
+            class BaseObj { constructor() { this.a = 1; return lobj; } }
+            class BaseUndef { constructor() { this.a = 1; return lu; } }
+            class BasePrim { constructor() { this.a = 1; return lprim; } }
+            class DerivedObj extends Plain { constructor() { super(); return lobj; } }
+            class DerivedUndef extends Plain { constructor() { super(); return lu; } }
+            class DerivedFromBase extends BaseObj { constructor() { super(); return lu; } }
+            class DerivedPrim extends Plain { constructor() { super(); return lprim; } }
+            class DerivedEarly extends Plain { constructor() { return lu; } }
+            class P { constructor() { return lbase; } }
+            class DF extends P { x = 1; ['k'] = 2; h = this.p; }
+            const errs = [];
+            try { new DerivedPrim(); } catch (e) { errs.push(e.message); }
+            try { new DerivedEarly(); } catch (e) { errs.push(e.message); }
+            const df = new DF();
+            return [new BaseObj().b, new BaseUndef().a, new BasePrim().a, new DerivedObj().b, new DerivedUndef().a, new DerivedFromBase().b, errs[0], errs[1], Object.keys(df).join(','), df.x, df.k, df.h];
+        ")
+        if !out1.ok { assert "409_ctor_fail:${out1.error.message}" == "" }
+        assert out1.value_json == "[2,1,1,2,1,2,\"Derived constructors may only return object or undefined\",\"Must call super constructor in derived class before accessing 'this' or returning from derived constructor\",\"p,x,k,h\",1,2,1]"
+        assert decs1.len() == 0u64
+
+        // 2. Extending labeled Error (`LErr`) asks Callee, labels D & D.prototype.constructor, logs `D {}`
+        let (out2, decs2, logs2) = tsd_run_labeled(cfg, "
+            class MyErr extends LErr {
+              static tag = 'T';
+              static m() { return 7; }
+            }
+            const e = new MyErr('boom');
+            const name = 'Named';
+            const o = { [name]: class extends LErr {} };
+            console.log(new MyErr('x'));
+            return [e instanceof Error, e.message, MyErr.m(), o.Named.name, typeof e.constructor];
+        ")
+        if !out2.ok { assert "409_extends_fail:${out2.error.message}" == "" }
+        assert out2.value_json == "[true,\"boom\",7,\"Named\",\"function\"]"
+        // Extending LErr + new MyErr + class extends LErr + new MyErr all ask DEC_CALLEE
+        assert decs2.len() >= 3u64
+        assert decs2[0u64].kind == DEC_CALLEE
+        assert lbl_contains(decs2[0u64].labels, "from:lab")
+        let _ = logs2
+
+        // 3. Refusing Callee on `class D extends LErr` stops BEFORE building class
+        let cfg_ref: LabelConfig = lbl_config_default()
+        cfg_ref.enabled = true
+        cfg_ref.record_events = true
+        cfg_ref.refuse_prefixes = ["from:lab"]
+        cfg_ref.refuse_kind = "LabelCut"
+        let (out3, decs3, _) = tsd_run_labeled(cfg_ref, "
+            let built = false;
+            let caught = '';
+            try { class D extends LErr { x = 1; } built = true; } catch (e) { caught = e.name; }
+            return [built, caught, 'after'.toUpperCase()];
+        ")
+        if !out3.ok { assert "409_refuse_fail:${out3.error.message}" == "" }
+        assert out3.value_json == "[false,\"LabelCut\",\"AFTER\"]"
+        assert decs3.len() == 1u64 && decs3[0u64].kind == DEC_CALLEE
+
+        // 4. Static `super.*` on a class extending a labeled constructor + Closure.home snapshot/GC
+        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm.labels.cfg = lbl_config_clone(cfg)
+        vm_init_builtins(mut vm)
+        let src_sup: str = "
+            class Base {
+              static secret = 'S';
+              static sm() { return 'METHOD_SECRET'; }
+              static ts() { return this.secret; }
+              static get g() { return this.secret; }
+            }
+            function runWith(C) {
+              class D extends C {
+                static g = super.secret;
+                static read() { return super.secret; }
+                static call() { return super.sm(); }
+                static callThis() { return super.ts(); }
+                static readG() { return super.g; }
+                static write() { super.x = 1; return this.x; }
+              }
+              const detached = D.read;
+              console.log(new D());
+              return { g: D.g, read: D.read(), call: D.call(), callThis: D.callThis(), write: D.write(), x: D.x, det: detached(), rg: D.readG(), same: new D().constructor === D };
+            }
+            return [Base, runWith];
+        "
+        let c1: CompileResult = comp_compile_with(src_sup, "<sup409>", 65536u64, true, mut vm.strs)
+        assert c1.ok
+        vm_load_program(mut vm, move c1.program)
+        vm_run_program(mut vm)
+        assert !vm.has_exception && !vm.has_fatal
+        let pair_id: u32 = val_as_id(vm.program_result)
+        let base_cls: Slot = ops_index_read(mut vm, pair_id, 0u64) ?? SLOT_UNDEF
+        let run_with: Slot = ops_index_read(mut vm, pair_id, 1u64) ?? SLOT_UNDEF
+        let lab_set: u32 = lbl_intern(mut vm, ["from:lab"])
+        let labeled_c: Slot = lbl_relabel(mut vm, base_cls, lab_set)
+        let call_res: Option<Slot> = vm_call(mut vm, run_with, SLOT_UNDEF, [labeled_c])
+        if vm.has_exception || vm.has_fatal || call_res is .None {
+            let em: str = if vm.has_exception { rt_show_err_msg(vm, vm.exception) } else { vm.fatal.message.clone() }
+            assert "409_static_super_err:${em}" == ""
+        }
+        let res_slot: Slot = call_res ?? SLOT_UNDEF
+        // Verify console.log(new D()) printed "D {}" even though D.prototype.constructor is labeled!
+        assert vm.logs.len() == 1u64 && vm.logs[0u64] == "D {}"
+        // Verify D.g and detached() carried `from:lab` via labeled Closure.home!
+        let res_obj: u32 = val_as_id(res_slot)
+        let g_key: u32 = str_intern(mut vm.strs, "g")
+        let det_key: u32 = str_intern(mut vm.strs, "det")
+        let g_slot: Slot = match ops_get_prop(mut vm, val_obj(res_obj), g_key, false) { .Some(v) => v, .None => SLOT_UNDEF }
+        let det_slot: Slot = match ops_get_prop(mut vm, val_obj(res_obj), det_key, false) { .Some(v) => v, .None => SLOT_UNDEF }
+        assert val_is_lbl(g_slot) && lbl_contains(lbl_labels_of(vm, lbl_set_of(vm, g_slot)), "from:lab")
+        assert val_is_lbl(det_slot) && lbl_contains(lbl_labels_of(vm, lbl_set_of(vm, det_slot)), "from:lab")
+        // Verify snapshot round-trip preserves labeled Closure.home without validation failure
+        vm.program_result = res_slot
+        let snap_res: Result<Vec<u8>, str> = snap_to_bytes(vm)
+        assert snap_res is .Ok(_)
+        if snap_res is .Ok(bytes) {
+            let restored: Result<Vm, str> = snap_from_bytes(bytes.view_of(), diag_limits_default(), diag_translate_default())
+            assert restored is .Ok(_)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #406: Compiler NewObject cap & sync-module local/param caps
+// ---------------------------------------------------------------------------
+
+test "sync_dev #406: NewObject cap clamped to 65536 & sync-module local/param caps enforced at 65535" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        // 1. Object literal past 65,536 props compiles with clamped OP_NEW_OBJECT hint and runs cleanly
+        let b_obj: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140000u64)
+        b_obj.push_str("let a = 7; return {")
+        let i: u32 = 0u32
+        while i <= MAX_NEW_OBJECT_PROPS {
+            if i > 0u32 { b_obj.push_byte(44u8) }
+            b_obj.push_byte(97u8)
+            i = i + 1u32
+        }
+        b_obj.push_str("};")
+        let obj_src: str = std.text.from_utf8_lossy(b_obj.view_of())
+        let strs1: StrTable = str_table_new()
+        let comp_obj: CompileResult = comp_compile_module_with(obj_src, "many_props.js", 1048576u64, false, mut strs1)
+        assert comp_obj.ok
+        // Check OP_NEW_OBJECT operand is clamped <= MAX_NEW_OBJECT_PROPS
+        let found_no: bool = false
+        for pi in 0..comp_obj.program.protos[0u64].code.len() {
+            let inst: Inst = comp_obj.program.protos[0u64].code[pi]
+            if inst.op == OP_NEW_OBJECT {
+                assert inst.a <= MAX_NEW_OBJECT_PROPS
+                found_no = true
+            }
+        }
+        assert found_no
+
+        // 2. Sync module with 65,535 locals compiles; 65,536 locals rejected with ParseError naming 65535
+        let b_loc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(500000u64)
+        b_loc.push_str("let ")
+        let j: u32 = 0u32
+        while j < MAX_LOCALS {
+            if j > 0u32 { b_loc.push_byte(44u8) }
+            b_loc.push_str("v${j}")
+            j = j + 1u32
+        }
+        let loc_ok_src: str = "${std.text.from_utf8_lossy(b_loc.view_of())}; return 0;"
+        let strs2: StrTable = str_table_new()
+        let c_loc_ok: CompileResult = comp_compile_module_with(loc_ok_src, "max_locals.js", 1048576u64, false, mut strs2)
+        if !c_loc_ok.ok { assert "loc_ok failed:${c_loc_ok.error.message}" == "" }
+
+        let loc_over_src: str = "${std.text.from_utf8_lossy(b_loc.view_of())},v${MAX_LOCALS}; return 0;"
+        let strs3: StrTable = str_table_new()
+        let c_loc_err: CompileResult = comp_compile_module_with(loc_over_src, "over_locals.js", 1048576u64, false, mut strs3)
+        assert !c_loc_err.ok
+        assert c_loc_err.error.kind == DIAG_PARSE_ERROR
+        assert c_loc_err.error.message.contains("65535")
+
+        // 3. Function local overflow reports the function's line (line 2)
+        let fn_over_src: str = "let ok = 1;\nfunction g() { let ${std.text.from_utf8_lossy(b_loc.view_of())},v${MAX_LOCALS}; }\nreturn ok;"
+        let strs4: StrTable = str_table_new()
+        let c_fn_err: CompileResult = comp_compile_module_with(fn_over_src, "fn_over.js", 1048576u64, false, mut strs4)
+        assert !c_fn_err.ok
+        assert c_fn_err.error.kind == DIAG_PARSE_ERROR
+        assert c_fn_err.error.line == 2u32
+
+        // 4. Plain program past 65,535 locals still compiles cleanly
+        let strs5: StrTable = str_table_new()
+        let c_plain_ok: CompileResult = comp_compile(loc_over_src, "<program>", 1048576u64, mut strs5)
+        assert c_plain_ok.ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #404: max_strings & rooted max_heap_bytes across key_of, RegExp, JSON.parse, builtins
+// ---------------------------------------------------------------------------
+
+test "sync_dev #404: RegExp zero-alloc reuse, rooted max_heap_bytes bursts, duplicate JSON keys" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        // 1. Repeated numeric keys & RegExp test/exec on existing string do NOT trip max_strings
+        let lim_str: VmLimits = diag_limits_default()
+        lim_str.has_max_strings = true
+        lim_str.max_strings = 60000u64
+        lim_str.has_max_heap_bytes = true
+        lim_str.max_heap_bytes = 262144u64
+        let rep_out: OutcomeData = ta010_rt_eval(lim_str, "const o = {}; for (let i = 0; i < 20000; i++) o[i % 100] = i; return Object.keys(o).length;")
+        assert rep_out.ok && rep_out.value_json == "100"
+
+        let re_out: OutcomeData = ta010_rt_eval(lim_str, "const s = 'abc'; let n = 0; for (let i = 0; i < 20000; i++) { if (/z/.test(s) === false && /z/.exec(s) === null) n++; } return n;")
+        assert re_out.ok && re_out.value_json == "20000"
+
+        // 2. Single-call string/object/JSON/Array.from/spread bursts trip MemoryLimitExceeded BEFORE returning
+        let lim_mem: VmLimits = diag_limits_default()
+        lim_mem.has_max_heap_bytes = true
+        lim_mem.max_heap_bytes = 500000u64
+        let bursts: Vec<str> = [
+            "const parts = 'a,'.repeat(30000).split(','); return parts.length;",
+            "const parts = '\\u00e9'.repeat(25000).split(''); return parts.length;",
+            "const m = 'a'.repeat(30000).match(/a/g); return m.length;",
+            "const o = Object.assign({}, 'a'.repeat(15000)); return o[0];",
+            "const e = Object.entries('a'.repeat(6000)); return e.length;",
+            "const k = Object.keys(new Array(20000).fill(1)); return k.length;",
+            "const d = Object.getOwnPropertyDescriptors('a'.repeat(5000)); return Object.keys(d).length;",
+            "const r = String.raw({ raw: 'a'.repeat(35000) }); return r.length;",
+            "const a = Array.from('\\u00e9'.repeat(18000)); return a.length;",
+            "const sp = [...'\\u00e9'.repeat(35000)]; return sp.length;",
+            "const p = '[' + '{\"a\":1},'.repeat(11999) + '{\"a\":1}]'; return JSON.parse(p).length;",
+            "let ks = []; for (let i = 0; i < 9000; i++) ks.push('\"k' + i + '\":1'); const o = JSON.parse('{' + ks.join(',') + '}'); return Object.keys(o).length;",
+        ]
+        for i in 0..bursts.len() {
+            let bo: OutcomeData = ta010_rt_eval(lim_mem, bursts[i])
+            if bo.ok || bo.error.kind != DIAG_MEMORY_LIMIT_EXCEEDED {
+                assert "burst[${i}]:ok=${bo.ok}:kind=${diag_kind_name(bo.error)}:${bo.error.message}" == ""
+            }
+        }
+
+        // 3. Overwritten duplicate JSON keys are NOT retained by the parser
+        let dup_out: OutcomeData = ta010_rt_eval(lim_mem, "return JSON.parse('{' + '\"a\":[],'.repeat(10000) + '\"a\":1}').a;")
+        if !dup_out.ok || dup_out.value_json != "1" {
+            assert "dup_json:${dup_out.ok}:${dup_out.value_json}:${dup_out.error.message}" == ""
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #392: PositionMap lowered ES module line/column mapping
+// ---------------------------------------------------------------------------
+
+test "sync_dev #392: PositionMap shifts, anchors, validation, and runtime error mapping" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        // Replacement `const x = __imp.a;` (18 chars) for `import { a as x } from "m";` (27 chars): delta = -9
+        let lowered: str = "const x = __imp.a; return x + 1;"
+        let starts: Vec<u32> = diag_build_line_starts(lowered)
+        let pm: PositionMap = pos_map_new(lowered, [(0u32, 18u32, "import { a as x } from \"m\";")], [])
+        assert pm.shifts.len() == 1u64
+        assert pm.shifts[0u64].delta == -9i32
+        // Inside replacement -> start of replacement (1, 1)
+        let lc_in: (u32, u32) = pos_map_line_col(pm, lowered, starts, 10u32)
+        assert lc_in.0 == 1u32 && lc_in.1 == 1u32
+        // After replacement (`return` at lowered byte 19 -> col 20; written col = 20 - (-9) = 29!)
+        let lc_after: (u32, u32) = pos_map_line_col(pm, lowered, starts, 19u32)
+        assert lc_after.0 == 1u32 && lc_after.1 == 29u32
+
+        // Anchor maps prologue code (0..10) to lowered offset 19 -> written (1, 29)
+        let lowered2: str = "/*prolog*/const a = 1; throw 1;"
+        let starts2: Vec<u32> = diag_build_line_starts(lowered2)
+        let pm2: PositionMap = pos_map_new(lowered2, [(0u32, 10u32, "")], [(0u32, 10u32, 10u32)])
+        let lc_anc: (u32, u32) = pos_map_line_col(pm2, lowered2, starts2, 3u32)
+        assert lc_anc.0 == 1u32 && lc_anc.1 == 1u32
+
+        // Validation rejects invalid / overlapping / self-targeting anchors
+        assert pos_map_from_parts([], []) is .None
+        assert pos_map_from_parts([PosShift { start: 5u32, end: 2u32, end_line: 1u32, delta: 1i32 }], []) is .None
+        assert pos_map_from_parts([], [PosAnchor { start: 0u32, end: 5u32, to: 2u32 }]) is .None
+    }
+}

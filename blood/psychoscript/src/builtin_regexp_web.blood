@@ -961,7 +961,7 @@ fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Op
         while gi < names.len {
             let name: str = names[gi]
             if name.len > 0u64 {
-                let key: u32 = str_intern(mut vm.strs, name)
+                let key: u32 = match vm_intern_key(mut vm, name) { .Some(v) => v, .None => { vm.stack.truncate(root_mark); return .None } }
                 if gi + 1u64 < caps.len() {
                     match caps[gi + 1u64] {
                         .Some(sp) => {

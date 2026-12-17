@@ -319,6 +319,9 @@ unsafe extern "C" {
         fetch_user_data: u64,
     ) -> i32;
 
+    /// Enables or disables opt-in erasable TypeScript stripping (`0` = off, non-zero = on).
+    pub fn ps_runtime_set_typescript(rt: u64, enabled: u32) -> i32;
+
     /// Copies the calling thread's last `--cdylib` trap diagnostic into `out_ptr`.
     pub fn ps_last_trap_error(out_ptr: *mut u8, out_len: usize) -> i64;
 

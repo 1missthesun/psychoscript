@@ -1253,7 +1253,12 @@ fn vm_proto_line_col(mut vm: Vm, pid: u32, offset: u32) -> (u32, u32, str, u32, 
     if vm.program.line_starts.len() == 0u64 && vm.program.source.len > 0u64 {
         vm.program.line_starts = diag_build_line_starts(vm.program.source)
     }
-    let lc: (u32, u32) = diag_line_col_indexed(vm.program.source, vm.program.line_starts, offset)
+    let raw_lc: (u32, u32) = match vm.program.positions {
+        .Some(pm) => pos_map_line_col(pm, vm.program.source, vm.program.line_starts, offset),
+        .None => diag_line_col_indexed(vm.program.source, vm.program.line_starts, offset),
+    }
+    let off_l: u32 = if raw_lc.0 > vm.program.line_offset { raw_lc.0 - vm.program.line_offset } else { 1u32 }
+    let lc: (u32, u32) = (off_l, raw_lc.1)
     let name: str = if vm.program.module_name.len > 0u64 { vm.program.module_name.clone() } else { "<program>" }
     (lc.0, lc.1, move name, 0u32, vm.program.source.len > 0u64)
 }
@@ -3142,8 +3147,30 @@ fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Slot>) 
             return .None
         }
         if vm.program.protos[proto_id.to_u64()].class_kind != CLASS_NONE {
-            let cname: str = ops_fn_name(vm, target)
-            if cname.len > 0u64 {
+            let has_own_name: bool = false
+            let cname: str = ""
+            if obj_get_own(vm.heap, id, ATOM_NAME, false) is .Some(np) {
+                has_own_name = true
+                if (np.flags & PROP_ACCESSOR) == 0u8 {
+                    if val_is_lbl(np.val) {
+                        // Labeled class name fails closed in quiet_string without latching a label fault.
+                        cname = ""
+                    } else if val_is_str(np.val) {
+                        cname = str_get_utf8(vm.strs, val_as_id(np.val))
+                    } else if val_is_num(np.val) {
+                        cname = val_f64_to_str(val_as_num(np.val))
+                    } else if val_is_bool(np.val) {
+                        cname = if val_as_bool(np.val) { "true" } else { "false" }
+                    } else if val_is_null(np.val) {
+                        cname = "null"
+                    } else if val_is_undef(np.val) {
+                        cname = "undefined"
+                    }
+                }
+            } else {
+                cname = ops_fn_name(vm, target)
+            }
+            if has_own_name || cname.len > 0u64 {
                 vm_throw_type(mut vm, "Class constructor ${cname} cannot be invoked without 'new'")
             } else {
                 vm_throw_type(mut vm, "Class constructor cannot be invoked without 'new'")
@@ -3226,18 +3253,20 @@ fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Slot>) 
 /// A fresh ordinary object whose prototype is `ctor`'s own `prototype` when that is an object.
 fn vm_new_instance(mut vm: Vm, ctor: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
     let pt: i32 = vm.protos.object_proto.to_i32()
-    if val_is_obj(ctor) {
-        let got: Option<Slot> = ops_get_prop(mut vm, ctor, ATOM_PROTOTYPE, false)
+    let plain_ctor: Slot = lbl_see_through(vm, ctor)
+    if val_is_obj(plain_ctor) {
+        let got: Option<Slot> = ops_get_prop(mut vm, plain_ctor, ATOM_PROTOTYPE, false)
         if got is .Some(candidate) {
-            if val_is_obj(candidate) {
-                pt = val_as_id(candidate).to_i32()
-            } else if val_is_undef(candidate) {
+            let cand_plain: Slot = lbl_see_through(vm, candidate)
+            if val_is_obj(cand_plain) {
+                pt = val_as_id(cand_plain).to_i32()
+            } else if val_is_undef(cand_plain) {
                 // A plain function's `prototype` object exists from its creation in ECMAScript;
                 // this VM makes it on the first `new`, so the instance chains through it and
                 // `instanceof` answers the same way.
                 let made: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
                 obj_define_prop(mut vm.heap, made, ATOM_CONSTRUCTOR, false, ctor, PROP_WRIT | PROP_FIXED)
-                obj_define_prop(mut vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT)
+                obj_define_prop(mut vm.heap, val_as_id(plain_ctor), ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT)
                 pt = made.to_i32()
             }
         }
@@ -3904,6 +3933,35 @@ fn vm_job_queue_bytes(vm: Vm) -> u64 {
     live * VM_JOB_SIZE
 }
 
+/// Periodic budget & rooted heap-limit check for native loops whose live roots are already
+/// pushed onto `vm.stack`. Runs every 256 iterations (zero overhead when no time/heap budget).
+@inline
+fn vm_budget_point(mut vm: Vm, iter: u64) -> bool needs { std.sys.Clock } {
+    if (iter & 255u64) != 255u64 { return true }
+    vm_budget_point_slow(mut vm)
+}
+
+priv fn vm_budget_point_slow(mut vm: Vm) -> bool needs { std.sys.Clock } {
+    if !vm_check_limits(mut vm, 0u64) { return false }
+    if vm.limits.has_max_heap_bytes {
+        vm_gc_if_needed(mut vm)
+        if vm.has_fatal { return false }
+    }
+    true
+}
+
+/// Final rooted heap-limit check for a single-call builtin returning `val`: pushes `val` as a
+/// temporary root, measures the reachable heap if due (or enforces `max_heap_bytes`), and pops it.
+fn vm_heap_point_slot(mut vm: Vm, val: Slot) -> bool {
+    if !vm.limits.has_max_heap_bytes { return true }
+    if vm.has_fatal { return false }
+    let mark: u64 = vm.stack.len()
+    vm.stack.push(val)
+    let ok: bool = vm_check_heap_limit(mut vm)
+    vm.stack.truncate(mark)
+    ok
+}
+
 /// Measures the reachable heap and reports whether it is still under `max_heap_bytes`.
 fn vm_check_heap_limit(mut vm: Vm) -> bool {
     if !vm.limits.has_max_heap_bytes {
@@ -4053,30 +4111,32 @@ fn vm_dispatch_native(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, arg
 // Suspension: await and yield
 // ---------------------------------------------------------------------------
 
-/// The closure's home object (the object or prototype a method was defined on), or `-1`.
-fn vm_home_object(vm: Vm) -> i32 {
+/// The closure's home object (the object or prototype a method was defined on, preserving labels),
+/// or `SLOT_UNINIT` when the frame has none.
+fn vm_home_object(vm: Vm) -> Slot {
     let n: u64 = vm.frames.len()
     if n == 0u64 {
-        return -1i32
+        return SLOT_UNINIT
     }
-    let callee: Slot = vm.frames[n - 1u64].callee_val
+    let callee: Slot = lbl_see_through(vm, vm.frames[n - 1u64].callee_val)
     if !val_is_obj(callee) {
-        return -1i32
+        return SLOT_UNINIT
     }
     let id: u32 = val_as_id(callee)
     if vm_obj_kind(vm, id) != KIND_CLOSURE {
-        return -1i32
+        return SLOT_UNINIT
     }
     let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
-    vm.heap.closures[payload].home_obj
+    vm.heap.closures[payload].home
 }
 
 /// The parent class of the closure in `callee`, or `-1`.
 fn vm_class_parent(vm: Vm, callee: Slot) -> i32 {
-    if !val_is_obj(callee) {
+    let plain_callee: Slot = lbl_see_through(vm, callee)
+    if !val_is_obj(plain_callee) {
         return -1i32
     }
-    let id: u32 = val_as_id(callee)
+    let id: u32 = val_as_id(plain_callee)
     if vm_obj_kind(vm, id) != KIND_CLOSURE {
         return -1i32
     }
@@ -4086,10 +4146,11 @@ fn vm_class_parent(vm: Vm, callee: Slot) -> i32 {
 
 /// A class's instance field-initializer closure id, or `-1`.
 fn vm_closure_fields(vm: Vm, ctor: Slot) -> i32 {
-    if !val_is_obj(ctor) {
+    let plain_ctor: Slot = lbl_see_through(vm, ctor)
+    if !val_is_obj(plain_ctor) {
         return -1i32
     }
-    let id: u32 = val_as_id(ctor)
+    let id: u32 = val_as_id(plain_ctor)
     if vm_obj_kind(vm, id) != KIND_CLOSURE {
         return -1i32
     }
@@ -4564,10 +4625,10 @@ fn vm_make_closure(mut vm: Vm, proto_id: u32, fi: u64) -> Slot {
         if vm.program.protos[proto_id.to_u64()].home && fi < vm.frames.len() {
             let cidx: u32 = vm.frames[fi].closure_idx
             if cidx != FRAME_NO_CLOSURE && cidx.to_u64() < vm.heap.closures.len() {
-                let h: i32 = vm.heap.closures[cidx.to_u64()].home_obj
-                if h >= 0i32 {
+                let h: Slot = vm.heap.closures[cidx.to_u64()].home
+                if !val_is_uninit(h) {
                     let cp: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
-                    vm.heap.closures[cp].home_obj = h
+                    vm.heap.closures[cp].home = h
                 }
             }
         }
@@ -9089,6 +9150,17 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
         let obj: Slot = lbl_see_through(vm, vm_peek(vm))
         let out: Option<PropKey> = ops_to_prop_key(mut vm, key)
         if out is .Some(k) {
+            let v_inner: Slot = lbl_see_through(vm, value)
+            if val_is_obj(v_inner) && vm_obj_kind(vm, val_as_id(v_inner)) == KIND_CLOSURE {
+                let fid_e: u32 = val_as_id(v_inner)
+                let should_name: bool = match obj_get_own(vm.heap, fid_e, ATOM_NAME, false) {
+                    .None => true,
+                    .Some(np) => np.flags == 0u8 && val_is_str(np.val) && str_len_utf16(vm.strs, val_as_id(np.val)) == 0u64,
+                }
+                if should_name {
+                    ops_name_function(mut vm, value, k)
+                }
+            }
             vm_define_data_key(mut vm, obj, k, value)
             vm_stack_note_home(mut vm, value, obj)
         }
@@ -9119,9 +9191,11 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
         }
         let out: Option<Slot> = ops_define_class(mut vm, ctor, parent, b != 0u32)
         if out is .Some(r) {
-            if val_is_obj(parent) && val_is_obj(r) && vm_obj_kind(vm, val_as_id(r)) == KIND_CLOSURE {
-                let payload: u64 = vm.heap.objs[val_as_id(r).to_u64()].payload.to_u64()
-                vm.heap.closures[payload].class_parent = val_as_id(parent).to_i32()
+            let p_inner: Slot = lbl_see_through(vm, parent)
+            let r_inner: Slot = lbl_see_through(vm, r)
+            if val_is_obj(p_inner) && val_is_obj(r_inner) && vm_obj_kind(vm, val_as_id(r_inner)) == KIND_CLOSURE {
+                let payload: u64 = vm.heap.objs[val_as_id(r_inner).to_u64()].payload.to_u64()
+                vm.heap.closures[payload].class_parent = val_as_id(p_inner).to_i32()
             }
             vm.stack.push(r)
         }
@@ -9145,8 +9219,9 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
     } else if op == OP_SET_FIELDS {
         let fn_slot: Slot = vm_pop(mut vm)
         let cls: Slot = vm_pop(mut vm)
-        if val_is_obj(cls) && val_is_obj(fn_slot) {
-            let cid: u32 = val_as_id(cls)
+        let cls_inner: Slot = lbl_see_through(vm, cls)
+        if val_is_obj(cls_inner) && val_is_obj(fn_slot) {
+            let cid: u32 = val_as_id(cls_inner)
             if vm_obj_kind(vm, cid) == KIND_CLOSURE {
                 if a == 0u32 {
                     let payload: u64 = vm.heap.objs[cid.to_u64()].payload.to_u64()
@@ -9177,9 +9252,10 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
         }
     } else if op == OP_INIT_STATIC {
         let cls: Slot = vm_pop(mut vm)
+        let cls_inner: Slot = lbl_see_through(vm, cls)
         let fn_slot: Slot = SLOT_UNDEF
-        if val_is_obj(cls) {
-            let cid: u32 = val_as_id(cls)
+        if val_is_obj(cls_inner) {
+            let cid: u32 = val_as_id(cls_inner)
             if vm_obj_alive(vm, cid) {
                 let key: u32 = str_intern(mut vm.strs, VM_STATIC_FIELDS_NAME)
                 let got: Option<Prop> = obj_get_own(vm.heap, cid, key, false)
@@ -9270,11 +9346,11 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
             key = val_str(a)
         }
         let recv: Slot = vm_pop(mut vm)
-        let home_id: i32 = vm_home_object(vm)
-        if home_id < 0i32 {
+        let home: Slot = vm_home_object(vm)
+        if val_is_uninit(home) {
             vm_throw_type(mut vm, "'super' keyword unexpected here")
         } else {
-            let out: Option<Slot> = ops_get_super(mut vm, val_obj(home_id.to_u32()), recv, key)
+            let out: Option<Slot> = ops_get_super(mut vm, home, recv, key)
             if out is .Some(r) {
                 if keep {
                     vm.stack.push(recv)
@@ -9292,30 +9368,34 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
             key = val_str(a)
         }
         let recv: Slot = vm_pop(mut vm)
-        let home_id: i32 = vm_home_object(vm)
-        if home_id < 0i32 {
+        let home: Slot = vm_home_object(vm)
+        if val_is_uninit(home) {
             vm_throw_type(mut vm, "'super' keyword unexpected here")
         } else {
-            ops_set_super(mut vm, val_obj(home_id.to_u32()), recv, key, value)
+            ops_set_super(mut vm, home, recv, key, value)
         }
         vm.stack.push(value)
     } else if op == OP_CTOR_RETURN {
         let v: Slot = vm_pop(mut vm)
+        let vp: (Slot, u32) = lbl_unlabel(vm, v)
+        let v_inner: Slot = vp.0
+        let v_set: u32 = vp.1
         let this_val: Slot = vm.frames[fi].this_val
         let pid_cr: u64 = vm.frames[fi].proto_id.to_u64()
         let is_derived_cr: bool = pid_cr < vm.program.protos.len() && vm.program.protos[pid_cr].class_kind == CLASS_DERIVED
-        if val_is_obj(v) {
+        if val_is_obj(v_inner) {
             vm_do_return(mut vm, v)
-        } else if is_derived_cr && !val_is_undef(v) {
+        } else if is_derived_cr && !val_is_undef(v_inner) {
             vm_throw_type(mut vm, "Derived constructors may only return object or undefined")
         } else if val_is_uninit(this_val) {
             vm_throw_ref(mut vm, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
         } else {
-            vm_do_return(mut vm, this_val)
+            let ret: Slot = if v_set != 0u32 { lbl_relabel(mut vm, this_val, v_set) } else { this_val }
+            vm_do_return(mut vm, ret)
         }
     } else if op == OP_DEFINE_CLASS_FIELD {
         let value: Slot = vm_pop(mut vm)
-        let obj: Slot = vm_peek(vm)
+        let obj: Slot = lbl_see_through(vm, vm_peek(vm))
         vm_define_data_field(mut vm, obj, a, false, value)
     } else if op == OP_POW {
         let rhs: Slot = vm_pop(mut vm)
@@ -10139,10 +10219,11 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host
 
 /// Defines (or redefines) an own data property with the ordinary literal flags.
 fn vm_define_data_field(mut vm: Vm, obj: Slot, key_id: u32, is_sym: bool, value: Slot) {
-    if !val_is_obj(obj) {
+    let plain_obj: Slot = lbl_see_through(vm, obj)
+    if !val_is_obj(plain_obj) {
         return
     }
-    let id: u32 = val_as_id(obj)
+    let id: u32 = val_as_id(plain_obj)
     if !vm_obj_alive(vm, id) {
         return
     }
@@ -10208,46 +10289,46 @@ fn vm_define_accessor_key(mut vm: Vm, obj: Slot, key: PropKey, fn_slot: Slot, is
 /// Records `holder` as a closure's home object when the closure is defined as its method
 /// (the object-literal `super` rule).
 fn vm_stack_note_home(mut vm: Vm, value: Slot, holder: Slot) {
-    if !val_is_obj(value) || !val_is_obj(holder) {
+    let v_inner: Slot = lbl_see_through(vm, value)
+    let h_inner: Slot = lbl_see_through(vm, holder)
+    if !val_is_obj(v_inner) || !val_is_obj(h_inner) {
         return
     }
-    let fid: u32 = val_as_id(value)
+    let fid: u32 = val_as_id(v_inner)
     if vm_obj_kind(vm, fid) != KIND_CLOSURE {
         return
     }
     let payload: u64 = vm.heap.objs[fid.to_u64()].payload.to_u64()
-    if vm.heap.closures[payload].home_obj < 0i32 {
-        vm.heap.closures[payload].home_obj = val_as_id(holder).to_i32()
+    if val_is_uninit(vm.heap.closures[payload].home) {
+        vm.heap.closures[payload].home = holder
     }
 }
 
 /// Records the class member's home object so `super.x` inside a method resolves on the class
-/// prototype (or the constructor itself for a static member).
+/// prototype (or the labeled constructor itself for a static member).
 fn vm_note_method_home(mut vm: Vm, target: Slot, fn_slot: Slot, flags: u8) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
-    if !val_is_obj(target) || !val_is_obj(fn_slot) {
+    let target_inner: Slot = lbl_see_through(vm, target)
+    let fn_inner: Slot = lbl_see_through(vm, fn_slot)
+    if !val_is_obj(target_inner) || !val_is_obj(fn_inner) {
         return
     }
-    let fid: u32 = val_as_id(fn_slot)
+    let fid: u32 = val_as_id(fn_inner)
     if vm_obj_kind(vm, fid) != KIND_CLOSURE {
         return
     }
     let payload: u64 = vm.heap.objs[fid.to_u64()].payload.to_u64()
-    if vm.heap.closures[payload].home_obj >= 0i32 {
+    if !val_is_uninit(vm.heap.closures[payload].home) {
         return
     }
-    let mut_home: i32 = -1i32
     if (flags & METHOD_STATIC) != 0u8 {
-        mut_home = val_as_id(target).to_i32()
+        vm.heap.closures[payload].home = target
     } else {
-        let got: Option<Slot> = ops_get_prop(mut vm, target, ATOM_PROTOTYPE, false)
+        let got: Option<Slot> = ops_get_prop(mut vm, target_inner, ATOM_PROTOTYPE, false)
         if got is .Some(pt) {
             if val_is_obj(pt) {
-                mut_home = val_as_id(pt).to_i32()
+                vm.heap.closures[payload].home = pt
             }
         }
-    }
-    if mut_home >= 0i32 {
-        vm.heap.closures[payload].home_obj = mut_home
     }
 }
 

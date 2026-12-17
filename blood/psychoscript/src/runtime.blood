@@ -37,6 +37,7 @@ struct PsRuntime {
     no_random_msg: str
     module_cb: u64
     module_user_data: u64
+    typescript: bool
 }
 
 /// A runtime with default budgets, no host registrations, no compiled programs and an idle VM.
@@ -64,7 +65,13 @@ fn rt_new() -> PsRuntime needs { std.sys.Clock, std.sys.Time } {
         no_random_msg: ""
         module_cb: 0u64
         module_user_data: 0u64
+        typescript: false
     }
+}
+
+/// Enables or disables opt-in erasable TypeScript stripping for subsequent compilations.
+fn rt_set_typescript(mut rt: PsRuntime, enabled: bool) {
+    rt.typescript = enabled
 }
 
 /// Configures plan mode (disabled clock and random numbers) for subsequent runs.
@@ -165,7 +172,7 @@ fn rt_set_bindings_json(mut rt: PsRuntime, json: str) {
 /// runtime's last outcome as well, so a host that only reads the envelope still sees it.
 fn rt_compile(mut rt: PsRuntime, source: str) -> Result<u32, Diagnostic> {
     let strs: StrTable = str_table_new()
-    let comp: CompileResult = comp_compile(source, "<program>", rt.limits.max_source_bytes, mut strs)
+    let comp: CompileResult = comp_compile_opts(source, "<program>", rt.limits.max_source_bytes, rt.label_cfg.enabled, false, rt.typescript, mut strs)
     if !comp.ok {
         let err: Diagnostic = diag_format_parse_error(comp.error.clone(), source, "<program>")
         let kept: Diagnostic = err.clone()
@@ -184,7 +191,7 @@ fn rt_eval(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Se
     if vm.has_fatal {
         return rt_finish_vm(mut rt, mut vm)
     }
-    let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes)
+    let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes, false, rt.typescript)
     if !comp.ok {
         return rt_finish_error(mut rt, comp.error.clone())
     }
@@ -210,7 +217,7 @@ fn rt_eval_compiled(mut rt: PsRuntime, prog_id: u32) -> OutcomeData needs { ps.H
     if vm.has_fatal {
         return rt_finish_vm(mut rt, mut vm)
     }
-    let comp: CompileResult = rt_compile_vm(mut vm, source, module, rt.limits.max_source_bytes)
+    let comp: CompileResult = rt_compile_vm(mut vm, source, module, rt.limits.max_source_bytes, false, rt.typescript)
     if !comp.ok {
         return rt_finish_error(mut rt, comp.error.clone())
     }
@@ -228,7 +235,7 @@ fn rt_eval_resumable(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.H
     if vm.has_fatal {
         return rt_finish_vm(mut rt, mut vm)
     }
-    let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes)
+    let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes, false, rt.typescript)
     if !comp.ok {
         return rt_finish_error(mut rt, comp.error.clone())
     }
@@ -340,7 +347,7 @@ fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Ho
         rt_session_mark_failed(mut rt, vm.fatal.clone())
         return rt_finish_vm(mut rt, mut vm)
     }
-    let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes)
+    let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes, false, rt.typescript)
     if !comp.ok {
         return rt_finish_error(mut rt, comp.error.clone())
     }
@@ -440,7 +447,7 @@ fn rt_session_eval_module(mut rt: PsRuntime, name: str, source: str) -> OutcomeD
         return rt_fail(mut rt, "No session is active.")
     }
     rt_reset_call_budget(mut rt.active_vm)
-    let comp: CompileResult = rt_compile_vm(mut rt.active_vm, source, name, rt.limits.max_source_bytes)
+    let comp: CompileResult = rt_compile_vm(mut rt.active_vm, source, name, rt.limits.max_source_bytes, true, rt.typescript)
     if !comp.ok {
         return rt_finish_error(mut rt, comp.error.clone())
     }
@@ -527,8 +534,8 @@ priv fn rt_boot_vm(mut rt: PsRuntime) -> Vm needs { ps.Host, ps.Secrets, ps.OsAb
 }
 
 /// Compiles into the VM's own string table, the table the loaded image will run against.
-priv fn rt_compile_vm(mut vm: Vm, source: str, module_name: str, max_source_bytes: u64) -> CompileResult {
-    let comp: CompileResult = comp_compile_with(source, module_name, max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+priv fn rt_compile_vm(mut vm: Vm, source: str, module_name: str, max_source_bytes: u64, sync_module: bool, typescript: bool) -> CompileResult {
+    let comp: CompileResult = comp_compile_opts(source, module_name, max_source_bytes, vm.labels.cfg.enabled, sync_module, typescript, mut vm.strs)
     if !comp.ok {
         let formatted: Diagnostic = diag_format_parse_error(comp.error, source, module_name)
         return CompileResult { ok: false, program: comp.program, error: formatted }
@@ -873,7 +880,18 @@ fn rt_thrown_diag(mut vm: Vm, thrown: Slot) -> Diagnostic needs { ps.Host, ps.Se
                     }
                 }
                 let mod_src: str = vm_module_source(vm, vm.heap.errors[payload].module_id)
-                let (line, col) = if has_loc { diag_line_col(mod_src, offset) } else { (1u32, 1u32) }
+                let (line, col) = if has_loc {
+                    if vm.heap.errors[payload].module_id == 0u32 {
+                        let raw_lc: (u32, u32) = match vm.program.positions {
+                            .Some(pm) => pos_map_line_col(pm, vm.program.source, vm.program.line_starts, offset),
+                            .None => diag_line_col_indexed(vm.program.source, vm.program.line_starts, offset),
+                        }
+                        let off_l: u32 = if raw_lc.0 > vm.program.line_offset { raw_lc.0 - vm.program.line_offset } else { 1u32 }
+                        (off_l, raw_lc.1)
+                    } else {
+                        diag_line_col(mod_src, offset)
+                    }
+                } else { (1u32, 1u32) }
                 let kind: u8 = if host_kind == "InvalidDataValue" {
                     DIAG_INVALID_DATA_VALUE
                 } else if host_kind.len > 0u64 {

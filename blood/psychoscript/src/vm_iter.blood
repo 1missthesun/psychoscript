@@ -914,6 +914,9 @@ fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, 
         vm.heap.iters[p].extra_keys = out_ns
         return val_obj(it)
     }
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(val_obj(it))
+    vm.stack.push(val_obj(root))
     let seen: Vec<u32> = Vec.new<u32>()
     let out: Vec<u32> = Vec.new<u32>()
     let id: u32 = root
@@ -921,6 +924,10 @@ fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, 
     let walking: bool = true
     while walking {
         let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false)
+        if vm.has_fatal {
+            vm.stack.truncate(root_mark)
+            return SLOT_UNDEF
+        }
         for k in keys {
             if k.is_sym { continue }
             if iter_seen_has(vm, seen, k.key) { continue }
@@ -936,6 +943,8 @@ fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, 
         }
     }
     vm.heap.iters[p].extra_keys = out
+    vm.stack.truncate(root_mark)
+    if !vm_heap_point_slot(mut vm, val_obj(it)) { return SLOT_UNDEF }
     val_obj(it)
 }
 

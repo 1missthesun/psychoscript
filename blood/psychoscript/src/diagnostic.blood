@@ -385,6 +385,198 @@ fn diag_build_line_starts(source: str) -> Vec<u32> {
     starts
 }
 
+// ---------------------------------------------------------------------------
+// Lowered ES module position mapping (#392)
+// ---------------------------------------------------------------------------
+
+/// A lowered-source replacement that changed a line's UTF-16 length.
+copy struct PosShift {
+    start: u32
+    end: u32
+    end_line: u32
+    delta: i32
+}
+
+/// Added code in a lowered source reported at byte offset `to` of the lowered text.
+copy struct PosAnchor {
+    start: u32
+    end: u32
+    to: u32
+}
+
+/// Maps byte offsets in lowered module source back to 1-based written `(line, utf16_col)`.
+struct PositionMap {
+    shifts: Vec<PosShift>
+    anchors: Vec<PosAnchor>
+}
+
+/// Whether `offset` falls inside any anchor of a sorted, non-overlapping list (`start <= offset < end`).
+priv fn pos_in_any_anchor(anchors: Vec<PosAnchor>, offset: u32) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = anchors.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if anchors[mid].end <= offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo < anchors.len() && anchors[lo].start <= offset
+}
+
+/// UTF-16 code unit length of the tail after the last `\n` in `text`.
+priv fn pos_tail_utf16(text: str) -> i64 {
+    let n: u64 = text.len
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) == 10u8 { last = i + 1u64 }
+        i += 1u64
+    }
+    let units: i64 = 0i64
+    let j: u64 = last
+    while j < n {
+        let b: u8 = text.byte(j)
+        if b < 0x80u8 {
+            units += 1i64
+            j += 1u64
+        } else if (b & 0xe0u8) == 0xc0u8 {
+            units += 1i64
+            j += 2u64
+        } else if (b & 0xf0u8) == 0xe0u8 {
+            units += 1i64
+            j += 3u64
+        } else if (b & 0xf8u8) == 0xf0u8 {
+            units += 2i64
+            j += 4u64
+        } else {
+            units += 1i64
+            j += 1u64
+        }
+    }
+    units
+}
+
+/// Builds a validated `PositionMap` from lowered source, replacement edits `(start, end, original)`,
+/// and anchors `(start, end, to)`. Invalid/out-of-order/overlapping entries are ignored.
+fn pos_map_new(lowered: str, edits: Vec<(u32, u32, str)>, anchors_in: Vec<(u32, u32, u32)>) -> PositionMap {
+    let shifts: Vec<PosShift> = []
+    let line: u32 = 1u32
+    let scanned: u64 = 0u64
+    let n: u64 = lowered.len
+    for ei in 0..edits.len() {
+        let (st32, en32, orig) = edits[ei]
+        let st: u64 = st32.to_u64()
+        let en: u64 = en32.to_u64()
+        if st < scanned || st > en || en > n { continue }
+        let k: u64 = scanned
+        while k < en {
+            if lowered.byte(k) == 10u8 && line < 0xffff_ffffu32 { line += 1u32 }
+            k += 1u64
+        }
+        scanned = en
+        let replaced: str = lowered[st..en].clone()
+        let delta: i64 = pos_tail_utf16(replaced) - pos_tail_utf16(orig)
+        if delta != 0i64 {
+            let clamped: i32 = if delta < -2147483648i64 {
+                -2147483648i32
+            } else if delta > 2147483647i64 {
+                2147483647i32
+            } else {
+                delta.to_i32()
+            }
+            shifts.push(PosShift { start: st32, end: en32, end_line: line, delta: clamped })
+        }
+    }
+    let max_off: u32 = if n > 0xffff_ffffu64 { 0xffff_ffffu32 } else { n.to_u32() }
+    let valid_anchors: Vec<PosAnchor> = []
+    let prev_end: u32 = 0u32
+    for ai in 0..anchors_in.len() {
+        let (st32, en32, to32) = anchors_in[ai]
+        if st32 >= en32 || st32 < prev_end || en32 > max_off || to32 > max_off { continue }
+        prev_end = en32
+        valid_anchors.push(PosAnchor { start: st32, end: en32, to: to32 })
+    }
+    let anchors: Vec<PosAnchor> = []
+    for ai in 0..valid_anchors.len() {
+        let a: PosAnchor = valid_anchors[ai]
+        if !pos_in_any_anchor(valid_anchors, a.to) {
+            anchors.push(a)
+        }
+    }
+    PositionMap { shifts: shifts, anchors: anchors }
+}
+
+/// Validates and reconstructs a `PositionMap` from raw shifts and anchors (returns `.None` if invalid or empty).
+fn pos_map_from_parts(shifts: Vec<PosShift>, anchors: Vec<PosAnchor>) -> Option<PositionMap> {
+    let prev_end: u32 = 0u32
+    let prev_line: u32 = 1u32
+    for i in 0..shifts.len() {
+        let s: PosShift = shifts[i]
+        if s.start > s.end || s.start < prev_end || s.end_line < prev_line || s.delta == 0i32 {
+            return .None
+        }
+        prev_end = s.end
+        prev_line = s.end_line
+    }
+    let aprev: u32 = 0u32
+    for i in 0..anchors.len() {
+        let a: PosAnchor = anchors[i]
+        if a.start >= a.end || a.start < aprev { return .None }
+        aprev = a.end
+    }
+    for i in 0..anchors.len() {
+        if pos_in_any_anchor(anchors, anchors[i].to) { return .None }
+    }
+    if shifts.len() == 0u64 && anchors.len() == 0u64 { return .None }
+    .Some(PositionMap { shifts: shifts.clone(), anchors: anchors.clone() })
+}
+
+/// Maps byte `offset` of lowered `source` through `pm` back to written 1-based `(line, utf16_col)`.
+fn pos_map_line_col(pm: PositionMap, source: str, line_starts: Vec<u32>, offset: u32) -> (u32, u32) {
+    let at: u32 = offset
+    let from_anchor: bool = false
+    let alo: u64 = 0u64
+    let ahi: u64 = pm.anchors.len()
+    while alo < ahi {
+        let mid: u64 = alo + (ahi - alo) / 2u64
+        if pm.anchors[mid].end <= at { alo = mid + 1u64 } else { ahi = mid }
+    }
+    if alo < pm.anchors.len() && pm.anchors[alo].start <= at {
+        at = pm.anchors[alo].to
+        from_anchor = true
+    }
+    let slo: u64 = 0u64
+    let shi: u64 = pm.shifts.len()
+    while slo < shi {
+        let mid: u64 = slo + (shi - slo) / 2u64
+        let s: PosShift = pm.shifts[mid]
+        let less: bool = if from_anchor { s.end <= at && s.start < at } else { s.end <= at }
+        if less { slo = mid + 1u64 } else { shi = mid }
+    }
+    if slo < pm.shifts.len() && pm.shifts[slo].start <= at {
+        at = pm.shifts[slo].start
+    }
+    let (line, col) = diag_line_col_indexed(source, line_starts, at)
+    let moved: i64 = 0i64
+    let idx: u64 = slo
+    while idx > 0u64 {
+        idx -= 1u64
+        if pm.shifts[idx].end_line != line { break }
+        moved = moved + pm.shifts[idx].delta.to_i64()
+    }
+    let adjusted: i64 = col.to_i64() - moved
+    let final_col: u32 = if adjusted < 1i64 {
+        1u32
+    } else if adjusted > 4294967295i64 {
+        4294967295u32
+    } else {
+        adjusted.to_u32()
+    }
+    (line, final_col)
+}
+
 /// Binary-searches precomputed `line_starts` for `offset` and scans ONLY that single line for
 /// UTF-16 code-unit columns. Bit-for-bit identical to `diag_line_col(source, offset)`.
 fn diag_line_col_indexed(source: str, line_starts: Vec<u32>, offset: u32) -> (u32, u32) {

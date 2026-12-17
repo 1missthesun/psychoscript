@@ -1822,3 +1822,142 @@ fn align010_limits_names_result_limit_and_located_object_string_stops() {
         "Execution exceeded its memory limit of 16384 bytes; raise app.maxHeap."
     );
 }
+
+#[test]
+fn sync_dev_407_409_406_404_parity() {
+    // 1. #407: Erasable TypeScript stripping parity via C11 ABI
+    let rt_ts = Runtime::new().typescript(true);
+    assert_same(
+        &value(&rt_ts.execute(
+            "export default interface A { x: number }\n\
+             type Box<T> = { v: T }\n\
+             const id = <T>(x: T): T => x\n\
+             const b: Box<number> = { v: 40 as number } satisfies Box<number>\n\
+             return id<number>(b.v!) + 2;",
+        )),
+        &json!(42.0),
+    );
+    // Strict namespace body checks
+    for bad_ns in [
+        "namespace X { ; }",
+        "namespace X { declare const x: number }",
+        "namespace X { export type { A } }",
+        "namespace X { import A from \"m\" }",
+        "module \"m\" {}",
+        "export import A = B.C\nreturn 1",
+    ] {
+        let d = error(&rt_ts.execute(bad_ns));
+        assert_eq!(d.kind, "UnsupportedSyntax", "{bad_ns}: {d}");
+    }
+    for ok_ns in [
+        "namespace X {}\nreturn 3",
+        "namespace X { export type T = number; export interface I { x: T } }\nreturn 3",
+        "namespace X { declare const enum E { A } }\nreturn 3",
+        "namespace X { declare global { interface Foo {} } }\nreturn 3",
+        "declare namespace N { const x: number }\nreturn 3",
+    ] {
+        assert_same(&value(&rt_ts.execute(ok_ns)), &json!(3.0));
+    }
+    // "use strict" after erased decls vs wrapped directives
+    for strict_src in [
+        "type X = number\n\"use strict\"\nreturn 010",
+        "export default interface A {}\n\"use strict\"\nreturn 010",
+        "declare const g = (a: number): number => { return a! / 2 }\n\"use strict\"\nreturn 010",
+        "type X = number\n\"use strict\"\nwith ({}) {}",
+    ] {
+        let d = error(&rt_ts.execute(strict_src));
+        assert_eq!(d.kind, "ParseError", "{strict_src}: {d}");
+    }
+    for sloppy_src in [
+        "\"use strict\" as string\nreturn 010",
+        "\"use strict\"!\nreturn 010",
+        "\"use strict\" satisfies string\nreturn 010",
+    ] {
+        assert_same(&value(&rt_ts.execute(sloppy_src)), &json!(8.0));
+    }
+    // Nested export default interface -> ParseError
+    assert_eq!(
+        error(&rt_ts.execute("function f() { export default interface A {} return 1 }\nreturn f()")).kind,
+        "ParseError"
+    );
+
+    // 2. #409: describe_value fault isolation with labeled bindings
+    let rt_lbl = Runtime::new()
+        .label_hook(|_| psychoscript_blood::LabelVerdict::Allow)
+        .bindings(json!({
+            "lnum": { "__ps_labeled": true, "value": 1, "labels": ["from:x"] },
+            "lnull": { "__ps_labeled": true, "value": null, "labels": ["from:x"] },
+        }));
+    assert_same(
+        &value(&rt_lbl.execute(
+            "const out = [];\n\
+             try { class E extends lnum {} } catch (e) { out.push(e.message); }\n\
+             out.push('after'.toUpperCase());\n\
+             try { class E2 extends lnull {} } catch (e) { out.push(e.message); }\n\
+             try { Object.defineProperty({}, 'x', { get: lnum }); } catch (e) { out.push(e.message); }\n\
+             out.push('ok'.toUpperCase());\n\
+             return out;",
+        )),
+        &json!([
+            "Class extends value a number is not a constructor or null.",
+            "AFTER",
+            "Classes extending null are not supported.",
+            "Getter must be a function: a number",
+            "OK"
+        ]),
+    );
+
+    // 3. #406: sync-module local cap at 65535 & object literal past 65536 props
+    let rt_mod = Runtime::new().limits(Limits {
+        max_source_bytes: Some(1024 * 1024),
+        ..Limits::default()
+    });
+    let (sess, init) = rt_mod.session("return {};");
+    assert!(init.result.is_ok());
+    let mut over_locals = String::from("let ");
+    for i in 0..=65_535usize {
+        if i > 0 {
+            over_locals.push(',');
+        }
+        over_locals.push('v');
+        over_locals.push_str(&i.to_string());
+    }
+    over_locals.push_str("; return 0;");
+    let mod_err = error(&sess.eval_module("over_locals.js", &over_locals));
+    assert_eq!(mod_err.kind, "ParseError");
+    assert!(mod_err.message.contains("65535"), "{}", mod_err.message);
+
+    // 4. #404: RegExp zero-alloc reuse, rooted max_heap_bytes bursts, and duplicate JSON keys
+    let rt_re = Runtime::new().limits(Limits {
+        max_strings: Some(60_000),
+        ..Limits::default()
+    });
+    assert_same(
+        &value(&rt_re.execute(
+            "const s = 'abc'; let n = 0;\n\
+             for (let i = 0; i < 20000; i++) { if (/z/.test(s) === false && /z/.exec(s) === null) n++; }\n\
+             return n;",
+        )),
+        &json!(20000.0),
+    );
+    let rt_heap = Runtime::new().limits(Limits {
+        max_heap_bytes: Some(500_000),
+        ..Limits::default()
+    });
+    for burst in [
+        "const parts = 'a,'.repeat(30000).split(','); return parts.length;",
+        "const m = 'a'.repeat(30000).match(/a/g); return m.length;",
+        "const e = Object.entries('a'.repeat(6000)); return e.length;",
+        "const k = Object.keys(new Array(20000).fill(1)); return k.length;",
+        "const p = '[' + '{\"a\":1},'.repeat(11999) + '{\"a\":1}]'; return JSON.parse(p).length;",
+    ] {
+        let d = error(&rt_heap.execute(burst));
+        assert_eq!(d.kind, "MemoryLimitExceeded", "{burst}: {d}");
+    }
+    assert_same(
+        &value(&rt_heap.execute(
+            "return JSON.parse('{' + '\"a\":[],'.repeat(10000) + '\"a\":1}').a;",
+        )),
+        &json!(1.0),
+    );
+}

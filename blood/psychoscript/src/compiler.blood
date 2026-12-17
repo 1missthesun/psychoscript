@@ -344,9 +344,13 @@ struct FnState {
     saved_proto: u32
     scopes: Vec<BlockScope>
     locals: Vec<LocalVar>
+    /// Lazy name -> index lookup for large scopes (>64 locals), keeping 65,535-local modules O(N).
+    local_last: Map<u32, u32>
+    use_local_map: bool
     loops: Vec<LoopCtx>
     tries: Vec<TryCtx>
     next_slot: u32
+    fn_pos: u32
     is_program: bool
     this_slot: u32
     ctor_fields: bool
@@ -373,6 +377,8 @@ copy struct RefHit {
 struct NameTable {
     used: Vec<u32>
     child: Vec<u32>
+    used_set: Map<u32, bool>
+    child_set: Map<u32, bool>
 }
 
 /// The whole compiler.
@@ -383,6 +389,8 @@ struct Comp {
     cur_proto: u32
     caps: Vec<CapName>
     uses: Vec<CapName>
+    caps_set: Map<u64, bool>
+    uses_set: Map<u64, bool>
     chain_pcs: Vec<u32>
     hoisted: Vec<u32>
     pending_labels: Vec<u32>
@@ -405,6 +413,10 @@ struct Comp {
     /// When true, avoid fusing comparisons into statement jumps so derivation hooks report the
     /// comparison expression's own start while Branch hooks report the statement's start.
     labels_enabled: bool
+    /// Maximum locals per function: `MAX_LOCALS` (65,535) for sync modules, `u32::MAX` for plain programs.
+    max_locals: u32
+    /// Byte offsets of expression statements unwrapped from TS `as`/`satisfies`/`!` (never directives).
+    no_directive_offsets: Vec<u32>
 }
 
 // ---------------------------------------------------------------------------
@@ -567,14 +579,42 @@ priv fn comp_scope_push(mut c: Comp, kind: u8) {
     c.fns[f].scopes.push(BlockScope { start: start, kind: kind })
 }
 
+/// Checks whether a function's local/parameter count exceeded `c.max_locals` (sync-module `.psbc` cap).
+priv fn comp_check_local_cap(mut c: Comp, next_count: u32, pos: u32) {
+    if next_count > c.max_locals && !c.has_err {
+        comp_set_err(mut c, "SyntaxError: Function has more than ${MAX_LOCALS} locals.", pos)
+    }
+}
+
+/// Rebuilds the lazy `local_last` map after a block scope pops on a large function.
+priv fn comp_rebuild_local_map(mut c: Comp, f: u32) {
+    let m: Map<u32, u32> = Map.new<u32, u32>()
+    let n: u32 = c.fns[f].locals.len().to_u32()
+    let i: u32 = 0u32
+    while i < n {
+        m.insert(c.fns[f].locals[i].name, i)
+        i = i + 1u32
+    }
+    c.fns[f].local_last = m
+}
+
 /// Pops the innermost block scope and every binding declared in it.
 priv fn comp_scope_pop(mut c: Comp) {
     let f: u32 = c.cur_fn
     let n: u32 = c.fns[f].scopes.len().to_u32()
     if n == 0u32 { return }
     let start: u32 = c.fns[f].scopes[n - 1u32].start
+    let prev_len: u32 = c.fns[f].locals.len().to_u32()
     c.fns[f].locals.truncate(start.to_u64())
     c.fns[f].scopes.truncate((n - 1u32).to_u64())
+    if c.fns[f].use_local_map && prev_len > start {
+        if start <= 64u32 {
+            c.fns[f].use_local_map = false
+            c.fns[f].local_last = Map.new<u32, u32>()
+        } else {
+            comp_rebuild_local_map(mut c, f)
+        }
+    }
 }
 
 /// The `locals` index the innermost open scope starts at.
@@ -588,6 +628,12 @@ priv fn comp_scope_start(c: Comp) -> u32 {
 /// The index of `name` among `locals` starting at `from`, or `COMP_NONE`.
 priv fn comp_find_scope(c: Comp, from: u32, name: u32) -> u32 {
     let f: u32 = c.cur_fn
+    if c.fns[f].use_local_map {
+        if c.fns[f].local_last.lookup(name) is .Some(idx) {
+            if idx >= from { return idx }
+        }
+        return COMP_NONE
+    }
     let i: u32 = from
     let n: u32 = c.fns[f].locals.len().to_u32()
     while i < n {
@@ -595,6 +641,16 @@ priv fn comp_find_scope(c: Comp, from: u32, name: u32) -> u32 {
         i = i + 1u32
     }
     COMP_NONE
+}
+
+/// Records newly appended local index `idx` in `local_last`, promoting once the frame exceeds 64 locals.
+priv fn comp_note_local_idx(mut c: Comp, f: u32, name: u32, idx: u32) {
+    if c.fns[f].use_local_map {
+        c.fns[f].local_last.insert(name, idx)
+    } else if idx >= 64u32 {
+        c.fns[f].use_local_map = true
+        comp_rebuild_local_map(mut c, f)
+    }
 }
 
 /// Declares `name` in the scope starting at `from`, reusing an existing binding.
@@ -606,6 +662,8 @@ priv fn comp_declare_at(mut c: Comp, name: u32, kind: u8, lexical: bool, is_cons
     }
     let slot: u32 = c.fns[f].next_slot
     c.fns[f].next_slot = slot + 1u32
+    comp_check_local_cap(mut c, c.fns[f].next_slot, c.fns[f].fn_pos)
+    let idx: u32 = c.fns[f].locals.len().to_u32()
     // A lexical binding starts uninitialised (`OP_UNINIT`); everything else is
     // already there when the frame starts.
     c.fns[f].locals.push(LocalVar {
@@ -621,6 +679,7 @@ priv fn comp_declare_at(mut c: Comp, name: u32, kind: u8, lexical: bool, is_cons
         has_const_num: false
         const_num: 0.0f64
     })
+    comp_note_local_idx(mut c, f, name, idx)
     slot
 }
 
@@ -635,6 +694,8 @@ priv fn comp_declare_slot(mut c: Comp, name: u32, kind: u8, lexical: bool, is_co
     if slot >= c.fns[f].next_slot {
         c.fns[f].next_slot = slot + 1u32
     }
+    comp_check_local_cap(mut c, c.fns[f].next_slot, c.fns[f].fn_pos)
+    let idx: u32 = c.fns[f].locals.len().to_u32()
     c.fns[f].locals.push(LocalVar {
         name: name
         slot: slot
@@ -648,6 +709,7 @@ priv fn comp_declare_slot(mut c: Comp, name: u32, kind: u8, lexical: bool, is_co
         has_const_num: false
         const_num: 0.0f64
     })
+    comp_note_local_idx(mut c, f, name, idx)
     slot
 }
 
@@ -656,6 +718,7 @@ priv fn comp_new_tmp(mut c: Comp) -> u32 {
     let f: u32 = c.cur_fn
     let slot: u32 = c.fns[f].next_slot
     c.fns[f].next_slot = slot + 1u32
+    comp_check_local_cap(mut c, c.fns[f].next_slot, c.fns[f].fn_pos)
     slot
 }
 
@@ -686,13 +749,19 @@ priv fn comp_find(c: Comp, name: u32) -> RefHit {
     let level: u32 = c.cur_fn + 1u32
     while level > 0u32 {
         let lv: u32 = level - 1u32
-        let i: u32 = c.fns[lv].locals.len().to_u32()
-        while i > 0u32 {
-            let li: u32 = i - 1u32
-            if c.fns[lv].locals[li].name == name {
+        if c.fns[lv].use_local_map {
+            if c.fns[lv].local_last.lookup(name) is .Some(li) {
                 return RefHit { found: true, level: lv, li: li }
             }
-            i = i - 1u32
+        } else {
+            let i: u32 = c.fns[lv].locals.len().to_u32()
+            while i > 0u32 {
+                let li: u32 = i - 1u32
+                if c.fns[lv].locals[li].name == name {
+                    return RefHit { found: true, level: lv, li: li }
+                }
+                i = i - 1u32
+            }
         }
         level = lv
     }
@@ -779,49 +848,45 @@ priv fn comp_key_prop(id: u32, tag: u64) -> u64 {
     tag * 4294967296u64 + id.to_u64()
 }
 
+priv fn comp_name_table_new() -> NameTable {
+    NameTable { used: [], child: [], used_set: Map.new<u32, bool>(), child_set: Map.new<u32, bool>() }
+}
+
+priv fn comp_cap_pack(key: u64, name: u32) -> u64 {
+    ((((key >> 32u64) << 29u64) | (key & 0x1fff_ffffu64)) << 32u64) | name.to_u64()
+}
+
 /// True when `name` is captured by a nested function of `key`.
 priv fn comp_is_captured(c: Comp, key: u64, name: u32) -> bool {
-    comp_table_has(c.caps, key, name)
+    c.caps_set.lookup(comp_cap_pack(key, name)) is .Some(_)
 }
 
 /// True when `name` is mentioned anywhere inside the function `key`.
 priv fn comp_name_used(c: Comp, key: u64, name: u32) -> bool {
-    comp_table_has(c.uses, key, name)
-}
-
-/// Looks `(key, name)` up in a capture table.
-priv fn comp_table_has(tbl: Vec<CapName>, key: u64, name: u32) -> bool {
-    let i: u32 = 0u32
-    let n: u32 = tbl.len().to_u32()
-    while i < n {
-        let e: CapName = tbl[i]
-        if e.key == key && e.name == name { return true }
-        i = i + 1u32
-    }
-    false
+    c.uses_set.lookup(comp_cap_pack(key, name)) is .Some(_)
 }
 
 /// Records that `name` is used somewhere inside the function `key`.
 priv fn comp_use_add(mut c: Comp, key: u64, name: u32) {
-    if comp_table_has(c.uses, key, name) { return }
+    let pk: u64 = comp_cap_pack(key, name)
+    if c.uses_set.lookup(pk) is .Some(_) { return }
+    c.uses_set.insert(pk, true)
     c.uses.push(CapName { key: key, name: name })
 }
 
 /// Records that `name` is used by a function nested in `key`.
 priv fn comp_cap_add(mut c: Comp, key: u64, name: u32) {
-    if comp_table_has(c.caps, key, name) { return }
+    let pk: u64 = comp_cap_pack(key, name)
+    if c.caps_set.lookup(pk) is .Some(_) { return }
+    c.caps_set.insert(pk, true)
     c.caps.push(CapName { key: key, name: name })
 }
 
 /// Interns `text` and adds it to `ns.used` when absent.
 priv fn comp_name_add(mut ns: NameTable, mut strs: StrTable, text: str) {
     let id: u32 = str_intern(mut strs, text)
-    let i: u32 = 0u32
-    let n: u32 = ns.used.len().to_u32()
-    while i < n {
-        if ns.used[i] == id { return }
-        i = i + 1u32
-    }
+    if ns.used_set.lookup(id) is .Some(_) { return }
+    ns.used_set.insert(id, true)
     ns.used.push(id)
 }
 
@@ -831,10 +896,12 @@ priv fn comp_ns_merge(mut dst: NameTable, src: NameTable) {
     let n: u32 = src.used.len().to_u32()
     while i < n {
         let nm: u32 = src.used[i]
-        if comp_name_in(dst.used, nm) == false {
+        if !(dst.used_set.lookup(nm) is .Some(_)) {
+            dst.used_set.insert(nm, true)
             dst.used.push(nm)
         }
-        if comp_name_in(dst.child, nm) == false {
+        if !(dst.child_set.lookup(nm) is .Some(_)) {
+            dst.child_set.insert(nm, true)
             dst.child.push(nm)
         }
         i = i + 1u32
@@ -912,7 +979,7 @@ priv fn comp_scan_pat_body(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u3
 
 /// Scans a function as its own frame: its `uses` and its captured names.
 priv fn comp_scan_fn(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, ps: u32, pl: u32, bs: u32, bl: u32, expr_body: u32, mut outer: NameTable) {
-    let sub: NameTable = NameTable { used: [], child: [] }
+    let sub: NameTable = comp_name_table_new()
     comp_scan_pat_range(mut c, a, mut strs, ps, pl, mut sub)
     if expr_body != AST_NONE {
         comp_scan_expr(mut c, a, mut strs, expr_body, mut sub)
@@ -1187,7 +1254,7 @@ priv fn comp_scan_expr_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u
 
 /// Runs pass 1 over a whole program body (whose function key is 0).
 priv fn comp_scan_program(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32) {
-    let top: NameTable = NameTable { used: [], child: [] }
+    let top: NameTable = comp_name_table_new()
     comp_scan_stmt_list(mut c, a, mut strs, start, len, mut top)
     let i: u32 = 0u32
     let n: u32 = top.used.len().to_u32()
@@ -1225,9 +1292,12 @@ priv fn comp_fn_begin(mut c: Comp, key: u64, name: u32, is_async: bool, is_gen: 
         saved_proto: saved_proto
         scopes: [BlockScope { start: 0u32, kind: COMP_SCOPE_FN }]
         locals: []
+        local_last: Map.new<u32, u32>()
+        use_local_map: false
         loops: []
         tries: []
         next_slot: 0u32
+        fn_pos: ss
         is_program: is_program
         this_slot: COMP_NONE
         ctor_fields: false
@@ -3696,7 +3766,8 @@ priv fn comp_object(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
     let start: u32 = a.exprs[eid].c
     let len: u32 = a.exprs[eid].d
-    comp_emit(mut c, OP_NEW_OBJECT, len, 0u32, pos)
+    let hint: u32 = if len > MAX_NEW_OBJECT_PROPS { MAX_NEW_OBJECT_PROPS } else { len }
+    comp_emit(mut c, OP_NEW_OBJECT, hint, 0u32, pos)
     let i: u32 = 0u32
     while i < len {
         let at: u32 = start + i
@@ -4755,7 +4826,7 @@ priv fn comp_block_enter(mut c: Comp, a: AstArena, mut strs: StrTable, start: u3
         if a.stmts[sd].kind == STMT_VAR && a.stmts[sd].sub_kind != VAR_VAR { last = d }
         d = d + 1u32
     }
-    let seen: NameTable = NameTable { used: [], child: [] }
+    let seen: NameTable = comp_name_table_new()
     let i: u32 = 0u32
     while i < len {
         let sid: u32 = a.id_pool[start + i]
@@ -4818,14 +4889,30 @@ priv fn comp_self_bind(mut c: Comp, sid: u32, pos: u32) {
     }
 }
 
+/// True when `pos` is recorded as an unwrapped TS expression (`as`/`satisfies`/`!`), never a directive.
+priv fn comp_is_no_directive(c: Comp, pos: u32) -> bool {
+    let i: u64 = 0u64
+    while i < c.no_directive_offsets.len() {
+        if c.no_directive_offsets[i] == pos { return true }
+        i = i + 1u64
+    }
+    false
+}
+
 /// True when a statement list starts with a `"use strict"` directive prologue.
-priv fn comp_body_has_use_strict(a: AstArena, start: u32, len: u32) -> bool {
+priv fn comp_body_has_use_strict(c: Comp, a: AstArena, start: u32, len: u32) -> bool {
     let i: u32 = 0u32
     while i < len {
         let sid: u32 = a.id_pool[start + i]
         if a.stmts[sid].kind != STMT_EXPR { return false }
         let eid: u32 = a.stmts[sid].a
         if eid == AST_NONE || a.exprs[eid].kind != EXPR_STR { return false }
+        let sp: u32 = a.stmts[sid].pos
+        if comp_is_no_directive(c, sp) { return false }
+        let sp_u64: u64 = sp.to_u64()
+        if sp_u64 >= c.prog.source.len { return false }
+        let b: u8 = c.prog.source.byte(sp_u64)
+        if b != 34u8 && b != 39u8 { return false }
         if a.exprs[eid].str_val == "use strict" { return true }
         i = i + 1u32
     }
@@ -4884,6 +4971,7 @@ priv fn comp_check_params(mut c: Comp, a: AstArena, ps: u32, pl: u32, is_arrow: 
     }
     let strict: bool = c.fns[f].strict
     let forbid_dups: bool = strict || is_arrow || non_simple
+    let seen_params: Map<str, bool> = Map.new<str, bool>()
     let ni: u64 = 0u64
     while ni < names.len() {
         if strict && names[ni] == "let" {
@@ -4891,14 +4979,11 @@ priv fn comp_check_params(mut c: Comp, a: AstArena, ps: u32, pl: u32, is_arrow: 
             return
         }
         if forbid_dups {
-            let nj: u64 = 0u64
-            while nj < ni {
-                if names[nj] == names[ni] {
-                    comp_set_err(mut c, "Argument name clash", poses[ni])
-                    return
-                }
-                nj += 1u64
+            if seen_params.lookup(names[ni]) is .Some(_) {
+                comp_set_err(mut c, "Argument name clash", poses[ni])
+                return
             }
+            seen_params.insert(names[ni].clone(), true)
         }
         ni += 1u64
     }
@@ -4925,6 +5010,7 @@ priv fn comp_fn_params(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl
     } else {
         c.fns[f].next_slot = n
     }
+    comp_check_local_cap(mut c, c.fns[f].next_slot, c.fns[f].fn_pos)
     let key: u64 = c.fns[f].key
     let i: u32 = 0u32
     let length: u32 = 0u32
@@ -4961,7 +5047,7 @@ priv fn comp_fn_params(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl
 /// expression's own name atom (`ATOM_EMPTY` when it binds none), `self_pos` its position.
 priv fn comp_fn_body(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl: u32, bs: u32, bl: u32, expr_body: u32, is_gen: bool, ctor_fields: bool, ctor_kind: u8, is_arrow: bool, self_sid: u32, self_pos: u32) {
     let f: u32 = c.cur_fn
-    let has_dir: bool = expr_body == AST_NONE && comp_body_has_use_strict(a, bs, bl)
+    let has_dir: bool = expr_body == AST_NONE && comp_body_has_use_strict(c, a, bs, bl)
     if has_dir {
         c.fns[f].strict = true
     }
@@ -5291,7 +5377,7 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, ke
     if is_decl && init != AST_NONE {
         // Nothing runs before the head's initialisers, so a binding they never read needs no
         // dead-zone store; `for (let i = i; ...)` does read `i` and keeps it.
-        let head: NameTable = NameTable { used: [], child: [] }
+        let head: NameTable = comp_name_table_new()
         comp_scan_reads(mut c, a, mut strs, init, mut head)
         comp_declare_stmt(mut c, a, mut strs, init, false, head)
     }
@@ -5453,7 +5539,7 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, k
     comp_scope_push(mut c, COMP_SCOPE_LOOP)
     if decl != AST_NONE {
         // The right-hand side runs in the head's scope, so a name it reads keeps its dead zone.
-        let head: NameTable = NameTable { used: [], child: [] }
+        let head: NameTable = comp_name_table_new()
         comp_scan_expr(mut c, a, mut strs, right, mut head)
         comp_declare_stmt(mut c, a, mut strs, decl, false, head)
     }
@@ -5661,7 +5747,7 @@ priv fn comp_switch_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32)
         let cn0: u32 = a.cases[start + j].stmts_len
         let m: u32 = 0u32
         while m < cn0 {
-            comp_declare_stmt(mut c, a, mut strs, a.id_pool[cs0 + m], true, NameTable { used: [], child: [] })
+            comp_declare_stmt(mut c, a, mut strs, a.id_pool[cs0 + m], true, comp_name_table_new())
             m = m + 1u32
         }
         comp_hoist_funcs(mut c, a, mut strs, cs0, cn0)
@@ -6100,6 +6186,10 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
             comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
         }
     } else if k == STMT_UNSUPPORTED {
+        if a.stmts[sid].str_val == "WithStatement" && c.fns[c.cur_fn].strict {
+            comp_set_err(mut c, "'with' in strict mode", pos)
+            return
+        }
         comp_throw_unsupported(mut c, mut strs, a.stmts[sid].str_val, pos)
     } else {
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
@@ -6112,7 +6202,7 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
 
 /// The statements of a program body, with imports at the head.
 priv fn comp_program_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32) {
-    if comp_body_has_use_strict(a, start, len) {
+    if comp_body_has_use_strict(c, a, start, len) {
         c.fns[c.cur_fn].strict = true
     }
     comp_program_imports(mut c, a, mut strs, start, len)
@@ -6133,11 +6223,16 @@ fn comp_compile_ast_with(arena: AstArena, body_start: u32, body_len: u32, src: s
 }
 
 priv fn comp_compile_ast_mode(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, labels_enabled: bool, sync_module: bool, mut strs: StrTable) -> CompileResult {
+    comp_compile_ast_full(arena, body_start, body_len, src, module_name, labels_enabled, sync_module, [], mut strs)
+}
+
+priv fn comp_compile_ast_full(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, labels_enabled: bool, sync_module: bool, no_directive_offsets: Vec<u32>, mut strs: StrTable) -> CompileResult {
     let program: ProgramData = bc_program_new(src, module_name)
     // A program may emit 64 instructions per source byte plus a base, never more than
     // the absolute ceiling: nested `try/finally` multiplies bytecode per source byte.
     let budget: u64 = src.len * COMP_INSTS_PER_BYTE + COMP_INSTS_BASE
     let max_insts: u64 = if budget > COMP_MAX_INSTS { COMP_MAX_INSTS } else { budget }
+    let max_locals: u32 = if sync_module { MAX_LOCALS } else { 0xffff_ffffu32 }
     let c: Comp = Comp {
         prog: program
         fns: []
@@ -6145,6 +6240,8 @@ priv fn comp_compile_ast_mode(arena: AstArena, body_start: u32, body_len: u32, s
         cur_proto: 0u32
         caps: []
         uses: []
+        caps_set: Map.new<u64, bool>()
+        uses_set: Map.new<u64, bool>()
         chain_pcs: []
         hoisted: []
         pending_labels: []
@@ -6158,6 +6255,8 @@ priv fn comp_compile_ast_mode(arena: AstArena, body_start: u32, body_len: u32, s
         err_msg: ""
         err_pos: 0u32
         labels_enabled: labels_enabled
+        max_locals: max_locals
+        no_directive_offsets: no_directive_offsets.clone()
     }
     comp_scan_program(mut c, arena, mut strs, body_start, body_len)
     if c.has_err {
@@ -6200,7 +6299,27 @@ fn comp_compile_with(src: str, module_name: str, max_source_bytes: u64, labels_e
 
 /// Parses and compiles a synchronous module (top-level `await` is refused at compile time).
 fn comp_compile_module_with(src: str, module_name: str, max_source_bytes: u64, labels_enabled: bool, mut strs: StrTable) -> CompileResult {
-    let parsed: ParseResult = ps_parse_program(src, max_source_bytes)
+    comp_compile_opts(src, module_name, max_source_bytes, labels_enabled, true, false, mut strs)
+}
+
+/// Parses and compiles a program or synchronous module, optionally stripping erasable TypeScript (`#356`, `#407`).
+fn comp_compile_opts(src: str, module_name: str, max_source_bytes: u64, labels_enabled: bool, sync_module: bool, typescript: bool, mut strs: StrTable) -> CompileResult {
+    let effective_src: str = src.clone()
+    let no_dirs: Vec<u32> = []
+    if typescript {
+        if max_source_bytes > 0u64 && src.len > max_source_bytes {
+            let program: ProgramData = bc_program_new(src, module_name)
+            return comp_fail(move program, diag_new(DIAG_PARSE_ERROR, "Source size exceeds max_source_bytes limit."))
+        }
+        let stripped: TsStripResult = ts_strip(src)
+        if !stripped.ok {
+            let program: ProgramData = bc_program_new(src, module_name)
+            return comp_fail(move program, stripped.error)
+        }
+        effective_src = stripped.js
+        no_dirs = stripped.no_directive_offsets
+    }
+    let parsed: ParseResult = ps_parse_program(effective_src, max_source_bytes)
     if parsed.ok == false {
         let program: ProgramData = bc_program_new(src, module_name)
         let err: Diagnostic = parsed.error
@@ -6209,5 +6328,5 @@ fn comp_compile_module_with(src: str, module_name: str, max_source_bytes: u64, l
     let bs: u32 = parsed.body_start
     let bl: u32 = parsed.body_len
     let arena: AstArena = parsed.arena
-    comp_compile_ast_mode(arena, bs, bl, src, module_name, labels_enabled, true, mut strs)
+    comp_compile_ast_full(arena, bs, bl, effective_src, module_name, labels_enabled, sync_module, no_dirs, mut strs)
 }

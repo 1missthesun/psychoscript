@@ -1298,6 +1298,13 @@ impl Runtime {
         self.handle.rt
     }
 
+    /// Enables or disables opt-in erasable TypeScript stripping for this runtime.
+    pub fn typescript(self, enabled: bool) -> Self {
+        let code = unsafe { ffi::ps_runtime_set_typescript(self.handle.rt, u32::from(enabled)) };
+        assert_eq!(code, 0, "ps_runtime_set_typescript failed with {code}");
+        self
+    }
+
     /// Installs `limits` for every later run.
     ///
     /// # Panics

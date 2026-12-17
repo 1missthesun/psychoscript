@@ -1799,6 +1799,28 @@ static void test_13_dax_review_c_abi(void) {
               "PS_CB_INTERRUPT aborted uncatchably with ExecutionFailure without running catch/finally");
     }
 
+    /* 5. Opt-in erasable TypeScript stripping (#356 + #407) */
+    uint64_t ts_rt = ps_runtime_new();
+    check(ts_rt != 0, "ts runtime created");
+    check(ps_runtime_set_typescript(ts_rt, 1) == 0, "ps_runtime_set_typescript(1) ok");
+    const char *src_ts = "export default interface A { x: number }\ntype N = number;\nconst v: N = (40 as N) + 2;\nreturn v;";
+    int64_t nts = ps_runtime_eval(ts_rt, (const uint8_t *)src_ts, strlen(src_ts), out, sizeof(out) - 1);
+    check(nts > 0, "ts eval returned envelope");
+    if (nts > 0) {
+        out[(size_t)(nts < 4095 ? nts : 4095)] = '\0';
+        check(strstr((const char *)out, "\"ok\":true") != NULL && strstr((const char *)out, "42") != NULL,
+              "ts eval erased interface/type/as and returned 42");
+    }
+    const char *src_ts_bad = "enum E { A }\nreturn 1;";
+    int64_t ntsb = ps_runtime_eval(ts_rt, (const uint8_t *)src_ts_bad, strlen(src_ts_bad), out, sizeof(out) - 1);
+    check(ntsb > 0, "ts unsupported eval returned envelope");
+    if (ntsb > 0) {
+        out[(size_t)(ntsb < 4095 ? ntsb : 4095)] = '\0';
+        check(strstr((const char *)out, "\"UnsupportedSyntax\"") != NULL,
+              "ts enum rejected with UnsupportedSyntax");
+    }
+    ps_runtime_free(ts_rt);
+
     ps_runtime_free(rt);
     report("[13] C-ABI Dax review extensions", before);
 }

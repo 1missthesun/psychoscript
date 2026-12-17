@@ -2177,8 +2177,8 @@ fn lbl_native_info(vm: Vm, oid: u32, native_id: u32, is_ctor: bool) -> (u8, str)
         if native_id == BI_OBJECT_CTOR { return (LBL_CLASS_PURE, move display) }
         if native_id == BI_OBJECT_STATIC {
             if raw_name == "assign" { return (LBL_CLASS_ASSIGN, "Object.assign") }
-            if raw_name == "fromEntries" { return (LBL_CLASS_STORE, "Object.fromEntries") }
-            if raw_name == "defineProperty" || raw_name == "defineProperties" || raw_name == "setPrototypeOf"
+            if raw_name == "fromEntries" || raw_name == "defineProperty" { return (LBL_CLASS_STORE, "Object.${raw_name}") }
+            if raw_name == "defineProperties" || raw_name == "setPrototypeOf"
                 || raw_name == "create" || raw_name == "groupBy" {
                 return (LBL_CLASS_HOOK, "Object.${raw_name}")
             }

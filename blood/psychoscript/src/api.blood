@@ -312,6 +312,7 @@ struct ps.RunSpec {
     bindings: Vec<ps.Global>
     limits: ps.Limits
     std: Option<ps.Std>
+    typescript: bool = false
 }
 
 struct ps.Script {
@@ -1190,7 +1191,7 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
                     }
                 }
             } else {
-                let comp: CompileResult = comp_compile_with(script.code, script_name, lim.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+                let comp: CompileResult = comp_compile_opts(script.code, script_name, lim.max_source_bytes, vm.labels.cfg.enabled, false, spec.typescript, mut vm.strs)
                 if !comp.ok {
                     let formatted: Diagnostic = diag_format_parse_error(comp.error, script.code, script_name)
                     return ps.Outcome {

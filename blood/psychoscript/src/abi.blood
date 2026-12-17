@@ -889,6 +889,18 @@ fn ps_runtime_set_module_hook(rt: u64, module_cb: u64, user_data: u64) -> i32 {
     abi_finish_i32(rt, move held, 0i32)
 }
 
+/// Enables (`enabled != 0`) or disables (`enabled == 0`) opt-in erasable TypeScript stripping.
+@export("ps_runtime_set_typescript")
+fn ps_runtime_set_typescript(rt: u64, enabled: u32) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    rt_set_typescript(mut held, enabled != 0u32)
+    abi_finish_i32(rt, move held, 0i32)
+}
+
 /// Copies the calling thread's last `--cdylib` trap message into `out_buf`, returning its full
 /// byte length (or `0` when no trap occurred on this thread).
 @export("ps_last_trap_error")

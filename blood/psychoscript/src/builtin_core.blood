@@ -1067,8 +1067,10 @@ priv fn bi_core_own_keys_vec(mut vm: Vm, s: Slot, include_non_enum: bool, includ
         let sid: u32 = val_as_id(s);
         let n: u64 = str_len_utf16(vm.strs, sid);
         let root_mark: u64 = vm.stack.len();
+        vm.stack.push(s);
         let i: u64 = 0u64;
         while i < n {
+            if !vm_budget_point(mut vm, i) { vm.stack.truncate(root_mark); return .None }
             let k_opt: Option<u32> = vm_intern_u32_key(mut vm, i.to_u32());
             if k_opt is .None { vm.stack.truncate(root_mark); return .None }
             let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY };
@@ -1593,42 +1595,25 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
     if op == BI_OS_VALUES {
         let src: Slot = bi_core_arg(args, 0u64);
         let fast: Option<Slot> = bi_core_values_plain(mut vm, src);
-        if fast is .Some(out) { return out }
-        if !ops_enumerable_source(mut vm, "Object.values(...)", src, false) { return SLOT_UNDEF }
-        let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
-        if list is .Some(keys) {
-            let arr: u32 = bi_core_new_array(mut vm);
-            let i: u64 = 0u64;
-            while i < keys.len() {
-                let k: PropKey = keys[i];
-                let v: Option<Slot> = bi_core_read_key(mut vm, src, k);
-                if v is .Some(x) { bi_core_array_push(mut vm, arr, x) } else { return SLOT_UNDEF }
-                i = i + 1u64
-            }
-            return val_obj(arr)
+        if fast is .Some(out) {
+            if vm.limits.has_max_heap_bytes && !vm_heap_point_slot(mut vm, out) { return SLOT_UNDEF }
+            return out
         }
-        return SLOT_UNDEF
-    }
-    if op == BI_OS_ENTRIES {
-        let src: Slot = bi_core_arg(args, 0u64);
-        let fast: Option<Slot> = bi_core_entries_plain(mut vm, src);
-        if fast is .Some(out) { return out }
-        if !ops_enumerable_source(mut vm, "Object.entries(...)", src, false) { return SLOT_UNDEF }
+        if !ops_enumerable_source(mut vm, "Object.values(...)", src, false) { return SLOT_UNDEF }
         let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
         if list is .Some(keys) {
             let arr: u32 = bi_core_new_array(mut vm);
             let root_mark: u64 = vm.stack.len();
             vm.stack.push(val_obj(arr));
+            vm.stack.push(src);
             let i: u64 = 0u64;
             while i < keys.len() {
+                if !vm_budget_point(mut vm, i) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
                 let k: PropKey = keys[i];
                 let v: Option<Slot> = bi_core_read_key(mut vm, src, k);
                 if v is .Some(x) {
-                    if !vm_check_obj_limit(mut vm) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
-                    let pair: u32 = bi_core_new_array(mut vm);
-                    bi_core_array_push(mut vm, pair, bi_core_key_slot(k));
-                    bi_core_array_push(mut vm, pair, x);
-                    bi_core_array_push(mut vm, arr, val_obj(pair))
+                    if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
+                    bi_core_array_push(mut vm, arr, x)
                 } else {
                     vm.stack.truncate(root_mark);
                     return SLOT_UNDEF
@@ -1636,6 +1621,45 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
                 i = i + 1u64
             }
             vm.stack.truncate(root_mark);
+            if !vm_heap_point_slot(mut vm, val_obj(arr)) { return SLOT_UNDEF }
+            return val_obj(arr)
+        }
+        return SLOT_UNDEF
+    }
+    if op == BI_OS_ENTRIES {
+        let src: Slot = bi_core_arg(args, 0u64);
+        let fast: Option<Slot> = bi_core_entries_plain(mut vm, src);
+        if fast is .Some(out) {
+            if vm.limits.has_max_heap_bytes && !vm_heap_point_slot(mut vm, out) { return SLOT_UNDEF }
+            return out
+        }
+        if !ops_enumerable_source(mut vm, "Object.entries(...)", src, false) { return SLOT_UNDEF }
+        let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
+        if list is .Some(keys) {
+            let arr: u32 = bi_core_new_array(mut vm);
+            let root_mark: u64 = vm.stack.len();
+            vm.stack.push(val_obj(arr));
+            vm.stack.push(src);
+            let i: u64 = 0u64;
+            while i < keys.len() {
+                if !vm_budget_point(mut vm, i) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+                let k: PropKey = keys[i];
+                let v: Option<Slot> = bi_core_read_key(mut vm, src, k);
+                if v is .Some(x) {
+                    if !vm_check_obj_limit(mut vm) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+                    let pair: u32 = bi_core_new_array(mut vm);
+                    bi_core_array_push(mut vm, pair, bi_core_key_slot(k));
+                    bi_core_array_push(mut vm, pair, x);
+                    bi_core_array_push(mut vm, arr, val_obj(pair));
+                    if vm.limits.has_max_heap_bytes { let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + 3u64 * HEAP_ELEMENT_BYTES) }
+                } else {
+                    vm.stack.truncate(root_mark);
+                    return SLOT_UNDEF
+                }
+                i = i + 1u64
+            }
+            vm.stack.truncate(root_mark);
+            if !vm_heap_point_slot(mut vm, val_obj(arr)) { return SLOT_UNDEF }
             return val_obj(arr)
         }
         return SLOT_UNDEF
@@ -1762,6 +1786,10 @@ priv fn bi_core_keys_array(mut vm: Vm, list: Option<Vec<PropKey>>) -> Slot {
             vm.heap.arrays[out].push(bi_core_key_slot(k));
             i = i + 1u64
         }
+        if vm.limits.has_max_heap_bytes {
+            gc_meter_charge(mut vm.meter, n * HEAP_ELEMENT_BYTES)
+            if !vm_heap_point_slot(mut vm, val_obj(arr)) { return SLOT_UNDEF }
+        }
         return val_obj(arr)
     }
     SLOT_UNDEF
@@ -1787,24 +1815,31 @@ priv fn bi_core_object_assign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Ho
             } else {
                 let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
                 if list is .Some(keys) {
+                    let root_mark: u64 = vm.stack.len();
+                    vm.stack.push(target);
+                    vm.stack.push(src);
                     let j: u64 = 0u64;
                     while j < keys.len() {
+                        if !vm_budget_point(mut vm, j) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
                         let k: PropKey = keys[j];
                         let v: Option<Slot> = bi_core_read_key(mut vm, src, k);
                         if v is .Some(x) {
-                            if val_is_obj(x) && ops_check_cycle(mut vm, target, x, "Object.assign result") { return SLOT_UNDEF }
+                            if val_is_obj(x) && ops_check_cycle(mut vm, target, x, "Object.assign result") { vm.stack.truncate(root_mark); return SLOT_UNDEF }
                             if target_is_prom {
                                 let tid: u32 = val_as_id(target);
-                                if !ops_set_own(mut vm, tid, target, k.key, k.is_sym, x) { return SLOT_UNDEF }
+                                if !ops_set_own(mut vm, tid, target, k.key, k.is_sym, x) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
                             } else {
                                 let ok: bool = ops_set_prop(mut vm, target, k.key, k.is_sym, x);
-                                if ok == false { return SLOT_UNDEF }
+                                if ok == false { vm.stack.truncate(root_mark); return SLOT_UNDEF }
                             }
+                            if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES) }
                         } else {
+                            vm.stack.truncate(root_mark);
                             return SLOT_UNDEF
                         }
                         j = j + 1u64
                     }
+                    vm.stack.truncate(root_mark);
                 } else {
                     return SLOT_UNDEF
                 }
@@ -1812,6 +1847,7 @@ priv fn bi_core_object_assign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Ho
         }
         i = i + 1u64
     }
+    if !vm_heap_point_slot(mut vm, target) { return SLOT_UNDEF }
     target
 }
 
@@ -2375,13 +2411,23 @@ priv fn bi_core_get_descriptors(mut vm: Vm, value: Slot) -> Slot needs { ps.Host
     let keys: Vec<PropKey> = if list is .Some(k) { k } else { Vec.new<PropKey>() };
     let op: i32 = vm.protos.object_proto.to_i32();
     let out: u32 = bi_core_new_object(mut vm, op);
+    let root_mark: u64 = vm.stack.len();
+    vm.stack.push(val_obj(out));
+    vm.stack.push(value);
     let i: u64 = 0u64;
     while i < keys.len() {
+        if !vm_budget_point(mut vm, i) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+        if !vm_check_obj_limit(mut vm) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
         let k: PropKey = keys[i];
         let d: Option<Slot> = bi_core_own_desc(mut vm, value, k.key, k.is_sym);
-        if d is .Some(desc) { bi_core_def_key(mut vm, out, k.key, k.is_sym, desc, 3u8) }
+        if d is .Some(desc) {
+            bi_core_def_key(mut vm, out, k.key, k.is_sym, desc, 3u8);
+            if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + 5u64 * HEAP_PROPERTY_BYTES) }
+        }
         i = i + 1u64
     }
+    vm.stack.truncate(root_mark);
+    if !vm_heap_point_slot(mut vm, val_obj(out)) { return SLOT_UNDEF }
     val_obj(out)
 }
 
@@ -4228,14 +4274,15 @@ priv fn bi_core_format_inner(mut vm: Vm, s: Slot, mut seen: Vec<u32>) -> str nee
             let pr_id: i32 = vm.heap.objs[oid.to_u64()].proto
             if pr_id >= 0i32 && pr_id != vm.protos.object_proto.to_i32() {
                 if obj_get_own(vm.heap, pr_id.to_u32(), ATOM_CONSTRUCTOR, false) is .Some(cp_prop) {
-                    if (cp_prop.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(cp_prop.val) {
-                        let cid_c: u32 = val_as_id(cp_prop.val)
+                    let cp_inner: Slot = lbl_see_through(vm, cp_prop.val)
+                    if (cp_prop.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(cp_inner) {
+                        let cid_c: u32 = val_as_id(cp_inner)
                         if ops_obj_kind(vm, cid_c) == KIND_CLOSURE {
                             let cpay: u64 = vm.heap.objs[cid_c.to_u64()].payload.to_u64()
                             if cpay < vm.heap.closures.len() {
                                 let cpid: u64 = vm.heap.closures[cpay].proto_id.to_u64()
                                 if cpid < vm.program.protos.len() && vm.program.protos[cpid].class_kind != CLASS_NONE {
-                                    let cname: str = ops_fn_name(vm, cp_prop.val)
+                                    let cname: str = ops_fn_name(vm, cp_inner)
                                     if cname.len > 0u64 {
                                         out.push("${cname} ")
                                     }

@@ -757,7 +757,8 @@ priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
     }
     if has_map && !bi_arr_check_fn(mut vm, mapper, "Array.from") { return SLOT_UNDEF }
     let out: u32 = bi_arr_new(mut vm)
-    bi_arr_pin(mut vm, out)
+    let out_root: u64 = vm.stack.len()
+    vm.stack.push(val_obj(out))
     // The source, the mapper and thisArg are pinned once for the whole walk; the callback
     // reuses one argument buffer and pins only the element of the moment.
     let keep_items: u8 = bi_arr_hold(mut vm, items)
@@ -827,8 +828,9 @@ priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
     bi_arr_drop(mut vm, this_arg, keep_this)
     bi_arr_drop(mut vm, mapper, keep_mapper)
     bi_arr_drop(mut vm, items, keep_items)
-    bi_arr_unpin(mut vm, out)
+    vm.stack.truncate(out_root)
     if !ok { return SLOT_UNDEF }
+    if !vm_heap_point_slot(mut vm, val_obj(out)) { return SLOT_UNDEF }
     val_obj(out)
 }
 
@@ -864,11 +866,15 @@ priv fn bi_arr_from_iterable(mut vm: Vm, items: Slot, mapper: Slot, has_map: boo
     let got: Option<Slot> = iter_get(mut vm, items)
     if !(got is .Some(_)) { return false }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    let root_mark: u64 = vm.stack.len()
+    vm.stack.push(it)
+    vm.stack.push(items)
     let idx: u64 = 0
     let done: bool = false
     while !done {
         let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
         if !(step is .Some(_)) {
+            vm.stack.truncate(root_mark)
             return false
         }
         let (item, fin): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
@@ -876,21 +882,27 @@ priv fn bi_arr_from_iterable(mut vm: Vm, items: Slot, mapper: Slot, has_map: boo
             done = true
         } else {
             if idx >= vm.limits.max_array_length {
+                vm.stack.truncate(root_mark)
                 iter_close(mut vm, it)
                 vm_throw_range(mut vm, "Invalid array length")
                 return false
             }
+            if vm.limits.has_max_heap_bytes { let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
             if !bi_arr_from_take(mut vm, item, idx, mapper, has_map, this_arg, items, op, mut call_args, fast_cb) {
+                vm.stack.truncate(root_mark)
                 iter_close(mut vm, it)
                 return false
             }
             idx += 1u64
         }
-        if !vm_check_limits(mut vm, 8u64) {
+        if !vm_check_limits(mut vm, 8u64) || !vm_budget_point(mut vm, idx) {
+            vm.stack.truncate(root_mark)
             iter_close(mut vm, it)
             return false
         }
     }
+    vm.stack.truncate(root_mark)
+    if vm.limits.has_max_heap_bytes && !vm_check_heap_limit(mut vm) { return false }
     true
 }
 
@@ -2410,6 +2422,10 @@ priv fn bi_arr_join(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
                 bi_arr_drop(mut vm, this_val, keep_recv)
                 return SLOT_UNDEF
             }
+            if !vm_check_str_limit(mut vm) {
+                bi_arr_drop(mut vm, this_val, keep_recv)
+                return SLOT_UNDEF
+            }
             let ascii: u32 = str_alloc_adopt_ascii_bytes(mut vm.strs, move bytes)
             bi_arr_drop(mut vm, this_val, keep_recv)
             return val_str(ascii)
@@ -2423,7 +2439,13 @@ priv fn bi_arr_join(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
             bi_arr_drop(mut vm, this_val, keep_recv)
             return val_str(ATOM_EMPTY)
         }
-        let widened: u32 = str_alloc_utf16(mut vm.strs, move units)
+        let widened: u32 = match vm_str_utf16_checked(mut vm, move units) {
+            .Some(id) => id,
+            .None => {
+                bi_arr_drop(mut vm, this_val, keep_recv)
+                return SLOT_UNDEF
+            },
+        }
         bi_arr_drop(mut vm, this_val, keep_recv)
         return val_str(widened)
     }
@@ -2436,7 +2458,13 @@ priv fn bi_arr_join(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
         bi_arr_drop(mut vm, this_val, keep_recv)
         return val_str(ATOM_EMPTY)
     }
-    let joined: u32 = str_alloc_utf16(mut vm.strs, move units)
+    let joined: u32 = match vm_str_utf16_checked(mut vm, move units) {
+        .Some(id) => id,
+        .None => {
+            bi_arr_drop(mut vm, this_val, keep_recv)
+            return SLOT_UNDEF
+        },
+    }
     bi_arr_drop(mut vm, this_val, keep_recv)
     val_str(joined)
 }

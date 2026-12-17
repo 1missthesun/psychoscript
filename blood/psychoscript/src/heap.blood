@@ -160,7 +160,7 @@ struct ClosureObj {
     upvals: Vec<u32>,
     bound_this: Slot,
     bound_this_cell: i32 = -1i32,
-    home_obj: i32,
+    home: Slot,
     fields_proto: i32,
     class_parent: i32,
 }
@@ -595,7 +595,7 @@ fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
         upvals: [],
         bound_this: SLOT_UNINIT,
         bound_this_cell: -1i32,
-        home_obj: -1i32,
+        home: SLOT_UNINIT,
         fields_proto: -1i32,
         class_parent: -1i32,
     })

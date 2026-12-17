@@ -78,10 +78,20 @@ struct ProgramData {
     regex_flags: Vec<u8> = []
     /// Cached byte offsets of each line start in `source` (built lazily or once on compile).
     line_starts: Vec<u32> = []
+    /// Optional position map for lowered ES modules (`#392`).
+    positions: Option<PositionMap> = .None
+    /// Wrapper line offset subtracted when reporting positions.
+    line_offset: u32 = 0u32
 }
 
 /// `FuncProto.rest_slot` when there is no rest parameter.
 const BC_NO_REST: i32 = -1i32
+
+/// Maximum locals (and parameters) in one function prototype for sync modules (aligned with Rust `.psbc`).
+const MAX_LOCALS: u32 = 65_535u32
+
+/// Maximum literal property preallocation emitted for `OP_NEW_OBJECT(n)` (aligned with Rust `.psbc`).
+const MAX_NEW_OBJECT_PROPS: u32 = 65_536u32
 
 // ---------------------------------------------------------------- class and method flags
 

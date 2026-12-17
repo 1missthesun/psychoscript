@@ -1231,7 +1231,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"this\":")
         b.push_u64(vm.heap.closures[at].bound_this.raw)
         b.push_str(",\"home\":")
-        b.push_i64(vm.heap.closures[at].home_obj.to_i64())
+        b.push_u64(vm.heap.closures[at].home.raw)
         b.push_str(",\"fields\":")
         b.push_i64(vm.heap.closures[at].fields_proto.to_i64())
         b.push_str(",\"parent\":")
@@ -2523,7 +2523,7 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
         if !snap_r_key(mut r, "home") {
             return
         }
-        let home: i32 = snap_r_int(mut r).to_i32()
+        let home: Slot = snap_r_slot(mut r)
         if !snap_r_key(mut r, "fields") {
             return
         }
@@ -2539,7 +2539,7 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
             proto_id: proto_id
             upvals: upvals
             bound_this: bound_this
-            home_obj: home
+            home: home
             fields_proto: fields
             class_parent: parent
         })
@@ -3827,7 +3827,8 @@ priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
         if !snap_upvals_ok(vm, vm.heap.closures[p].upvals) {
             return false
         }
-        if !snap_obj_ref_ok(vm, vm.heap.closures[p].home_obj) {
+        let chome: Slot = vm.heap.closures[p].home
+        if !val_is_uninit(chome) && !snap_slot_ok(vm, chome) {
             return false
         }
         if !snap_obj_ref_ok(vm, vm.heap.closures[p].fields_proto) {
@@ -4281,7 +4282,7 @@ priv fn snap_place_closure(mut heap: Heap, idx: u64, cap: u64, move c: ClosureOb
             proto_id: 0u32
             upvals: Vec.new<u32>()
             bound_this: SLOT_UNINIT
-            home_obj: -1i32
+            home: SLOT_UNINIT
             fields_proto: -1i32
             class_parent: -1i32
         })

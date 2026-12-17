@@ -534,8 +534,8 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
             }
             let bound_this: Slot = heap.closures[p].bound_this
             if !val_is_uninit(bound_this) { gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, bound_this) }
-            let home: i32 = heap.closures[p].home_obj
-            if home >= 0i32 { gc_mark_obj(mut gc, mut grey, home.to_u32()) }
+            let home: Slot = heap.closures[p].home
+            if !val_is_uninit(home) { gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, home) }
             let fields_proto: i32 = heap.closures[p].fields_proto
             if fields_proto >= 0i32 { gc_mark_obj(mut gc, mut grey, fields_proto.to_u32()) }
             let class_parent: i32 = heap.closures[p].class_parent
@@ -927,7 +927,7 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
         if p < heap.closures.len() {
             heap.closures[p].upvals = Vec.new<u32>()
             heap.closures[p].bound_this = SLOT_UNINIT
-            heap.closures[p].home_obj = -1i32
+            heap.closures[p].home = SLOT_UNINIT
             heap.closures[p].fields_proto = -1i32
             heap.closures[p].class_parent = -1i32
         }

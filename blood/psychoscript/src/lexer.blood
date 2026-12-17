@@ -251,6 +251,14 @@ fn lex_continue_template(mut lex: Lexer) -> Token {
     t
 }
 
+/// Resets `lex` to byte offset `pos` and scans the next token from there (used by TS `>>` splitting).
+fn lex_rescan_at(mut lex: Lexer, pos: u64) {
+    lex.pos = pos
+    lex.has_peek = false
+    let next: Token = lex_scan_next(mut lex)
+    lex.cur = next
+}
+
 /// Whether `kind` may name a property after `.`, i.e. an identifier or any reserved word.
 fn lex_tok_is_ident_like(kind: u8) -> bool {
     kind == TOK_IDENT || (kind >= TOK_KW_BREAK && kind <= TOK_KW_LET)
