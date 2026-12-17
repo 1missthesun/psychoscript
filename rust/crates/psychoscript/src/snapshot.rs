@@ -10,7 +10,8 @@
 //! - **Host calls in flight** are saved by kind: an idempotent call as queued, to run again with the same key; a
 //!   started durable call with its data, to wait on again. Any other one in flight refuses the suspend.
 //! - **The state is hashed.** The header keeps a hash of the state's JSON, so a state damaged or edited since it was
-//!   saved is refused whole; restoring checks what it reads, but trusts the frames and stack to fit the bytecode.
+//!   saved is refused whole; restoring checks table bounds and frame, stack and handler ranges, but still trusts each
+//!   frame's pc and operand stack to fit its bytecode.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -20,12 +21,14 @@ use std::sync::OnceLock;
 use rustc_hash::FxHashMap;
 use serde_json::{Value as J, json};
 
+use crate::bytecode::Op;
 use crate::host::{self, CallKind, Callee, FnEntry, ResultRoot, Settled, Settlement};
 use crate::host_function::{HostError, HostFunction, HostValue};
 use crate::object::*;
 use crate::value::{Id, Slot, Value};
 use crate::vm::{
-    Coroutine, Frame, FrameKind, Handler, Job, NativeFn, Reaction, Resume, SavedFrame, Vm,
+    Coroutine, Frame, FrameKind, GENERATOR_FIRST, Handler, Job, NO_YIELD, NativeFn, Reaction,
+    Resume, SavedFrame, Vm,
 };
 use crate::{DiagnosticKind, Json, Limits};
 
@@ -252,7 +255,7 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
         has_token: std::cell::Cell::new(false),
         scrub_dead: std::cell::Cell::new(false),
     };
-    for o in vm.heap.iter() {
+    for (id, o) in vm.heap.iter().enumerate() {
         h.n(o.proto().map_or(u64::MAX, u64::from));
         h.n(o.flags as u64);
         h.n(o.props.len(&vm.shapes) as u64);
@@ -279,7 +282,7 @@ fn shape(vm: &mut Vm, base: usize, natives: &Natives, names: &[&str]) -> u64 {
             }
             k => {
                 h.n(2);
-                let saved = enc.kind(k).unwrap_or_else(|e| J::from(e.message));
+                let saved = enc.kind(id as Id, k).unwrap_or_else(|e| J::from(e.message));
                 let _ = serde_json::to_writer(&mut h, &saved);
             }
         }
@@ -880,6 +883,17 @@ impl Enc<'_> {
             }
             self.has_token.set(true);
         }
+        #[cfg(feature = "labels")]
+        if let Value::Lbl(id) = *v {
+            let labeled = (id as usize) < self.vm.heap.len()
+                && matches!(
+                    &self.vm.heap[id as usize].kind,
+                    Kind::Labeled { .. } | Kind::LabeledText(_) | Kind::LabeledFrom(_)
+                );
+            if self.scrub_dead.get() || self.vm.gc_is_doomed(Value::Lbl(id)) || !labeled {
+                return val(&Value::Undef);
+            }
+        }
         val(v)
     }
 
@@ -892,9 +906,13 @@ impl Enc<'_> {
     }
 
     fn heap_obj(&mut self, id: usize, o: &Obj, live: Option<&(Vec<bool>, Vec<bool>)>) -> R<J> {
+        // A doomed mid-sweep object can hold stale atom/combinator/reused-labeled ids; save what the sweep leaves.
+        if self.vm.gc_is_doomed(Value::Obj(id as Id)) {
+            return Ok(json!([J::Null, 0, [], "o"]));
+        }
         let dead = live.is_some_and(|(objs, _)| !objs.get(id).copied().unwrap_or(false));
         let prev = self.scrub_dead.replace(dead);
-        let r = self.obj(o);
+        let r = self.obj(id as Id, o);
         self.scrub_dead.set(prev);
         r
     }
@@ -1325,7 +1343,37 @@ impl Enc<'_> {
         }))
     }
 
-    fn obj(&mut self, o: &Obj) -> R<J> {
+    fn has_freed_atom(&self, o: &Obj) -> bool {
+        let freed =
+            |a: Atom| matches!(self.vm.atoms.atom_str_get(a), Some(crate::strings::NO_ATOM));
+        o.props.iter(&self.vm.shapes).any(|p| freed(p.key))
+            || match &o.kind {
+                Kind::Native { name, .. } => freed(*name),
+                Kind::Namespace(ns) => freed(ns.name),
+                _ => false,
+            }
+    }
+
+    /// Whether a combinator reaction names a live combinator slot and position that fit its result list.
+    fn comb_reaction_valid(&self, comb: Id, index: u32) -> bool {
+        (comb as usize) < self.vm.heap.len()
+            && match &self.vm.heap[comb as usize].kind {
+                Kind::Combinator(c) => {
+                    (index as usize) < c.values.len()
+                        && c.remaining > 0
+                        && c.remaining <= c.values.len()
+                }
+                _ => false,
+            }
+    }
+
+    fn obj(&mut self, id: Id, o: &Obj) -> R<J> {
+        // A mid-sweep snapshot can hold a doomed object whose key atom was freed before it was swept; save what the
+        // sweep would leave rather than an atom id a restored run would read as freed. A live object never loses an
+        // atom, so only a doomed one is scrubbed.
+        if self.vm.gc_is_doomed(Value::Obj(id)) && self.has_freed_atom(o) {
+            return Ok(json!([J::Null, 0, [], "o"]));
+        }
         let props: Vec<J> = o
             .props
             .iter(&self.vm.shapes)
@@ -1335,11 +1383,11 @@ impl Enc<'_> {
             opt_id(o.proto()),
             o.flags,
             props,
-            self.kind(&o.kind)?
+            self.kind(id, &o.kind)?
         ]))
     }
 
-    fn kind(&mut self, k: &Kind) -> R<J> {
+    fn kind(&mut self, id: Id, k: &Kind) -> R<J> {
         Ok(match k {
             Kind::Ordinary => J::from("o"),
             Kind::Array(items) => json!(["a", self.slots(items)]),
@@ -1397,7 +1445,20 @@ impl Enc<'_> {
                     PromiseState::Fulfilled(v) => json!(["ok", self.val(&v.get())]),
                     PromiseState::Rejected(e) => json!(["err", self.val(&e.get())]),
                 };
-                let reactions: Vec<J> = d.reactions.iter().map(|r| self.reaction(r)).collect();
+                // A mid-sweep snapshot can hold a doomed promise whose combinator slot was swept or reused; drop
+                // reactions that cannot run on a stale combinator rather than turning them into program reactions.
+                let doomed = self.vm.gc_is_doomed(Value::Obj(id));
+                let reactions: Vec<J> = d
+                    .reactions
+                    .iter()
+                    .filter(|r| match r {
+                        Reaction::Comb { comb, index } => {
+                            !doomed || self.comb_reaction_valid(*comb, *index)
+                        }
+                        _ => true,
+                    })
+                    .map(|r| self.reaction(r))
+                    .collect();
                 json!(["p", state, reactions, call_site(&d.site), thrown(&d.thrown)])
             }
             Kind::Map(m) => json!(["m", self.map(m)]),
@@ -1861,7 +1922,12 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
             has_token: std::cell::Cell::new(false),
             scrub_dead: std::cell::Cell::new(false),
         };
-        return fresh.heap.iter().map(|o| enc.obj(o)).collect::<R<Vec<_>>>();
+        return fresh
+            .heap
+            .iter()
+            .enumerate()
+            .map(|(id, o)| enc.obj(id as Id, o))
+            .collect::<R<Vec<_>>>();
     }
     let mut fresh = Vm::new(host, *vm.limits, atoms);
     fresh.setup();
@@ -1874,7 +1940,12 @@ fn baseline(vm: &Vm, code: &str, typescript: bool) -> R<Vec<J>> {
         has_token: std::cell::Cell::new(false),
         scrub_dead: std::cell::Cell::new(false),
     };
-    fresh.heap.iter().map(|o| enc.obj(o)).collect()
+    fresh
+        .heap
+        .iter()
+        .enumerate()
+        .map(|(id, o)| enc.obj(id as Id, o))
+        .collect()
 }
 
 // ---------- host values ----------
@@ -2678,6 +2749,10 @@ struct Dec<'p> {
     natives: &'static Natives,
     heap_len: usize,
     bufs_len: usize,
+    /// Whether each atom id is live (not a freed `NO_ATOM` slot).
+    atoms_live: Vec<bool>,
+    cells_len: usize,
+    coros_len: usize,
     protos: usize,
     sources: Vec<Arc<crate::bytecode::ModuleSource>>,
     /// The objects that are labeled values: only `"l"` refers to one, and `"l"` to nothing else.
@@ -2687,6 +2762,31 @@ struct Dec<'p> {
 }
 
 impl Dec<'_> {
+    fn atom_id(&self, j: &J) -> R<u32> {
+        let atom = u32_(j)?;
+        match self.atoms_live.get(atom as usize) {
+            Some(true) => Ok(atom),
+            Some(false) => Err(invalid("an atom id names a freed atom.")),
+            None => Err(invalid("an atom id is out of range.")),
+        }
+    }
+
+    fn cell_id(&self, j: &J) -> R<u32> {
+        let cell = u32_(j)?;
+        if cell as usize >= self.cells_len {
+            return Err(invalid("a cell id is out of range."));
+        }
+        Ok(cell)
+    }
+
+    fn coro_id(&self, j: &J) -> R<u32> {
+        let coro = u32_(j)?;
+        if coro as usize >= self.coros_len {
+            return Err(invalid("a coroutine is out of range."));
+        }
+        Ok(coro)
+    }
+
     fn source_id(&self, j: Option<&J>) -> R<u32> {
         let Some(j) = j else {
             return Ok(0);
@@ -2822,6 +2922,10 @@ impl Dec<'_> {
         if id as usize >= self.heap_len {
             return Err(invalid("an object id is out of range."));
         }
+        #[cfg(feature = "labels")]
+        if self.labeled.contains(&id) {
+            return Err(invalid("an object id names a labeled value."));
+        }
         Ok(id)
     }
 
@@ -2849,7 +2953,7 @@ impl Dec<'_> {
                 on_rej: Slot::pack(self.val(at(j, 2)?)?),
                 derived: self.id(at(j, 3)?)?,
             },
-            "await" => Reaction::Await(u32_(at(j, 1)?)?),
+            "await" => Reaction::Await(self.coro_id(at(j, 1)?)?),
             "resolve" => Reaction::Resolve(self.id(at(j, 1)?)?),
             "comb" => Reaction::Comb {
                 comb: self.id(at(j, 1)?)?,
@@ -2928,7 +3032,7 @@ impl Dec<'_> {
                 };
                 FrameKind::Native(op, sub)
             }
-            Some("a") => FrameKind::Async(u32_(at(kind, 1)?)?),
+            Some("a") => FrameKind::Async(self.coro_id(at(kind, 1)?)?),
             Some("g") => {
                 let g = self.id(at(kind, 1)?)?;
                 let r = at(kind, 2)?;
@@ -2948,13 +3052,32 @@ impl Dec<'_> {
             .as_array()
             .ok_or_else(|| invalid("a frame's upvalues are not a list."))?
             .iter()
-            .map(u32_)
+            .map(|v| self.cell_id(v))
             .collect::<R<_>>()?;
+        if upvals.len() != func.meta.captures.len() {
+            return Err(invalid("a frame's upvalues do not match its captures."));
+        }
         let upvals = if upvals.is_empty() {
             vm.no_upvals.clone()
         } else {
             upvals.into()
         };
+        let yield_pc = u32_(at(j, 9)?)?;
+        if yield_pc != NO_YIELD {
+            let at = yield_pc as usize;
+            let valid = match func.code.get(at) {
+                Some(Op::Yield(_) | Op::YieldDrop(_)) => {
+                    at.checked_add(1).is_some_and(|next| next < func.code.len())
+                }
+                Some(Op::YieldStar(_)) => {
+                    at.checked_add(2).is_some_and(|next| next < func.code.len())
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(invalid("a frame's yield point is out of range."));
+            }
+        }
         Ok(Box::new(Frame {
             func,
             pc,
@@ -2965,7 +3088,7 @@ impl Dec<'_> {
             argc: u32_(at(j, 6)?)?,
             kind,
             is_base: boolean(at(j, 8)?)?,
-            yield_pc: u32_(at(j, 9)?)?,
+            yield_pc,
             depth: 0,
         }))
     }
@@ -3002,8 +3125,16 @@ impl Dec<'_> {
     fn gen_state(&self, vm: &Vm, j: &J) -> R<GenState> {
         Ok(match at(j, 0)?.as_str() {
             Some("done") => GenState::Done,
-            Some("susp") => GenState::Suspended(self.saved(vm, at(j, 1)?)?),
-            Some("run") => GenState::Running(self.saved(vm, at(j, 1)?)?),
+            Some("susp") => {
+                let saved = self.saved(vm, at(j, 1)?)?;
+                validate_suspended_generator(&saved)?;
+                GenState::Suspended(saved)
+            }
+            Some("run") => {
+                let saved = self.saved(vm, at(j, 1)?)?;
+                validate_running_generator(&saved)?;
+                GenState::Running(saved)
+            }
             _ => return Err(invalid("a generator's state is unknown.")),
         })
     }
@@ -3083,7 +3214,7 @@ impl Dec<'_> {
             .ok_or_else(|| invalid("properties are not a list."))?
         {
             items.push(Prop::new(
-                u32_(at(p, 0)?)?,
+                self.atom_id(at(p, 0)?)?,
                 self.val(at(p, 1)?)?,
                 u32_(at(p, 2)?)? as u8,
             ));
@@ -3167,7 +3298,7 @@ impl Dec<'_> {
                     .as_array()
                     .ok_or_else(|| invalid("a closure's cells are not a list."))?
                     .iter()
-                    .map(u32_)
+                    .map(|v| self.cell_id(v))
                     .collect::<R<_>>()?;
                 let p = vm.protos[proto].clone();
                 if upvals.len() != p.meta.captures.len() {
@@ -3194,7 +3325,7 @@ impl Dec<'_> {
                 Kind::Native {
                     f: *native,
                     data: self.slot(f(2)?)?,
-                    name: u32_(f(3)?)?,
+                    name: self.atom_id(f(3)?)?,
                     length: u32_(f(4)?)? as u8,
                     ctor: boolean(f(5)?)?,
                     fast: crate::builtins::fast_math_of(*native),
@@ -3312,7 +3443,7 @@ impl Dec<'_> {
                     J::Null => NsPath::ROOT,
                     p => self.id(p)?,
                 },
-                name: u32_(f(2)?)?,
+                name: self.atom_id(f(2)?)?,
             }),
             "r" => Kind::Resolvers {
                 promise: self.id(f(1)?)?,
@@ -3538,6 +3669,492 @@ impl Dec<'_> {
             _ => return Err(invalid("a job is unknown.")),
         })
     }
+}
+
+fn frame_slots(frame: &Frame) -> usize {
+    match frame.kind {
+        FrameKind::Native(..) => 0,
+        _ => frame.func.nlocals as usize,
+    }
+}
+
+/// Checks a frame's `base` fits `stack_len` slots, with at least the callee and receiver below it and its locals
+/// within the stack.
+fn validate_frame_base(frame: &Frame, base: usize, stack_len: usize) -> R<()> {
+    let fits = match frame.kind {
+        FrameKind::Native(..) => base <= stack_len,
+        _ => base
+            .checked_add(frame.func.nlocals as usize)
+            .is_some_and(|end| end <= stack_len),
+    };
+    if base < 2 || !fits {
+        return Err(invalid("a frame's stack slot is out of range."));
+    }
+    Ok(())
+}
+
+fn validate_handlers(
+    handlers: &[Handler],
+    range: std::ops::Range<usize>,
+    frame: &Frame,
+    base: usize,
+    stack_len: usize,
+) -> R<()> {
+    for h in &handlers[range] {
+        if h.pc as usize >= frame.func.code.len()
+            || (!matches!(frame.kind, FrameKind::Native(..))
+                && (h.sp as usize) < frame.func.nlocals as usize)
+            || base
+                .checked_add(h.sp as usize)
+                .is_none_or(|end| end > stack_len)
+        {
+            return Err(invalid("a handler is out of range."));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a saved frame's stack segment, its parked frames and its handlers fit the slots they carry, with the
+/// first frame's base at `first_base` slots into the segment.
+fn validate_saved_at(saved: &SavedFrame, first_base: usize) -> R<()> {
+    let Some(first) = saved.frame.as_deref() else {
+        if !saved.handlers.is_empty() || !saved.above.is_empty() || !saved.splits.is_empty() {
+            return Err(invalid(
+                "a saved frame without a frame holds handlers or frames.",
+            ));
+        }
+        return Ok(());
+    };
+    let stack_len = saved.stack.len();
+    let mut split = saved.splits.as_slice();
+    if let Some(s) = split.first()
+        && s.0 == GENERATOR_FIRST
+    {
+        if s.1 != 0 {
+            return Err(invalid("a generator's split is out of range."));
+        }
+        split = &split[1..];
+    }
+    let mut prev_j: Option<usize> = None;
+    let mut prev_start = 0usize;
+    for (j, start) in split {
+        let (j, start) = (*j as usize, *start as usize);
+        if j >= saved.above.len()
+            || prev_j.is_some_and(|prev| j <= prev)
+            || start < prev_start
+            || start > stack_len
+        {
+            return Err(invalid("a generator's split is out of range."));
+        }
+        if !matches!(saved.above[j].kind, FrameKind::Generator(..)) {
+            return Err(invalid("a generator's split names another frame."));
+        }
+        prev_j = Some(j);
+        prev_start = start;
+    }
+
+    let mut layout: Vec<(&Frame, usize, usize)> = Vec::with_capacity(saved.above.len() + 1);
+    let mut region_len = split.first().map_or(stack_len, |s| s.1 as usize);
+    validate_frame_base(first, first_base, region_len)?;
+    layout.push((first, first_base, region_len));
+    let mut region = 0usize;
+    let mut region_start = 0usize;
+    let mut prev: Option<(usize, usize)> = Some((first_base, frame_slots(first)));
+    for (i, frame) in saved.above.iter().enumerate() {
+        if region < split.len() && split[region].0 as usize == i {
+            region += 1;
+            region_start = split[region - 1].1 as usize;
+            let end = split.get(region).map_or(stack_len, |s| s.1 as usize);
+            region_len = end - region_start;
+            prev = None;
+        }
+        let stored = frame.base;
+        let base_off = if region == 0 {
+            stored.checked_add(first_base)
+        } else {
+            stored
+                .checked_add(2)
+                .and_then(|v| v.checked_sub(region_start))
+        }
+        .ok_or_else(|| invalid("a frame's stack slot is out of range."))?;
+        validate_frame_base(frame, base_off, region_len)?;
+        if let Some((prev_base, prev_slots)) = prev
+            && base_off < prev_base.saturating_add(prev_slots).saturating_add(2)
+        {
+            return Err(invalid("a frame's stack slot is out of range."));
+        }
+        prev = Some((base_off, frame_slots(frame)));
+        layout.push((frame, base_off, region_len));
+    }
+
+    let handlers = &saved.handlers;
+    let mut hbases = Vec::with_capacity(saved.above.len());
+    for frame in &saved.above {
+        let hbase = frame.hbase as usize;
+        if hbase > handlers.len() || hbases.last().is_some_and(|&prev| hbase < prev) {
+            return Err(invalid("a frame's handler base is out of range."));
+        }
+        hbases.push(hbase);
+    }
+    for (i, (frame, base_off, stack_len)) in layout.iter().enumerate() {
+        let start = if i == 0 { 0 } else { hbases[i - 1] };
+        let end = hbases.get(i).copied().unwrap_or(handlers.len());
+        validate_handlers(handlers, start..end, frame, *base_off, *stack_len)?;
+    }
+    Ok(())
+}
+
+fn heap_kind(vm: &Vm, id: Id) -> Option<&Kind> {
+    ((id as usize) < vm.heap.len()).then(|| &vm.heap[id as usize].kind)
+}
+
+/// Checks that `g` is a running generator (or async generator when `allow_async`) and that no other parked
+/// position names it.
+fn validate_running_generator_ref(
+    vm: &Vm,
+    g: Id,
+    allow_async: bool,
+    running: &mut rustc_hash::FxHashSet<Id>,
+) -> R<()> {
+    let fits = match heap_kind(vm, g) {
+        Some(Kind::Generator(GenState::Running(_))) => true,
+        Some(Kind::AsyncGenerator(a)) if allow_async => matches!(a.state, GenState::Running(_)),
+        _ => false,
+    };
+    if !fits {
+        return Err(invalid("a generator frame's generator is not running."));
+    }
+    if !running.insert(g) {
+        return Err(invalid("a generator is running twice."));
+    }
+    Ok(())
+}
+
+/// Whether a saved frame still holds parked frames or slots, as an active coroutine's empty saved frame does not.
+fn saved_frame_is_parked(saved: &SavedFrame) -> bool {
+    saved.frame.is_some()
+        || !saved.stack.is_empty()
+        || !saved.handlers.is_empty()
+        || !saved.above.is_empty()
+        || !saved.splits.is_empty()
+}
+
+/// Checks a coroutine's saved frame: restoring rewrites its base to just above the resumer's stack, splits name
+/// running generators one to one, and every generator frame is accounted for.
+fn validate_saved_coroutine(
+    vm: &Vm,
+    coro: u32,
+    saved: &SavedFrame,
+    running: &mut rustc_hash::FxHashSet<Id>,
+    active_coros: &rustc_hash::FxHashSet<u32>,
+) -> R<()> {
+    validate_saved_at(saved, 2)?;
+    let Some(first) = saved.frame.as_deref() else {
+        if !saved.stack.is_empty() {
+            return Err(invalid("a saved frame without a frame holds a stack."));
+        }
+        return Ok(());
+    };
+    if let FrameKind::Async(c2) = first.kind {
+        if c2 != coro {
+            return Err(invalid("a parked coroutine names another coroutine."));
+        }
+        if active_coros.contains(&c2) {
+            return Err(invalid("a coroutine is both running and parked."));
+        }
+    }
+    let first_generator = matches!(first.kind, FrameKind::Generator(..));
+    let has_generator_first = saved.splits.first().is_some_and(|s| s.0 == GENERATOR_FIRST);
+    if !(first_generator && saved.above.is_empty() && saved.splits.is_empty())
+        && first_generator != has_generator_first
+    {
+        return Err(invalid("a saved frame's splits don't match its frames."));
+    }
+    if first_generator && let FrameKind::Generator(g, _) = first.kind {
+        validate_running_generator_ref(vm, g, true, running)?;
+    }
+    let splits = if has_generator_first {
+        &saved.splits[1..]
+    } else {
+        saved.splits.as_slice()
+    };
+    let mut next = 0usize;
+    for (i, frame) in saved.above.iter().enumerate() {
+        if matches!(frame.kind, FrameKind::Async(_)) {
+            return Err(invalid("a parked frame holds an async coroutine."));
+        }
+        if let FrameKind::Generator(g, _) = frame.kind {
+            if splits.get(next).is_none_or(|s| s.0 as usize != i) {
+                return Err(invalid("a generator frame has no split."));
+            }
+            validate_running_generator_ref(vm, g, false, running)?;
+            next += 1;
+        }
+    }
+    if next != splits.len() {
+        return Err(invalid("a generator's split names another frame."));
+    }
+    Ok(())
+}
+
+/// Checks a running generator's kept resumer state: it has no frame of its own and holds nothing a resume would
+/// install on another frame.
+fn validate_running_generator(saved: &SavedFrame) -> R<()> {
+    validate_saved_at(saved, 2)?;
+    if saved.frame.is_some() {
+        return Err(invalid("a running generator holds a frame."));
+    }
+    Ok(())
+}
+
+/// Checks a suspended generator's saved frame: resuming keeps its stored base in its own stack, with no parked
+/// frames of its own.
+fn validate_suspended_generator(saved: &SavedFrame) -> R<()> {
+    let first_base = saved.frame.as_deref().map_or(2, |frame| frame.base);
+    validate_saved_at(saved, first_base)?;
+    if saved.frame.is_none() {
+        return Err(invalid("a suspended generator has no frame."));
+    }
+    if !saved.above.is_empty() || !saved.splits.is_empty() {
+        return Err(invalid("a suspended generator holds parked frames."));
+    }
+    Ok(())
+}
+
+/// Checks the active frames' bases, handlers and parked stacks fit the slots each stack holds, records each
+/// running generator so parked coroutines cannot name the same one, and records each running coroutine.
+fn validate_active_frames(
+    vm: &Vm,
+    running: &mut rustc_hash::FxHashSet<Id>,
+    active_coros: &mut rustc_hash::FxHashSet<u32>,
+) -> R<()> {
+    let frames = &vm.frames;
+    let handlers = vm.handlers_ref();
+    let mut prev_hbase = 0usize;
+    for (i, frame) in frames.iter().enumerate() {
+        if frame.is_base != (i == 0) {
+            return Err(invalid("a frame's base flag is invalid."));
+        }
+        if let FrameKind::Async(c) = frame.kind {
+            if !active_coros.insert(c) {
+                return Err(invalid("a coroutine is running twice."));
+            }
+            if vm
+                .coroutines
+                .get(c as usize)
+                .and_then(|co| co.saved.as_deref())
+                .is_some_and(saved_frame_is_parked)
+            {
+                return Err(invalid("a coroutine is both running and parked."));
+            }
+        }
+        let hbase = frame.hbase as usize;
+        if hbase > handlers.len() || (i == 0 && hbase != 0) || (i > 0 && hbase < prev_hbase) {
+            return Err(invalid("a frame's handler base is out of range."));
+        }
+        prev_hbase = hbase;
+    }
+    let mut segment_lens = vec![0usize; frames.len()];
+    let mut end = frames.len();
+    let mut seg_len = vm.stack.len();
+    while end > 0 {
+        let start = frames[..end]
+            .iter()
+            .rposition(|frame| matches!(frame.kind, FrameKind::Generator(..)))
+            .unwrap_or(0);
+        let mut prev: Option<(usize, usize)> = None;
+        for (offset, frame) in frames[start..end].iter().enumerate() {
+            validate_frame_base(frame, frame.base, seg_len)?;
+            if let Some((prev_base, prev_slots)) = prev
+                && frame.base < prev_base.saturating_add(prev_slots).saturating_add(2)
+            {
+                return Err(invalid("a frame's stack slot is out of range."));
+            }
+            prev = Some((frame.base, frame_slots(frame)));
+            segment_lens[start + offset] = seg_len;
+        }
+        if start == 0 {
+            if let Some(frame) = frames.first()
+                && let FrameKind::Generator(g, _) = frame.kind
+            {
+                validate_running_generator_ref(vm, g, true, running)?;
+            }
+            break;
+        }
+        let g = if let FrameKind::Generator(g, _) = frames[start].kind {
+            g
+        } else {
+            return Err(invalid("a generator frame's generator is not running."));
+        };
+        let stack_len = match heap_kind(vm, g) {
+            Some(Kind::Generator(GenState::Running(s))) => s.stack.len(),
+            Some(Kind::AsyncGenerator(_)) => {
+                return Err(invalid(
+                    "a generator frame above the base is not a sync generator.",
+                ));
+            }
+            _ => return Err(invalid("a generator frame's generator is not running.")),
+        };
+        if !running.insert(g) {
+            return Err(invalid("a generator is running twice."));
+        }
+        seg_len = stack_len;
+        end = start;
+    }
+    for (i, frame) in frames.iter().enumerate() {
+        let start = frame.hbase as usize;
+        let end = if i + 1 < frames.len() {
+            frames[i + 1].hbase as usize
+        } else {
+            handlers.len()
+        };
+        validate_handlers(handlers, start..end, frame, frame.base, segment_lens[i])?;
+    }
+    Ok(())
+}
+
+/// Checks that no restored object's prototype or namespace parent chain loops: the restored run would hang outside
+/// its step and time budgets following one.
+fn validate_heap_cycles(vm: &Vm) -> R<()> {
+    let len = vm.heap.len();
+    let mut state = vec![0u8; len];
+    let mut path = Vec::new();
+    for start in 0..len {
+        if state[start] != 0 {
+            continue;
+        }
+        path.clear();
+        let mut at = start;
+        loop {
+            if state[at] == 1 {
+                return Err(invalid("a restored object's prototype forms a cycle."));
+            }
+            if state[at] == 2 {
+                break;
+            }
+            state[at] = 1;
+            path.push(at);
+            let Some(next) = vm.heap[at].proto() else {
+                break;
+            };
+            at = next as usize;
+        }
+        for node in path.drain(..) {
+            state[node] = 2;
+        }
+    }
+    state.fill(0);
+    for start in 0..len {
+        if !matches!(vm.heap[start].kind, Kind::Namespace(_)) || state[start] != 0 {
+            continue;
+        }
+        path.clear();
+        let mut at = start;
+        loop {
+            if state[at] == 1 {
+                return Err(invalid("a namespace path forms a cycle."));
+            }
+            if state[at] == 2 {
+                break;
+            }
+            let Kind::Namespace(ns) = &vm.heap[at].kind else {
+                break;
+            };
+            state[at] = 1;
+            path.push(at);
+            if ns.is_root() {
+                break;
+            }
+            at = ns.parent as usize;
+        }
+        for node in path.drain(..) {
+            state[node] = 2;
+        }
+    }
+    state.fill(0);
+    for start in 0..len {
+        if !matches!(vm.heap[start].kind, Kind::Bound(_)) || state[start] != 0 {
+            continue;
+        }
+        path.clear();
+        let mut at = start;
+        loop {
+            if state[at] == 1 {
+                return Err(invalid("a bound function forms a cycle."));
+            }
+            if state[at] == 2 {
+                break;
+            }
+            let Kind::Bound(b) = &vm.heap[at].kind else {
+                break;
+            };
+            state[at] = 1;
+            path.push(at);
+            #[cfg(feature = "labels")]
+            let target = {
+                let mut cur = b.0;
+                let mut hops = 0usize;
+                while let Value::Lbl(l) = cur {
+                    if l as usize >= len || hops >= len {
+                        break;
+                    }
+                    hops += 1;
+                    cur = match &vm.heap[l as usize].kind {
+                        Kind::Labeled { value, .. } => *value,
+                        Kind::LabeledFrom(d) => d.value,
+                        _ => break,
+                    };
+                }
+                cur
+            };
+            #[cfg(not(feature = "labels"))]
+            let target = b.0;
+            let Value::Obj(next) = target else {
+                break;
+            };
+            if next as usize >= len {
+                break;
+            }
+            at = next as usize;
+        }
+        for node in path.drain(..) {
+            state[node] = 2;
+        }
+    }
+    Ok(())
+}
+
+/// Checks that every restored promise-combinator reaction names an existing combinator and an index and outstanding
+/// count that fit its result list.
+fn validate_comb_reactions(vm: &Vm) -> R<()> {
+    let check = |r: &Reaction| -> R<()> {
+        if let Reaction::Comb { comb, index } = *r {
+            let valid = matches!(
+                heap_kind(vm, comb),
+                Some(Kind::Combinator(c))
+                    if (index as usize) < c.values.len()
+                        && c.remaining > 0
+                        && c.remaining <= c.values.len()
+            );
+            if !valid {
+                return Err(invalid("a promise combinator index is out of range."));
+            }
+        }
+        Ok(())
+    };
+    for o in vm.heap.iter() {
+        if let Kind::Promise(p) = &o.kind {
+            for r in p.reactions.iter() {
+                check(r)?;
+            }
+        }
+    }
+    for job in &vm.jobs {
+        if let Job::Reaction { reaction, .. } = job {
+            check(reaction)?;
+        }
+    }
+    Ok(())
 }
 
 fn pairs(j: &J) -> R<Vec<(String, String)>> {
@@ -3891,10 +4508,21 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         }
         labeled
     };
+    let (bufs_len, atoms_len) = vm.atoms.counts();
+    let atoms_live: Vec<bool> = (0..atoms_len)
+        .map(|a| {
+            vm.atoms
+                .atom_str_get(a as u32)
+                .is_some_and(|s| s != crate::strings::NO_ATOM)
+        })
+        .collect();
     let dec = Dec {
         natives: natives(),
         heap_len: base.heap + rest.len(),
-        bufs_len: vm.atoms.counts().0,
+        bufs_len,
+        atoms_live,
+        cells_len: base.cells + field_list(st, "cells")?.len(),
+        coros_len: field_list(st, "coroutines")?.len(),
         protos: vm.protos.len(),
         sources: restored_sources,
         #[cfg(feature = "labels")]
@@ -3937,7 +4565,9 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     }) {
         return Err(invalid("a labeled value reference names no labeled value."));
     }
-    // Every heap object is decoded; verify weak collection keys are not host namespaces (matching `weak_key`).
+    // Every heap object is decoded; prototype, namespace and bound-function chains must end.
+    validate_heap_cycles(vm)?;
+    // Verify weak collection keys are not host namespaces (matching `weak_key`).
     for o in vm.heap.iter() {
         match &o.kind {
             Kind::WeakMap(m) => {
@@ -3989,13 +4619,30 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .collect::<R<_>>()?;
     vm.recount_frames();
     *vm.handlers_mut() = dec.handlers(field(st, "handlers")?)?;
+    let coroutines = field_list(st, "coroutines")?
+        .iter()
+        .map(|c| {
+            Ok(Coroutine {
+                saved: match at(c, 0)? {
+                    J::Null => None,
+                    sv => Some(dec.saved(vm, sv)?),
+                },
+                promise: dec.opt_id(at(c, 1)?)?,
+            })
+        })
+        .collect::<R<Vec<_>>>()?;
+    vm.coroutines = coroutines;
+    let mut running_generators = rustc_hash::FxHashSet::default();
+    let mut active_coros = rustc_hash::FxHashSet::default();
+    validate_active_frames(vm, &mut running_generators, &mut active_coros)?;
     vm.globals = dec.vals(field(st, "globals")?)?;
     if vm.globals.len() != vm.global_names.len() {
         return Err(invalid("the program's globals do not match."));
     }
     vm.global_map.clear();
     for g in field_list(st, "globalMap")? {
-        vm.global_map.insert(u32_(at(g, 0)?)?, dec.val(at(g, 1)?)?);
+        vm.global_map
+            .insert(dec.atom_id(at(g, 0)?)?, dec.val(at(g, 1)?)?);
     }
     let templates: Vec<Option<Id>> = field_list(st, "templates")?
         .iter()
@@ -4009,18 +4656,18 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         .iter()
         .map(|j| dec.job(j))
         .collect::<R<_>>()?;
-    vm.coroutines = field_list(st, "coroutines")?
-        .iter()
-        .map(|c| {
-            Ok(Coroutine {
-                saved: match at(c, 0)? {
-                    J::Null => None,
-                    sv => Some(dec.saved(vm, sv)?),
-                },
-                promise: dec.opt_id(at(c, 1)?)?,
-            })
-        })
-        .collect::<R<_>>()?;
+    validate_comb_reactions(vm)?;
+    for (coro, co) in vm.coroutines.iter().enumerate() {
+        if let Some(saved) = co.saved.as_deref() {
+            validate_saved_coroutine(
+                vm,
+                coro as u32,
+                saved,
+                &mut running_generators,
+                &active_coros,
+            )?;
+        }
+    }
     vm.logs = field_list(st, "logs")?
         .iter()
         .map(string)
@@ -4209,21 +4856,33 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     vm.arrays_walked = field(st, "arraysWalked")?
         .as_bool()
         .ok_or_else(|| invalid("the array-iteration protector is malformed."))?;
+    let heap_len = vm.heap.len();
     vm.lazy_builtins = match st.get("lazyBuiltins") {
         Some(ids) => ids
             .as_array()
             .ok_or_else(|| invalid("the lazy built-ins are malformed."))?
             .iter()
-            .map(u32_)
+            .map(|id| dec.id(id))
             .collect::<R<_>>()?,
         None => Vec::new(),
     };
     let std = field_list(st, "std")?;
-    let id = |i: usize| -> R<Id> {
+    let raw = |i: usize| -> R<u32> {
         u32_(
             std.get(i)
                 .ok_or_else(|| invalid("built-in prototypes are missing."))?,
         )
+    };
+    let id = |i: usize| -> R<Id> {
+        let id = raw(i)?;
+        if id as usize >= heap_len {
+            return Err(invalid("a built-in prototype is out of range."));
+        }
+        #[cfg(feature = "labels")]
+        if dec.labeled.contains(&id) {
+            return Err(invalid("an object id names a labeled value."));
+        }
+        Ok(id)
     };
     let realm = &mut vm.realm.std;
     realm.regexp = id(0)?;
@@ -4239,14 +4898,26 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     realm.url = id(10)?;
     realm.params = id(11)?;
     realm.headers = id(12)?;
-    realm.loaded = id(13)? as u16;
+    realm.loaded =
+        u16::try_from(raw(13)?).map_err(|_| invalid("the built-in groups are malformed."))?;
     realm.array_buffer = id(14)?;
     let typed = std
         .get(15)
         .and_then(J::as_array)
         .ok_or_else(|| invalid("built-in prototypes are missing."))?;
-    for (i, t) in typed.iter().enumerate().take(realm.typed.len()) {
-        realm.typed[i] = u32_(t)?;
+    if typed.len() != realm.typed.len() {
+        return Err(invalid("built-in prototypes are missing."));
+    }
+    for (i, t) in typed.iter().enumerate() {
+        let id = u32_(t)?;
+        if id as usize >= heap_len {
+            return Err(invalid("a built-in prototype is out of range."));
+        }
+        #[cfg(feature = "labels")]
+        if dec.labeled.contains(&id) {
+            return Err(invalid("an object id names a labeled value."));
+        }
+        realm.typed[i] = id;
     }
     realm.bigint = id(16)?;
     realm.data_view = id(17)?;
@@ -4845,6 +5516,1181 @@ mod tests {
                 err.to_string().contains("position map"),
                 "unexpected module error for {bad}: {err}"
             );
+        }
+    }
+
+    /// A suspended state whose active frames include a closure with a captured cell, and whose heap holds that
+    /// closure; the program loops in the closure until the test suspends it.
+    #[cfg(feature = "compiler")]
+    fn suspended_closure_state() -> (crate::Runtime, Snapshot) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use crate::{ProgramOptions, RunOutcome, Runtime};
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let sent = Arc::new(AtomicBool::new(false));
+        let rt = Runtime::make().globals(move |_| {
+            let tx = tx.clone();
+            let sent = sent.clone();
+            [(
+                "tick",
+                HostFunction::new(move |_, _| {
+                    if !sent.swap(true, Ordering::Relaxed) {
+                        let _ = tx.send(());
+                    }
+                    HostValue::Undefined
+                }),
+            )]
+        });
+        let code = r#"
+            let x = 1;
+            const f = () => {
+                let s = 0;
+                while (true) {
+                    x++;
+                    s = (s + 1) % 7;
+                    tick();
+                }
+            };
+            f();
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let (outcome, state) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                loop {
+                    match suspender.suspend(None) {
+                        Ok(RunOutcome::Suspended(s)) => return s.state,
+                        Ok(other) => panic!("expected a suspended run, got {other:?}"),
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("suspend failed: {}", e.message),
+                    }
+                }
+            });
+            let out = program.run_resumable().expect("not interrupted");
+            let state = h.join().unwrap();
+            assert!(
+                matches!(out, RunOutcome::Suspended(_)),
+                "expected a suspended run"
+            );
+            (out, state)
+        });
+        let _ = outcome;
+        (rt, state)
+    }
+
+    #[cfg(feature = "compiler")]
+    fn tamper_state(state: &Snapshot, edit: impl FnOnce(&mut J)) -> Snapshot {
+        let mut tampered = state.clone();
+        edit(&mut tampered.0["state"]);
+        tampered.0["header"]["state"] = json!(state_hash(&tampered.0["state"]));
+        tampered
+    }
+
+    #[cfg(feature = "compiler")]
+    fn expect_restore_rejected(rt: &crate::Runtime, tampered: Snapshot, needle: &str) {
+        match rt.resume(&tampered) {
+            Ok(_) => {
+                panic!("forged snapshot was accepted; expected an error containing {needle:?}");
+            }
+            Err(e) => assert!(
+                e.message.contains(needle),
+                "unexpected refusal message: {}",
+                e.message
+            ),
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_frame_base_out_of_range_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let stack_len = state.0["state"]["stack"].as_array().unwrap().len();
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let frame = frames
+            .iter()
+            .position(|f| !f[3].as_array().unwrap().is_empty())
+            .expect("a closure frame with upvalues");
+        for base in [stack_len + 1, stack_len] {
+            let tampered = tamper_state(&state, |st| {
+                st["frames"][frame][2] = json!(base);
+            });
+            expect_restore_rejected(&rt, tampered, "stack slot is out of range");
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_frame_upvalue_count_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let frame = frames
+            .iter()
+            .position(|f| !f[3].as_array().unwrap().is_empty())
+            .expect("a closure frame with upvalues");
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][frame][3] = json!([]);
+        });
+        expect_restore_rejected(&rt, tampered, "upvalues");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_frame_upvalue_cell_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let frame = frames
+            .iter()
+            .position(|f| !f[3].as_array().unwrap().is_empty())
+            .expect("a closure frame with upvalues");
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][frame][3][0] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "cell id is out of range");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_frame_async_coroutine_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let frame = frames
+            .iter()
+            .position(|f| !f[3].as_array().unwrap().is_empty())
+            .expect("a closure frame with upvalues");
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][frame][7] = json!(["a", 999]);
+        });
+        expect_restore_rejected(&rt, tampered, "coroutine is out of range");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_closure_cell_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let heap = state.0["state"]["heap"].as_array().unwrap();
+        let closure = heap
+            .iter()
+            .position(|o| o[3][0].as_str() == Some("c") && !o[3][2].as_array().unwrap().is_empty())
+            .expect("a closure with upvalues");
+        let tampered = tamper_state(&state, |st| {
+            st["heap"][closure][3][2][0] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "cell id is out of range");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_builtin_prototype_ids_are_refused() {
+        let (rt, state) = suspended_closure_state();
+        let tampered = tamper_state(&state, |st| {
+            st["std"][1] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "built-in prototype is out of range");
+        let tampered = tamper_state(&state, |st| {
+            st["std"][15][0] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "built-in prototype is out of range");
+    }
+
+    #[cfg(feature = "compiler")]
+    fn suspended_state(code: &str) -> (crate::Runtime, Snapshot) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use crate::{ProgramOptions, RunOutcome, Runtime};
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let sent = Arc::new(AtomicBool::new(false));
+        let rt = Runtime::make().globals(move |_| {
+            let tx = tx.clone();
+            let sent = sent.clone();
+            [(
+                "tick",
+                HostFunction::new(move |_, _| {
+                    if !sent.swap(true, Ordering::Relaxed) {
+                        let _ = tx.send(());
+                    }
+                    HostValue::Undefined
+                }),
+            )]
+        });
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let (outcome, state) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                loop {
+                    match suspender.suspend(None) {
+                        Ok(RunOutcome::Suspended(s)) => return s.state,
+                        Ok(other) => panic!("expected a suspended run, got {other:?}"),
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("suspend failed: {}", e.message),
+                    }
+                }
+            });
+            let out = program.run_resumable().expect("not interrupted");
+            let state = h.join().unwrap();
+            assert!(
+                matches!(out, RunOutcome::Suspended(_)),
+                "expected a suspended run"
+            );
+            (out, state)
+        });
+        let _ = outcome;
+        (rt, state)
+    }
+
+    #[cfg(feature = "compiler")]
+    fn saved_generator(state: &mut J) -> &mut J {
+        state["heap"]
+            .as_array_mut()
+            .expect("heap")
+            .iter_mut()
+            .find(|o| {
+                o[3][0].as_str() == Some("gen")
+                    && o[3][1][0].as_str() == Some("susp")
+                    && o[3][1][1][0].is_array()
+            })
+            .map(|o| &mut o[3][1][1])
+            .expect("a suspended generator")
+    }
+
+    #[cfg(feature = "compiler")]
+    fn suspended_generator_proto(state: &Snapshot) -> usize {
+        state.0["state"]["heap"]
+            .as_array()
+            .expect("heap")
+            .iter()
+            .find(|o| {
+                o[3][0].as_str() == Some("gen")
+                    && o[3][1][0].as_str() == Some("susp")
+                    && o[3][1][1][0].is_array()
+            })
+            .and_then(|o| o[3][1][1][0][0].as_u64())
+            .map(|p| p as usize)
+            .expect("a suspended generator's frame")
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_suspended_generator_base_is_refused() {
+        let code = r#"
+            function* gen() {
+                const local = 1;
+                yield local;
+            }
+            const g = gen();
+            g.next();
+            while (true) {
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        for base in [0, 1_000_000] {
+            let tampered = tamper_state(&state, |st| {
+                saved_generator(st)[0][2] = json!(base);
+            });
+            expect_restore_rejected(&rt, tampered, "stack slot is out of range");
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_yield_point_is_refused() {
+        let (rt, state) = suspended_closure_state();
+        let frame = state.0["state"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|f| f[7][0].as_str() == Some("n"))
+            .expect("a normal frame");
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][frame][9] = json!(4_000_000);
+        });
+        expect_restore_rejected(&rt, tampered, "yield point is out of range.");
+
+        let code = r#"
+            function* gen() {
+                const local = 1;
+                yield local;
+            }
+            const g = gen();
+            g.next();
+            while (true) {
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        let proto = suspended_generator_proto(&state);
+        let mut restored = rt.resume(&state).expect("original state restores");
+        let code_len = restored.vm().protos[proto].code.len();
+        assert!(code_len > 0);
+        for yield_pc in [4_000_000u32, (code_len - 1) as u32] {
+            let tampered = tamper_state(&state, |st| {
+                saved_generator(st)[0][9] = json!(yield_pc);
+            });
+            expect_restore_rejected(&rt, tampered, "yield point is out of range.");
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_handler_stack_point_is_refused() {
+        let code = r#"
+            function work() {
+                let local = 1;
+                try {
+                    while (true) {
+                        local++;
+                        tick();
+                    }
+                } catch (e) {
+                    return local + e;
+                }
+            }
+            work();
+        "#;
+        let (rt, state) = suspended_state(code);
+        assert!(!state.0["state"]["handlers"].as_array().unwrap().is_empty());
+        for sp in [0, 999] {
+            let tampered = tamper_state(&state, |st| {
+                st["handlers"][0][1] = json!(sp);
+            });
+            expect_restore_rejected(&rt, tampered, "handler is out of range.");
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_saved_frame_split_is_refused() {
+        let code = r#"
+            function* gen() {
+                const local = 1;
+                yield local;
+            }
+            const g = gen();
+            g.next();
+            while (true) {
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        let tampered = tamper_state(&state, |st| {
+            let saved = saved_generator(st);
+            let frame = saved[0].clone();
+            let items = saved.as_array_mut().unwrap();
+            items.push(json!([frame]));
+            items.push(json!([[0, 999_999]]));
+        });
+        expect_restore_rejected(&rt, tampered, "split is out of range.");
+
+        let tampered = tamper_state(&state, |st| {
+            let saved = saved_generator(st);
+            let mut frame = saved[0].clone();
+            frame[7] = json!(["n"]);
+            let items = saved.as_array_mut().unwrap();
+            items.push(json!([frame]));
+            items.push(json!([[0, 0]]));
+        });
+        expect_restore_rejected(&rt, tampered, "split names another frame.");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_atom_ids_are_refused() {
+        let code = r#"
+            const holder = { value: 1 };
+            while (true) {
+                holder.value++;
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        assert!(!state.0["state"]["globalMap"].as_array().unwrap().is_empty());
+        let tampered = tamper_state(&state, |st| {
+            st["globalMap"][0][0] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "atom id is out of range.");
+
+        let object = state.0["state"]["heap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|o| !o[2].as_array().unwrap().is_empty())
+            .expect("a heap object with a property");
+        let tampered = tamper_state(&state, |st| {
+            st["heap"][object][2][0][0] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "atom id is out of range.");
+    }
+
+    #[cfg(feature = "compiler")]
+    fn saved_coroutine(state: &mut J) -> &mut J {
+        state["coroutines"]
+            .as_array_mut()
+            .expect("coroutines")
+            .iter_mut()
+            .find_map(|c| (!c[0].is_null()).then_some(&mut c[0]))
+            .expect("a saved coroutine")
+    }
+
+    #[cfg(feature = "compiler")]
+    fn running_generator_saved(state: &mut J) -> &mut J {
+        state["heap"]
+            .as_array_mut()
+            .expect("heap")
+            .iter_mut()
+            .find(|o| o[3][0].as_str() == Some("gen") && o[3][1][0].as_str() == Some("run"))
+            .map(|o| &mut o[3][1][1])
+            .expect("a running generator")
+    }
+
+    #[cfg(feature = "compiler")]
+    fn running_generator_id(state: &Snapshot) -> u64 {
+        state.0["state"]["frames"]
+            .as_array()
+            .expect("frames")
+            .iter()
+            .find_map(|f| (f[7][0].as_str() == Some("g")).then(|| f[7][1].as_u64()))
+            .flatten()
+            .expect("a generator frame")
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_freed_atom_ids_are_refused() {
+        let code = r#"
+            const holder = { value: 1 };
+            const key = "k" + String(1);
+            holder[key] = 2;
+            while (true) {
+                holder.value++;
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        let base_atoms = state.0["header"]["base"][2].as_u64().unwrap();
+        let atom_index = state.0["state"]["atoms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|a| !a.is_null())
+            .expect("a saved atom");
+        let atom = base_atoms + atom_index as u64;
+        let object = state.0["state"]["heap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|o| !o[2].as_array().unwrap().is_empty())
+            .expect("a heap object with a property");
+        let tampered = tamper_state(&state, |st| {
+            st["atoms"][atom_index] = json!(null);
+            st["heap"][object][2][0][0] = json!(atom);
+        });
+        expect_restore_rejected(&rt, tampered, "freed atom");
+
+        let tampered = tamper_state(&state, |st| {
+            st["atoms"][atom_index] = json!(null);
+            st["globalMap"][0][0] = json!(atom);
+        });
+        expect_restore_rejected(&rt, tampered, "freed atom");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_running_generator_saved_state_is_refused() {
+        let code = r#"
+            function* gen() {
+                let n = 0;
+                while (true) {
+                    n++;
+                    tick();
+                }
+            }
+            const g = gen();
+            g.next();
+        "#;
+        let (rt, state) = suspended_state(code);
+        let tampered = tamper_state(&state, |st| {
+            running_generator_saved(st)[2] = json!([[0, 0]]);
+        });
+        expect_restore_rejected(&rt, tampered, "holds handlers or frames");
+
+        let code = r#"
+            function* gen() {
+                const local = 1;
+                yield local;
+            }
+            const g = gen();
+            g.next();
+            while (true) {
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        let tampered = tamper_state(&state, |st| {
+            let generator = st["heap"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|o| o[3][0].as_str() == Some("gen") && o[3][1][0].as_str() == Some("susp"))
+                .expect("a suspended generator");
+            generator[3][1][0] = json!("run");
+        });
+        expect_restore_rejected(&rt, tampered, "holds a frame");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_suspended_generator_parked_frames_are_refused() {
+        let code = r#"
+            function* gen() {
+                const local = 1;
+                yield local;
+            }
+            const g = gen();
+            g.next();
+            while (true) {
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        let tampered = tamper_state(&state, |st| {
+            let saved = saved_generator(st);
+            let mut above = saved[0].clone();
+            above[7] = json!(["n"]);
+            above[2] = json!(200);
+            let items = saved.as_array_mut().unwrap();
+            items[1]
+                .as_array_mut()
+                .unwrap()
+                .extend(std::iter::repeat_n(json!(null), 500));
+            items.push(json!([above]));
+        });
+        expect_restore_rejected(&rt, tampered, "holds parked frames");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_duplicate_or_invalid_active_generator_frames_are_refused() {
+        let code = r#"
+            function* gen() {
+                let n = 0;
+                while (true) {
+                    n++;
+                    tick();
+                }
+            }
+            const g = gen();
+            g.next();
+        "#;
+        let (rt, state) = suspended_state(code);
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let gi = frames
+            .iter()
+            .position(|f| f[7][0].as_str() == Some("g"))
+            .expect("a generator frame");
+        assert!(gi > 0);
+        let kind = frames[gi][7].clone();
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][0][7] = kind.clone();
+        });
+        expect_restore_rejected(&rt, tampered, "running twice");
+
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][0][7] = json!(["g", 0, "i"]);
+        });
+        expect_restore_rejected(&rt, tampered, "not running");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_coroutine_saved_splits_are_refused() {
+        let code = r#"
+            async function waiting() {
+                await new Promise(() => {});
+            }
+            function* gen() {
+                let n = 0;
+                while (true) {
+                    n++;
+                    tick();
+                }
+            }
+            waiting();
+            const g = gen();
+            g.next();
+        "#;
+        let (rt, state) = suspended_state(code);
+        let g = running_generator_id(&state);
+
+        let tampered = tamper_state(&state, |st| {
+            let saved = saved_coroutine(st).as_array_mut().unwrap();
+            saved.push(json!([]));
+            saved.push(json!([[GENERATOR_FIRST, 0]]));
+        });
+        expect_restore_rejected(&rt, tampered, "splits");
+
+        let tampered = tamper_state(&state, |st| {
+            let saved = saved_coroutine(st).as_array_mut().unwrap();
+            saved[0][7] = json!(["g", 0, "i"]);
+            saved.push(json!([]));
+            saved.push(json!([[GENERATOR_FIRST, 0]]));
+        });
+        expect_restore_rejected(&rt, tampered, "not running");
+
+        let tampered = tamper_state(&state, |st| {
+            let saved = saved_coroutine(st);
+            let mut above = saved[0].clone();
+            above[7] = json!(["g", 0, "i"]);
+            above[2] = json!(50);
+            let saved = saved.as_array_mut().unwrap();
+            saved[1]
+                .as_array_mut()
+                .unwrap()
+                .extend(std::iter::repeat_n(json!(null), 500));
+            saved.push(json!([above]));
+            saved.push(json!([[0, 50]]));
+        });
+        expect_restore_rejected(&rt, tampered, "not running");
+
+        let tampered = tamper_state(&state, |st| {
+            let saved = saved_coroutine(st);
+            let mut above = saved[0].clone();
+            above[7] = json!(["g", g, "i"]);
+            above[2] = json!(200);
+            let saved = saved.as_array_mut().unwrap();
+            saved[1]
+                .as_array_mut()
+                .unwrap()
+                .extend(std::iter::repeat_n(json!(null), 500));
+            saved.push(json!([above]));
+        });
+        expect_restore_rejected(&rt, tampered, "has no split");
+
+        let tampered = tamper_state(&state, |st| {
+            let saved = saved_coroutine(st);
+            let mut above = saved[0].clone();
+            above[7] = json!(["g", g, "i"]);
+            above[2] = json!(50);
+            let saved = saved.as_array_mut().unwrap();
+            saved[1]
+                .as_array_mut()
+                .unwrap()
+                .extend(std::iter::repeat_n(json!(null), 500));
+            saved.push(json!([above]));
+            saved.push(json!([[0, 50]]));
+        });
+        expect_restore_rejected(&rt, tampered, "running twice");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_async_generator_active_frame_above_base_is_refused() {
+        let code = r#"
+            function* gen() {
+                let n = 0;
+                while (true) {
+                    n++;
+                    tick();
+                }
+            }
+            const g = gen();
+            g.next();
+        "#;
+        let (rt, state) = suspended_state(code);
+        let tampered = tamper_state(&state, |st| {
+            let idx = st["heap"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|o| o[3][0].as_str() == Some("gen") && o[3][1][0].as_str() == Some("run"))
+                .expect("a running generator");
+            let saved = st["heap"][idx][3][1].clone();
+            st["heap"][idx][3] = json!(["ag", saved, 2, []]);
+        });
+        expect_restore_rejected(&rt, tampered, "not a sync generator");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_combiner_reaction_index_is_refused() {
+        let code = r#"
+            const pending = new Promise(() => {});
+            const combined = Promise.all([pending]);
+            if (combined) {
+                while (true) {
+                    tick();
+                }
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        let tampered = tamper_state(&state, |st| {
+            let mut found = false;
+            for o in st["heap"].as_array_mut().unwrap() {
+                if o[3][0].as_str() == Some("p") {
+                    for r in o[3][2].as_array_mut().unwrap() {
+                        if r[0].as_str() == Some("comb") {
+                            r[2] = json!(9);
+                            found = true;
+                        }
+                    }
+                }
+            }
+            assert!(found, "a combinator reaction");
+        });
+        expect_restore_rejected(&rt, tampered, "combinator");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_cyclic_prototype_and_namespace_parent_are_refused() {
+        let code = r#"
+            const holder = { value: 1 };
+            while (true) {
+                holder.value++;
+                tick();
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        let base_heap = state.0["header"]["base"][0].as_u64().unwrap();
+        let object = state.0["state"]["heap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|o| !o[2].as_array().unwrap().is_empty())
+            .expect("a heap object with a property");
+        let id = base_heap + object as u64;
+        let tampered = tamper_state(&state, |st| {
+            st["heap"][object][0] = json!(id);
+        });
+        expect_restore_rejected(&rt, tampered, "prototype forms a cycle");
+
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use crate::{Namespace, ProgramOptions, RunOutcome, Runtime};
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let sent = Arc::new(AtomicBool::new(false));
+        let rt = Runtime::make().globals(move |_| {
+            let tx = tx.clone();
+            let sent = sent.clone();
+            [
+                (
+                    "ns",
+                    HostValue::Namespace(Namespace::new(
+                        |_| Ok(Vec::new()),
+                        |_| -> crate::Resolved { crate::Failure::missing("none").into() },
+                    )),
+                ),
+                (
+                    "tick",
+                    HostValue::Function(HostFunction::new(move |_, _| {
+                        if !sent.swap(true, Ordering::Relaxed) {
+                            let _ = tx.send(());
+                        }
+                        HostValue::Undefined
+                    })),
+                ),
+            ]
+        });
+        let code = r#"
+            const sub = ns.child;
+            while (true) {
+                if (sub) {
+                    tick();
+                }
+            }
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let (outcome, state) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                loop {
+                    match suspender.suspend(None) {
+                        Ok(RunOutcome::Suspended(s)) => return s.state,
+                        Ok(other) => panic!("expected a suspended run, got {other:?}"),
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("suspend failed: {}", e.message),
+                    }
+                }
+            });
+            let out = program.run_resumable().expect("not interrupted");
+            let state = h.join().unwrap();
+            assert!(
+                matches!(out, RunOutcome::Suspended(_)),
+                "expected a suspended run"
+            );
+            (out, state)
+        });
+        let _ = outcome;
+        let base_heap = state.0["header"]["base"][0].as_u64().unwrap();
+        let child = state.0["state"]["heap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .find_map(|(i, o)| (o[3][0].as_str() == Some("t") && !o[3][1].is_null()).then_some(i))
+            .expect("a namespace path");
+        let id = base_heap + child as u64;
+        let tampered = tamper_state(&state, |st| {
+            st["heap"][child][3][1] = json!(id);
+        });
+        expect_restore_rejected(&rt, tampered, "namespace path forms a cycle");
+    }
+
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    #[test]
+    fn labeled_heap_ids_are_refused_outside_labeled_values() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use crate::{Decision, ProgramOptions, RunOutcome, Runtime, Verdict};
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let sent = Arc::new(AtomicBool::new(false));
+        let rt = Runtime::make()
+            .labels(|_: &Decision<'_>| Ok(Verdict::Allow))
+            .globals(move |_| {
+                let tx = tx.clone();
+                let sent = sent.clone();
+                [(
+                    "tick",
+                    HostFunction::new(move |_, _| {
+                        if !sent.swap(true, Ordering::Relaxed) {
+                            let _ = tx.send(());
+                        }
+                        HostValue::from(1.0).labeled(crate::Labels::new(["secret"]))
+                    }),
+                )]
+            });
+        let code = r#"
+            const holder = { value: 1 };
+            const other = {};
+            let seen = tick();
+            while (true) {
+                other.x = holder.value++;
+                seen = tick();
+            }
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let state = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                loop {
+                    match suspender.suspend(None) {
+                        Ok(RunOutcome::Suspended(s)) => return s.state,
+                        Ok(other) => panic!("expected a suspended run, got {other:?}"),
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("suspend failed: {}", e.message),
+                    }
+                }
+            });
+            let out = program.run_resumable().expect("not interrupted");
+            let state = h.join().unwrap();
+            assert!(matches!(out, RunOutcome::Suspended(_)));
+            state
+        });
+        let base_heap = state.0["header"]["base"][0].as_u64().unwrap();
+        let heap = state.0["state"]["heap"].as_array().unwrap();
+        let other = heap
+            .iter()
+            .position(|o| !o[2].as_array().unwrap().is_empty())
+            .expect("a heap object");
+        let extra_id = base_heap + heap.len() as u64;
+
+        let tampered = tamper_state(&state, |st| {
+            st["heap"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!([null, 0, [], ["lb", 1, 0]]));
+            st["heap"][other][0] = json!(extra_id);
+        });
+        expect_restore_rejected(&rt, tampered, "an object id names a labeled value");
+
+        let tampered = tamper_state(&state, |st| {
+            st["heap"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!([null, 0, [], ["lb", 1, 0]]));
+            st["std"][1] = json!(extra_id);
+        });
+        expect_restore_rejected(&rt, tampered, "an object id names a labeled value");
+
+        // A bound function cycling back to itself through a labeled wrapper must also be refused.
+        let bound_id = extra_id + 1;
+        let tampered = tamper_state(&state, |st| {
+            let h = st["heap"].as_array_mut().unwrap();
+            h.push(json!([null, 0, [], ["lb", format!("o{bound_id}"), 0]]));
+            h.push(json!([null, 0, [], ["b", format!("l{extra_id}"), "u", []]]));
+        });
+        expect_restore_rejected(&rt, tampered, "bound function forms a cycle");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_duplicate_combinator_reaction_resumes_and_settles() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use crate::{HostFunction, HostValue, ProgramOptions, RunOutcome, Runtime};
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let sent = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let release_gate = release.clone();
+        let rt = Runtime::make().globals(move |_| {
+            let tx = tx.clone();
+            let sent = sent.clone();
+            let release = release.clone();
+            [(
+                "tick",
+                HostFunction::new(move |_, _| {
+                    if !sent.swap(true, Ordering::Relaxed) {
+                        let _ = tx.send(());
+                    }
+                    HostValue::Bool(release.load(Ordering::Relaxed))
+                }),
+            )]
+        });
+        let code = r#"
+            let resolvePending;
+            const pending = new Promise((r) => { resolvePending = r; });
+            const combined = Promise.all([pending]);
+            while (true) {
+                if (tick()) {
+                    resolvePending(1);
+                    const v = await combined;
+                    return v;
+                }
+            }
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let (outcome, state) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                loop {
+                    match suspender.suspend(None) {
+                        Ok(RunOutcome::Suspended(s)) => return s.state,
+                        Ok(other) => panic!("expected a suspended run, got {other:?}"),
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("suspend failed: {}", e.message),
+                    }
+                }
+            });
+            let out = program.run_resumable().expect("not interrupted");
+            let state = h.join().unwrap();
+            assert!(
+                matches!(out, RunOutcome::Suspended(_)),
+                "expected a suspended run"
+            );
+            (out, state)
+        });
+        let _ = outcome;
+        let tampered = tamper_state(&state, |st| {
+            let mut found = false;
+            for o in st["heap"].as_array_mut().unwrap() {
+                if o[3][0].as_str() == Some("p") {
+                    let reactions = o[3][2].as_array_mut().unwrap();
+                    if let Some(comb) = reactions
+                        .iter()
+                        .find(|r| r[0].as_str() == Some("comb"))
+                        .cloned()
+                    {
+                        reactions.push(comb);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            assert!(found, "a combinator reaction");
+        });
+        release_gate.store(true, Ordering::Relaxed);
+        let out = match rt.resume(&tampered).unwrap().run_resumable().unwrap() {
+            crate::RunOutcome::Done(o) => o.json().unwrap(),
+            crate::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+        };
+        assert_eq!(out, json!([1]));
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_bound_function_cycle_is_refused() {
+        let code = r#"
+            const f = (function (a) { return a; }).bind(null, 1);
+            while (true) {
+                if (f) {
+                    tick();
+                }
+            }
+        "#;
+        let (rt, state) = suspended_state(code);
+        let base_heap = state.0["header"]["base"][0].as_u64().unwrap();
+        let bound = state.0["state"]["heap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|o| o[3][0].as_str() == Some("b"))
+            .expect("a bound function");
+        let id = base_heap + bound as u64;
+        let tampered = tamper_state(&state, |st| {
+            st["heap"][bound][3][1] = json!(format!("o{id}"));
+        });
+        expect_restore_rejected(&rt, tampered, "bound function forms a cycle");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_active_and_parked_coroutine_is_refused() {
+        let code = r#"
+            async function waiting() {
+                await new Promise(() => {});
+            }
+            function* gen() {
+                let n = 0;
+                while (true) {
+                    n++;
+                    tick();
+                }
+            }
+            waiting();
+            const g = gen();
+            g.next();
+        "#;
+        let (rt, state) = suspended_state(code);
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let active = frames
+            .iter()
+            .find_map(|f| match f[7][0].as_str() {
+                Some("a") => f[7][1].as_u64(),
+                _ => None,
+            })
+            .expect("an active async frame");
+        let parked = state.0["state"]["coroutines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|c| (!c[0].is_null()).then_some(c[0].clone()))
+            .expect("a parked coroutine");
+        let tampered = tamper_state(&state, |st| {
+            let mut parked = parked;
+            parked[0][7] = json!(["a", active]);
+            st["coroutines"][active as usize][0] = parked;
+        });
+        expect_restore_rejected(&rt, tampered, "both running and parked");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_extra_base_frames_are_refused() {
+        let (rt, state) = suspended_closure_state();
+        let frames = state.0["state"]["frames"].as_array().unwrap();
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][0][8] = json!(false);
+        });
+        expect_restore_rejected(&rt, tampered, "base flag");
+        assert!(frames.len() > 1);
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][1][8] = json!(true);
+        });
+        expect_restore_rejected(&rt, tampered, "base flag");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_awaitgen_on_a_finished_generator_does_not_panic() {
+        use std::sync::mpsc;
+
+        use crate::{HostFunction, HostValue, ProgramOptions, RunOutcome, Runtime};
+
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let rt = Runtime::make().globals(move |_| {
+            let tx = tx.clone();
+            [(
+                "pause",
+                HostValue::from(
+                    HostFunction::new_async(move |_, _| {
+                        let tx = tx.clone();
+                        async move {
+                            let _ = tx.send(());
+                            std::future::pending::<()>().await;
+                            Ok(HostValue::Undefined)
+                        }
+                    })
+                    .idempotent(),
+                ),
+            )]
+        });
+        let code = r#"
+            async function* g() {
+                return 1;
+            }
+            const it = g();
+            await it.next();
+            await pause();
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let outcome = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                suspender.suspend(None).unwrap();
+            });
+            let out = program.run_resumable().unwrap();
+            h.join().unwrap();
+            out
+        });
+        let RunOutcome::Suspended(saved) = outcome else {
+            panic!("expected suspend");
+        };
+        let state = saved.state;
+        let base_heap = state.0["header"]["base"][0].as_u64().unwrap();
+        let heap = state.0["state"]["heap"].as_array().unwrap();
+        let generator = heap
+            .iter()
+            .enumerate()
+            .find_map(|(i, o)| {
+                (o[3][0].as_str() == Some("ag") && o[3][1][0].as_str() == Some("done"))
+                    .then_some(base_heap + i as u64)
+            })
+            .expect("a finished async generator");
+        let generator_id = generator as Id;
+        let resume_rt = Runtime::make().globals(|_| {
+            [(
+                "pause",
+                HostValue::from(
+                    HostFunction::new_async(|_, _| async { Ok(HostValue::Undefined) }).idempotent(),
+                ),
+            )]
+        });
+        for target in [generator_id, 0] {
+            let tampered = tamper_state(&state, |st| {
+                st["jobs"].as_array_mut().unwrap().push(json!([
+                    "r",
+                    ["awaitgen", target],
+                    ["ok", "u"],
+                    null
+                ]));
+            });
+            let resumed = resume_rt.resume(&tampered).unwrap();
+            assert!(resumed.run_resumable().is_ok());
         }
     }
 }

@@ -134,7 +134,7 @@ pub fn json_value(vm: &mut Vm, v: &Value, boundary: bool) -> Res {
 fn json_special(vm: &mut Vm, id: Id, v: &Value, boundary: bool) -> Res {
     match &vm.heap[id as usize].kind {
         Kind::Bytes(_) => bytes::json_value(vm, id, boundary),
-        Kind::Headers(_) => Ok(web::headers_object(vm, id)),
+        Kind::Headers(_) => web::headers_object(vm, id),
         Kind::SearchParams(_) if boundary => {
             let s = web::params_text(vm, id);
             Ok(vm.string_val(s))

@@ -92,6 +92,137 @@ type HeldResponse = { readonly label: string; readonly live: () => boolean }
 
 const setterOnly = (slot: Slot): boolean => !("value" in slot) && slot.get === undefined
 
+// Intrinsic brand checks, captured once: each reads an internal slot, so a forged prototype or Proxy cannot pose as a
+// built-in, and an overridden own property or iterator on the instance is never run.
+const dateGetTime = Date.prototype.getTime
+const regexpSource = Object.getOwnPropertyDescriptor(RegExp.prototype, "source")!.get!
+const regexpFlagGetters: ReadonlyArray<readonly [string, () => unknown]> = [
+  ["d", Object.getOwnPropertyDescriptor(RegExp.prototype, "hasIndices")!.get!],
+  ["g", Object.getOwnPropertyDescriptor(RegExp.prototype, "global")!.get!],
+  ["i", Object.getOwnPropertyDescriptor(RegExp.prototype, "ignoreCase")!.get!],
+  ["m", Object.getOwnPropertyDescriptor(RegExp.prototype, "multiline")!.get!],
+  ["s", Object.getOwnPropertyDescriptor(RegExp.prototype, "dotAll")!.get!],
+  ["u", Object.getOwnPropertyDescriptor(RegExp.prototype, "unicode")!.get!],
+  ["v", Object.getOwnPropertyDescriptor(RegExp.prototype, "unicodeSets")!.get!],
+  ["y", Object.getOwnPropertyDescriptor(RegExp.prototype, "sticky")!.get!],
+]
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")!.get!
+const urlHref = Object.getOwnPropertyDescriptor(URL.prototype, "href")!.get!
+const urlSearchParamsEntries = URLSearchParams.prototype.entries
+const headersEntries = Headers.prototype.entries
+const mapEntries = Map.prototype.entries
+const setValues = Set.prototype.values
+const objectToString = Object.prototype.toString
+const promiseThen = Promise.prototype.then
+const noop = () => {}
+const errorIsError =
+  typeof (Error as { isError?: unknown }).isError === "function"
+    ? (Error as unknown as { isError: (value: unknown) => boolean }).isError
+    : undefined
+
+// A bounded prototype walk rather than `instanceof`: a Proxy whose `getPrototypeOf` trap returns itself would make
+// `instanceof` loop forever, while this stops after a fixed bound and treats the value as not matching.
+const instanceOf = <T>(value: unknown, ctor: { readonly prototype: T }): value is T => {
+  if ((typeof value !== "object" && typeof value !== "function") || value === null) return false
+  try {
+    const target = ctor.prototype
+    let at: object | null = Object.getPrototypeOf(value)
+    for (let steps = 0; at !== null && steps < 64; steps += 1) {
+      if (at === target) return true
+      at = Object.getPrototypeOf(at)
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+const isPromise = (value: unknown): value is Promise<unknown> => {
+  if (!instanceOf(value, Promise)) return false
+  try {
+    promiseThen.call(value, noop, noop)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const isError = (value: unknown): value is Error => {
+  if (errorIsError !== undefined) {
+    try {
+      if (errorIsError(value)) return true
+    } catch {
+      // Fall through to instanceof.
+    }
+  }
+  return instanceOf(value, Error)
+}
+
+// A class, built-in or WebIDL prototype has its own constructor whose prototype points back at it. This finds a
+// prototype with that structural link (its own `constructor` is a function whose `prototype` is the value), covering
+// built-ins this runtime has no special handling for; it does not find a prototype without that link.
+const isPrototypeObject = (value: unknown): boolean => {
+  if (typeof value !== "function" && (typeof value !== "object" || value === null)) return false
+  try {
+    const desc = Object.getOwnPropertyDescriptor(value as object, "constructor")
+    return desc !== undefined && "value" in desc && typeof desc.value === "function" && desc.value.prototype === value
+  } catch {
+    return false
+  }
+}
+
+const tryBrand = <T>(read: () => T): T | undefined => {
+  try {
+    return read()
+  } catch (reason) {
+    // Any read failure (a TypeError from a missing internal slot, a trap's error, or a lazy Node iterator brand
+    // check) means the value is not of the brand being tried; only a pending program throw must keep propagating.
+    if (instanceOf(reason, PendingThrow)) throw reason
+    return undefined
+  }
+}
+
+const hostRead = <T>(label: string, read: () => T): T => {
+  try {
+    return read()
+  } catch (reason) {
+    if (instanceOf(reason, PendingThrow)) throw reason
+    throw typeError(`${label} produced an object that could not be read.`)
+  }
+}
+
+const hostOwnKeys = (value: object): Array<string> => {
+  try {
+    return Object.keys(value)
+  } catch {
+    return []
+  }
+}
+
+const hostHas = (value: object, key: string): boolean => {
+  try {
+    return key in value
+  } catch {
+    return false
+  }
+}
+
+const safeErrorType = (error: Error): ReturnType<typeof errorType> => {
+  try {
+    return errorType(error)
+  } catch {
+    return "Error"
+  }
+}
+
+const safeErrorMessage = (error: Error): string => {
+  try {
+    return errorMessage(error)
+  } catch {
+    return ""
+  }
+}
+
 export const hostGlobals = <R>(
   ctx: Interpreter<R>,
   globals: Readonly<Record<string, unknown>>,
@@ -201,57 +332,139 @@ export const hostGlobals = <R>(
   const hostGetter = (name: string, read: () => boolean) =>
     native(builtins, { runtime: "host", name: `get ${name}`, call: () => read() })
 
+  const copyDate = (time: number): Value => new DateObj(builtins.Date, time)
+  const copyRegExp = (source: string, flags: string): Value => new RegExpObj(builtins.RegExp, source, flags)
+  const copyArrayBuffer = (value: ArrayBuffer): Value => {
+    let view: Uint8Array
+    try {
+      view = new Uint8Array(value)
+    } catch (reason) {
+      if (instanceOf(reason, TypeError)) throw typeError(reason.message)
+      throw reason
+    }
+    const bytes = new Bytes(builtins.Uint8Array, new Uint8Array(view))
+    return translate.arrayBuffers === "preserve" ? bytes.bufferObj(builtins) : bytes
+  }
+  const copyURL = (href: string): Value => new URLObj(builtins.URL, builtins.URLSearchParams, new URL(href))
+  const copyURLSearchParams = (entries: Iterable<readonly [string, string]>): Value => {
+    const copy = new URLSearchParams()
+    for (const [key, item] of entries) copy.append(key, item)
+    return new URLSearchParamsObj(builtins.URLSearchParams, copy)
+  }
+  const copyHeaders = (entries: Iterable<readonly [string, string]>): Value => {
+    const copy = new Headers()
+    for (const [key, item] of entries) copy.append(key, item)
+    return new HeadersObj(builtins.Headers, copy)
+  }
+  const copyMap = (
+    value: object,
+    label: string,
+    entries: Iterable<readonly [unknown, unknown]>,
+    next: (item: unknown, path: string, key?: string | number) => Value,
+    seen: Set<object>,
+  ): Value => {
+    if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
+    seen.add(value)
+    try {
+      const wrapped = new MapObj(builtins.Map)
+      for (const [key, item] of entries) wrapped.map.set(next(key, label), next(item, label))
+      return wrapped
+    } finally {
+      seen.delete(value)
+    }
+  }
+  const copySet = (
+    value: object,
+    label: string,
+    values: Iterable<unknown>,
+    next: (item: unknown, path: string, key?: string | number) => Value,
+    seen: Set<object>,
+  ): Value => {
+    if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
+    seen.add(value)
+    try {
+      const wrapped = new SetObj(builtins.Set)
+      for (const item of values) wrapped.set.add(next(item, label))
+      return wrapped
+    } finally {
+      seen.delete(value)
+    }
+  }
+
   // Plain arrays and records, the usual tool result, copied without the checks for the host kinds that need them.
   const copyPlain = (value: unknown, label: string, depth: number, seen: Set<object>): Value | typeof NOT_PLAIN => {
-    // A primitive one level down is taken as is unless it is past the depth limit, which `fromHost` reports.
-    const shallow = depth < maxDepth
-    if (Array.isArray(value)) {
-      if (Object.getPrototypeOf(value) !== Array.prototype) return NOT_PLAIN
-      const length = value.length
-      if (length > MAX_ARRAY_LENGTH) {
-        throw rangeError(`${label} produced an array of ${length} items; at most ${MAX_ARRAY_LENGTH} can cross.`)
+    try {
+      // A primitive one level down is taken as is unless it is past the depth limit, which `fromHost` reports.
+      const shallow = depth < maxDepth
+      if (Array.isArray(value)) {
+        if (Object.getPrototypeOf(value) !== Array.prototype) return NOT_PLAIN
+        if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
+        seen.add(value)
+        try {
+          const length = value.length
+          if (length > MAX_ARRAY_LENGTH) {
+            throw rangeError(`${label} produced an array of ${length} items; at most ${MAX_ARRAY_LENGTH} can cross.`)
+          }
+          const items: Array<Value> = []
+          for (let index = 0; index < length; index += 1) {
+            if (!(index in value)) continue
+            const item = value[index]
+            items[index] = shallow && isPrimitive(item) ? item : fromHost(item, `${label}[${index}]`, depth + 1, seen)
+          }
+          items.length = length
+          return new Arr(builtins.Array, items)
+        } finally {
+          seen.delete(value)
+        }
       }
-      if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
-      seen.add(value)
-      const items: Array<Value> = []
-      for (let index = 0; index < length; index += 1) {
-        if (!(index in value)) continue
-        const item = value[index]
-        items[index] = shallow && isPrimitive(item) ? item : fromHost(item, `${label}[${index}]`, depth + 1, seen)
+      const prototype = Object.getPrototypeOf(value)
+      if (prototype !== Object.prototype && prototype !== null) return NOT_PLAIN
+      // Typed arrays, StreamingResponse, Date, RegExp and Error re-prototyped as plain objects keep their internal
+      // brand; skip the fast path so brand checks see them.
+      if (
+        ArrayBuffer.isView(value) ||
+        StreamingResponse.is(value) ||
+        Symbol.toStringTag in (value as object) ||
+        objectToString.call(value) !== "[object Object]"
+      )
+        return NOT_PLAIN
+      if (seen.has(value as object)) throw typeError(`${label} produced a circular value.`)
+      seen.add(value as object)
+      try {
+        const copied = new Obj(builtins.Object)
+        for (const key in value as object) {
+          if (!Object.hasOwn(value as object, key)) continue
+          const item = (value as Record<string, unknown>)[key]
+          if (instanceOf(item, Getter)) {
+            const propLabel = `${label}.${key}`
+            const made = wrap(item.fn, propLabel, { label: propLabel, path: undefined, owner: undefined }, undefined, undefined, `get ${key}`)
+            defineAccessorHalf(copied, key, "get", made, item.enumerable)
+            continue
+          }
+          // A fresh ordinary object: defining a key is adding its default data slot.
+          copied.props.set(key, {
+            value: shallow && isPrimitive(item) ? item : fromHost(item, `${label}.${key}`, depth + 1, seen),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          })
+        }
+        return copied
+      } finally {
+        seen.delete(value as object)
       }
-      items.length = length
-      seen.delete(value)
-      return new Arr(builtins.Array, items)
+    } catch (reason) {
+      if (instanceOf(reason, PendingThrow)) throw reason
+      throw typeError(`${label} produced an object that could not be read.`)
     }
-    const prototype = Object.getPrototypeOf(value)
-    if (prototype !== Object.prototype && prototype !== null) return NOT_PLAIN
-    if (seen.has(value as object)) throw typeError(`${label} produced a circular value.`)
-    seen.add(value as object)
-    const copied = new Obj(builtins.Object)
-    for (const key in value as object) {
-      if (!Object.hasOwn(value as object, key)) continue
-      const item = (value as Record<string, unknown>)[key]
-      if (item instanceof Getter) {
-        const propLabel = `${label}.${key}`
-        const made = wrap(item.fn, propLabel, { label: propLabel, path: undefined, owner: undefined }, undefined, undefined, `get ${key}`)
-        defineAccessorHalf(copied, key, "get", made, item.enumerable)
-        continue
-      }
-      // A fresh ordinary object: defining a key is adding its default data slot.
-      copied.props.set(key, {
-        value: shallow && isPrimitive(item) ? item : fromHost(item, `${label}.${key}`, depth + 1, seen),
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      })
-    }
-    seen.delete(value as object)
-    return copied
   }
 
   const fromHost = (value: unknown, label: string, depth = 0, seen = new Set<object>(), place: Place = {}): Value => {
     if (depth > maxDepth) throw typeError(`${label} exceeds the maximum value depth of ${maxDepth}.`)
     if (isPrimitive(value)) return value
+    // A class, built-in or WebIDL prototype is a type marker, never data the program can hold.
+    if (isPrototypeObject(value))
+      throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)
     const next = (item: unknown, path: string, key?: string | number) =>
       fromHost(item, path, depth + 1, seen, {
         global: place.global !== undefined && typeof key === "string" ? [...place.global, key] : undefined,
@@ -267,19 +480,22 @@ export const hostGlobals = <R>(
         ...place.within,
         path: place.within.path === undefined ? undefined : [...place.within.path, key],
       }
-      if (globalPath !== undefined && item.fn.snapshot !== undefined) {
-        owners.set(propLabel, item.fn.snapshot)
+      const fn = hostRead(propLabel, () => item.fn)
+      const snapshot = hostRead(propLabel, () => fn.snapshot)
+      const enumerable = hostRead(propLabel, () => item.enumerable)
+      if (globalPath !== undefined && snapshot !== undefined) {
+        owners.set(propLabel, snapshot)
         shape.push(`${propLabel} (snapshot hooks)`)
       }
-      const owner = item.fn.snapshot !== undefined && globalPath !== undefined ? propLabel : within?.owner
-      const made = wrap(item.fn, propLabel, { label: propLabel, path: globalPath, owner }, undefined, undefined, `get ${key}`)
+      const owner = snapshot !== undefined && globalPath !== undefined ? propLabel : within?.owner
+      const made = wrap(fn, propLabel, { label: propLabel, path: globalPath, owner }, undefined, undefined, `get ${key}`)
       if (within !== undefined && within.path !== undefined) {
         origins.set(made, { owner: within.owner, root: within.root, path: within.path, label: propLabel })
       }
-      defineAccessorHalf(target, key, "get", made, item.enumerable)
+      defineAccessorHalf(target, key, "get", made, enumerable)
     }
     const attachProperties = (target: Obj, source: object, properties: Readonly<Record<string, unknown>>) => {
-      const entries = Object.entries(properties)
+      const entries = hostRead(label, () => Object.entries(properties))
       if (entries.length === 0) return
       if (seen.has(source) || (properties !== source && seen.has(properties))) {
         throw typeError(`${label} produced a circular value.`)
@@ -288,7 +504,7 @@ export const hostGlobals = <R>(
       if (properties !== source) seen.add(properties)
       try {
         for (const [key, item] of entries) {
-          if (item instanceof Getter) attachGetter(target, key, item, `${label}.${key}`)
+          if (instanceOf(item, Getter)) attachGetter(target, key, item, `${label}.${key}`)
           else define(target, key, next(item, `${label}.${key}`, key))
         }
       } finally {
@@ -297,24 +513,28 @@ export const hostGlobals = <R>(
       }
     }
     if (place.global !== undefined) {
-      if (value instanceof Namespace) return namespace(value, label, place.global)
-      if (value instanceof Fn && value.snapshot !== undefined) {
-        owners.set(label, value.snapshot)
-        shape.push(`${label} (snapshot hooks)`)
+      if (instanceOf(value, Namespace)) return namespace(value, label, place.global)
+      if (instanceOf(value, Fn)) {
+        const snapshot = hostRead(label, () => value.snapshot)
+        if (snapshot !== undefined) {
+          owners.set(label, snapshot)
+          shape.push(`${label} (snapshot hooks)`)
+        }
       }
     }
-    if (value instanceof Getter) {
+    if (instanceOf(value, Getter)) {
       throw typeError(`${label} produced a host getter, which must be a property of an object.`)
     }
-    if (value instanceof Fn || value instanceof DurableFn) {
+    if (instanceOf(value, Fn) || instanceOf(value, DurableFn)) {
       const within = place.within
-      const owner =
-        value instanceof Fn && value.snapshot !== undefined && place.global !== undefined ? label : within?.owner
+      const snapshot = instanceOf(value, Fn) ? hostRead(label, () => value.snapshot) : undefined
+      const owner = snapshot !== undefined && place.global !== undefined ? label : within?.owner
       const made = wrap(value, label, { label, path: place.global, owner })
       if (within !== undefined && within.path !== undefined) {
         origins.set(made, { owner: within.owner, root: within.root, path: within.path, label })
       }
-      if (value.properties !== undefined) attachProperties(made, value, value.properties)
+      const properties = hostRead(label, () => value.properties)
+      if (properties !== undefined) attachProperties(made, value, properties)
       return made
     }
     if (typeof value === "function") {
@@ -329,16 +549,40 @@ export const hostGlobals = <R>(
       attachProperties(made, value, value as unknown as Readonly<Record<string, unknown>>)
       return made
     }
-    if (place.global === undefined && place.within === undefined && place.installed === undefined) {
+    if (
+      value !== null &&
+      typeof value === "object" &&
+      place.global === undefined &&
+      place.within === undefined &&
+      place.installed === undefined
+    ) {
       const plainCopy = copyPlain(value, label, depth, seen)
       if (plainCopy !== NOT_PLAIN) return plainCopy
     }
-    if (value !== null && typeof value === "object") {
-      // Nothing a host value hands back is kept: results are read as primitives or copied. Where the value's own
-      // method could hand back host storage or an object (`getTime`, `slice`, `map`), its internal data is read.
-      if (value instanceof Date) return new DateObj(builtins.Date, Date.prototype.getTime.call(value))
-      if (value instanceof StreamingResponse) {
-        const response = value.response
+    const copyPlainObject = (value: object): Value => {
+      if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
+      seen.add(value)
+      try {
+        const copied = new Obj(builtins.Object)
+        for (const [key, item] of Object.entries(value)) {
+          if (instanceOf(item, Getter)) attachGetter(copied, key, item, `${label}.${key}`)
+          else define(copied, key, next(item, `${label}.${key}`, key))
+        }
+        return copied
+      } finally {
+        seen.delete(value)
+      }
+    }
+    // Nothing a host value hands back is kept: results are read as primitives or copied. Where the value's own
+    // method could hand back host storage or an object (`getTime`, `slice`, `map`), its internal data is read.
+    // The brand checks below read internal slots, so cross-realm values and re-prototyped built-ins (when not
+    // swallowed by the plain-object fast path) still cross, while forged prototypes and Proxies are refused. The whole object path sits inside `hostRead`, so a
+    // revoked Proxy, a throwing trap or a throwing getter always becomes a `PendingThrow` that `crossing` strips.
+    const fromHostObject = (value: object): Value => {
+      const streamed = StreamingResponse.unwrap(value)
+      if (streamed !== undefined) {
+        const response = streamed.response
+        const redirected = streamed.redirected
         const body = response.body
         // Set once the program saw the body end: a body method settled after it could read the body (which some Bun
         // versions leave locked), a read or an iterator's step came back done, or a cancel or an iterator's return went
@@ -448,7 +692,7 @@ export const hostGlobals = <R>(
         const result = new Obj(builtins.Object)
         for (const key of ["type", "url", "status", "statusText", "ok", "headers"] as const)
           define(result, key, next(response[key], `${label}.${key}`))
-        define(result, "redirected", value.redirected)
+        define(result, "redirected", redirected)
         define(result, "body", body ? stream : null)
         defineAccessorHalf(
           result,
@@ -480,12 +724,12 @@ export const hostGlobals = <R>(
         define(
           result,
           "clone",
-          next(() => new StreamingResponse(response.clone() as typeof response, value.redirected), `${label}.clone`),
+          next(() => new StreamingResponse(response.clone() as typeof response, redirected), `${label}.clone`),
         )
         hold(stream)
         return hold(result)
       }
-      if (value instanceof RegExp) return new RegExpObj(builtins.RegExp, value.source, value.flags)
+      // Tier 1: same-realm built-ins and plain data, checked with no thrown TypeError on the common path.
       if (ArrayBuffer.isView(value)) {
         const tag = typedArrayTag(value)
         if (tag !== undefined) {
@@ -495,7 +739,7 @@ export const hostGlobals = <R>(
             // spoofed properties are ignored, and a current-realm copy owns its buffer.
             copy = new (hostKind(tag))(value as HostTypedArray)
           } catch (reason) {
-            if (reason instanceof TypeError) throw typeError(reason.message)
+            if (instanceOf(reason, TypeError)) throw typeError(reason.message)
             throw reason
           }
           if (tag === "Uint8Array" && typeof Buffer !== "undefined" && Buffer.isBuffer(value))
@@ -503,78 +747,127 @@ export const hostGlobals = <R>(
           return typedArray(builtins[tag], copy)
         }
       }
-      if (value instanceof ArrayBuffer) {
-        let view: Uint8Array
-        try {
-          view = new Uint8Array(value)
-        } catch (reason) {
-          if (reason instanceof TypeError) throw typeError(reason.message)
-          throw reason
-        }
-        // Only a real buffer has bytes to view; anything else would be read as array-like and lose them silently.
-        if (view.buffer !== value)
-          throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)
-        const bytes = new Bytes(builtins.Uint8Array, new Uint8Array(view))
-        return translate.arrayBuffers === "preserve" ? bytes.bufferObj(builtins) : bytes
+      if (instanceOf(value, Date)) {
+        const time = tryBrand(() => dateGetTime.call(value))
+        if (time !== undefined) return copyDate(time)
       }
-      if (value instanceof Error) {
+      if (instanceOf(value, RegExp)) {
+        const source = tryBrand(() => regexpSource.call(value))
+        if (typeof source === "string") {
+          const flags = tryBrand(() =>
+            regexpFlagGetters.map(([flag, getter]) => (getter.call(value) === true ? flag : "")).join(""),
+          )
+          if (flags !== undefined) return copyRegExp(source, flags)
+        }
+      }
+      if (instanceOf(value, ArrayBuffer)) {
+        const byteLength = tryBrand(() => arrayBufferByteLength.call(value))
+        if (byteLength !== undefined) return copyArrayBuffer(value as ArrayBuffer)
+      }
+      if (isError(value)) {
         if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
         seen.add(value)
-        const copied = createErrorValue(builtins[errorType(value)], errorMessage(value))
-        const fields = value as unknown as Record<string, unknown>
-        for (const key of new Set(["cause", ...Object.keys(value)])) {
-          if (uncrossed.has(key) || !(key in value)) continue
-          // Read once: a getter could pass the check and then hand back a function.
-          const field = fields[key]
-          if (typeof field === "function") continue
-          const item = crossing(() => next(field, `${label}.${key}`, key))
-          if (item === left) continue
-          define(copied, key, item, key === "cause" ? hidden : undefined)
+        try {
+          const copied = createErrorValue(builtins[safeErrorType(value)], safeErrorMessage(value))
+          const fields = value as unknown as Record<string, unknown>
+          for (const key of new Set(["cause", ...hostOwnKeys(value)])) {
+            if (uncrossed.has(key) || !hostHas(value, key)) continue
+            const item = crossing(() => {
+              // Read once: a getter could pass the check and then hand back a function.
+              const field = hostRead(label, () => fields[key])
+              if (typeof field === "function") return left
+              return next(field, `${label}.${key}`, key)
+            })
+            if (item === left) continue
+            define(copied, key, item, key === "cause" ? hidden : undefined)
+          }
+          return copied
+        } finally {
+          seen.delete(value)
         }
-        seen.delete(value)
-        return copied
       }
-      if (value instanceof URL) return new URLObj(builtins.URL, builtins.URLSearchParams, new URL(value.href))
-      if (value instanceof URLSearchParams) {
-        return new URLSearchParamsObj(builtins.URLSearchParams, new URLSearchParams(value))
+      if (instanceOf(value, URL)) {
+        const href = tryBrand(() => urlHref.call(value))
+        if (typeof href === "string") return copyURL(href)
       }
-      if (value instanceof Headers) return new HeadersObj(builtins.Headers, new Headers(value))
-      if (value instanceof Map) {
-        const wrapped = new MapObj(builtins.Map)
-        for (const [key, item] of value) wrapped.map.set(next(key, label), next(item, label))
-        return wrapped
+      if (instanceOf(value, URLSearchParams)) {
+        // Drain inside tryBrand: iterator brand checks may be lazy until the first step (e.g. Node WebIDL iterators).
+        const entries = tryBrand(() => Array.from(urlSearchParamsEntries.call(value)))
+        if (entries !== undefined) return copyURLSearchParams(entries)
       }
-      if (value instanceof Set) {
-        const wrapped = new SetObj(builtins.Set)
-        for (const item of value) wrapped.set.add(next(item, label))
-        return wrapped
+      if (instanceOf(value, Headers)) {
+        // Drain inside tryBrand: Node's Headers.prototype.entries() checks its brand lazily on the first next().
+        const entries = tryBrand(() => Array.from(headersEntries.call(value)))
+        if (entries !== undefined) return copyHeaders(entries)
       }
-      if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
-      seen.add(value)
+      if (instanceOf(value, Map)) {
+        const iter = tryBrand(() => mapEntries.call(value))
+        if (iter !== undefined) return copyMap(value, label, iter, next, seen)
+      }
+      if (instanceOf(value, Set)) {
+        const values = tryBrand(() => setValues.call(value))
+        if (values !== undefined) return copySet(value, label, values, next, seen)
+      }
       if (Array.isArray(value)) {
-        const length = value.length
-        if (length > MAX_ARRAY_LENGTH) {
-          throw rangeError(`${label} produced an array of ${length} items; at most ${MAX_ARRAY_LENGTH} can cross.`)
-        }
-        // Filled in order so the copy stays a dense array; holes stay holes, as a copy made with `map` would leave them.
-        const items: Array<Value> = []
-        for (let index = 0; index < length; index += 1) {
-          if (index in value) items[index] = next(value[index], `${label}[${index}]`, index)
-        }
-        items.length = length
-        seen.delete(value)
-        return new Arr(builtins.Array, items)
+        return hostRead(label, () => {
+          if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
+          seen.add(value)
+          try {
+            const length = value.length
+            if (length > MAX_ARRAY_LENGTH) {
+              throw rangeError(`${label} produced an array of ${length} items; at most ${MAX_ARRAY_LENGTH} can cross.`)
+            }
+            // Filled in order so the copy stays a dense array; holes stay holes, as a copy made with `map` would leave them.
+            const items: Array<Value> = []
+            for (let index = 0; index < length; index += 1) {
+              if (index in value) items[index] = next(value[index], `${label}[${index}]`, index)
+            }
+            items.length = length
+            return new Arr(builtins.Array, items)
+          } finally {
+            seen.delete(value)
+          }
+        })
       }
       const prototype = Object.getPrototypeOf(value)
-      if (prototype === Object.prototype || prototype === null) {
-        const copied = new Obj(builtins.Object)
-        for (const [key, item] of Object.entries(value)) {
-          if (item instanceof Getter) attachGetter(copied, key, item, `${label}.${key}`)
-          else define(copied, key, next(item, `${label}.${key}`, key))
-        }
-        seen.delete(value)
-        return copied
+      if (
+        (prototype === Object.prototype || prototype === null) &&
+        !ArrayBuffer.isView(value) &&
+        !StreamingResponse.is(value) &&
+        !(Symbol.toStringTag in value) &&
+        objectToString.call(value) === "[object Object]"
+      )
+        return copyPlainObject(value)
+      // Tier 2: cross-realm built-ins and built-ins with non-default prototypes. It runs only when Tier 1 did not match,
+      // so the common plain object and array path never throws a TypeError to probe a brand.
+      const crossTime = tryBrand(() => dateGetTime.call(value))
+      if (crossTime !== undefined) return copyDate(crossTime)
+      const crossSource = tryBrand(() => regexpSource.call(value))
+      if (typeof crossSource === "string") {
+        const flags = tryBrand(() =>
+          regexpFlagGetters.map(([flag, getter]) => (getter.call(value) === true ? flag : "")).join(""),
+        )
+        if (flags !== undefined) return copyRegExp(crossSource, flags)
       }
+      const crossBufferByteLength = tryBrand(() => arrayBufferByteLength.call(value))
+      if (crossBufferByteLength !== undefined) return copyArrayBuffer(value as ArrayBuffer)
+      const crossHref = tryBrand(() => urlHref.call(value))
+      if (typeof crossHref === "string") return copyURL(crossHref)
+      const crossParamsEntries = tryBrand(() => Array.from(urlSearchParamsEntries.call(value)))
+      if (crossParamsEntries !== undefined) return copyURLSearchParams(crossParamsEntries)
+      const crossHeaderEntries = tryBrand(() => Array.from(headersEntries.call(value)))
+      if (crossHeaderEntries !== undefined) return copyHeaders(crossHeaderEntries)
+      const crossMapIter = tryBrand(() => mapEntries.call(value))
+      if (crossMapIter !== undefined) return copyMap(value, label, crossMapIter, next, seen)
+      const crossSetValues = tryBrand(() => setValues.call(value))
+      if (crossSetValues !== undefined) return copySet(value, label, crossSetValues, next, seen)
+      // A plain object with a custom `Symbol.toStringTag` (or a rebuilt plain prototype) still copies as plain data.
+      if (prototype === Object.prototype || prototype === null) return copyPlainObject(value)
+      throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)
+    }
+    if (value !== null && typeof value === "object") {
+      const object = value
+      return hostRead(label, () => fromHostObject(object))
     }
     throw typeError(`${label} produced ${describeHost(value)}, which the program cannot hold.`)
   }
@@ -590,19 +883,22 @@ export const hostGlobals = <R>(
     callee?: Obj,
     getterName?: string,
   ) => {
-    const named = source ?? (fn instanceof Fn ? (fn.source ?? fn.run) : undefined)
-    const own: unknown = named?.name
+    const named = hostRead(label, () =>
+      source ?? (instanceOf(fn, Fn) ? (fn.source ?? fn.run) : undefined),
+    )
+    const own: unknown = hostRead(label, () => named?.name)
     // A host function made inline has no name of its own: it is named by where it is.
     const name =
       getterName ??
       (source === undefined && (typeof own !== "string" || own === "") ? label.slice(label.lastIndexOf(".") + 1) : own)
-    const length: unknown = getterName !== undefined ? 0 : (named?.length ?? 0)
+    const length: unknown = hostRead(label, () => (getterName !== undefined ? 0 : (named?.length ?? 0)))
+    const constructible = hostRead(label, () => instanceOf(fn, Fn) && fn.constructible)
     const made = native(builtins, {
       runtime: "host",
       name: typeof name === "string" ? name : "",
       length: typeof length === "number" && Number.isSafeInteger(length) && length >= 0 ? length : 0,
       call: (_, values, site) => ctx.vm.hosts.call(fn, values, site, target, callee ?? made),
-      ...(fn instanceof Fn && fn.constructible
+      ...(constructible
         ? { construct: (values, _, site) => ctx.vm.hosts.call(fn, values, site, target, callee ?? made) }
         : {}),
     })
@@ -635,10 +931,10 @@ export const hostGlobals = <R>(
 
   const failure = (reason: unknown, label: string): unknown => {
     if (
-      reason instanceof HostFailure ||
-      reason instanceof PendingThrow ||
-      reason instanceof Interruption ||
-      reason instanceof Throw
+      instanceOf(reason, HostFailure) ||
+      instanceOf(reason, PendingThrow) ||
+      instanceOf(reason, Interruption) ||
+      instanceOf(reason, Throw)
     ) {
       return reason
     }
@@ -677,7 +973,7 @@ export const hostGlobals = <R>(
             : undefined,
       }),
     failure,
-    isPending: (value) => value instanceof Promise || value instanceof HostWork,
+    isPending: (value) => isPromise(value) || instanceOf(value, HostWork),
     invoke: (fn, args, key, label) => {
       let result: unknown
       let controller: AbortController | undefined
@@ -693,11 +989,11 @@ export const hostGlobals = <R>(
       } catch (reason) {
         throw failure(reason, label)
       }
-      if (result instanceof HostWork) {
+      if (instanceOf(result, HostWork)) {
         promiseControllers.set(result, () => controller)
         return { kind: "block", work: result }
       }
-      if (result instanceof Promise) {
+      if (isPromise(result)) {
         promiseControllers.set(result, () => controller)
         return { kind: "pending", work: result }
       }
@@ -808,7 +1104,7 @@ const crossing = <T>(convert: () => T): T | typeof left => {
   try {
     return convert()
   } catch (reason) {
-    if (reason instanceof PendingThrow) return left
+    if (instanceOf(reason, PendingThrow)) return left
     throw reason
   }
 }
@@ -833,7 +1129,21 @@ const isPrimitive = (value: unknown): value is string | number | boolean | null 
 const describeHost = (value: unknown): string => {
   if (value === functionMarker) return "a function marker"
   if (typeof value !== "object" || value === null) return `a ${typeof value}`
-  const name = (value as { constructor?: { name?: string } }).constructor?.name
-  if (name === undefined || name === "") return "an object"
-  return `${/^[AEIO]/.test(name) ? "an" : "a"} ${name}`
+  try {
+    // Cap the prototype walk so a Proxy whose `getPrototypeOf` trap returns itself terminates.
+    let at: object | null = value
+    for (let steps = 0; at !== null && steps < 64; steps += 1) {
+      const desc = Object.getOwnPropertyDescriptor(at, "constructor")
+      if (desc !== undefined && "value" in desc && typeof desc.value === "function") {
+        const nameDesc = Object.getOwnPropertyDescriptor(desc.value, "name")
+        const name = nameDesc !== undefined && "value" in nameDesc ? nameDesc.value : undefined
+        if (typeof name !== "string" || name === "") return "an object"
+        return `${/^[AEIO]/.test(name) ? "an" : "a"} ${name}`
+      }
+      at = Object.getPrototypeOf(at)
+    }
+  } catch {
+    return "an object"
+  }
+  return "an object"
 }

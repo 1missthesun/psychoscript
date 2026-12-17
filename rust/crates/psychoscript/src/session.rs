@@ -1185,7 +1185,10 @@ impl<'a> HostCtx<'a> {
         let Value::Obj(id) = self.plain(o) else {
             return Vec::new();
         };
-        let keys = self.vm.own_keys(id);
+        let keys = match self.vm.own_keys(id) {
+            Ok(keys) => keys,
+            Err(_) => return Vec::new(),
+        };
         keys.into_iter()
             .map(|k| Val::of(self.vm.atom_val(k)))
             .collect()
@@ -1479,7 +1482,7 @@ impl<'a> HostCtx<'a> {
             }
         }
         let is_ns = self.vm.is_namespace(id);
-        let keys = self.vm.own_keys(id);
+        let keys = self.vm.own_keys(id).map_err(|e| self.failure(e))?;
         for key in keys {
             if !is_ns && !self.vm.own_slot(id, key).is_some_and(|s| s.enumerable) {
                 continue;

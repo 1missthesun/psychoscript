@@ -147,7 +147,7 @@ pub struct Frame {
 pub const NO_YIELD: u32 = u32::MAX;
 
 /// A `SavedFrame::splits` entry first: the parked frames start with an async generator's, run on its own stack.
-const GENERATOR_FIRST: u32 = u32::MAX;
+pub(crate) const GENERATOR_FIRST: u32 = u32::MAX;
 
 /// Generator request kinds, as `DelegateCall` and async generator queues number them.
 pub const REQ_NEXT: u8 = 0;
@@ -1583,6 +1583,17 @@ impl Vm {
         }
     }
 
+    /// `char_str` for a built-in returning `Res`: an ASCII character comes from the cached table, and any other
+    /// character is checked against `max_strings` and the heap meter, failing when this call raises the limit so the
+    /// built-in stops at once.
+    #[inline]
+    pub(crate) fn char_str_checked(&mut self, c: u16) -> Result<Value, Value> {
+        match self.char_strs.get(c as usize) {
+            Some(s) => Ok(Value::Str(*s)),
+            None => Ok(Value::Str(self.string_id_units_checked(&[c])?)),
+        }
+    }
+
     /// The concatenation of strings, appending in place to the first one's buffer when it can.
     // Kept out of the dispatch loop, which would otherwise inline it with `alloc`.
     #[inline(never)]
@@ -1633,6 +1644,72 @@ impl Vm {
         }
         self.charge_heap(2 * s.len() as u64);
         Value::Str(self.atoms.alloc(s))
+    }
+
+    /// A string made from program text for a built-in returning `Res`: checked against
+    /// [`Limits::max_strings`](crate::Limits::max_strings) and charged to the heap meter, failing when this call
+    /// raises the limit so the built-in stops at once.
+    #[inline]
+    pub(crate) fn string_id_checked(&mut self, s: String) -> Result<StrId, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Ok(self.atoms.alloc(s))
+    }
+
+    /// `string_id_checked` for UTF-16 code units that may hold lone surrogates (`Strings::alloc_units`).
+    #[inline]
+    pub(crate) fn string_id_units_checked(&mut self, units: &[u16]) -> Result<StrId, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * units.len() as u64;
+        }
+        Ok(self.atoms.alloc_units(units))
+    }
+
+    /// The max-string check a program string allocation makes before it starts; cold when full.
+    #[inline]
+    fn check_string_room(&mut self) -> Result<(), Value> {
+        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
+            self.strings_full_err()?;
+            if self.fatal.is_some() {
+                return Err(Value::Undef);
+            }
+        }
+        Ok(())
+    }
+
+    /// The atom for a key text a program made: an atom already in the interner costs nothing; a new one counts against
+    /// [`Limits::max_strings`](crate::Limits::max_strings) and the heap meter as a program string does, failing when
+    /// this call raises the limit so the instruction or built-in stops at once.
+    #[inline]
+    pub(crate) fn intern_key(&mut self, s: &str) -> Result<Atom, Value> {
+        if let Some(a) = self.atoms.lookup_found(s) {
+            return Ok(a);
+        }
+        self.intern_key_slow(s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intern_key_slow(&mut self, s: &str) -> Result<Atom, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Ok(self.atoms.intern(s))
+    }
+
+    /// `string_of_str` for a built-in returning `Res`: checked against `max_strings` and the heap meter, failing
+    /// when this call raises the limit so the built-in stops at once.
+    #[inline]
+    pub(crate) fn string_of_str_checked(&mut self, s: &str) -> Result<StrId, Value> {
+        self.check_string_room()?;
+        if let Some(m) = self.heap_meter.as_deref_mut() {
+            m.debt += 2 * s.len() as u64;
+        }
+        Ok(self.atoms.alloc_inline_str(s))
     }
 
     /// `string_val` of borrowed text (`Strings::alloc_str`).
@@ -3691,7 +3768,7 @@ impl Vm {
                     .map(|k| Value::Str(self.atoms.atom_str(k)))
                     .collect())
             }
-            _ => Ok(self.for_in_keys(v)),
+            _ => self.for_in_keys(v),
         }
     }
 
@@ -4553,27 +4630,32 @@ impl Vm {
     /// `next(v)` request must push `v`: the generator waits at a `yield` whose result is used.
     fn enter_generator(&mut self, g: Id, resume: Resume, is_base: bool) -> bool {
         self.enter_generator_at(g, resume, is_base, true)
+            .unwrap_or(false)
     }
 
-    /// `enter_generator`, resuming the generator at its last `yield` (`from_yield`) or after an `await`.
+    /// `enter_generator`, resuming the generator at its last `yield` (`from_yield`) or after an `await`. Returns
+    /// `None` when the generator is not `Suspended` or holds no frame, or `Some(wants)` indicating whether a
+    /// `next(v)` request must push `v`.
     fn enter_generator_at(
         &mut self,
         g: Id,
         resume: Resume,
         is_base: bool,
         from_yield: bool,
-    ) -> bool {
+    ) -> Option<bool> {
         let state = match &mut self.heap[g as usize].kind {
             Kind::Generator(s) => s,
             Kind::AsyncGenerator(a) => &mut a.state,
-            _ => return false,
+            _ => return None,
         };
-        let GenState::Suspended(mut saved) = std::mem::replace(state, GenState::Done) else {
-            return false;
+        let mut saved = match std::mem::replace(state, GenState::Done) {
+            GenState::Suspended(saved) => saved,
+            other => {
+                *state = other;
+                return None;
+            }
         };
-        let Some(frame) = saved.frame.take() else {
-            return false;
-        };
+        let frame = saved.frame.take()?;
         std::mem::swap(&mut self.stack, &mut saved.stack);
         let hbase = self.handlers.len() as u32;
         if !saved.handlers.is_empty() {
@@ -4587,12 +4669,12 @@ impl Vm {
         f.is_base = is_base;
         f.hbase = hbase;
         let at = f.func.code.get(f.yield_pc as usize);
-        let pushes = f.yield_pc != NO_YIELD && !matches!(at, Some(Op::YieldDrop(_)));
+        let wants = f.yield_pc != NO_YIELD && !matches!(at, Some(Op::YieldDrop(_)));
         // The reference's `yield*` loops back through a back-edge each time it is resumed there.
         if from_yield && matches!(at, Some(Op::YieldStar(_))) {
             self.spend(1);
         }
-        pushes
+        Some(wants)
     }
 
     /// Switches back to the resumer's stack after the generator's frame was popped: suspended again with `frame`,
@@ -4811,7 +4893,9 @@ impl Vm {
         outcome: Result<Value, Value>,
         awaited: bool,
     ) -> Result<(), Value> {
-        let wants = self.enter_generator_at(g, Resume::Iter, true, !awaited);
+        let Some(wants) = self.enter_generator_at(g, Resume::Iter, true, !awaited) else {
+            return Ok(());
+        };
         let r = match (outcome, awaited) {
             (Ok(v), true) => {
                 self.push(v);

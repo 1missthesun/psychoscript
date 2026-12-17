@@ -18,6 +18,23 @@ fn capped(bytes: u64) -> Runtime {
     })
 }
 
+/// A capped runtime whose host `sink` counts how often the program reaches it.
+fn capped_with_sink(bytes: u64) -> (Runtime, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let rt = capped(bytes).globals(move |_| {
+        let seen = seen.clone();
+        [(
+            "sink",
+            HostFunction::new(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                HostValue::Undefined
+            }),
+        )]
+    });
+    (rt, calls)
+}
+
 /// The programs `tests/cases/heap-limit-*.js`, each under its cap: what it returns or how it fails, and what it logs.
 #[test]
 fn programs() {
@@ -937,6 +954,182 @@ fn json_stringify_flush_charges_heap_meter_debt() {
         kind(&capped(512 * 1024), code),
         DiagnosticKind::MemoryLimitExceeded
     );
+}
+
+#[test]
+fn numeric_and_bigint_keys_are_charged_as_they_are_made() {
+    // The live objects are dropped before the run ends, so only the key strings' debt can make a
+    // safe point measure the live heap while they are still held.
+    let numeric = "let o = {};\nfor (let i = 0; i < 50000; i++) o[i] = 1;\no = null;\nreturn 1;";
+    assert_eq!(
+        kind(&capped(1_000_000), numeric),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+    let bigint = "let keep = [];\nconst base = 10n ** 5000n;\nfor (let i = 0; i < 300; i++) {\n  const o = {};\n  o[base + BigInt(i)] = 1;\n  keep.push(o);\n}\nkeep = null;\nreturn 1;";
+    assert_eq!(
+        kind(&capped(1_000_000), bigint),
+        DiagnosticKind::MemoryLimitExceeded
+    );
+}
+
+#[test]
+fn single_call_key_generation_and_json_parse_bursts_trip_memory_limit() {
+    let mut failures = Vec::new();
+    let codes = [
+        "const a = new Array(20000).fill(1);\nsink(Object.keys(a).length);\nreturn 'done';",
+        "const a = new Array(20000).fill(1);\nsink(Object.getOwnPropertyNames(a).length);\nreturn 'done';",
+        "const p = '[' + '{\"a\":1},'.repeat(11999) + '{\"a\":1}]';\nsink(JSON.parse(p).length);\nreturn 'done';",
+    ];
+    for code in codes {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let rt = capped(500_000).globals(move |_| {
+            let seen = seen.clone();
+            [(
+                "sink",
+                HostFunction::new(move |_, _| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    HostValue::Undefined
+                }),
+            )]
+        });
+        let out = rt.execute(code);
+        match &out.result {
+            Err(error) if error.kind == DiagnosticKind::MemoryLimitExceeded => {}
+            Err(error) => failures.push(format!(
+                "expected MemoryLimitExceeded, got {:?}: {} for: {code}",
+                error.kind,
+                error.message_lossy()
+            )),
+            Ok(v) => failures.push(format!(
+                "expected MemoryLimitExceeded, got Ok({v}) for: {code}"
+            )),
+        }
+        if calls.load(Ordering::SeqCst) != 0 {
+            failures.push(format!("sink ran for: {code}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn single_call_string_and_object_bursts_trip_memory_limit_before_sink() {
+    let keys = (0..9000)
+        .map(|i| format!("\"k{i}\":1"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let flat_json = format!(
+        "const o = JSON.parse('{{{keys}}}');\nsink(Object.keys(o).length);\nreturn 'done';"
+    );
+    let codes = [
+        "const parts = 'a,'.repeat(30000).split(',');\nsink(parts.length);\nreturn 'done';"
+            .to_owned(),
+        "const parts = '\\u00e9'.repeat(25000).split('');\nsink(parts.length);\nreturn 'done';"
+            .to_owned(),
+        "const s = 'a'.repeat(30000);\nconst m = s.match(/a/g);\nsink(m.length);\nreturn 'done';"
+            .to_owned(),
+        "const out = 'a'.repeat(30000).replace(/a/g, () => 'b');\nsink(out.length);\nreturn 'done';"
+            .to_owned(),
+        "const r = String.raw({ raw: '\\u00e9'.repeat(30000) });\nsink(r.length);\nreturn 'done';"
+            .to_owned(),
+        "const o = Object.assign({}, 'a'.repeat(15000));\nsink(o[0]);\nreturn 'done';"
+            .to_owned(),
+        "const e = Object.entries('a'.repeat(6000));\nsink(e.length);\nreturn 'done';"
+            .to_owned(),
+        "const k = Object.keys(new Array(15000).fill(1));\nsink(k.length);\nreturn 'done';"
+            .to_owned(),
+        "sink(Object.entries(new Array(4000).fill(1)).length);\nreturn 'done';".to_owned(),
+        "sink(Object.getOwnPropertyDescriptors('a'.repeat(5000)) === null);\nreturn 'done';"
+            .to_owned(),
+        "sink('a,'.repeat(20000).split(/,/).length);\nreturn 'done';".to_owned(),
+        "sink('a'.repeat(20000).match(/./g).length);\nreturn 'done';".to_owned(),
+        "sink('a'.repeat(8000).matchAll(/./g) === null);\nreturn 'done';".to_owned(),
+        "const r = String.raw({ raw: 'a'.repeat(35000) });\nsink(r.length);\nreturn 'done';"
+            .to_owned(),
+        "const a = Array.from('\\u00e9'.repeat(18000));\nsink(a.length);\nreturn 'done';"
+            .to_owned(),
+        "const d = Object.getOwnPropertyDescriptors('a'.repeat(6000));\nsink(Object.keys(d).length);\nreturn 'done';"
+            .to_owned(),
+        flat_json,
+    ];
+    let mut failures = Vec::new();
+    for code in codes {
+        let (rt, calls) = capped_with_sink(500_000);
+        let out = rt.execute(&code);
+        match &out.result {
+            Err(error) if error.kind == DiagnosticKind::MemoryLimitExceeded => {}
+            Err(error) => failures.push(format!(
+                "expected MemoryLimitExceeded, got {:?}: {} for: {code}",
+                error.kind,
+                error.message_lossy()
+            )),
+            Ok(v) => failures.push(format!(
+                "expected MemoryLimitExceeded, got Ok({v}) for: {code}"
+            )),
+        }
+        if calls.load(Ordering::SeqCst) != 0 {
+            failures.push(format!("sink ran for: {code}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn overwritten_duplicate_json_keys_are_not_retained_by_the_parser() {
+    let out = capped(500_000)
+        .execute("return JSON.parse('{' + '\"a\":[],'.repeat(20000) + '\"a\":1}').a;");
+    assert_eq!(out.result.unwrap(), json!(1));
+}
+
+#[test]
+fn split_heap_limit_stops_before_an_async_host_call() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let seen = started.clone();
+    let rt = capped(500_000).globals(move |_| {
+        let seen = seen.clone();
+        [(
+            "asink",
+            HostFunction::new_async(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async { Ok(HostValue::Undefined) }
+            }),
+        )]
+    });
+    let out = rt.execute(
+        "const parts = 'a,'.repeat(23500).split(',');\nawait asink(parts.length);\nreturn 'done';",
+    );
+    assert_eq!(
+        out.result.unwrap_err().kind,
+        DiagnosticKind::MemoryLimitExceeded
+    );
+    assert_eq!(started.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn string_spread_and_array_from_trip_heap_limit_before_sink() {
+    let mut failures = Vec::new();
+    for code in [
+        "sink([...'\\u00e9'.repeat(70000)].length);\nreturn 'done';",
+        "sink(Array.from('\\u00e9'.repeat(70000)).length);\nreturn 'done';",
+    ] {
+        let (rt, calls) = capped_with_sink(500_000);
+        let out = rt.execute(code);
+        match &out.result {
+            Err(error) if error.kind == DiagnosticKind::MemoryLimitExceeded => {}
+            Err(error) => failures.push(format!(
+                "expected MemoryLimitExceeded, got {:?}: {} for: {code}",
+                error.kind,
+                error.message_lossy()
+            )),
+            Ok(v) => failures.push(format!(
+                "expected MemoryLimitExceeded, got Ok({v}) for: {code}"
+            )),
+        }
+        if calls.load(Ordering::SeqCst) != 0 {
+            failures.push(format!("sink ran for: {code}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

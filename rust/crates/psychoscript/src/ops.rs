@@ -571,12 +571,12 @@ impl Vm {
             Value::Str(s) => self.atoms.intern_id(*s),
             Value::Num(n) => {
                 let s = num_to_string(*n);
-                self.atoms.intern(&s)
+                self.intern_key(&s)?
             }
             Value::Sym(s) => *s,
             Value::Big(id) => {
                 let s = self.big_text(*id);
-                self.atoms.intern(&s)
+                self.intern_key(&s)?
             }
             Value::Obj(_) => {
                 // A member's key that fails to convert fails at the key.
@@ -591,7 +591,7 @@ impl Vm {
                 return self.key_of(&p);
             }
             Value::Token(_) => self.atoms.intern_static("[object Object]"),
-            Value::Bool(b) => self.atoms.intern(if *b { "true" } else { "false" }),
+            Value::Bool(b) => self.atoms.intern_static(if *b { "true" } else { "false" }),
             Value::Null => self.atoms.intern_static("null"),
             Value::Undef | Value::Uninit => self.atoms.intern_static("undefined"),
         })
@@ -1792,22 +1792,22 @@ impl Vm {
     }
 
     /// Own enumerable string keys in JavaScript order: integer keys ascending, then insertion order.
-    pub fn own_keys(&mut self, id: Id) -> Vec<Atom> {
+    pub fn own_keys(&mut self, id: Id) -> Result<Vec<Atom>, Value> {
         if self.is_namespace(id) {
-            return self.namespace_names(id).unwrap_or_default();
+            return self.namespace_names(id);
         }
         if matches!(
             self.heap[id as usize].kind,
             Kind::Ordinary | Kind::Error(_) | Kind::HostItems(_)
         ) {
             match &self.heap[id as usize].props {
-                Props::Empty => return Vec::new(),
+                Props::Empty => return Ok(Vec::new()),
                 Props::Inline1 { key, flags, .. } => {
-                    return if *flags & ENUMERABLE != 0 && *key > SYM_LAST {
+                    return Ok(if *flags & ENUMERABLE != 0 && *key > SYM_LAST {
                         vec![*key]
                     } else {
                         Vec::new()
-                    };
+                    });
                 }
                 Props::Shaped2 { shape, .. }
                 | Props::Shaped4 { shape, .. }
@@ -1816,7 +1816,7 @@ impl Vm {
                 | Props::Shaped32 { shape, .. }
                 | Props::Shaped64 { shape, .. } => {
                     if shape.is_empty() {
-                        return Vec::new();
+                        return Ok(Vec::new());
                     }
                     let desc = self.shapes.get(*shape);
                     let mut out = Vec::with_capacity(desc.len());
@@ -1832,27 +1832,51 @@ impl Vm {
                         out.push(k);
                     }
                     if !has_int {
-                        return out;
+                        return Ok(out);
                     }
                 }
                 _ => {}
             }
         }
         let mut out = Vec::new();
+        let mut array_len = None;
+        let mut exotic_len = 0;
         match &self.heap[id as usize].kind {
-            Kind::Array(items) | Kind::Arguments(items) => {
-                for (i, &s) in items.iter().enumerate() {
-                    if !s.is_uninit() {
-                        out.push(self.atoms.intern(&i.to_string()));
-                    }
-                }
-            }
-            k if exotic::is_exotic(k) => {
-                for i in 0..exotic::index_len(self, id) {
-                    out.push(self.atoms.intern(&i.to_string()));
-                }
-            }
+            Kind::Array(items) | Kind::Arguments(items) => array_len = Some(items.len()),
+            k if exotic::is_exotic(k) => exotic_len = exotic::index_len(self, id),
             _ => {}
+        }
+        if let Some(n) = array_len {
+            for i in 0..n {
+                crate::builtins::budget_point_rooted(self, i, 255, |vm| {
+                    vm.stack.push(Slot::pack(Value::Obj(id)));
+                    for &a in &out {
+                        let s = vm.atoms.atom_str(a);
+                        vm.stack.push(Slot::pack(Value::Str(s)));
+                    }
+                })?;
+                let present = match &self.heap[id as usize].kind {
+                    Kind::Array(items) | Kind::Arguments(items) => {
+                        items.get(i).is_some_and(|s| !s.is_uninit())
+                    }
+                    _ => false,
+                };
+                if present {
+                    let a = self.intern_key(&i.to_string())?;
+                    out.push(a);
+                }
+            }
+        }
+        for i in 0..exotic_len {
+            crate::builtins::budget_point_rooted(self, i, 255, |vm| {
+                vm.stack.push(Slot::pack(Value::Obj(id)));
+                for &a in &out {
+                    let s = vm.atoms.atom_str(a);
+                    vm.stack.push(Slot::pack(Value::Str(s)));
+                }
+            })?;
+            let a = self.intern_key(&i.to_string())?;
+            out.push(a);
         }
         let props = &self.heap[id as usize].props;
         let mut ints = Vec::new();
@@ -1881,10 +1905,10 @@ impl Vm {
             out.extend(lead);
         }
         if out.is_empty() {
-            return strs;
+            return Ok(strs);
         }
         out.extend(strs);
-        out
+        Ok(out)
     }
 
     #[inline]
@@ -1911,46 +1935,46 @@ impl Vm {
     }
 
     /// Own enumerable entries of an object in key order.
-    pub fn own_entries(&mut self, id: Id) -> Vec<(Atom, Value)> {
+    pub fn own_entries(&mut self, id: Id) -> Result<Vec<(Atom, Value)>, Value> {
         if let Kind::Ordinary | Kind::Error(_) = self.heap[id as usize].kind {
             match &self.heap[id as usize].props {
-                Props::Empty => return Vec::new(),
+                Props::Empty => return Ok(Vec::new()),
                 Props::Inline1 { key, value, flags } => {
                     if *flags & ENUMERABLE == 0 || *key <= SYM_LAST {
-                        return Vec::new();
+                        return Ok(Vec::new());
                     }
                     if *flags & (ACCESSOR | PENDING_STACK) == 0 && !value.is_uninit() {
-                        return vec![(*key, value.get())];
+                        return Ok(vec![(*key, value.get())]);
                     }
                 }
                 Props::Shaped2 { shape, values } => {
                     if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
-                        return out;
+                        return Ok(out);
                     }
                 }
                 Props::Shaped4 { shape, values } => {
                     if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
-                        return out;
+                        return Ok(out);
                     }
                 }
                 Props::Shaped8 { shape, values } => {
                     if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
-                        return out;
+                        return Ok(out);
                     }
                 }
                 Props::Shaped16 { shape, values } => {
                     if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
-                        return out;
+                        return Ok(out);
                     }
                 }
                 Props::Shaped32 { shape, values } => {
                     if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
-                        return out;
+                        return Ok(out);
                     }
                 }
                 Props::Shaped64 { shape, values } => {
                     if let Some(out) = self.shaped_own_entries(*shape, &values[..]) {
-                        return out;
+                        return Ok(out);
                     }
                 }
                 props => {
@@ -1968,13 +1992,13 @@ impl Vm {
                                 out.push((p.key, p.value()));
                             }
                         }
-                        return out;
+                        return Ok(out);
                     }
                 }
             }
         }
-        let keys = self.own_keys(id);
-        keys.into_iter().map(|k| (k, self.get_obj(id, k))).collect()
+        let keys = self.own_keys(id)?;
+        Ok(keys.into_iter().map(|k| (k, self.get_obj(id, k))).collect())
     }
 
     /// Own enumerable properties keyed by the well-known symbols, which spread and `Object.assign` copy too.
@@ -1998,7 +2022,7 @@ impl Vm {
         excluded: &[Atom],
         strings_only: bool,
     ) -> Result<Vec<(Atom, Value)>, Value> {
-        let keys = self.own_property_keys(src);
+        let keys = self.own_property_keys(src)?;
         let mut out = Vec::new();
         for k in keys {
             // The reference's `$OwnKeys`: strings, or strings and the iterator symbols.
@@ -2157,10 +2181,11 @@ impl Vm {
             return Ok(Vec::new());
         }
         let names = crate::host::namespace_keys(self, id)?;
-        Ok(names
-            .iter()
-            .map(|c| self.atoms.intern(&c.to_run_text()))
-            .collect())
+        let mut out = Vec::with_capacity(names.len());
+        for c in &names {
+            out.push(self.intern_key(&c.to_run_text())?);
+        }
+        Ok(out)
     }
 
     /// The global a namespace path is under, which names it in messages.
@@ -2321,7 +2346,7 @@ impl Vm {
                 if is_shaped && self.copy_shaped_ordinary(target, src_id, excluded) {
                     return Ok(());
                 }
-                let mut entries = self.own_entries(src_id);
+                let mut entries = self.own_entries(src_id)?;
                 entries.extend(self.own_symbol_entries(src_id));
                 self.heap[target as usize]
                     .props
@@ -2335,10 +2360,15 @@ impl Vm {
             Value::Str(s) => {
                 let units = self.atoms.sref(*s).utf16();
                 for (i, c) in units.iter().enumerate() {
-                    let k = self.atoms.intern(&i.to_string());
+                    crate::builtins::budget_point_rooted(self, i, 255, |vm| {
+                        vm.stack.push(Slot::pack(Value::Obj(target)));
+                        vm.stack.push(Slot::pack(Value::Str(*s)));
+                    })?;
+                    let k = self.intern_key(&i.to_string())?;
                     if !excluded.contains(&k) {
-                        let v = self.char_str(*c);
+                        let v = self.char_str_checked(*c)?;
                         self.define(target, k, v);
+                        self.charge_heap(crate::heap::PROPERTY_BYTES);
                     }
                 }
             }
@@ -2348,7 +2378,7 @@ impl Vm {
     }
 
     #[inline(never)]
-    pub fn for_in_keys(&mut self, v: &Value) -> Vec<Value> {
+    pub fn for_in_keys(&mut self, v: &Value) -> Result<Vec<Value>, Value> {
         match v {
             Value::Obj(id) => {
                 // Each level's own enumerable keys that no nearer level has as an own key of any kind.
@@ -2360,21 +2390,33 @@ impl Vm {
                 }
                 let mut out: Vec<Atom> = Vec::new();
                 for (depth, level) in chain.iter().enumerate() {
-                    for k in self.own_keys(*level) {
+                    for k in self.own_keys(*level)? {
                         if !chain[..depth].iter().any(|n| self.has_own(*n, k)) {
                             out.push(k);
                         }
                     }
                 }
-                out.into_iter()
+                Ok(out
+                    .into_iter()
                     .map(|k| Value::Str(self.atoms.atom_str(k)))
-                    .collect()
+                    .collect())
             }
             Value::Str(s) => {
                 let n = self.atoms.sref(*s).len16();
-                (0..n).map(|i| self.string_val(i.to_string())).collect()
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    crate::builtins::budget_point_rooted(self, i, 255, |vm| {
+                        vm.stack.push(Slot::pack(Value::Str(*s)));
+                        for &v in &out {
+                            vm.stack.push(Slot::pack(v));
+                        }
+                    })?;
+                    let atom = self.intern_key(&i.to_string())?;
+                    out.push(self.atom_val(atom));
+                }
+                Ok(out)
             }
-            _ => Vec::new(),
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -2502,13 +2544,7 @@ impl Vm {
             Value::Token(_) => return Ok(self.static_id("[object Object]")),
             Value::Big(id) => {
                 let s = self.big_text(*id);
-                if self.atoms.bufs_len() >= self.gc.max_strings as usize {
-                    self.strings_full_err()?;
-                }
-                return Ok(match self.string_val(s) {
-                    Value::Str(s) => s,
-                    _ => self.static_id(""),
-                });
+                return self.string_id_checked(s);
             }
             Value::Obj(id) => {
                 // An opaque value converts without consulting its methods (`$vmToPrimitive` keeps it); a function
@@ -2516,13 +2552,7 @@ impl Vm {
                 if self.is_opaque_operand(v) {
                     if self.heap[*id as usize].is_callable() && !self.is_namespace(*id) {
                         let text = crate::builtins::object::function_text(self, *id);
-                        if self.atoms.bufs_len() >= self.gc.max_strings as usize {
-                            self.strings_full_err()?;
-                        }
-                        return Ok(match self.string_val(text) {
-                            Value::Str(s) => s,
-                            _ => self.static_id(""),
-                        });
+                        return self.string_id_checked(text);
                     }
                     let text = self.opaque_text(*id);
                     return Ok(self.static_id(text));
@@ -2960,11 +2990,19 @@ impl Vm {
             let text = self.atoms.get(*s).to_owned();
             let mut out = Vec::new();
             let mut at = 0;
+            let mut iter = 0usize;
             while let Some(cp) = crate::strings::code_point_at(&text, at) {
+                crate::builtins::budget_point_rooted(self, iter, 255, |vm| {
+                    vm.stack.push(Slot::pack(Value::Str(*s)));
+                    for &v in &out {
+                        vm.stack.push(Slot::pack(v));
+                    }
+                })?;
+                iter += 1;
                 at += cp.len();
                 out.push(match cp.as_bytes() {
-                    [b] if *b < 128 => Value::Str(self.char_strs[*b as usize]),
-                    _ => self.str_val(cp),
+                    [b] if *b < 128 => self.char_str_checked(*b as u16)?,
+                    _ => Value::Str(self.string_id_checked(cp.to_owned())?),
                 });
             }
             return Ok(out);
@@ -3067,7 +3105,7 @@ impl Vm {
                 {
                     // Like the reference: the values of its enumerable own keys when iteration starts.
                     let items: std::sync::Arc<[Value]> =
-                        self.own_entries(*id).into_iter().map(|(_, v)| v).collect();
+                        self.own_entries(*id)?.into_iter().map(|(_, v)| v).collect();
                     let it = Kind::ListIter { items, pos: 0 };
                     return Ok(Value::Obj(self.alloc(Obj::new(Some(proto), it))));
                 }
@@ -3603,12 +3641,12 @@ impl Vm {
                 };
                 let step = cp.len() as u32;
                 let v = match cp.as_bytes() {
-                    [b] if *b < 128 => self.char_str(*b as u16),
-                    _ => {
-                        let cp = cp.to_owned();
-                        self.string_val(cp)
-                    }
+                    [b] if *b < 128 => self.char_str_checked(*b as u16)?,
+                    _ => Value::Str(self.string_id_checked(cp.to_owned())?),
                 };
+                if self.fatal.is_some() {
+                    return Err(Value::Undef);
+                }
                 if let Kind::StrIter { pos, .. } = &mut self.heap[id as usize].kind {
                     *pos += step;
                 }

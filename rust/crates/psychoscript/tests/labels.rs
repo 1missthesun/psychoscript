@@ -1501,6 +1501,7 @@ fn a_state_without_labels_can_t_hide_a_labeled_frame_in_an_async_generator() {
             f[0] = json!(0);
             f[1] = json!(0);
             f[7] = json!(["x", 22, 0]);
+            f[9] = json!(u32::MAX);
             f
         },
     );
