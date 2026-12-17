@@ -2522,3 +2522,204 @@ fn suspended_program_resume_preserves_line_offset() {
     );
     assert!(message.contains("<program>:1:46"), "entry frame: {message}");
 }
+
+const PSBC_MAX_LOCALS: usize = 65_535;
+const PSBC_MAX_NEW_OBJECT_PROPS: usize = 65_536;
+
+fn locals_module_source(count: usize) -> String {
+    let mut src = String::with_capacity(count * 7 + 32);
+    src.push_str("let ");
+    for i in 0..count {
+        if i > 0 {
+            src.push(',');
+        }
+        src.push('v');
+        src.push_str(&i.to_string());
+    }
+    src.push_str("; return 0;");
+    src
+}
+
+fn params_module_source(count: usize) -> String {
+    let mut src = String::with_capacity(count * 7 + 64);
+    src.push_str("function f(");
+    for i in 0..count {
+        if i > 0 {
+            src.push(',');
+        }
+        src.push('p');
+        src.push_str(&i.to_string());
+    }
+    src.push_str(") { return p0; }\nreturn f(42);");
+    src
+}
+
+fn eval_module(rt: &Runtime, module: &CompiledModule) -> serde_json::Value {
+    let (mut session, init) = rt.session("return {};", &ProgramOptions::new());
+    init.json().expect("session init");
+    session.eval_compiled(module).json().expect("eval module")
+}
+
+#[test]
+fn object_literal_past_new_object_cap_round_trips() {
+    let mut src = String::with_capacity(PSBC_MAX_NEW_OBJECT_PROPS * 2 + 32);
+    src.push_str("let a = 0; return {");
+    for i in 0..=PSBC_MAX_NEW_OBJECT_PROPS {
+        if i > 0 {
+            src.push(',');
+        }
+        src.push('a');
+    }
+    src.push_str("};");
+
+    let rt = Runtime::make();
+    let module = rt
+        .compile_module(&src, "many_props.js")
+        .expect("65537-property object literal compiles");
+    let expected = serde_json::json!({ "a": 0 });
+    let run = |module: &CompiledModule| {
+        let (mut session, init) = rt.session("return {};", &ProgramOptions::new());
+        init.json().expect("session init");
+        session.eval_compiled(module).json().expect("eval module")
+    };
+    assert_eq!(run(&module), expected);
+
+    let bytes = module.to_bytes();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("full .psbc decodes");
+    assert_eq!(decoded.to_bytes(), bytes);
+    assert_eq!(run(&decoded), expected);
+
+    let stripped = module.to_bytes_stripped();
+    let decoded_stripped = CompiledModule::from_bytes(&stripped).expect("stripped .psbc decodes");
+    assert_eq!(decoded_stripped.to_bytes(), stripped);
+    assert_eq!(run(&decoded_stripped), expected);
+}
+
+#[test]
+fn locals_at_psbc_cap_round_trip() {
+    let rt = Runtime::make().limits(Limits {
+        max_source_bytes: Some(1024 * 1024),
+        ..Limits::default()
+    });
+    let src = locals_module_source(PSBC_MAX_LOCALS);
+    let module = rt
+        .compile_module(&src, "max_locals.js")
+        .expect("65535 locals compile");
+
+    let bytes = module.to_bytes();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("full .psbc decodes");
+    assert_eq!(decoded.to_bytes(), bytes);
+
+    let stripped = module.to_bytes_stripped();
+    let decoded_stripped = CompiledModule::from_bytes(&stripped).expect("stripped .psbc decodes");
+    assert_eq!(decoded_stripped.to_bytes(), stripped);
+
+    assert_eq!(eval_module(&rt, &decoded), serde_json::json!(0));
+    assert_eq!(eval_module(&rt, &decoded_stripped), serde_json::json!(0));
+}
+
+#[test]
+fn locals_past_psbc_cap_are_rejected_at_compile_time() {
+    let rt = Runtime::make().limits(Limits {
+        max_source_bytes: Some(1024 * 1024),
+        ..Limits::default()
+    });
+    let src = locals_module_source(PSBC_MAX_LOCALS + 1);
+    let err = rt
+        .compile_module(&src, "too_many_locals.js")
+        .expect_err("65536 locals must fail compilation");
+    assert_eq!(err.kind, DiagnosticKind::ParseError);
+    assert!(
+        err.message_lossy().contains(&PSBC_MAX_LOCALS.to_string()),
+        "message should name the local cap: {}",
+        err.message_lossy()
+    );
+}
+
+#[test]
+fn params_at_psbc_cap_round_trip() {
+    let rt = Runtime::make().limits(Limits {
+        max_source_bytes: Some(1024 * 1024),
+        ..Limits::default()
+    });
+    let src = params_module_source(PSBC_MAX_LOCALS);
+    let module = rt
+        .compile_module(&src, "max_params.js")
+        .expect("65535 params compile");
+
+    let bytes = module.to_bytes();
+    let decoded = CompiledModule::from_bytes(&bytes).expect("full .psbc decodes");
+    assert_eq!(decoded.to_bytes(), bytes);
+    assert_eq!(eval_module(&rt, &decoded), serde_json::json!(42));
+
+    let stripped = module.to_bytes_stripped();
+    let decoded_stripped = CompiledModule::from_bytes(&stripped).expect("stripped .psbc decodes");
+    assert_eq!(decoded_stripped.to_bytes(), stripped);
+    assert_eq!(eval_module(&rt, &decoded_stripped), serde_json::json!(42));
+}
+
+#[test]
+fn params_past_psbc_cap_are_rejected_at_compile_time() {
+    let rt = Runtime::make().limits(Limits {
+        max_source_bytes: Some(1024 * 1024),
+        ..Limits::default()
+    });
+    let src = params_module_source(PSBC_MAX_LOCALS + 1);
+    let err = rt
+        .compile_module(&src, "too_many_params.js")
+        .expect_err("65536 params must fail compilation");
+    assert_eq!(err.kind, DiagnosticKind::ParseError);
+    assert!(
+        err.message_lossy().contains(&PSBC_MAX_LOCALS.to_string()),
+        "message should name the parameter cap: {}",
+        err.message_lossy()
+    );
+}
+
+#[test]
+fn function_local_overflow_reports_function_line() {
+    let rt = Runtime::make().limits(Limits {
+        max_source_bytes: Some(1024 * 1024),
+        ..Limits::default()
+    });
+    let mut src = String::from("let ok = 1;\nfunction g() { let ");
+    for i in 0..=PSBC_MAX_LOCALS {
+        if i > 0 {
+            src.push(',');
+        }
+        src.push('v');
+        src.push_str(&i.to_string());
+    }
+    src.push_str("; }\nreturn ok;");
+    let err = rt
+        .compile_module(&src, "function_locals.js")
+        .expect_err("65536 function locals must fail compilation");
+    assert_eq!(err.kind, DiagnosticKind::ParseError);
+    assert_eq!(
+        err.location.map(|(line, _)| line),
+        Some(2),
+        "overflow should report the function's line: {}",
+        err.message_lossy()
+    );
+}
+
+#[test]
+fn plain_program_past_psbc_local_cap_still_compiles_and_runs() {
+    let mut src = String::from("let a;\nlet b = [7];\n");
+    for _ in 0..21_846 {
+        src.push_str("[a] = b;\n");
+    }
+    src.push_str("return a;");
+    assert!(
+        src.len() < 256 * 1024,
+        "source {} bytes should fit the default limit",
+        src.len()
+    );
+    assert_eq!(
+        Runtime::make()
+            .execute(&src)
+            .json()
+            .expect("plain program runs"),
+        serde_json::json!(7)
+    );
+}

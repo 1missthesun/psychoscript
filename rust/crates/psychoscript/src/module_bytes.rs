@@ -29,8 +29,8 @@ use crate::bytecode::{
     Arith, CLASS_BASE, CLASS_DERIVED, Capture, FuncProto, ITER_DELEGATE, ITER_DESTRUCTURE,
     ITER_FOR_AWAIT, ITER_FOR_OF, ITER_SPREAD, Ic, LOCAL_OP_ADD, LOCAL_OP_ADD_I, LOCAL_OP_DIV,
     LOCAL_OP_DIV_I, LOCAL_OP_GET_ELEM, LOCAL_OP_MUL, LOCAL_OP_MUL_I, LOCAL_OP_SUB, LOCAL_OP_SUB_I,
-    LOCAL_OP_SUB_IMM, ModuleSource, Op, PROGRAM_SOURCE_TAG, PosTable, Program, ProtoMeta,
-    SourceCode, TemplateSite, assign_ic_slots,
+    LOCAL_OP_SUB_IMM, MAX_LOCALS, MAX_NEW_OBJECT_PROPS, ModuleSource, Op, PROGRAM_SOURCE_TAG,
+    PosTable, Program, ProtoMeta, SourceCode, TemplateSite, assign_ic_slots,
 };
 use crate::run::CompiledModule;
 use crate::strings::{Atom, ModuleStrings, SYM_LAST, StrId};
@@ -40,13 +40,8 @@ const MAGIC: [u8; 4] = *b"PSBC";
 const FORMAT_VERSION: u32 = 4;
 /// Header length in bytes: magic (4) + version (4) + format_id (8) + payload_checksum (8).
 const HEADER_LEN: usize = 24;
-/// Maximum locals allowed in a single decoded prototype.
-const MAX_LOCALS: u32 = 65_535;
-const _: () = assert!(MAX_LOCALS <= u16::MAX as u32);
 /// Maximum upfront `Vec::with_capacity` reservation while decoding untrusted counts.
 const MAX_PREALLOC: usize = 4096;
-/// Maximum literal property reservation accepted on `Op::NewObject(n)`.
-const MAX_NEW_OBJECT_PROPS: usize = 65_536;
 /// Maximum byte length of a BigInt magnitude (`MAX_BIGINT_BITS` / 8 + 1).
 const MAX_BIGINT_BYTES: usize = (crate::builtins::bigint::MAX_BIGINT_BITS as usize / 8) + 1;
 
