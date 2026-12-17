@@ -1,0 +1,916 @@
+/// PsychoScript C11 ABI: the 22 `ps_*` entry points a C host links against.
+///
+/// A handle is a `std.hot` shared box around one `PsRuntime`, so any thread may claim the runtime
+/// exclusively for the duration of one call. Every function here is a service root: it validates
+/// its handle, its UTF-8 text slices and its scalar arguments before touching the runtime, answers
+/// a `PS_ERR_*` code instead of trapping, and provides the clock services the runtime needs.
+namespace ps;
+
+const PS_ABI_VERSION: u32 = 1u32
+const PS_ERR_HANDLE: i64 = -1i64
+const PS_ERR_BUSY: i64 = -2i64
+const PS_ERR_ARG: i64 = -3i64
+const PS_ERR_STATE: i64 = -4i64
+const PS_ERR_OVERFLOW: i64 = -5i64
+const PS_ERR_TRAP: i64 = -6i64
+
+const ABI_LIMIT_MAX_STEPS: u32 = 1u32
+const ABI_LIMIT_TIMEOUT_MS: u32 = 2u32
+const ABI_LIMIT_MAX_HEAP_BYTES: u32 = 4u32
+const ABI_LIMIT_MAX_VALUE_DEPTH: u32 = 8u32
+const ABI_LIMIT_MAX_OUTPUT_BYTES: u32 = 16u32
+const ABI_LIMIT_MAX_SOURCE_BYTES: u32 = 32u32
+const ABI_LIMIT_SLICE_MS: u32 = 64u32
+const ABI_LIMIT_KNOWN: u32 = 127u32
+
+const ABI_EXT_LIMIT_MAX_OBJECTS: u32 = 1u32
+const ABI_EXT_LIMIT_MAX_STRINGS: u32 = 2u32
+const ABI_EXT_LIMIT_MAX_RESULT_BYTES: u32 = 4u32
+const ABI_EXT_LIMIT_MAX_ARRAY_LENGTH: u32 = 8u32
+const ABI_EXT_LIMIT_KNOWN: u32 = 15u32
+
+const ABI_DEFAULT_MAX_VALUE_DEPTH: u32 = 256u32
+const ABI_DEFAULT_MAX_SOURCE_BYTES: u64 = 262_144u64
+
+/// Copies `min(src.len, out.len)` bytes of `src` into `out` and answers the whole length of `src`,
+/// so a caller passes a zero-length buffer first to learn the size it must supply.
+priv fn abi_write_out(src: [u8], mut out: [u8]) -> i64 {
+    let need: u64 = src.len
+    if need > std.i64.MAX.to_u64() { return PS_ERR_OVERFLOW }
+    let count: u64 = if need < out.len { need } else { out.len }
+    abi_copy_bytes(mut out, src, count)
+    need.to_i64()
+}
+
+/// Copies `src[0..count]` over `dst[0..count]` a word at a time: whole `u64` moves in the body and a
+/// single overlapping word for a tail under eight bytes, so a 1 MiB envelope costs ~131k moves
+/// instead of a million byte stores. Both slices hold at least `count` bytes, so no move crosses
+/// either end, and every move is a safe `std.bytes` intrinsic.
+@inline
+@overflow(wrap)
+priv fn abi_copy_bytes(mut dst: [u8], src: [u8], count: u64) {
+    if count >= 8u64 {
+        let tail: u64 = count - 8u64
+        let i: u64 = 0u64
+        while i <= tail {
+            std.bytes.store_u64_le_slice(mut dst, i, std.bytes.load_u64_le(src, i))
+            i += 8u64
+        }
+        std.bytes.store_u64_le_slice(mut dst, tail, std.bytes.load_u64_le(src, tail))
+    } else {
+        let i: u64 = 0u64
+        while i < count {
+            dst[i] = src[i]
+            i += 1u64
+        }
+    }
+}
+
+/// The owned UTF-8 text of `src`, or `.None` when the bytes are not valid UTF-8.
+///
+/// `to_str_view` validates and copies in one pass, so the check and the conversion share a single
+/// scan of the bytes; an `is_valid_utf8` guard first would walk every byte twice for one answer.
+priv fn abi_text(src: [u8]) -> Option<str> {
+    let s: str = try {
+        std.bytes.to_str_view(src)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    };
+    .Some(s)
+}
+
+/// Puts the runtime back on `handle`; `false` means the handle was closed while it was taken.
+priv fn abi_store(handle: u64, move held: PsRuntime) -> bool {
+    match std.hot.try_box_put<PsRuntime>(handle, move held) {
+        .None => true,
+        .Some(lost) => {
+            lost.closed = true
+            let _ = lost
+            false
+        }
+    }
+}
+
+priv fn abi_finish_i64(handle: u64, move held: PsRuntime, code: i64) -> i64 {
+    if abi_store(handle, move held) { code } else { PS_ERR_HANDLE }
+}
+
+priv fn abi_finish_i32(handle: u64, move held: PsRuntime, code: i32) -> i32 {
+    if abi_store(handle, move held) { code } else { PS_ERR_HANDLE.to_i32() }
+}
+
+priv fn abi_finish_u64(handle: u64, move held: PsRuntime, code: u64) -> u64 {
+    if abi_store(handle, move held) { code } else { 0u64 }
+}
+
+/// The limits a `ps_runtime_set_limits` bitmask describes, with the documented defaults where a
+/// bit is clear.
+priv fn abi_make_limits(flags: u32, max_steps: u64, timeout_ms: u64, max_heap_bytes: u64, max_value_depth: u32, max_output_bytes: u64, max_source_bytes: u64, slice_ms: u64) -> VmLimits {
+    let has_steps: bool = (flags & ABI_LIMIT_MAX_STEPS) != 0u32
+    let has_timeout: bool = (flags & ABI_LIMIT_TIMEOUT_MS) != 0u32
+    let has_heap: bool = (flags & ABI_LIMIT_MAX_HEAP_BYTES) != 0u32
+    let has_depth: bool = (flags & ABI_LIMIT_MAX_VALUE_DEPTH) != 0u32
+    let has_output: bool = (flags & ABI_LIMIT_MAX_OUTPUT_BYTES) != 0u32
+    let has_source: bool = (flags & ABI_LIMIT_MAX_SOURCE_BYTES) != 0u32
+    let has_slice: bool = (flags & ABI_LIMIT_SLICE_MS) != 0u32
+    VmLimits {
+        has_max_steps: has_steps,
+        max_steps: max_steps,
+        has_timeout_ms: has_timeout,
+        timeout_ms: timeout_ms,
+        has_max_heap_bytes: has_heap,
+        max_heap_bytes: max_heap_bytes,
+        max_value_depth: if has_depth { max_value_depth } else { ABI_DEFAULT_MAX_VALUE_DEPTH },
+        max_source_bytes: if has_source { max_source_bytes } else { ABI_DEFAULT_MAX_SOURCE_BYTES },
+        has_max_output_bytes: has_output,
+        max_output_bytes: max_output_bytes,
+        has_max_result_bytes: false,
+        max_result_bytes: 0u64,
+        has_max_objects: false,
+        max_objects: 0u64,
+        has_max_strings: false,
+        max_strings: 0u64,
+        has_slice_ms: has_slice,
+        slice_ms: slice_ms,
+        max_array_length: DIAG_DEFAULT_MAX_ARRAY_LENGTH,
+        names: ps.limit_names_default(),
+    }
+}
+
+priv fn abi_apply_limits(mut held: PsRuntime, flags: u32, max_steps: u64, timeout_ms: u64, max_heap_bytes: u64, max_value_depth: u32, max_output_bytes: u64, max_source_bytes: u64, slice_ms: u64) -> i32 needs { std.sys.Clock, std.sys.Time } {
+    if (flags & ABI_LIMIT_KNOWN) != flags { return PS_ERR_ARG.to_i32() }
+    let lim: VmLimits = abi_make_limits(flags, max_steps, timeout_ms, max_heap_bytes, max_value_depth, max_output_bytes, max_source_bytes, slice_ms)
+    match rt_set_limits(mut held, lim) {
+        .None => 0i32,
+        .Some(_) => PS_ERR_ARG.to_i32(),
+    }
+}
+
+priv fn abi_apply_limits_ext(mut held: PsRuntime, ext_flags: u32, max_objects: u64, max_strings: u64, max_result_bytes: u64, max_array_length: u64) -> i32 needs { std.sys.Clock, std.sys.Time } {
+    if (ext_flags & ABI_EXT_LIMIT_KNOWN) != ext_flags { return PS_ERR_ARG.to_i32() }
+    let lim: VmLimits = vm_limits_copy(held.limits)
+    lim.has_max_objects = (ext_flags & ABI_EXT_LIMIT_MAX_OBJECTS) != 0u32
+    lim.max_objects = if lim.has_max_objects { max_objects } else { 0u64 }
+    lim.has_max_strings = (ext_flags & ABI_EXT_LIMIT_MAX_STRINGS) != 0u32
+    lim.max_strings = if lim.has_max_strings { max_strings } else { 0u64 }
+    lim.has_max_result_bytes = (ext_flags & ABI_EXT_LIMIT_MAX_RESULT_BYTES) != 0u32
+    lim.max_result_bytes = if lim.has_max_result_bytes { max_result_bytes } else { 0u64 }
+    if (ext_flags & ABI_EXT_LIMIT_MAX_ARRAY_LENGTH) != 0u32 {
+        lim.max_array_length = max_array_length
+    } else {
+        lim.max_array_length = DIAG_DEFAULT_MAX_ARRAY_LENGTH
+    }
+    match rt_set_limits(mut held, lim) {
+        .None => 0i32,
+        .Some(_) => PS_ERR_ARG.to_i32(),
+    }
+}
+
+priv fn abi_opt_limit_name(src: [u8]) -> Result<Option<str>, i32> {
+    if src.len == 0u64 { return .Ok(.None) }
+    match abi_text(src) {
+        .Some(s) => .Ok(.Some(s)),
+        .None => .Err(PS_ERR_ARG.to_i32()),
+    }
+}
+
+priv fn abi_apply_limit_names(mut held: PsRuntime, max_objects: [u8], max_strings: [u8], max_heap_bytes: [u8], max_result_bytes: [u8]) -> i32 needs { std.sys.Clock, std.sys.Time } {
+    let mo: Option<str> = match abi_opt_limit_name(max_objects) { .Ok(v) => v, .Err(c) => return c }
+    let ms: Option<str> = match abi_opt_limit_name(max_strings) { .Ok(v) => v, .Err(c) => return c }
+    let mh: Option<str> = match abi_opt_limit_name(max_heap_bytes) { .Ok(v) => v, .Err(c) => return c }
+    let mr: Option<str> = match abi_opt_limit_name(max_result_bytes) { .Ok(v) => v, .Err(c) => return c }
+    let lim: VmLimits = vm_limits_copy(held.limits)
+    lim.names = ps.LimitNames {
+        max_objects: mo,
+        max_strings: ms,
+        max_heap_bytes: mh,
+        max_result_bytes: mr,
+    }
+    match rt_set_limits(mut held, lim) {
+        .None => 0i32,
+        .Some(_) => PS_ERR_ARG.to_i32(),
+    }
+}
+
+priv fn abi_apply_translate(mut held: PsRuntime, functions_mode: u32, promises_mode: u32) -> i32 needs { std.sys.Clock, std.sys.Time } {
+    if functions_mode > 3u32 { return PS_ERR_ARG.to_i32() }
+    if promises_mode > 1u32 { return PS_ERR_ARG.to_i32() }
+    let cfg: TranslateCfg = TranslateCfg { functions_mode: functions_mode, promises_mode: promises_mode }
+    rt_set_translate(mut held, cfg)
+    0i32
+}
+
+priv fn abi_register_host_fn(mut held: PsRuntime, name: [u8], arity: u32, flags: u32, cb_fn: u64, user_data: u64) -> i32 needs { std.sys.Clock, std.sys.Time } {
+    let s: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    if s.len == 0u64 { return PS_ERR_ARG.to_i32() }
+    rt_register_host_fn(mut held, s, arity, flags, cb_fn, user_data)
+    0i32
+}
+
+priv fn abi_register_namespace(mut held: PsRuntime, name: [u8], keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) -> i32 needs { std.sys.Clock, std.sys.Time } {
+    let s: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    if s.len == 0u64 { return PS_ERR_ARG.to_i32() }
+    rt_register_namespace(mut held, s, keys_cb, resolve_cb, call_cb, user_data)
+    0i32
+}
+
+priv fn abi_set_bindings(mut held: PsRuntime, json: [u8]) -> i32 needs { std.sys.Clock, std.sys.Time } {
+    let s: str = match abi_text(json) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    rt_set_bindings_json(mut held, s)
+    0i32
+}
+
+/// Writes the runtime's current outcome envelope into `out_buf` and answers its byte length.
+///
+/// The stored envelope is copied straight from `last_outcome_json` into the caller's buffer:
+/// `rt_outcome_envelope` answers an owned `str`, so routing through it clones the whole envelope
+/// (megabytes for a large result) only for `abi_write_out` to read it once. The blank outcome that
+/// precedes the first run has no JSON text banked yet, and only that path builds it.
+priv fn abi_outcome_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
+    if held.last_outcome_json.len == 0u64 {
+        held.last_outcome_json = diag_outcome_to_json(held.last_outcome.clone())
+    }
+    abi_write_out(held.last_outcome_json, mut out_buf)
+}
+
+priv fn abi_eval(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_eval(mut held, s)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+priv fn abi_eval_compiled(mut held: PsRuntime, prog_id: u32, mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let count: u64 = held.compiled.len()
+    if prog_id.to_u64() >= count { return PS_ERR_ARG }
+    let ran: OutcomeData = rt_eval_compiled(mut held, prog_id)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+priv fn abi_eval_resumable(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_eval_resumable(mut held, s)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+priv fn abi_compile(mut held: PsRuntime, source: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let compiled: Result<u32, Diagnostic> = rt_compile(mut held, s)
+    match compiled {
+        .Ok(prog_id) => prog_id.to_i64(),
+        .Err(_) => PS_ERR_ARG,
+    }
+}
+
+priv fn abi_pending(held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
+    let json: str = rt_pending_call_json(held)
+    abi_write_out(json, mut out_buf)
+}
+
+priv fn abi_resume(mut held: PsRuntime, call_id: u64, is_err: u32, err_kind: [u8], val_json: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let kind: str = match abi_text(err_kind) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let json: str = match abi_text(val_json) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_resume_call(mut held, call_id, is_err != 0u32, kind, json)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+/// Writes the active run's snapshot, after flushing the heap's inline promise reactions back into
+/// `PromiseObj.reactions`: `snapshot.blood` serializes `reactions` and nothing else, so a pending
+/// promise whose one dependent still sits in `Heap.prom_r0` would otherwise lose that dependent,
+/// its handlers and its derived promise across a snapshot. The flush is skipped when there is no
+/// active run, because `rt_snapshot_to_bytes` refuses that runtime before reading the heap.
+priv fn abi_snapshot_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
+    if held.has_active_vm {
+        heap_flush_prom_r0(mut held.active_vm.heap)
+    }
+    let snap: Result<Vec<u8>, str> = rt_snapshot_to_bytes(held)
+    match snap {
+        .Ok(bytes) => abi_write_out(bytes, mut out_buf),
+        .Err(_) => PS_ERR_STATE,
+    }
+}
+
+priv fn abi_snapshot_in(mut held: PsRuntime, snap: [u8]) -> i32 needs { std.sys.Clock, std.sys.Time } {
+    if snap.len == 0u64 || snap.len > 67_108_864u64 { return PS_ERR_ARG.to_i32() }
+    match rt_snapshot_from_bytes(mut held, snap) {
+        .None => 0i32,
+        .Some(_) => PS_ERR_ARG.to_i32(),
+    }
+}
+
+priv fn abi_session_start(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_session_start(mut held, s)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+priv fn abi_session_call(mut held: PsRuntime, name: [u8], args_json: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let fn_name: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let json: str = match abi_text(args_json) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_session_call(mut held, fn_name, json)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+priv fn abi_session_module(mut held: PsRuntime, name: [u8], source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let module_name: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_session_eval_module(mut held, module_name, s)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+/// The ABI version this library was built for: a C host refuses a different number.
+@export("ps_abi_version")
+fn ps_abi_version() -> u32 { PS_ABI_VERSION }
+
+/// A fresh runtime in a shared box; `0u64` means the box table could not grow.
+@export("ps_runtime_new")
+fn ps_runtime_new() -> u64 {
+    let rt: PsRuntime = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { rt_new() }
+    std.hot.box_new_shared<PsRuntime>(move rt)
+}
+
+/// Frees the runtime behind `rt`; every later call on the handle is `PS_ERR_HANDLE`.
+@export("ps_runtime_free")
+fn ps_runtime_free(rt: u64) {
+    if rt == 0u64 { return }
+    match std.hot.try_box_into_inner<PsRuntime>(rt) {
+        .Some(held) => {
+            let _ = held
+        }
+        .None => (),
+    }
+}
+
+/// Installs the budgets the `flags` bitmask marks as set; a budget the runtime refuses, or a flag bit it does not know, is `PS_ERR_ARG`.
+@export("ps_runtime_set_limits")
+fn ps_runtime_set_limits(rt: u64, flags: u32, max_steps: u64, timeout_ms: u64, max_heap_bytes: u64, max_value_depth: u32, max_output_bytes: u64, max_source_bytes: u64, slice_ms: u64) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_apply_limits(mut held, flags, max_steps, timeout_ms, max_heap_bytes, max_value_depth, max_output_bytes, max_source_bytes, slice_ms) }
+    abi_finish_i32(rt, move held, code)
+}
+
+/// Installs extended limits (`max_objects`, `max_strings`, `max_result_bytes`, `max_array_length`)
+/// without changing the base limits set by `ps_runtime_set_limits`.
+@export("ps_runtime_set_limits_ext")
+fn ps_runtime_set_limits_ext(rt: u64, ext_flags: u32, max_objects: u64, max_strings: u64, max_result_bytes: u64, max_array_length: u64) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_apply_limits_ext(mut held, ext_flags, max_objects, max_strings, max_result_bytes, max_array_length) }
+    abi_finish_i32(rt, move held, code)
+}
+
+/// Stores a >64 KiB single-call host callback reply in thread-local storage so a non-idempotent
+/// C host callback can return `-102` (`PS_CB_TLS_REPLY`) without being invoked twice.
+@export("ps_host_write_reply")
+fn ps_host_write_reply(src: [u8]) -> i64 {
+    provide { PsHostAbi } { PsHostAbi.write_reply(src) }
+}
+
+/// Sets host-facing setting names for limit stop remedies (empty slice = default; never saved in snapshots).
+@export("ps_runtime_set_limit_names")
+fn ps_runtime_set_limit_names(rt: u64, max_objects: [u8], max_strings: [u8], max_heap_bytes: [u8], max_result_bytes: [u8]) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_apply_limit_names(mut held, max_objects, max_strings, max_heap_bytes, max_result_bytes) }
+    abi_finish_i32(rt, move held, code)
+}
+
+/// Sets how host calls translate program functions (`0..=3`) and promises (`0..=1`).
+@export("ps_runtime_set_translate")
+fn ps_runtime_set_translate(rt: u64, functions_mode: u32, promises_mode: u32) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_apply_translate(mut held, functions_mode, promises_mode) }
+    abi_finish_i32(rt, move held, code)
+}
+
+/// Registers the host function `name` that every later VM installs as a global of that name.
+@export("ps_runtime_register_host_fn")
+fn ps_runtime_register_host_fn(rt: u64, name: [u8], arity: u32, flags: u32, cb_fn: u64, user_data: u64) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_register_host_fn(mut held, name, arity, flags, cb_fn, user_data) }
+    abi_finish_i32(rt, move held, code)
+}
+
+/// Registers the lazy namespace `name`, resolved through its `keys`, `resolve` and `call` callbacks.
+@export("ps_runtime_register_namespace")
+fn ps_runtime_register_namespace(rt: u64, name: [u8], keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_register_namespace(mut held, name, keys_cb, resolve_cb, call_cb, user_data) }
+    abi_finish_i32(rt, move held, code)
+}
+
+/// Replaces the static bindings (a JSON object) every later VM installs.
+@export("ps_runtime_set_bindings_json")
+fn ps_runtime_set_bindings_json(rt: u64, json: [u8]) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_set_bindings(mut held, json) }
+    abi_finish_i32(rt, move held, code)
+}
+
+/// Runs `source` once inside the `--cdylib` trap isolation boundary.
+@export("ps_runtime_eval")
+fn ps_runtime_eval(rt: u64, source: [u8], mut out_buf: [u8]) -> i64 {
+    let r: i64 = provide { PsHostAbi } { PsHostAbi.guard_eval(rt, source, mut out_buf) }
+    if r == -999999i64 { return ps__inner_eval(rt, source, mut out_buf) }
+    r
+}
+
+@export("ps__inner_eval")
+priv fn ps__inner_eval(rt: u64, source: [u8], mut out_buf: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_eval(mut held, source, mut out_buf) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// Writes the last outcome's envelope again, without running anything.
+@export("ps_runtime_last_outcome")
+fn ps_runtime_last_outcome(rt: u64, mut out_buf: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_outcome_out(mut held, mut out_buf) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// Compiles `source` into a program image inside the trap guard.
+@export("ps_runtime_compile")
+fn ps_runtime_compile(rt: u64, source: [u8]) -> i64 {
+    let r: i64 = provide { PsHostAbi } { PsHostAbi.guard_compile(rt, source) }
+    if r == -999999i64 { return ps__inner_compile(rt, source) }
+    r
+}
+
+@export("ps__inner_compile")
+priv fn ps__inner_compile(rt: u64, source: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_compile(mut held, source) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// Runs compiled program `prog_id` on a fresh VM inside the trap guard.
+@export("ps_runtime_eval_compiled")
+fn ps_runtime_eval_compiled(rt: u64, prog_id: u32, mut out_buf: [u8]) -> i64 {
+    let r: i64 = provide { PsHostAbi } { PsHostAbi.guard_eval_compiled(rt, prog_id, mut out_buf) }
+    if r == -999999i64 { return ps__inner_eval_compiled(rt, prog_id, mut out_buf) }
+    r
+}
+
+@export("ps__inner_eval_compiled")
+priv fn ps__inner_eval_compiled(rt: u64, prog_id: u32, mut out_buf: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_eval_compiled(mut held, prog_id, mut out_buf) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// Runs `source`, suspending on a durable host call, inside the trap guard.
+@export("ps_runtime_eval_resumable")
+fn ps_runtime_eval_resumable(rt: u64, source: [u8], mut out_buf: [u8]) -> i64 {
+    let r: i64 = provide { PsHostAbi } { PsHostAbi.guard_eval_resumable(rt, source, mut out_buf) }
+    if r == -999999i64 { return ps__inner_eval_resumable(rt, source, mut out_buf) }
+    r
+}
+
+@export("ps__inner_eval_resumable")
+priv fn ps__inner_eval_resumable(rt: u64, source: [u8], mut out_buf: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_eval_resumable(mut held, source, mut out_buf) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// Writes the host call a suspended run waits for as JSON, or nothing when it waits on none.
+@export("ps_runtime_pending_call")
+fn ps_runtime_pending_call(rt: u64, mut out_buf: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_pending(held, mut out_buf) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// Answers the suspended run's call `call_id` and continues the run inside the trap guard.
+@export("ps_runtime_resume_call")
+fn ps_runtime_resume_call(rt: u64, call_id: u64, is_err: u32, err_kind: [u8], val_json: [u8], mut out_buf: [u8]) -> i64 {
+    let r: i64 = provide { PsHostAbi } { PsHostAbi.guard_resume_call(rt, call_id, is_err, err_kind, val_json, mut out_buf) }
+    if r == -999999i64 { return ps__inner_resume_call(rt, call_id, is_err, err_kind, val_json, mut out_buf) }
+    r
+}
+
+@export("ps__inner_resume_call")
+priv fn ps__inner_resume_call(rt: u64, call_id: u64, is_err: u32, err_kind: [u8], val_json: [u8], mut out_buf: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_resume(mut held, call_id, is_err, err_kind, val_json, mut out_buf) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// Writes the active run's snapshot bytes (`PSB1` wire format) inside the trap guard.
+@export("ps_runtime_snapshot_to_bytes")
+fn ps_runtime_snapshot_to_bytes(rt: u64, mut out_buf: [u8]) -> i64 {
+    let r: i64 = provide { PsHostAbi } { PsHostAbi.guard_snapshot_to_bytes(rt, mut out_buf) }
+    if r == -999999i64 { return ps__inner_snapshot_to_bytes(rt, mut out_buf) }
+    r
+}
+
+@export("ps__inner_snapshot_to_bytes")
+priv fn ps__inner_snapshot_to_bytes(rt: u64, mut out_buf: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_snapshot_out(mut held, mut out_buf) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// Restores a run from snapshot bytes inside the trap guard.
+@export("ps_runtime_snapshot_from_bytes")
+fn ps_runtime_snapshot_from_bytes(rt: u64, snap: [u8]) -> i32 {
+    let r: i32 = provide { PsHostAbi } { PsHostAbi.guard_snapshot_from_bytes(rt, snap) }
+    if r == -999999i32 { return ps__inner_snapshot_from_bytes(rt, snap) }
+    r
+}
+
+@export("ps__inner_snapshot_from_bytes")
+priv fn ps__inner_snapshot_from_bytes(rt: u64, snap: [u8]) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_snapshot_in(mut held, snap) }
+    abi_finish_i32(rt, move held, code)
+}
+
+/// Starts a session from `source` inside the trap guard.
+@export("ps_session_start")
+fn ps_session_start(rt: u64, source: [u8], mut out_buf: [u8]) -> i64 {
+    let r: i64 = provide { PsHostAbi } { PsHostAbi.guard_session_start(rt, source, mut out_buf) }
+    if r == -999999i64 { return ps__inner_session_start(rt, source, mut out_buf) }
+    r
+}
+
+@export("ps__inner_session_start")
+priv fn ps__inner_session_start(rt: u64, source: [u8], mut out_buf: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_session_start(mut held, source, mut out_buf) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// Calls the session export `name` inside the trap guard.
+@export("ps_session_call")
+fn ps_session_call(rt: u64, name: [u8], args_json: [u8], mut out_buf: [u8]) -> i64 {
+    let r: i64 = provide { PsHostAbi } { PsHostAbi.guard_session_call(rt, name, args_json, mut out_buf) }
+    if r == -999999i64 { return ps__inner_session_call(rt, name, args_json, mut out_buf) }
+    r
+}
+
+@export("ps__inner_session_call")
+priv fn ps__inner_session_call(rt: u64, name: [u8], args_json: [u8], mut out_buf: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_session_call(mut held, name, args_json, mut out_buf) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// Evaluates module `source` inside the active session inside the trap guard.
+@export("ps_session_eval_module")
+fn ps_session_eval_module(rt: u64, name: [u8], source: [u8], mut out_buf: [u8]) -> i64 {
+    let r: i64 = provide { PsHostAbi } { PsHostAbi.guard_session_eval_module(rt, name, source, mut out_buf) }
+    if r == -999999i64 { return ps__inner_session_eval_module(rt, name, source, mut out_buf) }
+    r
+}
+
+@export("ps__inner_session_eval_module")
+priv fn ps__inner_session_eval_module(rt: u64, name: [u8], source: [u8], mut out_buf: [u8]) -> i64 {
+    if rt == 0u64 { return PS_ERR_HANDLE }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE,
+    }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { abi_session_module(mut held, name, source, mut out_buf) }
+    abi_finish_i64(rt, move held, code)
+}
+
+/// The bytes the active run's reachable heap occupies.
+@export("ps_runtime_heap_bytes")
+fn ps_runtime_heap_bytes(rt: u64) -> u64 {
+    if rt == 0u64 { return 0u64 }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return 0u64,
+    }
+    let bytes: u64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { rt_heap_bytes(held) }
+    abi_finish_u64(rt, move held, bytes)
+}
+
+/// Collects the active run's garbage and answers the measured heap size afterwards.
+@export("ps_runtime_gc_collect")
+fn ps_runtime_gc_collect(rt: u64) -> u64 {
+    if rt == 0u64 { return 0u64 }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return 0u64,
+    }
+    let freed: u64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } { rt_gc_collect(mut held) }
+    abi_finish_u64(rt, move held, freed)
+}
+
+/// Enables/disables value labels and installs the C/Rust control-flow decision hook.
+@export("ps_runtime_set_label_hook")
+fn ps_runtime_set_label_hook(rt: u64, enabled: u32, decide_cb: u64, decide_user_data: u64) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let cfg: LabelConfig = lbl_config_clone(held.label_cfg)
+    cfg.enabled = enabled != 0u32
+    cfg.decide_cb = decide_cb
+    cfg.decide_user_data = decide_user_data
+    rt_set_label_config(mut held, cfg)
+    abi_finish_i32(rt, move held, 0i32)
+}
+
+/// Configures picked label prefixes (JSON array of strings, e.g. `["pending:"]`) and installs
+/// the C/Rust derivation hook.
+@export("ps_runtime_set_derive_hook")
+fn ps_runtime_set_derive_hook(rt: u64, pick_prefixes_json: [u8], derive_cb: u64, derive_user_data: u64) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let ptext: str = match abi_text(pick_prefixes_json) {
+        .Some(v) => v,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let prefixes: Vec<str> = []
+    if ptext.len > 0u64 {
+        let doc_opt: Option<SJsonDoc> = sjson_parse(ptext)
+        match doc_opt {
+            .Some(doc) => {
+                let r: u64 = doc.root.to_u64()
+                if r >= doc.nodes.len() || doc.nodes[r].kind != SJSON_ARR {
+                    return abi_finish_i32(rt, move held, PS_ERR_ARG.to_i32())
+                }
+                for i in 0..doc.nodes[r].arr_items.len() {
+                    let ci: u64 = doc.nodes[r].arr_items[i].to_u64()
+                    if ci >= doc.nodes.len() || doc.nodes[ci].kind != SJSON_STR {
+                        return abi_finish_i32(rt, move held, PS_ERR_ARG.to_i32())
+                    }
+                    prefixes.push(doc.nodes[ci].sval.clone())
+                }
+            }
+            .None => {
+                return abi_finish_i32(rt, move held, PS_ERR_ARG.to_i32())
+            }
+        }
+    }
+    let cfg: LabelConfig = lbl_config_clone(held.label_cfg)
+    cfg.enabled = true
+    cfg.pick_prefixes = move prefixes
+    cfg.derive_cb = derive_cb
+    cfg.derive_user_data = derive_user_data
+    rt_set_label_config(mut held, cfg)
+    abi_finish_i32(rt, move held, 0i32)
+}
+
+/// Enables `psychoscript-std` (`env`, `fs`, `process`, `crypto`, `sealedBox`, `fetch`, `time`)
+/// from a JSON configuration object, plus an optional custom `fetch_cb` transport hook.
+@export("ps_runtime_enable_std")
+fn ps_runtime_enable_std(rt: u64, config_json: [u8], fetch_cb: u64, fetch_user_data: u64) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let ctext: str = match abi_text(config_json) {
+        .Some(v) => v,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    let cfg: StdConfig = std_config_default()
+    cfg.enabled = true
+    cfg.fetch_cb = fetch_cb
+    cfg.fetch_user_data = fetch_user_data
+    if ctext.len > 0u64 {
+        let doc_opt: Option<SJsonDoc> = sjson_parse(ctext)
+        match doc_opt {
+            .None => { return abi_finish_i32(rt, move held, PS_ERR_ARG.to_i32()) }
+            .Some(doc) => {
+                let r: u64 = doc.root.to_u64()
+                if r >= doc.nodes.len() || doc.nodes[r].kind != SJSON_OBJ {
+                    return abi_finish_i32(rt, move held, PS_ERR_ARG.to_i32())
+                }
+                for i in 0..doc.nodes[r].obj_keys.len() {
+                    let k: str = doc.nodes[r].obj_keys[i].clone()
+                    let vi: u64 = doc.nodes[r].obj_vals[i].to_u64()
+                    if vi >= doc.nodes.len() { continue }
+                    let vk: u8 = doc.nodes[vi].kind
+                    if k == "cwd" && vk == SJSON_STR { cfg.cwd = doc.nodes[vi].sval.clone() }
+                    else if k == "fs_restricted" && vk == SJSON_BOOL { cfg.fs_restricted = doc.nodes[vi].bval }
+                    else if k == "inherit_env" && vk == SJSON_BOOL { cfg.inherit_env = doc.nodes[vi].bval }
+                    else if k == "http_restricted" && vk == SJSON_BOOL { cfg.http_restricted = doc.nodes[vi].bval }
+                    else if k == "http_deny_private_ips" && vk == SJSON_BOOL { cfg.http_deny_private_ips = doc.nodes[vi].bval }
+                    else if k == "user_agent" && vk == SJSON_STR { cfg.user_agent = doc.nodes[vi].sval.clone() }
+                    else if k == "fs_roots" && vk == SJSON_ARR {
+                        for j in 0..doc.nodes[vi].arr_items.len() {
+                            let ci: u64 = doc.nodes[vi].arr_items[j].to_u64()
+                            if ci < doc.nodes.len() && doc.nodes[ci].kind == SJSON_STR {
+                                cfg.fs_roots.push(doc.nodes[ci].sval.clone())
+                            }
+                        }
+                    } else if k == "http_allowed_hosts" && vk == SJSON_ARR {
+                        for j in 0..doc.nodes[vi].arr_items.len() {
+                            let ci: u64 = doc.nodes[vi].arr_items[j].to_u64()
+                            if ci < doc.nodes.len() && doc.nodes[ci].kind == SJSON_STR {
+                                cfg.http_allowed_hosts.push(doc.nodes[ci].sval.clone())
+                            }
+                        }
+                    } else if k == "env" && vk == SJSON_OBJ {
+                        for j in 0..doc.nodes[vi].obj_keys.len() {
+                            let ek: str = doc.nodes[vi].obj_keys[j].clone()
+                            let evi: u64 = doc.nodes[vi].obj_vals[j].to_u64()
+                            if evi < doc.nodes.len() && doc.nodes[evi].kind == SJSON_STR {
+                                cfg.env_vars.insert(move ek, doc.nodes[evi].sval.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rt_set_std_config(mut held, cfg)
+    abi_finish_i32(rt, move held, 0i32)
+}
+
+/// Enables or disables plan mode (disabled clock and random numbers) for subsequent runs.
+@export("ps_runtime_set_plan_mode")
+fn ps_runtime_set_plan_mode(rt: u64, enabled: u32, no_clock: [u8], no_random: [u8]) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let nc: str = match abi_text(no_clock) {
+        .Some(v) => v,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    let nr: str = match abi_text(no_random) {
+        .Some(v) => v,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    rt_set_plan_mode(mut held, enabled != 0u32, nc, nr)
+    abi_finish_i32(rt, move held, 0i32)
+}
+
+/// Sets `max_array_length` (1 ..= 1,073,741,824) on this runtime without disturbing other limits.
+@export("ps_runtime_set_max_array_length")
+fn ps_runtime_set_max_array_length(rt: u64, max_len: u64) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    if max_len < 1u64 || max_len > DIAG_MAX_ALLOWED_ARRAY_LENGTH { return PS_ERR_ARG.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    held.limits.max_array_length = max_len
+    abi_finish_i32(rt, move held, 0i32)
+}
+
+/// Registers a C callback for `__ps_module(name)`.
+@export("ps_runtime_set_module_hook")
+fn ps_runtime_set_module_hook(rt: u64, module_cb: u64, user_data: u64) -> i32 {
+    if rt == 0u64 { return PS_ERR_HANDLE.to_i32() }
+    let held: PsRuntime = match std.hot.try_box_take<PsRuntime>(rt) {
+        .Some(value) => value,
+        .None => return PS_ERR_HANDLE.to_i32(),
+    }
+    rt_set_module_hook(mut held, module_cb, user_data)
+    abi_finish_i32(rt, move held, 0i32)
+}
+
+/// Copies the calling thread's last `--cdylib` trap message into `out_buf`, returning its full
+/// byte length (or `0` when no trap occurred on this thread).
+@export("ps_last_trap_error")
+fn ps_last_trap_error(mut out_buf: [u8]) -> i64 {
+    provide { PsHostAbi } { PsHostAbi.read_last_trap(mut out_buf) }
+}
+
+/// Synthetic trap-isolation self-test for `--cdylib` hosts: `kind == 0` succeeds with `0`;
+/// `kind == 1` triggers a real Blood bounds-check trap inside the library, proving the host
+/// process survives and receives `PS_ERR_TRAP` (`-6`) with the trap diagnostic in
+/// `ps_last_trap_error`.
+@export("ps_runtime_trap_self_test")
+fn ps_runtime_trap_self_test(kind: u32) -> i64 {
+    let r: i64 = provide { PsHostAbi } { PsHostAbi.guard_trap_self_test(kind) }
+    if r == -999999i64 { return ps__inner_trap_self_test(kind) }
+    r
+}
+
+@export("ps__inner_trap_self_test")
+priv fn ps__inner_trap_self_test(kind: u32) -> i64 {
+    if kind == 0u32 { return 0i64 }
+    let empty: Vec<u8> = []
+    let b: u8 = empty[kind.to_u64()]
+    b.to_i64()
+}

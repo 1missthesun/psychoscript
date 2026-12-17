@@ -1,0 +1,192 @@
+/// Hostile-plugin torture suite: proves untrusted JS programs, adversarial snapshots,
+/// arithmetic/BigInt/UTF-8 edge cases, heap/step/stack bombs, and hostile std inputs
+/// NEVER trigger a Blood trap and always terminate cleanly with an error or result.
+namespace ps;
+
+priv fn thost_run(lim: VmLimits, code: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let rt: PsRuntime = rt_new()
+    let _ = rt_set_limits(mut rt, lim)
+    rt_eval(mut rt, code)
+}
+
+test "hostile: deep recursion, mutual recursion, and parser AST depth bombs never trap" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_steps = true
+        lim.max_steps = 200_000u64
+
+        let o1: OutcomeData = thost_run(lim, "function f() { return f() + 1; } return f();")
+        assert !o1.ok
+
+        let o2: OutcomeData = thost_run(lim, "function a(n){return b(n+1);} function b(n){return a(n+1);} return a(0);")
+        assert !o2.ok
+
+        // Deeply nested parentheses AST bomb (600 levels)
+        let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..600u64 { deep.push_byte(40u8) }
+        deep.push_str("1")
+        for _ in 0..600u64 { deep.push_byte(41u8) }
+        let o3: OutcomeData = thost_run(lim, std.text.from_utf8_lossy(deep.view_of()))
+        // Either cleanly parses or cleanly returns ParseError — must NEVER trap!
+        let _ = o3.ok
+
+        // Deeply nested JSON.parse bomb (400 levels)
+        let dj: std.bytes.Bytes = std.bytes.Bytes.new()
+        dj.push_str("return JSON.parse('")
+        for _ in 0..400u64 { dj.push_byte(91u8) }
+        dj.push_str("1")
+        for _ in 0..400u64 { dj.push_byte(93u8) }
+        dj.push_str("');")
+        let o4: OutcomeData = thost_run(lim, std.text.from_utf8_lossy(dj.view_of()))
+        let _ = o4.ok
+    }
+}
+
+test "hostile: i64::MIN / -1, 2^64, BigInt div-by-zero & shift bombs never trap" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_steps = true
+        lim.max_steps = 100_000u64
+        let code: str = "
+            const a = (-9223372036854775808) / -1;
+            const b = 1 / 0;
+            const c = 0 / 0;
+            const d = 1 % 0;
+            const e = (1 << 999999) + ((-1) >>> 0) + (2147483647 | 0) + ((-2147483648) >> 31);
+            const f = Math.pow(2, 10000);
+            let bigDiv = '';
+            try { const _ = 1n / 0n; } catch (err) { bigDiv = err.name; }
+            let bigMod = '';
+            try { const _ = 1n % 0n; } catch (err) { bigMod = err.name; }
+            let bigShift = '';
+            try { const _ = 1n << 100000000n; } catch (err) { bigShift = err.name; }
+            return { ok: isFinite(a) && !isFinite(b) && isNaN(c) && isNaN(d) && !isFinite(f), e, bigDiv, bigMod, bigShift };
+        "
+        let out: OutcomeData = thost_run(lim, code)
+        assert out.ok
+        assert out.value_json.contains("\"ok\":true")
+        assert out.value_json.contains("\"bigDiv\":\"RangeError\"")
+        assert out.value_json.contains("\"bigMod\":\"RangeError\"")
+        assert out.value_json.contains("\"bigShift\":\"RangeError\"")
+    }
+}
+
+test "hostile: lone surrogates, URI errors, and malformed UTF-8 at C-ABI never trap" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let lim: VmLimits = diag_limits_default()
+        let code: str = "
+            const s = '\\uD800\\uDC00\\uD800';
+            const a = s.slice(0, 1).length;
+            const b = s.slice(2, 3).toUpperCase().length;
+            let uriErr = '';
+            try { encodeURI('\\uD800'); } catch (e) { uriErr = e.name; }
+            let decErr = '';
+            try { decodeURIComponent('%FF'); } catch (e) { decErr = e.name; }
+            return { a, b, uriErr, decErr };
+        "
+        let out: OutcomeData = thost_run(lim, code)
+        assert out.ok
+        assert out.value_json.contains("\"a\":1")
+        assert out.value_json.contains("\"b\":1")
+        assert out.value_json.contains("\"uriErr\":\"URIError\"")
+        assert out.value_json.contains("\"decErr\":\"URIError\"")
+    }
+}
+
+test "hostile: OOM/heap bombs, step-limit infinite loops, and async microtask loops terminate cleanly" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        // String doubling OOM bomb
+        let lim_mem: VmLimits = diag_limits_default()
+        lim_mem.has_max_heap_bytes = true
+        lim_mem.max_heap_bytes = 2_097_152u64
+        lim_mem.has_max_steps = true
+        lim_mem.max_steps = 500_000u64
+        let o1: OutcomeData = thost_run(lim_mem, "let s = 'a'; for (let i = 0; i < 40; i++) s = s + s; return s.length;")
+        assert !o1.ok
+
+        // Giant TypedArray / Array allocation bomb
+        let o2: OutcomeData = thost_run(lim_mem, "return new Uint8Array(1000000000000);")
+        assert !o2.ok
+        let o3: OutcomeData = thost_run(lim_mem, "return new Array(1000000000).fill(1);")
+        assert !o3.ok
+
+        // Sync infinite loop
+        let lim_step: VmLimits = diag_limits_default()
+        lim_step.has_max_steps = true
+        lim_step.max_steps = 10_000u64
+        let o4: OutcomeData = thost_run(lim_step, "while (true) {}")
+        assert !o4.ok && o4.error.kind == DIAG_STEP_EXCEEDED
+
+        // Async microtask infinite loop
+        let o5: OutcomeData = thost_run(lim_step, "function loop() { return Promise.resolve().then(loop); } return loop();")
+        assert !o5.ok
+    }
+}
+
+test "hostile: corrupt and forged snapshots (incl. forged label tables) are cleanly rejected" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        let cfg: LabelConfig = lbl_config_default()
+        cfg.enabled = true
+        rt_set_label_config(mut rt, cfg)
+
+        // Empty / truncated / garbage magic
+        let empty: Vec<u8> = []
+        assert rt_snapshot_from_bytes(mut rt, empty.view_of()) is .Some(_)
+        let short_b: Vec<u8> = [80u8, 83u8, 66u8, 49u8, 1u8, 0u8]
+        assert rt_snapshot_from_bytes(mut rt, short_b.view_of()) is .Some(_)
+        let bad_magic: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 123u8, 125u8]
+        assert rt_snapshot_from_bytes(mut rt, bad_magic.view_of()) is .Some(_)
+
+        // Real snapshot with a single flipped payload byte -> checksum mismatch!
+        let rt_src: PsRuntime = rt_new()
+        rt_set_label_config(mut rt_src, cfg)
+        let s: OutcomeData = rt_session_start(mut rt_src, "return { f() { return 1; } };")
+        assert s.ok
+        let snap: Vec<u8> = match rt_snapshot_to_bytes(rt_src) { .Ok(b) => b, .Err(_) => [] }
+        assert snap.len() > 20u64
+        let corrupted: Vec<u8> = snap.clone()
+        corrupted[corrupted.len() - 2u64] = corrupted[corrupted.len() - 2u64] ^ 0xFFu8
+        assert rt_snapshot_from_bytes(mut rt, corrupted.view_of()) is .Some(_)
+    }
+}
+
+test "hostile: catastrophic RegExp, malformed JSON seal, 65 paths, 129 steps, oversized sealedBox" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_steps = true
+        lim.max_steps = 100_000u64
+
+        // Catastrophic backtracking RegExp bounded by pkg/regex step limit — must NOT hang or trap!
+        let o1: OutcomeData = thost_run(lim, "try { /^(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaa!'); } catch (e) { if (e.name === 'RangeError' && e.message === 'Regular expression match limit exceeded.') return true; } throw Error('expected regex budget error');")
+        assert o1.ok
+
+        // Seal::Paths rejects control byte inside JSON string without leaking parse offset
+        let st: SecretStore = secret_store_blank()
+        let p: SealPath = match seal_parse_path("$$.token") { .Ok(v) => v, .Err(_) => { assert false; SealPath { steps: [] } } }
+        let spec: SealSpec = SealSpec { kind: SEAL_KIND_PATHS, paths: [p], pattern: "", flags: "" }
+        let bad_json: Vec<u8> = [123u8, 34u8, 116u8, 34u8, 58u8, 34u8, 97u8, 1u8, 98u8, 34u8, 125u8] // {"t":"a\x01b"}
+        let sr: SealedResult = seal_apply(spec, bad_json.view_of(), mut st)
+        assert sr.unseal_err == UNSEAL_NOT_JSON
+
+        // 128 path steps allowed; 129 rejected!
+        let p128: std.bytes.Bytes = std.bytes.Bytes.new()
+        p128.push_byte(36u8)
+        for _ in 0..128u64 { p128.push_str(".a") }
+        assert seal_parse_path(std.text.from_utf8_lossy(p128.view_of())) is .Ok(_)
+        p128.push_str(".a")
+        assert seal_parse_path(std.text.from_utf8_lossy(p128.view_of())) is .Err(_)
+
+        // Oversized sealedBox (> 1 MiB) cleanly rejected with QuotaExceededError
+        let scfg: StdConfig = std_config_default()
+        scfg.enabled = true
+        let rt: PsRuntime = rt_new()
+        rt_set_std_config(mut rt, scfg)
+        let o2: OutcomeData = rt_eval(mut rt, "
+            const pub = new Uint8Array(32); pub[0] = 9;
+            try { await crypto.sealedBox(pub, new Uint8Array(1048577)); return 'no'; }
+            catch (e) { return e.name; }
+        ")
+        assert o2.ok && o2.value_json == "\"QuotaExceededError\""
+    }
+}

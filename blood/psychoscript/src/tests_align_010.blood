@@ -1,0 +1,386 @@
+/// Comprehensive Rust 0.10.0 parity & security alignment tests (#397, #379, #383, #385, #399, #404, #405).
+namespace ps;
+
+priv fn ta010_rt_eval(lim: VmLimits, src: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let rt: PsRuntime = rt_new()
+    let err: Option<str> = rt_set_limits(mut rt, lim)
+    assert err is .None
+    rt_eval(mut rt, src)
+}
+
+// ---------------------------------------------------------------------------
+// Workstream 2 (#397): default max_value_depth = 256
+// ---------------------------------------------------------------------------
+
+test "align010 #397: default max_value_depth is 256 across rt_eval and ps.run_pure" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert rt.limits.max_value_depth == 256u32
+        let ok256: OutcomeData = rt_eval(mut rt, "let o = 1; for (let i = 0; i < 256; i++) o = { o }; return JSON.stringify(o).length;")
+        assert ok256.ok
+        assert ok256.value_json == "1537"
+
+        let fail257: OutcomeData = rt_eval(mut rt, "let o = 1; for (let i = 0; i < 257; i++) o = { o }; return JSON.stringify(o);")
+        assert !fail257.ok
+        assert fail257.error.message.contains("256")
+
+        // Verify Thermite's exact 5-field ps.Limits struct literal compiles and defaults max_value_depth to 256
+        let lim5: ps.Limits = ps.Limits {
+            timeout_ms: .None,
+            slice_ms: .None,
+            max_array_length: .None,
+            max_source_bytes: .None,
+            max_value_depth: .None,
+        }
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.limits = lim5
+        let pout: ps.Outcome = ps.run_pure(spec, ps.Script {
+            name: "depth256.js",
+            code: "let o = 1; for (let i = 0; i < 256; i++) o = { o }; return o;",
+        })
+        assert pout.result is ps.RunResult.Done
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workstream 3 (#379, #383, #399, #404): OBJECT_BYTES, STRING_BYTES,
+// LimitNames, max_result_bytes, located object/string stops, checked interning
+// ---------------------------------------------------------------------------
+
+test "align010 #379 #383: OBJECT_BYTES, STRING_BYTES, max_result_bytes, and max_output_bytes separation" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        assert OBJECT_BYTES == 64u64
+        assert STRING_BYTES == 16u64
+
+        // Validation rejects 0
+        let bad_res: VmLimits = diag_limits_default()
+        bad_res.has_max_result_bytes = true
+        bad_res.max_result_bytes = 0u64
+        assert diag_limits_validate(bad_res) is .Some(_)
+
+        let bad_obj: VmLimits = diag_limits_default()
+        bad_obj.has_max_objects = true
+        bad_obj.max_objects = 0u64
+        assert diag_limits_validate(bad_obj) is .Some(_)
+
+        let bad_str: VmLimits = diag_limits_default()
+        bad_str.has_max_strings = true
+        bad_str.max_strings = 0u64
+        assert diag_limits_validate(bad_str) is .Some(_)
+
+        // Result over max_result_bytes fails with ResultLimitExceeded + default setting name
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_result_bytes = true
+        lim.max_result_bytes = 10u64
+        let out: OutcomeData = ta010_rt_eval(lim, "return '0123456789abcdef';")
+        assert !out.ok
+        assert out.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+        assert out.error.message == "The result is 18 bytes of JSON, over its limit of 10 bytes; raise Limits::max_result_bytes."
+
+        // Custom LimitNames.max_result_bytes appears in message; blank name falls back to default
+        let lim_named: VmLimits = diag_limits_default()
+        lim_named.has_max_result_bytes = true
+        lim_named.max_result_bytes = 10u64
+        lim_named.names.max_result_bytes = .Some("cfg.max_result")
+        let out_named: OutcomeData = ta010_rt_eval(lim_named, "return '0123456789abcdef';")
+        assert !out_named.ok
+        assert out_named.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+        assert out_named.error.message.contains("raise cfg.max_result.")
+
+        let lim_blank: VmLimits = diag_limits_default()
+        lim_blank.has_max_result_bytes = true
+        lim_blank.max_result_bytes = 10u64
+        lim_blank.names.max_result_bytes = .Some("   \t\n ")
+        let out_blank: OutcomeData = ta010_rt_eval(lim_blank, "return '0123456789abcdef';")
+        assert !out_blank.ok
+        assert out_blank.error.message.contains("raise Limits::max_result_bytes.")
+
+        // With max_result_bytes set, max_output_bytes bounds logs alone and leaves the result intact
+        let lim_sep: VmLimits = diag_limits_default()
+        lim_sep.has_max_result_bytes = true
+        lim_sep.max_result_bytes = 64u64
+        lim_sep.has_max_output_bytes = true
+        lim_sep.max_output_bytes = 8u64
+        let out_sep: OutcomeData = ta010_rt_eval(lim_sep, "console.log('aaaaaaaaaaaaaaaaaaaa'); return 'twelve_chars';")
+        assert out_sep.ok
+        assert out_sep.value_json == "\"twelve_chars\""
+        assert out_sep.truncated
+
+        // Session::start skips max_result_bytes even when limit < 4; Session::call enforces it
+        let srt: PsRuntime = rt_new()
+        let slim: VmLimits = diag_limits_default()
+        slim.has_max_result_bytes = true
+        slim.max_result_bytes = 2u64
+        assert rt_set_limits(mut srt, slim) is .None
+        let started: OutcomeData = rt_session_start(mut srt, "return { big() { return 'toolong'; }, tiny() { return 1; } };")
+        assert started.ok
+        let ok_call: OutcomeData = rt_session_call(mut srt, "tiny", "[]")
+        assert ok_call.ok
+        let big_call: OutcomeData = rt_session_call(mut srt, "big", "[]")
+        assert !big_call.ok
+        assert big_call.error.kind == DIAG_RESULT_LIMIT_EXCEEDED
+
+        // ps.run_pure also enforces max_result_bytes
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.limits.max_result_bytes = .Some(5u64)
+        spec.limits.names = .Some(ps.LimitNames { max_objects: .None, max_strings: .None, max_heap_bytes: .None, max_result_bytes: .Some("api.maxResult") })
+        let pout: ps.Outcome = ps.run_pure(spec, ps.Script { name: "r.js", code: "return 'too_big_string';" })
+        match pout.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ResultLimitExceeded"
+                assert error.message.contains("raise api.maxResult.")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "align010 #379 #399 #404: located ObjectLimitExceeded, StringLimitExceeded, and unlocated MemoryLimitExceeded" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        // ObjectLimitExceeded is located on inline {}, [], closure, arguments, ...rest, for..in
+        let base_rt: PsRuntime = rt_new()
+        let base_vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut base_vm)
+        let base_objs: u64 = vm_live_objs(base_vm)
+        let base_strs: u64 = vm_live_strs(base_vm)
+
+        let lim_obj: VmLimits = diag_limits_default()
+        lim_obj.has_max_objects = true
+        lim_obj.max_objects = base_objs + 120u64
+        lim_obj.names.max_objects = .Some("host.maxObjects")
+
+        let o_lit: OutcomeData = ta010_rt_eval(lim_obj, "const a = [];\nfor (let i = 0; i < 500; i++) {\n  a.push({});\n}\nreturn a.length;")
+        if o_lit.ok || o_lit.error.kind != DIAG_OBJECT_LIMIT_EXCEEDED || !o_lit.error.has_loc || o_lit.error.line != 3u32 {
+            assert "o_lit:${o_lit.ok}:${diag_kind_name(o_lit.error)}:${o_lit.error.has_loc}:${o_lit.error.line}:${o_lit.error.message}" == ""
+        }
+        assert o_lit.error.message.contains("raise host.maxObjects.")
+
+        // #399: located stop on arguments & ...rest
+        let o_args: OutcomeData = ta010_rt_eval(lim_obj, "const keep = [];\nfunction mk() { keep.push(arguments); }\nfor (let i = 0; i < 500; i++) mk(i);")
+        if o_args.ok || o_args.error.kind != DIAG_OBJECT_LIMIT_EXCEEDED || !o_args.error.has_loc || o_args.error.line != 2u32 {
+            assert "o_args:${o_args.ok}:${diag_kind_name(o_args.error)}:${o_args.error.has_loc}:${o_args.error.line}:${o_args.error.message}" == ""
+        }
+
+        let o_rest: OutcomeData = ta010_rt_eval(lim_obj, "const keep = [];\nfunction mk(...xs) { keep.push(xs); }\nfor (let i = 0; i < 500; i++) mk(i);")
+        if o_rest.ok || o_rest.error.kind != DIAG_OBJECT_LIMIT_EXCEEDED || !o_rest.error.has_loc || o_rest.error.line != 2u32 {
+            assert "o_rest:${o_rest.ok}:${diag_kind_name(o_rest.error)}:${o_rest.error.has_loc}:${o_rest.error.line}:${o_rest.error.message}" == ""
+        }
+
+        // #404: StringLimitExceeded is located on dynamic key interning `o[i] = 1`, Object.keys, split, JSON.parse, RegExp
+        let lim_str: VmLimits = diag_limits_default()
+        lim_str.has_max_strings = true
+        lim_str.max_strings = base_strs + 150u64
+        lim_str.names.max_strings = .Some("host.maxStrings")
+
+        let s_key: OutcomeData = ta010_rt_eval(lim_str, "const o = {};\nfor (let i = 0; i < 1000; i++) {\n  o[i] = 1;\n}\nreturn 1;")
+        assert !s_key.ok
+        assert s_key.error.kind == DIAG_STRING_LIMIT_EXCEEDED
+        assert s_key.error.has_loc
+        assert s_key.error.line == 3u32
+        assert s_key.error.message.contains("raise host.maxStrings.")
+
+        let s_objkeys: OutcomeData = ta010_rt_eval(lim_str, "const s = 'a'.repeat(500);\nreturn Object.keys(s).length;")
+        assert !s_objkeys.ok
+        assert s_objkeys.error.kind == DIAG_STRING_LIMIT_EXCEEDED
+        assert s_objkeys.error.has_loc
+        assert s_objkeys.error.line == 2u32
+
+        let s_split: OutcomeData = ta010_rt_eval(lim_str, "const parts = 'xy,'.repeat(500).split(',');\nreturn parts.length;")
+        if s_split.ok || s_split.error.kind != DIAG_STRING_LIMIT_EXCEEDED || !s_split.error.has_loc || s_split.error.line != 1u32 {
+            assert "s_split:${s_split.ok}:val=${s_split.value_json}:base=${base_strs}:lim=${lim_str.max_strings}:kind=${diag_kind_name(s_split.error)}:${s_split.error.message}" == ""
+        }
+
+        let s_json: OutcomeData = ta010_rt_eval(lim_str, "const j = '[' + '\"ab\",'.repeat(400) + '\"cd\"]';\nreturn JSON.parse(j);")
+        assert !s_json.ok
+        assert s_json.error.kind == DIAG_STRING_LIMIT_EXCEEDED
+        assert s_json.error.has_loc
+        assert s_json.error.line == 2u32
+
+        // MemoryLimitExceeded stays unlocated and includes `; raise <setting>.` only when configured
+        let lim_mem: VmLimits = diag_limits_default()
+        lim_mem.has_max_heap_bytes = true
+        lim_mem.max_heap_bytes = 16384u64
+        lim_mem.names.max_heap_bytes = .Some("host.heapCap")
+        let m_out: OutcomeData = ta010_rt_eval(lim_mem, "const a = []; for (let i = 0; i < 50000; i++) a.push({ x: i }); return a.length;")
+        assert !m_out.ok
+        assert m_out.error.kind == DIAG_MEMORY_LIMIT_EXCEEDED
+        assert !m_out.error.has_loc
+        assert m_out.error.message == "Execution exceeded its memory limit of 16384 bytes; raise host.heapCap."
+        let _ = base_rt
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workstream 4 (#385): KMP redaction backstop + canonical crypto key handles
+// ---------------------------------------------------------------------------
+
+test "align010 #385: KMP redact_capped handles periodic fallback, repetitive 64KiB needle, and split lookahead secret" {
+    // Periodic prefix fallback: "xxxABABABAB" against "ABABACDEF" with cap=10
+    let p_raw: [u8] = "xxxABABABAB"
+    let p_nd: Vec<u8> = []
+    let p_ns: [u8] = "ABABACDEF"
+    for i in 0..p_ns.len { p_nd.push(p_ns[i]) }
+    let p_out: Vec<u8> = std_redact_capped(p_raw, 10u64, true, [p_nd])
+    assert std.text.from_utf8_lossy(p_out.view_of()) == "xxxABAB[secret]"
+
+    // Adversarial repetitive 64KiB + lookahead needle ('A' * M against 'A' * (M-1) + 'B')
+    let cap: u64 = 65536u64
+    let lookahead: u64 = 4096u64
+    let nlen: u64 = cap + lookahead
+    let needle: Vec<u8> = Vec.filled(nlen, 65u8)
+    let raw: Vec<u8> = Vec.filled(nlen, 65u8)
+    raw[nlen - 1u64] = 66u8
+    let red: Vec<u8> = std_redact_capped(raw.view_of(), cap, true, [needle])
+    assert red.len() == cap
+    assert red[0u64] == 65u8 && red[cap - 1u64] == 65u8
+
+    // Split secret straddling cap + lookahead is redacted cleanly
+    let big_len: u64 = lookahead + 16384u64
+    let big_sec: Vec<u8> = Vec.filled(big_len, 83u8)
+    let pfx: [u8] = "SECRET_PREFIX_"
+    for i in 0..pfx.len { big_sec[i] = pfx[i] }
+    let vis_pfx: u64 = 1024u64
+    let split_raw: Vec<u8> = Vec.with_capacity(cap + lookahead)
+    for _ in 0..(cap - vis_pfx) { split_raw.push(120u8) }
+    for i in 0..(vis_pfx + lookahead) { split_raw.push(big_sec[i]) }
+    let split_out: Vec<u8> = std_redact_capped(split_raw.view_of(), cap, true, [big_sec])
+    assert split_out.len() == (cap - vis_pfx) + 8u64
+    assert std.text.from_utf8_lossy(split_out.view_of()[(cap - vis_pfx)..split_out.len()]) == "[secret]"
+}
+
+test "align010 #385: sc_keystore_lookup rejects non-canonical numeric suffixes" {
+    let rand16: Vec<u8> = Vec.filled(16u64, 0x12u8)
+    let ks: CryptoKeyStore = sc_keystore_with_prefix(rand16.view_of())
+    for _ in 0..50u64 {
+        ks.keys.push(CryptoKeyEntry { alg_name: "HMAC", hash_alg: 0u8, key_bytes: [1u8, 2u8], secret_key: false })
+    }
+    let p: str = ks.prefix.clone()
+    assert sc_keystore_lookup(ks, "${p}0") is .Some(0u64)
+    assert sc_keystore_lookup(ks, "${p}1") is .Some(1u64)
+    assert sc_keystore_lookup(ks, "${p}42") is .Some(42u64)
+    assert sc_keystore_lookup(ks, "${p}") is .None
+    assert sc_keystore_lookup(ks, "${p}+0") is .None
+    assert sc_keystore_lookup(ks, "${p}+1") is .None
+    assert sc_keystore_lookup(ks, "${p}-0") is .None
+    assert sc_keystore_lookup(ks, "${p}00") is .None
+    assert sc_keystore_lookup(ks, "${p}01") is .None
+    assert sc_keystore_lookup(ks, "${p}007") is .None
+    assert sc_keystore_lookup(ks, "${p} 0") is .None
+    assert sc_keystore_lookup(ks, "${p}0 ") is .None
+    assert sc_keystore_lookup(ks, "${p}0a") is .None
+}
+
+// ---------------------------------------------------------------------------
+// Workstream 5 (#405): Snapshot restore bounds, combinator & generator safety
+// ---------------------------------------------------------------------------
+
+test "align010 #405: snapshot validation rejects forged bounds, cycles, combinators, generators, weakmap ns, and labeled refs" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm)
+        let comp: CompileResult = comp_compile("return 1;", "<test>", 65536u64, mut vm.strs)
+        assert comp.ok
+        vm_load_program(mut vm, move comp.program)
+
+        // 1. Dead object referenced by slot -> rejected
+        let dead_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+        heap_free_obj(mut vm.heap, dead_oid)
+        assert !snap_slot_ok(vm, val_obj(dead_oid))
+
+        // 2. Dead string referenced by slot -> rejected
+        let dead_sid: u32 = str_alloc(mut vm.strs, "ephemeral_str")
+        vm.strs.entries[dead_sid.to_u64()].alive = false
+        assert !snap_slot_ok(vm, val_str(dead_sid))
+
+        // 3. Out-of-range proto_id / pc / handler bounds in SavedFrame -> rejected
+        let bad_sf1: SavedFrame = heap_saved_frame_blank()
+        bad_sf1.proto_id = 9999u32
+        assert !snap_saved_ok(vm, bad_sf1)
+        let bad_sf2: SavedFrame = heap_saved_frame_blank()
+        bad_sf2.pc = 999999u32
+        assert !snap_saved_ok(vm, bad_sf2)
+        let bad_sf3: SavedFrame = heap_saved_frame_blank()
+        bad_sf3.handlers.push(Handler { pc: 0u32, sp: 999u32, is_finally: false, frame_idx: 0u32 })
+        assert !snap_saved_ok(vm, bad_sf3)
+
+        // 4. Cyclic KIND_BOUND target chain -> rejected
+        let b1: u32 = heap_alloc_bound(mut vm.heap, vm.protos.function_proto.to_i32(), SLOT_UNDEF, SLOT_UNDEF, [])
+        let b2: u32 = heap_alloc_bound(mut vm.heap, vm.protos.function_proto.to_i32(), val_obj(b1), SLOT_UNDEF, [])
+        let b1p: u64 = vm.heap.objs[b1.to_u64()].payload.to_u64()
+        vm.heap.bounds[b1p].target = val_obj(b2)
+        assert !snap_bound_acyclic(vm)
+        vm.heap.bounds[b1p].target = SLOT_UNDEF
+        assert snap_bound_acyclic(vm)
+
+        // 5. Out-of-range REACT_COMB_ALL reaction -> rejected
+        let p_out: u32 = prom_new(mut vm)
+        let cid: u32 = heap_alloc_combinator(mut vm.heap, PROM_COMB_ALL, p_out)
+        vm.heap.combinators[cid.to_u64()].results = [SLOT_UNDEF]
+        vm.heap.combinators[cid.to_u64()].remaining = 1u32
+        let ok_rx: Reaction = Reaction { kind: REACT_COMB_ALL, on_fulfill: SLOT_UNDEF, on_reject: SLOT_UNDEF, child_promise: -1i32, aux_id: cid, aux_idx: 0u32 }
+        assert snap_reaction_ok(vm, ok_rx)
+        let bad_idx_rx: Reaction = Reaction { kind: REACT_COMB_ALL, on_fulfill: SLOT_UNDEF, on_reject: SLOT_UNDEF, child_promise: -1i32, aux_id: cid, aux_idx: 9u32 }
+        assert !snap_reaction_ok(vm, bad_idx_rx)
+
+        // Defensive runtime guard in prom_comb_all_step & prom_run_comb does not trap or decrement on out-of-range index
+        assert !prom_comb_all_step(mut vm, cid, 9u32, SLOT_TRUE)
+        assert vm.heap.combinators[cid.to_u64()].remaining == 1u32
+        prom_run_comb(mut vm, REACT_COMB_ALL, cid, 9u32, false, SLOT_TRUE)
+        assert vm.heap.combinators[cid.to_u64()].remaining == 1u32
+
+        // 6. Invalid generator state enum -> rejected
+        let gid: u32 = heap_alloc_generator(mut vm.heap, vm.protos.gen_proto.to_i32(), false)
+        let gp: u64 = vm.heap.objs[gid.to_u64()].payload.to_u64()
+        vm.heap.generators[gp].state = 99u8
+        assert !snap_obj_payload_ok(vm, KIND_GENERATOR, gp)
+        vm.heap.generators[gp].state = GEN_COMPLETED
+        assert snap_obj_payload_ok(vm, KIND_GENERATOR, gp)
+
+        // 7. KIND_NAMESPACE key inside WeakMap -> rejected
+        let wm_id: u32 = heap_alloc_weakmap(mut vm.heap, vm.protos.weakmap_proto.to_i32())
+        let ns_id: u32 = heap_alloc_namespace(mut vm.heap, vm.protos.object_proto.to_i32(), 0u32)
+        let wmp: u64 = vm.heap.objs[wm_id.to_u64()].payload.to_u64()
+        omap_set_bigints(mut vm.heap.maps[wmp], vm.strs, vm.heap.bigints, val_obj(ns_id), SLOT_TRUE)
+        assert !snap_obj_payload_ok(vm, KIND_WEAKMAP, wmp)
+
+        // 8. KIND_LABELED referenced by non-TAG_LBL val_obj -> rejected
+        let lbl_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_LABELED, -1i32, 0u32)
+        assert !snap_slot_ok(vm, val_obj(lbl_oid))
+        assert !snap_obj_ref_ok(vm, lbl_oid.to_i32())
+    }
+}
+
+test "align010 #383: snapshot persists maxResultBytes, maxObjects, maxStrings and omits LimitNames" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_result_bytes = true
+        lim.max_result_bytes = 77u64
+        lim.has_max_objects = true
+        lim.max_objects = 50000u64
+        lim.has_max_strings = true
+        lim.max_strings = 60000u64
+        lim.names.max_result_bytes = .Some("host.secretNameShouldNotSerialize")
+        let vm: Vm = vm_new(lim, diag_translate_default())
+        vm_init_builtins(mut vm)
+        let comp: CompileResult = comp_compile("return 42;", "<snap>", 65536u64, mut vm.strs)
+        assert comp.ok
+        vm_load_program(mut vm, move comp.program)
+        let bytes: Vec<u8> = match snap_to_bytes(vm) { .Ok(b) => b, .Err(_) => { assert false; [] } }
+        let raw_txt: str = std.text.from_utf8_lossy(bytes.view_of())
+        assert raw_txt.contains("\"maxResultBytes\":77")
+        assert raw_txt.contains("\"maxObjects\":50000")
+        assert raw_txt.contains("\"maxStrings\":60000")
+        assert !raw_txt.contains("host.secretNameShouldNotSerialize")
+
+        let resume_lim: VmLimits = diag_limits_default()
+        resume_lim.names.max_result_bytes = .Some("resumer.resultCap")
+        let restored: Vm = match snap_from_bytes(bytes.view_of(), resume_lim, diag_translate_default()) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; vm_new(diag_limits_default(), diag_translate_default()) },
+        }
+        assert restored.limits.has_max_result_bytes && restored.limits.max_result_bytes == 77u64
+        assert restored.limits.has_max_objects && restored.limits.max_objects == 50000u64
+        assert restored.limits.has_max_strings && restored.limits.max_strings == 60000u64
+        assert diag_limit_name_or(restored.limits.names.max_result_bytes, "x") == "resumer.resultCap"
+    }
+}

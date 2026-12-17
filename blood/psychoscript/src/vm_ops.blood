@@ -1,0 +1,3876 @@
+/// vm_ops: the ECMA-262 value semantics of the PsychoScript VM.
+///
+/// Everything here works on Slots and mutates the heap only through the allocators in
+/// heap.blood. A property read walks own properties first, then each prototype; a write either
+/// updates an own data property, runs an inherited setter, or creates an own property, which is
+/// what [[Get]] and [[Set]] do. Getters and setters are called through vm_call with the original
+/// receiver as `this`, so an accessor inherited from a prototype still sees the object it was read
+/// through.
+///
+/// Conventions this file shares with the rest of the runtime:
+/// * SLOT_UNINIT in an array's element list is a hole. A plain read reports it as undefined,
+///   enumeration skips it, and the JSON serializer writes null for it.
+/// * A dense array keeps its elements in heap.arrays[payload] and its length is that list's length.
+///   A sparse array (OBJ_SPARSE) keeps its indices as decimal-string own properties and its length
+///   in an own `length` property, so an index far past the end costs one property, not megabytes.
+/// * An opaque value (a function, promise, generator, iterator or namespace) has no primitive
+///   conversion: arithmetic on one is an InvalidDataValue failure, while String(x) still shows it.
+/// * ops_value_to_json is the host boundary. A BigInt, and a function when functions_mode is 0 at
+///   the top level, cannot cross and fail with an InvalidDataValue diagnostic.
+namespace ps;
+
+// -- constants ----------------------------------------------------------------------------
+
+/// ToPrimitive hints: what a conversion prefers when it looks for toString / valueOf.
+const HINT_DEFAULT: u8 = 0u8
+const HINT_NUMBER: u8 = 1u8
+const HINT_STRING: u8 = 2u8
+
+/// The longest array (and Buffer) the runtime builds: 10 million elements.
+const OPS_MAX_ARRAY_LEN: u64 = 10_000_000u64
+
+/// The largest canonical array index, 2^32 - 2.
+const OPS_MAX_ARRAY_INDEX: u64 = 4_294_967_294u64
+
+/// A dense array whose next write is this far past its end becomes sparse instead of allocating the
+/// hole range, so `a[50_000_000] = 1` stays cheap.
+const OPS_SPARSE_GAP: u64 = 1_024u64
+
+/// How deep the structural cycle check walks before giving up: a value nested deeper than this is
+/// treated as not containing the container, which matches the reference's depth-bounded copy.
+const OPS_CYCLE_DEPTH: u32 = 512u32
+
+/// A kind byte for "no such object".
+const OPS_KIND_NONE: u8 = 255u8
+
+/// An inline cache slot that names no property: a site whose read or write has not resolved yet,
+/// or whose last receiver was not an ordinary object. Written by the VM when it sizes the cache.
+const OPS_IC_EMPTY: u32 = 0xFFFF_FFFFu32
+
+/// The largest magnitude an f64 holds as an exact integer, 2^53 - 1. A modulo whose operands both
+/// stay inside it takes the integer remainder, which is the same number fmod returns but without
+/// the libm call.
+const OPS_MOD_EXACT_MAX: f64 = 9007199254740991.0f64
+
+// -- value description --------------------------------------------------------------------
+
+/// The display form of a well-known symbol: the only symbols a program can make are these four.
+fn ops_sym_name(id: u32) -> str {
+    if id == SYM_ITERATOR { return "Symbol.iterator" }
+    if id == SYM_ASYNC_ITERATOR { return "Symbol.asyncIterator" }
+    if id == SYM_TO_PRIMITIVE { return "Symbol.toPrimitive" }
+    if id == SYM_TO_STRING_TAG { return "Symbol.toStringTag" }
+    "Symbol()"
+}
+
+/// The wording of a symbol in a message: "Symbol(Symbol.iterator)".
+fn ops_sym_display(id: u32) -> str {
+    "Symbol(${ops_sym_name(id)})"
+}
+
+/// A property key as text, for a failure message: a symbol shows its description.
+fn ops_key_text(vm: Vm, key: u32, is_sym: bool) -> str {
+    if is_sym { return ops_sym_display(key) }
+    str_get_utf8(vm.strs, key)
+}
+
+/// Whether object kind `kind` is callable.
+@inline
+fn ops_is_callable_kind(kind: u8) -> bool {
+    kind == KIND_CLOSURE || kind == KIND_NATIVE || kind == KIND_BOUND
+}
+
+/// Whether object kind `kind` is opaque: it is a runtime reference, not program data, so no
+/// operator converts it and enumeration refuses it.
+fn ops_is_opaque_kind(kind: u8) -> bool {
+    kind == KIND_CLOSURE || kind == KIND_NATIVE || kind == KIND_BOUND || kind == KIND_PROMISE
+        || kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR || kind == KIND_ITER
+        || kind == KIND_NAMESPACE || kind == KIND_COMBINATOR
+}
+
+/// Whether object `id` names a live object.
+@inline
+fn ops_obj_live(vm: Vm, id: u32) -> bool {
+    let at: u64 = id.to_u64()
+    if at >= vm.heap.objs.len() { return false }
+    vm.heap.objs[at].alive
+}
+
+/// The kind of object `id`, or OPS_KIND_NONE for a dead or absent one.
+@inline
+fn ops_obj_kind(vm: Vm, id: u32) -> u8 {
+    if !ops_obj_live(vm, id) { return OPS_KIND_NONE }
+    vm.heap.objs[id.to_u64()].kind
+}
+
+/// Object `id`'s [[Prototype]] as an object id, or -1 for no prototype.
+fn ops_obj_proto(vm: Vm, id: u32) -> i32 {
+    if !ops_obj_live(vm, id) { return -1i32 }
+    vm.heap.objs[id.to_u64()].proto
+}
+
+/// The prototype a primitive receiver reads through.
+fn ops_prim_proto(vm: Vm, s: Slot) -> i32 {
+    if val_is_str(s) { return vm.protos.string_proto.to_i32() }
+    if val_is_num(s) { return vm.protos.number_proto.to_i32() }
+    if val_is_bool(s) { return vm.protos.boolean_proto.to_i32() }
+    if val_is_sym(s) { return vm.protos.symbol_proto.to_i32() }
+    if val_is_big(s) { return vm.protos.bigint_proto.to_i32() }
+    -1i32
+}
+
+/// The tag of one typed-array element kind.
+fn ops_typed_tag(elem_kind: u8) -> str {
+    if elem_kind == ELEM_U8 { return "Uint8Array" }
+    if elem_kind == ELEM_I8 { return "Int8Array" }
+    if elem_kind == ELEM_U8C { return "Uint8ClampedArray" }
+    if elem_kind == ELEM_U16 { return "Uint16Array" }
+    if elem_kind == ELEM_I16 { return "Int16Array" }
+    if elem_kind == ELEM_U32 { return "Uint32Array" }
+    if elem_kind == ELEM_I32 { return "Int32Array" }
+    if elem_kind == ELEM_F16 { return "Float16Array" }
+    if elem_kind == ELEM_F32 { return "Float32Array" }
+    if elem_kind == ELEM_F64 { return "Float64Array" }
+    if elem_kind == ELEM_BIG_I64 { return "BigInt64Array" }
+    if elem_kind == ELEM_BIG_U64 { return "BigUint64Array" }
+    if elem_kind == ELEM_ARRAY_BUFFER { return "ArrayBuffer" }
+    if elem_kind == ELEM_DATA_VIEW { return "DataView" }
+    "Object"
+}
+
+/// The `[object Tag]` word of an object kind, as Object.prototype.toString would name it.
+fn ops_kind_tag(vm: Vm, kind: u8, id: u32) -> str {
+    if kind == KIND_ARRAY { return "Array" }
+    if kind == KIND_ARGUMENTS { return "Arguments" }
+    if kind == KIND_MAP { return "Map" }
+    if kind == KIND_SET { return "Set" }
+    if kind == KIND_WEAKMAP { return "WeakMap" }
+    if kind == KIND_WEAKSET { return "WeakSet" }
+    if kind == KIND_PROMISE || kind == KIND_COMBINATOR { return "Promise" }
+    if kind == KIND_GENERATOR { return "Generator" }
+    if kind == KIND_ASYNC_GENERATOR { return "AsyncGenerator" }
+    if kind == KIND_ITER {
+        let it_at: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+        if it_at < vm.heap.iters.len() { return ops_iter_tag(vm.heap.iters[it_at].kind) }
+        return "Object"
+    }
+    if kind == KIND_STORAGE { return "ArrayBuffer" }
+    if kind == KIND_REGEXP { return "RegExp" }
+    if kind == KIND_DATE { return "Date" }
+    if kind == KIND_ERROR { return "Error" }
+    if kind == KIND_URL { return "URL" }
+    if kind == KIND_SEARCH_PARAMS { return "URLSearchParams" }
+    if kind == KIND_HEADERS { return "Headers" }
+    if kind == KIND_TEXT_DECODER { return "Object" }
+    if kind == KIND_TYPED_VIEW {
+        let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+        if p < vm.heap.typed_views.len() { return ops_typed_tag(vm.heap.typed_views[p].elem_kind) }
+        return "Object"
+    }
+    if kind == KIND_BOXED_PRIM {
+        let inner: Slot = ops_boxed_inner(vm, id)
+        if val_is_str(inner) { return "String" }
+        if val_is_num(inner) { return "Number" }
+        if val_is_bool(inner) { return "Boolean" }
+        if val_is_sym(inner) { return "Symbol" }
+        if val_is_big(inner) { return "BigInt" }
+        return "Object"
+    }
+    "Object"
+}
+
+/// The `[object …]` word of an iterator: a Map or Set iterator names its collection, a string
+/// iterator names the string, and everything else walks array-like indices, as the tagged words
+/// `Object.prototype.toString` gives them. An iterator helper reads as the generator it emulates.
+priv fn ops_iter_tag(iter_kind: u8) -> str {
+    if iter_kind == ITER_STRING { return "String Iterator" }
+    if iter_kind == ITER_MAP { return "Map Iterator" }
+    if iter_kind == ITER_SET { return "Set Iterator" }
+    if iter_kind == ITER_HELPER { return "Generator" }
+    if iter_kind == ITER_ASYNC_FROM_SYNC { return "Async-from-Sync Iterator" }
+    "Array Iterator"
+}
+
+/// The word `typeof` uses for a value.
+fn ops_type_of(s: Slot) -> str {
+    if val_is_undef(s) { return "undefined" }
+    if val_is_null(s) { return "object" }
+    if val_is_bool(s) { return "boolean" }
+    if val_is_num(s) { return "number" }
+    if val_is_str(s) { return "string" }
+    if val_is_sym(s) { return "symbol" }
+    if val_is_big(s) { return "bigint" }
+    if val_is_obj(s) { return "object" }
+    "undefined"
+}
+
+/// The word a failure message uses for a value's type: `typeof`, with a function reported as one.
+fn ops_type_word(vm: Vm, s: Slot) -> str {
+    if val_is_obj(s) && ops_is_callable_kind(ops_obj_kind(vm, val_as_id(s))) { return "function" }
+    ops_type_of(s)
+}
+
+/// The boxed primitive inside a KIND_BOXED_PRIM object.
+fn ops_boxed_inner(vm: Vm, id: u32) -> Slot {
+    if ops_obj_kind(vm, id) != KIND_BOXED_PRIM { return SLOT_UNDEF }
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p >= vm.heap.boxed_prims.len() { return SLOT_UNDEF }
+    vm.heap.boxed_prims[p]
+}
+
+// -- arrays, arguments and typed arrays ---------------------------------------------------
+
+/// The element list index of an array or arguments object.
+fn ops_elem_store(vm: Vm, id: u32) -> u64 {
+    vm.heap.objs[id.to_u64()].payload.to_u64()
+}
+
+/// Whether an array stores its indices sparsely.
+fn ops_arr_sparse(vm: Vm, id: u32) -> bool {
+    if !ops_obj_live(vm, id) { return false }
+    (vm.heap.objs[id.to_u64()].flags & OBJ_SPARSE) != 0u8
+}
+
+/// The length of an array, dense or sparse.
+fn ops_arr_len(vm: Vm, id: u32) -> u64 {
+    if !ops_obj_live(vm, id) { return 0u64 }
+    if ops_arr_sparse(vm, id) {
+        let p: Option<Prop> = obj_get_own(vm.heap, id, ATOM_LENGTH, false)
+        if p is .Some(prop) {
+            if val_is_num(prop.val) { return val_to_length(val_as_num(prop.val)) }
+        }
+        return 0u64
+    }
+    let store: u64 = ops_elem_store(vm, id)
+    if store >= vm.heap.arrays.len() { return 0u64 }
+    vm.heap.arrays[store].len()
+}
+
+/// The length of an arguments object.
+fn ops_args_len(vm: Vm, id: u32) -> u64 {
+    let store: u64 = ops_elem_store(vm, id)
+    if store >= vm.heap.arrays.len() { return 0u64 }
+    vm.heap.arrays[store].len()
+}
+
+/// Element `idx` of a dense array or of an arguments object; `.None` for a hole or past the end.
+fn ops_dense_read(vm: Vm, id: u32, idx: u64) -> Option<Slot> {
+    let store: u64 = ops_elem_store(vm, id)
+    if store >= vm.heap.arrays.len() { return .None }
+    if idx >= vm.heap.arrays[store].len() { return .None }
+    let s: Slot = vm.heap.arrays[store][idx]
+    if val_is_uninit(s) { return .None }
+    .Some(s)
+}
+
+/// Writes element `idx` of a dense array or arguments object, leaving holes before it.
+fn ops_dense_write(mut vm: Vm, id: u32, idx: u64, val: Slot) -> bool {
+    let store: u64 = ops_elem_store(vm, id)
+    if store >= vm.heap.arrays.len() { return false }
+    let n: u64 = vm.heap.arrays[store].len()
+    if idx >= n {
+        if idx - n > OPS_SPARSE_GAP { return false }
+        let i: u64 = n
+        while i < idx {
+            vm.heap.arrays[store].push(SLOT_UNINIT)
+            i += 1u64
+        }
+        vm.heap.arrays[store].push(val)
+        return true
+    }
+    vm.heap.arrays[store][idx] = val
+    true
+}
+
+/// Whether a dense array or arguments object has an element at `idx` (a hole does not count).
+fn ops_dense_has(vm: Vm, id: u32, idx: u64) -> bool {
+    ops_dense_read(vm, id, idx) is .Some(_)
+}
+
+/// Deletes element `idx` of a dense array or arguments object by making it a hole.
+fn ops_dense_delete(mut vm: Vm, id: u32, idx: u64) -> bool {
+    let store: u64 = ops_elem_store(vm, id)
+    if store >= vm.heap.arrays.len() { return true }
+    if idx < vm.heap.arrays[store].len() { vm.heap.arrays[store][idx] = SLOT_UNINIT }
+    true
+}
+
+/// Appends one element to a dense array.
+fn ops_dense_push(mut vm: Vm, id: u32, val: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if ops_arr_sparse(vm, id) {
+        let len: u64 = ops_arr_len(vm, id)
+        let _ = ops_sparse_index_write(mut vm, id, val_obj(id), len, val)
+        return
+    }
+    let store: u64 = ops_elem_store(vm, id)
+    if store >= vm.heap.arrays.len() { return }
+    vm.heap.arrays[store].push(val)
+}
+
+/// Sets the length of a dense array or arguments object: extra slots become holes.
+fn ops_dense_set_len(mut vm: Vm, id: u32, want: u64) -> bool {
+    let store: u64 = ops_elem_store(vm, id)
+    if store >= vm.heap.arrays.len() { return false }
+    let n: u64 = vm.heap.arrays[store].len()
+    if want <= n {
+        vm.heap.arrays[store].truncate(want)
+        return true
+    }
+    let i: u64 = n
+    while i < want {
+        vm.heap.arrays[store].push(SLOT_UNINIT)
+        i += 1u64
+    }
+    true
+}
+
+/// Rewrites a dense array as a sparse one: every present element becomes an own property named by
+/// its decimal index, the length becomes an own property, and the element list is released.
+fn ops_arr_make_sparse(mut vm: Vm, id: u32) -> bool {
+    if ops_arr_sparse(vm, id) { return true }
+    let n: u64 = ops_arr_len(vm, id)
+    let store: u64 = ops_elem_store(vm, id)
+    if store >= vm.heap.arrays.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let s: Slot = vm.heap.arrays[store][i]
+        if !val_is_uninit(s) {
+            let k: u32 = str_from_u32(mut vm.strs, i.to_u32())
+            obj_define_prop(mut vm.heap, id, k, false, s, PROP_DEFAULT)
+        }
+        i += 1u64
+    }
+    obj_define_prop(mut vm.heap, id, ATOM_LENGTH, false, val_num(n.to_f64()), PROP_WRIT)
+    vm.heap.arrays[store].clear()
+    let flags: u8 = vm.heap.objs[id.to_u64()].flags
+    vm.heap.objs[id.to_u64()].flags = flags | OBJ_SPARSE
+    true
+}
+
+/// Reads a numeric index of an object, respecting each exotic kind. `.None` means the index is not
+/// an own property (a hole, or an ordinary object with no such key).
+fn ops_index_read(mut vm: Vm, id: u32, idx: u64) -> Option<Slot> {
+    let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_ARRAY {
+        if ops_arr_sparse(vm, id) { return .None }
+        return ops_dense_read(vm, id, idx)
+    }
+    if kind == KIND_ARGUMENTS { return ops_dense_read(vm, id, idx) }
+    if kind == KIND_TYPED_VIEW {
+        let view: Option<TypedViewObj> = ops_typed_view(vm, id)
+        if view is .Some(v) {
+            if v.elem_kind == ELEM_DATA_VIEW { return .None }
+            if idx >= v.elem_len { return .None }
+            let got: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, idx)
+            if got is .Some(x) { return .Some(x) }
+            return .Some(SLOT_UNDEF)
+        }
+        return .None
+    }
+    if kind == KIND_BOXED_PRIM {
+        let inner: Slot = ops_boxed_inner(vm, id)
+        if val_is_str(inner) { return ops_str_index_slot(mut vm, val_as_id(inner), idx) }
+    }
+    .None
+}
+
+/// Whether an object has an own numeric index.
+fn ops_index_has(vm: Vm, id: u32, idx: u64) -> bool {
+    let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_ARRAY {
+        if ops_arr_sparse(vm, id) { return false }
+        return ops_dense_has(vm, id, idx)
+    }
+    if kind == KIND_ARGUMENTS {
+        return ops_dense_has(vm, id, idx)
+    }
+    if kind == KIND_TYPED_VIEW {
+        let view: Option<TypedViewObj> = ops_typed_view(vm, id)
+        if view is .Some(v) {
+            if v.elem_kind == ELEM_DATA_VIEW { return false }
+            return idx < v.elem_len
+        }
+        return false
+    }
+    if kind == KIND_BOXED_PRIM {
+        let inner: Slot = ops_boxed_inner(vm, id)
+        if val_is_str(inner) { return idx < str_len_utf16(vm.strs, val_as_id(inner)) }
+    }
+    false
+}
+
+/// Writes a numeric index of an array or arguments object.
+fn ops_index_write(mut vm: Vm, id: u32, idx: u64, val: Slot) -> bool {
+    let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+        if kind == KIND_ARRAY && ops_arr_sparse(vm, id) { return false }
+        if idx > OPS_MAX_ARRAY_INDEX {
+            vm_throw_range(mut vm, "Invalid array length")
+            return false
+        }
+        return ops_dense_write(mut vm, id, idx, val)
+    }
+    false
+}
+
+/// The typed-array view record of object `id`.
+fn ops_typed_view(vm: Vm, id: u32) -> Option<TypedViewObj> {
+    if ops_obj_kind(vm, id) != KIND_TYPED_VIEW { return .None }
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p >= vm.heap.typed_views.len() { return .None }
+    .Some(vm.heap.typed_views[p])
+}
+
+/// The element at `idx` of a string as a one-code-unit string.
+fn ops_str_index_slot(mut vm: Vm, sid: u32, idx: u64) -> Option<Slot> {
+    if idx >= str_len_utf16(vm.strs, sid) { return .None }
+    .Some(val_str(str_slice_utf16(mut vm.strs, sid, idx, idx + 1u64)))
+}
+
+// -- property reads ------------------------------------------------------------------------
+
+/// Runs a read through a Prop: an accessor calls its getter with `recv` as `this`.
+fn ops_prop_read(mut vm: Vm, prop: Prop, recv: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if (prop.flags & PROP_ACCESSOR) != 0u8 {
+        let aid: u64 = val_as_id(prop.val).to_u64()
+        if aid >= vm.heap.accessors.len() { return .Some(SLOT_UNDEF) }
+        let getter: Slot = vm.heap.accessors[aid].get
+        if !ops_is_callable(vm, getter) { return .Some(SLOT_UNDEF) }
+        return vm_call(mut vm, getter, recv, [])
+    }
+    .Some(prop.val)
+}
+
+/// Reads one object's exotic own property: an array's length or element, an arguments object's
+/// length or element, a typed array's indices and view fields, or a boxed string's length and
+/// characters. `.None` leaves the ordinary property table and the prototype chain to the caller.
+fn ops_exotic_get(mut vm: Vm, id: u32, kind: u8, key: u32, is_sym: bool) -> Option<Slot> {
+    if is_sym { return .None }
+    if kind == KIND_ARRAY {
+        if ops_arr_sparse(vm, id) { return .None }
+        if key == ATOM_LENGTH { return .Some(val_num(ops_arr_len(vm, id).to_f64())) }
+        let at: Option<u32> = str_parse_array_index(vm.strs, key)
+        if at is .Some(i) { return ops_dense_read(vm, id, i.to_u64()) }
+        return .None
+    }
+    if kind == KIND_ARGUMENTS {
+        let at: Option<u32> = str_parse_array_index(vm.strs, key)
+        if at is .Some(i) { return ops_dense_read(vm, id, i.to_u64()) }
+        return .None
+    }
+    if kind == KIND_TYPED_VIEW {
+        let view: Option<TypedViewObj> = ops_typed_view(vm, id)
+        if view is .None { return .None }
+        let pp: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+        let v: TypedViewObj = vm.heap.typed_views[pp]
+        if key == ATOM_LENGTH {
+            if v.elem_kind == ELEM_DATA_VIEW { return .None }
+            return .Some(val_num(v.elem_len.to_f64()))
+        }
+        if key == ATOM_BYTE_LENGTH { return .Some(val_num(v.byte_len.to_f64())) }
+        if key == ATOM_BYTE_OFFSET { return .Some(val_num(v.byte_offset.to_f64())) }
+        if key == ATOM_BYTES_PER_ELEMENT { return .Some(val_num(obj_elem_size(v.elem_kind).to_f64())) }
+        if key == ATOM_BUFFER {
+            if v.buffer_obj >= 0i32 { return .Some(val_obj(v.buffer_obj.to_u32())) }
+            return .Some(SLOT_UNDEF)
+        }
+        if v.elem_kind == ELEM_DATA_VIEW { return .None }
+        let at: Option<u32> = str_parse_array_index(vm.strs, key)
+        if at is .Some(i) {
+            if i.to_u64() >= v.elem_len { return .Some(SLOT_UNDEF) }
+            return ops_index_read(mut vm, id, i.to_u64())
+        }
+        return .None
+    }
+    if kind == KIND_BOXED_PRIM {
+        let inner: Slot = ops_boxed_inner(vm, id)
+        if val_is_str(inner) {
+            let sid: u32 = val_as_id(inner)
+            if key == ATOM_LENGTH { return .Some(val_num(str_len_utf16(vm.strs, sid).to_f64())) }
+            let at: Option<u32> = str_parse_array_index(vm.strs, key)
+            if at is .Some(i) { return ops_str_index_slot(mut vm, sid, i.to_u64()) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Reads a property starting at object `start` with `recv` as the receiver. Every layer's own
+/// properties are tried before its prototype, and a namespace resolves a name through the host.
+fn ops_get_from(mut vm: Vm, start: i32, recv: Slot, key: u32, is_sym: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let host_items_oid: i32 = -1i32
+    let cur: i32 = start
+    while cur >= 0i32 {
+        let cid: u32 = cur.to_u32()
+        if !ops_obj_live(vm, cid) { return .Some(SLOT_UNDEF) }
+        let kind: u8 = vm.heap.objs[cid.to_u64()].kind
+        if kind == KIND_HOST_ITEMS && host_items_oid < 0i32 {
+            host_items_oid = cur
+        }
+        if kind == KIND_NAMESPACE && cid == start.to_u32() {
+            if is_sym { return .Some(SLOT_UNDEF) }
+            if vm.ns_last_oid == cid && vm.ns_last_key == key {
+                return .Some(vm.ns_last_val)
+            }
+            let name: str = str_get_utf8(vm.strs, key)
+            let got: Option<Slot> = host_ns_get(mut vm, cid, name)
+            if got is .Some(v) {
+                vm.ns_last_oid = cid
+                vm.ns_last_key = key
+                vm.ns_last_val = v
+                return .Some(v)
+            }
+            if vm.has_exception { return .None }
+            return .Some(SLOT_UNDEF)
+        }
+        let exotic: Option<Slot> = ops_exotic_get(mut vm, cid, kind, key, is_sym)
+        if exotic is .Some(v) { return .Some(v) }
+        if vm.has_exception { return .None }
+        let own: Option<Prop> = obj_get_own(vm.heap, cid, key, is_sym)
+        if own is .Some(prop) {
+            if (prop.flags & PROP_PENDING_STACK) != 0u8 {
+                vm_fix_stack(mut vm, cid)
+                if obj_get_own(vm.heap, cid, key, is_sym) is .Some(fixed_p) {
+                    return .Some(fixed_p.val)
+                }
+            }
+            if (prop.flags & PROP_ACCESSOR) == 0u8 { return .Some(prop.val) }
+            return ops_prop_read(mut vm, prop, recv)
+        }
+        if cid == vm.global_obj && !is_sym {
+            if vm.globals.lookup(key) is .Some(gv) { return .Some(gv) }
+        }
+        cur = vm.heap.objs[cid.to_u64()].proto
+    }
+    if host_items_oid >= 0i32 && !is_sym {
+        let hid: u32 = host_items_oid.to_u32()
+        let hp: u64 = vm.heap.objs[hid.to_u64()].payload.to_u64()
+        if hp < vm.heap.host_items.len() {
+            let handler: Slot = vm.heap.host_items[hp]
+            return vm_call(mut vm, handler, recv, [val_str(key)])
+        }
+    }
+    .Some(SLOT_UNDEF)
+}
+
+/// [[Get]] for a property key. Reading a property of null or undefined is a TypeError that names
+/// the key, and a promise refuses a name it does not have so a forgotten await cannot hide.
+fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, obj)
+        let inner: Slot = pair.0
+        let set: u32 = pair.1
+        let got: Option<Slot> = ops_get_prop(mut vm, inner, key, is_sym)
+        if got is .None { return .None }
+        let r: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+        if val_is_str(inner) && !is_sym && (key == ATOM_LENGTH || str_parse_array_index(vm.strs, key) is .Some(_)) {
+            let kslot: Slot = val_str(key)
+            let d: Slot = lbl_derived(mut vm, "get", [obj, kslot], r, set)
+            if vm.has_exception || vm.has_fatal { return .None }
+            return .Some(d)
+        }
+        return .Some(lbl_relabel(mut vm, r, set))
+    }
+    if val_is_nullish(obj) {
+        let what: str = if val_is_null(obj) { "null" } else { "undefined" }
+        let name: str = ops_key_text(vm, key, is_sym)
+        vm_throw_type(mut vm, "Cannot read properties of ${what} (reading '${name}').")
+        return .None
+    }
+    if val_is_str(obj) {
+        let sid: u32 = val_as_id(obj)
+        if !is_sym {
+            if key == ATOM_LENGTH { return .Some(val_num(str_len_utf16(vm.strs, sid).to_f64())) }
+            let at: Option<u32> = str_parse_array_index(vm.strs, key)
+            if at is .Some(i) {
+                let got: Option<Slot> = ops_str_index_slot(mut vm, sid, i.to_u64())
+                if got is .Some(v) { return .Some(v) }
+                return .Some(SLOT_UNDEF)
+            }
+        }
+        let sproto: i32 = vm.protos.string_proto.to_i32()
+        return ops_get_from(mut vm, sproto, obj, key, is_sym)
+    }
+    if !val_is_obj(obj) {
+        let proto: i32 = ops_prim_proto(vm, obj)
+        return ops_get_from(mut vm, proto, obj, key, is_sym)
+    }
+    let id: u32 = val_as_id(obj)
+    if !ops_obj_live(vm, id) { return .Some(SLOT_UNDEF) }
+    let kind: u8 = vm.heap.objs[id.to_u64()].kind
+    if kind == KIND_PROMISE {
+        if !ops_has_key(vm, id, key, is_sym) {
+            vm_throw_invalid_data(mut vm, "This value is an un-awaited Promise; await it first - e.g. `const result = await load(...)`.")
+            return .None
+        }
+        return ops_get_from(mut vm, id.to_i32(), obj, key, is_sym)
+    }
+    ops_get_from(mut vm, id.to_i32(), obj, key, is_sym)
+}
+
+/// [[Get]] for a computed key: the key converts to a property key, and a canonical index reaches
+/// the exotic element storage of arrays, arguments objects, typed arrays and strings.
+fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) || val_is_lbl(key) {
+        let op: (Slot, u32) = lbl_unlabel(vm, obj)
+        let kp: (Slot, u32) = lbl_unlabel(vm, key)
+        if kp.1 != 0u32 {
+            let _ = lbl_decide(mut vm, DEC_KEY, kp.1, "")
+            if vm.has_exception || vm.has_fatal { return .None }
+        }
+        let got: Option<Slot> = ops_get_elem(mut vm, op.0, kp.0)
+        if got is .None { return .None }
+        let r: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+        let set: u32 = lbl_union(mut vm, op.1, kp.1)
+        if val_is_str(op.0) {
+            let own: bool = false
+            if val_is_num(kp.0) {
+                own = true
+            } else if val_is_str(kp.0) {
+                let ksid: u32 = str_intern_id(mut vm.strs, val_as_id(kp.0))
+                own = ksid == ATOM_LENGTH || str_parse_array_index(vm.strs, ksid) is .Some(_)
+            } else if val_is_big(kp.0) {
+                own = true
+            }
+            if own {
+                let d: Slot = lbl_derived(mut vm, "get", [obj, key], r, set)
+                if vm.has_exception || vm.has_fatal { return .None }
+                return .Some(d)
+            }
+        }
+        return .Some(lbl_relabel(mut vm, r, set))
+    }
+    if val_is_nullish(obj) {
+        ops_throw_nullish_read(mut vm, obj, key)
+        return .None
+    }
+    if val_is_obj(obj) && ops_obj_kind(vm, val_as_id(obj)) == KIND_NAMESPACE {
+        if val_is_num(key) || val_is_sym(key) {
+            ops_throw_ns_key(mut vm, val_as_id(obj))
+            return .None
+        }
+    }
+    let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+    if pk is .None { return .None }
+    let k: PropKey = if pk is .Some(x) { x } else { return .None }
+    if k.is_sym { return ops_get_prop(mut vm, obj, k.key, true) }
+    if val_is_obj(obj) {
+        let id: u32 = val_as_id(obj)
+        let kind: u8 = ops_obj_kind(vm, id)
+        if kind == KIND_ARRAY || kind == KIND_ARGUMENTS || kind == KIND_TYPED_VIEW {
+            if !(kind == KIND_ARRAY && ops_arr_sparse(vm, id)) {
+                let at: Option<u32> = str_parse_array_index(vm.strs, k.key)
+                if at is .Some(i) {
+                    let got: Option<Slot> = ops_index_read(mut vm, id, i.to_u64())
+                    if got is .Some(v) { return .Some(v) }
+                    if kind == KIND_TYPED_VIEW { return .Some(SLOT_UNDEF) }
+                }
+            }
+        }
+        if kind == KIND_BOXED_PRIM {
+            let inner: Slot = ops_boxed_inner(vm, id)
+            if val_is_str(inner) {
+                let at: Option<u32> = str_parse_array_index(vm.strs, k.key)
+                if at is .Some(i) {
+                    let got: Option<Slot> = ops_index_read(mut vm, id, i.to_u64())
+                    if got is .Some(v) { return .Some(v) }
+                    return .Some(SLOT_UNDEF)
+                }
+            }
+        }
+    }
+    ops_get_prop(mut vm, obj, k.key, false)
+}
+
+// -- a property read through its site's inline cache ----------------------------------------
+
+/// [[Get]] for a named property through the site's inline cache. A site that already resolved an
+/// own data property of this ordinary object answers from the cached index: one key compare and
+/// one index, with no prototype walk and no table probe. An array's or typed array's `length`
+/// answers from its own storage, exactly as the exotic read does. Everything else - a miss, an
+/// accessor, a dead object, another kind of object or a primitive receiver - takes
+/// `ops_get_prop`, so the cache can only ever cost a compare, never change an answer.
+///
+/// The ordinary-object check comes first, before the `length` test: most sites read a named
+/// property of a plain object, and an ordinary object keeps `length` in its own property table
+/// like any other key, so the key compare and the symbol test are dead work for it.
+fn ops_get_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, site: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(target) { return ops_get_prop(mut vm, target, key, is_sym) }
+    let id: u32 = val_as_id(target)
+    let at: u64 = id.to_u64()
+    if at >= vm.heap.objs.len() { return ops_get_prop(mut vm, target, key, is_sym) }
+    if !vm.heap.objs[at].alive { return ops_get_prop(mut vm, target, key, is_sym) }
+    let kind: u8 = vm.heap.objs[at].kind
+    if kind == KIND_ORDINARY {
+        let s: u64 = site.to_u64()
+        if s < vm.ic.len() {
+            let n: u64 = vm.heap.objs[at].props.len()
+            let hint: u32 = vm.ic[s]
+            if hint != OPS_IC_EMPTY {
+                let h: u64 = hint.to_u64()
+                if h < n {
+                    let p: Prop = vm.heap.objs[at].props[h]
+                    if p.key == key && p.is_sym == is_sym {
+                        if (p.flags & (PROP_ACCESSOR | PROP_PENDING_STACK)) == 0u8 { return .Some(p.val) }
+                        return ops_get_prop(mut vm, target, key, is_sym)
+                    }
+                }
+            }
+            // A miss on the hint is a miss on the site, not on the object: resolve the own property
+            // once and remember where it was. An accessor is left to the slow path, which runs it.
+            let idx: i64 = obj_find_prop(vm.heap, at.to_u32(), key, is_sym)
+            if idx >= 0i64 {
+                let pi: u64 = idx.to_u64()
+                let p: Prop = vm.heap.objs[at].props[pi]
+                if (p.flags & (PROP_ACCESSOR | PROP_PENDING_STACK)) == 0u8 {
+                    vm.ic[s] = pi.to_u32()
+                    return .Some(p.val)
+                }
+            }
+        }
+        return ops_get_prop(mut vm, target, key, is_sym)
+    }
+    if !is_sym && key == ATOM_LENGTH {
+        if kind == KIND_ARRAY {
+            // A sparse array keeps its length as an own property, so the ordinary path owns it.
+            if (vm.heap.objs[at].flags & OBJ_SPARSE) != 0u8 { return ops_get_prop(mut vm, target, key, is_sym) }
+            let store: u64 = vm.heap.objs[at].payload.to_u64()
+            if store >= vm.heap.arrays.len() { return .Some(val_num(0.0)) }
+            return .Some(val_num(vm.heap.arrays[store].len().to_f64()))
+        }
+        if kind == KIND_TYPED_VIEW {
+            // The view record is one payload hop away; asking ops_typed_view would repeat the kind
+            // test and the liveness load this function has already done.
+            let p: u64 = vm.heap.objs[at].payload.to_u64()
+            if p < vm.heap.typed_views.len() {
+                let v: TypedViewObj = vm.heap.typed_views[p]
+                if v.elem_kind != ELEM_DATA_VIEW { return .Some(val_num(v.elem_len.to_f64())) }
+            }
+            return ops_get_prop(mut vm, target, key, is_sym)
+        }
+    }
+    ops_get_prop(mut vm, target, key, is_sym)
+}
+
+/// A pure inline-cache read for a site that can answer a data property without leaving the
+/// interpreter: an own data property of a live ordinary, native or closure object, or a data
+/// property of the immediate prototype of a live ordinary, collection, promise, date or regexp
+/// object (a method). Anything else - a miss, an accessor, an exotic key, a dead object or a
+/// primitive receiver - answers `.None`, so the caller only ever falls back to the full
+/// `ops_get_prop_ic` / `ops_get_prop` read and never sees a different answer.
+fn ops_try_prop_ic(mut vm: Vm, target: Slot, key: u32, site: u32) -> Option<Slot> {
+    if !val_is_obj(target) { return .None }
+    let at: u64 = val_as_id(target).to_u64()
+    if at >= vm.heap.objs.len() { return .None }
+    if !vm.heap.objs[at].alive { return .None }
+    let kind: u8 = vm.heap.objs[at].kind
+    let s: u64 = site.to_u64()
+    let has_ic: bool = s < vm.ic.len()
+    let n: u64 = vm.heap.objs[at].props.len()
+    // An own data property of one of these three kinds is the whole answer: `ops_exotic_get`
+    // claims no key for them, so `ops_get_from` reaches the property table with nothing in front
+    // of it. The cached index answers the hit, and a miss resolves the property once.
+    if n > 0u64 {
+        if kind == KIND_ORDINARY || kind == KIND_NATIVE || kind == KIND_CLOSURE {
+            if has_ic {
+                let hint: u32 = vm.ic[s]
+                if hint != OPS_IC_EMPTY {
+                    let h: u64 = hint.to_u64()
+                    if h < n {
+                        let p: Prop = vm.heap.objs[at].props[h]
+                        if p.key == key && !p.is_sym {
+                            if (p.flags & PROP_ACCESSOR) == 0u8 { return .Some(p.val) }
+                            return .None
+                        }
+                    }
+                }
+            }
+            let idx: i64 = obj_find_prop(vm.heap, at.to_u32(), key, false)
+            if idx >= 0i64 {
+                let pi: u64 = idx.to_u64()
+                let p: Prop = vm.heap.objs[at].props[pi]
+                if (p.flags & PROP_ACCESSOR) == 0u8 {
+                    if has_ic { vm.ic[s] = pi.to_u32() }
+                    return .Some(p.val)
+                }
+            }
+        }
+        return .None
+    }
+    // An empty own table puts the immediate prototype first in a real read, once the receiver's
+    // exotic test has passed. Only kinds without a virtual non-accessor own property take this
+    // path; an array or typed array also leaves the `length` and view-field keys its exotic read
+    // owns to the slow path, along with the element indices `str_is_plain_non_index_ascii` keeps
+    // out of a property table.
+    let take_proto: bool = kind == KIND_ORDINARY || kind == KIND_MAP || kind == KIND_SET
+        || kind == KIND_WEAKMAP || kind == KIND_WEAKSET || kind == KIND_PROMISE
+        || kind == KIND_DATE || kind == KIND_REGEXP
+    if !take_proto {
+        if kind == KIND_ARRAY || kind == KIND_TYPED_VIEW {
+            if key == ATOM_LENGTH { return .None }
+            let ki: u64 = key.to_u64()
+            let key_ok: bool = false
+            if ki < vm.strs.entries.len() && vm.strs.entries[ki].alive && vm.strs.entries[ki].is_ascii {
+                let d: [u8] = vm.strs.entries[ki].utf8
+                if d.len > 0u64 {
+                    let b0: u8 = d[0]
+                    key_ok = b0 < 0x30u8 || b0 > 0x39u8
+                } else {
+                    key_ok = str_is_plain_non_index_ascii(vm.strs, key)
+                }
+            }
+            if !key_ok { return .None }
+            if kind == KIND_TYPED_VIEW {
+                if key == ATOM_BYTE_LENGTH || key == ATOM_BYTE_OFFSET
+                    || key == ATOM_BYTES_PER_ELEMENT || key == ATOM_BUFFER {
+                    return .None
+                }
+            }
+        } else {
+            return .None
+        }
+    }
+    let pt: i32 = vm.heap.objs[at].proto
+    if pt < 0i32 { return .None }
+    let pat: u64 = pt.to_u64()
+    if pat >= vm.heap.objs.len() { return .None }
+    if !vm.heap.objs[pat].alive { return .None }
+    // `ops_get_from` resolves a namespace through the host, and an array, arguments object, typed
+    // array or boxed string through `ops_exotic_get`, before it reads any property table: a
+    // prototype of one of those kinds can shadow a stored property, so it stays with the slow
+    // path too.
+    let pkind: u8 = vm.heap.objs[pat].kind
+    if pkind == KIND_NAMESPACE || pkind == KIND_ARRAY || pkind == KIND_ARGUMENTS
+        || pkind == KIND_TYPED_VIEW || pkind == KIND_BOXED_PRIM {
+        return .None
+    }
+    let pn: u64 = vm.heap.objs[pat].props.len()
+    if has_ic {
+        let hint: u32 = vm.ic[s]
+        if hint != OPS_IC_EMPTY {
+            let h: u64 = hint.to_u64()
+            if h < pn {
+                let p: Prop = vm.heap.objs[pat].props[h]
+                if p.key == key && !p.is_sym {
+                    if (p.flags & PROP_ACCESSOR) == 0u8 { return .Some(p.val) }
+                    return .None
+                }
+            }
+        }
+    }
+    let idx: i64 = obj_find_prop(vm.heap, pat.to_u32(), key, false)
+    if idx >= 0i64 {
+        let pi: u64 = idx.to_u64()
+        let p: Prop = vm.heap.objs[pat].props[pi]
+        if (p.flags & PROP_ACCESSOR) == 0u8 {
+            if has_ic { vm.ic[s] = pi.to_u32() }
+            return .Some(p.val)
+        }
+    }
+    .None
+}
+
+// -- conversions --------------------------------------------------------------------------
+
+/// The hint text handed to a program's Symbol.toPrimitive.
+fn ops_hint_text(mut vm: Vm, hint: u8) -> u32 {
+    if hint == HINT_NUMBER { return str_intern(mut vm.strs, "number") }
+    if hint == HINT_STRING { return str_intern(mut vm.strs, "string") }
+    str_intern(mut vm.strs, "default")
+}
+
+/// Whether a value is an object no operator may convert.
+fn ops_is_opaque(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    ops_is_opaque_kind(ops_obj_kind(vm, val_as_id(s)))
+}
+
+/// One conversion method call: `ok` is false when the property was missing or not callable, and
+/// the enclosing Option is None when the call threw.
+copy struct OpsCall {
+    ok: bool,
+    val: Slot,
+}
+
+/// Calls the conversion method `key` of `recv` with no arguments, reporting a missing method
+/// instead of treating it as a value.
+fn ops_call_conv(mut vm: Vm, recv: Slot, key: u32) -> Option<OpsCall> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let m: Option<Slot> = ops_get_prop(mut vm, recv, key, false)
+    if m is .None { return .None }
+    let f: Slot = if m is .Some(x) { x } else { SLOT_UNDEF }
+    if !ops_is_callable(vm, f) { return .Some(OpsCall { ok: false, val: SLOT_UNDEF }) }
+    let r: Option<Slot> = vm_call(mut vm, f, recv, [])
+    if r is .None { return .None }
+    let v: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+    .Some(OpsCall { ok: true, val: v })
+}
+
+/// ToPrimitive: a program's Symbol.toPrimitive first, then toString / valueOf in the order the
+/// hint names. An opaque value converts to itself; a data object that fails both methods is a
+/// TypeError, as is a Symbol.toPrimitive that returns an object.
+fn ops_to_primitive(mut vm: Vm, s: Slot, hint: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(s) { return .Some(s) }
+    let id: u32 = val_as_id(s)
+    if !ops_obj_live(vm, id) { return .Some(s) }
+    let kind: u8 = vm.heap.objs[id.to_u64()].kind
+    if ops_is_opaque_kind(kind) { return .Some(s) }
+    let ex: Option<Slot> = ops_get_prop(mut vm, s, SYM_TO_PRIMITIVE, true)
+    if ex is .None { return .None }
+    let exv: Slot = if ex is .Some(x) { x } else { SLOT_UNDEF }
+    if !val_is_nullish(exv) {
+        if !ops_is_callable(vm, exv) {
+            vm_throw_type(mut vm, "Symbol.toPrimitive must be a function.")
+            return .None
+        }
+        let hint_id: u32 = ops_hint_text(mut vm, hint)
+        let r: Option<Slot> = vm_call(mut vm, exv, s, [val_str(hint_id)])
+        if r is .None { return .None }
+        let rv: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+        if val_is_obj(rv) {
+            vm_throw_type(mut vm, "Cannot convert object to primitive value.")
+            return .None
+        }
+        return .Some(rv)
+    }
+    let string_first: bool = hint == HINT_STRING || (hint == HINT_DEFAULT && kind == KIND_DATE)
+    let first: u32 = if string_first { ATOM_TO_STRING } else { ATOM_VALUE_OF }
+    let second: u32 = if string_first { ATOM_VALUE_OF } else { ATOM_TO_STRING }
+    let c1: Option<OpsCall> = ops_call_conv(mut vm, s, first)
+    if c1 is .None { return .None }
+    if c1 is .Some(call) {
+        if call.ok {
+            if !val_is_obj(call.val) { return .Some(call.val) }
+        }
+    }
+    let c2: Option<OpsCall> = ops_call_conv(mut vm, s, second)
+    if c2 is .None { return .None }
+    if c2 is .Some(call) {
+        if call.ok {
+            if !val_is_obj(call.val) { return .Some(call.val) }
+        }
+    }
+    vm_throw_type(mut vm, "Cannot convert object to primitive value.")
+    .None
+}
+
+/// The text `String(x)` shows for a value, without consulting a program's conversion methods.
+fn ops_show(mut vm: Vm, s: Slot) -> str {
+    if val_is_str(s) { return str_get_utf8(vm.strs, val_as_id(s)) }
+    if val_is_num(s) { return val_f64_to_str(val_as_num(s)) }
+    if val_is_bool(s) { return if val_as_bool(s) { "true" } else { "false" } }
+    if val_is_null(s) { return "null" }
+    if val_is_undef(s) { return "undefined" }
+    if val_is_sym(s) { return ops_sym_display(val_as_id(s)) }
+    if val_is_big(s) {
+        let b: BigIntVal = vm.heap.bigints[val_as_id(s).to_u64()].clone()
+        return big_to_str(b, 10u32)
+    }
+    if val_is_obj(s) {
+        let id: u32 = val_as_id(s)
+        return "[object ${ops_kind_tag(vm, ops_obj_kind(vm, id), id)}]"
+    }
+    "undefined"
+}
+
+/// The name of a function object.
+fn ops_fn_name(vm: Vm, s: Slot) -> str {
+    if !val_is_obj(s) { return "" }
+    let id: u32 = val_as_id(s)
+    let kind: u8 = ops_obj_kind(vm, id)
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if kind == KIND_CLOSURE {
+        if p >= vm.heap.closures.len() { return "" }
+        let pid: u64 = vm.heap.closures[p].proto_id.to_u64()
+        if pid >= vm.program.protos.len() { return "" }
+        return str_get_utf8(vm.strs, vm.program.protos[pid].name)
+    }
+    if kind == KIND_NATIVE {
+        if p >= vm.heap.natives.len() { return "" }
+        return str_get_utf8(vm.strs, vm.heap.natives[p].name)
+    }
+    if kind == KIND_BOUND {
+        if p >= vm.heap.bounds.len() { return "" }
+        let target: Slot = vm.heap.bounds[p].target
+        return "bound ${ops_fn_name(vm, target)}"
+    }
+    ""
+}
+
+/// The source text of a function object: the recorded source for a closure, and the
+/// `[native code]` form for a builtin, a host function or a bound function.
+fn ops_fn_text(vm: Vm, s: Slot) -> str {
+    if !val_is_obj(s) { return "function () {}" }
+    let id: u32 = val_as_id(s)
+    let kind: u8 = ops_obj_kind(vm, id)
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if kind == KIND_CLOSURE {
+        if p >= vm.heap.closures.len() { return "function () {}" }
+        let pid: u64 = vm.heap.closures[p].proto_id.to_u64()
+        if pid >= vm.program.protos.len() { return "function () {}" }
+        let start: u64 = vm.program.protos[pid].source_start.to_u64()
+        let stop: u64 = vm.program.protos[pid].source_end.to_u64()
+        if start < stop && stop <= vm.program.source.len {
+            let end: u64 = stop
+            while end > start {
+                let ch: u8 = vm.program.source.byte(end - 1u64)
+                if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 { end -= 1u64 } else { break }
+            }
+            return vm.program.source[start..end].clone()
+        }
+        return "function ${ops_fn_name(vm, s)}() { [native code] }"
+    }
+    "function ${ops_fn_name(vm, s)}() { [native code] }"
+}
+
+/// ToString. A symbol shows its description, as `String(sym)` does; a function shows its source.
+fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(s) { return ops_to_string(mut vm, lbl_see_through(vm, s)) }
+    if val_is_str(s) { return .Some(val_as_id(s)) }
+    if val_is_num(s) {
+        let x: f64 = val_as_num(s)
+        // Zero and an integer in the i32 range print as plain decimal digits, so they are written
+        // straight into the string arena: no formatter, no temporary text and no all-ASCII scan.
+        if x == 0.0 { return vm_char_str_checked(mut vm, 0x30u16) }
+        if x >= -2147483648.0 && x <= 2147483647.0 && x.trunc() == x {
+            if !vm_check_str_limit(mut vm) { return .None }
+            if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, STRING_BYTES + 12u64) }
+            return .Some(str_alloc_i64(mut vm.strs, x.to_i64()))
+        }
+        let text: str = val_f64_to_str(x)
+        return vm_str_alloc_checked(mut vm, text)
+    }
+    if val_is_bool(s) {
+        if val_as_bool(s) { return .Some(str_intern(mut vm.strs, "true")) }
+        return .Some(str_intern(mut vm.strs, "false"))
+    }
+    if val_is_null(s) { return .Some(str_intern(mut vm.strs, "null")) }
+    if val_is_undef(s) { return .Some(str_intern(mut vm.strs, "undefined")) }
+    if val_is_sym(s) { return vm_intern_key(mut vm, ops_sym_display(val_as_id(s))) }
+    if val_is_big(s) {
+        let b: BigIntVal = vm.heap.bigints[val_as_id(s).to_u64()].clone()
+        let text: str = big_to_str(b, 10u32)
+        return vm_str_alloc_checked(mut vm, text)
+    }
+    if val_is_obj(s) {
+        let id: u32 = val_as_id(s)
+        let kind: u8 = ops_obj_kind(vm, id)
+        if ops_is_callable_kind(kind) {
+            let text: str = ops_fn_text(vm, s)
+            return vm_str_alloc_checked(mut vm, text)
+        }
+        if ops_is_opaque_kind(kind) {
+            let text: str = "[object ${ops_kind_tag(vm, kind, id)}]"
+            return vm_str_alloc_checked(mut vm, text)
+        }
+        let prim: Option<Slot> = ops_to_primitive(mut vm, s, HINT_STRING)
+        if prim is .None { return .None }
+        let p: Slot = if prim is .Some(x) { x } else { SLOT_UNDEF }
+        if val_is_obj(p) {
+            vm_throw_type(mut vm, "Cannot convert object to primitive value.")
+            return .None
+        }
+        return ops_to_string(mut vm, p)
+    }
+    .Some(str_intern(mut vm.strs, "undefined"))
+}
+
+/// ToNumber. Symbol and BigInt refuse with the reference's messages; an opaque value is NaN.
+fn ops_to_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(s) { return ops_to_number(mut vm, lbl_see_through(vm, s)) }
+    if val_is_num(s) { return .Some(val_as_num(s)) }
+    if val_is_undef(s) { return .Some(std.f64.NAN) }
+    if val_is_null(s) { return .Some(0.0) }
+    if val_is_bool(s) { return .Some(if val_as_bool(s) { 1.0 } else { 0.0 }) }
+    if val_is_str(s) { return .Some(val_str_to_f64(str_get_utf8(vm.strs, val_as_id(s)))) }
+    if val_is_big(s) {
+        vm_throw_type(mut vm, "Cannot convert a BigInt value to a number.")
+        return .None
+    }
+    if val_is_sym(s) {
+        vm_throw_type(mut vm, "Cannot convert a symbol to a number.")
+        return .None
+    }
+    if val_is_obj(s) {
+        let prim: Option<Slot> = ops_to_primitive(mut vm, s, HINT_NUMBER)
+        if prim is .None { return .None }
+        let p: Slot = if prim is .Some(x) { x } else { SLOT_UNDEF }
+        if val_is_obj(p) { return .Some(std.f64.NAN) }
+        return ops_to_number(mut vm, p)
+    }
+    .Some(std.f64.NAN)
+}
+
+/// ToNumeric: a BigInt stays one, everything else becomes a number. An opaque value refuses, so a
+/// unary operator on a promise cannot silently produce NaN.
+fn ops_to_numeric(mut vm: Vm, s: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(s) { return ops_to_numeric(mut vm, lbl_see_through(vm, s)) }
+    if val_is_big(s) { return .Some(s) }
+    let prim: Option<Slot> = ops_to_primitive(mut vm, s, HINT_NUMBER)
+    if prim is .None { return .None }
+    let p: Slot = if prim is .Some(x) { x } else { SLOT_UNDEF }
+    if val_is_big(p) { return .Some(p) }
+    if val_is_obj(p) {
+        vm_throw_type(mut vm, "Unary operators require data values.")
+        return .None
+    }
+    let n: Option<f64> = ops_to_number(mut vm, p)
+    if n is .None { return .None }
+    .Some(val_num(if n is .Some(x) { x } else { std.f64.NAN }))
+}
+
+/// ToPropertyKey: a symbol stays a symbol, everything else becomes a string.
+fn ops_to_prop_key(mut vm: Vm, s: Slot) -> Option<PropKey> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(s) {
+        let kp: (Slot, u32) = lbl_unlabel(vm, s)
+        let _ = lbl_decide(mut vm, DEC_KEY, kp.1, "")
+        if vm.has_exception || vm.has_fatal { return .None }
+        return ops_to_prop_key(mut vm, kp.0)
+    }
+    let prim: Option<Slot> = ops_to_primitive(mut vm, s, HINT_STRING)
+    if prim is .None { return .None }
+    let p: Slot = if prim is .Some(x) { x } else { SLOT_UNDEF }
+    if val_is_sym(p) { return .Some(PropKey { key: val_as_id(p), is_sym: true }) }
+    if val_is_num(p) {
+        let x: f64 = val_as_num(p)
+        let text: str = val_f64_to_str(x)
+        let k_opt: Option<u32> = vm_intern_key(mut vm, text)
+        if k_opt is .None { return .None }
+        let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY }
+        return .Some(PropKey { key: k, is_sym: false })
+    }
+    if val_is_big(p) {
+        let b: BigIntVal = vm.heap.bigints[val_as_id(p).to_u64()].clone()
+        let k_opt: Option<u32> = vm_intern_key(mut vm, big_to_str(b, 10u32))
+        if k_opt is .None { return .None }
+        let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY }
+        return .Some(PropKey { key: k, is_sym: false })
+    }
+    let sid: Option<u32> = ops_to_string(mut vm, p)
+    if sid is .None { return .None }
+    let spelled: u32 = if sid is .Some(x) { x } else { ATOM_EMPTY }
+    // The key must be the id equal text already holds, or a computed key would name a property no
+    // literal lookup of the same text finds (`o[3]` and `o["3"]`, `o[k]` and `o.dynKey`).
+    .Some(PropKey { key: str_intern_id(mut vm.strs, spelled), is_sym: false })
+}
+
+/// ToObject: a primitive is boxed under its wrapper prototype, so `Object(x)` still has methods.
+fn ops_to_object(mut vm: Vm, s: Slot) -> Option<u32> {
+    if val_is_obj(s) { return .Some(val_as_id(s)) }
+    if val_is_nullish(s) {
+        vm_throw_type(mut vm, "Cannot convert undefined or null to object.")
+        return .None
+    }
+    let proto: i32 = ops_prim_proto(vm, s)
+    if proto < 0i32 {
+        vm_throw_type(mut vm, "Cannot convert this value to an object.")
+        return .None
+    }
+    .Some(heap_alloc_boxed_prim(mut vm.heap, proto, s))
+}
+
+/// ToBoolean: false for undefined, null, false, +0, -0, NaN, the empty string and 0n.
+@inline
+fn ops_truthy(vm: Vm, s: Slot) -> bool {
+    if val_is_lbl(s) { return ops_truthy(vm, lbl_see_through(vm, s)) }
+    if val_is_undef(s) || val_is_null(s) { return false }
+    if val_is_bool(s) { return val_as_bool(s) }
+    if val_is_num(s) {
+        let x: f64 = val_as_num(s)
+        if std.f64.is_nan(x) { return false }
+        return x != 0.0
+    }
+    if val_is_str(s) { return str_len_utf16(vm.strs, val_as_id(s)) > 0u64 }
+    if val_is_big(s) {
+        let id: u64 = val_as_id(s).to_u64()
+        if id >= vm.heap.bigints.len() { return false }
+        return vm.heap.bigints[id].limbs.len() != 0u64
+    }
+    true
+}
+
+/// `typeof`: a string id for the operator's word.
+fn ops_typeof(mut vm: Vm, s: Slot) -> u32 {
+    if val_is_lbl(s) { return ops_typeof(mut vm, lbl_see_through(vm, s)) }
+    if val_is_obj(s) {
+        let kind: u8 = ops_obj_kind(vm, val_as_id(s))
+        // A namespace reference reports "function": the host hands one out where the reference
+        // has a callable, and calling it is a host lookup ("No function at tools.git.status."),
+        // never a call of the reference itself.
+        if ops_is_callable(vm, s) {
+            return str_intern(mut vm.strs, "function")
+        }
+        return str_intern(mut vm.strs, "object")
+    }
+    str_intern(mut vm.strs, ops_type_of(s))
+}
+
+/// Whether a value can be called.
+@inline
+fn ops_is_callable(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    let id: u32 = val_as_id(s)
+    let kind: u8 = ops_obj_kind(vm, id)
+    if ops_is_callable_kind(kind) { return true }
+    if kind == KIND_NAMESPACE {
+        if host_ns_is_blood_obj(vm, id) { return true }
+        let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+        return p < vm.heap.namespaces.len() && vm.heap.namespaces[p].path.len() > 1u64
+    }
+    false
+}
+
+// -- arithmetic operators -----------------------------------------------------------------
+
+/// Allocates the result of a BigInt operator, or reports the size limit.
+fn ops_big_done(mut vm: Vm, r: Option<BigIntVal>) -> Option<Slot> {
+    if r is .Some(b) { return .Some(val_big(heap_alloc_bigint(mut vm.heap, b.clone()))) }
+    vm_throw_range(mut vm, "Maximum BigInt size exceeded")
+    .None
+}
+
+/// The BigInt stored in a Slot, cloned out of the arena.
+fn ops_big_val(vm: Vm, s: Slot) -> BigIntVal {
+    vm.heap.bigints[val_as_id(s).to_u64()].clone()
+}
+
+/// Whether a BigInt value is zero (canonical zero has no limbs).
+fn ops_big_zero(b: BigIntVal) -> bool {
+    b.limbs.len() == 0u64
+}
+
+/// `a op b` for `-`, `*`, `/`, `%` and `**`, on numbers or on a matching pair of BigInts.
+fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(a) || val_is_lbl(b) {
+        let ap: (Slot, u32) = lbl_unlabel(vm, a)
+        let bp: (Slot, u32) = lbl_unlabel(vm, b)
+        let res: Option<Slot> = ops_arith(mut vm, ap.0, bp.0, op)
+        if res is .None { return .None }
+        let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
+        let set: u32 = lbl_union(mut vm, ap.1, bp.1)
+        let op_s: str = if op == OP_SUB { "-" } else if op == OP_MUL { "*" } else if op == OP_DIV { "/" } else if op == OP_MOD { "%" } else { "**" }
+        let d: Slot = lbl_derived(mut vm, op_s, [a, b], r, set)
+        if vm.has_exception || vm.has_fatal { return .None }
+        return .Some(d)
+    }
+    // Two numbers need neither ToPrimitive nor ToNumeric: each is already the primitive and the
+    // numeric it converts to, and a number is neither opaque nor a symbol nor a BigInt, so the
+    // three guarded steps below answer here with one test each.
+    if val_is_num(a) && val_is_num(b) {
+        let dx: f64 = val_as_num(a)
+        let dy: f64 = val_as_num(b)
+        if op == OP_SUB { return .Some(val_num(dx - dy)) }
+        if op == OP_MUL { return .Some(val_num(dx * dy)) }
+        if op == OP_DIV { return .Some(val_num(dx / dy)) }
+    }
+    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
+    if pa is .None { return .None }
+    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
+    if pb is .None { return .None }
+    let pa_v: Slot = if pa is .Some(x) { x } else { SLOT_UNDEF }
+    let pb_v: Slot = if pb is .Some(x) { x } else { SLOT_UNDEF }
+    if ops_is_opaque(vm, pa_v) || ops_is_opaque(vm, pb_v) {
+        vm_throw_invalid_data(mut vm, "Binary operators require data values.")
+        return .None
+    }
+    let na: Option<Slot> = ops_to_numeric(mut vm, pa_v)
+    if na is .None { return .None }
+    let nb: Option<Slot> = ops_to_numeric(mut vm, pb_v)
+    if nb is .None { return .None }
+    let x: Slot = if na is .Some(v) { v } else { SLOT_NAN }
+    let y: Slot = if nb is .Some(v) { v } else { SLOT_NAN }
+    let x_big: bool = val_is_big(x)
+    let y_big: bool = val_is_big(y)
+    if x_big || y_big {
+        if !(x_big && y_big) {
+            vm_throw_type(mut vm, "Cannot mix BigInt and other types, use explicit conversions.")
+            return .None
+        }
+        let bx: BigIntVal = ops_big_val(vm, x)
+        let by: BigIntVal = ops_big_val(vm, y)
+        if op == OP_SUB { return ops_big_done(mut vm, big_sub(bx.clone(), by.clone())) }
+        if op == OP_MUL { return ops_big_done(mut vm, big_mul(bx.clone(), by.clone())) }
+        if op == OP_DIV {
+            if ops_big_zero(by.clone()) {
+                vm_throw_range(mut vm, "Division by zero")
+                return .None
+            }
+            return ops_big_done(mut vm, big_div(bx.clone(), by.clone()))
+        }
+        if op == OP_MOD {
+            if ops_big_zero(by.clone()) {
+                vm_throw_range(mut vm, "Division by zero")
+                return .None
+            }
+            return ops_big_done(mut vm, big_rem(bx.clone(), by.clone()))
+        }
+        if by.neg {
+            vm_throw_range(mut vm, "Exponent must be non-negative")
+            return .None
+        }
+        return ops_big_done(mut vm, big_pow(bx, by))
+    }
+    let fx: f64 = val_as_num(x)
+    let fy: f64 = val_as_num(y)
+    if op == OP_SUB { return .Some(val_num(fx - fy)) }
+    if op == OP_MUL { return .Some(val_num(fx * fy)) }
+    if op == OP_DIV { return .Some(val_num(fx / fy)) }
+    if op == OP_MOD {
+        // Both operands non-negative, positive and exact integers inside 2^53 - 1: the machine's
+        // integer remainder is the very number fmod computes, and `a % b` with `a >= 0` is never
+        // -0.0. Every other shape (a fraction, a huge magnitude, -0.0, a negative divisor, NaN or
+        // an infinity) keeps fmod, which alone gets the sign and the edge cases right.
+        if fx >= 0.0 && fy > 0.0 && fx <= OPS_MOD_EXACT_MAX && fy <= OPS_MOD_EXACT_MAX && !val_is_neg_zero(fx) {
+            let ia: u64 = fx.to_u64()
+            let ib: u64 = fy.to_u64()
+            if ia.to_f64() == fx && ib.to_f64() == fy {
+                return .Some(val_num((ia % ib).to_f64()))
+            }
+        }
+        return .Some(val_num(fx % fy))
+    }
+    .Some(val_num(ops_js_pow(fx, fy)))
+}
+
+/// `**` and `Math.pow` matching JavaScriptCore / Rust `vm::js_pow`.
+fn ops_js_pow(x: f64, y: f64) -> f64 {
+    if std.f64.is_nan(y) || ((x == 1.0 || x == -1.0) && std.f64.is_infinite(y)) {
+        return std.f64.NAN
+    }
+    let ax: f64 = x.abs()
+    if y == 0.5 {
+        if ax == 0.0 { return 0.0 }
+        if std.f64.is_infinite(ax) { return std.f64.INFINITY }
+        return x.sqrt()
+    }
+    if y == -0.5 {
+        if ax == 0.0 { return std.f64.INFINITY }
+        if std.f64.is_infinite(ax) { return 0.0 }
+        return 1.0 / x.sqrt()
+    }
+    if std.f64.fract(y) == 0.0 && y >= 0.0 && y <= 1000.0 {
+        let n: u32 = y.to_u32()
+        let result: f64 = 1.0
+        let base: f64 = x
+        while n != 0u32 {
+            if (n & 1u32) == 1u32 { result = result * base }
+            base = base * base
+            n = n >> 1u32
+        }
+        return result
+    }
+    if x == 10.0 && std.f64.fract(y) == 0.0 && y < 0.0 && y >= -324.0 {
+        let n: u32 = (-y).to_u32()
+        let txt: str = "1e-${n}"
+        return std.num.parse_f64(txt) ?? x.pow(y)
+    }
+    x.pow(y)
+}
+
+/// `v ± 1` preserving BigInt vs Number numeric type (ECMA-262 UpdateExpression).
+fn ops_update(mut vm: Vm, v: Slot, inc: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_num(v) {
+        let x: f64 = val_as_num(v)
+        return .Some(val_num(if inc { x + 1.0 } else { x - 1.0 }))
+    }
+    let pv_opt: Option<Slot> = ops_to_primitive(mut vm, v, HINT_NUMBER)
+    if pv_opt is .None { return .None }
+    let pv: Slot = if pv_opt is .Some(x) { x } else { SLOT_UNDEF }
+    if ops_is_opaque(vm, pv) {
+        let msg: str = if inc { "'++' requires a data value." } else { "'--' requires a data value." }
+        vm_throw_invalid_data(mut vm, msg)
+        return .None
+    }
+    let num_opt: Option<Slot> = ops_to_numeric(mut vm, pv)
+    if num_opt is .None { return .None }
+    let n: Slot = if num_opt is .Some(x) { x } else { SLOT_NAN }
+    if val_is_big(n) {
+        let bx: BigIntVal = ops_big_val(vm, n)
+        let one: BigIntVal = big_from_i64(1i64)
+        return ops_big_done(mut vm, if inc { big_add(bx, one) } else { big_sub(bx, one) })
+    }
+    let x: f64 = val_as_num(n)
+    .Some(val_num(if inc { x + 1.0 } else { x - 1.0 }))
+}
+
+/// The `+` operator: string concatenation when either primitive is a string, otherwise addition.
+fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(a) || val_is_lbl(b) {
+        let ap: (Slot, u32) = lbl_unlabel(vm, a)
+        let bp: (Slot, u32) = lbl_unlabel(vm, b)
+        let res: Option<Slot> = ops_add(mut vm, ap.0, bp.0)
+        if res is .None { return .None }
+        let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
+        let set: u32 = lbl_union(mut vm, ap.1, bp.1)
+        if val_is_str(r) {
+            let parts: Vec<TextPart> = lbl_joined_parts(mut vm, [a, b], r)
+            let d: Slot = lbl_derived_text(mut vm, "+", [a, b], r, set, move parts)
+            if vm.has_exception || vm.has_fatal { return .None }
+            return .Some(d)
+        }
+        let d: Slot = lbl_derived(mut vm, "+", [a, b], r, set)
+        if vm.has_exception || vm.has_fatal { return .None }
+        return .Some(d)
+    }
+    // Two numbers add here: ToPrimitive of a number is the number itself and neither is a string,
+    // a symbol, an opaque value or a BigInt, so no conversion and no concatenation is involved.
+    if val_is_num(a) && val_is_num(b) { return .Some(val_num(val_as_num(a) + val_as_num(b))) }
+    // Two strings concatenate as they are: the general path would ask for their primitives, find
+    // the same strings again, and only then allocate the result.
+    if val_is_str(a) && val_is_str(b) {
+        let ia: u32 = val_as_id(a)
+        let ib: u32 = val_as_id(b)
+        if vm.limits.has_max_heap_bytes {
+            let la: u64 = str_len_utf16(vm.strs, ia)
+            let lb: u64 = str_len_utf16(vm.strs, ib)
+            if la + lb > vm.limits.max_heap_bytes {
+                vm_set_heap_fatal(mut vm)
+                return .None
+            }
+            if gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb) {
+                vm_gc_if_needed(mut vm)
+                if vm.has_fatal { return .None }
+            }
+        }
+        if !vm_check_str_limit(mut vm) { return .None }
+        return .Some(val_str(str_concat(mut vm.strs, ia, ib)))
+    }
+    // A string plus an integer in the i32 range appends its digits where the string already lives,
+    // so the result takes no formatter and no second text allocation.
+    if val_is_str(a) && val_is_num(b) {
+        let x: f64 = val_as_num(b)
+        if x >= -2147483648.0 && x <= 2147483647.0 && x.trunc() == x {
+            let ia: u32 = val_as_id(a)
+            // The digits appended are 12 bytes at most: a sign, an i32's ten digits and slack.
+            if !vm.limits.has_max_heap_bytes || str_len_utf16(vm.strs, ia) + 12u64 <= vm.limits.max_heap_bytes {
+                if !vm_check_str_limit(mut vm) { return .None }
+                if vm.limits.has_max_heap_bytes {
+                    if gc_meter_charge(mut vm.meter, STRING_BYTES + 12u64) {
+                        vm_gc_if_needed(mut vm)
+                        if vm.has_fatal { return .None }
+                    }
+                }
+                let ni: i64 = if x == 0.0 { 0i64 } else { x.to_i64() }
+                return .Some(val_str(str_concat_str_i64(mut vm.strs, ia, ni)))
+            }
+        }
+    }
+    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_DEFAULT)
+    if pa is .None { return .None }
+    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_DEFAULT)
+    if pb is .None { return .None }
+    let x: Slot = if pa is .Some(v) { v } else { SLOT_UNDEF }
+    let y: Slot = if pb is .Some(v) { v } else { SLOT_UNDEF }
+    if ops_is_opaque(vm, x) || ops_is_opaque(vm, y) {
+        vm_throw_invalid_data(mut vm, "Binary operators require data values.")
+        return .None
+    }
+    let text: bool = val_is_str(x) || val_is_str(y)
+    if val_is_sym(x) || val_is_sym(y) {
+        if text { vm_throw_type(mut vm, "Cannot convert a symbol to a string") }
+        else { vm_throw_type(mut vm, "Cannot convert a symbol to a number") }
+        return .None
+    }
+    if text {
+        let sx: Option<u32> = ops_to_string(mut vm, x)
+        if sx is .None { return .None }
+        let sy: Option<u32> = ops_to_string(mut vm, y)
+        if sy is .None { return .None }
+        let ia: u32 = if sx is .Some(v) { v } else { ATOM_EMPTY }
+        let ib: u32 = if sy is .Some(v) { v } else { ATOM_EMPTY }
+        // Fail closed before allocating: a concatenation whose result would already exceed the
+        // heap budget is a memory-limit failure, not a transient allocation the meter catches later.
+        if vm.limits.has_max_heap_bytes {
+            let la: u64 = str_len_utf16(vm.strs, ia)
+            let lb: u64 = str_len_utf16(vm.strs, ib)
+            if la + lb > vm.limits.max_heap_bytes {
+                vm_set_heap_fatal(mut vm)
+                return .None
+            }
+            if gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb) {
+                vm_gc_if_needed(mut vm)
+                if vm.has_fatal { return .None }
+            }
+        }
+        if !vm_check_str_limit(mut vm) { return .None }
+        return .Some(val_str(str_concat(mut vm.strs, ia, ib)))
+    }
+    let na: Option<Slot> = ops_to_numeric(mut vm, x)
+    if na is .None { return .None }
+    let nb: Option<Slot> = ops_to_numeric(mut vm, y)
+    if nb is .None { return .None }
+    let va: Slot = if na is .Some(v) { v } else { SLOT_NAN }
+    let vb: Slot = if nb is .Some(v) { v } else { SLOT_NAN }
+    let a_big: bool = val_is_big(va)
+    let b_big: bool = val_is_big(vb)
+    if a_big || b_big {
+        if !(a_big && b_big) {
+            vm_throw_type(mut vm, "Cannot mix BigInt and other types, use explicit conversions.")
+            return .None
+        }
+        let ba: BigIntVal = ops_big_val(vm, va)
+        let bb: BigIntVal = ops_big_val(vm, vb)
+        return ops_big_done(mut vm, big_add(ba, bb))
+    }
+    .Some(val_num(val_as_num(va) + val_as_num(vb)))
+}
+
+/// `-`, `*`, `/`, `%` and `**`.
+fn ops_sub(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } { ops_arith(mut vm, a, b, OP_SUB) }
+fn ops_mul(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } { ops_arith(mut vm, a, b, OP_MUL) }
+fn ops_div(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } { ops_arith(mut vm, a, b, OP_DIV) }
+fn ops_mod(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } { ops_arith(mut vm, a, b, OP_MOD) }
+fn ops_pow(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } { ops_arith(mut vm, a, b, OP_POW) }
+
+/// The bitwise and shift operators. Numbers wrap through ToInt32/ToUint32; BigInts use their own
+/// operators, and `>>>` has no BigInt form.
+@overflow(wrap)
+fn ops_bitop(mut vm: Vm, op: u8, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(a) || val_is_lbl(b) {
+        let ap: (Slot, u32) = lbl_unlabel(vm, a)
+        let bp: (Slot, u32) = lbl_unlabel(vm, b)
+        let res: Option<Slot> = ops_bitop(mut vm, op, ap.0, bp.0)
+        if res is .None { return .None }
+        let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
+        let set: u32 = lbl_union(mut vm, ap.1, bp.1)
+        let op_s: str = if op == OP_BIT_AND { "&" } else if op == OP_BIT_OR { "|" } else if op == OP_BIT_XOR { "^" } else if op == OP_SHL { "<<" } else if op == OP_SHR { ">>" } else { ">>>" }
+        let d: Slot = lbl_derived(mut vm, op_s, [a, b], r, set)
+        if vm.has_exception || vm.has_fatal { return .None }
+        return .Some(d)
+    }
+    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
+    if pa is .None { return .None }
+    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
+    if pb is .None { return .None }
+    let x: Slot = if pa is .Some(v) { v } else { SLOT_UNDEF }
+    let y: Slot = if pb is .Some(v) { v } else { SLOT_UNDEF }
+    if ops_is_opaque(vm, x) || ops_is_opaque(vm, y) {
+        vm_throw_invalid_data(mut vm, "Binary operators require data values.")
+        return .None
+    }
+    let na: Option<Slot> = ops_to_numeric(mut vm, x)
+    if na is .None { return .None }
+    let nb: Option<Slot> = ops_to_numeric(mut vm, y)
+    if nb is .None { return .None }
+    let va: Slot = if na is .Some(v) { v } else { SLOT_NAN }
+    let vb: Slot = if nb is .Some(v) { v } else { SLOT_NAN }
+    let a_big: bool = val_is_big(va)
+    let b_big: bool = val_is_big(vb)
+    if a_big || b_big {
+        if !(a_big && b_big) {
+            vm_throw_type(mut vm, "Cannot mix BigInt and other types, use explicit conversions.")
+            return .None
+        }
+        if op == OP_USHR {
+            vm_throw_type(mut vm, "BigInts have no unsigned right shift, use >> instead.")
+            return .None
+        }
+        let bx: BigIntVal = ops_big_val(vm, va)
+        let by: BigIntVal = ops_big_val(vm, vb)
+        if op == OP_BIT_AND {
+            let r: BigIntVal = big_bitand(bx.clone(), by.clone())
+            return .Some(val_big(heap_alloc_bigint(mut vm.heap, r)))
+        }
+        if op == OP_BIT_OR {
+            let r: BigIntVal = big_bitor(bx.clone(), by.clone())
+            return .Some(val_big(heap_alloc_bigint(mut vm.heap, r)))
+        }
+        if op == OP_BIT_XOR {
+            let r: BigIntVal = big_bitxor(bx.clone(), by.clone())
+            return .Some(val_big(heap_alloc_bigint(mut vm.heap, r)))
+        }
+        if op == OP_SHL {
+            if by.neg {
+                let shifted: Option<BigIntVal> = big_shr(bx.clone(), big_neg(by.clone()))
+                return ops_big_done(mut vm, shifted)
+            }
+            return ops_big_done(mut vm, big_shl(bx, by))
+        }
+        if by.neg {
+            let shifted: Option<BigIntVal> = big_shl(bx.clone(), big_neg(by.clone()))
+            return ops_big_done(mut vm, shifted)
+        }
+        return ops_big_done(mut vm, big_shr(bx, by))
+    }
+    let fx: f64 = val_as_num(va)
+    let fy: f64 = val_as_num(vb)
+    let ix: i32 = val_to_int32(fx)
+    let iy: i32 = val_to_int32(fy)
+    let shift: u32 = val_to_uint32(fy) & 31u32
+    if op == OP_BIT_AND { return .Some(val_num((ix & iy).to_f64())) }
+    if op == OP_BIT_OR { return .Some(val_num((ix | iy).to_f64())) }
+    if op == OP_BIT_XOR { return .Some(val_num((ix ^ iy).to_f64())) }
+    if op == OP_SHL {
+        let ux: u64 = val_to_uint32(fx).to_u64()
+        let wide: u64 = (ux << shift.to_u64()) & PAYLOAD_MASK32
+        let signed: i64 = if wide >= 2147483648u64 { wide.to_i64() - 4294967296i64 } else { wide.to_i64() }
+        return .Some(val_num(signed.to_f64()))
+    }
+    if op == OP_SHR {
+        let u: u32 = val_to_uint32(fx)
+        let shifted: u32 = u >> shift
+        let negative: bool = (u & 0x8000_0000u32) != 0u32
+        let fill: u32 = if shift == 0u32 { 0u32 } else { 0xffff_ffffu32 << (32u32 - shift) }
+        let bits: u32 = if negative { shifted | fill } else { shifted }
+        let signed: i64 = if bits >= 0x8000_0000u32 { bits.to_i64() - 4294967296i64 } else { bits.to_i64() }
+        return .Some(val_num(signed.to_f64()))
+    }
+    .Some(val_num((val_to_uint32(fx) >> shift).to_f64()))
+}
+// -- property writes ----------------------------------------------------------------------
+
+/// How `ops_set_exotic` reports its work.
+const OPS_SET_NONE: i32 = 0i32
+const OPS_SET_OK: i32 = 1i32
+const OPS_SET_BAD: i32 = 2i32
+
+/// The article-and-kind wording of a value a failure message names.
+fn ops_describe(vm: Vm, s: Slot) -> str {
+    if val_is_null(s) { return "null" }
+    if val_is_undef(s) { return "undefined" }
+    if val_is_str(s) { return "a string" }
+    if val_is_num(s) { return "a number" }
+    if val_is_bool(s) { return "a boolean" }
+    if val_is_sym(s) { return "a symbol" }
+    if val_is_big(s) { return "a bigint" }
+    if val_is_token(s) { return "an opaque host token" }
+    if val_is_obj(s) {
+        let id: u32 = val_as_id(s)
+        let kind: u8 = ops_obj_kind(vm, id)
+        if kind == KIND_NAMESPACE { return "a namespace reference" }
+        if kind == KIND_ARRAY { return "an array" }
+        if kind == KIND_PROMISE || kind == KIND_COMBINATOR { return "an un-awaited Promise" }
+        if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR { return "a generator" }
+        if kind == KIND_ITER { return "an iterator" }
+        if ops_is_callable_kind(kind) { return "a function" }
+        let tag: str = ops_kind_tag(vm, kind, id)
+        if tag == "Object" { return "a data object" }
+        let c: u8 = tag.byte(0u64)
+        if c == 65u8 || c == 69u8 || c == 73u8 || c == 79u8 {
+            return "an ${tag}"
+        }
+        return "a ${tag}"
+    }
+    "undefined"
+}
+
+/// The TypeError a member read of null or undefined throws, naming the raw key as the reference
+/// does (the key is not converted first).
+fn ops_key_message_inner(mut vm: Vm, key: Slot, depth: u32) -> str {
+    if depth > 16u32 { return "" }
+    if !val_is_obj(key) { return ops_show(mut vm, key) }
+    let id: u32 = val_as_id(key)
+    let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_ARRAY {
+        let len: u64 = ops_arr_len(vm, id)
+        let out: str = ""
+        let i: u64 = 0u64
+        while i < len {
+            if i > 0u64 { out.push(",") }
+            let elem_opt: Option<Slot> = ops_index_read(mut vm, id, i)
+            if elem_opt is .Some(ev) {
+                if !val_is_nullish(ev) {
+                    out.push(ops_key_message_inner(mut vm, ev, depth + 1u32))
+                }
+            }
+            i += 1u64
+        }
+        return out
+    }
+    if kind == KIND_NAMESPACE { return "[object Object]" }
+    ops_show(mut vm, key)
+}
+
+fn ops_throw_nullish_read(mut vm: Vm, base: Slot, key: Slot) {
+    let what: str = if val_is_null(base) { "null" } else { "undefined" }
+    let shown: str = ops_key_message_inner(mut vm, key, 0u32)
+    vm_throw_type(mut vm, "Cannot read properties of ${what} (reading '${shown}').")
+}
+
+/// The TypeError for a write to a non-writable property.
+fn ops_throw_readonly(mut vm: Vm, key: u32, is_sym: bool) {
+    let name: str = ops_key_text(vm, key, is_sym)
+    vm_throw_type(mut vm, "Cannot assign to read only property '${name}'.")
+}
+
+/// The TypeError for a write that reached a getter-only accessor.
+fn ops_throw_getter_only(mut vm: Vm, key: u32, is_sym: bool, recv: Slot) {
+    let name: str = ops_key_text(vm, key, is_sym)
+    let desc: str = ops_describe(vm, recv)
+    vm_throw_type(mut vm, "Cannot set property '${name}' of ${desc} which has only a getter.")
+}
+
+/// Runs a property's setter with `recv` as `this`, or reports a getter-only accessor.
+fn ops_run_setter(mut vm: Vm, prop: Prop, recv: Slot, val: Slot, key: u32, is_sym: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let aid: u64 = val_as_id(prop.val).to_u64()
+    if aid >= vm.heap.accessors.len() {
+        ops_throw_getter_only(mut vm, key, is_sym, recv)
+        return false
+    }
+    let setter: Slot = vm.heap.accessors[aid].set
+    if !ops_is_callable(vm, setter) {
+        ops_throw_getter_only(mut vm, key, is_sym, recv)
+        return false
+    }
+    let r: Option<Slot> = vm_call(mut vm, setter, recv, [val])
+    r is .Some(_)
+}
+
+/// Writes a numeric index of a sparse array: an own decimal-string property, with the length
+/// property raised when the index is past the end.
+fn ops_sparse_index_write(mut vm: Vm, id: u32, recv: Slot, idx: u64, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let k: u32 = str_from_u32(mut vm.strs, idx.to_u32())
+    let own: Option<Prop> = obj_get_own(vm.heap, id, k, false)
+    if own is .Some(prop) {
+        if (prop.flags & PROP_ACCESSOR) != 0u8 {
+            return ops_run_setter(mut vm, prop, recv, val, k, false)
+        }
+        if (prop.flags & PROP_WRIT) == 0u8 {
+            ops_throw_readonly(mut vm, k, false)
+            return false
+        }
+        let r: i32 = obj_set_prop_val(mut vm.heap, id, k, false, val)
+        if r < 0 {
+            ops_throw_readonly(mut vm, k, false)
+            return false
+        }
+    } else {
+        let flags: u8 = vm.heap.objs[id.to_u64()].flags
+        if (flags & (OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
+            ops_throw_readonly(mut vm, k, false)
+            return false
+        }
+        obj_define_prop(mut vm.heap, id, k, false, val, PROP_DEFAULT)
+    }
+    let len: u64 = ops_arr_len(vm, id)
+    if idx >= len {
+        obj_define_prop(mut vm.heap, id, ATOM_LENGTH, false, val_num((idx + 1u64).to_f64()), PROP_WRIT)
+    }
+    true
+}
+
+/// Sets a sparse array's length, dropping the indices at or past it.
+fn ops_sparse_set_len(mut vm: Vm, id: u32, want: u64) -> bool {
+    obj_define_prop(mut vm.heap, id, ATOM_LENGTH, false, val_num(want.to_f64()), PROP_WRIT)
+    let doomed: Vec<u32> = Vec.new<u32>()
+    let n: u64 = vm.heap.objs[id.to_u64()].props.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p: Prop = vm.heap.objs[id.to_u64()].props[i]
+        if !p.is_sym {
+            let at: Option<u32> = str_parse_array_index(vm.strs, p.key)
+            if at is .Some(x) {
+                if x.to_u64() >= want { doomed.push(p.key) }
+            }
+        }
+        i += 1u64
+    }
+    for k in doomed {
+        obj_delete_prop(mut vm.heap, id, k, false)
+    }
+    true
+}
+
+/// The array-length check shared by `length` writes on arrays and arguments objects: ToNumber,
+/// then ToUint32, and a RangeError unless both agree.
+/// Method-free number coercion matching Rust's `builtins::builtin_number`.
+fn ops_builtin_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(s) { return ops_builtin_number(mut vm, lbl_see_through(vm, s)) }
+    if val_is_num(s) { return .Some(val_as_num(s)) }
+    if val_is_undef(s) { return .Some(std.f64.NAN) }
+    if val_is_null(s) { return .Some(0.0) }
+    if val_is_bool(s) { return .Some(if val_as_bool(s) { 1.0 } else { 0.0 }) }
+    if val_is_str(s) { return .Some(val_str_to_f64(str_get_utf8(vm.strs, val_as_id(s)))) }
+    if val_is_sym(s) {
+        vm_throw_type(mut vm, "Cannot convert a symbol to a number.")
+        return .None
+    }
+    if val_is_big(s) {
+        vm_throw_type(mut vm, "Cannot convert a BigInt value to a number.")
+        return .None
+    }
+    if val_is_obj(s) {
+        let oid: u32 = val_as_id(s)
+        let kind: u8 = ops_obj_kind(vm, oid)
+        if kind == KIND_DATE {
+            let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+            if p < vm.heap.dates.len() { return .Some(vm.heap.dates[p]) }
+        }
+        if kind == KIND_NAMESPACE { return .Some(std.f64.NAN) }
+        if kind == KIND_ARRAY {
+            let txt: str = ops_key_message_inner(mut vm, s, 0u32)
+            return .Some(val_str_to_f64(txt))
+        }
+        return .Some(std.f64.NAN)
+    }
+    .Some(std.f64.NAN)
+}
+
+fn ops_array_len_value(mut vm: Vm, val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let n_opt: Option<f64> = ops_builtin_number(mut vm, val)
+    if n_opt is .None { return .None }
+    let n: f64 = if n_opt is .Some(x) { x } else { 0.0 }
+    let u: u32 = val_to_uint32(n)
+    if std.f64.is_nan(n) || n != u.to_f64() {
+        vm_throw_range(mut vm, "Invalid array length")
+        return .None
+    }
+    .Some(u.to_u64())
+}
+
+/// Writes one exotic own property of an object: an array's length or element, an arguments
+/// object's length or element, a typed array's element, or a read-only boxed-string index.
+fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: bool, val: Slot) -> i32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if kind == KIND_ARRAY {
+        let sparse: bool = ops_arr_sparse(vm, id)
+        if !is_sym && key == ATOM_LENGTH {
+            if (vm.heap.objs[id.to_u64()].flags & OBJ_FROZEN) != 0u8 {
+                ops_throw_readonly(mut vm, key, is_sym)
+                return OPS_SET_BAD
+            }
+            let want_opt: Option<u64> = ops_array_len_value(mut vm, val)
+            if want_opt is .None { return OPS_SET_BAD }
+            let want: u64 = if want_opt is .Some(x) { x } else { 0u64 }
+            let len: u64 = ops_arr_len(vm, id)
+            // Growing an array adds indices, which a sealed or merely non-extensible array refuses.
+            if want > len && (vm.heap.objs[id.to_u64()].flags & (OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
+                ops_throw_readonly(mut vm, key, is_sym)
+                return OPS_SET_BAD
+            }
+            let now_sparse: bool = sparse || (want > len && want - len > OPS_SPARSE_GAP)
+            if now_sparse && !sparse {
+                if !ops_arr_make_sparse(mut vm, id) { return OPS_SET_BAD }
+            }
+            if now_sparse {
+                if !ops_sparse_set_len(mut vm, id, want) { return OPS_SET_BAD }
+            } else {
+                if !ops_dense_set_len(mut vm, id, want) { return OPS_SET_BAD }
+            }
+            return OPS_SET_OK
+        }
+        if !is_sym {
+            let at: Option<u32> = str_parse_array_index(vm.strs, key)
+            if at is .Some(x) {
+                let idx: u64 = x.to_u64()
+                let len: u64 = ops_arr_len(vm, id)
+                let ofl_a: u8 = vm.heap.objs[id.to_u64()].flags
+                let has_el_a: bool = if sparse { obj_get_own(vm.heap, id, key, false) is .Some(_) } else { ops_dense_has(vm, id, idx) }
+                if !has_el_a && (ofl_a & (OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
+                    vm_throw_type(mut vm, "Cannot add property ${x}, object is not extensible.")
+                    return OPS_SET_BAD
+                }
+                if (ofl_a & OBJ_FROZEN) != 0u8 {
+                    ops_throw_readonly(mut vm, key, is_sym)
+                    return OPS_SET_BAD
+                }
+                if val_is_obj(val) {
+                    if ops_check_cycle(mut vm, recv, val, "Array assignment result") { return OPS_SET_BAD }
+                }
+                let now_sparse: bool = sparse || (idx >= len && idx - len > OPS_SPARSE_GAP)
+                if now_sparse && !sparse {
+                    if !ops_arr_make_sparse(mut vm, id) { return OPS_SET_BAD }
+                }
+                if now_sparse {
+                    if !ops_sparse_index_write(mut vm, id, recv, idx, val) { return OPS_SET_BAD }
+                    return OPS_SET_OK
+                }
+                if !ops_dense_write(mut vm, id, idx, val) { return OPS_SET_BAD }
+                return OPS_SET_OK
+            }
+        }
+        return OPS_SET_NONE
+    }
+    if kind == KIND_ARGUMENTS {
+        if !is_sym {
+            let flags: u8 = vm.heap.objs[id.to_u64()].flags
+            let at: Option<u32> = str_parse_array_index(vm.strs, key)
+            if at is .Some(x) {
+                if x.to_u64() < ops_args_len(vm, id) && ops_dense_has(vm, id, x.to_u64()) {
+                    if (flags & OBJ_FROZEN) != 0u8 {
+                        ops_throw_readonly(mut vm, key, is_sym)
+                        return OPS_SET_BAD
+                    }
+                    if val_is_obj(val) {
+                        if ops_check_cycle(mut vm, recv, val, "Object assignment result") { return OPS_SET_BAD }
+                    }
+                    if !ops_dense_write(mut vm, id, x.to_u64(), val) { return OPS_SET_BAD }
+                    return OPS_SET_OK
+                }
+            }
+        }
+        return OPS_SET_NONE
+    }
+    if kind == KIND_TYPED_VIEW {
+        if !is_sym {
+            let view: Option<TypedViewObj> = ops_typed_view(vm, id)
+            if view is .Some(v) {
+                if v.elem_kind != ELEM_DATA_VIEW {
+                    let at: Option<u32> = str_parse_array_index(vm.strs, key)
+                    if at is .Some(x) {
+                        if x.to_u64() >= v.elem_len { return OPS_SET_OK }
+                        if !bi_typed_set_elem(mut vm, id, x.to_u64(), val) { return OPS_SET_BAD }
+                        return OPS_SET_OK
+                    }
+                }
+            }
+            if key == ATOM_LENGTH || key == ATOM_BYTE_LENGTH || key == ATOM_BYTE_OFFSET
+                || key == ATOM_BUFFER || key == ATOM_BYTES_PER_ELEMENT {
+                ops_throw_getter_only(mut vm, key, is_sym, recv)
+                return OPS_SET_BAD
+            }
+        }
+        return OPS_SET_NONE
+    }
+    if kind == KIND_BOXED_PRIM {
+        let inner: Slot = ops_boxed_inner(vm, id)
+        if !is_sym && val_is_str(inner) {
+            if key == ATOM_LENGTH {
+                ops_throw_readonly(mut vm, key, is_sym)
+                return OPS_SET_BAD
+            }
+            let at: Option<u32> = str_parse_array_index(vm.strs, key)
+            if at is .Some(x) {
+                if x.to_u64() < str_len_utf16(vm.strs, val_as_id(inner)) {
+                    ops_throw_readonly(mut vm, key, is_sym)
+                    return OPS_SET_BAD
+                }
+            }
+        }
+        return OPS_SET_NONE
+    }
+    OPS_SET_NONE
+}
+
+/// Sets an existing or new own property of `id`, honouring accessors and freeze flags.
+fn ops_set_own(mut vm: Vm, id: u32, recv: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !ops_obj_live(vm, id) { return false }
+    if (vm.heap.objs[id.to_u64()].flags & OBJ_FROZEN) != 0u8 {
+        ops_throw_readonly(mut vm, key, is_sym)
+        return false
+    }
+    let own: Option<Prop> = obj_get_own(vm.heap, id, key, is_sym)
+    if own is .Some(prop) {
+        if (prop.flags & PROP_ACCESSOR) != 0u8 {
+            return ops_run_setter(mut vm, prop, recv, val, key, is_sym)
+        }
+        if (prop.flags & PROP_WRIT) == 0u8 {
+            ops_throw_readonly(mut vm, key, is_sym)
+            return false
+        }
+        if val_is_obj(val) {
+            if ops_check_cycle(mut vm, recv, val, "Object assignment result") { return false }
+        }
+        let r: i32 = obj_set_prop_val(mut vm.heap, id, key, is_sym, val)
+        if r < 0 {
+            ops_throw_readonly(mut vm, key, is_sym)
+            return false
+        }
+        if (prop.flags & PROP_PENDING_STACK) != 0u8 {
+            let p_idx: i64 = obj_find_prop(vm.heap, id, key, is_sym)
+            if p_idx >= 0i64 {
+                vm.heap.objs[id.to_u64()].props[p_idx.to_u64()].flags = prop.flags & (255u8 ^ PROP_PENDING_STACK)
+            }
+        }
+        return true
+    }
+    let flags: u8 = vm.heap.objs[id.to_u64()].flags
+    if (flags & (OBJ_NON_EXTENSIBLE | OBJ_SEALED)) != 0u8 {
+        ops_throw_readonly(mut vm, key, is_sym)
+        return false
+    }
+    if val_is_obj(val) {
+        if ops_check_cycle(mut vm, recv, val, "Object assignment result") { return false }
+    }
+    obj_define_prop(mut vm.heap, id, key, is_sym, val, PROP_DEFAULT)
+    true
+}
+
+/// [[Set]] with the receiver already validated as an object.
+fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !ops_obj_live(vm, id) { return false }
+    if !is_sym && ops_is_callable_kind(kind) && (key == ATOM_NAME || key == ATOM_LENGTH) {
+        ops_throw_readonly(mut vm, key, false)
+        return false
+    }
+    let ex: i32 = ops_set_exotic(mut vm, id, kind, recv, key, is_sym, val)
+    if ex == OPS_SET_OK { return true }
+    if ex == OPS_SET_BAD { return false }
+    if (vm.heap.objs[id.to_u64()].flags & OBJ_FROZEN) != 0u8 {
+        ops_throw_readonly(mut vm, key, is_sym)
+        return false
+    }
+    let own: Option<Prop> = obj_get_own(vm.heap, id, key, is_sym)
+    if own is .Some(prop) {
+        if (prop.flags & PROP_ACCESSOR) != 0u8 {
+            return ops_run_setter(mut vm, prop, recv, val, key, is_sym)
+        }
+        if (prop.flags & PROP_WRIT) == 0u8 {
+            ops_throw_readonly(mut vm, key, is_sym)
+            return false
+        }
+        if val_is_obj(val) {
+            if ops_check_cycle(mut vm, recv, val, "Object assignment result") { return false }
+        }
+        let r: i32 = obj_set_prop_val(mut vm.heap, id, key, is_sym, val)
+        if r < 0 {
+            ops_throw_readonly(mut vm, key, is_sym)
+            return false
+        }
+        if (prop.flags & PROP_PENDING_STACK) != 0u8 {
+            let p_idx: i64 = obj_find_prop(vm.heap, id, key, is_sym)
+            if p_idx >= 0i64 {
+                vm.heap.objs[id.to_u64()].props[p_idx.to_u64()].flags = prop.flags & (255u8 ^ PROP_PENDING_STACK)
+            }
+        }
+        return true
+    }
+    let mut_at: i32 = vm.heap.objs[id.to_u64()].proto
+    while mut_at >= 0i32 {
+        let cid: u32 = mut_at.to_u32()
+        if !ops_obj_live(vm, cid) { break }
+        let pp: Option<Prop> = obj_get_own(vm.heap, cid, key, is_sym)
+        if pp is .Some(prop) {
+            if (prop.flags & PROP_ACCESSOR) != 0u8 {
+                return ops_run_setter(mut vm, prop, recv, val, key, is_sym)
+            }
+            if (prop.flags & PROP_WRIT) == 0u8 {
+                ops_throw_readonly(mut vm, key, is_sym)
+                return false
+            }
+            return ops_set_own(mut vm, id, recv, key, is_sym, val)
+        }
+        mut_at = vm.heap.objs[cid.to_u64()].proto
+    }
+    ops_set_own(mut vm, id, recv, key, is_sym, val)
+}
+
+/// A write whose receiver is a primitive: only an inherited accessor with a setter can take it,
+/// with the primitive as `this`; anything else is the reference's "Cannot create property" error.
+fn ops_prim_set(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let mut_at: i32 = ops_prim_proto(vm, obj)
+    while mut_at >= 0i32 {
+        let cid: u32 = mut_at.to_u32()
+        if !ops_obj_live(vm, cid) { break }
+        let pp: Option<Prop> = obj_get_own(vm.heap, cid, key, is_sym)
+        if pp is .Some(prop) {
+            if (prop.flags & PROP_ACCESSOR) != 0u8 {
+                return ops_run_setter(mut vm, prop, obj, val, key, is_sym)
+            }
+            if (prop.flags & PROP_WRIT) == 0u8 {
+                ops_throw_readonly(mut vm, key, is_sym)
+                return false
+            }
+            break
+        }
+        mut_at = vm.heap.objs[cid.to_u64()].proto
+    }
+    let name: str = ops_key_text(vm, key, is_sym)
+    let word: str = ops_type_of(obj)
+    let shown: str = ops_show(mut vm, obj)
+    vm_throw_type(mut vm, "Cannot create property '${name}' on ${word} '${shown}'.")
+    false
+}
+
+/// [[Set]] for a property key. A primitive receiver cannot hold a property, so the write is a
+/// TypeError unless an inherited setter takes it; a namespace is never data; a promise refuses a
+/// name it does not have.
+fn ops_set_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) { return ops_set_prop(mut vm, lbl_see_through(vm, obj), key, is_sym, val) }
+    if val_is_nullish(obj) {
+        let what: str = if val_is_null(obj) { "null" } else { "undefined" }
+        let name: str = ops_key_text(vm, key, is_sym)
+        vm_throw_type(mut vm, "Cannot read properties of ${what} (reading '${name}').")
+        return false
+    }
+    if !val_is_obj(obj) {
+        return ops_prim_set(mut vm, obj, key, is_sym, val)
+    }
+    let id: u32 = val_as_id(obj)
+    if !ops_obj_live(vm, id) { return false }
+    let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_NAMESPACE {
+        if is_sym {
+            let root: str = ops_ns_root(vm, id)
+            vm_throw_type(mut vm, "${root} paths must use string property names.")
+        } else {
+            vm_throw_type(mut vm, "Only data fields may be assigned.")
+        }
+        return false
+    }
+    if kind == KIND_PROMISE {
+        if !ops_has_key(vm, id, key, is_sym) {
+            vm_throw_type(mut vm, "This value is an un-awaited Promise; await it first - e.g. `const result = await load(...)`.")
+            return false
+        }
+    }
+    let ok: bool = ops_set_on(mut vm, id, kind, obj, key, is_sym, val)
+    if ok && id == vm.global_obj && !is_sym {
+        vm.globals.insert(key, val)
+        vm.glob_cache_idx = 0xffff_ffffu32
+    }
+    ok
+}
+
+/// [[Set]] for a named property through the site's inline cache: an existing own writable data
+/// property of an ordinary object is written in place, which is the write `ops_set_own` performs
+/// for the same property, without resolving the key again. A missing property, an accessor, a
+/// read-only property, a frozen object, any other kind of object and a primitive receiver all take
+/// `ops_set_prop`, so the cache never changes which write happens or which failure is reported.
+///
+/// `strict` is the site's strictness: a refused write is a TypeError on every path this VM has,
+/// so `ops_set_prop` reports it and the flag needs no branch of its own.
+fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: Slot, strict: bool, site: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let _ = strict
+    if !val_is_obj(target) { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    let id: u32 = val_as_id(target)
+    if !ops_obj_live(vm, id) { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    let at: u64 = id.to_u64()
+    if vm.heap.objs[at].kind != KIND_ORDINARY { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    if (vm.heap.objs[at].flags & OBJ_FROZEN) != 0u8 { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    let s: u64 = site.to_u64()
+    if s < vm.ic.len() {
+        let n: u64 = vm.heap.objs[at].props.len()
+        let hint: u32 = vm.ic[s]
+        if hint != OPS_IC_EMPTY {
+            let h: u64 = hint.to_u64()
+            if h < n {
+                let p: Prop = vm.heap.objs[at].props[h]
+                if p.key == key && p.is_sym == is_sym {
+                    // The hint names the property; only a plain writable data property is written
+                    // here. A read-only one or an accessor is the slow path's decision to make.
+                    if (p.flags & (PROP_WRIT | PROP_ACCESSOR)) != PROP_WRIT {
+                        return ops_set_prop(mut vm, target, key, is_sym, val)
+                    }
+                    if val_is_obj(val) {
+                        if ops_check_cycle(mut vm, target, val, "Object assignment result") { return false }
+                    }
+                    vm.heap.objs[at].props[h] = Prop {
+                        key: p.key,
+                        is_sym: p.is_sym,
+                        flags: p.flags,
+                        val: val,
+                    }
+                    return true
+                }
+            }
+        }
+        // The hint missed, so find the own property once and keep its index for the next write.
+        let idx: i64 = obj_find_prop(vm.heap, at.to_u32(), key, is_sym)
+        if idx >= 0i64 {
+            let pi: u64 = idx.to_u64()
+            let p: Prop = vm.heap.objs[at].props[pi]
+            if (p.flags & (PROP_WRIT | PROP_ACCESSOR)) == PROP_WRIT {
+                if val_is_obj(val) {
+                    if ops_check_cycle(mut vm, target, val, "Object assignment result") { return false }
+                }
+                vm.ic[s] = pi.to_u32()
+                vm.heap.objs[at].props[pi] = Prop {
+                    key: p.key,
+                    is_sym: p.is_sym,
+                    flags: p.flags,
+                    val: val,
+                }
+                return true
+            }
+        }
+    }
+    ops_set_prop(mut vm, target, key, is_sym, val)
+}
+
+/// [[Set]] for a computed key.
+fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) { return ops_set_elem(mut vm, lbl_see_through(vm, obj), key, val) }
+    if val_is_nullish(obj) {
+        ops_throw_nullish_read(mut vm, obj, key)
+        return false
+    }
+    if val_is_obj(obj) && ops_obj_kind(vm, val_as_id(obj)) == KIND_NAMESPACE {
+        if val_is_num(key) || val_is_sym(key) {
+            ops_throw_ns_key(mut vm, val_as_id(obj))
+            return false
+        }
+    }
+    let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+    if pk is .None { return false }
+    let k: PropKey = if pk is .Some(x) { x } else { return false }
+    ops_set_prop(mut vm, obj, k.key, k.is_sym, val)
+}
+
+/// [[Delete]] for a property key. A non-configurable property refuses, and so does every delete on
+/// a primitive or a namespace.
+fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bool> {
+    if val_is_lbl(obj) { return ops_del_prop(mut vm, lbl_see_through(vm, obj), key, is_sym) }
+    if val_is_nullish(obj) {
+        let what: str = if val_is_null(obj) { "null" } else { "undefined" }
+        let name: str = ops_key_text(vm, key, is_sym)
+        vm_throw_type(mut vm, "Cannot read properties of ${what} (reading '${name}').")
+        return .None
+    }
+    if !val_is_obj(obj) {
+        vm_throw_type(mut vm, "Only data fields may be deleted.")
+        return .None
+    }
+    let id: u32 = val_as_id(obj)
+    if !ops_obj_live(vm, id) { return .Some(true) }
+    let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_NAMESPACE {
+        vm_throw_type(mut vm, "Only data fields may be deleted.")
+        return .None
+    }
+    if !is_sym {
+        if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+            if kind == KIND_ARRAY && key == ATOM_LENGTH {
+                let name: str = ops_key_text(vm, key, is_sym)
+                vm_throw_type(mut vm, "Cannot delete property '${name}'.")
+                return .None
+            }
+            let at: Option<u32> = str_parse_array_index(vm.strs, key)
+            if at is .Some(x) {
+                let idx: u64 = x.to_u64()
+                if kind == KIND_ARRAY && ops_arr_sparse(vm, id) {
+                    let r: i32 = obj_delete_prop(mut vm.heap, id, key, false)
+                    if r < 0 {
+                        let name: str = ops_key_text(vm, key, is_sym)
+                        vm_throw_type(mut vm, "Cannot delete property '${name}'.")
+                        return .None
+                    }
+                    return .Some(true)
+                }
+                // A frozen array or arguments object owns its dense elements: deleting one is a
+                // strict-mode TypeError whether the element lives in the element list or not.
+                let flags: u8 = vm.heap.objs[id.to_u64()].flags
+                if (flags & OBJ_FROZEN) != 0u8 && ops_dense_has(vm, id, idx) {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "Cannot delete property '${name}'.")
+                    return .None
+                }
+                if (flags & OBJ_SEALED) != 0u8 && ops_dense_has(vm, id, idx) {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "Cannot delete property '${name}'.")
+                    return .None
+                }
+                if kind == KIND_ARGUMENTS && idx >= ops_args_len(vm, id) {
+                    let r_arg: i32 = obj_delete_prop(mut vm.heap, id, key, false)
+                    if r_arg < 0 {
+                        let name: str = ops_key_text(vm, key, is_sym)
+                        vm_throw_type(mut vm, "Cannot delete property '${name}'.")
+                        return .None
+                    }
+                    return .Some(true)
+                }
+                ops_dense_delete(mut vm, id, idx)
+                return .Some(true)
+            }
+        }
+        if kind == KIND_TYPED_VIEW {
+            let at: Option<u32> = str_parse_array_index(vm.strs, key)
+            if at is .Some(x) {
+                let view: Option<TypedViewObj> = ops_typed_view(vm, id)
+                if view is .Some(v) {
+                    if x.to_u64() < v.elem_len {
+                        let name: str = ops_key_text(vm, key, is_sym)
+                        vm_throw_type(mut vm, "Cannot delete property '${name}'.")
+                        return .None
+                    }
+                }
+            }
+        }
+        if kind == KIND_BOXED_PRIM {
+            let inner: Slot = ops_boxed_inner(vm, id)
+            if val_is_str(inner) {
+                let at: Option<u32> = str_parse_array_index(vm.strs, key)
+                if at is .Some(x) {
+                    if x.to_u64() < str_len_utf16(vm.strs, val_as_id(inner)) {
+                        let name: str = ops_key_text(vm, key, is_sym)
+                        vm_throw_type(mut vm, "Cannot delete property '${name}'.")
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    let r: i32 = obj_delete_prop(mut vm.heap, id, key, is_sym)
+    if r < 0 {
+        let name: str = ops_key_text(vm, key, is_sym)
+        vm_throw_type(mut vm, "Cannot delete property '${name}'.")
+        return .None
+    }
+    .Some(true)
+}
+
+/// [[Delete]] for a computed key.
+fn ops_del_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) { return ops_del_elem(mut vm, lbl_see_through(vm, obj), key) }
+    if val_is_nullish(obj) {
+        ops_throw_nullish_read(mut vm, obj, key)
+        return .None
+    }
+    if val_is_obj(obj) && ops_obj_kind(vm, val_as_id(obj)) == KIND_NAMESPACE {
+        if !val_is_str(key) {
+            ops_throw_ns_key(mut vm, val_as_id(obj))
+            return .None
+        }
+    }
+    let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+    if pk is .None { return .None }
+    let k: PropKey = if pk is .Some(x) { x } else { return .None }
+    ops_del_prop(mut vm, obj, k.key, k.is_sym)
+}
+
+// -- super --------------------------------------------------------------------------------
+
+/// `super.key` in a method: the lookup starts at the home object's prototype and keeps `recv` as
+/// the receiver, so an inherited getter sees the instance rather than the prototype.
+fn ops_get_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let kset: u32 = lbl_set_of(vm, key)
+    let rset: u32 = lbl_set_of(vm, recv)
+    let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+    if pk is .None { return .None }
+    let k: PropKey = if pk is .Some(x) { x } else { return .None }
+    if !val_is_obj(home) {
+        vm_throw_type(mut vm, "Cannot use 'super' outside a method.")
+        return .None
+    }
+    let start: i32 = ops_obj_proto(vm, val_as_id(lbl_see_through(vm, home)))
+    let got: Option<Slot> = ops_get_from(mut vm, start, recv, k.key, k.is_sym)
+    let total: u32 = lbl_union(mut vm, kset, rset)
+    if total == 0u32 { return got }
+    match got {
+        .Some(v) => .Some(lbl_relabel(mut vm, v, total))
+        .None => .None
+    }
+}
+
+/// `super.key = value` in a method: an accessor on the home object's chain runs with `recv` as
+/// `this`, and a writable data property becomes an own property of `recv`.
+fn ops_set_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+    if pk is .None { return false }
+    let k: PropKey = if pk is .Some(x) { x } else { return false }
+    if !val_is_obj(home) {
+        vm_throw_type(mut vm, "Cannot use 'super' outside a method.")
+        return false
+    }
+    if !val_is_obj(recv) {
+        vm_throw_type(mut vm, "Only data fields may be assigned.")
+        return false
+    }
+    let at: i32 = ops_obj_proto(vm, val_as_id(home))
+    let mut_at: i32 = at
+    while mut_at >= 0i32 {
+        let cid: u32 = mut_at.to_u32()
+        if !ops_obj_live(vm, cid) { break }
+        let pp: Option<Prop> = obj_get_own(vm.heap, cid, k.key, k.is_sym)
+        if pp is .Some(prop) {
+            if (prop.flags & PROP_ACCESSOR) != 0u8 {
+                return ops_run_setter(mut vm, prop, recv, val, k.key, k.is_sym)
+            }
+            if (prop.flags & PROP_WRIT) == 0u8 {
+                ops_throw_readonly(mut vm, k.key, k.is_sym)
+                return false
+            }
+            break
+        }
+        mut_at = vm.heap.objs[cid.to_u64()].proto
+    }
+    ops_set_own(mut vm, val_as_id(recv), recv, k.key, k.is_sym, val)
+}
+
+// -- own property keys --------------------------------------------------------------------
+
+/// Whether a property key is a canonical array index.
+fn ops_key_is_index(vm: Vm, key: u32, is_sym: bool) -> bool {
+    if is_sym { return false }
+    str_parse_array_index(vm.strs, key) is .Some(_)
+}
+
+/// [[OwnPropertyKeys]] in ECMA-262 order for the keys an object already holds: ascending
+/// canonical integer names first, then the other string keys in insertion order, then symbol keys.
+/// A dense array element has no string name until one is made, and this read-only signature cannot
+/// add to the string table, so element indices appear only where they are own properties (a sparse
+/// array or an ordinary numeric key); ops_own_keys_full adds the dense ones for a caller that can
+/// mutate.
+fn ops_own_keys_canonical(vm: Vm, obj_id: u32, include_non_enum: bool, include_syms: bool) -> Vec<PropKey> {
+    let out: Vec<PropKey> = Vec.new<PropKey>()
+    if !ops_obj_live(vm, obj_id) { return out }
+    let kind: u8 = ops_obj_kind(vm, obj_id)
+    let push_length: bool = include_non_enum && kind == KIND_ARRAY
+    let nprops: u64 = vm.heap.objs[obj_id.to_u64()].props.len()
+    let keys: Vec<u32> = Vec.new<u32>()
+    let vals: Vec<u32> = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < nprops {
+        let p: Prop = vm.heap.objs[obj_id.to_u64()].props[i]
+        if !p.is_sym {
+            let at: Option<u32> = str_parse_array_index(vm.strs, p.key)
+            if at is .Some(x) {
+                if !vals.contains(x) {
+                    keys.push(p.key)
+                    vals.push(x)
+                }
+            }
+        }
+        i += 1u64
+    }
+    let a: u64 = 1u64
+    while a < keys.len() {
+        let kv: u32 = keys[a]
+        let iv: u32 = vals[a]
+        let b: u64 = a
+        let going: bool = true
+        while going && b > 0u64 {
+            if vals[b - 1u64] > iv {
+                keys[b] = keys[b - 1u64]
+                vals[b] = vals[b - 1u64]
+                b -= 1u64
+            } else {
+                going = false
+            }
+        }
+        keys[b] = kv
+        vals[b] = iv
+        a += 1u64
+    }
+    let j: u64 = 0u64
+    while j < keys.len() {
+        out.push(PropKey { key: keys[j], is_sym: false })
+        j += 1u64
+    }
+    if push_length {
+        out.push(PropKey { key: ATOM_LENGTH, is_sym: false })
+    }
+    let k: u64 = 0u64
+    while k < nprops {
+        let p: Prop = vm.heap.objs[obj_id.to_u64()].props[k]
+        if p.is_sym {
+            if include_syms { out.push(PropKey { key: p.key, is_sym: true }) }
+        } else if !ops_key_is_index(vm, p.key, false) && !(push_length && p.key == ATOM_LENGTH) {
+            let enumerable: bool = (p.flags & PROP_ENUM) != 0u8
+            if include_non_enum || enumerable {
+                out.push(PropKey { key: p.key, is_sym: false })
+            }
+        }
+        k += 1u64
+    }
+    out
+}
+
+/// [[OwnPropertyKeys]] including the element indices that a dense array, an arguments object, a
+/// typed array or a boxed string holds without string names. Naming those indices adds to the
+/// string table, so this variant takes the VM mutably.
+fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, include_syms: bool) -> Vec<PropKey> {
+    let out: Vec<PropKey> = Vec.new<PropKey>()
+    if !ops_obj_live(vm, obj_id) { return out }
+    let kind: u8 = ops_obj_kind(vm, obj_id)
+    let idxs: Vec<u32> = Vec.new<u32>()
+    let push_length: bool = include_non_enum && kind == KIND_ARRAY
+    if kind == KIND_ARRAY && !ops_arr_sparse(vm, obj_id) {
+        let n: u64 = ops_arr_len(vm, obj_id)
+        let i: u64 = 0u64
+        while i < n {
+            if ops_dense_has(vm, obj_id, i) { idxs.push(i.to_u32()) }
+            i += 1u64
+        }
+    } else if kind == KIND_ARGUMENTS {
+        let n: u64 = ops_args_len(vm, obj_id)
+        let i: u64 = 0u64
+        while i < n {
+            if ops_dense_has(vm, obj_id, i) { idxs.push(i.to_u32()) }
+            i += 1u64
+        }
+    } else if kind == KIND_TYPED_VIEW {
+        let view: Option<TypedViewObj> = ops_typed_view(vm, obj_id)
+        if view is .Some(v) {
+            if v.elem_kind != ELEM_DATA_VIEW {
+                let i: u64 = 0u64
+                while i < v.elem_len {
+                    idxs.push(i.to_u32())
+                    i += 1u64
+                }
+            }
+        }
+    } else if kind == KIND_BOXED_PRIM {
+        let inner: Slot = ops_boxed_inner(vm, obj_id)
+        if val_is_str(inner) {
+            let n: u64 = str_len_utf16(vm.strs, val_as_id(inner))
+            let i: u64 = 0u64
+            while i < n {
+                idxs.push(i.to_u32())
+                i += 1u64
+            }
+        }
+    }
+    let nprops: u64 = vm.heap.objs[obj_id.to_u64()].props.len()
+    let i: u64 = 0u64
+    while i < nprops {
+        let p: Prop = vm.heap.objs[obj_id.to_u64()].props[i]
+        if !p.is_sym {
+            let at: Option<u32> = str_parse_array_index(vm.strs, p.key)
+            if at is .Some(x) {
+                if !idxs.contains(x) { idxs.push(x) }
+            }
+        }
+        i += 1u64
+    }
+    idxs.sort_by(|a: u32, b: u32| -> std.Ordering {
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let root_mark: u64 = vm.stack.len()
+    let j: u64 = 0u64
+    while j < idxs.len() {
+        let k_opt: Option<u32> = vm_intern_u32_key(mut vm, idxs[j])
+        if k_opt is .None {
+            vm.stack.truncate(root_mark)
+            return out
+        }
+        let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY }
+        vm.stack.push(val_str(k))
+        out.push(PropKey { key: k, is_sym: false })
+        j += 1u64
+    }
+    vm.stack.truncate(root_mark)
+    let boxed_str: bool = kind == KIND_BOXED_PRIM && val_is_str(ops_boxed_inner(vm, obj_id))
+    let with_length: bool = push_length || (include_non_enum && boxed_str)
+    if with_length {
+        out.push(PropKey { key: ATOM_LENGTH, is_sym: false })
+    }
+    let k: u64 = 0u64
+    while k < nprops {
+        let p: Prop = vm.heap.objs[obj_id.to_u64()].props[k]
+        if p.is_sym {
+            if include_syms { out.push(PropKey { key: p.key, is_sym: true }) }
+        } else if !ops_key_is_index(vm, p.key, false) && !(with_length && p.key == ATOM_LENGTH) {
+            let enumerable: bool = (p.flags & PROP_ENUM) != 0u8
+            if include_non_enum || enumerable {
+                out.push(PropKey { key: p.key, is_sym: false })
+            }
+        }
+        k += 1u64
+    }
+    out
+}
+
+/// The own keys of a namespace reference: the host lists the names under its path, in the order
+/// the host names them, and an unknown path fails exactly as reading it does.
+///
+/// Separate from `ops_own_keys_full` because listing host names needs `PsHostAbi`: the ordinary key
+/// walk declares no capability, so a caller that already holds the host (for example the Object.keys
+/// built-in) asks for these keys here when the value is a namespace.
+fn ops_ns_keys(mut vm: Vm, obj_id: u32) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let out: Vec<PropKey> = Vec.new<PropKey>()
+    let names: Option<Vec<str>> = host_ns_keys(mut vm, obj_id)
+    if names is .Some(list) {
+        let i: u64 = 0u64
+        while i < list.len() {
+            let k_opt: Option<u32> = vm_intern_key(mut vm, list[i])
+            if k_opt is .None { return .None }
+            let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY }
+            out.push(PropKey { key: k, is_sym: false })
+            i += 1u64
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Whether a property key exists on an object or anywhere on its prototype chain.
+fn ops_has_key(vm: Vm, id: u32, key: u32, is_sym: bool) -> bool {
+    let mut_at: i32 = id.to_i32()
+    while mut_at >= 0i32 {
+        let cid: u32 = mut_at.to_u32()
+        if !ops_obj_live(vm, cid) { return false }
+        let kind: u8 = vm.heap.objs[cid.to_u64()].kind
+        if !is_sym && kind == KIND_ARRAY {
+            if key == ATOM_LENGTH { return true }
+            let ix: Option<u32> = str_parse_array_index(vm.strs, key)
+            if ix is .Some(x) {
+                if ops_arr_sparse(vm, cid) {
+                    return obj_get_own(vm.heap, cid, key, false) is .Some(_)
+                }
+                return ops_dense_has(vm, cid, x.to_u64())
+            }
+        } else if !is_sym && kind == KIND_ARGUMENTS {
+            let ix: Option<u32> = str_parse_array_index(vm.strs, key)
+            if ix is .Some(x) {
+                if ops_dense_has(vm, cid, x.to_u64()) { return true }
+            }
+        } else if !is_sym && kind == KIND_TYPED_VIEW {
+            let tv: Option<TypedViewObj> = ops_typed_view(vm, cid)
+            let is_dv: bool = false
+            if tv is .Some(t) {
+                if t.elem_kind == ELEM_DATA_VIEW { is_dv = true }
+            }
+            if key == ATOM_BYTE_LENGTH || key == ATOM_BYTE_OFFSET || key == ATOM_BUFFER
+                || key == ATOM_BYTES_PER_ELEMENT {
+                return true
+            }
+            if key == ATOM_LENGTH { return !is_dv }
+            if !is_dv {
+                let ix: Option<u32> = str_parse_array_index(vm.strs, key)
+                if ix is .Some(x) { return ops_index_has(vm, cid, x.to_u64()) }
+            }
+        } else if !is_sym && kind == KIND_BOXED_PRIM {
+            let inner: Slot = ops_boxed_inner(vm, cid)
+            if val_is_str(inner) {
+                if key == ATOM_LENGTH { return true }
+                let ix: Option<u32> = str_parse_array_index(vm.strs, key)
+                if ix is .Some(x) { return x.to_u64() < str_len_utf16(vm.strs, val_as_id(inner)) }
+            }
+        }
+        if obj_get_own(vm.heap, cid, key, is_sym) is .Some(_) { return true }
+        mut_at = vm.heap.objs[cid.to_u64()].proto
+    }
+    false
+}
+// -- equality and comparison --------------------------------------------------------------
+
+/// The number of declared parameters of a function object.
+fn ops_fn_length(vm: Vm, s: Slot) -> u64 {
+    if !val_is_obj(s) { return 0u64 }
+    let id: u32 = val_as_id(s)
+    let kind: u8 = ops_obj_kind(vm, id)
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if kind == KIND_CLOSURE {
+        if p >= vm.heap.closures.len() { return 0u64 }
+        let pid: u64 = vm.heap.closures[p].proto_id.to_u64()
+        if pid >= vm.program.protos.len() { return 0u64 }
+        return vm.program.protos[pid].length.to_u64()
+    }
+    if kind == KIND_NATIVE {
+        if p >= vm.heap.natives.len() { return 0u64 }
+        return vm.heap.natives[p].length.to_u64()
+    }
+    if kind == KIND_BOUND {
+        if p >= vm.heap.bounds.len() { return 0u64 }
+        let base_len: u64 = ops_fn_length(vm, vm.heap.bounds[p].target)
+        let bound_n: u64 = vm.heap.bounds[p].args.len()
+        return if base_len > bound_n { base_len - bound_n } else { 0u64 }
+    }
+    0u64
+}
+
+/// `===`: numbers compare by value (NaN is unequal to itself, +0 equals -0), strings by text,
+/// BigInts by magnitude, and every object only by identity.
+///
+/// The number test is IEEE equality, not SameValueZero: `NaN === NaN` is false and `0 === -0` is
+/// true. SameValueZero, which treats NaN as equal to itself, is Map/Set key equality alone.
+@inline
+fn ops_strict_eq(vm: Vm, a: Slot, b: Slot) -> bool {
+    if val_is_lbl(a) || val_is_lbl(b) {
+        return ops_strict_eq(vm, lbl_see_through(vm, a), lbl_see_through(vm, b))
+    }
+    if val_is_num(a) && val_is_num(b) { return val_as_num(a) == val_as_num(b) }
+    if val_is_str(a) && val_is_str(b) { return str_eq(vm.strs, val_as_id(a), val_as_id(b)) }
+    if val_is_big(a) && val_is_big(b) {
+        return big_eq(ops_big_val(vm, a), ops_big_val(vm, b))
+    }
+    a.raw == b.raw
+}
+
+/// Compare a BigInt with a number exactly: 0 when they are mathematically equal.
+fn ops_big_num_cmp(vm: Vm, big: BigIntVal, x: f64) -> i32 {
+    if std.f64.is_infinite(x) {
+        if x > 0.0 { return -1i32 }
+        return 1i32
+    }
+    let ip: f64 = x.trunc()
+    let whole: Option<BigIntVal> = big_from_f64(ip)
+    if whole is .None { return 0i32 }
+    let w: BigIntVal = if whole is .Some(v) { v } else { big_zero() }
+    let cmp: i32 = big_cmp(big, w)
+    if cmp != 0i32 { return cmp }
+    let frac: f64 = x - ip
+    if frac > 0.0 { return -1i32 }
+    if frac < 0.0 { return 1i32 }
+    0i32
+}
+
+/// StringToBigInt, as `==` and `<` use it: empty or whitespace-only text is 0n.
+fn ops_string_to_big(s: str) -> Option<BigIntVal> {
+    let t: str = val_trim_js_ws(s)
+    if t.len == 0u64 { return .Some(big_zero()) }
+    big_from_str(t)
+}
+
+/// IsLooselyEqual, complete: null == undefined, string/number/BigInt mixing, and ToPrimitive for
+/// an object facing a primitive. An opaque value facing a primitive is a TypeError.
+fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(a) || val_is_lbl(b) {
+        return ops_loose_eq(mut vm, lbl_see_through(vm, a), lbl_see_through(vm, b))
+    }
+    if val_is_num(a) && val_is_num(b) { return .Some(val_as_num(a) == val_as_num(b)) }
+    if val_is_str(a) && val_is_str(b) { return .Some(str_eq(vm.strs, val_as_id(a), val_as_id(b))) }
+    if val_is_big(a) && val_is_big(b) { return .Some(big_eq(ops_big_val(vm, a), ops_big_val(vm, b))) }
+    if val_is_sym(a) && val_is_sym(b) { return .Some(a.raw == b.raw) }
+    if val_is_bool(a) && val_is_bool(b) { return .Some(a.raw == b.raw) }
+    if val_is_token(a) || val_is_token(b) { return .Some(a.raw == b.raw) }
+    if val_is_obj(a) && val_is_obj(b) { return .Some(a.raw == b.raw) }
+    let a_nullish: bool = val_is_nullish(a)
+    let b_nullish: bool = val_is_nullish(b)
+    if a_nullish || b_nullish { return .Some(a_nullish && b_nullish) }
+    if val_is_sym(a) || val_is_sym(b) { return .Some(false) }
+    if val_is_bool(a) {
+        let na: f64 = if val_as_bool(a) { 1.0 } else { 0.0 }
+        return ops_loose_eq(mut vm, val_num(na), b)
+    }
+    if val_is_bool(b) {
+        let nb: f64 = if val_as_bool(b) { 1.0 } else { 0.0 }
+        return ops_loose_eq(mut vm, a, val_num(nb))
+    }
+    if val_is_obj(a) {
+        if ops_is_opaque(vm, a) {
+            vm_throw_invalid_data(mut vm, "Binary operators require data values.")
+            return .None
+        }
+        let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_DEFAULT)
+        if pa is .None { return .None }
+        let pv: Slot = if pa is .Some(x) { x } else { SLOT_UNDEF }
+        return ops_loose_eq(mut vm, pv, b)
+    }
+    if val_is_obj(b) {
+        if ops_is_opaque(vm, b) {
+            vm_throw_invalid_data(mut vm, "Binary operators require data values.")
+            return .None
+        }
+        let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_DEFAULT)
+        if pb is .None { return .None }
+        let pv: Slot = if pb is .Some(x) { x } else { SLOT_UNDEF }
+        return ops_loose_eq(mut vm, a, pv)
+    }
+    let a_big: bool = val_is_big(a)
+    let b_big: bool = val_is_big(b)
+    if a_big || b_big {
+        let big_side: Slot = if a_big { a } else { b }
+        let other: Slot = if a_big { b } else { a }
+        if val_is_num(other) {
+            let x: f64 = val_as_num(other)
+            if std.f64.is_nan(x) { return .Some(false) }
+            return .Some(ops_big_num_cmp(vm, ops_big_val(vm, big_side), x) == 0i32)
+        }
+        if val_is_str(other) {
+            let parsed: Option<BigIntVal> = ops_string_to_big(str_get_utf8(vm.strs, val_as_id(other)))
+            if parsed is .None { return .Some(false) }
+            let pb: BigIntVal = if parsed is .Some(v) { v } else { big_zero() }
+            return .Some(big_eq(ops_big_val(vm, big_side), pb))
+        }
+        return .Some(false)
+    }
+    if val_is_num(a) && val_is_str(b) {
+        return .Some(val_as_num(a) == val_str_to_f64(str_get_utf8(vm.strs, val_as_id(b))))
+    }
+    if val_is_str(a) && val_is_num(b) {
+        return .Some(val_str_to_f64(str_get_utf8(vm.strs, val_as_id(a))) == val_as_num(b))
+    }
+    .Some(false)
+}
+
+/// The result of one Abstract Relational Comparison: -1/0/1, or -2 for "undefined" (a NaN
+/// operand). The enclosing Option is None on a thrown failure.
+fn ops_relational(mut vm: Vm, a: Slot, b: Slot) -> Option<i32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
+    if pa is .None { return .None }
+    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
+    if pb is .None { return .None }
+    let x: Slot = if pa is .Some(v) { v } else { SLOT_UNDEF }
+    let y: Slot = if pb is .Some(v) { v } else { SLOT_UNDEF }
+    if ops_is_opaque(vm, x) || ops_is_opaque(vm, y) {
+        vm_throw_invalid_data(mut vm, "Binary operators require data values.")
+        return .None
+    }
+    if val_is_sym(x) || val_is_sym(y) {
+        vm_throw_type(mut vm, "Cannot convert a symbol to a number.")
+        return .None
+    }
+    if val_is_str(x) && val_is_str(y) {
+        return .Some(str_cmp(vm.strs, val_as_id(x), val_as_id(y)))
+    }
+    let x_big: bool = val_is_big(x)
+    let y_big: bool = val_is_big(y)
+    if x_big || y_big {
+        if x_big && y_big {
+            return .Some(big_cmp(ops_big_val(vm, x), ops_big_val(vm, y)))
+        }
+        let big_side: Slot = if x_big { x } else { y }
+        let other: Slot = if x_big { y } else { x }
+        let sign: i32 = if x_big { 1i32 } else { -1i32 }
+        if val_is_str(other) {
+            let parsed: Option<BigIntVal> = ops_string_to_big(str_get_utf8(vm.strs, val_as_id(other)))
+            if parsed is .None { return .Some(-2i32) }
+            let ob: BigIntVal = if parsed is .Some(v) { v } else { big_zero() }
+            let c: i32 = big_cmp(ops_big_val(vm, big_side), ob)
+            return .Some(if sign > 0i32 { c } else { -c })
+        }
+        let other_num: Option<f64> = ops_to_number(mut vm, other)
+        if other_num is .None { return .None }
+        let on: f64 = if other_num is .Some(v) { v } else { std.f64.NAN }
+        if std.f64.is_nan(on) { return .Some(-2i32) }
+        let c: i32 = ops_big_num_cmp(vm, ops_big_val(vm, big_side), on)
+        return .Some(if sign > 0i32 { c } else { -c })
+    }
+    let na_opt: Option<f64> = ops_to_number(mut vm, x)
+    if na_opt is .None { return .None }
+    let nb_opt: Option<f64> = ops_to_number(mut vm, y)
+    if nb_opt is .None { return .None }
+    let na: f64 = if na_opt is .Some(v) { v } else { std.f64.NAN }
+    let nb: f64 = if nb_opt is .Some(v) { v } else { std.f64.NAN }
+    if std.f64.is_nan(na) || std.f64.is_nan(nb) { return .Some(-2i32) }
+    if na < nb { return .Some(-1i32) }
+    if na > nb { return .Some(1i32) }
+    .Some(0i32)
+}
+
+/// `a < b`.
+fn ops_lt(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let c: Option<i32> = ops_relational(mut vm, lbl_see_through(vm, a), lbl_see_through(vm, b))
+    if c is .None { return .None }
+    let r: i32 = if c is .Some(v) { v } else { -2i32 }
+    .Some(r != -2i32 && r < 0i32)
+}
+
+/// `a <= b`, which is `!(b < a)` and false when the comparison is undefined.
+fn ops_le(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let c: Option<i32> = ops_relational(mut vm, lbl_see_through(vm, b), lbl_see_through(vm, a))
+    if c is .None { return .None }
+    let r: i32 = if c is .Some(v) { v } else { -2i32 }
+    .Some(r != -2i32 && r >= 0i32)
+}
+
+/// The `in` operator: the right side must be an object, the left side becomes a property key, and
+/// the key is looked up on the object and its prototypes.
+fn ops_in(mut vm: Vm, key: Slot, obj: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) { return ops_in(mut vm, key, lbl_see_through(vm, obj)) }
+    if !val_is_obj(obj) {
+        vm_throw_type(mut vm, "The 'in' operator requires a data object on the right-hand side.")
+        return .None
+    }
+    let oid: u32 = val_as_id(obj)
+    if ops_obj_kind(vm, oid) == KIND_NAMESPACE {
+        vm_throw_invalid_data(mut vm, "Binary operators require data values.")
+        return .None
+    }
+    if ops_is_opaque(vm, key) {
+        vm_throw_invalid_data(mut vm, "Binary operators require data values.")
+        return .None
+    }
+    let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+    if pk is .None { return .None }
+    let k: PropKey = if pk is .Some(x) { x } else { return .None }
+    if !k.is_sym && ops_obj_kind(vm, oid) == KIND_ARRAY {
+        let ix: Option<u32> = str_parse_array_index(vm.strs, k.key)
+        if ix is .Some(x) {
+            if ops_arr_sparse(vm, oid) {
+                return .Some(obj_get_own(vm.heap, oid, k.key, false) is .Some(_))
+            }
+            return .Some(ops_dense_has(vm, oid, x.to_u64()))
+        }
+    }
+    .Some(ops_has_key(vm, oid, k.key, k.is_sym))
+}
+
+/// The regular function a bound function wraps, unwrapping nested binds.
+fn ops_unwrap_bound(vm: Vm, s: Slot) -> Slot {
+    if !val_is_obj(s) { return s }
+    let id: u32 = val_as_id(s)
+    if ops_obj_kind(vm, id) != KIND_BOUND { return s }
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p >= vm.heap.bounds.len() { return s }
+    ops_unwrap_bound(vm, vm.heap.bounds[p].target)
+}
+
+/// OrdinaryHasInstance: walk the left value's prototype chain looking for `rhs.prototype`.
+fn ops_instanceof(mut vm: Vm, lhs: Slot, rhs: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(lhs) || val_is_lbl(rhs) {
+        return ops_instanceof(mut vm, lbl_see_through(vm, lhs), lbl_see_through(vm, rhs))
+    }
+    if !ops_is_callable(vm, rhs) || (val_is_obj(rhs) && ops_obj_kind(vm, val_as_id(rhs)) == KIND_NAMESPACE) {
+        vm_throw_type(mut vm, "The right-hand side of 'instanceof' is not callable.")
+        return .None
+    }
+    let target: Slot = ops_unwrap_bound(vm, rhs)
+    let proto_opt: Option<Slot> = ops_get_prop(mut vm, target, ATOM_PROTOTYPE, false)
+    if proto_opt is .None { return .None }
+    let proto: Slot = if proto_opt is .Some(x) { x } else { SLOT_UNDEF }
+    if !val_is_obj(proto) {
+        vm_throw_type(mut vm, "The right-hand side of 'instanceof' has no 'prototype' object.")
+        return .None
+    }
+    if !val_is_obj(lhs) { return .Some(false) }
+    if ops_obj_kind(vm, val_as_id(lhs)) == KIND_NAMESPACE { return .Some(false) }
+    let wanted: i32 = val_as_id(proto).to_i32()
+    let at: i32 = val_as_id(lhs).to_i32()
+    let mut_at: i32 = at
+    while mut_at >= 0i32 {
+        if mut_at == wanted { return .Some(true) }
+        let cid: u32 = mut_at.to_u32()
+        if !ops_obj_live(vm, cid) { return .Some(false) }
+        mut_at = vm.heap.objs[cid.to_u64()].proto
+    }
+    .Some(false)
+}
+
+// -- classes, methods and spread ----------------------------------------------------------
+
+/// Gives a function object the `name` and `length` own properties a method or class should have.
+fn ops_name_function(mut vm: Vm, fn_slot: Slot, key: PropKey) {
+    ops_name_function_mode(mut vm, fn_slot, key, 0u8)
+}
+
+fn ops_name_function_mode(mut vm: Vm, fn_slot: Slot, key: PropKey, mode: u8) {
+    if !val_is_obj(fn_slot) { return }
+    if !ops_is_callable(vm, fn_slot) { return }
+    let fid: u32 = val_as_id(fn_slot)
+    let len: u64 = ops_fn_length(vm, fn_slot)
+    obj_define_prop(mut vm.heap, fid, ATOM_LENGTH, false, val_num(len.to_f64()), 0u8)
+    let base: str = if key.is_sym { "[${ops_sym_name(key.key)}]" } else { str_get_utf8(vm.strs, key.key) }
+    let text: str = if mode == 1u8 { "get ${base}" } else if mode == 2u8 { "set ${base}" } else { base }
+    let sid: u32 = str_intern(mut vm.strs, text)
+    obj_define_prop(mut vm.heap, fid, ATOM_NAME, false, val_str(sid), 0u8)
+}
+
+/// ClassDefinitionEvaluation: link the constructor to its parent, give it the prototype object it
+/// inherits through, and install `constructor`, `name` and `length`.
+///
+/// `extends` hands over the heritage value and the fresh constructor together. OP_CLASS pops them
+/// off the stack, so order the two by what they carry: a heritage value already has its own
+/// `prototype` object, while the constructor being defined does not have one until this call
+/// makes it. That keeps the class protocol right whichever one arrives first.
+fn ops_define_class(mut vm: Vm, ctor: Slot, parent: Slot, has_parent: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let mut_ctor: Slot = ctor
+    let mut_parent: Slot = parent
+    if has_parent && !ops_has_proto_object(vm, parent) && ops_has_proto_object(vm, ctor) {
+        mut_ctor = parent
+        mut_parent = ctor
+    };
+    if !val_is_obj(mut_ctor) || !ops_is_callable(vm, mut_ctor) {
+        vm_throw_type(mut vm, "Class constructor is not a function.")
+        return .None
+    }
+    let cid: u32 = val_as_id(mut_ctor)
+    let proto_parent: i32 = if has_parent { ops_class_heritage(mut vm, cid, mut_parent) } else { vm.protos.object_proto.to_i32() }
+    if proto_parent < -1i32 { return .None }
+    let proto_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto_parent, 0u32)
+    if ops_obj_kind(vm, cid) == KIND_CLOSURE {
+        let cpay: u64 = vm.heap.objs[cid.to_u64()].payload.to_u64()
+        if cpay < vm.heap.closures.len() {
+            vm.heap.closures[cpay].home_obj = proto_id.to_i32()
+        }
+    }
+    obj_define_prop(mut vm.heap, proto_id, ATOM_CONSTRUCTOR, false, mut_ctor, PROP_WRIT)
+    obj_define_prop(mut vm.heap, cid, ATOM_PROTOTYPE, false, val_obj(proto_id), PROP_FIXED)
+    let len: u64 = ops_fn_length(vm, mut_ctor)
+    obj_define_prop(mut vm.heap, cid, ATOM_LENGTH, false, val_num(len.to_f64()), 0u8)
+    let name_text: str = ops_fn_name(vm, mut_ctor)
+    let sid: u32 = str_intern(mut vm.strs, name_text)
+    obj_define_prop(mut vm.heap, cid, ATOM_NAME, false, val_str(sid), 0u8)
+    .Some(mut_ctor)
+}
+
+/// Whether a callable already carries its own `prototype` object: a class or function heritage
+/// value does, and the constructor `ops_define_class` is about to link does not. Read straight
+/// from the own property table, so no getter runs and no failure can be raised here.
+priv fn ops_has_proto_object(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    let id: u32 = val_as_id(s)
+    if !ops_obj_live(vm, id) { return false }
+    if !ops_is_callable_kind(vm.heap.objs[id.to_u64()].kind) { return false }
+    let p: Option<Prop> = obj_get_own(vm.heap, id, ATOM_PROTOTYPE, false)
+    if p is .Some(prop) {
+        if (prop.flags & PROP_ACCESSOR) != 0u8 { return false }
+        return val_is_obj(prop.val)
+    }
+    false
+}
+
+/// `OP_CLASS`'s heritage step, separated so a null parent is a null prototype.
+fn ops_class_heritage(mut vm: Vm, cid: u32, parent: Slot) -> i32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_null(parent) {
+        vm_throw_type(mut vm, "Classes extending null are not supported.")
+        return -2i32
+    }
+    if !val_is_obj(parent) || !ops_is_callable(vm, parent) || ops_obj_kind(vm, val_as_id(parent)) == KIND_NAMESPACE {
+        let desc: str = ops_describe(vm, parent)
+        vm_throw_type(mut vm, "Class extends value ${desc} is not a constructor or null.")
+        return -2i32
+    }
+    let pid: u32 = val_as_id(parent)
+    let pk: u8 = ops_obj_kind(vm, pid)
+    if pk == KIND_NATIVE {
+        let np: u64 = vm.heap.objs[pid.to_u64()].payload.to_u64()
+        if np < vm.heap.natives.len() && vm.heap.natives[np].is_ctor {
+            let nid: u32 = vm.heap.natives[np].native_id
+            if nid != BI_ERROR_CTOR {
+                let cname: str = str_get_utf8(vm.strs, vm.heap.natives[np].name)
+                vm_throw_type(mut vm, "Extending the built-in ${cname} is not supported. Only classes and Error types can be extended.")
+                return -2i32
+            }
+        } else {
+            let desc: str = ops_describe(vm, parent)
+            vm_throw_type(mut vm, "Class extends value ${desc} is not a constructor or null.")
+            return -2i32
+        }
+    } else if pk == KIND_CLOSURE {
+        let cp: u64 = vm.heap.objs[pid.to_u64()].payload.to_u64()
+        let pr: u64 = vm.heap.closures[cp].proto_id.to_u64()
+        if pr >= vm.program.protos.len() || vm.program.protos[pr].class_kind == CLASS_NONE {
+            let desc: str = ops_describe(vm, parent)
+            vm_throw_type(mut vm, "Class extends value ${desc} is not a constructor or null.")
+            return -2i32
+        }
+    }
+    vm.heap.objs[cid.to_u64()].proto = pid.to_i32()
+    let proto_opt: Option<Slot> = ops_get_prop(mut vm, parent, ATOM_PROTOTYPE, false)
+    if proto_opt is .None { return -2i32 }
+    let proto: Slot = if proto_opt is .Some(x) { x } else { SLOT_UNDEF }
+    if !val_is_obj(proto) {
+        vm_throw_type(mut vm, "Class extends value does not have a valid prototype property.")
+        return -2i32
+    }
+    val_as_id(proto).to_i32()
+}
+
+/// Defines a class method, accessor, or static member. `flags` carries METHOD_STATIC, METHOD_GET
+/// and METHOD_SET; a method is writable and non-enumerable, as a class body defines them.
+fn ops_define_method(mut vm: Vm, target: Slot, key: PropKey, fn_slot: Slot, flags: u8) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(target) { return false }
+    let on_static: bool = (flags & METHOD_STATIC) != 0u8
+    let dest: u32 = if on_static {
+        val_as_id(target)
+    } else {
+        let proto_opt: Option<Slot> = ops_get_prop(mut vm, target, ATOM_PROTOTYPE, false)
+        if proto_opt is .None { return false }
+        let proto: Slot = if proto_opt is .Some(x) { x } else { SLOT_UNDEF }
+        if !val_is_obj(proto) {
+            vm_throw_type(mut vm, "Cannot define a method on a value with no prototype object.")
+            return false
+        }
+        val_as_id(proto)
+    }
+    if on_static && !key.is_sym && key.key == ATOM_PROTOTYPE {
+        vm_throw_type(mut vm, "Classes may not have a static property named 'prototype'.")
+        return false
+    }
+    let is_get: bool = (flags & METHOD_GET) != 0u8
+    let is_set: bool = (flags & METHOD_SET) != 0u8
+    let nmode: u8 = if is_get { 1u8 } else if is_set { 2u8 } else { 0u8 }
+    ops_name_function_mode(mut vm, fn_slot, key, nmode)
+    if is_get || is_set {
+        let mut_get: Slot = SLOT_UNDEF
+        let mut_set: Slot = SLOT_UNDEF
+        let existing: Option<Prop> = obj_get_own(vm.heap, dest, key.key, key.is_sym)
+        if existing is .Some(prop) {
+            if (prop.flags & PROP_ACCESSOR) != 0u8 {
+                let aid: u64 = val_as_id(prop.val).to_u64()
+                if aid < vm.heap.accessors.len() {
+                    mut_get = vm.heap.accessors[aid].get
+                    mut_set = vm.heap.accessors[aid].set
+                }
+            }
+        }
+        if is_get { mut_get = fn_slot } else { mut_set = fn_slot }
+        let aid: u32 = heap_alloc_accessor(mut vm.heap, mut_get, mut_set)
+        obj_define_prop(mut vm.heap, dest, key.key, key.is_sym, Slot { raw: aid.to_u64() }, PROP_ACCESSOR)
+        return true
+    }
+    obj_define_prop(mut vm.heap, dest, key.key, key.is_sym, fn_slot, PROP_WRIT)
+    true
+}
+
+/// The dotted text of a namespace path, and its root name.
+fn ops_ns_path(vm: Vm, id: u32) -> str {
+    if ops_obj_kind(vm, id) != KIND_NAMESPACE { return "" }
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p >= vm.heap.namespaces.len() { return "" }
+    let n: u64 = vm.heap.namespaces[p].path.len()
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { out.push(".") }
+        out.push(vm.heap.namespaces[p].path[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Validates a value as an enumerable source for Object.{keys,values,entries,hasOwn,assign} / for..in.
+fn ops_enumerable_source(mut vm: Vm, label: str, v: Slot, allow_ns: bool) -> bool {
+    if val_is_null(v) {
+        vm_throw_type(mut vm, "${label} cannot convert null to an object.")
+        return false
+    }
+    if val_is_undef(v) {
+        vm_throw_type(mut vm, "${label} cannot convert undefined to an object.")
+        return false
+    }
+    if val_is_obj(v) {
+        let id: u32 = val_as_id(v)
+        let k: u8 = ops_obj_kind(vm, id)
+        if k == KIND_PROMISE {
+            vm_throw_invalid_data(mut vm, "${label} received an un-awaited Promise; await it before inspecting the result.")
+            return false
+        }
+        if k == KIND_NAMESPACE && !allow_ns {
+            let root: str = ops_ns_root(vm, id)
+            vm_throw_invalid_data(mut vm, "${label} cannot read ${root}: it is a namespace of host functions, not plain data. Use Object.keys(${root}) for its names.")
+            return false
+        }
+    }
+    true
+}
+
+/// The root name of a namespace path.
+fn ops_ns_root(vm: Vm, id: u32) -> str {
+    if ops_obj_kind(vm, id) != KIND_NAMESPACE { return "" }
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p >= vm.heap.namespaces.len() { return "" }
+    if vm.heap.namespaces[p].path.len() == 0u64 { return "" }
+    vm.heap.namespaces[p].path[0].clone()
+}
+
+fn ops_throw_ns_key(mut vm: Vm, id: u32) {
+    let root: str = ops_ns_root(vm, id)
+    vm_throw_type(mut vm, "${root} paths must use string property names.")
+}
+
+/// The keys an object-rest pattern must skip: each element of `list` converted to a key.
+fn ops_key_list(mut vm: Vm, list: Slot) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let out: Vec<PropKey> = Vec.new<PropKey>()
+    if !val_is_obj(list) { return .Some(out) }
+    let id: u32 = val_as_id(list)
+    let n: u64 = ops_arr_len(vm, id)
+    let i: u64 = 0u64
+    while i < n {
+        let item: Option<Slot> = ops_dense_read(vm, id, i)
+        if item is .Some(v) {
+            let pk: Option<PropKey> = ops_to_prop_key(mut vm, v)
+            if pk is .None { return .None }
+            if pk is .Some(k) { out.push(k) }
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Whether a key list already holds `k`.
+fn ops_key_list_has(list: Vec<PropKey>, k: PropKey) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].is_sym == k.is_sym && list[i].key == k.key { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// The own enumerable keys a spread or rest copies from `src`, string keys and symbols included.
+fn ops_spread_keys(mut vm: Vm, src: Slot) -> Option<Vec<PropKey>> {
+    let out: Vec<PropKey> = Vec.new<PropKey>()
+    if val_is_str(src) {
+        let sid: u32 = val_as_id(src)
+        let n: u64 = str_len_utf16(vm.strs, sid)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(PropKey { key: str_from_u32(mut vm.strs, i.to_u32()), is_sym: false })
+            i += 1u64
+        }
+        return .Some(out)
+    }
+    if !val_is_obj(src) { return .Some(out) }
+    let id: u32 = val_as_id(src)
+    .Some(ops_own_keys_full(mut vm, id, false, true))
+}
+
+/// Object rest in a destructuring pattern: a fresh object with every own enumerable property of
+/// `src` except the names the pattern bound explicitly.
+fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let excluded: Option<Vec<PropKey>> = ops_key_list(mut vm, excluded_arr)
+    if excluded is .None { return .None }
+    let skip: Vec<PropKey> = if excluded is .Some(x) { x } else { Vec.new<PropKey>() }
+    let src_set: u32 = lbl_set_of(vm, src)
+    let plain_src: Slot = lbl_see_through(vm, src)
+    if val_is_nullish(plain_src) {
+        let what: str = if val_is_null(plain_src) { "null" } else { "undefined" }
+        vm_throw_type(mut vm, "Cannot destructure ${what} as it is ${what}.")
+        return .None
+    }
+    if src_set != 0u32 {
+        let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, plain_src)
+        if keys_opt is .None { return .None }
+        let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+        let oproto: i32 = vm.protos.object_proto.to_i32()
+        let result: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, oproto, 0u32)
+        for i in 0..keys.len() {
+            let k: PropKey = keys[i]
+            if !ops_key_list_has(skip, k) {
+                let v_opt: Option<Slot> = ops_get_prop(mut vm, src, k.key, k.is_sym)
+                if v_opt is .None { return .None }
+                let v: Slot = if v_opt is .Some(x) { lbl_relabel(mut vm, x, src_set) } else { lbl_relabel(mut vm, SLOT_UNDEF, src_set) }
+                obj_define_prop(mut vm.heap, result, k.key, k.is_sym, v, PROP_DEFAULT)
+            }
+        }
+        return .Some(lbl_relabel(mut vm, val_obj(result), src_set))
+    }
+    if val_is_nullish(src) {
+        let what: str = if val_is_null(src) { "null" } else { "undefined" }
+        vm_throw_type(mut vm, "Cannot destructure ${what} as it is ${what}.")
+        return .None
+    }
+    if val_is_obj(src) {
+        let sid: u32 = val_as_id(src)
+        let kind: u8 = ops_obj_kind(vm, sid)
+        if kind == KIND_PROMISE {
+            vm_throw_type(mut vm, "Object destructuring received an un-awaited Promise; await it before inspecting the result.")
+            return .None
+        }
+        if kind == KIND_NAMESPACE {
+            let path: str = ops_ns_path(vm, sid)
+            let root: str = ops_ns_root(vm, sid)
+            vm_throw_invalid_data(mut vm, "Object destructuring cannot read ${root}: it is a namespace of host functions, not plain data. Use Object.keys(${root}) for its names.")
+            return .None
+        }
+    }
+    let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, src)
+    if keys_opt is .None { return .None }
+    let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+    let oproto: i32 = vm.protos.object_proto.to_i32()
+    let result: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, oproto, 0u32)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: PropKey = keys[i]
+        if !ops_key_list_has(skip, k) {
+            let v_opt: Option<Slot> = ops_get_prop(mut vm, src, k.key, k.is_sym)
+            if v_opt is .None { return .None }
+            let v: Slot = if v_opt is .Some(x) { x } else { SLOT_UNDEF }
+            obj_define_prop(mut vm.heap, result, k.key, k.is_sym, v, PROP_DEFAULT)
+        }
+        i += 1u64
+    }
+    .Some(val_obj(result))
+}
+
+/// Object spread `{ ...src }`: copies each own enumerable property, running getters, into `target`.
+fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let plain_target: Slot = lbl_see_through(vm, target)
+    if !val_is_obj(plain_target) { return false }
+    if val_is_lbl(src) {
+        let sp: (Slot, u32) = lbl_unlabel(vm, src)
+        let inner: Slot = sp.0
+        let sset: u32 = sp.1
+        if val_is_nullish(inner) { return true }
+        let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, inner)
+        if keys_opt is .None { return false }
+        let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+        let tid: u32 = val_as_id(plain_target)
+        for i in 0..keys.len() {
+            let k: PropKey = keys[i]
+            let v_opt: Option<Slot> = ops_get_prop(mut vm, src, k.key, k.is_sym)
+            if v_opt is .None { return false }
+            let v: Slot = if v_opt is .Some(x) { lbl_relabel(mut vm, x, sset) } else { lbl_relabel(mut vm, SLOT_UNDEF, sset) }
+            let own: Option<Prop> = obj_get_own(vm.heap, tid, k.key, k.is_sym)
+            if own is .Some(prop) {
+                if (prop.flags & PROP_ACCESSOR) == 0u8 && (prop.flags & PROP_WRIT) != 0u8 {
+                    let _ = obj_set_prop_val(mut vm.heap, tid, k.key, k.is_sym, v)
+                }
+            } else {
+                let _ = obj_define_prop(mut vm.heap, tid, k.key, k.is_sym, v, PROP_DEFAULT)
+            }
+        }
+        return true
+    }
+    let target: Slot = plain_target
+    if val_is_nullish(src) { return true }
+    if val_is_obj(src) {
+        let sid: u32 = val_as_id(src)
+        let kind: u8 = ops_obj_kind(vm, sid)
+        if kind == KIND_PROMISE {
+            vm_throw_type(mut vm, "Object spread received an un-awaited Promise; await it before inspecting the result.")
+            return false
+        }
+        if kind == KIND_NAMESPACE {
+            let root: str = ops_ns_root(vm, sid)
+            vm_throw_invalid_data(mut vm, "Object spread cannot read ${root}: it is a namespace of host functions, not plain data. Use Object.keys(${root}) for its names.")
+            return false
+        }
+    }
+    let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, src)
+    if keys_opt is .None { return false }
+    let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
+    let tid: u32 = val_as_id(target)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: PropKey = keys[i]
+        let v_opt: Option<Slot> = ops_get_prop(mut vm, src, k.key, k.is_sym)
+        if v_opt is .None { return false }
+        let v: Slot = if v_opt is .Some(x) { x } else { SLOT_UNDEF }
+        let own: Option<Prop> = obj_get_own(vm.heap, tid, k.key, k.is_sym)
+        if own is .Some(prop) {
+            if (prop.flags & PROP_ACCESSOR) == 0u8 && (prop.flags & PROP_WRIT) != 0u8 {
+                obj_set_prop_val(mut vm.heap, tid, k.key, k.is_sym, v)
+            }
+        } else {
+            obj_define_prop(mut vm.heap, tid, k.key, k.is_sym, v, PROP_DEFAULT)
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Array spread `[...iterable]`: appends every value the iterable yields, then closes the iterator.
+fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(arr) { return false }
+    let aid: u32 = val_as_id(arr)
+    let is_it: Option<bool> = iter_is_iterable(mut vm, iterable)
+    if is_it is .None { return false }
+    if is_it is .Some(ok) {
+        if !ok {
+            vm_throw_type(mut vm, "Spread requires a synchronous iterable.")
+            return false
+        }
+    }
+    let iter_opt: Option<Slot> = iter_get(mut vm, iterable)
+    if iter_opt is .None { return false }
+    let iter: Slot = if iter_opt is .Some(x) { x } else { return false }
+    if iter_known_array_len(vm, iter) is .Some(rem) {
+        if ops_arr_len(vm, aid) + rem > vm.limits.max_array_length {
+            vm_throw_range(mut vm, "Invalid array length")
+            return false
+        }
+    }
+    let going: bool = true
+    let nsteps: u64 = 0u64
+    while going {
+        if (nsteps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return false }
+        nsteps += 1u64
+        let step: Option<(Slot, bool)> = iter_next(mut vm, iter, SLOT_UNDEF)
+        if step is .None { return false }
+        if step is .Some(pair) {
+            let (val, done): (Slot, bool) = pair
+            if done {
+                going = false
+            } else {
+                if ops_arr_len(vm, aid) >= vm.limits.max_array_length {
+                    vm_throw_range(mut vm, "Invalid array length")
+                    return false
+                }
+                ops_dense_push(mut vm, aid, val)
+            }
+        }
+    }
+    iter_close(mut vm, iter)
+    true
+}
+// -- circular containment -----------------------------------------------------------------
+
+/// A fresh visit stamp, resetting the heap's marks when the counter would wrap.
+fn ops_next_stamp(mut vm: Vm) -> u32 {
+    if vm.heap.visit_stamp >= 4_294_967_295u32 {
+        let n: u64 = vm.heap.objs.len()
+        let i: u64 = 0u64
+        while i < n {
+            vm.heap.objs[i].visit = 0u32
+            i += 1u64
+        }
+        vm.heap.visit_stamp = 1u32
+        return 1u32
+    }
+    let next: u32 = vm.heap.visit_stamp + 1u32
+    vm.heap.visit_stamp = next
+    next
+}
+
+/// Whether `s` reaches object `target` through properties, elements, map/set entries, a bound
+/// function's parts or a boxed primitive. Nodes already walked under this stamp are skipped, so a
+/// graph with shared references stays linear.
+fn ops_contains_slot(mut vm: Vm, target: u32, s: Slot, depth: u32, stamp: u32) -> bool {
+    if !val_is_obj(s) { return false }
+    let id: u32 = val_as_id(s)
+    if id == target { return true }
+    if depth >= OPS_CYCLE_DEPTH { return false }
+    if !ops_obj_live(vm, id) { return false }
+    let at: u64 = id.to_u64()
+    if vm.heap.objs[at].visit == stamp { return false }
+    vm.heap.objs[at].visit = stamp
+    let kind: u8 = vm.heap.objs[at].kind
+    if kind != KIND_ORDINARY && kind != KIND_ARRAY && kind != KIND_ARGUMENTS && kind != KIND_ERROR {
+        return false
+    }
+    let nprops: u64 = vm.heap.objs[at].props.len()
+    let i: u64 = 0u64
+    while i < nprops {
+        let p: Prop = vm.heap.objs[at].props[i]
+        if (p.flags & PROP_ACCESSOR) == 0u8 {
+            if ops_contains_slot(mut vm, target, p.val, depth + 1u32, stamp) { return true }
+        }
+        i += 1u64
+    }
+    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+        let store: u64 = ops_elem_store(vm, id)
+        if store < vm.heap.arrays.len() {
+            let n: u64 = vm.heap.arrays[store].len()
+            let j: u64 = 0u64
+            while j < n {
+                let e: Slot = vm.heap.arrays[store][j]
+                if ops_contains_slot(mut vm, target, e, depth + 1u32, stamp) { return true }
+                j += 1u64
+            }
+        }
+        return false
+    }
+    false
+}
+
+/// PsychoScript's circular-reference check: does assigning `value` into `container` make the object
+/// graph reach itself back? A circular containment is a TypeError and reports true.
+fn ops_check_cycle(mut vm: Vm, container: Slot, value: Slot, label: str) -> bool {
+    if !val_is_obj(value) { return false }
+    if !val_is_obj(container) { return false }
+    let target: u32 = val_as_id(container)
+    let stamp: u32 = ops_next_stamp(mut vm)
+    if !ops_contains_slot(mut vm, target, value, 0u32, stamp) { return false }
+    vm_throw_type(mut vm, "${label} contains a circular value.")
+    true
+}
+
+// -- boundary JSON ------------------------------------------------------------------------
+
+/// An InvalidDataValue diagnostic for the boundary serializer.
+fn ops_json_invalid(msg: str) -> Diagnostic {
+    diag_new(DIAG_INVALID_DATA_VALUE, msg)
+}
+
+/// The diagnostic for a failure thrown by a toJSON call, carrying the thrown error's message when
+/// it is an Error object. The exception itself stays in the VM for the caller.
+fn ops_json_thrown(vm: Vm) -> Diagnostic {
+    if vm.has_exception && val_is_obj(vm.exception) {
+        let id: u32 = val_as_id(vm.exception)
+        if ops_obj_kind(vm, id) == KIND_ERROR {
+            let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+            if p < vm.heap.errors.len() {
+                let msg: str = str_get_utf8(vm.strs, vm.heap.errors[p].message)
+                return diag_new(DIAG_EXECUTION_FAILURE, msg)
+            }
+        }
+    }
+    diag_new(DIAG_EXECUTION_FAILURE, "")
+}
+
+/// Whether an object id is already on the JSON walk's ancestor path.
+fn ops_path_has(path: Vec<u32>, id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path[i] == id { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Writes `"key":` into the buffer, escaped as JSON requires.
+fn ops_json_push_key(mut out: std.bytes.Bytes, key: u32, is_sym: bool, vm: Vm) {
+    if is_sym { return }
+    diag_push_json_str(mut out, str_get_utf8(vm.strs, key))
+    out.push_byte(':')
+}
+
+/// One value's JSON, appended to `out`. `.Ok(false)` means the value is omitted (undefined, a
+/// dropped function, or an accessor with no value), which the caller turns into a dropped key or a
+/// null array item.
+fn ops_json_walk(mut vm: Vm, s: Slot, key: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if depth > max_depth {
+        return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Value exceeds the maximum depth of ${max_depth}."))
+    }
+    let mut_val: Slot = s
+    if val_is_obj(mut_val) {
+        if ops_obj_kind(vm, val_as_id(mut_val)) == KIND_PROMISE {
+            return .Err(ops_json_invalid("JSON.stringify received an un-awaited Promise; await it first - e.g. `const result = await load(...)`."))
+        }
+    }
+    let is_ns: bool = val_is_obj(mut_val) && ops_obj_kind(vm, val_as_id(mut_val)) == KIND_NAMESPACE
+    if !is_ns && (val_is_obj(mut_val) || val_is_big(mut_val)) {
+        let to_json: Option<Slot> = ops_get_prop(mut vm, mut_val, ATOM_TO_JSON, false)
+        if to_json is .None { return .Err(ops_json_thrown(vm)) }
+        if to_json is .Some(f) {
+            if ops_is_callable(vm, f) {
+                let r: Option<Slot> = vm_call(mut vm, f, mut_val, [val_str(key)])
+                if r is .None { return .Err(ops_json_thrown(vm)) }
+                if r is .Some(x) { mut_val = x }
+            }
+        }
+    }
+    if val_is_undef(mut_val) { return .Ok(false) }
+    if val_is_obj(mut_val) {
+        let id: u32 = val_as_id(mut_val)
+        if ops_obj_kind(vm, id) == KIND_PROMISE {
+            return .Err(ops_json_invalid("JSON.stringify received an un-awaited Promise; await it first - e.g. `const result = await load(...)`."))
+        }
+        if ops_is_callable(vm, mut_val) {
+            return ops_json_function(mut vm, mut_val, depth, mut out)
+        }
+    }
+    if val_is_num(mut_val) {
+        let x: f64 = val_as_num(mut_val)
+        if std.f64.is_finite(x) {
+            out.push_str(val_f64_to_str(x))
+        } else {
+            out.push_str("null")
+        }
+        return .Ok(true)
+    }
+    if val_is_null(mut_val) {
+        out.push_str("null")
+        return .Ok(true)
+    }
+    if val_is_bool(mut_val) {
+        if val_as_bool(mut_val) { out.push_str("true") } else { out.push_str("false") }
+        return .Ok(true)
+    }
+    if val_is_str(mut_val) {
+        diag_push_json_str(mut out, str_get_utf8(vm.strs, val_as_id(mut_val)))
+        return .Ok(true)
+    }
+    if val_is_sym(mut_val) {
+        out.push_str("{}")
+        return .Ok(true)
+    }
+    if val_is_big(mut_val) {
+        return .Err(ops_json_invalid("A BigInt cannot cross to the host; pass text instead, e.g. `String(n)`."))
+    }
+    if !val_is_obj(mut_val) { return .Ok(false) }
+    let id: u32 = val_as_id(mut_val)
+    if !ops_obj_live(vm, id) { return .Ok(false) }
+    if ops_path_has(path, id) {
+        return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Converting circular structure to JSON."))
+    }
+    let kind: u8 = vm.heap.objs[id.to_u64()].kind
+    if kind == KIND_NAMESPACE {
+        out.push_str("{}")
+        return .Ok(true)
+    }
+    if kind == KIND_SEARCH_PARAMS {
+        return ops_json_search_params(mut vm, id, mut out)
+    }
+    if kind == KIND_HEADERS {
+        return ops_json_headers(mut vm, id, depth, max_depth, mut path, mut out)
+    }
+    if kind == KIND_BOXED_PRIM {
+        let inner: Slot = ops_boxed_inner(vm, id)
+        return ops_json_walk(mut vm, inner, key, depth, max_depth, mut path, mut out)
+    }
+    path.push(id)
+    let done: Result<bool, Diagnostic> = ops_json_container(mut vm, id, kind, depth, max_depth, mut path, mut out)
+    if path.len() > 0u64 { path.truncate(path.len() - 1u64) }
+    done
+}
+
+/// A function at the boundary: functions_mode decides between an InvalidDataValue failure (only at
+/// the top level), dropping it, the text marker, and its source.
+fn ops_json_function(mut vm: Vm, s: Slot, depth: u32, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> {
+    let mode: u32 = vm.translate.functions_mode
+    if mode == 1u32 { return .Ok(false) }
+    if mode == 2u32 {
+        out.push_str("\"<function>\"")
+        return .Ok(true)
+    }
+    if mode == 3u32 {
+        let text: str = ops_fn_text(vm, s)
+        diag_push_json_str(mut out, text)
+        return .Ok(true)
+    }
+    if depth == 0u32 {
+        return .Err(ops_json_invalid("A function cannot cross to the host; return a data value instead."))
+    }
+    .Ok(false)
+}
+
+/// Element `i` of an array for the JSON walk: a sparse array keeps its indices as properties, so
+/// both layouts are read through the same key.
+fn ops_json_item(mut vm: Vm, id: u32, i: u64) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if ops_arr_sparse(vm, id) {
+        let k: u32 = str_from_u32(mut vm.strs, i.to_u32())
+        let got: Option<Slot> = ops_get_prop(mut vm, val_obj(id), k, false)
+        if got is .None { return .None }
+        if got is .Some(v) {
+            if val_is_undef(v) { return .None }
+            return .Some(v)
+        }
+        return .None
+    }
+    ops_index_read(mut vm, id, i)
+}
+
+/// The JSON of an object body: an array, set, error, typed array, Buffer, or plain object.
+fn ops_json_container(mut vm: Vm, id: u32, kind: u8, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if kind == KIND_ARRAY {
+        let n: u64 = ops_arr_len(vm, id)
+        out.push_byte('[')
+        let i: u64 = 0u64
+        while i < n {
+            if i > 0u64 { out.push_byte(',') }
+            let item: Option<Slot> = ops_json_item(mut vm, id, i)
+            if item is .Some(v) {
+                let k: u32 = str_from_u32(mut vm.strs, i.to_u32())
+                let r: Result<bool, Diagnostic> = ops_json_walk(mut vm, v, k, depth + 1u32, max_depth, mut path, mut out)
+                if r is .Err(e) { return .Err(e.clone()) }
+                if r is .Ok(wrote) {
+                    if !wrote { out.push_str("null") }
+                }
+            } else {
+                out.push_str("null")
+            }
+            i += 1u64
+        }
+        out.push_byte(']')
+        return .Ok(true)
+    }
+    if kind == KIND_SET {
+        return ops_json_set(mut vm, id, depth, max_depth, mut path, mut out)
+    }
+    if kind == KIND_ERROR {
+        return ops_json_error(mut vm, id, depth, max_depth, mut path, mut out)
+    }
+    if kind == KIND_TYPED_VIEW {
+        return ops_json_typed(mut vm, id, depth, max_depth, mut path, mut out)
+    }
+    if kind == KIND_DATE {
+        // Date.prototype.toJSON normally answered already; an invalid date has no text of its own.
+        out.push_str("null")
+        return .Ok(true)
+    }
+    ops_json_plain(mut vm, id, depth, max_depth, mut path, mut out)
+}
+
+/// A plain object as JSON: each own enumerable string key in [[OwnPropertyKeys]] order.
+fn ops_json_plain(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false)
+    out.push_byte('{')
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: PropKey = keys[i]
+        let v_opt: Option<Slot> = ops_get_prop(mut vm, val_obj(id), k.key, k.is_sym)
+        if v_opt is .None { return .Err(ops_json_thrown(vm)) }
+        if v_opt is .Some(v) {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+            let r: Result<bool, Diagnostic> = ops_json_walk(mut vm, v, k.key, depth + 1u32, max_depth, mut path, mut tmp)
+            if r is .Err(e) { return .Err(e.clone()) }
+            if r is .Ok(wrote) {
+                if wrote {
+                    if !first { out.push_byte(',') }
+                    ops_json_push_key(mut out, k.key, k.is_sym, vm)
+                    let text: str = tmp.to_str() ?? "null"
+                    out.push_str(text)
+                    first = false
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.push_byte('}')
+    .Ok(true)
+}
+
+/// A Set as a JSON array of its values.
+fn ops_json_set(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p >= vm.heap.maps.len() {
+        out.push_str("[]")
+        return .Ok(true)
+    }
+    out.push_byte('[')
+    let n: u64 = vm.heap.maps[p].entries.len()
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        let e: MapEntry = vm.heap.maps[p].entries[i]
+        if e.alive {
+            if !first { out.push_byte(',') }
+            let k: u32 = str_from_u32(mut vm.strs, i.to_u32())
+            let r: Result<bool, Diagnostic> = ops_json_walk(mut vm, e.key, k, depth + 1u32, max_depth, mut path, mut out)
+            if r is .Err(err) { return .Err(err.clone()) }
+            if r is .Ok(wrote) {
+                if !wrote { out.push_str("null") }
+            }
+            first = false
+        }
+        i += 1u64
+    }
+    out.push_byte(']')
+    .Ok(true)
+}
+
+/// An Error as `{"name":..,"message":..,<own enumerable fields>}`.
+fn ops_json_error(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    out.push_byte('{')
+    let ep: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let has_err: bool = ep < vm.heap.errors.len()
+    let name_opt: Option<Slot> = ops_get_prop(mut vm, val_obj(id), ATOM_NAME, false)
+    if name_opt is .None { return .Err(ops_json_thrown(vm)) }
+    let name_v: Slot = if name_opt is .Some(x) { x } else { SLOT_UNDEF }
+    let name_final: Slot = if val_is_undef(name_v) && has_err { val_str(vm.heap.errors[ep].kind_name) } else { name_v }
+    let name_tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let rn: Result<bool, Diagnostic> = ops_json_walk(mut vm, name_final, ATOM_NAME, depth + 1u32, max_depth, mut path, mut name_tmp)
+    if rn is .Err(err) { return .Err(err.clone()) }
+    out.push_str("\"name\":")
+    let name_text: str = name_tmp.to_str() ?? "null"
+    out.push_str(name_text)
+    let msg_opt: Option<Slot> = ops_get_prop(mut vm, val_obj(id), ATOM_MESSAGE, false)
+    if msg_opt is .None { return .Err(ops_json_thrown(vm)) }
+    let msg_v: Slot = if msg_opt is .Some(x) { x } else { SLOT_UNDEF }
+    let msg_final: Slot = if val_is_undef(msg_v) && has_err { val_str(vm.heap.errors[ep].message) } else { msg_v }
+    let msg_tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let rm: Result<bool, Diagnostic> = ops_json_walk(mut vm, msg_final, ATOM_MESSAGE, depth + 1u32, max_depth, mut path, mut msg_tmp)
+    if rm is .Err(err) { return .Err(err.clone()) }
+    out.push_str(",\"message\":")
+    let msg_text: str = msg_tmp.to_str() ?? "null"
+    out.push_str(msg_text)
+    let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: PropKey = keys[i]
+        if k.key != ATOM_NAME && k.key != ATOM_MESSAGE {
+            let v_opt: Option<Slot> = ops_get_prop(mut vm, val_obj(id), k.key, k.is_sym)
+            if v_opt is .None { return .Err(ops_json_thrown(vm)) }
+            if v_opt is .Some(v) {
+                let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+                let r: Result<bool, Diagnostic> = ops_json_walk(mut vm, v, k.key, depth + 1u32, max_depth, mut path, mut tmp)
+                if r is .Err(err) { return .Err(err.clone()) }
+                if r is .Ok(wrote) {
+                    if wrote {
+                        out.push_byte(',')
+                        ops_json_push_key(mut out, k.key, k.is_sym, vm)
+                        let text: str = tmp.to_str() ?? "null"
+                        out.push_str(text)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out.push_byte('}')
+    .Ok(true)
+}
+
+/// A TypedArray as an index-keyed object, and a Buffer as `{"type":"Buffer","data":[..]}`.
+fn ops_json_typed(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let view_opt: Option<TypedViewObj> = ops_typed_view(vm, id)
+    if view_opt is .None {
+        out.push_str("{}")
+        return .Ok(true)
+    }
+    let view: TypedViewObj = if view_opt is .Some(v) { v } else { return .Ok(true) }
+    let flags: u8 = vm.heap.objs[id.to_u64()].flags
+    let is_buffer: bool = (flags & OBJ_IS_BUFFER) != 0u8 || view.elem_kind == ELEM_U8 && vm.heap.objs[id.to_u64()].proto == vm.protos.buffer_proto.to_i32()
+    if is_buffer {
+        out.push_str("{\"type\":\"Buffer\",\"data\":[")
+        let i: u64 = 0u64
+        while i < view.elem_len {
+            if i > 0u64 { out.push_byte(',') }
+            let got: Option<Slot> = bi_typed_get_elem(vm, id, i)
+            if got is .Some(x) {
+                if val_is_num(x) { out.push_str(val_f64_to_str(val_as_num(x))) } else { out.push_str("null") }
+            } else {
+                out.push_str("null")
+            }
+            i += 1u64
+        }
+        out.push_str("]}")
+        return .Ok(true)
+    }
+    if view.elem_kind != ELEM_ARRAY_BUFFER && view.elem_kind != ELEM_DATA_VIEW {
+        if vm.json_boundary_mode == 1u8 {
+            let sid: u64 = view.store_id.to_u64()
+            out.push_str("{\"__ps_typed\":[")
+            out.push_u64(view.elem_kind.to_u64())
+            out.push_str(",[")
+            if sid < vm.heap.storages.len() && !vm.heap.storages[sid].detached {
+                let dlen: u64 = vm.heap.storages[sid].data.len()
+                if view.byte_offset <= dlen && view.byte_len <= dlen - view.byte_offset {
+                    let bi: u64 = 0u64
+                    while bi < view.byte_len {
+                        if bi > 0u64 { out.push_byte(',') }
+                        out.push_u64(vm.heap.storages[sid].data[view.byte_offset + bi].to_u64())
+                        bi += 1u64
+                    }
+                }
+            }
+            out.push_str("]]}")
+            return .Ok(true)
+        }
+        let tname: str = ops_typed_tag(view.elem_kind)
+        return .Err(ops_json_invalid("A ${tname} cannot cross to the host; pass text instead, e.g. `new TextDecoder().decode(bytes)` or `bytes.toBase64()`."))
+    }
+    out.push_byte('{')
+    let i: u64 = 0u64
+    while i < view.elem_len {
+        if i > 0u64 { out.push_byte(',') }
+        let k: u32 = str_from_u32(mut vm.strs, i.to_u32())
+        diag_push_json_str(mut out, str_get_utf8(vm.strs, k))
+        out.push_byte(':')
+        let got: Option<Slot> = bi_typed_get_elem(vm, id, i)
+        if got is .Some(x) {
+            let r: Result<bool, Diagnostic> = ops_json_walk(mut vm, x, k, depth + 1u32, max_depth, mut path, mut out)
+            if r is .Err(e) { return .Err(e.clone()) }
+            if r is .Ok(wrote) {
+                if !wrote { out.push_str("null") }
+            }
+        } else {
+            out.push_str("null")
+        }
+        i += 1u64
+    }
+    out.push_byte('}')
+    .Ok(true)
+}
+
+/// URLSearchParams as its query string, as the host boundary serializes it.
+fn ops_json_search_params(mut vm: Vm, id: u32, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> {
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p >= vm.heap.search_params.len() {
+        diag_push_json_str(mut out, "")
+        return .Ok(true)
+    }
+    let text: str = ""
+    let n: u64 = vm.heap.search_params[p].entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { text.push("&") }
+        if i == 0u64 { text.push("?") }
+        text.push(vm.heap.search_params[p].entries[i].key)
+        text.push("=")
+        text.push(vm.heap.search_params[p].entries[i].val)
+        i += 1u64
+    }
+    diag_push_json_str(mut out, text)
+    .Ok(true)
+}
+
+/// Headers as a plain object of its entries.
+fn ops_json_headers(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> {
+    let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if p >= vm.heap.headers.len() {
+        out.push_str("{}")
+        return .Ok(true)
+    }
+    out.push_byte('{')
+    let n: u64 = vm.heap.headers[p].entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { out.push_byte(',') }
+        diag_push_json_str(mut out, vm.heap.headers[p].entries[i].key)
+        out.push_byte(':')
+        diag_push_json_str(mut out, vm.heap.headers[p].entries[i].val)
+        i += 1u64
+    }
+    out.push_byte('}')
+    .Ok(true)
+}
+
+/// The result boundary: a value as the JSON text a host receives. undefined, a missing value and a
+/// non-finite number become null; BigInt and a top-level function (functions_mode 0) are
+/// InvalidDataValue; nesting deeper than `max_depth` is a RangeError-shaped failure.
+fn ops_value_to_json(mut vm: Vm, s: Slot, max_depth: u32) -> Result<str, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let path: Vec<u32> = Vec.new<u32>()
+    let r: Result<bool, Diagnostic> = ops_json_walk(mut vm, s, ATOM_EMPTY, 0u32, max_depth, mut path, mut out)
+    if r is .Err(e) { return .Err(e.clone()) }
+    let wrote: bool = if r is .Ok(x) { x } else { false }
+    if !wrote { out.push_str("null") }
+    let text: str = out.to_str() ?? "null"
+    .Ok(text)
+}

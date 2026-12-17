@@ -1,0 +1,1345 @@
+/// `ps.api`: Native in-process Blood embedding interface for PsychoScript.
+///
+/// Exposes structured `ps.Value`, `ps.Host`, `ps.Secrets`, `ps.RunSpec`, `ps.Script`, `ps.Outcome`,
+/// and `ps.run` matching Thermite's `rt.*` shapes field-for-field with zero C shims required.
+namespace ps;
+
+// ---------------------------------------------------------------------------
+// Value & Labels (matching thermite's runtime/value.blood)
+// ---------------------------------------------------------------------------
+
+/// A set of labels, sorted and without duplicates. A label is opaque text to the VM.
+struct ps.Labels {
+    items: Vec<str>
+}
+
+/// A labeled part of text: `[start, end)` in UTF-16 code units of the text, with the labels of
+/// that part. Parts are in order and apart; the text between them is plain.
+struct ps.Part {
+    start: u64
+    end: u64
+    labels: ps.Labels
+}
+
+/// A value crossing between a VM and its Blood host. A value with labels is `Labeled`, wherever
+/// it is in a tree, and never nested in another `Labeled`.
+enum ps.Value {
+    Undefined,
+    Null,
+    Bool { value: bool },
+    /// A JavaScript number with exact IEEE-754 bits (including `-0.0` and pending placeholders).
+    Number { value: f64 },
+    /// Text. `utf16` is populated only when the text holds an unpaired surrogate.
+    Str { value: str, utf16: Vec<u16> },
+    /// An array; `Hole` items are holes.
+    Array { items: Vec<ps.Value> },
+    Hole,
+    /// An object's own enumerable data properties, in the order the VM enumerates them.
+    Object { keys: Vec<str>, values: Vec<ps.Value> },
+    Map { keys: Vec<ps.Value>, values: Vec<ps.Value> },
+    Set { items: Vec<ps.Value> },
+    /// A value with labels, and for text where its labeled parts are.
+    Labeled { value: ps.Value, labels: ps.Labels, parts: Vec<ps.Part> },
+    /// A function, copied out.
+    Function,
+    /// An error: its name, message and stack (`"Error: m\n    at file:line:col"`).
+    Error { name: str, message: str, stack: str },
+    /// Bytes: a typed array or an ArrayBuffer, copied out.
+    Bytes { data: Vec<u8> },
+}
+
+fn ps.labels(items: Vec<str>) -> ps.Labels {
+    ps.Labels { items: lbl_sort_dedup(items) }
+}
+
+fn ps.no_labels() -> ps.Labels {
+    ps.Labels { items: [] }
+}
+
+fn ps.Labels.contains(l: ps.Labels, label: str) -> bool {
+    lbl_contains(l.items, label)
+}
+
+fn ps.Labels.any_prefixed(l: ps.Labels, prefix: str) -> bool {
+    lbl_any_prefixed(l.items, prefix)
+}
+
+fn ps.Labels.union(a: ps.Labels, b: ps.Labels) -> ps.Labels {
+    let all: Vec<str> = []
+    for i in 0..a.items.len() { all.push(a.items[i].clone()) }
+    for i in 0..b.items.len() { all.push(b.items[i].clone()) }
+    ps.labels(all)
+}
+
+fn ps.str(text: str) -> ps.Value {
+    ps.Value.Str { value: text.clone(), utf16: [] }
+}
+
+fn ps.num(value: f64) -> ps.Value {
+    ps.Value.Number { value: value }
+}
+
+fn ps.labeled(move value: ps.Value, move labels: ps.Labels) -> ps.Value {
+    match value {
+        ps.Value.Labeled { value: inner, labels: own, parts } => ps.Value.Labeled {
+            value: inner.clone(),
+            labels: ps.Labels.union(own, labels),
+            parts: parts.clone(),
+        },
+        other => ps.Value.Labeled { value: other.clone(), labels: labels, parts: [] },
+    }
+}
+
+fn ps.Value.unlabeled(v: ps.Value) -> ps.Value {
+    match v {
+        ps.Value.Labeled { value, .. } => value.clone(),
+        other => other.clone(),
+    }
+}
+
+fn ps.Value.text(v: ps.Value) -> Option<str> {
+    match v {
+        ps.Value.Str { value, .. } => .Some(value.clone()),
+        ps.Value.Labeled { value, .. } => ps.Value.text(value),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hooks & Diagnostics (matching thermite's runtime/hooks.blood)
+// ---------------------------------------------------------------------------
+
+copy enum ps.DecisionKind {
+    Branch,
+    Logical,
+    Nullish,
+    Iterate,
+    Key,
+    MapKey,
+    Callee,
+    Throw,
+    Sort,
+    Builtin,
+    Result,
+}
+
+struct ps.Place {
+    module: Option<str>
+    line: u32
+    column: u32
+    known: bool
+}
+
+struct ps.Origin {
+    op: str
+    inputs: Vec<ps.Value>
+}
+
+struct ps.Decision {
+    kind: ps.DecisionKind
+    labels: ps.Labels
+    at: ps.Place
+    detail: Option<str>
+    value: Option<ps.Value>
+    origin: Option<ps.Origin>
+}
+
+struct ps.Failure {
+    kind: str
+    message: str
+    suggestions: Vec<str>
+}
+
+enum ps.Verdict {
+    Allow,
+    Take { answer: bool },
+    Abort { failure: ps.Failure },
+    Throw { failure: ps.Failure },
+}
+
+struct ps.Derivation {
+    op: str
+    labels: ps.Labels
+    inputs: Vec<ps.Value>
+    result: ps.Value
+    at: ps.Place
+}
+
+enum ps.Derived {
+    Allow,
+    Give { value: ps.Value },
+    Abort { failure: ps.Failure },
+    Throw { failure: ps.Failure },
+}
+
+fn ps.failure(kind: str, message: str) -> ps.Failure {
+    ps.Failure { kind: kind.clone(), message: message.clone(), suggestions: [] }
+}
+
+fn ps.Place.describe(p: ps.Place) -> str {
+    let module: str = p.module.clone() ?? "<program>"
+    if p.known { "${module}:${p.line}" } else { module }
+}
+
+// ---------------------------------------------------------------------------
+// Host & Secrets services (matching thermite's runtime/host.blood + fetch)
+// ---------------------------------------------------------------------------
+
+enum ps.Return {
+    Value { value: ps.Value },
+    Throw { value: ps.Value },
+    Fail { failure: ps.Failure },
+    Interrupt,
+}
+
+enum ps.Resolved {
+    Bind { global: str, member: str, leading: Vec<ps.Value> },
+    Missing { failure: ps.Failure },
+}
+
+enum ps.ModuleSource {
+    Code { name: str, code: str },
+    Missing { failure: ps.Failure },
+}
+
+struct ps.FetchHeader {
+    name: str
+    value: str
+}
+
+struct ps.FetchRequest {
+    method: str
+    url: str
+    headers: Vec<ps.FetchHeader>
+    body: Vec<u8>
+}
+
+enum ps.FetchResponse {
+    Ok {
+        status: u32,
+        status_text: str,
+        headers: Vec<ps.FetchHeader>,
+        body: Vec<u8>,
+    },
+    Err { kind: str, message: str },
+    Unhandled,
+}
+
+service ps.Host {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return;
+    fn decide(d: ps.Decision) -> ps.Verdict;
+    fn derive(d: ps.Derivation) -> ps.Derived;
+    fn resolve(ns: str, path: Vec<str>) -> ps.Resolved;
+    fn module(name: str) -> ps.ModuleSource;
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse;
+}
+
+enum ps.Piece {
+    Text { bytes: Vec<u8> },
+    Secret { bytes: Vec<u8>, json: u64 },
+}
+
+service ps.Secrets {
+    fn split(data: Vec<u8>) -> Option<Vec<ps.Piece>>;
+    fn seal(bytes: Vec<u8>) -> str;
+}
+
+layer ps.NoHost: ps.Host {
+    fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
+        ps.Return.Fail { failure: ps.failure("HostFailure", "no host handler registered for '${name}'") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "no resolver registered for namespace '${ns}'") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "module '${name}' not found") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+layer ps.InternalSecrets: ps.Secrets {
+    fn split(data: Vec<u8>) -> Option<Vec<ps.Piece>> {
+        .Some([ps.Piece.Text { bytes: data.clone() }])
+    }
+    fn seal(_bytes: Vec<u8>) -> str { "" }
+}
+
+// ---------------------------------------------------------------------------
+// RunSpec, Script, Outcome (matching thermite's runtime/run.blood)
+// ---------------------------------------------------------------------------
+
+copy enum ps.Purpose { Program, Plan, Driver, Fake, Check }
+
+enum ps.Mode {
+    Plan { no_clock: str, no_random: str },
+    World,
+}
+
+enum ps.Global {
+    HostFn { name: str },
+    Value { name: str, value: ps.Value },
+    Namespace { name: str },
+}
+
+struct ps.Limits {
+    timeout_ms: Option<u64>
+    slice_ms: Option<u64>
+    max_array_length: Option<u64>
+    max_source_bytes: Option<u64>
+    max_value_depth: Option<u64>
+    max_heap_bytes: Option<u64> = .None
+    max_output_bytes: Option<u64> = .None
+    max_steps: Option<u64> = .None
+    max_objects: Option<u64> = .None
+    max_strings: Option<u64> = .None
+    max_result_bytes: Option<u64> = .None
+    names: Option<ps.LimitNames> = .None
+}
+
+struct ps.Std {
+    cwd: str
+    user_agent: str
+}
+
+struct ps.RunSpec {
+    purpose: ps.Purpose
+    mode: ps.Mode
+    labels: bool
+    derive_prefixes: Vec<str>
+    globals: Vec<ps.Global>
+    bindings: Vec<ps.Global>
+    limits: ps.Limits
+    std: Option<ps.Std>
+}
+
+struct ps.Script {
+    name: str
+    code: str
+}
+
+struct ps.RunError {
+    kind: str
+    message: str
+    line: u32
+    column: u32
+    located: bool
+    suggestions: Vec<str>
+}
+
+enum ps.RunResult {
+    Done { value: ps.Value },
+    Failed { error: ps.RunError },
+}
+
+struct ps.Outcome {
+    result: ps.RunResult
+    logs: Vec<str>
+}
+
+fn ps.limits_default() -> ps.Limits {
+    ps.Limits {
+        timeout_ms: .None,
+        slice_ms: .None,
+        max_array_length: .None,
+        max_source_bytes: .None,
+        max_value_depth: .None,
+    }
+}
+
+fn ps.run_spec_default() -> ps.RunSpec {
+    ps.RunSpec {
+        purpose: ps.Purpose.Program,
+        mode: ps.Mode.World,
+        labels: false,
+        derive_prefixes: [],
+        globals: [],
+        bindings: [],
+        limits: ps.limits_default(),
+        std: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversion helpers: Slot <-> ps.Value, ReadSite -> ps.Place, Failure -> Error
+// ---------------------------------------------------------------------------
+
+fn api_decision_kind_from_u8(kind: u8) -> ps.DecisionKind {
+    if kind == DEC_BRANCH { return ps.DecisionKind.Branch }
+    if kind == DEC_LOGICAL { return ps.DecisionKind.Logical }
+    if kind == DEC_NULLISH { return ps.DecisionKind.Nullish }
+    if kind == DEC_ITERATE { return ps.DecisionKind.Iterate }
+    if kind == DEC_KEY { return ps.DecisionKind.Key }
+    if kind == DEC_MAP_KEY { return ps.DecisionKind.MapKey }
+    if kind == DEC_CALLEE { return ps.DecisionKind.Callee }
+    if kind == DEC_THROW { return ps.DecisionKind.Throw }
+    if kind == DEC_SORT { return ps.DecisionKind.Sort }
+    if kind == DEC_BUILTIN { return ps.DecisionKind.Builtin }
+    ps.DecisionKind.Result
+}
+
+fn api_place_from_site(site: ReadSite) -> ps.Place {
+    let mod_opt: Option<str> = if site.module.len > 0u64 && site.module != "<program>" {
+        .Some(site.module.clone())
+    } else {
+        .None
+    }
+    ps.Place {
+        module: mod_opt,
+        line: site.line,
+        column: site.col,
+        known: site.has_loc,
+    }
+}
+
+fn api_label_failure_from_ps(f: ps.Failure) -> LabelFailure {
+    let sugs: Vec<str> = []
+    for i in 0..f.suggestions.len() { sugs.push(f.suggestions[i].clone()) }
+    LabelFailure {
+        kind: f.kind.clone(),
+        message: f.message.clone(),
+        suggestions: move sugs,
+    }
+}
+
+fn api_make_failure_error(mut vm: Vm, f: ps.Failure) -> Slot {
+    let kname: str = if f.kind.len > 0u64 { f.kind.clone() } else { "HostFailure" }
+    let err: Slot = vm_make_error(mut vm, "Error", f.message)
+    if val_is_obj(err) {
+        let oid_u32: u32 = val_as_id(err)
+        let oid: u64 = oid_u32.to_u64()
+        if oid < vm.heap.objs.len() && vm.heap.objs[oid].kind == KIND_ERROR {
+            let ep: u64 = vm.heap.objs[oid].payload.to_u64()
+            if ep < vm.heap.errors.len() {
+                vm.heap.errors[ep].host_kind = kname.clone()
+                let sugs: Vec<str> = []
+                for i in 0..f.suggestions.len() { sugs.push(f.suggestions[i].clone()) }
+                vm.heap.errors[ep].suggestions = move sugs
+            }
+        }
+    }
+    err
+}
+
+/// Converts a VM `Slot` to structured `ps.Value`, respecting `max_depth`, cycle detection,
+/// and a byte budget (`budget`). When `strict` is true (host calls / return value), exceeding
+/// `max_depth` or hitting a cycle returns `.Err(msg)`. When `strict` is false (hook copy-out),
+/// overflow/cycle returns `ps.Value.Undefined`.
+fn api_slot_to_value(vm: Vm, s: Slot, max_depth: u32, strict: bool) -> Result<ps.Value, str> {
+    let budget: u64 = LBL_COPY_BYTES
+    let visited: Vec<u32> = []
+    api_slot_to_value_rec(vm, s, 0u32, max_depth, strict, mut budget, mut visited)
+}
+
+priv fn api_visited_has(xs: Vec<u32>, oid: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == oid { return true }
+    }
+    false
+}
+
+priv fn api_slot_to_value_rec(
+    vm: Vm,
+    s: Slot,
+    depth: u32,
+    max_depth: u32,
+    strict: bool,
+    mut budget: u64,
+    mut visited: Vec<u32>,
+) -> Result<ps.Value, str> {
+    if depth > max_depth {
+        if strict { return .Err("Value exceeds maximum depth of ${max_depth}.") }
+        return .Ok(ps.Value.Undefined)
+    }
+    if budget < 24u64 {
+        if strict { return .Err("Value exceeds maximum copy-out byte budget.") }
+        return .Ok(ps.Value.Undefined)
+    }
+    budget -= 24u64
+
+    if val_is_lbl(s) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, s)
+        let inner: ps.Value = match api_slot_to_value_rec(vm, pair.0, depth, max_depth, strict, mut budget, mut visited) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let ls: Vec<str> = lbl_labels_of(vm, pair.1)
+        let parts: Vec<ps.Part> = []
+        let loid: u64 = val_as_id(s).to_u64()
+        if loid < vm.heap.objs.len() && vm.heap.objs[loid].kind == KIND_LABELED {
+            let lp: u64 = vm.heap.objs[loid].payload.to_u64()
+            if lp < vm.heap.labeled.len() && vm.heap.labeled[lp].kind == LBL_KIND_TEXT {
+                let np: u64 = vm.heap.labeled[lp].parts.len()
+                if np > 0u64 {
+                    parts.reserve(np)
+                    for i in 0..np {
+                        let tp: TextPart = vm.heap.labeled[lp].parts[i]
+                        parts.push(ps.Part {
+                            start: tp.start.to_u64(),
+                            end: tp.end.to_u64(),
+                            labels: ps.Labels { items: lbl_labels_of(vm, tp.set) },
+                        })
+                    }
+                }
+            }
+        }
+        return .Ok(ps.Value.Labeled {
+            value: inner,
+            labels: ps.Labels { items: move ls },
+            parts: move parts,
+        })
+    }
+    if val_is_undef(s) || val_is_sym(s) || val_is_big(s) {
+        return .Ok(ps.Value.Undefined)
+    }
+    if val_is_uninit(s) {
+        return .Ok(ps.Value.Hole)
+    }
+    if val_is_null(s) {
+        return .Ok(ps.Value.Null)
+    }
+    if val_is_bool(s) {
+        return .Ok(ps.Value.Bool { value: val_as_bool(s) })
+    }
+    if val_is_num(s) {
+        return .Ok(ps.Value.Number { value: val_as_num(s) })
+    }
+    if val_is_str(s) {
+        let sid: u32 = val_as_id(s)
+        let text: str = str_get_utf8(vm.strs, sid)
+        if text.len > budget {
+            budget = 0u64
+            if strict { return .Err("Value exceeds maximum copy-out byte budget.") }
+            return .Ok(ps.Value.Undefined)
+        }
+        budget -= text.len
+        let units: Vec<u16> = if str_is_well_formed(vm.strs, sid) { [] } else { str_to_utf16(vm.strs, sid) }
+        return .Ok(ps.Value.Str { value: move text, utf16: move units })
+    }
+    if !val_is_obj(s) {
+        return .Ok(ps.Value.Undefined)
+    }
+    let oid: u32 = val_as_id(s)
+    if oid.to_u64() >= vm.heap.objs.len() || !vm.heap.objs[oid.to_u64()].alive {
+        return .Ok(ps.Value.Undefined)
+    }
+    let kind: u8 = vm.heap.objs[oid.to_u64()].kind
+    if ops_is_callable_kind(kind) {
+        return .Ok(ps.Value.Function)
+    }
+    if kind == KIND_NAMESPACE {
+        return .Ok(ps.Value.Function)
+    }
+    if kind == KIND_ERROR {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.errors.len() {
+            let name: str = str_get_utf8(vm.strs, vm.heap.errors[p].kind_name)
+            let msg: str = str_get_utf8(vm.strs, vm.heap.errors[p].message)
+            let stk: str = str_get_utf8(vm.strs, vm.heap.errors[p].stack_str)
+            return .Ok(ps.Value.Error { name: move name, message: move msg, stack: move stk })
+        }
+        return .Ok(ps.Value.Error { name: "Error", message: "", stack: "" })
+    }
+    if kind == KIND_STORAGE {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.storages.len() && !vm.heap.storages[p].detached {
+            let d: [u8] = vm.heap.storages[p].data.view_of()
+            if d.len > budget {
+                budget = 0u64
+                if strict { return .Err("Bytes value exceeds copy-out budget.") }
+                return .Ok(ps.Value.Undefined)
+            }
+            budget -= d.len
+            let out: Vec<u8> = []
+            for i in 0..d.len { out.push(d[i]) }
+            return .Ok(ps.Value.Bytes { data: move out })
+        }
+        return .Ok(ps.Value.Bytes { data: [] })
+    }
+    if kind == KIND_TYPED_VIEW {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.typed_views.len() {
+            let tv: TypedViewObj = vm.heap.typed_views[p]
+            let sid: u64 = tv.store_id.to_u64()
+            if sid < vm.heap.storages.len() && !vm.heap.storages[sid].detached {
+                let d: [u8] = vm.heap.storages[sid].data.view_of()
+                let end: u64 = tv.byte_offset + tv.byte_len
+                if end <= d.len {
+                    if tv.byte_len > budget {
+                        budget = 0u64
+                        if strict { return .Err("Bytes value exceeds copy-out budget.") }
+                        return .Ok(ps.Value.Undefined)
+                    }
+                    budget -= tv.byte_len
+                    let out: Vec<u8> = []
+                    for i in tv.byte_offset..end { out.push(d[i]) }
+                    return .Ok(ps.Value.Bytes { data: move out })
+                }
+            }
+        }
+        return .Ok(ps.Value.Bytes { data: [] })
+    }
+    if api_visited_has(visited, oid) {
+        if strict { return .Err("Value contains a circular reference.") }
+        return .Ok(ps.Value.Undefined)
+    }
+    if depth == max_depth {
+        if strict { return .Err("Value exceeds maximum depth of ${max_depth}.") }
+        return .Ok(ps.Value.Undefined)
+    }
+    visited.push(oid)
+    let res: Result<ps.Value, str> = if kind == KIND_ARRAY {
+        let items: Vec<ps.Value> = []
+        if (vm.heap.objs[oid.to_u64()].flags & OBJ_SPARSE) != 0u8 {
+            let alen: u64 = ops_arr_len(vm, oid)
+            let cap_n: u64 = if alen < 65536u64 { alen } else { 65536u64 }
+            for i in 0..cap_n {
+                if budget < 24u64 { break }
+                let k_str: str = "${i}"
+                let found_val: Option<Slot> = .None
+                for pi in 0..vm.heap.objs[oid.to_u64()].props.len() {
+                    let pr: Prop = vm.heap.objs[oid.to_u64()].props[pi]
+                    if !pr.is_sym && (pr.flags & PROP_ACCESSOR) == 0u8 && str_get_utf8(vm.strs, pr.key) == k_str {
+                        found_val = .Some(pr.val)
+                        break
+                    }
+                }
+                match found_val {
+                    .Some(sv) => {
+                        match api_slot_to_value_rec(vm, sv, depth + 1u32, max_depth, strict, mut budget, mut visited) {
+                            .Ok(v) => items.push(move v),
+                            .Err(e) => { let _ = visited.pop() ?? 0u32; return .Err(e) },
+                        }
+                    }
+                    .None => items.push(ps.Value.Hole),
+                }
+            }
+        } else {
+            let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+            if p < vm.heap.arrays.len() {
+                let n: u64 = vm.heap.arrays[p].len()
+                for i in 0..n {
+                    if budget < 24u64 { break }
+                    let it: Slot = vm.heap.arrays[p][i]
+                    if val_is_uninit(it) {
+                        items.push(ps.Value.Hole)
+                    } else {
+                        match api_slot_to_value_rec(vm, it, depth + 1u32, max_depth, strict, mut budget, mut visited) {
+                            .Ok(v) => items.push(move v),
+                            .Err(e) => { let _ = visited.pop() ?? 0u32; return .Err(e) },
+                        }
+                    }
+                }
+            }
+        }
+        .Ok(ps.Value.Array { items: move items })
+    } else if kind == KIND_MAP {
+        let keys: Vec<ps.Value> = []
+        let vals: Vec<ps.Value> = []
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.maps.len() {
+            for i in 0..vm.heap.maps[p].entries.len() {
+                if budget < 24u64 { break }
+                let e: MapEntry = vm.heap.maps[p].entries[i]
+                if !e.alive { continue }
+                let kv: ps.Value = match api_slot_to_value_rec(vm, e.key, depth + 1u32, max_depth, strict, mut budget, mut visited) {
+                    .Ok(v) => v,
+                    .Err(err) => { let _ = visited.pop() ?? 0u32; return .Err(err) },
+                }
+                let vv: ps.Value = match api_slot_to_value_rec(vm, e.val, depth + 1u32, max_depth, strict, mut budget, mut visited) {
+                    .Ok(v) => v,
+                    .Err(err) => { let _ = visited.pop() ?? 0u32; return .Err(err) },
+                }
+                keys.push(move kv)
+                vals.push(move vv)
+            }
+        }
+        .Ok(ps.Value.Map { keys: move keys, values: move vals })
+    } else if kind == KIND_SET {
+        let items: Vec<ps.Value> = []
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.maps.len() {
+            for i in 0..vm.heap.maps[p].entries.len() {
+                if budget < 24u64 { break }
+                let e: MapEntry = vm.heap.maps[p].entries[i]
+                if !e.alive { continue }
+                let kv: ps.Value = match api_slot_to_value_rec(vm, e.key, depth + 1u32, max_depth, strict, mut budget, mut visited) {
+                    .Ok(v) => v,
+                    .Err(err) => { let _ = visited.pop() ?? 0u32; return .Err(err) },
+                }
+                items.push(move kv)
+            }
+        }
+        .Ok(ps.Value.Set { items: move items })
+    } else {
+        let keys: Vec<str> = []
+        let vals: Vec<ps.Value> = []
+        let pn: u64 = vm.heap.objs[oid.to_u64()].props.len()
+        for i in 0..pn {
+            if budget < 24u64 { break }
+            let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
+            if (pr.flags & PROP_ENUM) == 0u8 || (pr.flags & PROP_ACCESSOR) != 0u8 || pr.is_sym {
+                continue
+            }
+            let ktxt: str = str_get_utf8(vm.strs, pr.key)
+            if ktxt.len > budget { budget = 0u64; break }
+            budget -= ktxt.len
+            let vv: ps.Value = match api_slot_to_value_rec(vm, pr.val, depth + 1u32, max_depth, strict, mut budget, mut visited) {
+                .Ok(v) => v,
+                .Err(err) => { let _ = visited.pop() ?? 0u32; return .Err(err) },
+            }
+            keys.push(move ktxt)
+            vals.push(move vv)
+        }
+        .Ok(ps.Value.Object { keys: move keys, values: move vals })
+    }
+    let _ = visited.pop() ?? 0u32
+    res
+}
+
+fn api_origin_from_slot(vm: Vm, s: Slot) -> Option<ps.Origin> {
+    if !val_is_lbl(s) { return .None }
+    let oid: u64 = val_as_id(s).to_u64()
+    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_LABELED { return .None }
+    let p: u64 = vm.heap.objs[oid].payload.to_u64()
+    if p >= vm.heap.labeled.len() || vm.heap.labeled[p].kind != LBL_KIND_FROM { return .None }
+    let op: str = vm.heap.labeled[p].op.clone()
+    let cap_d: u32 = vm.limits.max_value_depth
+    let budget: u64 = LBL_COPY_BYTES
+    let visited: Vec<u32> = []
+    let ni: u64 = vm.heap.labeled[p].inputs.len()
+    let inputs: Vec<ps.Value> = Vec.with_capacity<ps.Value>(ni)
+    for i in 0..ni {
+        let inp: OriginInput = vm.heap.labeled[p].inputs[i]
+        let base_v: ps.Value = match api_slot_to_value_rec(vm, inp.val, 0u32, cap_d, false, mut budget, mut visited) {
+            .Ok(v) => v,
+            .Err(_) => ps.Value.Undefined,
+        }
+        if inp.set != 0u32 {
+            let ls: Vec<str> = lbl_labels_of(vm, inp.set)
+            inputs.push(ps.Value.Labeled { value: base_v, labels: ps.Labels { items: move ls }, parts: [] })
+        } else {
+            inputs.push(base_v)
+        }
+    }
+    .Some(ps.Origin { op: move op, inputs: move inputs })
+}
+
+/// Converts a host `ps.Value` into a VM `Slot`. Refuses `ps.Value.Labeled` with a `TypeError`
+/// when labels are disabled on `vm`.
+fn api_value_to_slot(mut vm: Vm, v: ps.Value, origin_label: str) -> Slot {
+    api_value_to_slot_rec(mut vm, v, origin_label, 0u32)
+}
+
+priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth: u32) -> Slot {
+    if depth > vm.limits.max_value_depth {
+        vm_throw_range(mut vm, "${origin_label} exceeded maximum value depth.")
+        return SLOT_UNDEF
+    }
+    match v {
+        ps.Value.Undefined => SLOT_UNDEF,
+        ps.Value.Null => SLOT_NULL,
+        ps.Value.Hole => SLOT_UNINIT,
+        ps.Value.Bool { value } => val_bool(value),
+        ps.Value.Number { value } => val_num(value),
+        ps.Value.Str { value, utf16 } => {
+            if utf16.len() > 0u64 {
+                let units: Vec<u16> = []
+                for i in 0..utf16.len() { units.push(utf16[i]) }
+                match vm_str_utf16_checked(mut vm, move units) {
+                    .Some(sid) => val_str(sid),
+                    .None => SLOT_UNDEF,
+                }
+            } else {
+                match vm_str_alloc_checked(mut vm, value) {
+                    .Some(sid) => val_str(sid),
+                    .None => SLOT_UNDEF,
+                }
+            }
+        }
+        ps.Value.Bytes { data } => {
+            let bytes: Vec<u8> = []
+            for i in 0..data.len() { bytes.push(data[i]) }
+            std_make_uint8_array(mut vm, move bytes)
+        }
+        ps.Value.Array { items } => {
+            if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
+            let aid: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+            let p: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
+            for i in 0..items.len() {
+                let elem: Slot = api_value_to_slot_rec(mut vm, items[i].clone(), origin_label, depth + 1u32)
+                if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+                vm.heap.arrays[p].push(elem)
+            }
+            val_obj(aid)
+        }
+        ps.Value.Object { keys, values } => {
+            if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
+            let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let k: u32 = match vm_intern_key(mut vm, keys[i]) { .Some(v) => v, .None => return SLOT_UNDEF }
+                let vv: Slot = api_value_to_slot_rec(mut vm, values[i].clone(), origin_label, depth + 1u32)
+                if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+                obj_define_prop(mut vm.heap, oid, k, false, vv, PROP_DEFAULT)
+            }
+            val_obj(oid)
+        }
+        ps.Value.Map { keys, values } => {
+            let mid: u32 = heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())
+            let mp: u64 = vm.heap.objs[mid.to_u64()].payload.to_u64()
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                let kv: Slot = api_value_to_slot_rec(mut vm, keys[i].clone(), origin_label, depth + 1u32)
+                if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+                let vv: Slot = api_value_to_slot_rec(mut vm, values[i].clone(), origin_label, depth + 1u32)
+                if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+                omap_set_bigints(mut vm.heap.maps[mp], vm.strs, vm.heap.bigints, kv, vv)
+            }
+            val_obj(mid)
+        }
+        ps.Value.Set { items } => {
+            let sid: u32 = heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32())
+            let sp: u64 = vm.heap.objs[sid.to_u64()].payload.to_u64()
+            for i in 0..items.len() {
+                let kv: Slot = api_value_to_slot_rec(mut vm, items[i].clone(), origin_label, depth + 1u32)
+                if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+                omap_set_bigints(mut vm.heap.maps[sp], vm.strs, vm.heap.bigints, kv, SLOT_TRUE)
+            }
+            val_obj(sid)
+        }
+        ps.Value.Labeled { value, labels, parts } => {
+            let _ = parts
+            if !vm.labels.cfg.enabled {
+                vm_throw_type(mut vm, "${origin_label} produced a labeled value, which a runtime without labels cannot hold.")
+                return SLOT_UNDEF
+            }
+            let inner: Slot = api_value_to_slot_rec(mut vm, value.clone(), origin_label, depth + 1u32)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            let ls: Vec<str> = []
+            for i in 0..labels.items.len() { ls.push(labels.items[i].clone()) }
+            lbl_make_with_labels(mut vm, inner, ls)
+        }
+        ps.Value.Error { name, message, stack } => {
+            let kname: str = if name.len > 0u64 { name.clone() } else { "Error" }
+            let err: Slot = vm_make_error(mut vm, kname, message)
+            if stack.len > 0u64 && val_is_obj(err) {
+                let oid: u32 = val_as_id(err)
+                let ep: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+                if ep < vm.heap.errors.len() {
+                    let st_id: u32 = str_alloc(mut vm.strs, stack)
+                    vm.heap.errors[ep].stack_str = st_id
+                    obj_define_prop(mut vm.heap, oid, ATOM_STACK, false, val_str(st_id), PROP_HIDDEN)
+                }
+            }
+            err
+        }
+        ps.Value.Function => SLOT_UNDEF,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native in-process entry point: `ps.run`
+// ---------------------------------------------------------------------------
+
+priv fn api_vm_limits_from_ps(lim: ps.Limits) -> VmLimits {
+    let out: VmLimits = diag_limits_default()
+    if lim.timeout_ms is .Some(t) {
+        out.has_timeout_ms = true
+        out.timeout_ms = t
+    }
+    if lim.slice_ms is .Some(s) {
+        out.has_slice_ms = true
+        out.slice_ms = s
+    }
+    if lim.max_array_length is .Some(n) {
+        out.max_array_length = n
+    }
+    if lim.max_source_bytes is .Some(n) {
+        out.max_source_bytes = n
+    }
+    if lim.max_value_depth is .Some(d) {
+        out.max_value_depth = if d > 256u64 { 256u32 } else { d.to_u32() }
+    }
+    if lim.max_heap_bytes is .Some(n) {
+        out.has_max_heap_bytes = true
+        out.max_heap_bytes = n
+    }
+    if lim.max_output_bytes is .Some(n) {
+        out.has_max_output_bytes = true
+        out.max_output_bytes = n
+    }
+    if lim.max_steps is .Some(n) {
+        out.has_max_steps = true
+        out.max_steps = n
+    }
+    if lim.max_objects is .Some(n) {
+        out.has_max_objects = true
+        out.max_objects = n
+    }
+    if lim.max_strings is .Some(n) {
+        out.has_max_strings = true
+        out.max_strings = n
+    }
+    if lim.max_result_bytes is .Some(n) {
+        out.has_max_result_bytes = true
+        out.max_result_bytes = n
+    }
+    if lim.names is .Some(ns) {
+        out.names = diag_limit_names_clone(ns)
+    }
+    out
+}
+
+fn api_run_error_from_diag(d: Diagnostic) -> ps.RunError {
+    let sugs: Vec<str> = []
+    for i in 0..d.suggestions.len() { sugs.push(d.suggestions[i].clone()) }
+    ps.RunError {
+        kind: diag_kind_name(d),
+        message: d.message.clone(),
+        line: if d.has_loc { d.line } else { 0u32 },
+        column: if d.has_loc { d.col } else { 0u32 },
+        located: d.has_loc,
+        suggestions: move sugs,
+    }
+}
+
+priv fn api_install_global_item(mut vm: Vm, g: ps.Global) {
+    match g {
+        ps.Global.HostFn { name } => {
+            let idx: u32 = host_register_fn(mut vm, name, 0u32, HOST_FLAG_SYNC | HOST_FLAG_BLOOD, 0u64, 0u64)
+            let slot: Slot = host_make_fn_slot(mut vm, idx)
+            vm_define_global(mut vm, name, slot)
+        }
+        ps.Global.Value { name, value } => {
+            let slot: Slot = api_value_to_slot(mut vm, value, "Binding '${name}'")
+            if vm.has_exception || vm.has_fatal { return }
+            vm_define_global(mut vm, name, slot)
+        }
+        ps.Global.Namespace { name } => {
+            let ns_idx: u32 = host_register_ns(mut vm, name, 0u64, 0u64, 0u64, HOST_BLOOD_NS_TAG)
+            let slot: Slot = host_make_ns(mut vm, ns_idx, -1i64, name)
+            vm_define_global(mut vm, name, slot)
+        }
+    }
+}
+
+/// Runs `script` under `spec` in-process over `ps.Host`, `ps.Secrets`, and Blood's standard
+/// `std.sys.*` services (no C-ABI `PsHostAbi` required!).
+fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+    provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
+}
+
+/// Runs `script` under `spec` in-process without OS filesystem/process/network services
+/// (for `Program`, `Plan`, `Fake`, or `Check` runs with `spec.std: .None`).
+fn ps.run_pure(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock, std.sys.Time } {
+    provide { ps.NoOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
+}
+
+/// Like `ps.run`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
+fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+    provide { ps.StdSysOs } { api_run_inner(spec, script, .None, true) }
+}
+
+/// Like `ps.run_pure`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
+fn ps.run_pure_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    provide { ps.NoOs } { api_run_inner(spec, script, .None, true) }
+}
+
+/// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (full std OS services).
+fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
+}
+
+/// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (pure, no OS std services).
+fn ps.run_pure_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock, std.sys.Time } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.NoOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
+}
+
+/// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM while caching `__ps_module`
+/// imports in `ps.CodeStore`.
+fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.StdSysOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
+}
+
+/// Runs a pre-compiled immutable `ps.Compiled` script on a fresh pure VM while caching `__ps_module`
+/// imports in `ps.CodeStore`.
+fn ps.run_pure_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.NoOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
+}
+
+/// Runs `script` with 100% worker-shareable OS-pipe `process.exec` (`ps.DirectOs`, using
+/// `std.sys.ProcSys` directly instead of `std.sys.Process`). Compiles cleanly inside `fork` workers
+/// on stock Blood 0.0.2 with zero `WinEnvRawSys`, zero `WorkerProcess` serialization, zero `/tmp`,
+/// and zero `/bin/sh`.
+fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+    provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
+}
+
+/// Like `ps.run_direct`, reusing compiled scripts and `__ps_module` imports through `ps.CodeStore`.
+fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+    provide { ps.DirectOs } { api_run_inner(spec, script, .None, true) }
+}
+
+/// Like `ps.run_direct`, running a pre-compiled immutable `ps.Compiled` script on a fresh VM.
+fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
+}
+
+/// Like `ps.run_direct_compiled`, also caching `__ps_module` imports through `ps.CodeStore`.
+fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+    let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
+    provide { ps.DirectOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
+}
+
+priv fn api_source_too_large_outcome(src: str, name: str, max_bytes: u64, logs: Vec<str>) -> ps.Outcome {
+    let msg: str = "Program is larger than ${max_bytes} bytes."
+    let raw_d: Diagnostic = diag_parse(msg, src, 0u32)
+    let formatted: Diagnostic = diag_format_parse_error(raw_d, src, name)
+    ps.Outcome {
+        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+        logs: logs.clone(),
+    }
+}
+
+priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<ps.Compiled>, use_code_store: bool) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let lim: VmLimits = api_vm_limits_from_ps(spec.limits)
+    if diag_limits_validate(lim) is .Some(msg) {
+        return ps.Outcome {
+            result: ps.RunResult.Failed {
+                error: ps.RunError {
+                    kind: "InvalidLimit",
+                    message: msg,
+                    line: 0u32,
+                    column: 0u32,
+                    located: false,
+                    suggestions: [],
+                },
+            },
+            logs: [],
+        }
+    }
+    let script_name: str = if script.name.len > 0u64 { script.name.clone() } else { "<program>" }
+
+    // Reject a compiled module passed as a top-level script.
+    if precompiled is .Some(pc) {
+        if pc.is_module {
+            return ps.Outcome {
+                result: ps.RunResult.Failed {
+                    error: ps.RunError {
+                        kind: "InvalidCompiled",
+                        message: "Cannot run a compiled module as a top-level script; pass a script compiled with ps.compile_script.",
+                        line: 0u32,
+                        column: 0u32,
+                        located: false,
+                        suggestions: [],
+                    },
+                },
+                logs: [],
+            }
+        }
+        if pc.source_bytes > lim.max_source_bytes {
+            let eff_n: str = if pc.program.module_name.len > 0u64 { pc.program.module_name.clone() } else { "<program>" }
+            return api_source_too_large_outcome(pc.program.source, eff_n, lim.max_source_bytes, [])
+        }
+    } else if script.code.len > lim.max_source_bytes {
+        return api_source_too_large_outcome(script.code, script_name, lim.max_source_bytes, [])
+    }
+
+    // Purpose.Check: syntax/compile check of a synchronous module.
+    if spec.purpose is ps.Purpose.Check {
+        let check_src: str = match precompiled {
+            .Some(pc) => pc.program.source.clone(),
+            .None => script.code.clone(),
+        }
+        let check_name: str = match precompiled {
+            .Some(pc) => if pc.program.module_name.len > 0u64 { pc.program.module_name.clone() } else { "<program>" },
+            .None => script_name.clone(),
+        }
+        if use_code_store {
+            if ps.CodeStore.get(true, false, check_name, check_src) is .Some(_) {
+                return ps.Outcome { result: ps.RunResult.Done { value: ps.Value.Undefined }, logs: [] }
+            }
+            match compiled_build(check_name, check_src, true, false, lim.max_source_bytes) {
+                .Ok(built) => {
+                    ps.CodeStore.put(built)
+                    return ps.Outcome { result: ps.RunResult.Done { value: ps.Value.Undefined }, logs: [] }
+                }
+                .Err(err_d) => {
+                    let formatted: Diagnostic = diag_format_parse_error(err_d, check_src, check_name)
+                    return ps.Outcome {
+                        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                        logs: [],
+                    }
+                }
+            }
+        }
+        let strs: StrTable = str_table_new()
+        let comp: CompileResult = comp_compile_module_with(check_src, check_name, lim.max_source_bytes, false, mut strs)
+        if !comp.ok {
+            let formatted: Diagnostic = diag_format_parse_error(comp.error, check_src, check_name)
+            return ps.Outcome {
+                result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                logs: [],
+            }
+        }
+        return ps.Outcome {
+            result: ps.RunResult.Done { value: ps.Value.Undefined },
+            logs: [],
+        }
+    }
+
+    let vm: Vm = vm_new(lim, diag_translate_default())
+    vm.use_blood_host = true
+    vm.use_code_store = use_code_store
+    match spec.mode {
+        ps.Mode.Plan { no_clock, no_random } => {
+            vm.plan_mode = true
+            vm.no_clock_msg = no_clock.clone()
+            vm.no_random_msg = no_random.clone()
+        }
+        ps.Mode.World => {
+            vm.plan_mode = false
+        }
+    }
+    if spec.labels {
+        vm.labels.cfg.enabled = true
+        let picks: Vec<str> = []
+        for i in 0..spec.derive_prefixes.len() { picks.push(spec.derive_prefixes[i].clone()) }
+        vm.labels.cfg.pick_prefixes = move picks
+    }
+    if spec.std is .Some(std_spec) {
+        vm.std_state.cfg.enabled = true
+        vm.std_state.cfg.cwd = std_spec.cwd.clone()
+        vm.std_state.cfg.user_agent = if std_spec.user_agent.len > 0u64 { std_spec.user_agent.clone() } else { "psychoscript-blood/1.0" }
+        vm.std_state.cfg.fs_restricted = false
+        vm.std_state.cfg.http_restricted = false
+        vm.std_state.cfg.http_deny_private_ips = false
+        vm.std_state.cfg.inherit_env = true
+        vm.std_state.secrets.use_host_secrets = true
+    }
+
+    vm_init_builtins(mut vm)
+    if vm.labels.cfg.enabled {
+        bi_core_install_label_globals(mut vm)
+    }
+    if vm.std_state.cfg.enabled {
+        std_install_globals(mut vm)
+        vm.std_state.secrets.use_host_secrets = true
+    }
+
+    // Install bindings first, then host globals (host globals win on name collision).
+    for i in 0..spec.bindings.len() {
+        api_install_global_item(mut vm, spec.bindings[i].clone())
+        if vm.has_exception || vm.has_fatal {
+            return api_finish_outcome(mut vm, lim)
+        }
+    }
+    for i in 0..spec.globals.len() {
+        api_install_global_item(mut vm, spec.globals[i].clone())
+        if vm.has_exception || vm.has_fatal {
+            return api_finish_outcome(mut vm, lim)
+        }
+    }
+
+    match precompiled {
+        .Some(pc) => {
+            if pc.labels == vm.labels.cfg.enabled {
+                compiled_load_script_into_vm(mut vm, pc.clone())
+            } else {
+                // Transparently recompile when caller's spec.labels differs from compiled.labels
+                // so labeled comparison/branch locations are always exact.
+                let eff_n: str = if pc.program.module_name.len > 0u64 { pc.program.module_name.clone() } else { "<program>" }
+                let comp: CompileResult = comp_compile_with(pc.program.source, eff_n, lim.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+                if !comp.ok {
+                    let formatted: Diagnostic = diag_format_parse_error(comp.error, pc.program.source, eff_n)
+                    return ps.Outcome {
+                        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                        logs: vm.logs.clone(),
+                    }
+                }
+                vm_load_program(mut vm, move comp.program)
+            }
+        }
+        .None => {
+            if use_code_store {
+                match ps.CodeStore.get(false, vm.labels.cfg.enabled, script_name, script.code) {
+                    .Some(hit) => {
+                        compiled_load_script_into_vm(mut vm, move hit)
+                    }
+                    .None => {
+                        match compiled_build(script_name, script.code, false, vm.labels.cfg.enabled, lim.max_source_bytes) {
+                            .Ok(built) => {
+                                ps.CodeStore.put(built.clone())
+                                compiled_load_script_into_vm(mut vm, move built)
+                            }
+                            .Err(err_d) => {
+                                let formatted: Diagnostic = diag_format_parse_error(err_d, script.code, script_name)
+                                return ps.Outcome {
+                                    result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                                    logs: vm.logs.clone(),
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let comp: CompileResult = comp_compile_with(script.code, script_name, lim.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+                if !comp.ok {
+                    let formatted: Diagnostic = diag_format_parse_error(comp.error, script.code, script_name)
+                    return ps.Outcome {
+                        result: ps.RunResult.Failed { error: api_run_error_from_diag(formatted) },
+                        logs: vm.logs.clone(),
+                    }
+                }
+                vm_load_program(mut vm, move comp.program)
+            }
+        }
+    }
+    vm_run_program(mut vm)
+    api_finish_outcome(mut vm, lim)
+}
+
+priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if vm.labels.has_aborted {
+        return ps.Outcome {
+            result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },
+            logs: vm.logs.clone(),
+        }
+    }
+    if vm.has_fatal {
+        return ps.Outcome {
+            result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.fatal) },
+            logs: vm.logs.clone(),
+        }
+    }
+    if vm.program_rejected || vm.has_exception {
+        let thrown: Slot = if vm.has_exception {
+            vm.exception
+        } else if !val_is_undef(vm.program_result) {
+            vm.program_result
+        } else {
+            api_newest_rejection(vm)
+        }
+        if vm.labels.live {
+            vm.labels.crossed = 0u32
+            let clean_thrown: Slot = lbl_strip_and_collect(mut vm, thrown, 0u32)
+            if !lbl_result_crossing(mut vm, "uncaught") {
+                if vm.labels.has_aborted {
+                    return ps.Outcome {
+                        result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },
+                        logs: vm.logs.clone(),
+                    }
+                }
+                let ex_slot: Slot = vm.exception
+                let ref_err: Diagnostic = rt_thrown_diag(mut vm, ex_slot)
+                vm.has_exception = false
+                return ps.Outcome {
+                    result: ps.RunResult.Failed { error: api_run_error_from_diag(ref_err) },
+                    logs: vm.logs.clone(),
+                }
+            }
+            thrown = clean_thrown
+        }
+        let err: Diagnostic = if vm.program_rejected && !vm.has_exception && val_is_undef(thrown) {
+            diag_new(DIAG_EXECUTION_FAILURE, "The program's promise was rejected without a reason.")
+        } else {
+            rt_thrown_diag(mut vm, thrown)
+        }
+        return ps.Outcome {
+            result: ps.RunResult.Failed { error: api_run_error_from_diag(err) },
+            logs: vm.logs.clone(),
+        }
+    }
+    if !vm.program_done {
+        let err: Diagnostic = diag_new(DIAG_EXECUTION_FAILURE, "The program stopped with an unresolved promise.")
+        return ps.Outcome {
+            result: ps.RunResult.Failed { error: api_run_error_from_diag(err) },
+            logs: vm.logs.clone(),
+        }
+    }
+    let result_slot: Slot = vm.program_result
+    if vm.labels.live {
+        vm.labels.crossed = 0u32
+        result_slot = lbl_strip_and_collect(mut vm, result_slot, 0u32)
+        if !lbl_result_crossing(mut vm, "") {
+            if vm.labels.has_aborted {
+                return ps.Outcome {
+                    result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },
+                    logs: vm.logs.clone(),
+                }
+            }
+            let ex_slot: Slot = vm.exception
+            let ref_err: Diagnostic = rt_thrown_diag(mut vm, ex_slot)
+            vm.has_exception = false
+            return ps.Outcome {
+                result: ps.RunResult.Failed { error: api_run_error_from_diag(ref_err) },
+                logs: vm.logs.clone(),
+            }
+        }
+    }
+    if lim.has_max_result_bytes {
+        match ops_value_to_json(mut vm, result_slot, lim.max_value_depth) {
+            .Ok(jtext) => {
+                if jtext.len > lim.max_result_bytes {
+                    let setting: str = diag_limit_name_or(lim.names.max_result_bytes, "Limits::max_result_bytes")
+                    let msg: str = "The result is ${jtext.len} bytes of JSON, over its limit of ${lim.max_result_bytes} bytes; raise ${setting}."
+                    return ps.Outcome {
+                        result: ps.RunResult.Failed {
+                            error: api_run_error_from_diag(diag_new(DIAG_RESULT_LIMIT_EXCEEDED, msg)),
+                        },
+                        logs: vm.logs.clone(),
+                    }
+                }
+            }
+            .Err(je) => {
+                return ps.Outcome {
+                    result: ps.RunResult.Failed { error: api_run_error_from_diag(je) },
+                    logs: vm.logs.clone(),
+                }
+            }
+        }
+    }
+    match api_slot_to_value(vm, result_slot, lim.max_value_depth, true) {
+        .Ok(val) => ps.Outcome {
+            result: ps.RunResult.Done { value: val },
+            logs: vm.logs.clone(),
+        },
+        .Err(msg) => ps.Outcome {
+            result: ps.RunResult.Failed {
+                error: api_run_error_from_diag(diag_new(DIAG_INVALID_DATA_VALUE, msg)),
+            },
+            logs: vm.logs.clone(),
+        },
+    }
+}
+
+priv fn api_newest_rejection(vm: Vm) -> Slot {
+    let latest: i64 = -1i64
+    let handled: i64 = -1i64
+    let i: u64 = 0u64
+    while i < vm.heap.objs.len() {
+        if vm.heap.objs[i].alive && vm.heap.objs[i].kind == KIND_PROMISE {
+            let payload: u64 = vm.heap.objs[i].payload.to_u64()
+            if payload < vm.heap.promises.len() && vm.heap.promises[payload].state == PROM_REJECTED {
+                if !val_is_undef(vm.heap.promises[payload].result) {
+                    handled = i.to_i64()
+                    if !vm.heap.promises[payload].handled { latest = i.to_i64() }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let pick: i64 = if latest >= 0i64 { latest } else { handled }
+    if pick >= 0i64 {
+        let p: u64 = vm.heap.objs[pick.to_u64()].payload.to_u64()
+        if p < vm.heap.promises.len() { return vm.heap.promises[p].result }
+    }
+    SLOT_UNDEF
+}

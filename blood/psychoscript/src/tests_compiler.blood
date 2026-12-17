@@ -1,0 +1,892 @@
+/// Unit tests for the lexer, parser, compiler and value primitives.
+namespace ps;
+
+/// The default source-size cap, so tests never depend on a caller's limit.
+priv const TC_MAX_SOURCE: u64 = 262144u64;
+
+/// Every token of `src` up to, but not including, `TOK_EOF`.
+priv fn tc_lex_all(src: str) -> Vec<Token> {
+    let lex: Lexer = lex_new(src);
+    let out: Vec<Token> = [];
+    let cur: Token = lex_next(mut lex);
+    while cur.kind != TOK_EOF {
+        out.push(cur.clone());
+        cur = lex_next(mut lex);
+    }
+    out
+}
+
+/// The first token `src` scans to.
+priv fn tc_lex_first(src: str) -> Token {
+    let lex: Lexer = lex_new(src);
+    lex.cur.clone()
+}
+
+/// Parses `src` as an expression statement and answers its arena and expression id.
+priv fn tc_parse_first_expr(src: str) -> (AstArena, u32) {
+    let r: ParseResult = ps_parse_program(src, TC_MAX_SOURCE);
+    if r.ok == false { return (ast_arena_new(), AST_NONE) }
+    let body_start: u32 = r.body_start;
+    let ar: AstArena = r.arena;
+    let sid: u32 = ar.id_pool[body_start];
+    let eid: u32 = ar.stmts[sid].a;
+    (ar, eid)
+}
+
+/// Whether `code` contains an instruction with opcode `op`.
+priv fn tc_has_op(code: Vec<Inst>, op: u8) -> bool {
+    for i in 0..code.len() {
+        if code[i].op == op { return true }
+    }
+    false
+}
+
+/// How many instructions of `code` carry opcode `op`.
+priv fn tc_count_op(code: Vec<Inst>, op: u8) -> u64 {
+    let n: u64 = 0u64;
+    for i in 0..code.len() {
+        if code[i].op == op { n = n + 1u64 }
+    }
+    n
+}
+
+/// Decimal spelling of a BigInt option; "<none>" when the operation refused.
+priv fn tc_big10(v: Option<BigIntVal>) -> str {
+    if v is .Some(b) { return big_to_str(b, 10) }
+    "<none>"
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+test "lexer separates keywords from escaped identifiers" {
+    let toks: Vec<Token> = tc_lex_all("if await true null this typeof break");
+    assert toks.len() == 7u64;
+    assert toks[0].kind == TOK_KW_IF;
+    assert toks[1].kind == TOK_KW_AWAIT;
+    assert toks[2].kind == TOK_KW_TRUE;
+    assert toks[3].kind == TOK_KW_NULL;
+    assert toks[4].kind == TOK_KW_THIS;
+    assert toks[5].kind == TOK_KW_TYPEOF;
+    assert toks[6].kind == TOK_KW_BREAK;
+    let plain: Token = tc_lex_first("name");
+    assert plain.kind == TOK_IDENT;
+    assert plain.str_val == "name";
+    let esc: Token = tc_lex_first("\\u0061bc");
+    assert esc.kind == TOK_IDENT;
+    assert esc.str_val == "abc";
+    let kw: Token = tc_lex_first("\\u0069f");
+    assert kw.kind == TOK_IDENT;
+    assert kw.str_val == "if";
+    assert lex_tok_is_ident_like(TOK_KW_IF);
+    assert !lex_tok_is_ident_like(TOK_NUM);
+}
+
+test "lexer reads every numeric radix and separator" {
+    let toks: Vec<Token> = tc_lex_all("42 0x1F 0o17 0b1010 1.5e2 1_000_000 123n 0xffn 1.");
+    assert toks.len() == 9u64;
+    assert toks[0].kind == TOK_NUM;
+    assert toks[0].num_val == 42.0;
+    assert toks[1].kind == TOK_NUM;
+    assert toks[1].num_val == 31.0;
+    assert toks[2].kind == TOK_NUM;
+    assert toks[2].num_val == 15.0;
+    assert toks[3].kind == TOK_NUM;
+    assert toks[3].num_val == 10.0;
+    assert toks[4].kind == TOK_NUM;
+    assert toks[4].num_val == 150.0;
+    assert toks[5].kind == TOK_NUM;
+    assert toks[5].num_val == 1000000.0;
+    assert toks[6].kind == TOK_BIGINT;
+    assert toks[6].str_val == "123";
+    assert toks[7].kind == TOK_BIGINT;
+    assert toks[7].str_val == "0xff";
+    assert toks[8].kind == TOK_NUM;
+    assert toks[8].num_val == 1.0;
+}
+
+test "lexer refuses malformed numeric literals" {
+    assert tc_lex_first("1__0").kind == TOK_ERROR;
+    assert tc_lex_first("0x").kind == TOK_ERROR;
+    assert tc_lex_first("0b12").kind == TOK_ERROR;
+    assert tc_lex_first("0o18").kind == TOK_ERROR;
+    assert tc_lex_first("01n").kind == TOK_ERROR;
+    assert tc_lex_first("1e").kind == TOK_ERROR;
+    let bad: Token = tc_lex_first("1__0");
+    assert bad.kind == TOK_ERROR;
+}
+
+test "lexer cooks string escapes into utf16" {
+    let t: Token = tc_lex_first("\"a\\nb\\t\\x41\\u0042\\u{1F600}\"");
+    assert t.kind == TOK_STR;
+    assert t.str_val == "a\nb\tAB\u{1f600}";
+    assert t.str_val.len == 10u64;
+    assert t.has_utf16;
+    assert t.utf16_val.len() == 8u64;
+    assert t.utf16_val[6] == 0xd83du16;
+    assert t.utf16_val[7] == 0xde00u16;
+    let ascii: Token = tc_lex_first("\"plain\"");
+    assert ascii.kind == TOK_STR;
+    assert ascii.str_val == "plain";
+    assert !ascii.has_utf16;
+    assert ascii.utf16_val.len() == 0u64;
+    let bmp: Token = tc_lex_first("\"\\u00e9\"");
+    assert bmp.has_utf16;
+    assert bmp.utf16_val.len() == 1u64;
+    assert bmp.utf16_val[0] == 0x00e9u16;
+    assert tc_lex_first("\"\\u{110000}\"").kind == TOK_ERROR;
+}
+
+test "lexer keeps lone surrogates in utf16 units" {
+    let high: Token = tc_lex_first("\"\\ud800\"");
+    assert high.kind == TOK_STR;
+    assert high.has_utf16;
+    assert high.utf16_val.len() == 1u64;
+    assert high.utf16_val[0] == 0xd800u16;
+    assert high.str_val == "\u{fffd}";
+    let low: Token = tc_lex_first("\"a\\udc00\"");
+    assert low.kind == TOK_STR;
+    assert low.utf16_val.len() == 2u64;
+    assert low.utf16_val[1] == 0xdc00u16;
+    assert low.str_val == "a\u{fffd}";
+    let pair: Token = tc_lex_first("\"\\ud83d\\ude00\"");
+    assert pair.utf16_val.len() == 2u64;
+    assert pair.utf16_val[0] == 0xd83du16;
+    assert pair.utf16_val[1] == 0xde00u16;
+    assert pair.str_val.len == 4u64;
+}
+
+test "lexer splits template chunks into head mid tail" {
+    let d: str = std.text.from_scalar(36u32);
+    let lex: Lexer = lex_new("`a${d}{x}b${d}{y}c`");
+    let head: Token = lex_next(mut lex);
+    assert head.kind == TOK_TMPL_HEAD;
+    assert head.str_val == "a";
+    assert head.raw_val == "a";
+    let first: Token = lex_next(mut lex);
+    assert first.kind == TOK_IDENT;
+    assert first.str_val == "x";
+    assert lex.cur.kind == TOK_RBRACE;
+    let mid: Token = lex_continue_template(mut lex);
+    assert mid.kind == TOK_TMPL_MID;
+    assert mid.str_val == "b";
+    assert mid.raw_val == "b";
+    let second: Token = lex_next(mut lex);
+    assert second.str_val == "y";
+    assert lex.cur.kind == TOK_RBRACE;
+    let tail: Token = lex_continue_template(mut lex);
+    assert tail.kind == TOK_TMPL_TAIL;
+    assert tail.str_val == "c";
+    assert tail.raw_val == "c";
+    let plain: Token = tc_lex_first("`plain`");
+    assert plain.kind == TOK_NO_SUB_TMPL;
+    assert plain.str_val == "plain";
+    assert plain.raw_val == "plain";
+    assert !plain.has_utf16;
+    let esc: Token = tc_lex_first("`a\\nb`");
+    assert esc.kind == TOK_NO_SUB_TMPL;
+    assert esc.str_val == "a\nb";
+    assert esc.raw_val == "a\\nb";
+    let crlf: Token = tc_lex_first("`a\r\nb`");
+    assert crlf.kind == TOK_NO_SUB_TMPL;
+    assert crlf.str_val == "a\nb";
+    assert crlf.raw_val == "a\nb";
+    let invalid: Token = tc_lex_first("`\\u{xyz}`");
+    assert invalid.kind == TOK_NO_SUB_TMPL;
+    assert invalid.cooked_invalid;
+}
+
+test "lexer rescans regexp literals but not division" {
+    let lex: Lexer = lex_new("/a\\/b/gi");
+    assert lex.cur.kind == TOK_SLASH;
+    let re: Token = lex_scan_regex(mut lex);
+    assert re.kind == TOK_REGEX;
+    assert re.start == 0u32;
+    assert re.end == 8u32;
+    assert re.str_val == "a\\/b";
+    assert re.raw_val == "gi";
+    let div: Lexer = lex_new("a / b");
+    let ident: Token = lex_next(mut div);
+    assert ident.kind == TOK_IDENT;
+    let bad: Token = lex_scan_regex(mut div);
+    assert bad.kind == TOK_ERROR;
+    assert div.error == "unterminated regular expression";
+}
+
+test "lexer tells optional chaining from a decimal point" {
+    let chain: Vec<Token> = tc_lex_all("a?.b");
+    assert chain.len() == 3u64;
+    assert chain[1].kind == TOK_QDOT;
+    assert chain[1].end == 3u32;
+    let cond: Vec<Token> = tc_lex_all("x?.5:y");
+    assert cond.len() == 5u64;
+    assert cond[1].kind == TOK_QUESTION;
+    assert cond[2].kind == TOK_NUM;
+    assert cond[2].num_val == 0.5;
+    assert cond[3].kind == TOK_COLON;
+    let qq: Vec<Token> = tc_lex_all("a ?? b");
+    assert qq[1].kind == TOK_QQ;
+}
+
+test "lexer tracks asi newlines across comments" {
+    let line: Vec<Token> = tc_lex_all("a // note\nb");
+    assert line.len() == 2u64;
+    assert !line[0].had_newline;
+    assert line[1].had_newline;
+    let block: Vec<Token> = tc_lex_all("a /* note\nd */ b");
+    assert block.len() == 2u64;
+    assert block[1].had_newline;
+    let same: Vec<Token> = tc_lex_all("a/* note */b");
+    assert same.len() == 2u64;
+    assert !same[1].had_newline;
+    let asi: Vec<Token> = tc_lex_all("return\nx");
+    assert asi.len() == 2u64;
+    assert asi[0].kind == TOK_KW_RETURN;
+    assert asi[1].kind == TOK_IDENT;
+    assert asi[1].had_newline;
+    assert !asi[0].had_newline;
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+test "parser applies binary precedence and right assoc power" {
+    let (ar, top) = tc_parse_first_expr("1 + 2 * 3 - 4;");
+    assert top != AST_NONE;
+    assert ar.exprs[top].kind == EXPR_BINARY;
+    assert ar.exprs[top].op == TOK_MINUS;
+    let left: u32 = ar.exprs[top].a;
+    assert ar.exprs[left].kind == EXPR_BINARY;
+    assert ar.exprs[left].op == TOK_PLUS;
+    assert ar.exprs[left].a != AST_NONE;
+    let mul: u32 = ar.exprs[left].b;
+    assert ar.exprs[mul].kind == EXPR_BINARY;
+    assert ar.exprs[mul].op == TOK_STAR;
+    let (pr, pw) = tc_parse_first_expr("2 ** 3 ** 2;");
+    assert pr.exprs[pw].kind == EXPR_BINARY;
+    assert pr.exprs[pw].op == TOK_STARSTAR;
+    assert pr.exprs[pr.exprs[pw].b].kind == EXPR_BINARY;
+    assert pr.exprs[pr.exprs[pw].b].op == TOK_STARSTAR;
+}
+
+test "parser nests ternary and assignment to the right" {
+    let (ar, e) = tc_parse_first_expr("a ? b : c ? d : e;");
+    assert ar.exprs[e].kind == EXPR_COND;
+    assert ar.exprs[ar.exprs[e].c].kind == EXPR_COND;
+    let (br, f) = tc_parse_first_expr("a = b = c;");
+    assert br.exprs[f].kind == EXPR_ASSIGN;
+    assert br.exprs[f].op == TOK_EQ;
+    let target: u32 = br.exprs[f].a;
+    assert br.pats[target].kind == PAT_IDENT;
+    assert br.pats[target].str_val == "a";
+    let rhs: u32 = br.exprs[f].b;
+    assert br.exprs[rhs].kind == EXPR_ASSIGN;
+    assert br.exprs[rhs].op == TOK_EQ;
+}
+
+test "parser accepts every arrow parameter form" {
+    let (a, e) = tc_parse_first_expr("x => x + 1;");
+    assert a.exprs[e].kind == EXPR_ARROW;
+    assert a.exprs[e].flag_b;
+    assert !a.exprs[e].flag_a;
+    assert a.exprs[e].d == 1u32;
+    let p0: u32 = a.id_pool[a.exprs[e].b];
+    assert a.pats[p0].kind == PAT_IDENT;
+    assert a.pats[p0].str_val == "x";
+    let (b, f) = tc_parse_first_expr("(a, b = 2, ...r) => a;");
+    assert b.exprs[f].kind == EXPR_ARROW;
+    assert b.exprs[f].d == 3u32;
+    let q0: u32 = b.id_pool[b.exprs[f].b];
+    assert b.pats[q0].kind == PAT_IDENT;
+    let q1: u32 = b.id_pool[b.exprs[f].b + 1u32];
+    assert b.pats[q1].kind == PAT_ASSIGN;
+    assert b.pats[b.pats[q1].a].kind == PAT_IDENT;
+    assert b.pats[b.pats[q1].a].str_val == "b";
+    assert b.exprs[b.pats[q1].b].kind == EXPR_NUM;
+    let q2: u32 = b.id_pool[b.exprs[f].b + 2u32];
+    assert b.pats[q2].kind == PAT_REST;
+    assert b.pats[b.pats[q2].a].str_val == "r";
+    let (c, g) = tc_parse_first_expr("async (a) => a;");
+    assert c.exprs[g].kind == EXPR_ARROW;
+    assert c.exprs[g].flag_a;
+    let (d, h) = tc_parse_first_expr("async x => x;");
+    assert d.exprs[h].kind == EXPR_ARROW;
+    assert d.exprs[h].flag_a;
+    let (i, j) = tc_parse_first_expr("() => 0;");
+    assert i.exprs[j].kind == EXPR_ARROW;
+    assert i.exprs[j].d == 0u32;
+}
+
+test "parser builds destructuring patterns for declarations and params" {
+    let r: ParseResult = ps_parse_program("let [a, , ...rest] = xs; let { b, c: d } = o;", TC_MAX_SOURCE);
+    assert r.ok;
+    let bs: u32 = r.body_start;
+    let ar: AstArena = r.arena;
+    let s0: u32 = ar.id_pool[bs];
+    assert ar.stmts[s0].kind == STMT_VAR;
+    assert ar.stmts[s0].sub_kind == VAR_LET;
+    let d0: u32 = ar.var_decls[ar.stmts[s0].a].pat;
+    assert ar.pats[d0].kind == PAT_ARRAY;
+    assert ar.pats[d0].b == 3u32;
+    let e0: u32 = ar.id_pool[ar.pats[d0].a];
+    assert ar.pats[e0].kind == PAT_IDENT;
+    assert ar.pats[e0].str_val == "a";
+    let e1: u32 = ar.id_pool[ar.pats[d0].a + 1u32];
+    assert ar.pats[e1].kind == PAT_HOLE;
+    let e2: u32 = ar.id_pool[ar.pats[d0].a + 2u32];
+    assert ar.pats[e2].kind == PAT_REST;
+    assert ar.pats[ar.pats[e2].a].str_val == "rest";
+    let s1: u32 = ar.id_pool[bs + 1u32];
+    let d1: u32 = ar.var_decls[ar.stmts[s1].a].pat;
+    assert ar.pats[d1].kind == PAT_OBJECT;
+    assert ar.pats[d1].b == 2u32;
+    let pp: u32 = ar.pats[d1].a;
+    assert ar.props[pp].shorthand;
+    assert ar.props[pp].key_str == "b";
+    assert ar.pats[ar.props[pp].val_expr].kind == PAT_IDENT;
+    let pp2: u32 = ar.pats[d1].a + 1u32;
+    assert ar.props[pp2].key_str == "c";
+    assert ar.pats[ar.props[pp2].val_expr].str_val == "d";
+    let (pr, pe) = tc_parse_first_expr("({a}, [b]) => a;");
+    assert pr.exprs[pe].kind == EXPR_ARROW;
+    assert pr.exprs[pe].d == 2u32;
+    let u0: u32 = pr.id_pool[pr.exprs[pe].b];
+    assert pr.pats[u0].kind == PAT_OBJECT;
+    let u1: u32 = pr.id_pool[pr.exprs[pe].b + 1u32];
+    assert pr.pats[u1].kind == PAT_ARRAY;
+}
+
+test "parser records object and array literal shapes" {
+    let r: ParseResult = ps_parse_program("let o = { a: 1, [k]: 2, m() { return 1; }, get g() { return 2; }, set s(v) {}, ...rest }; let arr = [1, , ...xs];", TC_MAX_SOURCE);
+    assert r.ok;
+    let bs: u32 = r.body_start;
+    let ar: AstArena = r.arena;
+    let s0: u32 = ar.id_pool[bs];
+    let o: u32 = ar.var_decls[ar.stmts[s0].a].init;
+    assert ar.exprs[o].kind == EXPR_OBJECT;
+    assert ar.exprs[o].d == 6u32;
+    let p: u32 = ar.exprs[o].c;
+    assert ar.props[p].kind == PROP_KIND_INIT;
+    assert ar.props[p].key_str == "a";
+    assert ar.exprs[ar.props[p].val_expr].kind == EXPR_NUM;
+    assert ar.props[p + 1u32].computed;
+    assert ar.props[p + 1u32].key_expr != AST_NONE;
+    assert ar.props[p + 2u32].kind == PROP_KIND_METHOD;
+    assert ar.props[p + 2u32].key_str == "m";
+    assert ar.props[p + 3u32].kind == PROP_KIND_GET;
+    assert ar.props[p + 3u32].key_str == "g";
+    assert ar.props[p + 4u32].kind == PROP_KIND_SET;
+    assert ar.props[p + 5u32].kind == PROP_KIND_SPREAD;
+    let s1: u32 = ar.id_pool[bs + 1u32];
+    let arr: u32 = ar.var_decls[ar.stmts[s1].a].init;
+    assert ar.exprs[arr].kind == EXPR_ARRAY;
+    assert ar.exprs[arr].d == 3u32;
+    let a0: u32 = ar.id_pool[ar.exprs[arr].c];
+    assert ar.exprs[a0].kind == EXPR_NUM;
+    let a1: u32 = ar.id_pool[ar.exprs[arr].c + 1u32];
+    assert ar.exprs[a1].kind == EXPR_HOLE;
+    let a2: u32 = ar.id_pool[ar.exprs[arr].c + 2u32];
+    assert ar.exprs[a2].kind == EXPR_SPREAD;
+}
+
+test "parser reads classes with extends super and accessors" {
+    let src: str = "class A extends B { constructor(x) { super(x); } m() { return super.m(); } get g() { return 1; } set g(v) {} static s() {} count = 0; }";
+    let r: ParseResult = ps_parse_program(src, TC_MAX_SOURCE);
+    assert r.ok;
+    let bs: u32 = r.body_start;
+    let ar: AstArena = r.arena;
+    let sid: u32 = ar.id_pool[bs];
+    assert ar.stmts[sid].kind == STMT_CLASS;
+    assert ar.stmts[sid].str_val == "A";
+    let heritage: u32 = ar.stmts[sid].a;
+    assert ar.exprs[heritage].kind == EXPR_IDENT;
+    assert ar.exprs[heritage].str_val == "B";
+    assert ar.stmts[sid].c == 6u32;
+    let m: u32 = ar.stmts[sid].b;
+    assert ar.props[m].kind == PROP_KIND_CTOR;
+    assert ar.props[m + 1u32].kind == PROP_KIND_METHOD;
+    assert ar.props[m + 2u32].kind == PROP_KIND_GET;
+    assert ar.props[m + 2u32].key_str == "g";
+    assert ar.props[m + 3u32].kind == PROP_KIND_SET;
+    assert ar.props[m + 4u32].kind == PROP_KIND_METHOD;
+    assert ar.props[m + 4u32].is_static;
+    assert ar.props[m + 5u32].kind == PROP_KIND_FIELD;
+    let ctor: u32 = ar.props[m].val_expr;
+    assert ar.exprs[ctor].kind == EXPR_FUNC;
+    let cbody: u32 = ar.id_pool[ar.exprs[ctor].c];
+    assert ar.stmts[cbody].kind == STMT_EXPR;
+    let call: u32 = ar.stmts[cbody].a;
+    assert ar.exprs[call].kind == EXPR_CALL;
+    assert ar.exprs[ar.exprs[call].a].kind == EXPR_SUPER;
+    let supers: u64 = 0u64;
+    for i in 0..ar.exprs.len() {
+        if ar.exprs[i].kind == EXPR_SUPER { supers = supers + 1u64 }
+    }
+    assert supers == 2u64;
+}
+
+test "parser reads all for loop heads" {
+    let src: str = "for (let i = 0; i < 3; i++) { f(i); }\nfor (let k in o) { }\nfor (const v of xs) { }\nfor await (const w of ys) { }";
+    let r: ParseResult = ps_parse_program(src, TC_MAX_SOURCE);
+    assert r.ok;
+    let bs: u32 = r.body_start;
+    let ar: AstArena = r.arena;
+    let plain: u32 = ar.id_pool[bs];
+    assert ar.stmts[plain].kind == STMT_FOR;
+    assert ar.stmts[plain].flag_a;
+    assert ar.stmts[plain].b != AST_NONE;
+    assert ar.stmts[plain].c != AST_NONE;
+    assert ar.stmts[plain].e != AST_NONE;
+    let init: u32 = ar.stmts[plain].a;
+    assert ar.stmts[init].kind == STMT_VAR;
+    assert ar.stmts[init].sub_kind == VAR_LET;
+    let in_loop: u32 = ar.id_pool[bs + 1u32];
+    assert ar.stmts[in_loop].kind == STMT_FOR_IN;
+    assert ar.stmts[in_loop].c != AST_NONE;
+    assert ar.stmts[in_loop].d != AST_NONE;
+    assert ar.stmts[ar.stmts[in_loop].d].sub_kind == VAR_LET;
+    let of_loop: u32 = ar.id_pool[bs + 2u32];
+    assert ar.stmts[of_loop].kind == STMT_FOR_OF;
+    assert ar.stmts[ar.stmts[of_loop].d].sub_kind == VAR_CONST;
+    assert !ar.stmts[of_loop].flag_a;
+    let await_loop: u32 = ar.id_pool[bs + 3u32];
+    assert ar.stmts[await_loop].kind == STMT_FOR_OF;
+    assert ar.stmts[await_loop].flag_a;
+}
+
+test "parser reads switch cases including default" {
+    let r: ParseResult = ps_parse_program("switch (x) { case 1: f(); break; default: g(); }", TC_MAX_SOURCE);
+    assert r.ok;
+    let bs: u32 = r.body_start;
+    let ar: AstArena = r.arena;
+    let sid: u32 = ar.id_pool[bs];
+    assert ar.stmts[sid].kind == STMT_SWITCH;
+    assert ar.stmts[sid].c == 2u32;
+    assert ar.exprs[ar.stmts[sid].a].kind == EXPR_IDENT;
+    let c0: u32 = ar.stmts[sid].b;
+    assert ar.cases[c0].test_expr != AST_NONE;
+    assert ar.exprs[ar.cases[c0].test_expr].kind == EXPR_NUM;
+    assert ar.cases[c0].stmts_len == 2u32;
+    assert ar.cases[c0 + 1u32].test_expr == AST_NONE;
+    assert ar.cases[c0 + 1u32].stmts_len == 1u32;
+}
+
+test "parser reads try catch and finally variants" {
+    let r: ParseResult = ps_parse_program("try { f(); } catch { g(); }", TC_MAX_SOURCE);
+    assert r.ok;
+    let bs: u32 = r.body_start;
+    let ar: AstArena = r.arena;
+    let sid: u32 = ar.id_pool[bs];
+    assert ar.stmts[sid].kind == STMT_TRY;
+    assert !ar.stmts[sid].flag_a;
+    assert !ar.stmts[sid].flag_b;
+    assert ar.stmts[sid].c != AST_NONE;
+    assert ar.stmts[sid].d == AST_NONE;
+    assert ar.stmts[sid].e == AST_NONE;
+    let r2: ParseResult = ps_parse_program("try { f(); } catch (e) { g(); } finally { h(); }", TC_MAX_SOURCE);
+    assert r2.ok;
+    let bs2: u32 = r2.body_start;
+    let ar2: AstArena = r2.arena;
+    let sid2: u32 = ar2.id_pool[bs2];
+    assert ar2.stmts[sid2].kind == STMT_TRY;
+    assert ar2.stmts[sid2].flag_a;
+    assert ar2.stmts[sid2].flag_b;
+    assert ar2.stmts[sid2].d != AST_NONE;
+    assert ar2.pats[ar2.stmts[sid2].d].str_val == "e";
+    assert ar2.stmts[ar2.stmts[sid2].c].kind == STMT_BLOCK;
+    assert ar2.stmts[ar2.stmts[sid2].e].kind == STMT_BLOCK;
+}
+
+test "parser reads labeled statements and labeled breaks" {
+    let r: ParseResult = ps_parse_program("outer: for (;;) { break outer; }", TC_MAX_SOURCE);
+    assert r.ok;
+    let bs: u32 = r.body_start;
+    let ar: AstArena = r.arena;
+    let lab: u32 = ar.id_pool[bs];
+    assert ar.stmts[lab].kind == STMT_LABELED;
+    assert ar.stmts[lab].str_val == "outer";
+    let loop_s: u32 = ar.stmts[lab].a;
+    assert ar.stmts[loop_s].kind == STMT_FOR;
+    assert ar.stmts[loop_s].b == AST_NONE;
+    let block: u32 = ar.stmts[loop_s].e;
+    assert ar.stmts[block].kind == STMT_BLOCK;
+    let brk: u32 = ar.id_pool[ar.stmts[block].a];
+    assert ar.stmts[brk].kind == STMT_BREAK;
+    assert ar.stmts[brk].str_val == "outer";
+}
+
+test "parser reads import declarations" {
+    let src: str = "import def, { a as b, c } from \"mod\";\nimport * as ns from \"m2\";\nimport { x } from \"m3\";";
+    let r: ParseResult = ps_parse_program(src, TC_MAX_SOURCE);
+    assert r.ok;
+    let bs: u32 = r.body_start;
+    let ar: AstArena = r.arena;
+    let s0: u32 = ar.id_pool[bs];
+    assert ar.stmts[s0].kind == STMT_IMPORT;
+    assert ar.stmts[s0].sub_kind == 0u8;
+    assert ar.stmts[s0].str_val == "mod";
+    assert ar.stmts[s0].d == 3u32;
+    let sp: u32 = ar.stmts[s0].c;
+    assert ar.import_specs[sp].imported == "default";
+    assert ar.import_specs[sp].local == "def";
+    assert ar.import_specs[sp + 1u32].imported == "a";
+    assert ar.import_specs[sp + 1u32].local == "b";
+    assert ar.import_specs[sp + 2u32].local == "c";
+    let s1: u32 = ar.id_pool[bs + 1u32];
+    assert ar.stmts[s1].sub_kind == 1u8;
+    assert ar.import_specs[ar.stmts[s1].c].imported == "*";
+    assert ar.import_specs[ar.stmts[s1].c].local == "ns";
+    let s2: u32 = ar.id_pool[bs + 2u32];
+    assert ar.stmts[s2].sub_kind == 2u8;
+}
+
+test "parser refuses export statements" {
+    let r: ParseResult = ps_parse_program("export const x = 1;", TC_MAX_SOURCE);
+    assert r.ok == false;
+    assert r.error.kind == DIAG_PARSE_ERROR;
+    assert r.error.message == "Exports aren't available. Return the result instead.";
+    assert r.error.has_loc;
+    assert r.error.line == 1u32;
+    assert r.error.col == 1u32;
+}
+
+test "parser refuses empty oversized and too deep sources" {
+    let empty: ParseResult = ps_parse_program("", TC_MAX_SOURCE);
+    assert empty.ok == false;
+    assert empty.error.message == "Code cannot be empty.";
+    let big: ParseResult = ps_parse_program("let x = 1;", 4u64);
+    assert big.ok == false;
+    assert big.error.message == "Program is larger than 4 bytes.";
+    assert big.error.line == 1u32;
+    assert big.error.col == 1u32;
+    let opens: str = "";
+    let closes: str = "";
+    for j in 0..2005u64 {
+        opens.push("(");
+        closes.push(")");
+    };
+    let deep: str = "${opens}1${closes}";
+    let nested: ParseResult = ps_parse_program(deep, TC_MAX_SOURCE);
+    assert nested.ok == false;
+    assert nested.error.message == "maximum parse depth exceeded";
+}
+
+test "parser reports exact line and column" {
+    let r: ParseResult = ps_parse_program("let a = 1;\nlet b = ;\n", TC_MAX_SOURCE);
+    assert r.ok == false;
+    assert r.error.has_loc;
+    assert r.error.kind == DIAG_PARSE_ERROR;
+    assert r.error.line == 2u32;
+    assert r.error.col == 9u32;
+}
+
+test "parser refuses mixing nullish with logical operators" {
+    let r: ParseResult = ps_parse_program("a ?? b || c;", TC_MAX_SOURCE);
+    assert r.ok == false;
+    assert r.error.line == 1u32;
+    let ok: ParseResult = ps_parse_program("(a ?? b) || c;", TC_MAX_SOURCE);
+    assert ok.ok;
+}
+
+test "diagnostic counts utf16 columns for wide characters" {
+    let (l1, c1) = diag_line_col("a\n\u{00e9}\u{1f600}b", 8u32);
+    assert l1 == 2u32;
+    assert c1 == 4u32;
+    let (l2, c2) = diag_line_col("a\n\u{00e9}\u{1f600}b", 2u32);
+    assert l2 == 2u32;
+    assert c2 == 1u32;
+    let (l3, c3) = diag_line_col("ab", 9u32);
+    assert l3 == 1u32;
+    assert c3 == 3u32;
+}
+
+// ---------------------------------------------------------------------------
+// Compiler
+// ---------------------------------------------------------------------------
+
+test "compiler hoists var declarations to entry" {
+    let strs: StrTable = str_table_new();
+    let r: CompileResult = comp_compile("x; var x = 1;", "mod", TC_MAX_SOURCE, mut strs);
+    assert r.ok;
+    let code: Vec<Inst> = r.program.protos[0].code.clone();
+    assert code.len() > 2u64;
+    assert code[0].op == OP_UNDEF;
+    assert code[1].op == OP_SET_LOCAL;
+    assert tc_has_op(code, OP_GET_LOCAL);
+}
+
+test "compiler hoists functions for mutual recursion" {
+    let src: str = "function even(n) { return n == 0 || odd(n - 1); } function odd(n) { return n == 0 ? false : even(n - 1); }";
+    let strs: StrTable = str_table_new();
+    let even_id: u32 = str_intern(mut strs, "even");
+    let odd_id: u32 = str_intern(mut strs, "odd");
+    let r: CompileResult = comp_compile(src, "mod", TC_MAX_SOURCE, mut strs);
+    assert r.ok;
+    assert r.program.protos.len() == 3u64;
+    let pe: i32 = -1i32;
+    let po: i32 = -1i32;
+    for i in 0..r.program.protos.len() {
+        if r.program.protos[i].name == even_id { pe = i.to_i32() }
+        if r.program.protos[i].name == odd_id { po = i.to_i32() }
+    }
+    assert pe >= 0i32;
+    assert po >= 0i32;
+    assert tc_count_op(r.program.protos[0].code.clone(), OP_CLOSURE) == 2u64;
+    assert tc_has_op(r.program.protos[pe.to_u64()].code.clone(), OP_GET_UPVAL);
+    assert tc_has_op(r.program.protos[po.to_u64()].code.clone(), OP_GET_UPVAL);
+    assert tc_has_op(r.program.protos[pe.to_u64()].code.clone(), OP_CALL);
+}
+
+test "compiler checks let and const at their temporal dead zone" {
+    let strs: StrTable = str_table_new();
+    let r: CompileResult = comp_compile("let x = 1; x;", "mod", TC_MAX_SOURCE, mut strs);
+    assert r.ok;
+    assert tc_has_op(r.program.protos[0].code.clone(), OP_UNINIT);
+    assert tc_has_op(r.program.protos[0].code.clone(), OP_GET_LOCAL_CHK);
+    let strs2: StrTable = str_table_new();
+    let r2: CompileResult = comp_compile("const c = 1; c = 2;", "mod", TC_MAX_SOURCE, mut strs2);
+    assert r2.ok;
+    assert tc_has_op(r2.program.protos[0].code.clone(), OP_THROW_CONST);
+}
+
+test "compiler captures closure bindings as upvalues" {
+    let src: str = "function outer() { let x = 1; function inner() { return x; } return inner; }";
+    let strs: StrTable = str_table_new();
+    let outer_id: u32 = str_intern(mut strs, "outer");
+    let inner_id: u32 = str_intern(mut strs, "inner");
+    let r: CompileResult = comp_compile(src, "mod", TC_MAX_SOURCE, mut strs);
+    assert r.ok;
+    assert r.program.protos.len() == 3u64;
+    let po: i32 = -1i32;
+    let pi: i32 = -1i32;
+    for i in 0..r.program.protos.len() {
+        if r.program.protos[i].name == outer_id { po = i.to_i32() }
+        if r.program.protos[i].name == inner_id { pi = i.to_i32() }
+    }
+    assert po >= 0i32;
+    assert pi >= 0i32;
+    assert r.program.protos[pi.to_u64()].captures.len() == 1u64;
+    assert r.program.protos[pi.to_u64()].captures[0].is_local;
+    assert tc_has_op(r.program.protos[po.to_u64()].code.clone(), OP_NEW_CELL);
+    assert tc_has_op(r.program.protos[pi.to_u64()].code.clone(), OP_GET_UPVAL_CHK);
+}
+
+test "compiler clones a captured for let cell" {
+    let src: str = "for (let i = 0; i < 3; i++) { g(() => i); }";
+    let strs: StrTable = str_table_new();
+    let r: CompileResult = comp_compile(src, "mod", TC_MAX_SOURCE, mut strs);
+    assert r.ok;
+    let code: Vec<Inst> = r.program.protos[0].code.clone();
+    assert tc_count_op(code.clone(), OP_NEW_CELL) >= 2u64;
+    assert !tc_has_op(code.clone(), OP_FOR_LOOP_LT);
+    assert tc_has_op(code.clone(), OP_GET_CELL);
+    assert tc_has_op(code, OP_CLOSURE);
+}
+
+test "compiler fuses a counted for loop" {
+    let src: str = "for (let i = 0; i < 10; i++) { g(i); }";
+    let strs: StrTable = str_table_new();
+    let r: CompileResult = comp_compile(src, "mod", TC_MAX_SOURCE, mut strs);
+    assert r.ok;
+    let code: Vec<Inst> = r.program.protos[0].code.clone();
+    assert tc_has_op(code.clone(), OP_FOR_LOOP_LT);
+    assert tc_has_op(code.clone(), OP_INC_LOCAL);
+    assert !tc_has_op(code, OP_NEW_CELL);
+}
+
+test "compiler rejects with debugger and new target" {
+    let s1: StrTable = str_table_new();
+    let with_r: CompileResult = comp_compile("with (o) { p }", "mod", TC_MAX_SOURCE, mut s1);
+    assert with_r.ok;
+    assert tc_has_op(with_r.program.protos[0].code.clone(), OP_THROW_UNSUPPORTED);
+    let s2: StrTable = str_table_new();
+    let dbg: CompileResult = comp_compile("debugger;", "mod", TC_MAX_SOURCE, mut s2);
+    assert dbg.ok;
+    assert tc_has_op(dbg.program.protos[0].code.clone(), OP_THROW_UNSUPPORTED);
+    let src: str = "function f() { return new.target; }";
+    let s3: StrTable = str_table_new();
+    let f_id: u32 = str_intern(mut s3, "f");
+    let meta: CompileResult = comp_compile(src, "mod", TC_MAX_SOURCE, mut s3);
+    assert meta.ok;
+    let pf: i32 = -1i32;
+    for i in 0..meta.program.protos.len() {
+        if meta.program.protos[i].name == f_id { pf = i.to_i32() }
+    }
+    assert pf >= 0i32;
+    assert tc_has_op(meta.program.protos[pf.to_u64()].code.clone(), OP_THROW_UNSUPPORTED);
+}
+
+test "compiler surfaces parse errors without a program" {
+    let strs: StrTable = str_table_new();
+    let r: CompileResult = comp_compile("export const x = 1;", "mod", TC_MAX_SOURCE, mut strs);
+    assert r.ok == false;
+    assert r.program.protos.len() == 0u64;
+    assert r.error.kind == DIAG_PARSE_ERROR;
+    assert r.error.message == "Exports aren't available. Return the result instead.";
+}
+
+// ---------------------------------------------------------------------------
+// Value and BigInt
+// ---------------------------------------------------------------------------
+
+test "value roundtrips every slot payload kind" {
+    let n: Slot = val_num(1.5);
+    assert val_is_num(n);
+    assert val_as_num(n) == 1.5;
+    assert !val_is_str(n);
+    let i: Slot = val_int(-3i32);
+    assert val_is_num(i);
+    assert val_as_num(i) == -3.0;
+    let u: Slot = val_u32(7u32);
+    assert val_as_num(u) == 7.0;
+    assert val_is_bool(SLOT_TRUE);
+    assert val_as_bool(SLOT_TRUE);
+    assert !val_as_bool(SLOT_FALSE);
+    assert val_tag(SLOT_TRUE) == TAG_BOOL;
+    assert val_is_undef(SLOT_UNDEF);
+    assert val_is_null(SLOT_NULL);
+    assert val_is_nullish(SLOT_UNDEF);
+    assert val_is_nullish(SLOT_NULL);
+    assert !val_is_nullish(SLOT_FALSE);
+    assert val_is_uninit(SLOT_UNINIT);
+    let s: Slot = val_str(42u32);
+    assert val_is_str(s);
+    assert !val_is_obj(s);
+    assert val_as_id(s) == 42u32;
+    assert val_tag(s) == TAG_STR;
+    let o: Slot = val_obj(9u32);
+    assert val_is_obj(o);
+    assert val_as_id(o) == 9u32;
+    let sym: Slot = val_sym(3u32);
+    assert val_is_sym(sym);
+    assert val_as_id(sym) == 3u32;
+    let b: Slot = val_big(5u32);
+    assert val_is_big(b);
+    assert val_as_id(b) == 5u32;
+    let tok: Slot = val_token(0x1234u64);
+    assert val_is_token(tok);
+    assert val_as_token(tok) == 0x1234u64;
+    assert val_tag(SLOT_UNDEF) == TAG_UNDEF;
+    let nan_const: Slot = SLOT_NAN;
+    assert val_num(std.f64.NAN).raw == nan_const.raw;
+    let neg_zero: Slot = SLOT_NEG_ZERO;
+    assert neg_zero.raw == 0x8000_0000_0000_0000u64;
+}
+
+test "value converts js numbers to int32 and uint32" {
+    assert val_to_uint32(-1.0) == 4294967295u32;
+    assert val_to_uint32(std.f64.NAN) == 0u32;
+    assert val_to_uint32(4294967296.0) == 0u32;
+    assert val_to_uint32(4294967295.0) == 4294967295u32;
+    assert val_to_int32(2147483648.0) == -2147483648i32;
+    assert val_to_int32(2147483647.9) == 2147483647i32;
+    assert val_to_int32(-1.9) == -1i32;
+    assert val_to_int32(4294967297.0) == 1i32;
+    assert val_to_int32(-2147483649.0) == 2147483647i32;
+}
+
+test "value formats f64 exactly like number tostring" {
+    assert val_f64_to_str(0.0) == "0";
+    assert val_f64_to_str(std.f64.from_bits(0x8000_0000_0000_0000u64)) == "0";
+    assert val_f64_to_str(std.f64.NAN) == "NaN";
+    assert val_f64_to_str(std.f64.INFINITY) == "Infinity";
+    assert val_f64_to_str(std.f64.NEG_INFINITY) == "-Infinity";
+    assert val_f64_to_str(1e21) == "1e+21";
+    assert val_f64_to_str(1e-7) == "1e-7";
+    assert val_f64_to_str(1e20) == "100000000000000000000";
+    assert val_f64_to_str(1e-6) == "0.000001";
+    assert val_f64_to_str(0.1) == "0.1";
+    assert val_f64_to_str(-123.5) == "-123.5";
+}
+
+test "value parses strings exactly like tonumber" {
+    assert val_str_to_f64("") == 0.0;
+    assert val_str_to_f64("  42  ") == 42.0;
+    assert val_str_to_f64("\n\t42\u{feff}") == 42.0;
+    assert val_str_to_f64("\u{00a0}7") == 7.0;
+    assert val_str_to_f64("0x1f") == 31.0;
+    assert val_str_to_f64("0o17") == 15.0;
+    assert val_str_to_f64("0b101") == 5.0;
+    assert val_str_to_f64("+Infinity") == std.f64.INFINITY;
+    assert val_str_to_f64("-Infinity") == std.f64.NEG_INFINITY;
+    assert val_str_to_f64("1e3") == 1000.0;
+    assert val_str_to_f64(".5") == 0.5;
+    assert std.f64.is_nan(val_str_to_f64("abc"));
+    assert std.f64.is_nan(val_str_to_f64("0x"));
+    assert std.f64.is_nan(val_str_to_f64("1_0"));
+    assert val_is_neg_zero(val_str_to_f64("-0"));
+}
+
+test "value rounds f64 to binary16" {
+    assert val_f16round(1.0) == 1.0;
+    assert val_f16round(-1.0) == -1.0;
+    assert val_f16round(65520.0) == std.f64.INFINITY;
+    assert val_f16round(65519.0) == 65504.0;
+    assert val_f16round(1.00048828125) == 1.0;
+    assert val_f16round(-1.00048828125) == -1.0;
+    assert val_f16round(2049.0) == 2048.0;
+    assert val_f16round(0.1) == 0.0999755859375;
+    assert val_f16round(0.00006103515625) == 0.00006103515625;
+    assert val_f16round(5.960464477539063e-8) == 5.960464477539063e-8;
+    assert val_is_neg_zero(val_f16round(std.f64.from_bits(0x8000_0000_0000_0000u64)));
+    assert std.f64.is_nan(val_f16round(std.f64.NAN));
+}
+
+test "value does bigint arithmetic with signs" {
+    assert tc_big10(big_add(big_from_i64(1i64), big_from_i64(2i64))) == "3";
+    assert tc_big10(big_add(big_from_i64(-5i64), big_from_i64(2i64))) == "-3";
+    assert tc_big10(big_sub(big_from_i64(1i64), big_from_i64(2i64))) == "-1";
+    assert tc_big10(big_mul(big_from_i64(-6i64), big_from_i64(7i64))) == "-42";
+    assert tc_big10(big_mul(big_from_i64(-6i64), big_from_i64(-7i64))) == "42";
+    assert tc_big10(big_div(big_from_i64(7i64), big_from_i64(2i64))) == "3";
+    assert tc_big10(big_div(big_from_i64(-7i64), big_from_i64(2i64))) == "-3";
+    assert tc_big10(big_rem(big_from_i64(-7i64), big_from_i64(2i64))) == "-1";
+    assert tc_big10(big_pow(big_from_i64(2i64), big_from_i64(10i64))) == "1024";
+    assert tc_big10(big_pow(big_from_i64(-1i64), big_from_i64(3i64))) == "-1";
+    assert tc_big10(big_pow(big_from_i64(5i64), big_zero())) == "1";
+    assert !(big_pow(big_from_i64(2i64), big_from_i64(-1i64)) is .Some(_));
+    assert !(big_div(big_from_i64(1i64), big_zero()) is .Some(_));
+    assert !(big_rem(big_from_i64(1i64), big_zero()) is .Some(_));
+    assert tc_big10(big_add(big_from_i64(0i64), big_from_i64(0i64))) == "0";
+}
+
+test "value does bigint bit operations and narrowing" {
+    assert big_to_str(big_shl(big_from_i64(1i64), big_from_i64(8i64)) ?? big_zero(), 10) == "256";
+    assert big_to_str(big_shr(big_from_i64(256i64), big_from_i64(4i64)) ?? big_zero(), 10) == "16";
+    assert big_to_str(big_shr(big_from_i64(-1i64), big_from_i64(4i64)) ?? big_zero(), 10) == "-1";
+    assert !(big_shl(big_from_i64(1i64), big_from_i64(-1i64)) is .Some(_));
+    assert big_to_str(big_bitand(big_from_u64(12u64), big_from_u64(6u64)), 10) == "4";
+    assert big_to_str(big_bitor(big_from_u64(12u64), big_from_u64(6u64)), 10) == "14";
+    assert big_to_str(big_bitxor(big_from_u64(12u64), big_from_u64(6u64)), 10) == "10";
+    assert big_to_str(big_bitnot(big_from_i64(0i64)), 10) == "-1";
+    assert big_to_str(big_as_int_n(8u64, big_from_u64(255u64)), 10) == "-1";
+    assert big_to_str(big_as_uint_n(8u64, big_from_i64(-1i64)), 10) == "255";
+    assert big_to_str(big_as_int_n(8u64, big_from_u64(127u64)), 10) == "127";
+    assert big_to_str(big_as_uint_n(0u64, big_from_u64(9u64)), 10) == "0";
+    assert big_to_str(big_as_int_n(0u64, big_from_u64(9u64)), 10) == "0";
+}
+
+test "value parses and formats bigints in any radix" {
+    assert tc_big10(big_from_str("123456789012345678901234567890")) == "123456789012345678901234567890";
+    assert tc_big10(big_from_str("  -42 ")) == "-42";
+    assert tc_big10(big_from_str("0x1f")) == "31";
+    assert tc_big10(big_from_str("0o17")) == "15";
+    assert tc_big10(big_from_str("0b1010")) == "10";
+    assert !(big_from_str("nope") is .Some(_));
+    assert !(big_from_str("") is .Some(_));
+    assert !(big_from_str("-0x10") is .Some(_));
+    assert big_bit_len(big_from_u64(255u64)) == 8u64;
+    assert big_bit_len(big_zero()) == 0u64;
+    assert big_cmp(big_from_i64(-1i64), big_from_i64(1i64)) == -1i32;
+    assert big_cmp(big_from_i64(1i64), big_from_i64(-1i64)) == 1i32;
+    assert big_cmp(big_from_i64(1i64), big_from_i64(1i64)) == 0i32;
+    assert big_eq(big_from_i64(7i64), big_from_i64(7i64));
+    assert big_is_zero(big_zero());
+    assert !big_is_zero(big_from_i64(1i64));
+    assert big_to_str(big_from_u64(255u64), 16) == "ff";
+    assert big_to_str(big_from_i64(-255i64), 16) == "-ff";
+    assert big_to_str(big_from_u64(5u64), 2) == "101";
+    assert big_to_str(big_from_u64(255u64), 10) == "255";
+}

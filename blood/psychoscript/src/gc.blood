@@ -1,0 +1,1162 @@
+namespace ps;
+
+// The runtime's collector: a tri-colour mark-sweep over `Heap` objects with the Hayes ephemeron
+// fixpoint that makes `WeakMap`/`WeakSet` weak in both directions. Nothing here owns memory beyond
+// the mark sets; a collection mutates the caller's `Heap` and `StrTable` in place.
+//
+// The two entry points answer different questions and must not be confused:
+//
+// * `gc_collect` decides what is *unreachable* and reclaims it. Built-in objects (ids below
+//   `heap.builtin_watermark`, or carrying `OBJ_BUILTIN`) and the base atoms are permanent roots;
+//   every other object must be reachable from the `roots` the caller packs, or it is swept. A
+//   swept object keeps its id in `heap.free_objs`, loses its properties, and has its side-arena
+//   storage replaced with a fresh empty owner so the memory really goes back.
+// * `gc_measure_bytes` decides how many bytes a *reachable* heap costs, without touching a thing.
+//   It uses the same reachability and ephemeron rules as `gc_collect`, so a measured heap can never
+//   be larger than what the collector would keep, but it counts built-ins and base atoms as zero:
+//   they are the runtime's fixed cost, not the program's.
+//
+// Marking is iterative. `gc_drain` walks a growable `Vec<u32>` worklist from a cursor, so a deep
+// prototype chain or a generator frame graph cannot overflow the stack. Cells are marked through
+// `gc_mark_cell`, which both prevents a `cell -> closure -> cell` cycle from looping and lets the
+// caller hand over the whole cell arena once instead of chasing it per frame.
+//
+// Ephemerons: a `WeakMap` never keeps its keys alive, and a value is reachable only when its key
+// is. So `gc_ephemerons` repeats `drain -> scan every live weak container -> mark newly reachable
+// values` until a full scan marks nothing new, and `gc_weak_sweep` then drops every entry whose key
+// object is still `GC_WHITE`. That deletion is what makes a `WeakMap` observe collection. Both
+// steps are skipped when the heap owns no map arena at all, which is every program that never
+// builds a `Map`, `Set`, `WeakMap` or `WeakSet`.
+//
+// Bigints are marked and measured like strings but never swept, because the heap gives them no
+// free list; only objects and strings are recycled here.
+
+/// Tri-colour mark values. `GC_WHITE` is unvisited, `GC_GREY` is queued on the worklist, `GC_BLACK`
+/// is traced, and `GC_FREE` is memory the heap already reclaimed. The marker never resurrects
+/// `GC_FREE`: a stale `Slot` pointing at a reclaimed id must not keep the heap alive.
+const GC_WHITE: u8 = 0u8
+const GC_GREY: u8 = 1u8
+const GC_BLACK: u8 = 2u8
+const GC_FREE: u8 = 3u8
+
+/// The reachable-heap model, in bytes. A live user object always costs `HEAP_OBJECT_BYTES` plus
+/// `HEAP_PROPERTY_BYTES` per live property, and its kind's side arena adds `HEAP_ELEMENT_BYTES` per
+/// element, `HEAP_ENTRY_BYTES` per map/set entry, or the bytes of a shared `BytesStorage`. Strings
+/// and bigints are measured on their own lines.
+const HEAP_OBJECT_BYTES: u64 = 64u64
+const HEAP_PROPERTY_BYTES: u64 = 32u64
+const HEAP_ELEMENT_BYTES: u64 = 16u64
+const HEAP_ENTRY_BYTES: u64 = 32u64
+const HEAP_STRING_BYTES: u64 = 16u64
+const HEAP_BIGINT_BYTES: u64 = 16u64
+
+/// The first collection trigger and the smallest trigger a collection may leave behind, in live
+/// objects. Survivors set the next trigger to `live + max(live, GC_FLOOR)`, so a program that keeps
+/// its heap small does not collect once per allocation.
+const GC_INITIAL_TRIGGER: u64 = 8192u64
+const GC_FLOOR: u64 = 8192u64
+
+/// A measurement is due once `objects + strings` grows by at least this many units, or by half of
+/// what the last measurement saw when that is larger. Re-measuring a heap that barely changed wastes
+/// a walk; skipping a doubling hides real growth.
+const GC_METER_MIN_GROWTH: u64 = 4096u64
+
+/// The same growth step for an *unbounded* heap. A program with no `max_heap_bytes` is in no danger,
+/// so collecting it every few thousand allocations only buys mark-sweep time; 128 KiB is twice the
+/// Rust collector's first trigger (`FIRST` in `collector.rs`). Bounded heaps keep the tight
+/// `GC_METER_MIN_GROWTH` so an adversarial limit is enforced as early as it is today.
+const GC_UNBOUNDED_GROWTH: u64 = 131072u64
+
+/// Charged bytes between collection rounds on an unbounded heap: 512 KiB. A burst of typed-array
+/// or host-buffer allocation must not collect the whole heap every few allocations, and with no
+/// limit configured there is nothing to enforce by walking early.
+const GC_UNBOUNDED_SLACK: u64 = 524288u64
+
+/// Charged bytes are paced at an eighth of a configured limit, never below this many bytes, so a
+/// tiny limit is still checked before a program can allocate megabytes past it.
+const GC_METER_MIN_CHARGE: u64 = 1024u64
+
+/// Charged bytes per limit unit: one measurement round per eighth of the allowed heap.
+const GC_METER_SLACK_DIV: u64 = 8u64
+
+/// The mark sets a collection keeps between runs, plus the counters the VM reports.
+///
+/// `colors` is indexed by object id and always as long as `heap.objs`; `str_marked` is indexed by
+/// `StrId` and always as long as `strs.entries`; `cell_marked` is indexed by cell id and always as
+/// long as the cell arena the caller passes. Resizing them in `gc_reset_marks` is what lets the VM
+/// allocate new ids between collections without the marker ever reading a stale byte.
+struct GcState {
+    colors: Vec<u8>
+    str_marked: Vec<u8>
+    cell_marked: Vec<u8>
+    live_objs: u64
+    peak_objs: u64
+    collections: u64
+    trigger: u64
+}
+
+/// The allocation pace between measurements.
+///
+/// `spent` is bytes charged since the last `gc_meter_record`, `measured` is the last reachable-heap
+/// byte count, and `heap_len`/`str_len` are the object and string counts the measurement saw. The
+/// meter never measures on its own: the VM asks with `gc_meter_needs_measure`, measures with
+/// `gc_measure_bytes`, records with `gc_meter_record`, and only then learns whether the heap limit
+/// was exceeded.
+struct HeapMeter {
+    limit: u64
+    has_limit: bool
+    spent: u64
+    measured: u64
+    measures: u64
+    heap_len: u64
+    str_len: u64
+}
+
+/// A fresh collector: empty mark sets, no collections yet, and the first trigger.
+fn gc_new() -> GcState {
+    let colors: Vec<u8> = []
+    let str_marked: Vec<u8> = []
+    let cell_marked: Vec<u8> = []
+    GcState {
+        colors
+        str_marked
+        cell_marked
+        live_objs: 0u64
+        peak_objs: 0u64
+        collections: 0u64
+        trigger: GC_INITIAL_TRIGGER
+    }
+}
+
+/// Mark and sweep one heap. `roots` must carry every `Slot` the runtime can still reach without
+/// going through the heap: the value stack, each frame's locals and operand stack, the global
+/// object's bindings, coroutine and generator resumes, queued jobs, pending host calls, session
+/// exports, and the program's template and constant slots. Anything missing from `roots` is treated
+/// as garbage, so the caller packs the list once per collection and passes it whole.
+///
+/// `cells` is the cell arena, not a root set: a cell is marked only when a reachable closure names it
+/// through `ClosureObj.upvals`, which is exactly JavaScript's captured-variable lifetime.
+///
+/// Returns how many objects this collection freed.
+fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>) -> u64 {
+    strs.sole_grow_id = STR_NO_GROW
+    gc_reset_marks(mut gc, heap, strs, cells)
+    let big_marks: Vec<u8> = []
+    let grey: Vec<u32> = []
+    gc_mark_builtins(mut gc, heap, mut grey, strs)
+    for r in roots {
+        gc_mark_slot(mut gc, mut grey, mut big_marks, 0u64, r)
+    }
+    gc_ephemerons(mut gc, heap, mut grey, cells, 0u64, mut big_marks)
+    let stores: Vec<u32> = gc_live_stores(gc, heap)
+    gc_weak_sweep(mut heap, gc)
+    let freed: u64 = gc_sweep_objs(mut gc, mut heap, stores)
+    gc_sweep_strs(mut gc, mut strs)
+    let live: u64 = gc.live_objs
+    if live > gc.peak_objs { gc.peak_objs = live }
+    gc.collections += 1u64
+    let growth: u64 = if live > GC_FLOOR { live } else { GC_FLOOR }
+    gc.trigger = live + growth
+    freed
+}
+
+/// Measure the reachable heap in bytes, without mutating the heap or the string table.
+///
+/// Counting rules, in order:
+/// * every live reachable user object: `HEAP_OBJECT_BYTES + props * HEAP_PROPERTY_BYTES + kind`;
+/// * its kind's side arena: elements, entries, or a shared `BytesStorage`;
+/// * each shared `BytesStorage` byte exactly once, however many typed-array views alias it;
+/// * each live non-base `StrId` exactly once: `HEAP_STRING_BYTES + utf8 bytes + 2 * utf16_units`;
+/// * each grow buffer a live pinned string still reads exactly once, at its whole length, because
+///   the pin list keeps every byte of it alive however short the slice that reaches it;
+/// * every bigint in the bigint arena whose limbs are wider than the inline value: its
+///   `heap_bigint_bytes`. The arena has no free list, so a dead bigint still occupies memory and
+///   must still count, or dead-BigInt churn would never respect `max_heap_bytes`.
+///
+/// Built-in objects (below `heap.builtin_watermark` or flagged `OBJ_BUILTIN`), built-in prototypes,
+/// and the base atoms count zero: they are the runtime's fixed cost, identical for every program.
+/// `log_bytes` is added unchanged, because the console log is heap the program caused.
+fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>, log_bytes: u64) -> u64 {
+    let marks: GcState = gc_marks_for(heap, strs, cells)
+    let big_count: u64 = heap.bigints.len()
+    let big_marks: Vec<u8> = gc_zeroes(big_count)
+    let grey: Vec<u32> = []
+    gc_mark_builtins(mut marks, heap, mut grey, strs)
+    for r in roots {
+        gc_mark_slot(mut marks, mut grey, mut big_marks, big_count, r)
+    }
+    gc_ephemerons(mut marks, heap, mut grey, cells, big_count, mut big_marks)
+    let total: u64 = log_bytes
+    let counted: Vec<u32> = []
+    // Built-ins count zero whether they are below the watermark or pinned above it, so the cheap
+    // index compare comes first and the arena reads are left to the user objects behind it.
+    let wm: u64 = heap.builtin_watermark.to_u64()
+    let n: u64 = heap.objs.len()
+    for oid in 0..n {
+        if oid < wm { continue }
+        if !heap.objs[oid].alive { continue }
+        let color: u8 = marks.colors[oid]
+        if color != GC_GREY && color != GC_BLACK { continue }
+        let flags: u8 = heap.objs[oid].flags
+        if (flags & OBJ_BUILTIN) != 0u8 { continue }
+        total += HEAP_OBJECT_BYTES
+        total += heap.objs[oid].props.len() * HEAP_PROPERTY_BYTES
+        let kind: u8 = heap.objs[oid].kind
+        let payload: u64 = heap.objs[oid].payload.to_u64()
+        total += gc_kind_bytes(heap, kind, payload, mut counted)
+    }
+    // A grow-backed string is a window into a buffer the pin list keeps alive, so its slice length
+    // says nothing about the bytes it holds down: a live two-byte slice of a 4 MB builder must
+    // charge 4 MB. The entry pays only its header here and `buf_counted` records the buffer, which
+    // is charged once at its real length below, so 100 slices of one 4 KB arena block cost 4 KB.
+    let buf_counted: std.bytes.Bytes = std.bytes.Bytes.zeroed(strs.grow_bufs.len())
+    for i in strs.base_count.to_u64()..strs.entries.len() {
+        if !strs.entries[i].alive { continue }
+        if marks.str_marked[i] != GC_BLACK { continue }
+        let b: u32 = str_measured_grow_buf(strs, i.to_u32())
+        if b != STR_NO_GROW {
+            total = gc_add_saturating(total, HEAP_STRING_BYTES)
+            if b.to_u64() < strs.grow_bufs.len() { buf_counted.set(b.to_u64(), 1u8) }
+        } else {
+            let text_bytes: u64 = str_measured_text_bytes(strs, i.to_u32())
+            total = gc_add_saturating(total, HEAP_STRING_BYTES + text_bytes)
+        }
+    }
+    for g in 0..strs.grow_bufs.len() {
+        if buf_counted.byte(g) != 0u8 {
+            total = gc_add_saturating(total, strs.grow_bufs[g].len())
+        }
+    }
+    for i in 0..big_count {
+        let bytes: u64 = heap_bigint_bytes(heap.bigints[i])
+        if bytes <= HEAP_BIGINT_BYTES { continue }
+        total = gc_add_saturating(total, bytes)
+    }
+    total
+}
+
+/// A meter for `lim`. An unset `max_heap_bytes` means "no limit", not "zero bytes".
+fn gc_meter_new(lim: VmLimits) -> HeapMeter {
+    let limit: u64 = if lim.has_max_heap_bytes { lim.max_heap_bytes } else { 0u64 }
+    HeapMeter {
+        limit
+        has_limit: lim.has_max_heap_bytes
+        spent: 0u64
+        measured: 0u64
+        measures: 0u64
+        heap_len: 0u64
+        str_len: 0u64
+    }
+}
+
+/// Charge `bytes` of allocation and report whether a collection is now due. The charge cumulates
+/// until `gc_meter_record` resets it, so many small allocations pace like one large one.
+@inline
+fn gc_meter_charge(mut m: HeapMeter, bytes: u64) -> bool {
+    m.spent = gc_add_saturating(m.spent, bytes)
+    m.spent >= gc_meter_slack(m)
+}
+
+/// Report whether the heap has grown enough since the last measurement to be worth walking again.
+/// `heap_len` and `str_len` are the *current* arena lengths, not the last measured ones.
+fn gc_meter_needs_measure(m: HeapMeter, heap_len: u64, str_len: u64) -> bool {
+    let units: u64 = gc_add_saturating(heap_len, str_len)
+    let seen: u64 = gc_add_saturating(m.heap_len, m.str_len)
+    let grew: u64 = if units > seen { units - seen } else { 0u64 }
+    let half: u64 = seen / 2u64
+    let step_floor: u64 = if m.has_limit { GC_METER_MIN_GROWTH } else { GC_UNBOUNDED_GROWTH }
+    let step: u64 = if half > step_floor { half } else { step_floor }
+    grew >= step || m.spent >= gc_meter_slack(m)
+}
+
+/// Store one measurement and reset the charge. Returns true when the measured heap exceeds the
+/// configured limit, which the VM turns into `DIAG_MEMORY_LIMIT_EXCEEDED`; it is never a reason to
+/// collect first, because the measurement already describes what a collection would keep.
+fn gc_meter_record(mut m: HeapMeter, measured: u64, heap_len: u64, str_len: u64) -> bool {
+    m.measured = measured
+    m.heap_len = heap_len
+    m.str_len = str_len
+    m.spent = 0u64
+    m.measures += 1u64
+    gc_meter_over(m)
+}
+
+// --- marking -----------------------------------------------------------------------------------
+
+/// Resize the mark sets to the live arenas and start every slot unmarked. A dead object or string
+/// starts `GC_FREE` so a stale `Slot` cannot resurrect reclaimed memory; a cell has no liveness of
+/// its own and always starts `GC_WHITE`.
+priv fn gc_reset_marks(mut gc: GcState, heap: Heap, strs: StrTable, cells: Vec<Slot>) {
+    gc_fit(mut gc.colors, heap.objs.len(), GC_WHITE)
+    gc_fit(mut gc.str_marked, strs.entries.len(), GC_WHITE)
+    gc_fit(mut gc.cell_marked, cells.len(), GC_WHITE)
+    for i in 0..heap.objs.len() {
+        if heap.objs[i].alive { gc.colors[i] = GC_WHITE } else { gc.colors[i] = GC_FREE }
+    }
+    for i in 0..strs.entries.len() {
+        if strs.entries[i].alive { gc.str_marked[i] = GC_WHITE } else { gc.str_marked[i] = GC_FREE }
+    }
+    for i in 0..cells.len() {
+        gc.cell_marked[i] = GC_WHITE
+    }
+}
+
+/// A throwaway mark set for one measurement, sized exactly like a collector's.
+///
+/// A measurement always starts from empty arenas, so every mark vector is built in one pass instead
+/// of `gc_fit` (a full fill) followed by `gc_reset_marks` (a full rewrite of the same bytes). The
+/// result is identical — `GC_WHITE` for a live id, `GC_FREE` for an id the heap already
+/// reclaimed, `GC_WHITE` for a cell — and skipping the second pass matters because
+/// `gc_measure_bytes` runs at the end of every iteration.
+priv fn gc_marks_for(heap: Heap, strs: StrTable, cells: Vec<Slot>) -> GcState {
+    GcState {
+        colors: gc_obj_marks(heap)
+        str_marked: gc_str_marks(strs)
+        // `GC_WHITE` is zero, so a zeroed vector is an unmarked cell arena.
+        cell_marked: gc_zeroes(cells.len())
+        live_objs: 0u64
+        peak_objs: 0u64
+        collections: 0u64
+        trigger: GC_INITIAL_TRIGGER
+    }
+}
+
+/// The colour vector a measurement starts from: one entry per object id, `GC_WHITE` when the id is
+/// live and `GC_FREE` when the heap already reclaimed it, so a stale `Slot` cannot resurrect
+/// memory the collector handed back.
+priv fn gc_obj_marks(heap: Heap) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n: u64 = heap.objs.len()
+    for i in 0..n {
+        let c: u8 = if heap.objs[i].alive { GC_WHITE } else { GC_FREE }
+        out.push(c)
+    }
+    out
+}
+
+/// The string mark vector a measurement starts from, by the same rule as `gc_obj_marks`.
+priv fn gc_str_marks(strs: StrTable) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n: u64 = strs.entries.len()
+    for i in 0..n {
+        let c: u8 = if strs.entries[i].alive { GC_WHITE } else { GC_FREE }
+        out.push(c)
+    }
+    out
+}
+
+/// Grow `marks` to `want` with `fill`, or shrink it to `want`. A shrink is safe because ids at or
+/// past the new length no longer exist.
+priv fn gc_fit(mut marks: Vec<u8>, want: u64, fill: u8) {
+    while marks.len() < want { marks.push(fill) }
+    if marks.len() > want { marks.truncate(want) }
+}
+
+/// Mark every permanent root: objects below the built-in watermark, objects flagged `OBJ_BUILTIN`,
+/// and the base atoms `0..strs.base_count`. These are marked, not merely skipped, because a built-in
+/// prototype that references a user object must keep it alive.
+///
+/// The ids past the watermark cannot be skipped even though `vm_seal_builtins` has already flagged
+/// everything that existed when the watermark was frozen: `bi_core_hold` sets `OBJ_BUILTIN` on an
+/// arbitrary user object for the duration of a built-in's user callback (and `bi_core_drop` clears
+/// it), so a pinned object above the watermark is a real root whenever user code runs inside one.
+/// Reading the flag is therefore what keeps such an object alive; only an index compare can be
+/// hoisted out of the loop.
+priv fn gc_mark_builtins(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, strs: StrTable) {
+    let wm: u64 = heap.builtin_watermark.to_u64()
+    let n: u64 = heap.objs.len()
+    for i in 0..n {
+        if !heap.objs[i].alive { continue }
+        if i < wm {
+            gc_mark_obj(mut gc, mut grey, i.to_u32())
+            continue
+        }
+        if (heap.objs[i].flags & OBJ_BUILTIN) != 0u8 {
+            gc_mark_obj(mut gc, mut grey, i.to_u32())
+        }
+    }
+    let base: u64 = strs.base_count.to_u64()
+    for i in 0..base {
+        if i < gc.str_marked.len() { gc.str_marked[i] = GC_BLACK }
+    }
+}
+
+/// Move one object from white to grey and queue it. An id outside the mark set, or one already
+/// marked (including `GC_FREE`), is ignored.
+@inline
+priv fn gc_mark_obj(mut gc: GcState, mut grey: Vec<u32>, id: u32) {
+    let at: u64 = id.to_u64()
+    if at >= gc.colors.len() { return }
+    if gc.colors[at] != GC_WHITE { return }
+    gc.colors[at] = GC_GREY
+    grey.push(id)
+}
+
+/// Mark one `StrId`. Strings are leaves, so they go straight to black.
+@inline
+priv fn gc_mark_str(mut gc: GcState, id: u32) {
+    let at: u64 = id.to_u64()
+    if at < gc.str_marked.len() { gc.str_marked[at] = GC_BLACK }
+}
+
+/// Mark whatever a `Slot` refers to: an object, a string, or a bigint whose limbs must be counted.
+/// Numbers, symbols, booleans, `undefined`, `null`, and tokens refer to nothing.
+@inline
+priv fn gc_mark_slot(mut gc: GcState, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, s: Slot) {
+    if val_is_obj(s) || val_is_lbl(s) {
+        gc_mark_obj(mut gc, mut grey, val_as_id(s))
+    } else if val_is_str(s) {
+        gc_mark_str(mut gc, val_as_id(s))
+    } else if val_is_big(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at < big_count { big_marks[at] = 1u8 }
+    }
+}
+
+/// Mark whatever a `Slot` refers to and report whether it actually changed: `true` only when the
+/// value went from unmarked to marked.
+///
+/// The ephemeron fixpoint uses this instead of setting `changed` after every candidate, so a value
+/// that was already marked (or an id outside its arena, which marks nothing) cannot make the loop
+/// spin. That is what bounds `gc_ephemerons` to at most one round per newly reachable value.
+priv fn gc_mark_slot_changed(mut gc: GcState, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, s: Slot) -> bool {
+    if val_is_obj(s) || val_is_lbl(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at >= gc.colors.len() { return false }
+        if gc.colors[at] != GC_WHITE { return false }
+        gc.colors[at] = GC_GREY
+        grey.push(val_as_id(s))
+        return true
+    }
+    if val_is_str(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at >= gc.str_marked.len() { return false }
+        if gc.str_marked[at] == GC_BLACK { return false }
+        gc.str_marked[at] = GC_BLACK
+        return true
+    }
+    if val_is_big(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at >= big_count { return false }
+        if big_marks[at] != 0u8 { return false }
+        big_marks[at] = 1u8
+        return true
+    }
+    false
+}
+
+/// Mark a cell once and then its contents. `cell_marked` is what stops `cell -> closure -> cell`
+/// from looping; the worklist already stops the object cycles.
+priv fn gc_mark_cell(mut gc: GcState, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, cells: Vec<Slot>, idx: u32) {
+    let at: u64 = idx.to_u64()
+    if at >= cells.len() { return }
+    if gc.cell_marked[at] != GC_WHITE { return }
+    gc.cell_marked[at] = GC_BLACK
+    let s: Slot = cells[at]
+    gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, s)
+}
+
+/// Mark an accessor record reached from a `PROP_ACCESSOR` property. `val` holds the arena index as a
+/// raw `u32` payload rather than a tagged `Slot`.
+priv fn gc_mark_accessor(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, slot: Slot) {
+    let at: u64 = val_as_id(slot).to_u64()
+    if at >= heap.accessors.len() { return }
+    let getter: Slot = heap.accessors[at].get
+    gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, getter)
+    let setter: Slot = heap.accessors[at].set
+    gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, setter)
+}
+
+// --- tracing -----------------------------------------------------------------------------------
+
+/// Trace every grey object reachable from the worklist. `head` is the cursor already processed, so a
+/// fixpoint round resumes where the last one stopped; the new cursor is returned.
+priv fn gc_drain(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, head: u64, cells: Vec<Slot>, big_count: u64, mut big_marks: Vec<u8>) -> u64 {
+    let at: u64 = head
+    while at < grey.len() {
+        let id: u32 = grey[at]
+        at += 1u64
+        gc_trace_obj(mut gc, heap, mut grey, mut big_marks, big_count, cells, id)
+    }
+    at
+}
+
+/// Trace one object: its prototype, its properties (keys, values, and accessor pairs), then its
+/// kind's side arena.
+priv fn gc_trace_obj(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, cells: Vec<Slot>, id: u32) {
+    let at: u64 = id.to_u64()
+    if at >= heap.objs.len() { return }
+    gc.colors[at] = GC_BLACK
+    let proto: i32 = heap.objs[at].proto
+    if proto >= 0i32 { gc_mark_obj(mut gc, mut grey, proto.to_u32()) }
+    let nprops: u64 = heap.objs[at].props.len()
+    for k in 0..nprops {
+        let prop: Prop = heap.objs[at].props[k]
+        if !prop.is_sym { gc_mark_str(mut gc, prop.key) }
+        if (prop.flags & PROP_ACCESSOR) != 0u8 {
+            gc_mark_accessor(mut gc, heap, mut grey, mut big_marks, big_count, prop.val)
+        } else {
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, prop.val)
+        }
+    }
+    let kind: u8 = heap.objs[at].kind
+    // An ordinary object has no side arena, and it is the commonest kind by far: returning before
+    // the call skips the whole comparison chain in `gc_trace_kind` instead of walking it to fall
+    // through the last branch.
+    if kind == KIND_ORDINARY { return }
+    gc_trace_kind(mut gc, heap, mut grey, mut big_marks, big_count, cells, kind, at)
+}
+
+/// Trace the side arena a kind owns. Every branch returns, so a kind with no references (a date, a
+/// header list, a namespace) costs a chain of comparisons and nothing else; `KIND_ORDINARY` never
+/// reaches here at all, because `gc_trace_obj` returns first.
+///
+/// `KIND_WEAKMAP` and `KIND_WEAKSET` deliberately have no branch: their keys are not traced, or the
+/// map would keep them alive, and their values wait for `gc_ephemerons`.
+priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, cells: Vec<Slot>, kind: u8, at: u64) {
+    let p: u64 = heap.objs[at].payload.to_u64()
+    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+        if p < heap.arrays.len() {
+            let n: u64 = heap.arrays[p].len()
+            for j in 0..n {
+                let s: Slot = heap.arrays[p][j]
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, s)
+            }
+        }
+        return
+    }
+    if kind == KIND_CLOSURE {
+        if p < heap.closures.len() {
+            let nu: u64 = heap.closures[p].upvals.len()
+            for j in 0..nu {
+                let cell: u32 = heap.closures[p].upvals[j]
+                gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, cell)
+            }
+            let bound_this: Slot = heap.closures[p].bound_this
+            if !val_is_uninit(bound_this) { gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, bound_this) }
+            let home: i32 = heap.closures[p].home_obj
+            if home >= 0i32 { gc_mark_obj(mut gc, mut grey, home.to_u32()) }
+            let fields_proto: i32 = heap.closures[p].fields_proto
+            if fields_proto >= 0i32 { gc_mark_obj(mut gc, mut grey, fields_proto.to_u32()) }
+            let class_parent: i32 = heap.closures[p].class_parent
+            if class_parent >= 0i32 { gc_mark_obj(mut gc, mut grey, class_parent.to_u32()) }
+        }
+        return
+    }
+    if kind == KIND_BOUND {
+        if p < heap.bounds.len() {
+            let target: Slot = heap.bounds[p].target
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, target)
+            let this_arg: Slot = heap.bounds[p].this_arg
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, this_arg)
+            let na: u64 = heap.bounds[p].args.len()
+            for j in 0..na {
+                let s: Slot = heap.bounds[p].args[j]
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, s)
+            }
+        }
+        return
+    }
+    if kind == KIND_MAP || kind == KIND_SET {
+        if p < heap.maps.len() {
+            let ne: u64 = heap.maps[p].entries.len()
+            for j in 0..ne {
+                if !heap.maps[p].entries[j].alive { continue }
+                let key: Slot = heap.maps[p].entries[j].key
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, key)
+                let val: Slot = heap.maps[p].entries[j].val
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, val)
+            }
+        }
+        return
+    }
+    if kind == KIND_PROMISE {
+        if p < heap.promises.len() {
+            let result: Slot = heap.promises[p].result
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, result)
+            let nr: u64 = heap.promises[p].reactions.len()
+            for j in 0..nr {
+                let on_fulfill: Slot = heap.promises[p].reactions[j].on_fulfill
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, on_fulfill)
+                let on_reject: Slot = heap.promises[p].reactions[j].on_reject
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, on_reject)
+                let child: i32 = heap.promises[p].reactions[j].child_promise
+                if child >= 0i32 { gc_mark_obj(mut gc, mut grey, child.to_u32()) }
+            }
+        }
+        // The promise's single inline reaction lives beside the arena rather than in
+        // `reactions`, so it is traced here or not at all: its handlers and derived promise are
+        // exactly as reachable as those of any other reaction, and `heap_prom_has_r0` is the one
+        // place that decides whether the slot is occupied.
+        if heap_prom_has_r0(heap, p) {
+            let on_fulfill: Slot = heap.prom_r0[p].on_fulfill
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, on_fulfill)
+            let on_reject: Slot = heap.prom_r0[p].on_reject
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, on_reject)
+            let child: i32 = heap.prom_r0[p].child_promise
+            if child >= 0i32 { gc_mark_obj(mut gc, mut grey, child.to_u32()) }
+        }
+        return
+    }
+    if kind == KIND_COMBINATOR {
+        if p < heap.combinators.len() {
+            let promise: u32 = heap.combinators[p].promise_id
+            gc_mark_obj(mut gc, mut grey, promise)
+            let nr: u64 = heap.combinators[p].results.len()
+            for j in 0..nr {
+                let s: Slot = heap.combinators[p].results[j]
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, s)
+            }
+        }
+        return
+    }
+    if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR {
+        if p < heap.generators.len() {
+            let nl: u64 = heap.generators[p].saved.locals.len()
+            for j in 0..nl {
+                let s: Slot = heap.generators[p].saved.locals[j]
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, s)
+            }
+            let nu: u64 = heap.generators[p].saved.upvals.len()
+            for j in 0..nu {
+                let cell: u32 = heap.generators[p].saved.upvals[j]
+                gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, cell)
+            }
+            let ns: u64 = heap.generators[p].saved.stack.len()
+            for j in 0..ns {
+                let s: Slot = heap.generators[p].saved.stack[j]
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, s)
+            }
+            let this_val: Slot = heap.generators[p].saved.this_val
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, this_val)
+            let callee_val: Slot = heap.generators[p].saved.callee_val
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, callee_val)
+            let ctor_obj: Slot = heap.generators[p].saved.ctor_obj
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, ctor_obj)
+            let args_obj: i32 = heap.generators[p].saved.args_obj
+            if args_obj >= 0i32 { gc_mark_obj(mut gc, mut grey, args_obj.to_u32()) }
+            let nq: u64 = heap.generators[p].queue.len()
+            for j in 0..nq {
+                let arg: Slot = heap.generators[p].queue[j].arg
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, arg)
+                let promise: u32 = heap.generators[p].queue[j].promise_id
+                gc_mark_obj(mut gc, mut grey, promise)
+            }
+            let delegate: Slot = heap.generators[p].delegate_iter
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, delegate)
+        }
+        return
+    }
+    if kind == KIND_STORAGE {
+        if p < heap.storages.len() {
+            let buffer_obj: i32 = heap.storages[p].buffer_obj
+            if buffer_obj >= 0i32 { gc_mark_obj(mut gc, mut grey, buffer_obj.to_u32()) }
+        }
+        return
+    }
+    if kind == KIND_TYPED_VIEW {
+        if p < heap.typed_views.len() {
+            let buffer_obj: i32 = heap.typed_views[p].buffer_obj
+            if buffer_obj >= 0i32 { gc_mark_obj(mut gc, mut grey, buffer_obj.to_u32()) }
+            let store: u64 = heap.typed_views[p].store_id.to_u64()
+            if store < heap.storages.len() {
+                let owner: i32 = heap.storages[store].buffer_obj
+                if owner >= 0i32 { gc_mark_obj(mut gc, mut grey, owner.to_u32()) }
+            }
+        }
+        return
+    }
+    if kind == KIND_REGEXP {
+        if p < heap.regexps.len() {
+            gc_mark_str(mut gc, heap.regexps[p].pattern)
+            let last_index: Slot = heap.regexps[p].last_index
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, last_index)
+        }
+        return
+    }
+    if kind == KIND_ERROR {
+        if p < heap.errors.len() {
+            gc_mark_str(mut gc, heap.errors[p].kind_name)
+            gc_mark_str(mut gc, heap.errors[p].message)
+            gc_mark_str(mut gc, heap.errors[p].stack_str)
+        }
+        return
+    }
+    if kind == KIND_ITER {
+        if p < heap.iters.len() {
+            let target: Slot = heap.iters[p].target
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, target)
+            let callback: Slot = heap.iters[p].callback
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, callback)
+            let inner: Slot = heap.iters[p].inner_iter
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, inner)
+            let nk: u64 = heap.iters[p].extra_keys.len()
+            for j in 0..nk {
+                gc_mark_str(mut gc, heap.iters[p].extra_keys[j])
+            }
+        }
+        return
+    }
+    if kind == KIND_BOXED_PRIM {
+        if p < heap.boxed_prims.len() {
+            let inner: Slot = heap.boxed_prims[p]
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, inner)
+        }
+        return
+    }
+    if kind == KIND_NATIVE {
+        if p < heap.natives.len() { gc_mark_str(mut gc, heap.natives[p].name) }
+        return
+    }
+    if kind == KIND_URL {
+        if p < heap.urls.len() {
+            let params_obj: i32 = heap.urls[p].params_obj
+            if params_obj >= 0i32 { gc_mark_obj(mut gc, mut grey, params_obj.to_u32()) }
+        }
+        return
+    }
+    if kind == KIND_SEARCH_PARAMS {
+        if p < heap.search_params.len() {
+            let url_obj: i32 = heap.search_params[p].url_obj
+            if url_obj >= 0i32 { gc_mark_obj(mut gc, mut grey, url_obj.to_u32()) }
+        }
+        return
+    }
+    if kind == KIND_LABELED {
+        if p < heap.labeled.len() {
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, heap.labeled[p].inner)
+            let ni: u64 = heap.labeled[p].inputs.len()
+            for i in 0..ni {
+                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, heap.labeled[p].inputs[i].val)
+            }
+        }
+        return
+    }
+    if kind == KIND_HOST_ITEMS {
+        if p < heap.host_items.len() {
+            gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, heap.host_items[p])
+        }
+        return
+    }
+}
+
+// --- ephemeron fixpoint ------------------------------------------------------------------------
+
+/// Whether the heap could own a `WeakMap` or `WeakSet` at all.
+///
+/// Both kinds, and plain `Map`/`Set` too, are created by `heap_alloc_omap`, which pushes one
+/// `OrderedMapObj` into `heap.maps`; snapshot restore writes the same arena through
+/// `snap_place_map`. So an empty arena means no weak container exists, whatever path built the
+/// heap, and an ephemeron scan of every object would find nothing. This is the one guard on the
+/// hot path, and it is a single length compare.
+@inline
+priv fn gc_has_weak_containers(heap: Heap) -> bool {
+    heap.maps.len() > 0u64
+}
+
+/// Run the Hayes fixpoint: drain, then mark every value whose weak key is already marked, until a
+/// whole round marks nothing. The worklist cursor is local, so each round only traces what the
+/// previous one added.
+///
+/// A key counts as live only when it is `GC_GREY` or `GC_BLACK`; a key that is `GC_WHITE` (or
+/// `GC_FREE`) is exactly the case the weak sweep drops. Primitive keys are strong, since only objects
+/// are weak in JavaScript. A `WeakSet` entry has no value to mark; only its key decides its fate.
+///
+/// The round scan only runs when the heap owns an `OrderedMapObj` at all. Every `WeakMap` and
+/// `WeakSet` is allocated through `heap_alloc_omap`, and snapshot restore fills the same arena, so
+/// `maps.len() == 0` proves there is no weak container to find — a program that only uses arrays,
+/// objects, promises or closures skips the whole object scan. The drain still happens first, because
+/// that is what traces the ordinary roots.
+priv fn gc_ephemerons(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, cells: Vec<Slot>, big_count: u64, mut big_marks: Vec<u8>) {
+    let at: u64 = 0
+    let changed: bool = true
+    while changed {
+        changed = false
+        at = gc_drain(mut gc, heap, mut grey, at, cells, big_count, mut big_marks)
+        if !gc_has_weak_containers(heap) { return }
+        for oid in 0..heap.objs.len() {
+            if !heap.objs[oid].alive { continue }
+            let kind: u8 = heap.objs[oid].kind
+            if kind != KIND_WEAKMAP { continue }
+            let color: u8 = gc.colors[oid]
+            if color != GC_GREY && color != GC_BLACK { continue }
+            let p: u64 = heap.objs[oid].payload.to_u64()
+            if p >= heap.maps.len() { continue }
+            let ne: u64 = heap.maps[p].entries.len()
+            for j in 0..ne {
+                if !heap.maps[p].entries[j].alive { continue }
+                let key: Slot = heap.maps[p].entries[j].key
+                if !gc_slot_live(gc, big_marks, big_count, key) { continue }
+                let val: Slot = heap.maps[p].entries[j].val
+                if gc_slot_live(gc, big_marks, big_count, val) { continue }
+                if gc_mark_slot_changed(mut gc, mut grey, mut big_marks, big_count, val) {
+                    changed = true
+                }
+            }
+        }
+    }
+}
+
+// --- sweep -------------------------------------------------------------------------------------
+
+/// True when `s` is already known live: a marked object, a marked string, a marked bigint, or a
+/// primitive that needs no heap to exist.
+///
+/// An id past its arena is treated as live. A stale or hostile slot cannot then look like a fresh
+/// value the ephemeron fixpoint has to mark, so the loop always finishes in bounded steps.
+priv fn gc_slot_live(gc: GcState, big_marks: Vec<u8>, big_count: u64, s: Slot) -> bool {
+    if val_is_obj(s) || val_is_lbl(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at >= gc.colors.len() { return true }
+        let color: u8 = gc.colors[at]
+        color == GC_GREY || color == GC_BLACK
+    } else if val_is_str(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at >= gc.str_marked.len() { return true }
+        gc.str_marked[at] == GC_BLACK
+    } else if val_is_big(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at >= big_count { return true }
+        big_marks[at] != 0u8
+    } else {
+        true
+    }
+}
+
+/// Drop every `WeakMap`/`WeakSet` entry whose key object did not survive. Dead entries are
+/// tombstoned rather than compacted, because callers may hold entry indexes.
+///
+/// With no `OrderedMapObj` in the heap there is no weak container either, so the whole scan is
+/// skipped; see `gc_ephemerons` for why `maps.len()` settles the question.
+priv fn gc_weak_sweep(mut heap: Heap, gc: GcState) {
+    if !gc_has_weak_containers(heap) { return }
+    let n: u64 = heap.objs.len()
+    for oid in 0..n {
+        if !heap.objs[oid].alive { continue }
+        let kind: u8 = heap.objs[oid].kind
+        if kind != KIND_WEAKMAP && kind != KIND_WEAKSET { continue }
+        let p: u64 = heap.objs[oid].payload.to_u64()
+        if p >= heap.maps.len() { continue }
+        let ne: u64 = heap.maps[p].entries.len()
+        for j in 0..ne {
+            if !heap.maps[p].entries[j].alive { continue }
+            let key: Slot = heap.maps[p].entries[j].key
+            if !val_is_obj(key) { continue }
+            let kat: u64 = val_as_id(key).to_u64()
+            if kat >= gc.colors.len() { continue }
+            let color: u8 = gc.colors[kat]
+            if color == GC_GREY || color == GC_BLACK { continue }
+            heap.maps[p].entries[j].alive = false
+            if heap.maps[p].live_count > 0u64 { heap.maps[p].live_count -= 1u64 }
+        }
+    }
+}
+
+/// The `BytesStorage` ids a live typed-array view still reaches. A swept storage object must not
+/// clear bytes that an aliasing view can still read, and a storage shared by several views must not
+/// be counted twice. With no view in the heap the answer is empty, which skips the object scan for
+/// every program that never touched a typed array.
+priv fn gc_live_stores(gc: GcState, heap: Heap) -> Vec<u32> {
+    let out: Vec<u32> = []
+    // Without a typed-array view arena there is no buffer a swept storage could still feed, so the
+    // object scan would find nothing.
+    if heap.typed_views.len() == 0u64 { return out }
+    for oid in 0..heap.objs.len() {
+        if !heap.objs[oid].alive { continue }
+        if heap.objs[oid].kind != KIND_TYPED_VIEW { continue }
+        let color: u8 = gc.colors[oid]
+        if color != GC_GREY && color != GC_BLACK { continue }
+        let p: u64 = heap.objs[oid].payload.to_u64()
+        if p >= heap.typed_views.len() { continue }
+        let store: u32 = heap.typed_views[p].store_id
+        if !out.contains(store) { out.push(store) }
+    }
+    out
+}
+
+/// Reclaim every unreachable user object: mark it dead, drop its properties and index, clear its side
+/// arena, and publish its id for reuse. Built-ins and previously freed ids are left alone. Returns
+/// how many objects were freed, and leaves the survivor count in `gc.live_objs`.
+///
+/// The survivors are counted here rather than in a second pass, because this loop already visits
+/// every id: a collection that freed nothing would otherwise walk the whole arena twice.
+priv fn gc_sweep_objs(mut gc: GcState, mut heap: Heap, stores: Vec<u32>) -> u64 {
+    let freed: u64 = 0
+    let alive: u64 = 0
+    let n: u64 = heap.objs.len()
+    let wm: u64 = heap.builtin_watermark.to_u64()
+    for oid in 0..n {
+        if !heap.objs[oid].alive {
+            gc.colors[oid] = GC_FREE
+            continue
+        }
+        alive += 1u64
+        if oid < wm { continue }
+        if (heap.objs[oid].flags & OBJ_BUILTIN) != 0u8 { continue }
+        if gc.colors[oid] != GC_WHITE { continue }
+        let kind: u8 = heap.objs[oid].kind
+        let payload: u64 = heap.objs[oid].payload.to_u64()
+        heap.objs[oid].alive = false
+        heap.objs[oid].props = Vec.new<Prop>()
+        heap_drop_prop_idx(mut heap, oid)
+        gc_release_kind(mut heap, kind, payload, stores)
+        heap.free_objs.push(oid.to_u32())
+        gc.colors[oid] = GC_FREE
+        freed += 1u64
+    }
+    gc.live_objs = alive - freed
+    freed
+}
+
+/// Hand a dead object's side arena back. A fresh owner (rather than `.clear()`) is what actually
+/// returns the buffer; `.clear()` would keep the capacity reserved for a value nobody can reach.
+priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
+    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+        if p < heap.arrays.len() { heap.arrays[p] = Vec.new<Slot>() }
+        return
+    }
+    if kind == KIND_MAP || kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
+        if p < heap.maps.len() {
+            heap.maps[p].entries = Vec.new<MapEntry>()
+            heap.maps[p].buckets = Vec.new<i32>()
+            heap.maps[p].live_count = 0u64
+        }
+        return
+    }
+    if kind == KIND_CLOSURE {
+        if p < heap.closures.len() {
+            heap.closures[p].upvals = Vec.new<u32>()
+            heap.closures[p].bound_this = SLOT_UNINIT
+            heap.closures[p].home_obj = -1i32
+            heap.closures[p].fields_proto = -1i32
+            heap.closures[p].class_parent = -1i32
+        }
+        return
+    }
+    if kind == KIND_BOUND {
+        if p < heap.bounds.len() {
+            heap.bounds[p].args = Vec.new<Slot>()
+            heap.bounds[p].target = SLOT_UNDEF
+            heap.bounds[p].this_arg = SLOT_UNDEF
+        }
+        return
+    }
+    if kind == KIND_PROMISE {
+        if p < heap.promises.len() {
+            heap.promises[p].reactions = Vec.new<Reaction>()
+            heap.promises[p].result = SLOT_UNDEF
+            // Drop the inline reaction and publish the arena slot: a promise is the one side arena
+            // the allocator recycles by index, and a stale `prom_r0_set` bit would resurrect the
+            // dead promise's handlers on the next trace.
+            heap_prom_clear_r0(mut heap, p)
+            heap.free_promises.push(p.to_u32())
+        }
+        return
+    }
+    if kind == KIND_COMBINATOR {
+        if p < heap.combinators.len() { heap.combinators[p].results = Vec.new<Slot>() }
+        return
+    }
+    if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR {
+        if p < heap.generators.len() {
+            heap.generators[p].saved.locals = Vec.new<Slot>()
+            heap.generators[p].saved.stack = Vec.new<Slot>()
+            heap.generators[p].saved.upvals = Vec.new<u32>()
+            heap.generators[p].queue = Vec.new<AsyncGenReq>()
+            heap.generators[p].delegate_iter = SLOT_UNDEF
+        }
+        return
+    }
+    if kind == KIND_STORAGE {
+        if p < heap.storages.len() {
+            if !stores.contains(p.to_u32()) {
+                heap.storages[p].data = Vec.new<u8>()
+                heap.storages[p].detached = true
+            }
+        }
+        return
+    }
+    if kind == KIND_ITER {
+        if p < heap.iters.len() {
+            heap.iters[p].extra_keys = Vec.new<u32>()
+            heap.iters[p].target = SLOT_UNDEF
+            heap.iters[p].callback = SLOT_UNDEF
+            heap.iters[p].inner_iter = SLOT_UNDEF
+        }
+        return
+    }
+    if kind == KIND_REGEXP {
+        if p < heap.regexps.len() { heap.regexps[p].last_index = SLOT_UNDEF }
+        return
+    }
+    if kind == KIND_BOXED_PRIM {
+        if p < heap.boxed_prims.len() { heap.boxed_prims[p] = SLOT_UNDEF }
+        return
+    }
+    if kind == KIND_LABELED {
+        if p < heap.labeled.len() {
+            heap.labeled[p].inner = SLOT_UNDEF
+            heap.labeled[p].parts = []
+            heap.labeled[p].op = ""
+            heap.labeled[p].inputs = []
+        }
+        return
+    }
+    if kind == KIND_HOST_ITEMS {
+        if p < heap.host_items.len() {
+            heap.host_items[p] = SLOT_UNDEF
+        }
+        return
+    }
+}
+
+/// Recycle unmarked strings. Base atoms and interned atoms stay alive forever: `str_intern` can hand
+/// the same id back for the rest of the run, so freeing one behind a live `intern` entry would make a
+/// later lookup return reclaimed text. Everything else loses its id to `strs.free_ids` and its UTF-16
+/// buffer, which is the only part that is really memory.
+///
+/// The interned ids are taken from the map's own values, not by probing each dead string's text: one
+/// pass over the entries is proportional to the strings the program actually interned (atoms, bytecode
+/// constants, global names, property keys that reached the table), while a `contains_str` probe per
+/// dead string hashes every dead string. The two agree on every id that matters: `str_intern`
+/// dedups by text, so the entry holding a piece of text is exactly the id it hands back, and
+/// `str_take_slot` calls `str_unmap_id` before recycling an id, so an intern entry can never name a
+/// slot that now holds different text.
+priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
+    gc_mark_interned(mut gc, strs)
+    let freed_grow: bool = false
+    let n: u64 = strs.entries.len()
+    for i in strs.base_count.to_u64()..n {
+        if !strs.entries[i].alive { continue }
+        if gc.str_marked[i] != GC_WHITE { continue }
+        // A lone surrogate is never a key, so the intern table cannot speak for a wide literal or a
+        // slice of one; it stays alive through the roots instead, because `vm_collect_roots` packs
+        // every `vm.program.consts` slot. An unreachable lone-surrogate string built at runtime
+        // owns nothing but its own buffers, so it is swept like any other dead string.
+        if str_gc_sweep_release(mut strs, i.to_u32()) { freed_grow = true }
+    }
+    if freed_grow { str_gc_after_sweep(mut strs) }
+}
+
+/// Mark every `StrId` the intern map still hands out, so its text outlives the collection.
+///
+/// `const_strs`, `globals`, and the regex pattern pool hold `StrId`s that are not GC roots: the
+/// compiler interns them, and that intern entry is what keeps them alive. Marking the ids is one
+/// bounds-checked write each, and it keeps exactly the protection the old per-string probe gave.
+priv fn gc_mark_interned(mut gc: GcState, strs: StrTable) {
+    let ids: [u32] = strs.intern.values_view()
+    let n: u64 = ids.len
+    for i in 0..n {
+        gc_mark_str(mut gc, ids[i])
+    }
+}
+
+// --- measurement -------------------------------------------------------------------------------
+
+/// The side-arena bytes one object's kind owns. Storages are counted through `counted`, so a buffer
+/// shared by several views costs its bytes once no matter which view is visited first.
+priv fn gc_kind_bytes(heap: Heap, kind: u8, p: u64, mut counted: Vec<u32>) -> u64 {
+    // An ordinary object owns no side arena, and it is the commonest kind by far: answering here
+    // saves walking the whole comparison chain once per counted object on every measurement.
+    if kind == KIND_ORDINARY { return 0u64 }
+    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+        if p < heap.arrays.len() { return heap.arrays[p].len() * HEAP_ELEMENT_BYTES }
+        return 0u64
+    }
+    if kind == KIND_MAP || kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
+        if p < heap.maps.len() { return heap.maps[p].entries.len() * HEAP_ENTRY_BYTES }
+        return 0u64
+    }
+    if kind == KIND_CLOSURE {
+        if p < heap.closures.len() { return heap.closures[p].upvals.len() * HEAP_ELEMENT_BYTES }
+        return 0u64
+    }
+    if kind == KIND_BOUND {
+        if p < heap.bounds.len() { return heap.bounds[p].args.len() * HEAP_ELEMENT_BYTES }
+        return 0u64
+    }
+    if kind == KIND_PROMISE {
+        if p < heap.promises.len() {
+            let held: u64 = heap.promises[p].reactions.len() * HEAP_ENTRY_BYTES
+            // The inline reaction is one more entry of real memory, even though it lives beside the
+            // arena instead of inside `reactions`.
+            if heap_prom_has_r0(heap, p) { return held + HEAP_ENTRY_BYTES }
+            return held
+        }
+        return 0u64
+    }
+    if kind == KIND_COMBINATOR {
+        if p < heap.combinators.len() { return heap.combinators[p].results.len() * HEAP_ELEMENT_BYTES }
+        return 0u64
+    }
+    if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR {
+        if p < heap.generators.len() {
+            let locals: u64 = heap.generators[p].saved.locals.len()
+            let stack: u64 = heap.generators[p].saved.stack.len()
+            let queue: u64 = heap.generators[p].queue.len()
+            return (locals + stack) * HEAP_ELEMENT_BYTES + queue * HEAP_ENTRY_BYTES
+        }
+        return 0u64
+    }
+    if kind == KIND_ITER {
+        if p < heap.iters.len() { return heap.iters[p].extra_keys.len() * HEAP_ELEMENT_BYTES }
+        return 0u64
+    }
+    if kind == KIND_BOXED_PRIM { return HEAP_ELEMENT_BYTES }
+    if kind == KIND_STORAGE {
+        if p < heap.storages.len() { return gc_store_bytes(heap, p.to_u32(), mut counted) }
+        return 0u64
+    }
+    if kind == KIND_TYPED_VIEW {
+        if p < heap.typed_views.len() { return gc_store_bytes(heap, heap.typed_views[p].store_id, mut counted) }
+        return 0u64
+    }
+    if kind == KIND_LABELED {
+        if p < heap.labeled.len() {
+            return heap.labeled[p].parts.len() * HEAP_ELEMENT_BYTES
+                + heap.labeled[p].inputs.len() * HEAP_ELEMENT_BYTES
+                + heap.labeled[p].op.len
+        }
+        return 0u64
+    }
+    if kind == KIND_HOST_ITEMS { return HEAP_ELEMENT_BYTES }
+    0u64
+}
+
+/// The bytes of storage `store`, or zero when an earlier view already counted it.
+priv fn gc_store_bytes(heap: Heap, store: u32, mut counted: Vec<u32>) -> u64 {
+    let at: u64 = store.to_u64()
+    if at >= heap.storages.len() { return 0u64 }
+    if counted.contains(store) { return 0u64 }
+    counted.push(store)
+    heap.storages[at].data.len()
+}
+
+/// A `Vec<u8>` of `n` zeroes: the per-measurement bigint mark set, and a fresh cell mark set
+/// (`GC_WHITE` is zero, so a zeroed cell vector is an unmarked one).
+priv fn gc_zeroes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < n { out.push(0u8) }
+    out
+}
+
+// --- meter helpers -----------------------------------------------------------------------------
+
+/// `a + b`, pinned at `u64.MAX` instead of trapping. Byte accounting must never fail a run.
+priv fn gc_add_saturating(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+/// Whether the last measurement exceeded a configured limit.
+priv fn gc_meter_over(m: HeapMeter) -> bool {
+    m.has_limit && m.measured > m.limit
+}
+
+/// Charged bytes between collection rounds: an eighth of the limit, never below the minimum charge.
+/// An unlimited heap paces on a wide fixed slack instead, so a program with no limit still collects
+/// without paying a full mark-sweep per burst of allocations.
+priv fn gc_meter_slack(m: HeapMeter) -> u64 {
+    if !m.has_limit { return GC_UNBOUNDED_SLACK }
+    let eighth: u64 = m.limit / GC_METER_SLACK_DIV
+    if eighth > GC_METER_MIN_CHARGE { eighth } else { GC_METER_MIN_CHARGE }
+}

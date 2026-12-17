@@ -1,0 +1,530 @@
+/// The VM under real JavaScript: operator semantics, closures and capture, hoisting and the
+/// temporal dead zone, destructuring and spread, classes and super, exceptions with finally,
+/// generators, promises and async, the GC's ephemerons, and the hard limits that stop a runaway
+/// program. Every case compiles and runs source through the runtime, so each asserts what the
+/// bytecode VM actually did rather than what the helpers were told.
+namespace ps;
+
+/// `s` with one layer of JSON string quoting removed, its escapes decoded. Any other JSON text
+/// (a number, a boolean, an array, an object) comes back unchanged, so both kinds of expectation
+/// compare as written.
+priv fn tvm_unquote(s: str) -> str {
+    if s.len < 2u64 { return s.clone() }
+    if s.byte(0u64) != 34u8 || s.byte(s.len - 1u64) != 34u8 { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    let last: u64 = s.len - 1u64
+    let i: u64 = 1u64
+    while i < last {
+        let c: u8 = s.byte(i)
+        if c == 92u8 && i + 1u64 < last {
+            let e: u8 = s.byte(i + 1u64)
+            if e == 110u8 {
+                out.push_byte(10u8)
+                i += 2u64
+            } else if e == 114u8 {
+                out.push_byte(13u8)
+                i += 2u64
+            } else if e == 116u8 {
+                out.push_byte(9u8)
+                i += 2u64
+            } else if e == 98u8 {
+                out.push_byte(8u8)
+                i += 2u64
+            } else if e == 102u8 {
+                out.push_byte(12u8)
+                i += 2u64
+            } else if e == 34u8 {
+                out.push_byte(34u8)
+                i += 2u64
+            } else if e == 92u8 {
+                out.push_byte(92u8)
+                i += 2u64
+            } else {
+                out.push_byte(c)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The value a run produced, or `!err:<kind>:<name>:<message>` when it failed. A JSON string
+/// result is unquoted, so a string expectation compares against the text itself.
+priv fn tvm_value(src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let rt: PsRuntime = rt_new()
+    let out: OutcomeData = rt_eval(mut rt, src)
+    if !out.ok {
+        let name: str = diag_kind_name(out.error)
+        return "!err:${out.error.kind.to_u64()}:${name}:${out.error.message}"
+    }
+    tvm_unquote(out.value_json.clone())
+}
+
+/// `src`'s value under `lim` (a JSON string result unquoted), or
+/// `!err:<kind>:<name>:<message>` when it failed.
+priv fn tvm_value_limited(src: str, lim: VmLimits) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let rt: PsRuntime = rt_new()
+    let bad: Option<str> = rt_set_limits(mut rt, lim)
+    if bad is .Some(msg) { return "!limits:${msg}" }
+    let out: OutcomeData = rt_eval(mut rt, src)
+    if !out.ok {
+        let name: str = diag_kind_name(out.error)
+        return "!err:${out.error.kind.to_u64()}:${name}:${out.error.message}"
+    }
+    tvm_unquote(out.value_json.clone())
+}
+
+/// The diagnostic kind `src` failed with under `lim`, 255 when it succeeded, 254 when `lim` is
+/// not a usable budget at all.
+priv fn tvm_kind(src: str, lim: VmLimits) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let rt: PsRuntime = rt_new()
+    let bad: Option<str> = rt_set_limits(mut rt, lim)
+    if bad is .Some(_) { return 254u8 }
+    let out: OutcomeData = rt_eval(mut rt, src)
+    if out.ok { return 255u8 }
+    out.error.kind
+}
+
+/// A session running `src`, kept alive so its heap can be measured and collected later.
+priv fn tvm_session(src: str) -> PsRuntime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock, std.sys.Time } {
+    let rt: PsRuntime = rt_new()
+    let out: OutcomeData = rt_session_start(mut rt, src)
+    assert out.ok
+    rt
+}
+
+/// A budget of `steps` bytecode steps and nothing else.
+priv fn tvm_step_limits(steps: u64) -> VmLimits {
+    let lim: VmLimits = diag_limits_default()
+    lim.has_max_steps = true
+    lim.max_steps = steps
+    lim
+}
+
+/// A budget of `steps` bytecode steps and `heap` bytes of reachable heap.
+priv fn tvm_heap_limits(steps: u64, heap: u64) -> VmLimits {
+    let lim: VmLimits = diag_limits_default()
+    lim.has_max_steps = true
+    lim.max_steps = steps
+    lim.has_max_heap_bytes = true
+    lim.max_heap_bytes = heap
+    lim
+}
+
+test "vm: arithmetic keeps precedence, associativity and fractional division" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+[2 + 3 * 4, (2 + 3) * 4, 7 % 3, 2 ** 10, -(-5), 10 / 4, 1 - 2 - 3].join(",")
+""")
+        assert got == "14,20,1,1024,5,2.5,-4"
+    }
+}
+
+test "vm: bitwise operators and every shift use int32 semantics" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+[(0xF0 | 0x0F), (0xFF & 0x0F), (0b1010 ^ 0b0110), ~5, (1 << 31), (-1 >>> 0), (256 >> 4), (-8 >> 2)].join(",")
+""")
+        assert got == "255,15,12,-6,-2147483648,4294967295,16,-2"
+    }
+}
+
+test "vm: loose equality coerces while strict equality does not" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+[1 == "1", 1 === "1", null == undefined, null === undefined, NaN === NaN, NaN !== NaN, [] == false, [] === false].join(",")
+""")
+        assert got == "true,false,true,false,false,true,true,false"
+    }
+}
+
+test "vm: ternary and short-circuit operators return an operand, not a boolean" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+[1 ? 2 : 3, 0 ? 2 : 3, 0 || "a", 1 && "b", null ?? "c", 0 ?? "d", "" || "empty"].join(",")
+""")
+        assert got == "2,3,a,b,c,0,empty"
+    }
+}
+
+test "vm: optional chaining and optional call stop at nullish" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let o = { a: { b: { c: 42 } } };
+let f = null;
+[o?.a?.b?.c, typeof o?.x?.y, typeof o.a?.b.missing?.z, typeof f?.()].join(",")
+""")
+        assert got == "42,undefined,undefined,undefined"
+    }
+}
+
+test "vm: closures share nested upvalues and keep per-instance state" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+function outer(a) { return function (b) { return function (c) { return a + b + c } } }
+function mk() { let n = 0; return { inc: function () { return ++n }, get: function () { return n } } }
+let c1 = mk();
+let c2 = mk();
+c1.inc();
+c1.inc();
+c2.inc();
+[outer(1)(2)(3), c1.get(), c2.get()].join(",")
+""")
+        assert got == "6,2,1"
+    }
+}
+
+test "vm: recursion reaches fib(15) through the frame stack" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2) }
+fib(15)
+""")
+        assert got == "610"
+    }
+}
+
+test "vm: a let in a for header is a fresh binding each iteration" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+const fns = [];
+for (let i = 0; i < 5; i++) fns.push(function () { return i });
+fns.map(function (f) { return f() }).join(",")
+""")
+        assert got == "0,1,2,3,4"
+    }
+}
+
+test "vm: var and function declarations are hoisted before the first statement" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let t = typeof x;
+var x = 1;
+function isEven(n) { return n === 0 ? true : isOdd(n - 1) }
+function isOdd(n) { return n === 0 ? false : isEven(n - 1) }
+t + ":" + isEven(10) + ":" + isOdd(7)
+""")
+        assert got == "undefined:true:true"
+    }
+}
+
+test "vm: reading a let before its declaration throws ReferenceError" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let ok = false;
+try { y; let y = 1 } catch (e) { ok = e instanceof ReferenceError }
+ok
+""")
+        assert got == "true"
+    }
+}
+
+test "vm: assigning to a const throws TypeError" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let ok = false;
+try { const c = 1; c = 2 } catch (e) { ok = e instanceof TypeError }
+ok
+""")
+        assert got == "true"
+    }
+}
+
+test "vm: nested array and object destructuring applies defaults" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let { a: [x, { y }], b: { c = 5 } = {} } = { a: [1, { y: 2 }] };
+[x, y, c].join(",")
+""")
+        assert got == "1,2,5"
+    }
+}
+
+test "vm: rest patterns collect the array tail and object remainder" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let [h, ...t] = [1, 2, 3];
+let { p, ...q } = { p: 1, r: 2, s: 3 };
+[h, t.length, p, Object.keys(q).join("/")].join(",")
+""")
+        assert got == "1,2,1,r/s"
+    }
+}
+
+test "vm: computed keys and spread build arrays, objects and calls" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let k = "z";
+let v = 9;
+let o = { [k]: v, w: 1 };
+let arr = [1, 2, 3];
+function add3(a, b, c) { return a + b + c }
+[o.z, o.w, add3(...arr), [...arr, 4].length, { ...{ x: 1 }, y: 2 }.y, { ...{ x: 1 }, y: 2 }.x].join(",")
+""")
+        assert got == "9,1,6,4,2,1"
+    }
+}
+
+test "vm: class constructor, accessors, static method and fields" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+class P {
+  constructor(n) { this.n = n }
+  get double() { return this.n * 2 }
+  set double(v) { this.n = v / 2 }
+  m() { return this.n + 1 }
+  static make(n) { return new P(n) }
+  static tag = "P";
+  base = 10;
+}
+let p = P.make(5);
+let d = p.double;
+p.double = 20;
+[p.n, d, p.m(), P.tag, p.base, p instanceof P].join(",")
+""")
+        assert got == "10,10,11,P,10,true"
+    }
+}
+
+test "vm: extends, super() and super.m() chain and instanceof sees both" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+class A {
+  constructor(x) { this.x = x }
+  greet() { return "A" + this.x }
+  static kind() { return "A" }
+}
+class B extends A {
+  constructor(x) { super(x * 2) }
+  greet() { return super.greet() + "B" }
+  static kind() { return super.kind() + "B" }
+}
+let b = new B(3);
+[b.x, b.greet(), B.kind(), b instanceof A, b instanceof B, b instanceof Object].join(",")
+""")
+        assert got == "6,A6B,AB,true,true,true"
+    }
+}
+
+test "vm: finally runs on every path and its completion wins" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+function a() { try { return 1 } finally { return 2 } }
+function b() { try { throw new Error("x") } finally { return "swallowed" } }
+let log = [];
+function c() { try { log.push("t"); throw new Error("e") } catch (e) { log.push("c"); throw e } finally { log.push("f") } }
+try { c() } catch (e) { log.push("o") }
+let d = false;
+try { throw 5 } catch { d = true }
+[a(), b(), log.join(""), d].join(",")
+""")
+        assert got == "2,swallowed,tcfo,true"
+    }
+}
+
+test "vm: labeled break and continue unwind through finally" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+const log = [];
+outer: for (let i = 0; i < 3; i++) {
+  for (let j = 0; j < 3; j++) {
+    try {
+      if (j === 1) continue outer;
+      if (i === 2) break outer;
+      log.push(i + ":" + j);
+    } finally {
+      log.push("f" + i + j);
+    }
+  }
+}
+log.join("|")
+""")
+        assert got == "0:0|f00|f01|1:0|f10|f11|f20"
+    }
+}
+
+test "vm: a generator takes next(v), return(v) and throw(e)" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+function* g() { const got = yield 1; yield got * 2; return got + 100 }
+let it = g();
+let r1 = it.next();
+let r2 = it.next(5);
+let r3 = it.next();
+function* h() { try { yield 1 } catch (e) { yield "caught:" + e.message } }
+let it2 = h();
+it2.next();
+let r4 = it2.throw(new Error("boom"));
+let done = it2.next();
+function* k() { while (true) { yield 1 } }
+let it3 = k();
+it3.next();
+let r5 = it3.return(7);
+[r1.value, r1.done, r2.value, r3.value, r3.done, r4.value, done.done, r5.value, r5.done].join(",")
+""")
+        assert got == "1,false,10,105,true,caught:boom,true,7,true"
+    }
+}
+
+test "vm: yield* forwards to a delegate and for-of drains a generator" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+function* inner() { yield 1; yield 2; return 9 }
+function* outer() { const r = yield* inner(); yield r }
+let parts = [];
+for (const v of outer()) parts.push(v);
+let sum = 0;
+for (const v of inner()) sum += v;
+[parts.join(","), sum].join(",")
+""")
+        assert got == "1,2,9,3"
+    }
+}
+
+test "vm: promise reactions run as microtasks after the synchronous body" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let log = [];
+Promise.resolve().then(function () { log.push("a") });
+log.push("b");
+(async function () { log.push("c"); await null; log.push("d") })();
+log.push("e");
+await null;
+await null;
+log.join(",")
+""")
+        assert got == "b,c,e,a,d"
+    }
+}
+
+test "vm: Promise.all, allSettled, any and race settle as specified" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let all = await Promise.all([Promise.resolve(1), 2, Promise.resolve(3)]);
+let settled = await Promise.allSettled([Promise.resolve(1), Promise.reject(new Error("x"))]);
+let anyv = await Promise.any([Promise.reject(new Error("a")), Promise.resolve(2)]);
+let racev = await Promise.race([new Promise(function () {}), Promise.resolve(3)]);
+[all.join(","), settled.length, settled[0].status, settled[1].status, anyv, racev].join(",")
+""")
+        assert got == "1,2,3,2,fulfilled,rejected,2,3"
+    }
+}
+
+test "vm: try and catch around an awaited rejection see the reason" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let out = "";
+try { await Promise.reject(new TypeError("boom")) } catch (e) { out = (e instanceof TypeError) + ":" + e.message }
+out
+""")
+        assert got == "true:boom"
+    }
+}
+
+test "vm: top-level await suspends the program and resumes it" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let v = await Promise.resolve(7);
+v * 6
+""")
+        assert got == "42"
+    }
+}
+
+test "vm: a top-level return completes the program with its value" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+return 7 * 6
+""")
+        assert got == "42"
+    }
+}
+
+test "vm: the last expression of a program is its completion value" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value("""
+let a = 1;
+let b = 2;
+a + b
+""")
+        assert got == "3"
+    }
+}
+
+test "vm: gc_collect reclaims twenty thousand dead objects and keeps the live one" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = tvm_session("""
+let live = { tag: 7 };
+let hold = [];
+for (let i = 0; i < 20000; i++) { hold.push({ i: i }) }
+({ drop: function () { hold = null; return live.tag }, keep: function () { return live.tag } })
+""")
+        let big: u64 = rt_heap_bytes(rt)
+        assert big > 1000000u64
+        let dropped: OutcomeData = rt_session_call(mut rt, "drop", "[]")
+        assert dropped.ok
+        assert dropped.value_json == "7"
+        let after: u64 = rt_gc_collect(mut rt)
+        assert after < big
+        assert after < 500000u64
+        let kept: OutcomeData = rt_session_call(mut rt, "keep", "[]")
+        assert kept.ok
+        assert kept.value_json == "7"
+    }
+}
+
+test "vm: gc ephemerons free values whose weak keys died and keep a live chain" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = tvm_session("""
+let live = { keep: true };
+let wm = new WeakMap();
+wm.set(live, "kept");
+let chain = new WeakMap();
+chain.set(live, { link: 1 });
+chain.set(chain.get(live), "deep");
+for (let i = 0; i < 2000; i++) { let t = { i: i }; wm.set(t, new Array(500).fill(i)) }
+({ check: function () { return wm.get(live) === "kept" && chain.get(chain.get(live)) === "deep" } })
+""")
+        let before: u64 = rt_heap_bytes(rt)
+        let after: u64 = rt_gc_collect(mut rt)
+        assert after <= before
+        assert after < 2000000u64
+        let check: OutcomeData = rt_session_call(mut rt, "check", "[]")
+        assert check.ok
+        assert check.value_json == "true"
+    }
+}
+
+test "vm: max_steps stops an infinite loop with StepExceeded" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let kind: u8 = tvm_kind("""
+while (true) { }
+""", tvm_step_limits(200000u64))
+        assert kind == DIAG_STEP_EXCEEDED
+    }
+}
+
+test "vm: max_heap_bytes stops a growing array with MemoryLimitExceeded" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let kind: u8 = tvm_kind("""
+let a = [];
+for (let i = 0; i < 200000; i++) { a.push({ i: i, j: i + 1, k: i + 2 }) }
+a.length
+""", tvm_heap_limits(50000000u64, 1000000u64))
+        assert kind == DIAG_MEMORY_LIMIT_EXCEEDED
+    }
+}
+
+test "vm: unbounded recursion throws a catchable RangeError" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let got: str = tvm_value_limited("""
+let out = "none";
+try { (function f(n) { return f(n + 1) })(0) } catch (e) { out = (e instanceof RangeError) ? "range" : "other" }
+out
+""", tvm_step_limits(5000000u64))
+        assert got == "range"
+    }
+}

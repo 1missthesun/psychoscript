@@ -1,0 +1,2606 @@
+/// vm_iter: the iteration protocol, generators and the ES2025 iterator helpers.
+///
+/// Three layers meet here. The built-in cursors (`KIND_ITER` with `ITER_ARRAY`, `ITER_STRING`,
+/// `ITER_MAP`, `ITER_SET`, `ITER_TYPED`, `ITER_KEYS`) walk a live collection by index and never
+/// allocate a result until the caller asks for one. The helpers (`ITER_HELPER`) are lazy: a `map`
+/// or `take` object holds the source iterator and runs one source step per `next`, so a helper
+/// never drains its source ahead of the caller and never observes a callback it did not ask for.
+/// Generators are a saved `SavedFrame` in `GenObj`: resuming puts the frame back on `vm.frames`,
+/// hands the body its request as a `(value, kind)` pair on the operand stack, and runs
+/// `vm_resume_loop` until the body yields, returns or throws. The slots of that saved frame are
+/// copied straight out of the generator (a `vec[i]` place is a view, so nothing is cloned) and a
+/// generator no one has tampered with is stepped without a `next` call or a `{ value, done }`
+/// result at all (`iter_gen_can_direct_step`, `iter_gen_step`).
+///
+/// Two invariants keep the loops here safe against untrusted code. Every loop that steps an
+/// iterator meters itself with `vm_check_limits`, so an endless source ends in the ordinary fatal
+/// diagnostic instead of spinning, and `toArray` charges the elements it grows its result by. And
+/// a map or set cursor resumes from the insertion `seq` it last yielded
+/// (`omap_next_after_seq`), so deleting, re-adding or compacting entries between steps can never
+/// skip or repeat a live entry.
+///
+/// Cross-module convention with `vm.blood` (the only other writer of `GenObj`/`SavedFrame`):
+/// `OP_YIELD` saves the generator frame, sets `GenObj.state = GEN_SUSPENDED_YIELD` and leaves the
+/// yielded value in `vm.program_result`; finishing the base frame leaves the return value there
+/// too. `SavedFrame.handlers` are restored frame-relative: each `sp` is clipped to the frame's own
+/// slot count and the frame base is added, so `Handler.sp` always lands inside the resumed stack
+/// (and inside a `u32`) no matter what a restored frame recorded. `Handler.frame_idx` is rewritten
+/// here to the resumed frame's index.
+namespace ps;
+
+// -- native ids (100..=199) ---------------------------------------------------------------
+//
+// 100 the abstract constructor, 101 Iterator.from, 102..=112 the prototype helpers, 113 the
+// built-in cursor step, 114 a shared "return this" for @@iterator/@@asyncIterator, 115..=117 and
+// 118..=120 the generator and async-generator prototype methods, 122..=123 the helper prototype,
+// 124..=126 the async-from-sync iterator prototype.
+
+const ITER_NATIVE_CTOR: u32 = 100u32
+const ITER_NATIVE_FROM: u32 = 101u32
+const ITER_NATIVE_MAP: u32 = 102u32
+const ITER_NATIVE_FILTER: u32 = 103u32
+const ITER_NATIVE_TAKE: u32 = 104u32
+const ITER_NATIVE_DROP: u32 = 105u32
+const ITER_NATIVE_FLAT_MAP: u32 = 106u32
+const ITER_NATIVE_TO_ARRAY: u32 = 107u32
+const ITER_NATIVE_REDUCE: u32 = 108u32
+const ITER_NATIVE_FOR_EACH: u32 = 109u32
+const ITER_NATIVE_SOME: u32 = 110u32
+const ITER_NATIVE_EVERY: u32 = 111u32
+const ITER_NATIVE_FIND: u32 = 112u32
+const ITER_NATIVE_ITER_NEXT: u32 = 113u32
+const ITER_NATIVE_THIS: u32 = 114u32
+const ITER_NATIVE_GEN_NEXT: u32 = 115u32
+const ITER_NATIVE_GEN_RETURN: u32 = 116u32
+const ITER_NATIVE_GEN_THROW: u32 = 117u32
+const ITER_NATIVE_AGEN_NEXT: u32 = 118u32
+const ITER_NATIVE_AGEN_RETURN: u32 = 119u32
+const ITER_NATIVE_AGEN_THROW: u32 = 120u32
+const ITER_NATIVE_HELPER_NEXT: u32 = 122u32
+const ITER_NATIVE_HELPER_RETURN: u32 = 123u32
+const ITER_NATIVE_AFS_NEXT: u32 = 124u32
+const ITER_NATIVE_AFS_RETURN: u32 = 125u32
+const ITER_NATIVE_AFS_THROW: u32 = 126u32
+const ITER_NATIVE_AWAITED_RECORD: u32 = 127u32
+const ITER_NATIVE_AFS_REJECT: u32 = 128u32
+
+// -- helper operations (`IterObj.sub_kind` for `ITER_HELPER`) ------------------------------
+
+const ITER_HELP_MAP: u8 = 0u8
+const ITER_HELP_FILTER: u8 = 1u8
+const ITER_HELP_TAKE: u8 = 2u8
+const ITER_HELP_DROP: u8 = 3u8
+const ITER_HELP_FLAT_MAP: u8 = 4u8
+const ITER_HELP_WRAP: u8 = 5u8
+
+// -- request kinds for `iter_gen_resume` ---------------------------------------------------
+
+const ITER_REQ_NEXT: u8 = 0u8
+const ITER_REQ_RETURN: u8 = 1u8
+const ITER_REQ_THROW: u8 = 2u8
+
+/// The `StrId` key that holds the async-from-sync prototype. It cannot be written as a JavaScript
+/// identifier, so program code can neither read nor shadow it through a global lookup.
+const ITER_AFS_KEY: str = "@@iter_async_from_sync_proto@@"
+
+/// How deep a prototype chain `for...in` walks before it stops. Cycles are the only reason to
+/// stop, and a real object graph never comes close.
+const ITER_CHAIN_MAX: u64 = 10000u64
+
+/// The largest finite `f64`; anything larger is an infinity for the counter helpers.
+const ITER_F64_MAX: f64 = 1.7976931348623157e308f64
+
+// -- small shared helpers -----------------------------------------------------------------
+
+/// An empty argument list for a call that takes none.
+priv fn iter_no_args() -> Vec<Slot> {
+    Vec.new<Slot>()
+}
+
+/// Argument `i`, or `undefined` when the call supplied fewer.
+priv fn iter_arg(args: Vec<Slot>, i: u64) -> Slot {
+    if i < args.len() { args[i] } else { SLOT_UNDEF }
+}
+
+/// A native function slot with `native_id`, linked to `Function.prototype`.
+priv fn iter_new_native(mut vm: Vm, name: str, native_id: u32, data: i64, length: u8, is_ctor: bool) -> Slot {
+    let name_id: u32 = str_intern(mut vm.strs, name)
+    let fp: i32 = vm.protos.function_proto.to_i32()
+    let oid: u32 = heap_alloc_native(mut vm.heap, fp, native_id, name_id, length, is_ctor, false, 0u32)
+    let np: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+    vm.heap.natives[np].data = data
+    val_obj(oid)
+}
+
+/// The `heap.iters` index of the iterator object `oid`.
+priv fn iter_payload(vm: Vm, oid: u32) -> u64 {
+    vm.heap.objs[oid.to_u64()].payload.to_u64()
+}
+
+/// Whether `s` is an object of `kind`.
+priv fn iter_is_kind(vm: Vm, s: Slot, kind: u8) -> bool {
+    if !val_is_obj(s) { return false }
+    let id: u32 = val_as_id(s)
+    if id.to_u64() >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[id.to_u64()].alive { return false }
+    vm.heap.objs[id.to_u64()].kind == kind
+}
+
+/// The object id of a generator of `kind` (`KIND_GENERATOR` or `KIND_ASYNC_GENERATOR`).
+priv fn iter_gen_id(vm: Vm, s: Slot, kind: u8) -> Option<u32> {
+    if !iter_is_kind(vm, s, kind) { return .None }
+    .Some(val_as_id(s))
+}
+
+/// Whether `s` is a native (built-in) function object: the fast-path test for `[Symbol.iterator]`.
+priv fn iter_is_builtin_native(vm: Vm, s: Slot) -> bool {
+    iter_is_kind(vm, s, KIND_NATIVE)
+}
+
+/// A fresh empty array with `Array.prototype`.
+priv fn iter_new_array(mut vm: Vm) -> u32 {
+    heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+}
+
+/// Charges `bytes` of array growth and reports whether the VM may continue.
+///
+/// Mirrors `builtin_array`'s `bi_arr_charge`: a VM without a `maxHeapBytes` budget never touches
+/// the meter (a charge nothing ever measures would make `vm_gc_if_needed` collect on every push),
+/// and a VM that opted in pays one collection once the charge crosses the meter's slack.
+priv fn iter_charge_growth(mut vm: Vm, bytes: u64) -> bool {
+    if !vm.limits.has_max_heap_bytes { return true }
+    if !gc_meter_charge(mut vm.meter, bytes) { return true }
+    vm_gc_if_needed(mut vm)
+    !vm.has_fatal
+}
+
+/// Keeps `id` reachable while user code runs and answers its previous flags, so `iter_unhold` can
+/// put them back. A step runs a nested interpreter loop that collects garbage, and a native's
+/// temporaries -- the array `toArray` is filling -- are only Rust locals then.
+priv fn iter_hold(mut vm: Vm, id: u32) -> u8 {
+    let at: u64 = id.to_u64()
+    let old: u8 = vm.heap.objs[at].flags
+    vm.heap.objs[at].flags = old | OBJ_BUILTIN
+    old
+}
+
+/// Drops the hold `iter_hold` took.
+priv fn iter_unhold(mut vm: Vm, id: u32, old: u8) {
+    vm.heap.objs[id.to_u64()].flags = old
+}
+
+/// Appends `v` to the array or `arguments` object `oid`, charging the slot it grows the element
+/// list by. `.false` means the charge tripped `maxHeapBytes`.
+///
+/// The push comes first on purpose: the charge can collect, and a collection must reach `v` through
+/// the result array itself (`toArray` holds it) rather than through a native local alone.
+priv fn iter_array_push(mut vm: Vm, oid: u32, v: Slot) -> bool {
+    let idx: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+    vm.heap.arrays[idx].push(v)
+    iter_charge_growth(mut vm, HEAP_ELEMENT_BYTES)
+}
+
+/// The length of an array's element list.
+priv fn iter_array_len(vm: Vm, oid: u32) -> u64 {
+    let idx: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+    vm.heap.arrays[idx].len()
+}
+
+/// Element `i` of an array's element list.
+priv fn iter_array_get(vm: Vm, oid: u32, i: u64) -> Slot {
+    let idx: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+    if i < vm.heap.arrays[idx].len() { vm.heap.arrays[idx][i] } else { SLOT_UNDEF }
+}
+
+/// The iteration result `{ value, done }`. Both properties are always present; `undefined` values
+/// simply disappear from `JSON.stringify`, as ECMAScript does.
+///
+/// One arena slot and no property scan: `heap_alloc_iter_result` builds the object with both
+/// properties already in place, instead of two `obj_define_prop` calls that each look a key up.
+fn iter_make_result(mut vm: Vm, val: Slot, done: bool) -> Slot {
+    let proto: u32 = vm.protos.object_proto
+    let oid: u32 = heap_alloc_iter_result(mut vm.heap, proto, ATOM_VALUE, val, ATOM_DONE, done)
+    val_obj(oid)
+}
+
+// -- setup ---------------------------------------------------------------------------------
+
+/// Installs the Iterator global, the prototype graph and every iterator helper.
+fn iter_setup(mut vm: Vm) {
+    let iter_proto: u32 = vm.protos.iter_proto
+    let helper_proto: u32 = vm.protos.iter_helper_proto
+    let gen_proto: u32 = vm.protos.gen_proto
+    let async_gen_proto: u32 = vm.protos.async_gen_proto
+    let object_proto: i32 = vm.protos.object_proto.to_i32()
+
+    // %AsyncIteratorPrototype% is not a field of BuiltinProtos; it exists only as the prototype of
+    // AsyncGenerator.prototype (and of the async-from-sync prototype below).
+    let async_iter_proto: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, object_proto, 0u32)
+    let this_fn: Slot = iter_new_native(mut vm, "", ITER_NATIVE_THIS, 0i64, 0u8, false)
+    obj_define_prop(mut vm.heap, async_iter_proto, SYM_ASYNC_ITERATOR, true, this_fn, PROP_DEFAULT)
+
+    vm.heap.objs[gen_proto.to_u64()].proto = iter_proto.to_i32()
+    vm.heap.objs[helper_proto.to_u64()].proto = iter_proto.to_i32()
+    vm.heap.objs[async_gen_proto.to_u64()].proto = async_iter_proto.to_i32()
+
+    // Iterator.prototype: the built-in cursor step, the eleven helpers and @@iterator.
+    vm_define_native_method(mut vm, iter_proto, "next", ITER_NATIVE_ITER_NEXT, 0i64, 0u8)
+    vm_define_native_method(mut vm, iter_proto, "map", ITER_NATIVE_MAP, 0i64, 1u8)
+    vm_define_native_method(mut vm, iter_proto, "filter", ITER_NATIVE_FILTER, 0i64, 1u8)
+    vm_define_native_method(mut vm, iter_proto, "take", ITER_NATIVE_TAKE, 0i64, 1u8)
+    vm_define_native_method(mut vm, iter_proto, "drop", ITER_NATIVE_DROP, 0i64, 1u8)
+    vm_define_native_method(mut vm, iter_proto, "flatMap", ITER_NATIVE_FLAT_MAP, 0i64, 1u8)
+    vm_define_native_method(mut vm, iter_proto, "toArray", ITER_NATIVE_TO_ARRAY, 0i64, 0u8)
+    vm_define_native_method(mut vm, iter_proto, "reduce", ITER_NATIVE_REDUCE, 0i64, 1u8)
+    vm_define_native_method(mut vm, iter_proto, "forEach", ITER_NATIVE_FOR_EACH, 0i64, 1u8)
+    vm_define_native_method(mut vm, iter_proto, "some", ITER_NATIVE_SOME, 0i64, 1u8)
+    vm_define_native_method(mut vm, iter_proto, "every", ITER_NATIVE_EVERY, 0i64, 1u8)
+    vm_define_native_method(mut vm, iter_proto, "find", ITER_NATIVE_FIND, 0i64, 1u8)
+    obj_define_prop(mut vm.heap, iter_proto, SYM_ITERATOR, true, this_fn, PROP_DEFAULT)
+
+    let tag: u32 = str_intern(mut vm.strs, "Iterator")
+    let ctor: u32 = heap_alloc_native(mut vm.heap, vm.protos.function_proto.to_i32(), ITER_NATIVE_CTOR, tag, 0u8, true, false, 0u32)
+    vm_native_props(mut vm, ctor, tag, 0u8)
+    obj_define_prop(mut vm.heap, ctor, ATOM_PROTOTYPE, false, val_obj(iter_proto), PROP_FIXED)
+    obj_define_prop(mut vm.heap, iter_proto, ATOM_CONSTRUCTOR, false, val_obj(ctor), PROP_WRIT)
+    vm_define_native_method(mut vm, ctor, "from", ITER_NATIVE_FROM, 0i64, 1u8)
+    vm_define_global(mut vm, "Iterator", val_obj(ctor))
+
+    // IteratorHelper.prototype: a helper steps itself and closes its source on return().
+    vm_define_native_method(mut vm, helper_proto, "next", ITER_NATIVE_HELPER_NEXT, 0i64, 0u8)
+    vm_define_native_method(mut vm, helper_proto, "return", ITER_NATIVE_HELPER_RETURN, 0i64, 1u8)
+
+    // Generator.prototype inherits Iterator.prototype, so @@iterator returns the generator itself.
+    vm_define_native_method(mut vm, gen_proto, "next", ITER_NATIVE_GEN_NEXT, 0i64, 1u8)
+    vm_define_native_method(mut vm, gen_proto, "return", ITER_NATIVE_GEN_RETURN, 0i64, 1u8)
+    vm_define_native_method(mut vm, gen_proto, "throw", ITER_NATIVE_GEN_THROW, 0i64, 1u8)
+    let gen_tag: u32 = str_intern(mut vm.strs, "Generator")
+    obj_define_prop(mut vm.heap, gen_proto, SYM_TO_STRING_TAG, true, val_str(gen_tag), 0u8)
+
+    // AsyncGenerator.prototype: its methods answer promises and @@asyncIterator returns itself.
+    vm_define_native_method(mut vm, async_gen_proto, "next", ITER_NATIVE_AGEN_NEXT, 0i64, 1u8)
+    vm_define_native_method(mut vm, async_gen_proto, "return", ITER_NATIVE_AGEN_RETURN, 0i64, 1u8)
+    vm_define_native_method(mut vm, async_gen_proto, "throw", ITER_NATIVE_AGEN_THROW, 0i64, 1u8)
+    obj_define_prop(mut vm.heap, async_gen_proto, SYM_ASYNC_ITERATOR, true, this_fn, PROP_DEFAULT)
+    let agen_tag: u32 = str_intern(mut vm.strs, "AsyncGenerator")
+    obj_define_prop(mut vm.heap, async_gen_proto, SYM_TO_STRING_TAG, true, val_str(agen_tag), 0u8)
+
+    // %AsyncFromSyncIteratorPrototype%: the wrapper for-await builds when it meets a sync iterator.
+    let afs_proto: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, async_iter_proto.to_i32(), 0u32)
+    vm_define_native_method(mut vm, afs_proto, "next", ITER_NATIVE_AFS_NEXT, 0i64, 1u8)
+    vm_define_native_method(mut vm, afs_proto, "return", ITER_NATIVE_AFS_RETURN, 0i64, 1u8)
+    vm_define_native_method(mut vm, afs_proto, "throw", ITER_NATIVE_AFS_THROW, 0i64, 1u8)
+    obj_define_prop(mut vm.heap, afs_proto, SYM_ASYNC_ITERATOR, true, this_fn, PROP_DEFAULT)
+    let afs_key: u32 = str_intern(mut vm.strs, ITER_AFS_KEY)
+    vm.globals.insert(afs_key, val_obj(afs_proto))
+}
+
+/// The async-from-sync prototype id, or `0` before `iter_setup` ran.
+priv fn iter_afs_proto_id(mut vm: Vm) -> u32 {
+    let key: u32 = str_intern(mut vm.strs, ITER_AFS_KEY)
+    let got: Option<Slot> = vm.globals.lookup(key)
+    if got is .Some(s) {
+        if val_is_obj(s) { return val_as_id(s) }
+    }
+    0u32
+}
+
+// -- dispatch ------------------------------------------------------------------------------
+
+/// Runs one of the native ids 100..=199.
+fn iter_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if native_id == ITER_NATIVE_CTOR {
+        if !is_ctor {
+            vm_throw_type(mut vm, "Constructor Iterator requires 'new'.")
+            return SLOT_UNDEF
+        }
+        vm_throw_type(mut vm, "Iterator is abstract; use Iterator.from(...) or a built-in iterator.")
+        return SLOT_UNDEF
+    }
+    if native_id == ITER_NATIVE_FROM { return iter_from(mut vm, args) }
+    if native_id == ITER_NATIVE_MAP { return iter_method_map(mut vm, this_val, args) }
+    if native_id == ITER_NATIVE_FILTER { return iter_method_filter(mut vm, this_val, args) }
+    if native_id == ITER_NATIVE_TAKE { return iter_method_take(mut vm, this_val, args) }
+    if native_id == ITER_NATIVE_DROP { return iter_method_drop(mut vm, this_val, args) }
+    if native_id == ITER_NATIVE_FLAT_MAP { return iter_method_flat_map(mut vm, this_val, args) }
+    if native_id == ITER_NATIVE_TO_ARRAY { return iter_method_to_array(mut vm, this_val) }
+    if native_id == ITER_NATIVE_REDUCE { return iter_method_reduce(mut vm, this_val, args) }
+    if native_id == ITER_NATIVE_FOR_EACH { return iter_method_test(mut vm, this_val, args, 0u8, "Iterator.prototype.forEach") }
+    if native_id == ITER_NATIVE_SOME { return iter_method_test(mut vm, this_val, args, 1u8, "Iterator.prototype.some") }
+    if native_id == ITER_NATIVE_EVERY { return iter_method_test(mut vm, this_val, args, 2u8, "Iterator.prototype.every") }
+    if native_id == ITER_NATIVE_FIND { return iter_method_test(mut vm, this_val, args, 3u8, "Iterator.prototype.find") }
+    if native_id == ITER_NATIVE_ITER_NEXT { return iter_cursor_next(mut vm, this_val) }
+    if native_id == ITER_NATIVE_THIS { return this_val }
+    if native_id == ITER_NATIVE_GEN_NEXT { return iter_gen_method(mut vm, this_val, ITER_REQ_NEXT, iter_arg(args, 0u64), false) }
+    if native_id == ITER_NATIVE_GEN_RETURN { return iter_gen_method(mut vm, this_val, ITER_REQ_RETURN, iter_arg(args, 0u64), false) }
+    if native_id == ITER_NATIVE_GEN_THROW { return iter_gen_method(mut vm, this_val, ITER_REQ_THROW, iter_arg(args, 0u64), false) }
+    if native_id == ITER_NATIVE_AGEN_NEXT { return iter_gen_method(mut vm, this_val, ITER_REQ_NEXT, iter_arg(args, 0u64), true) }
+    if native_id == ITER_NATIVE_AGEN_RETURN { return iter_gen_method(mut vm, this_val, ITER_REQ_RETURN, iter_arg(args, 0u64), true) }
+    if native_id == ITER_NATIVE_AGEN_THROW { return iter_gen_method(mut vm, this_val, ITER_REQ_THROW, iter_arg(args, 0u64), true) }
+    if native_id == ITER_NATIVE_HELPER_NEXT { return iter_helper_next_native(mut vm, this_val) }
+    if native_id == ITER_NATIVE_HELPER_RETURN { return iter_helper_return_native(mut vm, this_val, iter_arg(args, 0u64)) }
+    if native_id == ITER_NATIVE_AFS_NEXT { return iter_afs_next_native(mut vm, this_val, iter_arg(args, 0u64)) }
+    if native_id == ITER_NATIVE_AFS_RETURN { return iter_afs_return_native(mut vm, this_val, iter_arg(args, 0u64)) }
+    if native_id == ITER_NATIVE_AFS_THROW { return iter_afs_throw_native(mut vm, this_val, iter_arg(args, 0u64)) }
+    if native_id == ITER_NATIVE_AWAITED_RECORD { return iter_awaited_record_call(mut vm, data, args) }
+    if native_id == ITER_NATIVE_AFS_REJECT {
+        let src_id: u32 = data.to_u32()
+        iter_close_quiet(mut vm, val_obj(src_id))
+        let reason: Slot = iter_arg(args, 0u64)
+        vm_throw(mut vm, reason)
+        return SLOT_UNDEF
+    }
+    SLOT_UNDEF
+}
+
+// -- the iteration protocol ----------------------------------------------------------------
+
+/// General fallback for `OP_ITER_STEP_PAIR`: steps `iter`, and when not done runs the exact
+/// two-element array destructuring protocol (`iter_get`, 2x `iter_next`, `iter_close`), returning
+/// `(elem0, elem1, done)`.
+fn iter_step_pair_slow(mut vm: Vm, iter: Slot) -> Option<(Slot, Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let stepped: Option<(Slot, bool)> = iter_next(mut vm, iter, SLOT_UNINIT)
+    if stepped is .None { return .None }
+    let pair: (Slot, bool) = match stepped { .Some(p) => p, .None => return .None }
+    if pair.1 { return .Some((SLOT_UNDEF, SLOT_UNDEF, true)) }
+    let sub_opt: Option<Slot> = iter_get_ctx(mut vm, pair.0, 1u32)
+    if sub_opt is .None { return .None }
+    let sub: Slot = match sub_opt { .Some(s) => s, .None => return .None }
+    let v0: Slot = SLOT_UNDEF
+    let v1: Slot = SLOT_UNDEF
+    let s0: Option<(Slot, bool)> = iter_next(mut vm, sub, SLOT_UNINIT)
+    if s0 is .None { return .None }
+    let p0: (Slot, bool) = match s0 { .Some(p) => p, .None => return .None }
+    if !p0.1 {
+        v0 = p0.0
+        let s1: Option<(Slot, bool)> = iter_next(mut vm, sub, SLOT_UNINIT)
+        if s1 is .None { return .None }
+        let p1: (Slot, bool) = match s1 { .Some(p) => p, .None => return .None }
+        if !p1.1 {
+            v1 = p1.0
+            iter_close(mut vm, sub)
+            if vm.has_exception || vm.has_fatal { return .None }
+        }
+    }
+    .Some((v0, v1, false))
+}
+
+/// The iterator of `iterable`: its `[Symbol.iterator]()` result.
+///
+/// The fast path avoids a call when a built-in collection still resolves `[Symbol.iterator]` to a
+/// native function, which is every unpatched array, string, map, set and typed array. A patched
+/// prototype (a closure or bound function) takes the general path. A native `@@iterator` that a
+/// program deliberately aliased (for example to `keys`) is the one case the fast path cannot tell
+/// apart; every built-in collection installs `values`/`entries` there, never `keys`.
+fn iter_not_iterable(mut vm: Vm, iterable: Slot, ctx: u32) {
+    if ctx == 1u32 {
+        vm_throw_invalid_data(mut vm, "Array destructuring requires a supported iterable value.")
+        return
+    }
+    if ctx == 2u32 {
+        vm_throw_invalid_data(mut vm, "Spread requires a synchronous iterable.")
+        return
+    }
+    if ctx == 6u32 {
+        vm_throw_invalid_data(mut vm, "yield* requires a compatible iterable value.")
+        return
+    }
+    let desc: str = ops_describe(vm, iterable)
+    if ctx == 4u32 {
+        vm_throw_invalid_data(mut vm, "for await...of requires an iterable value, received ${desc}.")
+        return
+    }
+    vm_throw_invalid_data(mut vm, "for...of requires an iterable value, received ${desc}.")
+}
+
+fn iter_get(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    iter_get_ctx(mut vm, iterable, 0u32)
+}
+
+fn iter_get_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(iterable) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, iterable)
+        let _ = lbl_decide(mut vm, DEC_ITERATE, pair.1, "")
+        if vm.has_exception || vm.has_fatal { return .None }
+        let inner_it_opt: Option<Slot> = iter_get_ctx(mut vm, pair.0, ctx)
+        if inner_it_opt is .None { return .None }
+        let inner_it: Slot = if inner_it_opt is .Some(x) { x } else { return .None }
+        let wrap: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_LABEL, iterable)
+        let wp: u64 = iter_payload(vm, wrap)
+        vm.heap.iters[wp].inner_iter = inner_it
+        vm.heap.iters[wp].limit = pair.1.to_u64()
+        vm.heap.iters[wp].index = 0u64
+        return .Some(val_obj(wrap))
+    }
+    if val_is_nullish(iterable) {
+        iter_not_iterable(mut vm, iterable, ctx)
+        return .None
+    }
+    if val_is_obj(iterable) {
+        let oid0: u32 = val_as_id(iterable)
+        let k0: u8 = ops_obj_kind(vm, oid0)
+        if k0 == KIND_PROMISE || k0 == KIND_NAMESPACE {
+            iter_not_iterable(mut vm, iterable, ctx)
+            return .None
+        }
+    }
+    if val_is_obj(iterable) {
+        let id: u32 = val_as_id(iterable)
+        if id.to_u64() < vm.heap.objs.len() && vm.heap.objs[id.to_u64()].alive {
+            let kind: u8 = vm.heap.objs[id.to_u64()].kind
+            if kind == KIND_ARGUMENTS && obj_get_own(vm.heap, id, SYM_ITERATOR, true) is .None {
+                let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_ARRAY, iterable)
+                let p: u64 = iter_payload(vm, it)
+                vm.heap.iters[p].sub_kind = 0u8
+                return .Some(val_obj(it))
+            }
+            if kind == KIND_ARRAY || kind == KIND_MAP || kind == KIND_SET || kind == KIND_TYPED_VIEW {
+                let method: Option<Slot> = ops_get_prop(mut vm, iterable, SYM_ITERATOR, true)
+                if method is .None { return .None }
+                let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
+                if iter_is_builtin_native(vm, fn_slot) {
+                    let okind: u8 = if kind == KIND_ARRAY {
+                        ITER_ARRAY
+                    } else if kind == KIND_MAP {
+                        ITER_MAP
+                    } else if kind == KIND_SET {
+                        ITER_SET
+                    } else {
+                        ITER_TYPED
+                    }
+                    let sub: u8 = if kind == KIND_MAP { 2u8 } else { 0u8 }
+                    let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), okind, iterable)
+                    let p: u64 = iter_payload(vm, it)
+                    vm.heap.iters[p].sub_kind = sub
+                    return .Some(val_obj(it))
+                }
+            }
+        }
+    }
+    if val_is_str(iterable) {
+        let method: Option<Slot> = ops_get_prop(mut vm, iterable, SYM_ITERATOR, true)
+        if method is .None { return .None }
+        let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
+        if iter_is_builtin_native(vm, fn_slot) {
+            let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_STRING, iterable)
+            return .Some(val_obj(it))
+        }
+    }
+    let method: Option<Slot> = ops_get_prop(mut vm, iterable, SYM_ITERATOR, true)
+    if method is .None { return .None }
+    let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
+    if val_is_nullish(fn_slot) {
+        iter_not_iterable(mut vm, iterable, ctx)
+        return .None
+    }
+    if !ops_is_callable(vm, fn_slot) {
+        vm_throw_type(mut vm, "Iterator method must be a function.")
+        return .None
+    }
+    let got: Option<Slot> = vm_call(mut vm, fn_slot, iterable, iter_no_args())
+    if got is .None { return .None }
+    let it: Slot = if got is .Some(s) { s } else { SLOT_UNDEF }
+    if !val_is_obj(it) {
+        vm_throw_type(mut vm, "Iterator method result must be an object.")
+        return .None
+    }
+    let ik: u8 = ops_obj_kind(vm, val_as_id(it))
+    if ik != KIND_ITER && ik != KIND_GENERATOR && ik != KIND_ASYNC_GENERATOR {
+        let nf: Option<Slot> = ops_get_prop(mut vm, it, ATOM_NEXT, false)
+        if nf is .None { return .None }
+        let next_fn: Slot = if nf is .Some(f) { f } else { SLOT_UNDEF }
+        let rec: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_CUSTOM, it)
+        let rp: u64 = iter_payload(vm, rec)
+        vm.heap.iters[rp].callback = next_fn
+        return .Some(val_obj(rec))
+    }
+    .Some(it)
+}
+
+/// The async iterator of `iterable`: `[Symbol.asyncIterator]()`, or a sync iterator wrapped in the
+/// async-from-sync adapter.
+fn iter_get_async(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    iter_get_async_ctx(mut vm, iterable, 4u32)
+}
+
+fn iter_get_async_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(iterable) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, iterable)
+        let _ = lbl_decide(mut vm, DEC_ITERATE, pair.1, "")
+        if vm.has_exception || vm.has_fatal { return .None }
+        if val_is_obj(pair.0) {
+            let am: Option<Slot> = ops_get_prop(mut vm, pair.0, SYM_ASYNC_ITERATOR, true)
+            if am is .Some(fn_s) {
+                if !val_is_nullish(fn_s) {
+                    vm_throw_type(mut vm, "An async iterator doesn't take a labeled value.")
+                    return .None
+                }
+            }
+        }
+        let sync_opt: Option<Slot> = iter_get_ctx(mut vm, iterable, ctx)
+        if sync_opt is .None { return .None }
+        let sync_it: Slot = if sync_opt is .Some(x) { x } else { return .None }
+        let own: u32 = iter_afs_proto_id(mut vm)
+        let proto: i32 = if own == 0u32 { vm.protos.async_gen_proto.to_i32() } else { own.to_i32() }
+        let afs: u32 = heap_alloc_iter(mut vm.heap, proto, ITER_ASYNC_FROM_SYNC, sync_it)
+        return .Some(val_obj(afs))
+    }
+    if val_is_nullish(iterable) {
+        iter_not_iterable(mut vm, iterable, ctx)
+        return .None
+    }
+    if val_is_obj(iterable) {
+        let oid0: u32 = val_as_id(iterable)
+        let k0: u8 = ops_obj_kind(vm, oid0)
+        if k0 == KIND_PROMISE || k0 == KIND_NAMESPACE {
+            iter_not_iterable(mut vm, iterable, ctx)
+            return .None
+        }
+    }
+    let method: Option<Slot> = ops_get_prop(mut vm, iterable, SYM_ASYNC_ITERATOR, true)
+    if method is .None { return .None }
+    let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
+    if !val_is_nullish(fn_slot) {
+        if !ops_is_callable(vm, fn_slot) {
+            vm_throw_type(mut vm, "Iterator method must be a function.")
+            return .None
+        }
+        let got: Option<Slot> = vm_call(mut vm, fn_slot, iterable, iter_no_args())
+        if got is .None { return .None }
+        let it: Slot = if got is .Some(s) { s } else { SLOT_UNDEF }
+        if !val_is_obj(it) {
+            vm_throw_type(mut vm, "Iterator method result must be an object.")
+            return .None
+        }
+        let ik: u8 = ops_obj_kind(vm, val_as_id(it))
+        if ik != KIND_ITER && ik != KIND_GENERATOR && ik != KIND_ASYNC_GENERATOR {
+            let nf: Option<Slot> = ops_get_prop(mut vm, it, ATOM_NEXT, false)
+            if nf is .None { return .None }
+            let next_fn: Slot = if nf is .Some(f) { f } else { SLOT_UNDEF }
+            let rec: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_CUSTOM, it)
+            let rp: u64 = iter_payload(vm, rec)
+            vm.heap.iters[rp].callback = next_fn
+            return .Some(val_obj(rec))
+        }
+        return .Some(it)
+    }
+    let sync: Option<Slot> = iter_get_ctx(mut vm, iterable, ctx)
+    if sync is .None { return .None }
+    let src: Slot = if sync is .Some(s) { s } else { SLOT_UNDEF }
+    let own: u32 = iter_afs_proto_id(mut vm)
+    let proto: i32 = if own == 0u32 { vm.protos.async_gen_proto.to_i32() } else { own.to_i32() }
+    let it: u32 = heap_alloc_iter(mut vm.heap, proto, ITER_ASYNC_FROM_SYNC, src)
+    .Some(val_obj(it))
+}
+
+/// One step of an iterator record: `(value, done)`, or `None` when `next` threw.
+///
+/// Built-in cursors answer from their arena without allocating a result object; so does an
+/// untouched generator, which is resumed straight into its body. Every other iterator goes
+/// through its own `next` method, reads `value` and `done`, and is left untouched.
+fn iter_next(mut vm: Vm, iter: Slot, send_val: Slot) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(iter) {
+        let ip: (Slot, u32) = lbl_unlabel(vm, iter)
+        let stepped: Option<(Slot, bool)> = iter_next(mut vm, ip.0, send_val)
+        if stepped is .None { return .None }
+        let pair: (Slot, bool) = if stepped is .Some(x) { x } else { return .None }
+        if pair.1 { return .Some((SLOT_UNDEF, true)) }
+        return .Some((lbl_relabel(mut vm, pair.0, ip.1), false))
+    }
+    let call_recv: Slot = iter
+    let cached_next: Option<Slot> = .None
+    if val_is_obj(iter) {
+        let id: u32 = val_as_id(iter)
+        if ops_obj_kind(vm, id) == KIND_ITER {
+            let ip: u64 = iter_payload(vm, id)
+            if ip < vm.heap.iters.len() {
+                if vm.heap.iters[ip].kind == ITER_LABEL {
+                    let inner_it: Slot = vm.heap.iters[ip].inner_iter
+                    let lset: u32 = vm.heap.iters[ip].limit.to_u32()
+                    let orig_target: Slot = vm.heap.iters[ip].target
+                    let cur_idx: u64 = vm.heap.iters[ip].index
+                    let stepped: Option<(Slot, bool)> = iter_next(mut vm, inner_it, send_val)
+                    if stepped is .None { return .None }
+                    let pair: (Slot, bool) = if stepped is .Some(x) { x } else { return .None }
+                    if pair.1 { return .Some((SLOT_UNDEF, true)) }
+                    vm.heap.iters[ip].index = cur_idx + 1u64
+                    if val_is_str(lbl_see_through(vm, orig_target)) {
+                        let out_v: Slot = lbl_derived(mut vm, "get", [orig_target, val_num(cur_idx.to_f64())], pair.0, lset)
+                        if vm.has_exception || vm.has_fatal { return .None }
+                        return .Some((out_v, false))
+                    }
+                    return .Some((lbl_relabel(mut vm, pair.0, lset), false))
+                }
+                if vm.heap.iters[ip].kind == ITER_CUSTOM {
+                    call_recv = vm.heap.iters[ip].target
+                    cached_next = .Some(vm.heap.iters[ip].callback)
+                }
+            }
+        }
+        if cached_next is .None && iter_is_plain_cursor(vm, id) {
+            return iter_plain_step(mut vm, id)
+        }
+        if iter_is_afs(vm, iter) {
+            return iter_afs_step_sync(mut vm, id, send_val)
+        }
+        // A sync generator nothing has been defined on: step the body directly and hand the
+        // caller the raw pair. No `@@next` lookup, no `{ value, done }`, no call frame.
+        if iter_gen_can_direct_step(vm, iter) {
+            let g_arg: Slot = if val_is_uninit(send_val) { SLOT_UNDEF } else { send_val }
+            return iter_gen_step(mut vm, id, g_arg)
+        }
+        if iter_is_kind(vm, iter, KIND_ASYNC_GENERATOR) {
+            let g_arg: Slot = if val_is_uninit(send_val) { SLOT_UNDEF } else { send_val }
+            return iter_async_gen_step(mut vm, id, g_arg)
+        }
+    }
+    let fn_slot: Slot = SLOT_UNDEF
+    if cached_next is .Some(cf) {
+        fn_slot = cf
+    } else {
+        let method: Option<Slot> = ops_get_prop(mut vm, call_recv, ATOM_NEXT, false)
+        if method is .None { return .None }
+        fn_slot = if method is .Some(f) { f } else { SLOT_UNDEF }
+    }
+    if !ops_is_callable(vm, fn_slot) {
+        vm_throw_type(mut vm, "Iterator next must be a function.")
+        return .None
+    }
+    let got: Option<Slot> = if val_is_uninit(send_val) {
+        vm_call(mut vm, fn_slot, call_recv, iter_no_args())
+    } else {
+        vm_call1(mut vm, fn_slot, call_recv, send_val)
+    }
+    if got is .None { return .None }
+    let res: Slot = if got is .Some(s) { s } else { SLOT_UNDEF }
+    // An async iterator's next() answers a promise. One that already settled -- an async function
+    // with no internal await -- is readable right here, so a `for await` loop steps without waiting
+    // and its own await still waits for the element.
+    if prom_is_promise(vm, res) {
+        let rp: u64 = prom_payload(vm, val_as_id(res))
+        if rp < vm.heap.promises.len() && vm.heap.promises[rp].state == PROM_FULFILLED {
+            res = vm.heap.promises[rp].result
+        }
+    }
+    if !val_is_obj(res) {
+        vm_throw_type(mut vm, "Iterator next() result must be an object.")
+        return .None
+    }
+    let done: Option<Slot> = ops_get_prop(mut vm, res, ATOM_DONE, false)
+    if done is .None { return .None }
+    if done is .Some(ds) {
+        if val_is_lbl(ds) {
+            let _ = lbl_decide(mut vm, DEC_ITERATE, lbl_set_of(vm, ds), "iterator result done")
+            if vm.has_exception || vm.has_fatal { return .None }
+        }
+    }
+    let d: bool = ops_truthy(vm, if done is .Some(s) { s } else { SLOT_UNDEF })
+    let value: Option<Slot> = ops_get_prop(mut vm, res, ATOM_VALUE, false)
+    if value is .None { return .None }
+    let v: Slot = if value is .Some(s) { s } else { SLOT_UNDEF }
+    .Some((v, d))
+}
+
+/// One step of an async-from-sync iterator driven by a `for await` loop: the sync source is
+/// stepped here, and the loop's own `await` waits for the element, so nothing is queued.
+priv fn iter_afs_step_sync(mut vm: Vm, oid: u32, send_val: Slot) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let p: u64 = iter_payload(vm, oid)
+    if p >= vm.heap.iters.len() { return .None }
+    if vm.heap.iters[p].done { return .Some((SLOT_UNDEF, true)) }
+    let src: Slot = vm.heap.iters[p].target
+    let step: Option<(Slot, bool)> = iter_next(mut vm, src, send_val)
+    if step is .None { return .None }
+    if step is .Some(pair) {
+        if pair.1 { vm.heap.iters[p].done = true }
+    }
+    step
+}
+
+/// One step of an async generator driven by a `for await` loop: the body runs synchronously as a
+/// generator does, and the loop's own `await` waits for the yielded value. The raw pair comes
+/// straight from the body, so no `{ value, done }` is built only to be read back here.
+priv fn iter_async_gen_step(mut vm: Vm, gid: u32, send_val: Slot) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    iter_gen_step_kind(mut vm, gid, ITER_REQ_NEXT, send_val)
+}
+
+/// Settles the iteration-result promise `pid` with `{ value, done }` once `value` itself has
+/// settled, which is what an async-from-sync step and an async generator's step both promise.
+/// A rejection of the value rejects `pid`, and even an already-settled value costs one turn.
+fn iter_settle_awaited_record(mut vm: Vm, pid: u32, value: Slot, done: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    iter_settle_awaited_record_src(mut vm, pid, value, done, -1i64)
+}
+
+fn iter_settle_awaited_record_src(mut vm: Vm, pid: u32, value: Slot, done: bool, close_src_id: i64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let waited: u32 = if prom_is_promise(vm, value) {
+        val_as_id(value)
+    } else {
+        let w: u32 = prom_new(mut vm)
+        if w == PROM_BAD {
+            let made: Slot = iter_make_result(mut vm, value, done)
+            prom_resolve(mut vm, pid, made)
+            return
+        }
+        prom_resolve(mut vm, w, value)
+        w
+    }
+    let handler: Slot = iter_new_native(mut vm, "", ITER_NATIVE_AWAITED_RECORD, if done { 1i64 } else { 0i64 }, 1u8, false)
+    let on_rej: Slot = if close_src_id >= 0i64 {
+        iter_new_native(mut vm, "", ITER_NATIVE_AFS_REJECT, close_src_id, 1u8, false)
+    } else {
+        SLOT_UNDEF
+    }
+    prom_attach_reaction(mut vm, waited, Reaction {
+        kind: REACT_THEN,
+        on_fulfill: handler,
+        on_reject: on_rej,
+        child_promise: pid.to_i32(),
+        aux_id: 0u32,
+        aux_idx: 0u32,
+    })
+}
+
+/// The handler of a settled element of an awaited iteration result: rebuilds `{ value, done }` so
+/// the reaction it belongs to settles the result promise with the awaited value.
+priv fn iter_awaited_record_call(mut vm: Vm, data: i64, args: Vec<Slot>) -> Slot {
+    let value: Slot = iter_arg(args, 0u64)
+    iter_make_result(mut vm, value, data != 0i64)
+}
+
+/// Closes `iter` by calling its `return` method, if it has one.
+///
+/// An abrupt completion already on the VM wins: a throwing `return` never replaces the error that
+/// caused the close, and a `return` that yields a non-object only raises when nothing else did.
+fn iter_unwrap_custom(vm: Vm, iter: Slot) -> Slot {
+    if val_is_obj(iter) && ops_obj_kind(vm, val_as_id(iter)) == KIND_ITER {
+        let ip: u64 = iter_payload(vm, val_as_id(iter))
+        if ip < vm.heap.iters.len() && vm.heap.iters[ip].kind == ITER_CUSTOM {
+            return vm.heap.iters[ip].target
+        }
+    }
+    iter
+}
+
+fn iter_close(mut vm: Vm, iter_in: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let iter: Slot = iter_unwrap_custom(vm, iter_in)
+    if !val_is_obj(iter) { return }
+    let had: bool = vm.has_exception
+    let saved: Slot = vm.exception
+    if had {
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+    }
+    let method: Option<Slot> = ops_get_prop(mut vm, iter, ATOM_RETURN, false)
+    if method is .None {
+        if had {
+            vm.has_exception = true
+            vm.exception = saved
+        }
+        return
+    }
+    let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
+    if val_is_nullish(fn_slot) {
+        if had {
+            vm.has_exception = true
+            vm.exception = saved
+        }
+        return
+    }
+    if !ops_is_callable(vm, fn_slot) {
+        if had {
+            vm.has_exception = true
+            vm.exception = saved
+        } else {
+            vm_throw_type(mut vm, "Iterator return must be a function.")
+        }
+        return
+    }
+    let got: Option<Slot> = vm_call(mut vm, fn_slot, iter, iter_no_args())
+    if had {
+        vm.has_exception = true
+        vm.exception = saved
+        return
+    }
+    if got is .Some(res) {
+        // An async `return` answers a promise; the settled one is its result, which must be an object.
+        let settled: Slot = res
+        if prom_is_promise(vm, settled) {
+            let rp: u64 = prom_payload(vm, val_as_id(settled))
+            if rp < vm.heap.promises.len() && vm.heap.promises[rp].state == PROM_FULFILLED {
+                settled = vm.heap.promises[rp].result
+            }
+        }
+        if !val_is_obj(settled) {
+            vm_throw_type(mut vm, "Iterator return() result must be an object.")
+        }
+    }
+}
+
+/// Quietly closes `iter` during an abrupt unwind: any error thrown by `return` or non-object
+/// result is swallowed so the original exception being rethrown wins.
+fn iter_close_quiet(mut vm: Vm, iter_in: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let iter: Slot = iter_unwrap_custom(vm, iter_in)
+    if !val_is_obj(iter) { return }
+    let had: bool = vm.has_exception
+    let saved: Slot = vm.exception
+    if had {
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+    }
+    let method: Option<Slot> = ops_get_prop(mut vm, iter, ATOM_RETURN, false)
+    if method is .None {
+        vm.has_exception = had
+        vm.exception = saved
+        return
+    }
+    let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
+    if val_is_nullish(fn_slot) || !ops_is_callable(vm, fn_slot) {
+        vm.has_exception = had
+        vm.exception = saved
+        return
+    }
+    let _ = vm_call(mut vm, fn_slot, iter, iter_no_args())
+    vm.has_exception = had
+    vm.exception = saved
+}
+
+/// The enumerable string keys of `obj` across its whole prototype chain, as an `ITER_KEYS`
+/// iterator. A name is emitted once, at the first object that owns it, whether or not that own
+/// property is enumerable; `null` and `undefined` produce an empty iterator.
+/// Whether `s` is a synchronous iterable (string, built-in iterable object, or has non-nullish
+/// `Symbol.iterator`). Returns `.None` when reading `Symbol.iterator` threw.
+fn iter_is_iterable(mut vm: Vm, s: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_nullish(s) { return .Some(false) }
+    if val_is_str(s) { return .Some(true) }
+    if !val_is_obj(s) {
+        let m_opt: Option<Slot> = ops_get_prop(mut vm, s, SYM_ITERATOR, true)
+        if m_opt is .None { return .None }
+        let m: Slot = if m_opt is .Some(v) { v } else { SLOT_UNDEF }
+        return .Some(!val_is_nullish(m))
+    }
+    let id: u32 = val_as_id(s)
+    let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_NAMESPACE { return .Some(false) }
+    if kind == KIND_PROMISE {
+        vm_throw_invalid_data(mut vm, "This value is an un-awaited Promise; await it first - e.g. `const result = await load(...)`.")
+        return .None
+    }
+    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS || kind == KIND_MAP || kind == KIND_SET
+        || kind == KIND_GENERATOR || kind == KIND_ITER || kind == KIND_SEARCH_PARAMS || kind == KIND_HEADERS {
+        return .Some(true)
+    }
+    if kind == KIND_TYPED_VIEW {
+        let tv: Option<TypedViewObj> = ops_typed_view(vm, id)
+        if tv is .Some(v) {
+            if v.elem_kind != ELEM_DATA_VIEW { return .Some(true) }
+        }
+    }
+    let m_opt: Option<Slot> = ops_get_prop(mut vm, s, SYM_ITERATOR, true)
+    if m_opt is .None { return .None }
+    let m: Slot = if m_opt is .Some(v) { v } else { SLOT_UNDEF }
+    .Some(!val_is_nullish(m))
+}
+
+fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_lbl(obj) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, obj)
+        let _ = lbl_decide(mut vm, DEC_ITERATE, pair.1, "")
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let inner_k: Slot = iter_for_in_keys(mut vm, pair.0)
+        let wrap: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_LABEL, obj)
+        let wp: u64 = iter_payload(vm, wrap)
+        vm.heap.iters[wp].inner_iter = inner_k
+        vm.heap.iters[wp].limit = pair.1.to_u64()
+        return val_obj(wrap)
+    }
+    if !vm_check_obj_limit(mut vm) { return SLOT_UNDEF }
+    let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_KEYS, SLOT_UNDEF)
+    let p: u64 = iter_payload(vm, it)
+    if val_is_nullish(obj) { return val_obj(it) }
+    if val_is_obj(obj) && ops_obj_kind(vm, val_as_id(obj)) == KIND_PROMISE {
+        vm_throw_invalid_data(mut vm, "for...in received an un-awaited Promise; await it before inspecting the result.")
+        return SLOT_UNDEF
+    }
+    let boxed: Option<u32> = ops_to_object(mut vm, obj)
+    if boxed is .None { return SLOT_UNDEF }
+    let root: u32 = if boxed is .Some(x) { x } else { 0u32 }
+    if ops_obj_kind(vm, root) == KIND_NAMESPACE {
+        let ns_keys_opt: Option<Vec<PropKey>> = ops_ns_keys(mut vm, root)
+        if ns_keys_opt is .None { return SLOT_UNDEF }
+        let ns_keys: Vec<PropKey> = if ns_keys_opt is .Some(v) { v } else { Vec.new<PropKey>() }
+        let out_ns: Vec<u32> = Vec.new<u32>()
+        for k in ns_keys {
+            if !k.is_sym { out_ns.push(k.key) }
+        }
+        vm.heap.iters[p].extra_keys = out_ns
+        return val_obj(it)
+    }
+    let seen: Vec<u32> = Vec.new<u32>()
+    let out: Vec<u32> = Vec.new<u32>()
+    let id: u32 = root
+    let depth: u64 = 0u64
+    let walking: bool = true
+    while walking {
+        let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false)
+        for k in keys {
+            if k.is_sym { continue }
+            if iter_seen_has(vm, seen, k.key) { continue }
+            seen.push(k.key)
+            out.push(k.key)
+        }
+        depth += 1u64
+        if depth > ITER_CHAIN_MAX {
+            walking = false
+        } else {
+            let nxt: i32 = vm.heap.objs[id.to_u64()].proto
+            if nxt < 0i32 { walking = false } else { id = nxt.to_u32() }
+        }
+    }
+    vm.heap.iters[p].extra_keys = out
+    val_obj(it)
+}
+
+/// Whether `seen` already holds `key` (compared as text, so a lone surrogate key still matches).
+priv fn iter_seen_has(vm: Vm, seen: Vec<u32>, key: u32) -> bool {
+    let i: u64 = 0u64
+    while i < seen.len() {
+        if str_eq(vm.strs, seen[i], key) { return true }
+        i += 1u64
+    }
+    false
+}
+
+// -- built-in cursors ----------------------------------------------------------------------
+
+/// If `iter` is a built-in `ITER_ARRAY` cursor over a live `KIND_ARRAY`, returns that array's
+/// remaining length from the current cursor position (or full length when at index 0), so bulk
+/// array/buffer consumers can reject > 10,000,000-element sparse arrays in O(1).
+fn iter_known_array_len(vm: Vm, iter: Slot) -> Option<u64> {
+    if !val_is_obj(iter) { return .None }
+    let oid: u32 = val_as_id(iter)
+    if oid.to_u64() >= vm.heap.objs.len() || !vm.heap.objs[oid.to_u64()].alive { return .None }
+    if vm.heap.objs[oid.to_u64()].kind != KIND_ITER { return .None }
+    let p: u64 = iter_payload(vm, oid)
+    if p >= vm.heap.iters.len() { return .None }
+    if vm.heap.iters[p].kind != ITER_ARRAY || vm.heap.iters[p].done { return .None }
+    let target: Slot = vm.heap.iters[p].target
+    if !val_is_obj(target) { return .None }
+    let tid: u32 = val_as_id(target)
+    if tid.to_u64() >= vm.heap.objs.len() || !vm.heap.objs[tid.to_u64()].alive { return .None }
+    if vm.heap.objs[tid.to_u64()].kind != KIND_ARRAY { return .None }
+    let n: u64 = ops_arr_len(vm, tid)
+    let i: u64 = vm.heap.iters[p].index
+    if i >= n { return .Some(0u64) }
+    .Some(n - i)
+}
+
+/// Whether `oid` is a `KIND_ITER` cursor that `iter_next` can step without a method call.
+/// True when `%IteratorPrototype%.next` is still the untouched built-in cursor stepper.
+fn iter_proto_next_intact(vm: Vm) -> bool {
+    if obj_get_own(vm.heap, vm.protos.iter_proto, ATOM_NEXT, false) is .Some(p) {
+        if (p.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(p.val) {
+            let nid: u32 = val_as_id(p.val)
+            if nid.to_u64() < vm.heap.objs.len() && vm.heap.objs[nid.to_u64()].kind == KIND_NATIVE {
+                let np: u64 = vm.heap.objs[nid.to_u64()].payload.to_u64()
+                return np < vm.heap.natives.len() && vm.heap.natives[np].native_id == ITER_NATIVE_ITER_NEXT
+            }
+        }
+    }
+    false
+}
+
+/// True when `arr` inherits the untouched built-in `Array.prototype[Symbol.iterator]` and `iter_proto.next`.
+fn iter_array_iter_intact(vm: Vm, arr: Slot) -> bool {
+    if !val_is_obj(arr) { return false }
+    let aid: u32 = val_as_id(arr)
+    if aid.to_u64() >= vm.heap.objs.len() { return false }
+    if vm.heap.objs[aid.to_u64()].proto != vm.protos.array_proto.to_i32() { return false }
+    if obj_get_own(vm.heap, aid, SYM_ITERATOR, true) is .Some(_) { return false }
+    if !iter_proto_next_intact(vm) { return false }
+    if obj_get_own(vm.heap, vm.protos.array_proto, SYM_ITERATOR, true) is .Some(p) {
+        if (p.flags & PROP_ACCESSOR) == 0u8 && val_is_obj(p.val) {
+            let nid: u32 = val_as_id(p.val)
+            if nid.to_u64() < vm.heap.objs.len() && vm.heap.objs[nid.to_u64()].kind == KIND_NATIVE {
+                let np: u64 = vm.heap.objs[nid.to_u64()].payload.to_u64()
+                return np < vm.heap.natives.len() && vm.heap.natives[np].native_id == BI_ARR_VALUES
+            }
+        }
+    }
+    false
+}
+
+priv fn iter_is_plain_cursor(vm: Vm, oid: u32) -> bool {
+    if oid.to_u64() >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[oid.to_u64()].alive { return false }
+    if vm.heap.objs[oid.to_u64()].kind != KIND_ITER { return false }
+    let p: u64 = iter_payload(vm, oid)
+    if p >= vm.heap.iters.len() { return false }
+    let k: u8 = vm.heap.iters[p].kind
+    if k == ITER_HELPER || k == ITER_ASYNC_FROM_SYNC || k == ITER_CUSTOM || k == ITER_LABEL { return false }
+    if k == ITER_KEYS { return true }
+    if k == ITER_ARRAY && val_is_obj(vm.heap.iters[p].target) && ops_obj_kind(vm, val_as_id(vm.heap.iters[p].target)) == KIND_ARGUMENTS { return true }
+    if obj_get_own(vm.heap, oid, ATOM_NEXT, false) is .Some(_) { return false }
+    iter_proto_next_intact(vm)
+}
+
+/// One step of a built-in cursor.
+priv fn iter_plain_step(mut vm: Vm, it_id: u32) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let p: u64 = iter_payload(vm, it_id)
+    if p >= vm.heap.iters.len() { return .None }
+    if vm.heap.iters[p].done { return .Some((SLOT_UNDEF, true)) }
+    let kind: u8 = vm.heap.iters[p].kind
+    if kind == ITER_ARRAY { return iter_step_array(mut vm, p) }
+    if kind == ITER_STRING { return iter_step_string(mut vm, p) }
+    if kind == ITER_MAP { return iter_step_map(mut vm, p, false) }
+    if kind == ITER_SET { return iter_step_map(mut vm, p, true) }
+    if kind == ITER_TYPED { return iter_step_typed(mut vm, p) }
+    if kind == ITER_KEYS { return iter_step_keys(mut vm, p) }
+    vm.heap.iters[p].done = true
+    .Some((SLOT_UNDEF, true))
+}
+
+/// `key`, `value` or `[key, value]` for the cursor's `sub_kind` (0 values, 1 keys, 2 entries).
+priv fn iter_yield_item(mut vm: Vm, sub: u8, key: Slot, val: Slot) -> Slot {
+    if sub == 1u8 { return key }
+    if sub == 2u8 {
+        // The pair's element list is sized once, so neither push reallocates the fresh vector.
+        let arr: u32 = iter_new_array(mut vm)
+        let ai: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
+        let pair: Vec<Slot> = Vec.with_capacity<Slot>(2u64)
+        pair.push(key)
+        pair.push(val)
+        vm.heap.arrays[ai] = pair
+        return val_obj(arr)
+    }
+    val
+}
+
+/// An array cursor reads the live length and the live element on every step, as the reference does.
+///
+/// A sparse array (`OBJ_SPARSE`) keeps its indices as own decimal-string properties, so both the
+/// length and the element are reads of the object: `ops_arr_len` answers `length` and
+/// `ops_get_elem` finds an own index, a prototype index or a getter exactly as `a[i]` would, with
+/// a throwing getter propagating as `.None`. A dense array keeps the fast path over its element
+/// list, and a hole (`SLOT_UNINIT`) takes the same read so the hole marker never leaks as a value.
+priv fn iter_step_array(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let target: Slot = vm.heap.iters[p].target
+    if !val_is_obj(target) {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let oid: u32 = val_as_id(target)
+    let i: u64 = vm.heap.iters[p].index
+    if ops_obj_kind(vm, oid) == KIND_ARGUMENTS {
+        let akeys: Vec<PropKey> = ops_own_keys_full(mut vm, oid, false, false)
+        if i >= akeys.len() {
+            vm.heap.iters[p].done = true
+            return .Some((SLOT_UNDEF, true))
+        }
+        vm.heap.iters[p].index = i + 1u64
+        let ak: PropKey = akeys[i]
+        let got: Option<Slot> = ops_get_prop(mut vm, target, ak.key, ak.is_sym)
+        if got is .None { return .None }
+        let v_arg: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
+        let out_arg: Slot = iter_yield_item(mut vm, vm.heap.iters[p].sub_kind, val_num(i.to_f64()), v_arg)
+        return .Some((out_arg, false))
+    }
+    let sparse: bool = (vm.heap.objs[oid.to_u64()].flags & OBJ_SPARSE) != 0u8
+    let n: u64 = if sparse { ops_arr_len(vm, oid) } else { iter_array_len(vm, oid) }
+    if i >= n {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let sub: u8 = vm.heap.iters[p].sub_kind
+    let val: Slot = if sparse { SLOT_UNDEF } else { iter_array_get(vm, oid, i) }
+    // The index advances before the read, exactly as an array iterator's does, so a getter that
+    // throws still leaves the cursor past the element it failed on.
+    vm.heap.iters[p].index = i + 1u64
+    if val_is_uninit(val) && !sparse {
+        val = SLOT_UNDEF
+    } else if sparse {
+        let got: Option<Slot> = ops_get_elem(mut vm, target, val_num(i.to_f64()))
+        if got is .None { return .None }
+        val = if got is .Some(x) { x } else { SLOT_UNDEF }
+    }
+    let out: Slot = iter_yield_item(mut vm, sub, val_num(i.to_f64()), val)
+    .Some((out, false))
+}
+
+/// A string cursor yields whole Unicode code points, never half of a surrogate pair.
+priv fn iter_step_string(mut vm: Vm, p: u64) -> Option<(Slot, bool)> {
+    let target: Slot = vm.heap.iters[p].target
+    if !val_is_str(target) {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let sid: u32 = val_as_id(target)
+    let i: u64 = vm.heap.iters[p].index
+    let n: u64 = str_len_utf16(vm.strs, sid)
+    if i >= n {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let found: Option<u32> = str_code_point_at(vm.strs, sid, i)
+    if found is .None {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let cp: u32 = if found is .Some(c) { c } else { 0u32 }
+    let width: u64 = if cp > 0xffffu32 { 2u64 } else { 1u64 }
+    let text_opt: Option<u32> = vm_str_slice_checked(mut vm, sid, i, i + width)
+    if text_opt is .None { return .None }
+    let text: u32 = if text_opt is .Some(t) { t } else { ATOM_EMPTY }
+    let sub: u8 = vm.heap.iters[p].sub_kind
+    vm.heap.iters[p].index = i + width
+    let out: Slot = iter_yield_item(mut vm, sub, val_num(i.to_f64()), val_str(text))
+    .Some((out, false))
+}
+
+/// A map or set cursor resumes at the first entry whose insertion sequence number is greater than
+/// the one it last yielded, so deleting entries the cursor has already passed (or that lie ahead)
+/// never skips a live entry, and neither does `clear()` followed by fresh inserts: `seq` is
+/// monotonic for the life of the map, the entries are strictly ascending by it, and a tombstone
+/// keeps it. A delete in place, a delete of the entry just yielded and a key that is added again
+/// all stay coherent because position is derived from `seq`, never from an index.
+///
+/// `index` is the resume hint, still `0` exactly until the first yield, and `limit` is the
+/// `seq` last yielded. `omap_next_after_seq` answers the hint in one compare in the steady state
+/// and only binary-searches the list after `omap_compact` shifted entries; `callback` keeps the
+/// last yielded key so a restored snapshot still describes the cursor.
+priv fn iter_step_map(mut vm: Vm, p: u64, is_set: bool) -> Option<(Slot, bool)> {
+    let target: Slot = vm.heap.iters[p].target
+    if !val_is_obj(target) {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let oid: u32 = val_as_id(target)
+    let mi: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+    if mi >= vm.heap.maps.len() {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let last_seq: u64 = vm.heap.iters[p].limit
+    let hint: u64 = vm.heap.iters[p].index
+    let n: u64 = vm.heap.maps[mi].entries.len()
+    let start: u64 = if hint == 0u64 { 0u64 } else { omap_next_after_seq(vm.heap.maps[mi], last_seq, hint) }
+    let j: u64 = start
+    while j < n {
+        if vm.heap.maps[mi].entries[j].alive {
+            let key: Slot = vm.heap.maps[mi].entries[j].key
+            let val: Slot = if is_set { key } else { vm.heap.maps[mi].entries[j].val }
+            let seq: u64 = vm.heap.maps[mi].entries[j].seq
+            let sub: u8 = vm.heap.iters[p].sub_kind
+            vm.heap.iters[p].index = j + 1u64
+            vm.heap.iters[p].limit = seq
+            vm.heap.iters[p].callback = key
+            let out: Slot = iter_yield_item(mut vm, sub, key, val)
+            return .Some((out, false))
+        }
+        j += 1u64
+    }
+    vm.heap.iters[p].done = true
+    .Some((SLOT_UNDEF, true))
+}
+
+/// A typed-array cursor reads each element through the typed-array module.
+priv fn iter_step_typed(mut vm: Vm, p: u64) -> Option<(Slot, bool)> {
+    let target: Slot = vm.heap.iters[p].target
+    if !val_is_obj(target) {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let oid: u32 = val_as_id(target)
+    if vm.heap.objs[oid.to_u64()].kind != KIND_TYPED_VIEW {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let vi: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+    if vi >= vm.heap.typed_views.len() {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let i: u64 = vm.heap.iters[p].index
+    let n: u64 = vm.heap.typed_views[vi].elem_len
+    if i >= n {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let found: Option<Slot> = bi_typed_get_elem_mut(mut vm, oid, i)
+    if found is .None {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let val: Slot = if found is .Some(v) { v } else { SLOT_UNDEF }
+    let sub: u8 = vm.heap.iters[p].sub_kind
+    vm.heap.iters[p].index = i + 1u64
+    let out: Slot = iter_yield_item(mut vm, sub, val_num(i.to_f64()), val)
+    .Some((out, false))
+}
+
+/// A `for...in` cursor over the key ids collected by `iter_for_in_keys`.
+priv fn iter_step_keys(mut vm: Vm, p: u64) -> Option<(Slot, bool)> {
+    let i: u64 = vm.heap.iters[p].index
+    let n: u64 = vm.heap.iters[p].extra_keys.len()
+    if i >= n {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let key: u32 = vm.heap.iters[p].extra_keys[i]
+    vm.heap.iters[p].index = i + 1u64
+    .Some((val_str(key), false))
+}
+
+// -- Iterator.prototype methods ------------------------------------------------------------
+
+/// The cursor step behind `Iterator.prototype.next`.
+priv fn iter_cursor_next(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_is_kind(vm, this_val, KIND_ITER) {
+        let desc: str = ops_describe(vm, this_val)
+        vm_throw_type(mut vm, "Iterator.prototype.next called on incompatible receiver ${desc}.")
+        return SLOT_UNDEF
+    }
+    let oid: u32 = val_as_id(this_val)
+    let p: u64 = iter_payload(vm, oid)
+    if p >= vm.heap.iters.len() { return iter_make_result(mut vm, SLOT_UNDEF, true) }
+    let kind: u8 = vm.heap.iters[p].kind
+    if kind == ITER_ASYNC_FROM_SYNC {
+        vm_throw_type(mut vm, "Iterator.prototype.next called on an async iterator.")
+        return SLOT_UNDEF
+    }
+    if kind == ITER_HELPER {
+        let step: Option<(Slot, bool)> = iter_helper_step(mut vm, oid)
+        return iter_step_result(mut vm, step)
+    }
+    let step: Option<(Slot, bool)> = iter_plain_step(mut vm, oid)
+    iter_step_result(mut vm, step)
+}
+
+/// Turns a `(value, done)` step into an iteration result, or propagates the failure.
+priv fn iter_step_result(mut vm: Vm, step: Option<(Slot, bool)>) -> Slot {
+    if step is .None { return SLOT_UNDEF }
+    let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+    iter_make_result(mut vm, v, d)
+}
+
+/// GetIteratorDirect: `this` must be an object with a callable `next`.
+priv fn iter_direct_ok(mut vm: Vm, self_val: Slot, name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(self_val) {
+        vm_throw_type(mut vm, "${name} called on a value that is not an object.")
+        return false
+    }
+    let nxt: Option<Slot> = ops_get_prop(mut vm, self_val, ATOM_NEXT, false)
+    if nxt is .None { return false }
+    let f: Slot = if nxt is .Some(x) { x } else { SLOT_UNDEF }
+    if !ops_is_callable(vm, f) {
+        vm_throw_type(mut vm, "${name} called on a value whose next is not a function.")
+        return false
+    }
+    true
+}
+
+/// A callback argument, required to be callable.
+priv fn iter_need_callback(mut vm: Vm, args: Vec<Slot>, name: str) -> Slot {
+    let cb: Slot = iter_arg(args, 0u64)
+    if !ops_is_callable(vm, cb) {
+        vm_throw_type(mut vm, "${name} expects a function callback.")
+        return SLOT_UNDEF
+    }
+    cb
+}
+
+/// A lazy helper around `source` (an iterator record) for `op`.
+priv fn iter_new_helper(mut vm: Vm, source: Slot, op: u8, cb: Slot, limit: u64) -> Slot {
+    let oid: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_helper_proto.to_i32(), ITER_HELPER, source)
+    let p: u64 = iter_payload(vm, oid)
+    vm.heap.iters[p].sub_kind = op
+    vm.heap.iters[p].callback = cb
+    vm.heap.iters[p].limit = limit
+    val_obj(oid)
+}
+
+/// `Iterator.from(value)`.
+priv fn iter_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let x: Slot = iter_arg(args, 0u64)
+    if iter_inherits_iter(vm, x) { return x }
+    let got: Option<Slot> = iter_flattenable(mut vm, x, true, "Iterator.from")
+    if got is .None { return SLOT_UNDEF }
+    let src: Slot = if got is .Some(s) { s } else { SLOT_UNDEF }
+    if val_is_obj(src) {
+        let sk: u8 = ops_obj_kind(vm, val_as_id(src))
+        if sk != KIND_ITER && sk != KIND_GENERATOR {
+            let nf: Option<Slot> = ops_get_prop(mut vm, src, ATOM_NEXT, false)
+            if nf is .None { return SLOT_UNDEF }
+            let nval: Slot = if nf is .Some(f) { f } else { SLOT_UNDEF }
+            if !ops_is_callable(vm, nval) {
+                vm_throw_type(mut vm, "Iterator.from is not a function.")
+                return SLOT_UNDEF
+            }
+        }
+    }
+    iter_new_helper(mut vm, src, ITER_HELP_WRAP, SLOT_UNDEF, 0u64)
+}
+
+/// Whether `x` is an object whose prototype chain reaches `Iterator.prototype`.
+priv fn iter_inherits_iter(vm: Vm, x: Slot) -> bool {
+    if !val_is_obj(x) { return false }
+    let id: u32 = val_as_id(x)
+    let cur: i32 = vm.heap.objs[id.to_u64()].proto
+    let steps: u64 = 0u64
+    while cur >= 0i32 && steps < ITER_CHAIN_MAX {
+        if cur.to_u32() == vm.protos.iter_proto { return true }
+        cur = vm.heap.objs[cur.to_u64()].proto
+        steps += 1u64
+    }
+    false
+}
+
+/// GetIteratorFlattenable: an iterable's `[Symbol.iterator]` result, or the object itself when its
+/// `[Symbol.iterator]` is nullish. Strings are accepted only when `allow_string`.
+priv fn iter_flattenable(mut vm: Vm, value: Slot, allow_string: bool, name: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_str(value) {
+        if !allow_string {
+            vm_throw_type(mut vm, "${name} expects an iterable or iterator, not a string.")
+            return .None
+        }
+    } else if !val_is_obj(value) || ops_obj_kind(vm, val_as_id(value)) == KIND_NAMESPACE {
+        let desc: str = ops_describe(vm, value)
+        vm_throw_type(mut vm, "${name} expects an iterable or iterator, received ${desc}.")
+        return .None
+    }
+    let method: Option<Slot> = ops_get_prop(mut vm, value, SYM_ITERATOR, true)
+    if method is .None { return .None }
+    let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
+    if val_is_nullish(fn_slot) { return .Some(value) }
+    let got: Option<Slot> = vm_call(mut vm, fn_slot, value, iter_no_args())
+    if got is .None { return .None }
+    let it: Slot = if got is .Some(s) { s } else { SLOT_UNDEF }
+    if !val_is_obj(it) {
+        vm_throw_type(mut vm, "${name} expects an iterable or iterator.")
+        return .None
+    }
+    .Some(it)
+}
+
+/// `Iterator.prototype.map`.
+priv fn iter_method_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.map") { return SLOT_UNDEF }
+    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.map")
+    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
+    iter_new_helper(mut vm, this_val, ITER_HELP_MAP, cb, 0u64)
+}
+
+/// `Iterator.prototype.filter`.
+priv fn iter_method_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.filter") { return SLOT_UNDEF }
+    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.filter")
+    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
+    iter_new_helper(mut vm, this_val, ITER_HELP_FILTER, cb, 0u64)
+}
+
+/// `Iterator.prototype.take`.
+priv fn iter_method_take(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.take") { return SLOT_UNDEF }
+    let count: Option<u64> = iter_count_arg(mut vm, args, "take")
+    if count is .None { return SLOT_UNDEF }
+    let limit: u64 = if count is .Some(n) { n } else { 0u64 }
+    iter_new_helper(mut vm, this_val, ITER_HELP_TAKE, SLOT_UNDEF, limit)
+}
+
+/// `Iterator.prototype.drop`.
+priv fn iter_method_drop(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.drop") { return SLOT_UNDEF }
+    let count: Option<u64> = iter_count_arg(mut vm, args, "drop")
+    if count is .None { return SLOT_UNDEF }
+    let limit: u64 = if count is .Some(n) { n } else { 0u64 }
+    iter_new_helper(mut vm, this_val, ITER_HELP_DROP, SLOT_UNDEF, limit)
+}
+
+/// `Iterator.prototype.flatMap`.
+priv fn iter_method_flat_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.flatMap") { return SLOT_UNDEF }
+    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.flatMap")
+    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
+    iter_new_helper(mut vm, this_val, ITER_HELP_FLAT_MAP, cb, 0u64)
+}
+
+/// `Iterator.prototype.toArray`.
+///
+/// The drain is a loop over somebody else's `next`, so it meters itself: every 64 steps charge 64
+/// steps' worth of budget (an infinite iterator then ends in the ordinary fatal diagnostic instead
+/// of running forever), and every element charges the slot it grows the result by. The result is a
+/// native local while the source steps, so it is held for the whole drain.
+priv fn iter_method_to_array(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.toArray") { return SLOT_UNDEF }
+    let arr: u32 = iter_new_array(mut vm)
+    let keep: u8 = iter_hold(mut vm, arr)
+    let steps: u64 = 0u64
+    let running: bool = true
+    let ok: bool = true
+    while running {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) {
+            running = false
+            ok = false
+        } else {
+            let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
+            if step is .None {
+                running = false
+                ok = false
+            } else {
+                let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+                if d {
+                    running = false
+                } else if !iter_array_push(mut vm, arr, v) {
+                    running = false
+                    ok = false
+                }
+            }
+        }
+    }
+    iter_unhold(mut vm, arr, keep)
+    if !ok { return SLOT_UNDEF }
+    val_obj(arr)
+}
+
+/// `Iterator.prototype.reduce`.
+priv fn iter_method_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.reduce") { return SLOT_UNDEF }
+    let cb: Slot = iter_need_callback(mut vm, args, "Iterator.prototype.reduce")
+    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
+    let has: bool = args.len() > 1u64
+    let acc: Slot = if has { args[1u64] } else { SLOT_UNDEF }
+    let index: u64 = 0u64
+    let steps: u64 = 0u64
+    let running: bool = true
+    while running {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return SLOT_UNDEF }
+        let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
+        if step is .None { return SLOT_UNDEF }
+        let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+        if d {
+            running = false
+        } else if has {
+            let call_args: Vec<Slot> = [acc, v, val_num(index.to_f64())]
+            let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
+            if r is .None {
+                iter_close(mut vm, this_val)
+                return SLOT_UNDEF
+            }
+            acc = if r is .Some(x) { x } else { SLOT_UNDEF }
+            index += 1u64
+        } else {
+            acc = v
+            has = true
+            index += 1u64
+        }
+    }
+    if !has {
+        vm_throw_type(mut vm, "Iterator.prototype.reduce of an empty iterator with no initial value.")
+        return SLOT_UNDEF
+    }
+    acc
+}
+
+/// `forEach`, `some`, `every` and `find`, which differ only in what ends the loop early.
+priv fn iter_method_test(mut vm: Vm, this_val: Slot, args: Vec<Slot>, mode: u8, name: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_direct_ok(mut vm, this_val, name) { return SLOT_UNDEF }
+    let cb: Slot = iter_need_callback(mut vm, args, name)
+    if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
+    let index: u64 = 0u64
+    let steps: u64 = 0u64
+    let running: bool = true
+    while running {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return SLOT_UNDEF }
+        let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
+        if step is .None { return SLOT_UNDEF }
+        let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+        if d {
+            running = false
+        } else {
+            let i: u64 = index
+            index += 1u64
+            let call_args: Vec<Slot> = [v, val_num(i.to_f64())]
+            let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
+            if r is .None {
+                iter_close(mut vm, this_val)
+                return SLOT_UNDEF
+            }
+            let rv: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+            if mode == 1u8 && ops_truthy(vm, rv) {
+                iter_close(mut vm, this_val)
+                return SLOT_TRUE
+            }
+            if mode == 2u8 && !ops_truthy(vm, rv) {
+                iter_close(mut vm, this_val)
+                return SLOT_FALSE
+            }
+            if mode == 3u8 && ops_truthy(vm, rv) {
+                iter_close(mut vm, this_val)
+                return v
+            }
+        }
+    }
+    if mode == 2u8 { return SLOT_TRUE }
+    if mode == 1u8 { return SLOT_FALSE }
+    SLOT_UNDEF
+}
+
+/// A `take`/`drop` count: ToNumber then ToIntegerOrInfinity, rejecting NaN and negatives.
+priv fn iter_count_arg(mut vm: Vm, args: Vec<Slot>, name: str) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let raw: Slot = iter_arg(args, 0u64)
+    let num: Option<f64> = ops_to_number(mut vm, raw)
+    if num is .None { return .None }
+    let x: f64 = if num is .Some(v) { v } else { 0.0 }
+    let bad: bool = x != x || x < 0.0
+    if bad {
+        vm_throw_range(mut vm, "Iterator.prototype.${name} expects a non-negative count, received ${val_f64_to_str(x)}.")
+        return .None
+    }
+    if x > ITER_F64_MAX { return .Some(0xffff_ffff_ffff_ffffu64) }
+    .Some(x.to_u64())
+}
+
+// -- iterator helpers ----------------------------------------------------------------------
+
+/// One step of a lazy helper.
+priv fn iter_helper_step(mut vm: Vm, it_id: u32) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let p: u64 = iter_payload(vm, it_id)
+    if p >= vm.heap.iters.len() { return .None }
+    if vm.heap.iters[p].done { return .Some((SLOT_UNDEF, true)) }
+    let op: u8 = vm.heap.iters[p].sub_kind
+    if op == ITER_HELP_MAP { return iter_helper_map(mut vm, p) }
+    if op == ITER_HELP_FILTER { return iter_helper_filter(mut vm, p) }
+    if op == ITER_HELP_TAKE { return iter_helper_take(mut vm, p) }
+    if op == ITER_HELP_DROP { return iter_helper_drop(mut vm, p) }
+    if op == ITER_HELP_FLAT_MAP { return iter_helper_flat_map(mut vm, p) }
+    iter_helper_wrap(mut vm, p)
+}
+
+/// One value from the source, unchanged (`Iterator.from`).
+priv fn iter_helper_wrap(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let src: Slot = vm.heap.iters[p].target
+    let step: Option<(Slot, bool)> = iter_next(mut vm, src, SLOT_UNDEF)
+    if step is .None { return .None }
+    let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+    if d {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    .Some((v, false))
+}
+
+/// `map`: one source step, one callback call.
+priv fn iter_helper_map(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let src: Slot = vm.heap.iters[p].target
+    let step: Option<(Slot, bool)> = iter_next(mut vm, src, SLOT_UNDEF)
+    if step is .None { return .None }
+    let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+    if d {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    let i: u64 = vm.heap.iters[p].index
+    vm.heap.iters[p].index = i + 1u64
+    let cb: Slot = vm.heap.iters[p].callback
+    let call_args: Vec<Slot> = [v, val_num(i.to_f64())]
+    let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
+    if r is .None {
+        vm.heap.iters[p].done = true
+        iter_close(mut vm, src)
+        return .None
+    }
+    let rv: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+    .Some((rv, false))
+}
+
+/// `filter`: source steps until the predicate says yes.
+priv fn iter_helper_filter(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let src: Slot = vm.heap.iters[p].target
+    let steps: u64 = 0u64
+    let running: bool = true
+    while running {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return .None }
+        let step: Option<(Slot, bool)> = iter_next(mut vm, src, SLOT_UNDEF)
+        if step is .None { return .None }
+        let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+        if d {
+            vm.heap.iters[p].done = true
+            return .Some((SLOT_UNDEF, true))
+        }
+        let i: u64 = vm.heap.iters[p].index
+        vm.heap.iters[p].index = i + 1u64
+        let cb: Slot = vm.heap.iters[p].callback
+        let call_args: Vec<Slot> = [v, val_num(i.to_f64())]
+        let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
+        if r is .None {
+            vm.heap.iters[p].done = true
+            iter_close(mut vm, src)
+            return .None
+        }
+        let rv: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+        if ops_truthy(vm, rv) { return .Some((v, false)) }
+    }
+    .Some((SLOT_UNDEF, true))
+}
+
+/// `take`: at most `limit` values, then the source is closed and the helper is done.
+priv fn iter_helper_take(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let src: Slot = vm.heap.iters[p].target
+    if vm.heap.iters[p].limit == 0u64 {
+        iter_close(mut vm, src)
+        vm.heap.iters[p].done = true
+        if vm.has_exception { return .None }
+        return .Some((SLOT_UNDEF, true))
+    }
+    let step: Option<(Slot, bool)> = iter_next(mut vm, src, SLOT_UNDEF)
+    if step is .None { return .None }
+    let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+    if d {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    vm.heap.iters[p].limit -= 1u64
+    .Some((v, false))
+}
+
+/// `drop`: discard `limit` values, then pass the rest through.
+priv fn iter_helper_drop(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let src: Slot = vm.heap.iters[p].target
+    let steps: u64 = 0u64
+    while vm.heap.iters[p].limit > 0u64 {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return .None }
+        let step: Option<(Slot, bool)> = iter_next(mut vm, src, SLOT_UNDEF)
+        if step is .None { return .None }
+        let (_, skipped): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+        if skipped {
+            vm.heap.iters[p].done = true
+            return .Some((SLOT_UNDEF, true))
+        }
+        vm.heap.iters[p].limit -= 1u64
+    }
+    let step: Option<(Slot, bool)> = iter_next(mut vm, src, SLOT_UNDEF)
+    if step is .None { return .None }
+    let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+    if d {
+        vm.heap.iters[p].done = true
+        return .Some((SLOT_UNDEF, true))
+    }
+    .Some((v, false))
+}
+
+/// `flatMap`: each mapped value becomes an inner iterator that is drained before the next source
+/// value is pulled.
+priv fn iter_helper_flat_map(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let src: Slot = vm.heap.iters[p].target
+    let steps: u64 = 0u64
+    let running: bool = true
+    while running {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return .None }
+        let inner: Slot = vm.heap.iters[p].inner_iter
+        if val_is_obj(inner) {
+            let step: Option<(Slot, bool)> = iter_next(mut vm, inner, SLOT_UNDEF)
+            if step is .None {
+                vm.heap.iters[p].done = true
+                iter_close(mut vm, src)
+                return .None
+            }
+            let (iv, idone): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+            if !idone { return .Some((iv, false)) }
+            vm.heap.iters[p].inner_iter = SLOT_UNDEF
+        }
+        let step: Option<(Slot, bool)> = iter_next(mut vm, src, SLOT_UNDEF)
+        if step is .None { return .None }
+        let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+        if d {
+            vm.heap.iters[p].done = true
+            return .Some((SLOT_UNDEF, true))
+        }
+        let i: u64 = vm.heap.iters[p].index
+        vm.heap.iters[p].index = i + 1u64
+        let cb: Slot = vm.heap.iters[p].callback
+        let call_args: Vec<Slot> = [v, val_num(i.to_f64())]
+        let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
+        if r is .None {
+            vm.heap.iters[p].done = true
+            iter_close(mut vm, src)
+            return .None
+        }
+        let rv: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+        let got: Option<Slot> = iter_flattenable(mut vm, rv, false, "Iterator.prototype.flatMap")
+        if got is .None {
+            iter_close(mut vm, src)
+            return .None
+        }
+        vm.heap.iters[p].inner_iter = if got is .Some(x) { x } else { SLOT_UNDEF }
+    }
+    .Some((SLOT_UNDEF, true))
+}
+
+/// `IteratorHelper.prototype.next`.
+priv fn iter_helper_next_native(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let ok: bool = iter_is_helper(vm, this_val)
+    if !ok {
+        vm_throw_type(mut vm, "IteratorHelper.prototype.next called on incompatible receiver.")
+        return SLOT_UNDEF
+    }
+    let oid: u32 = val_as_id(this_val)
+    let step: Option<(Slot, bool)> = iter_helper_step(mut vm, oid)
+    iter_step_result(mut vm, step)
+}
+
+/// Whether `s` is an `ITER_HELPER` iterator object.
+priv fn iter_is_helper(vm: Vm, s: Slot) -> bool {
+    if !iter_is_kind(vm, s, KIND_ITER) { return false }
+    let p: u64 = iter_payload(vm, val_as_id(s))
+    p < vm.heap.iters.len() && vm.heap.iters[p].kind == ITER_HELPER
+}
+
+/// Whether `s` is an `ITER_ASYNC_FROM_SYNC` iterator object.
+priv fn iter_is_afs(vm: Vm, s: Slot) -> bool {
+    if !iter_is_kind(vm, s, KIND_ITER) { return false }
+    let p: u64 = iter_payload(vm, val_as_id(s))
+    p < vm.heap.iters.len() && vm.heap.iters[p].kind == ITER_ASYNC_FROM_SYNC
+}
+
+/// `IteratorHelper.prototype.return`.
+priv fn iter_helper_return_native(mut vm: Vm, this_val: Slot, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_is_helper(vm, this_val) {
+        vm_throw_type(mut vm, "IteratorHelper.prototype.return called on incompatible receiver.")
+        return SLOT_UNDEF
+    }
+    let oid: u32 = val_as_id(this_val)
+    let p: u64 = iter_payload(vm, oid)
+    let already: bool = vm.heap.iters[p].done
+    vm.heap.iters[p].done = true
+    if !already {
+        let src: Slot = vm.heap.iters[p].target
+        if val_is_obj(src) { iter_close(mut vm, src) }
+        let inner: Slot = vm.heap.iters[p].inner_iter
+        if val_is_obj(inner) { iter_close(mut vm, inner) }
+        vm.heap.iters[p].inner_iter = SLOT_UNDEF
+    }
+    if vm.has_exception { return SLOT_UNDEF }
+    iter_make_result(mut vm, val, true)
+}
+
+// -- generators ----------------------------------------------------------------------------
+
+/// A generator prototype method: dispatch to the sync or async resume path.
+priv fn iter_gen_method(mut vm: Vm, this_val: Slot, req_kind: u8, arg: Slot, is_async: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let want: u8 = if is_async { KIND_ASYNC_GENERATOR } else { KIND_GENERATOR }
+    let gid: Option<u32> = iter_gen_id(vm, this_val, want)
+    if is_async { return iter_async_gen_call(mut vm, gid, req_kind, arg) }
+    if gid is .None {
+        vm_throw_type(mut vm, "Generator.prototype.${iter_req_name(req_kind)} called on incompatible receiver.")
+        return SLOT_UNDEF
+    }
+    let id: u32 = if gid is .Some(x) { x } else { 0u32 }
+    iter_gen_resume(mut vm, id, req_kind, arg)
+}
+
+/// The method name of a request kind, for error messages.
+priv fn iter_req_name(req_kind: u8) -> str {
+    if req_kind == 1u8 { return "return" }
+    if req_kind == 2u8 { return "throw" }
+    "next"
+}
+
+/// Pops the oldest queued request from async generator `gi`.
+priv fn iter_ag_pop_front(mut vm: Vm, gi: u64) -> Option<AsyncGenReq> {
+    if gi >= vm.heap.generators.len() || vm.heap.generators[gi].queue.len() == 0u64 { return .None }
+    let front: AsyncGenReq = AsyncGenReq {
+        req_kind: vm.heap.generators[gi].queue[0u64].req_kind,
+        arg: vm.heap.generators[gi].queue[0u64].arg,
+        promise_id: vm.heap.generators[gi].queue[0u64].promise_id,
+    }
+    let rest: Vec<AsyncGenReq> = []
+    let i: u64 = 1u64
+    let n: u64 = vm.heap.generators[gi].queue.len()
+    while i < n {
+        rest.push(AsyncGenReq {
+            req_kind: vm.heap.generators[gi].queue[i].req_kind,
+            arg: vm.heap.generators[gi].queue[i].arg,
+            promise_id: vm.heap.generators[gi].queue[i].promise_id,
+        })
+        i += 1u64
+    }
+    vm.heap.generators[gi].queue = rest
+    .Some(front)
+}
+
+/// Runs one step of async generator `gen_obj_id` from its saved frame (either resuming an await
+/// when `from_await` is true, or delivering `(req_kind, arg)`), then settles the active request
+/// and pumps any queued follow-up requests.
+priv fn iter_async_gen_run(mut vm: Vm, gen_obj_id: u32, from_await: bool, is_reject: bool, req_kind: u8, arg: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if gen_obj_id.to_u64() >= vm.heap.objs.len() || !vm.heap.objs[gen_obj_id.to_u64()].alive { return }
+    if vm.heap.objs[gen_obj_id.to_u64()].kind != KIND_ASYNC_GENERATOR { return }
+    let gi: u64 = vm.heap.objs[gen_obj_id.to_u64()].payload.to_u64()
+    if gi >= vm.heap.generators.len() { return }
+    let st_cur: u8 = vm.heap.generators[gi].state
+    if from_await {
+        if st_cur != GEN_SUSPENDED_AWAIT { return }
+    } else {
+        if st_cur != GEN_SUSPENDED_START && st_cur != GEN_SUSPENDED_YIELD { return }
+    }
+    let n_locals: u64 = vm.heap.generators[gi].saved.locals.len()
+    let n_stack: u64 = vm.heap.generators[gi].saved.stack.len()
+    let proto_id: u32 = vm.heap.generators[gi].saved.proto_id
+    let pc: u32 = vm.heap.generators[gi].saved.pc
+    if proto_id.to_u64() >= vm.program.protos.len() || pc.to_u64() > vm.program.protos[proto_id.to_u64()].code.len() {
+        return
+    }
+    let this_val: Slot = vm.heap.generators[gi].saved.this_val
+    let callee_val: Slot = vm.heap.generators[gi].saved.callee_val
+    let args_obj: i32 = vm.heap.generators[gi].saved.args_obj
+    let is_ctor: bool = vm.heap.generators[gi].saved.is_ctor
+    let ctor_obj: Slot = vm.heap.generators[gi].saved.ctor_obj
+    let closure_idx: u32 = vm_closure_idx_of(vm, callee_val)
+
+    let base: u64 = vm.stack.len()
+    let li: u64 = 0u64
+    while li < n_locals {
+        vm.stack.push(vm.heap.generators[gi].saved.locals[li])
+        li += 1u64
+    }
+    let si: u64 = 0u64
+    while si < n_stack {
+        vm.stack.push(vm.heap.generators[gi].saved.stack[si])
+        si += 1u64
+    }
+    if from_await {
+        if !is_reject { vm.stack.push(arg) }
+    } else {
+        vm.stack.push(arg)
+        vm.stack.push(val_u32(req_kind.to_u32()))
+    }
+
+    let hbase: u64 = vm.handlers.len()
+    let fbase: u64 = vm.frames.len()
+    let frame_slots: u64 = n_locals + n_stack
+    let nh: u64 = vm.heap.generators[gi].saved.handlers.len()
+    let hi: u64 = 0u64
+    while hi < nh {
+        let h: Handler = vm.heap.generators[gi].saved.handlers[hi]
+        let want: u64 = h.sp.to_u64()
+        let rel: u64 = if want > frame_slots { frame_slots } else { want }
+        let absolute: u64 = gc_add_saturating(base, rel)
+        let sp: u64 = if absolute > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { absolute }
+        vm.handlers.push(Handler {
+            pc: h.pc,
+            sp: sp.to_u32(),
+            is_finally: h.is_finally,
+            frame_idx: fbase.to_u32(),
+        })
+        hi += 1u64
+    }
+    vm.frames.push(Frame {
+        proto_id: proto_id,
+        pc: pc,
+        base: base.to_u32(),
+        closure_idx: closure_idx,
+        hbase: hbase.to_u32(),
+        this_val: this_val,
+        callee_val: callee_val,
+        argc: 0u32,
+        args_obj: args_obj,
+        kind: FRAME_GENERATOR,
+        aux_id: gen_obj_id,
+        is_ctor: is_ctor,
+        ctor_obj: ctor_obj,
+        is_base: true,
+        stack_drop: 0u32,
+    })
+    vm.heap.generators[gi].state = GEN_EXECUTING
+    if from_await && is_reject {
+        vm_throw(mut vm, arg)
+        vm_unwind_to(mut vm, fbase)
+    }
+    if !vm.has_exception && !vm.has_fatal {
+        vm_resume_loop(mut vm)
+    }
+    if !vm.suspended {
+        if vm.frames.len() > fbase { vm.frames.truncate(fbase) }
+        if vm.handlers.len() > hbase { vm.handlers.truncate(hbase) }
+    }
+    if vm.has_fatal || vm.suspended { return }
+    let st_after: u8 = vm.heap.generators[gi].state
+    if st_after == GEN_SUSPENDED_AWAIT {
+        // Still waiting on an in-body `await`: keep queue[0] pending until REACT_AWAIT_GEN fires.
+        return
+    }
+    let active: Option<AsyncGenReq> = iter_ag_pop_front(mut vm, gi)
+    if vm.has_exception {
+        let err: Slot = vm.exception
+        vm.has_exception = false
+        vm.heap.generators[gi].state = GEN_COMPLETED
+        if active is .Some(req) {
+            prom_reject(mut vm, req.promise_id, err)
+        }
+    } else if st_after == GEN_SUSPENDED_YIELD {
+        let val: Slot = vm.program_result
+        if active is .Some(req) {
+            let rec: Slot = iter_make_result(mut vm, val, false)
+            prom_resolve(mut vm, req.promise_id, rec)
+        }
+    } else {
+        let val: Slot = vm.program_result
+        vm.heap.generators[gi].state = GEN_COMPLETED
+        if active is .Some(req) {
+            let rec: Slot = iter_make_result(mut vm, val, true)
+            prom_resolve(mut vm, req.promise_id, rec)
+        }
+    }
+    iter_async_gen_pump(mut vm, gen_obj_id)
+}
+
+/// Pumps the FIFO request queue of async generator `gen_obj_id` while it is in a ready state.
+fn iter_async_gen_pump(mut vm: Vm, gen_obj_id: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if gen_obj_id.to_u64() >= vm.heap.objs.len() { return }
+    let gi: u64 = vm.heap.objs[gen_obj_id.to_u64()].payload.to_u64()
+    if gi >= vm.heap.generators.len() { return }
+    while vm.heap.generators[gi].queue.len() > 0u64 {
+        if vm.has_fatal || vm.suspended { return }
+        let state: u8 = vm.heap.generators[gi].state
+        if state == GEN_EXECUTING || state == GEN_SUSPENDED_AWAIT || state == GEN_AWAITING_RETURN {
+            return
+        }
+        let head: AsyncGenReq = AsyncGenReq {
+            req_kind: vm.heap.generators[gi].queue[0u64].req_kind,
+            arg: vm.heap.generators[gi].queue[0u64].arg,
+            promise_id: vm.heap.generators[gi].queue[0u64].promise_id,
+        }
+        if state == GEN_SUSPENDED_START && head.req_kind != ITER_REQ_NEXT {
+            vm.heap.generators[gi].state = GEN_COMPLETED
+            state = GEN_COMPLETED
+        }
+        if state == GEN_COMPLETED {
+            let _ = iter_ag_pop_front(mut vm, gi)
+            if head.req_kind == ITER_REQ_THROW {
+                prom_reject(mut vm, head.promise_id, head.arg)
+                continue
+            }
+            if head.req_kind == ITER_REQ_RETURN {
+                vm.heap.generators[gi].state = GEN_AWAITING_RETURN
+                let waited: u32 = if prom_is_promise(vm, head.arg) {
+                    val_as_id(head.arg)
+                } else {
+                    let w: u32 = prom_new(mut vm)
+                    if w == PROM_BAD {
+                        vm.heap.generators[gi].state = GEN_COMPLETED
+                        return
+                    }
+                    prom_resolve(mut vm, w, head.arg)
+                    w
+                }
+                prom_attach_reaction(mut vm, waited, Reaction {
+                    kind: REACT_GEN_RETURN,
+                    on_fulfill: SLOT_UNDEF,
+                    on_reject: SLOT_UNDEF,
+                    child_promise: head.promise_id.to_i32(),
+                    aux_id: gen_obj_id,
+                    aux_idx: 0u32,
+                })
+                return
+            }
+            let rec: Slot = iter_make_result(mut vm, SLOT_UNDEF, true)
+            prom_resolve(mut vm, head.promise_id, rec)
+            continue
+        }
+        // START + NEXT, or YIELD + any request: resume body (iter_async_gen_run pops and re-pumps)
+        iter_async_gen_run(mut vm, gen_obj_id, false, false, head.req_kind, head.arg)
+        return
+    }
+}
+
+/// Called by `REACT_AWAIT_GEN` when an in-body `await` of an async generator settles.
+fn iter_async_gen_resume_await(mut vm: Vm, gen_obj_id: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    iter_async_gen_run(mut vm, gen_obj_id, true, is_reject, ITER_REQ_NEXT, value)
+}
+
+/// Called by `REACT_GEN_RETURN` when a completed async generator's `return(v)` finishes awaiting `v`.
+fn iter_async_gen_return_done(mut vm: Vm, gen_obj_id: u32, pid: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if gen_obj_id.to_u64() < vm.heap.objs.len() {
+        let gi: u64 = vm.heap.objs[gen_obj_id.to_u64()].payload.to_u64()
+        if gi < vm.heap.generators.len() {
+            vm.heap.generators[gi].state = GEN_COMPLETED
+        }
+    }
+    if is_reject {
+        prom_reject(mut vm, pid, value)
+    } else {
+        let rec: Slot = iter_make_result(mut vm, value, true)
+        prom_resolve(mut vm, pid, rec)
+    }
+    iter_async_gen_pump(mut vm, gen_obj_id)
+}
+
+/// An async generator's method: enqueues the request into the FIFO queue and pumps it.
+fn iter_async_gen_call(mut vm: Vm, gid: Option<u32>, req_kind: u8, arg: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let pid: u32 = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    if gid is .None {
+        let err: Slot = vm_make_error(mut vm, "TypeError", "AsyncGenerator.prototype.${iter_req_name(req_kind)} called on incompatible receiver.")
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let id: u32 = if gid is .Some(x) { x } else { 0u32 }
+    let gi: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if gi >= vm.heap.generators.len() {
+        let err: Slot = vm_make_error(mut vm, "TypeError", "AsyncGenerator.prototype.${iter_req_name(req_kind)} called on incompatible receiver.")
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    vm.heap.generators[gi].queue.push(AsyncGenReq {
+        req_kind: req_kind,
+        arg: arg,
+        promise_id: pid,
+    })
+    iter_async_gen_pump(mut vm, id)
+    val_obj(pid)
+}
+
+/// Whether a single `next` on `iter` may run the generator body itself, with no `next` lookup,
+/// no `{ value, done }` result and no call: the value is a sync generator that nothing has been
+/// defined on (so `next` cannot be shadowed), that still inherits from `Generator.prototype`,
+/// and whose `next` there is still the built-in method as a data property.
+///
+/// Replacing `next` anywhere, adding an own property to the instance, moving the prototype or
+/// wrapping the generator in a proxy all answer `false`, so the slow path runs the real method and
+/// user-visible behaviour is unchanged. `vm_ops` can gate a direct `OP_ITER_STEP` on this same
+/// test and then call `iter_gen_step` for the pair.
+///
+/// The built-in check is one load, not a walk: `vm_init_builtins` records the index of `next` on
+/// `Generator.prototype` (`gen_next_idx`) and the exact slot the built-in method holds
+/// (`gen_next_slot`), so the hot `for..of` step compares that one `Prop` against both. The linear
+/// scan runs only when the index is unknown (`0xffff_ffff`, e.g. a heap restored from a snapshot
+/// that did not re-populate it), so both routes answer the same and a restore can never make it
+/// answer `true` for a `next` that was replaced.
+@inline
+fn iter_gen_can_direct_step(vm: Vm, iter: Slot) -> bool {
+    if !val_is_obj(iter) { return false }
+    let gid: u32 = val_as_id(iter)
+    // The kind is settled first: a plain object, an array, an async generator and a dead object all
+    // answer here, so the hot `for..of` step never reaches a property list for any of them.
+    if gid.to_u64() >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[gid.to_u64()].alive { return false }
+    if vm.heap.objs[gid.to_u64()].kind != KIND_GENERATOR { return false }
+    // Any own property at all may be (or may later become) a `next`, so the instance must be bare.
+    if vm.heap.objs[gid.to_u64()].props.len() != 0u64 { return false }
+    let proto: i32 = vm.heap.objs[gid.to_u64()].proto
+    if proto < 0i32 { return false }
+    if proto.to_u32() != vm.protos.gen_proto {
+        // Every `function* f()` instance inherits from `f.prototype`, whose own `[[Prototype]]` is
+        // `Generator.prototype`. Allow direct stepping when that intermediate prototype is bare
+        // (no own properties, so it cannot shadow `next`) and links straight to `gen_proto`.
+        let mp: u64 = proto.to_u64()
+        if mp >= vm.heap.objs.len() || !vm.heap.objs[mp].alive { return false }
+        if vm.heap.objs[mp].props.len() != 0u64 { return false }
+        let gp2: i32 = vm.heap.objs[mp].proto
+        if gp2 < 0i32 || gp2.to_u32() != vm.protos.gen_proto { return false }
+    }
+    let gen_proto: u32 = vm.protos.gen_proto
+    let gp: u64 = gen_proto.to_u64()
+    if gp >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[gp].alive { return false }
+    // `Generator.prototype.next` must still be the built-in method itself, as a data property: an
+    // accessor or a replacement function needs the real call.
+    //
+    // The recorded slot answers in constant time: the index `vm_init_builtins` saw `next` at, and
+    // the exact slot the built-in method was given. Both must still line up, because anything that
+    // moved the property (a delete, a redefinition, a prototype swap) makes the loop's `next`
+    // potentially somebody else's, and then only the slow path may run. A miss at the recorded
+    // index is answered `false` rather than re-scanned: a false answer costs a real `next` call,
+    // never a wrong step.
+    if vm.gen_next_idx != 0xffff_ffffu32 {
+        let idx: u64 = vm.gen_next_idx.to_u64()
+        if idx >= vm.heap.objs[gp].props.len() { return false }
+        let p: Prop = vm.heap.objs[gp].props[idx]
+        if p.is_sym || p.key != ATOM_NEXT { return false }
+        if (p.flags & PROP_ACCESSOR) != 0u8 { return false }
+        return p.val.raw == vm.gen_next_slot.raw
+    }
+    let pn: u64 = vm.heap.objs[gp].props.len()
+    let pi: u64 = 0u64
+    while pi < pn {
+        let p: Prop = vm.heap.objs[gp].props[pi]
+        if !p.is_sym && p.key == ATOM_NEXT {
+            if (p.flags & PROP_ACCESSOR) != 0u8 { return false }
+            if !val_is_obj(p.val) { return false }
+            let fid: u32 = val_as_id(p.val)
+            if fid.to_u64() >= vm.heap.objs.len() { return false }
+            if !vm.heap.objs[fid.to_u64()].alive { return false }
+            if vm.heap.objs[fid.to_u64()].kind != KIND_NATIVE { return false }
+            let np: u64 = vm.heap.objs[fid.to_u64()].payload.to_u64()
+            if np >= vm.heap.natives.len() { return false }
+            return vm.heap.natives[np].native_id == ITER_NATIVE_GEN_NEXT
+        }
+        pi += 1u64
+    }
+    false
+}
+
+/// [`iter_gen_can_direct_step`] for a `for..of` loop: leaves the generator's frame on `vm.frames`
+/// so its body runs in the caller's own exec loop, with no `next` call, no `{ value, done }`, no
+/// `SavedFrame` copy and no second `vm_exec_loop`.
+///
+/// `1` means the frame was pushed: it is a `FRAME_GEN_ITER` (`vm.blood`'s `3`) frame whose base is
+/// the stack length on entry, whose locals and operands were pushed straight out of `GenObj.saved`
+/// a slot at a time (so the generator's own copy is never cloned), whose `exit_pc` is parked in
+/// `vm.gen_resumer_exit[gi]`, and whose generator is now `GEN_EXECUTING`. The caller sets
+/// `frame_dirty` and stays in the same loop: `vm.blood` pops that frame at `OP_YIELD`, trims the
+/// stack back to the base, pushes the yielded value and continues, and at `OP_RETURN` trims the
+/// stack and parks `pc` on `exit_pc`. `2` means the generator had already finished, so the caller
+/// only has to jump to `exit_pc`. `0` means this generator is not one the inline path may run (not
+/// a bare sync generator, already running, async, past its call-depth limit, or carrying saved
+/// handlers), and the ordinary `iter_next` path answers instead.
+///
+/// A generator parked on a plain `yield` resumes one instruction past it, with `undefined` pushed
+/// as the yield's result -- or with nothing pushed at all when that `yield` is a whole statement
+/// and the `OP_POP` right after it would drop the result anyway. Re-dispatching `OP_YIELD` so it
+/// pops a `(arg, kind)` pair only to push the arg back, and then dispatching the `OP_POP` that
+/// discards it, is two opcode fetches and five stack operations per step that cannot change
+/// anything. The shortcut is skipped for `OP_YIELD_STAR`, which parks on its own instruction with
+/// the same `VM_YIELD_MARK` but resumes by reading the request pair to forward to its delegate.
+@inline
+fn iter_gen_enter_inline(mut vm: Vm, iter: Slot, exit_pc: u32, iter_slot: u32) -> u8 {
+    if !iter_gen_can_direct_step(vm, iter) { return 0u8 }
+    let gid: u32 = val_as_id(iter)
+    let gi: u64 = vm.heap.objs[gid.to_u64()].payload.to_u64()
+    if gi >= vm.heap.generators.len() { return 0u8 }
+    let state: u8 = vm.heap.generators[gi].state
+    // A finished generator is stepped for free: the loop only jumps to its exit.
+    if state == GEN_COMPLETED { return 2u8 }
+    // Re-entering a running generator is the slow path's TypeError, never a frame push.
+    if state == GEN_EXECUTING { return 0u8 }
+    if state != GEN_SUSPENDED_START && state != GEN_SUSPENDED_YIELD { return 0u8 }
+    // An async generator answers promises, which this path does not build.
+    if vm.heap.generators[gi].is_async { return 0u8 }
+    let chk_pid: u64 = vm.heap.generators[gi].saved.proto_id.to_u64()
+    if chk_pid >= vm.program.protos.len() || vm.heap.generators[gi].saved.pc.to_u64() > vm.program.protos[chk_pid].code.len() { return 0u8 }
+    // A generator suspended inside a `try` keeps its handlers on `SavedFrame.handlers`; those are
+    // restored frame-relative only by `iter_gen_step_kind`, so it stays on that path.
+    if vm.heap.generators[gi].saved.handlers.len() > 0u64 { return 0u8 }
+    if vm.frames.len() > VM_MAX_CALL_DEPTH { return 0u8 }
+
+    // Every generator the loop has stepped once already has its exit slot, so the steady state is
+    // one compare here and no loop.
+    if gi >= vm.gen_resumer_exit.len() {
+        let need: u64 = gi + 1u64
+        while vm.gen_resumer_exit.len() < need {
+            vm.gen_resumer_exit.push(0u32)
+            vm.gen_resumer_dst.push(0xffff_ffffu32)
+            vm.gen_resumer_iter_slot.push(0xffff_ffffu32)
+        }
+    }
+    vm.gen_resumer_exit[gi] = exit_pc
+    vm.gen_resumer_dst[gi] = 0xffff_ffffu32
+    vm.gen_resumer_iter_slot[gi] = iter_slot
+
+    let proto_id: u32 = vm.heap.generators[gi].saved.proto_id
+    let pc: u32 = vm.heap.generators[gi].saved.pc
+    let cpid: u64 = proto_id.to_u64()
+    let clen: u64 = 0u64
+    if cpid < vm.program.protos.len() {
+        clen = vm.program.protos[cpid].code.len()
+    }
+    // Is `pc` the plain `yield` this generator is parked on? `OP_YIELD_STAR` parks on its own
+    // instruction with the same mark, so the opcode -- not the mark alone -- decides. Both lookups
+    // are bounds-checked once here, and the `OP_POP` test below rides on the same `clen`.
+    let at_yield: bool = false
+    if state == GEN_SUSPENDED_YIELD && vm.heap.generators[gi].saved.yield_pc == VM_YIELD_MARK {
+        if pc.to_u64() < clen {
+            let yop: u8 = vm.program.protos[cpid].code[pc.to_u64()].op
+            if yop == OP_YIELD || yop == OP_YIELD_LOCAL {
+                at_yield = true
+            }
+        }
+    }
+
+    let n_locals: u64 = vm.heap.generators[gi].saved.locals.len()
+    let n_stack: u64 = vm.heap.generators[gi].saved.stack.len()
+    let base: u64 = vm.stack.len()
+    let li: u64 = 0u64
+    while li < n_locals {
+        let local: Slot = vm.heap.generators[gi].saved.locals[li]
+        vm.stack.push(local)
+        li += 1u64
+    }
+    let si: u64 = 0u64
+    while si < n_stack {
+        let item: Slot = vm.heap.generators[gi].saved.stack[si]
+        vm.stack.push(item)
+        si += 1u64
+    }
+    let resume_pc: u32 = pc
+    if at_yield {
+        // The yield already ran: its frame is saved and its value went to the loop. All this resume
+        // owes the body is the sent value as the yield's result, and `OP_ITER_STEP` sends nothing
+        // but `undefined`.
+        vm.heap.generators[gi].saved.yield_pc = 0u32
+        let yb: u32 = vm.program.protos[cpid].code[pc.to_u64()].b
+        let after: u32 = if yb != 0u32 { yb } else { pc + 1u32 }
+        resume_pc = after
+        let next_at: u64 = after.to_u64()
+        if next_at < clen && vm.program.protos[cpid].code[next_at].op == OP_POP {
+            // `yield` used as a whole statement: the result is discarded at once, so pushing it and
+            // dispatching the pop would be pure loss. Resume on the far side of the `OP_POP`.
+            resume_pc = after + 1u32
+        } else {
+            vm.stack.push(SLOT_UNDEF)
+        }
+    } else {
+        // The request pair `iter_gen_step_kind` would leave: `OP_ITER_STEP` only ever sends `next`
+        // with `undefined`, and `OP_GEN_START` (start), the resumed `OP_YIELD` (yield) or the
+        // resumed `OP_YIELD_STAR` (delegate) pops it back.
+        vm.stack.push(SLOT_UNDEF)
+        vm.stack.push(val_u32(ITER_REQ_NEXT.to_u32()))
+    }
+
+    let this_val: Slot = vm.heap.generators[gi].saved.this_val
+    let callee_val: Slot = vm.heap.generators[gi].saved.callee_val
+    let args_obj: i32 = vm.heap.generators[gi].saved.args_obj
+    let is_ctor: bool = vm.heap.generators[gi].saved.is_ctor
+    let ctor_obj: Slot = vm.heap.generators[gi].saved.ctor_obj
+    let closure_idx: u32 = vm_closure_idx_of(vm, callee_val)
+    let hbase: u64 = vm.handlers.len()
+    // `is_base: false` keeps the caller in `vm_exec_loop` instead of letting a `vm_resume_loop`
+    // call return; the frame is popped by the yield/return handling in `vm.blood`.
+    vm.frames.push(Frame {
+        proto_id: proto_id,
+        pc: resume_pc,
+        base: base.to_u32(),
+        closure_idx: closure_idx,
+        hbase: hbase.to_u32(),
+        this_val: this_val,
+        callee_val: callee_val,
+        argc: 0u32,
+        args_obj: args_obj,
+        kind: 3u8,
+        aux_id: gid,
+        is_ctor: is_ctor,
+        ctor_obj: ctor_obj,
+        is_base: false,
+        stack_drop: 0u32,
+    })
+    vm.heap.generators[gi].state = GEN_EXECUTING
+    1u8
+}
+
+/// Resumes generator `gen_obj_id` with one request.
+///
+/// A completed generator answers immediately: `next` gives `{undefined, true}`, `return(v)` gives
+/// `{v, true}`, `throw(e)` raises `e`. Otherwise the saved frame is put back on the VM with the
+/// request as `(arg, kind)` on its operand stack, and `vm_resume_loop` runs until the body yields
+/// (`{value, false}`) or finishes (`{value, true}` or a propagated throw).
+fn iter_gen_resume(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let step: Option<(Slot, bool)> = iter_gen_step_kind(mut vm, gen_obj_id, req_kind, arg)
+    if step is .None { return SLOT_UNDEF }
+    let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+    iter_make_result(mut vm, v, d)
+}
+
+/// One raw `next` of generator `gid`: the value the body yielded (or returned) and whether it
+/// finished. `None` means a throw was raised and left on the VM.
+///
+/// Nothing is allocated and nothing is looked up: a direct step costs the frame restore and the
+/// body itself.
+fn iter_gen_step(mut vm: Vm, gid: u32, send_val: Slot) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    iter_gen_step_kind(mut vm, gid, ITER_REQ_NEXT, send_val)
+}
+
+/// [`iter_gen_step`] for any request kind: `next`, `return` or `throw`.
+///
+/// The saved frame is read where it lies instead of being cloned. A `vec[i]` place is a view, so
+/// its `SavedFrame` cannot be moved out, and `.clone()` would copy every local, operand and
+/// handler twice; every one of those slots is `copy`, so they are pushed onto `vm.stack` one at a
+/// time and the generator's own copy stays untouched until the body saves a fresh frame on its
+/// next yield, exactly as it did when a clone was made.
+priv fn iter_gen_step_kind(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot) -> Option<(Slot, bool)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if gen_obj_id.to_u64() >= vm.heap.objs.len() {
+        vm_throw_type(mut vm, "Generator is not a generator object.")
+        return .None
+    }
+    let gi: u64 = vm.heap.objs[gen_obj_id.to_u64()].payload.to_u64()
+    if gi >= vm.heap.generators.len() {
+        vm_throw_type(mut vm, "Generator is not a generator object.")
+        return .None
+    }
+    let state: u8 = vm.heap.generators[gi].state
+    if state == GEN_EXECUTING {
+        vm_throw_type(mut vm, "Generator is already running.")
+        return .None
+    }
+    if state == GEN_SUSPENDED_START && req_kind != ITER_REQ_NEXT {
+        vm.heap.generators[gi].state = GEN_COMPLETED
+    }
+    if vm.heap.generators[gi].state == GEN_COMPLETED {
+        if req_kind == ITER_REQ_THROW {
+            vm_throw(mut vm, arg)
+            return .None
+        }
+        let v: Slot = if req_kind == ITER_REQ_RETURN { arg } else { SLOT_UNDEF }
+        return .Some((v, true))
+    }
+
+    let cur_state: u8 = vm.heap.generators[gi].state
+    if cur_state != GEN_SUSPENDED_START && cur_state != GEN_SUSPENDED_YIELD {
+        return .Some((SLOT_UNDEF, true))
+    }
+    let n_locals: u64 = vm.heap.generators[gi].saved.locals.len()
+    let n_stack: u64 = vm.heap.generators[gi].saved.stack.len()
+    let proto_id: u32 = vm.heap.generators[gi].saved.proto_id
+    let pc: u32 = vm.heap.generators[gi].saved.pc
+    if proto_id.to_u64() >= vm.program.protos.len() || pc.to_u64() > vm.program.protos[proto_id.to_u64()].code.len() {
+        return .Some((SLOT_UNDEF, true))
+    }
+    let this_val: Slot = vm.heap.generators[gi].saved.this_val
+    let callee_val: Slot = vm.heap.generators[gi].saved.callee_val
+    let args_obj: i32 = vm.heap.generators[gi].saved.args_obj
+    let is_ctor: bool = vm.heap.generators[gi].saved.is_ctor
+    let ctor_obj: Slot = vm.heap.generators[gi].saved.ctor_obj
+    // The frame names the closure it runs instead of holding a copy of its upvalue list: the
+    // generator's `callee` is that closure, and its arena index is all the frame keeps.
+    let closure_idx: u32 = vm_closure_idx_of(vm, callee_val)
+
+    let base: u64 = vm.stack.len()
+    let li: u64 = 0u64
+    while li < n_locals {
+        let local: Slot = vm.heap.generators[gi].saved.locals[li]
+        vm.stack.push(local)
+        li += 1u64
+    }
+    let si: u64 = 0u64
+    while si < n_stack {
+        let item: Slot = vm.heap.generators[gi].saved.stack[si]
+        vm.stack.push(item)
+        si += 1u64
+    }
+    vm.stack.push(arg)
+    vm.stack.push(val_u32(req_kind.to_u32()))
+
+    let hbase: u64 = vm.handlers.len()
+    let fbase: u64 = vm.frames.len()
+    // A handler's saved `sp` is relative to the frame, so it must land inside this frame's slots;
+    // a restored one may name anything at all. Clamping it here (as `prom_restore_handlers` does)
+    // keeps `sp + base` inside a `u32` and leaves every unwinding cut inside the stack.
+    let frame_slots: u64 = n_locals + n_stack
+    let nh: u64 = vm.heap.generators[gi].saved.handlers.len()
+    let hi: u64 = 0u64
+    while hi < nh {
+        let h: Handler = vm.heap.generators[gi].saved.handlers[hi]
+        let want: u64 = h.sp.to_u64()
+        let rel: u64 = if want > frame_slots { frame_slots } else { want }
+        let absolute: u64 = gc_add_saturating(base, rel)
+        let sp: u64 = if absolute > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { absolute }
+        vm.handlers.push(Handler {
+            pc: h.pc,
+            sp: sp.to_u32(),
+            is_finally: h.is_finally,
+            frame_idx: fbase.to_u32(),
+        })
+        hi += 1u64
+    }
+    vm.frames.push(Frame {
+        proto_id: proto_id,
+        pc: pc,
+        base: base.to_u32(),
+        closure_idx: closure_idx,
+        hbase: hbase.to_u32(),
+        this_val: this_val,
+        callee_val: callee_val,
+        argc: 0u32,
+        args_obj: args_obj,
+        kind: FRAME_GENERATOR,
+        aux_id: gen_obj_id,
+        is_ctor: is_ctor,
+        ctor_obj: ctor_obj,
+        is_base: true,
+        stack_drop: 0u32,
+    })
+    if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+        if vm.frames.len() > fbase { vm.frames.truncate(fbase) }
+        if vm.handlers.len() > hbase { vm.handlers.truncate(hbase) }
+        vm.stack.truncate(base)
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
+    vm.heap.generators[gi].state = GEN_EXECUTING
+    vm.native_depth += 1u32
+    vm_resume_loop(mut vm)
+    if vm.native_depth > 0u32 { vm.native_depth -= 1u32 }
+
+    // A yield or a return leaves nothing of the body on the VM; a host suspension keeps it.
+    if !vm.suspended {
+        if vm.frames.len() > fbase { vm.frames.truncate(fbase) }
+        if vm.handlers.len() > hbase { vm.handlers.truncate(hbase) }
+    }
+    if vm.has_exception {
+        vm.heap.generators[gi].state = GEN_COMPLETED
+        return .None
+    }
+    let out: Slot = vm.program_result
+    if vm.heap.generators[gi].state == GEN_SUSPENDED_YIELD {
+        return .Some((out, false))
+    }
+    vm.heap.generators[gi].state = GEN_COMPLETED
+    .Some((out, true))
+}
+
+// -- async-from-sync iterator --------------------------------------------------------------
+
+/// `next` of an async-from-sync iterator: one sync step, answered by a promise.
+fn iter_afs_next_native(mut vm: Vm, this_val: Slot, send_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_is_afs(vm, this_val) {
+        vm_throw_type(mut vm, "Async-from-sync iterator next called on incompatible receiver.")
+        return SLOT_UNDEF
+    }
+    let oid: u32 = val_as_id(this_val)
+    let p: u64 = iter_payload(vm, oid)
+    let pid: u32 = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let done: bool = vm.heap.iters[p].done
+    let src: Slot = vm.heap.iters[p].target
+    let step: Option<(Slot, bool)> = if done { .Some((SLOT_UNDEF, true)) } else { iter_next(mut vm, src, send_val) }
+    if step is .None {
+        let err: Slot = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+    if d { vm.heap.iters[p].done = true }
+    let reject_src: i64 = if !d && val_is_obj(src) { val_as_id(src).to_i64() } else { -1i64 }
+    iter_settle_awaited_record_src(mut vm, pid, v, d, reject_src)
+    val_obj(pid)
+}
+
+/// `return` of an async-from-sync iterator: close the sync source, answer `{value, done}`.
+fn iter_afs_return_native(mut vm: Vm, this_val: Slot, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_is_afs(vm, this_val) {
+        vm_throw_type(mut vm, "Async-from-sync iterator return called on incompatible receiver.")
+        return SLOT_UNDEF
+    }
+    let pid: u32 = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let p: u64 = iter_payload(vm, val_as_id(this_val))
+    let src: Slot = iter_unwrap_custom(vm, vm.heap.iters[p].target)
+    if !val_is_obj(src) {
+        let res: Slot = iter_make_result(mut vm, val, true)
+        prom_resolve(mut vm, pid, res)
+        return val_obj(pid)
+    }
+    let rm_opt: Option<Slot> = ops_get_prop(mut vm, src, ATOM_RETURN, false)
+    if rm_opt is .None {
+        let err: Slot = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let rm: Slot = if rm_opt is .Some(f) { f } else { SLOT_UNDEF }
+    if val_is_nullish(rm) {
+        let res: Slot = iter_make_result(mut vm, val, true)
+        prom_resolve(mut vm, pid, res)
+        return val_obj(pid)
+    }
+    if !ops_is_callable(vm, rm) {
+        let err: Slot = vm_make_error(mut vm, "TypeError", "Iterator return must be a function.")
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let called: Option<Slot> = if val_is_uninit(val) {
+        vm_call(mut vm, rm, src, iter_no_args())
+    } else {
+        vm_call1(mut vm, rm, src, val)
+    }
+    if called is .None {
+        let err: Slot = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let r_obj: Slot = if called is .Some(x) { x } else { SLOT_UNDEF }
+    if !val_is_obj(r_obj) {
+        let err: Slot = vm_make_error(mut vm, "TypeError", "Iterator return() result must be an object.")
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let d_opt: Option<Slot> = ops_get_prop(mut vm, r_obj, ATOM_DONE, false)
+    if d_opt is .None {
+        let err: Slot = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let r_done: bool = ops_truthy(vm, if d_opt is .Some(dv) { dv } else { SLOT_FALSE })
+    let v_opt: Option<Slot> = ops_get_prop(mut vm, r_obj, ATOM_VALUE, false)
+    if v_opt is .None {
+        let err: Slot = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let r_val: Slot = if v_opt is .Some(vv) { vv } else { SLOT_UNDEF }
+    if r_done { vm.heap.iters[p].done = true }
+    iter_settle_awaited_record(mut vm, pid, r_val, r_done)
+    val_obj(pid)
+}
+
+/// `throw` of an async-from-sync iterator: forward to sync source `throw` if present, else close & reject.
+priv fn iter_afs_throw_native(mut vm: Vm, this_val: Slot, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !iter_is_afs(vm, this_val) {
+        vm_throw_type(mut vm, "Async-from-sync iterator throw called on incompatible receiver.")
+        return SLOT_UNDEF
+    }
+    let pid: u32 = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    let p: u64 = iter_payload(vm, val_as_id(this_val))
+    let src: Slot = iter_unwrap_custom(vm, vm.heap.iters[p].target)
+    if !val_is_obj(src) {
+        vm.heap.iters[p].done = true
+        prom_reject(mut vm, pid, val)
+        return val_obj(pid)
+    }
+    let tm_opt: Option<Slot> = ops_get_prop(mut vm, src, ATOM_THROW, false)
+    if tm_opt is .None {
+        let err: Slot = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let tm: Slot = if tm_opt is .Some(f) { f } else { SLOT_UNDEF }
+    if val_is_nullish(tm) {
+        vm.heap.iters[p].done = true
+        iter_close(mut vm, src)
+        if vm.has_exception {
+            let err: Slot = vm.exception
+            vm.has_exception = false
+            prom_reject(mut vm, pid, err)
+            return val_obj(pid)
+        }
+        let err: Slot = vm_make_error(mut vm, "TypeError", "The delegated iterator does not provide a throw() method.")
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    if !ops_is_callable(vm, tm) {
+        let err: Slot = vm_make_error(mut vm, "TypeError", "Iterator throw must be a function.")
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let called: Option<Slot> = vm_call1(mut vm, tm, src, val)
+    if called is .None {
+        let err: Slot = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let r_obj: Slot = if called is .Some(x) { x } else { SLOT_UNDEF }
+    if !val_is_obj(r_obj) {
+        let err: Slot = vm_make_error(mut vm, "TypeError", "Iterator throw() result must be an object.")
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let d_opt: Option<Slot> = ops_get_prop(mut vm, r_obj, ATOM_DONE, false)
+    if d_opt is .None {
+        let err: Slot = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let r_done: bool = ops_truthy(vm, if d_opt is .Some(dv) { dv } else { SLOT_FALSE })
+    if r_done { vm.heap.iters[p].done = true }
+    let v_opt: Option<Slot> = ops_get_prop(mut vm, r_obj, ATOM_VALUE, false)
+    if v_opt is .None {
+        let err: Slot = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm, pid, err)
+        return val_obj(pid)
+    }
+    let r_val: Slot = if v_opt is .Some(vv) { vv } else { SLOT_UNDEF }
+    let reject_src: i64 = if !r_done { val_as_id(src).to_i64() } else { -1i64 }
+    iter_settle_awaited_record_src(mut vm, pid, r_val, r_done, reject_src)
+    val_obj(pid)
+}

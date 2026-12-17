@@ -1,0 +1,543 @@
+/// perf_data_json: byte-level scanners that keep `JSON.parse` and `JSON.stringify` out of
+/// per-byte loops, in one place so both directions share one escape alphabet.
+///
+/// Every routine works on the UTF-8 byte view of the document (`[u8]`), takes an explicit
+/// `pos..len` / `from..to` window, allocates nothing, and never reads outside that window: each
+/// SIMD load site is guarded by a `len - at >= 16`-style test, which discharges
+/// `std.simd.u8x16.load`'s `at + 16 <= bytes.len` bound from the caller's own `to <= bytes.len`.
+///
+/// Escape alphabet (RFC 8259 section 7): `0x00..=0x1f`, the double quote (0x22) and the backslash
+/// (0x5c) must be escaped; `0x7f` (DEL) and UTF-8 bytes `>= 0x80` are left alone, so a scan runs over
+/// multibyte text without a per-byte decode and lands on a character boundary.
+///
+/// Shape of a scan: 64 B of four `u8x16` masks -> 16 B `u8x16` -> 8 B SWAR -> scalar tail.
+namespace ps;
+
+/// Bytes below this need escaping inside a JSON string.
+priv const PERF_JSON_CTRL: u8 = 0x20u8
+priv const PERF_JSON_QUOTE: u8 = 0x22u8
+priv const PERF_JSON_BACKSLASH: u8 = 0x5cu8
+
+/// The four JSON whitespace bytes: space, tab, LF, CR (RFC 8259 section 2).
+priv const PERF_JSON_SPACE: u8 = 0x20u8
+priv const PERF_JSON_TAB: u8 = 0x09u8
+priv const PERF_JSON_LF: u8 = 0x0au8
+priv const PERF_JSON_CR: u8 = 0x0du8
+
+/// Number-literal bytes.
+priv const PERF_JSON_MINUS: u8 = 0x2du8
+priv const PERF_JSON_DOT: u8 = 0x2eu8
+priv const PERF_JSON_DIGIT_LO: u8 = 0x30u8
+priv const PERF_JSON_DIGIT_HI: u8 = 0x39u8
+priv const PERF_JSON_E: u8 = 0x65u8
+
+/// FNV-1a parameters used by `perf_json_scan_key_hash`.
+priv const PERF_JSON_FNV_OFFSET: u64 = 14695981039346656037u64
+priv const PERF_JSON_FNV_PRIME: u64 = 1099511628211u64
+
+/// Past this many digits a double no longer holds the integer exactly, so the caller finishes
+/// with `std.num.parse_f64_bytes` instead of trusting the fast reader.
+priv const PERF_JSON_MAX_INT_DIGITS: u64 = 15u64
+
+/// Bit 7 of each byte set where that byte needs escaping, eight bytes at a time, with no vector
+/// register: `(w ^ c) - 0x0101..` borrows out of a lane equal to `c`, and `w - 0x2020..` borrows
+/// out of a lane below 0x20. `& ~w` then clears every lane whose byte is `>= 0x80`.
+///
+/// A borrow can also light the lane *after* a hit; that never changes the answer, because the
+/// hit that borrowed sits in a lower lane and `trailing_zeros` stops there first.
+@inline
+@overflow(wrap)
+priv fn perf_json_swar_esc(w: u64) -> u64 {
+    ((((w ^ 0x2222_2222_2222_2222) - 0x0101_0101_0101_0101)
+        | ((w ^ 0x5c5c_5c5c_5c5c_5c5c) - 0x0101_0101_0101_0101)
+        | (w - 0x2020_2020_2020_2020)) & ~w) & 0x8080_8080_8080_8080
+}
+
+/// Bit `i` set where lane `i` of `v` needs escaping: below 0x20, the double quote, or the
+/// backslash.
+@inline
+priv fn perf_json_esc_mask16(
+    v: simd<u8, 16>, lim: simd<u8, 16>, q: simd<u8, 16>, bs: simd<u8, 16>,
+) -> u32 {
+    ((v < lim) | (v == q) | (v == bs)).bitmask()
+}
+
+/// Bit `i` set where lane `i` of `v` is one of the four JSON whitespace bytes.
+@inline
+priv fn perf_json_ws_mask16(
+    v: simd<u8, 16>, sp: simd<u8, 16>, tab: simd<u8, 16>, lf: simd<u8, 16>, cr: simd<u8, 16>,
+) -> u32 {
+    ((v == sp) | ((v == tab) | (v == lf)) | (v == cr)).bitmask()
+}
+
+/// Whether `b` is JSON whitespace.
+@inline
+priv fn perf_json_is_ws(b: u8) -> bool {
+    b == PERF_JSON_SPACE || b == PERF_JSON_TAB || b == PERF_JSON_LF || b == PERF_JSON_CR
+}
+
+/// Whether `b` carries the number literal on without making it an integer: a digit (so the literal
+/// runs past the fast reader's digit budget), `.`, `e` or `E`. `(d | 0x20) == 'e'` folds the two
+/// exponent spellings into one test.
+@inline
+priv fn perf_json_number_continues(d: u8) -> bool {
+    (d >= PERF_JSON_DIGIT_LO && d <= PERF_JSON_DIGIT_HI) || d == PERF_JSON_DOT
+        || (d | 0x20u8) == PERF_JSON_E
+}
+
+/// The offset of the first byte in `bytes[from..to]` that needs escaping inside a JSON string
+/// (below 0x20, the double quote, the backslash), or `to` when none does.
+///
+/// One scanner serves both directions: `JSON.parse` uses it to prove a string body can be taken
+/// verbatim (the answer is then `to`), `JSON.stringify` uses it to find the next run it can copy
+/// verbatim (the answer is then the escape, and the caller copies `from..hit`).
+///
+/// The 64-byte stage reads four 16-byte masks and joins them into two 64-bit lane masks, so a
+/// clean block costs four loads and four bitmasks for 64 bytes; the 16-byte stage catches the
+/// remainder, and the SWAR stage covers anything under 16 bytes without a vector register.
+@overflow(wrap)
+fn perf_json_find_escape_ascii(bytes: [u8], from: u64, to: u64) -> u64 {
+    if from >= to || to > bytes.len { return to };
+    let at: u64 = from;
+    if to - at >= 16u64 {
+        let lim: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_CTRL);
+        let q: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_QUOTE);
+        let bs: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_BACKSLASH);
+        while to - at >= 64u64 {
+            let m0: u32 = perf_json_esc_mask16(std.simd.u8x16.load(bytes, at), lim, q, bs);
+            let m1: u32 = perf_json_esc_mask16(std.simd.u8x16.load(bytes, at + 16u64), lim, q, bs);
+            let m2: u32 = perf_json_esc_mask16(std.simd.u8x16.load(bytes, at + 32u64), lim, q, bs);
+            let m3: u32 = perf_json_esc_mask16(std.simd.u8x16.load(bytes, at + 48u64), lim, q, bs);
+            let mask: u64 = m0.to_u64() | (m1.to_u64() << 16u64) | (m2.to_u64() << 32u64) | (m3.to_u64() << 48u64);
+            if mask != 0u64 { return at + mask.trailing_zeros() };
+            at = at + 64u64;
+        };
+        while to - at >= 16u64 {
+            let m: u32 = perf_json_esc_mask16(std.simd.u8x16.load(bytes, at), lim, q, bs);
+            if m != 0u32 { return at + m.to_u64().trailing_zeros() };
+            at = at + 16u64;
+        };
+    };
+    while to - at >= 8u64 {
+        let hits: u64 = perf_json_swar_esc(std.bytes.load_u64_le(bytes, at));
+        if hits != 0u64 { return at + (hits.trailing_zeros() >> 3) };
+        at = at + 8u64;
+    };
+    while at < to {
+        let b: u8 = bytes[at];
+        if b < PERF_JSON_CTRL || b == PERF_JSON_QUOTE || b == PERF_JSON_BACKSLASH { return at };
+        at = at + 1u64;
+    };
+    return to;
+}
+
+/// The first offset at or after `pos` in `bytes[..len]` that is not JSON whitespace, or `len`.
+///
+/// Compact JSON, by far the common case, puts a structural byte (`:`, `,`, `}`, `]`, a digit, a
+/// quote) right after every value, and all of those are above 0x20. The first test therefore
+/// exits on one load and one compare, which is the 99% path; only pretty-printed text ever
+/// reaches the 16-byte run skip.
+@inline
+@overflow(wrap)
+fn perf_json_skip_ws(bytes: [u8], pos: u64, len: u64) -> u64 {
+    if pos >= len || len > bytes.len { return pos };
+    if bytes[pos] > PERF_JSON_SPACE { return pos };
+    let at: u64 = pos;
+    if len - at >= 16u64 {
+        let sp: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_SPACE);
+        let tab: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_TAB);
+        let lf: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_LF);
+        let cr: simd<u8, 16> = std.simd.u8x16.splat(PERF_JSON_CR);
+        while len - at >= 16u64 {
+            let m: u32 = perf_json_ws_mask16(std.simd.u8x16.load(bytes, at), sp, tab, lf, cr);
+            if m != 0xffffu32 {
+                return at + (~m & 0xffffu32).to_u64().trailing_zeros();
+            };
+            at = at + 16u64;
+        };
+    };
+    while at < len && perf_json_is_ws(bytes[at]) { at = at + 1u64 };
+    return at;
+}
+
+/// A strict JSON integer at `pos`, read without the general decimal reader.
+///
+/// Returns `(ok, value, next)`. `ok` is `false`, and `next` is `pos` untouched, as soon as the
+/// literal is not a plain integer the caller can use as-is:
+///   * not a digit, or a `+` (JSON has no leading plus);
+///   * a leading 0 followed by a digit (`01`) or by `.` / `e` / `E` (`0.5`, `0e3`);
+///   * `-0`, which is left to `std.num.parse_f64_bytes` because `i64` has no negative zero
+///     and ECMAScript keeps `-0` for `JSON.parse("-0")`;
+///   * `.`, `e` or `E` after the digits, i.e. a non-integer;
+///   * more than `PERF_JSON_MAX_INT_DIGITS` digits, where an `f64` result wants the exact decimal
+///     reader anyway.
+///
+/// On success it returns the signed value (magnitude below 10^15, so it always fits an `i64`)
+/// and the offset just past the last digit. It stops at the first non-digit and reports that
+/// offset, so the caller's own grammar check still sees a stray `x` in `12x` and rejects the
+/// document.
+@inline
+fn perf_json_parse_int_fast(bytes: [u8], pos: u64, len: u64) -> (bool, i64, u64) {
+    if pos >= len || len > bytes.len { return (false, 0i64, pos) };
+    let at: u64 = pos;
+    let neg: bool = false;
+    if at < len && bytes[at] == PERF_JSON_MINUS {
+        neg = true;
+        at = at + 1u64;
+    };
+    if at >= len { return (false, 0i64, pos) };
+    let c: u8 = bytes[at];
+    if c < PERF_JSON_DIGIT_LO || c > PERF_JSON_DIGIT_HI { return (false, 0i64, pos) };
+    if c == PERF_JSON_DIGIT_LO {
+        if neg { return (false, 0i64, pos) };
+        at = at + 1u64;
+        if at < len && perf_json_number_continues(bytes[at]) { return (false, 0i64, pos) };
+        return (true, 0i64, at);
+    };
+    let acc: u64 = 0u64;
+    let nd: u64 = 0u64;
+    while at < len && nd < PERF_JSON_MAX_INT_DIGITS {
+        let d: u8 = bytes[at];
+        if d < PERF_JSON_DIGIT_LO || d > PERF_JSON_DIGIT_HI { break };
+        acc = acc * 10u64 + (d - PERF_JSON_DIGIT_LO).to_u64();
+        at = at + 1u64;
+        nd = nd + 1u64;
+    };
+    if at < len && perf_json_number_continues(bytes[at]) { return (false, 0i64, pos) };
+    if neg { return (true, 0i64 - acc.to_i64(), at) };
+    return (true, acc.to_i64(), at);
+}
+
+/// Hash a JSON object key in one pass, without materialising it.
+///
+/// `pos` is the offset just past the opening double quote. Returns
+/// `(ok_unescaped, quote_pos, hash)`:
+///
+///   * `(true, i, h)` when the key body ends at the closing quote at offset `i`, is entirely
+///     ASCII and contains no escape, and hashes to `h`, the FNV-1a of its bytes. `i` is the
+///     closing quote, so the caller resumes at `i + 1`.
+///   * `(false, i, 0)` when the byte at offset `i` needs the slow path: the backslash (an
+///     escape), a control byte below 0x20, or any non-ASCII byte at or above 0x80 (a key the
+///     caller must decode as text).
+///   * `(false, len, 0)` when the document ends before a closing quote; running off the end is
+///     a malformed key, not a hash of everything left.
+///
+/// One loop, no allocation, no escape alphabet table: a key that needs no unescaping is the only
+/// case that reaches a hash, so callers can compare hashes against a schema table and only pay
+/// for decoding when the byte test fails.
+@inline
+@overflow(wrap)
+fn perf_json_scan_key_hash(bytes: [u8], pos: u64, len: u64) -> (bool, u64, u64) {
+    if len > bytes.len { return (false, len, 0u64) };
+    let at: u64 = pos;
+    let h: u64 = PERF_JSON_FNV_OFFSET;
+    while at < len {
+        let b: u8 = bytes[at];
+        if b == PERF_JSON_QUOTE { return (true, at, h) };
+        if b == PERF_JSON_BACKSLASH || b < PERF_JSON_CTRL || b >= 0x80u8 {
+            return (false, at, 0u64);
+        };
+        h = (h ^ b.to_u64()) * PERF_JSON_FNV_PRIME;
+        at = at + 1u64;
+    };
+    return (false, len, 0u64);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "perf_json: find_escape_ascii stops on every escape at every boundary" {
+    // The lengths bracket every stage of the scan: the scalar tail (0, 1, 7), the first 8-byte
+    // SWAR word (8, 15), the 16-byte vector stage (16, 31) and the 64-byte stage (32, 64, 130).
+    let lens: [u64; 10] = [0u64, 1u64, 7u64, 8u64, 15u64, 16u64, 31u64, 32u64, 64u64, 130u64];
+    let escs: [u8; 4] = [0x22u8, 0x5cu8, 0x00u8, 0x1fu8];
+    let li: u64 = 0u64;
+    while li < 10u64 {
+        let n: u64 = lens[li];
+        // Clean text of the same length. 0x7f (DEL) and the non-ASCII bytes 0x80/0xff need no
+        // escape in JSON, so no stage of the scan may report them.
+        let clean: std.bytes.Bytes = std.bytes.Bytes.new();
+        let c: u64 = 0u64;
+        while c < n {
+            clean.push_byte(0x41u8);
+            c = c + 1u64;
+        };
+        if n > 0u64 { clean.set(0u64, 0x7fu8) };
+        if n > 1u64 { clean.set(1u64, 0x80u8) };
+        if n > 2u64 { clean.set(2u64, 0xffu8) };
+        if n > 3u64 { clean.set(n - 1u64, 0xffu8) };
+        if n > 4u64 { clean.set(n - 2u64, 0x80u8) };
+        if n > 5u64 { clean.set(n - 3u64, 0x7fu8) };
+        assert perf_json_find_escape_ascii(clean.view_of(), 0u64, n) == n;
+        assert perf_json_find_escape_ascii(clean.view_of(), n, n) == n;
+        // An out-of-range window end is not read: the answer is that end itself.
+        assert perf_json_find_escape_ascii(clean.view_of(), 0u64, n + 1u64) == n + 1u64;
+        if n > 0u64 {
+            // A clean suffix starting mid-window still answers with the end, and a backwards
+            // window answers with its end without touching the slice.
+            assert perf_json_find_escape_ascii(clean.view_of(), n - 1u64, n) == n;
+            assert perf_json_find_escape_ascii(clean.view_of(), 5u64, 3u64) == 3u64;
+        };
+        // The escape byte at every offset, over otherwise clean text, comes back exactly there.
+        let probe: std.bytes.Bytes = std.bytes.Bytes.new();
+        let f: u64 = 0u64;
+        while f < n {
+            probe.push_byte(0x41u8);
+            f = f + 1u64;
+        };
+        let ei: u64 = 0u64;
+        while ei < 4u64 {
+            let e: u8 = escs[ei];
+            let k: u64 = 0u64;
+            while k < n {
+                probe.set(k, e);
+                assert perf_json_find_escape_ascii(probe.view_of(), 0u64, n) == k;
+                assert perf_json_find_escape_ascii(probe.view_of(), k, n) == k;
+                // A second escape two bytes later must not move the answer off the first hit.
+                if k + 2u64 < n {
+                    probe.set(k + 2u64, e);
+                    assert perf_json_find_escape_ascii(probe.view_of(), 0u64, n) == k;
+                    probe.set(k + 2u64, 0x41u8);
+                };
+                probe.set(k, 0x41u8);
+                k = k + 1u64;
+            };
+            ei = ei + 1u64;
+        };
+        li = li + 1u64;
+    };
+    // An escape at the very end of a 130-byte window, past both vector stages and the SWAR word,
+    // and a window that stops one byte short of it.
+    let tail: std.bytes.Bytes = std.bytes.Bytes.zeroed(130u64);
+    let t: u64 = 0u64;
+    while t < 130u64 {
+        tail.set(t, 0x41u8);
+        t = t + 1u64;
+    };
+    tail.set(129u64, 0x22u8);
+    assert perf_json_find_escape_ascii(tail.view_of(), 0u64, 130u64) == 129u64;
+    assert perf_json_find_escape_ascii(tail.view_of(), 0u64, 129u64) == 129u64;
+}
+
+test "perf_json: skip_ws crosses compact json, long runs and empty slices" {
+    // Compact JSON holds no whitespace at all, so every offset is already the answer and the
+    // one-load fast path settles the whole document.
+    let compact: [u8] = "{\"a\":1,\"b\":[2,3],\"c\":true,\"d\":null}";
+    let n: u64 = compact.len;
+    let i: u64 = 0u64;
+    while i <= n {
+        assert perf_json_skip_ws(compact, i, n) == i;
+        i = i + 1u64;
+    };
+    // 64 bytes of every whitespace shape, then a closing brace, a space and a comma: the vector
+    // stage takes the run and stops on the structural byte.
+    let run: std.bytes.Bytes = std.bytes.Bytes.zeroed(67u64);
+    let j: u64 = 0u64;
+    while j < 64u64 {
+        run.set(j, 0x20u8);
+        if j % 4u64 == 1u64 { run.set(j, 0x09u8) };
+        if j % 4u64 == 2u64 { run.set(j, 0x0au8) };
+        if j % 4u64 == 3u64 { run.set(j, 0x0du8) };
+        j = j + 1u64;
+    };
+    run.set(64u64, 0x7du8);
+    run.set(65u64, 0x20u8);
+    run.set(66u64, 0x2cu8);
+    assert perf_json_skip_ws(run.view_of(), 0u64, 67u64) == 64u64;
+    assert perf_json_skip_ws(run.view_of(), 1u64, 67u64) == 64u64;
+    assert perf_json_skip_ws(run.view_of(), 16u64, 67u64) == 64u64;
+    assert perf_json_skip_ws(run.view_of(), 63u64, 67u64) == 64u64;
+    assert perf_json_skip_ws(run.view_of(), 64u64, 67u64) == 64u64;
+    assert perf_json_skip_ws(run.view_of(), 65u64, 67u64) == 66u64;
+    // Empty window, position past the end and a length past the slice all answer with pos.
+    assert perf_json_skip_ws(run.view_of(), 67u64, 67u64) == 67u64;
+    assert perf_json_skip_ws(run.view_of(), 70u64, 67u64) == 70u64;
+    assert perf_json_skip_ws(run.view_of(), 0u64, 68u64) == 0u64;
+    // All whitespace: the answer is the end of the slice.
+    let ws: std.bytes.Bytes = std.bytes.Bytes.zeroed(40u64);
+    let w: u64 = 0u64;
+    while w < 40u64 {
+        ws.set(w, 0x20u8);
+        w = w + 1u64;
+    };
+    assert perf_json_skip_ws(ws.view_of(), 0u64, 40u64) == 40u64;
+    assert perf_json_skip_ws(ws.view_of(), 24u64, 40u64) == 40u64;
+    // A 33-byte run inside text: the vector stage hands the tail to the scalar loop.
+    let mid: std.bytes.Bytes = std.bytes.Bytes.zeroed(40u64);
+    let m: u64 = 0u64;
+    while m < 40u64 {
+        mid.set(m, 0x41u8);
+        m = m + 1u64;
+    };
+    let k: u64 = 5u64;
+    while k < 38u64 {
+        mid.set(k, 0x20u8);
+        if k % 2u64 == 0u64 { mid.set(k, 0x0au8) };
+        k = k + 1u64;
+    };
+    mid.set(38u64, 0x78u8);
+    mid.set(39u64, 0x79u8);
+    assert perf_json_skip_ws(mid.view_of(), 0u64, 40u64) == 0u64;
+    assert perf_json_skip_ws(mid.view_of(), 5u64, 40u64) == 38u64;
+    assert perf_json_skip_ws(mid.view_of(), 22u64, 40u64) == 38u64;
+    assert perf_json_skip_ws(mid.view_of(), 37u64, 40u64) == 38u64;
+    assert perf_json_skip_ws(mid.view_of(), 38u64, 40u64) == 38u64;
+}
+
+test "perf_json: parse_int_fast reads plain integers and refuses every other spelling" {
+    let zero: [u8] = "0";
+    let (zok, zv, zn) = perf_json_parse_int_fast(zero, 0u64, zero.len);
+    assert zok;
+    assert zv == 0i64;
+    assert zn == 1u64;
+    let p42: [u8] = "42";
+    let (pok, pv, pn) = perf_json_parse_int_fast(p42, 0u64, p42.len);
+    assert pok;
+    assert pv == 42i64;
+    assert pn == 2u64;
+    let n42: [u8] = "-42";
+    let (nok, nv, nn) = perf_json_parse_int_fast(n42, 0u64, n42.len);
+    assert nok;
+    assert nv == -42i64;
+    assert nn == 3u64;
+    // The 15-digit cap is inclusive: 10^15 - 1 still fits both an i64 and an f64 exactly.
+    let big: [u8] = "123456789012345";
+    let (bok, bv, bn) = perf_json_parse_int_fast(big, 0u64, big.len);
+    assert bok;
+    assert bv == 123456789012345i64;
+    assert bn == 15u64;
+    // A stray non-digit is left to the caller's own grammar check, which sees the x.
+    let stray: [u8] = "12x";
+    let (sok, sv, sn) = perf_json_parse_int_fast(stray, 0u64, stray.len);
+    assert sok;
+    assert sv == 12i64;
+    assert sn == 2u64;
+    // A number inside a document reads from its own offset and reports where it stopped.
+    let doc: [u8] = "[7,-8]";
+    let (dok, dv, dn) = perf_json_parse_int_fast(doc, 1u64, doc.len);
+    assert dok;
+    assert dv == 7i64;
+    assert dn == 2u64;
+    let (mok, mv, mn) = perf_json_parse_int_fast(doc, 3u64, doc.len);
+    assert mok;
+    assert mv == -8i64;
+    assert mn == 5u64;
+    // Every spelling the fast reader refuses leaves next at pos and value at 0.
+    let bad: [str; 7] = ["-0", "01", "1.5", "1e5", "1234567890123456", "+1", ""];
+    let bi: u64 = 0u64;
+    while bi < 7u64 {
+        let bst: str = bad[bi];
+        let bs: [u8] = bst;
+        let (ok, v, next) = perf_json_parse_int_fast(bs, 0u64, bs.len);
+        assert !ok;
+        assert v == 0i64;
+        assert next == 0u64;
+        bi = bi + 1u64;
+    };
+    // A position at the end, a length past the slice, and a lone minus sign are refusals too.
+    let (eok, ev, en) = perf_json_parse_int_fast(zero, 1u64, 1u64);
+    assert !eok;
+    assert ev == 0i64;
+    assert en == 1u64;
+    let (xok, xv, xn) = perf_json_parse_int_fast(zero, 0u64, 2u64);
+    assert !xok;
+    assert xv == 0i64;
+    assert xn == 0u64;
+    let dash: [u8] = "-";
+    let (hok, hv, hn) = perf_json_parse_int_fast(dash, 0u64, dash.len);
+    assert !hok;
+    assert hv == 0i64;
+    assert hn == 0u64;
+}
+
+test "perf_json: scan_key_hash matches str_hash_ascii and refuses anything not plain" {
+    // A plain key hashes exactly as the string table hashes the same text, so a schema table
+    // built with str_hash_ascii finds a key scanned straight off the wire.
+    let k0: [u8] = "\"\"";
+    let (k0ok, k0q, k0h) = perf_json_scan_key_hash(k0, 1u64, k0.len);
+    assert k0ok;
+    assert k0q == 1u64;
+    assert k0h == PERF_JSON_FNV_OFFSET;
+    assert k0h == str_hash_ascii("");
+    let k1: [u8] = "\"a\"";
+    let (k1ok, k1q, k1h) = perf_json_scan_key_hash(k1, 1u64, k1.len);
+    assert k1ok;
+    assert k1q == 2u64;
+    assert k1h == str_hash_ascii("a");
+    let k2: [u8] = "\"objectId\"";
+    let (k2ok, k2q, k2h) = perf_json_scan_key_hash(k2, 1u64, k2.len);
+    assert k2ok;
+    assert k2q == 9u64;
+    assert k2h == str_hash_ascii("objectId");
+    // A key longer than a vector block still hashes one byte at a time, in the same order.
+    let k3: [u8] = "\"abcdefghijklmnopqrstuvwxyz0123456789\"";
+    let (k3ok, k3q, k3h) = perf_json_scan_key_hash(k3, 1u64, k3.len);
+    assert k3ok;
+    assert k3q == 37u64;
+    assert k3h == str_hash_ascii("abcdefghijklmnopqrstuvwxyz0123456789");
+    // A backslash opens an escape the caller must decode: no hash, and the offset is the escape.
+    let esc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
+    esc.push_byte(0x22u8);
+    esc.push_byte(0x61u8);
+    esc.push_byte(0x5cu8);
+    esc.push_byte(0x62u8);
+    esc.push_byte(0x63u8);
+    esc.push_byte(0x22u8);
+    let (eok, epos, eh) = perf_json_scan_key_hash(esc.view_of(), 1u64, esc.len());
+    assert !eok;
+    assert epos == 2u64;
+    assert eh == 0u64;
+    // A raw control byte below 0x20 is not a key byte either.
+    let ctl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
+    ctl.push_byte(0x22u8);
+    ctl.push_byte(0x61u8);
+    ctl.push_byte(0x01u8);
+    ctl.push_byte(0x62u8);
+    ctl.push_byte(0x22u8);
+    let (cok, cpos, ch) = perf_json_scan_key_hash(ctl.view_of(), 1u64, ctl.len());
+    assert !cok;
+    assert cpos == 2u64;
+    assert ch == 0u64;
+    // Non-ASCII bytes need a text decode, including a well-formed two-byte UTF-8 sequence.
+    let utf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
+    utf.push_byte(0x22u8);
+    utf.push_byte(0x61u8);
+    utf.push_byte(0xc3u8);
+    utf.push_byte(0xa9u8);
+    utf.push_byte(0x22u8);
+    let (uok, upos, uh) = perf_json_scan_key_hash(utf.view_of(), 1u64, utf.len());
+    assert !uok;
+    assert upos == 2u64;
+    assert uh == 0u64;
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
+    raw.push_byte(0x22u8);
+    raw.push_byte(0x61u8);
+    raw.push_byte(0xffu8);
+    raw.push_byte(0x22u8);
+    let (rok, rpos, rh) = perf_json_scan_key_hash(raw.view_of(), 1u64, raw.len());
+    assert !rok;
+    assert rpos == 2u64;
+    assert rh == 0u64;
+    // An unterminated key runs to the end of the window and is malformed, not a hash of what is
+    // left of the document.
+    let open: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64);
+    open.push_byte(0x22u8);
+    open.push_byte(0x61u8);
+    open.push_byte(0x62u8);
+    open.push_byte(0x63u8);
+    let (ook, opos, oh) = perf_json_scan_key_hash(open.view_of(), 1u64, open.len());
+    assert !ook;
+    assert opos == 4u64;
+    assert oh == 0u64;
+    // A window past the slice and a position at its end both answer false with that end.
+    let (wok, wpos, wh) = perf_json_scan_key_hash(open.view_of(), 1u64, open.len() + 1u64);
+    assert !wok;
+    assert wpos == 5u64;
+    assert wh == 0u64;
+    let (zok, zpos, zh) = perf_json_scan_key_hash(open.view_of(), 4u64, 4u64);
+    assert !zok;
+    assert zpos == 4u64;
+    assert zh == 0u64;
+}

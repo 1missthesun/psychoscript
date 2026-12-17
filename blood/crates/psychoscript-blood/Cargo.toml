@@ -1,0 +1,27 @@
+[package]
+name = "psychoscript-blood"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+repository = "https://github.com/anomalyco/psychoscript"
+description = "Rust embedder for the PsychoScript runtime written in Blood, through its C11 ABI"
+publish = false
+# The tests read the repository's conformance recordings and bench programs, outside the package.
+exclude = ["tests/", "examples/"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# `float_roundtrip`: a number read back from an outcome is the number the program produced, exactly.
+# `preserve_order`: an outcome's object keys keep the order the program wrote them in, so a
+# conformance recording compares key for key.
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[workspace]

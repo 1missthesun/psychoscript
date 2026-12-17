@@ -1,0 +1,389 @@
+/// Comprehensive tests for value labels, control-flow hooks (`Allow`/`Take`/`Abort`/`Err`),
+/// derivation hooks (`Allow`/`Give`/`Abort`/`Err`), UTF-16 string parts, 1-step decision origins,
+/// spread/rest labels, `ReadSite` metadata, and label snapshot survival + forgery validation.
+namespace ps;
+
+priv fn tlbl_cfg_allow() -> LabelConfig {
+    let c: LabelConfig = lbl_config_default()
+    c.enabled = true
+    c.record_events = true
+    c
+}
+
+priv fn tlbl_cfg_refuse(prefixes: Vec<str>) -> LabelConfig {
+    let c: LabelConfig = tlbl_cfg_allow()
+    c.refuse_prefixes = prefixes.clone()
+    c.refuse_kind = "LabelCut"
+    c
+}
+
+priv fn tlbl_run_with(cfg: LabelConfig, bindings: str, code: str) -> (OutcomeData, Vec<DecisionRecord>, Vec<DerivationRecord>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    {
+        let lim: VmLimits = diag_limits_default()
+        let vm: Vm = vm_new(lim, diag_translate_default())
+        vm.labels.cfg = lbl_config_clone(cfg)
+        vm_init_builtins(mut vm)
+        let berr: Option<str> = host_install_all(mut vm, [], [], bindings)
+        if berr is .Some(msg) {
+            vm.has_fatal = true
+            vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, msg)
+            let od: OutcomeData = diag_outcome_err(vm.fatal.clone(), [], [], false, "")
+            return (od, [], [])
+        }
+        let comp: CompileResult = comp_compile(code, "", lim.max_source_bytes, mut vm.strs)
+        if !comp.ok {
+            let od: OutcomeData = diag_outcome_err(comp.error.clone(), [], [], false, "")
+            return (od, [], [])
+        }
+        vm_load_program(mut vm, move comp.program)
+        vm_run_program(mut vm)
+        let od: OutcomeData = if vm.labels.has_aborted {
+            diag_outcome_err(vm.labels.aborted.clone(), vm.logs.clone(), [], false, vm.metadata_json)
+        } else if vm.has_fatal {
+            diag_outcome_err(vm.fatal.clone(), vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+        } else if vm.program_rejected || vm.has_exception {
+            let thrown: Slot = if vm.has_exception { vm.exception } else { vm.program_result }
+            if vm.labels.live {
+                vm.labels.crossed = 0u32
+                let clean: Slot = lbl_strip_and_collect(mut vm, thrown, 0u32)
+                let _ = clean
+                if !lbl_result_crossing(mut vm, "uncaught") {
+                    if vm.labels.has_aborted {
+                        let d: Diagnostic = vm.labels.aborted.clone()
+                        let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
+                        let ders: Vec<DerivationRecord> = vm.labels.derivations.clone()
+                        return (diag_outcome_err(d, vm.logs.clone(), [], false, ""), decs, ders)
+                    }
+                    let emsg: str = rt_show_err_msg(vm, vm.exception)
+                    let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
+                    let ders: Vec<DerivationRecord> = vm.labels.derivations.clone()
+                    return (diag_outcome_err(diag_host("LabelCut", emsg), vm.logs.clone(), [], false, ""), decs, ders)
+                }
+            }
+            let emsg: str = rt_show_err_msg(vm, thrown)
+            diag_outcome_err(diag_new(DIAG_EXECUTION_FAILURE, emsg), vm.logs.clone(), [], false, "")
+        } else {
+            let res: Slot = vm.program_result
+            if vm.labels.live {
+                vm.labels.crossed = 0u32
+                res = lbl_strip_and_collect(mut vm, res, 0u32)
+                if !lbl_result_crossing(mut vm, "") {
+                    if vm.labels.has_aborted {
+                        let d: Diagnostic = vm.labels.aborted.clone()
+                        let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
+                        let ders: Vec<DerivationRecord> = vm.labels.derivations.clone()
+                        return (diag_outcome_err(d, vm.logs.clone(), [], false, ""), decs, ders)
+                    }
+                    let emsg: str = rt_show_err_msg(vm, vm.exception)
+                    let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
+                    let ders: Vec<DerivationRecord> = vm.labels.derivations.clone()
+                    return (diag_outcome_err(diag_host("LabelCut", emsg), vm.logs.clone(), [], false, ""), decs, ders)
+                }
+            }
+            let j: Result<str, Diagnostic> = ops_value_to_json(mut vm, res, lim.max_value_depth)
+            match j {
+                .Ok(s) => diag_outcome_ok(s, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+                .Err(e) => diag_outcome_err(e, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+            }
+        }
+        let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
+        let ders: Vec<DerivationRecord> = vm.labels.derivations.clone()
+        (od, decs, ders)
+    }
+}
+
+priv fn tlbl_std_bindings() -> str {
+    "{\"sec\":{\"__ps_labeled\":true,\"value\":\"hunter2\",\"labels\":[\"secret:a\"]},\"pend\":{\"__ps_labeled\":true,\"value\":\"\",\"labels\":[\"pending:arn\"]},\"pnum\":{\"__ps_labeled\":true,\"value\":50,\"labels\":[\"pending:n\"]},\"kobj\":{\"__ps_labeled\":true,\"value\":{\"a\":10,\"b\":20},\"labels\":[\"from:o\"]},\"karr\":{\"__ps_labeled\":true,\"value\":[1,2,3],\"labels\":[\"from:l\"]},\"knum\":{\"__ps_labeled\":true,\"value\":5,\"labels\":[\"known:k\"]}}"
+}
+
+test "labels: concat, templates, arithmetic, and members carry labels to Result" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    let cfg: LabelConfig = tlbl_cfg_allow()
+    let (out, decs, _) = tlbl_run_with(
+        cfg,
+        tlbl_std_bindings(),
+        "const a = 'pre-' + sec + '-' + knum; const b = `$${pend}/out`; const c = (knum * 2 + 1) > 5; const d = kobj.a; return { a, b, c, d };"
+    )
+    assert out.ok
+    assert out.value_json == "{\"a\":\"pre-hunter2-5\",\"b\":\"/out\",\"c\":true,\"d\":10}"
+    assert decs.len() == 1u64
+    assert decs[0u64].kind == DEC_RESULT
+    assert lbl_contains(decs[0u64].labels, "secret:a")
+    assert lbl_contains(decs[0u64].labels, "known:k")
+    assert lbl_contains(decs[0u64].labels, "pending:arn")
+    assert lbl_contains(decs[0u64].labels, "from:o")
+    }
+}
+
+test "labels: control-flow decisions fire with exact kinds and catchable Err" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    let cfg: LabelConfig = tlbl_cfg_refuse(["secret:", "from:", "pending:"])
+    // Branch (if)
+    let (o1, d1, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "try { if (sec) return 1; } catch (e) { return e.message; }")
+    assert o1.ok && o1.value_json.contains("Branch on secret:a")
+    assert d1.len() >= 1u64 && d1[0u64].kind == DEC_BRANCH
+
+    // Logical (&&, ||)
+    let (o2, d2, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "try { return sec && 1; } catch (e) { return e.message; }")
+    assert o2.ok && o2.value_json.contains("Logical on secret:a")
+    assert d2.len() >= 1u64 && d2[0u64].kind == DEC_LOGICAL
+
+    // Nullish (??)
+    let (o3, d3, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "try { return sec ?? 'fallback'; } catch (e) { return e.message; }")
+    assert o3.ok && o3.value_json.contains("Nullish on secret:a")
+    assert d3.len() >= 1u64 && d3[0u64].kind == DEC_NULLISH
+
+    // Iterate (for..of)
+    let (o4, d4, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "try { for (const x of karr) {} } catch (e) { return e.message; }")
+    assert o4.ok && o4.value_json.contains("Iterate on from:l")
+    assert d4.len() >= 1u64 && d4[0u64].kind == DEC_ITERATE
+
+    // Key (o[k])
+    let (o5, d5, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "const o = { hunter2: 7 }; try { return o[sec]; } catch (e) { return e.message; }")
+    assert o5.ok && o5.value_json.contains("Key on secret:a")
+    assert d5.len() >= 1u64 && d5[0u64].kind == DEC_KEY
+
+    // MapKey
+    let (o6, d6, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "const m = new Map(); try { m.set(sec, 1); } catch (e) { return e.message; }")
+    assert o6.ok && o6.value_json.contains("MapKey on secret:a")
+    assert d6.len() >= 1u64 && d6[0u64].kind == DEC_MAP_KEY
+
+    // Throw
+    let (o7, d7, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "try { throw sec; } catch (e) { return e.message; }")
+    assert o7.ok && o7.value_json.contains("Throw on secret:a")
+    assert d7.len() >= 1u64 && d7[0u64].kind == DEC_THROW
+
+    // Sort
+    let (o8, d8, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "try { [sec, 'z'].sort(); } catch (e) { return e.message; }")
+    assert o8.ok && o8.value_json.contains("Sort on secret:a")
+    assert d8.len() >= 1u64 && d8[0u64].kind == DEC_SORT
+
+    // Builtin (console.log)
+    let (o9, d9, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "try { console.log({ a: sec }); } catch (e) { return e.message; }")
+    assert o9.ok && o9.value_json.contains("Builtin on secret:a")
+    assert d9.len() >= 1u64 && d9[0u64].kind == DEC_BUILTIN
+    }
+}
+
+test "labels: Take(true) overrides falsy branch and is ignored on non-branch decisions" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    let cfg: LabelConfig = tlbl_cfg_allow()
+    cfg.take_prefixes = ["pending:"]
+    cfg.take_answer = true
+    // `pend` is "" (falsy), yet Take(true) takes the `then` branch!
+    let (o1, d1, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "if (pend) return 'then'; else return 'else';")
+    assert o1.ok && o1.value_json == "\"then\""
+    assert d1.len() == 1u64 && d1[0u64].kind == DEC_BRANCH
+
+    // Take(false) overrides truthy value!
+    let cfg_f: LabelConfig = tlbl_cfg_allow()
+    cfg_f.take_prefixes = ["secret:"]
+    cfg_f.take_answer = false
+    let (o2, _, _) = tlbl_run_with(cfg_f, tlbl_std_bindings(), "if (sec) return 'then'; else return 'else';")
+    assert o2.ok && o2.value_json == "\"else\""
+
+    // Take on Result/Iterate is ignored (treated as Allow)
+    let (o3, _, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "return [pend].length;")
+    assert o3.ok && o3.value_json == "1"
+    }
+}
+
+test "labels: Abort ends run uncatchably (skips catch & finally) with ReadSite location and suggestions" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    let cfg: LabelConfig = tlbl_cfg_allow()
+    cfg.abort_prefixes = ["pending:"]
+    cfg.abort_kind = "PlanCut"
+    cfg.abort_msg = "cut here"
+    cfg.abort_suggestions = ["defer until apply"]
+    let code: str = "let ranFinally = false;\ntry {\n  if (pend) { return 1; }\n} catch (e) {\n  return 'caught';\n} finally {\n  ranFinally = true;\n}\nreturn ranFinally;"
+    let (out, decs, _) = tlbl_run_with(cfg, tlbl_std_bindings(), code)
+    assert !out.ok
+    assert out.error.host_kind == "PlanCut"
+    assert out.error.message.contains("cut here")
+    assert out.error.has_loc && out.error.line == 3u32
+    assert out.error.suggestions.len() == 1u64 && out.error.suggestions[0u64] == "defer until apply"
+    assert out.warnings.len() == 0u64
+    assert decs.len() == 1u64 && decs[0u64].site.line == 3u32
+    }
+}
+
+test "labels: derivation hook fires for picked labels, supports Give declassification, Err, and Abort" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    let cfg: LabelConfig = tlbl_cfg_allow()
+    cfg.pick_prefixes = ["pending:"]
+    // Give rule: typeof pending -> plain "number", and pnum < 10 -> plain true
+    cfg.derive_rules = [
+        DeriveRule { op: "typeof", label_prefix: "pending:", tag: DERIVED_GIVE, give_json: "\"number\"", fail_kind: "", fail_msg: "", suggestions: [] },
+        DeriveRule { op: "<", label_prefix: "pending:", tag: DERIVED_GIVE, give_json: "true", fail_kind: "", fail_msg: "", suggestions: [] },
+    ]
+    let (out, decs, ders) = tlbl_run_with(
+        cfg,
+        tlbl_std_bindings(),
+        "const t = typeof pnum; const lt = pnum < 10; const unpicked = knum * 2; if (lt) { return [t, unpicked]; } return null;"
+    )
+    assert out.ok
+    assert out.value_json == "[\"number\",10]"
+    // `lt` was declassified to plain `true`, so `if (lt)` asked NO Branch decision!
+    // Only Result fired (for `unpicked` carrying known:k).
+    assert decs.len() == 1u64 && decs[0u64].kind == DEC_RESULT
+    // Unpicked `knum * 2` did NOT ask derivation hook; only `typeof` and `<` asked!
+    assert ders.len() == 2u64
+    assert ders[0u64].op == "typeof"
+    assert ders[1u64].op == "<"
+
+    // Derivation Abort is uncatchable
+    let cfg_ab: LabelConfig = tlbl_cfg_allow()
+    cfg_ab.pick_prefixes = ["pending:"]
+    cfg_ab.derive_rules = [
+        DeriveRule { op: "*", label_prefix: "pending:", tag: DERIVED_ABORT, give_json: "", fail_kind: "DeriveAbort", fail_msg: "no mul", suggestions: [] },
+    ]
+    let (oab, _, _) = tlbl_run_with(cfg_ab, tlbl_std_bindings(), "try { return pnum * 2; } catch (e) { return 'caught'; }")
+    assert !oab.ok && oab.error.host_kind == "DeriveAbort" && oab.error.message.contains("no mul")
+    }
+}
+
+test "labels: 1-step decision origins record op and unlabeled inputs" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    let cfg: LabelConfig = tlbl_cfg_allow()
+    cfg.pick_prefixes = ["pending:"]
+    let (out, decs, _) = tlbl_run_with(
+        cfg,
+        tlbl_std_bindings(),
+        "const cmp = pnum > 10; if (cmp) { return 1; } return 0;"
+    )
+    assert out.ok && out.value_json == "1"
+    assert decs.len() == 1u64
+    assert decs[0u64].kind == DEC_BRANCH
+    assert decs[0u64].has_origin
+    assert decs[0u64].origin_op == ">"
+    assert decs[0u64].origin_inputs_json.contains("pending:n")
+    assert decs[0u64].origin_inputs_json.contains("50")
+    }
+}
+
+test "labels: ReadSite captures line, col, and enclosing JS function name" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    let cfg: LabelConfig = tlbl_cfg_allow()
+    let code: str = "function checkGate(x) {\n  if (x) return 1;\n  return 0;\n}\nreturn checkGate(sec);"
+    let (out, decs, _) = tlbl_run_with(cfg, tlbl_std_bindings(), code)
+    assert out.ok && out.value_json == "1"
+    assert decs.len() == 1u64
+    assert decs[0u64].site.has_loc
+    assert decs[0u64].site.line == 2u32
+    assert decs[0u64].site.func_name == "checkGate"
+    }
+}
+
+test "labels: UTF-16 string parts tracked across +, template, concat, join and dropped by non-join ops" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    let cfg: LabelConfig = tlbl_cfg_allow()
+    // Branch on joined template text so DecisionRecord captures value_json with `parts`!
+    let code: str = "const url = `pre-$${sec}-é😀-$${pend}`; const up = url.toUpperCase(); if (url && up) return 1; return 0;"
+    let (out, decs, _) = tlbl_run_with(cfg, tlbl_std_bindings(), code)
+    assert out.ok && out.value_json == "1"
+    // decs[0] is Logical on `url` (which has parts!), decs[1] is Branch on `up` (toUpperCase drops parts!)
+    assert decs.len() >= 2u64
+    assert decs[0u64].has_value
+    assert decs[0u64].value_json.contains("\"parts\":")
+    // "pre-" is 4 UTF-16 units; "hunter2" is 7 -> [4, 11, ["secret:a"]]
+    assert decs[0u64].value_json.contains("[4,11,[\"secret:a\"]]")
+    // "-é😀-" is 1 + 1 + 2 + 1 = 5 UTF-16 units -> pend ("") starts at 16, ends at 16!
+    assert decs[0u64].value_json.contains("[16,16,[\"pending:arn\"]]")
+    // `up` (toUpperCase) must NOT have parts!
+    assert !decs[1u64].value_json.contains("\"parts\":")
+    }
+}
+
+test "labels: spread and rest labels preserve labels across object, array, and call spreads" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    let cfg: LabelConfig = tlbl_cfg_allow()
+    let code: str = "const o1 = { ...kobj, extra: 1 }; const { a, ...rest } = kobj; const arr = [0, ...karr]; const m = Math.max(...karr); return { o1, rest, arr, m };"
+    let (out, decs, _) = tlbl_run_with(cfg, tlbl_std_bindings(), code)
+    assert out.ok
+    assert out.value_json == "{\"o1\":{\"a\":10,\"b\":20,\"extra\":1},\"rest\":{\"b\":20},\"arr\":[0,1,2,3],\"m\":3}"
+    // Must have Iterate decisions for array spread and call spread, plus Result with from:o and from:l!
+    let saw_iter: bool = false
+    let saw_result: bool = false
+    for i in 0..decs.len() {
+        if decs[i].kind == DEC_ITERATE { saw_iter = true }
+        if decs[i].kind == DEC_RESULT {
+            saw_result = true
+            assert lbl_contains(decs[i].labels, "from:o")
+            assert lbl_contains(decs[i].labels, "from:l")
+        }
+    }
+    assert saw_iter && saw_result
+
+    // Object spread of a labeled value makes the literal object itself labeled (`if ({...kobj})`)!
+    let (o2, d2, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "const x = { a: 0, ...kobj }; if (x) return 1; return 0;")
+    assert o2.ok && o2.value_json == "1"
+    assert d2.len() == 1u64 && d2[0u64].kind == DEC_BRANCH && lbl_contains(d2[0u64].labels, "from:o")
+    }
+}
+
+test "labels: runtime without labels refuses labeled ingress" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    let cfg: LabelConfig = lbl_config_default() // enabled = false
+    let (out, _, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "return sec;")
+    assert !out.ok
+    assert out.error.message.contains("labels")
+    }
+}
+
+test "labels: labels, text parts, and origins survive session snapshot save/restore and reject label-off resume" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt1: PsRuntime = rt_new()
+        let cfg1: LabelConfig = tlbl_cfg_allow()
+        cfg1.pick_prefixes = ["pending:"]
+        rt_set_label_config(mut rt1, cfg1)
+        rt_set_bindings_json(mut rt1, tlbl_std_bindings())
+        let s1: OutcomeData = rt_session_start(
+            mut rt1,
+            "const url = `pre-$${sec}/x`; const cmp = pnum > 10; return { checkUrl() { if (url) return 'ok'; return 'no'; }, checkCmp() { if (cmp) return 'gt'; return 'le'; }, getSec() { return sec; } };"
+        )
+        assert s1.ok
+        let snap_res: Result<Vec<u8>, str> = rt_snapshot_to_bytes(rt1)
+        assert snap_res is .Ok(_)
+        let bytes: Vec<u8> = match snap_res { .Ok(b) => b, .Err(_) => [] }
+
+        // 1. A runtime WITHOUT labels MUST refuse the labeled snapshot!
+        let rt_plain: PsRuntime = rt_new()
+        let bad_plain: Option<str> = rt_snapshot_from_bytes(mut rt_plain, bytes.view_of())
+        assert bad_plain is .Some(_)
+
+        // 2. A fresh runtime WITH labels resumes cleanly and preserves labels, parts, and origin!
+        let rt2: PsRuntime = rt_new()
+        let cfg2: LabelConfig = tlbl_cfg_allow()
+        cfg2.pick_prefixes = ["from:"]
+        rt_set_label_config(mut rt2, cfg2)
+        let ok_res: Option<str> = rt_snapshot_from_bytes(mut rt2, bytes.view_of())
+        assert ok_res is .None
+
+        let c1: OutcomeData = rt_session_call(mut rt2, "checkUrl", "[]")
+        assert c1.ok && c1.value_json == "\"ok\""
+        let c2: OutcomeData = rt_session_call(mut rt2, "checkCmp", "[]")
+        assert c2.ok && c2.value_json == "\"gt\""
+
+        // Verify recorded decisions after restore carry both text parts and 1-step origin!
+        let decs: Vec<DecisionRecord> = rt_label_decisions(rt2)
+        assert decs.len() >= 2u64
+        assert decs[0u64].kind == DEC_BRANCH
+        assert decs[0u64].value_json.contains("\"parts\":")
+        assert decs[0u64].value_json.contains("secret:a")
+        assert decs[1u64].kind == DEC_BRANCH
+        assert decs[1u64].has_origin && decs[1u64].origin_op == ">"
+
+        // 3. Label-free snapshot stays backward-compatible (plain runtime can restore it!)
+        let rt_clean1: PsRuntime = rt_new()
+        let cfg_clean: LabelConfig = tlbl_cfg_allow()
+        rt_set_label_config(mut rt_clean1, cfg_clean)
+        let sc: OutcomeData = rt_session_start(mut rt_clean1, "return { f() { return 42; } };")
+        assert sc.ok
+        let clean_bytes: Vec<u8> = match rt_snapshot_to_bytes(rt_clean1) { .Ok(b) => b, .Err(_) => [] }
+        let rt_clean2: PsRuntime = rt_new() // labels OFF!
+        let ok_clean: Option<str> = rt_snapshot_from_bytes(mut rt_clean2, clean_bytes.view_of())
+        assert ok_clean is .None
+        let cf: OutcomeData = rt_session_call(mut rt_clean2, "f", "[]")
+        assert cf.ok && cf.value_json == "42"
+    }
+}

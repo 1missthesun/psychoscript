@@ -1,0 +1,1123 @@
+/// `runtime.blood`: the host-facing runtime that owns budgets, host registrations, compiled
+/// programs, the JSON envelope of the last outcome, and the single VM a run or a session is using.
+/// A runtime is a pure-Blood value with no ambient handles: `rt_snapshot_to_bytes` hands the active
+/// VM to `snapshot.blood`, and `rt_snapshot_from_bytes` restores one and re-attaches the host
+/// functions the runtime had registered, so a host can park a long script and pick it up later.
+namespace ps;
+
+/// The settled-state of a value that may be a promise, as seen by session calls.
+const RT_PROM_NONE: u8 = 0u8
+const RT_PROM_PENDING: u8 = 1u8
+const RT_PROM_SETTLED: u8 = 2u8
+const RT_PROM_REJECTED: u8 = 3u8
+
+/// One host-facing runtime: its budgets and translation rules, the host functions and namespaces a
+/// host registered, the programs it compiled, the last outcome handed out, and at most one live VM
+/// (a suspended run or a session).
+struct PsRuntime {
+    limits: VmLimits
+    translate: TranslateCfg
+    host_fns: Vec<HostFnEntry>
+    host_nss: Vec<HostNsEntry>
+    bindings_json: str
+    compiled: Vec<ProgramData>
+    last_outcome: OutcomeData
+    last_outcome_json: str
+    has_active_vm: bool
+    active_vm: Vm
+    is_session: bool
+    last_heap_bytes: u64
+    closed: bool
+    session_failed: bool
+    session_fatal: Diagnostic
+    label_cfg: LabelConfig
+    std_cfg: StdConfig
+    plan_mode: bool
+    no_clock_msg: str
+    no_random_msg: str
+    module_cb: u64
+    module_user_data: u64
+}
+
+/// A runtime with default budgets, no host registrations, no compiled programs and an idle VM.
+fn rt_new() -> PsRuntime needs { std.sys.Clock, std.sys.Time } {
+    PsRuntime {
+        limits: diag_limits_default()
+        translate: diag_translate_default()
+        host_fns: []
+        host_nss: []
+        bindings_json: ""
+        compiled: []
+        last_outcome: rt_blank_outcome()
+        last_outcome_json: ""
+        has_active_vm: false
+        active_vm: vm_new(diag_limits_default(), diag_translate_default())
+        is_session: false
+        last_heap_bytes: 0u64
+        closed: false
+        session_failed: false
+        session_fatal: diag_new(DIAG_EXECUTION_FAILURE, "")
+        label_cfg: lbl_config_default()
+        std_cfg: std_config_default()
+        plan_mode: false
+        no_clock_msg: ""
+        no_random_msg: ""
+        module_cb: 0u64
+        module_user_data: 0u64
+    }
+}
+
+/// Configures plan mode (disabled clock and random numbers) for subsequent runs.
+fn rt_set_plan_mode(mut rt: PsRuntime, enabled: bool, no_clock: str, no_random: str) {
+    rt.plan_mode = enabled
+    rt.no_clock_msg = no_clock.clone()
+    rt.no_random_msg = no_random.clone()
+}
+
+/// Configures the C-ABI on-demand module loader callback for `__ps_module(name)`.
+fn rt_set_module_hook(mut rt: PsRuntime, cb: u64, user_data: u64) {
+    rt.module_cb = cb
+    rt.module_user_data = user_data
+}
+
+/// Replaces the psychoscript-std configuration for every later run.
+fn rt_set_std_config(mut rt: PsRuntime, cfg: StdConfig) {
+    rt.std_cfg = std_config_clone(cfg)
+    if rt.has_active_vm {
+        rt.active_vm.std_state.cfg = std_config_clone(cfg)
+    }
+}
+
+/// Replaces the label & derivation hook configuration for every later run.
+fn rt_set_label_config(mut rt: PsRuntime, cfg: LabelConfig) {
+    rt.label_cfg = lbl_config_clone(cfg)
+    if rt.has_active_vm {
+        rt.active_vm.labels.cfg = lbl_config_clone(cfg)
+        lbl_table_recompute_picked(mut rt.active_vm.labels.table, rt.active_vm.labels.cfg)
+    }
+}
+
+/// Returns the label decisions recorded during the most recent active run/session.
+fn rt_label_decisions(rt: PsRuntime) -> Vec<DecisionRecord> {
+    let out: Vec<DecisionRecord> = []
+    for i in 0..rt.active_vm.labels.decisions.len() {
+        let d: DecisionRecord = rt.active_vm.labels.decisions[i].clone()
+        out.push(move d)
+    }
+    out
+}
+
+/// Returns the derivations recorded during the most recent active run/session.
+fn rt_label_derivations(rt: PsRuntime) -> Vec<DerivationRecord> {
+    let out: Vec<DerivationRecord> = []
+    for i in 0..rt.active_vm.labels.derivations.len() {
+        let d: DerivationRecord = rt.active_vm.labels.derivations[i].clone()
+        out.push(move d)
+    }
+    out
+}
+
+/// Replaces the budgets of every later run. `.Some(msg)` means `lim` was refused and nothing
+/// changed; `.None` means it was validated and installed.
+fn rt_set_limits(mut rt: PsRuntime, lim: VmLimits) -> Option<str> {
+    let bad: Option<str> = diag_limits_validate(lim)
+    if bad is .Some(msg) {
+        return .Some(msg.clone())
+    }
+    rt.limits = vm_limits_copy(lim)
+    .None
+}
+
+/// Replaces how host calls translate program functions and promises, for every later run.
+fn rt_set_translate(mut rt: PsRuntime, t: TranslateCfg) {
+    rt.translate = t
+}
+
+/// Registers a host function that the next VM installs. Registrations append; a repeated name would
+/// be installed twice, which is the host's own choice to make.
+fn rt_register_host_fn(mut rt: PsRuntime, name: str, arity: u32, flags: u32, cb_fn: u64, user_data: u64) {
+    rt.host_fns.push(HostFnEntry {
+        name: name.clone()
+        arity: arity
+        flags: flags
+        cb_fn: cb_fn
+        user_data: user_data
+    })
+}
+
+/// Registers a lazy namespace whose keys, members and calls come back through the host's callbacks.
+fn rt_register_namespace(mut rt: PsRuntime, name: str, keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) {
+    rt.host_nss.push(HostNsEntry {
+        name: name.clone()
+        keys_cb: keys_cb
+        resolve_cb: resolve_cb
+        call_cb: call_cb
+        user_data: user_data
+    })
+}
+
+/// Replaces the static bindings a fresh VM installs for this runtime.
+fn rt_set_bindings_json(mut rt: PsRuntime, json: str) {
+    rt.bindings_json = json.clone()
+}
+
+/// Compiles `source` into a program image and returns its id. A compile failure is stored as the
+/// runtime's last outcome as well, so a host that only reads the envelope still sees it.
+fn rt_compile(mut rt: PsRuntime, source: str) -> Result<u32, Diagnostic> {
+    let strs: StrTable = str_table_new()
+    let comp: CompileResult = comp_compile(source, "<program>", rt.limits.max_source_bytes, mut strs)
+    if !comp.ok {
+        let err: Diagnostic = diag_format_parse_error(comp.error.clone(), source, "<program>")
+        let kept: Diagnostic = err.clone()
+        rt_finish_error(mut rt, err)
+        return .Err(kept)
+    }
+    let prog_id: u32 = rt.compiled.len().to_u32()
+    rt.compiled.push(comp.program.clone())
+    .Ok(prog_id)
+}
+
+/// Runs `source` once on a fresh VM and reports its outcome as JSON-ready `OutcomeData`.
+fn rt_eval(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    rt_drop_run(mut rt)
+    let vm: Vm = rt_boot_vm(mut rt)
+    if vm.has_fatal {
+        return rt_finish_vm(mut rt, mut vm)
+    }
+    let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes)
+    if !comp.ok {
+        return rt_finish_error(mut rt, comp.error.clone())
+    }
+    vm_load_program(mut vm, move comp.program)
+    vm_run_program(mut vm)
+    rt_finish_vm(mut rt, mut vm)
+}
+
+/// Runs program `prog_id` from `rt_compile` on a fresh VM.
+/// A `ProgramData` stores string ids, not text, so an image is only valid beside the exact
+/// `StrTable` it was compiled against, and `PsRuntime` keeps no table. Rebuilding the image from
+/// the stored source on the fresh VM produces the same ids, because compilation is deterministic and
+/// built-ins are interned first every time; the stored image supplies the exact source and module
+/// name the caller compiled.
+fn rt_eval_compiled(mut rt: PsRuntime, prog_id: u32) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if prog_id.to_u64() >= rt.compiled.len() {
+        return rt_fail(mut rt, "Unknown compiled program id.")
+    }
+    let source: str = rt.compiled[prog_id.to_u64()].source.clone()
+    let module: str = rt.compiled[prog_id.to_u64()].module_name.clone()
+    rt_drop_run(mut rt)
+    let vm: Vm = rt_boot_vm(mut rt)
+    if vm.has_fatal {
+        return rt_finish_vm(mut rt, mut vm)
+    }
+    let comp: CompileResult = rt_compile_vm(mut vm, source, module, rt.limits.max_source_bytes)
+    if !comp.ok {
+        return rt_finish_error(mut rt, comp.error.clone())
+    }
+    vm_load_program(mut vm, move comp.program)
+    vm_run_program(mut vm)
+    rt_finish_vm(mut rt, mut vm)
+}
+
+/// Runs `source` once, allowing host calls flagged durable to suspend the run. When the run stops
+/// on an unsettled host call, the VM stays in `rt.active_vm` and the envelope names the call, so
+/// the host can answer it with `rt_resume_call`.
+fn rt_eval_resumable(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    rt_drop_run(mut rt)
+    let vm: Vm = rt_boot_vm(mut rt)
+    if vm.has_fatal {
+        return rt_finish_vm(mut rt, mut vm)
+    }
+    let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes)
+    if !comp.ok {
+        return rt_finish_error(mut rt, comp.error.clone())
+    }
+    vm_load_program(mut vm, move comp.program)
+    vm.resumable = true
+    vm_run_program(mut vm)
+    if vm.has_fatal || vm.has_exception || vm.program_rejected {
+        return rt_finish_vm(mut rt, mut vm)
+    }
+    if !vm.program_done && rt_has_pending(vm) {
+        rt.active_vm = vm
+        rt.has_active_vm = true
+        return rt_suspend(mut rt)
+    }
+    if !vm.program_done {
+        return rt_finish_error(mut rt, diag_new(DIAG_EXECUTION_FAILURE, "The program stopped with an unresolved promise and no pending host call."))
+    }
+    rt_finish_vm(mut rt, mut vm)
+}
+
+/// The unsettled host call of the active run as `{"call_id":N,"path":"...","args":[...]}`, or
+/// `""` when nothing is waiting.
+fn rt_pending_call_json(rt: PsRuntime) -> str {
+    if !rt.has_active_vm {
+        return ""
+    }
+    host_pending_call_json(rt.active_vm)
+}
+
+/// Settles the active run's pending host call and continues it: another suspension keeps the VM,
+/// otherwise the run finishes and its outcome is returned and recorded.
+fn rt_resume_call(mut rt: PsRuntime, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !rt.has_active_vm {
+        return rt_fail(mut rt, "No run is suspended on a host call.")
+    }
+    let settled: Option<str> = host_resume_call(mut rt.active_vm, call_id, is_err, err_kind, val_json)
+    if settled is .Some(msg) {
+        return rt_fail(mut rt, msg)
+    }
+    rt_stamp_clocks(mut rt.active_vm)
+    vm_resume_loop(mut rt.active_vm)
+    prom_drain_jobs(mut rt.active_vm)
+    if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
+        if rt.is_session {
+            return rt_finish_session(mut rt)
+        }
+        return rt_finish_active(mut rt)
+    }
+    if !rt.active_vm.program_done && rt_has_pending(rt.active_vm) {
+        return rt_suspend(mut rt)
+    }
+    if rt.is_session {
+        return rt_unwrap_session_promise(mut rt)
+    }
+    rt_finish_active(mut rt)
+}
+
+/// The active run as snapshot bytes ("PSB1" wire format) for `rt_snapshot_from_bytes`.
+///
+/// A session a fatal limit already killed is refused: the bytes would describe a VM that can never
+/// run again, and restoring them would resurrect it with its budgets spent.
+fn rt_snapshot_to_bytes(rt: PsRuntime) -> Result<Vec<u8>, str> {
+    if rt.session_failed {
+        return .Err("This session was stopped by a fatal limit and can no longer be snapshotted.")
+    }
+    if !rt.has_active_vm {
+        return .Err("This runtime has no active run to snapshot.")
+    }
+    snap_to_bytes(rt.active_vm)
+}
+
+/// Restores a run from `snap_to_bytes` bytes, re-attaching the host functions and namespaces this
+/// runtime registered. `.Some(msg)` means the bytes were refused. A restored run carrying session
+/// exports marks the runtime as a session again.
+fn rt_snapshot_from_bytes(mut rt: PsRuntime, bytes: [u8]) -> Option<str> needs { std.sys.Clock, std.sys.Time } {
+    let lim: VmLimits = vm_limits_copy(rt.limits)
+    let restored: Result<Vm, str> = snap_from_bytes(bytes, lim, rt.translate)
+    let vm: Vm = match restored {
+        .Ok(v) => v,
+        .Err(e) => return .Some(e.clone()),
+    }
+    if vm.labels.live && !rt.label_cfg.enabled {
+        return .Some("This state was saved by a run with labels on; resume it with a runtime that has them.")
+    }
+    vm.labels.cfg = lbl_config_clone(rt.label_cfg)
+    lbl_table_recompute_picked(mut vm.labels.table, vm.labels.cfg)
+    rt_rebind_hosts(mut vm, rt.host_fns.clone(), rt.host_nss.clone())
+    rt.is_session = !val_is_undef(vm.session_exports)
+    rt.session_failed = false
+    rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+    // The clocks restart here: the time the run was parked in snapshot bytes is host time, not
+    // program time, and carrying it would charge a restore for time nobody ran.
+    rt_stamp_clocks(mut vm)
+    rt.active_vm = vm
+    rt.has_active_vm = true
+    let measured: u64 = rt_measure(mut rt.active_vm)
+    rt.last_heap_bytes = measured
+    .None
+}
+
+/// Starts a session: runs `source` on a fresh VM and keeps that VM, whose completion value becomes
+/// the exports later session calls look functions up on. The envelope reports `null` because a
+/// session's result is callable state, not JSON data.
+fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    rt_drop_run(mut rt)
+    let vm: Vm = rt_boot_vm(mut rt)
+    if vm.has_fatal {
+        // Startup failure (a refused host registration) leaves a session that can never run.
+        rt_session_mark_failed(mut rt, vm.fatal.clone())
+        return rt_finish_vm(mut rt, mut vm)
+    }
+    let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes)
+    if !comp.ok {
+        return rt_finish_error(mut rt, comp.error.clone())
+    }
+    vm_load_program(mut vm, move comp.program)
+    vm_run_program(mut vm)
+    if vm.has_fatal {
+        rt_session_mark_failed(mut rt, vm.fatal.clone())
+        return rt_finish_vm(mut rt, mut vm)
+    }
+    if vm.has_exception || vm.program_rejected {
+        return rt_finish_vm(mut rt, mut vm)
+    }
+    if !vm.program_done {
+        return rt_finish_error(mut rt, diag_new(DIAG_EXECUTION_FAILURE, "The session body did not finish; a host call suspended it before its exports existed."))
+    }
+    let exports: Slot = vm.program_result
+    vm.session_exports = exports
+    rt.active_vm = vm
+    rt.has_active_vm = true
+    rt.is_session = true
+    rt_finish_session_null(mut rt)
+}
+
+/// Calls the exported function `name` of the active session with the JSON array `args_json`.
+/// A returned promise is awaited by draining microtasks. The session survives a throwing call, so a
+/// host can keep working in it.
+fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if rt.session_failed {
+        return rt_fail_session(mut rt)
+    }
+    if !rt.has_active_vm || !rt.is_session {
+        return rt_fail(mut rt, "No session is active.")
+    }
+    rt_reset_call_budget(mut rt.active_vm)
+    let exports: Slot = rt.active_vm.session_exports
+    if !val_is_obj(exports) {
+        return rt_fail(mut rt, "The session exported nothing callable.")
+    }
+    let key: u32 = rt_intern(mut rt.active_vm, name)
+    let found: Option<Slot> = ops_get_prop(mut rt.active_vm, exports, key, false)
+    if rt.active_vm.has_exception || rt.active_vm.has_fatal {
+        return rt_session_killed(mut rt)
+    }
+    let callee: Slot = if found is .Some(f) { f } else { SLOT_UNDEF }
+    if val_is_undef(callee) {
+        return rt_fail_missing(mut rt, name)
+    }
+    if !ops_is_callable(rt.active_vm, callee) {
+        return rt_fail_not_callable(mut rt, name)
+    }
+    let parsed: Option<Vec<Slot>> = rt_args_from_json(mut rt.active_vm, args_json)
+    let args: Vec<Slot> = match parsed {
+        .Some(v) => v,
+        .None => return rt_fail(mut rt, "Session arguments must be a JSON array."),
+    }
+    let called: Option<Slot> = vm_call(mut rt.active_vm, callee, exports, args)
+    if rt.active_vm.has_fatal || rt.active_vm.has_exception {
+        return rt_session_killed(mut rt)
+    }
+    let returned: Slot = match called {
+        .Some(v) => v,
+        .None => SLOT_UNDEF,
+    }
+    rt_set_program_result(mut rt.active_vm, returned)
+    if rt_promise_status(rt.active_vm, returned) != RT_PROM_NONE {
+        prom_drain_jobs(mut rt.active_vm)
+        if rt.active_vm.has_fatal {
+            return rt_session_killed(mut rt)
+        }
+        let status: u8 = rt_promise_status(rt.active_vm, returned)
+        if status == RT_PROM_PENDING {
+            if rt_has_pending(rt.active_vm) {
+                return rt_suspend(mut rt)
+            }
+            return rt_fail(mut rt, "The session call's promise never settled.")
+        }
+        if status == RT_PROM_REJECTED {
+            let reason: Slot = rt_promise_value(rt.active_vm, returned)
+            return rt_finish_session_thrown(mut rt, reason)
+        }
+        let settled: Slot = rt_promise_value(rt.active_vm, returned)
+        rt_set_program_result(mut rt.active_vm, settled)
+    }
+    rt_finish_session(mut rt)
+}
+
+/// Compiles and runs the module `source` inside the active session, keeping its heap, globals and
+/// exports. The module runs against its own program image while the session's image, cells,
+/// globals and exports stay exactly as they were, so an export called after it still resolves its
+/// captured variables and its own function prototypes. Like `rt_session_start`, the envelope
+/// reports `null` rather than the module's callable state.
+fn rt_session_eval_module(mut rt: PsRuntime, name: str, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if rt.session_failed {
+        return rt_fail_session(mut rt)
+    }
+    if !rt.has_active_vm || !rt.is_session {
+        return rt_fail(mut rt, "No session is active.")
+    }
+    rt_reset_call_budget(mut rt.active_vm)
+    let comp: CompileResult = rt_compile_vm(mut rt.active_vm, source, name, rt.limits.max_source_bytes)
+    if !comp.ok {
+        return rt_finish_error(mut rt, comp.error.clone())
+    }
+    let kept_program: ProgramData = rt.active_vm.program.clone()
+    let kept_jobs: u64 = rt.active_vm.jobs.len()
+    let kept_coroutines: u64 = rt.active_vm.coroutines.len()
+    let kept_pending: u64 = rt.active_vm.pending_calls.len()
+    rt.active_vm.program = comp.program.clone()
+    vm_rebuild_code_flat(mut rt.active_vm)
+    rt_reset_templates(mut rt.active_vm)
+    vm_run_program(mut rt.active_vm)
+    let failed: bool = rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected
+    let finished: bool = rt.active_vm.program_done
+    let out: OutcomeData = if failed {
+        rt_session_killed(mut rt)
+    } else if !finished {
+        rt_fail(mut rt, "The module did not finish; a host call suspended it before it returned.")
+    } else {
+        rt_finish_session_null(mut rt)
+    }
+    rt_active_restore_program(mut rt.active_vm, move kept_program, kept_jobs, kept_coroutines, kept_pending)
+    out
+}
+/// The bytes the active run's reachable heap occupies, as measured by its last outcome or snapshot.
+fn rt_heap_bytes(rt: PsRuntime) -> u64 {
+    rt.last_heap_bytes
+}
+
+/// Collects the active run's garbage and returns the newly measured heap size.
+fn rt_gc_collect(mut rt: PsRuntime) -> u64 {
+    if !rt.has_active_vm {
+        return rt.last_heap_bytes
+    }
+    let measured: u64 = rt_gc_vm(mut rt.active_vm)
+    rt.last_heap_bytes = measured
+    measured
+}
+
+/// The envelope of the last outcome: the JSON text the C11 ABI copies out, including the
+/// `"suspended":true` form while a durable call waits.
+fn rt_outcome_envelope(rt: PsRuntime) -> str {
+    if rt.last_outcome_json.len > 0u64 {
+        return rt.last_outcome_json.clone()
+    }
+    diag_outcome_to_json(rt.last_outcome.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+/// A successful "no value" outcome, used before the first run.
+priv fn rt_blank_outcome() -> OutcomeData {
+    let no_logs: Vec<str> = []
+    let no_warn: Vec<Diagnostic> = []
+    diag_outcome_ok("null", no_logs, no_warn, false, "")
+}
+
+/// A VM with base built-ins and this runtime's host registrations installed. An installation
+/// failure becomes a fatal diagnostic so every caller reports it the same way.
+priv fn rt_boot_vm(mut rt: PsRuntime) -> Vm needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let lim: VmLimits = vm_limits_copy(rt.limits)
+    let vm: Vm = vm_new(lim, rt.translate)
+    vm.labels.cfg = lbl_config_clone(rt.label_cfg)
+    vm.std_state.cfg = std_config_clone(rt.std_cfg)
+    vm.plan_mode = rt.plan_mode
+    vm.no_clock_msg = rt.no_clock_msg.clone()
+    vm.no_random_msg = rt.no_random_msg.clone()
+    vm.module_cb = rt.module_cb
+    vm.module_user_data = rt.module_user_data
+    vm_init_builtins(mut vm)
+    if vm.labels.cfg.enabled {
+        bi_core_install_label_globals(mut vm)
+    }
+    if vm.std_state.cfg.enabled {
+        std_install_globals(mut vm)
+    }
+    let installed: Option<str> = host_install_all(mut vm, rt.host_fns.clone(), rt.host_nss.clone(), rt.bindings_json)
+    if installed is .Some(msg) {
+        vm.has_fatal = true
+        vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, msg.clone())
+    }
+    vm
+}
+
+/// Compiles into the VM's own string table, the table the loaded image will run against.
+priv fn rt_compile_vm(mut vm: Vm, source: str, module_name: str, max_source_bytes: u64) -> CompileResult {
+    let comp: CompileResult = comp_compile_with(source, module_name, max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
+    if !comp.ok {
+        let formatted: Diagnostic = diag_format_parse_error(comp.error, source, module_name)
+        return CompileResult { ok: false, program: comp.program, error: formatted }
+    }
+    comp
+}
+
+/// Interns `s` in the VM's string table.
+priv fn rt_intern(mut vm: Vm, s: str) -> u32 {
+    str_intern(mut vm.strs, s)
+}
+
+/// Re-attaches host registrations to a restored VM.
+priv fn rt_rebind_hosts(mut vm: Vm, fns: Vec<HostFnEntry>, nss: Vec<HostNsEntry>) {
+    vm.host_fns = fns.clone()
+    vm.host_nss = nss.clone()
+}
+
+/// Records `v` as the VM's program result.
+priv fn rt_set_program_result(mut vm: Vm, v: Slot) {
+    vm.program_result = v
+}
+
+/// Resets the per-call step, timeout and slice clocks and clears a previous call's error state.
+priv fn rt_reset_call_budget(mut vm: Vm) needs { std.sys.Clock } {
+    let now: u64 = vm_mono_ns()
+    vm.steps = 0u64
+    vm.start_ns = now
+    vm.slice_start_ns = now
+    vm.carried_active_us = 0u64
+    vm.carried_slice_us = 0u64
+    vm.has_fatal = false
+    vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    vm.suspended = false
+}
+
+/// Restarts both clocks at "now" without touching the carried totals.
+priv fn rt_stamp_clocks(mut vm: Vm) needs { std.sys.Clock } {
+    let now: u64 = vm_mono_ns()
+    vm.start_ns = now
+    vm.slice_start_ns = now
+}
+
+/// Moves the time spent since the last stamp into `carried_active_us` / `carried_slice_us` and
+/// restarts the clocks, so `timeout_ms` and `slice_ms` survive a suspend plus snapshot round trip.
+/// Called at every point the VM stops running the program, never at snapshot time: the host time a
+/// parked run spends as bytes must not be charged to the program.
+priv fn rt_carry_elapsed(mut vm: Vm) needs { std.sys.Clock } {
+    let now: u64 = vm_mono_ns()
+    if vm.start_ns != 0u64 && now > vm.start_ns {
+        vm.carried_active_us = vm.carried_active_us + (now - vm.start_ns) / 1000u64
+    }
+    if vm.slice_start_ns != 0u64 && now > vm.slice_start_ns {
+        vm.carried_slice_us = vm.carried_slice_us + (now - vm.slice_start_ns) / 1000u64
+    }
+    vm.start_ns = now
+    vm.slice_start_ns = now
+}
+
+/// Sizes the template cache for the program image `vm` now holds, one uninitialized slot per site.
+priv fn rt_reset_templates(mut vm: Vm) {
+    vm.templates_cache.clear()
+    let n: u64 = vm.program.templates.len()
+    let i: u64 = 0u64
+    while i < n {
+        vm.templates_cache.push(SLOT_UNINIT)
+        i = i + 1u64
+    }
+}
+
+/// Puts a session back on `kept` after a module ran on top of it: the program image and its
+/// template cache, and the job, coroutine and pending-call arenas the module grew (and any it
+/// left behind, since a module's own continuations never outlive it).
+priv fn rt_active_restore_program(mut vm: Vm, move kept: ProgramData, jobs: u64, coroutines: u64, pending: u64) {
+    vm.program = kept
+    vm_rebuild_code_flat(mut vm)
+    rt_reset_templates(mut vm)
+    if vm.jobs.len() > jobs { vm.jobs.truncate(jobs) }
+    if vm.jobs_head > vm.jobs.len() { vm.jobs_head = vm.jobs.len() }
+    if vm.coroutines.len() > coroutines { vm.coroutines.truncate(coroutines) }
+    if vm.pending_calls.len() > pending { vm.pending_calls.truncate(pending) }
+    vm.stack.clear()
+    vm.frames.clear()
+    vm.handlers.clear()
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    vm.exception_offset = 0u32
+    vm.has_fatal = false
+    vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+    vm.program_rejected = false
+    vm.program_done = true
+    vm.suspended = false
+}
+
+/// The value a failed run carries: its pending exception, the result the program body recorded, or
+/// the reason of the newest rejected promise when a rejection escaped the body before it could be
+/// recorded (the reference reports that reason, and its kind, as the run's failure).
+priv fn rt_outcome_thrown(mut vm: Vm) -> Slot {
+    if vm.has_exception { return vm.exception }
+    if !val_is_undef(vm.program_result) { return vm.program_result }
+    rt_newest_rejection(vm)
+}
+
+/// The reason of the newest rejected promise that nothing handled; when every rejected promise was
+/// handled, the newest one's reason; `undefined` when no promise holds one.
+priv fn rt_newest_rejection(vm: Vm) -> Slot {
+    let latest: i64 = -1i64
+    let handled: i64 = -1i64
+    let i: u64 = 0u64
+    while i < vm.heap.objs.len() {
+        if vm.heap.objs[i].alive && vm.heap.objs[i].kind == KIND_PROMISE {
+            let payload: u64 = vm.heap.objs[i].payload.to_u64()
+            if payload < vm.heap.promises.len() {
+                if vm.heap.promises[payload].state == PROM_REJECTED {
+                    if !val_is_undef(vm.heap.promises[payload].result) {
+                        handled = i.to_i64()
+                        if !vm.heap.promises[payload].handled { latest = i.to_i64() }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if latest >= 0i64 { return rt_promise_reason(vm, latest.to_u32()) }
+    if handled >= 0i64 { return rt_promise_reason(vm, handled.to_u32()) }
+    SLOT_UNDEF
+}
+
+/// The result field of promise object `id`.
+priv fn rt_promise_reason(vm: Vm, id: u32) -> Slot {
+    if id.to_u64() >= vm.heap.objs.len() { return SLOT_UNDEF }
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if payload >= vm.heap.promises.len() { return SLOT_UNDEF }
+    vm.heap.promises[payload].result
+}
+/// Releases the active VM and returns the runtime to its idle state.
+priv fn rt_drop_run(mut rt: PsRuntime) needs { std.sys.Clock } {
+    if !rt.has_active_vm && !rt.is_session && !rt.session_failed {
+        return
+    }
+    let lim: VmLimits = vm_limits_copy(rt.limits)
+    rt.active_vm = vm_new(lim, rt.translate)
+    rt.has_active_vm = false
+    rt.is_session = false
+    rt.session_failed = false
+    rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+}
+
+/// Whether any host call is still waiting for an answer.
+priv fn rt_has_pending(vm: Vm) -> bool {
+    let i: u64 = 0u64
+    while i < vm.pending_calls.len() {
+        if !vm.pending_calls[i].settled {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// The settled-state of `s` when it is a promise.
+priv fn rt_promise_status(vm: Vm, s: Slot) -> u8 {
+    if !prom_is_promise(vm, s) {
+        return RT_PROM_NONE
+    }
+    let payload: u64 = prom_payload(vm, val_as_id(s))
+    if payload >= vm.heap.promises.len() {
+        return RT_PROM_NONE
+    }
+    let state: u8 = vm.heap.promises[payload].state
+    if state == PROM_PENDING {
+        return RT_PROM_PENDING
+    }
+    if state == PROM_REJECTED {
+        return RT_PROM_REJECTED
+    }
+    RT_PROM_SETTLED
+}
+
+/// A promise's result, or the rejection reason once it was rejected.
+priv fn rt_promise_value(vm: Vm, s: Slot) -> Slot {
+    let payload: u64 = prom_payload(vm, val_as_id(s))
+    if payload >= vm.heap.promises.len() {
+        return SLOT_UNDEF
+    }
+    vm.heap.promises[payload].result
+}
+
+/// Parses the JSON array a session call receives. `.None` means it was not a JSON array, which is
+/// the one argument shape the session API accepts.
+priv fn rt_args_from_json(mut vm: Vm, json: str) -> Option<Vec<Slot>> {
+    let empty: Vec<Slot> = []
+    if json.len == 0u64 {
+        return .Some(empty)
+    }
+    let parsed: Option<Slot> = bi_json_parse_str(mut vm, json)
+    let arr: Slot = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !val_is_obj(arr) {
+        return .None
+    }
+    let id: u32 = val_as_id(arr)
+    if id.to_u64() >= vm.heap.objs.len() {
+        return .None
+    }
+    if !vm.heap.objs[id.to_u64()].alive {
+        return .None
+    }
+    if vm.heap.objs[id.to_u64()].kind != KIND_ARRAY {
+        return .None
+    }
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let out: Vec<Slot> = []
+    let i: u64 = 0u64
+    while i < vm.heap.arrays[payload].len() {
+        out.push(vm.heap.arrays[payload][i])
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// The reachable heap size of `vm`, the number `rt_heap_bytes` reports.
+priv fn rt_measure(mut vm: Vm) -> u64 {
+    let roots: Vec<Slot> = vm_collect_roots(vm)
+    let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
+    gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, vm.log_bytes + lbytes)
+}
+
+/// Collects `vm`'s garbage and returns the measured heap size afterwards.
+priv fn rt_gc_vm(mut vm: Vm) -> u64 {
+    let roots: Vec<Slot> = vm_collect_roots(vm)
+    gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
+    vm.ns_last_oid = 0xffff_ffffu32
+    let again: Vec<Slot> = vm_collect_roots(vm)
+    let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
+    gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + lbytes)
+}
+
+/// Turns a finished (or fatal) VM into an `OutcomeData`, applying the output budget when set.
+priv fn rt_outcome_for(mut vm: Vm, lim: VmLimits) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if vm.labels.has_aborted {
+        let ab: Diagnostic = vm.labels.aborted.clone()
+        return diag_outcome_err(ab, vm.logs.clone(), [], false, vm.metadata_json)
+    }
+    if vm.has_fatal {
+        let fatal: Diagnostic = vm.fatal.clone()
+        return diag_outcome_err(fatal, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+    }
+    if vm.program_rejected || vm.has_exception {
+        let thrown: Slot = rt_outcome_thrown(mut vm)
+        if vm.labels.live {
+            vm.labels.crossed = 0u32
+            let clean_thrown: Slot = lbl_strip_and_collect(mut vm, thrown, 0u32)
+            if !lbl_result_crossing(mut vm, "uncaught") {
+                if vm.labels.has_aborted {
+                    return diag_outcome_err(vm.labels.aborted.clone(), vm.logs.clone(), [], false, vm.metadata_json)
+                }
+                let ex_slot: Slot = vm.exception
+                let ref_err: Diagnostic = rt_thrown_diag(mut vm, ex_slot)
+                vm.has_exception = false
+                return diag_outcome_err(ref_err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+            }
+            thrown = clean_thrown
+        }
+        let err: Diagnostic = if vm.program_rejected && !vm.has_exception && val_is_undef(thrown) {
+            diag_new(DIAG_EXECUTION_FAILURE, "The program's promise was rejected without a reason.")
+        } else {
+            rt_thrown_diag(mut vm, thrown)
+        }
+        return diag_outcome_err(err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+    }
+    if !vm.program_done {
+        let msg: str = if rt_has_pending(vm) { "The program did not finish; a host call is still pending." } else { "The program stopped with an unresolved promise and no pending host call." }
+        let err: Diagnostic = diag_new(DIAG_EXECUTION_FAILURE, msg)
+        return diag_outcome_err(err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+    }
+    let value: Slot = vm.program_result
+    if vm.labels.live {
+        vm.labels.crossed = 0u32
+        value = lbl_strip_and_collect(mut vm, value, 0u32)
+        if !lbl_result_crossing(mut vm, "") {
+            if vm.labels.has_aborted {
+                return diag_outcome_err(vm.labels.aborted.clone(), vm.logs.clone(), [], false, vm.metadata_json)
+            }
+            let ex_slot: Slot = vm.exception
+            let ref_err: Diagnostic = rt_thrown_diag(mut vm, ex_slot)
+            vm.has_exception = false
+            return diag_outcome_err(ref_err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+        }
+    }
+    let conv: Result<str, Diagnostic> = ops_value_to_json(mut vm, value, lim.max_value_depth)
+    let text: str = match conv {
+        .Ok(s) => s,
+        .Err(e) => {
+            vm.labels.crossed = 0u32
+            return diag_outcome_err(e, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+        },
+    }
+    if lim.has_max_result_bytes && text.len > lim.max_result_bytes {
+        let setting: str = diag_limit_name_or(lim.names.max_result_bytes, "Limits::max_result_bytes")
+        let msg: str = "The result is ${text.len} bytes of JSON, over its limit of ${lim.max_result_bytes} bytes; raise ${setting}."
+        let fail_out: OutcomeData = diag_outcome_err(diag_new(DIAG_RESULT_LIMIT_EXCEEDED, msg), vm.logs.clone(), [], false, vm.metadata_json)
+        if lim.has_max_output_bytes {
+            diag_bound_output(mut fail_out, lim.max_output_bytes, true, vm.dropped_logs)
+        }
+        return fail_out
+    }
+    let out: OutcomeData = diag_outcome_ok(text, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+    if lim.has_max_output_bytes {
+        diag_bound_output(mut out, lim.max_output_bytes, lim.has_max_result_bytes, vm.dropped_logs)
+    }
+    out
+}
+
+/// A thrown value as a diagnostic: an error object contributes its kind, message and captured
+/// stack at the offset where it was thrown; any other value is rendered as `Uncaught <value>`.
+fn rt_thrown_diag(mut vm: Vm, thrown: Slot) -> Diagnostic needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_obj(thrown) {
+        let id: u32 = val_as_id(thrown)
+        if id.to_u64() < vm.heap.objs.len() {
+            if vm.heap.objs[id.to_u64()].alive && vm.heap.objs[id.to_u64()].kind == KIND_ERROR {
+                vm_fix_stack(mut vm, id)
+                let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+                let kind_name: str = str_get_utf8(vm.strs, vm.heap.errors[payload].kind_name)
+                let message: str = str_get_utf8(vm.strs, vm.heap.errors[payload].message)
+                let stack: str = str_get_utf8(vm.strs, vm.heap.errors[payload].stack_str)
+                let host_kind: str = vm.heap.errors[payload].host_kind.clone()
+                let has_loc: bool = vm.heap.errors[payload].has_offset
+                let offset: u32 = vm.heap.errors[payload].offset
+                let text: str = ""
+                if stack.len > 0u64 {
+                    text.push(stack)
+                } else {
+                    text.push(kind_name)
+                    if message.len > 0u64 {
+                        text.push(": ")
+                        text.push(message)
+                    }
+                }
+                let mod_src: str = vm_module_source(vm, vm.heap.errors[payload].module_id)
+                let (line, col) = if has_loc { diag_line_col(mod_src, offset) } else { (1u32, 1u32) }
+                let kind: u8 = if host_kind == "InvalidDataValue" {
+                    DIAG_INVALID_DATA_VALUE
+                } else if host_kind.len > 0u64 {
+                    DIAG_HOST
+                } else {
+                    DIAG_EXECUTION_FAILURE
+                }
+                let out_host_kind: str = if kind == DIAG_HOST { host_kind } else { "" }
+                let sugs: Vec<str> = []
+                for si in 0..vm.heap.errors[payload].suggestions.len() {
+                    sugs.push(vm.heap.errors[payload].suggestions[si].clone())
+                }
+                return Diagnostic {
+                    kind: kind
+                    host_kind: out_host_kind
+                    message: text
+                    has_loc: has_loc
+                    line: line
+                    col: col
+                    suggestions: move sugs
+                }
+            }
+        }
+    }
+    let shown: str = rt_show_value(mut vm, thrown)
+    let msg: str = "Uncaught "
+    msg.push(shown)
+    diag_new(DIAG_EXECUTION_FAILURE, msg)
+}
+
+/// A value as JSON text for an uncaught-value message, or a stand-in when it has no JSON form.
+priv fn rt_show_value(mut vm: Vm, s: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let conv: Result<str, Diagnostic> = ops_value_to_json(mut vm, s, 8u32)
+    let out: str = match conv {
+        .Ok(t) => t,
+        .Err(_) => "a non-data value",
+    }
+    out
+}
+
+/// Saves `out` as the runtime's last outcome and returns it.
+/// The JSON envelope is built lazily on first read (`abi_outcome_out` / `rt_outcome_envelope`),
+/// so callers that read `OutcomeData` directly never pay for serializing an unused envelope.
+priv fn rt_store(mut rt: PsRuntime, out: OutcomeData) -> OutcomeData {
+    rt.last_outcome = out.clone()
+    rt.last_outcome_json = ""
+    out.clone()
+}
+
+/// A failed outcome of a runtime operation, stored and returned.
+priv fn rt_fail(mut rt: PsRuntime, msg: str) -> OutcomeData {
+    let err: Diagnostic = diag_new(DIAG_EXECUTION_FAILURE, msg)
+    let no_logs: Vec<str> = []
+    let no_warn: Vec<Diagnostic> = []
+    rt_store(mut rt, diag_outcome_err(err, no_logs, no_warn, false, ""))
+}
+
+/// A failed outcome for a compile failure, stored and returned. It never touches the active VM, so a
+/// session stays alive when one of its modules fails to compile.
+priv fn rt_finish_error(mut rt: PsRuntime, err: Diagnostic) -> OutcomeData {
+    let no_logs: Vec<str> = []
+    let no_warn: Vec<Diagnostic> = []
+    rt_store(mut rt, diag_outcome_err(err, no_logs, no_warn, false, ""))
+}
+
+/// The "no such export" failure, naming the function.
+priv fn rt_fail_missing(mut rt: PsRuntime, name: str) -> OutcomeData {
+    let msg: str = "The session does not export '"
+    msg.push(name.clone())
+    msg.push("'.")
+    rt_fail(mut rt, msg)
+}
+
+/// The "export is not callable" failure, naming the function.
+priv fn rt_fail_not_callable(mut rt: PsRuntime, name: str) -> OutcomeData {
+    let msg: str = "The session export '"
+    msg.push(name.clone())
+    msg.push("' is not callable.")
+    rt_fail(mut rt, msg)
+}
+
+/// Fast O(1) heap size estimate for a finished one-shot VM when no `max_heap_bytes` budget is active.
+priv fn rt_estimate_heap_bytes(vm: Vm) -> u64 {
+    let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
+    let est: u64 = vm.heap.objs.len() * 64u64 + vm.strs.entries.len() * 32u64 + vm.log_bytes + lbytes
+    if est > 0u64 { est } else { 64u64 }
+}
+
+/// Finishes a one-shot VM at `rt_eval`'s call site: the outcome, the measured heap, and the record.
+priv fn rt_finish_vm(mut rt: PsRuntime, mut vm: Vm) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let lim: VmLimits = vm_limits_copy(rt.limits)
+    let out: OutcomeData = rt_outcome_for(mut vm, lim)
+    rt.last_heap_bytes = if lim.has_max_heap_bytes { rt_measure(mut vm) } else { rt_estimate_heap_bytes(vm) }
+    rt_store(mut rt, out)
+}
+
+/// Finishes the active one-shot run and releases its VM.
+priv fn rt_finish_active(mut rt: PsRuntime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let lim: VmLimits = vm_limits_copy(rt.limits)
+    let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
+    let measured: u64 = rt_measure(mut rt.active_vm)
+    rt.last_heap_bytes = measured
+    rt_drop_run(mut rt)
+    rt_store(mut rt, out)
+}
+
+/// Finishes the active session's result while keeping the session alive.
+priv fn rt_finish_session(mut rt: PsRuntime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let lim: VmLimits = vm_limits_copy(rt.limits)
+    let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
+    let measured: u64 = rt_measure(mut rt.active_vm)
+    rt.last_heap_bytes = measured
+    rt_store(mut rt, out)
+}
+
+/// Records that a session was stopped by a fatal limit. From then on the session can never run
+/// again: every call reports this diagnostic and it can no longer be snapshotted.
+priv fn rt_session_mark_failed(mut rt: PsRuntime, fatal: Diagnostic) {
+    rt.session_failed = true
+    rt.session_fatal = fatal.clone()
+}
+
+/// The outcome of a call on a session a fatal limit already stopped: the same diagnostic, every
+/// time, with the logs the session had printed before it died.
+priv fn rt_fail_session(mut rt: PsRuntime) -> OutcomeData {
+    let err: Diagnostic = rt.session_fatal.clone()
+    if rt.has_active_vm {
+        let fatal: Diagnostic = err.clone()
+        let logs: Vec<str> = rt.active_vm.logs.clone()
+        let warns: Vec<Diagnostic> = rt.active_vm.warnings.clone()
+        let meta: str = rt.active_vm.metadata_json
+        let out: OutcomeData = diag_outcome_err(fatal, logs, warns, false, meta)
+        return rt_store(mut rt, out)
+    }
+    let no_logs: Vec<str> = []
+    let no_warn: Vec<Diagnostic> = []
+    rt_store(mut rt, diag_outcome_err(err, no_logs, no_warn, false, ""))
+}
+
+/// Finishes a session operation that stopped on a fatal limit: the session is marked dead first, so
+/// no later call, snapshot or module evaluation can revive it.
+priv fn rt_session_killed(mut rt: PsRuntime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if rt.active_vm.has_fatal {
+        let fatal: Diagnostic = rt.active_vm.fatal.clone()
+        rt_session_mark_failed(mut rt, fatal)
+    }
+    rt_finish_session(mut rt)
+}
+
+/// A successful session outcome whose value is `null` (a session's state is callable, not JSON),
+/// or the error outcome when the last statement failed.
+priv fn rt_finish_session_null(mut rt: PsRuntime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
+        return rt_session_killed(mut rt)
+    }
+    let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs.clone(), rt.active_vm.warnings.clone(), false, rt.active_vm.metadata_json)
+    if rt.limits.has_max_output_bytes {
+        diag_bound_output(mut out, rt.limits.max_output_bytes, rt.limits.has_max_result_bytes, rt.active_vm.dropped_logs)
+    }
+    let measured: u64 = rt_measure(mut rt.active_vm)
+    rt.last_heap_bytes = measured
+    rt_store(mut rt, out)
+}
+
+/// A session error outcome built from a thrown value, keeping the session alive.
+priv fn rt_finish_session_thrown(mut rt: PsRuntime, thrown: Slot) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let err: Diagnostic = rt_thrown_diag(mut rt.active_vm, thrown)
+    let out: OutcomeData = diag_outcome_err(err, rt.active_vm.logs.clone(), rt.active_vm.warnings.clone(), false, rt.active_vm.metadata_json)
+    let measured: u64 = rt_measure(mut rt.active_vm)
+    rt.last_heap_bytes = measured
+    rt_store(mut rt, out)
+}
+
+/// Keeps the active run suspended and records the `"suspended":true` envelope.
+priv fn rt_suspend(mut rt: PsRuntime) -> OutcomeData needs { std.sys.Clock, std.sys.Time } {
+    rt.has_active_vm = true
+    // The program stops here: bank the time it burned into the carried totals before the VM is
+    // parked, so a resume (or a snapshot of it) continues on the same timeout/slice budget.
+    rt_carry_elapsed(mut rt.active_vm)
+    let measured: u64 = rt_measure(mut rt.active_vm)
+    rt.last_heap_bytes = measured
+    rt.last_outcome_json = rt_suspended_json(rt.active_vm)
+    let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs.clone(), rt.active_vm.warnings.clone(), false, "")
+    rt.last_outcome = out.clone()
+    out
+}
+
+/// The envelope of a suspended run:
+/// `{"ok":true,"suspended":true,"pending":<call>,"logs":[..],"warnings":[..],"truncated":false,"metadata":null}`.
+priv fn rt_suspended_json(vm: Vm) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"ok\":true,\"suspended\":true,\"pending\":")
+    let pending: str = host_pending_call_json(vm)
+    if pending.len == 0u64 {
+        b.push_str("null")
+    } else {
+        b.push_str(pending)
+    }
+    b.push_str(",\"logs\":[")
+    let i: u64 = 0u64
+    while i < vm.logs.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        diag_push_json_str(mut b, vm.logs[i])
+        i += 1u64
+    }
+    b.push_str("],\"warnings\":[")
+    i = 0u64
+    while i < vm.warnings.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        b.push_str(diag_diag_json(vm.warnings[i]))
+        i += 1u64
+    }
+    b.push_str("],\"truncated\":false,\"metadata\":null}")
+    b.to_str() ?? ""
+}
+
+/// Resumes a session call that suspended on a durable host call: the promise it awaited sits in
+/// `program_result`. Another suspension keeps the session, a rejection becomes the call's error
+/// outcome, and a settled promise becomes the call's value.
+priv fn rt_unwrap_session_promise(mut rt: PsRuntime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let awaited: Slot = rt.active_vm.program_result
+    if rt_promise_status(rt.active_vm, awaited) == RT_PROM_NONE {
+        return rt_finish_session(mut rt)
+    }
+    prom_drain_jobs(mut rt.active_vm)
+    if rt.active_vm.has_fatal {
+        return rt_session_killed(mut rt)
+    }
+    let status: u8 = rt_promise_status(rt.active_vm, awaited)
+    if status == RT_PROM_PENDING {
+        if rt_has_pending(rt.active_vm) {
+            return rt_suspend(mut rt)
+        }
+        return rt_fail(mut rt, "The session call's promise never settled.")
+    }
+    if status == RT_PROM_REJECTED {
+        let reason: Slot = rt_promise_value(rt.active_vm, awaited)
+        return rt_finish_session_thrown(mut rt, reason)
+    }
+    let settled: Slot = rt_promise_value(rt.active_vm, awaited)
+    rt_set_program_result(mut rt.active_vm, settled)
+    rt_finish_session(mut rt)
+}

@@ -1,0 +1,1662 @@
+namespace ps;
+
+/// NaN-boxed 64-bit value slot.
+///
+/// Numbers are stored as their raw IEEE-754 binary64 bits, so any bit pattern below
+/// TAG_BASE is a number. Everything else is a tagged payload: the high 16 bits hold a
+/// TAG_* constant and the low 48 (or 32) bits hold an id, a boolean, or a small token.
+///
+/// Every number MUST enter a slot through val_num (or val_int / val_u32): a negative NaN
+/// has raw bits at or above TAG_BASE and would otherwise read as a tag.
+const QNAN_BITS: u64 = 0x7ff8_0000_0000_0000u64
+const TAG_BASE: u64 = 0xfff6_0000_0000_0000u64
+const TAG_SHIFT: u64 = 48u64
+const PAYLOAD_MASK32: u64 = 0x0000_0000_ffff_ffffu64
+const PAYLOAD_MASK48: u64 = 0x0000_ffff_ffff_ffffu64
+
+const TAG_LBL: u64 = 0xfff6u64
+const TAG_TOKEN: u64 = 0xfff7u64
+const TAG_BIG: u64 = 0xfff8u64
+const TAG_UNDEF: u64 = 0xfff9u64
+const TAG_NULL: u64 = 0xfffau64
+const TAG_BOOL: u64 = 0xfffbu64
+const TAG_STR: u64 = 0xfffcu64
+const TAG_OBJ: u64 = 0xfffdu64
+const TAG_SYM: u64 = 0xfffeu64
+const TAG_UNINIT: u64 = 0xffffu64
+
+/// Raw bits of the singleton slots, so the predicates never read a field of a const.
+priv const VAL_RAW_UNDEF: u64 = 0xfff9_0000_0000_0000u64
+priv const VAL_RAW_NULL: u64 = 0xfffa_0000_0000_0000u64
+priv const VAL_RAW_FALSE: u64 = 0xfffb_0000_0000_0000u64
+priv const VAL_RAW_TRUE: u64 = 0xfffb_0000_0000_0001u64
+priv const VAL_RAW_UNINIT: u64 = 0xffff_0000_0000_0000u64
+
+const SLOT_UNDEF: Slot = Slot { raw: VAL_RAW_UNDEF }
+const SLOT_NULL: Slot = Slot { raw: VAL_RAW_NULL }
+const SLOT_FALSE: Slot = Slot { raw: VAL_RAW_FALSE }
+const SLOT_TRUE: Slot = Slot { raw: VAL_RAW_TRUE }
+const SLOT_UNINIT: Slot = Slot { raw: VAL_RAW_UNINIT }
+const SLOT_NAN: Slot = Slot { raw: 0x7ff8_0000_0000_0000u64 }
+const SLOT_ZERO: Slot = Slot { raw: 0x0000_0000_0000_0000u64 }
+const SLOT_NEG_ZERO: Slot = Slot { raw: 0x8000_0000_0000_0000u64 }
+const SLOT_INF: Slot = Slot { raw: 0x7ff0_0000_0000_0000u64 }
+const SLOT_NEG_INF: Slot = Slot { raw: 0xfff0_0000_0000_0000u64 }
+
+const SYM_ITERATOR: u32 = 0u32
+const SYM_ASYNC_ITERATOR: u32 = 1u32
+const SYM_TO_PRIMITIVE: u32 = 2u32
+const SYM_TO_STRING_TAG: u32 = 3u32
+const SYM_COUNT: u32 = 4u32
+
+/// The largest magnitude a BigIntVal may hold, in bits.
+const BIG_MAX_BITS: u64 = (1u64 << 20u64) - 64u64
+
+copy struct Slot { raw: u64 }
+
+/// A number slot. Every NaN (of any payload or sign) becomes the one canonical SLOT_NAN.
+@inline
+fn val_num(x: f64) -> Slot {
+    if std.f64.is_nan(x) { SLOT_NAN } else { Slot { raw: x.to_bits() } }
+}
+
+/// An i32 as a JS number slot (numbers are doubles, never small integers).
+@inline
+fn val_int(x: i32) -> Slot { val_num(x.to_f64()) }
+
+/// A u32 as a JS number slot.
+@inline
+fn val_u32(x: u32) -> Slot { val_num(x.to_f64()) }
+
+@inline
+fn val_bool(b: bool) -> Slot { if b { SLOT_TRUE } else { SLOT_FALSE } }
+
+@inline
+fn val_str(id: u32) -> Slot { Slot { raw: (TAG_STR << TAG_SHIFT) | id.to_u64() } }
+
+@inline
+fn val_obj(id: u32) -> Slot { Slot { raw: (TAG_OBJ << TAG_SHIFT) | id.to_u64() } }
+
+@inline
+fn val_sym(id: u32) -> Slot { Slot { raw: (TAG_SYM << TAG_SHIFT) | id.to_u64() } }
+
+@inline
+fn val_big(id: u32) -> Slot { Slot { raw: (TAG_BIG << TAG_SHIFT) | id.to_u64() } }
+
+@inline
+fn val_lbl(id: u32) -> Slot { Slot { raw: (TAG_LBL << TAG_SHIFT) | id.to_u64() } }
+
+@inline
+fn val_token(t: u64) -> Slot { Slot { raw: (TAG_TOKEN << TAG_SHIFT) | (t & PAYLOAD_MASK48) } }
+
+/// The tag of a non-number slot, or 0 for a number.
+@inline
+fn val_tag(s: Slot) -> u64 {
+    if s.raw >= TAG_BASE { s.raw >> TAG_SHIFT } else { 0u64 }
+}
+
+@inline
+fn val_is_num(s: Slot) -> bool { s.raw < TAG_BASE }
+
+@inline
+fn val_is_undef(s: Slot) -> bool { s.raw == VAL_RAW_UNDEF }
+
+@inline
+fn val_is_null(s: Slot) -> bool { s.raw == VAL_RAW_NULL }
+
+@inline
+fn val_is_nullish(s: Slot) -> bool { val_is_undef(s) || val_is_null(s) }
+
+// Every slot's numbers arrive canonicalized (val_num turns any NaN into SLOT_NAN), so a number
+// never has top bits >= 0xfff7 and comparing the shifted high half against a TAG_* is exact.
+@inline
+fn val_is_bool(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_BOOL }
+
+@inline
+fn val_is_str(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_STR }
+
+@inline
+fn val_is_obj(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_OBJ }
+
+@inline
+fn val_is_sym(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_SYM }
+
+@inline
+fn val_is_big(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_BIG }
+
+@inline
+fn val_is_lbl(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_LBL }
+
+@inline
+fn val_is_token(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_TOKEN }
+
+@inline
+fn val_is_uninit(s: Slot) -> bool { s.raw == VAL_RAW_UNINIT }
+
+@inline
+fn val_as_num(s: Slot) -> f64 { std.f64.from_bits(s.raw) }
+
+@inline
+fn val_as_bool(s: Slot) -> bool { (s.raw & 1u64) != 0u64 }
+
+@inline
+fn val_as_id(s: Slot) -> u32 { (s.raw & PAYLOAD_MASK32).to_u32() }
+
+@inline
+fn val_as_token(s: Slot) -> u64 { s.raw & PAYLOAD_MASK48 }
+
+// ---------------------------------------------------------------------------
+// JS numeric conversions
+// ---------------------------------------------------------------------------
+
+/// ToUint32: truncate toward zero, then take the residue modulo 2^32.
+///
+/// Dividing and re-multiplying by a power of two is exact, so the reduction is the exact
+/// residue even when |x| >= 2^53.
+@overflow(wrap)
+fn val_to_uint32(x: f64) -> u32 {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+        0u32
+    } else {
+        let t: f64 = x.trunc()
+        let q: f64 = (t / 4294967296.0).trunc()
+        let r: f64 = t - q * 4294967296.0
+        let u: u64 = r.to_i64().to_u64()
+        (u & PAYLOAD_MASK32).to_u32()
+    }
+}
+
+/// ToInt32: ToUint32 read back as a two's complement i32.
+fn val_to_int32(x: f64) -> i32 {
+    let u: u32 = val_to_uint32(x)
+    if u >= 0x8000_0000u32 {
+        (u.to_i64() - 4294967296i64).to_i32()
+    } else {
+        u.to_i32()
+    }
+}
+
+/// ToIntegerOrInfinity: NaN is +0, everything else truncates toward zero.
+fn val_to_integer_or_inf(x: f64) -> f64 {
+    if std.f64.is_nan(x) { 0.0 } else { x.trunc() }
+}
+
+/// ToLength: clamp to 0 ..= 2^53 - 1.
+fn val_to_length(x: f64) -> u64 {
+    let n: f64 = val_to_integer_or_inf(x)
+    if n <= 0.0 {
+        0u64
+    } else if n >= 9007199254740991.0 {
+        9007199254740991u64
+    } else {
+        n.to_u64()
+    }
+}
+
+/// Whether x is negative zero, which x == 0.0 cannot tell apart.
+fn val_is_neg_zero(x: f64) -> bool {
+    x.to_bits() == 0x8000_0000_0000_0000u64
+}
+
+/// Object.is on numbers: NaN equals NaN, +0 and -0 differ.
+fn val_same_value_num(a: f64, b: f64) -> bool {
+    if std.f64.is_nan(a) {
+        std.f64.is_nan(b)
+    } else if a.to_bits() == b.to_bits() {
+        true
+    } else {
+        a == b
+    }
+}
+
+/// SameValueZero on numbers: NaN equals NaN, +0 and -0 are equal.
+fn val_same_value_zero_num(a: f64, b: f64) -> bool {
+    if std.f64.is_nan(a) { std.f64.is_nan(b) } else { a == b }
+}
+
+/// Math.fround: round to the nearest f32 and widen back.
+///
+/// `to_f32` loses the sign of a zero, so -0 is restored explicitly: `Math.fround(-0)` is -0, and
+/// `1 / Math.fround(-0)` is -Infinity.
+fn val_fround(x: f64) -> f64 {
+    let y: f64 = x.to_f32().to_f64();
+    if y == 0.0 && val_is_neg_zero(x) { return -0.0 };
+    y
+}
+
+/// 2^e as an exact f64 (subnormals included; 0.0 and infinity past the range).
+@overflow(wrap)
+priv fn val_pow2(e: i64) -> f64 {
+    if e > 1023i64 {
+        std.f64.INFINITY
+    } else if e >= -1022i64 {
+        std.f64.from_bits((e + 1023i64).to_u64() << 52u64)
+    } else if e >= -1074i64 {
+        std.f64.from_bits(1u64 << ((e + 1074i64).to_u64() & 63u64))
+    } else {
+        0.0
+    }
+}
+
+/// Round a non-negative f64 to the nearest integer, ties to even.
+priv fn val_round_even_int(v: f64) -> f64 {
+    let f: f64 = v.floor()
+    let d: f64 = v - f
+    if d > 0.5 {
+        f + 1.0
+    } else if d < 0.5 {
+        f
+    } else if std.f64.fract(f * 0.5) == 0.0 {
+        f
+    } else {
+        f + 1.0
+    }
+}
+
+/// Math.f16round: round to the nearest binary16 and widen back.
+///
+/// The normal path reads the 53-bit binary64 significand directly, so the 42 dropped bits
+/// decide the rounding exactly (no double rounding).
+@overflow(wrap)
+fn val_f16round(x: f64) -> f64 {
+    if std.f64.is_nan(x) {
+        std.f64.NAN
+    } else if std.f64.is_infinite(x) {
+        x
+    } else {
+        let bits: u64 = x.to_bits()
+        let a: f64 = std.f64.from_bits(bits & 0x7fff_ffff_ffff_ffffu64)
+        if a == 0.0 {
+            x
+        } else {
+            let r: f64 = if a < 0.00006103515625 {
+                // Below the smallest normal binary16: the quantum is 2^-24.
+                val_round_even_int(a * 16777216.0) * 0.000000059604644775390625
+            } else if a >= 65520.0 {
+                // Halfway to 2^16 rounds up to an even significand, so at or past it is inf.
+                std.f64.INFINITY
+            } else {
+                let m: u64 = (bits & 0x000f_ffff_ffff_ffffu64) | 0x0010_0000_0000_0000u64
+                let q: u64 = m >> 42u64
+                let rem: u64 = m & 0x0000_03ff_ffff_ffffu64
+                let half: u64 = 0x0000_0200_0000_0000u64
+                let up: bool = rem > half || (rem == half && (q & 1u64) == 1u64)
+                let top: u64 = q + (if up { 1u64 } else { 0u64 })
+                let e: i64 = ((bits >> 52u64) & 0x7ffu64).to_i64() - 1023i64
+                top.to_f64() * val_pow2(e - 10i64)
+            };
+            if bits >> 63u64 == 1u64 { -r } else { r }
+        }
+    }
+}
+
+/// Math.min, which propagates NaN and keeps -0 below +0.
+fn val_math_min(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) {
+        std.f64.NAN
+    } else if std.f64.is_nan(b) {
+        std.f64.NAN
+    } else if a == 0.0 && b == 0.0 {
+        if val_is_neg_zero(a) || val_is_neg_zero(b) { -0.0 } else { 0.0 }
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Math.max, which propagates NaN and keeps +0 above -0.
+fn val_math_max(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) {
+        std.f64.NAN
+    } else if std.f64.is_nan(b) {
+        std.f64.NAN
+    } else if a == 0.0 && b == 0.0 {
+        if val_is_neg_zero(a) && val_is_neg_zero(b) { -0.0 } else { 0.0 }
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers shared by the formatter and the parser
+// ---------------------------------------------------------------------------
+
+/// The ASCII digit (or lower-case letter) for a radix digit value 0 ..= 35.
+fn val_digit_byte(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// The value of ASCII b as a digit of radix, or -1.
+fn val_digit_value(b: u8, radix: u32) -> i32 {
+    let v: u32 = if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u32()
+    } else if b >= 97u8 && b <= 122u8 {
+        (b - 97u8).to_u32() + 10u32
+    } else if b >= 65u8 && b <= 90u8 {
+        (b - 65u8).to_u32() + 10u32
+    } else {
+        64u32
+    };
+    if v < radix { v.to_i32() } else { -1i32 }
+}
+
+/// One of ECMA-262's WhiteSpace / LineTerminator scalars.
+///
+/// This is not Unicode White_Space: U+0085 is excluded and U+FEFF is included.
+fn val_is_js_space(c: u32) -> bool {
+    if c == 0x09u32 || c == 0x0Au32 || c == 0x0Bu32 || c == 0x0Cu32 || c == 0x0Du32 {
+        true
+    } else if c == 0x20u32 || c == 0xA0u32 || c == 0x1680u32 {
+        true
+    } else if c >= 8192u32 && c <= 8202u32 {
+        true
+    } else if c == 8232u32 || c == 8233u32 || c == 8239u32 || c == 8287u32 {
+        true
+    } else {
+        c == 12288u32 || c == 65279u32
+    }
+}
+
+/// s with every leading and trailing val_is_js_space scalar removed.
+priv fn val_trim_js_ws(s: str) -> str {
+    let start: u64 = 0u64
+    let scanning: bool = true
+    while scanning && start < s.len {
+        let d: std.text.Decoded = std.text.decode_char(s, start)
+        if val_is_js_space(d.c) { start = start + d.len } else { scanning = false }
+    }
+    let keep_end: u64 = start
+    let i: u64 = start
+    while i < s.len {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if val_is_js_space(d.c) == false { keep_end = i + d.len }
+        i = i + d.len
+    }
+    if keep_end <= start { "" } else { s[start..keep_end].clone() }
+}
+
+/// A signed decimal integer, as push_i64 writes it (a - sign only).
+fn val_parse_i64(s: str) -> i64 {
+    let neg: bool = s.len > 0u64 && s.byte(0u64) == 45u8
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    let v: i64 = 0i64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b >= 48u8 && b <= 57u8 { v = v * 10i64 + (b - 48u8).to_i64() }
+        i = i + 1u64
+    }
+    if neg { -v } else { v }
+}
+
+/// Splits the shortest decimal raw (as std.text.push_f64_shortest lays it out) into its
+/// significant digits and ECMA-262's n: the value is digits * 10^(n - len(digits)).
+@overflow(wrap)
+priv fn val_shortest_parts(raw: str) -> (Vec<u8>, i64) {
+    let epos: u64 = raw.len
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw.byte(i) == 101u8 { epos = i }
+        i = i + 1u64
+    }
+    let mlen: u64 = if epos < raw.len { epos } else { raw.len }
+    let exp: i64 = if epos < raw.len { val_parse_i64(raw[epos + 1u64..raw.len]) } else { 0i64 }
+    let dpos: u64 = mlen
+    let i2: u64 = 0u64
+    while i2 < mlen {
+        if raw.byte(i2) == 46u8 { dpos = i2 }
+        i2 = i2 + 1u64
+    }
+    let digits: Vec<u8> = []
+    let i3: u64 = 0u64
+    while i3 < mlen {
+        let b: u8 = raw.byte(i3)
+        if b != 46u8 { digits.push(b - 48u8) }
+        i3 = i3 + 1u64
+    }
+    let lead: u64 = val_lead_zeros(digits)
+    if lead > 0u64 { digits.drop_front(lead) }
+    let keep: u64 = digits.len()
+    while keep > 1u64 && digits[keep - 1u64] == 0u8 { keep = keep - 1u64 }
+    if keep < digits.len() { digits.truncate(keep) }
+    (digits, dpos.to_i64() + exp - lead.to_i64())
+}
+
+/// ECMA-262 Number::toString layout for digits (most significant first, no leading or
+/// trailing zeros) with the point n digits into them. The 21 and -6 thresholds are the
+/// same in every radix, so only the exponent digits are decimal.
+@overflow(wrap)
+priv fn val_radix_layout(digits: Vec<u8>, n: i64, neg: bool) -> str {
+    let k: u64 = digits.len()
+    let out: str = std.text.with_capacity(k + 32u64)
+    if neg { out.push_byte(45u8) }
+    if n > 0i64 && n <= 21i64 {
+        let p: u64 = n.to_u64()
+        if k <= p {
+            for i in 0..k { out.push_byte(val_digit_byte(digits[i])) }
+            let z: u64 = p - k
+            for _i in 0..z { out.push_byte(48u8) }
+        } else {
+            for i in 0..p { out.push_byte(val_digit_byte(digits[i])) }
+            out.push_byte(46u8)
+            for i in p..k { out.push_byte(val_digit_byte(digits[i])) }
+        }
+    } else if n <= 0i64 && n > -6i64 {
+        out.push_byte(48u8)
+        out.push_byte(46u8)
+        let z: u64 = (0i64 - n).to_u64()
+        for _i in 0..z { out.push_byte(48u8) }
+        for i in 0..k { out.push_byte(val_digit_byte(digits[i])) }
+    } else {
+        out.push_byte(val_digit_byte(digits[0]))
+        if k > 1u64 {
+            out.push_byte(46u8)
+            for i in 1..k { out.push_byte(val_digit_byte(digits[i])) }
+        }
+        out.push_byte(101u8)
+        let e: i64 = n - 1i64
+        if e >= 0i64 { out.push_byte(43u8) }
+        out.push_i64(e)
+    }
+    out
+}
+
+/// ECMA-262 Number::toString(x, 10).
+///
+/// The digits are the shortest round-tripping decimal std.text.push_f64_shortest produces;
+/// only the layout is redone, because JS keeps plain notation for 1e-6 <= |x| < 1e21 and
+/// always signs a positive exponent (1e+21).
+fn val_f64_to_str(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if x == std.f64.INFINITY { return "Infinity" }
+    if x == std.f64.NEG_INFINITY { return "-Infinity" }
+    if x == 0.0 { return "0" }
+    // An integer in the i32 range prints as its plain decimal, which is what the shortest
+    // digits plus this layout would produce anyway; skip the formatter for those.
+    if x >= -2147483648.0 && x <= 2147483647.0 && x.trunc() == x {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(11u64)
+        b.push_i64(x.to_i64())
+        return std.text.from_utf8_lossy(b)
+    }
+    let a: f64 = if x < 0.0 { -x } else { x }
+    let raw: str = std.text.with_capacity(32u64)
+    raw.push_f64_shortest(a)
+    let (digits, n): (Vec<u8>, i64) = val_shortest_parts(raw)
+    val_radix_layout(digits, n, x < 0.0)
+}
+
+/// Half an ulp of a positive finite a, in absolute units.
+@overflow(wrap)
+priv fn val_half_ulp(a: f64) -> f64 {
+    let bits: u64 = a.to_bits()
+    let expb: u64 = (bits >> 52u64) & 0x7ffu64
+    let e: i64 = if expb == 0u64 { -1074i64 } else { expb.to_i64() - 1023i64 }
+    val_pow2(e - 53i64)
+}
+
+/// Number.prototype.toString(radix) for radix in 2 ..= 36.
+///
+/// The integer part is exact for every finite f64; the fraction stops as soon as the rest
+/// is under half an ulp, which is the shortest string reading back as x for a
+/// power-of-two radix and a near-shortest one otherwise (the spec leaves non-decimal
+/// radices partly implementation-defined).
+@overflow(wrap)
+fn val_f64_to_radix(x: f64, radix: u32) -> str {
+    let r: u32 = if radix < 2u32 || radix > 36u32 { 10u32 } else { radix }
+    if r == 10u32 { return val_f64_to_str(x) }
+    if std.f64.is_nan(x) { return "NaN" }
+    if x == std.f64.INFINITY { return "Infinity" }
+    if x == std.f64.NEG_INFINITY { return "-Infinity" }
+    if x == 0.0 { return "0" }
+    let neg: bool = x < 0.0
+    let a: f64 = if neg { -x } else { x }
+    let rf: f64 = r.to_f64()
+    let ip: f64 = a.floor()
+    let int_digits: Vec<u8> = []
+    let fin: f64 = ip
+    let going: bool = true
+    while going && fin >= 1.0 && int_digits.len() < 1200u64 {
+        let rem: f64 = fin % rf
+        int_digits.push(rem.to_u8())
+        let next: f64 = (fin - rem) / rf
+        if next >= fin { going = false } else { fin = next }
+    }
+    let frac_digits: Vec<u8> = []
+    let frac: f64 = a - ip
+    let dsc: f64 = val_half_ulp(a)
+    let counting: bool = true
+    while counting && frac > 0.0 && frac_digits.len() < 1100u64 {
+        let scaled: f64 = frac * rf
+        let d: f64 = scaled.floor()
+        frac_digits.push(d.to_u64().to_u8())
+        let rest: f64 = scaled - d
+        let ndsc: f64 = dsc * rf
+        if rest == 0.0 {
+            counting = false
+        } else if ndsc >= 0.5 {
+            let last: u8 = frac_digits[frac_digits.len() - 1u64]
+            let up: bool = rest > 0.5 || (rest == 0.5 && (last % 2u8) == 1u8)
+            if up {
+                let over: bool = val_digits_inc_tail(mut frac_digits, r)
+                if over { val_digits_inc_head(mut int_digits, r) }
+            }
+            counting = false
+        } else {
+            frac = rest
+            dsc = ndsc
+        }
+    }
+    let n: i64 = if int_digits.len() > 0u64 {
+        int_digits.len().to_i64()
+    } else {
+        0i64 - val_lead_zeros(frac_digits).to_i64()
+    }
+    let digits: Vec<u8> = val_radix_join(int_digits, frac_digits)
+    let lead: u64 = val_lead_zeros(digits)
+    if lead >= digits.len() { return "0" }
+    if lead > 0u64 { digits.drop_front(lead) }
+    let keep: u64 = digits.len()
+    while keep > 1u64 && digits[keep - 1u64] == 0u8 { keep = keep - 1u64 }
+    if keep < digits.len() { digits.truncate(keep) }
+    val_radix_layout(digits, n, neg)
+}
+
+/// How many leading zero digits v starts with.
+priv fn val_lead_zeros(v: Vec<u8>) -> u64 {
+    let i: u64 = 0u64
+    while i < v.len() && v[i] == 0u8 { i = i + 1u64 }
+    i
+}
+
+/// Adds one to v (most significant first), returning whether it carried out of the top.
+@overflow(wrap)
+priv fn val_digits_inc_tail(mut v: Vec<u8>, radix: u32) -> bool {
+    let i: u64 = v.len()
+    let carrying: bool = true
+    while carrying && i > 0u64 {
+        i = i - 1u64
+        let d: u32 = v[i].to_u32() + 1u32
+        if d < radix {
+            val_put8(mut v, i, d.to_u8())
+            carrying = false
+        } else {
+            val_put8(mut v, i, 0u8)
+        }
+    }
+    carrying
+}
+
+/// Adds one to v (least significant first), pushing a new digit when it carries out.
+@overflow(wrap)
+priv fn val_digits_inc_head(mut v: Vec<u8>, radix: u32) {
+    let i: u64 = 0u64
+    let carrying: bool = true
+    while carrying && i < v.len() {
+        let d: u32 = v[i].to_u32() + 1u32
+        if d < radix {
+            val_put8(mut v, i, d.to_u8())
+            carrying = false
+        } else {
+            val_put8(mut v, i, 0u8)
+        }
+        i = i + 1u64
+    }
+    if carrying { v.push(1u8) }
+}
+
+/// The integer digits (least significant first) reversed, then the fraction digits.
+priv fn val_radix_join(idig: Vec<u8>, fdig: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(idig.len() + fdig.len() + 1u64)
+    let i: u64 = idig.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(idig[i])
+    }
+    for j in 0..fdig.len() { out.push(fdig[j]) }
+    out
+}
+
+/// v[i] = x; the index always exists, so the NotFound branch never fires.
+priv fn val_put8(mut v: Vec<u8>, i: u64, x: u8) { v.set(i, x) ?? () }
+
+// ---------------------------------------------------------------------------
+// String to number
+// ---------------------------------------------------------------------------
+
+fn val_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Whether s is exactly a StrDecimalLiteral (no Infinity, no radix prefix).
+priv fn val_dec_ok(s: str) -> bool {
+    let i: u64 = 0u64
+    if i < s.len && (s.byte(i) == 45u8 || s.byte(i) == 43u8) { i = i + 1u64 }
+    let ds: u64 = i
+    while i < s.len && val_is_digit(s.byte(i)) { i = i + 1u64 }
+    let int_digits: u64 = i - ds
+    let frac_digits: u64 = 0u64
+    if i < s.len && s.byte(i) == 46u8 {
+        i = i + 1u64
+        let fs: u64 = i
+        while i < s.len && val_is_digit(s.byte(i)) { i = i + 1u64 }
+        frac_digits = i - fs
+    }
+    if int_digits == 0u64 && frac_digits == 0u64 { return false }
+    if i < s.len && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
+        i = i + 1u64
+        if i < s.len && (s.byte(i) == 45u8 || s.byte(i) == 43u8) { i = i + 1u64 }
+        let es: u64 = i
+        while i < s.len && val_is_digit(s.byte(i)) { i = i + 1u64 }
+        if i == es { return false }
+    }
+    i == s.len
+}
+
+/// s rewritten as [-]digits.digits[e[+-]digits] so std.num.parse_f64 sees no edge case.
+priv fn val_dec_normalize(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len + 4u64)
+    let i: u64 = 0u64
+    if s.len > 0u64 && s.byte(0u64) == 45u8 {
+        out.push_byte(45u8)
+        i = 1u64
+    } else if s.len > 0u64 && s.byte(0u64) == 43u8 {
+        i = 1u64
+    }
+    let ds: u64 = i
+    while i < s.len && val_is_digit(s.byte(i)) { i = i + 1u64 }
+    let zs: u64 = ds
+    while zs + 1u64 < i && s.byte(zs) == 48u8 { zs = zs + 1u64 }
+    if i == ds {
+        out.push_byte(48u8)
+    } else {
+        for j in zs..i { out.push_byte(s.byte(j)) }
+    }
+    out.push_byte(46u8)
+    if i < s.len && s.byte(i) == 46u8 { i = i + 1u64 }
+    let fs: u64 = i
+    while i < s.len && val_is_digit(s.byte(i)) { i = i + 1u64 }
+    if i == fs {
+        out.push_byte(48u8)
+    } else {
+        for j in fs..i { out.push_byte(s.byte(j)) }
+    }
+    if i < s.len && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
+        out.push_byte(101u8)
+        i = i + 1u64
+        if i < s.len && (s.byte(i) == 45u8 || s.byte(i) == 43u8) {
+            if s.byte(i) == 45u8 { out.push_byte(45u8) }
+            i = i + 1u64
+        }
+        for j in i..s.len { out.push_byte(s.byte(j)) }
+    }
+    out
+}
+
+/// Whether every byte of s is a digit of radix, with at least one digit.
+priv fn val_radix_ok(s: str, radix: u32) -> bool {
+    if s.len == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len {
+        if val_digit_value(s.byte(i), radix) < 0i32 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// ECMA-262 StringToNumber.
+fn val_str_to_f64(s: str) -> f64 {
+    let t: str = val_trim_js_ws(s)
+    if t.len == 0u64 { return 0.0 }
+    if t == "Infinity" || t == "+Infinity" { return std.f64.INFINITY }
+    if t == "-Infinity" { return std.f64.NEG_INFINITY }
+    if t.len > 2u64 && t.byte(0u64) == 48u8 {
+        let c: u8 = t.byte(1u64) | 32u8
+        if c == 120u8 || c == 111u8 || c == 98u8 {
+            let radix: u32 = if c == 120u8 { 16u32 } else if c == 111u8 { 8u32 } else { 2u32 }
+            let body: str = t[2u64..t.len].clone()
+            if val_radix_ok(body, radix) == false { return std.f64.NAN }
+            let b: Option<BigIntVal> = big_from_str(t)
+            return if b is .Some(v) { big_to_f64(v) } else { std.f64.INFINITY }
+        }
+    }
+    if val_dec_ok(t) == false { return std.f64.NAN }
+    let norm: str = val_dec_normalize(t)
+    std.num.parse_f64(norm) ?? std.f64.NAN
+}
+
+// ---------------------------------------------------------------------------
+// Arbitrary-precision integers (little-endian base-2^32 limbs)
+// ---------------------------------------------------------------------------
+
+/// A JS BigInt: sign plus magnitude limbs, least significant first.
+///
+/// Canonical form has no zero top limb, and zero is neg == false with no limbs. Every
+/// function here returns canonical values and assumes canonical arguments.
+struct BigIntVal {
+    neg: bool
+    limbs: Vec<u32>
+}
+
+fn big_zero() -> BigIntVal { BigIntVal { neg: false, limbs: [] } }
+
+/// Builds a canonical value from limbs, dropping zero limbs and normalizing zero.
+priv fn big_pack(limbs: Vec<u32>, neg: bool) -> BigIntVal {
+    let ls: Vec<u32> = limbs.clone()
+    let k: u64 = big_used_len(ls)
+    if k < ls.len() { ls.truncate(k) }
+    BigIntVal { neg: neg && k > 0u64, limbs: ls }
+}
+
+/// The number of limbs up to the highest non-zero one, plus one.
+priv fn big_used_len(ls: Vec<u32>) -> u64 {
+    let i: u64 = ls.len()
+    let going: bool = true
+    while going && i > 0u64 {
+        if ls[i - 1u64] == 0u32 { i = i - 1u64 } else { going = false }
+    }
+    i
+}
+
+/// An owned copy of the first n limbs of src.
+priv fn big_limbs_copy(src: Vec<u32>, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n && i < src.len() {
+        out.push(src[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// A magnitude from a u64.
+priv fn big_make_u64(n: u64, neg: bool) -> BigIntVal {
+    if n == 0u64 {
+        big_zero()
+    } else {
+        let limbs: Vec<u32> = []
+        limbs.push((n & PAYLOAD_MASK32).to_u32())
+        let hi: u32 = (n >> 32u64).to_u32()
+        if hi != 0u32 { limbs.push(hi) }
+        BigIntVal { neg: neg, limbs: limbs }
+    }
+}
+
+/// The two's complement negation of a u64 (0 stays 0).
+@overflow(wrap)
+priv fn val_neg_u64(x: u64) -> u64 { (~x) + 1u64 }
+
+fn big_from_u64(n: u64) -> BigIntVal { big_make_u64(n, false) }
+
+fn big_from_i64(n: i64) -> BigIntVal {
+    if n < 0i64 {
+        big_make_u64(val_neg_u64(n.to_u64()), true)
+    } else {
+        big_make_u64(n.to_u64(), false)
+    }
+}
+
+/// ToBigInt from a number: None for NaN, an infinity, or a non-integer.
+@overflow(wrap)
+fn big_from_f64(x: f64) -> Option<BigIntVal> {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) { return .None }
+    let t: f64 = x.trunc()
+    if t == 0.0 { return .Some(big_zero()) }
+    let bits: u64 = t.to_bits()
+    let neg: bool = bits >> 63u64 == 1u64
+    let expb: u64 = (bits >> 52u64) & 0x7ffu64
+    let frac: u64 = bits & 0x000f_ffff_ffff_ffffu64
+    let mant: u64 = if expb == 0u64 { frac } else { frac | 0x0010_0000_0000_0000u64 }
+    let k: i64 = if expb == 0u64 { -1074i64 } else { expb.to_i64() - 1075i64 }
+    let mag: BigIntVal = if k >= 0i64 {
+        big_shl_bits(big_make_u64(mant, false), k.to_u64()) ?? big_zero()
+    } else {
+        let sh: u64 = (0i64 - k).to_u64()
+        if sh >= 64u64 { big_zero() } else { big_make_u64(mant >> (sh & 63u64), false) }
+    };
+    let res: Option<BigIntVal> = .Some(big_with_neg(mag, neg))
+    res
+}
+
+/// a with its sign replaced (zero stays positive).
+priv fn big_with_neg(a: BigIntVal, neg: bool) -> BigIntVal {
+    let out: BigIntVal = big_copy(a)
+    if big_is_zero(out) { out.neg = false } else { out.neg = neg }
+    out
+}
+
+/// ToBigInt from a string: optional +/-, surrounding whitespace, or an unsigned
+/// 0x / 0o / 0b prefix (JS refuses a sign together with a prefix).
+///
+/// None when the text is not a BigInt literal or the magnitude exceeds BIG_MAX_BITS.
+fn big_from_str(s: str) -> Option<BigIntVal> {
+    let t: str = val_trim_js_ws(s)
+    if t.len == 0u64 { return .None }
+    if t.len > 2u64 && t.byte(0u64) == 48u8 {
+        let c: u8 = t.byte(1u64) | 32u8
+        if c == 120u8 || c == 111u8 || c == 98u8 {
+            let radix: u32 = if c == 120u8 { 16u32 } else if c == 111u8 { 8u32 } else { 2u32 }
+            return big_parse_digits(t[2u64..t.len], radix, false)
+        }
+    }
+    let b0: u8 = t.byte(0u64)
+    let neg: bool = b0 == 45u8
+    let start: u64 = if b0 == 45u8 || b0 == 43u8 { 1u64 } else { 0u64 }
+    if start >= t.len { return .None }
+    big_parse_digits(t[start..t.len], 10u32, neg)
+}
+
+/// Parses digits of radix, folding radix^k digits per multiply-add.
+@overflow(wrap)
+priv fn big_parse_digits(s: str, radix: u32, neg: bool) -> Option<BigIntVal> {
+    if s.len == 0u64 { return .None }
+    let kd: u32 = big_chunk_count(radix)
+    let acc: BigIntVal = big_zero()
+    let i: u64 = 0u64
+    let ok: bool = true
+    while ok && i < s.len {
+        let chunk: u32 = 0u32
+        let cnt: u32 = 0u32
+        while cnt < kd && i < s.len {
+            let d: i32 = val_digit_value(s.byte(i), radix)
+            if d < 0i32 { return .None }
+            chunk = chunk * radix + d.to_u32()
+            i = i + 1u64
+            cnt = cnt + 1u32
+        }
+        let mulv: u32 = 1u32
+        let c: u32 = 0u32
+        while c < cnt {
+            mulv = mulv * radix
+            c = c + 1u32
+        }
+        let nxt: Option<BigIntVal> = big_mul_add_u32(acc, mulv, chunk)
+        if nxt is .Some(v) { acc = v } else { ok = false }
+    }
+    if ok { .Some(big_with_neg(acc, neg)) } else { .None }
+}
+
+/// How many radix digits fit in one u32 chunk (radix^k <= 2^32 - 1).
+priv fn big_chunk_count(radix: u32) -> u32 {
+    let k: u32 = 0u32
+    let p: u64 = 1u64
+    let going: bool = true
+    while going {
+        let next: u64 = p * radix.to_u64()
+        if next <= 4294967295u64 {
+            p = next
+            k = k + 1u32
+        } else {
+            going = false
+        }
+    }
+    k
+}
+
+/// The u32 chunk divisor radix^k matching big_chunk_count(radix).
+priv fn big_chunk_div(radix: u32) -> u32 {
+    let k: u32 = big_chunk_count(radix)
+    let p: u32 = 1u32
+    let i: u32 = 0u32
+    while i < k {
+        p = p * radix
+        i = i + 1u32
+    }
+    p
+}
+
+/// a * m + add, None when the result would pass BIG_MAX_BITS.
+@overflow(wrap)
+priv fn big_mul_add_u32(a: BigIntVal, m: u32, add: u32) -> Option<BigIntVal> {
+    let out: Vec<u32> = Vec.with_capacity(a.limbs.len() + 2u64)
+    let carry: u64 = add.to_u64()
+    for i in 0..a.limbs.len() {
+        let t: u64 = a.limbs[i].to_u64() * m.to_u64() + carry
+        out.push((t & PAYLOAD_MASK32).to_u32())
+        carry = t >> 32u64
+    }
+    while carry > 0u64 {
+        out.push((carry & PAYLOAD_MASK32).to_u32())
+        carry = carry >> 32u64
+    }
+    let packed: BigIntVal = big_pack(out, false)
+    if big_bit_len(packed) > BIG_MAX_BITS { .None } else { .Some(packed) }
+}
+
+fn big_is_zero(b: BigIntVal) -> bool {
+    let i: u64 = 0u64
+    while i < b.limbs.len() {
+        if b.limbs[i] != 0u32 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn big_bit_len(b: BigIntVal) -> u64 {
+    let k: u64 = big_used_len(b.limbs)
+    if k == 0u64 {
+        0u64
+    } else {
+        let top: u32 = b.limbs[k - 1u64]
+        (k - 1u64) * 32u64 + 32u64 - top.leading_zeros().to_u64()
+    }
+}
+
+fn big_eq(a: BigIntVal, b: BigIntVal) -> bool { big_cmp(a, b) == 0 }
+
+/// The magnitude comparison: -1, 0 or 1.
+priv fn big_abs_cmp(a: BigIntVal, b: BigIntVal) -> i32 {
+    let na: u64 = big_used_len(a.limbs)
+    let nb: u64 = big_used_len(b.limbs)
+    if na != nb { return if na < nb { -1i32 } else { 1i32 } }
+    let i: u64 = na
+    while i > 0u64 {
+        i = i - 1u64
+        if a.limbs[i] != b.limbs[i] {
+            return if a.limbs[i] < b.limbs[i] { -1i32 } else { 1i32 }
+        }
+    }
+    0i32
+}
+
+fn big_cmp(a: BigIntVal, b: BigIntVal) -> i32 {
+    let az: bool = big_is_zero(a)
+    let bz: bool = big_is_zero(b)
+    if az && bz { return 0i32 }
+    if a.neg && b.neg == false { return -1i32 }
+    if a.neg == false && b.neg { return 1i32 }
+    let c: i32 = big_abs_cmp(a, b)
+    if a.neg { -c } else { c }
+}
+
+fn big_neg(a: BigIntVal) -> BigIntVal { big_with_neg(big_copy(a), !a.neg) }
+
+/// An owned copy of a.
+priv fn big_copy(a: BigIntVal) -> BigIntVal {
+    big_pack(big_limbs_copy(a.limbs, big_used_len(a.limbs)), a.neg)
+}
+
+/// The low 64 bits of the magnitude.
+@overflow(wrap)
+priv fn big_low_u64(a: BigIntVal) -> u64 {
+    let lo: u64 = if a.limbs.len() > 0u64 { a.limbs[0u64].to_u64() } else { 0u64 }
+    let hi: u64 = if a.limbs.len() > 1u64 { a.limbs[1u64].to_u64() } else { 0u64 }
+    (hi << 32u64) | lo
+}
+
+fn big_to_u64_wrap(a: BigIntVal) -> u64 {
+    let m: u64 = big_low_u64(a)
+    if a.neg { val_neg_u64(m) } else { m }
+}
+
+fn big_to_i64_wrap(a: BigIntVal) -> i64 { big_to_u64_wrap(a).to_i64() }
+
+/// Bit i of the magnitude.
+@overflow(wrap)
+priv fn big_test_bit(a: BigIntVal, i: u64) -> bool {
+    let w: u64 = i / 32u64
+    if w >= a.limbs.len() {
+        false
+    } else {
+        ((a.limbs[w] >> ((i % 32u64).to_u32() & 31u32)) & 1u32) == 1u32
+    }
+}
+
+/// Whether any bit in 0 ..= n - 1 of the magnitude is set.
+@overflow(wrap)
+priv fn big_any_bits_below(a: BigIntVal, n: u64) -> bool {
+    let full: u64 = n / 32u64
+    let rem: u32 = (n % 32u64).to_u32()
+    let i: u64 = 0u64
+    while i < full && i < a.limbs.len() {
+        if a.limbs[i] != 0u32 { return true }
+        i = i + 1u64
+    }
+    if rem != 0u32 && full < a.limbs.len() {
+        let mask: u32 = (1u32 << (rem & 31u32)) - 1u32
+        if (a.limbs[full] & mask) != 0u32 { return true }
+    }
+    false
+}
+
+/// count bits of the magnitude starting at bit at (count <= 53).
+@overflow(wrap)
+priv fn big_bits_at(a: BigIntVal, at: u64, count: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        if big_test_bit(a, at + i) { v = v | (1u64 << (i & 63u64)) }
+        i = i + 1u64
+    }
+    v
+}
+
+/// Rounds a magnitude to the nearest f64 (ties to even), exactly.
+@overflow(wrap)
+fn big_to_f64(a: BigIntVal) -> f64 {
+    if big_is_zero(a) { return 0.0 }
+    let bl: u64 = big_bit_len(a)
+    let mag: f64 = if bl <= 53u64 {
+        big_low_u64(a).to_f64()
+    } else {
+        let shift: u64 = bl - 53u64
+        let mant: u64 = big_bits_at(a, shift, 53u64)
+        let guard: bool = big_test_bit(a, shift - 1u64)
+        let sticky: bool = big_any_bits_below(a, shift - 1u64)
+        let up: bool = guard && (sticky || (mant & 1u64) == 1u64)
+        let m2: u64 = mant + (if up { 1u64 } else { 0u64 })
+        m2.to_f64() * val_pow2(shift.to_i64())
+    };
+    if a.neg { -mag } else { mag }
+}
+
+/// |a| + |b|
+@overflow(wrap)
+priv fn big_abs_add(a: BigIntVal, b: BigIntVal) -> Vec<u32> {
+    let mx: u64 = if a.limbs.len() > b.limbs.len() { a.limbs.len() } else { b.limbs.len() }
+    let n: u64 = mx
+    let out: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let carry: u64 = 0u64
+    for i in 0..n {
+        let av: u64 = if i < a.limbs.len() { a.limbs[i].to_u64() } else { 0u64 }
+        let bv: u64 = if i < b.limbs.len() { b.limbs[i].to_u64() } else { 0u64 }
+        let t: u64 = av + bv + carry
+        out.push((t & PAYLOAD_MASK32).to_u32())
+        carry = t >> 32u64
+    }
+    if carry != 0u64 { out.push(carry.to_u32()) }
+    out
+}
+
+/// |a| - |b|, which requires |a| >= |b|.
+@overflow(wrap)
+priv fn big_abs_sub(a: BigIntVal, b: BigIntVal) -> Vec<u32> {
+    let n: u64 = big_used_len(a.limbs)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let borrow: u64 = 0u64
+    for i in 0..n {
+        let av: u64 = a.limbs[i].to_u64()
+        let bv: u64 = if i < b.limbs.len() { b.limbs[i].to_u64() } else { 0u64 }
+        let t: u64 = av + 0x1_0000_0000u64 - bv - borrow
+        out.push((t & PAYLOAD_MASK32).to_u32())
+        borrow = if t < 0x1_0000_0000u64 { 1u64 } else { 0u64 }
+    }
+    out
+}
+
+fn big_add(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+    let r: BigIntVal = if a.neg == b.neg {
+        big_pack(big_abs_add(a, b), a.neg)
+    } else {
+        let c: i32 = big_abs_cmp(a, b)
+        if c == 0 {
+            big_zero()
+        } else if c > 0 {
+            big_pack(big_abs_sub(a, b), a.neg)
+        } else {
+            big_pack(big_abs_sub(b, a), b.neg)
+        }
+    };
+    if big_bit_len(r) > BIG_MAX_BITS { .None } else { .Some(r) }
+}
+
+fn big_sub(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> { big_add(a, big_neg(b)) }
+
+/// a * b: schoolbook, where each 64-bit column sum fits u64 exactly.
+@overflow(wrap)
+fn big_mul(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+    if big_is_zero(a) || big_is_zero(b) { return .Some(big_zero()) }
+    let la: u64 = big_used_len(a.limbs)
+    let lb: u64 = big_used_len(b.limbs)
+    if big_bit_len(a) + big_bit_len(b) > BIG_MAX_BITS + 64u64 { return .None }
+    let total: u64 = la + lb
+    let out: Vec<u32> = Vec.filled(total, 0u32)
+    big_mul_into(mut out, a, b)
+    let packed: BigIntVal = big_pack(out, a.neg != b.neg)
+    if big_bit_len(packed) > BIG_MAX_BITS { .None } else { .Some(packed) }
+}
+
+/// out = a * b, with out zeroed and at least a.len() + b.len() limbs long.
+@overflow(wrap)
+priv fn big_mul_into(mut out: Vec<u32>, a: BigIntVal, b: BigIntVal) {
+    let la: u64 = big_used_len(a.limbs)
+    let lb: u64 = big_used_len(b.limbs)
+    let i: u64 = 0u64
+    while i < la {
+        let av: u64 = a.limbs[i].to_u64()
+        if av != 0u64 {
+            let carry: u64 = 0u64
+            let j: u64 = 0u64
+            while j < lb {
+                let t: u64 = av * b.limbs[j].to_u64() + out[i + j].to_u64() + carry
+                big_put(mut out, i + j, (t & PAYLOAD_MASK32).to_u32())
+                carry = t >> 32u64
+                j = j + 1u64
+            }
+            big_put(mut out, i + lb, carry.to_u32())
+        }
+        i = i + 1u64
+    }
+}
+
+/// out[i] = x; the index always exists, so the NotFound branch never fires.
+priv fn big_put(mut out: Vec<u32>, i: u64, x: u32) { out.set(i, x) ?? () }
+
+/// a shifted left by n bits.
+@overflow(wrap)
+priv fn big_shl_bits(a: BigIntVal, n: u64) -> Option<BigIntVal> {
+    if big_is_zero(a) { return .Some(big_zero()) }
+    let bl: u64 = big_bit_len(a)
+    if n > BIG_MAX_BITS || bl + n > BIG_MAX_BITS { return .None }
+    let words: u64 = n / 32u64
+    let bits: u32 = (n % 32u64).to_u32()
+    let na: u64 = big_used_len(a.limbs)
+    let out: Vec<u32> = Vec.with_capacity(words + na + 1u64)
+    let z: u64 = 0u64
+    while z < words {
+        out.push(0u32)
+        z = z + 1u64
+    }
+    if bits == 0u32 {
+        for i in 0..na { out.push(a.limbs[i]) }
+    } else {
+        let carry: u32 = 0u32
+        for i in 0..na {
+            let cur: u32 = a.limbs[i]
+            out.push((cur << (bits & 31u32)) | carry)
+            carry = cur >> ((32u32 - bits) & 31u32)
+        }
+        if carry != 0u32 { out.push(carry) }
+    }
+    let res: Option<BigIntVal> = .Some(big_pack(out, a.neg))
+    res
+}
+
+/// Whether any bit in 0 ..= n - 1 of the magnitude is set (n may be large).
+@overflow(wrap)
+priv fn big_low_nonzero(a: BigIntVal, n: u64) -> bool {
+    if n == 0u64 { return false }
+    let full: u64 = n / 32u64
+    let rem: u32 = (n % 32u64).to_u32()
+    let i: u64 = 0u64
+    while i < full && i < a.limbs.len() {
+        if a.limbs[i] != 0u32 { return true }
+        i = i + 1u64
+    }
+    if full < a.limbs.len() {
+        if rem == 0u32 {
+            if a.limbs[full] != 0u32 { return true }
+        } else {
+            let mask: u32 = (1u32 << (rem & 31u32)) - 1u32
+            if (a.limbs[full] & mask) != 0u32 { return true }
+        }
+    }
+    false
+}
+
+/// |a| + 1
+@overflow(wrap)
+priv fn big_abs_inc(a: BigIntVal) -> BigIntVal {
+    let n: u64 = big_used_len(a.limbs)
+    let out: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let carry: u64 = 1u64
+    for i in 0..n {
+        let t: u64 = a.limbs[i].to_u64() + carry
+        out.push((t & PAYLOAD_MASK32).to_u32())
+        carry = t >> 32u64
+    }
+    if carry != 0u64 { out.push(carry.to_u32()) }
+    big_pack(out, false)
+}
+
+/// floor(a / 2^n), which for a negative a rounds toward negative infinity.
+@overflow(wrap)
+priv fn big_shr_bits(a: BigIntVal, n: u64) -> BigIntVal {
+    if big_is_zero(a) { return big_zero() }
+    let words: u64 = n / 32u64
+    let bits: u32 = (n % 32u64).to_u32()
+    let src_len: u64 = big_used_len(a.limbs)
+    if words >= src_len {
+        if a.neg { return big_from_i64(-1i64) } else { return big_zero() }
+    }
+    let out: Vec<u32> = Vec.with_capacity(src_len - words)
+    let i: u64 = words
+    if bits == 0u32 {
+        while i < src_len {
+            out.push(a.limbs[i])
+            i = i + 1u64
+        }
+    } else {
+        while i < src_len {
+            let low: u32 = a.limbs[i] >> (bits & 31u32)
+            let high: u32 = if i + 1u64 < src_len {
+                a.limbs[i + 1u64] << ((32u32 - bits) & 31u32)
+            } else {
+                0u32
+            }
+            out.push(low | high)
+            i = i + 1u64
+        }
+    }
+    let mag: BigIntVal = big_pack(out, false)
+    if a.neg {
+        if big_low_nonzero(a, n) {
+            big_with_neg(big_abs_inc(mag), true)
+        } else {
+            big_with_neg(mag, true)
+        }
+    } else {
+        mag
+    }
+}
+
+/// |a| mod 2^bits as a non-negative value.
+@overflow(wrap)
+priv fn big_mod_pow2(a: BigIntVal, bits: u64) -> BigIntVal {
+    if bits == 0u64 { return big_zero() }
+    let need: u64 = (bits + 31u64) / 32u64
+    let out: Vec<u32> = Vec.with_capacity(need)
+    let i: u64 = 0u64
+    while i < need && i < a.limbs.len() {
+        out.push(a.limbs[i])
+        i = i + 1u64
+    }
+    while out.len() < need { out.push(0u32) }
+    let rem: u32 = (bits % 32u64).to_u32()
+    if rem != 0u32 {
+        let last: u64 = need - 1u64
+        let mask: u32 = (1u32 << (rem & 31u32)) - 1u32
+        let masked: u32 = out[last] & mask
+        big_put(mut out, last, masked)
+    }
+    let mag: BigIntVal = big_pack(out, false)
+    if a.neg && big_is_zero(mag) == false {
+        big_pack(big_abs_sub(big_pow2_value(bits), mag), false)
+    } else {
+        mag
+    }
+}
+
+/// 2^bits as a value.
+@overflow(wrap)
+priv fn big_pow2_value(bits: u64) -> BigIntVal {
+    let words: u64 = bits / 32u64
+    let rem: u32 = (bits % 32u64).to_u32()
+    let out: Vec<u32> = Vec.with_capacity(words + 1u64)
+    let z: u64 = 0u64
+    while z < words {
+        out.push(0u32)
+        z = z + 1u64
+    }
+    out.push(1u32 << (rem & 31u32))
+    big_pack(out, false)
+}
+
+fn big_as_uint_n(bits: u64, a: BigIntVal) -> BigIntVal {
+    if bits == 0u64 { big_zero() } else { big_mod_pow2(a, bits) }
+}
+
+fn big_as_int_n(bits: u64, a: BigIntVal) -> BigIntVal {
+    if bits == 0u64 { return big_zero() }
+    let u: BigIntVal = big_mod_pow2(a, bits)
+    if big_test_bit(u, bits - 1u64) {
+        big_with_neg(big_pack(big_abs_sub(big_pow2_value(bits), u), false), true)
+    } else {
+        u
+    }
+}
+
+/// x / y and x % y for magnitudes with x >= y > 0 (Knuth algorithm D).
+@overflow(wrap)
+priv fn big_divmod_abs(x: BigIntVal, y: BigIntVal) -> (Vec<u32>, Vec<u32>) {
+    let xl: u64 = big_used_len(x.limbs)
+    let yl: u64 = big_used_len(y.limbs)
+    let c: i32 = big_abs_cmp(x, y)
+    if c < 0 { return (Vec.with_capacity(0u64), big_limbs_copy(x.limbs, xl)) }
+    if c == 0 {
+        let one: Vec<u32> = []
+        one.push(1u32)
+        return (one, Vec.with_capacity(0u64))
+    }
+    if yl == 1u64 {
+        let (qv, rem): (Vec<u32>, u32) = big_divmod_small(x, y.limbs[0u64])
+        let rv: Vec<u32> = []
+        if rem != 0u32 { rv.push(rem) }
+        return (qv, rv)
+    }
+    let qcap: u64 = xl - yl + 2u64
+    let u: Vec<u32> = Vec.filled(xl + 2u64, 0u32)
+    let v: Vec<u32> = Vec.filled(yl + 1u64, 0u32)
+    let q: Vec<u32> = Vec.filled(qcap, 0u32)
+    let (ul, s): (u64, u32) = big_load_norm(mut u, mut v, x, y, xl, yl)
+    big_knuth(mut u, mut v, mut q, ul, yl)
+    let rv: Vec<u32> = []
+    big_store_shr(mut rv, u, yl, s)
+    (q, rv)
+}
+
+/// a / d for a non-negative magnitude, returning the quotient limbs and the remainder.
+@overflow(wrap)
+priv fn big_divmod_small(a: BigIntVal, d: u32) -> (Vec<u32>, u32) {
+    let n: u64 = big_used_len(a.limbs)
+    let q: Vec<u32> = Vec.with_capacity(n)
+    let rem: u64 = 0u64
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        let cur: u64 = (rem << 32u64) | a.limbs[i].to_u64()
+        q.push((cur / d.to_u64()).to_u32())
+        rem = cur % d.to_u64()
+    }
+    q.reverse()
+    (q, rem.to_u32())
+}
+
+/// Copies x into u and y into v, both shifted left by the normalization amount s, and
+/// returns the shifted length of u and s itself.
+@overflow(wrap)
+priv fn big_load_norm(mut u: Vec<u32>, mut v: Vec<u32>, x: BigIntVal, y: BigIntVal, xl: u64, yl: u64) -> (u64, u32) {
+    let s: u32 = y.limbs[yl - 1u64].leading_zeros()
+    let carryv: u32 = 0u32
+    let i: u64 = 0u64
+    while i < yl {
+        let cur: u32 = y.limbs[i]
+        if s == 0u32 {
+            big_put(mut v, i, cur)
+        } else {
+            big_put(mut v, i, (cur << (s & 31u32)) | carryv)
+        }
+        carryv = if s == 0u32 { 0u32 } else { cur >> ((32u32 - s) & 31u32) }
+        i = i + 1u64
+    }
+    let carryu: u32 = 0u32
+    let j: u64 = 0u64
+    while j < xl {
+        let cur: u32 = x.limbs[j]
+        if s == 0u32 {
+            big_put(mut u, j, cur)
+        } else {
+            big_put(mut u, j, (cur << (s & 31u32)) | carryu)
+        }
+        carryu = if s == 0u32 { 0u32 } else { cur >> ((32u32 - s) & 31u32) }
+        j = j + 1u64
+    }
+    big_put(mut u, xl, carryu)
+    if carryu != 0u32 { (xl + 1u64, s) } else { (xl, s) }
+}
+
+/// Algorithm D: q = u / v with u already normalized, n = v's limb count, ul = u's length.
+@overflow(wrap)
+priv fn big_knuth(mut u: Vec<u32>, mut v: Vec<u32>, mut q: Vec<u32>, ul: u64, n: u64) {
+    let m: u64 = ul - n
+    let j: u64 = m + 1u64
+    while j > 0u64 {
+        j = j - 1u64
+        let num: u64 = (u[j + n].to_u64() << 32u64) | u[j + n - 1u64].to_u64()
+        let den: u64 = v[n - 1u64].to_u64()
+        let qh: u64 = num / den
+        let rh: u64 = num % den
+        let going: bool = true
+        while going {
+            if qh < 4294967296u64 {
+                let lhs: u64 = qh * v[n - 2u64].to_u64()
+                let rhs: u64 = (rh << 32u64) | u[j + n - 2u64].to_u64()
+                if lhs <= rhs { going = false }
+            }
+            if going {
+                qh = qh - 1u64
+                rh = rh + den
+                if rh >= 4294967296u64 { going = false }
+            }
+        }
+        let borrow: bool = big_sub_mul(mut u, v, n, j, qh)
+        let final_q: u64 = if borrow { qh - 1u64 } else { qh }
+        big_put(mut q, j, final_q.to_u32())
+    }
+}
+
+/// u[j..j+n+1] -= qhat * v[0..n], adding v back and reporting the borrow when it went under.
+@overflow(wrap)
+priv fn big_sub_mul(mut u: Vec<u32>, v: Vec<u32>, n: u64, j: u64, qhat: u64) -> bool {
+    let carry: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let p: u64 = qhat * v[i].to_u64() + carry
+        let lo: u64 = p & PAYLOAD_MASK32
+        let hi: u64 = p >> 32u64
+        let cur: u64 = u[j + i].to_u64()
+        big_put(mut u, j + i, ((cur - lo) & PAYLOAD_MASK32).to_u32())
+        carry = if cur < lo { hi + 1u64 } else { hi }
+        i = i + 1u64
+    }
+    let top: u64 = u[j + n].to_u64()
+    big_put(mut u, j + n, ((top - carry) & PAYLOAD_MASK32).to_u32())
+    if top < carry {
+        let c2: u64 = 0u64
+        let k: u64 = 0u64
+        while k < n {
+            let t: u64 = u[j + k].to_u64() + v[k].to_u64() + c2
+            big_put(mut u, j + k, (t & PAYLOAD_MASK32).to_u32())
+            c2 = t >> 32u64
+            k = k + 1u64
+        }
+        let t2: u64 = u[j + n].to_u64() + c2
+        big_put(mut u, j + n, (t2 & PAYLOAD_MASK32).to_u32())
+        true
+    } else {
+        false
+    }
+}
+
+/// Pushes the top n limbs of u, shifted right by s bits, onto out (the remainder).
+@overflow(wrap)
+priv fn big_store_shr(mut out: Vec<u32>, u: Vec<u32>, n: u64, s: u32) {
+    let i: u64 = 0u64
+    while i < n {
+        let low: u32 = if s == 0u32 { u[i] } else { u[i] >> (s & 31u32) }
+        let high: u32 = if s == 0u32 || i + 1u64 >= n {
+            0u32
+        } else {
+            u[i + 1u64] << ((32u32 - s) & 31u32)
+        }
+        out.push(low | high)
+        i = i + 1u64
+    }
+}
+
+fn big_div(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+    if big_is_zero(b) { return .None }
+    if big_is_zero(a) { return .Some(big_zero()) }
+    let (ql, _rl): (Vec<u32>, Vec<u32>) = big_divmod_abs(a, b)
+    let out: Option<BigIntVal> = .Some(big_pack(ql, a.neg != b.neg))
+    out
+}
+
+fn big_rem(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+    if big_is_zero(b) { return .None }
+    if big_is_zero(a) { return .Some(big_zero()) }
+    let (_ql, rl): (Vec<u32>, Vec<u32>) = big_divmod_abs(a, b)
+    let out: Option<BigIntVal> = .Some(big_pack(rl, a.neg))
+    out
+}
+
+fn big_pow(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+    if b.neg { return .None }
+    if big_is_zero(b) { return .Some(big_from_i64(1i64)) }
+    if big_is_zero(a) { return .Some(big_zero()) }
+    let al: u64 = big_bit_len(a)
+    if al == 1u64 {
+        if a.neg && big_test_bit(b, 0u64) { return .Some(big_from_i64(-1i64)) }
+        return .Some(big_from_i64(1i64))
+    }
+    if big_bit_len(b) > 32u64 { return .None }
+    let e: u64 = big_low_u64(b)
+    if e > BIG_MAX_BITS { return .None }
+    if e > BIG_MAX_BITS / (al - 1u64) { return .None }
+    let acc: BigIntVal = big_from_i64(1i64)
+    let bs: BigIntVal = big_copy(a)
+    let k: u64 = e
+    let ok: bool = true
+    while ok && k > 0u64 {
+        if k % 2u64 == 1u64 {
+            let m: Option<BigIntVal> = big_mul(acc, bs)
+            if m is .Some(v) { acc = v } else { ok = false }
+        }
+        let half: u64 = k / 2u64
+        if ok && half > 0u64 {
+            let sq: Option<BigIntVal> = big_mul(bs, bs)
+            if sq is .Some(v) { bs = v } else { ok = false }
+        }
+        k = half
+    }
+    if ok { .Some(acc) } else { .None }
+}
+
+/// |a| op |b| over one extra sign limb, then back from two's complement.
+@overflow(wrap)
+priv fn big_bits_op(a: BigIntVal, b: BigIntVal, kind: u8) -> BigIntVal {
+    let mx: u64 = if a.limbs.len() > b.limbs.len() { a.limbs.len() } else { b.limbs.len() }
+    let w: u64 = mx + 1u64
+    let av: Vec<u32> = big_twos(a, w)
+    let bv: Vec<u32> = big_twos(b, w)
+    let out: Vec<u32> = Vec.with_capacity(w)
+    for i in 0..w {
+        if kind == 0u8 {
+            out.push(av[i] & bv[i])
+        } else if kind == 1u8 {
+            out.push(av[i] | bv[i])
+        } else {
+            out.push(av[i] ^ bv[i])
+        }
+    }
+    big_from_twos(out)
+}
+
+fn big_bitand(a: BigIntVal, b: BigIntVal) -> BigIntVal { big_bits_op(a, b, 0u8) }
+
+fn big_bitor(a: BigIntVal, b: BigIntVal) -> BigIntVal { big_bits_op(a, b, 1u8) }
+
+fn big_bitxor(a: BigIntVal, b: BigIntVal) -> BigIntVal { big_bits_op(a, b, 2u8) }
+
+fn big_bitnot(a: BigIntVal) -> BigIntVal {
+    let w: u64 = big_used_len(a.limbs) + 1u64
+    let av: Vec<u32> = big_twos(a, w)
+    let out: Vec<u32> = Vec.with_capacity(w)
+    for i in 0..w { out.push(~av[i]) }
+    big_from_twos(out)
+}
+
+/// The infinite two's complement of a over w limbs.
+@overflow(wrap)
+priv fn big_twos(a: BigIntVal, w: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(w)
+    for i in 0..w {
+        if i < a.limbs.len() { out.push(a.limbs[i]) } else { out.push(0u32) }
+    }
+    if a.neg {
+        for i in 0..w {
+            let cur: u32 = out[i]
+            big_put(mut out, i, ~cur)
+        }
+        let carry: u64 = 1u64
+        let i2: u64 = 0u64
+        while i2 < w {
+            let t: u64 = out[i2].to_u64() + carry
+            big_put(mut out, i2, (t & PAYLOAD_MASK32).to_u32())
+            carry = t >> 32u64
+            i2 = i2 + 1u64
+        }
+    }
+    out
+}
+
+/// Reads w limbs of two's complement back as a signed value.
+@overflow(wrap)
+priv fn big_from_twos(limbs: Vec<u32>) -> BigIntVal {
+    let ls: Vec<u32> = limbs.clone()
+    let w: u64 = ls.len()
+    if w == 0u64 { return big_zero() }
+    if (ls[w - 1u64] >> 31u32) == 0u32 { return big_pack(ls, false) }
+    let i: u64 = 0u64
+    while i < w {
+        let cur: u32 = ls[i]
+        big_put(mut ls, i, ~cur)
+        i = i + 1u64
+    }
+    let carry: u64 = 1u64
+    let i2: u64 = 0u64
+    while i2 < w {
+        let t: u64 = ls[i2].to_u64() + carry
+        big_put(mut ls, i2, (t & PAYLOAD_MASK32).to_u32())
+        carry = t >> 32u64
+        i2 = i2 + 1u64
+    }
+    big_pack(ls, true)
+}
+
+fn big_shl(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+    if b.neg { return .None }
+    if big_is_zero(b) { return .Some(big_copy(a)) }
+    if big_is_zero(a) { return .Some(big_zero()) }
+    if big_bit_len(b) > 32u64 { return .None }
+    big_shl_bits(a, big_low_u64(b))
+}
+
+fn big_shr(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+    if b.neg { return .None }
+    if big_is_zero(b) { return .Some(big_copy(a)) }
+    if big_is_zero(a) { return .Some(big_zero()) }
+    if big_bit_len(b) > 32u64 {
+        if a.neg { return .Some(big_from_i64(-1i64)) } else { return .Some(big_zero()) }
+    }
+    let out: Option<BigIntVal> = .Some(big_shr_bits(a, big_low_u64(b)))
+    out
+}
+
+/// FNV-1a over the magnitude limbs, mixed with the sign and the limb count.
+@overflow(wrap)
+fn big_hash(a: BigIntVal) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let i: u64 = 0u64
+    while i < a.limbs.len() {
+        h = (h ^ a.limbs[i].to_u64()) * 1099511628211u64
+        i = i + 1u64
+    }
+    h = (h ^ a.limbs.len()) * 1099511628211u64
+    if a.neg { h = (h ^ 0x9e37_79b9_7f4a_7c15u64) * 1099511628211u64 }
+    h
+}
+
+/// BigInt::toString(radix): most significant digit first, "-" in front of a negative value.
+@overflow(wrap)
+fn big_to_str(a: BigIntVal, radix: u32) -> str {
+    let r: u32 = if radix < 2u32 || radix > 36u32 { 10u32 } else { radix }
+    if big_is_zero(a) { return "0" }
+    let kd: u32 = big_chunk_count(r)
+    let chunk_div: u32 = big_chunk_div(r)
+    let digs: Vec<u8> = []
+    let work: BigIntVal = big_pack(big_limbs_copy(a.limbs, big_used_len(a.limbs)), false)
+    let going: bool = true
+    while going {
+        let (qv, rem): (Vec<u32>, u32) = big_divmod_small(work, chunk_div)
+        let nxt: BigIntVal = big_pack(qv, false)
+        let v: u32 = rem
+        let c: u32 = 0u32
+        while c < kd {
+            digs.push((v % r).to_u8())
+            v = v / r
+            c = c + 1u32
+        }
+        if big_is_zero(nxt) { going = false } else { work = nxt }
+    }
+    let keep: u64 = digs.len()
+    while keep > 1u64 && digs[keep - 1u64] == 0u8 { keep = keep - 1u64 }
+    if keep < digs.len() { digs.truncate(keep) }
+    let out: str = std.text.with_capacity(keep + 2u64)
+    if a.neg { out.push_byte(45u8) }
+    let i: u64 = keep
+    while i > 0u64 {
+        i = i - 1u64
+        out.push_byte(val_digit_byte(digs[i]))
+    }
+    out
+}

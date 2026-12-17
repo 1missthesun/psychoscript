@@ -1,0 +1,2810 @@
+/// `ps.builtin_collections_date`: Map, Set, WeakMap, WeakSet, BigInt and Date.
+///
+/// Native ids 500..=599. Setup assumes `vm_init_builtins` already allocated every
+/// `BuiltinProtos` entry, so each prototype here is only linked and filled. Every native method is
+/// registered with `vm_define_native_method`, and dispatch is one `native_id` switch with `data`
+/// as the per-group operation selector.
+namespace ps;
+
+// ---------------------------------------------------------------------------
+// Native ids (500..=599)
+// ---------------------------------------------------------------------------
+
+const BI_MAP_CTOR: u32 = 500u32
+const BI_MAP_STATIC: u32 = 501u32
+const BI_MAP_PROTO: u32 = 502u32
+const BI_MAP_SIZE: u32 = 503u32
+const BI_SET_CTOR: u32 = 504u32
+const BI_SET_PROTO: u32 = 505u32
+const BI_SET_SIZE: u32 = 506u32
+const BI_WEAKMAP_CTOR: u32 = 507u32
+const BI_WEAKMAP_PROTO: u32 = 508u32
+const BI_WEAKSET_CTOR: u32 = 509u32
+const BI_WEAKSET_PROTO: u32 = 510u32
+const BI_BIGINT_CALL: u32 = 511u32
+const BI_BIGINT_STATIC: u32 = 512u32
+const BI_BIGINT_PROTO: u32 = 513u32
+const BI_DATE_CTOR: u32 = 514u32
+const BI_DATE_STATIC: u32 = 515u32
+const BI_DATE_PROTO: u32 = 516u32
+const BI_DATE_GETTER: u32 = 517u32
+const BI_DATE_SETTER: u32 = 518u32
+const BI_DATE_PRIMITIVE: u32 = 519u32
+
+// Map.prototype operations (`data`).
+const BI_MP_GET: u64 = 0u64
+const BI_MP_HAS: u64 = 1u64
+const BI_MP_SET: u64 = 2u64
+const BI_MP_GET_OR_INSERT: u64 = 3u64
+const BI_MP_GET_OR_INSERT_COMPUTED: u64 = 4u64
+const BI_MP_DELETE: u64 = 5u64
+const BI_MP_CLEAR: u64 = 6u64
+const BI_MP_KEYS: u64 = 7u64
+const BI_MP_VALUES: u64 = 8u64
+const BI_MP_ENTRIES: u64 = 9u64
+const BI_MP_FOR_EACH: u64 = 10u64
+
+// Set.prototype operations (`data`).
+const BI_SP_HAS: u64 = 0u64
+const BI_SP_ADD: u64 = 1u64
+const BI_SP_DELETE: u64 = 2u64
+const BI_SP_CLEAR: u64 = 3u64
+const BI_SP_VALUES: u64 = 4u64
+const BI_SP_ENTRIES: u64 = 5u64
+const BI_SP_FOR_EACH: u64 = 6u64
+const BI_SP_UNION: u64 = 7u64
+const BI_SP_INTERSECTION: u64 = 8u64
+const BI_SP_DIFFERENCE: u64 = 9u64
+const BI_SP_SYMMETRIC_DIFFERENCE: u64 = 10u64
+const BI_SP_IS_SUBSET_OF: u64 = 11u64
+const BI_SP_IS_SUPERSET_OF: u64 = 12u64
+const BI_SP_IS_DISJOINT_FROM: u64 = 13u64
+
+// WeakMap.prototype operations.
+const BI_WMP_GET: u64 = 0u64
+const BI_WMP_HAS: u64 = 1u64
+const BI_WMP_SET: u64 = 2u64
+const BI_WMP_DELETE: u64 = 3u64
+const BI_WMP_GET_OR_INSERT: u64 = 4u64
+const BI_WMP_GET_OR_INSERT_COMPUTED: u64 = 5u64
+
+// WeakSet.prototype operations.
+const BI_WSP_HAS: u64 = 0u64
+const BI_WSP_ADD: u64 = 1u64
+const BI_WSP_DELETE: u64 = 2u64
+
+// BigInt statics and prototype operations.
+const BI_BIG_AS_INT_N: u64 = 0u64
+const BI_BIG_AS_UINT_N: u64 = 1u64
+
+const BI_BP_TO_STRING: u64 = 0u64
+const BI_BP_VALUE_OF: u64 = 1u64
+const BI_BP_TO_LOCALE: u64 = 2u64
+
+// Date statics and prototype operations.
+const BI_DS_NOW: u64 = 0u64
+const BI_DS_UTC: u64 = 1u64
+const BI_DS_PARSE: u64 = 2u64
+
+const BI_DP_GET_TIME: u64 = 0u64
+const BI_DP_VALUE_OF: u64 = 1u64
+const BI_DP_TO_ISO: u64 = 2u64
+const BI_DP_TO_JSON: u64 = 3u64
+const BI_DP_TO_STRING: u64 = 4u64
+const BI_DP_TO_DATE_STRING: u64 = 5u64
+const BI_DP_TO_TIME_STRING: u64 = 6u64
+const BI_DP_TO_UTC_STRING: u64 = 7u64
+const BI_DP_TO_GMT_STRING: u64 = 8u64
+const BI_DP_TO_LOCALE_STRING: u64 = 9u64
+const BI_DP_TO_LOCALE_DATE: u64 = 10u64
+const BI_DP_TO_LOCALE_TIME: u64 = 11u64
+const BI_DP_GET_TZ_OFFSET: u64 = 12u64
+
+/// How many arguments each Date setter reads, in `bi_date_setter_name` order.
+const BI_DATE_SETTER_LENS: [u8; 15] = [1u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8]
+
+const BI_MS_PER_DAY: f64 = 86400000.0
+const BI_DATE_MAX_ABS: f64 = 8.64e15
+
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+
+fn bi_col_setup(mut vm: Vm) {
+    bi_col_setup_map(mut vm)
+    bi_col_setup_set(mut vm)
+    bi_col_setup_weakmap(mut vm)
+    bi_col_setup_weakset(mut vm)
+    bi_col_setup_bigint(mut vm)
+    bi_col_setup_date(mut vm)
+}
+
+/// `Map` and `Map.prototype`.
+priv fn bi_col_setup_map(mut vm: Vm) {
+    let proto: u32 = bi_col_proto(mut vm, vm.protos.map_proto)
+    vm.protos.map_proto = proto
+    let ctor: Slot = bi_col_new_native(mut vm, "Map", BI_MAP_CTOR, 0i64, 0u8, true)
+    let cid: u32 = val_as_id(ctor)
+    bi_col_link(mut vm, cid, proto)
+    bi_col_def(mut vm, cid, "length", val_int(0i32), 0u8)
+    bi_col_def_name(mut vm, cid, "Map", 0u8)
+    vm_define_global(mut vm, "Map", ctor)
+    vm_define_native_method(mut vm, cid, "groupBy", BI_MAP_STATIC, 0i64, 2u8)
+    vm_define_native_getter(mut vm, proto, "size", BI_MAP_SIZE, 0i64, 0u32, 0i64)
+    vm_define_native_method(mut vm, proto, "get", BI_MAP_PROTO, BI_MP_GET.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "has", BI_MAP_PROTO, BI_MP_HAS.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "set", BI_MAP_PROTO, BI_MP_SET.to_i64(), 2u8)
+    vm_define_native_method(mut vm, proto, "getOrInsert", BI_MAP_PROTO, BI_MP_GET_OR_INSERT.to_i64(), 2u8)
+    vm_define_native_method(mut vm, proto, "getOrInsertComputed", BI_MAP_PROTO, BI_MP_GET_OR_INSERT_COMPUTED.to_i64(), 2u8)
+    vm_define_native_method(mut vm, proto, "delete", BI_MAP_PROTO, BI_MP_DELETE.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "clear", BI_MAP_PROTO, BI_MP_CLEAR.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "keys", BI_MAP_PROTO, BI_MP_KEYS.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "values", BI_MAP_PROTO, BI_MP_VALUES.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "entries", BI_MAP_PROTO, BI_MP_ENTRIES.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "forEach", BI_MAP_PROTO, BI_MP_FOR_EACH.to_i64(), 1u8)
+    let entries_key: u32 = str_intern(mut vm.strs, "entries")
+    let entries_fn: Slot = if obj_get_own(vm.heap, proto, entries_key, false) is .Some(p) { p.val } else { SLOT_UNDEF }
+    obj_define_prop(mut vm.heap, proto, SYM_ITERATOR, true, entries_fn, PROP_WRIT)
+    let tag: u32 = str_intern(mut vm.strs, "Map")
+    obj_define_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true, val_str(tag), 0u8)
+}
+
+/// `Set` and `Set.prototype`.
+priv fn bi_col_setup_set(mut vm: Vm) {
+    let proto: u32 = bi_col_proto(mut vm, vm.protos.set_proto)
+    vm.protos.set_proto = proto
+    let ctor: Slot = bi_col_new_native(mut vm, "Set", BI_SET_CTOR, 0i64, 0u8, true)
+    let cid: u32 = val_as_id(ctor)
+    bi_col_link(mut vm, cid, proto)
+    bi_col_def(mut vm, cid, "length", val_int(0i32), 0u8)
+    bi_col_def_name(mut vm, cid, "Set", 0u8)
+    vm_define_global(mut vm, "Set", ctor)
+    vm_define_native_getter(mut vm, proto, "size", BI_SET_SIZE, 0i64, 0u32, 0i64)
+    vm_define_native_method(mut vm, proto, "has", BI_SET_PROTO, BI_SP_HAS.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "add", BI_SET_PROTO, BI_SP_ADD.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "delete", BI_SET_PROTO, BI_SP_DELETE.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "clear", BI_SET_PROTO, BI_SP_CLEAR.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "values", BI_SET_PROTO, BI_SP_VALUES.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "entries", BI_SET_PROTO, BI_SP_ENTRIES.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "forEach", BI_SET_PROTO, BI_SP_FOR_EACH.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "union", BI_SET_PROTO, BI_SP_UNION.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "intersection", BI_SET_PROTO, BI_SP_INTERSECTION.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "difference", BI_SET_PROTO, BI_SP_DIFFERENCE.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "symmetricDifference", BI_SET_PROTO, BI_SP_SYMMETRIC_DIFFERENCE.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "isSubsetOf", BI_SET_PROTO, BI_SP_IS_SUBSET_OF.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "isSupersetOf", BI_SET_PROTO, BI_SP_IS_SUPERSET_OF.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "isDisjointFrom", BI_SET_PROTO, BI_SP_IS_DISJOINT_FROM.to_i64(), 1u8)
+    let values_key: u32 = str_intern(mut vm.strs, "values")
+    let values_fn: Slot = if obj_get_own(vm.heap, proto, values_key, false) is .Some(p) { p.val } else { SLOT_UNDEF }
+    let keys_key: u32 = str_intern(mut vm.strs, "keys")
+    obj_define_prop(mut vm.heap, proto, keys_key, false, values_fn, PROP_HIDDEN)
+    obj_define_prop(mut vm.heap, proto, SYM_ITERATOR, true, values_fn, PROP_WRIT)
+    let tag: u32 = str_intern(mut vm.strs, "Set")
+    obj_define_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true, val_str(tag), 0u8)
+}
+
+/// `WeakMap` and `WeakMap.prototype`.
+priv fn bi_col_setup_weakmap(mut vm: Vm) {
+    let proto: u32 = bi_col_proto(mut vm, vm.protos.weakmap_proto)
+    vm.protos.weakmap_proto = proto
+    let ctor: Slot = bi_col_new_native(mut vm, "WeakMap", BI_WEAKMAP_CTOR, 0i64, 0u8, true)
+    let cid: u32 = val_as_id(ctor)
+    bi_col_link(mut vm, cid, proto)
+    bi_col_def(mut vm, cid, "length", val_int(0i32), 0u8)
+    bi_col_def_name(mut vm, cid, "WeakMap", 0u8)
+    vm_define_global(mut vm, "WeakMap", ctor)
+    vm_define_native_method(mut vm, proto, "get", BI_WEAKMAP_PROTO, BI_WMP_GET.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "has", BI_WEAKMAP_PROTO, BI_WMP_HAS.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "set", BI_WEAKMAP_PROTO, BI_WMP_SET.to_i64(), 2u8)
+    vm_define_native_method(mut vm, proto, "delete", BI_WEAKMAP_PROTO, BI_WMP_DELETE.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "getOrInsert", BI_WEAKMAP_PROTO, BI_WMP_GET_OR_INSERT.to_i64(), 2u8)
+    vm_define_native_method(mut vm, proto, "getOrInsertComputed", BI_WEAKMAP_PROTO, BI_WMP_GET_OR_INSERT_COMPUTED.to_i64(), 2u8)
+    let tag: u32 = str_intern(mut vm.strs, "WeakMap")
+    obj_define_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true, val_str(tag), 0u8)
+}
+
+/// `WeakSet` and `WeakSet.prototype`.
+priv fn bi_col_setup_weakset(mut vm: Vm) {
+    let proto: u32 = bi_col_proto(mut vm, vm.protos.weakset_proto)
+    vm.protos.weakset_proto = proto
+    let ctor: Slot = bi_col_new_native(mut vm, "WeakSet", BI_WEAKSET_CTOR, 0i64, 0u8, true)
+    let cid: u32 = val_as_id(ctor)
+    bi_col_link(mut vm, cid, proto)
+    bi_col_def(mut vm, cid, "length", val_int(0i32), 0u8)
+    bi_col_def_name(mut vm, cid, "WeakSet", 0u8)
+    vm_define_global(mut vm, "WeakSet", ctor)
+    vm_define_native_method(mut vm, proto, "has", BI_WEAKSET_PROTO, BI_WSP_HAS.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "add", BI_WEAKSET_PROTO, BI_WSP_ADD.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "delete", BI_WEAKSET_PROTO, BI_WSP_DELETE.to_i64(), 1u8)
+    let tag: u32 = str_intern(mut vm.strs, "WeakSet")
+    obj_define_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true, val_str(tag), 0u8)
+}
+
+/// `BigInt`: callable only, with `asIntN` / `asUintN` and the conversion prototype methods.
+priv fn bi_col_setup_bigint(mut vm: Vm) {
+    let proto: u32 = bi_col_proto(mut vm, vm.protos.bigint_proto)
+    vm.protos.bigint_proto = proto
+    let ctor: Slot = bi_col_new_native(mut vm, "BigInt", BI_BIGINT_CALL, 0i64, 1u8, true)
+    let cid: u32 = val_as_id(ctor)
+    bi_col_def(mut vm, cid, "length", val_int(1i32), 0u8)
+    bi_col_def_name(mut vm, cid, "BigInt", 0u8)
+    bi_col_link(mut vm, cid, proto)
+    vm_define_global(mut vm, "BigInt", ctor)
+    vm_define_native_method(mut vm, cid, "asIntN", BI_BIGINT_STATIC, BI_BIG_AS_INT_N.to_i64(), 2u8)
+    vm_define_native_method(mut vm, cid, "asUintN", BI_BIGINT_STATIC, BI_BIG_AS_UINT_N.to_i64(), 2u8)
+    vm_define_native_method(mut vm, proto, "toLocaleString", BI_BIGINT_PROTO, BI_BP_TO_LOCALE.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toString", BI_BIGINT_PROTO, BI_BP_TO_STRING.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "valueOf", BI_BIGINT_PROTO, BI_BP_VALUE_OF.to_i64(), 0u8)
+}
+
+/// `Date` and `Date.prototype`, all in UTC.
+priv fn bi_col_setup_date(mut vm: Vm) {
+    let proto: u32 = bi_col_proto(mut vm, vm.protos.date_proto)
+    vm.protos.date_proto = proto
+    let ctor: Slot = bi_col_new_native(mut vm, "Date", BI_DATE_CTOR, 0i64, 7u8, true)
+    let cid: u32 = val_as_id(ctor)
+    bi_col_link(mut vm, cid, proto)
+    bi_col_def(mut vm, cid, "length", val_int(7i32), 0u8)
+    bi_col_def_name(mut vm, cid, "Date", 0u8)
+    vm_define_global(mut vm, "Date", ctor)
+    vm_define_native_method(mut vm, cid, "now", BI_DATE_STATIC, BI_DS_NOW.to_i64(), 0u8)
+    vm_define_native_method(mut vm, cid, "UTC", BI_DATE_STATIC, BI_DS_UTC.to_i64(), 7u8)
+    vm_define_native_method(mut vm, cid, "parse", BI_DATE_STATIC, BI_DS_PARSE.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "getTime", BI_DATE_PROTO, BI_DP_GET_TIME.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "valueOf", BI_DATE_PROTO, BI_DP_VALUE_OF.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toISOString", BI_DATE_PROTO, BI_DP_TO_ISO.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toJSON", BI_DATE_PROTO, BI_DP_TO_JSON.to_i64(), 1u8)
+    vm_define_native_method(mut vm, proto, "toString", BI_DATE_PROTO, BI_DP_TO_STRING.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toDateString", BI_DATE_PROTO, BI_DP_TO_DATE_STRING.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toTimeString", BI_DATE_PROTO, BI_DP_TO_TIME_STRING.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toUTCString", BI_DATE_PROTO, BI_DP_TO_UTC_STRING.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toGMTString", BI_DATE_PROTO, BI_DP_TO_GMT_STRING.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toLocaleString", BI_DATE_PROTO, BI_DP_TO_LOCALE_STRING.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toLocaleDateString", BI_DATE_PROTO, BI_DP_TO_LOCALE_DATE.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toLocaleTimeString", BI_DATE_PROTO, BI_DP_TO_LOCALE_TIME.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "getTimezoneOffset", BI_DATE_PROTO, BI_DP_GET_TZ_OFFSET.to_i64(), 0u8)
+    for i in 0..16u64 {
+        vm_define_native_method(mut vm, proto, bi_date_getter_name(i), BI_DATE_GETTER, i.to_i64(), 0u8)
+    }
+    for i in 0..15u64 {
+        vm_define_native_method(mut vm, proto, bi_date_setter_name(i), BI_DATE_SETTER, i.to_i64(), BI_DATE_SETTER_LENS[i])
+    }
+    let prim: Slot = bi_col_new_native(mut vm, "[Symbol.toPrimitive]", BI_DATE_PRIMITIVE, 0i64, 1u8, false)
+    let pid: u32 = val_as_id(prim)
+    bi_col_def(mut vm, pid, "length", val_int(1i32), 4u8)
+    bi_col_def_name(mut vm, pid, "[Symbol.toPrimitive]", 4u8)
+    obj_define_prop(mut vm.heap, proto, SYM_TO_PRIMITIVE, true, prim, PROP_WRIT | PROP_FIXED)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+fn bi_col_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    // `Map.prototype` and `Set.prototype` come first: `map.set`/`map.get`/`set.add` run in tight
+    // loops, so they are one compare away instead of nineteen.
+    if native_id == BI_MAP_PROTO {
+        return bi_col_map_proto(mut vm, data.to_u64(), this_val, args)
+    }
+    if native_id == BI_SET_PROTO {
+        return bi_col_set_proto(mut vm, data.to_u64(), this_val, args)
+    }
+    if native_id == BI_MAP_CTOR {
+        return bi_col_map_construct(mut vm, args, is_ctor)
+    }
+    if native_id == BI_MAP_STATIC {
+        return bi_col_map_group_by(mut vm, args)
+    }
+    if native_id == BI_MAP_SIZE {
+        return bi_col_map_size(mut vm, this_val)
+    }
+    if native_id == BI_SET_CTOR {
+        return bi_col_set_construct(mut vm, args, is_ctor)
+    }
+    if native_id == BI_SET_SIZE {
+        return bi_col_set_size(mut vm, this_val)
+    }
+    if native_id == BI_WEAKMAP_CTOR {
+        return bi_col_weakmap_construct(mut vm, args, is_ctor)
+    }
+    if native_id == BI_WEAKMAP_PROTO {
+        return bi_col_weakmap_proto(mut vm, data.to_u64(), this_val, args)
+    }
+    if native_id == BI_WEAKSET_CTOR {
+        return bi_col_weakset_construct(mut vm, args, is_ctor)
+    }
+    if native_id == BI_WEAKSET_PROTO {
+        return bi_col_weakset_proto(mut vm, data.to_u64(), this_val, args)
+    }
+    if native_id == BI_BIGINT_CALL {
+        return bi_big_call(mut vm, args, is_ctor)
+    }
+    if native_id == BI_BIGINT_STATIC {
+        return bi_big_static(mut vm, data.to_u64(), args)
+    }
+    if native_id == BI_BIGINT_PROTO {
+        return bi_big_proto(mut vm, data.to_u64(), this_val, args)
+    }
+    if native_id == BI_DATE_CTOR {
+        return bi_date_construct(mut vm, args, is_ctor)
+    }
+    if native_id == BI_DATE_STATIC {
+        return bi_date_static(mut vm, data.to_u64(), args)
+    }
+    if native_id == BI_DATE_PROTO {
+        return bi_date_proto(mut vm, data.to_u64(), this_val, args)
+    }
+    if native_id == BI_DATE_GETTER {
+        return bi_date_getter_call(mut vm, data.to_u64(), this_val)
+    }
+    if native_id == BI_DATE_SETTER {
+        return bi_date_setter_call(mut vm, data.to_u64(), this_val, args)
+    }
+    if native_id == BI_DATE_PRIMITIVE {
+        return bi_date_to_primitive(mut vm, this_val, args)
+    }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/// Argument `i` of `args`, or `undefined` past the end.
+priv fn bi_col_arg(args: Vec<Slot>, i: u64) -> Slot {
+    if i < args.len() { args[i] } else { SLOT_UNDEF }
+}
+
+/// A `Map`/`Set` key with `-0` folded to `+0`, as the specification stores it.
+@inline
+priv fn bi_col_canon(key: Slot) -> Slot {
+    if val_is_num(key) && val_as_num(key) == 0.0 { return SLOT_ZERO }
+    key
+}
+
+/// The incompatible-receiver `TypeError`, already recorded.
+priv fn bi_col_bad_receiver(mut vm: Vm, method: str, this_val: Slot) {
+    let desc: str = ops_describe(vm, this_val)
+    vm_throw_type(mut vm, "${method} called on incompatible receiver ${desc}.")
+}
+
+/// The pre-allocated prototype `p`, linked to `Object.prototype`. A prototype the runtime left as
+/// a placeholder (`Object.prototype` itself, or an id past the arena) becomes a fresh ordinary object.
+priv fn bi_col_proto(mut vm: Vm, p: u32) -> u32 {
+    let op: u32 = vm.protos.object_proto
+    if p == op || p.to_u64() >= vm.heap.objs.len() {
+        return heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op.to_i32(), 0u32)
+    }
+    vm.heap.objs[p.to_u64()].proto = op.to_i32()
+    p
+}
+
+/// A native function slot with `native_id` and `data`, linked to `Function.prototype`.
+priv fn bi_col_new_native(mut vm: Vm, name: str, native_id: u32, data: i64, length: u8, is_ctor: bool) -> Slot {
+    let name_id: u32 = str_intern(mut vm.strs, name)
+    let fp: i32 = vm.protos.function_proto.to_i32()
+    let oid: u32 = heap_alloc_native(mut vm.heap, fp, native_id, name_id, length, is_ctor, false, 0u32)
+    let at: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+    vm.heap.natives[at].data = data
+    val_obj(oid)
+}
+
+/// A string-keyed own property on `obj_id`.
+priv fn bi_col_def(mut vm: Vm, obj_id: u32, name: str, val: Slot, flags: u8) {
+    let k: u32 = str_intern(mut vm.strs, name)
+    obj_define_prop(mut vm.heap, obj_id, k, false, val, flags)
+}
+
+/// A `name`-style own property whose value is its own key text.
+priv fn bi_col_def_name(mut vm: Vm, obj_id: u32, name: str, flags: u8) {
+    let k: u32 = str_intern(mut vm.strs, name)
+    obj_define_prop(mut vm.heap, obj_id, ATOM_NAME, false, val_str(k), flags)
+}
+
+/// Wire a constructor to its prototype object, both ways.
+priv fn bi_col_link(mut vm: Vm, ctor: u32, proto: u32) {
+    obj_define_prop(mut vm.heap, ctor, ATOM_PROTOTYPE, false, val_obj(proto), PROP_FIXED)
+    obj_define_prop(mut vm.heap, proto, ATOM_CONSTRUCTOR, false, val_obj(ctor), PROP_WRIT)
+}
+
+/// The omap payload of a Map receiver, with no error recorded.
+priv fn bi_col_map_payload(this_val: Slot, vm: Vm) -> Option<u32> {
+    if val_is_obj(this_val) {
+        let id: u32 = val_as_id(this_val)
+        let at: u64 = id.to_u64()
+        if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_MAP {
+            return .Some(vm.heap.objs[at].payload)
+        }
+    }
+    return .None
+}
+
+/// The omap payload of a Set receiver, with no error recorded.
+priv fn bi_col_set_payload(this_val: Slot, vm: Vm) -> Option<u32> {
+    if val_is_obj(this_val) {
+        let id: u32 = val_as_id(this_val)
+        let at: u64 = id.to_u64()
+        if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_SET {
+            return .Some(vm.heap.objs[at].payload)
+        }
+    }
+    return .None
+}
+
+/// The omap payload of a WeakMap receiver, with no error recorded.
+priv fn bi_col_weakmap_payload(this_val: Slot, vm: Vm) -> Option<u32> {
+    if val_is_obj(this_val) {
+        let id: u32 = val_as_id(this_val)
+        let at: u64 = id.to_u64()
+        if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_WEAKMAP {
+            return .Some(vm.heap.objs[at].payload)
+        }
+    }
+    return .None
+}
+
+/// The omap payload of a WeakSet receiver, with no error recorded.
+priv fn bi_col_weakset_payload(this_val: Slot, vm: Vm) -> Option<u32> {
+    if val_is_obj(this_val) {
+        let id: u32 = val_as_id(this_val)
+        let at: u64 = id.to_u64()
+        if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_WEAKSET {
+            return .Some(vm.heap.objs[at].payload)
+        }
+    }
+    return .None
+}
+
+/// A fresh cursor linked to `Iterator.prototype`.
+priv fn bi_col_make_iter(mut vm: Vm, target: Slot, kind: u8, sub: u8) -> Slot {
+    let proto: i32 = vm.protos.iter_proto.to_i32()
+    let id: u32 = heap_alloc_iter(mut vm.heap, proto, kind, target)
+    let at: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    vm.heap.iters[at].sub_kind = sub
+    val_obj(id)
+}
+
+/// One step of `it`: its value, or `.None` when done (or when the step threw).
+priv fn bi_col_step(mut vm: Vm, it: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+    if step is .None { return .None }
+    let (value, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
+    if finished { return .None }
+    return .Some(value)
+}
+
+/// The callback gate shared by the collection loops.
+priv fn bi_col_check_cb(mut vm: Vm, cb: Slot, label: str) -> bool {
+    vm_require_callback(mut vm, cb, label)
+}
+
+/// `Map.prototype` method names for their receiver errors.
+priv fn bi_col_map_op_name(op: u64) -> str {
+    if op == BI_MP_GET { return "Map.prototype.get" }
+    if op == BI_MP_HAS { return "Map.prototype.has" }
+    if op == BI_MP_SET { return "Map.prototype.set" }
+    if op == BI_MP_GET_OR_INSERT { return "Map.prototype.getOrInsert" }
+    if op == BI_MP_GET_OR_INSERT_COMPUTED { return "Map.prototype.getOrInsertComputed" }
+    if op == BI_MP_DELETE { return "Map.prototype.delete" }
+    if op == BI_MP_CLEAR { return "Map.prototype.clear" }
+    if op == BI_MP_KEYS { return "Map.prototype.keys" }
+    if op == BI_MP_VALUES { return "Map.prototype.values" }
+    if op == BI_MP_ENTRIES { return "Map.prototype.entries" }
+    "Map.prototype.forEach"
+}
+
+/// The short name of one ES2025 Set composition method.
+priv fn bi_col_set_short_name(op: u64) -> str {
+    if op == BI_SP_UNION { return "union" }
+    if op == BI_SP_INTERSECTION { return "intersection" }
+    if op == BI_SP_DIFFERENCE { return "difference" }
+    if op == BI_SP_SYMMETRIC_DIFFERENCE { return "symmetricDifference" }
+    if op == BI_SP_IS_SUBSET_OF { return "isSubsetOf" }
+    if op == BI_SP_IS_SUPERSET_OF { return "isSupersetOf" }
+    "isDisjointFrom"
+}
+
+/// One `Set.prototype` method's name for its receiver error.
+priv fn bi_col_set_op_name(op: u64) -> str {
+    if op == BI_SP_HAS { return "Set.prototype.has" }
+    if op == BI_SP_ADD { return "Set.prototype.add" }
+    if op == BI_SP_DELETE { return "Set.prototype.delete" }
+    if op == BI_SP_CLEAR { return "Set.prototype.clear" }
+    if op == BI_SP_VALUES { return "Set.prototype.values" }
+    if op == BI_SP_ENTRIES { return "Set.prototype.entries" }
+    if op == BI_SP_FOR_EACH { return "Set.prototype.forEach" }
+    "Set.prototype.${bi_col_set_short_name(op)}"
+}
+
+/// Keeps `s` reachable while user code runs and answers the object's previous flags, so
+/// `bi_col_drop` can put them back. The receiver and the callback of a running native are only host
+/// locals then, and a callback runs a nested interpreter loop that collects garbage.
+priv fn bi_col_hold(mut vm: Vm, s: Slot) -> u8 {
+    if !val_is_obj(s) { return 0u8 }
+    let at: u64 = val_as_id(s).to_u64()
+    if at >= vm.heap.objs.len() { return 0u8 }
+    let old: u8 = vm.heap.objs[at].flags
+    vm.heap.objs[at].flags = old | OBJ_BUILTIN
+    old
+}
+
+/// Drops the temporary pin `bi_col_hold` took.
+priv fn bi_col_drop(mut vm: Vm, s: Slot, old: u8) {
+    if !val_is_obj(s) { return }
+    let at: u64 = val_as_id(s).to_u64()
+    if at >= vm.heap.objs.len() { return }
+    if (old & OBJ_BUILTIN) == 0u8 { vm.heap.objs[at].flags = vm.heap.objs[at].flags & 0x7fu8 }
+}
+
+/// The SameValueZero hash of a numeric key: the number branch of `omap_key_hash_bigints`, bit for
+/// bit, so an inline hash probes the bucket the shared helper would.
+@inline
+priv fn bi_col_num_hash(x: f64) -> u64 {
+    let bits: u64 = if x != x {
+        0x7ff8_0000_0000_0000u64
+    } else if x == 0.0f64 {
+        0u64
+    } else {
+        x.to_bits()
+    }
+    omap_mix(bits ^ 0x2545_f491_4f6c_dd1du64)
+}
+
+/// The hash `omap_key_hash_bigints` gives `key`, with the two kinds a hot loop passes (numbers
+/// and strings) hashed inline: same bits, no call.
+@inline
+priv fn bi_col_key_hash(vm: Vm, key: Slot) -> u64 {
+    if val_is_num(key) { return bi_col_num_hash(val_as_num(key)) }
+    if val_is_str(key) { return omap_mix(str_hash(vm.strs, val_as_id(key)) ^ 0x9e37_79b9_7f4a_7c15u64) }
+    omap_key_hash_bigints(vm.strs, vm.heap.bigints, key)
+}
+
+/// Mutable-VM variant of `bi_col_key_hash` that caches computed string hashes into `StrEntry.hash`.
+@inline
+priv fn bi_col_key_hash_mut(mut vm: Vm, key: Slot) -> u64 {
+    if val_is_num(key) { return bi_col_num_hash(val_as_num(key)) }
+    if val_is_str(key) { return omap_mix(str_hash_cache(mut vm.strs, val_as_id(key)) ^ 0x9e37_79b9_7f4a_7c15u64) }
+    omap_key_hash_bigints(vm.strs, vm.heap.bigints, key)
+}
+
+/// Whether `h`'s bucket chain holds an entry for `key` whose liveness is `want`. A tombstone stays
+/// chained until a rehash drops it, so this finds both twins of a delete-then-re-insert.
+priv fn bi_col_chain_twin(vm: Vm, mi: u64, h: u64, key: Slot, want: bool) -> bool {
+    let nb: u64 = vm.heap.maps[mi].buckets.len()
+    if nb == 0u64 { return false }
+    let at: i32 = vm.heap.maps[mi].buckets[h & (nb - 1u64)]
+    while at >= 0i32 {
+        let ci: u64 = at.to_u64()
+        if ci >= vm.heap.maps[mi].entries.len() { return false }
+        if vm.heap.maps[mi].entries[ci].alive == want && vm.heap.maps[mi].entries[ci].key_hash == h {
+            let ek: Slot = vm.heap.maps[mi].entries[ci].key
+            if omap_key_eq_bigints(vm.strs, vm.heap.bigints, ek, key) { return true }
+        }
+        at = vm.heap.maps[mi].entries[ci].next
+    }
+    false
+}
+
+/// After a set/add of `key` whose hash is `h`: a tombstone list is worth rewriting only when this
+/// insert left a dead twin of the same key behind, so the key a live cursor remembers still names
+/// the one entry a program can see. With no tombstone at all this costs one compare.
+priv fn bi_col_omap_tidy_hash(mut vm: Vm, mi: u64, key: Slot, h: u64) {
+    if mi >= vm.heap.maps.len() { return }
+    if vm.heap.maps[mi].entries.len() <= vm.heap.maps[mi].live_count { return }
+    if bi_col_chain_twin(vm, mi, h, key, false) { omap_compact(mut vm.heap.maps[mi]) }
+}
+
+/// The entry index of `key` (whose hash is `h`) in the omap `mi`, or `-1`: the bucket-chain probe
+/// of `omap_find_slot` inlined, with the key compare picked once per call by the key's kind, so a
+/// numeric chain costs one integer compare per entry and a string chain one id compare, a
+/// grow-backed pair a byte-length reject and one memcmp, before any content compare. Tombstones are
+/// stepped over exactly as the shared helper steps over them.
+@inline
+priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
+    let b_len: u64 = vm.heap.maps[mi].buckets.len()
+    if b_len == 0u64 { return -1i64 }
+    let mask: u64 = b_len - 1u64
+    let at: i32 = vm.heap.maps[mi].buckets[h & mask]
+    if val_is_num(key) {
+        // `-0` is already `+0` (bi_col_canon), so identical bits are the whole story but NaN's.
+        let nan_key: bool = std.f64.is_nan(val_as_num(key))
+        while at >= 0i32 {
+            let idx: u64 = at.to_u64()
+            if vm.heap.maps[mi].entries[idx].alive && vm.heap.maps[mi].entries[idx].key_hash == h {
+                let ek: Slot = vm.heap.maps[mi].entries[idx].key
+                let hit: bool = if nan_key {
+                    val_is_num(ek) && std.f64.is_nan(val_as_num(ek))
+                } else {
+                    ek.raw == key.raw
+                }
+                if hit { return at.to_i64() }
+            }
+            at = vm.heap.maps[mi].entries[idx].next
+        }
+        return -1i64
+    }
+    if val_is_str(key) {
+        let kid: u32 = val_as_id(key)
+        // A grow-backed key reads its ref once for the whole probe, so every entry the chain tries
+        // compares against hoisted bytes instead of walking back to `grow_refs`.
+        let k_at: u64 = kid.to_u64()
+        let k_live: bool = k_at < vm.strs.entries.len() && vm.strs.entries[k_at].alive
+        let k_ref: StrGrowRef = if k_live && k_at < vm.strs.grow_refs.len() {
+            vm.strs.grow_refs[k_at]
+        } else {
+            StrGrowRef { buf_id: STR_NO_GROW, off: 0u32, len: 0u32 }
+        }
+        let k_buf: u64 = k_ref.buf_id.to_u64()
+        let k_off: u64 = k_ref.off.to_u64()
+        let k_len: u64 = k_ref.len.to_u64()
+        let k_grow: bool = k_ref.buf_id != STR_NO_GROW && k_buf < vm.strs.grow_bufs.len() && k_off + k_len <= vm.strs.grow_bufs[k_buf].len()
+        while at >= 0i32 {
+            let idx: u64 = at.to_u64()
+            if vm.heap.maps[mi].entries[idx].alive && vm.heap.maps[mi].entries[idx].key_hash == h {
+                let ek: Slot = vm.heap.maps[mi].entries[idx].key
+                if val_is_str(ek) {
+                    let eid: u32 = val_as_id(ek)
+                    if eid == kid { return at.to_i64() }
+                    if k_grow {
+                        let e_at: u64 = eid.to_u64()
+                        if e_at < vm.strs.grow_refs.len() {
+                            let e_ref: StrGrowRef = vm.strs.grow_refs[e_at]
+                            let e_buf: u64 = e_ref.buf_id.to_u64()
+                            let e_off: u64 = e_ref.off.to_u64()
+                            let e_len: u64 = e_ref.len.to_u64()
+                            let e_ok: bool = e_ref.buf_id != STR_NO_GROW && e_buf < vm.strs.grow_bufs.len() && e_off + e_len <= vm.strs.grow_bufs[e_buf].len()
+                            if e_ok {
+                                if e_len != k_len {
+                                    at = vm.heap.maps[mi].entries[idx].next
+                                    continue
+                                }
+                                if e_at < vm.strs.entries.len() && vm.strs.entries[e_at].alive {
+                                    let x: [u8] = vm.strs.grow_bufs[e_buf].view_range(e_off, e_off + e_len)
+                                    let y: [u8] = vm.strs.grow_bufs[k_buf].view_range(k_off, k_off + k_len)
+                                    if std.bytes.eq(x, y) { return at.to_i64() }
+                                    at = vm.heap.maps[mi].entries[idx].next
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                    if str_eq(vm.strs, eid, kid) { return at.to_i64() }
+                }
+            }
+            at = vm.heap.maps[mi].entries[idx].next
+        }
+        return -1i64
+    }
+    while at >= 0i32 {
+        let idx: u64 = at.to_u64()
+        if vm.heap.maps[mi].entries[idx].alive && vm.heap.maps[mi].entries[idx].key_hash == h && omap_key_eq_bigints(vm.strs, vm.heap.bigints, vm.heap.maps[mi].entries[idx].key, key) {
+            return at.to_i64()
+        }
+        at = vm.heap.maps[mi].entries[idx].next
+    }
+    -1i64
+}
+
+/// Inserts `key` with the already-computed hash `h`, or overwrites the live entry `h` probes to,
+/// answering whether a new entry was appended. The append mirrors `omap_set_bigints` exactly, minus
+/// a second hash of `key`.
+priv fn bi_col_omap_put_hash(mut vm: Vm, mi: u64, key: Slot, val: Slot, h: u64) -> bool {
+    let found: i64 = bi_col_omap_find_fast(vm, mi, h, key)
+    if found >= 0i64 {
+        vm.heap.maps[mi].entries[found.to_u64()].val = val
+        return false
+    }
+    omap_grow_if_needed(mut vm.heap.maps[mi])
+    let idx: u64 = vm.heap.maps[mi].entries.len()
+    // The monotonic insertion sequence numbers this entry, so a dense forEach can resume after the
+    // last entry it visited even once compaction has shifted the indices under it.
+    let seq: u64 = vm.heap.maps[mi].next_seq
+    vm.heap.maps[mi].next_seq += 1u64
+    vm.heap.maps[mi].entries.push(MapEntry { key: key, val: val, key_hash: h, seq: seq, next: -1i32, alive: true })
+    omap_link(mut vm.heap.maps[mi], idx, h)
+    vm.heap.maps[mi].live_count += 1u64
+    true
+}
+
+/// Sets `key` to `val` in the omap `mp` with one hash and one probe, then tidies tombstones.
+priv fn bi_col_omap_set_fast(mut vm: Vm, mp: u32, key: Slot, val: Slot) {
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return }
+    let h: u64 = bi_col_key_hash_mut(mut vm, key)
+    // An overwrite appends nothing, so it cannot leave a dead twin of its own key behind: a delete
+    // that left one compacted the map and an insert that made one tidied it, so only a fresh insert
+    // carries on to the tombstone compare.
+    if !bi_col_omap_put_hash(mut vm, mi, key, val, h) { return }
+    if vm.heap.maps[mi].entries.len() != vm.heap.maps[mi].live_count {
+        bi_col_omap_tidy_hash(mut vm, mi, key, h)
+    }
+}
+
+/// The value stored for `key` in the omap `mp`, or `.None`, with one hash and one probe.
+priv fn bi_col_omap_get_fast(vm: Vm, mp: u32, key: Slot) -> Option<Slot> {
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return .None }
+    let h: u64 = bi_col_key_hash(vm, key)
+    let found: i64 = bi_col_omap_find_fast(vm, mi, h, key)
+    if found >= 0i64 { return .Some(vm.heap.maps[mi].entries[found.to_u64()].val) }
+    .None
+}
+
+/// Whether `key` is live in the omap `mp`, with one hash and one probe.
+priv fn bi_col_omap_has_fast(vm: Vm, mp: u32, key: Slot) -> bool {
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return false }
+    let h: u64 = bi_col_key_hash(vm, key)
+    bi_col_omap_find_fast(vm, mi, h, key) >= 0i64
+}
+
+/// Deletes `key` from the omap `mp` with ONE hash and ONE probe (the old pair hashed twice), then
+/// compacts only when a live twin of the key survives in `h`'s chain, or the tombstone slack is spent.
+priv fn bi_col_omap_delete_fast(mut vm: Vm, mp: u32, key: Slot) -> bool {
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return false }
+    let h: u64 = bi_col_key_hash_mut(mut vm, key)
+    let slot: i64 = bi_col_omap_find_fast(vm, mi, h, key)
+    if slot < 0i64 { return false }
+    let idx: u64 = slot.to_u64()
+    vm.heap.maps[mi].entries[idx].alive = false
+    vm.heap.maps[mi].live_count -= 1u64
+    if bi_col_chain_twin(vm, mi, h, key, true) {
+        omap_compact(mut vm.heap.maps[mi])
+    } else {
+        omap_maybe_compact(mut vm.heap.maps[mi])
+    }
+    true
+}
+
+/// Add `item` to the Set in `sp`'s `omap` payload.
+priv fn bi_col_set_add(mut vm: Vm, sp: u32, item: Slot) {
+    bi_col_omap_set_fast(mut vm, sp, bi_col_canon(item), SLOT_UNDEF)
+}
+
+/// Remove `item` from the Set in `sp`'s `omap` payload.
+priv fn bi_col_set_del(mut vm: Vm, sp: u32, item: Slot) -> bool {
+    bi_col_omap_delete_fast(mut vm, sp, bi_col_canon(item))
+}
+
+// ---------------------------------------------------------------------------
+// Map
+// ---------------------------------------------------------------------------
+
+/// `new Map(iterable)`: `[key, value]` pairs, read through the iteration protocol.
+priv fn bi_col_map_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !is_ctor {
+        vm_throw_type(mut vm, "Constructor Map requires 'new'")
+        return SLOT_UNDEF
+    }
+    let oid: u32 = heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())
+    let target: Slot = val_obj(oid)
+    let src: Slot = bi_col_arg(args, 0u64)
+    if !val_is_nullish(src) {
+        if !bi_col_fill_map(mut vm, target, src) { return SLOT_UNDEF }
+    }
+    target
+}
+
+/// Adds every `[key, value]` pair of `src` to the Map `target`.
+priv fn bi_col_fill_map(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let mp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
+    let got: Option<Slot> = iter_get(mut vm, src)
+    if got is .None { return false }
+    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    let key0: u32 = str_intern(mut vm.strs, "0")
+    let key1: u32 = str_intern(mut vm.strs, "1")
+    let done: bool = false
+    while !done {
+        let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+        if step is .None {
+            iter_close(mut vm, it)
+            return false
+        }
+        let (item, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
+        if finished {
+            done = true
+        } else if !val_is_obj(item) {
+            iter_close(mut vm, it)
+            vm_throw_type(mut vm, "new Map(...) expects [key, value] pairs as entry objects.")
+            return false
+        } else {
+            let first: Option<Slot> = ops_get_prop(mut vm, item, key0, false)
+            if first is .None {
+                iter_close(mut vm, it)
+                return false
+            }
+            let second: Option<Slot> = ops_get_prop(mut vm, item, key1, false)
+            if second is .None {
+                iter_close(mut vm, it)
+                return false
+            }
+            let k: Slot = bi_col_canon(if first is .Some(v) { v } else { SLOT_UNDEF })
+            let v: Slot = if second is .Some(x) { x } else { SLOT_UNDEF }
+            omap_heap_set(mut vm.heap, mp, vm.strs, k, v)
+            if !vm_check_limits(mut vm, 8u64) {
+                iter_close(mut vm, it)
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// `Map.prototype.size`.
+priv fn bi_col_map_size(mut vm: Vm, this_val: Slot) -> Slot {
+    let p: Option<u32> = bi_col_map_payload(this_val, vm)
+    if p is .None {
+        bi_col_bad_receiver(mut vm, "Map.prototype.size", this_val)
+        return SLOT_UNDEF
+    }
+    let mp: u32 = if p is .Some(v) { v } else { 0u32 }
+    val_num(omap_heap_size(vm.heap, mp).to_f64())
+}
+
+/// A `Map.prototype` `get`/`has`/`set`/`delete` call answered from the receiver's omap directly:
+/// no argument vector and no method-name lookup, and `.None` when the receiver is not a live `Map`
+/// or `op` names another method, so the caller falls back to `bi_col_map_proto` for its error.
+fn bi_col_map_direct(mut vm: Vm, op: u64, this_val: Slot, argc: u64, a0: Slot, a1: Slot) -> Option<Slot> {
+    let p: Option<u32> = bi_col_map_payload(this_val, vm)
+    if p is .None { return .None }
+    let mp: u32 = if p is .Some(v) { v } else { 0u32 }
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return .None }
+    // A missing argument is `undefined`, exactly as `bi_col_arg` answers it.
+    let key: Slot = bi_col_canon(if argc >= 1u64 { a0 } else { SLOT_UNDEF })
+    if op == BI_MP_GET {
+        let h: u64 = bi_col_key_hash(vm, key)
+        let found: i64 = bi_col_omap_find_fast(vm, mi, h, key)
+        if found >= 0i64 { return .Some(vm.heap.maps[mi].entries[found.to_u64()].val) }
+        return .Some(SLOT_UNDEF)
+    }
+    if op == BI_MP_HAS {
+        let h: u64 = bi_col_key_hash(vm, key)
+        return .Some(val_bool(bi_col_omap_find_fast(vm, mi, h, key) >= 0i64))
+    }
+    if op == BI_MP_SET {
+        // The insert allocates no object and runs no user code, so nothing is charged or pinned:
+        // `Map.prototype.set` answers the receiver, and so does this.
+        let val: Slot = if argc >= 2u64 { a1 } else { SLOT_UNDEF }
+        bi_col_omap_set_fast(mut vm, mp, key, val)
+        return .Some(this_val)
+    }
+    if op == BI_MP_DELETE {
+        return .Some(val_bool(bi_col_omap_delete_fast(mut vm, mp, key)))
+    }
+    .None
+}
+
+/// One `Map.prototype` method that reads its receiver directly. `set`, `get`, `has` and `delete`
+/// answer first: they are the methods a program calls in a loop.
+priv fn bi_col_map_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(this_val) {
+        bi_col_bad_receiver(mut vm, bi_col_map_op_name(op), this_val)
+        return SLOT_UNDEF
+    }
+    let oid: u64 = val_as_id(this_val).to_u64()
+    if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive || vm.heap.objs[oid].kind != KIND_MAP {
+        bi_col_bad_receiver(mut vm, bi_col_map_op_name(op), this_val)
+        return SLOT_UNDEF
+    }
+    let mp: u32 = vm.heap.objs[oid].payload
+    if op == BI_MP_SET {
+        // The hot insert reads its two slots directly; `bi_col_arg` is only an argument-past-the-end
+        // check, so the same `undefined` is spelled out here without a call.
+        let key: Slot = if args.len() >= 1u64 { bi_col_canon(args[0]) } else { SLOT_UNDEF }
+        let val: Slot = if args.len() >= 2u64 { args[1] } else { SLOT_UNDEF }
+        bi_col_omap_set_fast(mut vm, mp, key, val)
+        return this_val
+    }
+    if op == BI_MP_GET {
+        let key: Slot = bi_col_canon(bi_col_arg(args, 0u64))
+        let found: Option<Slot> = bi_col_omap_get_fast(vm, mp, key)
+        if found is .Some(v) { return v }
+        return SLOT_UNDEF
+    }
+    if op == BI_MP_HAS {
+        return val_bool(bi_col_omap_has_fast(vm, mp, bi_col_canon(bi_col_arg(args, 0u64))))
+    }
+    if op == BI_MP_DELETE {
+        return val_bool(bi_col_omap_delete_fast(mut vm, mp, bi_col_canon(bi_col_arg(args, 0u64))))
+    }
+    if op == BI_MP_GET_OR_INSERT {
+        let key: Slot = bi_col_canon(bi_col_arg(args, 0u64))
+        let found: Option<Slot> = bi_col_omap_get_fast(vm, mp, key)
+        if found is .Some(v) { return v }
+        let val: Slot = bi_col_arg(args, 1u64)
+        bi_col_omap_set_fast(mut vm, mp, key, val)
+        return val
+    }
+    if op == BI_MP_GET_OR_INSERT_COMPUTED {
+        let key: Slot = bi_col_canon(bi_col_arg(args, 0u64))
+        let found: Option<Slot> = bi_col_omap_get_fast(vm, mp, key)
+        if found is .Some(v) { return v }
+        let cb: Slot = bi_col_arg(args, 1u64)
+        if !bi_col_check_cb(mut vm, cb, "Map.getOrInsertComputed") { return SLOT_UNDEF }
+        let call_args: Vec<Slot> = []
+        call_args.push(key)
+        let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
+        if r is .None { return SLOT_UNDEF }
+        let v: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+        bi_col_omap_set_fast(mut vm, mp, key, v)
+        return v
+    }
+    if op == BI_MP_CLEAR {
+        omap_heap_clear(mut vm.heap, mp)
+        return SLOT_UNDEF
+    }
+    if op == BI_MP_KEYS {
+        return bi_col_make_iter(mut vm, this_val, ITER_MAP, 1u8)
+    }
+    if op == BI_MP_VALUES {
+        return bi_col_make_iter(mut vm, this_val, ITER_MAP, 0u8)
+    }
+    if op == BI_MP_ENTRIES {
+        return bi_col_make_iter(mut vm, this_val, ITER_MAP, 2u8)
+    }
+    bi_col_map_for_each(mut vm, mp, this_val, args)
+}
+
+/// `Map.prototype.forEach(callback, thisArg)`, visiting live keys with a dense walk: one array
+/// read per visit instead of an iterator object and a hash probe, and a `seq` cursor that resumes
+/// exactly where the iterator protocol would after a callback deleted, re-inserted or compacted
+/// entries, because a sequence number survives every index shift.
+priv fn bi_col_map_for_each(mut vm: Vm, mp: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let cb: Slot = bi_col_arg(args, 0u64)
+    if !bi_col_check_cb(mut vm, cb, "Map.forEach") { return SLOT_UNDEF }
+    let this_arg: Slot = bi_col_arg(args, 1u64)
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return SLOT_UNDEF }
+    // A pin exists only for an object: `undefined`, a number or a string thisArg never enters the
+    // helper, so the common call takes no pin work at all.
+    let pin_this: bool = val_is_obj(this_val)
+    let pin_cb: bool = val_is_obj(cb)
+    let pin_arg: bool = val_is_obj(this_arg)
+    let keep_this: u8 = if pin_this { bi_col_hold(mut vm, this_val) } else { 0u8 }
+    let keep_cb: u8 = if pin_cb { bi_col_hold(mut vm, cb) } else { 0u8 }
+    let keep_arg: u8 = if pin_arg { bi_col_hold(mut vm, this_arg) } else { 0u8 }
+    let call_args: Vec<Slot> = [SLOT_UNDEF, SLOT_UNDEF, this_val]
+    // The cursor is the `seq` of the entry last visited, not its key or index: a callback that
+    // deletes, re-inserts or compacts entries leaves every `seq` intact, so the walk resumes after
+    // exactly the entry ES2015 says it must and never revisits an entry it already saw.
+    let has_last: bool = false
+    let last_seq: u64 = 0u64
+    let next_hint: u64 = 0u64
+    let step: u64 = 0u64
+    let done: bool = false
+    while !done {
+        let n: u64 = vm.heap.maps[mi].entries.len()
+        let start: u64 = if !has_last {
+            0u64
+        } else {
+            omap_next_after_seq(vm.heap.maps[mi], last_seq, next_hint)
+        }
+        let k: u64 = start
+        while k < n && !vm.heap.maps[mi].entries[k].alive { k += 1u64 }
+        if k >= n {
+            done = true
+        } else {
+            let ek: Slot = vm.heap.maps[mi].entries[k].key
+            let ev: Slot = vm.heap.maps[mi].entries[k].val
+            last_seq = vm.heap.maps[mi].entries[k].seq
+            has_last = true
+            next_hint = k + 1u64
+            call_args[0] = ev
+            call_args[1] = ek
+            call_args[2] = this_val
+            let r: Option<Slot> = vm_call(mut vm, cb, this_arg, call_args)
+            if r is .None {
+                if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+                if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+                if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
+                return SLOT_UNDEF
+            }
+            if (step & 63u64) == 0u64 {
+                if !vm_check_limits(mut vm, 512u64) {
+                    if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+                    if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+                    if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
+                    return SLOT_UNDEF
+                }
+            }
+            step += 1u64
+        }
+    }
+    if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+    if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+    if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
+    SLOT_UNDEF
+}
+
+/// `Map.groupBy(items, callback)`: a Map from each callback key to the array of its items.
+priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let items: Slot = bi_col_arg(args, 0u64)
+    if val_is_nullish(items) {
+        vm_throw_type(mut vm, "Map.groupBy expects an iterable collection.")
+        return SLOT_UNDEF
+    }
+    let cb: Slot = bi_col_arg(args, 1u64)
+    if !bi_col_check_cb(mut vm, cb, "Map.groupBy") { return SLOT_UNDEF }
+    let oid: u32 = heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())
+    let mp: u32 = vm.heap.objs[oid.to_u64()].payload
+    let got: Option<Slot> = iter_get(mut vm, items)
+    if got is .None { return SLOT_UNDEF }
+    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    let index: u64 = 0u64
+    // One 2-slot argument vector for the whole walk: the callback pair (item, index) only changes
+    // in place, so the loop never allocates one per item.
+    let call_args: Vec<Slot> = [SLOT_UNDEF, SLOT_UNDEF]
+    let done: bool = false
+    while !done {
+        let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+        if step is .None {
+            iter_close(mut vm, it)
+            return SLOT_UNDEF
+        }
+        let (item, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
+        if finished {
+            done = true
+        } else {
+            call_args[0] = item
+            call_args[1] = val_num(index.to_f64())
+            let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
+            if r is .None {
+                iter_close(mut vm, it)
+                return SLOT_UNDEF
+            }
+            let key: Slot = bi_col_canon(if r is .Some(x) { x } else { SLOT_UNDEF })
+            bi_col_group_add(mut vm, mp, key, item)
+            index += 1u64
+            if !vm_check_limits(mut vm, 8u64) {
+                iter_close(mut vm, it)
+                return SLOT_UNDEF
+            }
+        }
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    val_obj(oid)
+}
+
+/// Appends `item` to the array for `key` in the group Map `mp`, creating it when absent.
+priv fn bi_col_group_add(mut vm: Vm, mp: u32, key: Slot, item: Slot) {
+    let found: Option<Slot> = bi_col_omap_get_fast(vm, mp, key)
+    if found is .Some(slot) {
+        let aid: u32 = val_as_id(slot)
+        let ap: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
+        vm.heap.arrays[ap].push(item)
+        return
+    }
+    let arr: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let ap: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
+    vm.heap.arrays[ap].push(item)
+    bi_col_omap_set_fast(mut vm, mp, key, val_obj(arr))
+}
+
+// ---------------------------------------------------------------------------
+// Set
+// ---------------------------------------------------------------------------
+
+/// `new Set(iterable)`.
+priv fn bi_col_set_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !is_ctor {
+        vm_throw_type(mut vm, "Constructor Set requires 'new'")
+        return SLOT_UNDEF
+    }
+    let oid: u32 = heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32())
+    let target: Slot = val_obj(oid)
+    let src: Slot = bi_col_arg(args, 0u64)
+    if !val_is_nullish(src) {
+        if !bi_col_fill_set(mut vm, target, src) { return SLOT_UNDEF }
+    }
+    target
+}
+
+/// Adds every value of `src` to the Set `target`.
+priv fn bi_col_fill_set(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let sp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
+    let got: Option<Slot> = iter_get(mut vm, src)
+    if got is .None { return false }
+    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    let done: bool = false
+    while !done {
+        let value: Option<Slot> = bi_col_step(mut vm, it)
+        if value is .None {
+            done = true
+        } else {
+            let item: Slot = if value is .Some(v) { v } else { SLOT_UNDEF }
+            omap_heap_set(mut vm.heap, sp, vm.strs, bi_col_canon(item), SLOT_UNDEF)
+            if !vm_check_limits(mut vm, 8u64) {
+                iter_close(mut vm, it)
+                return false
+            }
+        }
+    }
+    if vm.has_exception || vm.has_fatal { return false }
+    true
+}
+
+/// `Set.prototype.size`.
+priv fn bi_col_set_size(mut vm: Vm, this_val: Slot) -> Slot {
+    let p: Option<u32> = bi_col_set_payload(this_val, vm)
+    if p is .None {
+        bi_col_bad_receiver(mut vm, "Set.prototype.size", this_val)
+        return SLOT_UNDEF
+    }
+    let sp: u32 = if p is .Some(v) { v } else { 0u32 }
+    val_num(omap_heap_size(vm.heap, sp).to_f64())
+}
+
+/// A `Set.prototype` `has`/`add`/`delete` call answered from the receiver's omap directly: no
+/// argument vector and no method-name lookup, and `.None` when the receiver is not a live `Set` or
+/// `op` names another method, so the caller falls back to `bi_col_set_proto` for its error.
+fn bi_col_set_direct(mut vm: Vm, op: u64, this_val: Slot, argc: u64, a0: Slot) -> Option<Slot> {
+    let p: Option<u32> = bi_col_set_payload(this_val, vm)
+    if p is .None { return .None }
+    let sp: u32 = if p is .Some(v) { v } else { 0u32 }
+    let mi: u64 = sp.to_u64()
+    if mi >= vm.heap.maps.len() { return .None }
+    // A missing argument is `undefined`, exactly as `bi_col_arg` answers it.
+    let item: Slot = bi_col_canon(if argc >= 1u64 { a0 } else { SLOT_UNDEF })
+    if op == BI_SP_HAS {
+        let h: u64 = bi_col_key_hash(vm, item)
+        return .Some(val_bool(bi_col_omap_find_fast(vm, mi, h, item) >= 0i64))
+    }
+    if op == BI_SP_ADD {
+        // The insert allocates no object and runs no user code, so nothing is charged or pinned:
+        // `Set.prototype.add` answers the receiver, and so does this.
+        bi_col_omap_set_fast(mut vm, sp, item, SLOT_UNDEF)
+        return .Some(this_val)
+    }
+    if op == BI_SP_DELETE {
+        return .Some(val_bool(bi_col_omap_delete_fast(mut vm, sp, item)))
+    }
+    .None
+}
+
+/// One `Set.prototype` method that reads its receiver directly. `add`, `has` and `delete` answer
+/// first: they are the methods a program calls in a loop.
+priv fn bi_col_set_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(this_val) {
+        bi_col_bad_receiver(mut vm, bi_col_set_op_name(op), this_val)
+        return SLOT_UNDEF
+    }
+    let oid: u64 = val_as_id(this_val).to_u64()
+    if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive || vm.heap.objs[oid].kind != KIND_SET {
+        bi_col_bad_receiver(mut vm, bi_col_set_op_name(op), this_val)
+        return SLOT_UNDEF
+    }
+    let sp: u32 = vm.heap.objs[oid].payload
+    if op == BI_SP_ADD {
+        // The hot insert reads its slot directly; a missing one is `undefined`, as `bi_col_arg` says.
+        let item: Slot = if args.len() >= 1u64 { bi_col_canon(args[0]) } else { SLOT_UNDEF }
+        bi_col_omap_set_fast(mut vm, sp, item, SLOT_UNDEF)
+        return this_val
+    }
+    if op == BI_SP_HAS {
+        return val_bool(bi_col_omap_has_fast(vm, sp, bi_col_canon(bi_col_arg(args, 0u64))))
+    }
+    if op == BI_SP_DELETE {
+        return val_bool(bi_col_omap_delete_fast(mut vm, sp, bi_col_canon(bi_col_arg(args, 0u64))))
+    }
+    if op == BI_SP_CLEAR {
+        omap_heap_clear(mut vm.heap, sp)
+        return SLOT_UNDEF
+    }
+    if op == BI_SP_VALUES {
+        return bi_col_make_iter(mut vm, this_val, ITER_SET, 0u8)
+    }
+    if op == BI_SP_ENTRIES {
+        return bi_col_make_iter(mut vm, this_val, ITER_SET, 2u8)
+    }
+    if op == BI_SP_FOR_EACH {
+        return bi_col_set_for_each(mut vm, sp, this_val, args)
+    }
+    bi_col_set_method(mut vm, op, this_val, sp, args)
+}
+
+/// `Set.prototype.forEach(callback, thisArg)`, visiting live values with the dense walk
+/// `bi_col_map_for_each` uses: one array read per visit and the same `seq` cursor rule.
+priv fn bi_col_set_for_each(mut vm: Vm, sp: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let cb: Slot = bi_col_arg(args, 0u64)
+    if !bi_col_check_cb(mut vm, cb, "Set.forEach") { return SLOT_UNDEF }
+    let this_arg: Slot = bi_col_arg(args, 1u64)
+    let mi: u64 = sp.to_u64()
+    if mi >= vm.heap.maps.len() { return SLOT_UNDEF }
+    // A pin exists only for an object: `undefined`, a number or a string thisArg never enters the
+    // helper, so the common call takes no pin work at all.
+    let pin_this: bool = val_is_obj(this_val)
+    let pin_cb: bool = val_is_obj(cb)
+    let pin_arg: bool = val_is_obj(this_arg)
+    let keep_this: u8 = if pin_this { bi_col_hold(mut vm, this_val) } else { 0u8 }
+    let keep_cb: u8 = if pin_cb { bi_col_hold(mut vm, cb) } else { 0u8 }
+    let keep_arg: u8 = if pin_arg { bi_col_hold(mut vm, this_arg) } else { 0u8 }
+    let call_args: Vec<Slot> = [SLOT_UNDEF, SLOT_UNDEF, this_val]
+    // The cursor is the `seq` of the entry last visited, not its key or index: a callback that
+    // deletes, re-inserts or compacts entries leaves every `seq` intact, so the walk resumes after
+    // exactly the entry ES2015 says it must and never revisits an entry it already saw.
+    let has_last: bool = false
+    let last_seq: u64 = 0u64
+    let next_hint: u64 = 0u64
+    let step: u64 = 0u64
+    let done: bool = false
+    while !done {
+        let n: u64 = vm.heap.maps[mi].entries.len()
+        let start: u64 = if !has_last {
+            0u64
+        } else {
+            omap_next_after_seq(vm.heap.maps[mi], last_seq, next_hint)
+        }
+        let k: u64 = start
+        while k < n && !vm.heap.maps[mi].entries[k].alive { k += 1u64 }
+        if k >= n {
+            done = true
+        } else {
+            let ek: Slot = vm.heap.maps[mi].entries[k].key
+            last_seq = vm.heap.maps[mi].entries[k].seq
+            has_last = true
+            next_hint = k + 1u64
+            call_args[0] = ek
+            call_args[1] = ek
+            call_args[2] = this_val
+            let r: Option<Slot> = vm_call(mut vm, cb, this_arg, call_args)
+            if r is .None {
+                if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+                if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+                if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
+                return SLOT_UNDEF
+            }
+            if (step & 63u64) == 0u64 {
+                if !vm_check_limits(mut vm, 512u64) {
+                    if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+                    if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+                    if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
+                    return SLOT_UNDEF
+                }
+            }
+            step += 1u64
+        }
+    }
+    if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+    if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+    if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
+    SLOT_UNDEF
+}
+
+/// A copy of the Set in `sp`'s `omap` payload, with room for every live key reserved up front.
+priv fn bi_col_set_copy(mut vm: Vm, sp: u32) -> u32 {
+    let nid: u32 = heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32())
+    let np: u32 = vm.heap.objs[nid.to_u64()].payload
+    let si: u64 = sp.to_u64()
+    let n: u64 = vm.heap.maps[si].entries.len()
+    let live: u64 = vm.heap.maps[si].live_count
+    vm.heap.maps[np.to_u64()].entries.reserve(live)
+    let i: u64 = 0u64
+    while i < n {
+        if vm.heap.maps[si].entries[i].alive {
+            let k: Slot = vm.heap.maps[si].entries[i].key
+            bi_col_omap_set_fast(mut vm, np, k, SLOT_UNDEF)
+        }
+        i += 1u64
+    }
+    nid
+}
+/// The seven ES2025 Set composition methods, over a `Set` or any Set-like object.
+priv fn bi_col_set_method(mut vm: Vm, op: u64, this_val: Slot, sp: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let short: str = bi_col_set_short_name(op)
+    let other: Slot = bi_col_arg(args, 0u64)
+    if !val_is_obj(other) || ops_obj_kind(vm, val_as_id(other)) == KIND_NAMESPACE {
+        vm_throw_type(mut vm, "Set.${short} expects a Set-like object.")
+        return SLOT_UNDEF
+    }
+    let size_key: u32 = str_intern(mut vm.strs, "size")
+    let size_raw: Option<Slot> = ops_get_prop(mut vm, other, size_key, false)
+    if size_raw is .None { return SLOT_UNDEF }
+    let size_slot: Slot = if size_raw is .Some(v) { v } else { SLOT_UNDEF }
+    let size_num: Option<f64> = ops_to_number(mut vm, size_slot)
+    if size_num is .None { return SLOT_UNDEF }
+    let size: f64 = if size_num is .Some(v) { v } else { std.f64.NAN }
+    if std.f64.is_nan(size) {
+        vm_throw_type(mut vm, "Set.${short} received a Set-like object with an invalid size.")
+        return SLOT_UNDEF
+    }
+    if size < 0.0 {
+        vm_throw_range(mut vm, "Set.${short} received a Set-like object with a negative size.")
+        return SLOT_UNDEF
+    }
+    let has_key: u32 = str_intern(mut vm.strs, "has")
+    let keys_key: u32 = str_intern(mut vm.strs, "keys")
+    let has_raw: Option<Slot> = ops_get_prop(mut vm, other, has_key, false)
+    if has_raw is .None { return SLOT_UNDEF }
+    let has_fn: Slot = if has_raw is .Some(v) { v } else { SLOT_UNDEF }
+    let keys_raw: Option<Slot> = ops_get_prop(mut vm, other, keys_key, false)
+    if keys_raw is .None { return SLOT_UNDEF }
+    let keys_fn: Slot = if keys_raw is .Some(v) { v } else { SLOT_UNDEF }
+    if !ops_is_callable(vm, has_fn) || !ops_is_callable(vm, keys_fn) {
+        vm_throw_type(mut vm, "Set.${short} expects callable 'has' and 'keys' methods.")
+        return SLOT_UNDEF
+    }
+    let own: u64 = omap_heap_size(vm.heap, sp)
+    if op == BI_SP_IS_SUBSET_OF && own.to_f64() > size { return SLOT_FALSE }
+    if op == BI_SP_IS_SUPERSET_OF && own.to_f64() < size { return SLOT_FALSE }
+    let res: u32 = 0u32
+    if op == BI_SP_INTERSECTION {
+        res = heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32())
+    } else if op == BI_SP_UNION || op == BI_SP_DIFFERENCE || op == BI_SP_SYMMETRIC_DIFFERENCE {
+        res = bi_col_set_copy(mut vm, sp)
+    }
+    let rp: u32 = if res == 0u32 { 0u32 } else { vm.heap.objs[res.to_u64()].payload }
+    let asks: bool = op == BI_SP_IS_SUBSET_OF || ((op == BI_SP_INTERSECTION || op == BI_SP_DIFFERENCE || op == BI_SP_IS_DISJOINT_FROM) && own.to_f64() <= size)
+    if asks {
+        let src: Slot = if op == BI_SP_DIFFERENCE { val_obj(res) } else { this_val }
+        let it: Slot = bi_col_make_iter(mut vm, src, ITER_SET, 0u8)
+        // One 1-slot argument vector for the whole walk: 'has' is called once per item.
+        let call_args: Vec<Slot> = []
+        call_args.push(SLOT_UNDEF)
+        let done: bool = false
+        while !done {
+            let item_opt: Option<Slot> = bi_col_step(mut vm, it)
+            if item_opt is .None {
+                done = true
+            } else {
+                let item: Slot = if item_opt is .Some(v) { v } else { SLOT_UNDEF }
+                call_args[0] = item
+                let found_opt: Option<Slot> = vm_call(mut vm, has_fn, other, call_args)
+                if found_opt is .None { return SLOT_UNDEF }
+                let found_slot: Slot = if found_opt is .Some(v) { v } else { SLOT_UNDEF }
+                let found: bool = ops_truthy(vm, found_slot)
+                if op == BI_SP_INTERSECTION {
+                    if found { bi_col_set_add(mut vm, rp, item) }
+                } else if op == BI_SP_DIFFERENCE {
+                    if found { bi_col_set_del(mut vm, rp, item) }
+                } else if op == BI_SP_IS_SUBSET_OF {
+                    if !found { return SLOT_FALSE }
+                } else if op == BI_SP_IS_DISJOINT_FROM {
+                    if found { return SLOT_FALSE }
+                }
+                if !vm_check_limits(mut vm, 8u64) { return SLOT_UNDEF }
+            }
+        }
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if op == BI_SP_IS_SUBSET_OF || op == BI_SP_IS_DISJOINT_FROM { return SLOT_TRUE }
+        return val_obj(res)
+    }
+    let keys_args: Vec<Slot> = []
+    let keys_got: Option<Slot> = vm_call(mut vm, keys_fn, other, keys_args)
+    if keys_got is .None { return SLOT_UNDEF }
+    let keys_val: Slot = if keys_got is .Some(v) { v } else { SLOT_UNDEF }
+    if !val_is_obj(keys_val) {
+        vm_throw_type(mut vm, "Set.${short} expects 'keys' to return an iterator object.")
+        return SLOT_UNDEF
+    }
+    let is_arr_keys: bool = ops_obj_kind(vm, val_as_id(keys_val)) == KIND_ARRAY
+    let it: Slot = keys_val
+    let cached_next: Slot = SLOT_UNDEF
+    if is_arr_keys {
+        let wrapped: Option<Slot> = iter_get(mut vm, keys_val)
+        if wrapped is .None { return SLOT_UNDEF }
+        it = if wrapped is .Some(v) { v } else { SLOT_UNDEF }
+    } else {
+        let nf: Option<Slot> = ops_get_prop(mut vm, keys_val, ATOM_NEXT, false)
+        if nf is .None { return SLOT_UNDEF }
+        cached_next = if nf is .Some(v) { v } else { SLOT_UNDEF }
+        if !ops_is_callable(vm, cached_next) {
+            vm_throw_type(mut vm, "The called value is not a function.")
+            return SLOT_UNDEF
+        }
+    }
+    let done: bool = false
+    while !done {
+        let value: Option<Slot> = if is_arr_keys {
+            bi_col_step(mut vm, it)
+        } else {
+            let called: Option<Slot> = vm_call(mut vm, cached_next, it, [])
+            if called is .None {
+                return SLOT_UNDEF
+            }
+            let r_obj: Slot = if called is .Some(x) { x } else { SLOT_UNDEF }
+            if !val_is_obj(r_obj) {
+                vm_throw_type(mut vm, "Iterator next() result must be an object.")
+                return SLOT_UNDEF
+            }
+            let d_opt: Option<Slot> = ops_get_prop(mut vm, r_obj, ATOM_DONE, false)
+            if d_opt is .None { return SLOT_UNDEF }
+            let is_done: bool = ops_truthy(vm, if d_opt is .Some(dv) { dv } else { SLOT_FALSE })
+            if is_done {
+                .None
+            } else {
+                let v_opt: Option<Slot> = ops_get_prop(mut vm, r_obj, ATOM_VALUE, false)
+                if v_opt is .None { return SLOT_UNDEF }
+                .Some(if v_opt is .Some(vv) { vv } else { SLOT_UNDEF })
+            }
+        }
+        if value is .None {
+            done = true
+        } else {
+            let item: Slot = if value is .Some(v) { v } else { SLOT_UNDEF }
+            let found: bool = omap_heap_has(vm.heap, sp, vm.strs, bi_col_canon(item))
+            if op == BI_SP_UNION {
+                bi_col_set_add(mut vm, rp, item)
+            } else if op == BI_SP_INTERSECTION {
+                if found { bi_col_set_add(mut vm, rp, item) }
+            } else if op == BI_SP_DIFFERENCE {
+                if found { bi_col_set_del(mut vm, rp, item) }
+            } else if op == BI_SP_SYMMETRIC_DIFFERENCE {
+                if found { bi_col_set_del(mut vm, rp, item) } else { bi_col_set_add(mut vm, rp, item) }
+            } else if op == BI_SP_IS_SUPERSET_OF {
+                if !found { return SLOT_FALSE }
+            } else if op == BI_SP_IS_DISJOINT_FROM {
+                if found { return SLOT_FALSE }
+            }
+            if !vm_check_limits(mut vm, 8u64) { return SLOT_UNDEF }
+        }
+    }
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if op == BI_SP_IS_SUPERSET_OF || op == BI_SP_IS_DISJOINT_FROM { return SLOT_TRUE }
+    val_obj(res)
+}
+
+// ---------------------------------------------------------------------------
+// WeakMap and WeakSet
+// ---------------------------------------------------------------------------
+
+/// `new WeakMap(iterable)`.
+priv fn bi_col_weakmap_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !is_ctor {
+        vm_throw_type(mut vm, "Constructor WeakMap requires 'new'.")
+        return SLOT_UNDEF
+    }
+    let oid: u32 = heap_alloc_weakmap(mut vm.heap, vm.protos.weakmap_proto.to_i32())
+    let target: Slot = val_obj(oid)
+    let src: Slot = bi_col_arg(args, 0u64)
+    if !val_is_nullish(src) {
+        if !bi_col_fill_weakmap(mut vm, target, src) { return SLOT_UNDEF }
+    }
+    target
+}
+
+/// Adds every `[key, value]` pair of `src` to the WeakMap `target`.
+priv fn bi_col_fill_weakmap(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let mp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
+    let got: Option<Slot> = iter_get(mut vm, src)
+    if got is .None { return false }
+    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    let key0: u32 = str_intern(mut vm.strs, "0")
+    let key1: u32 = str_intern(mut vm.strs, "1")
+    let done: bool = false
+    while !done {
+        let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+        if step is .None {
+            iter_close(mut vm, it)
+            return false
+        }
+        let (item, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
+        if finished {
+            done = true
+        } else if !val_is_obj(item) {
+            iter_close(mut vm, it)
+            vm_throw_type(mut vm, "new WeakMap(...) expects [key, value] pairs as entry objects.")
+            return false
+        } else {
+            let first: Option<Slot> = ops_get_prop(mut vm, item, key0, false)
+            if first is .None {
+                iter_close(mut vm, it)
+                return false
+            }
+            let second: Option<Slot> = ops_get_prop(mut vm, item, key1, false)
+            if second is .None {
+                iter_close(mut vm, it)
+                return false
+            }
+            let k: Slot = if first is .Some(v) { v } else { SLOT_UNDEF }
+            let v: Slot = if second is .Some(x) { x } else { SLOT_UNDEF }
+            if !val_is_obj(k) || ops_obj_kind(vm, val_as_id(k)) == KIND_NAMESPACE {
+                iter_close(mut vm, it)
+                let desc: str = ops_describe(vm, k)
+                vm_throw_type(mut vm, "Invalid value used as weak map key: ${desc} cannot be held weakly.")
+                return false
+            }
+            omap_heap_set(mut vm.heap, mp, vm.strs, k, v)
+            if !vm_check_limits(mut vm, 8u64) {
+                iter_close(mut vm, it)
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// One `WeakMap.prototype` method.
+priv fn bi_col_weakmap_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let name: str = if op == BI_WMP_GET { "WeakMap.prototype.get" } else if op == BI_WMP_HAS { "WeakMap.prototype.has" } else if op == BI_WMP_SET { "WeakMap.prototype.set" } else if op == BI_WMP_DELETE { "WeakMap.prototype.delete" } else if op == BI_WMP_GET_OR_INSERT { "WeakMap.prototype.getOrInsert" } else { "WeakMap.prototype.getOrInsertComputed" }
+    let p: Option<u32> = bi_col_weakmap_payload(this_val, vm)
+    if p is .None {
+        bi_col_bad_receiver(mut vm, name, this_val)
+        return SLOT_UNDEF
+    }
+    let mp: u32 = if p is .Some(v) { v } else { 0u32 }
+    let key: Slot = bi_col_arg(args, 0u64)
+    if op == BI_WMP_GET {
+        if !val_is_obj(key) { return SLOT_UNDEF }
+        let found: Option<Slot> = omap_heap_get(vm.heap, mp, vm.strs, key)
+        return found ?? SLOT_UNDEF
+    }
+    if op == BI_WMP_HAS {
+        if !val_is_obj(key) { return SLOT_FALSE }
+        return val_bool(omap_heap_has(vm.heap, mp, vm.strs, key))
+    }
+    if op == BI_WMP_DELETE {
+        if !val_is_obj(key) { return SLOT_FALSE }
+        return val_bool(omap_heap_delete(mut vm.heap, mp, vm.strs, key))
+    }
+    if op == BI_WMP_SET {
+        if !val_is_obj(key) || ops_obj_kind(vm, val_as_id(key)) == KIND_NAMESPACE {
+            let desc: str = ops_describe(vm, key)
+            vm_throw_type(mut vm, "Invalid value used as weak map key: ${desc} cannot be held weakly.")
+            return SLOT_UNDEF
+        }
+        let val: Slot = bi_col_arg(args, 1u64)
+        omap_heap_set(mut vm.heap, mp, vm.strs, key, val)
+        return this_val
+    }
+    if !val_is_obj(key) || ops_obj_kind(vm, val_as_id(key)) == KIND_NAMESPACE {
+        let desc: str = ops_describe(vm, key)
+        vm_throw_type(mut vm, "Invalid value used as weak map key: ${desc} cannot be held weakly.")
+        return SLOT_UNDEF
+    }
+    let found: Option<Slot> = omap_heap_get(vm.heap, mp, vm.strs, key)
+    if found is .Some(v) { return v }
+    if op == BI_WMP_GET_OR_INSERT {
+        let val: Slot = bi_col_arg(args, 1u64)
+        omap_heap_set(mut vm.heap, mp, vm.strs, key, val)
+        return val
+    }
+    let cb: Slot = bi_col_arg(args, 1u64)
+    if !bi_col_check_cb(mut vm, cb, "WeakMap.getOrInsertComputed") { return SLOT_UNDEF }
+    let call_args: Vec<Slot> = []
+    call_args.push(key)
+    let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
+    if r is .None { return SLOT_UNDEF }
+    let v: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
+    omap_heap_set(mut vm.heap, mp, vm.strs, key, v)
+    v
+}
+
+/// `new WeakSet(iterable)`.
+priv fn bi_col_weakset_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !is_ctor {
+        vm_throw_type(mut vm, "Constructor WeakSet requires 'new'.")
+        return SLOT_UNDEF
+    }
+    let oid: u32 = heap_alloc_weakset(mut vm.heap, vm.protos.weakset_proto.to_i32())
+    let target: Slot = val_obj(oid)
+    let src: Slot = bi_col_arg(args, 0u64)
+    if !val_is_nullish(src) {
+        if !bi_col_fill_weakset(mut vm, target, src) { return SLOT_UNDEF }
+    }
+    target
+}
+
+/// Adds every value of `src` to the WeakSet `target`.
+priv fn bi_col_fill_weakset(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let sp: u32 = vm.heap.objs[val_as_id(target).to_u64()].payload
+    let got: Option<Slot> = iter_get(mut vm, src)
+    if got is .None { return false }
+    let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    let done: bool = false
+    while !done {
+        let value: Option<Slot> = bi_col_step(mut vm, it)
+        if value is .None {
+            done = true
+        } else {
+            let item: Slot = if value is .Some(v) { v } else { SLOT_UNDEF }
+            if !val_is_obj(item) || ops_obj_kind(vm, val_as_id(item)) == KIND_NAMESPACE {
+                iter_close(mut vm, it)
+                let desc: str = ops_describe(vm, item)
+                vm_throw_type(mut vm, "Invalid value used in weak set: ${desc} cannot be held weakly.")
+                return false
+            }
+            omap_heap_set(mut vm.heap, sp, vm.strs, item, SLOT_UNDEF)
+            if !vm_check_limits(mut vm, 8u64) {
+                iter_close(mut vm, it)
+                return false
+            }
+        }
+    }
+    if vm.has_exception || vm.has_fatal { return false }
+    true
+}
+
+/// One `WeakSet.prototype` method.
+priv fn bi_col_weakset_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot {
+    let name: str = if op == BI_WSP_HAS { "WeakSet.prototype.has" } else if op == BI_WSP_ADD { "WeakSet.prototype.add" } else { "WeakSet.prototype.delete" }
+    let p: Option<u32> = bi_col_weakset_payload(this_val, vm)
+    if p is .None {
+        bi_col_bad_receiver(mut vm, name, this_val)
+        return SLOT_UNDEF
+    }
+    let sp: u32 = if p is .Some(v) { v } else { 0u32 }
+    let key: Slot = bi_col_arg(args, 0u64)
+    if op == BI_WSP_HAS {
+        if !val_is_obj(key) { return SLOT_FALSE }
+        return val_bool(omap_heap_has(vm.heap, sp, vm.strs, key))
+    }
+    if op == BI_WSP_DELETE {
+        if !val_is_obj(key) { return SLOT_FALSE }
+        return val_bool(omap_heap_delete(mut vm.heap, sp, vm.strs, key))
+    }
+    if !val_is_obj(key) || ops_obj_kind(vm, val_as_id(key)) == KIND_NAMESPACE {
+        let desc: str = ops_describe(vm, key)
+        vm_throw_type(mut vm, "Invalid value used in weak set: ${desc} cannot be held weakly.")
+        return SLOT_UNDEF
+    }
+    omap_heap_set(mut vm.heap, sp, vm.strs, key, SLOT_UNDEF)
+    this_val
+}
+
+// ---------------------------------------------------------------------------
+// BigInt
+// ---------------------------------------------------------------------------
+
+/// Allocates a BigInt value and returns its slot.
+priv fn bi_big_alloc(mut vm: Vm, move b: BigIntVal) -> Slot {
+    val_big(heap_alloc_bigint(mut vm.heap, b))
+}
+
+/// `true` when the trimmed text is a BigInt literal's body (an empty text is the zero literal).
+priv fn bi_big_text_valid(t: str) -> bool {
+    if t.len == 0u64 { return true }
+    let i: u64 = 0u64
+    let b0: u8 = t.byte(0u64)
+    if b0 == '+' || b0 == '-' { i = 1u64 }
+    if i >= t.len { return false }
+    if i == 0u64 && t.len > 2u64 && t.byte(0u64) == '0' {
+        let c: u8 = t.byte(1u64) | 32u8
+        if c == 'x' || c == 'o' || c == 'b' {
+            let radix: u32 = if c == 'x' { 16u32 } else if c == 'o' { 8u32 } else { 2u32 }
+            let j: u64 = 2u64
+            while j < t.len {
+                if val_digit_value(t.byte(j), radix) < 0i32 { return false }
+                j += 1u64
+            }
+            return true
+        }
+    }
+    let j: u64 = i
+    while j < t.len {
+        if val_digit_value(t.byte(j), 10u32) < 0i32 { return false }
+        j += 1u64
+    }
+    true
+}
+
+/// ToBigInt from a string: the value, or `.None` after recording a `SyntaxError` or `RangeError`.
+priv fn bi_big_parse_value(mut vm: Vm, text: str) -> Option<BigIntVal> {
+    let t: str = val_trim_js_ws(text)
+    if !bi_big_text_valid(t) {
+        let shown: str = if t.len > 64u64 {
+            let cut: u64 = 64u64
+            while cut > 0u64 && (t.byte(cut) & 0xc0u8) == 0x80u8 { cut -= 1u64 }
+            let buf: Vec<u8> = []
+            let bi: u64 = 0u64
+            while bi < cut { buf.push(t.byte(bi)); bi += 1u64 }
+            std.text.from_utf8_lossy(buf.view_of())
+        } else {
+            t.clone()
+        }
+        vm_throw_syntax(mut vm, "Cannot convert \"${shown}\" to a BigInt.")
+        return .None
+    }
+    if t.len == 0u64 { return .Some(big_zero()) }
+    if t.len.to_f64() > BIG_MAX_BITS.to_f64() + 2.0 {
+        vm_throw_range(mut vm, "Maximum BigInt size exceeded")
+        return .None
+    }
+    let parsed: Option<BigIntVal> = big_from_str(t)
+    if parsed is .None {
+        vm_throw_range(mut vm, "Maximum BigInt size exceeded")
+        return .None
+    }
+    parsed
+}
+
+/// ToBigInt on any value, number included (the `BigInt()` conversion and `asIntN`/`asUintN`).
+priv fn bi_big_to_big(mut vm: Vm, v: Slot) -> Option<BigIntVal> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_big(v) { return .Some(vm.heap.bigints[val_as_id(v).to_u64()].clone()) }
+    if val_is_bool(v) { return .Some(big_from_u64(if val_as_bool(v) { 1u64 } else { 0u64 })) }
+    if val_is_str(v) { return bi_big_parse_value(mut vm, str_get_utf8(vm.strs, val_as_id(v))) }
+    if val_is_obj(v) {
+        let prim_raw: Option<Slot> = ops_to_primitive(mut vm, v, HINT_NUMBER)
+        if prim_raw is .None { return .None }
+        let prim: Slot = if prim_raw is .Some(x) { x } else { SLOT_UNDEF }
+        if val_is_big(prim) { return .Some(vm.heap.bigints[val_as_id(prim).to_u64()].clone()) }
+        if val_is_bool(prim) { return .Some(big_from_u64(if val_as_bool(prim) { 1u64 } else { 0u64 })) }
+        if val_is_str(prim) { return bi_big_parse_value(mut vm, str_get_utf8(vm.strs, val_as_id(prim))) }
+        vm_throw_type(mut vm, "Cannot convert ${bi_big_describe(prim)} to a BigInt.")
+        return .None
+    }
+    vm_throw_type(mut vm, "Cannot convert ${bi_big_describe(v)} to a BigInt.")
+    return .None
+}
+
+/// The BigInt `this` of a prototype method: a primitive BigInt or the one a wrapper boxes.
+priv fn bi_big_this(vm: Vm, v: Slot) -> Slot {
+    if val_is_big(v) { return v }
+    if val_is_obj(v) {
+        let id: u32 = val_as_id(v)
+        let at: u64 = id.to_u64()
+        if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_BOXED_PRIM {
+            let p: u64 = vm.heap.objs[at].payload.to_u64()
+            if p < vm.heap.boxed_prims.len() {
+                let inner: Slot = vm.heap.boxed_prims[p]
+                if val_is_big(inner) { return inner }
+            }
+        }
+    }
+    v
+}
+
+/// A short description for a BigInt conversion error.
+priv fn bi_big_describe(v: Slot) -> str {
+    if val_is_undef(v) { return "undefined" }
+    if val_is_null(v) { return "null" }
+    if val_is_num(v) { return "a number" }
+    if val_is_str(v) { return "a string" }
+    if val_is_sym(v) { return "a symbol" }
+    if val_is_obj(v) { return "an object" }
+    "a value"
+}
+
+/// The `BigInt(value)` call; `new BigInt(...)` is refused by the constructor flag.
+priv fn bi_big_call(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if is_ctor {
+        vm_throw_type(mut vm, "BigInt is not a constructor")
+        return SLOT_UNDEF
+    }
+    let prim_raw: Option<Slot> = ops_to_primitive(mut vm, bi_col_arg(args, 0u64), HINT_NUMBER)
+    if prim_raw is .None { return SLOT_UNDEF }
+    let prim: Slot = if prim_raw is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_num(prim) {
+        let x: f64 = val_as_num(prim)
+        if !std.f64.is_finite(x) || x.trunc() != x {
+            vm_throw_range(mut vm, "The number ${val_f64_to_str(x)} cannot be converted to a BigInt because it is not an integer.")
+            return SLOT_UNDEF
+        }
+        let got: Option<BigIntVal> = big_from_f64(x)
+        if got is .None {
+            vm_throw_range(mut vm, "The number ${val_f64_to_str(x)} cannot be converted to a BigInt because it is not an integer.")
+            return SLOT_UNDEF
+        }
+        let bv: BigIntVal = if got is .Some(v) { v.clone() } else { big_zero() }
+        return bi_big_alloc(mut vm, move bv)
+    }
+    if val_is_big(prim) { return prim }
+    let conv: Option<BigIntVal> = bi_big_to_big(mut vm, prim)
+    if conv is .None { return SLOT_UNDEF }
+    let bv2: BigIntVal = if conv is .Some(v) { v.clone() } else { big_zero() }
+    bi_big_alloc(mut vm, move bv2)
+}
+
+/// `BigInt.asIntN(bits, value)` and `BigInt.asUintN(bits, value)`.
+priv fn bi_big_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let bits_slot: Slot = bi_col_arg(args, 0u64)
+    let width: f64 = 0.0
+    if !val_is_undef(bits_slot) {
+        let n_raw: Option<f64> = ops_to_number(mut vm, bits_slot)
+        if n_raw is .None { return SLOT_UNDEF }
+        let n: f64 = val_to_integer_or_inf(if n_raw is .Some(v) { v } else { std.f64.NAN })
+        if n < 0.0 || n > 9007199254740991.0 {
+            vm_throw_range(mut vm, "Invalid value: not (convertible to) a safe integer.")
+            return SLOT_UNDEF
+        }
+        width = n
+    }
+    let big_raw: Option<BigIntVal> = bi_big_to_big(mut vm, bi_col_arg(args, 1u64))
+    if big_raw is .None { return SLOT_UNDEF }
+    let n: BigIntVal = if big_raw is .Some(v) { v } else { big_zero() }
+    if width > BIG_MAX_BITS.to_f64() {
+        if op == BI_BIG_AS_UINT_N && n.neg {
+            vm_throw_range(mut vm, "Maximum BigInt size exceeded")
+            return SLOT_UNDEF
+        }
+        return bi_big_alloc(mut vm, n)
+    }
+    let bits: u64 = width.to_u64()
+    let r: BigIntVal = if op == BI_BIG_AS_INT_N { big_as_int_n(bits, n) } else { big_as_uint_n(bits, n) }
+    bi_big_alloc(mut vm, r)
+}
+
+/// `BigInt.prototype.toString` / `valueOf` / `toLocaleString`.
+priv fn bi_big_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let name: str = if op == BI_BP_TO_STRING { "toString" } else if op == BI_BP_VALUE_OF { "valueOf" } else { "toLocaleString" }
+    let self_val: Slot = bi_big_this(vm, this_val)
+    if !val_is_big(self_val) {
+        vm_throw_type(mut vm, "BigInt.prototype.${name} requires that 'this' be a BigInt.")
+        return SLOT_UNDEF
+    }
+    if op == BI_BP_VALUE_OF { return self_val }
+    let b: BigIntVal = vm.heap.bigints[val_as_id(self_val).to_u64()].clone()
+    if op == BI_BP_TO_LOCALE {
+        let loc_arg: Slot = bi_col_arg(args, 0u64)
+        let opt_arg: Slot = bi_col_arg(args, 1u64)
+        if val_is_null(loc_arg) || val_is_null(opt_arg) {
+            vm_throw_type(mut vm, "Cannot convert undefined or null to object.")
+            return SLOT_UNDEF
+        }
+        return val_str(str_alloc(mut vm.strs, bi_core_group_decimal(big_to_str(b, 10u32))))
+    }
+    let radix_slot: Slot = bi_col_arg(args, 0u64)
+    let radix: f64 = 10.0
+    if !val_is_undef(radix_slot) {
+        let r_raw: Option<f64> = ops_to_number(mut vm, radix_slot)
+        if r_raw is .None { return SLOT_UNDEF }
+        radix = val_to_integer_or_inf(if r_raw is .Some(v) { v } else { std.f64.NAN })
+    }
+    if radix < 2.0 || radix > 36.0 {
+        vm_throw_range(mut vm, "toString() radix must be between 2 and 36.")
+        return SLOT_UNDEF
+    }
+    val_str(str_alloc(mut vm.strs, big_to_str(b, radix.to_u32())))
+}
+
+// ---------------------------------------------------------------------------
+// Date: proleptic Gregorian calendar arithmetic (Howard Hinnant), all UTC
+// ---------------------------------------------------------------------------
+
+copy struct BiDateCivil {
+    year: i64,
+    month: i64,
+    date: i64,
+}
+
+copy struct BiDateFields {
+    year: i64,
+    month: i64,
+    date: i64,
+    hours: i64,
+    minutes: i64,
+    seconds: i64,
+    ms: i64,
+    weekday: i64,
+}
+
+/// Floor division: the quotient rounds toward negative infinity.
+///
+/// `b` is a positive calendar constant at every call site. A zero `b` (which only a hostile time
+/// value could produce) answers `0` rather than trapping, and the wrapping annotation keeps a
+/// saturated input from faulting the arithmetic below.
+@overflow(wrap)
+priv fn bi_date_div_euclid(a: i64, b: i64) -> i64 {
+    if b == 0i64 || (a == std.i64.MIN && b == -1i64) {
+        return 0i64
+    }
+    let q: i64 = a / b
+    if a - q * b < 0i64 { q - 1i64 } else { q }
+}
+
+/// Non-negative remainder, in [0, b).
+@overflow(wrap)
+priv fn bi_date_mod_euclid(a: i64, b: i64) -> i64 {
+    a - bi_date_div_euclid(a, b) * b
+}
+
+/// Days since 1970-01-01 of a civil date, `m` 1..=12.
+///
+/// `bi_date_make_day` bounds `y` to a few hundred thousand years before calling, so the products
+/// below stay exact; the wrapping annotation is what turns a saturated day number into a garbage
+/// date instead of a fault.
+@overflow(wrap)
+priv fn bi_date_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let year: i64 = if m <= 2i64 { y - 1i64 } else { y }
+    let era: i64 = bi_date_div_euclid(year, 400i64)
+    let yoe: i64 = year - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// The civil year, month (0..=11) and day of a day number.
+///
+/// `z` comes from a time value already clipped by `bi_date_time_clip`, so its magnitude is at
+/// most about a hundred billion days and every step below is exact. The wrapping annotation is what
+/// turns a saturated day number (from a hostile snapshot or a computed offset) into a nonsense date
+/// instead of a fault.
+@overflow(wrap)
+priv fn bi_date_civil_from_days(z: i64) -> BiDateCivil {
+    let z2: i64 = z + 719468i64
+    let era: i64 = bi_date_div_euclid(z2, 146097i64)
+    let doe: i64 = z2 - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    BiDateCivil {
+        year: year,
+        month: m - 1i64,
+        date: d,
+    }
+}
+
+/// The day number of time value `t` (milliseconds, floored).
+priv fn bi_date_day(t: f64) -> f64 {
+    (t / BI_MS_PER_DAY).floor()
+}
+
+/// The milliseconds into its day of time value `t`.
+priv fn bi_date_time_within_day(t: f64) -> f64 {
+    t - bi_date_day(t) * BI_MS_PER_DAY
+}
+
+/// The calendar fields of a finite time value.
+priv fn bi_date_fields(t: f64) -> BiDateFields {
+    let d: i64 = bi_date_day(t).to_i64()
+    let c: BiDateCivil = bi_date_civil_from_days(d)
+    let w: i64 = bi_date_time_within_day(t).to_i64()
+    BiDateFields {
+        year: c.year,
+        month: c.month,
+        date: c.date,
+        hours: w / 3600000i64,
+        minutes: w / 60000i64 % 60i64,
+        seconds: w / 1000i64 % 60i64,
+        ms: w % 1000i64,
+        weekday: bi_date_mod_euclid(d + 4i64, 7i64),
+    }
+}
+
+/// ToInteger, as the date algorithms use it (a negative zero becomes a positive one).
+priv fn bi_date_integer(x: f64) -> f64 {
+    x.trunc() + 0.0
+}
+
+/// MakeTime: the milliseconds of a time of day.
+priv fn bi_date_make_time(h: f64, m: f64, s: f64, ms: f64) -> f64 {
+    if !std.f64.is_finite(h) || !std.f64.is_finite(m) || !std.f64.is_finite(s) || !std.f64.is_finite(ms) {
+        return std.f64.NAN
+    }
+    bi_date_integer(h) * 3600000.0 + bi_date_integer(m) * 60000.0 + bi_date_integer(s) * 1000.0 + bi_date_integer(ms)
+}
+
+/// MakeDay: the day number of a 0-based `month` and `date`.
+priv fn bi_date_make_day(year: f64, month: f64, date: f64) -> f64 {
+    if !std.f64.is_finite(year) || !std.f64.is_finite(month) || !std.f64.is_finite(date) {
+        return std.f64.NAN
+    }
+    let y: f64 = bi_date_integer(year)
+    let m: f64 = bi_date_integer(month)
+    let dt: f64 = bi_date_integer(date)
+    let ym: f64 = y + (m / 12.0).floor()
+    if ym.abs() > 400000.0 { return std.f64.NAN }
+    let mn: i64 = bi_date_mod_euclid(m.to_i64(), 12i64)
+    let days: i64 = bi_date_days_from_civil(ym.to_i64(), mn + 1i64, 1i64)
+    days.to_f64() + dt - 1.0
+}
+
+/// MakeDate: the time value of a day number and a time of day.
+priv fn bi_date_make_date(day: f64, time: f64) -> f64 {
+    if !std.f64.is_finite(day) || !std.f64.is_finite(time) { return std.f64.NAN }
+    let tv: f64 = day * BI_MS_PER_DAY + time
+    if !std.f64.is_finite(tv) { return std.f64.NAN }
+    tv
+}
+
+/// TimeClip: `t` rounded to an integer, or `NaN` outside 8.64e15 milliseconds.
+priv fn bi_date_time_clip(t: f64) -> f64 {
+    if !std.f64.is_finite(t) || t.abs() > BI_DATE_MAX_ABS { return std.f64.NAN }
+    bi_date_integer(t)
+}
+
+priv fn bi_date_month_name(m: i64) -> str {
+    if m == 0i64 { return "Jan" }
+    if m == 1i64 { return "Feb" }
+    if m == 2i64 { return "Mar" }
+    if m == 3i64 { return "Apr" }
+    if m == 4i64 { return "May" }
+    if m == 5i64 { return "Jun" }
+    if m == 6i64 { return "Jul" }
+    if m == 7i64 { return "Aug" }
+    if m == 8i64 { return "Sep" }
+    if m == 9i64 { return "Oct" }
+    if m == 10i64 { return "Nov" }
+    "Dec"
+}
+
+priv fn bi_date_day_name(w: i64) -> str {
+    if w == 0i64 { return "Sun" }
+    if w == 1i64 { return "Mon" }
+    if w == 2i64 { return "Tue" }
+    if w == 3i64 { return "Wed" }
+    if w == 4i64 { return "Thu" }
+    if w == 5i64 { return "Fri" }
+    "Sat"
+}
+
+priv fn bi_date_getter_name(i: u64) -> str {
+    if i == 0u64 { return "getFullYear" }
+    if i == 1u64 { return "getMonth" }
+    if i == 2u64 { return "getDate" }
+    if i == 3u64 { return "getDay" }
+    if i == 4u64 { return "getHours" }
+    if i == 5u64 { return "getMinutes" }
+    if i == 6u64 { return "getSeconds" }
+    if i == 7u64 { return "getMilliseconds" }
+    if i == 8u64 { return "getUTCFullYear" }
+    if i == 9u64 { return "getUTCMonth" }
+    if i == 10u64 { return "getUTCDate" }
+    if i == 11u64 { return "getUTCDay" }
+    if i == 12u64 { return "getUTCHours" }
+    if i == 13u64 { return "getUTCMinutes" }
+    if i == 14u64 { return "getUTCSeconds" }
+    "getUTCMilliseconds"
+}
+
+priv fn bi_date_setter_name(i: u64) -> str {
+    if i == 0u64 { return "setTime" }
+    if i == 1u64 { return "setMilliseconds" }
+    if i == 2u64 { return "setUTCMilliseconds" }
+    if i == 3u64 { return "setSeconds" }
+    if i == 4u64 { return "setUTCSeconds" }
+    if i == 5u64 { return "setMinutes" }
+    if i == 6u64 { return "setUTCMinutes" }
+    if i == 7u64 { return "setHours" }
+    if i == 8u64 { return "setUTCHours" }
+    if i == 9u64 { return "setDate" }
+    if i == 10u64 { return "setUTCDate" }
+    if i == 11u64 { return "setMonth" }
+    if i == 12u64 { return "setUTCMonth" }
+    if i == 13u64 { return "setFullYear" }
+    "setUTCFullYear"
+}
+
+/// A four-digit year, signed when negative.
+priv fn bi_date_push_year4(mut out: str, y: i64) {
+    if y < 0i64 {
+        out.push_byte('-')
+        out.push_u64_pad_start((0i64 - y).to_u64(), 4u64, std.text.Char(48))
+        return
+    }
+    out.push_u64_pad_start(y.to_u64(), 4u64, std.text.Char(48))
+}
+
+/// `YYYY-MM-DDTHH:mm:ss.sssZ`, with an extended year outside 0..9999.
+priv fn bi_date_iso_string(t: f64) -> str {
+    let f: BiDateFields = bi_date_fields(t)
+    let out: str = std.text.with_capacity(32u64)
+    if f.year >= 0i64 && f.year <= 9999i64 {
+        out.push_u64_pad_start(f.year.to_u64(), 4u64, std.text.Char(48))
+    } else if f.year < 0i64 {
+        out.push_byte('-')
+        out.push_u64_pad_start((0i64 - f.year).to_u64(), 6u64, std.text.Char(48))
+    } else {
+        out.push_byte('+')
+        out.push_u64_pad_start(f.year.to_u64(), 6u64, std.text.Char(48))
+    }
+    out.push_byte('-')
+    out.push_u64_pad_start((f.month + 1i64).to_u64(), 2u64, std.text.Char(48))
+    out.push_byte('-')
+    out.push_u64_pad_start(f.date.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte('T')
+    out.push_u64_pad_start(f.hours.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte(':')
+    out.push_u64_pad_start(f.minutes.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte(':')
+    out.push_u64_pad_start(f.seconds.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte('.')
+    out.push_u64_pad_start(f.ms.to_u64(), 3u64, std.text.Char(48))
+    out.push_byte('Z')
+    out
+}
+
+/// `YYYY-MM-DD`.
+priv fn bi_date_iso_date(t: f64) -> str {
+    let f: BiDateFields = bi_date_fields(t)
+    let out: str = std.text.with_capacity(12u64)
+    if f.year >= 0i64 && f.year <= 9999i64 {
+        out.push_u64_pad_start(f.year.to_u64(), 4u64, std.text.Char(48))
+    } else if f.year < 0i64 {
+        out.push_byte('-')
+        out.push_u64_pad_start((0i64 - f.year).to_u64(), 6u64, std.text.Char(48))
+    } else {
+        out.push_byte('+')
+        out.push_u64_pad_start(f.year.to_u64(), 6u64, std.text.Char(48))
+    }
+    out.push_byte('-')
+    out.push_u64_pad_start((f.month + 1i64).to_u64(), 2u64, std.text.Char(48))
+    out.push_byte('-')
+    out.push_u64_pad_start(f.date.to_u64(), 2u64, std.text.Char(48))
+    out
+}
+
+/// `HH:mm:ss.sssZ`.
+priv fn bi_date_iso_time(t: f64) -> str {
+    let f: BiDateFields = bi_date_fields(t)
+    let out: str = std.text.with_capacity(16u64)
+    out.push_u64_pad_start(f.hours.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte(':')
+    out.push_u64_pad_start(f.minutes.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte(':')
+    out.push_u64_pad_start(f.seconds.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte('.')
+    out.push_u64_pad_start(f.ms.to_u64(), 3u64, std.text.Char(48))
+    out.push_byte('Z')
+    out
+}
+
+/// `Mon, 01 Jan 2024 00:00:00 GMT`.
+priv fn bi_date_utc_string(t: f64) -> str {
+    let f: BiDateFields = bi_date_fields(t)
+    let out: str = std.text.with_capacity(32u64)
+    out.push(bi_date_day_name(f.weekday))
+    out.push(", ")
+    out.push_u64_pad_start(f.date.to_u64(), 2u64, std.text.Char(48))
+    out.push(" ")
+    out.push(bi_date_month_name(f.month))
+    out.push(" ")
+    bi_date_push_year4(mut out, f.year)
+    out.push(" ")
+    out.push_u64_pad_start(f.hours.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte(':')
+    out.push_u64_pad_start(f.minutes.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte(':')
+    out.push_u64_pad_start(f.seconds.to_u64(), 2u64, std.text.Char(48))
+    out.push(" GMT")
+    out
+}
+
+/// `Thu Jan 01 2024`.
+priv fn bi_date_date_string(t: f64) -> str {
+    let f: BiDateFields = bi_date_fields(t)
+    let out: str = std.text.with_capacity(20u64)
+    out.push(bi_date_day_name(f.weekday))
+    out.push(" ")
+    out.push(bi_date_month_name(f.month))
+    out.push(" ")
+    out.push_u64_pad_start(f.date.to_u64(), 2u64, std.text.Char(48))
+    out.push(" ")
+    bi_date_push_year4(mut out, f.year)
+    out
+}
+
+/// `00:00:00 GMT+0000 (Coordinated Universal Time)`.
+priv fn bi_date_time_string(t: f64) -> str {
+    let f: BiDateFields = bi_date_fields(t)
+    let out: str = std.text.with_capacity(48u64)
+    out.push_u64_pad_start(f.hours.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte(':')
+    out.push_u64_pad_start(f.minutes.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte(':')
+    out.push_u64_pad_start(f.seconds.to_u64(), 2u64, std.text.Char(48))
+    out.push(" GMT+0000 (Coordinated Universal Time)")
+    out
+}
+
+// -- parsing ------------------------------------------------------------------------------
+
+priv fn bi_date_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn bi_date_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// The first index at or after `at` that is neither a space nor a tab.
+priv fn bi_date_skip_spaces(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1u64
+    }
+    i
+}
+
+/// Up to `maxd` decimal digits at `at`: the next index, the value and how many digits were read.
+priv fn bi_date_scan_int(s: str, at: u64, maxd: u64) -> (u64, i64, u64) {
+    let i: u64 = at
+    let v: i64 = 0i64
+    let c: u64 = 0u64
+    while c < maxd && i < s.len && bi_date_is_digit(s.byte(i)) {
+        v = v * 10i64 + (s.byte(i) - 48u8).to_i64()
+        i += 1u64
+        c += 1u64
+    }
+    (i, v, c)
+}
+
+/// Whether the three bytes at `at` spell `name`, ASCII case-insensitively.
+priv fn bi_date_eq3(s: str, at: u64, name: str) -> bool {
+    if at + 3u64 > s.len { return false }
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if (s.byte(at + i) | 32u8) != (name.byte(i) | 32u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Whether `s[from..to]` spells `w`, ASCII case-insensitively.
+priv fn bi_date_eq_token(s: str, from: u64, to: u64, w: str) -> bool {
+    if to - from != w.len { return false }
+    let i: u64 = 0u64
+    while i < w.len {
+        if (s.byte(from + i) | 32u8) != (w.byte(i) | 32u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// The 0-based month whose English name starts at `at`.
+priv fn bi_date_month_at(s: str, at: u64) -> Option<i64> {
+    let i: i64 = 0i64
+    while i < 12i64 {
+        if bi_date_eq3(s, at, bi_date_month_name(i)) { return .Some(i) }
+        i += 1i64
+    }
+    return .None
+}
+
+/// The offset in minutes east of UTC of a time zone name, if it is one this parser knows.
+priv fn bi_date_zone_at(s: str, from: u64, to: u64) -> Option<i64> {
+    if bi_date_eq_token(s, from, to, "gmt") { return .Some(0i64) }
+    if bi_date_eq_token(s, from, to, "utc") { return .Some(0i64) }
+    if bi_date_eq_token(s, from, to, "ut") { return .Some(0i64) }
+    if bi_date_eq_token(s, from, to, "z") { return .Some(0i64) }
+    if bi_date_eq_token(s, from, to, "est") { return .Some(-300i64) }
+    if bi_date_eq_token(s, from, to, "edt") { return .Some(-240i64) }
+    if bi_date_eq_token(s, from, to, "cst") { return .Some(-360i64) }
+    if bi_date_eq_token(s, from, to, "cdt") { return .Some(-300i64) }
+    if bi_date_eq_token(s, from, to, "mst") { return .Some(-420i64) }
+    if bi_date_eq_token(s, from, to, "mdt") { return .Some(-360i64) }
+    if bi_date_eq_token(s, from, to, "pst") { return .Some(-480i64) }
+    if bi_date_eq_token(s, from, to, "pdt") { return .Some(-420i64) }
+    return .None
+}
+
+/// The ECMAScript date-time string format: `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, each optionally
+/// followed by `THH:mm[:ss[.sss]][Z|±HH:mm]`.
+priv fn bi_date_parse_iso(s: str) -> Option<f64> {
+    let n: u64 = s.len
+    if n == 0u64 { return .None }
+    let at: u64 = 0u64
+    let year: i64 = 0i64
+    let b0: u8 = s.byte(0u64)
+    if b0 == '+' || b0 == '-' {
+        let neg: bool = b0 == '-'
+        let y_r: (u64, i64, u64) = bi_date_scan_int(s, 1u64, 6u64)
+        if y_r.2 != 6u64 { return .None }
+        if neg && y_r.1 == 0i64 { return .None }
+        year = if neg { 0i64 - y_r.1 } else { y_r.1 }
+        at = y_r.0
+    } else {
+        let y_r: (u64, i64, u64) = bi_date_scan_int(s, 0u64, 4u64)
+        if y_r.2 != 4u64 { return .None }
+        year = y_r.1
+        at = y_r.0
+    }
+    let month: i64 = 1i64
+    let date: i64 = 1i64
+    if at < n && s.byte(at) == '-' {
+        at += 1u64
+        let m_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+        if m_r.2 != 2u64 { return .None }
+        month = m_r.1
+        at = m_r.0
+        if at < n && s.byte(at) == '-' {
+            at += 1u64
+            let d_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+            if d_r.2 != 2u64 { return .None }
+            date = d_r.1
+            at = d_r.0
+        }
+    }
+    if month < 1i64 || month > 12i64 || date < 1i64 || date > 31i64 { return .None }
+    let hours: i64 = 0i64
+    let minutes: i64 = 0i64
+    let seconds: i64 = 0i64
+    let ms: f64 = 0.0
+    let offset: Option<f64> = .None
+    if at < n && (s.byte(at) == 'T' || s.byte(at) == 't') {
+        at += 1u64
+        let h_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+        if h_r.2 != 2u64 { return .None }
+        hours = h_r.1
+        at = h_r.0
+        if at >= n || s.byte(at) != ':' { return .None }
+        at += 1u64
+        let mi_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+        if mi_r.2 != 2u64 { return .None }
+        minutes = mi_r.1
+        at = mi_r.0
+        if at < n && s.byte(at) == ':' {
+            at += 1u64
+            let se_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+            if se_r.2 != 2u64 { return .None }
+            seconds = se_r.1
+            at = se_r.0
+            if at < n && s.byte(at) == '.' {
+                at += 1u64
+                let start: u64 = at
+                let acc: i64 = 0i64
+                let count: u64 = 0u64
+                while at < n && bi_date_is_digit(s.byte(at)) {
+                    if count < 3u64 {
+                        acc = acc * 10i64 + (s.byte(at) - 48u8).to_i64()
+                        count += 1u64
+                    }
+                    at += 1u64
+                }
+                if at == start { return .None }
+                while count < 3u64 {
+                    acc = acc * 10i64
+                    count += 1u64
+                }
+                ms = acc.to_f64()
+            }
+        }
+        if hours > 24i64 || minutes > 59i64 || seconds > 59i64 { return .None }
+        if hours == 24i64 && (minutes > 0i64 || seconds > 0i64 || ms > 0.0) { return .None }
+        if at < n {
+            let zb: u8 = s.byte(at)
+            if zb == 'Z' || zb == 'z' {
+                offset = .Some(0.0)
+                at += 1u64
+            } else if zb == '+' || zb == '-' {
+                let sgn: f64 = if zb == '-' { -1.0 } else { 1.0 }
+                at += 1u64
+                let oh_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+                if oh_r.2 != 2u64 { return .None }
+                at = oh_r.0
+                if at < n && s.byte(at) == ':' { at += 1u64 }
+                let om_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+                if om_r.2 != 2u64 { return .None }
+                at = om_r.0
+                if oh_r.1 > 23i64 || om_r.1 > 59i64 { return .None }
+                offset = .Some(sgn * (oh_r.1 * 60i64 + om_r.1).to_f64() * 60000.0)
+            }
+        }
+    } else if at < n && (s.byte(at) == 'Z' || s.byte(at) == 'z') {
+        offset = .Some(0.0)
+        at += 1u64
+    }
+    if at != n { return .None }
+    let dayn: f64 = bi_date_make_day(year.to_f64(), (month - 1i64).to_f64(), date.to_f64())
+    let t: f64 = bi_date_make_date(dayn, bi_date_make_time(hours.to_f64(), minutes.to_f64(), seconds.to_f64(), ms))
+    if offset is .Some(o) { return .Some(t - o) }
+    return .Some(t)
+}
+
+/// RFC 2822: `[Mon, ]01 Jan 2024 00:00:00 GMT`.
+priv fn bi_date_parse_rfc(s: str) -> Option<f64> {
+    let n: u64 = s.len
+    if n == 0u64 { return .None }
+    let at: u64 = 0u64
+    if bi_date_is_alpha(s.byte(0u64)) {
+        while at < n && bi_date_is_alpha(s.byte(at)) {
+            at += 1u64
+        }
+        if at < n && s.byte(at) == ',' { at += 1u64 }
+        at = bi_date_skip_spaces(s, at)
+    }
+    let day_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+    if day_r.2 == 0u64 { return .None }
+    let day: i64 = day_r.1
+    at = bi_date_skip_spaces(s, day_r.0)
+    if at + 3u64 > n { return .None }
+    let month_opt: Option<i64> = bi_date_month_at(s, at)
+    if month_opt is .None { return .None }
+    let month: i64 = if month_opt is .Some(v) { v } else { 0i64 }
+    at += 3u64
+    while at < n && bi_date_is_alpha(s.byte(at)) {
+        at += 1u64
+    }
+    at = bi_date_skip_spaces(s, at)
+    let year_r: (u64, i64, u64) = bi_date_scan_int(s, at, 4u64)
+    if year_r.2 == 0u64 { return .None }
+    let year: i64 = if year_r.2 == 2u64 {
+        if year_r.1 < 50i64 { 2000i64 + year_r.1 } else { 1900i64 + year_r.1 }
+    } else if year_r.2 == 3u64 {
+        1900i64 + year_r.1
+    } else {
+        year_r.1
+    }
+    at = bi_date_skip_spaces(s, year_r.0)
+    let hours: i64 = 0i64
+    let minutes: i64 = 0i64
+    let seconds: i64 = 0i64
+    let offset: i64 = 0i64
+    if at < n && bi_date_is_digit(s.byte(at)) {
+        let h_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+        if h_r.2 == 0u64 { return .None }
+        hours = h_r.1
+        at = h_r.0
+        if at >= n || s.byte(at) != ':' { return .None }
+        at += 1u64
+        let mi_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+        if mi_r.2 == 0u64 { return .None }
+        minutes = mi_r.1
+        at = mi_r.0
+        if at < n && s.byte(at) == ':' {
+            at += 1u64
+            let se_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+            if se_r.2 == 0u64 { return .None }
+            seconds = se_r.1
+            at = se_r.0
+        }
+        at = bi_date_skip_spaces(s, at)
+        if at < n {
+            let zb: u8 = s.byte(at)
+            if zb == '+' || zb == '-' {
+                let sgn: i64 = if zb == '-' { -1i64 } else { 1i64 }
+                at += 1u64
+                let zh_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+                if zh_r.2 == 0u64 { return .None }
+                at = zh_r.0
+                if at < n && s.byte(at) == ':' { at += 1u64 }
+                let zm_r: (u64, i64, u64) = bi_date_scan_int(s, at, 2u64)
+                if zm_r.2 == 0u64 { return .None }
+                at = zm_r.0
+                offset = sgn * (zh_r.1 * 60i64 + zm_r.1)
+            } else if bi_date_is_alpha(zb) {
+                let zs: u64 = at
+                while at < n && bi_date_is_alpha(s.byte(at)) {
+                    at += 1u64
+                }
+                let zo: Option<i64> = bi_date_zone_at(s, zs, at)
+                if zo is .None { return .None }
+                offset = if zo is .Some(v) { v } else { 0i64 }
+            }
+        }
+    }
+    at = bi_date_skip_spaces(s, at)
+    if at != n { return .None }
+    if day < 1i64 || day > 31i64 || hours > 24i64 || minutes > 59i64 || seconds > 59i64 { return .None }
+    let dayn: f64 = bi_date_make_day(year.to_f64(), month.to_f64(), day.to_f64())
+    let t: f64 = bi_date_make_date(dayn, bi_date_make_time(hours.to_f64(), minutes.to_f64(), seconds.to_f64(), 0.0))
+    return .Some(t - offset.to_f64() * 60000.0)
+}
+
+/// `Date.parse`: ISO 8601 or RFC 2822, `NaN` for anything else.
+priv fn bi_date_parse_text(s: str) -> f64 {
+    let t: str = std.text.trim(s)
+    let iso: Option<f64> = bi_date_parse_iso(t)
+    if iso is .Some(v) { return bi_date_time_clip(v) }
+    let rfc: Option<f64> = bi_date_parse_rfc(t)
+    if rfc is .Some(v) { return bi_date_time_clip(v) }
+    std.f64.NAN
+}
+
+// -- built-ins ----------------------------------------------------------------------------
+
+/// The time value of a Date object, without a receiver error.
+priv fn bi_date_time_of(vm: Vm, s: Slot) -> Option<f64> {
+    if val_is_obj(s) {
+        let id: u32 = val_as_id(s)
+        let at: u64 = id.to_u64()
+        if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_DATE {
+            let p: u64 = vm.heap.objs[at].payload.to_u64()
+            if p < vm.heap.dates.len() { return .Some(vm.heap.dates[p]) }
+        }
+    }
+    return .None
+}
+
+/// The time value of a Date receiver, or `.None` after recording the `TypeError`.
+priv fn bi_date_receiver(mut vm: Vm, this_val: Slot, name: str) -> Option<f64> {
+    let t: Option<f64> = bi_date_time_of(vm, this_val)
+    if t is .Some(v) { return .Some(v) }
+    vm_throw_type(mut vm, "Date.prototype.${name} called on incompatible receiver.")
+    return .None
+}
+
+/// `new Date(...)`'s time value: now, a copy, a string, a number, or components.
+priv fn bi_date_construct_time(mut vm: Vm, args: Vec<Slot>) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 {
+        if !vm_check_clock(mut vm) { return .None }
+        return .Some(bi_date_time_clip(vm_now_ms().to_f64()))
+    }
+    if args.len() > 1u64 {
+        let vals_opt: Option<Vec<f64>> = bi_date_numbers(mut vm, args, 7u64)
+        if vals_opt is .None { return .None }
+        let vals: Vec<f64> = if vals_opt is .Some(v) { v } else { [] }
+        return .Some(bi_date_time_clip(bi_date_from_components(vals)))
+    }
+    let first: Slot = args[0u64]
+    let copied: Option<f64> = bi_date_time_of(vm, first)
+    if copied is .Some(v) { return .Some(v) }
+    let prim_raw: Option<Slot> = ops_to_primitive(mut vm, first, HINT_DEFAULT)
+    if prim_raw is .None { return .None }
+    let prim: Slot = if prim_raw is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_str(prim) {
+        return .Some(bi_date_parse_text(str_get_utf8(vm.strs, val_as_id(prim))))
+    }
+    let num_raw: Option<f64> = ops_to_number(mut vm, prim)
+    if num_raw is .None { return .None }
+    return .Some(bi_date_time_clip(if num_raw is .Some(v) { v } else { std.f64.NAN }))
+}
+
+/// ToNumber on at most `limit` arguments, in order, stopping at the first failure.
+priv fn bi_date_numbers(mut vm: Vm, args: Vec<Slot>, limit: u64) -> Option<Vec<f64>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let out: Vec<f64> = []
+    let n: u64 = if args.len() < limit { args.len() } else { limit }
+    let i: u64 = 0u64
+    while i < n {
+        let raw: Option<f64> = ops_to_number(mut vm, args[i])
+        if raw is .None { return .None }
+        out.push(if raw is .Some(v) { v } else { std.f64.NAN })
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+/// Component `i` of `n`, or `d` past the end.
+priv fn bi_date_val_at(n: Vec<f64>, i: u64, d: f64) -> f64 {
+    if i < n.len() { return n[i] }
+    d
+}
+
+/// `new Date(y, m, ...)` and `Date.UTC(...)` from their converted components.
+priv fn bi_date_from_components(n: Vec<f64>) -> f64 {
+    let y0: f64 = bi_date_val_at(n, 0u64, std.f64.NAN)
+    let y: f64 = if std.f64.is_nan(y0) {
+        y0
+    } else {
+        let yi: f64 = y0.trunc()
+        if yi >= 0.0 && yi <= 99.0 { 1900.0 + yi } else { y0 }
+    }
+    let dayn: f64 = bi_date_make_day(y, bi_date_val_at(n, 1u64, 0.0), bi_date_val_at(n, 2u64, 1.0))
+    bi_date_make_date(dayn, bi_date_make_time(bi_date_val_at(n, 3u64, 0.0), bi_date_val_at(n, 4u64, 0.0), bi_date_val_at(n, 5u64, 0.0), bi_date_val_at(n, 6u64, 0.0)))
+}
+
+/// `Date(...)` (the current UTC ISO string) and `new Date(...)`.
+priv fn bi_date_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !is_ctor {
+        if !vm_check_clock(mut vm) { return SLOT_UNDEF }
+        let now: f64 = bi_date_time_clip(vm_now_ms().to_f64())
+        if !std.f64.is_finite(now) { return val_str(str_intern(mut vm.strs, "Invalid Date")) }
+        return val_str(str_alloc(mut vm.strs, bi_date_iso_string(now)))
+    }
+    let t_opt: Option<f64> = bi_date_construct_time(mut vm, args)
+    if t_opt is .None { return SLOT_UNDEF }
+    let t: f64 = if t_opt is .Some(v) { v } else { std.f64.NAN }
+    val_obj(heap_alloc_date(mut vm.heap, vm.protos.date_proto.to_i32(), t))
+}
+
+/// `Date.now`, `Date.UTC` and `Date.parse`.
+priv fn bi_date_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if op == BI_DS_NOW {
+        if !vm_check_clock(mut vm) { return SLOT_UNDEF }
+        return val_num(bi_date_time_clip(vm_now_ms().to_f64()))
+    }
+    if op == BI_DS_PARSE {
+        let s_raw: Option<u32> = ops_to_string(mut vm, bi_col_arg(args, 0u64))
+        if s_raw is .None { return SLOT_UNDEF }
+        let sid: u32 = if s_raw is .Some(v) { v } else { ATOM_EMPTY }
+        return val_num(bi_date_parse_text(str_get_utf8(vm.strs, sid)))
+    }
+    let vals_opt: Option<Vec<f64>> = bi_date_numbers(mut vm, args, 7u64)
+    if vals_opt is .None { return SLOT_UNDEF }
+    let vals: Vec<f64> = if vals_opt is .Some(v) { v } else { [] }
+    val_num(bi_date_time_clip(bi_date_from_components(vals)))
+}
+
+priv fn bi_date_proto_name(op: u64) -> str {
+    if op == BI_DP_GET_TIME { return "getTime" }
+    if op == BI_DP_VALUE_OF { return "valueOf" }
+    if op == BI_DP_TO_ISO { return "toISOString" }
+    if op == BI_DP_TO_JSON { return "toJSON" }
+    if op == BI_DP_TO_STRING { return "toString" }
+    if op == BI_DP_TO_DATE_STRING { return "toDateString" }
+    if op == BI_DP_TO_TIME_STRING { return "toTimeString" }
+    if op == BI_DP_TO_UTC_STRING { return "toUTCString" }
+    if op == BI_DP_TO_GMT_STRING { return "toGMTString" }
+    if op == BI_DP_TO_LOCALE_STRING { return "toLocaleString" }
+    if op == BI_DP_TO_LOCALE_DATE { return "toLocaleDateString" }
+    if op == BI_DP_TO_LOCALE_TIME { return "toLocaleTimeString" }
+    "getTimezoneOffset"
+}
+
+/// One `Date.prototype` method.
+priv fn bi_date_en_us_locale(t: f64, mode: u8) -> str {
+    if !std.f64.is_finite(t) { return "Invalid Date" }
+    let f: BiDateFields = bi_date_fields(t)
+    let month: i64 = f.month + 1i64
+    let h12: i64 = f.hours % 12i64
+    if h12 == 0i64 { h12 = 12i64 }
+    let ampm: str = if f.hours < 12i64 { "AM" } else { "PM" }
+    let date_s: str = "${month}/${f.date}/${f.year}"
+    let mm_s: str = if f.minutes < 10i64 { "0${f.minutes}" } else { "${f.minutes}" }
+    let ss_s: str = if f.seconds < 10i64 { "0${f.seconds}" } else { "${f.seconds}" }
+    let time_s: str = "${h12}:${mm_s}:${ss_s} ${ampm}"
+    if mode == 1u8 { return date_s }
+    if mode == 2u8 { return time_s }
+    "${date_s}, ${time_s}"
+}
+
+priv fn bi_date_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot {
+    let name: str = bi_date_proto_name(op)
+    let t_raw: Option<f64> = bi_date_receiver(mut vm, this_val, name)
+    if t_raw is .None { return SLOT_UNDEF }
+    let t: f64 = if t_raw is .Some(v) { v } else { std.f64.NAN }
+    if op == BI_DP_GET_TIME || op == BI_DP_VALUE_OF { return val_num(t) }
+    if op == BI_DP_TO_ISO {
+        if !std.f64.is_finite(t) {
+            vm_throw_range(mut vm, "Invalid time value.")
+            return SLOT_UNDEF
+        }
+        return val_str(str_alloc(mut vm.strs, bi_date_iso_string(t)))
+    }
+    if op == BI_DP_TO_JSON {
+        if !std.f64.is_finite(t) { return SLOT_NULL }
+        return val_str(str_alloc(mut vm.strs, bi_date_iso_string(t)))
+    }
+    if op == BI_DP_GET_TZ_OFFSET {
+        if !std.f64.is_finite(t) { return SLOT_NAN }
+        return SLOT_ZERO
+    }
+    if op == BI_DP_TO_DATE_STRING { return bi_date_text(mut vm, t, 4u8) }
+    if op == BI_DP_TO_TIME_STRING { return bi_date_text(mut vm, t, 5u8) }
+    if op == BI_DP_TO_UTC_STRING || op == BI_DP_TO_GMT_STRING { return bi_date_text(mut vm, t, 3u8) }
+    if op == BI_DP_TO_LOCALE_STRING || op == BI_DP_TO_LOCALE_DATE || op == BI_DP_TO_LOCALE_TIME {
+        let loc_arg: Slot = bi_col_arg(args, 0u64)
+        let opt_arg: Slot = bi_col_arg(args, 1u64)
+        if val_is_null(loc_arg) || val_is_null(opt_arg) {
+            vm_throw_type(mut vm, "Cannot convert undefined or null to object.")
+            return SLOT_UNDEF
+        }
+        let mode: u8 = if op == BI_DP_TO_LOCALE_DATE { 1u8 } else if op == BI_DP_TO_LOCALE_TIME { 2u8 } else { 0u8 }
+        return val_str(str_alloc(mut vm.strs, bi_date_en_us_locale(t, mode)))
+    }
+    bi_date_text(mut vm, t, 0u8)
+}
+
+/// `M/D/YYYY`, `h:mm:ss AM/PM`, and `M/D/YYYY, h:mm:ss AM/PM` in UTC (en-US locale format).
+priv fn bi_date_locale_date_str(t: f64) -> str {
+    let f: BiDateFields = bi_date_fields(t)
+    let m: u64 = (f.month + 1i64).to_u64()
+    let d: u64 = f.date.to_u64()
+    let out: str = std.text.with_capacity(16u64)
+    out.push("${m}/${d}/")
+    if f.year < 0i64 {
+        out.push_byte('-')
+        out.push_u64((0i64 - f.year).to_u64())
+    } else {
+        out.push_u64(f.year.to_u64())
+    }
+    out
+}
+
+priv fn bi_date_locale_time_str(t: f64) -> str {
+    let f: BiDateFields = bi_date_fields(t)
+    let h24: i64 = f.hours
+    let ampm: str = if h24 < 12i64 { "AM" } else { "PM" }
+    let h12: u64 = (h24 % 12i64).to_u64()
+    if h12 == 0u64 { h12 = 12u64 }
+    let out: str = std.text.with_capacity(16u64)
+    out.push_u64(h12)
+    out.push_byte(':')
+    out.push_u64_pad_start(f.minutes.to_u64(), 2u64, std.text.Char(48))
+    out.push_byte(':')
+    out.push_u64_pad_start(f.seconds.to_u64(), 2u64, std.text.Char(48))
+    out.push(" ")
+    out.push(ampm)
+    out
+}
+
+priv fn bi_date_locale_string(t: f64) -> str {
+    let d: str = bi_date_locale_date_str(t)
+    let tm: str = bi_date_locale_time_str(t)
+    "${d}, ${tm}"
+}
+
+/// A Date's text form: 0 ISO, 1 ISO date, 2 ISO time, 3 UTC, 4 date, 5 time, 6..8 en-US UTC locale.
+priv fn bi_date_text(mut vm: Vm, t: f64, kind: u8) -> Slot {
+    if !std.f64.is_finite(t) { return val_str(str_intern(mut vm.strs, "Invalid Date")) }
+    if kind == 1u8 { return val_str(str_alloc(mut vm.strs, bi_date_iso_date(t))) }
+    if kind == 2u8 { return val_str(str_alloc(mut vm.strs, bi_date_iso_time(t))) }
+    if kind == 3u8 { return val_str(str_alloc(mut vm.strs, bi_date_utc_string(t))) }
+    if kind == 4u8 { return val_str(str_alloc(mut vm.strs, bi_date_date_string(t))) }
+    if kind == 5u8 { return val_str(str_alloc(mut vm.strs, bi_date_time_string(t))) }
+    if kind == 6u8 { return val_str(str_alloc(mut vm.strs, bi_date_locale_string(t))) }
+    if kind == 7u8 { return val_str(str_alloc(mut vm.strs, bi_date_locale_date_str(t))) }
+    if kind == 8u8 { return val_str(str_alloc(mut vm.strs, bi_date_locale_time_str(t))) }
+    val_str(str_alloc(mut vm.strs, bi_date_iso_string(t)))
+}
+
+/// One of the sixteen `get*` methods (bits 0..2 pick the field, bit 3 the UTC spelling).
+priv fn bi_date_getter_call(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
+    let name: str = bi_date_getter_name(which)
+    let t_raw: Option<f64> = bi_date_receiver(mut vm, this_val, name)
+    if t_raw is .None { return SLOT_UNDEF }
+    let t: f64 = if t_raw is .Some(v) { v } else { std.f64.NAN }
+    if !std.f64.is_finite(t) { return SLOT_NAN }
+    let f: BiDateFields = bi_date_fields(t)
+    let i: u64 = which % 8u64
+    if i == 0u64 { return val_num(f.year.to_f64()) }
+    if i == 1u64 { return val_num(f.month.to_f64()) }
+    if i == 2u64 { return val_num(f.date.to_f64()) }
+    if i == 3u64 { return val_num(f.weekday.to_f64()) }
+    if i == 4u64 { return val_num(f.hours.to_f64()) }
+    if i == 5u64 { return val_num(f.minutes.to_f64()) }
+    if i == 6u64 { return val_num(f.seconds.to_f64()) }
+    val_num(f.ms.to_f64())
+}
+
+/// One of the fifteen setters, in `bi_date_setter_name` order.
+priv fn bi_date_setter_call(mut vm: Vm, which: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let name: str = bi_date_setter_name(which)
+    let t_raw: Option<f64> = bi_date_receiver(mut vm, this_val, name)
+    if t_raw is .None { return SLOT_UNDEF }
+    let time: f64 = if t_raw is .Some(v) { v } else { std.f64.NAN }
+    let len: u64 = BI_DATE_SETTER_LENS[which].to_u64()
+    let vals_opt: Option<Vec<f64>> = bi_date_numbers(mut vm, args, len)
+    if vals_opt is .None { return SLOT_UNDEF }
+    let vals: Vec<f64> = if vals_opt is .Some(v) { v } else { [] }
+    if which == 0u64 {
+        let set_to: f64 = bi_date_time_clip(bi_date_val_at(vals, 0u64, std.f64.NAN))
+        let sid: u32 = val_as_id(this_val)
+        let sat: u64 = vm.heap.objs[sid.to_u64()].payload.to_u64()
+        vm.heap.dates[sat] = set_to
+        return val_num(set_to)
+    }
+    if which < 13u64 && std.f64.is_nan(time) { return SLOT_NAN }
+    let t: f64 = if std.f64.is_nan(time) { 0.0 } else { time }
+    let f: BiDateFields = bi_date_fields(t)
+    let d: f64 = bi_date_day(t)
+    let h: f64 = f.hours.to_f64()
+    let m: f64 = f.minutes.to_f64()
+    let s: f64 = f.seconds.to_f64()
+    let ms: f64 = f.ms.to_f64()
+    let y: f64 = f.year.to_f64()
+    let mo: f64 = f.month.to_f64()
+    let dt: f64 = f.date.to_f64()
+    let first: f64 = bi_date_val_at(vals, 0u64, std.f64.NAN)
+    let date: f64 = if which == 1u64 || which == 2u64 {
+        bi_date_make_date(d, bi_date_make_time(h, m, s, first))
+    } else if which == 3u64 || which == 4u64 {
+        bi_date_make_date(d, bi_date_make_time(h, m, first, bi_date_val_at(vals, 1u64, ms)))
+    } else if which == 5u64 || which == 6u64 {
+        bi_date_make_date(d, bi_date_make_time(h, first, bi_date_val_at(vals, 1u64, s), bi_date_val_at(vals, 2u64, ms)))
+    } else if which == 7u64 || which == 8u64 {
+        bi_date_make_date(d, bi_date_make_time(first, bi_date_val_at(vals, 1u64, m), bi_date_val_at(vals, 2u64, s), bi_date_val_at(vals, 3u64, ms)))
+    } else if which == 9u64 || which == 10u64 {
+        bi_date_make_date(bi_date_make_day(y, mo, first), bi_date_time_within_day(t))
+    } else if which == 11u64 || which == 12u64 {
+        bi_date_make_date(bi_date_make_day(y, first, bi_date_val_at(vals, 1u64, dt)), bi_date_time_within_day(t))
+    } else {
+        bi_date_make_date(bi_date_make_day(first, bi_date_val_at(vals, 1u64, mo), bi_date_val_at(vals, 2u64, dt)), bi_date_time_within_day(t))
+    }
+    let newt: f64 = bi_date_time_clip(date)
+    let id: u32 = val_as_id(this_val)
+    let at: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    vm.heap.dates[at] = newt
+    val_num(newt)
+}
+
+/// `Date.prototype[Symbol.toPrimitive]`: `"default"` reads as `"string"`.
+priv fn bi_date_to_primitive(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot {
+    let hint: Slot = bi_col_arg(args, 0u64)
+    if !val_is_str(hint) {
+        vm_throw_type(mut vm, "Date.prototype[Symbol.toPrimitive] expects a string hint.")
+        return SLOT_UNDEF
+    }
+    let hid: u32 = val_as_id(hint)
+    let str_key: u32 = str_intern(mut vm.strs, "string")
+    let num_key: u32 = str_intern(mut vm.strs, "number")
+    let def_key: u32 = str_intern(mut vm.strs, "default")
+    let is_string: bool = str_eq(vm.strs, hid, str_key)
+    let is_number: bool = str_eq(vm.strs, hid, num_key)
+    let is_default: bool = str_eq(vm.strs, hid, def_key)
+    if !is_string && !is_number && !is_default {
+        vm_throw_type(mut vm, "Invalid hint for Date.prototype[Symbol.toPrimitive].")
+        return SLOT_UNDEF
+    }
+    let t_raw: Option<f64> = bi_date_receiver(mut vm, this_val, "[Symbol.toPrimitive]")
+    if t_raw is .None { return SLOT_UNDEF }
+    let t: f64 = if t_raw is .Some(v) { v } else { std.f64.NAN }
+    if is_number { return val_num(t) }
+    bi_date_text(mut vm, t, 0u8)
+}

@@ -1,0 +1,2550 @@
+/// `ps.labels`: value label propagation, control-flow decisions (`Allow`/`Take`/`Abort`/`Err`),
+/// derivation hooks (`Allow`/`Give`/`Abort`/`Err`), UTF-16 string-parts tracking, 1-step decision
+/// origins, spread labels, and `ReadSite` source-location metadata.
+///
+/// Labels are opaque host strings (e.g. `pending:bucket.arn`, `known:cfg`, `secret:token`) sorted
+/// and deduplicated into interned sets (`u32`, where `0` is the empty set). When labeling is off
+/// (`!vm.labels.cfg.enabled`) or no labeled value has entered the run (`!vm.labels.live`), hot VM
+/// paths pay a single boolean check and zero allocations.
+namespace ps;
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const DEC_BRANCH: u8 = 0u8
+const DEC_LOGICAL: u8 = 1u8
+const DEC_NULLISH: u8 = 2u8
+const DEC_ITERATE: u8 = 3u8
+const DEC_KEY: u8 = 4u8
+const DEC_MAP_KEY: u8 = 5u8
+const DEC_CALLEE: u8 = 6u8
+const DEC_THROW: u8 = 7u8
+const DEC_SORT: u8 = 8u8
+const DEC_BUILTIN: u8 = 9u8
+const DEC_RESULT: u8 = 10u8
+
+const VERDICT_ALLOW: u8 = 0u8
+const VERDICT_TAKE_TRUE: u8 = 1u8
+const VERDICT_TAKE_FALSE: u8 = 2u8
+const VERDICT_ERR: u8 = 3u8
+const VERDICT_ABORT: u8 = 4u8
+
+const DERIVED_ALLOW: u8 = 0u8
+const DERIVED_GIVE: u8 = 1u8
+const DERIVED_ERR: u8 = 2u8
+const DERIVED_ABORT: u8 = 3u8
+
+const LBL_SET_FLAT: u8 = 0u8
+const LBL_SET_UNION: u8 = 1u8
+
+const LBL_FLAT_UNION: u64 = 8u64
+const LBL_MAX_UNIONS: u64 = 65536u64
+const LBL_MAX_SETS: u64 = 16777216u64
+const LBL_MAX_TEXT_PARTS: u64 = 4096u64
+const LBL_MAX_SITES: u64 = 4096u64
+const LBL_COPY_BYTES: u64 = 8388608u64
+const LBL_HOOK_OUT_BYTES: u64 = 65536u64
+
+// Built-in label classes (aligned with Rust label_vm.rs FastMath::Label* semantics).
+const LBL_CLASS_PURE: u8 = 16u8
+const LBL_CLASS_PURE_NO_CB: u8 = 17u8
+const LBL_CLASS_STORE: u8 = 18u8
+const LBL_CLASS_INVOKE: u8 = 19u8
+const LBL_CLASS_MAP_KEY: u8 = 20u8
+const LBL_CLASS_ITERATE: u8 = 21u8
+const LBL_CLASS_SORT: u8 = 22u8
+const LBL_CLASS_LOG: u8 = 23u8
+const LBL_CLASS_HOST: u8 = 24u8
+const LBL_CLASS_HOOK: u8 = 25u8
+const LBL_CLASS_REGEXP: u8 = 26u8
+const LBL_CLASS_ASSIGN: u8 = 27u8
+const LBL_CLASS_JOIN: u8 = 28u8
+
+// ---------------------------------------------------------------------------
+// Data types (all Portable)
+// ---------------------------------------------------------------------------
+
+/// One interned label set: either a sorted, deduplicated flat list or a DAG union of two earlier
+/// sets. Index `0` in `LabelTable.sets` is always the empty flat set.
+struct LabelSetEntry {
+    kind: u8
+    labels: Vec<str>
+    left: u32
+    right: u32
+    picked: bool
+}
+
+/// Interned label set table for one run. Sets are never collected and count toward `max_heap_bytes`.
+struct LabelTable {
+    sets: Vec<LabelSetEntry>
+    flat_index: Map<str, u32>
+    unions: Map<u64, u32>
+    bytes: u64
+    unbilled: u64
+}
+
+/// Source read-site metadata supplied to control-flow and derivation hooks.
+struct ReadSite {
+    has_loc: bool
+    line: u32
+    col: u32
+    offset: u32
+    module: str
+    func_name: str
+}
+
+/// A failure returned by a label or derivation hook (`Err(Failure)` or `Abort(Failure)`).
+struct LabelFailure {
+    kind: str
+    message: str
+    suggestions: Vec<str>
+}
+
+/// Answer returned by a control-flow decision hook.
+struct LabelVerdict {
+    tag: u8
+    failure: LabelFailure
+}
+
+/// Answer returned by a derivation hook.
+struct LabelDerived {
+    tag: u8
+    give_json: str
+    failure: LabelFailure
+}
+
+/// Recorded control-flow decision event (for Blood hosts and tests).
+struct DecisionRecord {
+    kind: u8
+    kind_name: str
+    labels: Vec<str>
+    site: ReadSite
+    detail: str
+    has_value: bool
+    value_json: str
+    has_origin: bool
+    origin_op: str
+    origin_inputs_json: str
+}
+
+/// Recorded derivation event (for Blood hosts and tests).
+struct DerivationRecord {
+    op: str
+    labels: Vec<str>
+    site: ReadSite
+    inputs_json: str
+    result_json: str
+}
+
+/// Declarative derivation rule for pure-Blood hosts / tests (matches on `op` and `label_prefix`,
+/// empty string matches all).
+struct DeriveRule {
+    op: str
+    label_prefix: str
+    tag: u8
+    give_json: str
+    fail_kind: str
+    fail_msg: str
+    suggestions: Vec<str>
+}
+
+/// Configuration for a runtime's label and derivation hooks. Supports both pure-Blood declarative
+/// policies + event recording AND C-ABI / external callback hooks.
+struct LabelConfig {
+    enabled: bool
+    decide_cb: u64
+    decide_user_data: u64
+    derive_cb: u64
+    derive_user_data: u64
+    pick_prefixes: Vec<str>
+    refuse_prefixes: Vec<str>
+    refuse_kind: str
+    abort_prefixes: Vec<str>
+    abort_kind: str
+    abort_msg: str
+    abort_suggestions: Vec<str>
+    take_prefixes: Vec<str>
+    take_answer: bool
+    derive_rules: Vec<DeriveRule>
+    record_events: bool
+}
+
+/// Per-VM label engine state.
+struct LabelState {
+    cfg: LabelConfig
+    table: LabelTable
+    live: bool
+    in_mode_depth: u32
+    mode_acc: u32
+    mode_carry: u32
+    crossed: u32
+    has_aborted: bool
+    aborted: Diagnostic
+    sites: Map<u64, u64>
+    decisions: Vec<DecisionRecord>
+    derivations: Vec<DerivationRecord>
+    hook_out: std.bytes.Bytes
+}
+
+// ---------------------------------------------------------------------------
+// Constructors & helpers
+// ---------------------------------------------------------------------------
+
+fn lbl_config_default() -> LabelConfig {
+    LabelConfig {
+        enabled: false
+        decide_cb: 0u64
+        decide_user_data: 0u64
+        derive_cb: 0u64
+        derive_user_data: 0u64
+        pick_prefixes: []
+        refuse_prefixes: []
+        refuse_kind: "LabelCut"
+        abort_prefixes: []
+        abort_kind: "LabelAbort"
+        abort_msg: "aborted by label hook"
+        abort_suggestions: []
+        take_prefixes: []
+        take_answer: false
+        derive_rules: []
+        record_events: false
+    }
+}
+
+fn lbl_config_clone(c: LabelConfig) -> LabelConfig {
+    let pick: Vec<str> = []
+    for i in 0..c.pick_prefixes.len() { pick.push(c.pick_prefixes[i].clone()) }
+    let refp: Vec<str> = []
+    for i in 0..c.refuse_prefixes.len() { refp.push(c.refuse_prefixes[i].clone()) }
+    let abp: Vec<str> = []
+    for i in 0..c.abort_prefixes.len() { abp.push(c.abort_prefixes[i].clone()) }
+    let ab_sug: Vec<str> = []
+    for i in 0..c.abort_suggestions.len() { ab_sug.push(c.abort_suggestions[i].clone()) }
+    let tp: Vec<str> = []
+    for i in 0..c.take_prefixes.len() { tp.push(c.take_prefixes[i].clone()) }
+    let drs: Vec<DeriveRule> = []
+    for i in 0..c.derive_rules.len() {
+        let sugs: Vec<str> = []
+        for j in 0..c.derive_rules[i].suggestions.len() {
+            sugs.push(c.derive_rules[i].suggestions[j].clone())
+        }
+        drs.push(DeriveRule {
+            op: c.derive_rules[i].op.clone()
+            label_prefix: c.derive_rules[i].label_prefix.clone()
+            tag: c.derive_rules[i].tag
+            give_json: c.derive_rules[i].give_json.clone()
+            fail_kind: c.derive_rules[i].fail_kind.clone()
+            fail_msg: c.derive_rules[i].fail_msg.clone()
+            suggestions: move sugs
+        })
+    }
+    LabelConfig {
+        enabled: c.enabled
+        decide_cb: c.decide_cb
+        decide_user_data: c.decide_user_data
+        derive_cb: c.derive_cb
+        derive_user_data: c.derive_user_data
+        pick_prefixes: move pick
+        refuse_prefixes: move refp
+        refuse_kind: c.refuse_kind.clone()
+        abort_prefixes: move abp
+        abort_kind: c.abort_kind.clone()
+        abort_msg: c.abort_msg.clone()
+        abort_suggestions: move ab_sug
+        take_prefixes: move tp
+        take_answer: c.take_answer
+        derive_rules: move drs
+        record_events: c.record_events
+    }
+}
+
+fn lbl_table_new() -> LabelTable {
+    let sets: Vec<LabelSetEntry> = []
+    sets.push(LabelSetEntry {
+        kind: LBL_SET_FLAT
+        labels: []
+        left: 0u32
+        right: 0u32
+        picked: false
+    })
+    let flat_index: Map<str, u32> = Map.new<str, u32>()
+    flat_index.insert("", 0u32)
+    LabelTable {
+        sets: move sets
+        flat_index: move flat_index
+        unions: Map.new<u64, u32>()
+        bytes: 48u64
+        unbilled: 0u64
+    }
+}
+
+fn lbl_state_new() -> LabelState {
+    LabelState {
+        cfg: lbl_config_default()
+        table: lbl_table_new()
+        live: false
+        in_mode_depth: 0u32
+        mode_acc: 0u32
+        mode_carry: 0u32
+        crossed: 0u32
+        has_aborted: false
+        aborted: diag_new(DIAG_EXECUTION_FAILURE, "")
+        sites: Map.new<u64, u64>()
+        decisions: []
+        derivations: []
+        hook_out: std.bytes.Bytes.new()
+    }
+}
+
+fn lbl_decision_kind_name(kind: u8) -> str {
+    if kind == DEC_BRANCH { return "Branch" }
+    if kind == DEC_LOGICAL { return "Logical" }
+    if kind == DEC_NULLISH { return "Nullish" }
+    if kind == DEC_ITERATE { return "Iterate" }
+    if kind == DEC_KEY { return "Key" }
+    if kind == DEC_MAP_KEY { return "MapKey" }
+    if kind == DEC_CALLEE { return "Callee" }
+    if kind == DEC_THROW { return "Throw" }
+    if kind == DEC_SORT { return "Sort" }
+    if kind == DEC_BUILTIN { return "Builtin" }
+    if kind == DEC_RESULT { return "Result" }
+    "Unknown"
+}
+
+@inline
+fn lbl_takes_answer(kind: u8) -> bool {
+    kind == DEC_BRANCH || kind == DEC_LOGICAL || kind == DEC_NULLISH
+}
+
+fn lbl_failure_empty() -> LabelFailure {
+    LabelFailure { kind: "", message: "", suggestions: [] }
+}
+
+fn lbl_read_site_empty() -> ReadSite {
+    ReadSite { has_loc: false, line: 1u32, col: 1u32, offset: 0u32, module: "", func_name: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Label string helpers (lexicographic sort, dedup, prefix/contains checks)
+// ---------------------------------------------------------------------------
+
+fn lbl_str_lt(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0..n {
+        if ab[i] != bb[i] { return ab[i] < bb[i] }
+    }
+    ab.len < bb.len
+}
+
+fn lbl_str_starts_with(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if pb.len > sb.len { return false }
+    for i in 0..pb.len {
+        if sb[i] != pb[i] { return false }
+    }
+    true
+}
+
+fn lbl_sort_dedup(items: Vec<str>) -> Vec<str> {
+    let n: u64 = items.len()
+    if n == 0u64 { return [] }
+    let arr: Vec<str> = []
+    for i in 0..n { arr.push(items[i].clone()) }
+    // Insertion sort (label sets are small; O(n log n) not needed for typical 1..32 labels,
+    // and shell sort handles larger sets smoothly).
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let tmp: str = arr[i].clone()
+            let j: u64 = i
+            while j >= gap && lbl_str_lt(tmp, arr[j - gap]) {
+                arr[j] = arr[j - gap].clone()
+                j -= gap
+            }
+            arr[j] = move tmp
+        }
+        gap = gap / 2u64
+    }
+    let out: Vec<str> = []
+    for i in 0..n {
+        if out.len() == 0u64 || out[out.len() - 1u64] != arr[i] {
+            out.push(arr[i].clone())
+        }
+    }
+    out
+}
+
+fn lbl_contains(labels: Vec<str>, name: str) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = labels.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if labels[mid] == name { return true }
+        if lbl_str_lt(labels[mid], name) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+fn lbl_any_prefixed(labels: Vec<str>, prefix: str) -> bool {
+    for i in 0..labels.len() {
+        if lbl_str_starts_with(labels[i], prefix) { return true }
+    }
+    false
+}
+
+fn lbl_is_pending(labels: Vec<str>) -> bool { lbl_any_prefixed(labels, "pending:") }
+fn lbl_is_known(labels: Vec<str>) -> bool { lbl_any_prefixed(labels, "known:") || lbl_any_prefixed(labels, "from:") }
+fn lbl_is_secret(labels: Vec<str>) -> bool { lbl_any_prefixed(labels, "secret:") }
+
+fn lbl_flat_key(labels: Vec<str>) -> str {
+    if labels.len() == 0u64 { return "" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..labels.len() {
+        if i > 0u64 { b.push_byte(0u8) }
+        b.push_str(labels[i])
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn lbl_cfg_picks_label(cfg: LabelConfig, name: str) -> bool {
+    for i in 0..cfg.pick_prefixes.len() {
+        let p: str = cfg.pick_prefixes[i].clone()
+        if p == "*" || p == "" || lbl_str_starts_with(name, p) {
+            return true
+        }
+    }
+    false
+}
+
+fn lbl_cfg_derivations_active(cfg: LabelConfig) -> bool {
+    cfg.enabled && (cfg.derive_cb != 0u64 || cfg.pick_prefixes.len() > 0u64 || cfg.derive_rules.len() > 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Interned LabelTable operations
+// ---------------------------------------------------------------------------
+
+fn lbl_table_intern(mut tbl: LabelTable, cfg: LabelConfig, raw_labels: Vec<str>) -> u32 {
+    if raw_labels.len() == 0u64 { return 0u32 }
+    let sorted: Vec<str> = lbl_sort_dedup(raw_labels)
+    if sorted.len() == 0u64 { return 0u32 }
+    let key: str = lbl_flat_key(sorted)
+    if tbl.flat_index.lookup_str(key) is .Some(existing) {
+        return existing
+    }
+    if tbl.sets.len() >= LBL_MAX_SETS {
+        return 0u32
+    }
+    let picked: bool = false
+    if lbl_cfg_derivations_active(cfg) {
+        for i in 0..sorted.len() {
+            if lbl_cfg_picks_label(cfg, sorted[i]) {
+                picked = true
+                break
+            }
+        }
+    }
+    let cost: u64 = 48u64 + 24u64 * sorted.len()
+    let id: u32 = tbl.sets.len().to_u32()
+    tbl.sets.push(LabelSetEntry {
+        kind: LBL_SET_FLAT
+        labels: move sorted
+        left: 0u32
+        right: 0u32
+        picked: picked
+    })
+    tbl.flat_index.insert(key, id)
+    tbl.bytes += cost
+    tbl.unbilled += cost
+    id
+}
+
+fn lbl_table_union(mut tbl: LabelTable, cfg: LabelConfig, a: u32, b: u32) -> u32 {
+    if a == b || b == 0u32 { return a }
+    if a == 0u32 { return b }
+    let lo: u32 = if a < b { a } else { b }
+    let hi: u32 = if a < b { b } else { a }
+    let cache_key: u64 = (lo.to_u64() << 32u64) | hi.to_u64()
+    if tbl.unions.lookup(cache_key) is .Some(hit) {
+        return hit
+    }
+    let au: u64 = a.to_u64()
+    let bu: u64 = b.to_u64()
+    if au >= tbl.sets.len() || bu >= tbl.sets.len() { return 0u32 }
+    if tbl.sets[au].kind == LBL_SET_FLAT && tbl.sets[bu].kind == LBL_SET_FLAT {
+        let la: u64 = tbl.sets[au].labels.len()
+        let lb: u64 = tbl.sets[bu].labels.len()
+        if la + lb <= LBL_FLAT_UNION {
+            let merged: Vec<str> = []
+            for i in 0..la { merged.push(tbl.sets[au].labels[i].clone()) }
+            for i in 0..lb { merged.push(tbl.sets[bu].labels[i].clone()) }
+            let id: u32 = lbl_table_intern(mut tbl, cfg, merged)
+            if tbl.unions.len() >= LBL_MAX_UNIONS {
+                tbl.unions = Map.new<u64, u32>()
+            }
+            tbl.unions.insert(cache_key, id)
+            return id
+        }
+    }
+    if tbl.sets.len() >= LBL_MAX_SETS {
+        return a
+    }
+    let picked: bool = tbl.sets[au].picked || tbl.sets[bu].picked
+    let id: u32 = tbl.sets.len().to_u32()
+    tbl.sets.push(LabelSetEntry {
+        kind: LBL_SET_UNION
+        labels: []
+        left: lo
+        right: hi
+        picked: picked
+    })
+    tbl.bytes += 16u64
+    tbl.unbilled += 16u64
+    if tbl.unions.len() >= LBL_MAX_UNIONS {
+        tbl.unions = Map.new<u64, u32>()
+    }
+    tbl.unions.insert(cache_key, id)
+    id
+}
+
+fn lbl_table_get(tbl: LabelTable, set: u32) -> Vec<str> {
+    let idx: u64 = set.to_u64()
+    if set == 0u32 || idx >= tbl.sets.len() { return [] }
+    if tbl.sets[idx].kind == LBL_SET_FLAT {
+        let n: u64 = tbl.sets[idx].labels.len()
+        let out: Vec<str> = Vec.with_capacity<str>(n)
+        for i in 0..n {
+            out.push(tbl.sets[idx].labels[i].clone())
+        }
+        return out
+    }
+    let stack: Vec<u32> = [set]
+    let seen: Map<u32, u8> = Map.new<u32, u8>()
+    let acc: Vec<str> = []
+    while stack.len() > 0u64 {
+        let cur: u32 = stack.pop() ?? 0u32
+        if cur == 0u32 || cur.to_u64() >= tbl.sets.len() { continue }
+        if seen.lookup(cur) is .Some(_) { continue }
+        seen.insert(cur, 1u8)
+        let cu: u64 = cur.to_u64()
+        if tbl.sets[cu].kind == LBL_SET_FLAT {
+            for i in 0..tbl.sets[cu].labels.len() {
+                acc.push(tbl.sets[cu].labels[i].clone())
+            }
+        } else {
+            stack.push(tbl.sets[cu].left)
+            stack.push(tbl.sets[cu].right)
+        }
+    }
+    lbl_sort_dedup(acc)
+}
+
+fn lbl_table_covers(tbl: LabelTable, of: u32, sub: u32) -> bool {
+    if sub == 0u32 || sub == of { return true }
+    if of == 0u32 { return false }
+    let big: Vec<str> = lbl_table_get(tbl, of)
+    let small: Vec<str> = lbl_table_get(tbl, sub)
+    for i in 0..small.len() {
+        if !lbl_contains(big, small[i]) { return false }
+    }
+    true
+}
+
+fn lbl_table_recompute_picked(mut tbl: LabelTable, cfg: LabelConfig) {
+    let active: bool = lbl_cfg_derivations_active(cfg)
+    let n: u64 = tbl.sets.len()
+    for i in 0..n {
+        if !active {
+            tbl.sets[i].picked = false
+            continue
+        }
+        if tbl.sets[i].kind == LBL_SET_FLAT {
+            let p: bool = false
+            for j in 0..tbl.sets[i].labels.len() {
+                if lbl_cfg_picks_label(cfg, tbl.sets[i].labels[j]) {
+                    p = true
+                    break
+                }
+            }
+            tbl.sets[i].picked = p
+        } else {
+            let l: u64 = tbl.sets[i].left.to_u64()
+            let r: u64 = tbl.sets[i].right.to_u64()
+            let lp: bool = if l < i { tbl.sets[l].picked } else { false }
+            let rp: bool = if r < i { tbl.sets[r].picked } else { false }
+            tbl.sets[i].picked = lp || rp
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VM labeled-value primitives & zero-label fast paths
+// ---------------------------------------------------------------------------
+
+@inline
+fn lbl_on(vm: Vm) -> bool { vm.labels.cfg.enabled }
+
+@inline
+fn lbl_live(vm: Vm) -> bool { vm.labels.live }
+
+fn lbl_bill_sets(mut vm: Vm) {
+    if vm.labels.table.sets.len() >= LBL_MAX_SETS {
+        vm.has_fatal = true
+        vm.fatal = diag_new(DIAG_MEMORY_LIMIT_EXCEEDED, "Label set table exceeded memory limit.")
+        return
+    }
+    let unbilled: u64 = vm.labels.table.unbilled
+    if unbilled > 0u64 {
+        vm.labels.table.unbilled = 0u64
+        let _ = gc_meter_charge(mut vm.meter, unbilled)
+        if vm.limits.has_max_heap_bytes && vm.labels.table.bytes > vm.limits.max_heap_bytes {
+            vm.has_fatal = true
+            vm.fatal = diag_new(DIAG_MEMORY_LIMIT_EXCEEDED, "Exceeded memory limit (label sets).")
+        }
+    }
+}
+
+fn lbl_intern(mut vm: Vm, labels: Vec<str>) -> u32 {
+    if !vm.labels.cfg.enabled || labels.len() == 0u64 { return 0u32 }
+    let id: u32 = lbl_table_intern(mut vm.labels.table, vm.labels.cfg, labels)
+    lbl_bill_sets(mut vm)
+    id
+}
+
+fn lbl_union(mut vm: Vm, a: u32, b: u32) -> u32 {
+    if !vm.labels.cfg.enabled { return 0u32 }
+    if a == b || b == 0u32 { return a }
+    if a == 0u32 { return b }
+    let id: u32 = lbl_table_union(mut vm.labels.table, vm.labels.cfg, a, b)
+    lbl_bill_sets(mut vm)
+    id
+}
+
+fn lbl_labels_of(vm: Vm, set: u32) -> Vec<str> {
+    lbl_table_get(vm.labels.table, set)
+}
+
+@inline
+fn lbl_derives(vm: Vm, set: u32) -> bool {
+    if set == 0u32 || !vm.labels.cfg.enabled { return false }
+    if !lbl_cfg_derivations_active(vm.labels.cfg) { return false }
+    let idx: u64 = set.to_u64()
+    if idx >= vm.labels.table.sets.len() { return false }
+    vm.labels.table.sets[idx].picked
+}
+
+/// Returns `(inner_slot, label_set)` for any slot. For an unlabeled slot, returns `(s, 0)` with
+/// zero heap traffic. Never panics on stale/invalid ids.
+@inline
+fn lbl_unlabel(vm: Vm, s: Slot) -> (Slot, u32) {
+    if !val_is_lbl(s) { return (s, 0u32) }
+    let oid: u64 = val_as_id(s).to_u64()
+    if oid >= vm.heap.objs.len() { return (SLOT_UNDEF, 0u32) }
+    if vm.heap.objs[oid].kind != KIND_LABELED { return (SLOT_UNDEF, 0u32) }
+    let p: u64 = vm.heap.objs[oid].payload.to_u64()
+    if p >= vm.heap.labeled.len() { return (SLOT_UNDEF, 0u32) }
+    (vm.heap.labeled[p].inner, vm.heap.labeled[p].set)
+}
+
+@inline
+fn lbl_see_through(vm: Vm, s: Slot) -> Slot {
+    if !val_is_lbl(s) { return s }
+    let pair: (Slot, u32) = lbl_unlabel(vm, s)
+    pair.0
+}
+
+@inline
+fn lbl_set_of(vm: Vm, s: Slot) -> u32 {
+    if !val_is_lbl(s) { return 0u32 }
+    let pair: (Slot, u32) = lbl_unlabel(vm, s)
+    pair.1
+}
+
+fn lbl_parts_of(vm: Vm, s: Slot) -> Vec<TextPart> {
+    if !val_is_lbl(s) { return [] }
+    let oid: u64 = val_as_id(s).to_u64()
+    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_LABELED { return [] }
+    let p: u64 = vm.heap.objs[oid].payload.to_u64()
+    if p >= vm.heap.labeled.len() { return [] }
+    if vm.heap.labeled[p].kind != LBL_KIND_TEXT { return [] }
+    let out: Vec<TextPart> = []
+    for i in 0..vm.heap.labeled[p].parts.len() {
+        out.push(vm.heap.labeled[p].parts[i])
+    }
+    out
+}
+
+fn lbl_has_origin(vm: Vm, s: Slot) -> bool {
+    if !val_is_lbl(s) { return false }
+    let oid: u64 = val_as_id(s).to_u64()
+    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_LABELED { return false }
+    let p: u64 = vm.heap.objs[oid].payload.to_u64()
+    if p >= vm.heap.labeled.len() { return false }
+    vm.heap.labeled[p].kind == LBL_KIND_FROM
+}
+
+fn lbl_alloc_wrapper(mut vm: Vm, move lv: LabeledVal) -> Slot {
+    vm.labels.live = true
+    let charge: u64 = HEAP_OBJECT_BYTES
+        + lv.parts.len() * HEAP_ELEMENT_BYTES
+        + lv.inputs.len() * HEAP_ELEMENT_BYTES
+        + lv.op.len
+    let pid: u32 = vm.heap.labeled.len().to_u32()
+    vm.heap.labeled.push(move lv)
+    let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_LABELED, -1i32, pid)
+    let _ = gc_meter_charge(mut vm.meter, charge)
+    val_lbl(oid)
+}
+
+fn lbl_relabel(mut vm: Vm, s: Slot, set: u32) -> Slot {
+    if set == 0u32 || !vm.labels.cfg.enabled { return s }
+    let pair: (Slot, u32) = lbl_unlabel(vm, s)
+    let inner: Slot = pair.0
+    let own: u32 = pair.1
+    let combined: u32 = lbl_union(mut vm, own, set)
+    if combined == 0u32 { return inner }
+    if own != 0u32 && combined == own { return s }
+    lbl_alloc_wrapper(mut vm, LabeledVal {
+        kind: LBL_KIND_PLAIN
+        inner: inner
+        set: combined
+        parts: []
+        op: ""
+        inputs: []
+    })
+}
+
+fn lbl_make_with_labels(mut vm: Vm, s: Slot, labels: Vec<str>) -> Slot {
+    if labels.len() == 0u64 || !vm.labels.cfg.enabled { return s }
+    let set: u32 = lbl_intern(mut vm, labels)
+    lbl_relabel(mut vm, s, set)
+}
+
+fn lbl_parts_cover(mut vm: Vm, parts: Vec<TextPart>, set: u32) -> bool {
+    let n: u64 = parts.len()
+    if n == 0u64 || set == 0u32 { return false }
+    if n == 1u64 { return parts[0u64].set == set }
+    let acc: u32 = 0u32
+    for i in 0..n {
+        if parts[i].set == 0u32 { return false }
+        if !lbl_table_covers(vm.labels.table, set, parts[i].set) { return false }
+        acc = lbl_union(mut vm, acc, parts[i].set)
+    }
+    lbl_table_covers(vm.labels.table, acc, set)
+}
+
+fn lbl_make_text(mut vm: Vm, text: Slot, set: u32, move parts: Vec<TextPart>) -> Slot {
+    if set == 0u32 || !vm.labels.cfg.enabled { return text }
+    let inner: Slot = lbl_see_through(vm, text)
+    if !val_is_str(inner) || parts.len() == 0u64 || parts.len() > LBL_MAX_TEXT_PARTS {
+        return lbl_relabel(mut vm, inner, set)
+    }
+    if !lbl_parts_cover(mut vm, parts, set) {
+        return lbl_relabel(mut vm, inner, set)
+    }
+    lbl_alloc_wrapper(mut vm, LabeledVal {
+        kind: LBL_KIND_TEXT
+        inner: inner
+        set: set
+        parts: move parts
+        op: ""
+        inputs: []
+    })
+}
+
+fn lbl_make_from(mut vm: Vm, val: Slot, set: u32, op: str, inputs: Vec<Slot>) -> Slot {
+    if set == 0u32 || !vm.labels.cfg.enabled { return val }
+    let inner: Slot = lbl_see_through(vm, val)
+    let rec: Vec<OriginInput> = Vec.with_capacity<OriginInput>(inputs.len())
+    for i in 0..inputs.len() {
+        let p: (Slot, u32) = lbl_unlabel(vm, inputs[i])
+        rec.push(OriginInput { val: p.0, set: p.1 })
+    }
+    lbl_alloc_wrapper(mut vm, LabeledVal {
+        kind: LBL_KIND_FROM
+        inner: inner
+        set: set
+        parts: []
+        op: op.clone()
+        inputs: move rec
+    })
+}
+
+// ---------------------------------------------------------------------------
+// String parts tracking (UTF-16 code units, matching label_vm.rs::joined_parts)
+// ---------------------------------------------------------------------------
+
+fn lbl_piece_utf16_len(mut vm: Vm, inner: Slot) -> Option<u64> {
+    if val_is_str(inner) {
+        return .Some(str_len_utf16(vm.strs, val_as_id(inner)))
+    }
+    if val_is_num(inner) {
+        let s: str = val_f64_to_str(val_as_num(inner))
+        return .Some(s.len)
+    }
+    if val_is_bool(inner) {
+        return .Some(if val_as_bool(inner) { 4u64 } else { 5u64 })
+    }
+    if val_is_null(inner) { return .Some(4u64) }
+    if val_is_undef(inner) { return .Some(9u64) }
+    .None
+}
+
+/// Computes non-overlapping UTF-16 `TextPart` spans for concatenated pieces. Returns empty vec when
+/// parts cannot be kept (non-primitive piece, >4096 parts, length mismatch, or whole-text label not
+/// covered by parts).
+fn lbl_joined_parts(mut vm: Vm, pieces: Vec<Slot>, joined: Slot) -> Vec<TextPart> {
+    let j_inner: Slot = lbl_see_through(vm, joined)
+    if !val_is_str(j_inner) { return [] }
+    let total_len16: u64 = str_len_utf16(vm.strs, val_as_id(j_inner))
+    if total_len16 > 0xFFFF_FFFFu64 { return [] }
+
+    let out: Vec<TextPart> = []
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+
+    for i in 0..pieces.len() {
+        let piece: Slot = pieces[i]
+        let pair: (Slot, u32) = lbl_unlabel(vm, piece)
+        let inner: Slot = pair.0
+        let pset: u32 = pair.1
+        let plen_opt: Option<u64> = lbl_piece_utf16_len(mut vm, inner)
+        let plen: u64 = match plen_opt {
+            .Some(n) => n
+            .None => { return [] }
+        }
+        let start: u64 = at
+        let end: u64 = at + plen
+        if pset != 0u32 {
+            let own: Vec<TextPart> = lbl_parts_of(vm, piece)
+            let covered: bool = own.len() > 0u64 && lbl_parts_cover(mut vm, own, pset)
+            if covered {
+                count += own.len()
+                if count > LBL_MAX_TEXT_PARTS { return [] }
+                for j in 0..own.len() {
+                    out.push(TextPart {
+                        start: (start + own[j].start.to_u64()).to_u32()
+                        end: (start + own[j].end.to_u64()).to_u32()
+                        set: own[j].set
+                    })
+                }
+            } else {
+                count += 1u64
+                if count > LBL_MAX_TEXT_PARTS { return [] }
+                out.push(TextPart {
+                    start: start.to_u32()
+                    end: end.to_u32()
+                    set: pset
+                })
+            }
+        }
+        at = end
+    }
+    if at != total_len16 { return [] }
+    out
+}
+
+/// Computes `TextPart`s for `Array.prototype.join(sep)`. If the array itself is labeled, returns
+/// empty (its own labels belong on the whole joined text).
+fn lbl_array_join_parts(mut vm: Vm, recv: Slot, sep_slot: Slot, joined: Slot) -> Vec<TextPart> {
+    if val_is_lbl(recv) { return [] }
+    if !val_is_obj(recv) { return [] }
+    let oid: u32 = val_as_id(recv)
+    let len: u64 = ops_arr_len(vm, oid)
+    if len == 0u64 || len > LBL_MAX_TEXT_PARTS { return [] }
+    let empty_id: u32 = str_intern(mut vm.strs, "")
+    let sep_use: Slot = if val_is_undef(lbl_see_through(vm, sep_slot)) {
+        val_str(str_intern(mut vm.strs, ","))
+    } else {
+        sep_slot
+    }
+    let pieces: Vec<Slot> = []
+    for i in 0..len {
+        if i > 0u64 { pieces.push(sep_use) }
+        let elem: Slot = ops_dense_read(vm, oid, i) ?? SLOT_UNDEF
+        let ep: (Slot, u32) = lbl_unlabel(vm, elem)
+        if val_is_nullish(ep.0) {
+            if ep.1 != 0u32 {
+                pieces.push(lbl_relabel(mut vm, val_str(empty_id), ep.1))
+            } else {
+                pieces.push(val_str(empty_id))
+            }
+        } else {
+            pieces.push(elem)
+        }
+    }
+    lbl_joined_parts(mut vm, pieces, joined)
+}
+
+// ---------------------------------------------------------------------------
+// ReadSite metadata (1-based line/col + module + enclosing JS function name)
+// ---------------------------------------------------------------------------
+
+fn lbl_read_site(mut vm: Vm) -> ReadSite {
+    lbl_read_site_fast(mut vm, true)
+}
+
+fn lbl_read_site_fast(mut vm: Vm, need_func: bool) -> ReadSite {
+    let n: u64 = vm.frames.len()
+    if n == 0u64 {
+        return ReadSite {
+            has_loc: false
+            line: 1u32
+            col: 1u32
+            offset: 0u32
+            module: vm.program.module_name.clone()
+            func_name: ""
+        }
+    }
+    let fr: Frame = vm.frames[n - 1u64]
+    let pid: u64 = fr.proto_id.to_u64()
+    if pid >= vm.program.protos.len() {
+        return ReadSite {
+            has_loc: false
+            line: 1u32
+            col: 1u32
+            offset: 0u32
+            module: vm.program.module_name.clone()
+            func_name: ""
+        }
+    }
+    let idx: u64 = if fr.pc > 0u32 { (fr.pc - 1u32).to_u64() } else { 0u64 }
+    let off: u32 = if idx < vm.program.protos[pid].pos.len() {
+        vm.program.protos[pid].pos[idx]
+    } else {
+        0u32
+    }
+    let fname: str = if need_func && vm.program.protos[pid].name != 0u32 {
+        str_get_utf8(vm.strs, vm.program.protos[pid].name)
+    } else {
+        ""
+    }
+    let mid_idx: u64 = fr.proto_id.to_u64()
+    let mod_id: u32 = if mid_idx < vm.program.protos.len() { vm.program.protos[mid_idx].module_id } else { 0u32 }
+    let cache_k: u64 = (mod_id.to_u64() << 32u64) | off.to_u64()
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+    let mod_name: str = ""
+    let has_loc: bool = false
+    if vm.labels.sites.lookup(cache_k) is .Some(packed) {
+        line = (packed >> 32u64).to_u32()
+        col = (packed & 0xFFFF_FFFFu64).to_u32()
+        if mod_id > 0u32 && (mod_id - 1u32).to_u64() < vm.extra_mod_names.len() {
+            let ei: u64 = (mod_id - 1u32).to_u64()
+            mod_name = vm.extra_mod_names[ei].clone()
+            has_loc = ei < vm.extra_mod_sources.len() && vm.extra_mod_sources[ei].len > 0u64
+        } else {
+            mod_name = if vm.program.module_name.len > 0u64 { vm.program.module_name.clone() } else { "<program>" }
+            has_loc = vm.program.source.len > 0u64
+        }
+    } else {
+        let (l, c, mn, _m, hl): (u32, u32, str, u32, bool) = vm_proto_line_col(mut vm, fr.proto_id, off)
+        line = l
+        col = c
+        mod_name = move mn
+        has_loc = hl
+        if vm.labels.sites.len() >= LBL_MAX_SITES {
+            vm.labels.sites = Map.new<u64, u64>()
+        }
+        vm.labels.sites.insert(cache_k, (line.to_u64() << 32u64) | col.to_u64())
+    }
+    ReadSite {
+        has_loc: has_loc
+        line: line
+        col: col
+        offset: off
+        module: move mod_name
+        func_name: move fname
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded value copy-out for hooks (8 MiB budget, depth cap <= 64)
+// ---------------------------------------------------------------------------
+
+fn lbl_push_str_array_json(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte(91u8) // '['
+    for i in 0..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) } // ','
+        diag_push_json_str(mut out, xs[i])
+    }
+    out.push_byte(93u8) // ']'
+}
+
+fn lbl_push_parts_json(vm: Vm, mut out: std.bytes.Bytes, parts: Vec<TextPart>) {
+    out.push_byte(91u8)
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_byte(91u8)
+        out.push_str("${parts[i].start}")
+        out.push_byte(44u8)
+        out.push_str("${parts[i].end}")
+        out.push_byte(44u8)
+        let ls: Vec<str> = lbl_labels_of(vm, parts[i].set)
+        lbl_push_str_array_json(mut out, ls)
+        out.push_byte(93u8)
+    }
+    out.push_byte(93u8)
+}
+
+fn lbl_copy_slot_json_rec(vm: Vm, s: Slot, depth: u32, max_depth: u32, mut budget: u64, mut out: std.bytes.Bytes) {
+    if budget < 24u64 || depth > max_depth {
+        out.push_str("null")
+        return
+    }
+    budget -= 24u64
+    if val_is_lbl(s) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, s)
+        let ls: Vec<str> = lbl_labels_of(vm, pair.1)
+        let parts: Vec<TextPart> = lbl_parts_of(vm, s)
+        out.push_str("{\"__ps_labeled\":true,\"value\":")
+        lbl_copy_slot_json_rec(vm, pair.0, depth, max_depth, mut budget, mut out)
+        out.push_str(",\"labels\":")
+        lbl_push_str_array_json(mut out, ls)
+        if parts.len() > 0u64 {
+            out.push_str(",\"parts\":")
+            lbl_push_parts_json(vm, mut out, parts)
+        }
+        out.push_byte(125u8)
+        return
+    }
+    if val_is_undef(s) || val_is_uninit(s) || val_is_sym(s) || val_is_big(s) || val_is_null(s) {
+        out.push_str("null")
+        return
+    }
+    if val_is_bool(s) {
+        out.push_str(if val_as_bool(s) { "true" } else { "false" })
+        return
+    }
+    if val_is_num(s) {
+        let x: f64 = val_as_num(s)
+        if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+            out.push_str("null")
+        } else {
+            out.push_str(val_f64_to_str(x))
+        }
+        return
+    }
+    if val_is_str(s) {
+        let text: str = str_get_utf8(vm.strs, val_as_id(s))
+        if text.len > budget {
+            budget = 0u64
+            out.push_str("null")
+            return
+        }
+        budget -= text.len
+        diag_push_json_str(mut out, text)
+        return
+    }
+    if val_is_obj(s) {
+        let oid: u32 = val_as_id(s)
+        if oid.to_u64() >= vm.heap.objs.len() {
+            out.push_str("null")
+            return
+        }
+        let kind: u8 = vm.heap.objs[oid.to_u64()].kind
+        if ops_is_callable_kind(kind) {
+            out.push_str("\"[Function]\"")
+            return
+        }
+        if depth == max_depth {
+            out.push_str("null")
+            return
+        }
+        if kind == KIND_ARRAY {
+            let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+            if p >= vm.heap.arrays.len() { out.push_str("[]"); return }
+            let n: u64 = vm.heap.arrays[p].len()
+            out.push_byte(91u8)
+            for i in 0..n {
+                if budget < 24u64 { break }
+                if i > 0u64 { out.push_byte(44u8) }
+                let item: Slot = vm.heap.arrays[p][i]
+                if val_is_uninit(item) {
+                    out.push_str("null")
+                } else {
+                    lbl_copy_slot_json_rec(vm, item, depth + 1u32, max_depth, mut budget, mut out)
+                }
+            }
+            out.push_byte(93u8)
+            return
+        }
+        out.push_byte(123u8)
+        let props_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
+        let first: bool = true
+        for i in 0..props_n {
+            if budget < 24u64 { break }
+            let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
+            if (pr.flags & PROP_ENUM) == 0u8 || (pr.flags & PROP_ACCESSOR) != 0u8 || pr.is_sym {
+                continue
+            }
+            let ktxt: str = str_get_utf8(vm.strs, pr.key)
+            if ktxt.len + 24u64 > budget { budget = 0u64; break }
+            budget -= ktxt.len
+            if !first { out.push_byte(44u8) }
+            first = false
+            diag_push_json_str(mut out, ktxt)
+            out.push_byte(58u8)
+            lbl_copy_slot_json_rec(vm, pr.val, depth + 1u32, max_depth, mut budget, mut out)
+        }
+        out.push_byte(125u8)
+        return
+    }
+    out.push_str("null")
+}
+
+fn lbl_derived_copy_json(vm: Vm, s: Slot) -> str {
+    let cap_d: u32 = vm.limits.max_value_depth
+    let budget: u64 = LBL_COPY_BYTES
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    lbl_copy_slot_json_rec(vm, s, 0u32, cap_d, mut budget, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn lbl_origin_info(vm: Vm, s: Slot) -> (bool, str, str) {
+    if !val_is_lbl(s) { return (false, "", "[]") }
+    let oid: u64 = val_as_id(s).to_u64()
+    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_LABELED { return (false, "", "[]") }
+    let p: u64 = vm.heap.objs[oid].payload.to_u64()
+    if p >= vm.heap.labeled.len() || vm.heap.labeled[p].kind != LBL_KIND_FROM {
+        return (false, "", "[]")
+    }
+    let op: str = vm.heap.labeled[p].op.clone()
+    let cap_d: u32 = vm.limits.max_value_depth
+    let budget: u64 = LBL_COPY_BYTES
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let ni: u64 = vm.heap.labeled[p].inputs.len()
+    for i in 0..ni {
+        if i > 0u64 { out.push_byte(44u8) }
+        let inp: OriginInput = vm.heap.labeled[p].inputs[i]
+        if inp.set != 0u32 {
+            let ls: Vec<str> = lbl_labels_of(vm, inp.set)
+            out.push_str("{\"__ps_labeled\":true,\"value\":")
+            lbl_copy_slot_json_rec(vm, inp.val, 0u32, cap_d, mut budget, mut out)
+            out.push_str(",\"labels\":")
+            lbl_push_str_array_json(mut out, ls)
+            out.push_byte(125u8)
+        } else {
+            lbl_copy_slot_json_rec(vm, inp.val, 0u32, cap_d, mut budget, mut out)
+        }
+    }
+    out.push_byte(93u8)
+    (true, move op, std.text.from_utf8_lossy(out.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Host JSON egress / ingress for labeled values
+// ---------------------------------------------------------------------------
+
+/// Serializes a value for a host function argument, preserving `__ps_labeled` wrappers and UTF-16
+/// `parts` anywhere nested inside arrays/objects/errors.
+fn lbl_slot_to_host_json(vm: Vm, s: Slot, depth: u32, max_depth: u32, mut out: std.bytes.Bytes) -> bool {
+    if depth > max_depth { return false }
+    if val_is_lbl(s) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, s)
+        let ls: Vec<str> = lbl_labels_of(vm, pair.1)
+        let parts: Vec<TextPart> = lbl_parts_of(vm, s)
+        out.push_str("{\"__ps_labeled\":true,\"value\":")
+        if !lbl_slot_to_host_json(vm, pair.0, depth, max_depth, mut out) { return false }
+        out.push_str(",\"labels\":")
+        lbl_push_str_array_json(mut out, ls)
+        if parts.len() > 0u64 {
+            out.push_str(",\"parts\":")
+            lbl_push_parts_json(vm, mut out, parts)
+        }
+        out.push_byte(125u8)
+        return true
+    }
+    if val_is_undef(s) || val_is_null(s) || val_is_uninit(s) {
+        out.push_str("null")
+        return true
+    }
+    if val_is_bool(s) {
+        out.push_str(if val_as_bool(s) { "true" } else { "false" })
+        return true
+    }
+    if val_is_num(s) {
+        let x: f64 = val_as_num(s)
+        if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+            out.push_str("null")
+        } else {
+            out.push_str(val_f64_to_str(x))
+        }
+        return true
+    }
+    if val_is_str(s) {
+        diag_push_json_str(mut out, str_get_utf8(vm.strs, val_as_id(s)))
+        return true
+    }
+    if val_is_obj(s) {
+        let oid: u32 = val_as_id(s)
+        if oid.to_u64() >= vm.heap.objs.len() { out.push_str("null"); return true }
+        let kind: u8 = vm.heap.objs[oid.to_u64()].kind
+        if kind == KIND_ARRAY {
+            let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+            if p >= vm.heap.arrays.len() { out.push_str("[]"); return true }
+            let n: u64 = vm.heap.arrays[p].len()
+            out.push_byte(91u8)
+            for i in 0..n {
+                if i > 0u64 { out.push_byte(44u8) }
+                let item: Slot = vm.heap.arrays[p][i]
+                if val_is_uninit(item) {
+                    out.push_str("null")
+                } else if !lbl_slot_to_host_json(vm, item, depth + 1u32, max_depth, mut out) {
+                    return false
+                }
+            }
+            out.push_byte(93u8)
+            return true
+        }
+        if kind == KIND_ERROR {
+            let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+            out.push_str("{\"name\":")
+            if p < vm.heap.errors.len() {
+                diag_push_json_str(mut out, str_get_utf8(vm.strs, vm.heap.errors[p].kind_name))
+                out.push_str(",\"message\":")
+                diag_push_json_str(mut out, str_get_utf8(vm.strs, vm.heap.errors[p].message))
+            } else {
+                out.push_str("\"Error\",\"message\":\"\"")
+            }
+            out.push_byte(125u8)
+            return true
+        }
+        out.push_byte(123u8)
+        let props_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
+        let first: bool = true
+        for i in 0..props_n {
+            let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
+            if (pr.flags & PROP_ENUM) == 0u8 || (pr.flags & PROP_ACCESSOR) != 0u8 || pr.is_sym {
+                continue
+            }
+            if val_is_undef(pr.val) { continue }
+            if !first { out.push_byte(44u8) }
+            first = false
+            diag_push_json_str(mut out, str_get_utf8(vm.strs, pr.key))
+            out.push_byte(58u8)
+            if !lbl_slot_to_host_json(vm, pr.val, depth + 1u32, max_depth, mut out) {
+                return false
+            }
+        }
+        out.push_byte(125u8)
+        return true
+    }
+    out.push_str("null")
+    true
+}
+
+/// Checks whether a value (or anything nested in it) holds any `TAG_LBL` slot.
+fn lbl_tree_has_labels(vm: Vm, s: Slot, depth: u32) -> bool {
+    if depth > vm.limits.max_value_depth { return false }
+    if val_is_lbl(s) { return true }
+    if !val_is_obj(s) { return false }
+    let oid: u64 = val_as_id(s).to_u64()
+    if oid >= vm.heap.objs.len() { return false }
+    let kind: u8 = vm.heap.objs[oid].kind
+    if kind == KIND_ARRAY {
+        let p: u64 = vm.heap.objs[oid].payload.to_u64()
+        if p < vm.heap.arrays.len() {
+            for i in 0..vm.heap.arrays[p].len() {
+                if lbl_tree_has_labels(vm, vm.heap.arrays[p][i], depth + 1u32) { return true }
+            }
+        }
+        return false
+    }
+    let props_n: u64 = vm.heap.objs[oid].props.len()
+    for i in 0..props_n {
+        let pr: Prop = vm.heap.objs[oid].props[i]
+        if (pr.flags & PROP_ENUM) != 0u8 && (pr.flags & PROP_ACCESSOR) == 0u8 && !pr.is_sym {
+            if lbl_tree_has_labels(vm, pr.val, depth + 1u32) { return true }
+        }
+    }
+    false
+}
+
+/// Converts a parsed JS object tree into labeled slots wherever `{"__ps_labeled":true,"value":...,"labels":[...]}`
+/// appears. If labels are disabled on this runtime and a labeled value enters, throws TypeError!
+fn lbl_hydrate_from_host_slot(mut vm: Vm, s: Slot, origin_label: str, depth: u32) -> Slot {
+    if depth > vm.limits.max_value_depth || !val_is_obj(s) { return s }
+    let oid: u32 = val_as_id(s)
+    if oid.to_u64() >= vm.heap.objs.len() { return s }
+    let kind: u8 = vm.heap.objs[oid.to_u64()].kind
+    if kind == KIND_ARRAY {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.arrays.len() {
+            let n: u64 = vm.heap.arrays[p].len()
+            for i in 0..n {
+                let it: Slot = vm.heap.arrays[p][i]
+                let h: Slot = lbl_hydrate_from_host_slot(mut vm, it, origin_label, depth + 1u32)
+                if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+                vm.heap.arrays[p][i] = h
+            }
+        }
+        return s
+    }
+    // Check for `__ps_labeled: true` envelope
+    let k_marker: u32 = str_intern(mut vm.strs, "__ps_labeled")
+    let has_marker: bool = false
+    let marker_val: Slot = SLOT_UNDEF
+    if obj_get_own(vm.heap, oid, k_marker, false) is .Some(pr) {
+        has_marker = true
+        marker_val = pr.val
+    }
+    if has_marker && val_is_bool(marker_val) && val_as_bool(marker_val) {
+        if !vm.labels.cfg.enabled {
+            vm_throw_type(mut vm, "${origin_label} produced a labeled value, which a runtime without labels cannot hold.")
+            return SLOT_UNDEF
+        }
+        let k_val: u32 = str_intern(mut vm.strs, "value")
+        let k_labs: u32 = str_intern(mut vm.strs, "labels")
+        let inner_raw: Slot = if obj_get_own(vm.heap, oid, k_val, false) is .Some(pv) { pv.val } else { SLOT_UNDEF }
+        let inner: Slot = lbl_hydrate_from_host_slot(mut vm, inner_raw, origin_label, depth + 1u32)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        let labels: Vec<str> = []
+        if obj_get_own(vm.heap, oid, k_labs, false) is .Some(pl) {
+            if val_is_obj(pl.val) {
+                let laid: u32 = val_as_id(pl.val)
+                if laid.to_u64() < vm.heap.objs.len() && vm.heap.objs[laid.to_u64()].kind == KIND_ARRAY {
+                    let lp: u64 = vm.heap.objs[laid.to_u64()].payload.to_u64()
+                    if lp < vm.heap.arrays.len() {
+                        for j in 0..vm.heap.arrays[lp].len() {
+                            let ls: Slot = vm.heap.arrays[lp][j]
+                            if val_is_str(ls) {
+                                labels.push(str_get_utf8(vm.strs, val_as_id(ls)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Per Rust labels.rs: host-supplied parts are dropped on ingress.
+        return lbl_make_with_labels(mut vm, inner, labels)
+    }
+    let props_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
+    for i in 0..props_n {
+        let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
+        if (pr.flags & PROP_ACCESSOR) == 0u8 && !pr.is_sym {
+            let h: Slot = lbl_hydrate_from_host_slot(mut vm, pr.val, origin_label, depth + 1u32)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            vm.heap.objs[oid.to_u64()].props[i].val = h
+        }
+    }
+    s
+}
+
+/// Parses a JSON value from the host (or a `Derived::Give` response) into a VM Slot, hydrating any
+/// `__ps_labeled` objects and refusing labeled ingress when labels are disabled.
+fn lbl_host_json_to_slot(mut vm: Vm, json_text: str, origin_label: str) -> Option<Slot> {
+    let parsed_opt: Option<Slot> = bi_json_parse_str(mut vm, json_text)
+    if vm.has_exception || vm.has_fatal { return .None }
+    match parsed_opt {
+        .Some(v) => {
+            let hydrated: Slot = lbl_hydrate_from_host_slot(mut vm, v, origin_label, 0u32)
+            if vm.has_exception || vm.has_fatal { .None } else { .Some(hydrated) }
+        }
+        .None => .None
+    }
+}
+
+/// Non-mutating clone for JSON.stringify / console.log: accumulates all labels into
+/// vm.labels.crossed and returns a plain copy whenever a container holds labels, leaving the
+/// program's own objects/arrays untouched.
+fn lbl_clone_plain_and_collect(mut vm: Vm, s: Slot, depth: u32) -> Slot {
+    if depth > vm.limits.max_value_depth { return s }
+    if val_is_lbl(s) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, s)
+        vm.labels.crossed = lbl_union(mut vm, vm.labels.crossed, pair.1)
+        return lbl_clone_plain_and_collect(mut vm, pair.0, depth)
+    }
+    if !val_is_obj(s) { return s }
+    if !lbl_tree_has_labels(vm, s, depth) { return s }
+    let oid: u32 = val_as_id(s)
+    if oid.to_u64() >= vm.heap.objs.len() { return s }
+    let kind: u8 = vm.heap.objs[oid.to_u64()].kind
+    if kind == KIND_ARRAY {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p >= vm.heap.arrays.len() { return s }
+        let n: u64 = vm.heap.arrays[p].len()
+        let copy_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+        let cp: u64 = vm.heap.objs[copy_id.to_u64()].payload.to_u64()
+        for i in 0..n {
+            let it: Slot = vm.heap.arrays[p][i]
+            let clean: Slot = lbl_clone_plain_and_collect(mut vm, it, depth + 1u32)
+            vm.heap.arrays[cp].push(clean)
+        }
+        return val_obj(copy_id)
+    }
+    if kind == KIND_ORDINARY {
+        let copy_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+        let props_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
+        for i in 0..props_n {
+            let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
+            if (pr.flags & PROP_ACCESSOR) == 0u8 {
+                let clean: Slot = lbl_clone_plain_and_collect(mut vm, pr.val, depth + 1u32)
+                obj_define_prop(mut vm.heap, copy_id, pr.key, pr.is_sym, clean, pr.flags)
+            }
+        }
+        return val_obj(copy_id)
+    }
+    s
+}
+
+/// Walks a program result value before crossing to the host: accumulates all labels into
+/// `vm.labels.crossed` and returns a plain (unlabeled) copy/view of the slot.
+fn lbl_strip_and_collect(mut vm: Vm, s: Slot, depth: u32) -> Slot {
+    if depth > vm.limits.max_value_depth { return s }
+    if val_is_lbl(s) {
+        let pair: (Slot, u32) = lbl_unlabel(vm, s)
+        vm.labels.crossed = lbl_union(mut vm, vm.labels.crossed, pair.1)
+        return lbl_strip_and_collect(mut vm, pair.0, depth)
+    }
+    if !val_is_obj(s) { return s }
+    let oid: u32 = val_as_id(s)
+    if oid.to_u64() >= vm.heap.objs.len() { return s }
+    let kind: u8 = vm.heap.objs[oid.to_u64()].kind
+    if kind == KIND_ARRAY {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.arrays.len() {
+            let n: u64 = vm.heap.arrays[p].len()
+            for i in 0..n {
+                let it: Slot = vm.heap.arrays[p][i]
+                if val_is_lbl(it) || val_is_obj(it) {
+                    let clean: Slot = lbl_strip_and_collect(mut vm, it, depth + 1u32)
+                    vm.heap.arrays[p][i] = clean
+                }
+            }
+        }
+        return s
+    }
+    let props_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
+    for i in 0..props_n {
+        let pr: Prop = vm.heap.objs[oid.to_u64()].props[i]
+        if (pr.flags & PROP_ACCESSOR) == 0u8 && !pr.is_sym {
+            if val_is_lbl(pr.val) || val_is_obj(pr.val) {
+                let clean: Slot = lbl_strip_and_collect(mut vm, pr.val, depth + 1u32)
+                vm.heap.objs[oid.to_u64()].props[i].val = clean
+            }
+        }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Failure parsing & error construction
+// ---------------------------------------------------------------------------
+
+fn lbl_read_cstr_from_bytes(buf: std.bytes.Bytes, max_len: u64) -> str {
+    let sl: [u8] = buf.view_of()
+    let cap: u64 = if max_len < sl.len { max_len } else { sl.len }
+    let end: u64 = 0u64
+    while end < cap && sl[end] != 0u8 { end += 1u64 }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..end { tmp.push_byte(sl[i]) }
+    std.text.from_utf8_lossy(tmp.view_of())
+}
+
+fn lbl_parse_failure_text(mut vm: Vm, raw: str, default_kind: str) -> LabelFailure {
+    if raw.len == 0u64 {
+        return LabelFailure { kind: default_kind.clone(), message: "refused by label hook", suggestions: [] }
+    }
+    let bs: [u8] = raw
+    if bs[0u64] == 123u8 { // JSON object {"kind":...,"message":...,"suggestions":[...]}
+        if bi_json_parse_str(mut vm, raw) is .Some(obj) {
+            if val_is_obj(obj) {
+                let oid: u32 = val_as_id(obj)
+                let kk: u32 = str_intern(mut vm.strs, "kind")
+                let km: u32 = str_intern(mut vm.strs, "message")
+                let ks: u32 = str_intern(mut vm.strs, "suggestions")
+                let kind_s: str = default_kind.clone()
+                if obj_get_own(vm.heap, oid, kk, false) is .Some(pk) {
+                    if val_is_str(pk.val) { kind_s = str_get_utf8(vm.strs, val_as_id(pk.val)) }
+                }
+                let msg_s: str = ""
+                if obj_get_own(vm.heap, oid, km, false) is .Some(pm) {
+                    if val_is_str(pm.val) { msg_s = str_get_utf8(vm.strs, val_as_id(pm.val)) }
+                }
+                let sugs: Vec<str> = []
+                if obj_get_own(vm.heap, oid, ks, false) is .Some(ps) {
+                    if val_is_obj(ps.val) {
+                        let soid: u32 = val_as_id(ps.val)
+                        if soid.to_u64() < vm.heap.objs.len() && vm.heap.objs[soid.to_u64()].kind == KIND_ARRAY {
+                            let sp: u64 = vm.heap.objs[soid.to_u64()].payload.to_u64()
+                            if sp < vm.heap.arrays.len() {
+                                for i in 0..vm.heap.arrays[sp].len() {
+                                    let it: Slot = vm.heap.arrays[sp][i]
+                                    if val_is_str(it) { sugs.push(str_get_utf8(vm.strs, val_as_id(it))) }
+                                }
+                            }
+                        }
+                    }
+                }
+                return LabelFailure { kind: move kind_s, message: move msg_s, suggestions: move sugs }
+            }
+        }
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+    }
+    // Check Kind\nMessage format
+    let nl: i64 = -1i64
+    for i in 0..bs.len {
+        if bs[i] == 10u8 { nl = i.to_i64(); break }
+    }
+    if nl > 0i64 {
+        let nu: u64 = nl.to_u64()
+        let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..nu { kb.push_byte(bs[i]) }
+        let mb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in (nu + 1u64)..bs.len { mb.push_byte(bs[i]) }
+        return LabelFailure {
+            kind: std.text.from_utf8_lossy(kb.view_of())
+            message: std.text.from_utf8_lossy(mb.view_of())
+            suggestions: []
+        }
+    }
+    LabelFailure { kind: default_kind.clone(), message: raw.clone(), suggestions: [] }
+}
+
+fn lbl_throw_failure(mut vm: Vm, f: LabelFailure, site: ReadSite) {
+    let kname: str = if f.kind.len > 0u64 { f.kind.clone() } else { "LabelCut" }
+    let err: Slot = vm_make_error(mut vm, kname, f.message)
+    if val_is_obj(err) {
+        let oid: u64 = val_as_id(err).to_u64()
+        if oid < vm.heap.objs.len() && vm.heap.objs[oid].kind == KIND_ERROR {
+            let ep: u64 = vm.heap.objs[oid].payload.to_u64()
+            if ep < vm.heap.errors.len() {
+                vm.heap.errors[ep].host_kind = kname.clone()
+                if site.has_loc {
+                    vm.heap.errors[ep].offset = site.offset
+                    vm.heap.errors[ep].has_offset = true
+                }
+            }
+            if kname != "Error" && kname != "TypeError" && kname != "RangeError" {
+                let nk: u32 = str_intern(mut vm.strs, "name")
+                let nv: u32 = str_alloc(mut vm.strs, kname)
+                obj_define_prop(mut vm.heap, val_as_id(err), nk, false, val_str(nv), PROP_DEFAULT)
+            }
+        }
+    }
+    vm_throw(mut vm, err)
+}
+
+fn lbl_abort_failure(mut vm: Vm, f: LabelFailure, site: ReadSite) {
+    let kname: str = if f.kind.len > 0u64 { f.kind.clone() } else { "LabelAbort" }
+    let msg: str = f.message.clone()
+    let loc_label: str = if site.module.len > 0u64 { site.module.clone() } else { "<program>" }
+    let full_msg: str = if site.has_loc {
+        "${msg}\n    at ${loc_label}:${site.line}:${site.col}"
+    } else {
+        msg.clone()
+    }
+    let sugs: Vec<str> = []
+    for i in 0..f.suggestions.len() { sugs.push(f.suggestions[i].clone()) }
+    let d: Diagnostic = Diagnostic {
+        kind: DIAG_HOST
+        host_kind: move kname
+        message: move full_msg
+        has_loc: site.has_loc
+        line: site.line
+        col: site.col
+        suggestions: move sugs
+    }
+    if !vm.has_fatal {
+        vm.has_fatal = true
+        vm.fatal = Diagnostic {
+            kind: d.kind
+            host_kind: d.host_kind.clone()
+            message: d.message.clone()
+            has_loc: d.has_loc
+            line: d.line
+            col: d.col
+            suggestions: []
+        }
+        for i in 0..d.suggestions.len() { vm.fatal.suggestions.push(d.suggestions[i].clone()) }
+    }
+    vm.labels.has_aborted = true
+    vm.labels.aborted = move d
+    vm.warnings = []
+}
+
+// ---------------------------------------------------------------------------
+// Control-Flow Decision Hook (Allow / Take(bool) / Err / Abort)
+// ---------------------------------------------------------------------------
+
+fn lbl_build_decision_json(
+    kind_name: str,
+    labels: Vec<str>,
+    site: ReadSite,
+    detail: str,
+    has_value: bool,
+    value_json: str,
+    has_origin: bool,
+    origin_op: str,
+    origin_inputs_json: str,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"kind\":")
+    diag_push_json_str(mut out, kind_name)
+    out.push_str(",\"labels\":")
+    lbl_push_str_array_json(mut out, labels)
+    if site.has_loc {
+        out.push_str(",\"location\":[")
+        out.push_str("${site.line}")
+        out.push_byte(44u8)
+        out.push_str("${site.col}")
+        out.push_byte(93u8)
+    } else {
+        out.push_str(",\"location\":null")
+    }
+    if site.module.len > 0u64 {
+        out.push_str(",\"module\":")
+        diag_push_json_str(mut out, site.module)
+    } else {
+        out.push_str(",\"module\":null")
+    }
+    if site.func_name.len > 0u64 {
+        out.push_str(",\"function\":")
+        diag_push_json_str(mut out, site.func_name)
+    } else {
+        out.push_str(",\"function\":null")
+    }
+    if detail.len > 0u64 {
+        out.push_str(",\"detail\":")
+        diag_push_json_str(mut out, detail)
+    } else {
+        out.push_str(",\"detail\":null")
+    }
+    if has_value {
+        out.push_str(",\"value\":")
+        out.push_str(value_json)
+    }
+    if has_origin {
+        out.push_str(",\"origin\":{\"op\":")
+        diag_push_json_str(mut out, origin_op)
+        out.push_str(",\"inputs\":")
+        out.push_str(origin_inputs_json)
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn lbl_eval_builtin_verdict(cfg: LabelConfig, kind_name: str, labels: Vec<str>) -> LabelVerdict {
+    for i in 0..cfg.abort_prefixes.len() {
+        let p: str = cfg.abort_prefixes[i].clone()
+        if p == "*" || lbl_any_prefixed(labels, p) {
+            let sugs: Vec<str> = []
+            for j in 0..cfg.abort_suggestions.len() { sugs.push(cfg.abort_suggestions[j].clone()) }
+            return LabelVerdict {
+                tag: VERDICT_ABORT
+                failure: LabelFailure {
+                    kind: cfg.abort_kind.clone()
+                    message: cfg.abort_msg.clone()
+                    suggestions: move sugs
+                }
+            }
+        }
+    }
+    for i in 0..cfg.take_prefixes.len() {
+        let p: str = cfg.take_prefixes[i].clone()
+        if p == "*" || lbl_any_prefixed(labels, p) {
+            return LabelVerdict {
+                tag: if cfg.take_answer { VERDICT_TAKE_TRUE } else { VERDICT_TAKE_FALSE }
+                failure: lbl_failure_empty()
+            }
+        }
+    }
+    for i in 0..cfg.refuse_prefixes.len() {
+        let p: str = cfg.refuse_prefixes[i].clone()
+        if p == "*" || lbl_any_prefixed(labels, p) {
+            let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+            for j in 0..labels.len() {
+                if j > 0u64 { joined.push_str(", ") }
+                joined.push_str(labels[j])
+            }
+            let ltxt: str = std.text.from_utf8_lossy(joined.view_of())
+            return LabelVerdict {
+                tag: VERDICT_ERR
+                failure: LabelFailure {
+                    kind: cfg.refuse_kind.clone()
+                    message: "${kind_name} on ${ltxt}"
+                    suggestions: []
+                }
+            }
+        }
+    }
+    LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() }
+}
+
+fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool, val: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if !vm.labels.cfg.enabled || set == 0u32 { return .None }
+    let labels: Vec<str> = lbl_labels_of(vm, set)
+    if labels.len() == 0u64 { return .None }
+
+    let native_fast: bool = vm.use_blood_host && !vm.labels.cfg.record_events
+    let site: ReadSite = lbl_read_site_fast(mut vm, !native_fast)
+
+    let verdict: LabelVerdict = if native_fast {
+        let det_opt: Option<str> = if detail.len > 0u64 { .Some(detail.clone()) } else { .None }
+        let cap_d: u32 = vm.limits.max_value_depth
+        let val_opt: Option<ps.Value> = if has_val {
+            match api_slot_to_value(vm, val, cap_d, false) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+        let orig_opt: Option<ps.Origin> = if has_val { api_origin_from_slot(vm, val) } else { .None }
+        let dec: ps.Decision = ps.Decision {
+            kind: api_decision_kind_from_u8(kind),
+            labels: ps.Labels { items: move labels },
+            at: api_place_from_site(site),
+            detail: det_opt,
+            value: val_opt,
+            origin: orig_opt,
+        }
+        match ps.Host.decide(dec) {
+            ps.Verdict.Allow => LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() },
+            ps.Verdict.Take { answer } => LabelVerdict {
+                tag: if answer { VERDICT_TAKE_TRUE } else { VERDICT_TAKE_FALSE },
+                failure: lbl_failure_empty(),
+            },
+            ps.Verdict.Throw { failure } => LabelVerdict {
+                tag: VERDICT_ERR,
+                failure: api_label_failure_from_ps(failure),
+            },
+            ps.Verdict.Abort { failure } => LabelVerdict {
+                tag: VERDICT_ABORT,
+                failure: api_label_failure_from_ps(failure),
+            },
+        }
+    } else {
+        let kind_name: str = lbl_decision_kind_name(kind)
+        let value_json: str = if has_val { lbl_derived_copy_json(vm, val) } else { "" }
+        let orig: (bool, str, str) = if has_val { lbl_origin_info(vm, val) } else { (false, "", "[]") }
+
+        if vm.labels.cfg.record_events {
+            let lcopy: Vec<str> = Vec.with_capacity<str>(labels.len())
+            for i in 0..labels.len() { lcopy.push(labels[i].clone()) }
+            vm.labels.decisions.push(DecisionRecord {
+                kind: kind
+                kind_name: kind_name.clone()
+                labels: move lcopy
+                site: ReadSite {
+                    has_loc: site.has_loc
+                    line: site.line
+                    col: site.col
+                    offset: site.offset
+                    module: site.module.clone()
+                    func_name: site.func_name.clone()
+                }
+                detail: detail.clone()
+                has_value: has_val
+                value_json: value_json.clone()
+                has_origin: orig.0
+                origin_op: orig.1.clone()
+                origin_inputs_json: orig.2.clone()
+            })
+        }
+
+        if vm.use_blood_host {
+            let det_opt: Option<str> = if detail.len > 0u64 { .Some(detail.clone()) } else { .None }
+            let cap_d: u32 = vm.limits.max_value_depth
+            let val_opt: Option<ps.Value> = if has_val {
+                match api_slot_to_value(vm, val, cap_d, false) {
+                    .Ok(v) => .Some(v),
+                    .Err(_) => .None,
+                }
+            } else {
+                .None
+            }
+            let orig_opt: Option<ps.Origin> = if has_val { api_origin_from_slot(vm, val) } else { .None }
+            let dec: ps.Decision = ps.Decision {
+                kind: api_decision_kind_from_u8(kind),
+                labels: ps.Labels { items: move labels },
+                at: api_place_from_site(site),
+                detail: det_opt,
+                value: val_opt,
+                origin: orig_opt,
+            }
+            match ps.Host.decide(dec) {
+                ps.Verdict.Allow => LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() },
+                ps.Verdict.Take { answer } => LabelVerdict {
+                    tag: if answer { VERDICT_TAKE_TRUE } else { VERDICT_TAKE_FALSE },
+                    failure: lbl_failure_empty(),
+                },
+                ps.Verdict.Throw { failure } => LabelVerdict {
+                    tag: VERDICT_ERR,
+                    failure: api_label_failure_from_ps(failure),
+                },
+                ps.Verdict.Abort { failure } => LabelVerdict {
+                    tag: VERDICT_ABORT,
+                    failure: api_label_failure_from_ps(failure),
+                },
+            }
+        } else if vm.labels.cfg.decide_cb >= HOST_MIN_INDIRECT_FP {
+            let payload: str = lbl_build_decision_json(
+                kind_name, labels, site, detail, has_val, value_json, orig.0, orig.1, orig.2,
+            )
+            if vm.labels.hook_out.len() < LBL_HOOK_OUT_BYTES {
+                vm.labels.hook_out = std.bytes.Bytes.zeroed(LBL_HOOK_OUT_BYTES)
+            }
+            let out_b: [u8] = vm.labels.hook_out.slice_mut(0u64, LBL_HOOK_OUT_BYTES)
+            let pay_b: [u8] = payload
+            let rc: i64 = OsAbi.label_decide(
+                vm.labels.cfg.decide_cb,
+                vm.labels.cfg.decide_user_data,
+                pay_b,
+                mut out_b,
+            )
+            if rc == 1i64 {
+                LabelVerdict { tag: VERDICT_TAKE_TRUE, failure: lbl_failure_empty() }
+            } else if rc == 2i64 {
+                LabelVerdict { tag: VERDICT_TAKE_FALSE, failure: lbl_failure_empty() }
+            } else if rc == 3i64 {
+                let raw: str = lbl_read_cstr_from_bytes(vm.labels.hook_out, LBL_HOOK_OUT_BYTES)
+                LabelVerdict { tag: VERDICT_ERR, failure: lbl_parse_failure_text(mut vm, raw, "LabelCut") }
+            } else if rc == 4i64 {
+                let raw: str = lbl_read_cstr_from_bytes(vm.labels.hook_out, LBL_HOOK_OUT_BYTES)
+                LabelVerdict { tag: VERDICT_ABORT, failure: lbl_parse_failure_text(mut vm, raw, "LabelAbort") }
+            } else {
+                LabelVerdict { tag: VERDICT_ALLOW, failure: lbl_failure_empty() }
+            }
+        } else {
+            lbl_eval_builtin_verdict(vm.labels.cfg, kind_name, labels)
+        }
+    }
+    if verdict.tag == VERDICT_TAKE_TRUE {
+        if lbl_takes_answer(kind) { return .Some(true) }
+        return .None
+    }
+    if verdict.tag == VERDICT_TAKE_FALSE {
+        if lbl_takes_answer(kind) { return .Some(false) }
+        return .None
+    }
+    if verdict.tag == VERDICT_ERR {
+        lbl_throw_failure(mut vm, verdict.failure, site)
+        return .None
+    }
+    if verdict.tag == VERDICT_ABORT {
+        lbl_abort_failure(mut vm, verdict.failure, site)
+        return .None
+    }
+    .None
+}
+
+fn lbl_decide(mut vm: Vm, kind: u8, set: u32, detail: str) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    lbl_decide_on(mut vm, kind, set, detail, false, SLOT_UNDEF)
+}
+
+fn lbl_branch(mut vm: Vm, s: Slot, kind: u8, detail: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if !val_is_lbl(s) { return ops_truthy(vm, s) }
+    let pair: (Slot, u32) = lbl_unlabel(vm, s)
+    let ans: Option<bool> = lbl_decide_on(mut vm, kind, pair.1, detail, true, s)
+    if vm.has_exception || vm.has_fatal { return false }
+    match ans {
+        .Some(b) => b
+        .None => ops_truthy(vm, pair.0)
+    }
+}
+
+fn lbl_nullish(mut vm: Vm, s: Slot, undef_only: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if !val_is_lbl(s) {
+        return if undef_only { val_is_undef(s) } else { val_is_nullish(s) }
+    }
+    let pair: (Slot, u32) = lbl_unlabel(vm, s)
+    let ans: Option<bool> = lbl_decide_on(mut vm, DEC_NULLISH, pair.1, "", true, s)
+    if vm.has_exception || vm.has_fatal { return false }
+    match ans {
+        .Some(b) => b
+        .None => if undef_only { val_is_undef(pair.0) } else { val_is_nullish(pair.0) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Derivation Hook (Allow / Give / Err / Abort)
+// ---------------------------------------------------------------------------
+
+fn lbl_build_derivation_json(
+    op: str,
+    labels: Vec<str>,
+    site: ReadSite,
+    inputs_json: str,
+    result_json: str,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"op\":")
+    diag_push_json_str(mut out, op)
+    out.push_str(",\"labels\":")
+    lbl_push_str_array_json(mut out, labels)
+    if site.has_loc {
+        out.push_str(",\"location\":[")
+        out.push_str("${site.line}")
+        out.push_byte(44u8)
+        out.push_str("${site.col}")
+        out.push_byte(93u8)
+    } else {
+        out.push_str(",\"location\":null")
+    }
+    if site.module.len > 0u64 {
+        out.push_str(",\"module\":")
+        diag_push_json_str(mut out, site.module)
+    } else {
+        out.push_str(",\"module\":null")
+    }
+    if site.func_name.len > 0u64 {
+        out.push_str(",\"function\":")
+        diag_push_json_str(mut out, site.func_name)
+    } else {
+        out.push_str(",\"function\":null")
+    }
+    out.push_str(",\"inputs\":")
+    out.push_str(inputs_json)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn lbl_eval_builtin_derived(cfg: LabelConfig, op: str, labels: Vec<str>) -> LabelDerived {
+    for i in 0..cfg.derive_rules.len() {
+        let r_op: str = cfg.derive_rules[i].op.clone()
+        let r_pref: str = cfg.derive_rules[i].label_prefix.clone()
+        let op_ok: bool = r_op.len == 0u64 || r_op == "*" || r_op == op
+        let pref_ok: bool = r_pref.len == 0u64 || r_pref == "*" || lbl_any_prefixed(labels, r_pref)
+        if op_ok && pref_ok {
+            let sugs: Vec<str> = []
+            for j in 0..cfg.derive_rules[i].suggestions.len() {
+                sugs.push(cfg.derive_rules[i].suggestions[j].clone())
+            }
+            return LabelDerived {
+                tag: cfg.derive_rules[i].tag
+                give_json: cfg.derive_rules[i].give_json.clone()
+                failure: LabelFailure {
+                    kind: cfg.derive_rules[i].fail_kind.clone()
+                    message: cfg.derive_rules[i].fail_msg.clone()
+                    suggestions: move sugs
+                }
+            }
+        }
+    }
+    LabelDerived { tag: DERIVED_ALLOW, give_json: "", failure: lbl_failure_empty() }
+}
+
+fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    let labels: Vec<str> = lbl_labels_of(vm, set)
+    let native_fast: bool = vm.use_blood_host && !vm.labels.cfg.record_events
+    let site: ReadSite = lbl_read_site_fast(mut vm, !native_fast)
+    let cap_d: u32 = vm.limits.max_value_depth
+    let plain_res: Slot = lbl_see_through(vm, res)
+
+    if native_fast {
+        let v_inputs: Vec<ps.Value> = Vec.with_capacity<ps.Value>(inputs.len())
+        for i in 0..inputs.len() {
+            let iv: ps.Value = match api_slot_to_value(vm, inputs[i], cap_d, false) {
+                .Ok(v) => v,
+                .Err(_) => ps.Value.Undefined,
+            }
+            v_inputs.push(move iv)
+        }
+        let v_res: ps.Value = match api_slot_to_value(vm, plain_res, cap_d, false) {
+            .Ok(v) => v,
+            .Err(_) => ps.Value.Undefined,
+        }
+        let drv: ps.Derivation = ps.Derivation {
+            op: op.clone(),
+            labels: ps.Labels { items: move labels },
+            inputs: move v_inputs,
+            result: move v_res,
+            at: api_place_from_site(site),
+        }
+        match ps.Host.derive(drv) {
+            ps.Derived.Allow => {
+                if parts.len() > 0u64 {
+                    return lbl_make_text(mut vm, plain_res, set, move parts)
+                }
+                return lbl_make_from(mut vm, plain_res, set, op, inputs)
+            }
+            ps.Derived.Give { value } => {
+                return api_value_to_slot(mut vm, value, "The derivation hook's value")
+            }
+            ps.Derived.Throw { failure } => {
+                lbl_throw_failure(mut vm, api_label_failure_from_ps(failure), site)
+                return SLOT_UNDEF
+            }
+            ps.Derived.Abort { failure } => {
+                lbl_abort_failure(mut vm, api_label_failure_from_ps(failure), site)
+                return SLOT_UNDEF
+            }
+        }
+    }
+
+    let budget: u64 = LBL_COPY_BYTES
+    let in_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    in_b.push_byte(91u8)
+    for i in 0..inputs.len() {
+        if i > 0u64 { in_b.push_byte(44u8) }
+        lbl_copy_slot_json_rec(vm, inputs[i], 0u32, cap_d, mut budget, mut in_b)
+    }
+    in_b.push_byte(93u8)
+    let inputs_json: str = std.text.from_utf8_lossy(in_b.view_of())
+    let result_json: str = lbl_derived_copy_json(vm, plain_res)
+
+    if vm.labels.cfg.record_events {
+        let lcopy: Vec<str> = Vec.with_capacity<str>(labels.len())
+        for i in 0..labels.len() { lcopy.push(labels[i].clone()) }
+        vm.labels.derivations.push(DerivationRecord {
+            op: op.clone()
+            labels: move lcopy
+            site: ReadSite {
+                has_loc: site.has_loc
+                line: site.line
+                col: site.col
+                offset: site.offset
+                module: site.module.clone()
+                func_name: site.func_name.clone()
+            }
+            inputs_json: inputs_json.clone()
+            result_json: result_json.clone()
+        })
+    }
+
+    if vm.use_blood_host {
+        let v_inputs: Vec<ps.Value> = Vec.with_capacity<ps.Value>(inputs.len())
+        for i in 0..inputs.len() {
+            let iv: ps.Value = match api_slot_to_value(vm, inputs[i], cap_d, false) {
+                .Ok(v) => v,
+                .Err(_) => ps.Value.Undefined,
+            }
+            v_inputs.push(move iv)
+        }
+        let v_res: ps.Value = match api_slot_to_value(vm, plain_res, cap_d, false) {
+            .Ok(v) => v,
+            .Err(_) => ps.Value.Undefined,
+        }
+        let drv: ps.Derivation = ps.Derivation {
+            op: op.clone(),
+            labels: ps.Labels { items: move labels },
+            inputs: move v_inputs,
+            result: move v_res,
+            at: api_place_from_site(site),
+        }
+        match ps.Host.derive(drv) {
+            ps.Derived.Allow => {
+                if parts.len() > 0u64 {
+                    return lbl_make_text(mut vm, plain_res, set, move parts)
+                }
+                return lbl_make_from(mut vm, plain_res, set, op, inputs)
+            }
+            ps.Derived.Give { value } => {
+                return api_value_to_slot(mut vm, value, "The derivation hook's value")
+            }
+            ps.Derived.Throw { failure } => {
+                lbl_throw_failure(mut vm, api_label_failure_from_ps(failure), site)
+                return SLOT_UNDEF
+            }
+            ps.Derived.Abort { failure } => {
+                lbl_abort_failure(mut vm, api_label_failure_from_ps(failure), site)
+                return SLOT_UNDEF
+            }
+        }
+    }
+    let answer: LabelDerived = if vm.labels.cfg.derive_cb >= HOST_MIN_INDIRECT_FP {
+        let payload: str = lbl_build_derivation_json(op, labels, site, inputs_json, result_json)
+        if vm.labels.hook_out.len() < LBL_HOOK_OUT_BYTES {
+            vm.labels.hook_out = std.bytes.Bytes.zeroed(LBL_HOOK_OUT_BYTES)
+        }
+        let out_b: [u8] = vm.labels.hook_out.slice_mut(0u64, LBL_HOOK_OUT_BYTES)
+        let pay_b: [u8] = payload
+        let rc: i64 = OsAbi.label_derive(
+            vm.labels.cfg.derive_cb,
+            vm.labels.cfg.derive_user_data,
+            pay_b,
+            mut out_b,
+        )
+        if rc > 0i64 {
+            let n: u64 = rc.to_u64()
+            let sl: [u8] = vm.labels.hook_out.view_of()
+            let take: u64 = if n < sl.len { n } else { sl.len }
+            let gb: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0..take { gb.push_byte(sl[i]) }
+            LabelDerived { tag: DERIVED_GIVE, give_json: std.text.from_utf8_lossy(gb.view_of()), failure: lbl_failure_empty() }
+        } else if rc == -1i64 {
+            let raw: str = lbl_read_cstr_from_bytes(vm.labels.hook_out, LBL_HOOK_OUT_BYTES)
+            LabelDerived { tag: DERIVED_ERR, give_json: "", failure: lbl_parse_failure_text(mut vm, raw, "LabelCut") }
+        } else if rc == -2i64 {
+            let raw: str = lbl_read_cstr_from_bytes(vm.labels.hook_out, LBL_HOOK_OUT_BYTES)
+            LabelDerived { tag: DERIVED_ABORT, give_json: "", failure: lbl_parse_failure_text(mut vm, raw, "LabelAbort") }
+        } else {
+            LabelDerived { tag: DERIVED_ALLOW, give_json: "", failure: lbl_failure_empty() }
+        }
+    } else {
+        lbl_eval_builtin_derived(vm.labels.cfg, op, labels)
+    }
+
+    if answer.tag == DERIVED_GIVE {
+        let given: Option<Slot> = lbl_host_json_to_slot(mut vm, answer.give_json, "The derivation hook's value")
+        return match given {
+            .Some(v) => v
+            .None => SLOT_UNDEF
+        }
+    }
+    if answer.tag == DERIVED_ERR {
+        lbl_throw_failure(mut vm, answer.failure, site)
+        return SLOT_UNDEF
+    }
+    if answer.tag == DERIVED_ABORT {
+        lbl_abort_failure(mut vm, answer.failure, site)
+        return SLOT_UNDEF
+    }
+    if parts.len() > 0u64 {
+        return lbl_make_text(mut vm, plain_res, set, move parts)
+    }
+    lbl_make_from(mut vm, plain_res, set, op, inputs)
+}
+
+fn lbl_derived(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if set == 0u32 || !vm.labels.cfg.enabled { return res }
+    if !lbl_derives(vm, set) {
+        return lbl_relabel(mut vm, res, set)
+    }
+    lbl_ask_derivation(mut vm, op, inputs, res, set, [])
+}
+
+fn lbl_derived_text(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, set: u32, move parts: Vec<TextPart>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if set == 0u32 || !vm.labels.cfg.enabled { return res }
+    if !lbl_derives(vm, set) {
+        return lbl_make_text(mut vm, res, set, move parts)
+    }
+    lbl_ask_derivation(mut vm, op, inputs, res, set, move parts)
+}
+
+fn rt_show_err_msg(vm: Vm, err: Slot) -> str {
+    if val_is_obj(err) {
+        let oid: u64 = val_as_id(err).to_u64()
+        if oid < vm.heap.objs.len() && vm.heap.objs[oid].kind == KIND_ERROR {
+            let ep: u64 = vm.heap.objs[oid].payload.to_u64()
+            if ep < vm.heap.errors.len() {
+                return str_get_utf8(vm.strs, vm.heap.errors[ep].message)
+            }
+        }
+    }
+    "labeled value not allowed"
+}
+
+fn lbl_result_crossing(mut vm: Vm, detail: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    let set: u32 = vm.labels.crossed
+    vm.labels.crossed = 0u32
+    if set == 0u32 || !vm.labels.cfg.enabled { return true }
+    let _ = lbl_decide(mut vm, DEC_RESULT, set, detail)
+    !(vm.has_exception || vm.has_fatal)
+}
+
+// ---------------------------------------------------------------------------
+// Built-in label classification & centralized label-mode wrapper
+// ---------------------------------------------------------------------------
+
+fn lbl_native_info(vm: Vm, oid: u32, native_id: u32, is_ctor: bool) -> (u8, str) {
+    let raw_name: str = ""
+    if oid.to_u64() < vm.heap.objs.len() && vm.heap.objs[oid.to_u64()].kind == KIND_NATIVE {
+        let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+        if p < vm.heap.natives.len() && vm.heap.natives[p].name != 0u32 {
+            raw_name = str_get_utf8(vm.strs, vm.heap.natives[p].name)
+        }
+    }
+    let display: str = if is_ctor && raw_name.len > 0u64 {
+        "new ${raw_name}"
+    } else if raw_name.len > 0u64 {
+        raw_name.clone()
+    } else {
+        "builtin#${native_id}"
+    }
+
+    if native_id >= 1u32 && native_id < 100u32 { return (LBL_CLASS_STORE, move display) }
+    if native_id >= 100u32 && native_id < 200u32 { return (LBL_CLASS_ITERATE, move display) }
+    if native_id >= 290u32 && native_id <= 292u32 { return (LBL_CLASS_HOST, move display) }
+    if native_id >= 200u32 && native_id < 300u32 {
+        if native_id == BI_CONSOLE { return (LBL_CLASS_LOG, "console.${raw_name}") }
+        if native_id == BI_MATH { return (LBL_CLASS_PURE, "Math.${raw_name}") }
+        if native_id == BI_OBJECT_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_OBJECT_STATIC {
+            if raw_name == "assign" { return (LBL_CLASS_ASSIGN, "Object.assign") }
+            if raw_name == "fromEntries" { return (LBL_CLASS_STORE, "Object.fromEntries") }
+            if raw_name == "defineProperty" || raw_name == "defineProperties" || raw_name == "setPrototypeOf"
+                || raw_name == "create" || raw_name == "groupBy" {
+                return (LBL_CLASS_HOOK, "Object.${raw_name}")
+            }
+            return (LBL_CLASS_PURE, "Object.${raw_name}")
+        }
+        if native_id == BI_OBJECT_PROTO { return (LBL_CLASS_PURE, "Object.prototype.${raw_name}") }
+        if native_id == BI_FUNCTION_PROTO {
+            if raw_name == "call" || raw_name == "apply" || raw_name == "bind" {
+                return (LBL_CLASS_INVOKE, "Function.prototype.${raw_name}")
+            }
+            return (LBL_CLASS_PURE, "Function.prototype.${raw_name}")
+        }
+        if native_id == BI_BOOLEAN_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_BOOLEAN_PROTO { return (LBL_CLASS_PURE, "Boolean.prototype.${raw_name}") }
+        if native_id == BI_NUMBER_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_NUMBER_STATIC { return (LBL_CLASS_PURE, "Number.${raw_name}") }
+        if native_id == BI_NUMBER_PROTO { return (LBL_CLASS_PURE, "Number.prototype.${raw_name}") }
+        if native_id == BI_SYMBOL_CTOR { return (LBL_CLASS_HOOK, move display) }
+        if native_id == BI_SYMBOL_PROTO { return (LBL_CLASS_HOOK, "Symbol.prototype.${raw_name}") }
+        if native_id == BI_ERROR_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_ERROR_PROTO { return (LBL_CLASS_PURE, "Error.prototype.${raw_name}") }
+        if native_id == BI_ERROR_STATIC { return (LBL_CLASS_PURE, "Error.${raw_name}") }
+        if native_id == BI_REFLECT { return (LBL_CLASS_HOOK, "Reflect.${raw_name}") }
+        if native_id == BI_GLOBAL_FN { return (LBL_CLASS_PURE, move display) }
+        return (LBL_CLASS_PURE, move display)
+    }
+    if native_id >= 300u32 && native_id < 400u32 {
+        if native_id == BI_ARR_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_ARR_IS_ARRAY { return (LBL_CLASS_PURE, "Array.isArray") }
+        if native_id == BI_ARR_OF { return (LBL_CLASS_STORE, "Array.of") }
+        if native_id == BI_ARR_FROM { return (LBL_CLASS_ITERATE, "Array.from") }
+        if native_id == BI_ARR_FROM_ASYNC { return (LBL_CLASS_ITERATE, "Array.fromAsync") }
+        if native_id == BI_ARR_JOIN { return (LBL_CLASS_JOIN, "Array.prototype.join") }
+        if native_id == BI_ARR_CONCAT { return (LBL_CLASS_JOIN, "Array.prototype.concat") }
+        if native_id == BI_ARR_SORT || native_id == BI_ARR_TO_SORTED {
+            return (LBL_CLASS_SORT, "Array.prototype.${raw_name}")
+        }
+        if native_id == BI_ARR_FOR_EACH || native_id == BI_ARR_MAP || native_id == BI_ARR_FILTER
+            || native_id == BI_ARR_REDUCE || native_id == BI_ARR_REDUCE_RIGHT || native_id == BI_ARR_SOME
+            || native_id == BI_ARR_EVERY || native_id == BI_ARR_FIND || native_id == BI_ARR_FIND_INDEX
+            || native_id == BI_ARR_FIND_LAST || native_id == BI_ARR_FIND_LAST_INDEX || native_id == BI_ARR_FLAT_MAP {
+            return (LBL_CLASS_ITERATE, "Array.prototype.${raw_name}")
+        }
+        if native_id == BI_ARR_PUSH || native_id == BI_ARR_UNSHIFT || native_id == BI_ARR_FILL
+            || native_id == BI_ARR_SPLICE || native_id == BI_ARR_COPY_WITHIN {
+            return (LBL_CLASS_STORE, "Array.prototype.${raw_name}")
+        }
+        return (LBL_CLASS_PURE, "Array.prototype.${raw_name}")
+    }
+    if native_id >= 400u32 && native_id < 500u32 {
+        if native_id == BI_STR_ID_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_STR_ID_FROM_CHAR_CODE || native_id == BI_STR_ID_FROM_CODE_POINT || native_id == BI_STR_ID_RAW {
+            return (LBL_CLASS_PURE, "String.${raw_name}")
+        }
+        if native_id == BI_JSON_ID_PARSE || native_id == BI_JSON_ID_STRINGIFY {
+            return (LBL_CLASS_PURE_NO_CB, "JSON.${raw_name}")
+        }
+        if native_id == BI_STR_ID_CONCAT { return (LBL_CLASS_JOIN, "String.prototype.concat") }
+        if native_id == BI_STR_ID_REPLACE || native_id == BI_STR_ID_REPLACE_ALL {
+            return (LBL_CLASS_PURE_NO_CB, "String.prototype.${raw_name}")
+        }
+        return (LBL_CLASS_PURE, "String.prototype.${raw_name}")
+    }
+    if native_id >= 500u32 && native_id < 600u32 {
+        if native_id == BI_MAP_CTOR || native_id == BI_SET_CTOR || native_id == BI_WEAKMAP_CTOR || native_id == BI_WEAKSET_CTOR {
+            return (LBL_CLASS_HOOK, move display)
+        }
+        if native_id == BI_MAP_STATIC { return (LBL_CLASS_HOOK, "Map.${raw_name}") }
+        if native_id == BI_MAP_PROTO || native_id == BI_MAP_SIZE {
+            if raw_name == "get" || raw_name == "set" || raw_name == "has" || raw_name == "delete" {
+                return (LBL_CLASS_MAP_KEY, "Map.prototype.${raw_name}")
+            }
+            if raw_name == "forEach" { return (LBL_CLASS_ITERATE, "Map.prototype.forEach") }
+            return (LBL_CLASS_PURE, "Map.prototype.${raw_name}")
+        }
+        if native_id == BI_SET_PROTO || native_id == BI_SET_SIZE {
+            if raw_name == "add" || raw_name == "has" || raw_name == "delete" {
+                return (LBL_CLASS_MAP_KEY, "Set.prototype.${raw_name}")
+            }
+            if raw_name == "forEach" { return (LBL_CLASS_ITERATE, "Set.prototype.forEach") }
+            return (LBL_CLASS_PURE, "Set.prototype.${raw_name}")
+        }
+        if native_id == BI_WEAKMAP_PROTO { return (LBL_CLASS_MAP_KEY, "WeakMap.prototype.${raw_name}") }
+        if native_id == BI_WEAKSET_PROTO { return (LBL_CLASS_MAP_KEY, "WeakSet.prototype.${raw_name}") }
+        if native_id == BI_BIGINT_CALL { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_BIGINT_STATIC { return (LBL_CLASS_PURE, "BigInt.${raw_name}") }
+        if native_id == BI_BIGINT_PROTO { return (LBL_CLASS_PURE, "BigInt.prototype.${raw_name}") }
+        if native_id == BI_DATE_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_DATE_STATIC { return (LBL_CLASS_PURE, "Date.${raw_name}") }
+        if native_id == BI_DATE_SETTER { return (LBL_CLASS_STORE, "Date.prototype.${raw_name}") }
+        if native_id == BI_DATE_PROTO || native_id == BI_DATE_GETTER || native_id == BI_DATE_PRIMITIVE {
+            return (LBL_CLASS_PURE, "Date.prototype.${raw_name}")
+        }
+        return (LBL_CLASS_PURE, move display)
+    }
+    if native_id >= 600u32 && native_id < 700u32 { return (LBL_CLASS_PURE, move display) }
+    if native_id >= 700u32 && native_id < 800u32 {
+        if native_id == BI_RE_CTOR { return (LBL_CLASS_PURE, move display) }
+        if native_id == BI_RE_PROTO_EXEC || native_id == BI_RE_PROTO_TEST {
+            return (LBL_CLASS_REGEXP, "RegExp.prototype.${raw_name}")
+        }
+        if native_id == BI_RE_PROTO_STRING || native_id == BI_RE_GETTER || native_id == BI_RE_LAST_INDEX_GET || native_id == BI_RE_FLAG_GET {
+            return (LBL_CLASS_PURE, "RegExp.prototype.${raw_name}")
+        }
+        if native_id == BI_RE_ESCAPE { return (LBL_CLASS_PURE, "RegExp.escape") }
+        return (LBL_CLASS_PURE, move display)
+    }
+    if native_id >= 800u32 && native_id < 900u32 { return (LBL_CLASS_HOST, move display) }
+    (LBL_CLASS_HOOK, move display)
+}
+
+fn lbl_has_any_labeled(this_val: Slot, args: Vec<Slot>) -> bool {
+    if val_is_lbl(this_val) { return true }
+    for i in 0..args.len() {
+        if val_is_lbl(args[i]) { return true }
+    }
+    false
+}
+
+fn lbl_dispatch_native(
+    mut vm: Vm,
+    callee_oid: u32,
+    native_id: u32,
+    data: i64,
+    this_val: Slot,
+    args: Vec<Slot>,
+    is_ctor: bool,
+) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let info: (u8, str) = lbl_native_info(vm, callee_oid, native_id, is_ctor)
+    let cls: u8 = info.0
+    let op_name: str = info.1
+
+    if cls == LBL_CLASS_HOST {
+        return vm_dispatch_native(mut vm, native_id, data, this_val, args, is_ctor)
+    }
+
+    let direct_labeled: bool = lbl_has_any_labeled(this_val, args)
+    let deep_check: bool = cls == LBL_CLASS_LOG || cls == LBL_CLASS_PURE_NO_CB || cls == LBL_CLASS_JOIN
+        || cls == LBL_CLASS_SORT || cls == LBL_CLASS_ASSIGN || cls == LBL_CLASS_HOOK
+        || cls == LBL_CLASS_ITERATE
+    if !direct_labeled {
+        let nested_found: bool = false
+        if deep_check {
+            if lbl_tree_has_labels(vm, this_val, 0u32) { nested_found = true }
+            if !nested_found {
+                for i in 0..args.len() {
+                    if lbl_tree_has_labels(vm, args[i], 0u32) { nested_found = true; break }
+                }
+            }
+        }
+        if !nested_found {
+            return vm_dispatch_native(mut vm, native_id, data, this_val, args, is_ctor)
+        }
+    }
+
+    let orig_inputs: Vec<Slot> = []
+    let keep_inputs: bool = lbl_cfg_derivations_active(vm.labels.cfg) || cls == LBL_CLASS_JOIN
+    if keep_inputs {
+        orig_inputs.push(this_val)
+        for i in 0..args.len() { orig_inputs.push(args[i]) }
+    }
+
+    let recv_pair: (Slot, u32) = lbl_unlabel(vm, this_val)
+    let plain_this: Slot = recv_pair.0
+    let carry: u32 = recv_pair.1
+    let plain_args: Vec<Slot> = []
+    for i in 0..args.len() {
+        let ap: (Slot, u32) = lbl_unlabel(vm, args[i])
+        carry = lbl_union(mut vm, carry, ap.1)
+        plain_args.push(ap.0)
+    }
+
+    if cls == LBL_CLASS_LOG {
+        let prev_crossed: u32 = vm.labels.crossed
+        vm.labels.crossed = carry
+        let clean_args: Vec<Slot> = []
+        for i in 0..plain_args.len() {
+            clean_args.push(lbl_clone_plain_and_collect(mut vm, plain_args[i], 0u32))
+        }
+        let log_set: u32 = vm.labels.crossed
+        vm.labels.crossed = prev_crossed
+        let _ = lbl_decide(mut vm, DEC_BUILTIN, log_set, op_name)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return vm_dispatch_native(mut vm, native_id, data, plain_this, clean_args, is_ctor)
+    }
+
+    if cls == LBL_CLASS_HOOK {
+        let prev_c: u32 = vm.labels.crossed
+        vm.labels.crossed = carry
+        for i in 0..plain_args.len() { let _ = lbl_clone_plain_and_collect(mut vm, plain_args[i], 0u32) }
+        let set_all: u32 = vm.labels.crossed
+        vm.labels.crossed = prev_c
+        let _ = lbl_decide(mut vm, DEC_BUILTIN, set_all, op_name)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return vm_dispatch_native(mut vm, native_id, data, plain_this, plain_args, is_ctor)
+    }
+
+    if cls == LBL_CLASS_MAP_KEY {
+        let key_set: u32 = if args.len() > 0u64 { lbl_set_of(vm, args[0u64]) } else { 0u32 }
+        if key_set != 0u32 {
+            let _ = lbl_decide(mut vm, DEC_MAP_KEY, key_set, op_name)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        }
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, plain_args, is_ctor)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return lbl_relabel(mut vm, out, recv_pair.1)
+    }
+
+    if cls == LBL_CLASS_INVOKE {
+        if recv_pair.1 != 0u32 {
+            let _ = lbl_decide(mut vm, DEC_CALLEE, recv_pair.1, op_name)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        }
+        if op_name == "Function.prototype.apply" && args.len() > 1u64 {
+            let ls: u32 = lbl_set_of(vm, args[1u64])
+            if ls != 0u32 {
+                let _ = lbl_decide(mut vm, DEC_ITERATE, ls, op_name)
+                if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            }
+        }
+        return vm_dispatch_native(mut vm, native_id, data, plain_this, args, is_ctor)
+    }
+
+    if cls == LBL_CLASS_SORT {
+        let sort_set: u32 = recv_pair.1
+        if val_is_obj(plain_this) {
+            let oid: u64 = val_as_id(plain_this).to_u64()
+            if oid < vm.heap.objs.len() && vm.heap.objs[oid].kind == KIND_ARRAY {
+                let p: u64 = vm.heap.objs[oid].payload.to_u64()
+                if p < vm.heap.arrays.len() {
+                    for i in 0..vm.heap.arrays[p].len() {
+                        sort_set = lbl_union(mut vm, sort_set, lbl_set_of(vm, vm.heap.arrays[p][i]))
+                    }
+                }
+            }
+        }
+        if sort_set != 0u32 {
+            let _ = lbl_decide(mut vm, DEC_SORT, sort_set, op_name)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        }
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, plain_args, is_ctor)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return lbl_relabel(mut vm, out, recv_pair.1)
+    }
+
+    if cls == LBL_CLASS_ITERATE {
+        if recv_pair.1 != 0u32 {
+            let _ = lbl_decide(mut vm, DEC_ITERATE, recv_pair.1, op_name)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        }
+        if args.len() > 0u64 && val_is_lbl(args[0u64]) {
+            let cb_set: u32 = lbl_set_of(vm, args[0u64])
+            if cb_set != 0u32 {
+                let _ = lbl_decide(mut vm, DEC_CALLEE, cb_set, op_name)
+                if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            }
+        }
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, plain_args, is_ctor)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return lbl_relabel(mut vm, out, recv_pair.1)
+    }
+
+    if cls == LBL_CLASS_STORE {
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, args, is_ctor)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return lbl_relabel(mut vm, out, recv_pair.1)
+    }
+
+    if cls == LBL_CLASS_ASSIGN {
+        if plain_args.len() == 0u64 {
+            return vm_dispatch_native(mut vm, native_id, data, plain_this, plain_args, is_ctor)
+        }
+        let target: Slot = plain_args[0u64]
+        let t_set: u32 = if args.len() > 0u64 { lbl_set_of(vm, args[0u64]) } else { 0u32 }
+        let out_set: u32 = t_set
+        let pass_args: Vec<Slot> = [target]
+        for i in 1..args.len() {
+            let sp: (Slot, u32) = lbl_unlabel(vm, args[i])
+            out_set = lbl_union(mut vm, out_set, sp.1)
+            pass_args.push(sp.0)
+        }
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, pass_args, is_ctor)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        return lbl_relabel(mut vm, out, out_set)
+    }
+
+    if cls == LBL_CLASS_JOIN {
+        let prev_depth: u32 = vm.labels.in_mode_depth
+        vm.labels.in_mode_depth = prev_depth + 1u32
+        let clean_this: Slot = plain_this
+        let clean_args: Vec<Slot> = []
+        let total_set: u32 = carry
+        if op_name == "Array.prototype.join" && val_is_obj(plain_this) {
+            let oid: u32 = val_as_id(plain_this)
+            let n: u64 = ops_arr_len(vm, oid)
+            let tmp_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+            let tp: u64 = vm.heap.objs[tmp_id.to_u64()].payload.to_u64()
+            for i in 0..n {
+                let it: Slot = ops_dense_read(vm, oid, i) ?? SLOT_UNDEF
+                let ip: (Slot, u32) = lbl_unlabel(vm, it)
+                total_set = lbl_union(mut vm, total_set, ip.1)
+                vm.heap.arrays[tp].push(ip.0)
+            }
+            clean_this = val_obj(tmp_id)
+        }
+        for i in 0..plain_args.len() { clean_args.push(plain_args[i]) }
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, clean_this, clean_args, is_ctor)
+        vm.labels.in_mode_depth = prev_depth
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if total_set == 0u32 { return out }
+        let parts: Vec<TextPart> = if op_name == "String.prototype.concat" {
+            lbl_joined_parts(mut vm, orig_inputs, out)
+        } else if op_name == "Array.prototype.join" {
+            let sep_s: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
+            lbl_array_join_parts(mut vm, this_val, sep_s, out)
+        } else {
+            []
+        }
+        if prev_depth > 0u32 {
+            return lbl_make_text(mut vm, out, total_set, move parts)
+        }
+        return lbl_derived_text(mut vm, op_name, orig_inputs, out, total_set, move parts)
+    }
+
+    if cls == LBL_CLASS_PURE_NO_CB {
+        let has_cb: bool = false
+        for i in 0..plain_args.len() {
+            if val_is_obj(plain_args[i]) {
+                let k: u8 = ops_obj_kind(vm, val_as_id(plain_args[i]))
+                if ops_is_callable_kind(k) { has_cb = true; break }
+            }
+        }
+        let prev_crossed: u32 = vm.labels.crossed
+        vm.labels.crossed = carry
+        let run_args: Vec<Slot> = []
+        if op_name == "JSON.stringify" && plain_args.len() > 0u64 {
+            let stripped: Slot = lbl_clone_plain_and_collect(mut vm, plain_args[0u64], 0u32)
+            run_args.push(stripped)
+            for i in 1..plain_args.len() { run_args.push(plain_args[i]) }
+        } else {
+            for i in 0..plain_args.len() { run_args.push(plain_args[i]) }
+        }
+        let total_set: u32 = vm.labels.crossed
+        vm.labels.crossed = prev_crossed
+        if has_cb && total_set != 0u32 {
+            let _ = lbl_decide(mut vm, DEC_BUILTIN, total_set, op_name)
+            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        }
+        let prev_depth: u32 = vm.labels.in_mode_depth
+        vm.labels.in_mode_depth = prev_depth + 1u32
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, run_args, is_ctor)
+        vm.labels.in_mode_depth = prev_depth
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if prev_depth > 0u32 {
+            return lbl_relabel(mut vm, out, total_set)
+        }
+        return lbl_derived(mut vm, op_name, orig_inputs, out, total_set)
+    }
+
+    let prev_depth: u32 = vm.labels.in_mode_depth
+    vm.labels.in_mode_depth = prev_depth + 1u32
+    let out: Slot = vm_dispatch_native(mut vm, native_id, data, plain_this, plain_args, is_ctor)
+    vm.labels.in_mode_depth = prev_depth
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if prev_depth > 0u32 {
+        return lbl_relabel(mut vm, out, carry)
+    }
+    lbl_derived(mut vm, op_name, orig_inputs, out, carry)
+}

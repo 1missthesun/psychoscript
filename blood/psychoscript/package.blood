@@ -1,0 +1,13 @@
+/// `psychoscript`: pure-Blood ECMAScript bytecode VM, GC, and C11 shared library.
+Package {
+    name: "psychoscript"
+    src: "src"
+    entry: "ps.main"
+    deps: [Dep { name: "regex", caps: [] }]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
+    ffi: .Some { value: Ffi {
+        symbols: ["ps_*"]
+        common: Link { c_sources: ["c/host_trampoline.c"] }
+    } }
+}
