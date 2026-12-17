@@ -2471,10 +2471,14 @@ impl Vm {
     /// request an ignored failure would leave behind (see `conversion.rs`).
     pub(crate) fn quiet_string(&mut self, v: &Value) -> String {
         let ok = std::mem::replace(&mut self.convert_ok, false);
-        let s = self
-            .string_of(v)
-            .map(|s| self.text(s).to_owned())
-            .unwrap_or_default();
+        let r = self.string_of(v);
+        #[cfg(feature = "labels")]
+        if let Err(e) = &r
+            && self.is_label_signal(e)
+        {
+            self.take_signal();
+        }
+        let s = r.map(|s| self.text(s).to_owned()).unwrap_or_default();
         self.convert_ok = ok;
         s
     }

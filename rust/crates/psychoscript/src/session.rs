@@ -597,7 +597,7 @@ impl<'a> HostCtx<'a> {
 
     /// `typeof v`.
     pub fn type_of(&self, v: Val<'a>) -> &'static str {
-        self.vm.type_of(&v.v)
+        self.vm.type_of(&self.plain(v))
     }
 
     /// The labels of `v` itself, with [`Runtime::labels`](crate::Runtime::labels) on: `None` when it has none. The
