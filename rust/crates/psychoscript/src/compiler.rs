@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
-use oxc_ast_visit::{Visit, walk};
+use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
 use oxc_parser::{ParseOptions, Parser, ParserReturn};
 use oxc_semantic::{AstNodes, Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
@@ -197,7 +197,7 @@ fn compile_in(
     if let Some(d) = parsed
         .diagnostics
         .errors()
-        .find(|d| !accepted_by_reference(d))
+        .find(|d| !accepted_by_reference(d) && !(typescript && ignored_ts_namespace_diagnostic(d)))
     {
         return Err(parse_error(source, &parsed.program, d));
     }
@@ -233,8 +233,13 @@ fn compile_in(
     // Parsed as a module for top-level `await`, but bound as a script, like the reference: top-level functions and
     // `var`s share one scope, so redeclaring one as the other is allowed.
     parsed.program.source_type = script_st;
+    if typescript {
+        let builder = oxc_ast::builder::AstBuilder::new(allocator);
+        promote_ts_use_strict(&mut parsed.program, source, &builder);
+    }
     let program = &parsed.program;
     if typescript {
+        check_nested_default_interface_export(program)?;
         check_unsupported_ts(program)?;
     }
     if let Some(export) = program.body.iter().find(|s| {
@@ -284,7 +289,11 @@ fn compile_in(
         .with_check_syntax_error(true)
         .with_build_nodes(true)
         .build(program);
-    if let Some(d) = semantic.diagnostics.errors().next() {
+    if let Some(d) = semantic
+        .diagnostics
+        .errors()
+        .find(|d| !(typescript && ignored_ts_namespace_diagnostic(d)))
+    {
         return Err(parse_error(source, program, d));
     }
     let scoping = semantic.semantic.scoping();
@@ -692,6 +701,22 @@ fn accepted_by_reference(d: &oxc_diagnostics::OxcDiagnostic) -> bool {
     d.message == "'import statement' declaration can only be used at the top level of a module"
         || d.message
             == "'export statement' declaration can only be used at the top level of a module"
+}
+
+/// Oxc's TypeScript namespace-body restrictions are stricter than the reference's erasable-TS stripper.
+/// Those forms are validated by `check_unsupported_ts` instead, reporting `UnsupportedSyntax` (or erasing
+/// type-only ambient declarations).
+fn ignored_ts_namespace_diagnostic(d: &oxc_diagnostics::OxcDiagnostic) -> bool {
+    matches!(
+        d.message.as_ref(),
+        "Export declarations are not permitted in a namespace."
+            | "Import declarations in a namespace cannot reference a module."
+            | "A default export can only be used in an ECMAScript-style module."
+            | "Global module exports may only appear at top level."
+            | "Only ambient modules can use quoted names."
+            | "An export assignment cannot be used in a namespace."
+            | "Ambient modules cannot be nested in other modules or namespaces."
+    )
 }
 
 /// Acorn's message and offset for an oxc diagnostic. Where acorn stops at a later token than oxc names, the offset
@@ -6595,6 +6620,127 @@ impl<'a, 's> Compiler<'a, 's> {
 
 // ---------- erasable TypeScript ----------
 
+/// A leading `"use strict"` directive after erased TypeScript declarations enables strict mode, as the reference
+/// token-scanner does before parsing. `promote_ts_use_strict` adds a synthetic directive to the program or function
+/// body without removing its expression statement.
+fn promote_ts_use_strict<'a>(
+    program: &mut oxc_ast::ast::Program<'a>,
+    source: &str,
+    builder: &oxc_ast::builder::AstBuilder<'a>,
+) {
+    struct Promote<'s, 'a> {
+        source: &'s str,
+        builder: &'s oxc_ast::builder::AstBuilder<'a>,
+    }
+    impl<'a> VisitMut<'a> for Promote<'_, 'a> {
+        fn visit_program(&mut self, program: &mut oxc_ast::ast::Program<'a>) {
+            if !program.has_use_strict_directive()
+                && let Some(span) = leading_ts_use_strict(&program.body, self.source)
+            {
+                program
+                    .directives
+                    .push(use_strict_directive(span, self.builder));
+            }
+            walk_mut::walk_program(self, program);
+        }
+
+        fn visit_function_body(&mut self, body: &mut FunctionBody<'a>) {
+            if !body.has_use_strict_directive()
+                && let Some(span) = leading_ts_use_strict(&body.statements, self.source)
+            {
+                body.directives
+                    .push(use_strict_directive(span, self.builder));
+            }
+            walk_mut::walk_function_body(self, body);
+        }
+    }
+    Promote { source, builder }.visit_program(program);
+}
+
+fn leading_ts_use_strict<'a>(statements: &[Statement<'a>], source: &str) -> Option<oxc_span::Span> {
+    for st in statements {
+        if is_erased_stmt(st) {
+            continue;
+        }
+        let Statement::ExpressionStatement(e) = st else {
+            break;
+        };
+        let Expression::StringLiteral(lit) = &e.expression else {
+            break;
+        };
+        let start = st.span().start as usize;
+        if !matches!(source.as_bytes().get(start), Some(b'"' | b'\'')) {
+            break;
+        }
+        let raw = source
+            .get(lit.span.start as usize + 1..lit.span.end as usize - 1)
+            .unwrap_or("");
+        if raw == "use strict" {
+            return Some(st.span());
+        }
+    }
+    None
+}
+
+fn use_strict_directive<'a>(
+    span: oxc_span::Span,
+    builder: &oxc_ast::builder::AstBuilder<'a>,
+) -> Directive<'a> {
+    let expression = StringLiteral::new(
+        span,
+        oxc_str::JSStr::from("use strict"),
+        Some(oxc_str::Str::from("\"use strict\"")),
+        builder,
+    );
+    Directive::new(span, expression, "use strict", builder)
+}
+
+/// Rejects `export default interface` below top-level `program.body`: it is only erased at top level, matching
+/// the reference parser's `'import' and 'export' may only appear at the top level`.
+fn check_nested_default_interface_export(program: &oxc_ast::ast::Program) -> R<()> {
+    struct NestedDefaultInterface {
+        top_level: bool,
+        found: Option<u32>,
+    }
+    impl<'a> Visit<'a> for NestedDefaultInterface {
+        fn visit_statement(&mut self, it: &Statement<'a>) {
+            if self.found.is_some() {
+                return;
+            }
+            if !self.top_level
+                && let Statement::ExportDefaultDeclaration(d) = it
+                && matches!(
+                    d.declaration,
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+                )
+            {
+                self.found = Some(d.span.start);
+                return;
+            }
+            let prev = self.top_level;
+            self.top_level = false;
+            walk::walk_statement(self, it);
+            self.top_level = prev;
+        }
+    }
+    let mut check = NestedDefaultInterface {
+        top_level: true,
+        found: None,
+    };
+    for st in &program.body {
+        check.top_level = true;
+        check.visit_statement(st);
+        if let Some(at) = check.found {
+            return Err(CompileError {
+                kind: DiagnosticKind::ParseError,
+                message: parse_message("'import' and 'export' may only appear at the top level"),
+                offset: Some(at),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Rejects non-erasable TypeScript syntax (`enum`, `namespace` with values, parameter properties, decorators,
 /// `import =`, `export =`, angle-bracket type assertions) with `UnsupportedSyntax` at the earliest site.
 fn check_unsupported_ts(program: &oxc_ast::ast::Program) -> R<()> {
@@ -6744,15 +6890,60 @@ fn is_type_only_namespace(m: &TSNamespaceDeclaration) -> bool {
     if m.declare {
         return true;
     }
-    match &m.body {
-        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => is_type_only_namespace(inner),
-        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
-            block.directives.is_empty()
-                && block
-                    .body
-                    .iter()
-                    .all(|st| matches!(st, Statement::EmptyStatement(_)) || is_erased_stmt(st))
+    namespace_body_is_type_only(&m.body, false)
+}
+
+fn namespace_body_is_type_only(body: &TSNamespaceDeclarationBody, ambient: bool) -> bool {
+    match body {
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+            namespace_body_is_type_only(&inner.body, ambient || inner.declare)
         }
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            module_block_is_type_only(block, ambient)
+        }
+    }
+}
+
+fn module_block_is_type_only(block: &TSModuleBlock, ambient: bool) -> bool {
+    block.directives.is_empty()
+        && block
+            .body
+            .iter()
+            .all(|st| is_type_only_namespace_member(st, ambient))
+}
+
+fn is_type_only_namespace_declaration(d: &Declaration, ambient: bool) -> bool {
+    match d {
+        Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_) => true,
+        Declaration::TSNamespaceDeclaration(m) => {
+            namespace_body_is_type_only(&m.body, ambient || m.declare)
+        }
+        Declaration::TSGlobalDeclaration(g) => {
+            g.declare && module_block_is_type_only(&g.body, true)
+        }
+        Declaration::TSExternalModuleDeclaration(m) => {
+            (m.declare || ambient)
+                && m.body
+                    .as_ref()
+                    .is_some_and(|b| module_block_is_type_only(b, true))
+        }
+        Declaration::TSEnumDeclaration(e) => e.r#const && (e.declare || ambient),
+        Declaration::VariableDeclaration(_)
+        | Declaration::FunctionDeclaration(_)
+        | Declaration::ClassDeclaration(_)
+        | Declaration::TSImportEqualsDeclaration(_) => false,
+    }
+}
+
+fn is_type_only_namespace_member(st: &Statement, ambient: bool) -> bool {
+    match st {
+        Statement::ImportDeclaration(d) => d.import_kind.is_type(),
+        Statement::ExportDeclaration(d) => {
+            is_type_only_namespace_declaration(&d.declaration, ambient)
+        }
+        _ => st
+            .as_declaration()
+            .is_some_and(|d| is_type_only_namespace_declaration(d, ambient)),
     }
 }
 
@@ -6778,6 +6969,10 @@ fn is_erased_stmt(st: &Statement) -> bool {
     }
     match st {
         Statement::TSNamespaceExportDeclaration(_) => true,
+        Statement::ExportDefaultDeclaration(d) => matches!(
+            d.declaration,
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+        ),
         Statement::ImportDeclaration(d) => {
             d.import_kind.is_type()
                 || d.specifiers.as_ref().is_some_and(|specs| {

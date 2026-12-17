@@ -6,6 +6,8 @@ const getAtToken = (): TokenType => (atToken ??= new (TokenType as unknown as ne
 const ERASED_STATEMENT = "TsErasedStatement"
 /** Marks the FunctionExpression of a body-less class method signature, which parseClassElement then erases. */
 const SIGNATURE = "tsSignature"
+/** Marks an expression unwrapped from a TypeScript wrapper (`as`, `satisfies`, `!`), which is not a directive. */
+const TS_WRAPPED = Symbol("tsWrapped")
 
 /** Thrown inside the TypeScript parser when a valid non-erasable TypeScript construct is encountered. */
 class UnsupportedTsError extends Error {
@@ -143,6 +145,9 @@ interface AcornInternals {
   isClassElementNameStart(): boolean
   parseTopLevel(node: AnyNode): AnyNode
   parseStatement(context: string | null, topLevel?: boolean, exports?: Record<string, boolean>): AnyNode
+  initialContext(): Array<unknown>
+  strictDirective(start: number): boolean
+  adaptDirectivePrologue(statements: Array<AnyNode>): void
   parseExpression(noIn?: boolean, refDestructuringErrors?: AnyNode): AnyNode
   parseMaybeAssign(forInit?: boolean, refDestructuringErrors?: AnyNode | null, afterLeftParse?: unknown): AnyNode
   parseMaybeConditional(forInit?: boolean, refDestructuringErrors?: AnyNode | null): AnyNode
@@ -251,9 +256,17 @@ const TYPE_DECLARATION_STARTERS = new Set([
 
 // Tokens that may immediately follow a TSInstantiationExpression `expr<T>` without making `<` a comparison. Tokens
 // that start an expression (`{`, `[`) are left out, and so is `=`: as tsc does, a `>=` never closes type arguments in
-// an expression, so `a < b >= 0`, which tsEatGt splits into `>` and `=`, stays a comparison.
-const isInstantiationFollower = (type: TokenType, value: unknown, canInsertSemi: boolean): boolean => {
-  if (canInsertSemi) return true
+// an expression, so `a < b >= 0`, which tsEatGt splits into `>` and `=`, stays a comparison. Property access (but not
+// an optional call or index) is rejected after an instantiation expression, while `as`/`satisfies` are accepted even
+// after a line break.
+const isInstantiationFollower = (
+  type: TokenType,
+  value: unknown,
+  canInsertSemi: boolean,
+  optionalChainStartsCallOrIndex: boolean,
+): boolean => {
+  if (type === tokTypes.dot) return false
+  if (type === tokTypes.questionDot) return optionalChainStartsCallOrIndex
   if (
     type === tokTypes.eof ||
     type === tokTypes.semi ||
@@ -263,19 +276,64 @@ const isInstantiationFollower = (type: TokenType, value: unknown, canInsertSemi:
     type === tokTypes.braceR ||
     type === tokTypes.colon ||
     type === tokTypes.question ||
-    type === tokTypes.dot ||
-    type === tokTypes.questionDot ||
     type === tokTypes.equality ||
     type === tokTypes.logicalAND ||
     type === tokTypes.logicalOR ||
     type === tokTypes.coalesce ||
     type === tokTypes._in ||
-    type === tokTypes._instanceof
+    type === tokTypes._instanceof ||
+    type === tokTypes.star ||
+    type === tokTypes.slash ||
+    type === tokTypes.modulo ||
+    type === tokTypes.starstar ||
+    type === tokTypes.bitwiseAND ||
+    type === tokTypes.bitwiseOR ||
+    type === tokTypes.bitwiseXOR ||
+    (type === tokTypes.bitShift && value === "<<") ||
+    (type === tokTypes.relational && value === "<=")
   ) {
     return true
   }
-  return type === tokTypes.name && (value === "as" || value === "satisfies")
+  if (type === tokTypes.name && (value === "as" || value === "satisfies")) return true
+  if (!canInsertSemi) return false
+  // Even after a line break, tsc still reads these as comparison operators (or rejects them), so `expr<T>` is not an
+  // instantiation expression before them.
+  if (type === tokTypes.plusMin) return false
+  if (type === tokTypes.relational && value !== "<=") return false
+  if (type === tokTypes.bitShift && value !== "<<") return false
+  if (type === tokTypes.assign && (value === ">>=" || value === ">>>=")) return false
+  return true
 }
+
+// Tokens that continue a string expression across a line break, so a leading string before one is not a directive
+// (and the statement scanning stops instead of assuming an ASI-closed directive).
+const LINE_BREAK_EXPRESSION_CONTINUATIONS = new Set([
+  tokTypes.parenL,
+  tokTypes.bracketL,
+  tokTypes.backQuote,
+  tokTypes.dot,
+  tokTypes.questionDot,
+  tokTypes.plusMin,
+  tokTypes.star,
+  tokTypes.slash,
+  tokTypes.modulo,
+  tokTypes.starstar,
+  tokTypes.logicalAND,
+  tokTypes.logicalOR,
+  tokTypes.coalesce,
+  tokTypes.question,
+  tokTypes.equality,
+  tokTypes.relational,
+  tokTypes.bitShift,
+  tokTypes.bitwiseAND,
+  tokTypes.bitwiseOR,
+  tokTypes.bitwiseXOR,
+  tokTypes._in,
+  tokTypes._instanceof,
+  tokTypes.comma,
+  tokTypes.eq,
+  tokTypes.assign,
+])
 
 const CLOSING_BRACKETS = new Map([
   [tokTypes.braceL, tokTypes.braceR],
@@ -318,6 +376,8 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
     tsExprTypeArgsFailed = new Set<number>()
     /** Whether the class method parseMethod is about to parse may, or must, be a body-less signature. */
     tsMethodSignature: "none" | "allowed" | "required" = "none"
+    /** Whether a strict-directive scan is active, so function body blocks are skipped instead of parsed. */
+    tsScanningStrictDirectives = false
 
     tsUnsupported(message: string, loc: Position = this.startLoc): never {
       throw new UnsupportedTsError(message, loc)
@@ -487,24 +547,8 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
     }
 
     tsSkipTypeOrPredicate(): void {
-      // `asserts x [is T]` or `asserts this [is T]`
-      if (this.isContextual("asserts") && !this.containsEsc) {
-        const matched = this.tsTryParse(() => {
-          this.next()
-          if (this.tsHasLineBreakBefore()) this.unexpected()
-          if (this.type === tokTypes._this || this.type === tokTypes.name) {
-            this.next()
-            if (this.isContextual("is") && !this.containsEsc && !this.tsHasLineBreakBefore()) {
-              this.next()
-              this.tsSkipType()
-            }
-            return true
-          }
-          this.unexpected()
-        })
-        if (matched.ok) return
-      }
-      // `x is T` or `this is T`
+      // `x is T` or `this is T` (checked before `asserts x` so a parameter named `asserts` parses as `asserts is T`,
+      // matching tsc).
       if (this.type === tokTypes._this || this.type === tokTypes.name) {
         const isPred = this.tsLookAhead(() => {
           this.next()
@@ -516,6 +560,25 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
           this.tsSkipType()
           return
         }
+      }
+      // `asserts x [is T]` or `asserts this [is T]`
+      if (
+        this.isContextual("asserts") &&
+        !this.containsEsc &&
+        this.tsLookAhead(() => {
+          this.next()
+          return (
+            !this.tsHasLineBreakBefore() && (this.type === tokTypes._this || this.type === tokTypes.name)
+          )
+        })
+      ) {
+        this.next() // asserts
+        this.next() // x / this
+        if (this.isContextual("is") && !this.containsEsc) {
+          this.next()
+          this.tsSkipType()
+        }
+        return
       }
       this.tsSkipType()
     }
@@ -554,7 +617,7 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
       if (this.isContextual("abstract") && !this.containsEsc) {
         return this.tsLookAhead(() => {
           this.next()
-          return !this.tsHasLineBreakBefore() && this.type === tokTypes._new
+          return this.type === tokTypes._new
         })
       }
       return false
@@ -615,7 +678,7 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
         // `unique symbol`; otherwise `unique` is a type name.
         const isOp = this.tsLookAhead(() => {
           this.next()
-          return this.isContextual("symbol") && !this.containsEsc && !this.tsHasLineBreakBefore()
+          return this.isContextual("symbol") && !this.containsEsc
         })
         if (isOp) {
           this.next()
@@ -624,14 +687,12 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
         }
       }
       if ((this.isContextual("keyof") || this.isContextual("readonly")) && !this.containsEsc) {
-        const isReadonly = this.value === "readonly"
         const isOp = this.tsLookAhead(() => {
           this.next()
           return (
             this.type !== tokTypes.eof &&
             this.type !== tokTypes._extends &&
             this.type !== tokTypes.dot &&
-            (isReadonly || this.type !== tokTypes.bracketL) &&
             this.type !== tokTypes.comma &&
             this.type !== tokTypes.parenR &&
             this.type !== tokTypes.bracketR &&
@@ -655,7 +716,7 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
       if (this.isContextual("infer") && !this.containsEsc) {
         const isInfer = this.tsLookAhead(() => {
           this.next()
-          return !this.tsHasLineBreakBefore() && this.type === tokTypes.name
+          return this.type === tokTypes.name
         })
         if (isInfer) {
           this.next()
@@ -993,22 +1054,271 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
     tsSkipBalanced(open: TokenType): void {
       if (this.type !== open) this.unexpected()
       const closers: Array<TokenType> = []
+      let afterExprStart = true
       do {
-        const close = CLOSING_BRACKETS.get(this.type)
-        if (close !== undefined) closers.push(close)
-        else if (this.type === tokTypes.eof) this.unexpected()
-        else if (this.type === tokTypes.braceR || this.type === tokTypes.bracketR || this.type === tokTypes.parenR) {
-          if (closers.pop() !== this.type) this.unexpected()
+        const type = this.type
+        // A postfix `!` is unambiguously a non-null assertion: a following `/` divides rather than starting a regexp.
+        if (type === tokTypes.prefix && this.value === "!" && !afterExprStart && !this.tsHasLineBreakBefore()) {
+          this.exprAllowed = false
         }
-        this.next()
+        afterExprStart = this.exprAllowed
+        const close = CLOSING_BRACKETS.get(type)
+        if (close !== undefined) closers.push(close)
+        else if (type === tokTypes.eof) this.unexpected()
+        else if (type === tokTypes.braceR || type === tokTypes.bracketR || type === tokTypes.parenR) {
+          if (closers.pop() !== type) this.unexpected()
+        }
+        // `void` and `>` may end a TS type before division (`a as Box<T> / 2`, `a as void / 2`) or precede a real
+        // regexp (`a > /}/ `, `void /[)]/`). Let Acorn lex normally first so real regexps keep their brackets intact,
+        // and only fall back to division if Acorn throws a SyntaxError (unterminated regexp).
+        const maybeTypeEnd =
+          type === tokTypes._void ||
+          ((type === tokTypes.relational || type === tokTypes.bitShift) && String(this.value).startsWith(">"))
+        if (maybeTypeEnd) {
+          const saved = this.tsSaveState()
+          try {
+            this.next()
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error
+            this.tsRestoreState(saved)
+            this.exprAllowed = false
+            this.next()
+          }
+        } else {
+          this.next()
+        }
       } while (closers.length > 0)
     }
 
     // --- Statement Lists (skip erased TS declarations) ---
 
+    // Scans only standalone string directives and erased TS declarations, so it never parses a JS expression or
+    // enters a function body: the lookahead stays linear in the input size.
+    tsScanLeadingUseStrict(topLevel: boolean): boolean {
+      const previous = this.tsScanningStrictDirectives
+      const prevParenArrow = this.tsParenArrow
+      const prevArrowFailed = this.tsArrowFailed
+      const prevFnTypeFailed = this.tsFnTypeFailed
+      const prevInferFailed = this.tsInferFailed
+      const prevTypeArgsFailed = this.tsTypeArgsFailed
+      const prevExprTypeArgsFailed = this.tsExprTypeArgsFailed
+      this.tsScanningStrictDirectives = true
+      this.tsParenArrow = new Map()
+      this.tsArrowFailed = new Set()
+      this.tsFnTypeFailed = new Set()
+      this.tsInferFailed = new Set()
+      this.tsTypeArgsFailed = new Set()
+      this.tsExprTypeArgsFailed = new Set()
+      try {
+        return this.tsScanLeadingUseStrictTokens(topLevel)
+      } catch {
+        return false
+      } finally {
+        this.tsScanningStrictDirectives = previous
+        this.tsParenArrow = prevParenArrow
+        this.tsArrowFailed = prevArrowFailed
+        this.tsFnTypeFailed = prevFnTypeFailed
+        this.tsInferFailed = prevInferFailed
+        this.tsTypeArgsFailed = prevTypeArgsFailed
+        this.tsExprTypeArgsFailed = prevExprTypeArgsFailed
+      }
+    }
+
+    tsScanLeadingUseStrictTokens(topLevel: boolean): boolean {
+      while (this.type !== tokTypes.eof && this.type !== tokTypes.braceR) {
+        if (this.type === tokTypes.string) {
+          const raw = this.input.slice(this.start + 1, this.end - 1)
+          this.next()
+          if (this.eat(tokTypes.semi)) {
+            if (raw === "use strict") return true
+            continue
+          }
+          if (this.type === tokTypes.eof || this.type === tokTypes.braceR) return raw === "use strict"
+          if (!this.tsHasLineBreakBefore()) return false
+          if (LINE_BREAK_EXPRESSION_CONTINUATIONS.has(this.type)) return false
+          if (raw === "use strict") return true
+          continue
+        }
+        if (this.type === tokTypes._function) {
+          if (!this.tsSkipFunctionOverload()) return false
+          continue
+        }
+        if (this.type === tokTypes.name && !this.containsEsc) {
+          const word = String(this.value)
+          if (word === "type" && this.tsIsTypeAliasDeclaration()) {
+            this.tsSkipTypeAlias()
+            continue
+          }
+          if (word === "interface" && this.tsIsInterfaceDeclaration()) {
+            this.tsSkipInterface()
+            continue
+          }
+          if (word === "declare" && this.tsIsDeclareStatement()) {
+            this.tsSkipDeclare()
+            continue
+          }
+          if ((word === "namespace" || word === "module") && this.tsIsNamespaceDeclaration()) {
+            this.tsParseNamespace(this.tsInAmbient)
+            continue
+          }
+          if (word === "async") {
+            if (!this.tsSkipFunctionOverload()) return false
+            continue
+          }
+        }
+        if (this.type === tokTypes._import && topLevel) {
+          if (!this.tsIsImportDeclaration()) return false
+          const stmt = this.parseImport(this.startNode())
+          if (stmt.type !== ERASED_STATEMENT) return false
+          continue
+        }
+        if (this.type === tokTypes._export && topLevel) {
+          if (!this.tsSkipErasedExport()) return false
+          continue
+        }
+        return false
+      }
+      return false
+    }
+
+    tsSkipFunctionOverload(): boolean {
+      if (this.isContextual("async")) {
+        this.next()
+        if (this.tsHasLineBreakBefore()) return false
+      }
+      if (this.type !== tokTypes._function) return false
+      this.next()
+      this.eat(tokTypes.star)
+      if (this.type !== tokTypes.name) return false
+      this.next()
+      if (this.tsIsLt()) this.tsSkipTypeParameters()
+      this.tsSkipBalanced(tokTypes.parenL)
+      this.tsSkipReturnType()
+      if (this.eat(tokTypes.semi)) return true
+      return this.canInsertSemicolon() && this.type !== tokTypes.braceL
+    }
+
+    tsSkipErasedExport(): boolean {
+      this.next() // export
+      if (this.type === tokTypes._function) return this.tsSkipFunctionOverload()
+      if (this.type === tokTypes.name && !this.containsEsc && this.value === "async") {
+        return this.tsSkipFunctionOverload()
+      }
+      if (this.type === tokTypes._default) {
+        const isDefaultInterface = this.tsLookAhead(() => {
+          this.next()
+          if (!this.isContextual("interface") || this.containsEsc) return false
+          this.next()
+          return this.type === tokTypes.name
+        })
+        if (!isDefaultInterface) return false
+        this.next() // default
+        this.tsSkipInterface()
+        return true
+      }
+      if (this.type === tokTypes.name && !this.containsEsc) {
+        if (this.value === "interface" && this.tsIsInterfaceDeclaration()) {
+          this.tsSkipInterface()
+          return true
+        }
+        if (this.value === "type") {
+          if (this.tsIsTypeAliasDeclaration()) {
+            this.tsSkipTypeAlias()
+            return true
+          }
+          if (this.tsLookAhead(() => (this.next(), this.type === tokTypes.braceL || this.type === tokTypes.star))) {
+            this.tsSkipExportType()
+            return true
+          }
+          return false
+        }
+        if (this.value === "declare" && this.tsIsDeclareStatement()) {
+          this.tsSkipDeclare()
+          return true
+        }
+        if ((this.value === "namespace" || this.value === "module") && this.tsIsNamespaceDeclaration()) {
+          this.tsParseNamespace(this.tsInAmbient)
+          return true
+        }
+        if (
+          this.value === "as" &&
+          this.tsLookAhead(() => (this.next(), this.isContextual("namespace") && !this.containsEsc))
+        ) {
+          this.next() // as
+          this.next() // namespace
+          this.parseIdent()
+          this.semicolon()
+          return true
+        }
+        return false
+      }
+      if (this.type === tokTypes.braceL) {
+        const named = this.tsParseExportTypeSpecifiers(this.startNode(), undefined)
+        return named?.type === ERASED_STATEMENT
+      }
+      return false
+    }
+
+    tsRelexFirstTokenInStrictMode(): void {
+      // parse() lexed the first token before strict mode was known here, so re-lex it from its own start with the
+      // tokenizer state reset to what the constructor had before its first nextToken() call.
+      this.curLine = this.startLoc.line
+      this.lineStart = this.start - this.startLoc.column
+      this.pos = this.start
+      this.lastTokStart = this.lastTokEnd = this.start
+      this.type = tokTypes.eof
+      this.value = null
+      this.containsEsc = false
+      this.context = this.initialContext()
+      this.exprAllowed = true
+      this.nextToken()
+    }
+
+    override strictDirective(start: number): boolean {
+      if (this.type === tokTypes.braceL && start === this.end) {
+        const state = this.tsSaveState()
+        let hasUseStrict = false
+        try {
+          this.next()
+          hasUseStrict = this.tsScanLeadingUseStrict(false)
+        } finally {
+          this.tsRestoreState(state)
+        }
+        if (hasUseStrict) return true
+      }
+      return super.strictDirective(start)
+    }
+
+    override adaptDirectivePrologue(statements: Array<AnyNode>): void {
+      // An expression unwrapped from `as`, `satisfies` or `!` is not a directive, and it ends any directive prologue.
+      const wrapped = statements.findIndex(
+        (s) => s.type === "ExpressionStatement" && s.expression?.[TS_WRAPPED] === true,
+      )
+      if (wrapped >= 0) {
+        for (let i = wrapped; i < statements.length; i++) delete statements[i].directive
+        super.adaptDirectivePrologue(statements.slice(0, wrapped))
+      } else {
+        super.adaptDirectivePrologue(statements)
+      }
+    }
+
     override parseTopLevel(node: AnyNode): AnyNode {
+      if (!this.strict) {
+        const state = this.tsSaveState()
+        let hasUseStrict = false
+        try {
+          hasUseStrict = this.tsScanLeadingUseStrict(true)
+        } finally {
+          this.tsRestoreState(state)
+        }
+        if (hasUseStrict) {
+          this.strict = true
+          this.tsRelexFirstTokenInStrictMode()
+        }
+      }
       const program = super.parseTopLevel(node)
       program.body = program.body.filter((s: AnyNode) => s.type !== ERASED_STATEMENT)
+      this.adaptDirectivePrologue(program.body)
       return program
     }
 
@@ -1345,15 +1655,14 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
       // Non-ambient namespace: allowed only if every statement in its body is type-only (no runtime values).
       this.expect(tokTypes.braceL)
       while (!this.eat(tokTypes.braceR)) {
-        if (this.eat(tokTypes.semi)) continue
-        if (!this.tsSkipTypeOnlyNamespaceMember()) {
+        if (!this.tsSkipTypeOnlyNamespaceMember(false)) {
           this.tsUnsupported(TS_UNSUPPORTED.namespace, startLoc)
         }
       }
       return this.tsErased()
     }
 
-    tsSkipTypeOnlyNamespaceMember(): boolean {
+    tsSkipTypeOnlyNamespaceMember(ambient: boolean): boolean {
       if (this.type === tokTypes._import) {
         const isImportType = this.tsLookAhead(() => {
           this.next()
@@ -1363,67 +1672,86 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
         const stmt = this.parseImport(this.startNode())
         return stmt.type === ERASED_STATEMENT
       }
-      const exported = this.eat(tokTypes._export)
-      // `export { type A, type B as C } [from ...]`
-      if (exported && this.type === tokTypes.braceL) {
-        const onlyTypes = this.tsTryParse(() => {
-          this.expect(tokTypes.braceL)
-          let count = 0
-          while (!this.eat(tokTypes.braceR)) {
-            if (!this.tsIsTypeSpecifier()) this.unexpected()
-            this.next()
-            this.parseModuleExportName()
-            if (this.eatContextual("as")) this.parseModuleExportName()
-            count++
-            if (!this.eat(tokTypes.comma)) {
-              this.expect(tokTypes.braceR)
-              break
-            }
-          }
-          if (count === 0) this.unexpected()
-          if (this.eatContextual("from")) {
-            if (this.type !== tokTypes.string) this.unexpected()
-            this.next()
-          }
-          this.semicolon()
-          return true
+      this.eat(tokTypes._export)
+      if (ambient && this.type === tokTypes._const) {
+        const isConstEnum = this.tsLookAhead(() => {
+          this.next()
+          return !this.tsHasLineBreakBefore() && this.isContextual("enum") && !this.containsEsc
         })
-        return onlyTypes.ok
+        if (isConstEnum) {
+          this.next() // const
+          this.tsSkipEnum()
+          return true
+        }
       }
       if (this.type !== tokTypes.name || this.containsEsc) return false
       if (this.value === "interface" && this.tsIsInterfaceDeclaration()) {
         this.tsSkipInterface()
         return true
       }
-      if (this.value === "type") {
-        if (this.tsIsTypeAliasDeclaration()) {
-          this.tsSkipTypeAlias()
-          return true
-        }
-        // `export type { ... } [from ...]` or `export type * ...`
-        if (exported && this.tsLookAhead(() => (this.next(), this.type === tokTypes.braceL || this.type === tokTypes.star))) {
-          this.tsSkipExportType()
-          return true
-        }
+      if (this.value === "type" && this.tsIsTypeAliasDeclaration()) {
+        this.tsSkipTypeAlias()
+        return true
       }
       if (this.value === "declare" && this.tsIsDeclareStatement()) {
-        this.tsSkipDeclare()
-        return true
+        return this.tsSkipTypeOnlyNamespaceDeclare()
       }
       // A nested namespace is type-only when all of its members are.
       if ((this.value === "namespace" || this.value === "module") && this.tsIsNamespaceDeclaration()) {
-        return this.tsTryTypeOnlyNestedNamespace()
+        return this.tsTryTypeOnlyNestedNamespace(ambient)
       }
       return false
     }
 
-    tsTryTypeOnlyNestedNamespace(): boolean {
+    tsSkipTypeOnlyNamespaceDeclare(): boolean {
+      this.next() // declare
+      if (this.type === tokTypes._const) {
+        const isConstEnum = this.tsLookAhead(() => {
+          this.next()
+          return !this.tsHasLineBreakBefore() && this.isContextual("enum") && !this.containsEsc
+        })
+        if (!isConstEnum) return false
+        this.next() // const
+        this.tsSkipEnum()
+        return true
+      }
+      if (this.isContextual("type")) {
+        this.tsSkipTypeAlias()
+        return true
+      }
+      if (this.isContextual("interface")) {
+        this.tsSkipInterface()
+        return true
+      }
+      if (this.isContextual("namespace") || this.isContextual("module")) {
+        if (!this.tsIsNamespaceDeclaration()) return false
+        return this.tsTryTypeOnlyNestedNamespace(true)
+      }
+      if (this.isContextual("global")) {
+        this.next()
+        if (this.type !== tokTypes.braceL) return false
+        return this.tsSkipTypeOnlyNestedNamespaceBody(true)
+      }
+      return false
+    }
+
+    tsTryTypeOnlyNestedNamespace(ambient: boolean): boolean {
       this.next() // namespace / module
+      if (this.type === tokTypes.string) {
+        if (!ambient) return false
+        this.next()
+        if (this.type !== tokTypes.braceL) return false
+        return this.tsSkipTypeOnlyNestedNamespaceBody(ambient)
+      }
       this.tsSkipQualifiedName()
+      if (this.type !== tokTypes.braceL) return false
+      return this.tsSkipTypeOnlyNestedNamespaceBody(ambient)
+    }
+
+    tsSkipTypeOnlyNestedNamespaceBody(ambient: boolean): boolean {
       this.expect(tokTypes.braceL)
       while (!this.eat(tokTypes.braceR)) {
-        if (this.eat(tokTypes.semi)) continue
-        if (!this.tsSkipTypeOnlyNamespaceMember()) return false
+        if (!this.tsSkipTypeOnlyNamespaceMember(ambient)) return false
       }
       return true
     }
@@ -1596,6 +1924,31 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
       this.next()
       if (this.type === tokTypes.eq) this.tsUnsupported(TS_UNSUPPORTED.exportAssignment, startLoc)
       if (this.type === atTok) this.tsUnsupported(TS_UNSUPPORTED.decorator)
+      if (this.type === tokTypes._default) {
+        const isDefaultInterface = this.tsLookAhead(() => {
+          this.next()
+          if (!this.isContextual("interface") || this.containsEsc) return false
+          this.next()
+          return this.type === tokTypes.name
+        })
+        if (isDefaultInterface) {
+          this.next() // default
+          return this.tsSkipInterface()
+        }
+      }
+      if (this.type === tokTypes._import) {
+        const isImportEquals = this.tsLookAhead(() => {
+          this.next()
+          if (this.type !== tokTypes.name) return false
+          const maybeType = this.isContextual("type") && !this.containsEsc
+          this.next()
+          if (this.type === tokTypes.eq) return true
+          if (!maybeType || this.type !== tokTypes.name) return false
+          this.next()
+          return this.type === tokTypes.eq
+        })
+        if (isImportEquals) this.tsUnsupported(TS_UNSUPPORTED.importEquals, startLoc)
+      }
       if (this.isContextual("enum") && !this.containsEsc) this.tsUnsupported(TS_UNSUPPORTED.enum)
       if (
         this.type === tokTypes._const &&
@@ -1750,6 +2103,23 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
       this.checkLValPattern(param, simple ? BIND_SIMPLE_CATCH : BIND_LEXICAL)
       this.expect(tokTypes.parenR)
       return param
+    }
+
+    override parseFunctionBody(node: AnyNode, isArrowFunction?: boolean, isMethod?: boolean, forInit?: boolean): void {
+      if (this.tsScanningStrictDirectives && this.type === tokTypes.braceL) {
+        // Erased declarations parsed during a strict-directive scan (for example an ambient initializer) may hold
+        // function expressions, whose bodies the lookahead does not need; skip the block tokens instead of parsing.
+        const bodyStart = this.start
+        const bodyStartLoc = this.startLoc
+        this.tsSkipBalanced(tokTypes.braceL)
+        node.body = this.startNodeAt(bodyStart, bodyStartLoc)
+        node.body.body = []
+        this.finishNode(node.body, "BlockStatement")
+        node.expression = false
+        this.exitScope()
+        return
+      }
+      super.parseFunctionBody(node, isArrowFunction, isMethod, forInit)
     }
 
     override parseFunction(
@@ -1978,13 +2348,21 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
       // (public, private, protected, readonly, override, abstract, declare, static).
       while (this.type === tokTypes.name && !this.containsEsc && CLASS_MODIFIERS.has(String(this.value))) {
         const word = String(this.value)
+        if (word === "static" && isStatic) break
         if (word === "static" && this.tsLookAhead(() => (this.next(), this.type === tokTypes.braceL))) {
           this.next() // static
           this.next() // {
           this.parseClassStaticBlock(node)
           return node
         }
-        const disallowNewline = word === "abstract" || word === "declare" || word === "override"
+        const disallowNewline =
+          word === "public" ||
+          word === "private" ||
+          word === "protected" ||
+          word === "readonly" ||
+          word === "abstract" ||
+          word === "declare" ||
+          word === "override"
         const isMod = this.tsLookAhead(() => {
           this.next()
           if (disallowNewline && this.tsHasLineBreakBefore()) return false
@@ -2138,7 +2516,9 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
         const operand = this.eat(tokTypes.starstar)
           ? this.buildBinary(leftStartPos, leftStartLoc, left, this.parseMaybeUnary(null, false, false, forInit), "**", false)
           : left
-        return this.parseExprOp(operand, leftStartPos, leftStartLoc, minPrec, forInit)
+        const result = this.parseExprOp(operand, leftStartPos, leftStartLoc, minPrec, forInit)
+        Object.defineProperty(result, TS_WRAPPED, { value: true, configurable: true })
+        return result
       }
       return super.parseExprOp(left, leftStartPos, leftStartLoc, minPrec, forInit)
     }
@@ -2278,6 +2658,7 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
         if (this.type === tokTypes.prefix && this.value === "!" && !this.canInsertSemicolon()) {
           // `a! / 2` divides.
           this.exprAllowed = false
+          Object.defineProperty(base, TS_WRAPPED, { value: true, configurable: true })
           this.next()
           maybeAsyncArrow = false
           continue
@@ -2289,7 +2670,22 @@ const tsPlugin = (Base: typeof Parser): typeof Parser => {
           const typeArgs = this.tsTryParse(() => {
             this.tsSkipTypeArguments()
             if (this.type === tokTypes.parenL || this.type === tokTypes.backQuote) return
-            if (!isInstantiationFollower(this.type, this.value, this.canInsertSemicolon())) this.unexpected()
+            const optionalChainStartsCallOrIndex =
+              this.type === tokTypes.questionDot &&
+              this.tsLookAhead(() => {
+                this.next()
+                return this.type === tokTypes.parenL || this.type === tokTypes.bracketL || this.tsIsLt()
+              })
+            if (
+              !isInstantiationFollower(
+                this.type,
+                this.value,
+                this.canInsertSemicolon(),
+                optionalChainStartsCallOrIndex,
+              )
+            ) {
+              this.unexpected()
+            }
           })
           if (typeArgs.ok) {
             maybeAsyncArrow = false

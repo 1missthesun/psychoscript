@@ -1144,3 +1144,174 @@ fn wrapped_callee_preserves_name_in_errors_and_named_eval_and_edge_semantics() {
         assert_eq!(diag.kind, expected_kind, "{src}: {}", diag.message_lossy());
     }
 }
+
+// ---------- Erasable TypeScript review parity ----------
+
+#[test]
+fn export_default_interface_is_erased() {
+    let rt = Runtime::make();
+    let code = "export default interface A { x: number }\nreturn 7";
+    let compiled = rt
+        .compile_with(code, &ts_compile())
+        .expect("export default interface compiles");
+    assert!(compiled.is_typescript());
+    assert_eq!(
+        rt.execute_with(code, &ts_program())
+            .json()
+            .expect("export default interface runs"),
+        json!(7)
+    );
+    let module = rt
+        .compile_module_with(
+            "export default interface A { x: number }\nreturn 1",
+            "default-interface.ts",
+            &ts_compile(),
+        )
+        .expect("export default interface compiles as a module");
+    let (mut session, init) = rt.session("return {};", &ProgramOptions::new());
+    init.json().expect("the session starts");
+    assert_eq!(
+        session.eval_compiled(&module).json().expect("runs"),
+        json!(1)
+    );
+    for nested in [
+        "function f() { export default interface A {} return 2 }\nreturn f()",
+        "{ export default interface A {} }\nreturn 2",
+    ] {
+        let diag = rt.compile_with(nested, &ts_compile()).expect_err(&format!(
+            "must reject nested export default interface: {nested}"
+        ));
+        assert_eq!(diag.kind, DiagnosticKind::ParseError, "{nested}");
+    }
+}
+
+#[test]
+fn non_erasable_namespace_bodies_are_rejected() {
+    let rt = Runtime::make();
+    let rejected = [
+        "namespace X { ; }",
+        "namespace X { export type T = number; ; }",
+        "namespace X { declare const x: number }",
+        "namespace X { export declare const x: number }",
+        "namespace X { declare function f(): void }",
+        "namespace X { declare class C {} }",
+        "namespace X { declare enum E { A } }",
+        "namespace Outer { namespace Inner { declare const x: number } }",
+        "namespace Outer { namespace Inner { ; } }",
+        "namespace X { declare namespace Y { const x: number } }",
+        "namespace X { declare global { var g: number } }",
+        "namespace X { declare module \"m\"; }",
+        "namespace X { declare module \"m\" }",
+        "namespace X { module \"m\" {} }",
+        "namespace X { export type { A } }",
+        "namespace X { export type * from \"m\" }",
+        "namespace X { export { type A } }",
+        "namespace X { export { type A } from \"m\" }",
+        "namespace X { import { type A } from \"m\" }",
+        "namespace X { import A from \"m\" }",
+        "module \"m\" {}",
+    ];
+    for code in rejected {
+        let diag = rt
+            .compile_with(code, &ts_compile())
+            .expect_err(&format!("must reject: {code}"));
+        assert_eq!(
+            diag.kind,
+            DiagnosticKind::UnsupportedSyntax,
+            "{code}: {}",
+            diag.message_lossy()
+        );
+    }
+    let erased = [
+        "namespace X {}",
+        "namespace X { export type T = number; export interface I { x: T } }",
+        "namespace X { declare type T = number; declare interface I {} }",
+        "namespace X { export declare type T = number; export declare interface I {} }",
+        "namespace X { namespace Y { export type T = number } }",
+        "namespace X { declare namespace Y { type T = number } }",
+        "namespace X { import type { A } from \"m\" }",
+        "namespace X { declare const enum E { A } }",
+        "namespace X { export declare const enum E { A } }",
+        "namespace X { declare namespace Y { const enum E { A } } }",
+        "namespace X { declare namespace Y { namespace Z { const enum E { A } } } }",
+        "namespace X { declare global {} }",
+        "namespace X { declare global { interface Foo {} } }",
+        "namespace X { declare module \"m\" {} }",
+        "namespace X { declare module \"m\" { export type T = number } }",
+        "namespace X { declare namespace Y { module \"m\" {} } }",
+        "declare namespace N { const x: number }",
+        "declare module \"m\";",
+    ];
+    for code in erased {
+        let src = format!("{code}\nreturn 3");
+        rt.compile_with(&src, &ts_compile())
+            .unwrap_or_else(|e| panic!("must compile: {code}: {}", e.message_lossy()));
+        assert_eq!(
+            rt.execute_with(&src, &ts_program())
+                .json()
+                .unwrap_or_else(|e| panic!("must run: {code}: {}", e.message_lossy())),
+            json!(3),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn use_strict_after_erased_declarations_enables_strict_mode() {
+    let rt = Runtime::make();
+    let strict_errors = [
+        "type X = number\n\"use strict\"\nreturn 010",
+        "interface I {}\n\"use strict\"\nreturn 010",
+        "declare const x: number\n\"use strict\"\nreturn 010",
+        "namespace N { type T = number }\n\"use strict\"\nreturn 010",
+        "import type { A } from \"m\"\n\"use strict\"\nreturn 010",
+        "export default interface A {}\n\"use strict\"\nreturn 010",
+        "function f(): void;\n\"use strict\"\nreturn 010",
+        "function g() {\nfunction f(): void;\n\"use strict\";\nreturn 010\n}\ng()",
+        "function f() { type X = number; \"use strict\"; return 010 }\nf()",
+        "const f = () => { type X = number; \"use strict\"; return 010 }\nf()",
+        "function* f() { type X = number; \"use strict\"; return 010 }\nf().next().value",
+        "const o = { m() { type X = number; \"use strict\"; return 010 } }\no.m()",
+        "class A { m() { type X = number; \"use strict\"; return 010 } }\nnew A().m()",
+        "\"\\01\"\ntype X = 1\n\"use strict\"\nvar a = 1",
+        "function f() { \"\\01\"; type X = 1; \"use strict\"; }\nf()",
+        "type X = number\n\"use strict\"\nfunction f(a, a) { return a }\nreturn f(1, 2)",
+        "function f(a, a) { type X = number; \"use strict\"; return a }\nf(1, 2)",
+        "type X = number\n\"use strict\"\nwith ({}) {}",
+    ];
+    for code in strict_errors {
+        let diag = rt
+            .compile_with(code, &ts_compile())
+            .expect_err(&format!("must be a strict-mode error: {code}"));
+        assert_eq!(
+            diag.kind,
+            DiagnosticKind::ParseError,
+            "{code}: {}",
+            diag.message_lossy()
+        );
+    }
+    let sloppy = [
+        ("const x = 1\n\"use strict\"\nreturn 010", 8),
+        (
+            "function f() { const x = 1; \"use strict\"; return 010 }\nf()",
+            8,
+        ),
+        ("\"use strict\" as string\nreturn 010", 8),
+        ("\"use strict\"!\nreturn 010", 8),
+        ("\"use strict\" satisfies string\nreturn 010", 8),
+        ("type X = 1\n\"use strict\"\nreturn 7", 7),
+        (
+            "async function f(): Promise<void>;\n\"use strict\";\nreturn 7",
+            7,
+        ),
+    ];
+    for (code, expected) in sloppy {
+        assert_eq!(
+            rt.execute_with(code, &ts_program())
+                .json()
+                .unwrap_or_else(|e| panic!("{code}: {}", e.message_lossy())),
+            json!(expected),
+            "{code}"
+        );
+    }
+}
