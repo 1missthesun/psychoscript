@@ -577,6 +577,24 @@ impl Vm {
         }
     }
 
+    /// The labels a built-in running in label mode has met so far (none outside one).
+    pub(crate) fn label_met(&self) -> u32 {
+        match &self.labels {
+            Some(l) if l.depth.get() > 0 => l.mode.get().acc,
+            _ => 0,
+        }
+    }
+
+    /// The labels of `after` that are not in `before`, interned (0 when none were added).
+    pub(crate) fn label_added(&self, before: u32, after: u32) -> u32 {
+        if after == 0 || after == before {
+            return 0;
+        }
+        let prev = self.labels_of(before);
+        let added = self.labels_of(after).retain(|l| !prev.contains(l.as_str()));
+        self.intern_labels(&added)
+    }
+
     /// The set of `labels`, interned.
     pub(crate) fn intern_labels(&self, labels: &Labels) -> u32 {
         match &self.labels {
@@ -3047,9 +3065,20 @@ impl Vm {
                 (set, false)
             }
             FastMath::LabelSort => {
+                // A labeled `undefined` comparator is no comparator: default sort, carrying its labels.
+                let mut undef_cmp = 0;
+                if let Some(cb) = vals.get(1).copied()
+                    && cb.is_lbl()
+                    && matches!(self.see_through(cb), Value::Undef)
+                {
+                    let (inner, s) = self.unlabel(&cb);
+                    undef_cmp = s;
+                    vals[1] = inner;
+                }
                 self.labeled_callback(vals)?;
                 let (inner, set) = self.unlabel(&vals[0]);
-                let mut all = set;
+                let carry = self.union(set, undef_cmp);
+                let mut all = carry;
                 if let Value::Obj(a) = inner
                     && let Kind::Array(items) = &self.heap[a as usize].kind
                 {
@@ -3060,7 +3089,7 @@ impl Vm {
                 }
                 self.decide(DecisionKind::Sort, all, None)?;
                 vals[0] = inner;
-                (set, false)
+                (carry, false)
             }
             // `console`: what it writes is checked as it is formatted (`Vm::log_check`). Whether `assert` writes at all
             // is a branch on its condition.

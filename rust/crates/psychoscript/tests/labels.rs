@@ -5710,3 +5710,1016 @@ fn repeated_save_restore_of_labeled_map_keys_does_not_grow_snapshot() {
         "snapshot size must not grow across restores"
     );
 }
+
+/// Default sort sees through labels: labeled numbers and BigInts sort numerically, mixed
+/// numbers and strings fall back to string order, and each element keeps its own labels.
+#[test]
+fn sort_and_to_sorted_order_labeled_values_numerically_and_keep_their_labels() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        const a = [known("ten", 10), known("two", 2)]
+        a.sort()
+        sink(a)
+        sink(a[0])
+        sink(a[1])
+
+        const b = [known("ten", 10), known("two", 2)]
+        const bs = b.toSorted()
+        sink(bs)
+        sink(bs[0])
+        sink(bs[1])
+        sink(b[0])
+        sink(b[1])
+
+        const c = [known("both", 10), 2]
+        c.sort()
+        sink(c)
+        const d = [10, known("both", 2)]
+        sink(d.toSorted())
+
+        const e = [known("n", 2), "10"]
+        e.sort()
+        sink(e)
+        const f = ["10", known("n", 2)]
+        sink(f.toSorted())
+
+        const g = [known("b", "b"), known("a", "a")]
+        const gs = g.toSorted()
+        sink(gs[0])
+        sink(gs[1])
+        g.sort()
+        sink(g[0])
+        sink(g[1])
+
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        !seen.is_empty() && seen.iter().all(|(k, _)| *k == DecisionKind::Sort),
+        "{seen:?}"
+    );
+    let both = vec!["from:ten".to_owned(), "from:two".to_owned()];
+    assert_eq!(sunk[0], (json!([2, 10]), both.clone()));
+    assert_eq!(sunk[1], (json!(2), vec!["from:two".to_owned()]));
+    assert_eq!(sunk[2], (json!(10), vec!["from:ten".to_owned()]));
+    assert_eq!(sunk[3], (json!([2, 10]), both.clone()));
+    // A value read through the labeled array `toSorted` returned carries all of the array's labels.
+    assert_eq!(sunk[4], (json!(2), both.clone()));
+    assert_eq!(sunk[5], (json!(10), both.clone()));
+    assert_eq!(sunk[6], (json!(10), vec!["from:ten".to_owned()]));
+    assert_eq!(sunk[7], (json!(2), vec!["from:two".to_owned()]));
+    assert_eq!(sunk[8], (json!([2, 10]), vec!["from:both".to_owned()]));
+    assert_eq!(sunk[9], (json!([2, 10]), vec!["from:both".to_owned()]));
+    assert_eq!(sunk[10], (json!(["10", 2]), vec!["from:n".to_owned()]));
+    assert_eq!(sunk[11], (json!(["10", 2]), vec!["from:n".to_owned()]));
+    let ab = vec!["from:a".to_owned(), "from:b".to_owned()];
+    assert_eq!(sunk[12], (json!("a"), ab.clone()));
+    assert_eq!(sunk[13], (json!("b"), ab));
+    assert_eq!(sunk[14], (json!("a"), vec!["from:a".to_owned()]));
+    assert_eq!(sunk[15], (json!("b"), vec!["from:b".to_owned()]));
+}
+
+/// The sorted array `toSorted` gives holds each original labeled element, its own labels intact.
+#[test]
+fn to_sorted_keeps_each_elements_own_labels() {
+    let (rt, _, sunk) = runtime(&[]);
+    let out = rt.execute(
+        r#"
+        sink([known("ten", 10), known("two", 2)].toSorted())
+        sink([known("u", undefined), known("n", 2)].toSorted())
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let sunk = sunk.lock().unwrap();
+    let items = |v: &HostValue| -> Vec<(serde_json::Value, Vec<String>)> {
+        let HostValue::Array(items) = v.unlabeled() else {
+            panic!("not an array: {v:?}");
+        };
+        items
+            .iter()
+            .map(|item| {
+                let item = item.as_ref().expect("no holes");
+                let labels = item
+                    .all_labels()
+                    .iter()
+                    .map(|l| l.as_str().to_owned())
+                    .collect();
+                let value = item
+                    .clone()
+                    .declassify(|_| true)
+                    .to_json()
+                    .unwrap_or(serde_json::Value::Null);
+                (value, labels)
+            })
+            .collect()
+    };
+    assert_eq!(
+        items(&sunk[0]),
+        [
+            (json!(2), vec!["from:two".to_owned()]),
+            (json!(10), vec!["from:ten".to_owned()]),
+        ]
+    );
+    assert_eq!(
+        items(&sunk[1]),
+        [
+            (json!(2), vec!["from:n".to_owned()]),
+            (json!(null), vec!["from:u".to_owned()]),
+        ]
+    );
+}
+
+/// Default sort sees through labels on BigInts too, sorting them numerically with numbers mixed in.
+#[test]
+fn sort_and_to_sorted_order_labeled_bigints_numerically() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        const h = [lab(10n), lab(2n)]
+        h.sort()
+        sink(String(h[0]))
+        sink(String(h[1]))
+        const i = [lab(10n), lab(2n)]
+        const is = i.toSorted()
+        sink(String(is[0]))
+        sink(String(is[1]))
+
+        const j = [lab(10n), 2]
+        j.sort()
+        sink(String(j[0]))
+        sink(String(j[1]))
+        const k = [2, lab(10n)]
+        const ks = k.toSorted()
+        sink(String(ks[0]))
+        sink(String(ks[1]))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("2"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[1], (json!("10"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[2], (json!("2"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[3], (json!("10"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[4], (json!("2"), vec![]));
+    assert_eq!(sunk[5], (json!("10"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[6], (json!("2"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[7], (json!("10"), vec!["from:lab".to_owned()]));
+}
+
+/// The numeric default sort's special values stay ordered with labels, mixed with unlabeled ones.
+#[test]
+fn default_sort_orders_labeled_special_numbers() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        const a = [
+            known("nan", NaN),
+            known("inf", Infinity),
+            known("ninf", -Infinity),
+            known("negz", -0),
+            known("posz", 0),
+            known("one", 1),
+            known("two", 2),
+            known("ten", 10),
+        ]
+        a.sort()
+        sink(a.map((x) => String(x)))
+        sink(Object.is(a[1], -0))
+        sink(Object.is(a[2], 0))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        seen,
+        [(
+            DecisionKind::Sort,
+            vec![
+                "from:inf".to_owned(),
+                "from:nan".to_owned(),
+                "from:negz".to_owned(),
+                "from:ninf".to_owned(),
+                "from:one".to_owned(),
+                "from:posz".to_owned(),
+                "from:ten".to_owned(),
+                "from:two".to_owned(),
+            ],
+        )]
+    );
+    assert_eq!(
+        sunk[0],
+        (
+            json!(["-Infinity", "0", "0", "1", "2", "10", "Infinity", "NaN"]),
+            vec![
+                "from:inf".to_owned(),
+                "from:nan".to_owned(),
+                "from:negz".to_owned(),
+                "from:ninf".to_owned(),
+                "from:one".to_owned(),
+                "from:posz".to_owned(),
+                "from:ten".to_owned(),
+                "from:two".to_owned(),
+            ],
+        )
+    );
+    assert_eq!(sunk[1], (json!(true), vec!["from:negz".to_owned()]));
+    assert_eq!(sunk[2], (json!(true), vec!["from:posz".to_owned()]));
+}
+
+/// A labeled undefined sorts last in both paths, keeps its labels, and is never passed to a comparator.
+#[test]
+fn sort_and_to_sorted_put_labeled_undefined_last_without_calling_a_comparator_on_it() {
+    let (sunk, _, result) = sinks(
+        &[],
+        r#"
+        const a = [known("u", undefined), known("z", "z")]
+        a.sort()
+        sink(a)
+        sink(a[0])
+        sink(a[1])
+
+        const b = [known("u", undefined), known("z", "z")]
+        const bs = b.toSorted()
+        sink(bs)
+        sink(bs[0])
+        sink(bs[1])
+        sink(b[0])
+
+        const c = [known("u", undefined), known("n", 2), known("m", 1)]
+        c.sort()
+        sink(c)
+        sink(c[0])
+        sink(c[2])
+
+        let calls = 0
+        const d = [known("u", undefined), known("n", 2), known("m", 1)]
+        d.sort((x, y) => { calls++; return x - y })
+        sink(calls)
+        sink(d[0])
+        sink(d[1])
+        sink(d[2])
+
+        let calls2 = 0
+        const e = [known("u", undefined), known("n", 2), known("m", 1)]
+        const es = e.toSorted((x, y) => { calls2++; return x - y })
+        sink(calls2)
+        sink(es[0])
+        sink(es[1])
+        sink(es[2])
+        sink(e[0])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0],
+        (
+            json!(["z", null]),
+            vec!["from:u".to_owned(), "from:z".to_owned()]
+        )
+    );
+    assert_eq!(sunk[1], (json!("z"), vec!["from:z".to_owned()]));
+    assert_eq!(sunk[2], (json!(null), vec!["from:u".to_owned()]));
+    assert_eq!(
+        sunk[3],
+        (
+            json!(["z", null]),
+            vec!["from:u".to_owned(), "from:z".to_owned()]
+        )
+    );
+    let uz = vec!["from:u".to_owned(), "from:z".to_owned()];
+    // Reading through the labeled array `toSorted` returned carries all of its labels.
+    assert_eq!(sunk[4], (json!("z"), uz.clone()));
+    assert_eq!(sunk[5], (json!(null), uz));
+    assert_eq!(sunk[6], (json!(null), vec!["from:u".to_owned()]));
+    assert_eq!(
+        sunk[7],
+        (
+            json!([1, 2, null]),
+            vec![
+                "from:m".to_owned(),
+                "from:n".to_owned(),
+                "from:u".to_owned(),
+            ]
+        )
+    );
+    assert_eq!(sunk[8], (json!(1), vec!["from:m".to_owned()]));
+    assert_eq!(sunk[9], (json!(null), vec!["from:u".to_owned()]));
+    assert_eq!(sunk[10], (json!(1), vec![]));
+    assert_eq!(sunk[11], (json!(1), vec!["from:m".to_owned()]));
+    assert_eq!(sunk[12], (json!(2), vec!["from:n".to_owned()]));
+    assert_eq!(sunk[13], (json!(null), vec!["from:u".to_owned()]));
+    assert_eq!(sunk[14], (json!(1), vec![]));
+    let mnu = vec![
+        "from:m".to_owned(),
+        "from:n".to_owned(),
+        "from:u".to_owned(),
+    ];
+    assert_eq!(sunk[15], (json!(1), mnu.clone()));
+    assert_eq!(sunk[16], (json!(2), mnu.clone()));
+    assert_eq!(sunk[17], (json!(null), mnu));
+    assert_eq!(sunk[18], (json!(null), vec!["from:u".to_owned()]));
+}
+
+/// A labeled object the default sort cannot order fails with the comparator TypeError, without calling its
+/// program-defined `toString`.
+#[test]
+fn sort_and_to_sorted_refuse_labeled_unsortable_objects() {
+    let (sunk, _, result) = sinks(
+        &[],
+        r#"
+        const a = [known("o", { a: 1 }), known("p", { a: 2 })]
+        let sortName = ""
+        let sortMsg = ""
+        try { a.sort() } catch (e) { sortName = e.name; sortMsg = e.message }
+        sink(sortName)
+        sink(sortMsg)
+        sink(a[0].a)
+        let tsName = ""
+        let tsMsg = ""
+        try { a.toSorted() } catch (e) { tsName = e.name; tsMsg = e.message }
+        sink(tsName)
+        sink(tsMsg)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("TypeError"), vec![]));
+    assert!(
+        sunk[1]
+            .0
+            .as_str()
+            .unwrap()
+            .contains("sort without a comparator needs numbers or strings; pass a comparator"),
+        "{}",
+        sunk[1].0
+    );
+    assert_eq!(sunk[2], (json!(1), vec!["from:o".to_owned()]));
+    assert_eq!(sunk[3], (json!("TypeError"), vec![]));
+    assert!(
+        sunk[4]
+            .0
+            .as_str()
+            .unwrap()
+            .contains("toSorted without a comparator needs numbers or strings; pass a comparator"),
+        "{}",
+        sunk[4].0
+    );
+}
+
+/// A labeled object the default sort cannot order fails closed before any of its own conversion code runs.
+#[test]
+fn sort_and_to_sorted_do_not_stringify_labeled_unsortable_objects() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        let called1 = false
+        const o1 = lab({ toString() { called1 = true; return "1" } })
+        let msg1 = ""
+        try { [o1, lab({ a: 2 })].sort() } catch (e) { msg1 = e.message }
+        sink(msg1)
+        sink(called1)
+
+        let called2 = false
+        const o2 = lab({ toString() { called2 = true; return "1" } })
+        let msg2 = ""
+        try { [o2, lab({ a: 2 })].toSorted() } catch (e) { msg2 = e.message }
+        sink(msg2)
+        sink(called2)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        sunk[0]
+            .0
+            .as_str()
+            .unwrap()
+            .contains("without a comparator needs numbers or strings; pass a comparator"),
+        "{}",
+        sunk[0].0
+    );
+    assert_eq!(sunk[1], (json!(false), vec![]));
+    assert!(
+        sunk[2]
+            .0
+            .as_str()
+            .unwrap()
+            .contains("without a comparator needs numbers or strings; pass a comparator"),
+        "{}",
+        sunk[2].0
+    );
+    assert_eq!(sunk[3], (json!(false), vec![]));
+}
+
+/// A sortable labeled object's program `toString` is called with a labeled receiver, and the sorted array keeps its
+/// labels.
+#[test]
+fn sort_calls_a_labeled_objects_to_string_with_its_labels() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        const a = [2]
+        a.toString = function () { sink(this); return "1" }
+        const b = []
+        b.push(lab([3]))
+        b.push(lab(a))
+        b.sort()
+        sink(b)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!([2]), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[1], (json!([[2], [3]]), vec!["from:lab".to_owned()]));
+}
+
+/// Both `sort` and `toSorted` ask `Sort` for labeled elements (holes included) and labeled arrays, and refuse
+/// when it is refused, without changing the array.
+#[test]
+fn sort_and_to_sorted_ask_sort_and_refuse_together() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        const arr = known("arr", [2, 1])
+        sink(arr.toSorted())
+        sink(arr[0])
+        sink([known("b", 2), known("a", 1)].toSorted())
+        const elems = [known("b", 2), known("a", 1)]
+        elems.sort()
+        sink(elems)
+        const sparse = []
+        sparse[3] = known("b", 1)
+        sparse[0] = known("a", 2)
+        sink(sparse.toSorted())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!([1, 2]), vec!["from:arr".to_owned()]));
+    assert_eq!(sunk[1], (json!(2), vec!["from:arr".to_owned()]));
+    assert_eq!(
+        sunk[2],
+        (
+            json!([1, 2]),
+            vec!["from:a".to_owned(), "from:b".to_owned()]
+        )
+    );
+    assert_eq!(
+        sunk[3],
+        (
+            json!([1, 2]),
+            vec!["from:a".to_owned(), "from:b".to_owned()]
+        )
+    );
+    let kinds: Vec<_> = seen.iter().map(|(k, _)| *k).collect();
+    assert!(kinds.iter().all(|k| *k == DecisionKind::Sort), "{seen:?}");
+    assert!(
+        seen.iter().any(|(_, l)| l == &vec!["from:arr".to_owned()]),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(_, l)| l == &vec!["from:a".to_owned(), "from:b".to_owned()]),
+        "{seen:?}"
+    );
+
+    let (sunk, _, result) = sinks(
+        &["from:"],
+        r#"
+        const arr = known("arr", [2, 1])
+        let aMsg = ""
+        try { arr.toSorted() } catch (e) { aMsg = e.message }
+        sink(aMsg)
+        let bMsg = ""
+        try { arr.sort() } catch (e) { bMsg = e.message }
+        sink(bMsg)
+        let cMsg = ""
+        try { [known("n", 2), 1].toSorted() } catch (e) { cMsg = e.message }
+        sink(cMsg)
+        let dMsg = ""
+        try { [known("n", 2), 1].sort() } catch (e) { dMsg = e.message }
+        sink(dMsg)
+        const sparse = []
+        sparse[3] = known("b", 1)
+        sparse[0] = known("a", 2)
+        let sMsg = ""
+        try { sparse.toSorted() } catch (e) { sMsg = e.message }
+        sink(sMsg)
+        sink(arr[0])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Sort on from:arr"), vec![]));
+    assert_eq!(sunk[1], (json!("Sort on from:arr"), vec![]));
+    assert_eq!(sunk[2], (json!("Sort on from:n"), vec![]));
+    assert_eq!(sunk[3], (json!("Sort on from:n"), vec![]));
+    assert_eq!(sunk[4], (json!("Sort on from:a,from:b"), vec![]));
+    assert_eq!(sunk[5], (json!(2), vec!["from:arr".to_owned()]));
+}
+
+/// Typed array sorts share the comparator step: a labeled comparator result asks `Sort` and refuses there too.
+#[test]
+fn typed_array_sort_and_to_sorted_ask_sort_for_a_labeled_comparator_result() {
+    let (sunk, seen, result) = sinks(
+        &["from:"],
+        r#"
+        const t = new Uint8Array([2, 1])
+        let aMsg = ""
+        try { t.sort((x, y) => known("n", x - y)) } catch (e) { aMsg = e.message }
+        sink(aMsg)
+        const u = new Uint8Array([2, 1])
+        let bMsg = ""
+        try { u.toSorted((x, y) => known("n", x - y)) } catch (e) { bMsg = e.message }
+        sink(bMsg)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Sort on from:n"), vec![]));
+    assert_eq!(sunk[1], (json!("Sort on from:n"), vec![]));
+    assert!(
+        seen.iter()
+            .all(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:n".to_owned()]),
+        "{seen:?}"
+    );
+}
+
+/// A sort suspended inside its comparator with labeled `undefined`s resumes with the same order and labels.
+#[test]
+fn sort_with_a_comparator_suspends_and_resumes_with_labeled_undefineds() {
+    let ready = Arc::new(Mutex::new((false, 0usize)));
+    let make = |ready: Arc<Mutex<(bool, usize)>>, sunk: Sunk| {
+        let seen: Seen = Arc::default();
+        Runtime::make()
+            .labels(move |d: &Decision<'_>| {
+                seen.lock().unwrap().push((d.kind, Vec::new(), d.location));
+                Ok(Verdict::Allow)
+            })
+            .globals(move |_| {
+                let (ready, sunk) = (ready.clone(), sunk.clone());
+                [
+                    (
+                        "known",
+                        HostValue::from(HostFunction::new(|args, _| {
+                            let name = args[0].as_str().unwrap_or("").to_owned();
+                            args.get(1)
+                                .cloned()
+                                .unwrap_or_default()
+                                .labeled(labels(&[&format!("from:{name}")]))
+                        })),
+                    ),
+                    (
+                        "ready",
+                        HostValue::from(HostFunction::new(move |_, _| {
+                            let mut r = ready.lock().unwrap();
+                            r.1 += 1;
+                            HostValue::Bool(r.0 || r.1 > 1_000_000)
+                        })),
+                    ),
+                    (
+                        "sink",
+                        HostValue::from(HostFunction::new(move |args, _| {
+                            sunk.lock()
+                                .unwrap()
+                                .push(args.into_iter().next().unwrap_or_default());
+                            HostValue::Undefined
+                        })),
+                    ),
+                ]
+            })
+    };
+    let sunk: Sunk = Arc::default();
+    let rt = make(ready.clone(), sunk.clone());
+    let program = rt.program(
+        r#"
+        const a = [known('u', undefined), known('c', 3), known('a', 1), known('b', 2)]
+        a.sort((x, y) => { while (!ready()) {} return x - y })
+        sink(a)
+        sink(a[0])
+        sink(a[1])
+        sink(a[2])
+        sink(a[3])
+        return 1
+        "#,
+        &psychoscript::ProgramOptions::new(),
+    );
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|scope| {
+        let r = ready.clone();
+        let h = scope.spawn(move || {
+            while r.lock().unwrap().1 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            loop {
+                match suspender.suspend(None) {
+                    Err(e) if !e.running.is_empty() => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    other => return other,
+                }
+            }
+        });
+        let outcome = program.run_resumable().unwrap();
+        h.join().unwrap().unwrap();
+        outcome
+    });
+    let psychoscript::RunOutcome::Suspended(s) = outcome else {
+        panic!("expected a suspended run");
+    };
+    assert!(sunk.lock().unwrap().is_empty());
+    let bytes = psychoscript::to_bytes(&s.state);
+    ready.lock().unwrap().0 = true;
+    let fresh = make(ready.clone(), sunk.clone());
+    let out = match fresh.resume_bytes(&bytes).unwrap().run_resumable().unwrap() {
+        psychoscript::RunOutcome::Done(o) => o,
+        psychoscript::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+    };
+    assert_eq!(out.json().unwrap(), json!(1));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(
+        sunk[0].clone().declassify(|_| true).to_json(),
+        Some(json!([1, 2, 3, null]))
+    );
+    assert_eq!(
+        names(&sunk[0].all_labels()),
+        ["from:a", "from:b", "from:c", "from:u"]
+    );
+    for i in 0..3 {
+        assert_eq!(
+            names(&sunk[1 + i].all_labels()),
+            [format!("from:{}", ["a", "b", "c"][i])]
+        );
+    }
+    assert_eq!(names(&sunk[4].all_labels()), ["from:u"]);
+}
+
+/// A default sort asks `Sort` for a newly labeled string its conversion produced, and refuses when it is refused.
+#[test]
+fn sort_asks_sort_for_a_newly_labeled_converted_string() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const a = [2]
+        a.toString = () => known("key", "z")
+        const arr = [lab(a), "b"]
+        const sorted = arr.sort()
+        sink(sorted)
+        sink(sorted[0])
+        sink(sorted[1])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:key".to_owned()]),
+        "{seen:?}"
+    );
+    assert_eq!(sunk[0].0, json!(["b", [2]]));
+    assert_eq!(
+        sunk[0].1,
+        vec!["from:key".to_owned(), "from:lab".to_owned()]
+    );
+    assert_eq!(
+        sunk[1],
+        (
+            json!("b"),
+            vec!["from:key".to_owned(), "from:lab".to_owned()]
+        )
+    );
+    assert_eq!(
+        sunk[2],
+        (
+            json!([2]),
+            vec!["from:key".to_owned(), "from:lab".to_owned()]
+        )
+    );
+
+    let (sunk, seen, result) = lab_sinks(
+        &["from:key"],
+        r#"
+        const a = [2]
+        a.toString = () => known("key", "z")
+        const arr = [lab(a), "b"]
+        let msg = ""
+        try { arr.sort() } catch (e) { msg = e.message }
+        sink(msg)
+        sink(arr)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Sort on from:key"), vec![]));
+    assert_eq!(sunk[1].0, json!([[2], "b"]));
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:key".to_owned()]),
+        "{seen:?}"
+    );
+}
+
+/// A default sort asks `Sort` for labels found when nested arrays convert to strings, and refuses when it is refused.
+#[test]
+fn sort_asks_sort_for_labels_from_nested_array_conversion() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        const a = [[known("b", 2)], [known("a", 1)]]
+        const sorted = a.toSorted()
+        sink(sorted)
+        sink(sorted[0][0])
+        sink(sorted[1][0])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        seen.iter().any(|(k, l)| *k == DecisionKind::Sort
+            && l == &vec!["from:a".to_owned(), "from:b".to_owned()]),
+        "{seen:?}"
+    );
+    assert_eq!(sunk[0].0, json!([[1], [2]]));
+    assert_eq!(sunk[0].1, vec!["from:a".to_owned(), "from:b".to_owned()]);
+    assert_eq!(sunk[1].0, json!(1));
+    assert_eq!(sunk[2].0, json!(2));
+
+    let (sunk, _, result) = sinks(
+        &["from:"],
+        r#"
+        const a = [[known("b", 2)], [known("a", 1)]]
+        let msg = ""
+        try { a.sort() } catch (e) { msg = e.message }
+        sink(msg)
+        sink(a)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Sort on from:a,from:b"), vec![]));
+    assert_eq!(sunk[1].0, json!([[2], [1]]));
+}
+
+/// A comparator receives unlabeled elements unlabeled even when the array also holds a labeled element.
+#[test]
+fn sort_with_a_comparator_does_not_taint_unlabeled_elements() {
+    let (sunk, _, result) = sinks(
+        &[],
+        r#"
+        const out = [known("a", 2), 1, 3].toSorted((x, y) => {
+            sink(x)
+            sink(y)
+            return x < y ? -1 : x > y ? 1 : 0
+        })
+        sink(out)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let args = &sunk[..sunk.len() - 1];
+    assert!(
+        args.iter().any(|(v, l)| v == &json!(1) && l.is_empty()),
+        "{sunk:?}"
+    );
+    assert!(
+        args.iter().any(|(v, l)| v == &json!(3) && l.is_empty()),
+        "{sunk:?}"
+    );
+    assert!(
+        args.iter()
+            .any(|(v, l)| v == &json!(2) && l == &vec!["from:a".to_owned()]),
+        "{sunk:?}"
+    );
+    assert_eq!(sunk.last().unwrap().0, json!([1, 2, 3]));
+}
+
+/// Even when no labeled value existed before `sort` started, a sorted object's `toString` returning the run's first
+/// labeled string still asks `Sort` and refuses cleanly when `Sort` is refused.
+#[test]
+fn sort_asks_sort_when_to_string_creates_the_runs_first_label() {
+    let (sunk, seen, result) = sinks(
+        &["from:key"],
+        r#"
+        const a = [0]
+        a.toString = () => known("key", "m")
+        const arr = [a, "z", "k", "p", "c"]
+        let msg = ""
+        try { arr.sort() } catch (e) { msg = e.message }
+        sink(msg)
+        sink(arr[0] === a)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Sort on from:key"), vec![]));
+    assert_eq!(sunk[1], (json!(true), vec![]));
+    assert_eq!(seen, [(DecisionKind::Sort, vec!["from:key".to_owned()])]);
+}
+
+/// A labeled `undefined` skipped by a comparator sort does not taint plain defined elements passed to the
+/// comparator, while the final sorted result still keeps the labeled `undefined` and its labels.
+#[test]
+fn sort_with_labeled_undefined_does_not_taint_plain_comparator_arguments() {
+    let (sunk, _, result) = sinks(
+        &[],
+        r#"
+        const a = [known("u", undefined), 2, 1]
+        a.sort((x, y) => {
+            sink(x)
+            sink(y)
+            return x - y
+        })
+        sink(a)
+        const b = [known("u", undefined), 2, 1]
+        const bs = b.toSorted((x, y) => {
+            sink(x)
+            sink(y)
+            return x - y
+        })
+        sink(bs)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(2), vec![]));
+    assert_eq!(sunk[1], (json!(1), vec![]));
+    assert_eq!(sunk[2], (json!([1, 2, null]), vec!["from:u".to_owned()]));
+    assert_eq!(sunk[3], (json!(2), vec![]));
+    assert_eq!(sunk[4], (json!(1), vec![]));
+    assert_eq!(sunk[5], (json!([1, 2, null]), vec!["from:u".to_owned()]));
+}
+
+/// A comparator returning a labeled object whose `valueOf` returns a labeled number asks `Sort` for both labels:
+/// `valueOf` receives the labeled receiver, and its result comes back through the conversion frame.
+#[test]
+fn sort_asks_for_labels_from_a_labeled_objects_value_of_result() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const a = [2, 1]
+        a.sort((x, y) => {
+            const o = { valueOf() { if (this) {} return known("inner", x - y) } }
+            return lab(o)
+        })
+        sink(a)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!([1, 2]));
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:lab".to_owned()]),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Branch && l == &vec!["from:lab".to_owned()]),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:inner".to_owned()]),
+        "{seen:?}"
+    );
+
+    let (sunk, seen, result) = lab_sinks(
+        &["from:inner"],
+        r#"
+        const a = [2, 1]
+        let msg = ""
+        try {
+            a.sort((x, y) => {
+                const o = { valueOf() { if (this) {} return known("inner", x - y) } }
+                return lab(o)
+            })
+        } catch (e) { msg = e.message }
+        sink(msg)
+        sink(a)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Sort on from:inner"), vec![]));
+    assert_eq!(sunk[1].0, json!([2, 1]));
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:lab".to_owned()]),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:inner".to_owned()]),
+        "{seen:?}"
+    );
+}
+
+/// A `toString` returning a labeled object is still an object: conversion falls back to `valueOf`, and the returned
+/// object's own `toString` never runs.
+#[test]
+fn sort_falls_back_to_value_of_when_to_string_returns_a_labeled_object() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        let nested = false
+        const x = [2]
+        x.toString = function () {
+            return lab({
+                toString() { nested = true; return known("inner", "a") },
+            })
+        }
+        x.valueOf = function () { return known("val", "z") }
+        const sorted = ["m", x].sort()
+        sink(sorted[0])
+        sink(nested)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!("m"));
+    assert_eq!(sunk[1].0, json!(false));
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:val".to_owned()]),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|(_, l)| l == &vec!["from:inner".to_owned()]),
+        "{seen:?}"
+    );
+}
+
+/// A `toString` returning a labeled object with no primitive `valueOf` throws TypeError instead of treating the
+/// returned labeled object as a primitive and running its own `toString`.
+#[test]
+fn sort_throws_when_to_string_returns_a_labeled_object_with_no_value_of_primitive() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        let nested = false
+        const x = [2]
+        x.toString = function () {
+            return lab({
+                toString() { nested = true; return known("inner", "a") },
+            })
+        }
+        let msg = ""
+        try { ["m", x].sort() } catch (e) { msg = e.name }
+        sink(msg)
+        sink(nested)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("TypeError"), vec![]));
+    assert_eq!(sunk[1], (json!(false), vec![]));
+}
+
+/// `Symbol.toPrimitive` returning a labeled object throws TypeError instead of sorting.
+#[test]
+fn sort_rejects_a_labeled_object_from_symbol_to_primitive() {
+    let (sunk, _, result) = sinks(
+        &[],
+        r#"
+        const y = {}
+        y[Symbol.toPrimitive] = () => known("obj", {})
+        let msg = ""
+        try { [y, "2"].sort() } catch (e) { msg = e.name }
+        sink(msg)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("TypeError"), vec![]));
+}
+
+/// A labeled `undefined` comparator runs the default sort, asks `Sort` for its label, and carries it on the result.
+#[test]
+fn sort_and_to_sorted_treat_a_labeled_undefined_comparator_as_absent() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        const a = [2, 1]
+        sink(a.sort(known("cmp", undefined)))
+        const b = [2, 1]
+        sink(b.toSorted(known("cmp", undefined)))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!([1, 2]), vec!["from:cmp".to_owned()]));
+    assert_eq!(sunk[1], (json!([1, 2]), vec!["from:cmp".to_owned()]));
+    assert!(
+        seen.iter()
+            .all(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:cmp".to_owned()]),
+        "{seen:?}"
+    );
+
+    let (sunk, seen, result) = sinks(
+        &["from:cmp"],
+        r#"
+        const a = [2, 1]
+        let msg = ""
+        try { a.sort(known("cmp", undefined)) } catch (e) { msg = e.message }
+        sink(msg)
+        sink(a)
+        const b = [2, 1]
+        let msg2 = ""
+        try { b.toSorted(known("cmp", undefined)) } catch (e) { msg2 = e.message }
+        sink(msg2)
+        sink(b)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Sort on from:cmp"), vec![]));
+    assert_eq!(sunk[1].0, json!([2, 1]));
+    assert_eq!(sunk[2], (json!("Sort on from:cmp"), vec![]));
+    assert_eq!(sunk[3].0, json!([2, 1]));
+    assert!(
+        seen.iter()
+            .all(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:cmp".to_owned()]),
+        "{seen:?}"
+    );
+}

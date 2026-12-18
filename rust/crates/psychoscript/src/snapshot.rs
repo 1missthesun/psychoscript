@@ -2760,6 +2760,11 @@ struct Dec<'p> {
     labeled: rustc_hash::FxHashSet<u32>,
     /// Restored Map and Set key values, indexed after every heap object is decoded.
     pending_keys: std::cell::RefCell<Vec<PendingKeys>>,
+    /// Whether the state was saved in the labeled format, and the op each saved label frame wrapped.
+    has_labels: bool,
+    max_array_len: usize,
+    #[cfg(feature = "labels")]
+    label_ops: &'p [Option<u16>],
     _p: std::marker::PhantomData<&'p ()>,
 }
 
@@ -2767,6 +2772,18 @@ struct Dec<'p> {
 enum PendingKeys {
     Map { id: Id, keys: Vec<Value> },
     Set { id: Id, keys: Vec<Value> },
+}
+
+impl Dec<'_> {
+    fn sort_check(&self) -> SortCheck<'_> {
+        SortCheck {
+            has_labels: self.has_labels,
+            max_array_len: self.max_array_len,
+            #[cfg(feature = "labels")]
+            label_ops: self.label_ops,
+            _p: std::marker::PhantomData,
+        }
+    }
 }
 
 impl Dec<'_> {
@@ -3135,12 +3152,10 @@ impl Dec<'_> {
             Some("done") => GenState::Done,
             Some("susp") => {
                 let saved = self.saved(vm, at(j, 1)?)?;
-                validate_suspended_generator(&saved)?;
                 GenState::Suspended(saved)
             }
             Some("run") => {
                 let saved = self.saved(vm, at(j, 1)?)?;
-                validate_running_generator(&saved)?;
                 GenState::Running(saved)
             }
             _ => return Err(invalid("a generator's state is unknown.")),
@@ -3678,6 +3693,150 @@ fn frame_slots(frame: &Frame) -> usize {
     }
 }
 
+/// What checking a `SortWith` frame needs: whether the state was saved with labels (format 7), and the op each
+/// `NativeOp::Labeled` wrapper ran (`sub` into the saved label-frame table).
+#[derive(Clone, Copy)]
+struct SortCheck<'a> {
+    has_labels: bool,
+    max_array_len: usize,
+    #[cfg(feature = "labels")]
+    label_ops: &'a [Option<u16>],
+    _p: std::marker::PhantomData<&'a ()>,
+}
+
+/// An integer index stored in a sort frame, bounded by `max` (which fits losslessly in `f64`).
+fn sort_index(slot: Slot, max: usize) -> R<usize> {
+    match slot.get() {
+        Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= max as f64 => {
+            Ok(n as usize)
+        }
+        _ => Err(invalid("a sort frame's length is out of range.")),
+    }
+}
+
+/// Checks a `SortWith` frame (direct or wrapped by `NativeOp::Labeled`) owns a consistent stack layout: its header,
+/// cursors, merge plan, output length (`n + undefs + holes`), and optional format-7 labeled `undefined` tail are all
+/// in bounds, so a restored frame cannot read past its slots or request an unbounded allocation.
+#[allow(clippy::too_many_arguments)]
+fn validate_sort_frame(
+    vm: &Vm,
+    frame: &Frame,
+    stack: &[Slot],
+    base: usize,
+    end: usize,
+    has_child: bool,
+    check: SortCheck<'_>,
+) -> R<()> {
+    use crate::builtins::array::{
+        SORT_BYTES, SORT_CONV, SORT_HIGH, SORT_HOLES, SORT_LEFT, SORT_LOW, SORT_M, SORT_MIDDLE,
+        SORT_N, SORT_RIGHT, SORT_TARGET, SORT_UNDEFS, SORT_WORK,
+    };
+    let sort = match frame.kind {
+        FrameKind::Native(crate::native::NativeOp::SortWith, _) => true,
+        #[cfg(feature = "labels")]
+        FrameKind::Native(crate::native::NativeOp::Labeled, sub) => {
+            check.label_ops.get(sub as usize).copied().flatten()
+                == Some(crate::native::NativeOp::SortWith.code())
+        }
+        _ => false,
+    };
+    if !sort {
+        return Ok(());
+    }
+    let end = end.min(stack.len());
+    let Some(seg_len) = end.checked_sub(base) else {
+        return Err(invalid("a sort frame's stack is out of range."));
+    };
+    if seg_len < SORT_WORK {
+        return Err(invalid("a sort frame's stack is out of range."));
+    }
+    let n = sort_index(stack[base + SORT_N], seg_len)?;
+    let max_total = check.max_array_len.max(n);
+    let undefs = sort_index(stack[base + SORT_UNDEFS], max_total)?;
+    let holes = sort_index(stack[base + SORT_HOLES], max_total)?;
+    if n.checked_add(undefs)
+        .and_then(|v| v.checked_add(holes))
+        .is_none_or(|total| total > max_total)
+    {
+        return Err(invalid("a sort frame's length is out of range."));
+    }
+    let merges = n.saturating_sub(1);
+    let undef_at = n
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(merges.checked_mul(3)?))
+        .and_then(|v| SORT_WORK.checked_add(v))
+        .ok_or_else(|| invalid("a sort frame's stack is out of range."))?;
+    let padded = check.has_labels && undefs > 0 && undef_at.checked_add(undefs) == Some(seg_len);
+    if seg_len != undef_at && !padded {
+        return Err(invalid("a sort frame's stack is out of range."));
+    }
+    let target = sort_index(stack[base + SORT_TARGET], 2)
+        .map_err(|_| invalid("a sort frame's target is out of range."))?;
+    sort_index(stack[base + SORT_CONV], 1)
+        .map_err(|_| invalid("a sort frame's convert flag is out of range."))?;
+    if target == SORT_BYTES {
+        if holes != 0 || undefs != 0 {
+            return Err(invalid(
+                "a sort frame's undefined or hole count is invalid.",
+            ));
+        }
+        let this = stack
+            .get(
+                base.checked_sub(1)
+                    .ok_or_else(|| invalid("a sort frame's stack is out of range."))?,
+            )
+            .copied()
+            .ok_or_else(|| invalid("a sort frame's stack is out of range."))?;
+        let Value::Obj(id) = this.get() else {
+            return Err(invalid("a sort frame's bytes target is not a typed array."));
+        };
+        if !matches!(heap_kind(vm, id), Some(Kind::Bytes(b)) if b.elem.has_elements()) {
+            return Err(invalid("a sort frame's bytes target is not a typed array."));
+        }
+    }
+    let m = sort_index(stack[base + SORT_M], merges)?;
+    if n >= 2 && m >= merges {
+        return Err(invalid("a sort frame's merge index is out of range."));
+    }
+    let low = sort_index(stack[base + SORT_LOW], n)?;
+    let middle = sort_index(stack[base + SORT_MIDDLE], n)?;
+    let high = sort_index(stack[base + SORT_HIGH], n)?;
+    let left = sort_index(stack[base + SORT_LEFT], n)?;
+    let right = sort_index(stack[base + SORT_RIGHT], n)?;
+    if !(low <= left && left <= middle && middle <= right && right <= high && high <= n) {
+        return Err(invalid("a sort frame's merge bounds are out of range."));
+    }
+    if frame.pc != crate::native::START && !has_child {
+        return Err(invalid("a sort frame waiting on a child has no child."));
+    }
+    if has_child && !(n >= 2 && left < middle && right < high) {
+        return Err(invalid("a sort frame's merge bounds are out of range."));
+    }
+    let plan_start = base + SORT_WORK + 2 * n;
+    for i in 0..merges {
+        let p = plan_start + 3 * i;
+        let tl = sort_index(stack[p], n)?;
+        let tm = sort_index(stack[p + 1], n)?;
+        let th = sort_index(stack[p + 2], n)?;
+        if !(tl <= tm && tm <= th && th <= n) {
+            return Err(invalid("a sort frame's merge plan is out of range."));
+        }
+    }
+    if padded {
+        let tail_start = base + undef_at;
+        for &slot in &stack[tail_start..tail_start + undefs] {
+            if !slot.is_undef() && !slot.is_lbl() {
+                return Err(invalid("a sort frame's undefined slot is invalid."));
+            }
+            #[cfg(feature = "labels")]
+            if slot.is_lbl() && !matches!(vm.see_through(slot.get()), Value::Undef) {
+                return Err(invalid("a sort frame's undefined slot is invalid."));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks a frame's `base` fits `stack_len` slots, with at least the callee and receiver below it and its locals
 /// within the stack.
 fn validate_frame_base(frame: &Frame, base: usize, stack_len: usize) -> R<()> {
@@ -3716,7 +3875,7 @@ fn validate_handlers(
 
 /// Checks a saved frame's stack segment, its parked frames and its handlers fit the slots they carry, with the
 /// first frame's base at `first_base` slots into the segment.
-fn validate_saved_at(saved: &SavedFrame, first_base: usize) -> R<()> {
+fn validate_saved_at(vm: &Vm, saved: &SavedFrame, first_base: usize, sort: SortCheck<'_>) -> R<()> {
     let Some(first) = saved.frame.as_deref() else {
         if !saved.handlers.is_empty() || !saved.above.is_empty() || !saved.splits.is_empty() {
             return Err(invalid(
@@ -3753,10 +3912,11 @@ fn validate_saved_at(saved: &SavedFrame, first_base: usize) -> R<()> {
         prev_start = start;
     }
 
-    let mut layout: Vec<(&Frame, usize, usize)> = Vec::with_capacity(saved.above.len() + 1);
+    let mut layout: Vec<(&Frame, usize, usize, usize, usize)> =
+        Vec::with_capacity(saved.above.len() + 1);
     let mut region_len = split.first().map_or(stack_len, |s| s.1 as usize);
     validate_frame_base(first, first_base, region_len)?;
-    layout.push((first, first_base, region_len));
+    layout.push((first, first_base, region_len, 0, 0));
     let mut region = 0usize;
     let mut region_start = 0usize;
     let mut prev: Option<(usize, usize)> = Some((first_base, frame_slots(first)));
@@ -3784,7 +3944,21 @@ fn validate_saved_at(saved: &SavedFrame, first_base: usize) -> R<()> {
             return Err(invalid("a frame's stack slot is out of range."));
         }
         prev = Some((base_off, frame_slots(frame)));
-        layout.push((frame, base_off, region_len));
+        layout.push((frame, base_off, region_len, region_start, region));
+    }
+    for (i, &(frame, base_off, region_len, region_start, region_id)) in layout.iter().enumerate() {
+        let end_off = match layout.get(i + 1) {
+            Some(&(_, next_base, _, _, next_region)) if next_region == region_id => {
+                next_base.saturating_sub(2)
+            }
+            _ => region_len,
+        };
+        let segment = saved
+            .stack
+            .get(region_start..region_start.saturating_add(region_len))
+            .ok_or_else(|| invalid("a frame's stack slot is out of range."))?;
+        let has_child = i + 1 < layout.len();
+        validate_sort_frame(vm, frame, segment, base_off, end_off, has_child, sort)?;
     }
 
     let handlers = &saved.handlers;
@@ -3796,7 +3970,7 @@ fn validate_saved_at(saved: &SavedFrame, first_base: usize) -> R<()> {
         }
         hbases.push(hbase);
     }
-    for (i, (frame, base_off, stack_len)) in layout.iter().enumerate() {
+    for (i, (frame, base_off, stack_len, _, _)) in layout.iter().enumerate() {
         let start = if i == 0 { 0 } else { hbases[i - 1] };
         let end = hbases.get(i).copied().unwrap_or(handlers.len());
         validate_handlers(handlers, start..end, frame, *base_off, *stack_len)?;
@@ -3847,8 +4021,9 @@ fn validate_saved_coroutine(
     saved: &SavedFrame,
     running: &mut rustc_hash::FxHashSet<Id>,
     active_coros: &rustc_hash::FxHashSet<u32>,
+    sort: SortCheck<'_>,
 ) -> R<()> {
-    validate_saved_at(saved, 2)?;
+    validate_saved_at(vm, saved, 2, sort)?;
     let Some(first) = saved.frame.as_deref() else {
         if !saved.stack.is_empty() {
             return Err(invalid("a saved frame without a frame holds a stack."));
@@ -3899,19 +4074,41 @@ fn validate_saved_coroutine(
 
 /// Checks a running generator's kept resumer state: it has no frame of its own and holds nothing a resume would
 /// install on another frame.
-fn validate_running_generator(saved: &SavedFrame) -> R<()> {
-    validate_saved_at(saved, 2)?;
+fn validate_running_generator(vm: &Vm, saved: &SavedFrame, sort: SortCheck<'_>) -> R<()> {
+    validate_saved_at(vm, saved, 2, sort)?;
     if saved.frame.is_some() {
         return Err(invalid("a running generator holds a frame."));
     }
     Ok(())
 }
 
+/// Checks every generator's and async generator's saved frame once the heap is decoded, so a sort frame can check
+/// its receiver's kind.
+fn validate_generators(vm: &Vm, sort: SortCheck<'_>) -> R<()> {
+    for o in vm.heap.iter() {
+        match &o.kind {
+            Kind::Generator(GenState::Suspended(saved)) => {
+                validate_suspended_generator(vm, saved, sort)?;
+            }
+            Kind::Generator(GenState::Running(saved)) => {
+                validate_running_generator(vm, saved, sort)?;
+            }
+            Kind::AsyncGenerator(a) => match &a.state {
+                GenState::Suspended(saved) => validate_suspended_generator(vm, saved, sort)?,
+                GenState::Running(saved) => validate_running_generator(vm, saved, sort)?,
+                GenState::Done => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Checks a suspended generator's saved frame: resuming keeps its stored base in its own stack, with no parked
 /// frames of its own.
-fn validate_suspended_generator(saved: &SavedFrame) -> R<()> {
+fn validate_suspended_generator(vm: &Vm, saved: &SavedFrame, sort: SortCheck<'_>) -> R<()> {
     let first_base = saved.frame.as_deref().map_or(2, |frame| frame.base);
-    validate_saved_at(saved, first_base)?;
+    validate_saved_at(vm, saved, first_base, sort)?;
     if saved.frame.is_none() {
         return Err(invalid("a suspended generator has no frame."));
     }
@@ -3927,6 +4124,7 @@ fn validate_active_frames(
     vm: &Vm,
     running: &mut rustc_hash::FxHashSet<Id>,
     active_coros: &mut rustc_hash::FxHashSet<u32>,
+    sort: SortCheck<'_>,
 ) -> R<()> {
     let frames = &vm.frames;
     let handlers = vm.handlers_ref();
@@ -3956,6 +4154,7 @@ fn validate_active_frames(
     }
     let mut segment_lens = vec![0usize; frames.len()];
     let mut end = frames.len();
+    let mut region_stack: &[Slot] = &vm.stack;
     let mut seg_len = vm.stack.len();
     while end > 0 {
         let start = frames[..end]
@@ -3972,6 +4171,21 @@ fn validate_active_frames(
             }
             prev = Some((frame.base, frame_slots(frame)));
             segment_lens[start + offset] = seg_len;
+            let i = start + offset;
+            let frame_end = if i + 1 < end {
+                frames[i + 1].base.saturating_sub(2)
+            } else {
+                seg_len
+            };
+            validate_sort_frame(
+                vm,
+                frame,
+                region_stack,
+                frame.base,
+                frame_end,
+                i + 1 < frames.len(),
+                sort,
+            )?;
         }
         if start == 0 {
             if let Some(frame) = frames.first()
@@ -3986,8 +4200,8 @@ fn validate_active_frames(
         } else {
             return Err(invalid("a generator frame's generator is not running."));
         };
-        let stack_len = match heap_kind(vm, g) {
-            Some(Kind::Generator(GenState::Running(s))) => s.stack.len(),
+        let (stack_len, next_stack) = match heap_kind(vm, g) {
+            Some(Kind::Generator(GenState::Running(s))) => (s.stack.len(), s.stack.as_slice()),
             Some(Kind::AsyncGenerator(_)) => {
                 return Err(invalid(
                     "a generator frame above the base is not a sync generator.",
@@ -3999,6 +4213,7 @@ fn validate_active_frames(
             return Err(invalid("a generator is running twice."));
         }
         seg_len = stack_len;
+        region_stack = next_stack;
         end = start;
     }
     for (i, frame) in frames.iter().enumerate() {
@@ -4561,6 +4776,26 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         }
         labeled
     };
+    #[cfg(feature = "labels")]
+    let has_labels = s.get("format").and_then(J::as_u64) == Some(LABELED_FORMAT);
+    #[cfg(not(feature = "labels"))]
+    let has_labels = false;
+    #[cfg(feature = "labels")]
+    let label_ops: Vec<Option<u16>> = st
+        .get("labels")
+        .and_then(|j| j.get("frames"))
+        .and_then(J::as_array)
+        .map(|frames| {
+            frames
+                .iter()
+                .map(|f| {
+                    f.get(0)
+                        .and_then(J::as_u64)
+                        .and_then(|c| u16::try_from(c).ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let (bufs_len, atoms_len) = vm.atoms.counts();
     let atoms_live: Vec<bool> = (0..atoms_len)
         .map(|a| {
@@ -4581,6 +4816,10 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         #[cfg(feature = "labels")]
         labeled,
         pending_keys: std::cell::RefCell::new(Vec::new()),
+        has_labels,
+        max_array_len: vm.gc.max_array_len as usize,
+        #[cfg(feature = "labels")]
+        label_ops: &label_ops,
         _p: std::marker::PhantomData,
     };
     if vm.heap.len() != base.heap {
@@ -4707,7 +4946,9 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     vm.coroutines = coroutines;
     let mut running_generators = rustc_hash::FxHashSet::default();
     let mut active_coros = rustc_hash::FxHashSet::default();
-    validate_active_frames(vm, &mut running_generators, &mut active_coros)?;
+    let sort = dec.sort_check();
+    validate_generators(vm, sort)?;
+    validate_active_frames(vm, &mut running_generators, &mut active_coros, sort)?;
     vm.globals = dec.vals(field(st, "globals")?)?;
     if vm.globals.len() != vm.global_names.len() {
         return Err(invalid("the program's globals do not match."));
@@ -4738,6 +4979,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 saved,
                 &mut running_generators,
                 &active_coros,
+                sort,
             )?;
         }
     }
@@ -6842,6 +7084,273 @@ mod tests {
             st["frames"][1][8] = json!(true);
         });
         expect_restore_rejected(&rt, tampered, "base flag");
+    }
+
+    /// A `SortWith` frame in `st`'s active frames, direct or wrapped in `NativeOp::Labeled`.
+    #[cfg(feature = "compiler")]
+    fn sort_frame_index(st: &J) -> usize {
+        use crate::native::NativeOp;
+        let frames = st["frames"].as_array().expect("frames");
+        #[cfg(feature = "labels")]
+        let label_ops: Vec<Option<u64>> = st
+            .get("labels")
+            .and_then(|l| l.get("frames"))
+            .and_then(J::as_array)
+            .map(|fs| fs.iter().map(|f| f.get(0).and_then(J::as_u64)).collect())
+            .unwrap_or_default();
+        frames
+            .iter()
+            .position(|f| {
+                let kind = &f[7];
+                if kind[0].as_str() != Some("x") {
+                    return false;
+                }
+                if kind[1].as_u64() == Some(NativeOp::SortWith.code() as u64) {
+                    return true;
+                }
+                #[cfg(feature = "labels")]
+                if kind[1].as_u64() == Some(NativeOp::Labeled.code() as u64) {
+                    let sub = kind.get(2).and_then(J::as_u64).unwrap_or(u64::MAX) as usize;
+                    return label_ops.get(sub).copied().flatten()
+                        == Some(NativeOp::SortWith.code() as u64);
+                }
+                false
+            })
+            .expect("a sort frame")
+    }
+
+    /// A suspended run inside an array sort's comparator, with labeled undefineds when labels are on.
+    #[cfg(feature = "compiler")]
+    fn suspended_sort_state() -> (crate::Runtime, Snapshot) {
+        let code = r#"
+            const a = [3, undefined, 1, undefined, 2];
+            a.sort((x, y) => { while (true) { tick(); } });
+        "#;
+        suspended_state(code)
+    }
+
+    /// The same with labels live and two labeled undefineds, so the sort frame carries their trailing slots.
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    fn suspended_labeled_sort_state() -> (crate::Runtime, Snapshot) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use crate::{
+            HostFunction, HostValue, Labels, ProgramOptions, RunOutcome, Runtime, Verdict,
+        };
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let sent = Arc::new(AtomicBool::new(false));
+        let rt = Runtime::make()
+            .labels(|_| Ok(Verdict::Allow))
+            .globals(move |_| {
+                let tx = tx.clone();
+                let sent = sent.clone();
+                [
+                    (
+                        "tick",
+                        HostValue::from(HostFunction::new(move |_, _| {
+                            if !sent.swap(true, Ordering::Relaxed) {
+                                let _ = tx.send(());
+                            }
+                            HostValue::Undefined
+                        })),
+                    ),
+                    (
+                        "known",
+                        HostValue::from(HostFunction::new(|args, _| {
+                            let name = args[0].as_str().unwrap_or("").to_owned();
+                            args.get(1)
+                                .cloned()
+                                .unwrap_or_default()
+                                .labeled(Labels::new([format!("from:{name}")]))
+                        })),
+                    ),
+                ]
+            });
+        let code = r#"
+            const a = [known("u", undefined), known("v", undefined), known("a", 3), known("b", 1)];
+            a.sort((x, y) => { while (true) { tick(); } });
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let (outcome, state) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                loop {
+                    match suspender.suspend(None) {
+                        Ok(RunOutcome::Suspended(s)) => return s.state,
+                        Ok(other) => panic!("expected a suspended run, got {other:?}"),
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("suspend failed: {}", e.message),
+                    }
+                }
+            });
+            let out = program.run_resumable().expect("not interrupted");
+            let state = h.join().unwrap();
+            assert!(
+                matches!(out, RunOutcome::Suspended(_)),
+                "expected a suspended run"
+            );
+            (out, state)
+        });
+        let _ = outcome;
+        (rt, state)
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_sort_frame_with_extra_slots_is_refused() {
+        let (rt, state) = suspended_sort_state();
+        assert_eq!(state.0["format"], json!(FORMAT));
+        assert!(rt.resume(&state).is_ok());
+        let st = &state.0["state"];
+        let frame = sort_frame_index(st);
+        let base = st["frames"][frame][2].as_u64().unwrap() as usize;
+        let n = st["stack"][base + crate::builtins::array::SORT_N]
+            .as_f64()
+            .unwrap() as u64;
+        assert!(n >= 2);
+        let tampered = tamper_state(&state, |st| {
+            st["stack"][base + crate::builtins::array::SORT_N] = json!(n - 1);
+        });
+        expect_restore_rejected(&rt, tampered, "a sort frame's stack is out of range");
+        let huge_undefs = tamper_state(&state, |st| {
+            st["stack"][base + crate::builtins::array::SORT_UNDEFS] = json!(1e15);
+        });
+        expect_restore_rejected(&rt, huge_undefs, "a sort frame's length is out of range");
+        let bad_cursor = tamper_state(&state, |st| {
+            st["stack"][base + crate::builtins::array::SORT_RIGHT] = json!(1_000_000_000);
+        });
+        expect_restore_rejected(&rt, bad_cursor, "a sort frame's length is out of range");
+        let bad_plan = tamper_state(&state, |st| {
+            let plan = base + crate::builtins::array::SORT_WORK + 2 * (n as usize);
+            st["stack"][plan] = json!(1_000_000_000);
+        });
+        expect_restore_rejected(&rt, bad_plan, "a sort frame's length is out of range");
+    }
+
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    #[test]
+    fn forged_sort_frame_with_truncated_undefined_slots_is_refused() {
+        let (rt, state) = suspended_labeled_sort_state();
+        assert_eq!(state.0["format"], json!(LABELED_FORMAT));
+        assert!(rt.resume(&state).is_ok());
+        let st = &state.0["state"];
+        let frame = sort_frame_index(st);
+        let base = st["frames"][frame][2].as_u64().unwrap() as usize;
+        let undefs = st["stack"][base + crate::builtins::array::SORT_UNDEFS]
+            .as_f64()
+            .unwrap() as u64;
+        assert_eq!(undefs, 2);
+        let tampered = tamper_state(&state, |st| {
+            st["stack"][base + crate::builtins::array::SORT_UNDEFS] = json!(undefs + 1);
+        });
+        expect_restore_rejected(&rt, tampered, "a sort frame's stack is out of range");
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_sort_frame_target_and_convert_flag_are_refused() {
+        let (rt, state) = suspended_sort_state();
+        assert!(rt.resume(&state).is_ok());
+        let st = &state.0["state"];
+        let frame = sort_frame_index(st);
+        let base = st["frames"][frame][2].as_u64().unwrap() as usize;
+        let tampered = tamper_state(&state, |st| {
+            st["stack"][base + crate::builtins::array::SORT_TARGET] = json!(2);
+        });
+        expect_restore_rejected(
+            &rt,
+            tampered,
+            "a sort frame's undefined or hole count is invalid.",
+        );
+        let tampered = tamper_state(&state, |st| {
+            st["stack"][base + crate::builtins::array::SORT_TARGET] = json!(2);
+            st["stack"][base + crate::builtins::array::SORT_UNDEFS] = json!(0);
+        });
+        expect_restore_rejected(
+            &rt,
+            tampered,
+            "a sort frame's bytes target is not a typed array.",
+        );
+        let tampered = tamper_state(&state, |st| {
+            st["stack"][base + crate::builtins::array::SORT_TARGET] = json!(3);
+        });
+        expect_restore_rejected(&rt, tampered, "a sort frame's target is out of range.");
+        let tampered = tamper_state(&state, |st| {
+            st["stack"][base + crate::builtins::array::SORT_CONV] = json!(2);
+        });
+        expect_restore_rejected(
+            &rt,
+            tampered,
+            "a sort frame's convert flag is out of range.",
+        );
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn forged_sort_frame_with_stale_cursor_under_child_is_refused() {
+        let (rt, state) = suspended_sort_state();
+        assert!(rt.resume(&state).is_ok());
+        let st = &state.0["state"];
+        let frame = sort_frame_index(st);
+        let base = st["frames"][frame][2].as_u64().unwrap() as usize;
+        let middle = st["stack"][base + crate::builtins::array::SORT_MIDDLE]
+            .as_f64()
+            .unwrap() as u64;
+        let high = st["stack"][base + crate::builtins::array::SORT_HIGH]
+            .as_f64()
+            .unwrap() as u64;
+        let tampered = tamper_state(&state, |st| {
+            st["stack"][base + crate::builtins::array::SORT_LEFT] = json!(middle);
+        });
+        expect_restore_rejected(
+            &rt,
+            tampered,
+            "a sort frame's merge bounds are out of range.",
+        );
+        let tampered = tamper_state(&state, |st| {
+            st["stack"][base + crate::builtins::array::SORT_RIGHT] = json!(high);
+        });
+        expect_restore_rejected(
+            &rt,
+            tampered,
+            "a sort frame's merge bounds are out of range.",
+        );
+        let dropped_child = tamper_state(&state, |st| {
+            let frames = st["frames"].as_array_mut().unwrap();
+            frames.truncate(frame + 1);
+            let stack = st["stack"].as_array_mut().unwrap();
+            let n = stack[base + crate::builtins::array::SORT_N]
+                .as_f64()
+                .unwrap() as usize;
+            let end = base + crate::builtins::array::SORT_WORK + 2 * n + 3 * n.saturating_sub(1);
+            stack.truncate(end);
+        });
+        expect_restore_rejected(
+            &rt,
+            dropped_child,
+            "a sort frame waiting on a child has no child.",
+        );
+    }
+
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    #[test]
+    fn forged_sort_frame_with_labeled_number_in_undefined_tail_is_refused() {
+        let (rt, state) = suspended_labeled_sort_state();
+        assert!(rt.resume(&state).is_ok());
+        let tampered = tamper_state(&state, |st| {
+            let heap = st["heap"].as_array_mut().unwrap();
+            let lb = heap
+                .iter_mut()
+                .find(|o| o[3][0].as_str() == Some("lb") && o[3][1].as_str() == Some("u"))
+                .expect("a labeled undefined");
+            lb[3][1] = json!(42);
+        });
+        expect_restore_rejected(&rt, tampered, "a sort frame's undefined slot is invalid.");
     }
 
     #[cfg(feature = "compiler")]

@@ -2846,7 +2846,7 @@ impl Vm {
             }
             let h = self.static_str(hint.name());
             let r = self.call_counted(&f, *v, &[h])?;
-            if matches!(r, Value::Obj(_) | Value::Token(_)) {
+            if matches!(plain(self, r), Value::Obj(_) | Value::Token(_)) {
                 return Err(self.type_error("Cannot convert object to primitive value."));
             }
             return Ok(r);
@@ -2865,7 +2865,7 @@ impl Vm {
             let f = self.get_calling(*id, name)?;
             if self.is_callable(&f) {
                 let r = self.call_counted(&f, *v, &[])?;
-                if !matches!(r, Value::Obj(_) | Value::Token(_)) {
+                if !matches!(plain(self, r), Value::Obj(_) | Value::Token(_)) {
                     return Ok(r);
                 }
             }
@@ -4007,6 +4007,20 @@ pub fn without_holes(items: &[Slot]) -> Vec<Value> {
         .iter()
         .map(|&s| if s.is_uninit() { Value::Undef } else { s.get() })
         .collect()
+}
+
+/// A conversion result as it is classified, without its labels.
+#[inline]
+fn plain(vm: &Vm, v: Value) -> Value {
+    #[cfg(feature = "labels")]
+    {
+        vm.see_through(v)
+    }
+    #[cfg(not(feature = "labels"))]
+    {
+        let _ = vm;
+        v
+    }
 }
 
 /// An array's packed slots with each hole replaced by `Slot::UNDEF`.

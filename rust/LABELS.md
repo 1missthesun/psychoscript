@@ -214,7 +214,7 @@ itself; refused, the failure is thrown there.
 | `Map`/`Set`/`WeakMap`/`WeakSet` `get`, `set`, `has`, `delete`, `add`, `getOrInsert` with a labeled key, and a `new Map`/`new WeakMap` entry's labeled key | `MapKey` |
 | Calling or `new`-ing a labeled function, `class D extends C` with `C` labeled, `call`/`apply`/`bind` of one, a labeled callback given to a built-in, a labeled thenable's `then`, a labeled `then` or `toJSON` function | `Callee` |
 | `throw` of a labeled value | `Throw` |
-| `sort` of labeled values, or with a comparator that returns one | `Sort` |
+| `sort` of labeled values, with a comparator that returns one, or when a sorted object converts to labeled text | `Sort` |
 | A built-in with no label semantics given a labeled value, `console.*` with one anywhere in what it writes or in a counter's or timer's label, a labeled callback given to `replace`, `replaceAll`, `JSON.stringify` or `JSON.parse` | `Builtin` (`detail` names it) |
 | A built-in that keeps what it is given where its labels can't follow (a `Date`'s setters, `copyWithin`, `splice` and `fill` with a labeled count or index, a global or sticky `RegExp`'s `lastIndex` after `exec`, `test`, `match`, `replace` and the like, a property descriptor's flags, a `TextDecoder`'s options, an array's `length` or a typed array's element through `Object.assign`) converts a labeled value | `Builtin`, once for each set of labels in a call. Allowed, the value is kept without its labels: the host declassified it |
 | The program's result holds labeled values | `Result` |

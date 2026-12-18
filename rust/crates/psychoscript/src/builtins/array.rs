@@ -2334,13 +2334,33 @@ fn unsortable(vm: &Vm, v: &Value) -> bool {
     }
 }
 
+/// The value a sort classifies and compares, seeing through its labels; the array keeps the original labeled values.
+/// Without the `labels` feature every value is its own.
+#[inline]
+fn sort_value(vm: &Vm, v: &Value) -> Value {
+    #[cfg(feature = "labels")]
+    {
+        vm.see_through(*v)
+    }
+    #[cfg(not(feature = "labels"))]
+    {
+        let _ = vm;
+        *v
+    }
+}
+
 /// The default sort of `list`: `undefined` last, the rest in numeric order when they are all numbers and BigInts (a
 /// deliberate difference from JavaScript), otherwise by their strings. One that would compare an object with no text
 /// of its own asks for a comparator (`name` is `sort` or `toSorted`).
 fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>, Value> {
+    #[cfg(feature = "labels")]
+    let (defined, undefs): (Vec<Value>, Vec<Value>) = list
+        .into_iter()
+        .partition(|v| !matches!(vm.seen(*v), Value::Undef));
+    #[cfg(not(feature = "labels"))]
     let (defined, undefs): (Vec<Value>, Vec<Value>) =
         list.into_iter().partition(|v| !matches!(v, Value::Undef));
-    if defined.len() > 1 && defined.iter().any(|v| unsortable(vm, v)) {
+    if defined.len() > 1 && defined.iter().any(|v| unsortable(vm, &sort_value(vm, v))) {
         return Err(vm.type_error(&format!(
             "{name} without a comparator needs numbers or strings; pass a comparator for objects, e.g. (a, b) => a.age - b.age"
         )));
@@ -2351,16 +2371,58 @@ fn sort_default(vm: &mut Vm, list: Vec<Value>, name: &str) -> Result<Vec<Value>,
     let mut c = fuel::Conversions::default();
     let mut objects: Vec<Value> = defined
         .iter()
+        .map(|v| sort_value(vm, v))
         .filter(|v| matches!(v, Value::Obj(_)))
-        .copied()
         .collect();
-    c.convert(vm, &[Hint::String], &mut objects, true)?;
-    let mut texts = objects.into_iter();
+    #[cfg(feature = "labels")]
+    let mut texts = if vm.labels_on() {
+        // The primitive each object converts to is kept before it is coerced, so a newly labeled string from its
+        // `toString` can be seen below.
+        let met_before = vm.label_met();
+        c.convert(vm, &[Hint::String], &mut objects, false)?;
+        let mut extra = vm.label_added(met_before, vm.label_met());
+        for v in &objects {
+            if v.is_lbl() {
+                extra = vm.union(extra, vm.set_of(v));
+            }
+        }
+        if extra != 0 {
+            vm.decide(crate::labels::DecisionKind::Sort, extra, None)?;
+            vm.label_seen(extra);
+        }
+        let mut texts = Vec::with_capacity(objects.len());
+        for v in objects {
+            let inner = sort_value(vm, &v);
+            let met_before = vm.label_met();
+            let text = vm.string_of(&inner)?;
+            let added = vm.label_added(met_before, vm.label_met());
+            if added != 0 {
+                vm.decide(crate::labels::DecisionKind::Sort, added, None)?;
+                vm.label_seen(added);
+            }
+            texts.push(Value::Str(text));
+        }
+        texts.into_iter()
+    } else {
+        c.convert(vm, &[Hint::String], &mut objects, true)?;
+        objects.into_iter()
+    };
+    #[cfg(not(feature = "labels"))]
+    let mut texts = {
+        c.convert(vm, &[Hint::String], &mut objects, true)?;
+        objects.into_iter()
+    };
     let primitives: Vec<Value> = defined
         .iter()
-        .map(|v| match v {
-            Value::Obj(_) => texts.next().unwrap_or_default(),
-            v => *v,
+        .map(|v| {
+            let inner = sort_value(vm, v);
+            match inner {
+                Value::Obj(_) => {
+                    let text = texts.next().unwrap_or_default();
+                    sort_value(vm, &text)
+                }
+                _ => inner,
+            }
         })
         .collect();
     if !primitives.is_empty() && primitives.iter().all(|p| matches!(p, Value::Num(_))) {
@@ -2473,30 +2535,30 @@ fn sort_default_fuel(vm: &mut Vm, c: &fuel::Conversions, n: usize) {
 }
 
 /// Where a sort with a comparator puts its result (see `sort_with`).
-pub(super) const SORT_IN_PLACE: usize = 0;
-pub(super) const SORT_COPY: usize = 1;
-pub(super) const SORT_BYTES: usize = 2;
+pub(crate) const SORT_IN_PLACE: usize = 0;
+pub(crate) const SORT_COPY: usize = 1;
+pub(crate) const SORT_BYTES: usize = 2;
 
 // The slots of a sort frame. The values being sorted, the merge buffer and the plan follow them on the frame's stack,
 // already packed: a comparison reads and writes only the frame's own slots.
 const SORT_F: usize = 0;
 /// How many values are sorted: `undefined` and holes are left out.
-const SORT_N: usize = 1;
-const SORT_M: usize = 2;
+pub(crate) const SORT_N: usize = 1;
+pub(crate) const SORT_M: usize = 2;
 /// The merge being made: its bounds, and where it has got to in each half.
-const SORT_LOW: usize = 3;
-const SORT_MIDDLE: usize = 4;
-const SORT_HIGH: usize = 5;
-const SORT_LEFT: usize = 6;
-const SORT_RIGHT: usize = 7;
-const SORT_UNDEFS: usize = 8;
-const SORT_HOLES: usize = 9;
-const SORT_TARGET: usize = 10;
+pub(crate) const SORT_LOW: usize = 3;
+pub(crate) const SORT_MIDDLE: usize = 4;
+pub(crate) const SORT_HIGH: usize = 5;
+pub(crate) const SORT_LEFT: usize = 6;
+pub(crate) const SORT_RIGHT: usize = 7;
+pub(crate) const SORT_UNDEFS: usize = 8;
+pub(crate) const SORT_HOLES: usize = 9;
+pub(crate) const SORT_TARGET: usize = 10;
 /// Set while the comparator's result is converted by a call (see `Frame::convert`).
-const SORT_CONV: usize = 11;
+pub(crate) const SORT_CONV: usize = 11;
 /// The values, at `SORT_WORK + i`; the buffer a merge fills, at the same indexes past `SORT_WORK + n`; then the
 /// merges to make, in order, as `low, middle, high` triples.
-const SORT_WORK: usize = 12;
+pub(crate) const SORT_WORK: usize = 12;
 
 /// Starts a sort with the comparator `f` as the reference's `sortWith` runs it: a stable top-down merge sort, its
 /// merges planned in post-order so the comparator sees the pairs the recursive sort compares, in the same order. A
@@ -2520,6 +2582,14 @@ pub(super) fn sort_with(
         plan(middle, high, out);
         out.extend([low, middle, high].map(Slot::index));
     }
+    #[cfg(feature = "labels")]
+    let (work, undefs): (Vec<Value>, Vec<Value>) = if vm.labels_live() {
+        list.into_iter()
+            .partition(|v| !matches!(vm.see_through(*v), Value::Undef))
+    } else {
+        list.into_iter().partition(|v| !matches!(v, Value::Undef))
+    };
+    #[cfg(not(feature = "labels"))]
     let (work, undefs): (Vec<Value>, Vec<Value>) =
         list.into_iter().partition(|v| !matches!(v, Value::Undef));
     let n = work.len();
@@ -2552,7 +2622,40 @@ pub(super) fn sort_with(
     vm.stack.extend(work.into_iter().map(Slot::pack));
     vm.stack.resize(vm.stack.len() + n, Slot::UNDEF);
     vm.stack.extend(merges);
+    // Keep each original `undefined` (a labeled one carries labels) after the merge plan for `sort_step` to read
+    // back at the end, instead of remaking them as plain `undefined`. With none labeled the layout is the plain one.
+    #[cfg(feature = "labels")]
+    if undefs.iter().any(Value::is_lbl) {
+        vm.stack.extend(undefs.iter().map(|v| Slot::pack(*v)));
+    }
     Ok(Value::Undef)
+}
+
+/// Puts the original `undefined` values back after a sort's result, labels and all: `sort_with` kept them after
+/// the merge plan on the frame's stack.
+#[cfg(feature = "labels")]
+#[cold]
+#[inline(never)]
+fn sort_restore_labeled_undefs(vm: &Vm, fr: Frame, work: usize, n: usize, sorted: &mut [Value]) {
+    let undefs = fr.index(vm, SORT_UNDEFS);
+    if undefs == 0 {
+        return;
+    }
+    // The merge plan holds `3 * (n - 1)` slots for `n >= 1` (none for 0 and 1); the original `undefined`s follow it.
+    let undef_at = work + 2 * n + 3 * n.saturating_sub(1);
+    let Some(tail) = vm.stack.get(undef_at..undef_at.saturating_add(undefs)) else {
+        return;
+    };
+    let Some(start) = sorted.len().checked_sub(undefs) else {
+        return;
+    };
+    for (v, slot) in sorted[start..].iter_mut().zip(tail) {
+        let item = slot.get();
+        if item.is_lbl() {
+            vm.label_seen(vm.set_of(&item));
+        }
+        *v = item;
+    }
 }
 
 /// The step of a sort frame: one comparison per call.
@@ -2574,13 +2677,39 @@ pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
                         if v.is_lbl() {
                             let set = vm.set_of(&v);
                             vm.decide(crate::labels::DecisionKind::Sort, set, None)?;
+                            vm.label_seen(set);
                         }
                     }
-                    if !converted && vm.converts_by_call(&v, Hint::Number) {
+                    let converts = {
+                        #[cfg(feature = "labels")]
+                        {
+                            let inner = vm.see_through(v);
+                            vm.converts_by_call(&inner, Hint::Number)
+                        }
+                        #[cfg(not(feature = "labels"))]
+                        {
+                            vm.converts_by_call(&v, Hint::Number)
+                        }
+                    };
+                    if !converted && converts {
                         fr.set_index(vm, SORT_CONV, 1);
                         return fr.convert(vm, v, Hint::Number);
                     }
-                    vm.number_of(&v)?
+                    #[cfg(feature = "labels")]
+                    {
+                        let met_before = vm.label_met();
+                        let order = vm.number_of(&v)?;
+                        let added = vm.label_added(met_before, vm.label_met());
+                        if added != 0 {
+                            vm.decide(crate::labels::DecisionKind::Sort, added, None)?;
+                            vm.label_seen(added);
+                        }
+                        order
+                    }
+                    #[cfg(not(feature = "labels"))]
+                    {
+                        vm.number_of(&v)?
+                    }
                 }
             };
             // Merged values fill the merge's range in order: as many as each half has given.
@@ -2650,6 +2779,10 @@ pub(crate) fn sort_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Va
     let work = fr.base() + SORT_WORK;
     let mut sorted: Vec<Value> = vm.stack[work..work + n].iter().map(|s| s.get()).collect();
     sorted.resize(n + fr.index(vm, SORT_UNDEFS), Value::Undef);
+    #[cfg(feature = "labels")]
+    if vm.labels_live() {
+        sort_restore_labeled_undefs(vm, fr, work, n, &mut sorted);
+    }
     let this = fr.this_slot(vm).get();
     match fr.index(vm, SORT_TARGET) {
         SORT_COPY => Ok(Step::Done(vm.new_array_marked(sorted))),
