@@ -1,0 +1,812 @@
+/// `perf_data_simd`: portable-SIMD byte kernels for `builtin_typed.blood`'s fill, hex,
+/// base64, ASCII-widening and byte-swap hot loops.
+///
+/// Every kernel is pure Blood over `std.simd.u8x16` / `u8x32` / `u32x4` (which lower to
+/// `pshufb`/`vpshufb` on x86-64, `tbl` on ARM64, and the exact BIR VM operations) plus
+/// `std.bytes.load_u64_le`. Zero `unsafe`, zero `.copy()`: a `simd<T, N>` is laid out as its
+/// `[T; N]`, so `from_array`/`to_array` are free and only `std.bytes.Bytes` moves memory.
+///
+/// Semantics are byte-for-byte those of `builtin_typed.blood`:
+/// - `perf_simd_fill_u8` / `perf_simd_fill_u32`: overwrite `dst[at .. at + n)` in place.
+/// - `perf_simd_hex_encode`: appends lower-case hex, same bytes as `bi_typed_hex_encode`.
+/// - `perf_simd_b64_encode`: appends base64/base64url, same bytes as `bi_typed_b64_encode`
+///   (`url_safe` is its `url`, `omit_pad` is `!pad`).
+/// - `perf_simd_ascii_to_u16`: appends one `u16` per byte (latin-1 widening: `a[k] == src[k]`).
+/// - `perf_simd_swap16/32/64`: in-place swap of whole words; a trailing partial word is left
+///   untouched, exactly as a word-at-a-time loop would.
+///
+/// Every kernel touches only the slices and `Bytes` it is handed; an out-of-range request is a
+/// no-op rather than a trap, so a caller may pass a clamped range without re-checking it.
+/// No manifest edit is needed: `Package { src: "src" }` compiles every file in this directory.
+namespace ps;
+
+// ---------------------------------------------------------------------------
+// Lookup tables
+// ---------------------------------------------------------------------------
+
+/// `0123456789abcdef` indexed by nibble: one `swizzle` turns 16 nibbles into 16 digits.
+priv const PERF_SIMD_HEX_LOWER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+];
+
+/// Hex interleave, first 16 output bytes (input bytes `0..8`): high-nibble digits land in the
+/// even lanes, low-nibble digits in the odd ones. Index `16` zeroes a lane, so the pair of
+/// swizzles needs no separate mask.
+priv const PERF_SIMD_HEX_HI0: [u8; 16] = [
+    0u8, 16u8, 1u8, 16u8, 2u8, 16u8, 3u8, 16u8,
+    4u8, 16u8, 5u8, 16u8, 6u8, 16u8, 7u8, 16u8,
+];
+priv const PERF_SIMD_HEX_LO0: [u8; 16] = [
+    16u8, 0u8, 16u8, 1u8, 16u8, 2u8, 16u8, 3u8,
+    16u8, 4u8, 16u8, 5u8, 16u8, 6u8, 16u8, 7u8,
+];
+/// Hex interleave, second 16 output bytes (input bytes `8..16`).
+priv const PERF_SIMD_HEX_HI1: [u8; 16] = [
+    8u8, 16u8, 9u8, 16u8, 10u8, 16u8, 11u8, 16u8,
+    12u8, 16u8, 13u8, 16u8, 14u8, 16u8, 15u8, 16u8,
+];
+priv const PERF_SIMD_HEX_LO1: [u8; 16] = [
+    16u8, 8u8, 16u8, 9u8, 16u8, 10u8, 16u8, 11u8,
+    16u8, 12u8, 16u8, 13u8, 16u8, 14u8, 16u8, 15u8,
+];
+
+/// Byte `k` of the next 3-byte group is byte `k + 1` of the loaded 16: these two swizzles give
+/// every lane its `b1` / `b2`, one `u8x16` covering four whole base64 groups.
+priv const PERF_SIMD_B64_S1: [u8; 16] = [
+    1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+    9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+];
+priv const PERF_SIMD_B64_S2: [u8; 16] = [
+    2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8,
+    10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 16u8,
+];
+/// Sextet interleave: group `g` takes `s0[3g] .. s3[3g]` into output bytes `4g .. 4g + 4`.
+priv const PERF_SIMD_B64_C0: [u8; 16] = [
+    0u8, 16u8, 16u8, 16u8, 3u8, 16u8, 16u8, 16u8,
+    6u8, 16u8, 16u8, 16u8, 9u8, 16u8, 16u8, 16u8,
+];
+priv const PERF_SIMD_B64_C1: [u8; 16] = [
+    16u8, 0u8, 16u8, 16u8, 16u8, 3u8, 16u8, 16u8,
+    16u8, 6u8, 16u8, 16u8, 16u8, 9u8, 16u8, 16u8,
+];
+priv const PERF_SIMD_B64_C2: [u8; 16] = [
+    16u8, 16u8, 0u8, 16u8, 16u8, 16u8, 3u8, 16u8,
+    16u8, 16u8, 6u8, 16u8, 16u8, 16u8, 9u8, 16u8,
+];
+priv const PERF_SIMD_B64_C3: [u8; 16] = [
+    16u8, 16u8, 16u8, 0u8, 16u8, 16u8, 16u8, 3u8,
+    16u8, 16u8, 16u8, 6u8, 16u8, 16u8, 16u8, 9u8,
+];
+
+/// In-place byte reversal per word width: lane `i` of a 16-byte block reads lane `PERF_SIMD_REVn[i]`.
+priv const PERF_SIMD_REV2: [u8; 16] = [
+    1u8, 0u8, 3u8, 2u8, 5u8, 4u8, 7u8, 6u8,
+    9u8, 8u8, 11u8, 10u8, 13u8, 12u8, 15u8, 14u8,
+];
+priv const PERF_SIMD_REV4: [u8; 16] = [
+    3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+    11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+];
+priv const PERF_SIMD_REV8: [u8; 16] = [
+    7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8,
+    15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8,
+];
+
+// ---------------------------------------------------------------------------
+// Fill
+// ---------------------------------------------------------------------------
+
+/// Fill `dst[at .. at + count)` with `val`: one `u8x32.store` per 32 bytes, one `u8x16.store`
+/// for the 16-byte remainder, then fewer than 16 scalar stores.
+@overflow(wrap)
+fn perf_simd_fill_u8(mut dst: [u8], at: u64, count: u64, val: u8) {
+    if count == 0u64 { return };
+    if at > dst.len { return };
+    if count > dst.len - at { return };
+    let v32: simd<u8, 32> = std.simd.u8x32.splat(val);
+    let v16: simd<u8, 16> = std.simd.u8x16.splat(val);
+    let i: u64 = 0u64;
+    while i + 32u64 <= count {
+        std.simd.u8x32.store(v32, mut dst, at + i);
+        i = i + 32u64;
+    };
+    while i + 16u64 <= count {
+        std.simd.u8x16.store(v16, mut dst, at + i);
+        i = i + 16u64;
+    };
+    while i < count {
+        dst[at + i] = val;
+        i = i + 1u64;
+    };
+}
+
+/// Fill `count_elems` little-endian `u32` elements at byte `at`: one `u32x4.store` per 16 bytes,
+/// then the sub-16-byte remainder as four scalar stores per element.
+@overflow(wrap)
+fn perf_simd_fill_u32(mut dst: [u8], at: u64, count_elems: u64, val: u32) {
+    if count_elems == 0u64 { return };
+    if at > dst.len { return };
+    if count_elems > (dst.len - at) / 4u64 { return };
+    let count: u64 = count_elems * 4u64;
+    let v: simd<u32, 4> = std.simd.u32x4.splat(val);
+    let b0: u8 = (val & 0xffu32).to_u8();
+    let b1: u8 = ((val >> 8u32) & 0xffu32).to_u8();
+    let b2: u8 = ((val >> 16u32) & 0xffu32).to_u8();
+    let b3: u8 = (val >> 24u32).to_u8();
+    let i: u64 = 0u64;
+    while i + 16u64 <= count {
+        std.simd.u32x4.store(v, mut dst, at + i);
+        i = i + 16u64;
+    };
+    while i < count {
+        dst[at + i] = b0;
+        dst[at + i + 1u64] = b1;
+        dst[at + i + 2u64] = b2;
+        dst[at + i + 3u64] = b3;
+        i = i + 4u64;
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Hex (lower-case), 16 source bytes -> 32 digits per step
+// ---------------------------------------------------------------------------
+
+/// Append `src` as lower-case hex to `out`, exactly the bytes `bi_typed_hex_encode` produces.
+/// Per 16 source bytes: one load, two nibble masks, two table swizzles and two interleave
+/// swizzle pairs, stored as two 16-byte digit blocks. The `n % 16` tail stays scalar.
+@overflow(wrap)
+fn perf_simd_hex_encode(src: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = src.len;
+    if n == 0u64 { return };
+    out.reserve(n * 2u64);
+    let tab: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_HEX_LOWER);
+    let ix_hi0: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_HEX_HI0);
+    let ix_lo0: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_HEX_LO0);
+    let ix_hi1: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_HEX_HI1);
+    let ix_lo1: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_HEX_LO1);
+    let m0f: simd<u8, 16> = std.simd.u8x16.splat(15u8);
+    let sh4: simd<u8, 16> = std.simd.u8x16.splat(4u8);
+    let i: u64 = 0u64;
+    while i + 16u64 <= n {
+        let v: simd<u8, 16> = std.simd.u8x16.load(src, i);
+        let hi: simd<u8, 16> = tab.swizzle(v >> sh4);
+        let lo: simd<u8, 16> = tab.swizzle(v & m0f);
+        let d0: simd<u8, 16> = hi.swizzle(ix_hi0) | lo.swizzle(ix_lo0);
+        let d1: simd<u8, 16> = hi.swizzle(ix_hi1) | lo.swizzle(ix_lo1);
+        let a0: [u8; 16] = d0.to_array();
+        let a1: [u8; 16] = d1.to_array();
+        out.push_bytes(a0);
+        out.push_bytes(a1);
+        i = i + 16u64;
+    };
+    while i < n {
+        let b: u8 = src[i];
+        out.push_byte(PERF_SIMD_HEX_LOWER[(b >> 4u8).to_u64()]);
+        out.push_byte(PERF_SIMD_HEX_LOWER[(b & 15u8).to_u64()]);
+        i = i + 1u64;
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Base64 / base64url, 12 source bytes -> 16 digits per step
+// ---------------------------------------------------------------------------
+
+/// The base64 digit of sextet `v` (`url` = the URL-safe alphabet), as `bi_typed_b64_digit`.
+@overflow(wrap)
+priv fn perf_simd_b64_digit(v: u8, url: bool) -> u8 {
+    if v < 26u8 { return 65u8 + v };
+    if v < 52u8 { return 97u8 + (v - 26u8) };
+    if v < 62u8 { return 48u8 + (v - 52u8) };
+    if v == 62u8 {
+        if url { return 45u8 };
+        return 43u8
+    };
+    if url { return 95u8 };
+    47u8
+}
+
+/// Append `src` as base64 (`url_safe` picks `-`/`_` for sextets 62/63, `omit_pad` drops `=`),
+/// exactly the bytes `bi_typed_b64_encode` produces.
+///
+/// Per step four whole 3-byte groups ride one 16-byte load: two swizzles yield every lane's
+/// `b1`/`b2`, byte-wide shifts and masks form the four sextet vectors, four swizzles interleave
+/// them into 16 sextets, and five vector selects map the whole block to ASCII at once. Groups
+/// past the 16-byte load window, and the final 1 or 2 bytes, take the scalar path.
+@overflow(wrap)
+fn perf_simd_b64_encode(src: [u8], url_safe: bool, omit_pad: bool, mut out: std.bytes.Bytes) {
+    let n: u64 = src.len;
+    if n == 0u64 { return };
+    out.reserve((n / 3u64) * 4u64 + 4u64);
+    let ix_s1: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_B64_S1);
+    let ix_s2: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_B64_S2);
+    let ix_c0: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_B64_C0);
+    let ix_c1: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_B64_C1);
+    let ix_c2: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_B64_C2);
+    let ix_c3: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_B64_C3);
+    let m03: simd<u8, 16> = std.simd.u8x16.splat(3u8);
+    let m0f: simd<u8, 16> = std.simd.u8x16.splat(15u8);
+    let m3f: simd<u8, 16> = std.simd.u8x16.splat(63u8);
+    let sh2: simd<u8, 16> = std.simd.u8x16.splat(2u8);
+    let sh4: simd<u8, 16> = std.simd.u8x16.splat(4u8);
+    let sh6: simd<u8, 16> = std.simd.u8x16.splat(6u8);
+    let d62: u8 = if url_safe { 45u8 } else { 43u8 };
+    let d63: u8 = if url_safe { 95u8 } else { 47u8 };
+    let pad: bool = !omit_pad;
+    let i: u64 = 0u64;
+    while i + 16u64 <= n {
+        let v: simd<u8, 16> = std.simd.u8x16.load(src, i);
+        let b1: simd<u8, 16> = v.swizzle(ix_s1);
+        let b2: simd<u8, 16> = v.swizzle(ix_s2);
+        let s0: simd<u8, 16> = v >> sh2;
+        let s1: simd<u8, 16> = ((v & m03) << sh4) | (b1 >> sh4);
+        let s2: simd<u8, 16> = ((b1 & m0f) << sh2) | (b2 >> sh6);
+        let s3: simd<u8, 16> = b2 & m3f;
+        let si: simd<u8, 16> = s0.swizzle(ix_c0) | s1.swizzle(ix_c1)
+            | s2.swizzle(ix_c2) | s3.swizzle(ix_c3);
+        let x0: simd<u8, 16> = si + 65u8;
+        let x1: simd<u8, 16> = std.simd.u8x16.select(si >= 26u8, si + 71u8, x0);
+        let x2: simd<u8, 16> = std.simd.u8x16.select(si >= 52u8, si - 4u8, x1);
+        let x3: simd<u8, 16> = std.simd.u8x16.select(si == 62u8, std.simd.u8x16.splat(d62), x2);
+        let x4: simd<u8, 16> = std.simd.u8x16.select(si == 63u8, std.simd.u8x16.splat(d63), x3);
+        let chunk: [u8; 16] = x4.to_array();
+        out.push_bytes(chunk);
+        i = i + 12u64;
+    };
+    while i + 3u64 <= n {
+        let w: u32 = (src[i].to_u32() << 16u32) | (src[i + 1u64].to_u32() << 8u32) | src[i + 2u64].to_u32();
+        out.push_byte(perf_simd_b64_digit(((w >> 18u32) & 63u32).to_u8(), url_safe));
+        out.push_byte(perf_simd_b64_digit(((w >> 12u32) & 63u32).to_u8(), url_safe));
+        out.push_byte(perf_simd_b64_digit(((w >> 6u32) & 63u32).to_u8(), url_safe));
+        out.push_byte(perf_simd_b64_digit((w & 63u32).to_u8(), url_safe));
+        i = i + 3u64;
+    };
+    let left: u64 = n - i;
+    if left == 1u64 {
+        let w: u32 = src[i].to_u32() << 16u32;
+        out.push_byte(perf_simd_b64_digit(((w >> 18u32) & 63u32).to_u8(), url_safe));
+        out.push_byte(perf_simd_b64_digit(((w >> 12u32) & 63u32).to_u8(), url_safe));
+        if pad {
+            out.push_byte(61u8);
+            out.push_byte(61u8);
+        };
+    } else if left == 2u64 {
+        let w: u32 = (src[i].to_u32() << 16u32) | (src[i + 1u64].to_u32() << 8u32);
+        out.push_byte(perf_simd_b64_digit(((w >> 18u32) & 63u32).to_u8(), url_safe));
+        out.push_byte(perf_simd_b64_digit(((w >> 12u32) & 63u32).to_u8(), url_safe));
+        out.push_byte(perf_simd_b64_digit(((w >> 6u32) & 63u32).to_u8(), url_safe));
+        if pad { out.push_byte(61u8) };
+    };
+}
+
+// ---------------------------------------------------------------------------
+// ASCII -> u16 widening
+// ---------------------------------------------------------------------------
+
+/// Append one `u16` per byte of `src` (`out[k] == src[k]`, latin-1 widening), 16 elements per
+/// unrolled step from two 8-byte word loads, after one `reserve` for the whole run.
+@overflow(wrap)
+fn perf_simd_ascii_to_u16(src: [u8], mut out: Vec<u16>) {
+    let n: u64 = src.len;
+    if n == 0u64 { return };
+    out.reserve(n);
+    let i: u64 = 0u64;
+    while i + 16u64 <= n {
+        let w0: u64 = std.bytes.load_u64_le(src, i);
+        let w1: u64 = std.bytes.load_u64_le(src, i + 8u64);
+        out.push((w0 & 0xffu64).to_u16());
+        out.push(((w0 >> 8u64) & 0xffu64).to_u16());
+        out.push(((w0 >> 16u64) & 0xffu64).to_u16());
+        out.push(((w0 >> 24u64) & 0xffu64).to_u16());
+        out.push(((w0 >> 32u64) & 0xffu64).to_u16());
+        out.push(((w0 >> 40u64) & 0xffu64).to_u16());
+        out.push(((w0 >> 48u64) & 0xffu64).to_u16());
+        out.push((w0 >> 56u64).to_u16());
+        out.push((w1 & 0xffu64).to_u16());
+        out.push(((w1 >> 8u64) & 0xffu64).to_u16());
+        out.push(((w1 >> 16u64) & 0xffu64).to_u16());
+        out.push(((w1 >> 24u64) & 0xffu64).to_u16());
+        out.push(((w1 >> 32u64) & 0xffu64).to_u16());
+        out.push(((w1 >> 40u64) & 0xffu64).to_u16());
+        out.push(((w1 >> 48u64) & 0xffu64).to_u16());
+        out.push((w1 >> 56u64).to_u16());
+        i = i + 16u64;
+    };
+    while i < n {
+        out.push(src[i].to_u16());
+        i = i + 1u64;
+    };
+}
+
+// ---------------------------------------------------------------------------
+// In-place byte swap
+// ---------------------------------------------------------------------------
+
+/// Byte-swap 16 bytes per `u8x16` load/swizzle/store; the last whole 2-byte word and a possible
+/// trailing byte take the scalar path.
+@overflow(wrap)
+fn perf_simd_swap16(mut dst: [u8], at: u64, byte_len: u64) {
+    if byte_len < 2u64 { return };
+    if at > dst.len { return };
+    if byte_len > dst.len - at { return };
+    let ix: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_REV2);
+    let i: u64 = 0u64;
+    while i + 16u64 <= byte_len {
+        let v: simd<u8, 16> = std.simd.u8x16.load(dst, at + i);
+        std.simd.u8x16.store(v.swizzle(ix), mut dst, at + i);
+        i = i + 16u64;
+    };
+    while i + 2u64 <= byte_len {
+        let t0: u8 = dst[at + i];
+        dst[at + i] = dst[at + i + 1u64];
+        dst[at + i + 1u64] = t0;
+        i = i + 2u64;
+    };
+}
+
+/// Byte-swap whole 32-bit words in place: 16 bytes per `u8x16` swizzle, then whole words.
+@overflow(wrap)
+fn perf_simd_swap32(mut dst: [u8], at: u64, byte_len: u64) {
+    if byte_len < 4u64 { return };
+    if at > dst.len { return };
+    if byte_len > dst.len - at { return };
+    let ix: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_REV4);
+    let i: u64 = 0u64;
+    while i + 16u64 <= byte_len {
+        let v: simd<u8, 16> = std.simd.u8x16.load(dst, at + i);
+        std.simd.u8x16.store(v.swizzle(ix), mut dst, at + i);
+        i = i + 16u64;
+    };
+    while i + 4u64 <= byte_len {
+        let t0: u8 = dst[at + i];
+        let t1: u8 = dst[at + i + 1u64];
+        let t2: u8 = dst[at + i + 2u64];
+        let t3: u8 = dst[at + i + 3u64];
+        dst[at + i] = t3;
+        dst[at + i + 1u64] = t2;
+        dst[at + i + 2u64] = t1;
+        dst[at + i + 3u64] = t0;
+        i = i + 4u64;
+    };
+}
+
+/// Byte-swap whole 64-bit words in place: 16 bytes per `u8x16` swizzle, then whole words.
+@overflow(wrap)
+fn perf_simd_swap64(mut dst: [u8], at: u64, byte_len: u64) {
+    if byte_len < 8u64 { return };
+    if at > dst.len { return };
+    if byte_len > dst.len - at { return };
+    let ix: simd<u8, 16> = std.simd.u8x16.from_array(PERF_SIMD_REV8);
+    let i: u64 = 0u64;
+    while i + 16u64 <= byte_len {
+        let v: simd<u8, 16> = std.simd.u8x16.load(dst, at + i);
+        std.simd.u8x16.store(v.swizzle(ix), mut dst, at + i);
+        i = i + 16u64;
+    };
+    while i + 8u64 <= byte_len {
+        let t0: u8 = dst[at + i];
+        let t1: u8 = dst[at + i + 1u64];
+        let t2: u8 = dst[at + i + 2u64];
+        let t3: u8 = dst[at + i + 3u64];
+        let t4: u8 = dst[at + i + 4u64];
+        let t5: u8 = dst[at + i + 5u64];
+        let t6: u8 = dst[at + i + 6u64];
+        let t7: u8 = dst[at + i + 7u64];
+        dst[at + i] = t7;
+        dst[at + i + 1u64] = t6;
+        dst[at + i + 2u64] = t5;
+        dst[at + i + 3u64] = t4;
+        dst[at + i + 4u64] = t3;
+        dst[at + i + 5u64] = t2;
+        dst[at + i + 6u64] = t1;
+        dst[at + i + 7u64] = t0;
+        i = i + 8u64;
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Tests: every kernel against scalar ground truth
+// ---------------------------------------------------------------------------
+
+/// The edge lengths every kernel has to survive: the empty slice, the sub-word sizes, one each
+/// side of the 16- and 32-byte block boundaries, and a few longer runs.
+priv const PERF_SIMD_TEST_LENS: [u64; 14] = [
+    0u64, 1u64, 2u64, 3u64, 11u64, 12u64, 15u64, 16u64,
+    17u64, 31u64, 32u64, 33u64, 65u64, 100u64,
+];
+
+/// A byte pattern with no period that divides 2, 4, 8, 16 or 32, so a kernel that drops,
+/// duplicates or reorders a lane cannot land on the byte it should have written.
+@overflow(wrap)
+priv fn perf_simd_test_pat(k: u64) -> u8 {
+    ((k * 7u64 + 1u64) & 0xffu64).to_u8()
+}
+
+/// One base64 digit as ASCII: `d` indexes the standard alphabet, `url` maps the two digits the
+/// URL-safe alphabet spells differently.
+@inline
+priv fn perf_simd_test_b64_char(tab: [u8], d: u8, url: bool) -> u8 {
+    let c: u8 = tab[d.to_u64()];
+    if !url { return c };
+    if c == 43u8 { return 45u8 };
+    if c == 47u8 { return 95u8 };
+    c
+}
+
+/// The scalar base64 encoder the kernel is checked against: whole 3-byte groups, then the 1- or
+/// 2-byte tail, one digit at a time out of the alphabet table.
+@overflow(wrap)
+priv fn perf_simd_test_b64_ref(src: [u8], url: bool, pad: bool, mut want: std.bytes.Bytes) {
+    let tab: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let n: u64 = src.len;
+    let i: u64 = 0u64;
+    while i + 3u64 <= n {
+        let w: u32 = (src[i].to_u32() << 16u32) | (src[i + 1u64].to_u32() << 8u32) | src[i + 2u64].to_u32();
+        want.push_byte(perf_simd_test_b64_char(tab, ((w >> 18u32) & 63u32).to_u8(), url));
+        want.push_byte(perf_simd_test_b64_char(tab, ((w >> 12u32) & 63u32).to_u8(), url));
+        want.push_byte(perf_simd_test_b64_char(tab, ((w >> 6u32) & 63u32).to_u8(), url));
+        want.push_byte(perf_simd_test_b64_char(tab, (w & 63u32).to_u8(), url));
+        i = i + 3u64;
+    };
+    let left: u64 = n - i;
+    if left == 1u64 {
+        let w: u32 = src[i].to_u32() << 16u32;
+        want.push_byte(perf_simd_test_b64_char(tab, ((w >> 18u32) & 63u32).to_u8(), url));
+        want.push_byte(perf_simd_test_b64_char(tab, ((w >> 12u32) & 63u32).to_u8(), url));
+        if pad {
+            want.push_byte(61u8);
+            want.push_byte(61u8);
+        };
+    } else if left == 2u64 {
+        let w: u32 = (src[i].to_u32() << 16u32) | (src[i + 1u64].to_u32() << 8u32);
+        want.push_byte(perf_simd_test_b64_char(tab, ((w >> 18u32) & 63u32).to_u8(), url));
+        want.push_byte(perf_simd_test_b64_char(tab, ((w >> 12u32) & 63u32).to_u8(), url));
+        want.push_byte(perf_simd_test_b64_char(tab, ((w >> 6u32) & 63u32).to_u8(), url));
+        if pad { want.push_byte(61u8) };
+    };
+}
+
+/// Whether the kernel and the scalar reference agree for `src` in one alphabet/padding mode.
+@overflow(wrap)
+priv fn perf_simd_test_b64_agrees(src: [u8], url: bool, pad: bool) -> bool {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new();
+    perf_simd_b64_encode(src, url, !pad, mut got);
+    let want: std.bytes.Bytes = std.bytes.Bytes.new();
+    perf_simd_test_b64_ref(src, url, pad, mut want);
+    if got.len() != want.len() { return false };
+    let i: u64 = 0u64;
+    while i < got.len() {
+        if got.byte(i) != want.byte(i) { return false };
+        i = i + 1u64;
+    };
+    true
+}
+
+/// Whether encoding `src` appends exactly `want` after the byte already in the buffer.
+@overflow(wrap)
+priv fn perf_simd_test_b64_is(src: [u8], url: bool, pad: bool, want: str) -> bool {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new();
+    got.push_byte(0x58u8);
+    perf_simd_b64_encode(src, url, !pad, mut got);
+    let w: [u8] = want;
+    if got.len() != w.len + 1u64 { return false };
+    if got.byte(0u64) != 0x58u8 { return false };
+    let i: u64 = 0u64;
+    while i < w.len {
+        if got.byte(i + 1u64) != w[i] { return false };
+        i = i + 1u64;
+    };
+    true
+}
+
+/// Whether the whole-word swap kernel of width `w` (2, 4 or 8) reversed exactly the words of
+/// `dst[off .. off + n)`, left the partial trailing bytes alone and touched nothing outside.
+@overflow(wrap)
+priv fn perf_simd_test_swap_ok(w: u64, off: u64, n: u64) -> bool {
+    let total: u64 = off + n + 5u64;
+    let buf: std.Vec<u8> = std.Vec.with_capacity<u8>(total);
+    let k: u64 = 0u64;
+    while k < total {
+        buf.push(perf_simd_test_pat(k));
+        k = k + 1u64;
+    };
+    {
+        let dst: [u8] = buf.items.slice_u8_mut(0u64, total);
+        if w == 2u64 {
+            perf_simd_swap16(mut dst, off, n);
+        } else if w == 4u64 {
+            perf_simd_swap32(mut dst, off, n);
+        } else {
+            perf_simd_swap64(mut dst, off, n);
+        };
+    };
+    let whole: u64 = n - (n % w);
+    let at: u64 = 0u64;
+    while at < total {
+        let want: u8 = perf_simd_test_pat(at);
+        if at >= off && at < off + n {
+            let i: u64 = at - off;
+            if i < whole {
+                let j: u64 = i - (i % w) + (w - 1u64 - (i % w));
+                want = perf_simd_test_pat(off + j);
+            };
+        };
+        if buf.items[at] != want { return false };
+        at = at + 1u64;
+    };
+    true
+}
+
+test "perf_simd: fill_u8 writes only its range and leaves guards alone" {
+    let vals: [u8; 4] = [0x00u8, 0x5au8, 0xa5u8, 0xffu8];
+    let off: u64 = 3u64;
+    let li: u64 = 0u64;
+    while li < PERF_SIMD_TEST_LENS.len {
+        let n: u64 = PERF_SIMD_TEST_LENS[li];
+        let total: u64 = off + n + 5u64;
+        let vi: u64 = 0u64;
+        while vi < 4u64 {
+            let val: u8 = vals[vi];
+            let buf: std.Vec<u8> = std.Vec.filled<u8>(total, 0xc3u8);
+            {
+                let dst: [u8] = buf.items.slice_u8_mut(0u64, total);
+                perf_simd_fill_u8(mut dst, off, n, val);
+            };
+            assert buf.items.len() == total;
+            let k: u64 = 0u64;
+            while k < total {
+                if k >= off && k < off + n { assert buf.items[k] == val; } else { assert buf.items[k] == 0xc3u8; };
+                k = k + 1u64;
+            };
+            vi = vi + 1u64;
+        };
+        li = li + 1u64;
+    };
+    // A request that does not fit is a no-op, never a partial write or a trap.
+    let guard: std.Vec<u8> = std.Vec.filled<u8>(32u64, 0xc3u8);
+    {
+        let dst: [u8] = guard.items.slice_u8_mut(0u64, 32u64);
+        perf_simd_fill_u8(mut dst, 32u64, 32u64, 0x11u8);
+        perf_simd_fill_u8(mut dst, 33u64, 1u64, 0x11u8);
+        perf_simd_fill_u8(mut dst, 0u64, 33u64, 0x11u8);
+        perf_simd_fill_u8(mut dst, 16u64, 17u64, 0x11u8);
+        perf_simd_fill_u8(mut dst, 0u64, 0u64, 0x11u8);
+    };
+    let g: u64 = 0u64;
+    while g < 32u64 {
+        assert guard.items[g] == 0xc3u8;
+        g = g + 1u64;
+    };
+}
+
+test "perf_simd: fill_u32 stores little-endian words and leaves guards alone" {
+    let vals: [u32; 3] = [0x11223344u32, 0x01020304u32, 0xdeadbeefu32];
+    let off: u64 = 8u64;
+    let li: u64 = 0u64;
+    while li < PERF_SIMD_TEST_LENS.len {
+        let n: u64 = PERF_SIMD_TEST_LENS[li];
+        let total: u64 = off + n * 4u64 + 6u64;
+        let vi: u64 = 0u64;
+        while vi < 3u64 {
+            let val: u32 = vals[vi];
+            let buf: std.Vec<u8> = std.Vec.filled<u8>(total, 0xccu8);
+            {
+                let dst: [u8] = buf.items.slice_u8_mut(0u64, total);
+                perf_simd_fill_u32(mut dst, off, n, val);
+            };
+            assert buf.items.len() == total;
+            let e: u64 = 0u64;
+            while e < n {
+                let base: u64 = off + e * 4u64;
+                assert buf.items[base] == (val & 0xffu32).to_u8();
+                assert buf.items[base + 1u64] == ((val >> 8u32) & 0xffu32).to_u8();
+                assert buf.items[base + 2u64] == ((val >> 16u32) & 0xffu32).to_u8();
+                assert buf.items[base + 3u64] == (val >> 24u32).to_u8();
+                e = e + 1u64;
+            };
+            let k: u64 = 0u64;
+            while k < total {
+                if k < off || k >= off + n * 4u64 { assert buf.items[k] == 0xccu8; };
+                k = k + 1u64;
+            };
+            vi = vi + 1u64;
+        };
+        li = li + 1u64;
+    };
+    // Nine elements do not fit in the 32 bytes left, and an empty or out-of-range request does
+    // nothing: the buffer keeps the guard pattern in all four cases.
+    let guard: std.Vec<u8> = std.Vec.filled<u8>(40u64, 0xccu8);
+    {
+        let dst: [u8] = guard.items.slice_u8_mut(0u64, 40u64);
+        perf_simd_fill_u32(mut dst, 8u64, 9u64, 0x11223344u32);
+        perf_simd_fill_u32(mut dst, 40u64, 1u64, 0x11223344u32);
+        perf_simd_fill_u32(mut dst, 44u64, 0u64, 0x11223344u32);
+        perf_simd_fill_u32(mut dst, 8u64, 0u64, 0x11223344u32);
+    };
+    let g: u64 = 0u64;
+    while g < 40u64 {
+        assert guard.items[g] == 0xccu8;
+        g = g + 1u64;
+    };
+}
+
+test "perf_simd: hex_encode matches scalar digits for every byte and edge length" {
+    let tab: [u8] = "0123456789abcdef";
+    let li: u64 = 0u64;
+    while li < PERF_SIMD_TEST_LENS.len {
+        let n: u64 = PERF_SIMD_TEST_LENS[li];
+        let src: std.Vec<u8> = std.Vec.with_capacity<u8>(n + 1u64);
+        let k: u64 = 0u64;
+        while k < n {
+            src.push(perf_simd_test_pat(k));
+            k = k + 1u64;
+        };
+        let out: std.bytes.Bytes = std.bytes.Bytes.new();
+        out.push_byte(0x21u8);
+        perf_simd_hex_encode(src.items.slice_u8(0u64, n), mut out);
+        assert out.len() == 1u64 + n * 2u64;
+        assert out.byte(0u64) == 0x21u8;
+        let j: u64 = 0u64;
+        while j < n {
+            let b: u8 = src.items[j];
+            assert out.byte(1u64 + j * 2u64) == tab[(b >> 4u8).to_u64()];
+            assert out.byte(2u64 + j * 2u64) == tab[(b & 15u8).to_u64()];
+            j = j + 1u64;
+        };
+        li = li + 1u64;
+    };
+    // Every byte value 0x00..=0xff, both nibbles, in one run.
+    let all: std.Vec<u8> = std.Vec.with_capacity<u8>(256u64);
+    let b: u64 = 0u64;
+    while b < 256u64 {
+        all.push(b.to_u8());
+        b = b + 1u64;
+    };
+    let wide: std.bytes.Bytes = std.bytes.Bytes.new();
+    perf_simd_hex_encode(all.items.slice_u8(0u64, 256u64), mut wide);
+    assert wide.len() == 512u64;
+    let q: u64 = 0u64;
+    while q < 256u64 {
+        let v: u8 = q.to_u8();
+        assert wide.byte(q * 2u64) == tab[(v >> 4u8).to_u64()];
+        assert wide.byte(q * 2u64 + 1u64) == tab[(v & 15u8).to_u64()];
+        q = q + 1u64;
+    };
+    // A literal anchor as well: "foobar" is 666f6f626172.
+    let word: [u8] = "foobar";
+    let anchor: [u8] = "666f6f626172";
+    let hx: std.bytes.Bytes = std.bytes.Bytes.new();
+    perf_simd_hex_encode(word, mut hx);
+    assert hx.len() == anchor.len;
+    let a: u64 = 0u64;
+    while a < anchor.len {
+        assert hx.byte(a) == anchor[a];
+        a = a + 1u64;
+    };
+}
+
+test "perf_simd: b64_encode matches RFC 4648 vectors and a scalar encoder for 0..=67" {
+    // The six RFC 4648 section 10 strings are the prefixes of "foobar", so one buffer slices all.
+    let foobar: [u8] = "foobar";
+    let prefixes: [u64; 6] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64];
+    let padded: [str; 6] = ["Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"];
+    let bare: [str; 6] = ["Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"];
+    let vi: u64 = 0u64;
+    while vi < 6u64 {
+        let cut: u64 = prefixes[vi];
+        let src: [u8] = foobar[0u64..cut];
+        assert perf_simd_test_b64_is(src, false, true, padded[vi]);
+        assert perf_simd_test_b64_is(src, false, false, bare[vi]);
+        assert perf_simd_test_b64_is(src, true, true, padded[vi]);
+        assert perf_simd_test_b64_is(src, true, false, bare[vi]);
+        vi = vi + 1u64;
+    };
+    // The two digits the alphabets disagree on: 62 is '+' or '-', 63 is '/' or '_'.
+    let high: std.Vec<u8> = std.Vec.with_capacity<u8>(3u64);
+    high.push(0xfbu8);
+    high.push(0xffu8);
+    high.push(0xbfu8);
+    let pair: [u8] = high.items.slice_u8(0u64, 2u64);
+    let triple: [u8] = high.items.slice_u8(0u64, 3u64);
+    assert perf_simd_test_b64_is(pair, false, true, "+/8=");
+    assert perf_simd_test_b64_is(pair, false, false, "+/8");
+    assert perf_simd_test_b64_is(pair, true, true, "-_8=");
+    assert perf_simd_test_b64_is(pair, true, false, "-_8");
+    assert perf_simd_test_b64_is(triple, false, true, "+/+/");
+    assert perf_simd_test_b64_is(triple, false, false, "+/+/");
+    assert perf_simd_test_b64_is(triple, true, true, "-_-_");
+    assert perf_simd_test_b64_is(triple, true, false, "-_-_");
+    let zeros: std.Vec<u8> = std.Vec.with_capacity<u8>(3u64);
+    zeros.push(0x00u8);
+    zeros.push(0x00u8);
+    zeros.push(0x00u8);
+    assert perf_simd_test_b64_is(zeros.items.slice_u8(0u64, 3u64), false, true, "AAAA");
+    let ones: std.Vec<u8> = std.Vec.with_capacity<u8>(3u64);
+    ones.push(0xffu8);
+    ones.push(0xffu8);
+    ones.push(0xffu8);
+    assert perf_simd_test_b64_is(ones.items.slice_u8(0u64, 3u64), false, true, "////");
+    assert perf_simd_test_b64_is(ones.items.slice_u8(0u64, 3u64), true, true, "____");
+    // Every length 0..=67 in all four modes, against the scalar encoder.
+    let n: u64 = 0u64;
+    while n <= 67u64 {
+        let src: std.Vec<u8> = std.Vec.with_capacity<u8>(n + 1u64);
+        let k: u64 = 0u64;
+        while k < n {
+            src.push(((k * 73u64 + 5u64) & 0xffu64).to_u8());
+            k = k + 1u64;
+        };
+        let s: [u8] = src.items.slice_u8(0u64, n);
+        assert perf_simd_test_b64_agrees(s, false, true);
+        assert perf_simd_test_b64_agrees(s, false, false);
+        assert perf_simd_test_b64_agrees(s, true, true);
+        assert perf_simd_test_b64_agrees(s, true, false);
+        n = n + 1u64;
+    };
+}
+
+test "perf_simd: ascii_to_u16 widens and appends, swap16/32/64 keep partial tails" {
+    let li: u64 = 0u64;
+    while li < PERF_SIMD_TEST_LENS.len {
+        let n: u64 = PERF_SIMD_TEST_LENS[li];
+        let src: std.Vec<u8> = std.Vec.with_capacity<u8>(n + 1u64);
+        let k: u64 = 0u64;
+        while k < n {
+            src.push(perf_simd_test_pat(k));
+            k = k + 1u64;
+        };
+        // Two sentinels, one before the run and one after it, so a widening that overwrites the
+        // head or runs past the tail is caught.
+        let out: std.Vec<u16> = std.Vec.with_capacity<u16>(n + 2u64);
+        out.push(0xffffu16);
+        perf_simd_ascii_to_u16(src.items.slice_u8(0u64, n), mut out);
+        out.push(0xffffu16);
+        assert out.items.len() == n + 2u64;
+        assert out.items[0u64] == 0xffffu16;
+        assert out.items[n + 1u64] == 0xffffu16;
+        let j: u64 = 0u64;
+        while j < n {
+            assert out.items[j + 1u64] == src.items[j].to_u16();
+            j = j + 1u64;
+        };
+        assert perf_simd_test_swap_ok(2u64, 3u64, n);
+        assert perf_simd_test_swap_ok(4u64, 3u64, n);
+        assert perf_simd_test_swap_ok(8u64, 3u64, n);
+        assert perf_simd_test_swap_ok(2u64, 0u64, n);
+        assert perf_simd_test_swap_ok(8u64, 5u64, n);
+        li = li + 1u64;
+    };
+    // Literal anchors: one whole word of each width, and four bytes past the last 8-byte word.
+    let word: std.Vec<u8> = std.Vec.with_capacity<u8>(4u64);
+    word.push(1u8);
+    word.push(2u8);
+    word.push(3u8);
+    word.push(4u8);
+    {
+        let dst: [u8] = word.items.slice_u8_mut(0u64, 4u64);
+        perf_simd_swap32(mut dst, 0u64, 4u64);
+    };
+    assert word.items[0u64] == 4u8 && word.items[1u64] == 3u8;
+    assert word.items[2u64] == 2u8 && word.items[3u64] == 1u8;
+    let odd: std.Vec<u8> = std.Vec.with_capacity<u8>(3u64);
+    odd.push(1u8);
+    odd.push(2u8);
+    odd.push(3u8);
+    {
+        let dst: [u8] = odd.items.slice_u8_mut(0u64, 3u64);
+        perf_simd_swap16(mut dst, 0u64, 3u64);
+    };
+    assert odd.items[0u64] == 2u8 && odd.items[1u64] == 1u8 && odd.items[2u64] == 3u8;
+    let eleven: std.Vec<u8> = std.Vec.with_capacity<u8>(11u64);
+    let e: u64 = 0u64;
+    while e < 11u64 {
+        eleven.push(e.to_u8());
+        e = e + 1u64;
+    };
+    {
+        let dst: [u8] = eleven.items.slice_u8_mut(0u64, 11u64);
+        perf_simd_swap64(mut dst, 0u64, 11u64);
+    };
+    assert eleven.items[0u64] == 7u8 && eleven.items[7u64] == 0u8;
+    assert eleven.items[8u64] == 8u8 && eleven.items[9u64] == 9u8 && eleven.items[10u64] == 10u8;
+}

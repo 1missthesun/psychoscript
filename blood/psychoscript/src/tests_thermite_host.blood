@@ -1,0 +1,2636 @@
+/// Comprehensive in-process Blood host tests covering all 9 of Dax's PR #386 asks (A1–A17),
+/// `shareable extern service PsHostAbi` worker-thread concurrency, single-call >64 KiB host
+/// answers, and a real `blood fuzz` in-process trap-freedom target.
+namespace ps;
+
+// ---------------------------------------------------------------------------
+// Thread-safe mock ps.Host and ps.Secrets layers for testing
+// ---------------------------------------------------------------------------
+
+struct TthHostLog {
+    calls: Vec<str>
+    decisions: Vec<ps.Decision>
+    derivations: Vec<ps.Derivation>
+    resolves: Vec<str>
+    modules_loaded: Vec<str>
+    fetches: Vec<ps.FetchRequest>
+    decide_mode: u8      // 0=Allow, 1=TakeTrue, 2=TakeFalse, 3=Throw, 4=Abort
+    derive_mode: u8      // 0=Allow, 1=GiveTypeof, 2=Throw, 3=Abort
+}
+
+priv fn tth_log_new() -> TthHostLog {
+    TthHostLog {
+        calls: [],
+        decisions: [],
+        derivations: [],
+        resolves: [],
+        modules_loaded: [],
+        fetches: [],
+        decide_mode: 0u8,
+        derive_mode: 0u8,
+    }
+}
+
+service TthMockCtrl {
+    fn reset();
+    fn set_decide_mode(mode: u8);
+    fn set_derive_mode(mode: u8);
+    fn record_call(name: str);
+    fn record_decision(d: ps.Decision);
+    fn record_derivation(d: ps.Derivation);
+    fn record_resolve(key: str);
+    fn record_module(name: str);
+    fn record_fetch(req: ps.FetchRequest);
+    fn get_decide_mode() -> u8;
+    fn get_derive_mode() -> u8;
+    fn calls_count() -> u64;
+    fn resolves_count() -> u64;
+    fn modules_count() -> u64;
+    fn decisions_snapshot() -> Vec<ps.Decision>;
+    fn derivations_snapshot() -> Vec<ps.Derivation>;
+    fn fetches_snapshot() -> Vec<ps.FetchRequest>;
+}
+
+layer TthMockCtrlMem: TthMockCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<TthHostLog>> =
+        std.sync.Shared.new_mutex<TthHostLog>(tth_log_new());
+
+    fn reset() {
+        std.sync.Shared.with_mutex<TthHostLog, ()>(state, |mut st: TthHostLog| {
+            st = tth_log_new()
+        })
+    }
+    fn set_decide_mode(mode: u8) {
+        std.sync.Shared.with_mutex<TthHostLog, ()>(state, |mut st: TthHostLog| {
+            st.decide_mode = mode
+        })
+    }
+    fn set_derive_mode(mode: u8) {
+        std.sync.Shared.with_mutex<TthHostLog, ()>(state, |mut st: TthHostLog| {
+            st.derive_mode = mode
+        })
+    }
+    fn record_call(name: str) {
+        std.sync.Shared.with_mutex<TthHostLog, ()>(state, |mut st: TthHostLog| {
+            st.calls.push(name.clone())
+        })
+    }
+    fn record_decision(d: ps.Decision) {
+        std.sync.Shared.with_mutex<TthHostLog, ()>(state, |mut st: TthHostLog| {
+            st.decisions.push(d.clone())
+        })
+    }
+    fn record_derivation(d: ps.Derivation) {
+        std.sync.Shared.with_mutex<TthHostLog, ()>(state, |mut st: TthHostLog| {
+            st.derivations.push(d.clone())
+        })
+    }
+    fn record_resolve(key: str) {
+        std.sync.Shared.with_mutex<TthHostLog, ()>(state, |mut st: TthHostLog| {
+            st.resolves.push(key.clone())
+        })
+    }
+    fn record_module(name: str) {
+        std.sync.Shared.with_mutex<TthHostLog, ()>(state, |mut st: TthHostLog| {
+            st.modules_loaded.push(name.clone())
+        })
+    }
+    fn record_fetch(req: ps.FetchRequest) {
+        std.sync.Shared.with_mutex<TthHostLog, ()>(state, |mut st: TthHostLog| {
+            st.fetches.push(req.clone())
+        })
+    }
+    fn get_decide_mode() -> u8 {
+        std.sync.Shared.with_mutex<TthHostLog, u8>(state, |mut st: TthHostLog| -> u8 { st.decide_mode })
+    }
+    fn get_derive_mode() -> u8 {
+        std.sync.Shared.with_mutex<TthHostLog, u8>(state, |mut st: TthHostLog| -> u8 { st.derive_mode })
+    }
+    fn calls_count() -> u64 {
+        std.sync.Shared.with_mutex<TthHostLog, u64>(state, |mut st: TthHostLog| -> u64 { st.calls.len() })
+    }
+    fn resolves_count() -> u64 {
+        std.sync.Shared.with_mutex<TthHostLog, u64>(state, |mut st: TthHostLog| -> u64 { st.resolves.len() })
+    }
+    fn modules_count() -> u64 {
+        std.sync.Shared.with_mutex<TthHostLog, u64>(state, |mut st: TthHostLog| -> u64 { st.modules_loaded.len() })
+    }
+    fn decisions_snapshot() -> Vec<ps.Decision> {
+        std.sync.Shared.with_mutex<TthHostLog, Vec<ps.Decision>>(state, |mut st: TthHostLog| -> Vec<ps.Decision> {
+            st.decisions.clone()
+        })
+    }
+    fn derivations_snapshot() -> Vec<ps.Derivation> {
+        std.sync.Shared.with_mutex<TthHostLog, Vec<ps.Derivation>>(state, |mut st: TthHostLog| -> Vec<ps.Derivation> {
+            st.derivations.clone()
+        })
+    }
+    fn fetches_snapshot() -> Vec<ps.FetchRequest> {
+        std.sync.Shared.with_mutex<TthHostLog, Vec<ps.FetchRequest>>(state, |mut st: TthHostLog| -> Vec<ps.FetchRequest> {
+            st.fetches.clone()
+        })
+    }
+}
+
+layer TthMockHost: ps.Host needs { TthMockCtrl } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        TthMockCtrl.record_call(name)
+        if name == "__h_echo" {
+            let v: ps.Value = if args.len() > 0u64 { args[0u64].clone() } else { ps.Value.Undefined }
+            return ps.Return.Value { value: v }
+        }
+        if name == "__h_pending_num" {
+            return ps.Return.Value {
+                value: ps.labeled(ps.num(4.2000000000007e-300), ps.labels(["pending:bucket.port"])),
+            }
+        }
+        if name == "__h_pending_str" {
+            return ps.Return.Value {
+                value: ps.labeled(ps.str("placeholder"), ps.labels(["pending:bucket.arn"])),
+            }
+        }
+        if name == "__h_big_reply" {
+            // Single-call >128 KiB answer (no repeat invocation needed!).
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131_072u64)
+            for _i in 0..131_072u64 { b.push_byte(65u8) }
+            let big: str = std.text.from_utf8_lossy(b.view_of())
+            return ps.Return.Value { value: ps.str(big) }
+        }
+        if name == "__h_throw" {
+            return ps.Return.Throw { value: ps.str("thrown-by-host") }
+        }
+        if name == "__h_fail" {
+            return ps.Return.Fail {
+                failure: ps.Failure {
+                    kind: "E_CUSTOM_HOST",
+                    message: "host failure detail",
+                    suggestions: ["check your config"],
+                },
+            }
+        }
+        if name == "__h_fail_ehost" {
+            return ps.Return.Fail {
+                failure: ps.Failure {
+                    kind: "E_HOST",
+                    message: "boom failed",
+                    suggestions: [],
+                },
+            }
+        }
+        if name == "__h_interrupt" {
+            return ps.Return.Interrupt
+        }
+        if name == "__h_inspect_labeled" {
+            // Verify caller's labeled text arrived with its UTF-16 parts intact!
+            if args.len() > 0u64 {
+                match args[0u64].clone() {
+                    ps.Value.Labeled { value, labels, parts } => {
+                        let txt: str = ps.Value.text(value) ?? ""
+                        let info: str = "${txt}|nlabels=${labels.items.len()}|nparts=${parts.len()}"
+                        return ps.Return.Value { value: ps.str(info) }
+                    }
+                    _ => return ps.Return.Value { value: ps.str("unlabeled") },
+                }
+            }
+            return ps.Return.Value { value: ps.str("empty") }
+        }
+        ps.Return.Fail { failure: ps.failure("UnknownHostFn", "unknown: ${name}") }
+    }
+
+    fn decide(d: ps.Decision) -> ps.Verdict {
+        TthMockCtrl.record_decision(d.clone())
+        // Prelude decisions always pass, just like Thermite's eval/decide.rs!
+        if d.at.module is .Some(m) {
+            if m == "thermite:prelude" { return ps.Verdict.Allow }
+        }
+        let mode: u8 = TthMockCtrl.get_decide_mode()
+        if mode == 1u8 { return ps.Verdict.Take { answer: true } }
+        if mode == 2u8 { return ps.Verdict.Take { answer: false } }
+        if mode == 3u8 {
+            return ps.Verdict.Throw { failure: ps.failure("E_CUT_THROW", "caught cut") }
+        }
+        if mode == 4u8 {
+            return ps.Verdict.Abort {
+                failure: ps.Failure {
+                    kind: "ThermiteCut",
+                    message: "cannot branch on pending value",
+                    suggestions: ["move branch after apply"],
+                },
+            }
+        }
+        if mode == 5u8 && (d.kind is ps.DecisionKind.Branch) {
+            return ps.Verdict.Abort {
+                failure: ps.Failure {
+                    kind: "ThermiteCut",
+                    message: "cannot branch outside prelude",
+                    suggestions: [],
+                },
+            }
+        }
+        ps.Verdict.Allow
+    }
+
+    fn derive(d: ps.Derivation) -> ps.Derived {
+        TthMockCtrl.record_derivation(d.clone())
+        let mode: u8 = TthMockCtrl.get_derive_mode()
+        if mode == 1u8 && d.op == "typeof" {
+            return ps.Derived.Give { value: ps.str("number") }
+        }
+        if mode == 2u8 {
+            return ps.Derived.Throw { failure: ps.failure("E_SECRET_OP", "cannot derive from secret") }
+        }
+        if mode == 3u8 {
+            return ps.Derived.Abort { failure: ps.failure("ThermiteCut", "aborted derivation") }
+        }
+        ps.Derived.Allow
+    }
+
+    fn resolve(ns: str, path: Vec<str>) -> ps.Resolved {
+        let joined: str = ns.clone()
+        for i in 0..path.len() {
+            joined.push(".")
+            joined.push(path[i])
+        }
+        TthMockCtrl.record_resolve(joined)
+        if path.len() == 3u64 && path[1u64] == "s3" && path[2u64] == "Bucket" {
+            return ps.Resolved.Bind {
+                global: "__t",
+                member: "declare",
+                leading: [ps.str(path[0u64]), ps.str("s3.Bucket")],
+            }
+        }
+        ps.Resolved.Missing {
+            failure: ps.Failure {
+                kind: "E_UNKNOWN_TYPE",
+                message: "unknown resource type ${joined}",
+                suggestions: ["did you mean s3.Bucket?"],
+            },
+        }
+    }
+
+    fn module(name: str) -> ps.ModuleSource {
+        TthMockCtrl.record_module(name)
+        if name == "thermite:prelude" {
+            return ps.ModuleSource.Code {
+                name: "thermite:prelude",
+                code: """
+globalThis.__prelude_loads = (globalThis.__prelude_loads || 0) + 1;
+function at() { return new Error("at").stack; }
+function makeStrict(fields, allowed) {
+  const rec = __ps_items(Object.prototype, (prop) => {
+    if (prop === "toJSON" || prop === "then") return undefined;
+    if (allowed.includes(prop)) return undefined;
+    throw new Error("E_NO_SUCH_ATTR:" + prop + "@" + at());
+  });
+  for (const k of Object.keys(fields)) rec[k] = fields[k];
+  return Object.freeze(rec);
+}
+function checkInPrelude(v) {
+  if (v) return "prelude-yes";
+  return "prelude-no";
+}
+function boomFromPrelude() {
+  throw new Error("prelude-boom");
+}
+return { at, makeStrict, checkInPrelude, boomFromPrelude };
+""",
+            }
+        }
+        if name == "lib/math.js" {
+            return ps.ModuleSource.Code {
+                name: "lib/math.js",
+                code: "const base = 40; return { add(x) { return base + x; } };",
+            }
+        }
+        if name == "lib/bad_await.js" {
+            return ps.ModuleSource.Code {
+                name: "lib/bad_await.js",
+                code: "const v = await 1; return v;",
+            }
+        }
+        ps.ModuleSource.Missing {
+            failure: ps.Failure {
+                kind: "E_MODULE_MISSING",
+                message: "cannot find module ${name}",
+                suggestions: ["check the import path"],
+            },
+        }
+    }
+
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse {
+        TthMockCtrl.record_fetch(req.clone())
+        if req.url == "https://api.example.test/worker-multipart" {
+            let body_s: str = "--cfBnd42\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"main_module\":\"worker.js\"}\r\n--cfBnd42\r\nContent-Disposition: form-data; name=\"worker.js\"; filename=\"worker.js\"\r\nContent-Type: application/javascript+module\r\n\r\nexport default { fetch() { return 1 } }\r\n--cfBnd42--\r\n"
+            let rb: [u8] = body_s
+            let out: Vec<u8> = []
+            for i in 0..rb.len { out.push(rb[i]) }
+            return ps.FetchResponse.Ok {
+                status: 200u32,
+                status_text: "OK",
+                headers: [ps.FetchHeader { name: "content-type", value: "multipart/form-data; boundary=cfBnd42" }],
+                body: move out,
+            }
+        }
+        if req.url == "https://api.example.test/form-urlencoded" {
+            let body_s: str = "a=hello+world&b=2"
+            let rb: [u8] = body_s
+            let out: Vec<u8> = []
+            for i in 0..rb.len { out.push(rb[i]) }
+            return ps.FetchResponse.Ok {
+                status: 200u32,
+                status_text: "OK",
+                headers: [ps.FetchHeader { name: "content-type", value: "application/x-www-form-urlencoded" }],
+                body: move out,
+            }
+        }
+        if req.url.starts_with("https://api.example.test/") {
+            let auth: str = ""
+            for i in 0..req.headers.len() {
+                if std_ascii_lower(req.headers[i].name) == "authorization" {
+                    auth = req.headers[i].value.clone()
+                }
+            }
+            let body_s: str = std.text.from_utf8_lossy(req.body.view_of())
+            let gb: str = if body_s.len > 0u64 { body_s } else { "null" }
+            let auth_esc: str = diag_json_escape(auth)
+            let url_esc: str = diag_json_escape(req.url)
+            let resp_json: str = "{\"url\":\"${url_esc}\",\"auth\":\"${auth_esc}\",\"gotBody\":${gb},\"newSecret\":\"fresh-top-secret-42\"}"
+            let rb: [u8] = resp_json
+            let out: Vec<u8> = []
+            for i in 0..rb.len { out.push(rb[i]) }
+            return ps.FetchResponse.Ok {
+                status: 200u32,
+                status_text: "OK",
+                headers: [ps.FetchHeader { name: "content-type", value: "application/json" }],
+                body: move out,
+            }
+        }
+        ps.FetchResponse.Unhandled
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mock host-owned ps.Secrets layer (Thermite handle format `__sTEST_<n>[j...]__`)
+// ---------------------------------------------------------------------------
+
+struct TthSecretsState {
+    values: Vec<Vec<u8>>
+    split_calls: u64
+    seal_calls: u64
+}
+
+service TthSecretsCtrl {
+    fn reset();
+    fn preseed(bytes: Vec<u8>) -> str;
+    fn split_count() -> u64;
+    fn seal_count() -> u64;
+    fn value_at(idx: u64) -> Option<Vec<u8>>;
+    fn split_impl(data: Vec<u8>) -> Option<Vec<ps.Piece>>;
+    fn seal_impl(bytes: Vec<u8>) -> str;
+}
+
+layer TthSecretsCtrlMem: TthSecretsCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<TthSecretsState>> =
+        std.sync.Shared.new_mutex<TthSecretsState>(TthSecretsState { values: [], split_calls: 0u64, seal_calls: 0u64 });
+
+    fn reset() {
+        std.sync.Shared.with_mutex<TthSecretsState, ()>(st, |mut s: TthSecretsState| {
+            s = TthSecretsState { values: [], split_calls: 0u64, seal_calls: 0u64 }
+        })
+    }
+    fn preseed(bytes: Vec<u8>) -> str {
+        std.sync.Shared.with_mutex<TthSecretsState, str>(st, |mut s: TthSecretsState| -> str {
+            let idx: u64 = s.values.len()
+            s.values.push(bytes.clone())
+            "__sTEST_${idx}__"
+        })
+    }
+    fn split_count() -> u64 {
+        std.sync.Shared.with_mutex<TthSecretsState, u64>(st, |mut s: TthSecretsState| -> u64 { s.split_calls })
+    }
+    fn seal_count() -> u64 {
+        std.sync.Shared.with_mutex<TthSecretsState, u64>(st, |mut s: TthSecretsState| -> u64 { s.seal_calls })
+    }
+    fn value_at(idx: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex<TthSecretsState, Option<Vec<u8>>>(st, |mut s: TthSecretsState| -> Option<Vec<u8>> {
+            if idx < s.values.len() { .Some(s.values[idx].clone()) } else { .None }
+        })
+    }
+    fn seal_impl(bytes: Vec<u8>) -> str {
+        std.sync.Shared.with_mutex<TthSecretsState, str>(st, |mut s: TthSecretsState| -> str {
+            s.seal_calls += 1u64
+            let idx: u64 = s.values.len()
+            s.values.push(bytes.clone())
+            "__sTEST_${idx}__"
+        })
+    }
+    fn split_impl(data: Vec<u8>) -> Option<Vec<ps.Piece>> {
+        std.sync.Shared.with_mutex<TthSecretsState, Option<Vec<ps.Piece>>>(st, |mut s: TthSecretsState| -> Option<Vec<ps.Piece>> {
+            s.split_calls += 1u64
+            let open: [u8] = "__sTEST_"
+            let close: [u8] = "__"
+            let d: [u8] = data.view_of()
+            let pieces: Vec<ps.Piece> = []
+            let pos: u64 = 0u64
+            while pos < d.len {
+                match std_find_subslice(d, open, pos) {
+                    .None => {
+                        let tail: Vec<u8> = []
+                        for k in pos..d.len { tail.push(d[k]) }
+                        pieces.push(ps.Piece.Text { bytes: move tail })
+                        break
+                    }
+                    .Some(at) => {
+                        let after: u64 = at + open.len
+                        let digits: u64 = 0u64
+                        while after + digits < d.len && d[after + digits] >= 48u8 && d[after + digits] <= 57u8 { digits += 1u64 }
+                        let layers: u64 = 0u64
+                        while after + digits + layers < d.len && d[after + digits + layers] == 106u8 { layers += 1u64 } // 'j'
+                        let close_at: u64 = after + digits + layers
+                        let closed: bool = close_at + close.len <= d.len && d[close_at] == 95u8 && d[close_at + 1u64] == 95u8
+                        if digits == 0u64 || !closed {
+                            let seg: Vec<u8> = []
+                            for k in pos..after { seg.push(d[k]) }
+                            pieces.push(ps.Piece.Text { bytes: move seg })
+                            pos = after
+                            continue
+                        }
+                        let idx: u64 = match std_parse_u64_strict(d[after..(after + digits)]) {
+                            .Some(v) => v,
+                            .None => return .None,
+                        }
+                        if idx >= s.values.len() { return .None }
+                        if at > pos {
+                            let pre: Vec<u8> = []
+                            for k in pos..at { pre.push(d[k]) }
+                            pieces.push(ps.Piece.Text { bytes: move pre })
+                        }
+                        pieces.push(ps.Piece.Secret { bytes: s.values[idx].clone(), json: layers })
+                        pos = close_at + close.len
+                    }
+                }
+            }
+            .Some(pieces)
+        })
+    }
+}
+
+layer TthMockSecrets: ps.Secrets needs { TthSecretsCtrl } {
+    fn split(data: Vec<u8>) -> Option<Vec<ps.Piece>> { TthSecretsCtrl.split_impl(data) }
+    fn seal(bytes: Vec<u8>) -> str { TthSecretsCtrl.seal_impl(bytes) }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: A2 / A8 / A10–A15 — ps.run, structured ps.Value, >64 KiB single call,
+//         decide/derive hooks, UTF-16 parts, 1-step origin, and Interrupt
+// ---------------------------------------------------------------------------
+
+test "thermite: ps.run structured Values, >128KiB host reply, labels, decide/derive hooks, and uncatchable Interrupt" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        // 1. Exact IEEE-754 bits (-0.0 & pending placeholder 4.2000000000007e-300), holes, Bytes, >128KiB single-call reply
+        TthMockCtrl.reset()
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.labels = true
+        spec.derive_prefixes = ["pending:"]
+        spec.globals = [
+            ps.Global.HostFn { name: "__h_echo" },
+            ps.Global.HostFn { name: "__h_pending_num" },
+            ps.Global.HostFn { name: "__h_pending_str" },
+            ps.Global.HostFn { name: "__h_big_reply" },
+            ps.Global.HostFn { name: "__h_throw" },
+            ps.Global.HostFn { name: "__h_fail" },
+            ps.Global.HostFn { name: "__h_interrupt" },
+            ps.Global.HostFn { name: "__h_inspect_labeled" },
+        ]
+        spec.bindings = [
+            ps.Global.Value { name: "__stage", value: ps.str("prod") },
+        ]
+        let out1: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "thermite.js",
+            code: """
+const big = __h_big_reply();
+const p = __h_pending_str();
+const joined = "arn:" + p + ":end";
+const inspected = __h_inspect_labeled(joined);
+let caughtThrow = "";
+try { __h_throw(); } catch (e) { caughtThrow = String(e); }
+let caughtFail = "";
+try { __h_fail(); } catch (e) { caughtFail = e.name + ":" + e.message; }
+const sparse = [1, , 3];
+console.log("stage=" + __stage);
+return {
+  negZero: -0,
+  bigLen: big.length,
+  inspected,
+  caughtThrow,
+  caughtFail,
+  sparse,
+  bytes: new Uint8Array([10, 20, 30]),
+};
+""",
+        })
+        assert out1.logs.len() == 1u64 && out1.logs[0u64] == "stage=prod"
+        // Single call for __h_big_reply (no retry!): echo(0), big_reply(1), pending_str(1), inspect(1), throw(1), fail(1) = 5 calls
+        assert TthMockCtrl.calls_count() == 5u64
+        match out1.result {
+            ps.RunResult.Done { value: ps.Value.Object { keys, values } } => {
+                assert keys.len() == 7u64
+                // Exact -0.0 bit preservation
+                match values[0u64] {
+                    ps.Value.Number { value: x } => assert std.f64.to_bits(x) == std.f64.to_bits(-0.0f64),
+                    _ => assert false,
+                }
+                match values[1u64] { ps.Value.Number { value: n } => assert n == 131072.0f64, _ => assert false }
+                assert (ps.Value.text(values[2u64]) ?? "") == "arn:placeholder:end|nlabels=1|nparts=1"
+                assert (ps.Value.text(values[3u64]) ?? "") == "thrown-by-host"
+                assert (ps.Value.text(values[4u64]) ?? "") == "Error:host failure detail"
+                match values[5u64] {
+                    ps.Value.Array { items } => {
+                        assert items.len() == 3u64
+                        assert items[1u64] is ps.Value.Hole
+                    }
+                    _ => assert false,
+                }
+                match values[6u64] {
+                    ps.Value.Bytes { data } => assert data.len() == 3u64 && data[0u64] == 10u8 && data[2u64] == 30u8,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+
+        // 2. Derivation hook: Derived.Give overrides typeof, and origin carries 1-step (x !== null) into decide!
+        TthMockCtrl.reset()
+        TthMockCtrl.set_derive_mode(1u8) // Give "number" on typeof
+        TthMockCtrl.set_decide_mode(1u8) // Take(true) on branch
+        let out2: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "prog.js",
+            code: """
+const n = __h_pending_num();
+const t = typeof n;
+const ok = n !== null;
+const branch = ok ? "took-true" : "took-false";
+return { t, branch };
+""",
+        })
+        match out2.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                assert (ps.Value.text(values[0u64]) ?? "") == "number"
+                assert (ps.Value.text(values[1u64]) ?? "") == "took-true"
+            }
+            _ => assert false,
+        }
+        let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert decs.len() >= 1u64
+        assert decs[0u64].kind is ps.DecisionKind.Branch
+        assert decs[0u64].at.module is .Some(m) && m == "prog.js"
+        assert decs[0u64].origin is .Some(orig) && orig.op == "!=="
+
+        // 3. Decide Abort is uncatchable (bypasses try/catch AND finally!)
+        TthMockCtrl.reset()
+        TthMockCtrl.set_decide_mode(4u8)
+        let out_abort: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "cut.js",
+            code: """
+const p = __h_pending_str();
+try {
+  if (p) console.log("branch");
+} catch (e) {
+  console.log("caught");
+} finally {
+  console.log("finally-ran");
+}
+""",
+        })
+        assert out_abort.logs.len() == 0u64
+        match out_abort.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ThermiteCut"
+                assert error.suggestions.len() == 1u64 && error.suggestions[0u64] == "move branch after apply"
+            }
+            _ => assert false,
+        }
+
+        // 4. Return.Interrupt is uncatchable (bypasses try/catch AND finally!)
+        TthMockCtrl.reset()
+        let out_int: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "int.js",
+            code: """
+try {
+  __h_interrupt();
+  console.log("after");
+} catch (e) {
+  console.log("caught");
+} finally {
+  console.log("finally");
+}
+""",
+        })
+        assert out_int.logs.len() == 0u64
+        match out_int.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ExecutionFailure"
+                assert error.message == "The run was interrupted."
+                assert !error.located
+            }
+            _ => assert false,
+        }
+
+        // 5. Labeled value entering a labels:false run throws TypeError
+        TthMockCtrl.reset()
+        let nolbl: ps.RunSpec = ps.run_spec_default()
+        nolbl.labels = false
+        nolbl.globals = [ps.Global.HostFn { name: "__h_pending_str" }]
+        let out_nl: ps.Outcome = ps.run(nolbl, ps.Script {
+            name: "<program>",
+            code: "return __h_pending_str();",
+        })
+        match out_nl.result {
+            ps.RunResult.Failed { error } => assert error.message.contains("TypeError"),
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: A9 — Namespaces Bind { global, member, leading } preserving object
+//         identity + labels, cached once per path, and Missing with suggestions
+// ---------------------------------------------------------------------------
+
+test "thermite: namespaces Bind { global, member, leading } preserves identity & labels and caches resolve" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.labels = true
+        spec.globals = [
+            ps.Global.Namespace { name: "__thermite_ns" },
+            ps.Global.HostFn { name: "__h_pending_str" },
+            ps.Global.HostFn { name: "__h_inspect_labeled" },
+        ]
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "ns.js",
+            code: """
+let lastIdentityOk = false;
+let lastLabelInfo = "";
+const sharedObj = { k: 1 };
+globalThis.__t = {
+  declare(instance, type, id, props) {
+    lastIdentityOk = (props.ref === sharedObj);
+    lastLabelInfo = __h_inspect_labeled(props.arn);
+    return instance + "|" + type + "|" + id;
+  }
+};
+const aws = __thermite_ns["aws~1a2b"];
+const Bucket = aws.s3.Bucket;
+const isFn = typeof Bucket === "function";
+const p = __h_pending_str();
+const r1 = aws.s3.Bucket("b1", { ref: sharedObj, arn: p });
+const r2 = Bucket("b2", { ref: sharedObj, arn: p });
+const r3 = aws.s3.Bucket("b3", { ref: sharedObj, arn: p });
+let missingErr = "";
+try {
+  aws.s3.NotAResource("x", {});
+} catch (e) {
+  missingErr = e.name + ":" + e.message;
+}
+return { isFn, r1, r2, r3, lastIdentityOk, lastLabelInfo, missingErr };
+""",
+        })
+        // s3.Bucket called 3 times -> resolved ONCE; NotAResource -> resolved ONCE => total 2 resolves!
+        assert TthMockCtrl.resolves_count() == 2u64
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[1u64]) ?? "") == "aws~1a2b|s3.Bucket|b1"
+                assert (ps.Value.text(values[2u64]) ?? "") == "aws~1a2b|s3.Bucket|b2"
+                assert (ps.Value.text(values[3u64]) ?? "") == "aws~1a2b|s3.Bucket|b3"
+                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[5u64]) ?? "") == "placeholder|nlabels=1|nparts=0"
+                assert (ps.Value.text(values[6u64]) ?? "") == "Error:unknown resource type __thermite_ns.aws~1a2b.s3.NotAResource"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: A3 + A16 + A17 — __ps_module caching & stack frames, __ps_items
+//         read-site stack location, and __ps_label in-place identity
+// ---------------------------------------------------------------------------
+
+test "thermite: __ps_module caching/frames, __ps_items read-site location, and __ps_label in-place identity" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        TthMockCtrl.set_decide_mode(5u8) // Abort Branch decisions outside thermite:prelude!
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.labels = true
+        spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }]
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "app.js",
+            code: """
+const p1 = __ps_module("thermite:prelude");
+const p2 = __ps_module("thermite:prelude");
+const math = __ps_module("lib/math.js");
+const sameCache = (p1 === p2);
+const loads = globalThis.__prelude_loads;
+const sum = math.add(2);
+
+// Decision inside thermite:prelude is allowed even though decide_mode == Abort for <program>!
+const pend = __h_pending_str();
+const fromPrelude = p1.checkInPrelude(pend);
+
+// Stack trace from prelude names thermite:prelude:line:col AND app.js:line:col!
+let preludeStack = "";
+try { p1.boomFromPrelude(); } catch (e) { preludeStack = e.stack; }
+
+// Missing module throws located error
+let missingMod = "";
+try { __ps_module("does/not/exist.js"); } catch (e) { missingMod = e.name + ":" + e.message; }
+
+// __ps_items: own props, Object.keys, JSON.stringify, WeakMap, destructuring, read-site location!
+const rec = p1.makeStrict({ id: "bucket-1", region: "us-east-1" }, ["id", "region", "opt"]);
+const wm = new WeakMap();
+wm.set(rec, "meta-1");
+const labeledRec = __ps_label(rec, "pending:bucket");
+const sameId = (labeledRec === rec);
+const wmHit = wm.get(labeledRec);
+const jsonStr = JSON.stringify(rec);
+const optVal = rec.opt;
+let missingAttr = "";
+try {
+  const { typoField } = labeledRec;
+} catch (e) {
+  missingAttr = e.message;
+}
+return { sameCache, loads, sum, fromPrelude, preludeStack, missingMod, sameId, wmHit, jsonStr, optVal, missingAttr };
+""",
+        })
+        // thermite:prelude loaded ONCE (cached on 2nd call), lib/math.js ONCE, does/not/exist.js ONCE = 3
+        assert TthMockCtrl.modules_count() == 3u64
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
+                match values[2u64] { ps.Value.Number { value: n } => assert n == 42.0f64, _ => assert false }
+                assert (ps.Value.text(values[3u64]) ?? "") == "prelude-yes"
+                let pstk: str = ps.Value.text(values[4u64]) ?? ""
+                assert pstk.contains("thermite:prelude:") && pstk.contains("app.js:")
+                assert (ps.Value.text(values[5u64]) ?? "") == "Error:cannot find module does/not/exist.js"
+                match values[6u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[7u64]) ?? "") == "meta-1"
+                assert (ps.Value.text(values[8u64]) ?? "") == "{\"id\":\"bucket-1\",\"region\":\"us-east-1\"}"
+                assert values[9u64] is ps.Value.Undefined
+                let ma: str = ps.Value.text(values[10u64]) ?? ""
+                assert ma.contains("E_NO_SUCH_ATTR:typoField@") && ma.contains("app.js:")
+            }
+            _ => assert false,
+        }
+
+        // Verify __ps_items and __ps_label are NOT exposed when labels: false
+        let plain: ps.RunSpec = ps.run_spec_default()
+        plain.labels = false
+        let out_p: ps.Outcome = ps.run(plain, ps.Script {
+            name: "<program>",
+            code: "return [typeof __ps_items, typeof __ps_label, typeof __ps_module];",
+        })
+        match out_p.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert (ps.Value.text(items[0u64]) ?? "") == "undefined"
+                assert (ps.Value.text(items[1u64]) ?? "") == "undefined"
+                assert (ps.Value.text(items[2u64]) ?? "") == "function"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: A4 — Plan Mode (exact thermite crates/thermite-engine/src/planmode.rs parity!)
+// ---------------------------------------------------------------------------
+
+test "thermite: plan mode matches thermite planmode.rs UTC dates and located clock/random refusals" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, std.sys.Host } {
+        let no_clock: str = "there is no clock here: this code runs many times per plan, and it has to give the same answer every time"
+        let no_random: str = "there are no random numbers here: this code runs many times per plan, and it has to give the same answer every time"
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.mode = ps.Mode.Plan { no_clock: no_clock.clone(), no_random: no_random.clone() }
+
+        // 1. Explicit date is UTC and does not read the clock
+        let out_date: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+const noon = new Date(2026, 0, 1, 12)
+return [noon.getTime() === Date.UTC(2026, 0, 1, 12), noon.getTimezoneOffset(), noon.getHours(), noon.toLocaleString(),
+  new Date(0).toISOString(), Date.parse("2026-01-01T12:00:00") === noon.getTime()]
+""",
+        })
+        match out_date.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert items.len() == 6u64
+                match items[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match items[1u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
+                match items[2u64] { ps.Value.Number { value: n } => assert n == 12.0f64, _ => assert false }
+                assert (ps.Value.text(items[3u64]) ?? "") == "1/1/2026, 12:00:00 PM"
+                assert (ps.Value.text(items[4u64]) ?? "") == "1970-01-01T00:00:00.000Z"
+                match items[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            }
+            _ => assert false,
+        }
+
+        // 2. Every clock read throws located Error(no_clock) at exact planmode.rs line:col
+        let clock_cases: Vec<str> = [
+            "const clock = Date\nreturn clock.now()",
+            "const clock = Date\nconst at = new clock()",
+            "const clock = Date\n  clock()",
+            "const { time } = console\n\n    time(\"plan\")",
+        ]
+        let clock_ats: Vec<str> = ["<program>:2:8", "<program>:2:12", "<program>:2:3", "<program>:3:5"]
+        for i in 0..clock_cases.len() {
+            let o: ps.Outcome = ps.run(spec.clone(), ps.Script { name: "<program>", code: clock_cases[i].clone() })
+            match o.result {
+                ps.RunResult.Failed { error } => {
+                    assert error.message == "Error: ${no_clock}\n    at ${clock_ats[i]}"
+                }
+                _ => assert false,
+            }
+        }
+
+        // 3. Every random draw throws located Error(no_random) at exact planmode.rs line:col
+        let rand_cases: Vec<str> = [
+            "const { random } = Math\nreturn random()",
+            "const source = crypto\nconst id = source.randomUUID()",
+            "const source = crypto\n  source.getRandomValues(new Uint8Array(4))",
+        ]
+        let rand_ats: Vec<str> = ["<program>:2:8", "<program>:2:12", "<program>:2:3"]
+        for i in 0..rand_cases.len() {
+            let o: ps.Outcome = ps.run(spec.clone(), ps.Script { name: "<program>", code: rand_cases[i].clone() })
+            match o.result {
+                ps.RunResult.Failed { error } => {
+                    assert error.message == "Error: ${no_random}\n    at ${rand_ats[i]}"
+                }
+                _ => assert false,
+            }
+        }
+
+        // 4. Refusals are catchable JS Errors
+        let caught: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+const caught = []
+try { [Math][0].random() } catch (error) { caught.push(error.message) }
+try { [Date][0].now() } catch (error) { caught.push(error.message) }
+return caught
+""",
+        })
+        match caught.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert items.len() == 2u64
+                assert (ps.Value.text(items[0u64]) ?? "") == no_random
+                assert (ps.Value.text(items[1u64]) ?? "") == no_clock
+            }
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: A5 — Limits.max_array_length (up to 2^30) & exact TimeoutExceeded
+// ---------------------------------------------------------------------------
+
+test "thermite: Limits.max_array_length (default 10M, raised to 2^30) and exact TimeoutExceeded" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, std.sys.Host } {
+        // Default rejects 20_000_000
+        let def_out: ps.Outcome = ps.run(ps.run_spec_default(), ps.Script {
+            name: "<program>",
+            code: "return new Array(20000000).length;",
+        })
+        assert def_out.result is ps.RunResult.Failed { .. }
+
+        // Raised to 2^30 (1_073_741_824) succeeds in O(1) memory, rejects 2^30 + 1
+        let big_spec: ps.RunSpec = ps.run_spec_default()
+        big_spec.limits.max_array_length = .Some(1_073_741_824u64)
+        let big_out: ps.Outcome = ps.run(big_spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+const a = new Array(1073741824);
+let tooBig = false;
+try { new Array(1073741825); } catch (e) { tooBig = (e.name === "RangeError"); }
+return [a.length, tooBig];
+""",
+        })
+        match big_out.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                match items[0u64] { ps.Value.Number { value: n } => assert n == 1073741824.0f64, _ => assert false }
+                match items[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            }
+            _ => assert false,
+        }
+
+        // Exact TimeoutExceeded kind
+        let to_spec: ps.RunSpec = ps.run_spec_default()
+        to_spec.limits.timeout_ms = .Some(20u64)
+        let to_out: ps.Outcome = ps.run(to_spec, ps.Script {
+            name: "<program>",
+            code: "while (true) {}",
+        })
+        match to_out.result {
+            ps.RunResult.Failed { error } => assert error.kind == "TimeoutExceeded",
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: A7 + HTTPS ps.Host.fetch + Host-Owned ps.Secrets + HTTP_PROXY/NO_PROXY
+// ---------------------------------------------------------------------------
+
+test "thermite: host-owned ps.Secrets (split with json layers + seal) and HTTPS via ps.Host.fetch" {
+    provide { TthMockCtrlMem, TthMockHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        TthSecretsCtrl.reset()
+        let raw_sec: Vec<u8> = []
+        let sbytes: [u8] = "my\"secret\\val"
+        for i in 0..sbytes.len { raw_sec.push(sbytes[i]) }
+        let tok: str = TthSecretsCtrl.preseed(raw_sec)
+
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/test" })
+        spec.bindings = [
+            ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) },
+            // Token with 1 JSON string escape layer (`j`)
+            ps.Global.Value { name: "__tok_j", value: ps.str("__sTEST_0j__") },
+        ]
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "driver.js",
+            code: """
+const resp = await fetch("https://api.example.test/v1/deploy", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer " + __tok,
+  },
+  body: JSON.stringify({ pwd: __tok }),
+  seal: ["$$.newSecret"],
+});
+const data = await resp.json();
+const randTok = crypto.randomSecret(16);
+const digSealed = await crypto.subtle.digest("SHA-256", __tok);
+let unknownRejected = false;
+try {
+  await crypto.subtle.digest("SHA-256", "__sTEST_999__");
+} catch (e) {
+  unknownRejected = true;
+}
+return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, unknownRejected };
+""",
+        })
+        // Verify host ps.Secrets was called (NOT internal SecretStore!)
+        assert TthSecretsCtrl.split_count() >= 3u64
+        assert TthSecretsCtrl.seal_count() >= 3u64
+        // Verify HTTPS request reached ps.Host.fetch with secret revealed & JSON-escaped!
+        let fetches: Vec<ps.FetchRequest> = TthMockCtrl.fetches_snapshot()
+        assert fetches.len() == 1u64
+        assert fetches[0u64].url == "https://api.example.test/v1/deploy"
+        let sent_body: str = std.text.from_utf8_lossy(fetches[0u64].body.view_of())
+        assert sent_body == "{\"pwd\":\"my\\\"secret\\\\val\"}"
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Number { value: n } => assert n == 200.0f64, _ => assert false }
+                assert (ps.Value.text(values[1u64]) ?? "").starts_with("__sTEST_")
+                assert (ps.Value.text(values[2u64]) ?? "").starts_with("__sTEST_")
+                assert (ps.Value.text(values[3u64]) ?? "").starts_with("__sTEST_")
+                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            }
+            _ => assert false,
+        }
+
+        // Verify NO_PROXY / loopback bypass + HTTP_PROXY selection logic
+        assert std_proxy_bypassed("127.0.0.1", "")
+        assert std_proxy_bypassed("localhost", "")
+        assert std_proxy_bypassed("::1", "")
+        assert !std_proxy_bypassed("api.example.com", "")
+        assert std_proxy_bypassed("api.internal", "*.internal,skip.test")
+        assert std_proxy_bypassed("skip.test", "*.internal,skip.test")
+        assert std_proxy_bypassed("sub.skip.test", ".skip.test")
+        assert !std_proxy_bypassed("other.com", "*.internal,skip.test")
+        let cfg: StdConfig = std_config_default()
+        cfg.env_vars.insert("HTTP_PROXY", "http://127.0.0.1:8888")
+        cfg.env_vars.insert("NO_PROXY", "bypass.local")
+        provide { ps.StdSysOs, ps.NoCodeStore } {
+            assert std_select_http_proxy(cfg, "127.0.0.1") is .None
+            assert std_select_http_proxy(cfg, "bypass.local") is .None
+            match std_select_http_proxy(cfg, "example.com") {
+                .Some(prx) => assert prx.host == "127.0.0.1" && prx.port == 8888u32,
+                .None => assert false,
+            }
+        }
+
+        // Also exercise pure-Blood StdSysOs fs.write/read + process.exec (with stdin & secret redaction) — ZERO PsHostAbi!
+        let drv_spec: ps.RunSpec = ps.run_spec_default()
+        drv_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/test" })
+        drv_spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
+        let drv_out: ps.Outcome = provide { std.sys.ProcSys } { ps.run_direct(drv_spec, ps.Script {
+            name: "driver_sys.js",
+            code: """
+await fs.write("/tmp/ps-stdsysos-test.txt", "hello-stdsys:" + __tok);
+const rawBack = await fs.read("/tmp/ps-stdsysos-test.txt", "utf8");
+await fs.remove("/tmp/ps-stdsysos-test.txt");
+const ex1 = await process.exec(["/bin/sh", "-c", "cat"], { stdin: "piped:" + __tok });
+return { rawBack, code: ex1.code, stdout: ex1.stdout };
+""",
+        }) }
+        match drv_out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                assert (ps.Value.text(values[0u64]) ?? "") == "hello-stdsys:my\"secret\\val"
+                match values[1u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
+                assert (ps.Value.text(values[2u64]) ?? "") == "piped:[secret]"
+            }
+            _ => assert false,
+        }
+
+        // Verify ps.run_pure works with ONLY { ps.Host, ps.Secrets, Clock, Time } (no Fs/Process/Net/PsHostAbi!)
+        let pure_out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
+            name: "pure.js",
+            code: "return 6 * 7;",
+        })
+        match pure_out.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 42.0f64,
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Dax follow-up #1 — shareable extern service PsHostAbi on worker threads
+// ---------------------------------------------------------------------------
+
+test "thermite: shareable PsHostAbi runs ps.run and rt_eval concurrently on OS worker threads" {
+    provide { std.tasks.BlockingTasks, ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+        let sum_a: u64 = 0u64
+        let sum_b: u64 = 0u64
+        scope {
+            let t1 = fork {
+                // Pure script uses ps.run_pure (worker-shareable on Blood 0.0.2; full OS-pipe ps.run
+                // across fork is enabled by anomalyco/blood-private#354).
+                let out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
+                    name: "worker1.js",
+                    code: "let s = 0; for (let i = 1; i <= 100; i++) s += i; return s;",
+                })
+                match out.result {
+                    ps.RunResult.Done { value: ps.Value.Number { value: x } } => x.to_u64(),
+                    _ => 0u64,
+                }
+            }
+            let t2 = fork {
+                let rt: PsRuntime = rt_new()
+                let o2: OutcomeData = rt_eval(mut rt, "return 6 * 7;")
+                if o2.ok { std.num.parse_u64(o2.value_json) ?? 0u64 } else { 0u64 }
+            }
+            sum_a = t1.join_ok() ?? 0u64
+            sum_b = t2.join_ok() ?? 0u64
+        }
+        assert sum_a == 5050u64
+        assert sum_b == 42u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7b: Exact Rust 0.8.0 parity for binary/Logical/fused if/while places,
+//          String(p).slice(0, 1) derivation op names, and Interrupt outcome
+// ---------------------------------------------------------------------------
+
+test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, String(p) op names, and Interrupt" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.labels = true
+        spec.derive_prefixes = ["pending:"]
+        spec.globals = [
+            ps.Global.HostFn { name: "__h_pending_num" },
+            ps.Global.HostFn { name: "__h_pending_str" },
+            ps.Global.HostFn { name: "__h_interrupt" },
+        ]
+
+        // 1. Dax's exact wrap(pend()) repro:
+        //    line 1: function wrap(value) {
+        //    line 2:   if (value === null || typeof value !== "object") return value
+        //            col 3=if, col 7=value, col 25=typeof
+        TthMockCtrl.reset()
+        let out_wrap: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: "function wrap(value) {\n  if (value === null || typeof value !== \"object\") return value\n  return 1\n}\nwrap(__h_pending_num())",
+        })
+        assert out_wrap.result is ps.RunResult.Done { .. }
+        let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert drvs.len() == 3u64
+        // derive === at 2:7
+        assert drvs[0u64].op == "===" && drvs[0u64].at.line == 2u32 && drvs[0u64].at.column == 7u32
+        // derive typeof at 2:25
+        assert drvs[1u64].op == "typeof" && drvs[1u64].at.line == 2u32 && drvs[1u64].at.column == 25u32
+        // derive !== at 2:25
+        assert drvs[2u64].op == "!==" && drvs[2u64].at.line == 2u32 && drvs[2u64].at.column == 25u32
+        // decide Logical at 2:7, decide Branch at 2:3
+        assert decs.len() >= 2u64
+        assert (decs[0u64].kind is ps.DecisionKind.Logical) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 7u32
+        assert (decs[1u64].kind is ps.DecisionKind.Branch) && decs[1u64].at.line == 2u32 && decs[1u64].at.column == 3u32
+
+        // 2. Fused if (p > 2) and while (p < 0): both derive >/< AND decide Branch at comparison start (matching Rust 0.8.0)!
+        TthMockCtrl.reset()
+        let out_cmp: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: "const p = __h_pending_num()\n  if (p > 2) {}\n  while (p < 0) {}",
+        })
+        assert out_cmp.result is ps.RunResult.Done { .. }
+        let drvs2: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let decs2: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert drvs2.len() == 2u64
+        assert drvs2[0u64].op == ">" && drvs2[0u64].at.line == 2u32 && drvs2[0u64].at.column == 7u32
+        assert drvs2[1u64].op == "<" && drvs2[1u64].at.line == 3u32 && drvs2[1u64].at.column == 10u32
+        assert decs2.len() == 2u64
+        assert (decs2[0u64].kind is ps.DecisionKind.Branch) && decs2[0u64].at.line == 2u32 && decs2[0u64].at.column == 7u32
+        assert (decs2[1u64].kind is ps.DecisionKind.Branch) && decs2[1u64].at.line == 3u32 && decs2[1u64].at.column == 10u32
+
+        // 3. String(p).slice(0, 1) and other constructor/static/prototype derivation op names
+        TthMockCtrl.reset()
+        let out_str: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: "const p = __h_pending_num(); const s = String(p).slice(0, 1); const b = Boolean(p); const n = Number(s); const a = Array.isArray(p); const c = String.fromCharCode(p); return [s, b, n, a, c];",
+        })
+        assert out_str.result is ps.RunResult.Done { .. }
+        let drvs3: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        assert drvs3.len() == 6u64
+        assert drvs3[0u64].op == "String"
+        assert drvs3[1u64].op == "String.prototype.slice"
+        assert drvs3[2u64].op == "Boolean"
+        assert drvs3[3u64].op == "Number"
+        assert drvs3[4u64].op == "Array.isArray"
+        assert drvs3[5u64].op == "String.fromCharCode"
+
+        // 4. Return.Interrupt exact Rust 0.8.0 outcome (uncatchable, ExecutionFailure, unlocated)
+        TthMockCtrl.reset()
+        let out_int: ps.Outcome = ps.run(spec, ps.Script {
+            name: "<program>",
+            code: "try { __h_interrupt() } catch (e) { console.log('c') } finally { console.log('f') }; return 'after'",
+        })
+        assert out_int.logs.len() == 0u64
+        match out_int.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ExecutionFailure"
+                assert error.message == "The run was interrupted."
+                assert !error.located
+                assert error.line == 0u32 && error.column == 0u32
+            }
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: A1 — Real `blood fuzz` in-process trap-freedom target over ps.run
+// ---------------------------------------------------------------------------
+
+/// Real `blood fuzz` seeded property test proving `ps.run` never traps on hostile/mutated JS!
+test "fuzz: ps.run hostile JS never traps in-process" (seed: u64) {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, std.sys.Host } {
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.labels = (seed & 1u64) == 1u64
+        if (seed & 2u64) != 0u64 {
+            spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        }
+        spec.limits.timeout_ms = .Some(50u64)
+        spec.limits.max_source_bytes = .Some(65536u64)
+        spec.limits.max_value_depth = .Some(32u64)
+        spec.limits.max_array_length = .Some(4096u64)
+        let code: str = ps_fuzz_gen_hostile_js(seed)
+        let out: ps.Outcome = ps.run(spec, ps.Script { name: "<fuzz>", code: code })
+        // Any valid Done or clean Failed diagnostic proves 0 traps!
+        match out.result {
+            ps.RunResult.Done { .. } => assert true,
+            ps.RunResult.Failed { error } => assert error.kind.len > 0u64,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: PR #386 — All 10 Thermite Real-Run Regression Tests
+// ---------------------------------------------------------------------------
+
+test "thermite PR386: R2/R3 optional computed member, R1 catch lexicals, R4 regex class [, TDZ name" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.labels = true
+        spec.derive_prefixes = ["pending:"]
+        spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }, ps.Global.HostFn { name: "__h_inspect_labeled" }]
+
+        // R2: o?.["a"] (was a bounds_check trap!)
+        let r2: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: "const o = { a: 1 }\nconst r = o?.[\"a\"]\nreturn r",
+        })
+        match r2.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 1.0f64,
+            _ => assert false,
+        }
+
+        // R3 + full optional computed matrix: chained, short-circuit, method call, delete, labeled
+        let r3: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+const o = { a: 1, m() { return this.a + 10 } };
+const k = "a";
+const mk = "m";
+const f = (obj, key) => String(obj?.[key]);
+const nested = { b: { a: 99 } };
+let side = 0;
+const bump = () => { side += 1; return "a"; };
+const scNull = null?.[bump()];
+const scUndef = undefined?.["a"];
+const callRes = o?.[mk]();
+const callNull = null?.[mk]();
+const delObj = { a: 1 };
+const delOk = delete delObj?.["a"];
+const delNull = delete null?.["a"];
+const lblObj = __ps_label({ a: __h_pending_str() }, "pending:obj");
+const lblVal = __h_inspect_labeled(lblObj?.[k]);
+return {
+  direct: o?.[k],
+  wrapped: f(o, k),
+  chained: nested?.["b"]?.[k],
+  side,
+  scNull: scNull === undefined,
+  scUndef: scUndef === undefined,
+  callRes,
+  callNull: callNull === undefined,
+  delOk,
+  delGone: !("a" in delObj),
+  delNull,
+  lblVal,
+};
+""",
+        })
+        match r3.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
+                assert (ps.Value.text(values[1u64]) ?? "") == "1"
+                match values[2u64] { ps.Value.Number { value: n } => assert n == 99.0f64, _ => assert false }
+                match values[3u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
+                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[6u64] { ps.Value.Number { value: n } => assert n == 11.0f64, _ => assert false }
+                match values[7u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[8u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[9u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[10u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[11u64]) ?? "") == "placeholder|nlabels=2|nparts=0"
+            }
+            _ => assert false,
+        }
+
+        // R1: const/let declared in catch block (with param, binding-less, in fn, nested, captured by closure)
+        let r1: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+let a = 0;
+try { throw 1 } catch (e) { const x = e; a = x; }
+function inFn() {
+  try { throw 10 } catch (e) {
+    let y = e + 5;
+    const fn = () => y * 2;
+    try { throw 2 } catch {
+      const z = 3;
+      return fn() + z;
+    }
+  }
+}
+let noBind = 0;
+try { throw 1 } catch { const x = 2; noBind = x; }
+return [a, inFn(), noBind];
+""",
+        })
+        match r1.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert items.len() == 3u64
+                match items[0u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
+                match items[1u64] { ps.Value.Number { value: n } => assert n == 33.0f64, _ => assert false }
+                match items[2u64] { ps.Value.Number { value: n } => assert n == 2.0f64, _ => assert false }
+            }
+            _ => assert false,
+        }
+
+        // R4: RegExp character class with unescaped [ and escaped ]
+        let r4: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+return "a.b[0]".match(/[^.[\\]]+|\\[[^\\]]*\\]/g)
+""",
+        })
+        match r4.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert items.len() == 3u64
+                assert (ps.Value.text(items[0u64]) ?? "") == "a"
+                assert (ps.Value.text(items[1u64]) ?? "") == "b"
+                assert (ps.Value.text(items[2u64]) ?? "") == "[0]"
+            }
+            _ => assert false,
+        }
+
+        // TDZ: exact ReferenceError message naming the binding + trailing period
+        let tdz: ps.Outcome = ps.run(spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+let m1 = "", m2 = "", m3 = "";
+try { webUrl; const webUrl = 1; } catch (e) { m1 = e.message; }
+try { letVal; let letVal = 2; } catch (e) { m2 = e.message; }
+try { const readUp = () => upVar; readUp(); const upVar = 3; } catch (e) { m3 = e.message; }
+return [m1, m2, m3];
+""",
+        })
+        match tdz.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert (ps.Value.text(items[0u64]) ?? "") == "Cannot access 'webUrl' before initialization."
+                assert (ps.Value.text(items[1u64]) ?? "") == "Cannot access 'letVal' before initialization."
+                assert (ps.Value.text(items[2u64]) ?? "") == "Cannot access 'upVar' before initialization."
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: A7 time.sleep + User-Agent on ps.Host.fetch, A11 if comparison Branch, A8 E_HOST error" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        // A7: time.sleep(ms) + default & custom User-Agent on ps.Host.fetch
+        TthMockCtrl.reset()
+        let std_spec: ps.RunSpec = ps.run_spec_default()
+        std_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        let out_a7: ps.Outcome = ps.run(std_spec.clone(), ps.Script {
+            name: "<program>",
+            code: """
+const t0 = time.now();
+const s1 = await time.sleep(5);
+const elapsed = time.now() - t0;
+const sNeg = await time.sleep(-10);
+const sNan = await time.sleep(NaN);
+const sStr = await time.sleep("nope");
+await fetch("https://api.example.test/ua-default");
+await fetch("https://api.example.test/ua-custom", { headers: { "user-agent": "custom-ua/2.0" } });
+return {
+  undefAll: s1 === undefined && sNeg === undefined && sNan === undefined && sStr === undefined,
+  elapsed,
+};
+""",
+        })
+        match out_a7.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Number { value: ms } => assert ms >= 3.0f64, _ => assert false }
+            }
+            _ => assert false,
+        }
+        let reqs: Vec<ps.FetchRequest> = TthMockCtrl.fetches_snapshot()
+        assert reqs.len() == 2u64
+        let ua0: str = ""
+        for i in 0..reqs[0u64].headers.len() {
+            if std_ascii_lower(reqs[0u64].headers[i].name) == "user-agent" {
+                ua0 = reqs[0u64].headers[i].value.clone()
+            }
+        }
+        assert ua0 == "thermite/0.8"
+        let ua1: str = ""
+        let ua1_count: u64 = 0u64
+        for i in 0..reqs[1u64].headers.len() {
+            if std_ascii_lower(reqs[1u64].headers[i].name) == "user-agent" {
+                ua1 = reqs[1u64].headers[i].value.clone()
+                ua1_count += 1u64
+            }
+        }
+        assert ua1 == "custom-ua/2.0" && ua1_count == 1u64
+
+        // A7: time.sleep respects timeout_ms cleanly
+        let to_spec: ps.RunSpec = std_spec.clone()
+        to_spec.limits.timeout_ms = .Some(35u64)
+        let out_to: ps.Outcome = ps.run(to_spec, ps.Script {
+            name: "<program>",
+            code: "await time.sleep(5000); return 1",
+        })
+        match out_to.result {
+            ps.RunResult.Failed { error } => assert error.kind == "TimeoutExceeded",
+            _ => assert false,
+        }
+
+        // A11: if (d.stdout === "yes") { 1 } -> BOTH derive === AND decide Branch at 2:5!
+        TthMockCtrl.reset()
+        let lbl_spec: ps.RunSpec = ps.run_spec_default()
+        lbl_spec.labels = true
+        lbl_spec.derive_prefixes = ["pending:"]
+        lbl_spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }]
+        let out_a11: ps.Outcome = ps.run(lbl_spec, ps.Script {
+            name: "<program>",
+            code: "const d = { stdout: __h_pending_str() }\nif (d.stdout === \"yes\") { 1 }",
+        })
+        assert out_a11.result is ps.RunResult.Done { .. }
+        let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert drvs.len() == 1u64
+        assert drvs[0u64].op == "===" && drvs[0u64].at.line == 2u32 && drvs[0u64].at.column == 5u32
+        assert decs.len() == 1u64
+        assert (decs[0u64].kind is ps.DecisionKind.Branch) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 5u32
+
+        // A8: Return.Fail { kind: "E_HOST", message: "boom failed" }
+        TthMockCtrl.reset()
+        let fail_spec: ps.RunSpec = ps.run_spec_default()
+        fail_spec.globals = [ps.Global.HostFn { name: "__h_fail_ehost" }]
+        // 1) Uncaught: kind == "E_HOST", message == "Error: boom failed\n    at <program>:1:1"
+        let out_uncaught: ps.Outcome = ps.run(fail_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "__h_fail_ehost()",
+        })
+        match out_uncaught.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "E_HOST"
+                assert error.message == "Error: boom failed\n    at <program>:1:1"
+            }
+            _ => assert false,
+        }
+        // 2) Caught: e.name === "Error" (NOT "E_HOST")
+        let out_caught: ps.Outcome = ps.run(fail_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "try { __h_fail_ehost() } catch (e) { return [e.name, e.message] }",
+        })
+        match out_caught.result {
+            ps.RunResult.Done { value: ps.Value.Array { items } } => {
+                assert (ps.Value.text(items[0u64]) ?? "") == "Error"
+                assert (ps.Value.text(items[1u64]) ?? "") == "boom failed"
+            }
+            _ => assert false,
+        }
+        // 3) Caught and rethrown: preserves kind == "E_HOST" AND message starts with "Error: boom failed"
+        let out_rethrow: ps.Outcome = ps.run(fail_spec, ps.Script {
+            name: "<program>",
+            code: "try { __h_fail_ehost() } catch (e) { throw e }",
+        })
+        match out_rethrow.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "E_HOST"
+                assert error.message.starts_with("Error: boom failed\n")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust SyntaxError diagnostic format" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        let base_spec: ps.RunSpec = ps.run_spec_default()
+        let check_spec: ps.RunSpec = ps.run_spec_default()
+        check_spec.purpose = ps.Purpose.Check
+
+        // 1. Duplicate parameter in strict mode ("use strict" directive in body)
+        let e1: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "dup.js",
+            code: "function f(a, a) { \"use strict\"; }",
+        })
+        match e1.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+                assert error.message.contains("Code must be plain JavaScript written as a program body.")
+                assert error.message.contains("at dup.js:1:")
+                assert error.message.contains("^")
+            }
+            _ => assert false,
+        }
+
+        // 2. Invalid RegExp literal validated at compile time (exact Rust 0.8.0 "Unterminated group")
+        let e2: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+            name: "re.js",
+            code: "const r = /(/",
+        })
+        match e2.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: Invalid regular expression: /(/: Unterminated group. Code must be plain JavaScript written as a program body.\n    at re.js:1:12")
+            }
+            _ => assert false,
+        }
+        let e2b: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "re2.js",
+            code: "function never() { const r = /(/ }\nreturn 1",
+        })
+        match e2b.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.contains("Unterminated group")
+            }
+            _ => assert false,
+        }
+
+        // 3. Top-level await refused in synchronous module (Purpose.Check AND __ps_module)
+        let e3: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+            name: "mod.js",
+            code: "const v = await 1",
+        })
+        match e3.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: Top-level `await` is not supported in synchronous modules.")
+                assert error.message.contains("at mod.js:1:11")
+            }
+            _ => assert false,
+        }
+        let mod_spec: ps.RunSpec = ps.run_spec_default()
+        let e3b: ps.Outcome = ps.run(mod_spec, ps.Script {
+            name: "main.js",
+            code: "return __ps_module(\"lib/bad_await.js\")",
+        })
+        match e3b.result {
+            ps.RunResult.Failed { error } => {
+                assert error.message.contains("SyntaxError:")
+                assert error.message.contains("Top-level `await` is not supported in synchronous modules.")
+            }
+            _ => assert false,
+        }
+
+        // 4. super() outside derived subclass constructor fails at compile time
+        let e4: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "sup.js",
+            code: "class A { constructor() { super() } }\nreturn 1",
+        })
+        match e4.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+            }
+            _ => assert false,
+        }
+
+        // 5. break/continue outside loop/switch fails at compile time with exact Rust 0.8.0 "Unsyntactic break/continue"
+        let e5: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+            name: "brk.js",
+            code: "function f() { break }",
+        })
+        match e5.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: Unsyntactic break. Code must be plain JavaScript written as a program body.\n    at brk.js:1:16")
+            }
+            _ => assert false,
+        }
+        let e5c: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+            name: "cnt.js",
+            code: "function f() { continue }",
+        })
+        match e5c.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: Unsyntactic continue. Code must be plain JavaScript written as a program body.\n    at cnt.js:1:16")
+            }
+            _ => assert false,
+        }
+
+        // 6. Duplicate lexical let/const in same scope fails at compile time
+        let e6: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "duplet.js",
+            code: "let a = 1\nlet a = 2",
+        })
+        match e6.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+                assert error.line == 2u32
+            }
+            _ => assert false,
+        }
+
+        // 7. Legacy octal literal in strict mode fails at compile time with exact Rust 0.8.0 "Invalid number"
+        let e7: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+            name: "oct.js",
+            code: "function f() { \"use strict\"; return 017 }",
+        })
+        match e7.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: Invalid number. Code must be plain JavaScript written as a program body.\n    at oct.js:1:37")
+            }
+            _ => assert false,
+        }
+        let sloppy_oct: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "return 017",
+        })
+        match sloppy_oct.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 15.0f64,
+            _ => assert false,
+        }
+
+        // Sloppy `let = 3` compiles & runs cleanly; strict `let = 3` fails at compile time
+        let sloppy_let: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "var let = 0; function f() { let = 3; return let; } return f()",
+        })
+        match sloppy_let.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 3.0f64,
+            _ => assert false,
+        }
+        let sloppy_let_only: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "function f() { let = 3 } return 1",
+        })
+        match sloppy_let_only.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 1.0f64,
+            _ => assert false,
+        }
+        let strict_let: ps.Outcome = ps.run(base_spec, ps.Script {
+            name: "strict_let.js",
+            code: "function f() { \"use strict\"; let = 3 }",
+        })
+        match strict_let.result {
+            ps.RunResult.Failed { error } => {
+                assert error.kind == "ParseError"
+                assert error.message.starts_with("SyntaxError: ")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: Object.fromEntries label preservation + Key decision, and switch branch position" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        let lbl_spec: ps.RunSpec = ps.run_spec_default()
+        lbl_spec.labels = true
+        lbl_spec.derive_prefixes = ["p"]
+        lbl_spec.globals = [ps.Global.HostFn { name: "__h_inspect_labeled" }]
+
+        // 1. Object.fromEntries with labeled value: keeps label "p" on .host, ZERO Builtin decisions!
+        TthMockCtrl.reset()
+        let fe_val: ps.Outcome = ps.run(lbl_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "const x = __ps_label(\"blue\", \"p\")\nconst obj = Object.fromEntries([[\"host\", x]])\nreturn __h_inspect_labeled(obj.host)",
+        })
+        match fe_val.result {
+            ps.RunResult.Done { value } => assert (ps.Value.text(value) ?? "") == "blue|nlabels=1|nparts=0",
+            _ => assert false,
+        }
+        let fe_val_decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert fe_val_decs.len() == 0u64
+
+        // 2. Object.fromEntries with labeled key: asks Key decision (NOT Builtin)!
+        TthMockCtrl.reset()
+        let fe_key: ps.Outcome = ps.run(lbl_spec.clone(), ps.Script {
+            name: "<program>",
+            code: "const x = __ps_label(\"blue\", \"p\")\nreturn Object.fromEntries([[x, 1]])",
+        })
+        assert fe_key.result is ps.RunResult.Done { .. }
+        let fe_key_decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert fe_key_decs.len() == 1u64
+        assert fe_key_decs[0u64].kind is ps.DecisionKind.Key
+        assert fe_key_decs[0u64].labels.contains("p")
+
+        // 3. switch branch & comparison stamped at switch statement line (line 2), NOT case line (line 3)!
+        TthMockCtrl.reset()
+        let sw_out: ps.Outcome = ps.run(lbl_spec, ps.Script {
+            name: "<program>",
+            code: "const x = __ps_label(\"blue\", \"p\")\nswitch (x) {\n  case \"blue\": return 1\n  default: return 0\n}",
+        })
+        match sw_out.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 1.0f64,
+            _ => assert false,
+        }
+        let sw_drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let sw_decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert sw_drvs.len() == 1u64
+        assert sw_drvs[0u64].op == "===" && sw_drvs[0u64].at.line == 2u32 && sw_drvs[0u64].at.column == 1u32
+        assert sw_decs.len() == 1u64
+        assert (sw_decs[0u64].kind is ps.DecisionKind.Branch) && sw_decs[0u64].at.line == 2u32 && sw_decs[0u64].at.column == 1u32
+    }
+}
+
+test "thermite PR386: Response bodyUsed, body.cancel/getReader, blob, and multipart/urlencoded formData" {
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "<program>",
+            code: """
+// 1. Exact Dax repro: [typeof r.bodyUsed, typeof r.body, typeof r.formData] + r.body.cancel()
+const r1 = await fetch("https://api.example.test/hello");
+const info = [typeof r1.bodyUsed, typeof r1.body, typeof r1.formData];
+const usedBefore = r1.bodyUsed;
+if (!r1.bodyUsed && r1.body !== null) await r1.body.cancel();
+const usedAfterCancel = r1.bodyUsed;
+let doubleAfterCancel = "";
+try { await r1.text(); } catch (e) { doubleAfterCancel = e.name + ":" + e.message; }
+
+// 2. Double-read after .text() rejects
+const r2 = await fetch("https://api.example.test/hello");
+const txt = await r2.text();
+const usedAfterText = r2.bodyUsed;
+let doubleAfterText = "";
+try { await r2.json(); } catch (e) { doubleAfterText = e.name + ":" + e.message; }
+
+// 3. r.body.getReader() reads bytes and marks bodyUsed
+const r3 = await fetch("https://api.example.test/hello");
+const reader = r3.body.getReader();
+const c1 = await reader.read();
+const c2 = await reader.read();
+const usedAfterReader = r3.bodyUsed;
+
+// 4. multipart/form-data (Cloudflare Worker modules shape)
+const r4 = await fetch("https://api.example.test/worker-multipart");
+const fd = await r4.formData();
+const meta = fd.get("metadata");
+const mod = fd.get("worker.js");
+const modText = await mod.text();
+const modBytes = await mod.bytes();
+const modBuf = await mod.arrayBuffer();
+const allKeys = [...fd.keys()];
+const iterPairs = [];
+for (const [k, v] of fd) iterPairs.push(k + ":" + (typeof v === "string" ? v : v.name));
+const forEachSeen = [];
+fd.forEach((v, k) => forEachSeen.push(k));
+
+// 5. application/x-www-form-urlencoded formData()
+const r5 = await fetch("https://api.example.test/form-urlencoded");
+const fd2 = await r5.formData();
+
+return {
+  info,
+  usedBefore,
+  usedAfterCancel,
+  doubleAfterCancel,
+  txtOk: txt.includes("api.example.test"),
+  usedAfterText,
+  doubleAfterText,
+  readerChunkOk: !c1.done && c1.value instanceof Uint8Array && c1.value.length > 0 && c2.done,
+  usedAfterReader,
+  meta,
+  modName: mod.name,
+  modType: mod.type,
+  modSize: mod.size,
+  modText,
+  modBytesLen: modBytes.length,
+  modBufLen: modBuf.byteLength,
+  hasMeta: fd.has("metadata"),
+  hasMissing: fd.has("nope"),
+  getAllLen: fd.getAll("worker.js").length,
+  allKeys,
+  iterPairs,
+  forEachSeen,
+  urlFormA: fd2.get("a"),
+  urlFormB: fd2.get("b"),
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                // info = ["boolean", "object", "function"]
+                match values[0u64] {
+                    ps.Value.Array { items } => {
+                        assert items.len() == 3u64
+                        assert (ps.Value.text(items[0u64]) ?? "") == "boolean"
+                        assert (ps.Value.text(items[1u64]) ?? "") == "object"
+                        assert (ps.Value.text(items[2u64]) ?? "") == "function"
+                    }
+                    _ => assert false,
+                }
+                match values[1u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
+                match values[2u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[3u64]) ?? "") == "TypeError:The body was already read."
+                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[6u64]) ?? "") == "TypeError:The body was already read."
+                match values[7u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[8u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[9u64]) ?? "") == "{\"main_module\":\"worker.js\"}"
+                assert (ps.Value.text(values[10u64]) ?? "") == "worker.js"
+                assert (ps.Value.text(values[11u64]) ?? "") == "application/javascript+module"
+                match values[12u64] { ps.Value.Number { value: n } => assert n == 39.0f64, _ => assert false }
+                assert (ps.Value.text(values[13u64]) ?? "") == "export default { fetch() { return 1 } }"
+                match values[14u64] { ps.Value.Number { value: n } => assert n == 39.0f64, _ => assert false }
+                match values[15u64] { ps.Value.Number { value: n } => assert n == 39.0f64, _ => assert false }
+                match values[16u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[17u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
+                match values[18u64] { ps.Value.Number { value: n } => assert n == 1.0f64, _ => assert false }
+                match values[19u64] {
+                    ps.Value.Array { items } => {
+                        assert items.len() == 2u64
+                        assert (ps.Value.text(items[0u64]) ?? "") == "metadata"
+                        assert (ps.Value.text(items[1u64]) ?? "") == "worker.js"
+                    }
+                    _ => assert false,
+                }
+                match values[20u64] {
+                    ps.Value.Array { items } => {
+                        assert items.len() == 2u64
+                        assert (ps.Value.text(items[1u64]) ?? "") == "worker.js:worker.js"
+                    }
+                    _ => assert false,
+                }
+                match values[21u64] {
+                    ps.Value.Array { items } => assert items.len() == 2u64,
+                    _ => assert false,
+                }
+                assert (ps.Value.text(values[22u64]) ?? "") == "hello world"
+                assert (ps.Value.text(values[23u64]) ?? "") == "2"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: array destructuring iterator exhaustion in plan, world, and labels modes" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+        let script_code: str = """
+// 1. Exact Dax repro: empty array destructuring into 2+ bindings
+function handle(req, state) {
+  const [x, y] = [];
+  return { status: 200, body: [x, y], state };
+}
+const h = handle({}, { ok: true });
+
+// 2. Assignment destructuring, rest, defaults, holes, nested patterns
+let ax = 1, ay = 2;
+[ax, ay] = [];
+const [r1, r2, ...restEmpty] = [];
+const [d1, d2, d3 = 7] = [1];
+const [[n1], n2] = [[], 2];
+const [, , holeDef = 9, ...holeRest] = [];
+
+// 3. Generators & Set/Map iterators
+function* emptyGen() {}
+function* oneGen() { yield 11; }
+const [eg1, eg2, ...egRest] = emptyGen();
+const [og1, og2, og3 = 33, ...ogRest] = oneGen();
+const [s1, s2] = new Set();
+const [m1, m2] = new Map();
+
+// 4. Custom iterators: verify ECMA-262 IteratorStep/IteratorClose call counts
+function makeCustom(items, throwAt) {
+  const log = { next: 0, ret: 0 };
+  const iterable = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          log.next += 1;
+          if (throwAt === log.next) throw new Error("step-boom");
+          if (i < items.length) return { value: items[i++], done: false };
+          return { value: undefined, done: true };
+        },
+        return() {
+          log.ret += 1;
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
+  return { iterable, log };
+}
+
+// 4a. Immediately done custom iterator: next() called ONCE, return() called ZERO times
+const cEmpty = makeCustom([], -1);
+const [cx, cy, cz] = cEmpty.iterable;
+
+// 4b. Immediately done with hole + default + rest: next() ONCE, return() ZERO times
+const cHoleRest = makeCustom([], -1);
+const [ch1, , ch3 = 42, ...chRest] = cHoleRest.iterable;
+
+// 4c. 1-item custom iterator exhausted by ...rest: next() TWICE, return() ZERO times
+const cRestExhaust = makeCustom([10], -1);
+const [cr1, ...crRest] = cRestExhaust.iterable;
+
+// 4d. 2-item custom iterator NOT exhausted (early exit): next() ONCE, return() ONCE
+const cEarly = makeCustom([10, 20], -1);
+const [ce1] = cEarly.iterable;
+
+// 4e. Custom iterator whose next() throws: return() MUST NOT be called
+const cThrow = makeCustom([10, 20], 1);
+let threwMsg = "";
+try {
+  const [ct1, ct2] = cThrow.iterable;
+} catch (e) {
+  threwMsg = e.message;
+}
+
+// 4f. Custom iterator whose next() throws inside ...rest: return() MUST NOT be called
+const cRestThrow = makeCustom([10, 20], 2);
+let restThrewMsg = "";
+try {
+  const [crt1, ...crtRest] = cRestThrow.iterable;
+} catch (e) {
+  restThrewMsg = e.message;
+}
+
+return {
+  hOk: h.status === 200 && h.body.length === 2 && h.body[0] === undefined && h.body[1] === undefined && h.state.ok === true,
+  hJson: JSON.stringify(h.body),
+  assignOk: ax === undefined && ay === undefined,
+  restEmptyOk: r1 === undefined && r2 === undefined && Array.isArray(restEmpty) && restEmpty.length === 0,
+  defOk: d1 === 1 && d2 === undefined && d3 === 7,
+  nestedOk: n1 === undefined && n2 === 2,
+  holeOk: holeDef === 9 && Array.isArray(holeRest) && holeRest.length === 0,
+  genOk: eg1 === undefined && eg2 === undefined && egRest.length === 0 && og1 === 11 && og2 === undefined && og3 === 33 && ogRest.length === 0,
+  setMapOk: s1 === undefined && s2 === undefined && m1 === undefined && m2 === undefined,
+  cEmptyOk: cx === undefined && cy === undefined && cz === undefined && cEmpty.log.next === 1 && cEmpty.log.ret === 0,
+  cHoleRestOk: ch1 === undefined && ch3 === 42 && chRest.length === 0 && cHoleRest.log.next === 1 && cHoleRest.log.ret === 0,
+  cRestExhaustOk: cr1 === 10 && crRest.length === 0 && cRestExhaust.log.next === 2 && cRestExhaust.log.ret === 0,
+  cEarlyOk: ce1 === 10 && cEarly.log.next === 1 && cEarly.log.ret === 1,
+  cThrowOk: threwMsg === "step-boom" && cThrow.log.next === 1 && cThrow.log.ret === 0,
+  cRestThrowOk: restThrewMsg === "step-boom" && cRestThrow.log.next === 2 && cRestThrow.log.ret === 0,
+};
+"""
+
+        let destr_script: ps.Script = ps.Script { name: "destr.js", code: script_code }
+        // Run in: (0) Plan mode labels OFF, (1) World mode labels OFF, (2) Plan mode labels ON
+        let plan_off: ps.RunSpec = ps.run_spec_default()
+        plan_off.purpose = ps.Purpose.Plan
+        plan_off.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+
+        let world_off: ps.RunSpec = ps.run_spec_default()
+
+        let plan_on: ps.RunSpec = ps.run_spec_default()
+        plan_on.purpose = ps.Purpose.Plan
+        plan_on.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        plan_on.labels = true
+
+        let outs: Vec<ps.Outcome> = [
+            ps.run_pure(plan_off, destr_script),
+            ps.run_pure(world_off, destr_script),
+            ps.run_pure(plan_on, destr_script),
+        ]
+        for idx in 0..outs.len() {
+            match outs[idx].result {
+                ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                    match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                    assert (ps.Value.text(values[1u64]) ?? "") == "[null,null]"
+                    for k in 2u64..values.len() {
+                        match values[k] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                    }
+                }
+                _ => assert false,
+            }
+        }
+
+        // Also check labeled empty & 1-element arrays with labels ON
+        let lbl_spec: ps.RunSpec = ps.run_spec_default()
+        lbl_spec.purpose = ps.Purpose.Plan
+        lbl_spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        lbl_spec.labels = true
+        let lbl_out: ps.Outcome = ps.run_pure(lbl_spec, ps.Script {
+            name: "destr_lbl.js",
+            code: """
+const emptyL = __ps_label([], "pending:empty");
+const [lx, ly, ...lrest] = emptyL;
+const oneL = __ps_label([99], "pending:one");
+const [a1, a2, a3 = 5, ...arest] = oneL;
+return {
+  emptyOk: lx === undefined && ly === undefined && Array.isArray(lrest) && lrest.length === 0,
+  oneOk: a1 === 99 && a2 === undefined && a3 === 5 && Array.isArray(arest) && arest.length === 0,
+};
+""",
+        })
+        match lbl_out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            }
+            _ => assert false,
+        }
+
+        // Also test Dax's exact handle(req, state) repro via session API in plan mode
+        provide { ps.NoOs, ps.NoCodeStore } {
+            let rt: PsRuntime = rt_new()
+            rt.plan_mode = true
+            let s0: OutcomeData = rt_session_start(mut rt, "function handle(req, state) { const [x, y] = []; return { status: 200, body: [x, y], state } } return { handle }")
+            assert s0.ok
+            let s1: OutcomeData = rt_session_call(mut rt, "handle", "[{},{\"n\":1}]")
+            assert s1.ok
+            assert s1.value_json == "{\"status\":200,\"body\":[null,null],\"state\":{\"n\":1}}"
+        }
+    }
+}
+
+test "thermite PR386: StdSysOs fs.write honors explicit mode atomically and fs.stat masks 0o7777" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+        let pid: u32 = std.sys.Process.pid()
+        let dir: str = "/tmp/ps-mode-test-${pid}"
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir.clone()) }]
+
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "fs_mode.js",
+            code: """
+const p644 = __dir + "/f644.txt";
+const p755 = __dir + "/f755.sh";
+const p600 = __dir + "/f600.key";
+const p400 = __dir + "/f400.ro";
+const pdef = __dir + "/fdef.txt";
+
+await fs.write(p644, "hello 644", { mode: 0o644 });
+await fs.write(p755, "#!/bin/sh\\necho ok\\n", { mode: 0o755 });
+await fs.write(p600, "top-secret", { mode: 0o600 });
+await fs.write(p400, "readonly-data", { mode: 0o400 });
+await fs.write(pdef, "default-mode");
+
+const s644 = await fs.stat(p644);
+const s755 = await fs.stat(p755);
+const s600 = await fs.stat(p600);
+const s400 = await fs.stat(p400);
+const sdef = await fs.stat(pdef);
+const roText = await fs.read(p400, "utf8");
+
+// Overwriting existing 0o600 file with explicit 0o644 updates mode atomically
+await fs.write(p600, "now-public", { mode: 0o644 });
+const s600After = await fs.stat(p600);
+const txtAfter = await fs.read(p600, "utf8");
+
+await fs.remove(__dir, { recursive: true });
+
+return {
+  m644: s644.mode,
+  m755: s755.mode,
+  m600: s600.mode,
+  m400: s400.mode,
+  mdef: sdef.mode,
+  roText,
+  m600After: s600After.mode,
+  txtAfter,
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Number { value: n } => assert n == 420.0f64, _ => assert false } // 0o644
+                match values[1u64] { ps.Value.Number { value: n } => assert n == 493.0f64, _ => assert false } // 0o755
+                match values[2u64] { ps.Value.Number { value: n } => assert n == 384.0f64, _ => assert false } // 0o600
+                match values[3u64] { ps.Value.Number { value: n } => assert n == 256.0f64, _ => assert false } // 0o400
+                match values[4u64] {
+                    ps.Value.Number { value: n } => {
+                        let m: u64 = n.to_u64()
+                        // Must be masked to 0o7777 (no S_IFREG bits) and owner rw (0o600) set
+                        assert m <= 4095u64 && (m & 384u64) == 384u64
+                    }
+                    _ => assert false,
+                }
+                assert (ps.Value.text(values[5u64]) ?? "") == "readonly-data"
+                match values[6u64] { ps.Value.Number { value: n } => assert n == 420.0f64, _ => assert false } // 0o644
+                assert (ps.Value.text(values[7u64]) ?? "") == "now-public"
+            }
+            ps.RunResult.Failed { error } => {
+                assert error.message == "UNEXPECTED_OK"
+            }
+            _ => assert false,
+        }
+
+        // Verify restricted fs_roots masks setuid/setgid/sticky bits (0o4755 -> 0o755) via StdSysOs
+        let rdir: str = "/tmp/ps-mode-restricted-${pid}"
+        let _ = try std.sys.Fs.make_dir_all(rdir)
+        provide { ps.StdSysOs, ps.NoCodeStore } {
+            let rt: PsRuntime = rt_new()
+            let cfg: StdConfig = std_config_default()
+            cfg.enabled = true
+            cfg.cwd = rdir.clone()
+            cfg.fs_restricted = true
+            cfg.fs_roots = [rdir.clone()]
+            rt.std_cfg = cfg
+            let rout: OutcomeData = rt_eval(mut rt, """
+await fs.write("suid.bin", "payload", { mode: 0o4755 });
+const st = await fs.stat("suid.bin");
+await fs.remove("suid.bin");
+return st.mode;
+""")
+            let _ = try std.sys.Fs.remove_tree(rdir)
+            assert rout.ok
+            assert rout.value_json == "493" // 0o755
+        }
+    }
+}
+
+test "thermite PR386: process.exec OS-pipe stdin (no /tmp, no /bin/sh, >256KiB, EPIPE, NUL, VM timeout cap)" {
+    provide { ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host, std.sys.ProcSys } {
+        let tok: str = ps.Secrets.seal(std.bytes.of_str("pipe_secret_val_987"))
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
+
+        let out: ps.Outcome = ps.run_direct(spec.clone(), ps.Script {
+            name: "proc_pipe.js",
+            code: """
+// 1. Secret piped over OS pipe: reaches child (exact 19 bytes via wc -c), redacted in stdout, 0 /tmp/ps-stdin-* files
+const wc = await process.exec(["/usr/bin/wc", "-c"], { stdin: __tok });
+const echoSec = await process.exec(["/bin/cat"], { stdin: "got:" + __tok });
+const tmpEntries = await fs.list("/tmp");
+const leakedTmp = tmpEntries.some((e) => e.name.startsWith("ps-stdin-"));
+
+// 2. Large >256 KiB bidirectional stdin -> stdout through /bin/cat (no pipe-buffer deadlock!)
+const big = "0123456789abcdef".repeat(19200); // 307,200 bytes
+const catBig = await process.exec(["/bin/cat"], { stdin: big });
+
+// 3. Early-exiting child (EPIPE): 256 KiB into /usr/bin/true and /usr/bin/head -c 5
+const big2 = "ABCDEFGHIJKLMNOP".repeat(16384); // 262,144 bytes
+const earlyTrue = await process.exec(["/usr/bin/true"], { stdin: big2 });
+const earlyHead = await process.exec(["/usr/bin/head", "-c", "5"], { stdin: big2 });
+
+// 4. Direct exec without /bin/sh: shell metacharacters preserved verbatim, missing binary -> ENOENT (not sh 127)
+const meta = await process.exec(["/bin/echo", "$$HOME", "$$(id)", "a b", "'q'"], { stdin: "x" });
+let missingCode = "";
+try {
+  await process.exec(["/nonexistent-ps-pipe-bin-xyz"], { stdin: "hi" });
+} catch (e) {
+  missingCode = e.code || e.name;
+}
+
+// 5. Explicit empty stdin, binary NUL bytes, cwd, custom env, command timeoutMs
+const emptyIn = await process.exec(["/bin/cat"], { stdin: "" });
+const nulIn = await process.exec(["/usr/bin/wc", "-c"], { stdin: new Uint8Array([0, 1, 2, 0, 255]) });
+const cwdRes = await process.exec(["/bin/pwd"], { cwd: "/tmp", stdin: "" });
+const envRes = await process.exec(["/usr/bin/printenv", "PS_PIPE_ENV"], { env: { PS_PIPE_ENV: "ok_val" }, stdin: "" });
+let cmdTimedOut = "";
+try {
+  await process.exec(["/bin/sleep", "5"], { stdin: "ignored", timeoutMs: 80 });
+} catch (e) {
+  cmdTimedOut = e.name;
+}
+
+// 6. 50 consecutive piped process.exec calls (FD leak smoke)
+let loopOk = true;
+for (let i = 0; i < 50; i++) {
+  const r = await process.exec(["/bin/cat"], { stdin: "iter-" + i });
+  if (r.code !== 0 || r.stdout !== "iter-" + i) { loopOk = false; break; }
+}
+
+return {
+  wcBytes: Number(wc.stdout.trim()),
+  echoRedacted: echoSec.stdout,
+  leakedTmp,
+  bigOk: catBig.code === 0 && catBig.stdout.length === big.length && catBig.stdout.startsWith("0123456789abcdef") && catBig.stdout.endsWith("0123456789abcdef"),
+  earlyTrueCode: earlyTrue.code,
+  earlyHeadOk: earlyHead.code === 0 && earlyHead.stdout === "ABCDE",
+  metaOut: meta.stdout.trim(),
+  missingCode,
+  emptyOk: emptyIn.code === 0 && emptyIn.stdout === "",
+  nulBytes: Number(nulIn.stdout.trim()),
+  cwdOk: cwdRes.code === 0 && cwdRes.stdout.trim().endsWith("/tmp"),
+  envOk: envRes.code === 0 && envRes.stdout.trim() === "ok_val",
+  cmdTimedOut,
+  loopOk,
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Number { value: n } => assert n == 19.0f64, _ => assert false }
+                assert (ps.Value.text(values[1u64]) ?? "") == "got:[secret]"
+                match values[2u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
+                match values[3u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[4u64] { ps.Value.Number { value: n } => assert n == 0.0f64, _ => assert false }
+                match values[5u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[6u64]) ?? "") == "$$HOME $$(id) a b 'q'"
+                assert (ps.Value.text(values[7u64]) ?? "") == "ENOENT"
+                match values[8u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[9u64] { ps.Value.Number { value: n } => assert n == 5.0f64, _ => assert false }
+                match values[10u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[11u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[12u64]) ?? "") == "TimeoutError"
+                match values[13u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+            }
+            ps.RunResult.Failed { error } => assert error.message == "EXPECT_OK",
+            _ => assert false,
+        }
+
+        // 7. VM timeoutMs caps process.exec even when command timeoutMs is omitted or much larger!
+        let t0: u64 = std.sys.Clock.now()
+        let vm_to_spec: ps.RunSpec = ps.run_spec_default()
+        vm_to_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        vm_to_spec.limits.timeout_ms = .Some(150u64)
+        let vm_to_out: ps.Outcome = ps.run_direct(vm_to_spec, ps.Script {
+            name: "proc_vm_timeout.js",
+            code: "await process.exec(['/bin/sleep', '10'], { timeoutMs: 30000 }); return 1;",
+        })
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        match vm_to_out.result {
+            ps.RunResult.Failed { error } => assert error.kind == "TimeoutExceeded",
+            _ => assert false,
+        }
+        assert elapsed_ms < 2000u64
+    }
+}
+
+test "thermite PR386: FormData, Blob, File globals and fetch multipart body with sealed secrets" {
+    provide { TthMockCtrlMem, TthMockHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        let sec: str = ps.Secrets.seal(std.bytes.of_str("cf_secret\"token\\42"))
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.bindings = [ps.Global.Value { name: "__sec", value: ps.str(sec.clone()) }]
+
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "formdata_upload.js",
+            code: """
+const b1 = new Blob([JSON.stringify({ main_module: "worker.js", bindings: [{ name: "API_KEY", text: __sec }] })], { type: "application/json" });
+const f1 = new File(["export default { fetch() { return new Response('ok'); } }"], "worker.js", { type: "application/javascript+module" });
+const sl = f1.slice(0, 14, "text/plain");
+
+const form = new FormData();
+form.append("metadata", b1);
+form.append("worker.js", f1);
+form.append("note", "line1\\nline2");
+form.append("extra", "a");
+form.append("extra", "b");
+form.set("extra", "replaced");
+form.append("drop", "bye");
+form.delete("drop");
+
+const metaEntry = form.get("metadata");
+const keys = [...form.keys()];
+
+await fetch("https://api.example.test/workers/upload", {
+  method: "PUT",
+  body: form,
+});
+
+return {
+  instBlob: b1 instanceof Blob,
+  instFile: f1 instanceof File && f1 instanceof Blob,
+  instForm: form instanceof FormData,
+  metaWrappedFile: metaEntry instanceof File && metaEntry.name === "blob" && metaEntry.type === "application/json",
+  sliceText: await sl.text(),
+  sliceType: sl.type,
+  hasExtra: form.has("extra"),
+  hasDrop: form.has("drop"),
+  extraAll: form.getAll("extra"),
+  keys,
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[2u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[3u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[4u64]) ?? "") == "export default"
+                assert (ps.Value.text(values[5u64]) ?? "") == "text/plain"
+                match values[6u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[7u64] { ps.Value.Bool { value: b } => assert !b, _ => assert false }
+                match values[8u64] {
+                    ps.Value.Array { items } => {
+                        assert items.len() == 1u64 && (ps.Value.text(items[0u64]) ?? "") == "replaced"
+                    }
+                    _ => assert false,
+                }
+                match values[9u64] {
+                    ps.Value.Array { items } => assert items.len() == 4u64,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+
+        // Inspect outgoing ps.FetchRequest: exact Content-Type boundary + JSON-escaped revealed secret!
+        let reqs: Vec<ps.FetchRequest> = TthMockCtrl.fetches_snapshot()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].method == "PUT"
+        let ct: str = ""
+        for i in 0..reqs[0u64].headers.len() {
+            if std_ascii_lower(reqs[0u64].headers[i].name) == "content-type" {
+                ct = reqs[0u64].headers[i].value.clone()
+            }
+        }
+        assert ct.starts_with("multipart/form-data; boundary=----psychoscriptFormBoundary")
+        let body_txt: str = std.text.from_utf8_lossy(reqs[0u64].body.view_of())
+        assert body_txt.contains("Content-Disposition: form-data; name=\"metadata\"; filename=\"blob\"\r\nContent-Type: application/json\r\n\r\n")
+        assert body_txt.contains("Content-Disposition: form-data; name=\"worker.js\"; filename=\"worker.js\"\r\nContent-Type: application/javascript+module\r\n\r\n")
+        // Secret inside application/json part MUST be revealed with JSON string escaping!
+        assert body_txt.contains("\"text\":\"cf_secret\\\"token\\\\42\"")
+        assert !body_txt.contains("__secret_")
+        // Text field line breaks normalized to CRLF
+        assert body_txt.contains("Content-Disposition: form-data; name=\"note\"\r\n\r\nline1\r\nline2\r\n")
+    }
+}
+
+test "thermite PR386: fs.read multiline regex seal on CRLF INI file strips CR identically to LF" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+        let pid: u32 = std.sys.Process.pid()
+        let dir: str = "/tmp/ps-crlf-seal-${pid}"
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir.clone()) }]
+
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "crlf_seal.js",
+            code: """
+const SECRET_LINES = /^[ \\t]*aws_(?:secret_access_key|session_token|security_token)[ \\t]*=[ \\t]*(.*?)[ \\t]*$/gim;
+const lfPath = __dir + "/creds_lf.ini";
+const crlfPath = __dir + "/creds_crlf.ini";
+const outLf = __dir + "/rev_lf.txt";
+const outCrlf = __dir + "/rev_crlf.txt";
+
+const iniLf = "[default]\\naws_access_key_id = AKIA123\\naws_secret_access_key = super_secret_key_xyz\\naws_session_token = tok_abc_123\\n";
+const iniCrlf = "[default]\\r\\naws_access_key_id = AKIA123\\r\\naws_secret_access_key = super_secret_key_xyz\\r\\naws_session_token = tok_abc_123\\r\\n";
+
+await fs.write(lfPath, iniLf);
+await fs.write(crlfPath, iniCrlf);
+
+const sealedLf = await fs.read(lfPath, { seal: SECRET_LINES });
+const sealedCrlf = await fs.read(crlfPath, { seal: SECRET_LINES });
+
+// Extract the handle values by INI line parsing (just like Thermite's parseIni)
+const getVal = (txt, key) => {
+  for (const line of txt.split(/\\r?\\n/)) {
+    const at = line.indexOf("=");
+    if (at > 0 && line.slice(0, at).trim() === key) return line.slice(at + 1).trim();
+  }
+  return "";
+};
+const hLf = getVal(sealedLf, "aws_secret_access_key");
+const hCrlf = getVal(sealedCrlf, "aws_secret_access_key");
+const tCrlf = getVal(sealedCrlf, "aws_session_token");
+
+// Reveal handles via fs.write and read back raw bytes to verify ZERO trailing \\r!
+await fs.write(outLf, hLf);
+await fs.write(outCrlf, hCrlf);
+const revLf = await fs.read(outLf, "utf8");
+const revCrlf = await fs.read(outCrlf, "utf8");
+
+// Also write session token and verify exact length without \\r
+const outTok = __dir + "/rev_tok.txt";
+await fs.write(outTok, tCrlf);
+const revTok = await fs.read(outTok, "utf8");
+
+await fs.remove(__dir, { recursive: true });
+return {
+  sealedHasNoPlaintext: !sealedCrlf.includes("super_secret_key_xyz") && !sealedCrlf.includes("tok_abc_123"),
+  crlfKeptLineBreaks: sealedCrlf.includes("\\r\\n"),
+  revLf,
+  revCrlf,
+  sameExact: revLf === revCrlf && revCrlf === "super_secret_key_xyz" && revCrlf.length === 20,
+  revTok,
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[2u64]) ?? "") == "super_secret_key_xyz"
+                assert (ps.Value.text(values[3u64]) ?? "") == "super_secret_key_xyz"
+                match values[4u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[5u64]) ?? "") == "tok_abc_123"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: deterministic zip.create and zip.read verified with Python zipfile" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+        let pid: u32 = std.sys.Process.pid()
+        let zip_path: str = "/tmp/ps-zip-verify-${pid}.zip"
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.bindings = [ps.Global.Value { name: "__zipPath", value: ps.str(zip_path.clone()) }]
+
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "zip_test.js",
+            code: """
+const bigJs = "export const handler = async () => ({ statusCode: 200, body: 'hello-lambda' });\\n".repeat(40);
+const entries = [
+  { name: "index.js", data: bigJs, mode: 0o644 },
+  { name: "bin/", data: new Uint8Array(0), mode: 0o755 },
+  { name: "bin/run", data: "#!/bin/sh\\n", mode: 0o755 },
+  { name: "empty.txt", data: "" },
+  { name: "raw.bin", data: new Uint8Array([0, 1, 2, 254, 255]), mode: 0o600 },
+];
+const z1 = await zip.create(entries);
+const z2 = await zip.create(entries);
+let sameBytes = z1.length === z2.length;
+for (let i = 0; i < z1.length && sameBytes; i++) {
+  if (z1[i] !== z2[i]) sameBytes = false;
+}
+
+// Large compressible entry MUST deflate smaller than raw
+const compressedSmaller = z1.length < bigJs.length;
+
+// Round-trip through zip.read
+const back = await zip.read(z1);
+const dec = new TextDecoder();
+const roundTripOk =
+  back.length === 5 &&
+  back[0].name === "index.js" && dec.decode(back[0].data) === bigJs && back[0].mode === 0o100644 &&
+  back[1].name === "bin/" && back[1].data.length === 0 && back[1].mode === 0o040755 &&
+  back[2].name === "bin/run" && dec.decode(back[2].data) === "#!/bin/sh\\n" && back[2].mode === 0o100755 &&
+  back[3].name === "empty.txt" && back[3].data.length === 0 && back[3].mode === 0o100644 &&
+  back[4].name === "raw.bin" && back[4].data.length === 5 && back[4].data[4] === 255 && back[4].mode === 0o100600;
+
+// Write to disk and verify with Python's zipfile module as an independent outside judge!
+await fs.write(__zipPath, z1);
+const py = await process.exec([
+  "/usr/bin/python3", "-c",
+  "import zipfile, sys; z = zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; infos = z.infolist(); assert [(i.filename, i.external_attr >> 16) for i in infos] == [('index.js', 0o100644), ('bin/', 0o040755), ('bin/run', 0o100755), ('empty.txt', 0o100644), ('raw.bin', 0o100600)]; assert z.read('raw.bin') == bytes([0,1,2,254,255]); assert z.read('bin/run') == b'#!/bin/sh' + bytes([10]); print('PY_ZIP_OK')",
+  __zipPath,
+]);
+await fs.remove(__zipPath);
+
+return {
+  isUint8: z1 instanceof Uint8Array,
+  sameBytes,
+  compressedSmaller,
+  roundTripOk,
+  pyInfo: "code=" + py.code + "|out=" + py.stdout.trim() + "|err=" + py.stderr.trim(),
+};
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                match values[0u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[1u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[2u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                match values[3u64] { ps.Value.Bool { value: b } => assert b, _ => assert false }
+                assert (ps.Value.text(values[4u64]) ?? "") == "code=0|out=PY_ZIP_OK|err="
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "thermite PR386: diag_line_col_indexed matches diag_line_col byte-for-byte on UTF-8, emoji, LF, CRLF, CR" {
+    let sample: str = "abc\n\r\ncafé 日本語 🚀!\rstill-same-line\nlast\n"
+    let starts: Vec<u32> = diag_build_line_starts(sample)
+    assert starts.len() == 5u64
+    let i: u64 = 0u64
+    while i <= sample.len {
+        let off: u32 = i.to_u32()
+        let a: (u32, u32) = diag_line_col(sample, off)
+        let b: (u32, u32) = diag_line_col_indexed(sample, starts, off)
+        assert a.0 == b.0 && a.1 == b.1
+        i += 1u64
+    }
+    // Also verify empty source & past-end offset
+    let empty_starts: Vec<u32> = diag_build_line_starts("")
+    let ea: (u32, u32) = diag_line_col("", 10u32)
+    let eb: (u32, u32) = diag_line_col_indexed("", empty_starts, 10u32)
+    assert ea.0 == eb.0 && ea.1 == eb.1
+    let oa: (u32, u32) = diag_line_col(sample, 9999u32)
+    let ob: (u32, u32) = diag_line_col_indexed(sample, starts, 9999u32)
+    assert oa.0 == ob.0 && oa.1 == ob.1
+}
+
+/// Mock worker-shareable `std.sys.Env` layer (mirrors Thermite's `WorkerEnv` in `apply_worker_host.blood`).
+priv layer TthWorkerEnv: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+/// Mock worker-shareable `std.sys.Process` layer (mirrors Thermite's `WorkerProcess` in `apply_worker_host.blood`)
+/// proving `ps.run` (no stdin) ALSO compiles with zero `worker_violation` on stock Blood 0.0.4!
+priv layer TthWorkerProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
+    }
+    fn pid() -> u32 { std.os.current_pid() }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.EINVAL } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "thermite PR386: ps.run_direct runs process.exec in true parallel across fork workers on stock Blood 0.0.2" {
+    provide {
+        std.tasks.BlockingTasks,
+        ps.NoHost,
+        TthSecretsCtrlMem,
+        TthMockSecrets,
+        std.sys.SystemFs,
+        TthWorkerEnv,
+        std.sys.SystemRandom,
+        TthWorkerProcess,
+        std.sys.SystemNet,
+        std.sys.SystemDns,
+        std.sys.SystemClock,
+        std.sys.SystemTime,
+        std.sys.ProcSys,
+    } {
+        let tok: str = ps.Secrets.seal(std.bytes.of_str("worker_pipe_secret"))
+        let t0: u64 = std.sys.Clock.now()
+        let ok_sleep1: bool = false
+        let ok_sleep2: bool = false
+        let ok_pipe: bool = false
+        let ok_run: bool = false
+        scope {
+            let w1 = fork {
+                let spec: ps.RunSpec = ps.run_spec_default()
+                spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+                let out: ps.Outcome = ps.run_direct(spec, ps.Script {
+                    name: "w1.js",
+                    code: "const r = await process.exec(['/bin/sleep', '0.2']); return r.code === 0;",
+                })
+                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+            }
+            let w2 = fork {
+                let spec: ps.RunSpec = ps.run_spec_default()
+                spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+                let out: ps.Outcome = ps.run_direct(spec, ps.Script {
+                    name: "w2.js",
+                    code: "const r = await process.exec(['/bin/sleep', '0.2']); return r.code === 0;",
+                })
+                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+            }
+            let w3 = fork {
+                let spec: ps.RunSpec = ps.run_spec_default()
+                spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+                spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
+                let out: ps.Outcome = ps.run_direct(spec, ps.Script {
+                    name: "w3.js",
+                    code: """
+const wc = await process.exec(['/usr/bin/wc', '-c'], { stdin: __tok });
+const cat = await process.exec(['/bin/cat'], { stdin: 'p:' + __tok });
+return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
+""",
+                })
+                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+            }
+            // Also verify `ps.run` itself compiles with zero worker_violation inside `fork` on stock 0.0.2!
+            let w4 = fork {
+                let out: ps.Outcome = ps.run(ps.run_spec_default(), ps.Script {
+                    name: "w4.js",
+                    code: "return 21 * 2 === 42;",
+                })
+                match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
+            }
+            ok_sleep1 = w1.join_ok() ?? false
+            ok_sleep2 = w2.join_ok() ?? false
+            ok_pipe = w3.join_ok() ?? false
+            ok_run = w4.join_ok() ?? false
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert ok_sleep1 && ok_sleep2 && ok_pipe && ok_run
+        // Two 200ms sleeps running in parallel across OS workers finish well under 380ms (serialized >= 400ms)!
+        assert elapsed_ms < 380u64
+    }
+}
+
+test "thermite PR386: native label hooks skip JSON when record_events is false while preserving full Decision/Derivation parity" {
+    // 1. Native ps.run_pure (use_blood_host == true, record_events == false): exact typed Decision + Origin + Derivation
+    provide { TthMockCtrlMem, TthMockHost, ps.InternalSecrets, std.sys.Host } {
+        TthMockCtrl.reset()
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.purpose = ps.Purpose.Plan
+        spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
+        spec.labels = true
+        spec.derive_prefixes = ["pending:"]
+        spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }]
+
+        let out: ps.Outcome = ps.run_pure(spec, ps.Script {
+            name: "fast_hooks.js",
+            code: """
+const p = __h_pending_str();
+const d = p + "/suffix";
+if (d === "nope") { return 1; }
+return 2;
+""",
+        })
+        match out.result {
+            ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 2.0f64,
+            _ => assert false,
+        }
+        let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert drvs.len() == 2u64
+        assert drvs[0u64].op == "+" && drvs[0u64].at.line == 2u32
+        assert drvs[1u64].op == "===" && drvs[1u64].at.line == 3u32
+        assert decs.len() == 1u64
+        assert (decs[0u64].kind is ps.DecisionKind.Branch) && decs[0u64].at.line == 3u32
+        match decs[0u64].origin {
+            .Some(orig) => assert orig.op == "===" && orig.inputs.len() == 2u64,
+            .None => assert false,
+        }
+    }
+
+    // 2. Non-native rt_eval with record_events == true: JSON DecisionRecord & DerivationRecord remain intact
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Host } {
+        let rt: PsRuntime = rt_new()
+        rt.label_cfg.enabled = true
+        rt.label_cfg.record_events = true
+        rt.label_cfg.pick_prefixes = ["pending:"]
+        let o: OutcomeData = rt_session_start(mut rt, """
+const p = __ps_label("val", "pending:a");
+const d = p + "/x";
+if (d === "nope") { return { v: 1 }; }
+return { v: 2 };
+""")
+        assert o.ok
+        let rec_drvs: Vec<DerivationRecord> = rt_label_derivations(rt)
+        let rec_decs: Vec<DecisionRecord> = rt_label_decisions(rt)
+        assert rec_drvs.len() == 2u64
+        assert rec_drvs[0u64].op == "+" && rec_drvs[0u64].inputs_json.contains("pending:a")
+        assert rec_decs.len() == 1u64
+        assert rec_decs[0u64].has_origin && rec_decs[0u64].origin_op == "==="
+        assert rec_decs[0u64].origin_inputs_json.contains("nope")
+    }
+}

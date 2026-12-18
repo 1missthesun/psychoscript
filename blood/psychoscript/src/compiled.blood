@@ -1,0 +1,496 @@
+/// `ps.compiled`: Immutable, VM-independent compiled scripts and modules (`ps.Compiled`),
+/// plus `service ps.CodeStore` (`ps.CodeStoreMem` / `ps.NoCodeStore`) for reusing compiled
+/// bytecode across fresh VMs with zero shared mutable state.
+namespace ps;
+
+/// Maximum cached entries in `ps.CodeStoreMem` before resetting (bounds memory for dynamic code).
+const CODE_STORE_MAX_ENTRIES: u64 = 512u64
+
+/// An immutable, VM-independent compiled script or synchronous module.
+///
+/// Compiled against a fresh `str_table_new()`, storing all non-base string entries (`ATOM_BASE_COUNT..`)
+/// alongside the `ProgramData`. Instantiating into any fresh `Vm` remaps every `StrId >= ATOM_BASE_COUNT`
+/// into `vm.strs` in one linear pass with zero lexing, parsing, or compiling.
+struct ps.Compiled {
+    program: ProgramData
+    strings: Vec<StrEntry>
+    is_module: bool
+    labels: bool
+    source_bytes: u64
+    source_hash: u64
+}
+
+/// Thread-safe store for reusing immutable `ps.Compiled` scripts and `__ps_module` bytecode across
+/// fresh VMs. Keys are exact on `(is_module, labels, module_name, source)`.
+service ps.CodeStore {
+    fn get(is_module: bool, labels: bool, name: str, code: str) -> Option<ps.Compiled>;
+    fn put(compiled: ps.Compiled);
+}
+
+/// No-op cache layer used by `ps.run` / `ps.run_pure` / `ps.run_compiled` / `ps.run_pure_compiled`.
+layer ps.NoCodeStore: ps.CodeStore {
+    fn get(_is_module: bool, _labels: bool, _name: str, _code: str) -> Option<ps.Compiled> { .None }
+    fn put(_compiled: ps.Compiled) { () }
+}
+
+struct CodeStoreState {
+    entries: Vec<ps.Compiled>
+    buckets: Map<u64, Vec<u64>>
+}
+
+priv fn code_store_state_new() -> CodeStoreState {
+    CodeStoreState {
+        entries: [],
+        buckets: Map.new<u64, Vec<u64>>(),
+    }
+}
+
+/// Fast FNV-1a 64-bit hash over `(is_module, labels, name, code)` for bucket indexing.
+/// Lookup ALWAYS verifies exact string equality on `name` and `code` so collisions never mismatch.
+@overflow(wrap)
+fn compiled_key_hash(is_module: bool, labels: bool, name: str, code: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let tag: u64 = (if is_module { 1u64 } else { 0u64 }) | (if labels { 2u64 } else { 0u64 })
+    h = (h ^ tag) * 1099511628211u64
+    h = (h ^ name.len) * 1099511628211u64
+    let nb: [u8] = name
+    for i in 0..nb.len {
+        h = (h ^ nb[i].to_u64()) * 1099511628211u64
+    }
+    h = (h ^ 0xffu64) * 1099511628211u64
+    h = (h ^ code.len) * 1099511628211u64
+    let cb: [u8] = code
+    // Hash prefix, middle, and suffix for huge sources (> 4 KiB) + full length, then verify exact eq.
+    if cb.len <= 4096u64 {
+        for i in 0..cb.len {
+            h = (h ^ cb[i].to_u64()) * 1099511628211u64
+        }
+    } else {
+        for i in 0..1024u64 {
+            h = (h ^ cb[i].to_u64()) * 1099511628211u64
+        }
+        let mid: u64 = cb.len / 2u64 - 512u64
+        for i in mid..(mid + 1024u64) {
+            h = (h ^ cb[i].to_u64()) * 1099511628211u64
+        }
+        let tail: u64 = cb.len - 1024u64
+        for i in tail..cb.len {
+            h = (h ^ cb[i].to_u64()) * 1099511628211u64
+        }
+    }
+    h
+}
+
+/// Thread-safe in-memory `ps.CodeStore` layer. Provide once at a process root or per worker pool
+/// (`provide { ps.CodeStoreMem } { ... }`) to reuse compiled scripts and `__ps_module` bytecode.
+layer ps.CodeStoreMem(): ps.CodeStore {
+    let state: std.sync.Shared<std.sync.Mutex<CodeStoreState>> =
+        std.sync.Shared.new_mutex<CodeStoreState>(code_store_state_new());
+
+    fn get(is_module: bool, labels: bool, name: str, code: str) -> Option<ps.Compiled> {
+        let h: u64 = compiled_key_hash(is_module, labels, name, code)
+        std.sync.Shared.with_mutex<CodeStoreState, Option<ps.Compiled>>(state, |mut st: CodeStoreState| -> Option<ps.Compiled> {
+            match st.buckets.lookup(h) {
+                .None => .None,
+                .Some(idxs) => {
+                    for i in 0..idxs.len() {
+                        let at: u64 = idxs[i]
+                        if at < st.entries.len() {
+                            if st.entries[at].is_module == is_module
+                                && st.entries[at].labels == labels
+                                && st.entries[at].source_bytes == code.len
+                                && st.entries[at].program.module_name == name
+                                && st.entries[at].program.source == code
+                            {
+                                return .Some(st.entries[at].clone())
+                            }
+                        }
+                    }
+                    .None
+                }
+            }
+        })
+    }
+
+    fn put(compiled: ps.Compiled) {
+        let h: u64 = compiled.source_hash
+        std.sync.Shared.with_mutex<CodeStoreState, ()>(state, |mut st: CodeStoreState| {
+            // Avoid duplicate insert for the same exact key.
+            if st.buckets.lookup(h) is .Some(idxs) {
+                for i in 0..idxs.len() {
+                    let at: u64 = idxs[i]
+                    if at < st.entries.len() {
+                        if st.entries[at].is_module == compiled.is_module
+                            && st.entries[at].labels == compiled.labels
+                            && st.entries[at].source_bytes == compiled.source_bytes
+                            && st.entries[at].program.module_name == compiled.program.module_name
+                            && st.entries[at].program.source == compiled.program.source
+                        {
+                            return
+                        }
+                    }
+                }
+            }
+            if st.entries.len() >= CODE_STORE_MAX_ENTRIES {
+                st.entries = []
+                st.buckets = Map.new<u64, Vec<u64>>()
+            }
+            let idx: u64 = st.entries.len()
+            st.entries.push(compiled.clone())
+            let bucket: Vec<u64> = match st.buckets.lookup(h) {
+                .Some(existing) => existing.clone(),
+                .None => [],
+            }
+            bucket.push(idx)
+            st.buckets.insert(h, move bucket)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compilation into immutable `ps.Compiled`
+// ---------------------------------------------------------------------------
+
+/// Internal helper compiling `code` as either a script (`is_module == false`) or synchronous
+/// module (`is_module == true`) against a fresh `str_table_new()`.
+fn compiled_build(
+    name: str,
+    code: str,
+    is_module: bool,
+    labels: bool,
+    max_source_bytes: u64,
+) -> Result<ps.Compiled, Diagnostic> {
+    let eff_name: str = if name.len > 0u64 { name.clone() } else { "<program>" }
+    let strs: StrTable = str_table_new()
+    let comp: CompileResult = if is_module {
+        comp_compile_module_with(code, eff_name, max_source_bytes, labels, mut strs)
+    } else {
+        comp_compile_with(code, eff_name, max_source_bytes, labels, mut strs)
+    }
+    if !comp.ok {
+        return .Err(comp.error)
+    }
+    let tail_strings: Vec<StrEntry> = []
+    let base: u64 = ATOM_BASE_COUNT.to_u64()
+    if strs.entries.len() > base {
+        tail_strings.reserve(strs.entries.len() - base)
+        let i: u64 = base
+        while i < strs.entries.len() {
+            tail_strings.push(strs.entries[i].clone())
+            i += 1u64
+        }
+    }
+    let h: u64 = compiled_key_hash(is_module, labels, eff_name, code)
+    let prog: ProgramData = move comp.program
+    if prog.source.len > 0u64 {
+        prog.line_starts = diag_build_line_starts(prog.source)
+    }
+    .Ok(ps.Compiled {
+        program: move prog,
+        strings: move tail_strings,
+        is_module: is_module,
+        labels: labels,
+        source_bytes: code.len,
+        source_hash: h,
+    })
+}
+
+/// Compiles a script (`script.name`, `script.code`) into an immutable `ps.Compiled` reusable
+/// across fresh VMs.
+fn ps.compile_script(script: ps.Script, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
+    let eff_name: str = if script.name.len > 0u64 { script.name.clone() } else { "<program>" }
+    let lim_bytes: u64 = max_source_bytes ?? 262_144u64
+    if lim_bytes < 1u64 {
+        return .Err(ps.RunError {
+            kind: "InvalidLimit",
+            message: "maxSourceBytes must be a safe integer greater than or equal to 1.",
+            line: 0u32,
+            column: 0u32,
+            located: false,
+            suggestions: [],
+        })
+    }
+    match compiled_build(eff_name, script.code, false, labels, lim_bytes) {
+        .Ok(c) => .Ok(c),
+        .Err(d) => {
+            let formatted: Diagnostic = diag_format_parse_error(d, script.code, eff_name)
+            .Err(api_run_error_from_diag(formatted))
+        }
+    }
+}
+
+/// Compiles a synchronous module (`name`, `code` — top-level `await` refused, top-level `return`
+/// allowed) into an immutable `ps.Compiled` reusable across fresh VMs.
+fn ps.compile_module(name: str, code: str, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
+    let eff_name: str = if name.len > 0u64 { name.clone() } else { "<module>" }
+    let lim_bytes: u64 = max_source_bytes ?? 262_144u64
+    if lim_bytes < 1u64 {
+        return .Err(ps.RunError {
+            kind: "InvalidLimit",
+            message: "maxSourceBytes must be a safe integer greater than or equal to 1.",
+            line: 0u32,
+            column: 0u32,
+            located: false,
+            suggestions: [],
+        })
+    }
+    match compiled_build(eff_name, code, true, labels, lim_bytes) {
+        .Ok(c) => .Ok(c),
+        .Err(d) => {
+            let formatted: Diagnostic = diag_format_parse_error(d, code, eff_name)
+            .Err(api_run_error_from_diag(formatted))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast single-pass StrId remapping & instantiation into a fresh Vm
+// ---------------------------------------------------------------------------
+
+/// Interns/allocates every non-base string entry from `compiled.strings` into `vm.strs`,
+/// returning a dense `remap` table where `remap[sid - ATOM_BASE_COUNT]` is the new `StrId`.
+priv fn compiled_build_remap(mut vm: Vm, strings: Vec<StrEntry>) -> Vec<u32> {
+    let n: u64 = strings.len()
+    let remap: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let nid: u32 = if strings[i].has_lone_surrogates {
+            str_alloc_utf16(mut vm.strs, strings[i].utf16.clone())
+        } else if strings[i].interned {
+            str_intern(mut vm.strs, strings[i].utf8)
+        } else {
+            str_alloc(mut vm.strs, strings[i].utf8)
+        }
+        remap.push(nid)
+        i += 1u64
+    }
+    remap
+}
+
+@inline
+priv fn compiled_remap_sid(remap: Vec<u32>, sid: u32) -> u32 {
+    if sid < ATOM_BASE_COUNT { return sid }
+    let idx: u64 = (sid - ATOM_BASE_COUNT).to_u64()
+    if idx < remap.len() { return remap[idx] }
+    sid
+}
+
+/// Remaps every `StrId` operand of instruction `ins` across all 180 opcodes (`0..179`).
+@inline
+priv fn compiled_remap_inst_strs(ins: Inst, remap: Vec<u32>) -> Inst {
+    let op: u8 = ins.op
+    let a: u32 = ins.a
+    let b: u32 = ins.b
+    // Opcodes where operand `a` is always a StrId
+    if op == OP_GET_PROP
+        || op == OP_SET_PROP
+        || op == OP_DEL_PROP
+        || op == OP_GET_METHOD
+        || op == OP_DEFINE_FIELD
+        || op == OP_DEFINE_ACCESSOR
+        || op == OP_CLASS
+        || op == OP_DEFINE_METHOD
+        || op == OP_DEFINE_CLASS_FIELD
+        || op == OP_THROW_CONST
+        || op == OP_THROW_REF
+        || op == OP_THROW_TYPE
+        || op == OP_THROW_UNSUPPORTED
+        || op == OP_GET_PROP_LOCAL
+    {
+        return Inst { op: op, a: compiled_remap_sid(remap, a), b: b }
+    }
+    // Opcodes where operand `a` is conditionally a StrId
+    if op == OP_GET_SUPER || op == OP_SET_SUPER {
+        if (b & 1u32) == 0u32 {
+            return Inst { op: op, a: compiled_remap_sid(remap, a), b: b }
+        }
+        return ins
+    }
+    if op == OP_IMPORT {
+        if a != 0xffff_ffffu32 {
+            return Inst { op: op, a: compiled_remap_sid(remap, a), b: b }
+        }
+        return ins
+    }
+    // Opcodes where operand `b` holds a binding name StrId for TDZ errors
+    if op == OP_GET_LOCAL_CHK
+        || op == OP_GET_CELL_CHK
+        || op == OP_GET_UPVAL_CHK
+        || op == OP_CALL_UPVAL_1
+    {
+        if b != 0u32 {
+            return Inst { op: op, a: a, b: compiled_remap_sid(remap, b) }
+        }
+        return ins
+    }
+    ins
+}
+
+/// Instantiates a compiled main script into `vm` by remapping its strings into `vm.strs`
+/// and loading the remapped `ProgramData` directly into `vm`. Takes ownership of `compiled`
+/// to avoid cloning `ProgramData` twice on `CodeStore` hits.
+fn compiled_load_script_into_vm(mut vm: Vm, move compiled: ps.Compiled) {
+    let ps.Compiled { program: prog, strings, .. } = compiled
+    let remap: Vec<u32> = compiled_build_remap(mut vm, strings)
+    let has_remap: bool = remap.len() > 0u64
+
+    if has_remap {
+        for i in 0..prog.consts.len() {
+            let s: Slot = prog.consts[i]
+            if val_is_str(s) {
+                prog.consts[i] = val_str(compiled_remap_sid(remap, val_as_id(s)))
+            }
+        }
+        for i in 0..prog.const_strs.len() {
+            prog.const_strs[i] = compiled_remap_sid(remap, prog.const_strs[i])
+        }
+        for i in 0..prog.globals.len() {
+            prog.globals[i] = compiled_remap_sid(remap, prog.globals[i])
+        }
+        for i in 0..prog.regex_pats.len() {
+            prog.regex_pats[i] = compiled_remap_sid(remap, prog.regex_pats[i])
+        }
+        for i in 0..prog.templates.len() {
+            for j in 0..prog.templates[i].raw.len() {
+                prog.templates[i].raw[j] = compiled_remap_sid(remap, prog.templates[i].raw[j])
+            }
+            for j in 0..prog.templates[i].cooked.len() {
+                let ck: i32 = prog.templates[i].cooked[j]
+                if ck >= 0i32 {
+                    prog.templates[i].cooked[j] = compiled_remap_sid(remap, ck.to_u32()).to_i32()
+                }
+            }
+        }
+        for pi in 0..prog.protos.len() {
+            prog.protos[pi].name = compiled_remap_sid(remap, prog.protos[pi].name)
+            for ki in 0..prog.protos[pi].callees.len() {
+                let pair: (u32, u32) = prog.protos[pi].callees[ki]
+                prog.protos[pi].callees[ki] = (pair.0, compiled_remap_sid(remap, pair.1))
+            }
+            let clen: u64 = prog.protos[pi].code.len()
+            for ci in 0..clen {
+                prog.protos[pi].code[ci] = compiled_remap_inst_strs(prog.protos[pi].code[ci], remap)
+            }
+        }
+    }
+    vm_load_program(mut vm, move prog)
+}
+
+/// Instantiates a compiled module directly into `vm.program`, `vm.code_flat`, and `vm.ic`
+/// in a single combined string-remap + pool-offset merge pass (zero double cloning!).
+fn compiled_merge_module_into_vm(mut vm: Vm, compiled: ps.Compiled, mod_name: str, source: str) -> u32 {
+    let remap: Vec<u32> = compiled_build_remap(mut vm, compiled.strings)
+    let has_remap: bool = remap.len() > 0u64
+
+    let proto_base: u32 = vm.program.protos.len().to_u32()
+    let const_base: u32 = vm.program.consts.len().to_u32()
+    let str_base: u32 = vm.program.const_strs.len().to_u32()
+    let big_base: u32 = vm.program.const_bigints.len().to_u32()
+    let glob_base: u32 = vm.program.globals.len().to_u32()
+    let tpl_base: u32 = vm.program.templates.len().to_u32()
+    let re_base: u32 = vm.program.regex_pats.len().to_u32()
+    let ic_base: u64 = vm.ic.len()
+
+    let mod_id: u32 = (vm.extra_mod_names.len() + 1u64).to_u32()
+    vm.extra_mod_names.push(mod_name.clone())
+    vm.extra_mod_sources.push(source.clone())
+    vm.extra_mod_line_starts.push(compiled.program.line_starts.clone())
+
+    for i in 0..compiled.program.consts.len() {
+        let s: Slot = compiled.program.consts[i]
+        if has_remap && val_is_str(s) {
+            vm.program.consts.push(val_str(compiled_remap_sid(remap, val_as_id(s))))
+        } else {
+            vm.program.consts.push(s)
+        }
+    }
+    for i in 0..compiled.program.const_strs.len() {
+        let sid: u32 = compiled.program.const_strs[i]
+        vm.program.const_strs.push(if has_remap { compiled_remap_sid(remap, sid) } else { sid })
+    }
+    for i in 0..compiled.program.const_bigints.len() {
+        vm.program.const_bigints.push(compiled.program.const_bigints[i].clone())
+    }
+    for i in 0..compiled.program.globals.len() {
+        let sid: u32 = compiled.program.globals[i]
+        vm.program.globals.push(if has_remap { compiled_remap_sid(remap, sid) } else { sid })
+    }
+    for i in 0..compiled.program.templates.len() {
+        let site: TemplateSite = compiled.program.templates[i].clone()
+        if has_remap {
+            for j in 0..site.raw.len() {
+                site.raw[j] = compiled_remap_sid(remap, site.raw[j])
+            }
+            for j in 0..site.cooked.len() {
+                let ck: i32 = site.cooked[j]
+                if ck >= 0i32 {
+                    site.cooked[j] = compiled_remap_sid(remap, ck.to_u32()).to_i32()
+                }
+            }
+        }
+        vm.program.templates.push(move site)
+        vm.templates_cache.push(SLOT_UNINIT)
+    }
+    for i in 0..compiled.program.regex_pats.len() {
+        let pat: u32 = compiled.program.regex_pats[i]
+        vm.program.regex_pats.push(if has_remap { compiled_remap_sid(remap, pat) } else { pat })
+        vm.program.regex_flags.push(compiled.program.regex_flags[i])
+    }
+
+    let next_ic: u64 = ic_base
+    let np: u64 = compiled.program.protos.len()
+    for pi in 0..np {
+        let proto: FuncProto = compiled.program.protos[pi].clone()
+        proto.module_id = mod_id
+        if has_remap {
+            proto.name = compiled_remap_sid(remap, proto.name)
+            for ki in 0..proto.callees.len() {
+                let pair: (u32, u32) = proto.callees[ki]
+                proto.callees[ki] = (pair.0, compiled_remap_sid(remap, pair.1))
+            }
+        }
+        let clen: u64 = proto.code.len()
+        for ci in 0..clen {
+            let ins: Inst = if has_remap {
+                compiled_remap_inst_strs(proto.code[ci], remap)
+            } else {
+                proto.code[ci]
+            }
+            let op: u8 = ins.op
+            if op == OP_CONST || op == OP_MUL_CONST {
+                ins.a = ins.a + const_base
+            } else if op == OP_LOCAL_MUL_CONST {
+                ins.b = ins.b + const_base
+            } else if op == OP_STR {
+                ins.a = ins.a + str_base
+            } else if op == OP_BIGINT {
+                ins.a = ins.a + big_base
+            } else if op == OP_REGEXP {
+                ins.a = ins.a + re_base
+            } else if op == OP_TEMPLATE {
+                ins.a = ins.a + tpl_base
+            } else if op == OP_GET_GLOBAL || op == OP_TYPEOF_GLOBAL {
+                ins.a = ins.a + glob_base
+            } else if op == OP_CLOSURE {
+                ins.a = ins.a + proto_base
+            } else if op == OP_GET_PROP || op == OP_SET_PROP || op == OP_GET_METHOD || op == OP_DEFINE_FIELD {
+                ins.b = next_ic.to_u32()
+                next_ic += 1u64
+            } else if op == OP_GET_PROP_LOCAL {
+                let slot: u32 = ins.b & 0xffffu32
+                let ic: u32 = if next_ic < 65535u64 { next_ic.to_u32() } else { 65535u32 }
+                ins.b = slot | (ic << 16u32)
+                next_ic += 1u64
+            }
+            proto.code[ci] = ins
+        }
+        let off: u64 = vm.code_flat.len()
+        vm.proto_code_off.push(off)
+        for ci in 0..clen { vm.code_flat.push(proto.code[ci]) }
+        vm.program.protos.push(move proto)
+    }
+    while vm.ic.len() < next_ic {
+        vm.ic.push(0xffff_ffffu32)
+    }
+    proto_base
+}

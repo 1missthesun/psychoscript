@@ -1,0 +1,747 @@
+/// `std_zip`: Deterministic ZIP archive creation (`zip.create`) and reading (`zip.read`) matching
+/// `rust/crates/psychoscript-std/src/zip.rs` byte-for-byte.
+///
+/// - Entries keep their input order; timestamps are fixed at DOS zero (1980-01-01, `0x0021`),
+///   version made by Unix 2.0 (`(3 << 8) | 20`), UTF-8 filename flag (`0x0800`).
+/// - Pure-Blood RFC 1951 deflate (hash-chain LZ77 + fixed Huffman) with automatic stored fallback
+///   when deflating is not strictly smaller, and full RFC 1951 inflate (stored, fixed Huffman,
+///   dynamic Huffman) with CRC-32 (`std.hash.crc32`) and 1 GiB zip-bomb protection.
+namespace ps;
+
+const ZIP_LOCAL_HEADER: u32 = 0x0403_4b50u32
+const ZIP_CENTRAL_HEADER: u32 = 0x0201_4b50u32
+const ZIP_END_OF_DIR: u32 = 0x0605_4b50u32
+const ZIP_VERSION_NEEDED: u16 = 20u16
+const ZIP_VERSION_MADE_BY: u16 = 788u16        // (3 << 8) | 20 (Unix, 2.0)
+const ZIP_FLAG_UTF8: u16 = 0x0800u16
+const ZIP_METHOD_STORED: u16 = 0u16
+const ZIP_METHOD_DEFLATED: u16 = 8u16
+const ZIP_DOS_DATE: u16 = 0x0021u16            // 1980-01-01
+const ZIP_DEFAULT_FILE_MODE: u32 = 33188u32    // 0o100644
+const ZIP_DEFAULT_DIR_MODE: u32 = 16877u32     // 0o040755
+const ZIP_MAX_ARCHIVE_BYTES: u64 = 1_073_741_824u64 // 1 GiB
+
+struct ZipEntry {
+    name: str
+    data: Vec<u8>
+    mode: u32
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian helpers
+// ---------------------------------------------------------------------------
+
+priv fn zip_push_u16(mut b: std.bytes.Bytes, v: u16) {
+    b.push_byte((v & 0xffu16).to_u8())
+    b.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn zip_push_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte((v & 0xffu32).to_u8())
+    b.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn zip_read_u16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn zip_read_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32)
+        | (data[at + 3u64].to_u32() << 24u32)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1951 Deflate (hash-chain LZ77 + fixed Huffman codes, deterministic)
+// ---------------------------------------------------------------------------
+
+struct DeflateBitWriter {
+    out: std.bytes.Bytes
+    bit_buf: u64
+    bit_cnt: u32
+}
+
+priv fn dfw_put_bits(mut w: DeflateBitWriter, val: u32, nbits: u32) {
+    w.bit_buf = w.bit_buf | (val.to_u64() << w.bit_cnt.to_u64())
+    w.bit_cnt += nbits
+    while w.bit_cnt >= 8u32 {
+        w.out.push_byte((w.bit_buf & 0xffu64).to_u8())
+        w.bit_buf = w.bit_buf >> 8u64
+        w.bit_cnt -= 8u32
+    }
+}
+
+priv fn dfw_rev_bits(v: u32, n: u32) -> u32 {
+    let r: u32 = 0u32
+    let x: u32 = v
+    for _i in 0..n {
+        r = (r << 1u32) | (x & 1u32)
+        x = x >> 1u32
+    }
+    r
+}
+
+priv fn dfw_put_fixed_litlen(mut w: DeflateBitWriter, sym: u32) {
+    if sym <= 143u32 {
+        dfw_put_bits(mut w, dfw_rev_bits(0x30u32 + sym, 8u32), 8u32)
+    } else if sym <= 255u32 {
+        dfw_put_bits(mut w, dfw_rev_bits(0x190u32 + (sym - 144u32), 9u32), 9u32)
+    } else if sym <= 279u32 {
+        dfw_put_bits(mut w, dfw_rev_bits(sym - 256u32, 7u32), 7u32)
+    } else {
+        dfw_put_bits(mut w, dfw_rev_bits(0xc0u32 + (sym - 280u32), 8u32), 8u32)
+    }
+}
+
+priv fn dfw_emit_match(mut w: DeflateBitWriter, length: u32, dist: u32) {
+    // Length symbol (257..285) + extra bits (RFC 1951 §3.2.5)
+    let len_bases: [u32; 29] = [
+        3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32,
+        11u32, 13u32, 15u32, 17u32, 19u32, 23u32, 27u32, 31u32,
+        35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32, 115u32,
+        131u32, 163u32, 195u32, 227u32, 258u32,
+    ]
+    let len_extra: [u32; 29] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+        3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32,
+        5u32, 5u32, 5u32, 5u32, 0u32,
+    ]
+    let lidx: u64 = 28u64
+    if length < 258u32 {
+        let li: u64 = 0u64
+        while li < 28u64 {
+            if length < len_bases[li + 1u64] {
+                lidx = li
+                break
+            }
+            li += 1u64
+        }
+    }
+    dfw_put_fixed_litlen(mut w, 257u32 + lidx.to_u32())
+    let le: u32 = len_extra[lidx]
+    if le > 0u32 {
+        dfw_put_bits(mut w, length - len_bases[lidx], le)
+    }
+
+    // Distance symbol (0..29, 5-bit reversed code) + extra bits (RFC 1951 §3.2.5)
+    let dist_bases: [u32; 30] = [
+        1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 9u32, 13u32,
+        17u32, 25u32, 33u32, 49u32, 65u32, 97u32, 129u32, 193u32,
+        257u32, 385u32, 513u32, 769u32, 1025u32, 1537u32, 2049u32, 3073u32,
+        4097u32, 6145u32, 8193u32, 12289u32, 16385u32, 24577u32,
+    ]
+    let dist_extra: [u32; 30] = [
+        0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32,
+        3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32,
+        7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32,
+        11u32, 11u32, 12u32, 12u32, 13u32, 13u32,
+    ]
+    let didx: u64 = 29u64
+    let di: u64 = 0u64
+    while di < 29u64 {
+        if dist < dist_bases[di + 1u64] {
+            didx = di
+            break
+        }
+        di += 1u64
+    }
+    dfw_put_bits(mut w, dfw_rev_bits(didx.to_u32(), 5u32), 5u32)
+    let de: u32 = dist_extra[didx]
+    if de > 0u32 {
+        dfw_put_bits(mut w, dist - dist_bases[didx], de)
+    }
+}
+
+@overflow(wrap)
+priv fn zip_hash3(data: [u8], at: u64) -> u64 {
+    let v: u32 = (data[at].to_u32() << 16u32) | (data[at + 1u64].to_u32() << 8u32) | data[at + 2u64].to_u32()
+    ((v * 2654435761u32) >> 18u32).to_u64() & 16383u64
+}
+
+/// Compresses `data` as a single RFC 1951 fixed-Huffman deflate block using 3-byte hash-chain LZ77.
+/// Deterministic for any input; returns empty `Vec<u8>` for empty input.
+priv fn zip_deflate_raw(data: [u8]) -> Vec<u8> {
+    let n: u64 = data.len
+    if n == 0u64 { return [] }
+    let w: DeflateBitWriter = DeflateBitWriter {
+        out: std.bytes.Bytes.with_capacity(n),
+        bit_buf: 0u64,
+        bit_cnt: 0u32,
+    }
+    // BFINAL=1, BTYPE=01 (fixed Huffman) => 3 bits: 0b011 = 3
+    dfw_put_bits(mut w, 3u32, 3u32)
+    let head: Vec<u32> = Vec.filled<u32>(16384u64, 0xffff_ffffu32)
+    let prev: Vec<u32> = Vec.filled<u32>(32768u64, 0xffff_ffffu32)
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let best_len: u64 = 0u64
+        let best_dist: u64 = 0u64
+        if pos + 3u64 <= n {
+            let h: u64 = zip_hash3(data, pos)
+            let cand: u32 = head[h]
+            prev[pos & 32767u64] = cand
+            head[h] = pos.to_u32()
+            let max_len: u64 = if n - pos < 258u64 { n - pos } else { 258u64 }
+            let chain: u64 = 0u64
+            let cur: u32 = cand
+            while cur != 0xffff_ffffu32 && chain < 32u64 {
+                let cpos: u64 = cur.to_u64()
+                if pos <= cpos || pos - cpos > 32768u64 { break }
+                let dist: u64 = pos - cpos
+                // Quick check on byte at best_len before full scan
+                if best_len < max_len && data[cpos + best_len] == data[pos + best_len] && data[cpos] == data[pos] {
+                    let mlen: u64 = 0u64
+                    while mlen < max_len && data[cpos + mlen] == data[pos + mlen] {
+                        mlen += 1u64
+                    }
+                    if mlen >= 3u64 && mlen > best_len {
+                        best_len = mlen
+                        best_dist = dist
+                        if best_len >= 128u64 { break }
+                    }
+                }
+                let nxt: u32 = prev[cpos & 32767u64]
+                if nxt == cur { break }
+                cur = nxt
+                chain += 1u64
+            }
+        }
+        if best_len >= 3u64 {
+            dfw_emit_match(mut w, best_len.to_u32(), best_dist.to_u32())
+            // Insert intermediate positions into hash chain for better compression
+            let adv: u64 = 1u64
+            while adv < best_len {
+                let ip: u64 = pos + adv
+                if ip + 3u64 <= n {
+                    let ih: u64 = zip_hash3(data, ip)
+                    prev[ip & 32767u64] = head[ih]
+                    head[ih] = ip.to_u32()
+                }
+                adv += 1u64
+            }
+            pos += best_len
+        } else {
+            dfw_put_fixed_litlen(mut w, data[pos].to_u32())
+            pos += 1u64
+        }
+    }
+    // End-of-block symbol 256
+    dfw_put_fixed_litlen(mut w, 256u32)
+    if w.bit_cnt > 0u32 {
+        w.out.push_byte((w.bit_buf & 0xffu64).to_u8())
+    }
+    let bv: [u8] = w.out.view_of()
+    let res: Vec<u8> = Vec.with_capacity<u8>(bv.len)
+    for i in 0..bv.len { res.push(bv[i]) }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1951 Inflate (stored + fixed Huffman + dynamic Huffman, bounded)
+// ---------------------------------------------------------------------------
+
+struct InflateReader {
+    at: u64
+    bit_buf: u64
+    bit_cnt: u32
+}
+
+priv fn ifr_need(data: [u8], mut r: InflateReader, n: u32) -> bool {
+    while r.bit_cnt < n {
+        if r.at >= data.len { return false }
+        r.bit_buf = r.bit_buf | (data[r.at].to_u64() << r.bit_cnt.to_u64())
+        r.at += 1u64
+        r.bit_cnt += 8u32
+    }
+    true
+}
+
+priv fn ifr_bits(data: [u8], mut r: InflateReader, n: u32) -> Option<u32> {
+    if n == 0u32 { return .Some(0u32) }
+    if !ifr_need(data, mut r, n) { return .None }
+    let mask: u64 = (1u64 << n.to_u64()) - 1u64
+    let v: u32 = (r.bit_buf & mask).to_u32()
+    r.bit_buf = r.bit_buf >> n.to_u64()
+    r.bit_cnt -= n
+    .Some(v)
+}
+
+struct HuffTable {
+    counts: Vec<u32>   // lengths 0..=15
+    syms: Vec<u32>
+}
+
+priv fn huff_build(lengths: Vec<u8>) -> Option<HuffTable> {
+    let counts: Vec<u32> = Vec.filled<u32>(16u64, 0u32)
+    for i in 0..lengths.len() {
+        let l: u64 = lengths[i].to_u64()
+        if l > 15u64 { return .None }
+        counts[l] = counts[l] + 1u32
+    }
+    let offs: Vec<u32> = Vec.filled<u32>(16u64, 0u32)
+    let left: i32 = 1i32
+    let total: u32 = 0u32
+    for bits in 1u64..16u64 {
+        offs[bits] = total
+        let c: u32 = counts[bits]
+        total += c
+        left = (left << 1i32) - c.to_i32()
+        if left < 0i32 { return .None }
+    }
+    let syms: Vec<u32> = Vec.filled<u32>(total.to_u64(), 0u32)
+    for i in 0..lengths.len() {
+        let l: u64 = lengths[i].to_u64()
+        if l > 0u64 {
+            let slot: u64 = offs[l].to_u64()
+            syms[slot] = i.to_u32()
+            offs[l] = offs[l] + 1u32
+        }
+    }
+    .Some(HuffTable { counts: move counts, syms: move syms })
+}
+
+priv fn huff_decode(data: [u8], mut r: InflateReader, t: HuffTable) -> Option<u32> {
+    let code: u32 = 0u32
+    let first: u32 = 0u32
+    let idx: u32 = 0u32
+    for len in 1u64..16u64 {
+        let b: u32 = match ifr_bits(data, mut r, 1u32) { .Some(v) => v, .None => return .None }
+        code = (code << 1u32) | b
+        let cnt: u32 = t.counts[len]
+        if code >= first && code - first < cnt {
+            let pos: u64 = (idx + (code - first)).to_u64()
+            if pos < t.syms.len() { return .Some(t.syms[pos]) }
+            return .None
+        }
+        idx += cnt
+        first = (first + cnt) << 1u32
+    }
+    .None
+}
+
+priv fn zip_inflate_raw(data: [u8], max_out: u64) -> Result<Vec<u8>, str> {
+    let r: InflateReader = InflateReader { at: 0u64, bit_buf: 0u64, bit_cnt: 0u32 }
+    let out: Vec<u8> = []
+    let len_bases: [u32; 29] = [
+        3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32,
+        11u32, 13u32, 15u32, 17u32, 19u32, 23u32, 27u32, 31u32,
+        35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32, 115u32,
+        131u32, 163u32, 195u32, 227u32, 258u32,
+    ]
+    let len_extra: [u32; 29] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+        3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32,
+        5u32, 5u32, 5u32, 5u32, 0u32,
+    ]
+    let dist_bases: [u32; 30] = [
+        1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 9u32, 13u32,
+        17u32, 25u32, 33u32, 49u32, 65u32, 97u32, 129u32, 193u32,
+        257u32, 385u32, 513u32, 769u32, 1025u32, 1537u32, 2049u32, 3073u32,
+        4097u32, 6145u32, 8193u32, 12289u32, 16385u32, 24577u32,
+    ]
+    let dist_extra: [u32; 30] = [
+        0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32,
+        3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32,
+        7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32,
+        11u32, 11u32, 12u32, 12u32, 13u32, 13u32,
+    ]
+    let cl_order: [u64; 19] = [
+        16u64, 17u64, 18u64, 0u64, 8u64, 7u64, 9u64, 6u64, 10u64, 5u64,
+        11u64, 4u64, 12u64, 3u64, 13u64, 2u64, 14u64, 1u64, 15u64,
+    ]
+
+    loop {
+        let bfinal: u32 = match ifr_bits(data, mut r, 1u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }
+        let btype: u32 = match ifr_bits(data, mut r, 2u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }
+        if btype == 0u32 {
+            // Stored block: discard remaining bits in current byte
+            let skip: u32 = r.bit_cnt & 7u32
+            if skip > 0u32 {
+                r.bit_buf = r.bit_buf >> skip.to_u64()
+                r.bit_cnt -= skip
+            }
+            let lo: u32 = match ifr_bits(data, mut r, 16u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }
+            let nlo: u32 = match ifr_bits(data, mut r, 16u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }
+            if (lo ^ 0xffffu32) != nlo { return .Err("an entry doesn't inflate") }
+            let blen: u64 = lo.to_u64()
+            if out.len() + blen > max_out { return .Err("an entry's size doesn't match its header") }
+            for _k in 0..blen {
+                let bv: u32 = match ifr_bits(data, mut r, 8u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }
+                out.push(bv.to_u8())
+            }
+        } else if btype == 1u32 || btype == 2u32 {
+            let lit_lens: Vec<u8> = []
+            let dist_lens: Vec<u8> = []
+            if btype == 1u32 {
+                for i in 0..144u64 { lit_lens.push(8u8) }
+                for i in 144u64..256u64 { lit_lens.push(9u8) }
+                for i in 256u64..280u64 { lit_lens.push(7u8) }
+                for i in 280u64..288u64 { lit_lens.push(8u8) }
+                for i in 0..32u64 { dist_lens.push(5u8) }
+            } else {
+                let hlit: u64 = (match ifr_bits(data, mut r, 5u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }).to_u64() + 257u64
+                let hdist: u64 = (match ifr_bits(data, mut r, 5u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }).to_u64() + 1u64
+                let hclen: u64 = (match ifr_bits(data, mut r, 4u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }).to_u64() + 4u64
+                if hlit > 286u64 || hdist > 30u64 { return .Err("an entry doesn't inflate") }
+                let cl_lens: Vec<u8> = Vec.filled<u8>(19u64, 0u8)
+                for i in 0..hclen {
+                    let v: u32 = match ifr_bits(data, mut r, 3u32) { .Some(x) => x, .None => return .Err("an entry doesn't inflate") }
+                    cl_lens[cl_order[i]] = v.to_u8()
+                }
+                let cl_tbl: HuffTable = match huff_build(cl_lens) { .Some(t) => t, .None => return .Err("an entry doesn't inflate") }
+                let need_total: u64 = hlit + hdist
+                let all_lens: Vec<u8> = Vec.with_capacity<u8>(need_total)
+                while all_lens.len() < need_total {
+                    let sym: u32 = match huff_decode(data, mut r, cl_tbl) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }
+                    if sym < 16u32 {
+                        all_lens.push(sym.to_u8())
+                    } else if sym == 16u32 {
+                        if all_lens.len() == 0u64 { return .Err("an entry doesn't inflate") }
+                        let prev_l: u8 = all_lens[all_lens.len() - 1u64]
+                        let rep: u64 = (match ifr_bits(data, mut r, 2u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }).to_u64() + 3u64
+                        if all_lens.len() + rep > need_total { return .Err("an entry doesn't inflate") }
+                        for _k in 0..rep { all_lens.push(prev_l) }
+                    } else if sym == 17u32 {
+                        let rep: u64 = (match ifr_bits(data, mut r, 3u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }).to_u64() + 3u64
+                        if all_lens.len() + rep > need_total { return .Err("an entry doesn't inflate") }
+                        for _k in 0..rep { all_lens.push(0u8) }
+                    } else if sym == 18u32 {
+                        let rep: u64 = (match ifr_bits(data, mut r, 7u32) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }).to_u64() + 11u64
+                        if all_lens.len() + rep > need_total { return .Err("an entry doesn't inflate") }
+                        for _k in 0..rep { all_lens.push(0u8) }
+                    } else {
+                        return .Err("an entry doesn't inflate")
+                    }
+                }
+                for i in 0..hlit { lit_lens.push(all_lens[i]) }
+                for i in hlit..need_total { dist_lens.push(all_lens[i]) }
+            }
+            let lit_tbl: HuffTable = match huff_build(lit_lens) { .Some(t) => t, .None => return .Err("an entry doesn't inflate") }
+            let dist_tbl: HuffTable = match huff_build(dist_lens) { .Some(t) => t, .None => return .Err("an entry doesn't inflate") }
+            loop {
+                let sym: u32 = match huff_decode(data, mut r, lit_tbl) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }
+                if sym < 256u32 {
+                    if out.len() >= max_out { return .Err("an entry's size doesn't match its header") }
+                    out.push(sym.to_u8())
+                } else if sym == 256u32 {
+                    break
+                } else if sym <= 285u32 {
+                    let lidx: u64 = (sym - 257u32).to_u64()
+                    let le: u32 = len_extra[lidx]
+                    let lex: u32 = match ifr_bits(data, mut r, le) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }
+                    let mlen: u64 = (len_bases[lidx] + lex).to_u64()
+                    let dsym: u32 = match huff_decode(data, mut r, dist_tbl) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }
+                    if dsym >= 30u32 { return .Err("an entry doesn't inflate") }
+                    let didx: u64 = dsym.to_u64()
+                    let de: u32 = dist_extra[didx]
+                    let dex: u32 = match ifr_bits(data, mut r, de) { .Some(v) => v, .None => return .Err("an entry doesn't inflate") }
+                    let dist: u64 = (dist_bases[didx] + dex).to_u64()
+                    if dist == 0u64 || dist > out.len() { return .Err("an entry doesn't inflate") }
+                    if out.len() + mlen > max_out { return .Err("an entry's size doesn't match its header") }
+                    for _k in 0..mlen {
+                        let b: u8 = out[out.len() - dist]
+                        out.push(b)
+                    }
+                } else {
+                    return .Err("an entry doesn't inflate")
+                }
+            }
+        } else {
+            return .Err("an entry doesn't inflate")
+        }
+        if bfinal != 0u32 { break }
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// ZIP create / read matching `rust/crates/psychoscript-std/src/zip.rs`
+// ---------------------------------------------------------------------------
+
+priv fn zip_write_shared(mut out: std.bytes.Bytes, method: u16, crc: u32, csize: u32, usize_: u32, nlen: u16) {
+    zip_push_u16(mut out, ZIP_VERSION_NEEDED)
+    zip_push_u16(mut out, ZIP_FLAG_UTF8)
+    zip_push_u16(mut out, method)
+    zip_push_u16(mut out, 0u16)
+    zip_push_u16(mut out, ZIP_DOS_DATE)
+    zip_push_u32(mut out, crc)
+    zip_push_u32(mut out, csize)
+    zip_push_u32(mut out, usize_)
+    zip_push_u16(mut out, nlen)
+    zip_push_u16(mut out, 0u16) // no extra field
+}
+
+fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
+    if entries.len() > 65535u64 {
+        return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let dir: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+
+    for i in 0..entries.len() {
+        let raw: [u8] = entries[i].data.view_of()
+        let crc: u32 = std.hash.crc32(raw)
+        let packed: Vec<u8> = zip_deflate_raw(raw)
+        let use_deflate: bool = packed.len() > 0u64 && packed.len() < raw.len
+        let method: u16 = if use_deflate { ZIP_METHOD_DEFLATED } else { ZIP_METHOD_STORED }
+        let body_len: u64 = if use_deflate { packed.len() } else { raw.len }
+        let off64: u64 = out.len()
+        if off64 > 0xffff_ffffu64 || body_len > 0xffff_ffffu64 || raw.len > 0xffff_ffffu64 {
+            return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+        }
+        let name_b: [u8] = entries[i].name
+        if name_b.len > 65535u64 {
+            return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+        }
+        let csize: u32 = body_len.to_u32()
+        let usize_: u32 = raw.len.to_u32()
+        let nlen: u16 = name_b.len.to_u16()
+        let offset: u32 = off64.to_u32()
+
+        // Local file header + name + body
+        zip_push_u32(mut out, ZIP_LOCAL_HEADER)
+        zip_write_shared(mut out, method, crc, csize, usize_, nlen)
+        for k in 0..name_b.len { out.push_byte(name_b[k]) }
+        if use_deflate {
+            for k in 0..packed.len() { out.push_byte(packed[k]) }
+        } else {
+            for k in 0..raw.len { out.push_byte(raw[k]) }
+        }
+
+        // Central directory header
+        zip_push_u32(mut dir, ZIP_CENTRAL_HEADER)
+        zip_push_u16(mut dir, ZIP_VERSION_MADE_BY)
+        zip_write_shared(mut dir, method, crc, csize, usize_, nlen)
+        // comment len (2) + disk start (2) + internal attrs (2) = 6 zero bytes
+        for _z in 0..6u64 { dir.push_byte(0u8) }
+        zip_push_u32(mut dir, entries[i].mode << 16u32)
+        zip_push_u32(mut dir, offset)
+        for k in 0..name_b.len { dir.push_byte(name_b[k]) }
+    }
+
+    let dir_off64: u64 = out.len()
+    let dir_sz64: u64 = dir.len()
+    if dir_off64 > 0xffff_ffffu64 || dir_sz64 > 0xffff_ffffu64 {
+        return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+    }
+    let dir_v: [u8] = dir.view_of()
+    for k in 0..dir_v.len { out.push_byte(dir_v[k]) }
+
+    // End of central directory record
+    zip_push_u32(mut out, ZIP_END_OF_DIR)
+    for _z in 0..4u64 { out.push_byte(0u8) }
+    let count: u16 = entries.len().to_u16()
+    zip_push_u16(mut out, count)
+    zip_push_u16(mut out, count)
+    zip_push_u32(mut out, dir_sz64.to_u32())
+    zip_push_u32(mut out, dir_off64.to_u32())
+    zip_push_u16(mut out, 0u16)
+
+    let ov: [u8] = out.view_of()
+    let res: Vec<u8> = Vec.with_capacity<u8>(ov.len)
+    for k in 0..ov.len { res.push(ov[k]) }
+    .Ok(res)
+}
+
+fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
+    if data.len < 22u64 {
+        return .Err("the data is not a zip archive: it has no end-of-directory record")
+    }
+    let eocd_at: Option<u64> = .None
+    let scan: u64 = data.len - 4u64
+    loop {
+        if zip_read_u32(data, scan) == ZIP_END_OF_DIR {
+            eocd_at = .Some(scan)
+            break
+        }
+        if scan == 0u64 { break }
+        scan -= 1u64
+    }
+    let end: u64 = match eocd_at {
+        .Some(p) => p,
+        .None => return .Err("the data is not a zip archive: it has no end-of-directory record"),
+    }
+    if end + 22u64 > data.len {
+        return .Err("the data is not a zip archive: it ends in the middle of a record")
+    }
+    let count: u64 = zip_read_u16(data, end + 10u64).to_u64()
+    let dir_off: u64 = zip_read_u32(data, end + 16u64).to_u64()
+
+    let entries: Vec<ZipEntry> = []
+    let remaining: u64 = ZIP_MAX_ARCHIVE_BYTES
+    let at: u64 = dir_off
+    for _i in 0..count {
+        if at + 46u64 > data.len {
+            return .Err("the data is not a zip archive: it ends in the middle of a record")
+        }
+        if zip_read_u32(data, at) != ZIP_CENTRAL_HEADER {
+            return .Err("the data is not a zip archive: a directory record is missing")
+        }
+        let method: u16 = zip_read_u16(data, at + 10u64)
+        let crc: u32 = zip_read_u32(data, at + 16u64)
+        let packed_sz: u64 = zip_read_u32(data, at + 20u64).to_u64()
+        let uncomp_sz: u64 = zip_read_u32(data, at + 24u64).to_u64()
+        let name_len: u64 = zip_read_u16(data, at + 28u64).to_u64()
+        let extra_len: u64 = zip_read_u16(data, at + 30u64).to_u64()
+        let comment_len: u64 = zip_read_u16(data, at + 32u64).to_u64()
+        let ext_attrs: u32 = zip_read_u32(data, at + 38u64)
+        let local_off: u64 = zip_read_u32(data, at + 42u64).to_u64()
+        let rec_end: u64 = at + 46u64 + name_len + extra_len + comment_len
+        if rec_end > data.len {
+            return .Err("the data is not a zip archive: it ends in the middle of a record")
+        }
+        let name: str = std.text.from_utf8_lossy(data[(at + 46u64)..(at + 46u64 + name_len)])
+        at = rec_end
+
+        if local_off + 30u64 > data.len {
+            return .Err("the data is not a zip archive: it ends in the middle of a record")
+        }
+        if zip_read_u32(data, local_off) != ZIP_LOCAL_HEADER {
+            return .Err("the data is not a zip archive: an entry is missing")
+        }
+        let l_nlen: u64 = zip_read_u16(data, local_off + 26u64).to_u64()
+        let l_elen: u64 = zip_read_u16(data, local_off + 28u64).to_u64()
+        let body_start: u64 = local_off + 30u64 + l_nlen + l_elen
+        let body_end: u64 = body_start + packed_sz
+        if body_end > data.len {
+            return .Err("the data is not a zip archive: it ends in the middle of a record")
+        }
+        if uncomp_sz > remaining {
+            return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+        }
+        let body: [u8] = data[body_start..body_end]
+        let content: Vec<u8> = if method == ZIP_METHOD_STORED {
+            if packed_sz != uncomp_sz {
+                return .Err("the data is not a zip archive: an entry's size doesn't match its header")
+            }
+            let v: Vec<u8> = Vec.with_capacity<u8>(packed_sz)
+            for k in 0..packed_sz { v.push(body[k]) }
+            v
+        } else if method == ZIP_METHOD_DEFLATED {
+            match zip_inflate_raw(body, uncomp_sz) {
+                .Ok(v) => {
+                    if v.len() != uncomp_sz {
+                        return .Err("the data is not a zip archive: an entry's size doesn't match its header")
+                    }
+                    v
+                }
+                .Err(msg) => return .Err("the data is not a zip archive: ${msg}"),
+            }
+        } else {
+            return .Err("the entry ${name} uses a compression method other than deflate")
+        }
+        if std.hash.crc32(content.view_of()) != crc {
+            return .Err("the entry ${name} doesn't match its checksum")
+        }
+        remaining -= content.len()
+        let raw_mode: u32 = ext_attrs >> 16u32
+        let mode: u32 = if raw_mode == 0u32 {
+            if name.ends_with("/") { ZIP_DEFAULT_DIR_MODE } else { ZIP_DEFAULT_FILE_MODE }
+        } else {
+            raw_mode
+        }
+        entries.push(ZipEntry { name: move name, data: move content, mode })
+    }
+    .Ok(entries)
+}
+
+// ---------------------------------------------------------------------------
+// JS bindings: `zip.create(entries)` and `zip.read(data)`
+// ---------------------------------------------------------------------------
+
+fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let entries: Vec<ZipEntry> = []
+    if args.len() > 0u64 && !val_is_nullish(args[0u64]) {
+        let it_opt: Option<Slot> = iter_get_ctx(mut vm, args[0u64], 0u32)
+        let it: Slot = match it_opt {
+            .Some(v) => v,
+            .None => return std_reject_coded(mut vm, "TypeError", "zip.create takes an array of entries", ""),
+        }
+        loop {
+            let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+            let pair: (Slot, bool) = match stepped {
+                .Some(p) => p,
+                .None => return std_reject_coded(mut vm, "TypeError", "zip.create failed reading entries", ""),
+            }
+            if pair.1 { break }
+            let item: Slot = pair.0
+            if !val_is_obj(item) {
+                return std_reject_coded(mut vm, "TypeError", "a zip entry has a name", "")
+            }
+            let ns: Slot = std_opt_field(mut vm, item, "name")
+            if !val_is_str(ns) {
+                return std_reject_coded(mut vm, "TypeError", "a zip entry has a name", "")
+            }
+            let name: str = str_get_utf8(vm.strs, val_as_id(ns))
+            if name.len == 0u64 {
+                return std_reject_coded(mut vm, "TypeError", "a zip entry has a name", "")
+            }
+            let ds: Slot = std_opt_field(mut vm, item, "data")
+            let data: Vec<u8> = if val_is_nullish(ds) {
+                []
+            } else {
+                match std_extract_bytes(vm, ds) {
+                    .Some(raw) => {
+                        let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, raw.view_of(), SYNTAX_RAW, "")
+                        if !rev.ok {
+                            return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
+                        }
+                        rev.bytes
+                    }
+                    .None => return std_reject_coded(mut vm, "TypeError", "the data of zip entry ${name} is a string or bytes", ""),
+                }
+            }
+            let def_mode: u32 = if name.ends_with("/") { ZIP_DEFAULT_DIR_MODE } else { ZIP_DEFAULT_FILE_MODE }
+            let ms: Slot = std_opt_field(mut vm, item, "mode")
+            let mode: u32 = if val_is_num(ms) {
+                let mf: f64 = val_as_num(ms)
+                let mv: u32 = if mf >= 0.0f64 { mf.to_u32() } else { 0u32 }
+                if (mv & 0xf000u32) == 0u32 { mv | (def_mode & 0xf000u32) } else { mv }
+            } else {
+                def_mode
+            }
+            entries.push(ZipEntry { name: move name, data: move data, mode })
+        }
+    }
+    match zip_create_bytes(entries) {
+        .Ok(bytes) => {
+            let u: Slot = std_make_uint8_array(mut vm, move bytes)
+            std_resolve_promise(mut vm, u)
+        }
+        .Err(msg) => std_reject_coded(mut vm, "TypeError", msg, ""),
+    }
+}
+
+fn std_op_zip_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 {
+        return std_reject_coded(mut vm, "TypeError", "zip.read takes the archive's bytes", "")
+    }
+    let raw: Vec<u8> = match std_extract_bytes(vm, args[0u64]) {
+        .Some(b) => b,
+        .None => return std_reject_coded(mut vm, "TypeError", "zip.read takes the archive's bytes", ""),
+    }
+    match zip_read_bytes(raw.view_of()) {
+        .Err(msg) => std_reject_coded(mut vm, "TypeError", msg, ""),
+        .Ok(entries) => {
+            let arr_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+            let ap: u64 = vm.heap.objs[arr_id.to_u64()].payload.to_u64()
+            for i in 0..entries.len() {
+                let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+                let ns: u32 = str_alloc(mut vm.strs, entries[i].name)
+                std_set_own_prop(mut vm, oid, "name", val_str(ns), PROP_DEFAULT)
+                let dv: Vec<u8> = entries[i].data.clone()
+                let u: Slot = std_make_uint8_array(mut vm, move dv)
+                std_set_own_prop(mut vm, oid, "data", u, PROP_DEFAULT)
+                std_set_own_prop(mut vm, oid, "mode", val_num(entries[i].mode.to_f64()), PROP_DEFAULT)
+                vm.heap.arrays[ap].push(val_obj(oid))
+            }
+            std_resolve_promise(mut vm, val_obj(arr_id))
+        }
+    }
+}
