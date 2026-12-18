@@ -1595,6 +1595,15 @@ impl OrderedMap {
         Some(map)
     }
 
+    /// Puts back a restored map's key index and canonical entry keys once every heap object, labeled wrappers
+    /// included, is decoded.
+    pub(crate) fn restore_keys(&mut self, keys: Vec<MapKey>, entry_keys: Vec<Value>) {
+        self.index = keys.into_iter().zip(0..).collect();
+        for (slot, key) in self.entries.iter_mut().zip(entry_keys) {
+            slot.0 = Slot::pack(key);
+        }
+    }
+
     /// The storage, deleted entries included, for tracing it a range at a time. A delete may compact it; the collector
     /// traces a map whole before any write to it, so a range never shifts under it.
     pub fn slots(&self) -> &[(Slot, Slot)] {
@@ -1914,6 +1923,15 @@ impl OrderedSet {
         };
         set.place(positions, end);
         Some(set)
+    }
+
+    /// Puts back a restored set's key index and canonical entry keys once every heap object, labeled wrappers
+    /// included, is decoded.
+    pub(crate) fn restore_keys(&mut self, keys: Vec<MapKey>, entry_keys: Vec<Value>) {
+        self.index = keys.into_iter().zip(0..).collect();
+        for (slot, key) in self.entries.iter_mut().zip(entry_keys) {
+            *slot = Slot::pack(key);
+        }
     }
 
     /// The storage, deleted entries included, for tracing it a range at a time.
@@ -2248,6 +2266,18 @@ pub enum FastMath {
     /// `Array.prototype.join` and `String.prototype.concat`, which keep where labeled parts are in what they join.
     #[cfg(feature = "labels")]
     LabelJoin,
+    /// A static built-in taking an iterable at argument 0 and an optional callback at argument 1 (`Array.from`,
+    /// `Map.groupBy`, `Object.groupBy`, `Uint8Array.from`): a labeled iterable asks `Iterate` and a labeled callback
+    /// asks `Callee`.
+    #[cfg(feature = "labels")]
+    LabelIterateArgs,
+    /// `Iterator.prototype.toArray`: a labeled receiver asks `Iterate`; any extra argument is unused.
+    #[cfg(feature = "labels")]
+    LabelIterateReceiver,
+    /// `Iterator.prototype.map`/`filter`/`flatMap`: a labeled receiver asks `Iterate` and is wrapped so every value
+    /// it yields to the lazy helper carries its labels; a labeled callback asks `Callee`.
+    #[cfg(feature = "labels")]
+    LabelIterateLazy,
     /// Fast-path native built-ins placed strictly after `LabelJoin` (`>= 32`) so saved snapshot
     /// label-class codes `16..=28` never shift.
     ArrayIsArray = 32,
@@ -2262,6 +2292,9 @@ pub enum FastMath {
 const _: () = {
     assert!(FastMath::LabelPure as u8 == 16);
     assert!(FastMath::LabelJoin as u8 == 28);
+    assert!(FastMath::LabelIterateArgs as u8 == 29);
+    assert!(FastMath::LabelIterateReceiver as u8 == 30);
+    assert!(FastMath::LabelIterateLazy as u8 == 31);
     assert!(FastMath::ArrayIsArray as u8 == 32);
 };
 
@@ -2270,7 +2303,7 @@ impl FastMath {
     /// Whether it is a label class (see above).
     #[inline(always)]
     pub fn is_label(self) -> bool {
-        (FastMath::LabelPure as u8..=FastMath::LabelJoin as u8).contains(&(self as u8))
+        (FastMath::LabelPure as u8..=FastMath::LabelIterateLazy as u8).contains(&(self as u8))
     }
 
     /// The label class of a code (`as u8`), as a snapshot saves it.
@@ -2290,6 +2323,9 @@ impl FastMath {
             LabelRegExp,
             LabelAssign,
             LabelJoin,
+            LabelIterateArgs,
+            LabelIterateReceiver,
+            LabelIterateLazy,
         ]
         .into_iter()
         .find(|c| *c as u8 == code)

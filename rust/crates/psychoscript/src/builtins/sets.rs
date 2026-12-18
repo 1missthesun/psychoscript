@@ -140,7 +140,11 @@ fn get_or_insert_computed(
     weak: bool,
 ) -> Res {
     let f = require_callback(vm, &arg(args, 1), name)?;
-    let k = normalize(arg(args, 0));
+    let raw = arg(args, 0);
+    let k = match weak {
+        true => weak_store_key(vm, &raw)?,
+        false => normalize(raw),
+    };
     let key = vm.map_key(&k);
     if let Some(v) = table_ref(vm, id).get(key) {
         if weak && vm.heap.marking {
@@ -541,11 +545,19 @@ fn set_method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
                     return Ok(step);
                 }
             }
-            READ_NEXT => opened_next(vm, fr, r.get())?,
+            READ_NEXT => {
+                let it = fr.slot(vm, SM_ITER).get();
+                let next = vm.relabel_from(&it, r.get());
+                opened_next(vm, fr, next)?;
+            }
             STEPPING | READ_RESULT => {
                 let got = if phase == READ_RESULT {
                     item_of(r)
                 } else {
+                    #[cfg(feature = "labels")]
+                    let r = crate::value::Slot::pack(
+                        vm.relabel_from(&fr.slot(vm, SM_ITER).get(), r.get()),
+                    );
                     match read_result(vm, r, None)? {
                         Ok(got) => got,
                         Err(step) => {
@@ -561,9 +573,14 @@ fn set_method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
                     return Ok(step);
                 }
             }
-            READ_RETURN => return close_with(vm, fr, r.get()),
+            READ_RETURN => {
+                #[cfg(feature = "labels")]
+                let r =
+                    crate::value::Slot::pack(vm.relabel_from(&fr.slot(vm, SM_ITER).get(), r.get()));
+                return close_with(vm, fr, r.get());
+            }
             CLOSING => {
-                if r.obj().is_none() {
+                if vm.obj_through(r.get()).is_none() {
                     return Err(vm.type_error("Iterator return() result must be an object."));
                 }
                 return set_done(vm, Value::Bool(false));
@@ -701,7 +718,7 @@ fn read_record(vm: &mut Vm, other: &Value, keys: &[Atom]) -> Result<Vec<Value>, 
 /// (`Some` step): the step goes on in `opened_next`.
 fn opened(vm: &mut Vm, fr: Frame, iterator: Value, name: &str) -> Result<Option<Step>, Value> {
     fuel::native(vm);
-    let Value::Obj(iid) = iterator else {
+    let Some(iid) = vm.obj_through(iterator) else {
         return Err(vm.type_error(&format!(
             "Set.{name} expects 'keys' to return an iterator object."
         )));
@@ -710,14 +727,24 @@ fn opened(vm: &mut Vm, fr: Frame, iterator: Value, name: &str) -> Result<Option<
     // An array from `keys()` is read like its values iterator.
     let array = matches!(vm.heap[iid as usize].kind, Kind::Array(_));
     let it = if array {
-        vm.get_iterator(&iterator)?
+        #[cfg(feature = "labels")]
+        let inner = vm.see_through(iterator);
+        #[cfg(not(feature = "labels"))]
+        let inner = iterator;
+        let it = if vm.walks(&inner) {
+            vm.get_iterator(&inner)?
+        } else {
+            let f = vm.get_calling_with(iid, crate::strings::SYM_ITERATOR, iterator)?;
+            vm.open_with(&f, &iterator)?
+        };
+        vm.relabel_from(&iterator, it)
     } else {
         iterator
     };
     let nk = vm.names.next;
     fr.set(vm, SM_ITER, it);
     fr.set(vm, SM_ARRAY, Value::Bool(array));
-    match vm.get_stepping(iid, nk)? {
+    match vm.get_stepping_any(&it, iid, nk)? {
         Got::Value(next) => opened_next(vm, fr, next).map(|_| None),
         Got::Call(step) => {
             fr.set_index(vm, SM_PHASE, READ_NEXT);
@@ -728,7 +755,7 @@ fn opened(vm: &mut Vm, fr: Frame, iterator: Value, name: &str) -> Result<Option<
 
 /// The `next` of the iterator `keys()` returned, read.
 fn opened_next(vm: &mut Vm, fr: Frame, next: Value) -> Result<(), Value> {
-    if !vm.truthy(&fr.get(vm, SM_ARRAY)) && !vm.is_callable(&next) {
+    if !vm.truthy(&fr.get(vm, SM_ARRAY)) && !vm.callable_through(&next) {
         return Err(vm.type_error("The called value is not a function."));
     }
     fr.set(vm, SM_NEXT, next);
@@ -786,11 +813,16 @@ fn take_key(
 
 /// Closes the keys iterator after the result was decided early, then finishes with `false`.
 fn close_keys(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
-    let Value::Obj(id) = fr.get(vm, SM_ITER) else {
+    let it = fr.get(vm, SM_ITER);
+    let Some(id) = vm.obj_through(it) else {
         return set_done(vm, Value::Bool(false));
     };
     match &vm.heap[id as usize].kind {
         Kind::Generator(GenState::Suspended(_)) => {
+            #[cfg(feature = "labels")]
+            if it.is_lbl() {
+                vm.decide(crate::labels::DecisionKind::Callee, vm.set_of(&it), None)?;
+            }
             fr.set_index(vm, SM_PHASE, CLOSING_GEN);
             match super::collections::resume_catching(vm, fr, id, 1, Value::Undef)? {
                 None => Ok(Step::Pushed),
@@ -804,7 +836,7 @@ fn close_keys(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
         | Kind::ListIter { .. } => set_done(vm, Value::Bool(false)),
         _ => {
             let rk = vm.names.return_;
-            match vm.get_stepping(id, rk)? {
+            match vm.get_stepping_any(&it, id, rk)? {
                 Got::Value(f) => close_with(vm, fr, f),
                 Got::Call(step) => {
                     fr.set_index(vm, SM_PHASE, READ_RETURN);
@@ -817,10 +849,10 @@ fn close_keys(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
 
 /// Closes the keys iterator with its `return`, once read.
 fn close_with(vm: &mut Vm, fr: Frame, f: Value) -> Result<Step, Value> {
-    if f.is_nullish() {
+    if vm.nullish_through(&f) {
         return set_done(vm, Value::Bool(false));
     }
-    if !vm.is_callable(&f) {
+    if !vm.callable_through(&f) {
         return Err(vm.type_error("Iterator return must be a function."));
     }
     fr.set_index(vm, SM_PHASE, CLOSING);
@@ -843,8 +875,8 @@ fn set_done(vm: &mut Vm, v: Value) -> Result<Step, Value> {
 // ---------- WeakMap and WeakSet ----------
 
 fn weak_key(vm: &mut Vm, v: &Value, label: &str) -> Result<(), Value> {
-    if let Value::Obj(id) = v
-        && !matches!(vm.heap[*id as usize].kind, Kind::Namespace(_))
+    if let Some(id) = vm.obj_through(*v)
+        && !matches!(vm.heap[id as usize].kind, Kind::Namespace(_))
     {
         return Ok(());
     }
@@ -855,42 +887,85 @@ fn weak_key(vm: &mut Vm, v: &Value, label: &str) -> Result<(), Value> {
 }
 
 fn holdable(vm: &Vm, v: &Value) -> bool {
-    matches!(v, Value::Obj(id) if !matches!(vm.heap[*id as usize].kind, Kind::Namespace(_)))
+    vm.obj_through(*v)
+        .is_some_and(|id| !matches!(vm.heap[id as usize].kind, Kind::Namespace(_)))
 }
+
+/// A weak collection's key: ask `MapKey` for a labeled key, keep its labels in the built-in's carry, and give back
+/// the object itself (never a labeled wrapper).
+fn weak_store_key(vm: &mut Vm, v: &Value) -> Result<Value, Value> {
+    if_labels! {
+        if v.is_lbl() {
+            vm.ask_map_key_if_labeled(v)?;
+            let (inner, set) = vm.unlabel(v);
+            vm.label_seen(set);
+            return Ok(inner);
+        }
+    }
+    #[cfg(not(feature = "labels"))]
+    let _ = &vm;
+    Ok(*v)
+}
+
+/// Where `WeakFill` keeps an entry while an entry getter runs (see `native::read_entry`).
+const WEAK_ENTRY: usize = FOR_OF_SLOTS + 1;
 
 /// The reference's `fillCollection` into the WeakMap or WeakSet in the frame's first own slot: for a WeakMap,
 /// `$IsObject`, then `$Table("add")`, for each entry; for a WeakSet, `$Table("add")` for each value.
-struct WeakFill;
+pub(crate) struct WeakFill;
 
 impl ForOf for WeakFill {
     fn item(vm: &mut Vm, fr: Frame, item: Value) -> Result<Flow, Value> {
         let id = fr.slot(vm, FOR_OF_SLOTS).obj().unwrap_or(0);
         if matches!(vm.heap[id as usize].kind, Kind::WeakMap(_)) {
+            // The pair check ($IsObject), as fillCollection calls it before the table's add.
             fuel::native(vm);
-            if !matches!(item, Value::Obj(_)) {
+            if vm.obj_through(item).is_none() {
                 return Err(
                     vm.type_error("new WeakMap(...) expects [key, value] pairs as entry objects.")
                 );
             }
-            let k = vm.get_elem(&item, &Value::Num(0.0))?;
-            let v = vm.get_elem(&item, &Value::Num(1.0))?;
-            weak_key(vm, &k, "as weak map key")?;
-            let key = vm.map_key(&k);
-            let entry_key = vm.map_entry_key(key, k);
-            weak_table(vm, id).set(key, entry_key, v);
-        } else {
-            weak_key(vm, &item, "in weak set")?;
-            let key = vm.map_key(&item);
-            let entry_key = vm.map_entry_key(key, item);
-            weak_set_table(vm, id).add(key, entry_key);
+            return match crate::native::read_entry(vm, fr, item, WEAK_ENTRY)? {
+                Ok((k, v)) => weak_map_entry(vm, id, k, v),
+                Err(flow) => Ok(flow),
+            };
         }
-        fuel::native(vm);
-        Ok(Flow::Next)
+        weak_set_entry(vm, id, item)
+    }
+
+    fn returned(vm: &mut Vm, fr: Frame, r: crate::value::Slot) -> Result<Flow, Value> {
+        let id = fr.slot(vm, FOR_OF_SLOTS).obj().unwrap_or(0);
+        match crate::native::entry_read(vm, fr, r.get(), WEAK_ENTRY)? {
+            Ok((k, v)) => weak_map_entry(vm, id, k, v),
+            Err(flow) => Ok(flow),
+        }
     }
 
     fn finish(vm: &mut Vm, fr: Frame) -> Res {
         Ok(fr.get(vm, FOR_OF_SLOTS))
     }
+}
+
+/// One entry of `new WeakMap(iterable)`, stored with its object key and with its value's labels kept.
+fn weak_map_entry(vm: &mut Vm, id: Id, k: Value, v: Value) -> Result<Flow, Value> {
+    weak_key(vm, &k, "as weak map key")?;
+    let stored = weak_store_key(vm, &k)?;
+    let key = vm.map_key(&stored);
+    let entry_key = vm.map_entry_key(key, stored);
+    weak_table(vm, id).set(key, entry_key, v);
+    fuel::native(vm);
+    Ok(Flow::Next)
+}
+
+/// One value of `new WeakSet(iterable)`, stored as the object itself.
+fn weak_set_entry(vm: &mut Vm, id: Id, item: Value) -> Result<Flow, Value> {
+    weak_key(vm, &item, "in weak set")?;
+    let stored = weak_store_key(vm, &item)?;
+    let key = vm.map_key(&stored);
+    let entry_key = vm.map_entry_key(key, stored);
+    weak_set_table(vm, id).add(key, entry_key);
+    fuel::native(vm);
+    Ok(Flow::Next)
 }
 
 fn weak_ctor(vm: &mut Vm, this: Value, args: &[Value], pairs: bool, callee: Id) -> Res {
@@ -915,7 +990,7 @@ fn weak_ctor(vm: &mut Vm, this: Value, args: &[Value], pairs: bool, callee: Id) 
         return Ok(Value::Obj(id));
     }
     fuel::method(vm);
-    let own = [Value::Obj(id)];
+    let own = [Value::Obj(id), Value::Undef, Value::Num(0.0), Value::Undef];
     enter_for_of_sub(
         vm,
         NativeOp::Collections,
@@ -947,7 +1022,8 @@ fn weak_get(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     if !holdable(vm, &k) {
         return Ok(Value::Undef);
     }
-    let key = vm.map_key(&k);
+    let stored = weak_store_key(vm, &k)?;
+    let key = vm.map_key(&stored);
     let Some(v) = table_ref(vm, id).get(key) else {
         return Ok(Value::Undef);
     };
@@ -961,8 +1037,9 @@ fn weak_set(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = weak_map_of(vm, &this, "set")?;
     let k = arg(args, 0);
     weak_key(vm, &k, "as weak map key")?;
-    let key = vm.map_key(&k);
-    let entry_key = vm.map_entry_key(key, k);
+    let stored = weak_store_key(vm, &k)?;
+    let key = vm.map_key(&stored);
+    let entry_key = vm.map_entry_key(key, stored);
     weak_table(vm, id).set(key, entry_key, arg(args, 1));
     Ok(this)
 }
@@ -982,7 +1059,8 @@ fn weak_has(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     if !holdable(vm, &k) {
         return Ok(Value::Bool(false));
     }
-    let key = vm.map_key(&k);
+    let stored = weak_store_key(vm, &k)?;
+    let key = vm.map_key(&stored);
     let found = match &vm.heap[id as usize].kind {
         Kind::WeakMap(m) => m.has(key),
         Kind::WeakSet(s) => s.has(key),
@@ -997,7 +1075,8 @@ fn weak_delete(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     if !holdable(vm, &k) {
         return Ok(Value::Bool(false));
     }
-    let key = vm.map_key(&k);
+    let stored = weak_store_key(vm, &k)?;
+    let key = vm.map_key(&stored);
     let deleted = match &mut vm.heap[id as usize].kind {
         Kind::WeakMap(m) => m.delete(key),
         Kind::WeakSet(s) => s.delete(key),
@@ -1012,8 +1091,9 @@ fn weak_add(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     })?;
     let k = arg(args, 0);
     weak_key(vm, &k, "in weak set")?;
-    let key = vm.map_key(&k);
-    let entry_key = vm.map_entry_key(key, k);
+    let stored = weak_store_key(vm, &k)?;
+    let key = vm.map_key(&stored);
+    let entry_key = vm.map_entry_key(key, stored);
     weak_set_table(vm, id).add(key, entry_key);
     Ok(this)
 }
@@ -1022,14 +1102,15 @@ fn weak_get_or_insert(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let id = weak_map_of(vm, &this, "getOrInsert")?;
     let k = arg(args, 0);
     weak_key(vm, &k, "as weak map key")?;
-    let key = vm.map_key(&k);
+    let stored = weak_store_key(vm, &k)?;
+    let key = vm.map_key(&stored);
     if let Some(v) = table_ref(vm, id).get(key) {
         if vm.heap.marking {
             vm.gc_shade_value(v);
         }
         return Ok(v);
     }
-    let entry_key = vm.map_entry_key(key, k);
+    let entry_key = vm.map_entry_key(key, stored);
     weak_table(vm, id).set(key, entry_key, arg(args, 1));
     Ok(arg(args, 1))
 }
@@ -1053,6 +1134,9 @@ pub(crate) const GEN_RESUME: u16 = 3;
 pub(crate) const COMBINE: u16 = 4;
 /// The loop that collects a combinator's input.
 pub(crate) const COLLECT: u16 = 5;
+/// `Array.fromAsync` calling its prelude and relabeling what it settles. Kept in every build so a snapshot with
+/// one is refused when labels are off.
+pub(crate) const FROM_ASYNC: u16 = 6;
 
 /// The steps of this family's native frames (`native::NativeOp::Collections`), by sub-op; see `native.rs`.
 pub(crate) fn family_step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Value> {
@@ -1064,6 +1148,8 @@ pub(crate) fn family_step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Res
         GEN_RESUME => collections::gen_resume_step(vm, fr, input),
         COMBINE => collections::combine_step(vm, fr, input),
         COLLECT => for_of_step::<collections::Collect>(vm, fr, input),
+        #[cfg(feature = "labels")]
+        FROM_ASYNC => collections::from_async_step(vm, fr, input),
         _ => Ok(Step::Done(Value::Undef)),
     }
 }

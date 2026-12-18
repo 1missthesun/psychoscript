@@ -774,6 +774,20 @@ fn to_u32(x: f64) -> u32 {
     crate::value::to_uint32(x)
 }
 
+/// A value as the conversion sees it, without its labels: a labeled object converts as the object it holds.
+#[inline]
+fn plain(vm: &Vm, v: Value) -> Value {
+    #[cfg(feature = "labels")]
+    {
+        vm.see_through(v)
+    }
+    #[cfg(not(feature = "labels"))]
+    {
+        let _ = vm;
+        v
+    }
+}
+
 fn hint_code(h: Hint) -> f64 {
     match h {
         Hint::Number => 0.0,
@@ -881,7 +895,7 @@ fn step_inner(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Va
         Input::Returned(r) if fr.index(vm, PHASE) == EXOTIC => {
             fr.set_index(vm, PHASE, CONVERTING);
             let r = r.get();
-            if matches!(r, Value::Obj(_)) {
+            if matches!(plain(vm, r), Value::Obj(_)) {
                 return Err(unconvertible(vm));
             }
             if sub != RETURN && matches!(fr.get(vm, LISTING), Value::Bool(true)) {
@@ -896,7 +910,7 @@ fn step_inner(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Va
         }
         Input::Returned(r) => {
             let r = r.get();
-            if matches!(r, Value::Obj(_)) {
+            if matches!(plain(vm, r), Value::Obj(_)) {
                 return next_method(vm, fr);
             }
             if sub != RETURN && matches!(fr.get(vm, LISTING), Value::Bool(true)) {
@@ -913,7 +927,7 @@ fn step_inner(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Va
 fn begin(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
     vm.fuel(1);
     let hint = hint_of(fr.index(vm, HINT));
-    if let Value::Obj(id) = fr.get(vm, VALUE)
+    if let Value::Obj(id) = plain(vm, fr.get(vm, VALUE))
         && hint_of(fr.index(vm, HINT)) == Hint::Default
         && crate::builtins::exotic::prefers_string(vm, id)
     {
@@ -927,7 +941,7 @@ fn begin(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
 /// The value's `Symbol.toPrimitive`, which ToPrimitive calls with the hint before `valueOf` and `toString`.
 fn exotic(vm: &mut Vm, fr: Frame, hint: Hint) -> Result<Step, Value> {
     let v = fr.get(vm, VALUE);
-    let Value::Obj(id) = v else {
+    let Value::Obj(id) = plain(vm, v) else {
         return next_method(vm, fr);
     };
     vm.op_access = true;
@@ -959,7 +973,7 @@ fn call_exotic(vm: &mut Vm, fr: Frame, f: Value, hint: Hint) -> Result<Step, Val
 /// Calls the next of the value's methods that is callable, as bytecode calls it; none left fails.
 fn next_method(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
     let v = fr.get(vm, VALUE);
-    let Value::Obj(id) = v else {
+    let Value::Obj(id) = plain(vm, v) else {
         return Err(unconvertible(vm));
     };
     let names = match hint_of(fr.index(vm, HINT)) {

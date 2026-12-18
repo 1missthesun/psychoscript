@@ -417,13 +417,22 @@ pub(crate) fn object_from_entries(vm: &mut Vm, _this: Value, args: &[Value], cal
 
 /// `Object.fromEntries` over its entries: its own slots are the object it fills and the value of an entry whose key
 /// is converted by a call.
-struct FromEntries;
+pub(crate) struct FromEntries;
 
 impl crate::native::ForOf for FromEntries {
     fn item(vm: &mut Vm, fr: crate::native::Frame, x: Value) -> Result<crate::native::Flow, Value> {
         // One entry: `$IsObject`, `String` of its key, `$Define`.
         fuel::native(vm);
-        if !matches!(x, Value::Obj(id) if !vm.is_namespace(id)) {
+        let is_object = match x {
+            Value::Obj(id) => !vm.is_namespace(id),
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => match vm.see_through(x) {
+                Value::Obj(id) => !vm.is_namespace(id),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !is_object {
             return Err(vm.type_error("Object.fromEntries expects [key, value] entry objects."));
         }
         // `String(entry[0])`, then `entry[1]`, as the prelude's `$Define(result, String(entry[0]), entry[1])`.
@@ -439,10 +448,20 @@ impl crate::native::ForOf for FromEntries {
         r: crate::value::Slot,
     ) -> Result<crate::native::Flow, Value> {
         match crate::native::entry_getter(vm, fr, ENTRY_AT) {
-            Some(0) => entry_key(vm, fr, r.get()),
+            Some(0) => {
+                #[cfg(feature = "labels")]
+                let k = vm.relabel_from(&crate::native::kept_entry(vm, fr, ENTRY_AT), r.get());
+                #[cfg(not(feature = "labels"))]
+                let k = r.get();
+                entry_key(vm, fr, k)
+            }
             Some(_) => {
                 let k = fr.get(vm, crate::native::FOR_OF_SLOTS + 1);
-                define_entry(vm, fr, &k, r.get())?;
+                #[cfg(feature = "labels")]
+                let v = vm.relabel_from(&crate::native::kept_entry(vm, fr, ENTRY_AT), r.get());
+                #[cfg(not(feature = "labels"))]
+                let v = r.get();
+                define_entry(vm, fr, &k, v)?;
                 Ok(crate::native::Flow::Next)
             }
             // The key's conversion returned.
@@ -1377,7 +1396,7 @@ fn aggregate_error_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) ->
 
 /// `AggregateError` reading its errors: its own slots are the error, the errors read so far (an internal array) and
 /// whether it was called without `new`.
-struct Aggregate;
+pub(crate) struct Aggregate;
 
 impl crate::native::ForOf for Aggregate {
     fn item(vm: &mut Vm, fr: crate::native::Frame, x: Value) -> Result<crate::native::Flow, Value> {
