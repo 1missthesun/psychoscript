@@ -1,0 +1,536 @@
+/// `tests_builtins.blood`: end-to-end checks of the ECMAScript built-in library. Each test drives
+/// real JavaScript through `rt_new` / `rt_eval` and asserts on the completion value's JSON text,
+/// the captured console lines, or the diagnostic of a rejected run.
+namespace ps;
+
+/// Runs `src` on a fresh VM and returns its completion value as JSON text. A failed run answers
+/// `E:<message>`, so a comparison that fails shows the diagnostic instead of a bare mismatch.
+priv fn tbi_json(mut rt: PsRuntime, src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let out: OutcomeData = rt_eval(mut rt, src)
+    if !out.ok {
+        let text: str = "E:"
+        text.push(out.error.message.clone())
+        return text
+    }
+    out.value_json.clone()
+}
+
+/// Runs `src` and returns its completion value as text: a JSON string is decoded (surrounding
+/// quotes, backslash escapes and the short control escapes restored), any other value is returned as its JSON text.
+priv fn tbi_text(mut rt: PsRuntime, src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let quoted: str = tbi_json(mut rt, src)
+    if quoted.len < 2u64 { return quoted }
+    if quoted.byte(0u64) != 34u8 || quoted.byte(quoted.len - 1u64) != 34u8 { return quoted }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(quoted.len)
+    let last: u64 = quoted.len - 1u64
+    let i: u64 = 1u64
+    while i < last {
+        let c: u8 = quoted.byte(i)
+        if c == 92u8 && i + 1u64 < last {
+            let e: u8 = quoted.byte(i + 1u64)
+            if e == 110u8 {
+                out.push_byte(10u8)
+                i += 2u64
+            } else if e == 114u8 {
+                out.push_byte(13u8)
+                i += 2u64
+            } else if e == 116u8 {
+                out.push_byte(9u8)
+                i += 2u64
+            } else if e == 98u8 {
+                out.push_byte(8u8)
+                i += 2u64
+            } else if e == 102u8 {
+                out.push_byte(12u8)
+                i += 2u64
+            } else if e == 34u8 {
+                out.push_byte(34u8)
+                i += 2u64
+            } else if e == 92u8 {
+                out.push_byte(92u8)
+                i += 2u64
+            } else {
+                out.push_byte(c)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Runs `src` and returns its captured console lines joined by newlines.
+priv fn tbi_logs(mut rt: PsRuntime, src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let out: OutcomeData = rt_eval(mut rt, src)
+    if !out.ok {
+        let text: str = "E:"
+        text.push(out.error.message.clone())
+        return text
+    }
+    let joined: str = ""
+    let i: u64 = 0u64
+    while i < out.logs.len() {
+        if i > 0u64 { joined.push("\n") }
+        joined.push(out.logs[i].clone())
+        i += 1u64
+    }
+    joined
+}
+
+/// Runs `src` expecting a rejected run and returns the diagnostic message.
+priv fn tbi_error(mut rt: PsRuntime, src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let out: OutcomeData = rt_eval(mut rt, src)
+    if out.ok { return "no error" }
+    out.error.message.clone()
+}
+
+test "builtins: object keys values entries and assign" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "Object.keys({b:2,a:1,2:3,1:4}).join(',')") == "1,2,b,a"
+        assert tbi_text(mut rt, "Object.values({b:2,a:1,2:3,1:4}).join(',')") == "4,3,2,1"
+        assert tbi_text(mut rt, "Object.entries({a:1,b:2}).map(e=>e[0]+':'+e[1]).join(',')") == "a:1,b:2"
+        assert tbi_text(mut rt, "JSON.stringify(Object.assign({a:1},{b:2},{a:3}))") == "{\"a\":3,\"b\":2}"
+        assert tbi_text(mut rt, "(()=>{const t={}; return Object.assign(t,{x:1})===t && t.x===1})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const s={}; Object.defineProperty(s,'x',{get(){return 5},enumerable:true}); return Object.assign({},s).x})()") == "5"
+        assert tbi_text(mut rt, "Object.keys(Object.defineProperty({},'x',{value:1})).length") == "0"
+    }
+}
+
+test "builtins: object create defineProperty descriptor freeze and seal" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const p={greet(){return 'hi'}}; return Object.create(p).greet()})()") == "hi"
+        assert tbi_text(mut rt, "Object.getPrototypeOf(Object.create(null))===null") == "true"
+        assert tbi_text(mut rt, "(()=>{const o={}; Object.defineProperty(o,'x',{value:1,enumerable:false,writable:false}); return Object.keys(o).length+'|'+o.x})()") == "0|1"
+        assert tbi_text(mut rt, "(()=>{const o={}; Object.defineProperty(o,'x',{value:1}); return o.x})()") == "1"
+        assert tbi_text(mut rt, "(()=>{const d=Object.getOwnPropertyDescriptor({a:1},'a'); return d.value===1 && d.writable && d.enumerable && d.configurable})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const o={}; let v=0; Object.defineProperty(o,'x',{get(){return v},set(n){v=n}}); o.x=7; return o.x})()") == "7"
+        assert tbi_text(mut rt, "(()=>{const o={}; Object.defineProperty(o,'x',{get(){return 1}}); const d=Object.getOwnPropertyDescriptor(o,'x'); return typeof d.get==='function' && d.set===undefined})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const o=Object.freeze({a:1}); let threw=false; try{o.a=2}catch(e){threw=e instanceof TypeError} return threw && o.a===1 && Object.isFrozen(o)})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const o=Object.seal({a:1}); o.a=2; let t1=false,t2=false; try{o.b=3}catch(e){t1=e instanceof TypeError} try{delete o.a}catch(e){t2=e instanceof TypeError} return t1 && t2 && Object.keys(o).join('')==='a' && o.a===2 && Object.isSealed(o) && !Object.isFrozen(o)})()") == "true"
+        assert tbi_text(mut rt, "Object.isExtensible({}) && !Object.isExtensible(Object.preventExtensions({}))") == "true"
+        assert tbi_text(mut rt, "(()=>{const a=Object.freeze([1,2]); let t=false; try{a[0]=9}catch(e){t=e instanceof TypeError} return t && a[0]===1 && Object.isFrozen(a)})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{Object.defineProperty(Object.preventExtensions({}),'x',{value:1}); return false}catch(e){return e instanceof TypeError}})()") == "true"
+    }
+}
+
+test "builtins: object fromEntries groupBy is and hasOwn" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "JSON.stringify(Object.fromEntries([['a',1],['b',2]]))") == "{\"a\":1,\"b\":2}"
+        assert tbi_text(mut rt, "JSON.stringify(Object.fromEntries(new Map([['x',9]])))") == "{\"x\":9}"
+        assert tbi_text(mut rt, "(()=>{const g=Object.groupBy([1,2,3,4],x=>x%2?'odd':'even'); return Object.keys(g).join(',')+':'+g.odd.length+':'+g.even.length})()") == "odd,even:2:2"
+        assert tbi_text(mut rt, "Object.getPrototypeOf(Object.groupBy([],x=>x))===null") == "true"
+        assert tbi_text(mut rt, "Object.is(NaN,NaN) && !Object.is(0,-0) && Object.is(-0,-0) && NaN!==NaN && 0===-0") == "true"
+        assert tbi_text(mut rt, "Object.hasOwn({a:1},'a') && !Object.hasOwn({},'toString') && !Object.hasOwn(Object.create({x:1}),'x')") == "true"
+    }
+}
+
+test "builtins: array from map filter reduce and reduceRight" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const a=Array.from({length:100},(_,i)=>i); return a.length+'|'+a[0]+'|'+a[99]})()") == "100|0|99"
+        assert tbi_text(mut rt, "Array.from('abc').join('-')") == "a-b-c"
+        assert tbi_text(mut rt, "Array.from(new Set([1,2,2,3])).join('')") == "123"
+        assert tbi_text(mut rt, "Array.from({length:3},(_,i)=>i*2).join('')") == "024"
+        assert tbi_text(mut rt, "[1,2,3].map((x,i)=>x*2+i).join(',')") == "2,5,8"
+        assert tbi_text(mut rt, "[1,2,3,4].filter(x=>x%2===0).join('')") == "24"
+        assert tbi_text(mut rt, "[1,2,3].reduce((a,b)=>a+b)") == "6"
+        assert tbi_text(mut rt, "[].reduce((a,b)=>a+b,10)") == "10"
+        assert tbi_text(mut rt, "(()=>{try{[].reduce((a,b)=>a+b);return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "['a','b','c'].reduceRight((acc,x)=>acc+x,'')") == "cba"
+        assert tbi_text(mut rt, "[1,2,3].reduceRight((a,b)=>a-b)") == "0"
+    }
+}
+
+test "builtins: array sort toSorted toReversed toSpliced and with" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "[3,1,2].sort().join('')") == "123"
+        assert tbi_text(mut rt, "[10,9,1].sort().join(',')") == "1,9,10"
+        assert tbi_text(mut rt, "['b','a','c'].sort().join(',')") == "a,b,c"
+        assert tbi_text(mut rt, "['10','9','1'].sort().join(',')") == "1,10,9"
+        assert tbi_text(mut rt, "[10,9,1].sort((a,b)=>a-b).join(',')") == "1,9,10"
+        assert tbi_text(mut rt, "[{k:1,v:'a'},{k:1,v:'b'},{k:0,v:'c'}].sort((x,y)=>x.k-y.k).map(o=>o.v).join('')") == "cab"
+        assert tbi_text(mut rt, "(()=>{const a=[3,1,2]; const b=a.toSorted(); return b.join('')+'|'+a.join('')})()") == "123|312"
+        assert tbi_text(mut rt, "(()=>{const a=[1,2,3]; const b=a.toReversed(); return b.join('')+'|'+a.join('')})()") == "321|123"
+        assert tbi_text(mut rt, "(()=>{const a=[1,2,3,4]; const b=a.toSpliced(1,2,'x'); return b.join(',')+'|'+a.join(',')})()") == "1,x,4|1,2,3,4"
+        assert tbi_text(mut rt, "[1,2,3].with(-1,9).join('')") == "129"
+        assert tbi_text(mut rt, "(()=>{try{[1,2,3].with(3,9);return false}catch(e){return e instanceof RangeError}})()") == "true"
+        assert tbi_text(mut rt, "[5,1,4].toSorted((a,b)=>b-a).join('')") == "541"
+    }
+}
+
+test "builtins: array flat flatMap splice slice join includes at and holes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "[1,[2,[3,[4]]]].flat(Infinity).join('')") == "1234"
+        assert tbi_text(mut rt, "[1,[2,[3]]].flat().length") == "3"
+        assert tbi_text(mut rt, "[1,2].flatMap(x=>[x,x*10]).join(',')") == "1,10,2,20"
+        assert tbi_text(mut rt, "(()=>{const a=[1,2,3,4]; const r=a.splice(1,2,'x'); return r.join('')+'|'+a.join(',')})()") == "23|1,x,4"
+        assert tbi_text(mut rt, "(()=>{const a=[1,2,3]; a.splice(-1,0,9); return a.join(',')})()") == "1,2,9,3"
+        assert tbi_text(mut rt, "[1,2,3,4,5].slice(-2).join('')+'|'+[1,2,3,4,5].slice(1,3).join('')") == "45|23"
+        assert tbi_text(mut rt, "[1,[2,3]].join('-')") == "1-2,3"
+        assert tbi_text(mut rt, "[NaN].includes(NaN) && [1,2,3].includes(2) && ![1,2,3].includes(4)") == "true"
+        assert tbi_text(mut rt, "[1,2,3].at(-1)+'|'+[1,2,3].at(0)+'|'+String([1,2,3].at(-4))") == "3|1|undefined"
+        assert tbi_text(mut rt, "(()=>{const a=[1,,3]; return a.length+'|'+(1 in a)+'|'+(1 in a.map(x=>x))+'|'+(1 in Array.from({length:3}))})()") == "3|false|false|true"
+    }
+}
+
+test "builtins: string fromCharCode fromCodePoint and raw" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "String.fromCharCode(65,66).length+'|'+String.fromCharCode(65,66)") == "2|AB"
+        assert tbi_text(mut rt, "String.fromCharCode(0xD83D,0xDE00).codePointAt(0)===0x1F600") == "true"
+        assert tbi_text(mut rt, "String.fromCodePoint(97,98)") == "ab"
+        assert tbi_text(mut rt, "String.fromCodePoint(0x1F600).length") == "2"
+        assert tbi_text(mut rt, "(()=>{try{String.fromCodePoint(1114112);return false}catch(e){return e instanceof RangeError}})()") == "true"
+        assert tbi_text(mut rt, "String.raw({raw:['a','b']},'-')") == "a-b"
+        assert tbi_text(mut rt, "String.raw`a\\nb`.length === 4 && String.raw`a\\nb`.charCodeAt(1)===92") == "true"
+    }
+}
+
+test "builtins: string slice substring split replace match and search" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "'hello'.slice(-3)") == "llo"
+        assert tbi_text(mut rt, "'hello'.slice(1,3)+'|'+'hello'.slice(3,1)") == "el|"
+        assert tbi_text(mut rt, "'hello'.substring(4,1)") == "ell"
+        assert tbi_text(mut rt, "'hello'.substring(-1,2)") == "he"
+        assert tbi_text(mut rt, "'a,b,,c'.split(',').length") == "4"
+        assert tbi_text(mut rt, "'abc'.split('').join('-')") == "a-b-c"
+        assert tbi_text(mut rt, "'a-b-c'.split('-',2).join('|')") == "a|b"
+        assert tbi_text(mut rt, "'aXbXc'.replace('X','-')+'|'+'aXbXc'.replaceAll('X','-')") == "a-bXc|a-b-c"
+        assert tbi_text(mut rt, "'a1b2'.replace(/\\d/g,'#')") == "a#b#"
+        assert tbi_text(mut rt, "'John Smith'.replace(/(\\w+) (\\w+)/,'$2 $1')") == "Smith John"
+        assert tbi_text(mut rt, "'abc'.replace(/b/,m=>m.toUpperCase())") == "aBc"
+        assert tbi_text(mut rt, "'a1b2c3'.match(/\\d/g).join('')") == "123"
+        assert tbi_text(mut rt, "'abc'.match(/z/)===null") == "true"
+        assert tbi_text(mut rt, "(()=>{const m='a12b'.match(/(\\d)(\\d)/); return m[0]+'|'+m[1]+'|'+m.index})()") == "12|1|1"
+        assert tbi_text(mut rt, "[...('a1b2'.matchAll(/(\\d)/g))].length") == "2"
+        assert tbi_text(mut rt, "'abc'.search(/b/)+'|'+'abc'.search(/z/)") == "1|-1"
+    }
+}
+
+test "builtins: string trim pad repeat and wellformed" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "'  a b  '.trim()+'|'+'  a'.trimStart()+'|'+'a  '.trimEnd()") == "a b|a|a"
+        assert tbi_text(mut rt, "'5'.padStart(3,'0')+'|'+'5'.padEnd(3,'ab')+'|'+'x'.padEnd(4,'ab')") == "005|5ab|xaba"
+        assert tbi_text(mut rt, "'ab'.repeat(3)+'|'+'ab'.repeat(0).length") == "ababab|0"
+        assert tbi_text(mut rt, "(()=>{try{'a'.repeat(-1);return false}catch(e){return e instanceof RangeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const s=String.fromCharCode(0xD800); return s.isWellFormed()===false && s.toWellFormed().charCodeAt(0)===0xFFFD})()") == "true"
+        assert tbi_text(mut rt, "'ab'.isWellFormed() && String.fromCodePoint(0x1F600).isWellFormed()") == "true"
+        assert tbi_text(mut rt, "(()=>{const s=String.fromCharCode(0xD800)+'a'; return !s.isWellFormed() && s.toWellFormed().length===2})()") == "true"
+        assert tbi_text(mut rt, "'abc'.at(-1)") == "c"
+        assert tbi_text(mut rt, "'abc'.charCodeAt(0)+'|'+'abc'.codePointAt(0)") == "97|97"
+    }
+}
+
+test "builtins: json parse reviver stringify replacer and space" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "JSON.parse('{\"a\":1}').a") == "1"
+        assert tbi_text(mut rt, "JSON.parse('[1,2]',(k,v)=>typeof v==='number'?v*2:v).join('')") == "24"
+        assert tbi_text(mut rt, "(()=>{const seen=[]; JSON.parse('{\"a\":{\"b\":1}}',(k,v)=>{seen.push(k); return v}); return seen.join(',')})()") == "b,a,"
+        assert tbi_text(mut rt, "JSON.stringify({a:1,b:2},['a'])==='{\"a\":1}'") == "true"
+        assert tbi_text(mut rt, "JSON.stringify({a:1,b:2},(k,v)=>k==='b'?undefined:v)") == "{\"a\":1}"
+        assert tbi_text(mut rt, "JSON.stringify({a:1},null,2)==='{\\n  \"a\": 1\\n}'") == "true"
+        assert tbi_text(mut rt, "JSON.stringify({a:[1,2]},null,2).split('\\n').length") == "6"
+        assert tbi_text(mut rt, "JSON.stringify({a:undefined,b:function(){},c:1})") == "{\"c\":1}"
+        assert tbi_text(mut rt, "JSON.stringify([undefined,function(){}])") == "[null,null]"
+        assert tbi_text(mut rt, "JSON.stringify({toJSON(){return 42}})") == "42"
+        assert tbi_text(mut rt, "JSON.stringify([new Date(0)])") == "[\"1970-01-01T00:00:00.000Z\"]"
+        assert tbi_text(mut rt, "(()=>{const a={}; try{a.self=a; return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{JSON.stringify(1n); return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{JSON.parse('{'); return false}catch(e){return e instanceof SyntaxError}})()") == "true"
+    }
+}
+
+test "builtins: map insertion order and samevaluezero keys" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const m=new Map([['b',2],['a',1]]); return [...m.keys()].join('')+'|'+[...m.values()].join('')})()") == "ba|21"
+        assert tbi_text(mut rt, "(()=>{const m=new Map([['b',2],['a',1]]); return [...m].map(e=>e[0]+e[1]).join('')})()") == "b2a1"
+        assert tbi_text(mut rt, "(()=>{const m=new Map(); m.set(-0,'z'); return m.get(0)+'|'+m.size})()") == "z|1"
+        assert tbi_text(mut rt, "(()=>{const m=new Map(); m.set(-0,'z'); m.set(0,'y'); return m.size+'|'+m.get(-0)})()") == "1|y"
+        assert tbi_text(mut rt, "(()=>{const m=new Map(); m.set(NaN,1); return m.get(NaN)+'|'+m.has(NaN)})()") == "1|true"
+        assert tbi_text(mut rt, "(()=>{const m=new Map([['a',1],['b',2]]); m.set('a',9); return [...m.keys()].join('')+'|'+m.get('a')})()") == "ab|9"
+        assert tbi_text(mut rt, "(()=>{const m=new Map([['a',1]]); return m.delete('a')+'|'+m.delete('a')+'|'+m.size})()") == "true|false|0"
+        assert tbi_text(mut rt, "(()=>{const m=new Map([['a',1]]); m.clear(); return m.size})()") == "0"
+        assert tbi_text(mut rt, "(()=>{const out=[]; new Map([['a',1],['b',2]]).forEach((v,k)=>out.push(k+v)); return out.join('')})()") == "a1b2"
+    }
+}
+
+test "builtins: map delete during iteration groupBy and getOrInsert" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const m=new Map([['a',1],['b',2],['c',3]]); const seen=[]; for(const k of m.keys()){seen.push(k); if(k==='a') m.delete('b')} return seen.join('')})()") == "ac"
+        assert tbi_text(mut rt, "(()=>{const m=new Map([['a',1],['b',2],['c',3]]); m.delete('a'); m.set('a',9); return [...m.keys()].join('')})()") == "bca"
+        assert tbi_text(mut rt, "(()=>{const m=new Map([['a',1],['b',2],['c',3]]); m.forEach((v,k)=>{if(k==='a')m.delete('c')}); return [...m.keys()].join('')})()") == "ab"
+        assert tbi_text(mut rt, "(()=>{const g=Map.groupBy([1,2,3,4],x=>x%2); return [...g.keys()].join(',')+'|'+g.get(0).join('')+'|'+g.get(1).join('')})()") == "1,0|24|13"
+        assert tbi_text(mut rt, "Map.groupBy([1,2],x=>x) instanceof Map") == "true"
+        assert tbi_text(mut rt, "(()=>{const m=new Map(); const a=m.getOrInsert('k',1); const b=m.getOrInsert('k',2); return a+'|'+b+'|'+m.get('k')})()") == "1|1|1"
+        assert tbi_text(mut rt, "(()=>{const m=new Map(); let n=0; const f=k=>{n++; return k+'!'}; return m.getOrInsertComputed('x',f)+'|'+m.getOrInsertComputed('x',f)+'|'+n})()") == "x!|x!|1"
+        assert tbi_text(mut rt, "(()=>{try{new Map([1]);return false}catch(e){return e instanceof TypeError}})()") == "true"
+    }
+}
+
+test "builtins: set insertion order and set algebra" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const s=new Set([3,1,3,2]); return [...s].join('')+'|'+s.size})()") == "312|3"
+        assert tbi_text(mut rt, "(()=>{const s=new Set(); s.add(-0); return s.has(0)+'|'+s.size})()") == "true|1"
+        assert tbi_text(mut rt, "(()=>{const s=new Set(); s.add(NaN); return s.has(NaN)})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const s=new Set([1,2,3]); const seen=[]; for(const v of s){seen.push(v); if(v===1)s.delete(2)} return seen.join('')})()") == "13"
+        assert tbi_text(mut rt, "[...new Set([1,2,3]).union(new Set([2,3,4]))].join('')") == "1234"
+        assert tbi_text(mut rt, "[...new Set([1,2,3]).intersection(new Set([2,3,4]))].join('')") == "23"
+        assert tbi_text(mut rt, "[...new Set([1,2,3]).difference(new Set([2,3,4]))].join('')") == "1"
+        assert tbi_text(mut rt, "[...new Set([1,2,3]).symmetricDifference(new Set([2,3,4]))].join('')") == "14"
+        assert tbi_text(mut rt, "(()=>{const a=new Set([1,2,3]); return a.isSubsetOf(new Set([1,2,3,4]))+'|'+a.isSupersetOf(new Set([1,2]))+'|'+a.isDisjointFrom(new Set([9]))})()") == "true|true|true"
+        assert tbi_text(mut rt, "new Set([1,4]).isSubsetOf(new Set([1,2]))") == "false"
+        assert tbi_text(mut rt, "(()=>{const a=new Set([1,2]); const u=a.union(new Set([3])); return (u!==a)+'|'+[...a].join('')})()") == "true|12"
+        assert tbi_text(mut rt, "(()=>{const s=new Set(); return (s.add(1)===s)+'|'+s.size})()") == "true|1"
+    }
+}
+
+test "builtins: weakmap and weakset object keys" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const k={}; const wm=new WeakMap(); return (wm.set(k,1)===wm)+'|'+wm.get(k)+'|'+wm.has(k)})()") == "true|1|true"
+        assert tbi_text(mut rt, "(()=>{const k={}; const wm=new WeakMap([[k,5]]); return wm.delete(k)+'|'+wm.has(k)+'|'+(wm.get(k)===undefined)})()") == "true|false|true"
+        assert tbi_text(mut rt, "(()=>{try{new WeakMap().set(1,2);return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{new WeakMap().set('a',2);return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "new WeakMap().has(1)") == "false"
+        assert tbi_text(mut rt, "(()=>{const k={}; const ws=new WeakSet(); ws.add(k); return ws.has(k)+'|'+ws.delete(k)+'|'+ws.has(k)})()") == "true|true|false"
+        assert tbi_text(mut rt, "(()=>{try{new WeakSet().add(1);return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const k={}; return new WeakMap([[k,5]]).get(k)})()") == "5"
+    }
+}
+
+test "builtins: bigint arithmetic shifts and bitwise" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "String(123456789012345678901234567890n*2n)") == "246913578024691357802469135780"
+        assert tbi_text(mut rt, "String(-7n/2n)+'|'+String(7n/2n)+'|'+String(-7n%2n)") == "-3|3|-1"
+        assert tbi_text(mut rt, "String(1n<<100n)") == "1267650600228229401496703205376"
+        assert tbi_text(mut rt, "String(-8n>>1n)+'|'+String(2n**10n)") == "-4|1024"
+        assert tbi_text(mut rt, "String(0b1010n&0b0110n)+'|'+String(0b1010n|0b0110n)+'|'+String(0b1010n^0b0110n)+'|'+String(~5n)") == "2|14|12|-6"
+        assert tbi_text(mut rt, "String(BigInt.asIntN(8,255n))+'|'+String(BigInt.asUintN(8,-1n))") == "-1|255"
+        assert tbi_text(mut rt, "(255n).toString(16)+'|'+BigInt('0x1f').toString(10)+'|'+String(BigInt('0b101'))") == "ff|31|5"
+        assert tbi_text(mut rt, "2n>1n && 2n>1 && 1n===1n && 1n!==1") == "true"
+        assert tbi_text(mut rt, "typeof 1n") == "bigint"
+        assert tbi_text(mut rt, "String(BigInt.asIntN(0,5n))") == "0"
+    }
+}
+
+test "builtins: bigint mixed type errors" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{try{1n+1;return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{1n-1;return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{1n*2.5;return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{+1n;return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{1n>>>1n;return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{BigInt(1.5);return false}catch(e){return e instanceof RangeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{BigInt('nope');return false}catch(e){return e instanceof SyntaxError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{Math.max(1n,2n);return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{1n/0n;return false}catch(e){return e instanceof RangeError}})()") == "true"
+    }
+}
+
+test "builtins: date utc iso parse and getters" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "Date.UTC(2024,5,15,12,30,45,123)") == "1718454645123"
+        assert tbi_text(mut rt, "new Date(1718454645123).toISOString()") == "2024-06-15T12:30:45.123Z"
+        assert tbi_text(mut rt, "new Date('2024-06-15T12:30:45.123Z').toISOString()") == "2024-06-15T12:30:45.123Z"
+        assert tbi_text(mut rt, "(()=>{const d=new Date('2024-06-15T12:30:45.123Z'); return [d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate(),d.getUTCHours(),d.getUTCMinutes(),d.getUTCSeconds(),d.getUTCMilliseconds(),d.getUTCDay()].join(',')})()") == "2024,5,15,12,30,45,123,6"
+        assert tbi_text(mut rt, "Date.parse('2024-06-15T12:30:45.123Z')===Date.UTC(2024,5,15,12,30,45,123)") == "true"
+        assert tbi_text(mut rt, "new Date(0).toISOString()+'|'+Date.UTC(1970,0,1)") == "1970-01-01T00:00:00.000Z|0"
+        assert tbi_text(mut rt, "new Date(2024,0,1).getFullYear()") == "2024"
+        assert tbi_text(mut rt, "Date.now()>1600000000000") == "true"
+    }
+}
+
+test "builtins: date setters and invalid date" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const d=new Date('2024-06-15T12:30:45.123Z'); d.setUTCFullYear(2025); return d.toISOString()})()") == "2025-06-15T12:30:45.123Z"
+        assert tbi_text(mut rt, "(()=>{const d=new Date('2024-06-15T12:30:45.123Z'); d.setUTCMonth(0); return d.toISOString()})()") == "2024-01-15T12:30:45.123Z"
+        assert tbi_text(mut rt, "(()=>{const d=new Date('2024-06-15T12:30:45.123Z'); d.setUTCDate(1); return d.toISOString()})()") == "2024-06-01T12:30:45.123Z"
+        assert tbi_text(mut rt, "(()=>{const d=new Date('2024-06-15T12:30:45.123Z'); d.setUTCHours(0,0,0,0); return d.toISOString()})()") == "2024-06-15T00:00:00.000Z"
+        assert tbi_text(mut rt, "(()=>{const d=new Date(); d.setTime(0); return d.toISOString()})()") == "1970-01-01T00:00:00.000Z"
+        assert tbi_text(mut rt, "(()=>{const d=new Date('nope'); return isNaN(d.getTime())+'|'+String(d)})()") == "true|Invalid Date"
+        assert tbi_text(mut rt, "(()=>{try{new Date('nope').toISOString();return false}catch(e){return e instanceof RangeError}})()") == "true"
+        assert tbi_text(mut rt, "new Date('nope').toJSON()===null") == "true"
+        assert tbi_text(mut rt, "Number.isNaN(new Date(NaN).getTime())") == "true"
+        assert tbi_text(mut rt, "new Date(0).getUTCFullYear()") == "1970"
+    }
+}
+
+test "builtins: arraybuffer and dataview endianness" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "new ArrayBuffer(8).byteLength") == "8"
+        assert tbi_text(mut rt, "(()=>{const b=new ArrayBuffer(4); new Uint8Array(b)[0]=7; const c=b.slice(0); new Uint8Array(b)[0]=9; return new Uint8Array(c)[0]})()") == "7"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(8)); dv.setInt16(0,-2,true); return dv.getInt16(0,true)+'|'+dv.getUint16(0,false)})()") == "-2|65279"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(2)); dv.setInt8(0,-1); return dv.getInt8(0)+'|'+dv.getUint8(0)})()") == "-1|255"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(8)); dv.setInt32(0,-123456789,true); return dv.getInt32(0,true)})()") == "-123456789"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(4)); dv.setUint32(0,0x01020304,false); return [dv.getUint8(0),dv.getUint8(1),dv.getUint8(2),dv.getUint8(3)].join(',')})()") == "1,2,3,4"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(4)); dv.setUint32(0,0x01020304,true); return [dv.getUint8(0),dv.getUint8(1),dv.getUint8(2),dv.getUint8(3)].join(',')})()") == "4,3,2,1"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(8)); dv.setFloat32(0,1.5,true); return dv.getFloat32(0,true)})()") == "1.5"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(8)); dv.setFloat64(0,1.1,true); return dv.getFloat64(0,true)===1.1})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(2)); dv.setFloat16(0,1.1,true); return dv.getFloat16(0,true).toFixed(9)})()") == "1.099609375"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(8)); dv.setBigInt64(0,-2n,true); return String(dv.getBigInt64(0,true))})()") == "-2"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(8)); dv.setBigUint64(0,2n**63n,true); return String(dv.getBigUint64(0,true))})()") == "9223372036854775808"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(8)); try{dv.getUint8(8);return false}catch(e){return e instanceof RangeError}})()") == "true"
+        assert tbi_text(mut rt, "ArrayBuffer.isView(new DataView(new ArrayBuffer(1))) && !ArrayBuffer.isView(new ArrayBuffer(1))") == "true"
+        assert tbi_text(mut rt, "(()=>{const dv=new DataView(new ArrayBuffer(4),1); return dv.byteLength+'|'+dv.byteOffset})()") == "3|1"
+    }
+}
+
+test "builtins: typed arrays views sort and element rules" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "new Float32Array([1.1])[0].toFixed(6)") == "1.100000"
+        assert tbi_text(mut rt, "new Float64Array([1.1])[0]") == "1.1"
+        assert tbi_text(mut rt, "new Int32Array([2147483648])[0]") == "-2147483648"
+        assert tbi_text(mut rt, "(()=>{const a=new Uint8Array([256,-1,257]); return [...a].join(',')})()") == "0,255,1"
+        assert tbi_text(mut rt, "(()=>{const a=new Uint8ClampedArray([300,-5,256.6]); return [...a].join(',')})()") == "255,0,255"
+        assert tbi_text(mut rt, "new Float16Array([1.1])[0].toFixed(9)") == "1.099609375"
+        assert tbi_text(mut rt, "(()=>{const a=new BigInt64Array([1n,2n]); return String(a[0]+a[1])})()") == "3"
+        assert tbi_text(mut rt, "(()=>{const b=new Uint8Array([1,2,3,4]); const s=b.subarray(1,3); s[0]=9; return b[1]+'|'+s.length})()") == "9|2"
+        assert tbi_text(mut rt, "(()=>{const b=new Uint8Array([1,2,3]); const s=b.slice(0,2); s[0]=9; return b[0]})()") == "1"
+        assert tbi_text(mut rt, "(()=>{const a=new Uint8Array(4); a.set([1,2],1); return [...a].join('')})()") == "0120"
+        assert tbi_text(mut rt, "(()=>{const a=new Int32Array([10,9,1]); a.sort(); return [...a].join(',')})()") == "1,9,10"
+        assert tbi_text(mut rt, "(()=>{const v=new Int32Array(new ArrayBuffer(8),4,1); return v.length+'|'+v.byteOffset+'|'+v.byteLength})()") == "1|4|4"
+        assert tbi_text(mut rt, "Int32Array.BYTES_PER_ELEMENT+'|'+new Int32Array(2).byteLength") == "4|8"
+        assert tbi_text(mut rt, "Int32Array.from([1,2]).join('')+'|'+new Int32Array([1,2]).map(x=>x*3).join('')") == "12|36"
+        assert tbi_text(mut rt, "new Uint8Array([1,2,3]).buffer.byteLength") == "3"
+    }
+}
+
+test "builtins: uint8 base64 hex buffer and text codecs" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "new Uint8Array([104,105]).toBase64()") == "aGk="
+        assert tbi_text(mut rt, "Uint8Array.fromBase64('aGk=').join(',')") == "104,105"
+        assert tbi_text(mut rt, "new Uint8Array([104,105]).toHex()") == "6869"
+        assert tbi_text(mut rt, "Uint8Array.fromHex('6869').join(',')") == "104,105"
+        assert tbi_text(mut rt, "new Uint8Array([251,255,191]).toBase64({alphabet:'base64url'})") == "-_-_"
+        assert tbi_text(mut rt, "Buffer.from('ff','hex').toString('hex')") == "ff"
+        assert tbi_text(mut rt, "Buffer.from('hi').toString('base64')") == "aGk="
+        assert tbi_text(mut rt, "Buffer.alloc(3).length+'|'+Buffer.from([1,2,3]).toString('hex')") == "3|010203"
+        assert tbi_text(mut rt, "Buffer.from('aGk=','base64').toString()") == "hi"
+        assert tbi_text(mut rt, "btoa('hi')+'|'+atob('aGk=')") == "aGk=|hi"
+        assert tbi_text(mut rt, "(()=>{try{atob('!!!');return false}catch(e){return true}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const e=new TextEncoder(); const s='hé'+String.fromCodePoint(0x1F600); return new TextDecoder().decode(e.encode(s))===s})()") == "true"
+        assert tbi_text(mut rt, "new TextEncoder().encode('é').length") == "2"
+        assert tbi_text(mut rt, "new TextDecoder('utf-8').decode(Uint8Array.fromHex('ff')).charCodeAt(0)===0xFFFD") == "true"
+    }
+}
+
+test "builtins: regexp captures flags exec and escape" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const m=/(?<year>\\d{4})-(?<month>\\d{2})/.exec('on 2024-06'); return m.groups.year+'|'+m.groups.month+'|'+m.index})()") == "2024|06|3"
+        assert tbi_text(mut rt, "(()=>{const m=/(\\d+)-(\\d+)/.exec('a 12-34'); return m[0]+'|'+m[1]+'|'+m[2]+'|'+m.index})()") == "12-34|12|34|2"
+        assert tbi_text(mut rt, "new RegExp('a','gimsuy').flags") == "gimsuy"
+        assert tbi_text(mut rt, "(()=>{const r=new RegExp('a','gimsuy'); return [r.global,r.ignoreCase,r.multiline,r.dotAll,r.unicode,r.sticky].join(',')})()") == "true,true,true,true,true,true"
+        assert tbi_text(mut rt, "(()=>{const r=/a/g; const s='aba'; const a=r.exec(s); const b=r.exec(s); const c=r.exec(s); return a.index+'|'+b.index+'|'+(c===null)+'|'+r.lastIndex})()") == "0|2|true|0"
+        assert tbi_text(mut rt, "(()=>{const r=/b/y; r.lastIndex=0; const a=r.exec('ab'); r.lastIndex=1; const b=r.exec('ab'); return (a===null)+'|'+b.index})()") == "true|1"
+        assert tbi_text(mut rt, "/\\d+/.test('a1') && !/^\\d+$/.test('a1')") == "true"
+        assert tbi_text(mut rt, "/a.b/s.test('a\\nb') && /^b/m.test('a\\nb') && /a/i.test('A')") == "true"
+        assert tbi_text(mut rt, "/\\p{L}/u.test('a')") == "true"
+        assert tbi_text(mut rt, "RegExp.escape('.a')") == "\\.a"
+        assert tbi_text(mut rt, "RegExp.escape('5a')==='\\\\x35a'") == "true"
+        assert tbi_text(mut rt, "(()=>{const r=new RegExp(RegExp.escape('a.b')); return r.test('a.b')+'|'+r.test('axb')})()") == "true|false"
+        assert tbi_text(mut rt, "(()=>{const r=/a/g; return r.test('a')+'|'+r.test('a')})()") == "true|false"
+        assert tbi_text(mut rt, "(()=>{const m=/x(y)?/.exec('x'); return String(m[1])})()") == "undefined"
+    }
+}
+
+test "builtins: uri url and search params" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "encodeURIComponent('a b&c')") == "a%20b%26c"
+        assert tbi_text(mut rt, "decodeURIComponent('a%20b%26c')") == "a b&c"
+        assert tbi_text(mut rt, "encodeURI('https://x.com/a b')") == "https://x.com/a%20b"
+        assert tbi_text(mut rt, "decodeURIComponent(encodeURIComponent('h\u{e9}'))") == "hé"
+        assert tbi_text(mut rt, "(()=>{try{decodeURIComponent('%E0%A4%A');return false}catch(e){return e instanceof URIError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const u=new URL('https://user:pass@example.com:8080/a/b?x=1&y=2#h'); return u.protocol+'|'+u.hostname+'|'+u.port+'|'+u.pathname+'|'+u.search+'|'+u.hash})()") == "https:|example.com|8080|/a/b|?x=1&y=2|#h"
+        assert tbi_text(mut rt, "new URL('https://example.com:8080/a').origin") == "https://example.com:8080"
+        assert tbi_text(mut rt, "new URL('https://x.com/?a=1&a=2').searchParams.getAll('a').join(',')") == "1,2"
+        assert tbi_text(mut rt, "(()=>{const u=new URL('https://x.com/?a=1'); u.searchParams.set('b','2'); return u.search})()") == "?a=1&b=2"
+        assert tbi_text(mut rt, "new URL('/c','https://example.com/a/b').href") == "https://example.com/c"
+        assert tbi_text(mut rt, "(()=>{const p=new URLSearchParams('a=1&a=2&b=3'); p.sort(); return p.toString()})()") == "a=1&a=2&b=3"
+        assert tbi_text(mut rt, "(()=>{const p=new URLSearchParams(); p.append('b','2'); p.append('a','1'); p.delete('b'); return p.toString()+'|'+p.size})()") == "a=1|1"
+        assert tbi_text(mut rt, "(()=>{try{new URL('nope');return false}catch(e){return e instanceof TypeError}})()") == "true"
+    }
+}
+
+test "builtins: headers crypto and structuredClone" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const h=new Headers({a:'1'}); h.append('A','2'); return h.get('a')})()") == "1, 2"
+        assert tbi_text(mut rt, "(()=>{const h=new Headers(); h.set('X-Test','v'); return h.has('x-test')+'|'+h.get('X-TEST')})()") == "true|v"
+        assert tbi_text(mut rt, "(()=>{const h=new Headers(); h.set('a','1'); h.set('b','2'); return [...h.keys()].join(',')})()") == "a,b"
+        assert tbi_text(mut rt, "(()=>{const h=new Headers(); h.set('a','1'); h.delete('a'); return h.has('a')})()") == "false"
+        assert tbi_text(mut rt, "(()=>{const h=new Headers([['a','1']]); return h.get('a')})()") == "1"
+        assert tbi_text(mut rt, "(()=>{const u=crypto.randomUUID(); return u.length+'|'+u[14]})()") == "36|4"
+        assert tbi_text(mut rt, "/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(crypto.randomUUID())") == "true"
+        assert tbi_text(mut rt, "crypto.randomUUID()!==crypto.randomUUID()") == "true"
+        assert tbi_text(mut rt, "(()=>{const o={a:[1,{b:2}]}; const c=structuredClone(o); return (c!==o)+'|'+(c.a!==o.a)+'|'+c.a[1].b})()") == "true|true|2"
+        assert tbi_text(mut rt, "(()=>{const o={a:[1,{b:2}],d:new Date(5)}; const c=structuredClone(o); c.a[1].b=9; return (c.d.getTime())+'|'+o.a[1].b+'|'+c.a[1].b})()") == "5|2|9"
+        assert tbi_text(mut rt, "(()=>{try{const x={}; x.self=x; return false}catch(e){return (e instanceof TypeError)+'|'+(e.message.indexOf('circular value')>=0)}})()") == "true|true"
+        assert tbi_text(mut rt, "(()=>{const c=structuredClone({d:new Date(0)}); return (c.d instanceof Date)+'|'+c.d.getTime()})()") == "true|0"
+        assert tbi_text(mut rt, "(()=>{const r=/ab+c/gi; const c=structuredClone({r}); return (c.r!==r)+'|'+(c.r instanceof RegExp)+'|'+c.r.source+'|'+c.r.flags})()") == "true|true|ab+c|gi"
+        assert tbi_text(mut rt, "(()=>{const c=structuredClone({m:new Map([[1,2]]),s:new Set([3])}); return c.m.get(1)+'|'+[...c.s].join('')})()") == "2|3"
+        assert tbi_text(mut rt, "(()=>{const u=new Uint8Array([1,2,3]); const c=structuredClone({u}); const first=c.u[0]; u[0]=9; return (c.u!==u)+'|'+(c.u instanceof Uint8Array)+'|'+c.u.length+'|'+c.u[1]+'|'+first})()") == "true|true|3|2|1"
+        assert tbi_text(mut rt, "(()=>{try{structuredClone(()=>1);return false}catch(e){return true}})()") == "true"
+    }
+}
+
+test "builtins: math and number formatting" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "Math.hypot(3,4)+'|'+Math.hypot()+'|'+Math.hypot(3,4,12)") == "5|0|13"
+        assert tbi_text(mut rt, "Math.clz32(1)+'|'+Math.clz32(0)+'|'+Math.clz32(0x80000000)") == "31|32|0"
+        assert tbi_text(mut rt, "Math.imul(0xffffffff,5)+'|'+Math.imul(3,4)") == "-5|12"
+        assert tbi_text(mut rt, "Math.fround(1.1).toFixed(6)+'|'+Math.f16round(1.1).toFixed(9)") == "1.100000|1.099609375"
+        assert tbi_text(mut rt, "Math.sumPrecise([0.1,0.2,0.3]).toFixed(3)+'|'+Math.sumPrecise([1,2,3])+'|'+Math.sumPrecise([])") == "0.600|6|0"
+        assert tbi_text(mut rt, "Number.isNaN(Math.min(NaN,1)) && Math.max()===-Infinity") == "true"
+        assert tbi_text(mut rt, "(1.25).toFixed(1)+'|'+(1234.5678).toExponential(2)+'|'+(1234.5678).toPrecision(6)") == "1.3|1.23e+3|1234.57"
+        assert tbi_text(mut rt, "(255).toString(16)+'|'+(-255).toString(16)+'|'+(8).toString(2)") == "ff|-ff|1000"
+        assert tbi_text(mut rt, "Number.MAX_SAFE_INTEGER") == "9007199254740991"
+        assert tbi_text(mut rt, "Number.isInteger(5)+'|'+Number.isSafeInteger(9007199254740993)") == "true|false"
+        assert tbi_text(mut rt, "Number.isNaN(NaN)+'|'+Number.isNaN('x')+'|'+isNaN('x')") == "true|false|true"
+        assert tbi_text(mut rt, "parseInt('0xff',16)+'|'+parseFloat('1.5x')") == "255|1.5"
+        assert tbi_text(mut rt, "(0.1+0.2).toFixed(1)") == "0.3"
+        assert tbi_text(mut rt, "1/0+'|'+String(0/0)") == "Infinity|NaN"
+        assert tbi_text(mut rt, "(-0).toString()") == "0"
+    }
+}
+
+test "builtins: errors aggregate and console" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "new Error('boom').message+'|'+new Error('boom').name") == "boom|Error"
+        assert tbi_text(mut rt, "new TypeError('t') instanceof TypeError && new TypeError('t') instanceof Error") == "true"
+        assert tbi_text(mut rt, "(()=>{const e=new Error('x',{cause:'why'}); return e.cause})()") == "why"
+        assert tbi_text(mut rt, "(()=>{const e=new AggregateError([new Error('a'),'b'],'many'); return e.errors.length+'|'+e.message+'|'+e.name+'|'+(e instanceof Error)})()") == "2|many|AggregateError|true"
+        assert tbi_text(mut rt, "new Error('s').stack.length>0 && String(new RangeError('r'))==='RangeError: r'") == "true"
+        assert tbi_error(mut rt, "throw new TypeError('bad')").contains("bad")
+        assert tbi_error(mut rt, "throw new TypeError('bad')").contains("TypeError")
+        assert tbi_error(mut rt, "throw 42").contains("Uncaught 42")
+        assert tbi_logs(mut rt, "console.log('a',1,true); console.info('i')") == "a 1 true\ni"
+        assert tbi_logs(mut rt, "console.warn('w'); console.error('e')") == "[warn] w\n[error] e"
+        assert tbi_logs(mut rt, "console.group('g'); console.log('x'); console.groupEnd(); console.log('y')") == "g\n  x\ny"
+        assert tbi_logs(mut rt, "console.count(); console.count('k'); console.count('k')") == "default: 1\nk: 1\nk: 2"
+        assert tbi_logs(mut rt, "console.count('k'); console.countReset('k'); console.count('k')") == "k: 1\nk: 1"
+    }
+}

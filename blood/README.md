@@ -1,0 +1,90 @@
+# PsychoScript (Blood)
+
+Pure-Blood implementation of the PsychoScript ECMAScript bytecode compiler, VM, garbage collector, durable snapshot engine, native CLI, and C11 shared library (`libpsychoscript_blood`), plus a standalone Rust FFI embedder (`crates/psychoscript-blood`).
+
+See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the full design and C11 ABI specification.
+
+## Prerequisites
+
+- **Blood compiler**: `blood 0.0.4` (Wave-2 self-hosted) in `PATH` with its standard library store.
+- **Blood sources**: a sibling `blood-private` checkout (or set `BLOOD_REPO`) containing the commit pinned in [psychoscript/deps.sh](psychoscript/deps.sh). Otherwise Git needs read access to fetch it at build time. The script replaces the ignored `pkg/regex` directory with the unmodified package. No checkout is needed at runtime.
+- **C11 compiler** (for the C smoke test): `cc` / `clang` / `gcc` with POSIX threads.
+- **Rust toolchain** (optional, for the FFI embedder): Rust `1.99.1` (`cargo`).
+
+## Build
+
+From `blood/`:
+
+```sh
+./build.sh
+```
+
+This loads the Blood workspace and builds:
+
+- `bin/libpsychoscript_blood.{dylib,so}` — C11 shared library exporting the 22 `ps_*` ABI entry points
+- `bin/psychoscript_blood.h` — generated C11 header
+- `bin/psychoscript-blood` — native Blood CLI (`--eval`, `--file`, `--bench`, `--bench-compiled`)
+
+Pass `--smoke` to also compile and run the standalone C11 smoke test (`examples/c_smoke.c`):
+
+```sh
+./build.sh --smoke
+```
+
+## Tests
+
+### Blood workspace & unit tests
+
+From `blood/`:
+
+```sh
+BLOOD_REPO=${BLOOD_REPO:-../../blood-private} ./psychoscript/deps.sh
+blood load .
+blood check
+blood test psychoscript
+```
+
+With runtime memory poisoning and cache disabled:
+
+```sh
+BLOOD_RT_POISON=1 BLOOD_RT_NOCACHE=1 blood test psychoscript
+```
+
+### C11 smoke test
+
+Exercises all 22 `ps_*` C11 ABI entry points, host callbacks, zero-copy typed-array lending, limits, suspend/snapshot/restore, sessions, and multi-threaded handle safety:
+
+```sh
+./build.sh --smoke
+```
+
+### Rust FFI embedder (`crates/psychoscript-blood`)
+
+Build the Blood library with `./build.sh` first, then run from `blood/crates/psychoscript-blood/`:
+
+```sh
+cargo test --test parity
+cargo test --test conformance
+```
+
+Pass `CONFORMANCE_REPORT=1` (with `-- --nocapture`) to print the per-family conformance scorecard against `rust/conformance/cases/`.
+
+## Benchmarks
+
+To compare Rust `psychoscript`, Blood native CLI (`bin/psychoscript-blood`), and Blood over the C11 FFI (`crates/psychoscript-blood`):
+
+```sh
+# 1. Build Blood native CLI and C11 shared library
+./build.sh
+
+# 2. Build Rust FFI benchmark & embedder examples
+(cd crates/psychoscript-blood && cargo build --release --examples)
+
+# 3. Build Rust reference benchmark & embedder (from ../rust)
+(cd ../rust && cargo build --release -p psychoscript-bench --bin psychoscript-bench --example embed)
+
+# 4. Run 3-column comparison
+python3 benchmarks/run_comparison.py
+```
+
+See [`benchmarks/COMPARISON.md`](./benchmarks/COMPARISON.md) for recorded results.

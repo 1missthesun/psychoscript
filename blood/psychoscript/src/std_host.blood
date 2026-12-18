@@ -1,0 +1,3571 @@
+/// `ps.std_host`: `psychoscript-std` built-in host modules (`env`, `fs`, `process`, `crypto`,
+/// `fetch`, `time`) in pure Blood over `std_seal.blood`, `std_crypto.blood`, and `PsHostAbi`.
+namespace ps;
+
+// ---------------------------------------------------------------------------
+// Native IDs (800..839)
+// ---------------------------------------------------------------------------
+
+const BI_STD_ENV_GET: u32 = 800u32
+const BI_STD_FS_READ: u32 = 801u32
+const BI_STD_FS_WRITE: u32 = 802u32
+const BI_STD_FS_LIST: u32 = 803u32
+const BI_STD_FS_STAT: u32 = 804u32
+const BI_STD_FS_REMOVE: u32 = 805u32
+const BI_STD_PROC_EXEC: u32 = 806u32
+const BI_STD_CRYPTO_DIGEST: u32 = 807u32
+const BI_STD_CRYPTO_IMPORT_KEY: u32 = 808u32
+const BI_STD_CRYPTO_SIGN: u32 = 809u32
+const BI_STD_CRYPTO_VERIFY: u32 = 810u32
+const BI_STD_CRYPTO_RANDOM_VALUES: u32 = 811u32
+const BI_STD_CRYPTO_RANDOM_UUID: u32 = 812u32
+const BI_STD_CRYPTO_RANDOM_SECRET: u32 = 813u32
+const BI_STD_CRYPTO_SEALED_BOX: u32 = 814u32
+const BI_STD_FETCH: u32 = 815u32
+const BI_STD_RESP_TEXT: u32 = 816u32
+const BI_STD_RESP_JSON: u32 = 817u32
+const BI_STD_RESP_BYTES: u32 = 818u32
+const BI_STD_RESP_ARRAY_BUFFER: u32 = 819u32
+const BI_STD_TIME_NOW: u32 = 820u32
+const BI_STD_TIME_SLEEP: u32 = 821u32
+const BI_STD_RESP_BLOB: u32 = 822u32
+const BI_STD_RESP_FORM_DATA: u32 = 823u32
+const BI_STD_RESP_BODY_CANCEL: u32 = 824u32
+const BI_STD_RESP_BODY_GET_READER: u32 = 825u32
+const BI_STD_RESP_READER_READ: u32 = 826u32
+const BI_STD_RESP_READER_CANCEL: u32 = 827u32
+const BI_STD_RESP_READER_RELEASE: u32 = 828u32
+const BI_STD_BLOB_TEXT: u32 = 829u32
+const BI_STD_BLOB_BYTES: u32 = 830u32
+const BI_STD_BLOB_ARRAY_BUFFER: u32 = 831u32
+const BI_STD_FD_GET: u32 = 832u32
+const BI_STD_FD_GET_ALL: u32 = 833u32
+const BI_STD_FD_HAS: u32 = 834u32
+const BI_STD_FD_APPEND: u32 = 835u32
+const BI_STD_FD_SET: u32 = 836u32
+const BI_STD_FD_DELETE: u32 = 837u32
+const BI_STD_FD_FOR_EACH: u32 = 838u32
+const BI_STD_FD_ITER: u32 = 839u32
+const BI_STD_BLOB_CTOR: u32 = 840u32
+const BI_STD_FILE_CTOR: u32 = 841u32
+const BI_STD_FORM_DATA_CTOR: u32 = 842u32
+const BI_STD_BLOB_SLICE: u32 = 843u32
+const BI_STD_ZIP_CREATE: u32 = 844u32
+const BI_STD_ZIP_READ: u32 = 845u32
+const STD_TIME_MAX_SLEEP_MS: u64 = 3_600_000u64 // 1 hour
+
+const STD_EXEC_MAX_OUT: u64 = 4_194_304u64    // 4 MiB
+const STD_EXEC_MAX_LOOKAHEAD: u64 = 65_536u64 // 64 KiB
+const STD_EXEC_DEFAULT_TIMEOUT_MS: u64 = 3_600_000u64 // 1 hour
+const STD_FETCH_MAX_REDIRECTS: u64 = 20u64
+
+// ---------------------------------------------------------------------------
+// Configuration & per-VM state
+// ---------------------------------------------------------------------------
+
+struct StdConfig {
+    enabled: bool
+    cwd: str
+    fs_restricted: bool
+    fs_roots: Vec<str>
+    env_vars: Map<str, str>
+    inherit_env: bool
+    http_restricted: bool
+    http_allowed_hosts: Vec<str>
+    http_deny_private_ips: bool
+    fetch_cb: u64
+    fetch_user_data: u64
+    user_agent: str
+    fetch_timeout_ms: u32
+}
+
+struct StdState {
+    cfg: StdConfig
+    secrets: SecretStore
+    keys: CryptoKeyStore
+    initialized: bool
+    blob_proto: u32
+    file_proto: u32
+    form_data_proto: u32
+}
+
+fn std_config_default() -> StdConfig {
+    StdConfig {
+        enabled: false
+        cwd: ""
+        fs_restricted: false
+        fs_roots: []
+        env_vars: Map.new<str, str>()
+        inherit_env: false
+        http_restricted: false
+        http_allowed_hosts: []
+        http_deny_private_ips: true
+        fetch_cb: 0u64
+        fetch_user_data: 0u64
+        user_agent: "psychoscript-blood/1.0"
+        fetch_timeout_ms: 30_000u32
+    }
+}
+
+fn std_config_clone(c: StdConfig) -> StdConfig {
+    let roots: Vec<str> = []
+    for i in 0..c.fs_roots.len() { roots.push(c.fs_roots[i].clone()) }
+    let hosts: Vec<str> = []
+    for i in 0..c.http_allowed_hosts.len() { hosts.push(c.http_allowed_hosts[i].clone()) }
+    let emap: Map<str, str> = Map.new<str, str>()
+    let ks: Vec<str> = c.env_vars.keys()
+    let vs: Vec<str> = c.env_vars.values()
+    for i in 0..ks.len() { emap.insert(ks[i].clone(), vs[i].clone()) }
+    StdConfig {
+        enabled: c.enabled
+        cwd: c.cwd.clone()
+        fs_restricted: c.fs_restricted
+        fs_roots: move roots
+        env_vars: move emap
+        inherit_env: c.inherit_env
+        http_restricted: c.http_restricted
+        http_allowed_hosts: move hosts
+        http_deny_private_ips: c.http_deny_private_ips
+        fetch_cb: c.fetch_cb
+        fetch_user_data: c.fetch_user_data
+        user_agent: c.user_agent.clone()
+        fetch_timeout_ms: c.fetch_timeout_ms
+    }
+}
+
+fn std_state_new() -> StdState {
+    StdState {
+        cfg: std_config_default()
+        secrets: secret_store_blank()
+        keys: sc_keystore_blank()
+        initialized: false
+        blob_proto: 0u32
+        file_proto: 0u32
+        form_data_proto: 0u32
+    }
+}
+
+fn std_ensure_init(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if vm.std_state.initialized { return }
+    let keep_host_sec: bool = vm.std_state.secrets.use_host_secrets
+    let rand_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(24u64)
+    let rsl: [u8] = rand_buf.slice_mut(0u64, 24u64)
+    let rc: i64 = OsAbi.sys_random(mut rsl)
+    if rc == 0i64 {
+        let v: [u8] = rand_buf.view_of()
+        vm.std_state.secrets = secret_store_new_with_tag(v[0u64..8u64])
+        vm.std_state.keys = sc_keystore_with_prefix(v[8u64..24u64])
+    } else {
+        vm.std_state.secrets = secret_store_blank()
+        vm.std_state.keys = sc_keystore_blank()
+    }
+    vm.std_state.secrets.use_host_secrets = keep_host_sec
+    vm.std_state.initialized = true
+}
+
+// ---------------------------------------------------------------------------
+// Error & Promise helpers
+// ---------------------------------------------------------------------------
+
+fn std_make_coded_error(mut vm: Vm, kind_name: str, msg: str, code: str) -> Slot {
+    let err: Slot = vm_make_error(mut vm, kind_name, msg)
+    if val_is_obj(err) {
+        let oid: u32 = val_as_id(err)
+        if code.len > 0u64 {
+            let ck: u32 = str_intern(mut vm.strs, "code")
+            let cv: u32 = str_alloc(mut vm.strs, code)
+            let _ = obj_define_prop(mut vm.heap, oid, ck, false, val_str(cv), PROP_DEFAULT)
+        }
+        // Set `name` property for DOMException-style error kinds (DataError, QuotaExceededError, TimeoutError, etc.)
+        if kind_name != "Error" && kind_name != "TypeError" && kind_name != "RangeError" {
+            let nk: u32 = str_intern(mut vm.strs, "name")
+            let nv: u32 = str_alloc(mut vm.strs, kind_name)
+            let _ = obj_define_prop(mut vm.heap, oid, nk, false, val_str(nv), PROP_DEFAULT)
+        }
+    }
+    err
+}
+
+fn std_reject_coded(mut vm: Vm, kind_name: str, msg: str, code: str) -> Slot {
+    let e: Slot = std_make_coded_error(mut vm, kind_name, msg, code)
+    std_reject_promise(mut vm, e)
+}
+
+fn std_reject_promise(mut vm: Vm, err: Slot) -> Slot {
+    let pid: u32 = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    prom_reject(mut vm, pid, err)
+    val_obj(pid)
+}
+
+fn std_resolve_promise(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let pid: u32 = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    prom_resolve(mut vm, pid, val)
+    val_obj(pid)
+}
+
+fn std_errno_code(e: i64) -> str {
+    if e == 2i64 { return "ENOENT" }
+    if e == 13i64 || e == 1i64 { return "EACCES" }
+    if e == 17i64 { return "EEXIST" }
+    if e == 21i64 { return "EISDIR" }
+    if e == 20i64 { return "ENOTDIR" }
+    if e == 66i64 || e == 39i64 { return "ENOTEMPTY" }
+    if e == 60i64 || e == 110i64 { return "ETIMEDOUT" }
+    "EIO"
+}
+
+// ---------------------------------------------------------------------------
+// Strict own-enumerable data property check (mirrors std.js `own()`)
+// ---------------------------------------------------------------------------
+
+fn std_check_own_opts(mut vm: Vm, opts: Slot, names: Vec<str>, what: str) -> Option<str> {
+    if val_is_nullish(opts) || !val_is_obj(opts) { return .None }
+    let oid: u32 = val_as_id(opts)
+    for i in 0..names.len() {
+        let name: str = names[i].clone()
+        let key: u32 = str_intern(mut vm.strs, name)
+        if obj_get_own(vm.heap, oid, key, false) is .Some(pr) {
+            if (pr.flags & PROP_ENUM) == 0u8 || (pr.flags & PROP_ACCESSOR) != 0u8 {
+                return .Some("${what}'s ${name} is an own, enumerable property of its options, not inherited or a getter")
+            }
+        } else if ops_has_key(vm, oid, key, false) {
+            return .Some("${what}'s ${name} is an own, enumerable property of its options, not inherited or a getter")
+        }
+    }
+    .None
+}
+
+fn std_opt_field(mut vm: Vm, opts: Slot, name: str) -> Slot {
+    if !val_is_obj(opts) { return SLOT_UNDEF }
+    let oid: u32 = val_as_id(opts)
+    let key: u32 = str_intern(mut vm.strs, name)
+    match obj_get_own(vm.heap, oid, key, false) {
+        .Some(pr) => pr.val
+        .None => SLOT_UNDEF
+    }
+}
+
+/// Extracts raw bytes from a JS String, ArrayBuffer, or TypedArray/DataView.
+fn std_extract_bytes(vm: Vm, s: Slot) -> Option<Vec<u8>> {
+    if val_is_lbl(s) { return .None }
+    if val_is_str(s) {
+        let text: str = str_get_utf8(vm.strs, val_as_id(s))
+        let bs: [u8] = text
+        let out: Vec<u8> = []
+        for i in 0..bs.len { out.push(bs[i]) }
+        return .Some(out)
+    }
+    if !val_is_obj(s) { return .None }
+    let oid: u64 = val_as_id(s).to_u64()
+    if oid >= vm.heap.objs.len() { return .None }
+    let k: u8 = vm.heap.objs[oid].kind
+    let p: u64 = vm.heap.objs[oid].payload.to_u64()
+    if k == KIND_STORAGE && p < vm.heap.storages.len() {
+        let d: [u8] = vm.heap.storages[p].data.view_of()
+        let out: Vec<u8> = []
+        for i in 0..d.len { out.push(d[i]) }
+        return .Some(out)
+    }
+    if k == KIND_TYPED_VIEW && p < vm.heap.typed_views.len() {
+        let tv: TypedViewObj = vm.heap.typed_views[p]
+        let sid: u64 = tv.store_id.to_u64()
+        if sid < vm.heap.storages.len() {
+            let d: [u8] = vm.heap.storages[sid].data.view_of()
+            let end: u64 = tv.byte_offset + tv.byte_len
+            if end <= d.len {
+                let out: Vec<u8> = []
+                for i in tv.byte_offset..end { out.push(d[i]) }
+                return .Some(out)
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts raw bytes strictly from an ArrayBuffer or TypedArray/DataView (NOT String).
+fn std_extract_buffer_only(vm: Vm, s: Slot) -> Option<Vec<u8>> {
+    if val_is_str(s) { return .None }
+    std_extract_bytes(vm, s)
+}
+
+fn std_make_uint8_array(mut vm: Vm, move data: Vec<u8>) -> Slot {
+    let n: u64 = data.len()
+    let store_id: u32 = heap_alloc_storage(mut vm.heap, vm.protos.array_buffer_proto.to_i32(), move data)
+    let buf_obj: i32 = store_id.to_i32()
+    let sp: u32 = vm.heap.objs[store_id.to_u64()].payload
+    let view_id: u32 = heap_alloc_typed(mut vm.heap, vm.protos.uint8_proto.to_i32(), sp, ELEM_U8, n, 0u64, n, buf_obj)
+    let _ = gc_meter_charge(mut vm.meter, n + HEAP_OBJECT_BYTES * 2u64)
+    val_obj(view_id)
+}
+
+fn std_make_array_buffer(mut vm: Vm, move data: Vec<u8>) -> Slot {
+    let n: u64 = data.len()
+    let store_id: u32 = heap_alloc_storage(mut vm.heap, vm.protos.array_buffer_proto.to_i32(), move data)
+    let _ = gc_meter_charge(mut vm.meter, n + HEAP_OBJECT_BYTES)
+    val_obj(store_id)
+}
+
+// ---------------------------------------------------------------------------
+// FsScope path normalization & scope enforcement
+// ---------------------------------------------------------------------------
+
+fn std_normalize_path(raw: str) -> str {
+    let bs: [u8] = raw
+    let is_abs: bool = bs.len > 0u64 && bs[0u64] == 47u8
+    let parts: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < bs.len {
+        while pos < bs.len && bs[pos] == 47u8 { pos += 1u64 }
+        let start: u64 = pos
+        while pos < bs.len && bs[pos] != 47u8 { pos += 1u64 }
+        if pos == start { break }
+        let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in start..pos { pb.push_byte(bs[k]) }
+        let seg: str = std.text.from_utf8_lossy(pb.view_of())
+        if seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0u64 && parts[parts.len() - 1u64] != ".." {
+                let _ = parts.pop() ?? ""
+            } else if !is_abs {
+                parts.push("..")
+            }
+        } else {
+            parts.push(move seg)
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if is_abs { out.push_byte(47u8) }
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push_byte(47u8) }
+        out.push_str(parts[i])
+    }
+    let res: str = std.text.from_utf8_lossy(out.view_of())
+    if res.len == 0u64 { if is_abs { "/" } else { "." } } else { res }
+}
+
+fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
+    if raw.len == 0u64 { return .Err("a path is a non-empty string") }
+    let rb: [u8] = raw
+    for i in 0..rb.len {
+        if rb[i] == 0u8 { return .Err("${raw}: outside the run's file system scope") }
+    }
+    let joined: str = if rb[0u64] == 47u8 || cfg.cwd.len == 0u64 {
+        raw.clone()
+    } else {
+        "${cfg.cwd}/${raw}"
+    }
+    let norm: str = std_normalize_path(joined)
+    if !cfg.fs_restricted { return .Ok(norm) }
+    for i in 0..cfg.fs_roots.len() {
+        let root: str = std_normalize_path(cfg.fs_roots[i])
+        if norm == root || lbl_str_starts_with(norm, "${root}/") || (root == "/" && lbl_str_starts_with(norm, "/")) {
+            return .Ok(norm)
+        }
+    }
+    .Err("${raw}: outside the run's file system scope")
+}
+
+// ---------------------------------------------------------------------------
+// HttpScope: SSRF IPv4/IPv6 private/reserved guard + wildcard host matching
+// ---------------------------------------------------------------------------
+
+fn std_norm_host(raw: str) -> str {
+    let s: str = std_ascii_lower(std.text.trim(raw))
+    let sb: [u8] = s
+    if sb.len >= 2u64 && sb[0u64] == 91u8 && sb[sb.len - 1u64] == 93u8 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 1u64..(sb.len - 1u64) { b.push_byte(sb[i]) }
+        s = std.text.from_utf8_lossy(b.view_of())
+    }
+    let sb2: [u8] = s
+    if sb2.len > 0u64 && sb2[sb2.len - 1u64] == 46u8 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..(sb2.len - 1u64) { b.push_byte(sb2[i]) }
+        s = std.text.from_utf8_lossy(b.view_of())
+    }
+    s
+}
+
+fn std_parse_ipv4(s: str) -> Option<[u8; 4]> {
+    let bs: [u8] = s
+    let octs: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let part: u64 = 0u64
+    let pos: u64 = 0u64
+    while part < 4u64 {
+        let start: u64 = pos
+        while pos < bs.len && bs[pos] != 46u8 { pos += 1u64 }
+        if pos == start { return .None }
+        let val: u64 = match std_parse_u64_strict(bs[start..pos]) { .Some(v) => v, .None => { return .None } }
+        if val > 255u64 { return .None }
+        octs[part] = val.to_u8()
+        part += 1u64
+        if part < 4u64 {
+            if pos >= bs.len || bs[pos] != 46u8 { return .None }
+            pos += 1u64
+        }
+    }
+    if pos != bs.len { return .None }
+    .Some(octs)
+}
+
+fn std_is_private_ipv4(ip: [u8; 4]) -> bool {
+    let a: u8 = ip[0u64]
+    let b: u8 = ip[1u64]
+    let c: u8 = ip[2u64]
+    if a == 0u8 || a == 10u8 || a == 127u8 || a >= 224u8 { return true }
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return true }       // CGNAT 100.64/10
+    if a == 169u8 && b == 254u8 { return true }                    // Link-local / cloud metadata
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return true }        // RFC1918 172.16/12
+    if a == 192u8 && b == 168u8 { return true }                    // RFC1918 192.168/16
+    if a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8) { return true }
+    if a == 198u8 && (b == 18u8 || b == 19u8) { return true }
+    if a == 198u8 && b == 51u8 && c == 100u8 { return true }
+    if a == 203u8 && b == 0u8 && c == 113u8 { return true }
+    false
+}
+
+fn std_is_private_ip_str(ip_raw: str) -> bool {
+    let s: str = std_norm_host(ip_raw)
+    if std_parse_ipv4(s) is .Some(v4) {
+        return std_is_private_ipv4(v4)
+    }
+    if s.contains(":") {
+        // IPv6 private/reserved checks: ::, ::1, fc00::/7, fe80::/10, fec0::/10, ff00::/8,
+        // 2001:db8::/32, 2001::/32, 2002::/16, 64:ff9b::, ::ffff:a.b.c.d
+        if s == "::" || s == "::1" || s == "0:0:0:0:0:0:0:0" || s == "0:0:0:0:0:0:0:1" { return true }
+        if lbl_str_starts_with(s, "fc") || lbl_str_starts_with(s, "fd") { return true }
+        if lbl_str_starts_with(s, "fe8") || lbl_str_starts_with(s, "fe9") || lbl_str_starts_with(s, "fea") || lbl_str_starts_with(s, "feb") { return true }
+        if lbl_str_starts_with(s, "fec") || lbl_str_starts_with(s, "fed") || lbl_str_starts_with(s, "fee") || lbl_str_starts_with(s, "fef") { return true }
+        if lbl_str_starts_with(s, "ff") { return true }
+        if lbl_str_starts_with(s, "2001:db8:") || lbl_str_starts_with(s, "2001:0db8:") || lbl_str_starts_with(s, "2002:") || lbl_str_starts_with(s, "64:ff9b:") { return true }
+        if lbl_str_starts_with(s, "::ffff:") {
+            let sb: [u8] = s
+            let tail_b: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 7u64..sb.len { tail_b.push_byte(sb[i]) }
+            let tail: str = std.text.from_utf8_lossy(tail_b.view_of())
+            if std_parse_ipv4(tail) is .Some(v4) { return std_is_private_ipv4(v4) }
+            return true
+        }
+    }
+    false
+}
+
+fn std_host_matches_rule(host: str, rule_raw: str) -> bool {
+    let rule: str = std_norm_host(rule_raw)
+    if lbl_str_starts_with(rule, "*.") {
+        let rb: [u8] = rule
+        let suf_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 1u64..rb.len { suf_b.push_byte(rb[i]) } // ".suffix"
+        let dot_suf: str = std.text.from_utf8_lossy(suf_b.view_of())
+        return host.len > dot_suf.len && std_str_ends_with(host, dot_suf)
+    }
+    host == rule
+}
+
+fn std_http_check_host(cfg: StdConfig, host_raw: str) -> Option<str> {
+    if !cfg.http_restricted { return .None }
+    let host: str = std_norm_host(host_raw)
+    if host.len == 0u64 { return .Some("a request to no host is not allowed") }
+    if cfg.http_allowed_hosts.len() > 0u64 {
+        let matched: bool = false
+        for i in 0..cfg.http_allowed_hosts.len() {
+            if std_host_matches_rule(host, cfg.http_allowed_hosts[i]) { matched = true; break }
+        }
+        if !matched {
+            return .Some("${host}: not one of the run's allowed hosts")
+        }
+    }
+    if cfg.http_deny_private_ips && std_is_private_ip_str(host) {
+        return .Some("${host}: a private or reserved address, which this run may not reach")
+    }
+    .None
+}
+
+fn std_http_check_ip(cfg: StdConfig, ip: str) -> Option<str> {
+    if !cfg.http_restricted || !cfg.http_deny_private_ips { return .None }
+    if std_is_private_ip_str(ip) {
+        return .Some("${ip}: a private or reserved address, which this run may not reach")
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// URL parser for fetch
+// ---------------------------------------------------------------------------
+
+struct StdParsedUrl {
+    ok: bool
+    err_msg: str
+    scheme: str
+    host: str
+    port: u32
+    path_query: str
+    origin: str
+}
+
+fn std_parse_http_url(raw: str) -> StdParsedUrl {
+    let bs: [u8] = raw
+    let colon: u64 = bs.len
+    for i in 0..bs.len {
+        if bs[i] == 58u8 { colon = i; break }
+    }
+    if colon >= bs.len {
+        return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: "", host: "", port: 0u32, path_query: "", origin: "" }
+    }
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..colon { sb.push_byte(bs[i]) }
+    let scheme: str = std_ascii_lower(std.text.from_utf8_lossy(sb.view_of()))
+    if scheme != "http" && scheme != "https" {
+        return StdParsedUrl { ok: false, err_msg: "fetch reaches http: and https: URLs, not ${scheme}:", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" }
+    }
+    if colon + 3u64 > bs.len || bs[colon + 1u64] != 47u8 || bs[colon + 2u64] != 47u8 {
+        return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" }
+    }
+    let auth_start: u64 = colon + 3u64
+    let auth_end: u64 = bs.len
+    for i in auth_start..bs.len {
+        if bs[i] == 47u8 || bs[i] == 63u8 || bs[i] == 35u8 { auth_end = i; break }
+    }
+    let frag_pos: u64 = bs.len
+    for i in auth_end..bs.len {
+        if bs[i] == 35u8 { frag_pos = i; break }
+    }
+    let pq: str = if auth_end < frag_pos {
+        let pqb: std.bytes.Bytes = std.bytes.Bytes.new()
+        if bs[auth_end] != 47u8 { pqb.push_byte(47u8) }
+        for i in auth_end..frag_pos { pqb.push_byte(bs[i]) }
+        std.text.from_utf8_lossy(pqb.view_of())
+    } else {
+        "/"
+    }
+    let host_start: u64 = auth_start
+    // Strip userinfo if present
+    for i in auth_start..auth_end {
+        if bs[i] == 64u8 { host_start = i + 1u64 }
+    }
+    let host: str = ""
+    let port: u32 = if scheme == "https" { 443u32 } else { 80u32 }
+    if host_start < auth_end && bs[host_start] == 91u8 {
+        // IPv6 literal [::1]:8080
+        let rb: u64 = auth_end
+        for i in (host_start + 1u64)..auth_end {
+            if bs[i] == 93u8 { rb = i; break }
+        }
+        if rb >= auth_end {
+            return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" }
+        }
+        let hb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in (host_start + 1u64)..rb { hb.push_byte(bs[i]) }
+        host = std_ascii_lower(std.text.from_utf8_lossy(hb.view_of()))
+        if rb + 1u64 < auth_end && bs[rb + 1u64] == 58u8 {
+            match std_parse_u64_strict(bs[(rb + 2u64)..auth_end]) {
+                .Some(p) => { if p == 0u64 || p > 65535u64 { return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" } }; port = p.to_u32() }
+                .None => { return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" } }
+            }
+        }
+    } else {
+        let pcolon: u64 = auth_end
+        for i in host_start..auth_end {
+            if bs[i] == 58u8 { pcolon = i; break }
+        }
+        let hb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in host_start..pcolon { hb.push_byte(bs[i]) }
+        host = std_ascii_lower(std.text.from_utf8_lossy(hb.view_of()))
+        if pcolon < auth_end {
+            match std_parse_u64_strict(bs[(pcolon + 1u64)..auth_end]) {
+                .Some(p) => { if p == 0u64 || p > 65535u64 { return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" } }; port = p.to_u32() }
+                .None => { return StdParsedUrl { ok: false, err_msg: "fetch needs a URL", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" } }
+            }
+        }
+    }
+    if host.len == 0u64 {
+        return StdParsedUrl { ok: false, err_msg: "fetch URL has no host", scheme: move scheme, host: "", port: 0u32, path_query: "", origin: "" }
+    }
+    let orig: str = "${scheme}://${host}:${port}"
+    StdParsedUrl {
+        ok: true
+        err_msg: ""
+        scheme: move scheme
+        host: move host
+        port: port
+        path_query: move pq
+        origin: move orig
+    }
+}
+
+fn std_resolve_redirect_url(base: StdParsedUrl, loc: str) -> str {
+    let trimmed: str = std.text.trim(loc)
+    let low: str = std_ascii_lower(trimmed)
+    if lbl_str_starts_with(low, "http://") || lbl_str_starts_with(low, "https://") {
+        return trimmed
+    }
+    let tb: [u8] = trimmed
+    let host_part: str = if base.host.contains(":") { "[${base.host}]" } else { base.host.clone() }
+    let def_port: bool = (base.scheme == "http" && base.port == 80u32) || (base.scheme == "https" && base.port == 443u32)
+    let authority: str = if def_port { "${base.scheme}://${host_part}" } else { "${base.scheme}://${host_part}:${base.port}" }
+    if tb.len >= 2u64 && tb[0u64] == 47u8 && tb[1u64] == 47u8 {
+        return "${base.scheme}:${trimmed}"
+    }
+    if tb.len > 0u64 && tb[0u64] == 47u8 {
+        return "${authority}${trimmed}"
+    }
+    "${authority}/${trimmed}"
+}
+
+// ---------------------------------------------------------------------------
+// Global installer (`env`, `fs`, `process`, `crypto`, `fetch`, `time`)
+// ---------------------------------------------------------------------------
+
+fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if !vm.std_state.cfg.enabled { return }
+    std_ensure_init(mut vm)
+    let op: i32 = vm.protos.object_proto.to_i32()
+
+    // env
+    let env_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op, 0u32)
+    vm_define_native_method(mut vm, env_id, "get", BI_STD_ENV_GET, 0i64, 2u8)
+    vm_define_global(mut vm, "env", val_obj(env_id))
+
+    // fs
+    let fs_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op, 0u32)
+    vm_define_native_method(mut vm, fs_id, "read", BI_STD_FS_READ, 0i64, 2u8)
+    vm_define_native_method(mut vm, fs_id, "write", BI_STD_FS_WRITE, 0i64, 3u8)
+    vm_define_native_method(mut vm, fs_id, "list", BI_STD_FS_LIST, 0i64, 1u8)
+    vm_define_native_method(mut vm, fs_id, "stat", BI_STD_FS_STAT, 0i64, 1u8)
+    vm_define_native_method(mut vm, fs_id, "remove", BI_STD_FS_REMOVE, 0i64, 2u8)
+    vm_define_global(mut vm, "fs", val_obj(fs_id))
+
+    // process
+    let proc_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op, 0u32)
+    vm_define_native_method(mut vm, proc_id, "exec", BI_STD_PROC_EXEC, 0i64, 2u8)
+    vm_define_global(mut vm, "process", val_obj(proc_id))
+
+    // crypto + crypto.subtle
+    let crypto_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op, 0u32)
+    let subtle_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op, 0u32)
+    vm_define_native_method(mut vm, subtle_id, "digest", BI_STD_CRYPTO_DIGEST, 0i64, 2u8)
+    vm_define_native_method(mut vm, subtle_id, "importKey", BI_STD_CRYPTO_IMPORT_KEY, 0i64, 5u8)
+    vm_define_native_method(mut vm, subtle_id, "sign", BI_STD_CRYPTO_SIGN, 0i64, 3u8)
+    vm_define_native_method(mut vm, subtle_id, "verify", BI_STD_CRYPTO_VERIFY, 0i64, 4u8)
+    let sk: u32 = str_intern(mut vm.strs, "subtle")
+    let _ = obj_define_prop(mut vm.heap, crypto_id, sk, false, val_obj(subtle_id), PROP_DEFAULT)
+    vm_define_native_method(mut vm, crypto_id, "getRandomValues", BI_STD_CRYPTO_RANDOM_VALUES, 0i64, 1u8)
+    vm_define_native_method(mut vm, crypto_id, "randomUUID", BI_STD_CRYPTO_RANDOM_UUID, 0i64, 0u8)
+    vm_define_native_method(mut vm, crypto_id, "randomSecret", BI_STD_CRYPTO_RANDOM_SECRET, 0i64, 2u8)
+    vm_define_native_method(mut vm, crypto_id, "sealedBox", BI_STD_CRYPTO_SEALED_BOX, 0i64, 2u8)
+    vm_define_global(mut vm, "crypto", val_obj(crypto_id))
+
+    // fetch
+    let fetch_name: u32 = str_intern(mut vm.strs, "fetch")
+    let fetch_fn: u32 = heap_alloc_native(mut vm.heap, vm.protos.function_proto.to_i32(), BI_STD_FETCH, fetch_name, 2u8, false, false, 0u32)
+    vm_define_global(mut vm, "fetch", val_obj(fetch_fn))
+
+    // time
+    let time_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op, 0u32)
+    vm_define_native_method(mut vm, time_id, "now", BI_STD_TIME_NOW, 0i64, 0u8)
+    vm_define_native_method(mut vm, time_id, "sleep", BI_STD_TIME_SLEEP, 0i64, 1u8)
+    vm_define_global(mut vm, "time", val_obj(time_id))
+
+    // Blob, File, FormData constructors + prototypes (File.prototype inherits from Blob.prototype)
+    let fp: i32 = vm.protos.function_proto.to_i32()
+    let blob_proto: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op, 0u32)
+    vm.std_state.blob_proto = blob_proto
+    let blob_name: u32 = str_intern(mut vm.strs, "Blob")
+    let blob_ctor: u32 = heap_alloc_native(mut vm.heap, fp, BI_STD_BLOB_CTOR, blob_name, 0u8, true, false, 0u32)
+    let _ = obj_define_prop(mut vm.heap, blob_ctor, ATOM_PROTOTYPE, false, val_obj(blob_proto), 0u8)
+    let _ = obj_define_prop(mut vm.heap, blob_proto, ATOM_CONSTRUCTOR, false, val_obj(blob_ctor), PROP_WRIT)
+    vm_define_native_method(mut vm, blob_proto, "text", BI_STD_BLOB_TEXT, 0i64, 0u8)
+    vm_define_native_method(mut vm, blob_proto, "bytes", BI_STD_BLOB_BYTES, 0i64, 0u8)
+    vm_define_native_method(mut vm, blob_proto, "arrayBuffer", BI_STD_BLOB_ARRAY_BUFFER, 0i64, 0u8)
+    vm_define_native_method(mut vm, blob_proto, "slice", BI_STD_BLOB_SLICE, 0i64, 3u8)
+    let blob_tag: u32 = str_intern(mut vm.strs, "Blob")
+    let _ = obj_define_prop(mut vm.heap, blob_proto, SYM_TO_STRING_TAG, true, val_str(blob_tag), PROP_FIXED)
+    vm_define_global(mut vm, "Blob", val_obj(blob_ctor))
+
+    let file_proto: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, blob_proto.to_i32(), 0u32)
+    vm.std_state.file_proto = file_proto
+    let file_name: u32 = str_intern(mut vm.strs, "File")
+    let file_ctor: u32 = heap_alloc_native(mut vm.heap, fp, BI_STD_FILE_CTOR, file_name, 2u8, true, false, 0u32)
+    let _ = obj_define_prop(mut vm.heap, file_ctor, ATOM_PROTOTYPE, false, val_obj(file_proto), 0u8)
+    let _ = obj_define_prop(mut vm.heap, file_proto, ATOM_CONSTRUCTOR, false, val_obj(file_ctor), PROP_WRIT)
+    let file_tag: u32 = str_intern(mut vm.strs, "File")
+    let _ = obj_define_prop(mut vm.heap, file_proto, SYM_TO_STRING_TAG, true, val_str(file_tag), PROP_FIXED)
+    vm_define_global(mut vm, "File", val_obj(file_ctor))
+
+    let fd_proto: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op, 0u32)
+    vm.std_state.form_data_proto = fd_proto
+    let fd_name: u32 = str_intern(mut vm.strs, "FormData")
+    let fd_ctor: u32 = heap_alloc_native(mut vm.heap, fp, BI_STD_FORM_DATA_CTOR, fd_name, 0u8, true, false, 0u32)
+    let _ = obj_define_prop(mut vm.heap, fd_ctor, ATOM_PROTOTYPE, false, val_obj(fd_proto), 0u8)
+    let _ = obj_define_prop(mut vm.heap, fd_proto, ATOM_CONSTRUCTOR, false, val_obj(fd_ctor), PROP_WRIT)
+    vm_define_native_method(mut vm, fd_proto, "get", BI_STD_FD_GET, 0i64, 1u8)
+    vm_define_native_method(mut vm, fd_proto, "getAll", BI_STD_FD_GET_ALL, 0i64, 1u8)
+    vm_define_native_method(mut vm, fd_proto, "has", BI_STD_FD_HAS, 0i64, 1u8)
+    vm_define_native_method(mut vm, fd_proto, "append", BI_STD_FD_APPEND, 0i64, 2u8)
+    vm_define_native_method(mut vm, fd_proto, "set", BI_STD_FD_SET, 0i64, 2u8)
+    vm_define_native_method(mut vm, fd_proto, "delete", BI_STD_FD_DELETE, 0i64, 1u8)
+    vm_define_native_method(mut vm, fd_proto, "forEach", BI_STD_FD_FOR_EACH, 0i64, 1u8)
+    vm_define_native_method(mut vm, fd_proto, "entries", BI_STD_FD_ITER, 0i64, 0u8)
+    vm_define_native_method(mut vm, fd_proto, "keys", BI_STD_FD_ITER, 1i64, 0u8)
+    vm_define_native_method(mut vm, fd_proto, "values", BI_STD_FD_ITER, 2i64, 0u8)
+    let fd_iter_name: u32 = str_intern(mut vm.strs, "[Symbol.iterator]")
+    let fd_iter_fn: u32 = heap_alloc_native(mut vm.heap, fp, BI_STD_FD_ITER, fd_iter_name, 0u8, false, false, 0u32)
+    let _ = obj_define_prop(mut vm.heap, fd_proto, SYM_ITERATOR, true, val_obj(fd_iter_fn), PROP_WRIT | PROP_FIXED)
+    let fd_tag: u32 = str_intern(mut vm.strs, "FormData")
+    let _ = obj_define_prop(mut vm.heap, fd_proto, SYM_TO_STRING_TAG, true, val_str(fd_tag), PROP_FIXED)
+    vm_define_global(mut vm, "FormData", val_obj(fd_ctor))
+
+    // zip
+    let zip_id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, op, 0u32)
+    vm_define_native_method(mut vm, zip_id, "create", BI_STD_ZIP_CREATE, 0i64, 1u8)
+    vm_define_native_method(mut vm, zip_id, "read", BI_STD_ZIP_READ, 0i64, 1u8)
+    vm_define_global(mut vm, "zip", val_obj(zip_id))
+}
+
+// ---------------------------------------------------------------------------
+// Native dispatch (800..839)
+// ---------------------------------------------------------------------------
+
+fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let _ = data
+    let _ = is_ctor
+    std_ensure_init(mut vm)
+    if native_id == BI_STD_ENV_GET { return std_op_env_get(mut vm, args) }
+    if native_id == BI_STD_FS_READ { return std_op_fs_read(mut vm, args) }
+    if native_id == BI_STD_FS_WRITE { return std_op_fs_write(mut vm, args) }
+    if native_id == BI_STD_FS_LIST { return std_op_fs_list(mut vm, args) }
+    if native_id == BI_STD_FS_STAT { return std_op_fs_stat(mut vm, args) }
+    if native_id == BI_STD_FS_REMOVE { return std_op_fs_remove(mut vm, args) }
+    if native_id == BI_STD_PROC_EXEC { return std_op_proc_exec(mut vm, args) }
+    if native_id == BI_STD_CRYPTO_DIGEST { return std_op_crypto_digest(mut vm, args) }
+    if native_id == BI_STD_CRYPTO_IMPORT_KEY { return std_op_crypto_import_key(mut vm, args) }
+    if native_id == BI_STD_CRYPTO_SIGN { return std_op_crypto_sign(mut vm, args) }
+    if native_id == BI_STD_CRYPTO_VERIFY { return std_op_crypto_verify(mut vm, args) }
+    if native_id == BI_STD_CRYPTO_RANDOM_VALUES { return std_op_crypto_random_values(mut vm, args) }
+    if native_id == BI_STD_CRYPTO_RANDOM_UUID { return std_op_crypto_random_uuid(mut vm) }
+    if native_id == BI_STD_CRYPTO_RANDOM_SECRET { return std_op_crypto_random_secret(mut vm, args) }
+    if native_id == BI_STD_CRYPTO_SEALED_BOX { return std_op_crypto_sealed_box(mut vm, args) }
+    if native_id == BI_STD_FETCH { return std_op_fetch(mut vm, args) }
+    if native_id == BI_STD_RESP_TEXT { return std_op_resp_text(mut vm, this_val) }
+    if native_id == BI_STD_RESP_JSON { return std_op_resp_json(mut vm, this_val) }
+    if native_id == BI_STD_RESP_BYTES { return std_op_resp_bytes(mut vm, this_val) }
+    if native_id == BI_STD_RESP_ARRAY_BUFFER { return std_op_resp_array_buffer(mut vm, this_val) }
+    if native_id == BI_STD_RESP_BLOB { return std_op_resp_blob(mut vm, this_val) }
+    if native_id == BI_STD_RESP_FORM_DATA { return std_op_resp_form_data(mut vm, this_val) }
+    if native_id == BI_STD_RESP_BODY_CANCEL { return std_op_resp_body_cancel(mut vm, this_val) }
+    if native_id == BI_STD_RESP_BODY_GET_READER { return std_op_resp_body_get_reader(mut vm, this_val) }
+    if native_id == BI_STD_RESP_READER_READ { return std_op_resp_reader_read(mut vm, this_val) }
+    if native_id == BI_STD_RESP_READER_CANCEL { return std_op_resp_reader_cancel(mut vm, this_val) }
+    if native_id == BI_STD_RESP_READER_RELEASE { return std_op_resp_reader_release(mut vm, this_val) }
+    if native_id == BI_STD_BLOB_TEXT { return std_op_blob_text(mut vm, this_val) }
+    if native_id == BI_STD_BLOB_BYTES { return std_op_blob_bytes(mut vm, this_val) }
+    if native_id == BI_STD_BLOB_ARRAY_BUFFER { return std_op_blob_array_buffer(mut vm, this_val) }
+    if native_id == BI_STD_FD_GET { return std_op_fd_get(mut vm, this_val, args) }
+    if native_id == BI_STD_FD_GET_ALL { return std_op_fd_get_all(mut vm, this_val, args) }
+    if native_id == BI_STD_FD_HAS { return std_op_fd_has(mut vm, this_val, args) }
+    if native_id == BI_STD_FD_APPEND { return std_op_fd_append_or_set(mut vm, this_val, args, false) }
+    if native_id == BI_STD_FD_SET { return std_op_fd_append_or_set(mut vm, this_val, args, true) }
+    if native_id == BI_STD_FD_DELETE { return std_op_fd_delete(mut vm, this_val, args) }
+    if native_id == BI_STD_FD_FOR_EACH { return std_op_fd_for_each(mut vm, this_val, args) }
+    if native_id == BI_STD_FD_ITER { return std_op_fd_iter(mut vm, this_val, data) }
+    if native_id == BI_STD_BLOB_CTOR { return std_op_blob_ctor(mut vm, args, is_ctor) }
+    if native_id == BI_STD_FILE_CTOR { return std_op_file_ctor(mut vm, args, is_ctor) }
+    if native_id == BI_STD_FORM_DATA_CTOR { return std_op_form_data_ctor(mut vm, is_ctor) }
+    if native_id == BI_STD_BLOB_SLICE { return std_op_blob_slice(mut vm, this_val, args) }
+    if native_id == BI_STD_ZIP_CREATE { return std_op_zip_create(mut vm, args) }
+    if native_id == BI_STD_ZIP_READ { return std_op_zip_read(mut vm, args) }
+    if native_id == BI_STD_TIME_NOW {
+        if !vm_check_clock(mut vm) { return SLOT_UNDEF }
+        return val_num(vm_now_ms().to_f64())
+    }
+    if native_id == BI_STD_TIME_SLEEP {
+        return std_op_time_sleep(mut vm, args)
+    }
+    SLOT_UNDEF
+}
+
+// ---------------------------------------------------------------------------
+// time.sleep(ms)
+// ---------------------------------------------------------------------------
+
+/// Sleeps for `ms` milliseconds (capped at 1 hour, respecting VM timeout limits) and resolves to
+/// `undefined`. Matches `rust/crates/psychoscript-std/src/time.rs`: negative, NaN, infinite, or
+/// non-number arguments sleep for 0 ms.
+priv fn std_op_time_sleep(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !vm_check_clock(mut vm) { return SLOT_UNDEF }
+    let wait_ms: u64 = 0u64
+    if args.len() > 0u64 {
+        let raw: Slot = lbl_see_through(vm, args[0u64])
+        if val_is_num(raw) {
+            let f: f64 = val_as_num(raw)
+            if std.f64.is_finite(f) && f > 0.0f64 {
+                if f >= STD_TIME_MAX_SLEEP_MS.to_f64() {
+                    wait_ms = STD_TIME_MAX_SLEEP_MS
+                } else {
+                    wait_ms = f.to_u64()
+                }
+            }
+        }
+    }
+    if wait_ms > 0u64 {
+        let start_ns: u64 = std.sys.Clock.now()
+        let target_ns: u64 = start_ns + wait_ms * 1_000_000u64
+        loop {
+            if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
+            if std.sys.Clock.now() >= target_ns { break }
+        }
+    }
+    if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
+    std_resolve_promise(mut vm, SLOT_UNDEF)
+}
+
+// ---------------------------------------------------------------------------
+// env.get(name, options?)
+// ---------------------------------------------------------------------------
+
+/// Reads an environment variable from `cfg.env_vars` or (when `inherit_env`) the OS environment.
+priv fn std_read_env_raw(cfg: StdConfig, name: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    let found: Option<str> = cfg.env_vars.lookup_str(name)
+    if found is .Some(v) { return .Some(v) }
+    if cfg.inherit_env {
+        let nb: [u8] = name
+        let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+        let bsl: [u8] = buf.slice_mut(0u64, 4096u64)
+        let n: i64 = OsAbi.sys_env_get(nb, mut bsl)
+        if n >= 0i64 {
+            let take: u64 = if n.to_u64() < 4096u64 { n.to_u64() } else { 4096u64 }
+            return .Some(std.text.from_utf8_lossy(buf.view_of()[0u64..take]))
+        }
+    }
+    .None
+}
+
+/// Whether `host` should bypass HTTP_PROXY: always bypasses loopback (`127.0.0.1`, `::1`,
+/// `localhost`) so local fake servers work out of the box, plus any entry in `NO_PROXY`/`no_proxy`.
+fn std_proxy_bypassed(host_raw: str, no_proxy_raw: str) -> bool {
+    let host: str = std_norm_host(host_raw)
+    if host == "127.0.0.1" || host == "::1" || host == "localhost" {
+        return true
+    }
+    if no_proxy_raw.len == 0u64 { return false }
+    let bs: [u8] = no_proxy_raw
+    let pos: u64 = 0u64
+    while pos < bs.len {
+        let comma: u64 = bs.len
+        for k in pos..bs.len {
+            if bs[k] == 44u8 { comma = k; break }
+        }
+        let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in pos..comma { eb.push_byte(bs[k]) }
+        let entry: str = std_ascii_lower(std.text.trim(std.text.from_utf8_lossy(eb.view_of())))
+        if entry.len > 0u64 {
+            if entry == "*" { return true }
+            // Strip optional :port from non-IPv6 entry
+            let eb2: [u8] = entry
+            let clean: str = entry.clone()
+            if eb2[0u64] != 91u8 {
+                for k in 0..eb2.len {
+                    if eb2[k] == 58u8 {
+                        let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+                        for j in 0..k { cb.push_byte(eb2[j]) }
+                        clean = std.text.from_utf8_lossy(cb.view_of())
+                        break
+                    }
+                }
+            }
+            if lbl_str_starts_with(clean, "*.") {
+                let cb: [u8] = clean
+                let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+                for j in 1u64..cb.len { sb.push_byte(cb[j]) }
+                let dot_suf: str = std.text.from_utf8_lossy(sb.view_of())
+                if std_str_ends_with(host, dot_suf) { return true }
+            } else if lbl_str_starts_with(clean, ".") {
+                let cb: [u8] = clean
+                let bare_b: std.bytes.Bytes = std.bytes.Bytes.new()
+                for j in 1u64..cb.len { bare_b.push_byte(cb[j]) }
+                let bare: str = std.text.from_utf8_lossy(bare_b.view_of())
+                if host == bare || std_str_ends_with(host, clean) { return true }
+            } else {
+                let dot_clean: str = ".${clean}"
+                if host == clean || std_str_ends_with(host, dot_clean) { return true }
+            }
+        }
+        pos = if comma < bs.len { comma + 1u64 } else { bs.len }
+    }
+    false
+}
+
+/// Picks the configured HTTP proxy URL from `HTTP_PROXY` / `http_proxy` (if not bypassed).
+fn std_select_http_proxy(cfg: StdConfig, target_host: str) -> Option<StdParsedUrl> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    let np: str = std_read_env_raw(cfg, "NO_PROXY") ?? (std_read_env_raw(cfg, "no_proxy") ?? "")
+    if std_proxy_bypassed(target_host, np) { return .None }
+    let raw: str = std_read_env_raw(cfg, "HTTP_PROXY") ?? (std_read_env_raw(cfg, "http_proxy") ?? "")
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.len == 0u64 { return .None }
+    let p: StdParsedUrl = std_parse_http_url(trimmed)
+    if p.ok && p.scheme == "http" { return .Some(p) }
+    .None
+}
+
+priv fn std_op_env_get(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if args.len() == 0u64 || !val_is_str(args[0u64]) { return SLOT_UNDEF }
+    let name: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
+    let found: Option<str> = vm.std_state.cfg.env_vars.lookup_str(name)
+    if found is .None && vm.std_state.cfg.inherit_env {
+        let nb: [u8] = name
+        let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+        let bsl: [u8] = buf.slice_mut(0u64, 4096u64)
+        let n: i64 = OsAbi.sys_env_get(nb, mut bsl)
+        if n >= 0i64 {
+            let take: u64 = if n.to_u64() < 4096u64 { n.to_u64() } else { 4096u64 }
+            found = .Some(std.text.from_utf8_lossy(buf.view_of()[0u64..take]))
+        }
+    }
+    let val_str_v: str = match found {
+        .Some(v) => v
+        .None => { return SLOT_UNDEF }
+    }
+    let is_secret: bool = false
+    if args.len() >= 2u64 && val_is_obj(args[1u64]) {
+        let sv: Slot = std_opt_field(mut vm, args[1u64], "secret")
+        if val_is_bool(sv) && val_as_bool(sv) { is_secret = true }
+    }
+    if is_secret {
+        let vb: [u8] = val_str_v
+        let handle: str = secret_seal_slice_vm(mut vm.std_state.secrets, vb)
+        return val_str(str_alloc(mut vm.strs, handle))
+    }
+    val_str(str_alloc(mut vm.strs, val_str_v))
+}
+
+// ---------------------------------------------------------------------------
+// fs.read / fs.write / fs.list / fs.stat / fs.remove
+// ---------------------------------------------------------------------------
+
+priv fn std_op_fs_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 || !val_is_str(args[0u64]) {
+        let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
+        return std_reject_promise(mut vm, e)
+    }
+    let raw_path: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
+    let resolved: str = match std_fs_resolve(vm.std_state.cfg, raw_path) {
+        .Ok(p) => p
+        .Err(msg) => {
+            let code: str = if raw_path.len == 0u64 { "" } else { "EACCES" }
+            let kind: str = if raw_path.len == 0u64 { "TypeError" } else { "Error" }
+            let e: Slot = std_make_coded_error(mut vm, kind, msg, code)
+            return std_reject_promise(mut vm, e)
+        }
+    }
+
+    // Strict option validation BEFORE any I/O
+    let has_encoding: bool = false
+    let encoding: str = ""
+    let is_secret: bool = false
+    let seal_opt: Option<SealSpec> = .None
+    if args.len() >= 2u64 {
+        let opt: Slot = args[1u64]
+        if val_is_lbl(opt) {
+            let e: Slot = std_make_coded_error(mut vm, "TypeError", "the options of fs.read are a labeled value, which it can't read", "")
+            return std_reject_promise(mut vm, e)
+        }
+        if val_is_str(opt) {
+            has_encoding = true
+            encoding = str_get_utf8(vm.strs, val_as_id(opt))
+        } else if val_is_obj(opt) {
+            let oid: u64 = val_as_id(opt).to_u64()
+            if oid < vm.heap.objs.len() && vm.heap.objs[oid].kind != KIND_ORDINARY {
+                let e: Slot = std_make_coded_error(mut vm, "TypeError", "the options of fs.read are an encoding, such as \"utf8\", or an object, such as { seal: [\"$$.token\"] }", "")
+                return std_reject_promise(mut vm, e)
+            }
+            if std_check_own_opts(mut vm, opt, ["encoding", "secret", "seal"], "fs.read") is .Some(omsg) {
+                let e: Slot = std_make_coded_error(mut vm, "TypeError", omsg, "")
+                return std_reject_promise(mut vm, e)
+            }
+            let enc_s: Slot = std_opt_field(mut vm, opt, "encoding")
+            if !val_is_nullish(enc_s) {
+                if !val_is_str(enc_s) {
+                    let e: Slot = std_make_coded_error(mut vm, "TypeError", "fs.read's encoding is a string, such as \"utf8\"", "")
+                    return std_reject_promise(mut vm, e)
+                }
+                has_encoding = true
+                encoding = str_get_utf8(vm.strs, val_as_id(enc_s))
+            }
+            let sec_s: Slot = std_opt_field(mut vm, opt, "secret")
+            if !val_is_nullish(sec_s) {
+                if !val_is_bool(sec_s) {
+                    let e: Slot = std_make_coded_error(mut vm, "TypeError", "fs.read's secret is true or false", "")
+                    return std_reject_promise(mut vm, e)
+                }
+                is_secret = val_as_bool(sec_s)
+            }
+            let seal_s: Slot = std_opt_field(mut vm, opt, "seal")
+            match seal_parse_js_option(vm, seal_s) {
+                .Ok(sp) => { seal_opt = move sp }
+                .Err(smsg) => {
+                    let e: Slot = std_make_coded_error(mut vm, "TypeError", smsg, "")
+                    return std_reject_promise(mut vm, e)
+                }
+            }
+        } else if !val_is_nullish(opt) {
+            let e: Slot = std_make_coded_error(mut vm, "TypeError", "the options of fs.read are an encoding, such as \"utf8\", or an object, such as { seal: [\"$$.token\"] }", "")
+            return std_reject_promise(mut vm, e)
+        }
+    }
+    if is_secret && (seal_opt is .Some(_)) {
+        let e: Slot = std_make_coded_error(mut vm, "TypeError", "fs.read seals the whole file ({ secret: true }) or some of it ({ seal }), not both", "")
+        return std_reject_promise(mut vm, e)
+    }
+    if (seal_opt is .Some(_)) && has_encoding && encoding != "utf8" && encoding != "utf-8" {
+        let e: Slot = std_make_coded_error(mut vm, "TypeError", "a file read with a seal is text, in utf8", "")
+        return std_reject_promise(mut vm, e)
+    }
+
+    // Bounded read (64 MiB cap when seal is set, checked on fstat + streaming read!)
+    let max_cap: u64 = if seal_opt is .Some(_) { STD_MAX_SEALED } else { 0u64 }
+    let init_buf: u64 = 65536u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(init_buf)
+    let pb: [u8] = resolved
+    let bsl: [u8] = buf.slice_mut(0u64, init_buf)
+    let rc: i64 = OsAbi.sys_fs_read_bounded(pb, max_cap, mut bsl)
+    if rc == -2i64 {
+        let e: Slot = std_make_coded_error(mut vm, "Error", seal_unseal_message(UNSEAL_TOO_LARGE, resolved), "")
+        return std_reject_promise(mut vm, e)
+    }
+    if rc < 0i64 {
+        let eno: i64 = (-rc) - 1000i64
+        let e: Slot = std_make_coded_error(mut vm, "Error", "${resolved}: read failed", std_errno_code(eno))
+        return std_reject_promise(mut vm, e)
+    }
+    let total: u64 = rc.to_u64()
+    if total > init_buf {
+        if max_cap > 0u64 && total > max_cap {
+            let e: Slot = std_make_coded_error(mut vm, "Error", seal_unseal_message(UNSEAL_TOO_LARGE, resolved), "")
+            return std_reject_promise(mut vm, e)
+        }
+        buf = std.bytes.Bytes.zeroed(total)
+        let bsl2: [u8] = buf.slice_mut(0u64, total)
+        let rc2: i64 = OsAbi.sys_fs_read_bounded(pb, max_cap, mut bsl2)
+        if rc2 == -2i64 {
+            let e: Slot = std_make_coded_error(mut vm, "Error", seal_unseal_message(UNSEAL_TOO_LARGE, resolved), "")
+            return std_reject_promise(mut vm, e)
+        }
+        if rc2 < 0i64 {
+            let eno: i64 = (-rc2) - 1000i64
+            let e: Slot = std_make_coded_error(mut vm, "Error", "${resolved}: read failed", std_errno_code(eno))
+            return std_reject_promise(mut vm, e)
+        }
+        total = if rc2.to_u64() < total { rc2.to_u64() } else { total }
+    }
+    let data_sl: [u8] = buf.view_of()[0u64..total]
+
+    if seal_opt is .Some(spec) {
+        let sealed: SealedResult = seal_apply(spec, data_sl, mut vm.std_state.secrets)
+        if sealed.unseal_err != UNSEAL_NONE {
+            let e: Slot = std_make_coded_error(mut vm, "Error", seal_unseal_message(sealed.unseal_err, resolved), "")
+            return std_reject_promise(mut vm, e)
+        }
+        let sid: u32 = str_alloc(mut vm.strs, sealed.text)
+        return std_resolve_promise(mut vm, val_str(sid))
+    }
+    if is_secret {
+        let handle: str = secret_seal_slice_vm(mut vm.std_state.secrets, data_sl)
+        let sid: u32 = str_alloc(mut vm.strs, handle)
+        return std_resolve_promise(mut vm, val_str(sid))
+    }
+    if !has_encoding {
+        let vec: Vec<u8> = []
+        for i in 0..total { vec.push(data_sl[i]) }
+        let u8a: Slot = std_make_uint8_array(mut vm, move vec)
+        return std_resolve_promise(mut vm, u8a)
+    }
+    if encoding == "utf8" || encoding == "utf-8" {
+        let txt: str = std.text.from_utf8_lossy(data_sl)
+        let sid: u32 = str_alloc(mut vm.strs, txt)
+        return std_resolve_promise(mut vm, val_str(sid))
+    }
+    let e: Slot = std_make_coded_error(mut vm, "TypeError", "fs.read knows the encoding utf8, not ${encoding}", "")
+    std_reject_promise(mut vm, e)
+}
+
+priv fn std_op_fs_write(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() < 2u64 || !val_is_str(args[0u64]) {
+        let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
+        return std_reject_promise(mut vm, e)
+    }
+    let raw_path: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
+    let resolved: str = match std_fs_resolve(vm.std_state.cfg, raw_path) {
+        .Ok(p) => p
+        .Err(msg) => {
+            let e: Slot = std_make_coded_error(mut vm, "Error", msg, "EACCES")
+            return std_reject_promise(mut vm, e)
+        }
+    }
+    let raw_bytes: Vec<u8> = match std_extract_bytes(vm, args[1u64]) {
+        .Some(b) => b
+        .None => {
+            let e: Slot = std_make_coded_error(mut vm, "TypeError", "fs.write takes a string, an ArrayBuffer or a view of one", "")
+            return std_reject_promise(mut vm, e)
+        }
+    }
+    let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, raw_bytes.view_of(), SYNTAX_RAW, "")
+    if !rev.ok {
+        let e: Slot = std_make_coded_error(mut vm, "TypeError", rev.err_msg, "")
+        return std_reject_promise(mut vm, e)
+    }
+    let mode: i32 = -1i32
+    if args.len() >= 3u64 && val_is_obj(args[2u64]) {
+        let ms: Slot = std_opt_field(mut vm, args[2u64], "mode")
+        if val_is_num(ms) {
+            let mv_f: f64 = val_as_num(ms)
+            let mv: i32 = if mv_f >= 0.0f64 { mv_f.to_i32() } else { 0i32 }
+            mode = if vm.std_state.cfg.fs_restricted { mv & 511i32 } else { mv & 4095i32 }
+        }
+    }
+    let pb: [u8] = resolved
+    let rc: i64 = OsAbi.sys_fs_write_atomic(pb, rev.bytes.view_of(), mode)
+    if rc != 0i64 {
+        let e: Slot = std_make_coded_error(mut vm, "Error", "${resolved}: write failed", std_errno_code(rc))
+        return std_reject_promise(mut vm, e)
+    }
+    std_resolve_promise(mut vm, SLOT_UNDEF)
+}
+
+priv fn std_op_fs_stat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 || !val_is_str(args[0u64]) {
+        let e: Slot = std_make_coded_error(mut vm, "TypeError", "a path is a non-empty string", "")
+        return std_reject_promise(mut vm, e)
+    }
+    let raw_path: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
+    let resolved: str = match std_fs_resolve(vm.std_state.cfg, raw_path) {
+        .Ok(p) => p
+        .Err(msg) => { return std_reject_coded(mut vm, "Error", msg, "EACCES") }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(256u64)
+    let pb: [u8] = resolved
+    let bsl: [u8] = buf.slice_mut(0u64, 256u64)
+    let rc: i64 = OsAbi.sys_fs_stat(pb, mut bsl)
+    if rc == -2i64 { return std_resolve_promise(mut vm, SLOT_NULL) }
+    if rc < 0i64 {
+        let eno: i64 = (-rc) - 1000i64
+        return std_reject_coded(mut vm, "Error", "fs.stat: failed", std_errno_code(eno))
+    }
+    let take: u64 = if rc.to_u64() < 256u64 { rc.to_u64() } else { 256u64 }
+    let line: str = std.text.from_utf8_lossy(buf.view_of()[0u64..take])
+    let lb: [u8] = line
+    let cols: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos <= lb.len {
+        let nxt: u64 = lb.len
+        for k in pos..lb.len { if lb[k] == 9u8 { nxt = k; break } }
+        let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in pos..nxt { cb.push_byte(lb[k]) }
+        cols.push(std.text.from_utf8_lossy(cb.view_of()))
+        if nxt >= lb.len { break }
+        pos = nxt + 1u64
+    }
+    if cols.len() < 4u64 { return std_resolve_promise(mut vm, SLOT_NULL) }
+    let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    let kt: u32 = str_intern(mut vm.strs, "type")
+    let ks: u32 = str_intern(mut vm.strs, "size")
+    let km: u32 = str_intern(mut vm.strs, "mtimeMs")
+    let kmd: u32 = str_intern(mut vm.strs, "mode")
+    let _ = { let _v: u32 = str_alloc(mut vm.strs, cols[0u64]); obj_define_prop(mut vm.heap, oid, kt, false, val_str(_v), PROP_DEFAULT) }
+    let sz: u64 = std_parse_u64_strict(cols[1u64]) ?? 0u64
+    let mt: u64 = std_parse_u64_strict(cols[2u64]) ?? 0u64
+    let md: u64 = std_parse_u64_strict(cols[3u64]) ?? 0u64
+    let _ = obj_define_prop(mut vm.heap, oid, ks, false, val_num(sz.to_f64()), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, km, false, val_num(mt.to_f64()), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, kmd, false, val_num(md.to_f64()), PROP_DEFAULT)
+    std_resolve_promise(mut vm, val_obj(oid))
+}
+
+priv fn std_op_fs_list(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 || !val_is_str(args[0u64]) {
+        return std_reject_coded(mut vm, "TypeError", "a path is a non-empty string", "")
+    }
+    let raw_path: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
+    let resolved: str = match std_fs_resolve(vm.std_state.cfg, raw_path) {
+        .Ok(p) => p
+        .Err(msg) => { return std_reject_coded(mut vm, "Error", msg, "EACCES") }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(65536u64)
+    let pb: [u8] = resolved
+    let bsl: [u8] = buf.slice_mut(0u64, 65536u64)
+    let rc: i64 = OsAbi.sys_fs_list(pb, mut bsl)
+    if rc < 0i64 {
+        let eno: i64 = (-rc) - 1000i64
+        return std_reject_coded(mut vm, "Error", "fs.list: failed", std_errno_code(eno))
+    }
+    let total: u64 = rc.to_u64()
+    if total > 65536u64 {
+        buf = std.bytes.Bytes.zeroed(total)
+        let bsl2: [u8] = buf.slice_mut(0u64, total)
+        let rc2: i64 = OsAbi.sys_fs_list(pb, mut bsl2)
+        if rc2 < 0i64 { return std_reject_coded(mut vm, "Error", "fs.list: failed", "EIO") }
+        total = if rc2.to_u64() < total { rc2.to_u64() } else { total }
+    }
+    let raw: [u8] = buf.view_of()[0u64..total]
+    let names: Vec<str> = []
+    let types: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < raw.len {
+        let eol: u64 = raw.len
+        for k in pos..raw.len { if raw[k] == 10u8 { eol = k; break } }
+        let tab: u64 = eol
+        for k in pos..eol { if raw[k] == 9u8 { tab = k; break } }
+        if tab < eol {
+            let tb: std.bytes.Bytes = std.bytes.Bytes.new()
+            for k in pos..tab { tb.push_byte(raw[k]) }
+            let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+            for k in (tab + 1u64)..eol { nb.push_byte(raw[k]) }
+            types.push(std.text.from_utf8_lossy(tb.view_of()))
+            names.push(std.text.from_utf8_lossy(nb.view_of()))
+        }
+        pos = eol + 1u64
+    }
+    // Sort by name ascending
+    let n: u64 = names.len()
+    for i in 1u64..n {
+        let j: u64 = i
+        while j > 0u64 && lbl_str_lt(names[j], names[j - 1u64]) {
+            let tn: str = names[j].clone(); names[j] = names[j - 1u64].clone(); names[j - 1u64] = move tn
+            let tt: str = types[j].clone(); types[j] = types[j - 1u64].clone(); types[j - 1u64] = move tt
+            j -= 1u64
+        }
+    }
+    let arr_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let ap: u64 = vm.heap.objs[arr_id.to_u64()].payload.to_u64()
+    let kn: u32 = str_intern(mut vm.strs, "name")
+    let kt: u32 = str_intern(mut vm.strs, "type")
+    for i in 0..n {
+        let eoid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+        let _ = { let _v: u32 = str_alloc(mut vm.strs, names[i]); obj_define_prop(mut vm.heap, eoid, kn, false, val_str(_v), PROP_DEFAULT) }
+        let _ = { let _v: u32 = str_alloc(mut vm.strs, types[i]); obj_define_prop(mut vm.heap, eoid, kt, false, val_str(_v), PROP_DEFAULT) }
+        vm.heap.arrays[ap].push(val_obj(eoid))
+    }
+    std_resolve_promise(mut vm, val_obj(arr_id))
+}
+
+priv fn std_op_fs_remove(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 || !val_is_str(args[0u64]) {
+        return std_reject_coded(mut vm, "TypeError", "a path is a non-empty string", "")
+    }
+    let raw_path: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
+    let resolved: str = match std_fs_resolve(vm.std_state.cfg, raw_path) {
+        .Ok(p) => p
+        .Err(msg) => { return std_reject_coded(mut vm, "Error", msg, "EACCES") }
+    }
+    let recursive: i32 = 0i32
+    if args.len() >= 2u64 && val_is_obj(args[1u64]) {
+        let rv: Slot = std_opt_field(mut vm, args[1u64], "recursive")
+        if val_is_bool(rv) && val_as_bool(rv) { recursive = 1i32 }
+    }
+    let pb: [u8] = resolved
+    let rc: i64 = OsAbi.sys_fs_remove(pb, recursive)
+    if rc < 0i64 {
+        let eno: i64 = (-rc) - 1000i64
+        return std_reject_coded(mut vm, "Error", "fs.remove: failed", std_errno_code(eno))
+    }
+    std_resolve_promise(mut vm, val_bool(rc == 1i64))
+}
+
+// ---------------------------------------------------------------------------
+// process.exec(command, options?)
+// ---------------------------------------------------------------------------
+
+fn std_bytes_has_nul(b: [u8]) -> bool {
+    for i in 0..b.len { if b[i] == 0u8 { return true } }
+    false
+}
+
+priv fn std_op_proc_exec(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 || val_is_lbl(args[0u64]) || !val_is_obj(args[0u64]) {
+        return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
+    }
+    let cmd_oid: u32 = val_as_id(args[0u64])
+    if vm.heap.objs[cmd_oid.to_u64()].kind != KIND_ARRAY {
+        return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
+    }
+
+    // Strict option validation BEFORE spawning anything
+    let seal_opt: Option<SealSpec> = .None
+    let cwd: str = vm.std_state.cfg.cwd.clone()
+    let timeout_ms: u64 = STD_EXEC_DEFAULT_TIMEOUT_MS
+    let env_keys: Vec<str> = []
+    let env_vals: Vec<str> = []
+    let has_stdin: bool = false
+    let stdin_raw: Vec<u8> = []
+
+    if args.len() >= 2u64 {
+        let opt: Slot = args[1u64]
+        if val_is_lbl(opt) {
+            return std_reject_coded(mut vm, "TypeError", "the options of process.exec are a labeled value, which it can't read", "")
+        }
+        if !val_is_nullish(opt) {
+            if !val_is_obj(opt) || vm.heap.objs[val_as_id(opt).to_u64()].kind != KIND_ORDINARY {
+                return std_reject_coded(mut vm, "TypeError", "the options of process.exec are an object, such as { env, seal: [\"$$.token\"] }", "")
+            }
+            if std_check_own_opts(mut vm, opt, ["env", "cwd", "stdin", "timeoutMs", "seal"], "process.exec") is .Some(omsg) {
+                return std_reject_coded(mut vm, "TypeError", omsg, "")
+            }
+            let seal_s: Slot = std_opt_field(mut vm, opt, "seal")
+            match seal_parse_js_option(vm, seal_s) {
+                .Ok(sp) => { seal_opt = move sp }
+                .Err(smsg) => { return std_reject_coded(mut vm, "TypeError", smsg, "") }
+            }
+            let cwd_s: Slot = std_opt_field(mut vm, opt, "cwd")
+            if !val_is_nullish(cwd_s) {
+                if !val_is_str(cwd_s) {
+                    return std_reject_coded(mut vm, "TypeError", "process.exec's cwd is a string", "")
+                }
+                let raw_c: str = str_get_utf8(vm.strs, val_as_id(cwd_s))
+                match std_fs_resolve(vm.std_state.cfg, raw_c) {
+                    .Ok(rcwd) => { cwd = move rcwd }
+                    .Err(cmsg) => { return std_reject_coded(mut vm, "Error", cmsg, "EACCES") }
+                }
+            }
+            let to_s: Slot = std_opt_field(mut vm, opt, "timeoutMs")
+            if !val_is_nullish(to_s) {
+                if !val_is_num(to_s) {
+                    return std_reject_coded(mut vm, "TypeError", "process.exec's timeoutMs is a finite number of milliseconds", "")
+                }
+                let ms: f64 = val_as_num(to_s)
+                if std.f64.is_nan(ms) || std.f64.is_infinite(ms) {
+                    return std_reject_coded(mut vm, "TypeError", "process.exec's timeoutMs is a finite number of milliseconds", "")
+                }
+                timeout_ms = if ms <= 0.0f64 { 0u64 } else { ms.to_u64() }
+            }
+            let env_s: Slot = std_opt_field(mut vm, opt, "env")
+            if !val_is_nullish(env_s) {
+                if !val_is_obj(env_s) || vm.heap.objs[val_as_id(env_s).to_u64()].kind != KIND_ORDINARY {
+                    return std_reject_coded(mut vm, "TypeError", "process.exec's env is an object of names and string values", "")
+                }
+                let eoid: u32 = val_as_id(env_s)
+                for i in 0..vm.heap.objs[eoid.to_u64()].props.len() {
+                    let pr: Prop = vm.heap.objs[eoid.to_u64()].props[i]
+                    if (pr.flags & PROP_ENUM) == 0u8 || pr.is_sym { continue }
+                    let ename: str = str_get_utf8(vm.strs, pr.key)
+                    if ename.len == 0u64 || ename.contains("=") || std_bytes_has_nul(ename) {
+                        return std_reject_coded(mut vm, "TypeError", "an environment variable name is non-empty and has no '=' or NUL", "")
+                    }
+                    if !val_is_str(pr.val) {
+                        return std_reject_coded(mut vm, "TypeError", "the environment value ${ename} is a string", "")
+                    }
+                    env_keys.push(move ename)
+                    env_vals.push(str_get_utf8(vm.strs, val_as_id(pr.val)))
+                }
+            }
+            let in_s: Slot = std_opt_field(mut vm, opt, "stdin")
+            if !val_is_nullish(in_s) {
+                match std_extract_bytes(vm, in_s) {
+                    .Some(ib) => { has_stdin = true; stdin_raw = move ib }
+                    .None => {
+                        return std_reject_coded(mut vm, "TypeError", "process.exec's stdin is a string, an ArrayBuffer or a view of one", "")
+                    }
+                }
+            }
+        }
+    }
+
+    // Build argv + env + stdin while revealing secrets and collecting all input secrets for redaction!
+    let cp: u64 = vm.heap.objs[cmd_oid.to_u64()].payload.to_u64()
+    let argc: u64 = vm.heap.arrays[cp].len()
+    if argc == 0u64 {
+        return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings: the program, then its arguments", "")
+    }
+    let kept_secrets: Vec<Vec<u8>> = []
+    let argv_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prog_raw_bytes: Vec<u8> = []
+    for i in 0..argc {
+        let item: Slot = vm.heap.arrays[cp][i]
+        if !val_is_str(item) {
+            return std_reject_coded(mut vm, "TypeError", "process.exec takes the command as an array of strings", "")
+        }
+        let s: str = str_get_utf8(vm.strs, val_as_id(item))
+        let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, s, SYNTAX_RAW, "")
+        if !rev.ok {
+            return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
+        }
+        if std_bytes_has_nul(rev.bytes.view_of()) {
+            return std_reject_coded(mut vm, "TypeError", "a command argument cannot contain a NUL byte", "")
+        }
+        for k in 0..rev.bytes.len() {
+            argv_b.push_byte(rev.bytes[k])
+            if i == 0u64 { prog_raw_bytes.push(rev.bytes[k]) }
+        }
+        argv_b.push_byte(0u8)
+        for k in 0..rev.secrets.len() { kept_secrets.push(rev.secrets[k].clone()) }
+    }
+
+    let env_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..env_keys.len() {
+        let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, env_vals[i], SYNTAX_RAW, "")
+        if !rev.ok {
+            return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
+        }
+        if std_bytes_has_nul(rev.bytes.view_of()) {
+            return std_reject_coded(mut vm, "TypeError", "an environment variable value cannot contain a NUL byte", "")
+        }
+        env_b.push_str(env_keys[i])
+        env_b.push_byte(61u8)
+        for k in 0..rev.bytes.len() { env_b.push_byte(rev.bytes[k]) }
+        env_b.push_byte(0u8)
+        for k in 0..rev.secrets.len() { kept_secrets.push(rev.secrets[k].clone()) }
+    }
+
+    let stdin_bytes: Vec<u8> = []
+    if has_stdin {
+        let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, stdin_raw.view_of(), SYNTAX_RAW, "")
+        if !rev.ok {
+            return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
+        }
+        stdin_bytes = move rev.bytes
+        for k in 0..rev.secrets.len() { kept_secrets.push(rev.secrets[k].clone()) }
+    }
+
+    let needles: Vec<Vec<u8>> = std_redact_needles(kept_secrets)
+    let lookahead: u64 = 0u64
+    for i in 0..needles.len() {
+        if needles[i].len() > 1u64 {
+            let need: u64 = needles[i].len() - 1u64
+            if need > lookahead { lookahead = need }
+        }
+    }
+    if lookahead > STD_EXEC_MAX_LOOKAHEAD { lookahead = STD_EXEC_MAX_LOOKAHEAD }
+
+    let prog_red: Vec<u8> = std_redact_bytes(prog_raw_bytes.view_of(), needles, [])
+    let prog_name: str = std.text.from_utf8_lossy(prog_red.view_of())
+
+    // Cap process timeout at the remaining VM deadline (timeoutMs / sliceMs) so a long command
+    // never outlives its operation timeout.
+    if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
+    let eff_timeout_ms: u64 = timeout_ms
+    let capped_by_vm: bool = false
+    if vm.limits.has_timeout_ms || vm.limits.has_slice_ms {
+        let now_ns: u64 = vm_mono_ns()
+        if vm.start_ns == 0u64 { vm.start_ns = now_ns }
+        if vm.slice_start_ns == 0u64 { vm.slice_start_ns = now_ns }
+        let has_rem: bool = false
+        let rem_ms: u64 = 0u64
+        if vm.limits.has_timeout_ms {
+            let charged_ms: u64 = (now_ns - vm.start_ns + vm.carried_active_us * 1000u64) / 1_000_000u64
+            let left: u64 = if charged_ms < vm.limits.timeout_ms { vm.limits.timeout_ms - charged_ms } else { 0u64 }
+            has_rem = true
+            rem_ms = left
+        }
+        if vm.limits.has_slice_ms {
+            let charged_ms: u64 = (now_ns - vm.slice_start_ns + vm.carried_slice_us * 1000u64) / 1_000_000u64
+            let left: u64 = if charged_ms < vm.limits.slice_ms { vm.limits.slice_ms - charged_ms } else { 0u64 }
+            if !has_rem || left < rem_ms {
+                has_rem = true
+                rem_ms = left
+            }
+        }
+        if has_rem {
+            if rem_ms == 0u64 {
+                let _ = vm_check_limits(mut vm, 0u64)
+                if !vm.has_fatal {
+                    vm.has_fatal = true
+                    vm.fatal = diag_new(DIAG_TIMEOUT_EXCEEDED, "Execution exceeded the configured timeoutMs budget.")
+                }
+                return SLOT_UNDEF
+            }
+            if eff_timeout_ms == 0u64 || rem_ms <= eff_timeout_ms {
+                eff_timeout_ms = rem_ms
+                capped_by_vm = true
+            }
+        }
+    }
+
+    let out_cap: u64 = 24u64 + (STD_EXEC_MAX_OUT + lookahead) * 2u64
+    let res_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(out_cap)
+    let rsl: [u8] = res_buf.slice_mut(0u64, out_cap)
+    let cwd_b: [u8] = cwd
+    let rc: i64 = OsAbi.sys_proc_exec(
+        argv_b.view_of(), argc.to_u32(),
+        env_b.view_of(), env_keys.len().to_u32(),
+        cwd_b,
+        stdin_bytes.view_of(), if has_stdin { 1i32 } else { 0i32 },
+        eff_timeout_ms, STD_EXEC_MAX_OUT, lookahead,
+        mut rsl,
+    )
+    if !vm_check_limits(mut vm, 0u64) { return SLOT_UNDEF }
+    if rc < 24i64 {
+        return std_reject_coded(mut vm, "Error", "process.exec ${prog_name}: failed", "EIO")
+    }
+    let hdr: [u8] = res_buf.view_of()
+    let status_tag: u8 = hdr[0u64]
+    if status_tag == 1u8 {
+        if capped_by_vm {
+            vm.has_fatal = true
+            if vm.limits.has_timeout_ms {
+                vm.fatal = diag_new(DIAG_TIMEOUT_EXCEEDED, "Execution exceeded the configured timeoutMs budget.")
+            } else {
+                vm.fatal = diag_new(DIAG_SLICE_EXCEEDED, "This session call exceeded the configured sliceMs budget.")
+            }
+            return SLOT_UNDEF
+        }
+        return std_reject_coded(mut vm, "TimeoutError", "${prog_name} ran past its timeout and was stopped", "")
+    }
+    if status_tag == 2u8 {
+        let eno: i64 = sc_load_u32_le(hdr, 12u64).to_i64()
+        return std_reject_coded(mut vm, "Error", "process.exec ${prog_name}: spawn failed", std_errno_code(eno))
+    }
+    let out_cut: u8 = hdr[1u64]
+    let err_cut: u8 = hdr[2u64]
+    let exit_flags: u8 = hdr[3u64]
+    let exit_code: i32 = sc_load_u32_le(hdr, 4u64).to_i32()
+    let sig_num: i32 = sc_load_u32_le(hdr, 8u64).to_i32()
+    let so_len: u64 = sc_load_u32_le(hdr, 16u64).to_u64()
+    let se_len: u64 = sc_load_u32_le(hdr, 20u64).to_u64()
+    let so_sl: [u8] = hdr[24u64..(24u64 + so_len)]
+    let se_sl: [u8] = hdr[(24u64 + so_len)..(24u64 + so_len + se_len)]
+
+    let ended: str = if (exit_flags & 1u8) != 0u8 { "exit code ${exit_code}" }
+        else if (exit_flags & 2u8) != 0u8 { "signal ${sig_num}" }
+        else { "no exit code" }
+
+    let stdout_str: str = ""
+    if seal_opt is .Some(spec) {
+        if out_cut != 0u8 {
+            return std_reject_coded(mut vm, "Error", "${prog_name} printed more than 4 MiB, so what it printed can't be sealed (it ended with ${ended})", "")
+        }
+        let near: Vec<ByteRange> = std_find_needles(so_sl, needles)
+        let is_paths: bool = spec.kind == SEAL_KIND_PATHS
+        let sealed: SealedResult = seal_apply_near(spec, so_sl, mut vm.std_state.secrets, near, needles)
+        if sealed.unseal_err != UNSEAL_NONE {
+            let what_p: str = "what ${prog_name} printed"
+            let why_m: str = seal_unseal_message(sealed.unseal_err, what_p)
+            return std_reject_coded(mut vm, "Error", "${why_m} (it ended with ${ended})", "")
+        }
+        if is_paths {
+            stdout_str = sealed.text
+        } else {
+            let st_b: [u8] = sealed.text
+            let red_out: Vec<u8> = std_redact_bytes(st_b, needles, sealed.handles)
+            stdout_str = std.text.from_utf8_lossy(red_out.view_of())
+        }
+    } else {
+        let red_out: Vec<u8> = std_redact_capped(so_sl, STD_EXEC_MAX_OUT, out_cut == 2u8, needles)
+        stdout_str = std.text.from_utf8_lossy(red_out.view_of())
+    }
+    let red_err: Vec<u8> = std_redact_capped(se_sl, STD_EXEC_MAX_OUT, err_cut == 2u8, needles)
+    let stderr_str: str = std.text.from_utf8_lossy(red_err.view_of())
+
+    let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    let kc: u32 = str_intern(mut vm.strs, "code")
+    let ks: u32 = str_intern(mut vm.strs, "signal")
+    let ko: u32 = str_intern(mut vm.strs, "stdout")
+    let ke: u32 = str_intern(mut vm.strs, "stderr")
+    let kt: u32 = str_intern(mut vm.strs, "truncated")
+    let code_s: Slot = if (exit_flags & 1u8) != 0u8 { val_int(exit_code) } else { SLOT_NULL }
+    let sig_s: Slot = if (exit_flags & 2u8) != 0u8 { val_int(sig_num) } else { SLOT_NULL }
+    let so_id: u32 = str_alloc(mut vm.strs, stdout_str)
+    let se_id: u32 = str_alloc(mut vm.strs, stderr_str)
+    let _ = obj_define_prop(mut vm.heap, oid, kc, false, code_s, PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, ks, false, sig_s, PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, ko, false, val_str(so_id), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, ke, false, val_str(se_id), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, kt, false, val_bool(out_cut != 0u8 || err_cut != 0u8), PROP_DEFAULT)
+    std_resolve_promise(mut vm, val_obj(oid))
+}
+
+// ---------------------------------------------------------------------------
+// crypto.subtle.{digest, importKey, sign, verify} & crypto.{random*, sealedBox}
+// ---------------------------------------------------------------------------
+
+priv fn std_crypto_parse_alg_name(mut vm: Vm, alg: Slot) -> Result<str, str> {
+    if val_is_lbl(alg) { return .Err("the algorithm is a labeled value, which crypto can't read") }
+    if val_is_str(alg) { return .Ok(str_get_utf8(vm.strs, val_as_id(alg))) }
+    if val_is_obj(alg) {
+        let ns: Slot = std_opt_field(mut vm, alg, "name")
+        if val_is_undef(ns) { return .Ok("") }
+        if !val_is_str(ns) { return .Err("the algorithm's name is a string") }
+        return .Ok(str_get_utf8(vm.strs, val_as_id(ns)))
+    }
+    .Err("the algorithm is a name, or an object such as { name: \"HMAC\" }")
+}
+
+priv fn std_crypto_parse_seal_flag(mut vm: Vm, alg: Slot) -> Result<Option<bool>, str> {
+    if !val_is_obj(alg) { return .Ok(.None) }
+    let s: Slot = std_opt_field(mut vm, alg, "seal")
+    if val_is_undef(s) { return .Ok(.None) }
+    if val_is_bool(s) { return .Ok(.Some(val_as_bool(s))) }
+    .Err("seal is true or false")
+}
+
+priv fn std_crypto_give_back(mut vm: Vm, move made: Vec<u8>, seal: Option<bool>, from_secret: bool) -> Slot needs { ps.Secrets } {
+    let do_seal: bool = match seal {
+        .Some(b) => b
+        .None => from_secret
+    }
+    if do_seal {
+        let h: str = secret_seal_vm(mut vm.std_state.secrets, made)
+        let sid: u32 = str_alloc(mut vm.strs, h)
+        return val_str(sid)
+    }
+    std_make_array_buffer(mut vm, move made)
+}
+
+priv fn std_op_crypto_digest(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() < 2u64 {
+        return std_reject_coded(mut vm, "TypeError", "digest requires an algorithm and data", "")
+    }
+    let alg_name: str = match std_crypto_parse_alg_name(mut vm, args[0u64]) {
+        .Ok(n) => n
+        .Err(m) => { return std_reject_coded(mut vm, "TypeError", m, "") }
+    }
+    let hash_alg: u8 = match sc_hash_parse(alg_name) {
+        .Some(h) => h
+        .None => { return std_reject_coded(mut vm, "NotSupportedError", "the hashes are SHA-1, SHA-256, SHA-384 and SHA-512", "") }
+    }
+    let seal_flag: Option<bool> = match std_crypto_parse_seal_flag(mut vm, args[0u64]) {
+        .Ok(b) => b
+        .Err(m) => { return std_reject_coded(mut vm, "TypeError", m, "") }
+    }
+    let syntax: u8 = SYNTAX_RAW
+    let boundary: str = ""
+    if val_is_obj(args[0u64]) {
+        let cts: Slot = std_opt_field(mut vm, args[0u64], "contentType")
+        if !val_is_nullish(cts) {
+            if !val_is_str(cts) {
+                return std_reject_coded(mut vm, "TypeError", "contentType is a string", "")
+            }
+            let st: (u8, str) = secret_syntax_of_content_type(str_get_utf8(vm.strs, val_as_id(cts)))
+            syntax = st.0
+            boundary = st.1
+        }
+    }
+    let raw: Vec<u8> = match std_extract_bytes(vm, args[1u64]) {
+        .Some(b) => b
+        .None => { return std_reject_coded(mut vm, "TypeError", "The data is an ArrayBuffer, a view of one, or a string that holds a secret handle.", "") }
+    }
+    let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, raw.view_of(), syntax, boundary)
+    if !rev.ok {
+        return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
+    }
+    let had_secret: bool = rev.secrets.len() > 0u64
+    let dig: Vec<u8> = sc_digest(hash_alg, rev.bytes.view_of())
+    let out: Slot = std_crypto_give_back(mut vm, move dig, seal_flag, had_secret)
+    std_resolve_promise(mut vm, out)
+}
+
+priv fn std_op_crypto_import_key(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() < 3u64 {
+        return std_reject_coded(mut vm, "TypeError", "importKey requires format, keyData, and algorithm", "")
+    }
+    if args.len() >= 4u64 && val_is_bool(args[3u64]) && val_as_bool(args[3u64]) {
+        return std_reject_coded(mut vm, "NotSupportedError", "A key the host holds can't be extracted.", "")
+    }
+    if vm.std_state.keys.keys.len() >= STD_MAX_KEYS {
+        return std_reject_coded(mut vm, "QuotaExceededError", "at most 4096 keys may be imported in one run", "")
+    }
+    let fmt: str = if val_is_str(args[0u64]) { str_get_utf8(vm.strs, val_as_id(args[0u64])) } else { "" }
+    let raw: Vec<u8> = match std_extract_bytes(vm, args[1u64]) {
+        .Some(b) => b
+        .None => { return std_reject_coded(mut vm, "TypeError", "Key material is an ArrayBuffer, a view of one, or a string that holds a secret handle.", "") }
+    }
+    let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, raw.view_of(), SYNTAX_RAW, "")
+    if !rev.ok {
+        return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
+    }
+    let alg_name: str = match std_crypto_parse_alg_name(mut vm, args[2u64]) {
+        .Ok(n) => std_ascii_lower(n)
+        .Err(m) => { return std_reject_coded(mut vm, "TypeError", m, "") }
+    }
+    if alg_name != "hmac" || fmt != "raw" {
+        return std_reject_coded(mut vm, "NotSupportedError", "importKey takes HMAC as raw, not ${alg_name} as ${fmt}", "")
+    }
+    let h_slot: Slot = std_opt_field(mut vm, args[2u64], "hash")
+    let h_name: str = match std_crypto_parse_alg_name(mut vm, h_slot) {
+        .Ok(n) => n
+        .Err(_) => ""
+    }
+    let hash_alg: u8 = match sc_hash_parse(h_name) {
+        .Some(h) => h
+        .None => { return std_reject_coded(mut vm, "NotSupportedError", "the hashes are SHA-1, SHA-256, SHA-384 and SHA-512", "") }
+    }
+    let idx: u64 = vm.std_state.keys.keys.len()
+    vm.std_state.keys.keys.push(CryptoKeyEntry {
+        alg_name: "HMAC"
+        hash_alg: hash_alg
+        key_bytes: move rev.bytes
+        secret_key: rev.secrets.len() > 0u64
+    })
+    let key_id: str = "${vm.std_state.keys.prefix}${idx}"
+    let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    let k1: u32 = str_intern(mut vm.strs, "_id")
+    let v1: u32 = str_alloc(mut vm.strs, key_id)
+    let k2: u32 = str_intern(mut vm.strs, "type")
+    let v2: u32 = str_alloc(mut vm.strs, "secret")
+    let k3: u32 = str_intern(mut vm.strs, "extractable")
+    let _ = obj_define_prop(mut vm.heap, oid, k1, false, val_str(v1), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, k2, false, val_str(v2), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, k3, false, SLOT_FALSE, PROP_DEFAULT)
+    std_resolve_promise(mut vm, val_obj(oid))
+}
+
+priv fn std_op_crypto_sign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() < 3u64 {
+        return std_reject_coded(mut vm, "TypeError", "sign requires algorithm, key, and data", "")
+    }
+    let alg_name: str = match std_crypto_parse_alg_name(mut vm, args[0u64]) {
+        .Ok(n) => std_ascii_lower(n)
+        .Err(m) => { return std_reject_coded(mut vm, "TypeError", m, "") }
+    }
+    let seal_flag: Option<bool> = match std_crypto_parse_seal_flag(mut vm, args[0u64]) {
+        .Ok(b) => b
+        .Err(m) => { return std_reject_coded(mut vm, "TypeError", m, "") }
+    }
+    let key_id_slot: Slot = std_opt_field(mut vm, args[1u64], "_id")
+    let key_idx_opt: Option<u64> = if val_is_str(key_id_slot) {
+        sc_keystore_lookup(vm.std_state.keys, str_get_utf8(vm.strs, val_as_id(key_id_slot)))
+    } else {
+        .None
+    }
+    let kidx: u64 = match key_idx_opt {
+        .Some(i) => i
+        .None => { return std_reject_coded(mut vm, "InvalidAccessError", "the key is not one importKey returned in this run; import it again after a resume or restore", "") }
+    }
+    if alg_name != "hmac" {
+        return std_reject_coded(mut vm, "InvalidAccessError", "the key is a HMAC key, and signs only as HMAC", "")
+    }
+    let raw: Vec<u8> = match std_extract_bytes(vm, args[2u64]) {
+        .Some(b) => b
+        .None => { return std_reject_coded(mut vm, "TypeError", "The data is an ArrayBuffer, a view of one, or a string that holds a secret handle.", "") }
+    }
+    let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, raw.view_of(), SYNTAX_RAW, "")
+    if !rev.ok {
+        return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
+    }
+    let halg: u8 = vm.std_state.keys.keys[kidx].hash_alg
+    let kbytes: Vec<u8> = vm.std_state.keys.keys[kidx].key_bytes.clone()
+    let secret_key: bool = vm.std_state.keys.keys[kidx].secret_key
+    let mac: Vec<u8> = sc_hmac(halg, kbytes.view_of(), rev.bytes.view_of())
+    let from_secret: bool = rev.secrets.len() > 0u64 || secret_key
+    let out: Slot = std_crypto_give_back(mut vm, move mac, seal_flag, from_secret)
+    std_resolve_promise(mut vm, out)
+}
+
+priv fn std_op_crypto_verify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() < 4u64 {
+        return std_reject_coded(mut vm, "TypeError", "verify requires algorithm, key, signature, and data", "")
+    }
+    let alg_name: str = match std_crypto_parse_alg_name(mut vm, args[0u64]) {
+        .Ok(n) => std_ascii_lower(n)
+        .Err(m) => { return std_reject_coded(mut vm, "TypeError", m, "") }
+    }
+    let key_id_slot: Slot = std_opt_field(mut vm, args[1u64], "_id")
+    let key_idx_opt: Option<u64> = if val_is_str(key_id_slot) {
+        sc_keystore_lookup(vm.std_state.keys, str_get_utf8(vm.strs, val_as_id(key_id_slot)))
+    } else {
+        .None
+    }
+    let kidx: u64 = match key_idx_opt {
+        .Some(i) => i
+        .None => { return std_reject_coded(mut vm, "InvalidAccessError", "the key is not one importKey returned in this run; import it again after a resume or restore", "") }
+    }
+    if alg_name != "hmac" {
+        return std_reject_coded(mut vm, "InvalidAccessError", "the key is a HMAC key, and signs only as HMAC", "")
+    }
+    let sig_raw: Vec<u8> = match std_extract_bytes(vm, args[2u64]) {
+        .Some(b) => b
+        .None => { return std_reject_coded(mut vm, "TypeError", "The signature is an ArrayBuffer, a view of one, or a string that holds a secret handle.", "") }
+    }
+    let data_raw: Vec<u8> = match std_extract_bytes(vm, args[3u64]) {
+        .Some(b) => b
+        .None => { return std_reject_coded(mut vm, "TypeError", "The data is an ArrayBuffer, a view of one, or a string that holds a secret handle.", "") }
+    }
+    let sig_rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, sig_raw.view_of(), SYNTAX_RAW, "")
+    if !sig_rev.ok { return std_reject_coded(mut vm, "TypeError", sig_rev.err_msg, "") }
+    let data_rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, data_raw.view_of(), SYNTAX_RAW, "")
+    if !data_rev.ok { return std_reject_coded(mut vm, "TypeError", data_rev.err_msg, "") }
+    let halg: u8 = vm.std_state.keys.keys[kidx].hash_alg
+    let kbytes: Vec<u8> = vm.std_state.keys.keys[kidx].key_bytes.clone()
+    let expected: Vec<u8> = sc_hmac(halg, kbytes.view_of(), data_rev.bytes.view_of())
+    std_resolve_promise(mut vm, val_bool(sc_ct_eq(expected.view_of(), sig_rev.bytes.view_of())))
+}
+
+priv fn std_op_crypto_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if !vm_check_random(mut vm) { return SLOT_UNDEF }
+    if args.len() == 0u64 || !val_is_obj(args[0u64]) {
+        let e: Slot = std_make_coded_error(mut vm, "TypeMismatchError", "getRandomValues fills an integer typed array.", "")
+        vm_throw(mut vm, e)
+        return SLOT_UNDEF
+    }
+    let oid: u64 = val_as_id(args[0u64]).to_u64()
+    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_TYPED_VIEW {
+        let e: Slot = std_make_coded_error(mut vm, "TypeMismatchError", "getRandomValues fills an integer typed array.", "")
+        vm_throw(mut vm, e)
+        return SLOT_UNDEF
+    }
+    let p: u64 = vm.heap.objs[oid].payload.to_u64()
+    let tv: TypedViewObj = vm.heap.typed_views[p]
+    if tv.elem_kind == ELEM_F32 || tv.elem_kind == ELEM_F64 || tv.elem_kind == ELEM_F16 {
+        let e: Slot = std_make_coded_error(mut vm, "TypeMismatchError", "getRandomValues fills an integer typed array.", "")
+        vm_throw(mut vm, e)
+        return SLOT_UNDEF
+    }
+    if tv.byte_len > STD_MAX_RANDOM_BYTES {
+        let e: Slot = std_make_coded_error(mut vm, "QuotaExceededError", "getRandomValues fills at most 65536 bytes at a time", "")
+        vm_throw(mut vm, e)
+        return SLOT_UNDEF
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(tv.byte_len)
+    let bsl: [u8] = buf.slice_mut(0u64, tv.byte_len)
+    let rc: i64 = OsAbi.sys_random(mut bsl)
+    if rc != 0i64 {
+        let e: Slot = std_make_coded_error(mut vm, "OperationError", "the system has no random bytes to give", "")
+        vm_throw(mut vm, e)
+        return SLOT_UNDEF
+    }
+    let sid: u64 = tv.store_id.to_u64()
+    let src: [u8] = buf.view_of()
+    for i in 0..tv.byte_len {
+        if tv.byte_offset + i < vm.heap.storages[sid].data.len() {
+            vm.heap.storages[sid].data[tv.byte_offset + i] = src[i]
+        }
+    }
+    args[0u64]
+}
+
+priv fn std_op_crypto_random_uuid(mut vm: Vm) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if !vm_check_random(mut vm) { return SLOT_UNDEF }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(16u64)
+    let bsl: [u8] = buf.slice_mut(0u64, 16u64)
+    let rc: i64 = OsAbi.sys_random(mut bsl)
+    if rc != 0i64 {
+        let e: Slot = std_make_coded_error(mut vm, "OperationError", "the system has no random bytes to give", "")
+        vm_throw(mut vm, e)
+        return SLOT_UNDEF
+    }
+    let u: str = sc_format_uuid_v4(buf.view_of())
+    val_str(str_alloc(mut vm.strs, u))
+}
+
+priv fn std_op_crypto_random_secret(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+    if !vm_check_random(mut vm) { return SLOT_UNDEF }
+    if args.len() == 0u64 || !val_is_num(args[0u64]) {
+        vm_throw_type(mut vm, "randomSecret makes 1 to 4096 characters")
+        return SLOT_UNDEF
+    }
+    let lf: f64 = val_as_num(args[0u64])
+    if std.f64.is_nan(lf) || lf < 1.0f64 || lf > 4096.0f64 {
+        vm_throw_type(mut vm, "randomSecret makes 1 to 4096 characters")
+        return SLOT_UNDEF
+    }
+    let want: u64 = lf.to_u64()
+    let alpha: str = if args.len() >= 2u64 && !val_is_undef(args[1u64]) {
+        if val_is_str(args[1u64]) { str_get_utf8(vm.strs, val_as_id(args[1u64])) } else { "" }
+    } else {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    }
+    let ab: [u8] = alpha
+    if ab.len < 2u64 || ab.len > 256u64 {
+        vm_throw_type(mut vm, "the alphabet of randomSecret has 2 to 256 characters")
+        return SLOT_UNDEF
+    }
+    let fair: u64 = 256u64 - (256u64 % ab.len)
+    let out: Vec<u8> = []
+    let batch: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
+    while out.len() < want {
+        let bsl: [u8] = batch.slice_mut(0u64, 64u64)
+        if OsAbi.sys_random(mut bsl) != 0i64 {
+            let e: Slot = std_make_coded_error(mut vm, "OperationError", "the system has no random bytes to give", "")
+            vm_throw(mut vm, e)
+            return SLOT_UNDEF
+        }
+        let v: [u8] = batch.view_of()
+        for i in 0..64u64 {
+            let b: u64 = v[i].to_u64()
+            if b < fair {
+                out.push(ab[b % ab.len])
+                if out.len() >= want { break }
+            }
+        }
+    }
+    let handle: str = secret_seal_vm(mut vm.std_state.secrets, out)
+    val_str(str_alloc(mut vm.strs, handle))
+}
+
+priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !vm_check_random(mut vm) {
+        let e: Slot = vm.exception
+        vm.has_exception = false
+        return std_reject_promise(mut vm, e)
+    }
+    if args.len() < 1u64 {
+        return std_reject_coded(mut vm, "TypeError", "The public key is an ArrayBuffer or a view of one.", "")
+    }
+    let pub_key: Vec<u8> = match std_extract_buffer_only(vm, args[0u64]) {
+        .Some(b) => b
+        .None => { return std_reject_coded(mut vm, "TypeError", "The public key is an ArrayBuffer or a view of one.", "") }
+    }
+    if pub_key.len() != 32u64 {
+        return std_reject_coded(mut vm, "DataError", "a sealed box's public key is the 32 bytes of an X25519 key", "")
+    }
+    if args.len() < 2u64 {
+        return std_reject_coded(mut vm, "TypeError", "The message is an ArrayBuffer, a view of one, or a string that holds a secret handle.", "")
+    }
+    let raw_msg: Vec<u8> = match std_extract_bytes(vm, args[1u64]) {
+        .Some(b) => b
+        .None => { return std_reject_coded(mut vm, "TypeError", "The message is an ArrayBuffer, a view of one, or a string that holds a secret handle.", "") }
+    }
+    if raw_msg.len() > STD_MAX_SEALED_BOX_BYTES {
+        return std_reject_coded(mut vm, "QuotaExceededError", "a sealed box holds at most 1 MiB", "")
+    }
+    let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, raw_msg.view_of(), SYNTAX_RAW, "")
+    if !rev.ok {
+        return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
+    }
+    if rev.bytes.len() > STD_MAX_SEALED_BOX_BYTES {
+        return std_reject_coded(mut vm, "QuotaExceededError", "a sealed box holds at most 1 MiB", "")
+    }
+    let eph: std.bytes.Bytes = std.bytes.Bytes.zeroed(32u64)
+    let esl: [u8] = eph.slice_mut(0u64, 32u64)
+    if OsAbi.sys_random(mut esl) != 0i64 {
+        return std_reject_coded(mut vm, "OperationError", "the system has no random bytes to give", "")
+    }
+    match sc_sealed_box_seal_with_ephemeral(eph.view_of(), pub_key.view_of(), rev.bytes.view_of()) {
+        .Some(boxed) => {
+            let u8a: Slot = std_make_uint8_array(mut vm, move boxed)
+            std_resolve_promise(mut vm, u8a)
+        }
+        .None => {
+            std_reject_coded(mut vm, "DataError", "the public key is a point of small order, which would let anyone open the box", "")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fetch(input, init?) with SSRF HttpScope, redirects, secrets, and { seal }
+// ---------------------------------------------------------------------------
+
+struct StdHttpResp {
+    ok: bool
+    err_kind: str
+    err_msg: str
+    status: u32
+    status_text: str
+    header_keys: Vec<str>
+    header_vals: Vec<str>
+    body: Vec<u8>
+}
+
+fn std_parse_http1_response(raw: [u8]) -> StdHttpResp {
+    let sep: [u8] = "\r\n\r\n"
+    let hend: u64 = match std_find_subslice(raw, sep, 0u64) {
+        .Some(at) => at
+        .None => {
+            return StdHttpResp { ok: false, err_kind: "TypeError", err_msg: "fetch failed: malformed HTTP response", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
+        }
+    }
+    let crlf: [u8] = "\r\n"
+    let sl_end: u64 = match std_find_subslice(raw[0u64..hend], crlf, 0u64) { .Some(at) => at, .None => hend }
+    let status_line: str = std.text.from_utf8_lossy(raw[0u64..sl_end])
+    let slb: [u8] = status_line
+    let sp1: u64 = slb.len
+    for i in 0..slb.len { if slb[i] == 32u8 { sp1 = i; break } }
+    let sp2: u64 = slb.len
+    for i in (sp1 + 1u64)..slb.len { if slb[i] == 32u8 { sp2 = i; break } }
+    let code_u64: u64 = if sp1 + 1u64 < slb.len { std_parse_u64_strict(slb[(sp1 + 1u64)..sp2]) ?? 0u64 } else { 0u64 }
+    let stxt: str = if sp2 + 1u64 < slb.len {
+        let tb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in (sp2 + 1u64)..slb.len { tb.push_byte(slb[i]) }
+        std.text.from_utf8_lossy(tb.view_of())
+    } else {
+        ""
+    }
+
+    let hkeys: Vec<str> = []
+    let hvals: Vec<str> = []
+    let chunked: bool = false
+    let pos: u64 = sl_end + 2u64
+    while pos < hend {
+        let nl: u64 = match std_find_subslice(raw[0u64..hend], crlf, pos) { .Some(at) => at, .None => hend }
+        let colon: u64 = nl
+        for k in pos..nl { if raw[k] == 58u8 { colon = k; break } }
+        if colon < nl {
+            let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+            for k in pos..colon { kb.push_byte(raw[k]) }
+            let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+            for k in (colon + 1u64)..nl { vb.push_byte(raw[k]) }
+            let kn: str = std_ascii_lower(std.text.trim(std.text.from_utf8_lossy(kb.view_of())))
+            let kv: str = std.text.trim(std.text.from_utf8_lossy(vb.view_of()))
+            if kn == "transfer-encoding" && std_ascii_lower(kv).contains("chunked") { chunked = true }
+            hkeys.push(move kn)
+            hvals.push(move kv)
+        }
+        pos = nl + 2u64
+    }
+
+    let body_raw: [u8] = raw[(hend + 4u64)..raw.len]
+    let body: Vec<u8> = []
+    if chunked {
+        let cp: u64 = 0u64
+        while cp < body_raw.len {
+            let ce: u64 = match std_find_subslice(body_raw, crlf, cp) { .Some(at) => at, .None => { break } }
+            let csz: u64 = 0u64
+            let valid_hex: bool = false
+            for k in cp..ce {
+                let c: u8 = body_raw[k]
+                if c == 59u8 || c == 32u8 { break }
+                match sjson_hex_digit(c) {
+                    .Some(d) => { csz = (csz << 4u64) | d.to_u64(); valid_hex = true }
+                    .None => { valid_hex = false; break }
+                }
+            }
+            if !valid_hex { break }
+            cp = ce + 2u64
+            if csz == 0u64 { break }
+            let end_c: u64 = if cp + csz <= body_raw.len { cp + csz } else { body_raw.len }
+            for k in cp..end_c { body.push(body_raw[k]) }
+            cp = end_c + 2u64
+        }
+    } else {
+        for i in 0..body_raw.len { body.push(body_raw[i]) }
+    }
+    StdHttpResp {
+        ok: true
+        err_kind: ""
+        err_msg: ""
+        status: code_u64.to_u32()
+        status_text: move stxt
+        header_keys: move hkeys
+        header_vals: move hvals
+        body: move body
+    }
+}
+
+priv fn std_set_own_prop(mut vm: Vm, oid: u32, name: str, val: Slot, flags: u8) {
+    let k: u32 = str_intern(mut vm.strs, name)
+    let _ = obj_define_prop(mut vm.heap, oid, k, false, val, flags)
+}
+
+priv fn std_blob_proto_id(vm: Vm) -> i32 {
+    if vm.std_state.blob_proto != 0u32 { vm.std_state.blob_proto.to_i32() } else { vm.protos.object_proto.to_i32() }
+}
+
+priv fn std_file_proto_id(vm: Vm) -> i32 {
+    if vm.std_state.file_proto != 0u32 { vm.std_state.file_proto.to_i32() } else { std_blob_proto_id(vm) }
+}
+
+priv fn std_form_data_proto_id(vm: Vm) -> i32 {
+    if vm.std_state.form_data_proto != 0u32 { vm.std_state.form_data_proto.to_i32() } else { vm.protos.object_proto.to_i32() }
+}
+
+priv fn std_is_blob_obj(mut vm: Vm, s: Slot) -> bool {
+    val_is_obj(s) && !val_is_undef(std_opt_field(mut vm, s, "_bytes"))
+}
+
+priv fn std_is_file_obj(mut vm: Vm, s: Slot) -> bool {
+    std_is_blob_obj(mut vm, s) && val_is_str(std_opt_field(mut vm, s, "name"))
+}
+
+priv fn std_is_form_data_obj(mut vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    let es: Slot = std_opt_field(mut vm, s, "_entries")
+    if !val_is_obj(es) { return false }
+    let eoid: u64 = val_as_id(es).to_u64()
+    eoid < vm.heap.objs.len() && vm.heap.objs[eoid].kind == KIND_ARRAY
+}
+
+priv fn std_make_blob_obj_lm(mut vm: Vm, move data: Vec<u8>, mime_type: str, has_file_name: bool, file_name: str, has_lm: bool, lm_ms: f64) -> Slot needs { std.sys.Time } {
+    let proto: i32 = if has_file_name { std_file_proto_id(vm) } else { std_blob_proto_id(vm) }
+    let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
+    let sz: u64 = data.len()
+    let low_type: str = std_ascii_lower(mime_type)
+    let vt: u32 = str_alloc(mut vm.strs, low_type)
+    std_set_own_prop(mut vm, oid, "size", val_num(sz.to_f64()), PROP_DEFAULT)
+    std_set_own_prop(mut vm, oid, "type", val_str(vt), PROP_DEFAULT)
+    if has_file_name {
+        let vn: u32 = str_alloc(mut vm.strs, file_name)
+        std_set_own_prop(mut vm, oid, "name", val_str(vn), PROP_DEFAULT)
+        let lm_val: f64 = if has_lm { lm_ms } else { vm_now_ms().to_f64() }
+        std_set_own_prop(mut vm, oid, "lastModified", val_num(lm_val), PROP_DEFAULT)
+    }
+    let bytes_slot: Slot = std_make_uint8_array(mut vm, move data)
+    std_set_own_prop(mut vm, oid, "_bytes", bytes_slot, PROP_HIDDEN)
+    if vm.std_state.blob_proto == 0u32 {
+        vm_define_native_method(mut vm, oid, "text", BI_STD_BLOB_TEXT, 0i64, 0u8)
+        vm_define_native_method(mut vm, oid, "bytes", BI_STD_BLOB_BYTES, 0i64, 0u8)
+        vm_define_native_method(mut vm, oid, "arrayBuffer", BI_STD_BLOB_ARRAY_BUFFER, 0i64, 0u8)
+        vm_define_native_method(mut vm, oid, "slice", BI_STD_BLOB_SLICE, 0i64, 3u8)
+    }
+    val_obj(oid)
+}
+
+priv fn std_make_blob_obj(mut vm: Vm, move data: Vec<u8>, mime_type: str, has_file_name: bool, file_name: str) -> Slot needs { std.sys.Time } {
+    std_make_blob_obj_lm(mut vm, move data, mime_type, has_file_name, file_name, false, 0.0f64)
+}
+
+priv fn std_collect_blob_parts(mut vm: Vm, parts_slot: Slot) -> Option<Vec<u8>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let out: Vec<u8> = []
+    if val_is_undef(parts_slot) { return .Some(out) }
+    let it_opt: Option<Slot> = iter_get_ctx(mut vm, parts_slot, 0u32)
+    let it: Slot = match it_opt { .Some(v) => v, .None => return .None }
+    loop {
+        let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+        let pair: (Slot, bool) = match stepped { .Some(p) => p, .None => return .None }
+        if pair.1 { break }
+        let part: Slot = pair.0
+        if std_is_blob_obj(mut vm, part) {
+            let bs: Slot = std_opt_field(mut vm, part, "_bytes")
+            let chunk: Vec<u8> = std_extract_bytes(vm, bs) ?? []
+            for k in 0..chunk.len() { out.push(chunk[k]) }
+        } else if val_is_str(part) {
+            let s: str = str_get_utf8(vm.strs, val_as_id(part))
+            let sb: [u8] = s
+            for k in 0..sb.len { out.push(sb[k]) }
+        } else if val_is_obj(part) {
+            match std_extract_bytes(vm, part) {
+                .Some(chunk) => {
+                    for k in 0..chunk.len() { out.push(chunk[k]) }
+                }
+                .None => {
+                    let sopt: Option<u32> = ops_to_string(mut vm, part)
+                    let sid: u32 = match sopt { .Some(id) => id, .None => return .None }
+                    let s: str = str_get_utf8(vm.strs, sid)
+                    let sb: [u8] = s
+                    for k in 0..sb.len { out.push(sb[k]) }
+                }
+            }
+        } else {
+            let sopt: Option<u32> = ops_to_string(mut vm, part)
+            let sid: u32 = match sopt { .Some(id) => id, .None => return .None }
+            let s: str = str_get_utf8(vm.strs, sid)
+            let sb: [u8] = s
+            for k in 0..sb.len { out.push(sb[k]) }
+        }
+    }
+    .Some(out)
+}
+
+priv fn std_op_blob_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !is_ctor {
+        vm_throw_type(mut vm, "Blob is not callable without new")
+        return SLOT_UNDEF
+    }
+    let parts_s: Slot = if args.len() >= 1u64 { args[0u64] } else { SLOT_UNDEF }
+    let data: Vec<u8> = match std_collect_blob_parts(mut vm, parts_s) {
+        .Some(v) => v,
+        .None => return SLOT_UNDEF,
+    }
+    let mime: str = ""
+    if args.len() >= 2u64 && val_is_obj(args[1u64]) {
+        let ts: Slot = std_opt_field(mut vm, args[1u64], "type")
+        if !val_is_undef(ts) {
+            let sopt: Option<u32> = ops_to_string(mut vm, ts)
+            match sopt {
+                .Some(sid) => { mime = str_get_utf8(vm.strs, sid) }
+                .None => return SLOT_UNDEF,
+            }
+        }
+    }
+    std_make_blob_obj(mut vm, move data, mime, false, "")
+}
+
+priv fn std_op_file_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !is_ctor {
+        vm_throw_type(mut vm, "File is not callable without new")
+        return SLOT_UNDEF
+    }
+    if args.len() < 2u64 {
+        vm_throw_type(mut vm, "File requires parts and name arguments")
+        return SLOT_UNDEF
+    }
+    let data: Vec<u8> = match std_collect_blob_parts(mut vm, args[0u64]) {
+        .Some(v) => v,
+        .None => return SLOT_UNDEF,
+    }
+    let name_opt: Option<u32> = ops_to_string(mut vm, args[1u64])
+    let fname: str = match name_opt {
+        .Some(sid) => str_get_utf8(vm.strs, sid),
+        .None => return SLOT_UNDEF,
+    }
+    let mime: str = ""
+    let has_lm: bool = false
+    let lm_ms: f64 = 0.0f64
+    if args.len() >= 3u64 && val_is_obj(args[2u64]) {
+        let ts: Slot = std_opt_field(mut vm, args[2u64], "type")
+        if !val_is_undef(ts) {
+            let sopt: Option<u32> = ops_to_string(mut vm, ts)
+            match sopt {
+                .Some(sid) => { mime = str_get_utf8(vm.strs, sid) }
+                .None => return SLOT_UNDEF,
+            }
+        }
+        let lms: Slot = std_opt_field(mut vm, args[2u64], "lastModified")
+        if !val_is_undef(lms) {
+            let nopt: Option<f64> = ops_to_number(mut vm, lms)
+            match nopt {
+                .Some(v) => { has_lm = true; lm_ms = v }
+                .None => return SLOT_UNDEF,
+            }
+        }
+    }
+    std_make_blob_obj_lm(mut vm, move data, mime, true, fname, has_lm, lm_ms)
+}
+
+priv fn std_op_blob_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
+    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let len_i: i64 = data.len().to_i64()
+    let start_i: i64 = 0i64
+    if args.len() >= 1u64 && !val_is_undef(args[0u64]) {
+        let nopt: Option<f64> = ops_to_number(mut vm, args[0u64])
+        let f: f64 = match nopt { .Some(v) => v, .None => return SLOT_UNDEF }
+        if std.f64.is_finite(f) {
+            let iv: i64 = f.to_i64()
+            start_i = if iv < 0i64 { let r: i64 = len_i + iv; if r < 0i64 { 0i64 } else { r } } else if iv > len_i { len_i } else { iv }
+        } else if f > 0.0f64 {
+            start_i = len_i
+        }
+    }
+    let end_i: i64 = len_i
+    if args.len() >= 2u64 && !val_is_undef(args[1u64]) {
+        let nopt: Option<f64> = ops_to_number(mut vm, args[1u64])
+        let f: f64 = match nopt { .Some(v) => v, .None => return SLOT_UNDEF }
+        if std.f64.is_finite(f) {
+            let iv: i64 = f.to_i64()
+            end_i = if iv < 0i64 { let r: i64 = len_i + iv; if r < 0i64 { 0i64 } else { r } } else if iv > len_i { len_i } else { iv }
+        } else if f < 0.0f64 {
+            end_i = 0i64
+        }
+    }
+    let mime: str = ""
+    if args.len() >= 3u64 && !val_is_undef(args[2u64]) {
+        let sopt: Option<u32> = ops_to_string(mut vm, args[2u64])
+        match sopt {
+            .Some(sid) => { mime = str_get_utf8(vm.strs, sid) }
+            .None => return SLOT_UNDEF,
+        }
+    }
+    let sliced: Vec<u8> = []
+    if end_i > start_i {
+        for k in start_i.to_u64()..end_i.to_u64() { sliced.push(data[k]) }
+    }
+    std_make_blob_obj(mut vm, move sliced, mime, false, "")
+}
+
+priv fn std_op_form_data_ctor(mut vm: Vm, is_ctor: bool) -> Slot {
+    if !is_ctor {
+        vm_throw_type(mut vm, "FormData is not callable without new")
+        return SLOT_UNDEF
+    }
+    std_make_form_data_obj(mut vm, [])
+}
+
+/// Escapes a form field name or filename inside `Content-Disposition` per the HTML standard / Rust `std.js`.
+priv fn std_multipart_escape_name(text: str) -> str {
+    let bs: [u8] = text
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let c: u8 = bs[i]
+        if c == 10u8 {
+            out.push_str("%0A")
+        } else if c == 13u8 {
+            out.push_str("%0D")
+        } else if c == 34u8 {
+            out.push_str("%22")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Normalizes `\r\n`, `\r`, and `\n` line breaks in a text multipart field value to `\r\n`.
+priv fn std_multipart_normalize_crlf(text: str, mut out: std.bytes.Bytes) {
+    let bs: [u8] = text
+    let i: u64 = 0u64
+    while i < bs.len {
+        let c: u8 = bs[i]
+        if c == 13u8 {
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+            if i + 1u64 < bs.len && bs[i + 1u64] == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if c == 10u8 {
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+            i += 1u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+}
+
+/// Serializes a `FormData` object as `multipart/form-data`, returning `(bytes, content_type)`.
+@overflow(wrap)
+priv fn std_encode_form_data(mut vm: Vm, fd_slot: Slot) -> (Vec<u8>, str) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let rbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(12u64)
+    let rsl: [u8] = rbuf.slice_mut(0u64, 12u64)
+    let rrc: i64 = OsAbi.sys_random(mut rsl)
+    let suffix: str = if rrc == 0i64 {
+        std_bytes_to_hex_lower(rbuf.view_of())
+    } else {
+        let t: u64 = vm_mono_ns() ^ (vm.steps * 0x9e37_79b9_7f4a_7c15u64)
+        let fb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+        let s: u64 = t
+        for _i in 0..12u64 {
+            s = s * 6364136223846793005u64 + 1442695040888963407u64
+            fb.push_byte(((s >> 32u64) & 255u64).to_u8())
+        }
+        std_bytes_to_hex_lower(fb.view_of())
+    }
+    let boundary: str = "----psychoscriptFormBoundary${suffix}"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if std_fd_entries_arr(mut vm, fd_slot) is .Some(ap) {
+        let n: u64 = vm.heap.arrays[ap].len()
+        for i in 0..n {
+            if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
+                let ename: str = std_multipart_escape_name(pair.0)
+                let val_s: Slot = pair.1
+                out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${ename}\"")
+                if std_is_blob_obj(mut vm, val_s) {
+                    let fn_slot: Slot = std_opt_field(mut vm, val_s, "name")
+                    let fname: str = if val_is_str(fn_slot) { str_get_utf8(vm.strs, val_as_id(fn_slot)) } else { "blob" }
+                    let efname: str = std_multipart_escape_name(fname)
+                    let ty_slot: Slot = std_opt_field(mut vm, val_s, "type")
+                    let ftype: str = if val_is_str(ty_slot) { str_get_utf8(vm.strs, val_as_id(ty_slot)) } else { "" }
+                    let ct: str = if ftype.len > 0u64 { ftype } else { "application/octet-stream" }
+                    out.push_str("; filename=\"${efname}\"\r\nContent-Type: ${ct}\r\n\r\n")
+                    let bs_slot: Slot = std_opt_field(mut vm, val_s, "_bytes")
+                    let raw: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+                    for k in 0..raw.len() { out.push_byte(raw[k]) }
+                    out.push_str("\r\n")
+                } else {
+                    let sval: str = if val_is_str(val_s) { str_get_utf8(vm.strs, val_as_id(val_s)) } else { "" }
+                    out.push_str("\r\n\r\n")
+                    std_multipart_normalize_crlf(sval, mut out)
+                    out.push_str("\r\n")
+                }
+            }
+        }
+    }
+    out.push_str("--${boundary}--\r\n")
+    let bv: [u8] = out.view_of()
+    let vec: Vec<u8> = Vec.with_capacity<u8>(bv.len)
+    for k in 0..bv.len { vec.push(bv[k]) }
+    (vec, "multipart/form-data; boundary=${boundary}")
+}
+
+priv fn std_op_blob_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
+    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let txt: str = std.text.from_utf8_lossy(data.view_of())
+    let sid: u32 = str_alloc(mut vm.strs, txt)
+    std_resolve_promise(mut vm, val_str(sid))
+}
+
+priv fn std_op_blob_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
+    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let u: Slot = std_make_uint8_array(mut vm, move data)
+    std_resolve_promise(mut vm, u)
+}
+
+priv fn std_op_blob_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_bytes")
+    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let ab: Slot = std_make_array_buffer(mut vm, move data)
+    std_resolve_promise(mut vm, ab)
+}
+
+priv fn std_make_form_data_obj(mut vm: Vm, entries: Vec<(str, Slot)>) -> Slot {
+    let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, std_form_data_proto_id(vm), 0u32)
+    let arr_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let ap: u64 = vm.heap.objs[arr_id.to_u64()].payload.to_u64()
+    for i in 0..entries.len() {
+        let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+        let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
+        let ks: u32 = str_alloc(mut vm.strs, entries[i].0)
+        vm.heap.arrays[pp].push(val_str(ks))
+        vm.heap.arrays[pp].push(entries[i].1)
+        vm.heap.arrays[ap].push(val_obj(pair_id))
+    }
+    std_set_own_prop(mut vm, oid, "_entries", val_obj(arr_id), PROP_HIDDEN)
+    if vm.std_state.form_data_proto == 0u32 {
+        vm_define_native_method(mut vm, oid, "get", BI_STD_FD_GET, 0i64, 1u8)
+        vm_define_native_method(mut vm, oid, "getAll", BI_STD_FD_GET_ALL, 0i64, 1u8)
+        vm_define_native_method(mut vm, oid, "has", BI_STD_FD_HAS, 0i64, 1u8)
+        vm_define_native_method(mut vm, oid, "append", BI_STD_FD_APPEND, 0i64, 2u8)
+        vm_define_native_method(mut vm, oid, "set", BI_STD_FD_SET, 0i64, 2u8)
+        vm_define_native_method(mut vm, oid, "delete", BI_STD_FD_DELETE, 0i64, 1u8)
+        vm_define_native_method(mut vm, oid, "forEach", BI_STD_FD_FOR_EACH, 0i64, 1u8)
+        vm_define_native_method(mut vm, oid, "entries", BI_STD_FD_ITER, 0i64, 0u8)
+        vm_define_native_method(mut vm, oid, "keys", BI_STD_FD_ITER, 1i64, 0u8)
+        vm_define_native_method(mut vm, oid, "values", BI_STD_FD_ITER, 2i64, 0u8)
+        let iter_name: u32 = str_intern(mut vm.strs, "[Symbol.iterator]")
+        let iter_fn: u32 = heap_alloc_native(mut vm.heap, vm.protos.function_proto.to_i32(), BI_STD_FD_ITER, iter_name, 0u8, false, false, 0u32)
+        let _ = obj_define_prop(mut vm.heap, oid, SYM_ITERATOR, true, val_obj(iter_fn), PROP_WRIT | PROP_FIXED)
+        let tag: u32 = str_intern(mut vm.strs, "FormData")
+        let _ = obj_define_prop(mut vm.heap, oid, SYM_TO_STRING_TAG, true, val_str(tag), PROP_FIXED)
+    }
+    val_obj(oid)
+}
+
+priv fn std_fd_entries_arr(mut vm: Vm, this_val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let es: Slot = std_opt_field(mut vm, this_val, "_entries")
+    if !val_is_obj(es) { return .None }
+    let oid: u64 = val_as_id(es).to_u64()
+    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_ARRAY { return .None }
+    .Some(vm.heap.objs[oid].payload.to_u64())
+}
+
+priv fn std_fd_pair(vm: Vm, pair_slot: Slot) -> Option<(str, Slot)> {
+    if !val_is_obj(pair_slot) { return .None }
+    let oid: u64 = val_as_id(pair_slot).to_u64()
+    if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_ARRAY { return .None }
+    let pp: u64 = vm.heap.objs[oid].payload.to_u64()
+    if vm.heap.arrays[pp].len() < 2u64 { return .None }
+    let ks: Slot = vm.heap.arrays[pp][0u64]
+    let kstr: str = if val_is_str(ks) { str_get_utf8(vm.strs, val_as_id(ks)) } else { "" }
+    .Some((kstr, vm.heap.arrays[pp][1u64]))
+}
+
+priv fn std_op_fd_get(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let want: str = if args.len() > 0u64 {
+        let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
+        match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
+    } else { "undefined" }
+    let ap_opt: Option<u64> = std_fd_entries_arr(mut vm, this_val)
+    let ap: u64 = match ap_opt { .Some(p) => p, .None => return SLOT_NULL }
+    for i in 0..vm.heap.arrays[ap].len() {
+        if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
+            if pair.0 == want { return pair.1 }
+        }
+    }
+    SLOT_NULL
+}
+
+priv fn std_op_fd_get_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let want: str = if args.len() > 0u64 {
+        let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
+        match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
+    } else { "undefined" }
+    let out_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let out_p: u64 = vm.heap.objs[out_id.to_u64()].payload.to_u64()
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        let n: u64 = vm.heap.arrays[ap].len()
+        for i in 0..n {
+            if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
+                if pair.0 == want { vm.heap.arrays[out_p].push(pair.1) }
+            }
+        }
+    }
+    val_obj(out_id)
+}
+
+priv fn std_op_fd_has(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let want: str = if args.len() > 0u64 {
+        let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
+        match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
+    } else { "undefined" }
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        for i in 0..vm.heap.arrays[ap].len() {
+            if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(pair) {
+                if pair.0 == want { return SLOT_TRUE }
+            }
+        }
+    }
+    SLOT_FALSE
+}
+
+priv fn std_op_fd_append_or_set(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_set: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() < 2u64 {
+        vm_throw_type(mut vm, "FormData requires name and value arguments")
+        return SLOT_UNDEF
+    }
+    let ks_opt: Option<u32> = ops_to_string(mut vm, args[0u64])
+    let ksid: u32 = match ks_opt { .Some(sid) => sid, .None => return SLOT_UNDEF }
+    let key_str: str = str_get_utf8(vm.strs, ksid)
+    let raw_v: Slot = args[1u64]
+    let has_fname_arg: bool = args.len() >= 3u64 && !val_is_undef(args[2u64])
+    let val_slot: Slot = if std_is_blob_obj(mut vm, raw_v) {
+        if std_is_file_obj(mut vm, raw_v) && !has_fname_arg {
+            raw_v
+        } else {
+            let named: str = if has_fname_arg {
+                let fopt: Option<u32> = ops_to_string(mut vm, args[2u64])
+                match fopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
+            } else { "blob" }
+            let bs_slot: Slot = std_opt_field(mut vm, raw_v, "_bytes")
+            let raw_b: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+            let ty_slot: Slot = std_opt_field(mut vm, raw_v, "type")
+            let mime: str = if val_is_str(ty_slot) { str_get_utf8(vm.strs, val_as_id(ty_slot)) } else { "" }
+            let lm_slot: Slot = std_opt_field(mut vm, raw_v, "lastModified")
+            let has_lm: bool = val_is_num(lm_slot)
+            let lm_ms: f64 = if has_lm { val_as_num(lm_slot) } else { 0.0f64 }
+            std_make_blob_obj_lm(mut vm, move raw_b, mime, true, named, has_lm, lm_ms)
+        }
+    } else {
+        let vs_opt: Option<u32> = ops_to_string(mut vm, raw_v)
+        match vs_opt { .Some(sid) => val_str(sid), .None => return SLOT_UNDEF }
+    }
+    let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
+    vm.heap.arrays[pp].push(val_str(ksid))
+    vm.heap.arrays[pp].push(val_slot)
+    let pair_slot: Slot = val_obj(pair_id)
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        if !is_set {
+            vm.heap.arrays[ap].push(pair_slot)
+        } else {
+            let kept: Vec<Slot> = []
+            let placed: bool = false
+            for i in 0..vm.heap.arrays[ap].len() {
+                let cur: Slot = vm.heap.arrays[ap][i]
+                if std_fd_pair(vm, cur) is .Some(p) {
+                    if p.0 == key_str {
+                        if !placed {
+                            kept.push(pair_slot)
+                            placed = true
+                        }
+                    } else {
+                        kept.push(cur)
+                    }
+                }
+            }
+            if !placed { kept.push(pair_slot) }
+            vm.heap.arrays[ap] = move kept
+        }
+    }
+    SLOT_UNDEF
+}
+
+priv fn std_op_fd_delete(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let want: str = if args.len() > 0u64 {
+        let sopt: Option<u32> = ops_to_string(mut vm, args[0u64])
+        match sopt { .Some(sid) => str_get_utf8(vm.strs, sid), .None => return SLOT_UNDEF }
+    } else { "undefined" }
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        let kept: Vec<Slot> = []
+        for i in 0..vm.heap.arrays[ap].len() {
+            let cur: Slot = vm.heap.arrays[ap][i]
+            if std_fd_pair(vm, cur) is .Some(p) {
+                if p.0 != want { kept.push(cur) }
+            }
+        }
+        vm.heap.arrays[ap] = move kept
+    }
+    SLOT_UNDEF
+}
+
+priv fn std_op_fd_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 || !ops_is_callable(vm, args[0u64]) {
+        vm_throw_type(mut vm, "FormData.forEach expects a callback function")
+        return SLOT_UNDEF
+    }
+    let cb: Slot = args[0u64]
+    let this_arg: Slot = if args.len() >= 2u64 { args[1u64] } else { SLOT_UNDEF }
+    let snap: Vec<(str, Slot)> = []
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        for i in 0..vm.heap.arrays[ap].len() {
+            if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(p) {
+                snap.push(p)
+            }
+        }
+    }
+    for i in 0..snap.len() {
+        let ks: u32 = str_alloc(mut vm.strs, snap[i].0)
+        let _ = vm_call(mut vm, cb, this_arg, [snap[i].1, val_str(ks), this_val])
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    }
+    SLOT_UNDEF
+}
+
+priv fn std_op_fd_iter(mut vm: Vm, this_val: Slot, kind: i64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let out_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+    let out_p: u64 = vm.heap.objs[out_id.to_u64()].payload.to_u64()
+    if std_fd_entries_arr(mut vm, this_val) is .Some(ap) {
+        let n: u64 = vm.heap.arrays[ap].len()
+        for i in 0..n {
+            if std_fd_pair(vm, vm.heap.arrays[ap][i]) is .Some(p) {
+                if kind == 1i64 {
+                    let ks: u32 = str_alloc(mut vm.strs, p.0)
+                    vm.heap.arrays[out_p].push(val_str(ks))
+                } else if kind == 2i64 {
+                    vm.heap.arrays[out_p].push(p.1)
+                } else {
+                    let pair_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+                    let pp: u64 = vm.heap.objs[pair_id.to_u64()].payload.to_u64()
+                    let ks: u32 = str_alloc(mut vm.strs, p.0)
+                    vm.heap.arrays[pp].push(val_str(ks))
+                    vm.heap.arrays[pp].push(p.1)
+                    vm.heap.arrays[out_p].push(val_obj(pair_id))
+                }
+            }
+        }
+    }
+    let it: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_ARRAY, val_obj(out_id))
+    val_obj(it)
+}
+
+priv fn std_bytes_find(hay: [u8], needle: [u8], from: u64) -> i64 {
+    if needle.len == 0u64 { return from.to_i64() }
+    if hay.len < needle.len || from > hay.len - needle.len { return -1i64 }
+    let limit: u64 = hay.len - needle.len
+    let i: u64 = from
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < needle.len {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j += 1u64
+        }
+        if ok { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn std_form_unescape_param(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw.byte(i) == 37u8 && i + 2u64 < raw.len {
+            let b1: u8 = raw.byte(i + 1u64)
+            let b2: u8 = raw.byte(i + 2u64)
+            if b1 == 48u8 && (b2 == 65u8 || b2 == 97u8) {
+                out.push_byte(10u8)
+                i += 3u64
+                continue
+            }
+            if b1 == 48u8 && (b2 == 68u8 || b2 == 100u8) {
+                out.push_byte(13u8)
+                i += 3u64
+                continue
+            }
+            if b1 == 50u8 && b2 == 50u8 {
+                out.push_byte(34u8)
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn std_extract_disp_param(disp: str, param: str) -> Option<str> {
+    let want: str = "${param}=\""
+    let i: u64 = 0u64
+    while i + want.len <= disp.len {
+        let prev_ok: bool = i == 0u64 || disp.byte(i - 1u64) == 59u8 || disp.byte(i - 1u64) == 32u8 || disp.byte(i - 1u64) == 9u8
+        if prev_ok {
+            let m: bool = true
+            let j: u64 = 0u64
+            while j < want.len {
+                if disp.byte(i + j) != want.byte(j) { m = false; break }
+                j += 1u64
+            }
+            if m {
+                let start: u64 = i + want.len
+                let k: u64 = start
+                while k < disp.len && disp.byte(k) != 34u8 { k += 1u64 }
+                if k < disp.len {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(k - start)
+                    let p: u64 = start
+                    while p < k { b.push_byte(disp.byte(p)); p += 1u64 }
+                    return .Some(std_form_unescape_param(std.text.from_utf8_lossy(b.view_of())))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn std_extract_boundary(ct: str) -> Option<str> {
+    let low: str = std_ascii_lower(ct)
+    let want: str = "boundary="
+    let i: u64 = 0u64
+    while i + want.len <= low.len {
+        let prev_ok: bool = i == 0u64 || low.byte(i - 1u64) == 59u8 || low.byte(i - 1u64) == 32u8 || low.byte(i - 1u64) == 9u8
+        if prev_ok {
+            let m: bool = true
+            let j: u64 = 0u64
+            while j < want.len {
+                if low.byte(i + j) != want.byte(j) { m = false; break }
+                j += 1u64
+            }
+            if m {
+                let start: u64 = i + want.len
+                if start < ct.len && ct.byte(start) == 34u8 {
+                    let k: u64 = start + 1u64
+                    while k < ct.len && ct.byte(k) != 34u8 { k += 1u64 }
+                    if k < ct.len && k > start + 1u64 {
+                        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(k - start - 1u64)
+                        let p: u64 = start + 1u64
+                        while p < k { b.push_byte(ct.byte(p)); p += 1u64 }
+                        return .Some(std.text.from_utf8_lossy(b.view_of()))
+                    }
+                } else {
+                    let k: u64 = start
+                    while k < ct.len && ct.byte(k) != 59u8 && ct.byte(k) != 32u8 && ct.byte(k) != 9u8 && ct.byte(k) != 13u8 && ct.byte(k) != 10u8 {
+                        k += 1u64
+                    }
+                    if k > start {
+                        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(k - start)
+                        let p: u64 = start
+                        while p < k { b.push_byte(ct.byte(p)); p += 1u64 }
+                        return .Some(std.text.from_utf8_lossy(b.view_of()))
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn std_resp_header_value(mut vm: Vm, this_val: Slot, low_name: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(this_val) { return "" }
+    let hs: Slot = std_opt_field(mut vm, this_val, "headers")
+    if !val_is_obj(hs) { return "" }
+    let hoid: u64 = val_as_id(hs).to_u64()
+    if hoid >= vm.heap.objs.len() || vm.heap.objs[hoid].kind != KIND_HEADERS { return "" }
+    let hp: u64 = vm.heap.objs[hoid].payload.to_u64()
+    if hp >= vm.heap.headers.len() { return "" }
+    let out: str = ""
+    for i in 0..vm.heap.headers[hp].entries.len() {
+        if std_ascii_lower(vm.heap.headers[hp].entries[i].key) == low_name {
+            if out.len > 0u64 { out.push(", ") }
+            out.push(vm.heap.headers[hp].entries[i].val)
+        }
+    }
+    out
+}
+
+priv fn std_resp_consume_bytes(mut vm: Vm, this_val: Slot) -> Result<Vec<u8>, Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(this_val) {
+        return .Err(std_reject_coded(mut vm, "TypeError", "Invalid Response receiver", ""))
+    }
+    let used_s: Slot = std_opt_field(mut vm, this_val, "bodyUsed")
+    if val_is_bool(used_s) && val_as_bool(used_s) {
+        return .Err(std_reject_coded(mut vm, "TypeError", "The body was already read.", ""))
+    }
+    let oid: u32 = val_as_id(this_val)
+    std_set_own_prop(mut vm, oid, "bodyUsed", SLOT_TRUE, PROP_DEFAULT)
+    let bs_slot: Slot = std_opt_field(mut vm, this_val, "_body")
+    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    .Ok(move data)
+}
+
+priv fn std_make_response_obj(
+    mut vm: Vm,
+    status: u32,
+    status_text: str,
+    url: str,
+    redirected: bool,
+    hkeys: Vec<str>,
+    hvals: Vec<str>,
+    move body: Vec<u8>,
+) -> Slot {
+    let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    let ks: u32 = str_intern(mut vm.strs, "status")
+    let kst: u32 = str_intern(mut vm.strs, "statusText")
+    let vst: u32 = str_alloc(mut vm.strs, status_text)
+    let kok: u32 = str_intern(mut vm.strs, "ok")
+    let ku: u32 = str_intern(mut vm.strs, "url")
+    let vu: u32 = str_alloc(mut vm.strs, url)
+    let kr: u32 = str_intern(mut vm.strs, "redirected")
+    let kt: u32 = str_intern(mut vm.strs, "type")
+    let vt: u32 = str_alloc(mut vm.strs, "default")
+    let kh: u32 = str_intern(mut vm.strs, "headers")
+    let kb: u32 = str_intern(mut vm.strs, "_body")
+
+    let _ = obj_define_prop(mut vm.heap, oid, ks, false, val_num(status.to_f64()), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, kst, false, val_str(vst), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, kok, false, val_bool(status >= 200u32 && status <= 299u32), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, ku, false, val_str(vu), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, kr, false, val_bool(redirected), PROP_DEFAULT)
+    let _ = obj_define_prop(mut vm.heap, oid, kt, false, val_str(vt), PROP_DEFAULT)
+    std_set_own_prop(mut vm, oid, "bodyUsed", SLOT_FALSE, PROP_DEFAULT)
+
+    let hid: u32 = heap_alloc_headers(mut vm.heap, vm.protos.headers_proto.to_i32())
+    let hp: u64 = vm.heap.objs[hid.to_u64()].payload.to_u64()
+    for i in 0..hkeys.len() {
+        vm.heap.headers[hp].entries.push(KeyValPair { key: hkeys[i].clone(), val: hvals[i].clone() })
+    }
+    let _ = obj_define_prop(mut vm.heap, oid, kh, false, val_obj(hid), PROP_DEFAULT)
+
+    let body_slot: Slot = std_make_uint8_array(mut vm, move body)
+    let _ = obj_define_prop(mut vm.heap, oid, kb, false, body_slot, PROP_HIDDEN)
+
+    // Response.body: ReadableStream-compatible object with .locked, .cancel(), and .getReader()
+    let stream_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    std_set_own_prop(mut vm, stream_oid, "locked", SLOT_FALSE, PROP_DEFAULT)
+    std_set_own_prop(mut vm, stream_oid, "_owner", val_obj(oid), PROP_HIDDEN)
+    std_set_own_prop(mut vm, stream_oid, "_disturbed", SLOT_FALSE, PROP_HIDDEN)
+    vm_define_native_method(mut vm, stream_oid, "cancel", BI_STD_RESP_BODY_CANCEL, 0i64, 1u8)
+    vm_define_native_method(mut vm, stream_oid, "getReader", BI_STD_RESP_BODY_GET_READER, 0i64, 0u8)
+    std_set_own_prop(mut vm, oid, "body", val_obj(stream_oid), PROP_DEFAULT)
+
+    vm_define_native_method(mut vm, oid, "text", BI_STD_RESP_TEXT, 0i64, 0u8)
+    vm_define_native_method(mut vm, oid, "json", BI_STD_RESP_JSON, 0i64, 0u8)
+    vm_define_native_method(mut vm, oid, "bytes", BI_STD_RESP_BYTES, 0i64, 0u8)
+    vm_define_native_method(mut vm, oid, "arrayBuffer", BI_STD_RESP_ARRAY_BUFFER, 0i64, 0u8)
+    vm_define_native_method(mut vm, oid, "blob", BI_STD_RESP_BLOB, 0i64, 0u8)
+    vm_define_native_method(mut vm, oid, "formData", BI_STD_RESP_FORM_DATA, 0i64, 0u8)
+    val_obj(oid)
+}
+
+priv fn std_op_resp_body_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_obj(this_val) {
+        let soid: u32 = val_as_id(this_val)
+        std_set_own_prop(mut vm, soid, "_disturbed", SLOT_TRUE, PROP_HIDDEN)
+        let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
+        if val_is_obj(owner) {
+            std_set_own_prop(mut vm, val_as_id(owner), "bodyUsed", SLOT_TRUE, PROP_DEFAULT)
+        }
+    }
+    std_resolve_promise(mut vm, SLOT_UNDEF)
+}
+
+priv fn std_op_resp_body_get_reader(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(this_val) {
+        vm_throw_type(mut vm, "Invalid ReadableStream receiver")
+        return SLOT_UNDEF
+    }
+    let locked_s: Slot = std_opt_field(mut vm, this_val, "locked")
+    if val_is_bool(locked_s) && val_as_bool(locked_s) {
+        vm_throw_type(mut vm, "ReadableStream is locked")
+        return SLOT_UNDEF
+    }
+    let soid: u32 = val_as_id(this_val)
+    std_set_own_prop(mut vm, soid, "locked", SLOT_TRUE, PROP_DEFAULT)
+    let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
+    let roid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    std_set_own_prop(mut vm, roid, "_stream", this_val, PROP_HIDDEN)
+    std_set_own_prop(mut vm, roid, "_owner", owner, PROP_HIDDEN)
+    std_set_own_prop(mut vm, roid, "_done", SLOT_FALSE, PROP_HIDDEN)
+    vm_define_native_method(mut vm, roid, "read", BI_STD_RESP_READER_READ, 0i64, 0u8)
+    vm_define_native_method(mut vm, roid, "cancel", BI_STD_RESP_READER_CANCEL, 0i64, 1u8)
+    vm_define_native_method(mut vm, roid, "releaseLock", BI_STD_RESP_READER_RELEASE, 0i64, 0u8)
+    val_obj(roid)
+}
+
+priv fn std_op_resp_reader_read(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let done_s: Slot = std_opt_field(mut vm, this_val, "_done")
+    let already_done: bool = val_is_bool(done_s) && val_as_bool(done_s)
+    let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
+    let used_s: Slot = if val_is_obj(owner) { std_opt_field(mut vm, owner, "bodyUsed") } else { SLOT_TRUE }
+    let owner_used: bool = val_is_bool(used_s) && val_as_bool(used_s)
+    if already_done || owner_used {
+        let res_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+        std_set_own_prop(mut vm, res_oid, "value", SLOT_UNDEF, PROP_DEFAULT)
+        std_set_own_prop(mut vm, res_oid, "done", SLOT_TRUE, PROP_DEFAULT)
+        return std_resolve_promise(mut vm, val_obj(res_oid))
+    }
+    if val_is_obj(this_val) {
+        std_set_own_prop(mut vm, val_as_id(this_val), "_done", SLOT_TRUE, PROP_HIDDEN)
+    }
+    let stream_s: Slot = std_opt_field(mut vm, this_val, "_stream")
+    if val_is_obj(stream_s) {
+        std_set_own_prop(mut vm, val_as_id(stream_s), "_disturbed", SLOT_TRUE, PROP_HIDDEN)
+    }
+    if val_is_obj(owner) {
+        std_set_own_prop(mut vm, val_as_id(owner), "bodyUsed", SLOT_TRUE, PROP_DEFAULT)
+    }
+    let bs_slot: Slot = std_opt_field(mut vm, owner, "_body")
+    let data: Vec<u8> = std_extract_bytes(vm, bs_slot) ?? []
+    let res_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    if data.len() == 0u64 {
+        std_set_own_prop(mut vm, res_oid, "value", SLOT_UNDEF, PROP_DEFAULT)
+        std_set_own_prop(mut vm, res_oid, "done", SLOT_TRUE, PROP_DEFAULT)
+    } else {
+        let chunk: Slot = std_make_uint8_array(mut vm, move data)
+        std_set_own_prop(mut vm, res_oid, "value", chunk, PROP_DEFAULT)
+        std_set_own_prop(mut vm, res_oid, "done", SLOT_FALSE, PROP_DEFAULT)
+    }
+    std_resolve_promise(mut vm, val_obj(res_oid))
+}
+
+priv fn std_op_resp_reader_cancel(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if val_is_obj(this_val) {
+        std_set_own_prop(mut vm, val_as_id(this_val), "_done", SLOT_TRUE, PROP_HIDDEN)
+    }
+    let stream_s: Slot = std_opt_field(mut vm, this_val, "_stream")
+    if val_is_obj(stream_s) {
+        std_set_own_prop(mut vm, val_as_id(stream_s), "_disturbed", SLOT_TRUE, PROP_HIDDEN)
+    }
+    let owner: Slot = std_opt_field(mut vm, this_val, "_owner")
+    if val_is_obj(owner) {
+        std_set_own_prop(mut vm, val_as_id(owner), "bodyUsed", SLOT_TRUE, PROP_DEFAULT)
+    }
+    std_resolve_promise(mut vm, SLOT_UNDEF)
+}
+
+priv fn std_op_resp_reader_release(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let stream_s: Slot = std_opt_field(mut vm, this_val, "_stream")
+    if val_is_obj(stream_s) {
+        std_set_own_prop(mut vm, val_as_id(stream_s), "locked", SLOT_FALSE, PROP_DEFAULT)
+    }
+    SLOT_UNDEF
+}
+
+priv fn std_op_resp_text(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
+    let txt: str = std.text.from_utf8_lossy(data.view_of())
+    let sid: u32 = str_alloc(mut vm.strs, txt)
+    std_resolve_promise(mut vm, val_str(sid))
+}
+
+priv fn std_op_resp_json(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
+    let txt: str = std.text.from_utf8_lossy(data.view_of())
+    match bi_json_parse_str(mut vm, txt) {
+        .Some(v) => std_resolve_promise(mut vm, v)
+        .None => {
+            if vm.has_exception {
+                let e: Slot = vm.exception
+                vm.has_exception = false
+                return std_reject_promise(mut vm, e)
+            }
+            std_reject_coded(mut vm, "SyntaxError", "Invalid JSON in response", "")
+        }
+    }
+}
+
+priv fn std_op_resp_bytes(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
+    let u: Slot = std_make_uint8_array(mut vm, move data)
+    std_resolve_promise(mut vm, u)
+}
+
+priv fn std_op_resp_array_buffer(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
+    let b: Slot = std_make_array_buffer(mut vm, move data)
+    std_resolve_promise(mut vm, b)
+}
+
+priv fn std_op_resp_blob(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
+    let blob: Slot = std_make_blob_obj(mut vm, move data, ct, false, "")
+    std_resolve_promise(mut vm, blob)
+}
+
+priv fn std_op_resp_form_data(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    let ct: str = std_resp_header_value(mut vm, this_val, "content-type")
+    let data: Vec<u8> = match std_resp_consume_bytes(mut vm, this_val) {
+        .Ok(d) => d,
+        .Err(rej) => return rej,
+    }
+    let semi: u64 = ct.len
+    for i in 0..ct.len {
+        if ct.byte(i) == 59u8 { semi = i; break }
+    }
+    let ebuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(semi)
+    let es: u64 = 0u64
+    while es < semi && (ct.byte(es) == 32u8 || ct.byte(es) == 9u8) { es += 1u64 }
+    let ee: u64 = semi
+    while ee > es && (ct.byte(ee - 1u64) == 32u8 || ct.byte(ee - 1u64) == 9u8) { ee -= 1u64 }
+    let ep: u64 = es
+    while ep < ee { ebuf.push_byte(ct.byte(ep)); ep += 1u64 }
+    let essence: str = std_ascii_lower(std.text.from_utf8_lossy(ebuf.view_of()))
+
+    if essence == "application/x-www-form-urlencoded" {
+        let qs: str = std.text.from_utf8_lossy(data.view_of())
+        let pairs: Vec<KeyValPair> = bi_web_parse_query(qs)
+        let entries: Vec<(str, Slot)> = []
+        for i in 0..pairs.len() {
+            let vs: u32 = str_alloc(mut vm.strs, pairs[i].val)
+            entries.push((pairs[i].key.clone(), val_str(vs)))
+        }
+        let fd: Slot = std_make_form_data_obj(mut vm, entries)
+        return std_resolve_promise(mut vm, fd)
+    }
+
+    if essence != "multipart/form-data" {
+        return std_reject_coded(mut vm, "TypeError", "The body is not form data.", "")
+    }
+    let boundary: str = match std_extract_boundary(ct) {
+        .Some(b) => b,
+        .None => return std_reject_coded(mut vm, "TypeError", "The body is not form data.", ""),
+    }
+    let mark_str: str = "--${boundary}"
+    let mark: [u8] = mark_str
+    let crlf2_str: str = "\r\n\r\n"
+    let crlf2: [u8] = crlf2_str
+    let lf2_str: str = "\n\n"
+    let lf2: [u8] = lf2_str
+    let hay: [u8] = data.view_of()
+
+    let entries: Vec<(str, Slot)> = []
+    let at: i64 = std_bytes_find(hay, mark, 0u64)
+    while at >= 0i64 {
+        let start: u64 = at.to_u64() + mark.len
+        if start + 1u64 < hay.len && hay[start] == 45u8 && hay[start + 1u64] == 45u8 {
+            break
+        }
+        let next_i: i64 = std_bytes_find(hay, mark, start)
+        if next_i < 0i64 {
+            return std_reject_coded(mut vm, "TypeError", "The form's last part has no end.", "")
+        }
+        let next: u64 = next_i.to_u64()
+        let split_i: i64 = std_bytes_find(hay, crlf2, start)
+        let sep_len: u64 = 4u64
+        if split_i < 0i64 || split_i.to_u64() > next {
+            split_i = std_bytes_find(hay, lf2, start)
+            sep_len = 2u64
+        }
+        if split_i < 0i64 || split_i.to_u64() > next {
+            return std_reject_coded(mut vm, "TypeError", "A part of the form has no headers.", "")
+        }
+        let split: u64 = split_i.to_u64()
+        let h_start: u64 = start
+        if h_start + 1u64 < split && hay[h_start] == 13u8 && hay[h_start + 1u64] == 10u8 {
+            h_start += 2u64
+        } else if h_start < split && hay[h_start] == 10u8 {
+            h_start += 1u64
+        }
+        let disp: str = ""
+        let part_ct: str = ""
+        let li: u64 = h_start
+        while li < split {
+            let le: u64 = li
+            while le < split && hay[le] != 10u8 { le += 1u64 }
+            let trim_e: u64 = if le > li && hay[le - 1u64] == 13u8 { le - 1u64 } else { le }
+            let colon: u64 = trim_e
+            let ci: u64 = li
+            while ci < trim_e {
+                if hay[ci] == 58u8 { colon = ci; break }
+                ci += 1u64
+            }
+            if colon > li && colon < trim_e {
+                let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(colon - li)
+                let ks_i: u64 = li
+                while ks_i < colon && (hay[ks_i] == 32u8 || hay[ks_i] == 9u8) { ks_i += 1u64 }
+                let ke_i: u64 = colon
+                while ke_i > ks_i && (hay[ke_i - 1u64] == 32u8 || hay[ke_i - 1u64] == 9u8) { ke_i -= 1u64 }
+                let kp: u64 = ks_i
+                while kp < ke_i { kb.push_byte(hay[kp]); kp += 1u64 }
+                let hname: str = std_ascii_lower(std.text.from_utf8_lossy(kb.view_of()))
+
+                let vs_i: u64 = colon + 1u64
+                while vs_i < trim_e && (hay[vs_i] == 32u8 || hay[vs_i] == 9u8) { vs_i += 1u64 }
+                let ve_i: u64 = trim_e
+                while ve_i > vs_i && (hay[ve_i - 1u64] == 32u8 || hay[ve_i - 1u64] == 9u8) { ve_i -= 1u64 }
+                let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ve_i - vs_i)
+                let vp: u64 = vs_i
+                while vp < ve_i { vb.push_byte(hay[vp]); vp += 1u64 }
+                let hval: str = std.text.from_utf8_lossy(vb.view_of())
+                if hname == "content-disposition" { disp = hval }
+                else if hname == "content-type" { part_ct = hval }
+            }
+            li = if le < split { le + 1u64 } else { split }
+        }
+
+        let body_start: u64 = split + sep_len
+        let body_end: u64 = next
+        if body_end >= body_start + 2u64 && hay[body_end - 2u64] == 13u8 && hay[body_end - 1u64] == 10u8 {
+            body_end -= 2u64
+        } else if body_end >= body_start + 1u64 && hay[body_end - 1u64] == 10u8 {
+            body_end -= 1u64
+        }
+        let part_bytes: Vec<u8> = []
+        let bi: u64 = body_start
+        while bi < body_end {
+            part_bytes.push(hay[bi])
+            bi += 1u64
+        }
+
+        let pname: str = match std_extract_disp_param(disp, "name") {
+            .Some(nm) => nm,
+            .None => return std_reject_coded(mut vm, "TypeError", "A part of the form has no name.", ""),
+        }
+        match std_extract_disp_param(disp, "filename") {
+            .Some(fname) => {
+                let fobj: Slot = std_make_blob_obj(mut vm, move part_bytes, part_ct, true, fname)
+                entries.push((pname, fobj))
+            }
+            .None => {
+                let ptxt: str = std.text.from_utf8_lossy(part_bytes.view_of())
+                let psid: u32 = str_alloc(mut vm.strs, ptxt)
+                entries.push((pname, val_str(psid)))
+            }
+        }
+        at = next_i
+    }
+    let fd: Slot = std_make_form_data_obj(mut vm, entries)
+    std_resolve_promise(mut vm, fd)
+}
+
+priv fn std_op_fetch(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+    if args.len() == 0u64 || !val_is_str(args[0u64]) {
+        return std_reject_coded(mut vm, "TypeError", "fetch needs a URL", "")
+    }
+    let raw_url: str = str_get_utf8(vm.strs, val_as_id(args[0u64]))
+    let method: str = "GET"
+    let redirect_mode: str = "follow"
+    let seal_opt: Option<SealSpec> = .None
+    let hkeys: Vec<str> = []
+    let hvals: Vec<str> = []
+    let has_body: bool = false
+    let raw_body: Vec<u8> = []
+    let first_ct: str = ""
+
+    if args.len() >= 2u64 && !val_is_nullish(args[1u64]) {
+        let init: Slot = args[1u64]
+        if val_is_lbl(init) || !val_is_obj(init) {
+            return std_reject_coded(mut vm, "TypeError", "fetch init must be an object", "")
+        }
+        let seal_s: Slot = std_opt_field(mut vm, init, "seal")
+        match seal_parse_js_option(vm, seal_s) {
+            .Ok(sp) => { seal_opt = move sp }
+            .Err(smsg) => { return std_reject_coded(mut vm, "TypeError", smsg, "") }
+        }
+        let ms: Slot = std_opt_field(mut vm, init, "method")
+        if val_is_str(ms) {
+            let mraw: str = str_get_utf8(vm.strs, val_as_id(ms))
+            let mb: [u8] = mraw
+            let up: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0..mb.len {
+                let c: u8 = mb[i]
+                if c >= 97u8 && c <= 122u8 { up.push_byte(c - 32u8) } else { up.push_byte(c) }
+            }
+            method = std.text.from_utf8_lossy(up.view_of())
+        }
+        let rs: Slot = std_opt_field(mut vm, init, "redirect")
+        if val_is_str(rs) { redirect_mode = str_get_utf8(vm.strs, val_as_id(rs)) }
+        let hs: Slot = std_opt_field(mut vm, init, "headers")
+        if val_is_obj(hs) {
+            let hoid: u32 = val_as_id(hs)
+            let hk: u8 = vm.heap.objs[hoid.to_u64()].kind
+            if hk == KIND_HEADERS {
+                let hp: u64 = vm.heap.objs[hoid.to_u64()].payload.to_u64()
+                for i in 0..vm.heap.headers[hp].entries.len() {
+                    let k: str = vm.heap.headers[hp].entries[i].key.clone()
+                    let v: str = vm.heap.headers[hp].entries[i].val.clone()
+                    if first_ct.len == 0u64 && std_ascii_lower(k) == "content-type" { first_ct = v.clone() }
+                    hkeys.push(move k)
+                    hvals.push(move v)
+                }
+            } else {
+                for i in 0..vm.heap.objs[hoid.to_u64()].props.len() {
+                    let pr: Prop = vm.heap.objs[hoid.to_u64()].props[i]
+                    if (pr.flags & PROP_ENUM) == 0u8 || pr.is_sym { continue }
+                    let k: str = str_get_utf8(vm.strs, pr.key)
+                    if !val_is_str(pr.val) {
+                        return std_reject_coded(mut vm, "TypeError", "a header is a name and a value", "")
+                    }
+                    let v: str = str_get_utf8(vm.strs, val_as_id(pr.val))
+                    if first_ct.len == 0u64 && std_ascii_lower(k) == "content-type" { first_ct = v.clone() }
+                    hkeys.push(move k)
+                    hvals.push(move v)
+                }
+            }
+        }
+        let bs_slot: Slot = std_opt_field(mut vm, init, "body")
+        if !val_is_nullish(bs_slot) {
+            if method == "GET" || method == "HEAD" {
+                return std_reject_coded(mut vm, "TypeError", "A ${method} request has no body.", "")
+            }
+            if std_is_form_data_obj(mut vm, bs_slot) {
+                let encoded: (Vec<u8>, str) = std_encode_form_data(mut vm, bs_slot)
+                has_body = true
+                raw_body = move encoded.0
+                if first_ct.len == 0u64 {
+                    first_ct = encoded.1.clone()
+                    hkeys.push("content-type")
+                    hvals.push(move encoded.1)
+                }
+            } else if std_is_blob_obj(mut vm, bs_slot) {
+                let bbytes_slot: Slot = std_opt_field(mut vm, bs_slot, "_bytes")
+                raw_body = std_extract_bytes(vm, bbytes_slot) ?? []
+                has_body = true
+                if first_ct.len == 0u64 {
+                    let bty_slot: Slot = std_opt_field(mut vm, bs_slot, "type")
+                    if val_is_str(bty_slot) {
+                        let bty: str = str_get_utf8(vm.strs, val_as_id(bty_slot))
+                        if bty.len > 0u64 {
+                            first_ct = bty.clone()
+                            hkeys.push("content-type")
+                            hvals.push(move bty)
+                        }
+                    }
+                }
+            } else if val_is_obj(bs_slot) && vm.heap.objs[val_as_id(bs_slot).to_u64()].kind == KIND_SEARCH_PARAMS {
+                let sopt: Option<u32> = ops_to_string(mut vm, bs_slot)
+                let sp_str: str = match sopt {
+                    .Some(sid) => str_get_utf8(vm.strs, sid),
+                    .None => return std_reject_coded(mut vm, "TypeError", "a request body's chunks are bytes or strings", ""),
+                }
+                let sp_b: [u8] = sp_str
+                for k in 0..sp_b.len { raw_body.push(sp_b[k]) }
+                has_body = true
+                if first_ct.len == 0u64 {
+                    let sp_ct: str = "application/x-www-form-urlencoded;charset=UTF-8"
+                    first_ct = sp_ct.clone()
+                    hkeys.push("content-type")
+                    hvals.push(move sp_ct)
+                }
+            } else {
+                match std_extract_bytes(vm, bs_slot) {
+                    .Some(b) => { has_body = true; raw_body = move b }
+                    .None => { return std_reject_coded(mut vm, "TypeError", "a request body's chunks are bytes or strings", "") }
+                }
+            }
+        }
+    }
+
+    let all_secrets: Vec<Vec<u8>> = []
+    let url_rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, raw_url, SYNTAX_URL, "")
+    if !url_rev.ok { return std_reject_coded(mut vm, "TypeError", url_rev.err_msg, "") }
+    if !std_bytes_is_valid_utf8(url_rev.bytes.view_of()) {
+        return std_reject_coded(mut vm, "TypeError", "the URL is not text", "")
+    }
+    let cur_url: str = std.text.from_utf8_lossy(url_rev.bytes.view_of())
+    for k in 0..url_rev.secrets.len() { all_secrets.push(url_rev.secrets[k].clone()) }
+
+    let rev_hvals: Vec<str> = []
+    for i in 0..hvals.len() {
+        let hrev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, hvals[i], SYNTAX_RAW, "")
+        if !hrev.ok { return std_reject_coded(mut vm, "TypeError", hrev.err_msg, "") }
+        rev_hvals.push(std.text.from_utf8_lossy(hrev.bytes.view_of()))
+        for k in 0..hrev.secrets.len() { all_secrets.push(hrev.secrets[k].clone()) }
+    }
+
+    let body_bytes: Vec<u8> = []
+    if has_body {
+        let stx: (u8, str) = secret_syntax_of_content_type(first_ct)
+        let brev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, raw_body.view_of(), stx.0, stx.1)
+        if !brev.ok { return std_reject_coded(mut vm, "TypeError", brev.err_msg, "") }
+        body_bytes = move brev.bytes
+        for k in 0..brev.secrets.len() { all_secrets.push(brev.secrets[k].clone()) }
+    }
+    let needles: Vec<Vec<u8>> = std_redact_needles(all_secrets)
+
+    let cur_method: str = method
+    let cur_hkeys: Vec<str> = hkeys
+    let cur_hvals: Vec<str> = rev_hvals
+    let cur_has_body: bool = has_body
+    let cur_body: Vec<u8> = body_bytes
+    let redirected: bool = false
+    let hops: u64 = 0u64
+
+    loop {
+        let parsed: StdParsedUrl = std_parse_http_url(cur_url)
+        if !parsed.ok {
+            let red_e: Vec<u8> = std_redact_bytes(parsed.err_msg, needles, [])
+            return std_reject_coded(mut vm, "TypeError", std.text.from_utf8_lossy(red_e.view_of()), "")
+        }
+        if std_http_check_host(vm.std_state.cfg, parsed.host) is .Some(smsg) {
+            let red_e: Vec<u8> = std_redact_bytes("fetch failed: ${smsg}", needles, [])
+            return std_reject_coded(mut vm, "TypeError", std.text.from_utf8_lossy(red_e.view_of()), "")
+        }
+        for i in 0..cur_hkeys.len() {
+            if std_ascii_lower(cur_hkeys[i]) == "host" {
+                let hv: str = cur_hvals[i].clone()
+                let hvb: [u8] = hv
+                let h_only: str = hv.clone()
+                if hvb.len > 0u64 && hvb[0u64] != 91u8 {
+                    for k in 0..hvb.len {
+                        if hvb[k] == 58u8 {
+                            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                            for j in 0..k { tmp.push_byte(hvb[j]) }
+                            h_only = std.text.from_utf8_lossy(tmp.view_of())
+                            break
+                        }
+                    }
+                }
+                if std_http_check_host(vm.std_state.cfg, h_only) is .Some(smsg) {
+                    let red_e: Vec<u8> = std_redact_bytes("fetch failed: ${smsg}", needles, [])
+                    return std_reject_coded(mut vm, "TypeError", std.text.from_utf8_lossy(red_e.view_of()), "")
+                }
+            }
+        }
+
+        let blood_resp: Option<StdHttpResp> = if vm.use_blood_host {
+            let fhdrs: Vec<ps.FetchHeader> = []
+            let has_ua_hdr: bool = false
+            for i in 0..cur_hkeys.len() {
+                if std_ascii_lower(cur_hkeys[i]) == "user-agent" { has_ua_hdr = true }
+                fhdrs.push(ps.FetchHeader { name: cur_hkeys[i].clone(), value: cur_hvals[i].clone() })
+            }
+            if !has_ua_hdr && vm.std_state.cfg.user_agent.len > 0u64 {
+                fhdrs.push(ps.FetchHeader { name: "User-Agent", value: vm.std_state.cfg.user_agent.clone() })
+            }
+            let fbody: Vec<u8> = []
+            if cur_has_body {
+                for i in 0..cur_body.len() { fbody.push(cur_body[i]) }
+            }
+            let req: ps.FetchRequest = ps.FetchRequest {
+                method: cur_method.clone(),
+                url: cur_url.clone(),
+                headers: move fhdrs,
+                body: move fbody,
+            }
+            match ps.Host.fetch(req) {
+                ps.FetchResponse.Ok { status, status_text, headers, body } => {
+                    let rk: Vec<str> = []
+                    let rv: Vec<str> = []
+                    for i in 0..headers.len() {
+                        rk.push(std_ascii_lower(headers[i].name))
+                        rv.push(headers[i].value.clone())
+                    }
+                    .Some(StdHttpResp {
+                        ok: true,
+                        err_kind: "",
+                        err_msg: "",
+                        status: status,
+                        status_text: status_text,
+                        header_keys: move rk,
+                        header_vals: move rv,
+                        body: body,
+                    })
+                }
+                ps.FetchResponse.Err { kind, message } => {
+                    let ek: str = if kind.len > 0u64 { kind } else { "TypeError" }
+                    .Some(StdHttpResp { ok: false, err_kind: ek, err_msg: message, status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] })
+                }
+                ps.FetchResponse.Unhandled => .None,
+            }
+        } else {
+            .None
+        }
+
+        let resp: StdHttpResp = if blood_resp is .Some(br) {
+            br
+        } else if vm.std_state.cfg.fetch_cb >= HOST_MIN_INDIRECT_FP {
+            let req_j: std.bytes.Bytes = std.bytes.Bytes.new()
+            req_j.push_str("{\"method\":")
+            diag_push_json_str(mut req_j, cur_method)
+            req_j.push_str(",\"url\":")
+            diag_push_json_str(mut req_j, cur_url)
+            req_j.push_str(",\"headers\":[")
+            for i in 0..cur_hkeys.len() {
+                if i > 0u64 { req_j.push_byte(44u8) }
+                req_j.push_byte(91u8)
+                diag_push_json_str(mut req_j, cur_hkeys[i])
+                req_j.push_byte(44u8)
+                diag_push_json_str(mut req_j, cur_hvals[i])
+                req_j.push_byte(93u8)
+            }
+            req_j.push_str("],\"body\":")
+            diag_push_json_str(mut req_j, std.text.from_utf8_lossy(cur_body.view_of()))
+            req_j.push_byte(125u8)
+            let out_b: std.bytes.Bytes = std.bytes.Bytes.zeroed(262_144u64)
+            let osl: [u8] = out_b.slice_mut(0u64, 262_144u64)
+            let rc: i64 = OsAbi.fetch_hook(vm.std_state.cfg.fetch_cb, vm.std_state.cfg.fetch_user_data, req_j.view_of(), mut osl)
+            if rc < 0i64 {
+                StdHttpResp { ok: false, err_kind: "TypeError", err_msg: "fetch failed: host transport error", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
+            } else {
+                let take: u64 = if rc.to_u64() < 262_144u64 { rc.to_u64() } else { 262_144u64 }
+                std_parse_http1_response(out_b.view_of()[0u64..take])
+            }
+        } else {
+            if parsed.scheme == "https" {
+                StdHttpResp { ok: false, err_kind: "TypeError", err_msg: "fetch failed: https requires a host TLS transport (ps.Host.fetch or fetch_cb)", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
+            } else {
+                let proxy_opt: Option<StdParsedUrl> = std_select_http_proxy(vm.std_state.cfg, parsed.host)
+                let via_proxy: bool = proxy_opt is .Some(_)
+                let conn_host: str = match proxy_opt {
+                    .Some(prx) => prx.host.clone(),
+                    .None => parsed.host.clone(),
+                }
+                let conn_port: u32 = match proxy_opt {
+                    .Some(prx) => prx.port,
+                    .None => parsed.port,
+                }
+                let req_target: str = if via_proxy { cur_url.clone() } else { parsed.path_query.clone() }
+                let dns_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+                let dsl: [u8] = dns_buf.slice_mut(0u64, 4096u64)
+                let hb: [u8] = conn_host
+                let drc: i64 = OsAbi.sys_dns_resolve(hb, mut dsl)
+                if drc <= 0i64 {
+                    StdHttpResp { ok: false, err_kind: "TypeError", err_msg: "fetch failed: host not found", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
+                } else {
+                    let dtake: u64 = if drc.to_u64() < 4096u64 { drc.to_u64() } else { 4096u64 }
+                    let raw_ips: [u8] = dns_buf.view_of()[0u64..dtake]
+                    let chosen_ip: str = ""
+                    let scope_err: str = ""
+                    let p: u64 = 0u64
+                    while p < raw_ips.len {
+                        let eol: u64 = raw_ips.len
+                        for k in p..raw_ips.len { if raw_ips[k] == 10u8 { eol = k; break } }
+                        let ib: std.bytes.Bytes = std.bytes.Bytes.new()
+                        for k in p..eol { ib.push_byte(raw_ips[k]) }
+                        let ip_s: str = std.text.from_utf8_lossy(ib.view_of())
+                        if ip_s.len > 0u64 {
+                            if !via_proxy {
+                                if std_http_check_ip(vm.std_state.cfg, ip_s) is .Some(err_ip) {
+                                    scope_err = err_ip
+                                    break
+                                }
+                            }
+                            if chosen_ip.len == 0u64 { chosen_ip = move ip_s }
+                        }
+                        p = eol + 1u64
+                    }
+                    if scope_err.len > 0u64 {
+                        StdHttpResp { ok: false, err_kind: "TypeError", err_msg: "fetch failed: ${scope_err}", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
+                    } else if chosen_ip.len == 0u64 {
+                        StdHttpResp { ok: false, err_kind: "TypeError", err_msg: "fetch failed: host not found", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
+                    } else {
+                        let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+                        wire.push_str("${cur_method} ${req_target} HTTP/1.1\r\n")
+                        let has_host_hdr: bool = false
+                        let has_ua_hdr: bool = false
+                        let has_cl_hdr: bool = false
+                        for i in 0..cur_hkeys.len() {
+                            let lowk: str = std_ascii_lower(cur_hkeys[i])
+                            if lowk == "host" { has_host_hdr = true }
+                            if lowk == "user-agent" { has_ua_hdr = true }
+                            if lowk == "content-length" { has_cl_hdr = true }
+                            wire.push_str("${cur_hkeys[i]}: ${cur_hvals[i]}\r\n")
+                        }
+                        if !has_host_hdr {
+                            let def_p: bool = (parsed.scheme == "http" && parsed.port == 80u32) || (parsed.scheme == "https" && parsed.port == 443u32)
+                            if def_p { wire.push_str("Host: ${parsed.host}\r\n") }
+                            else { wire.push_str("Host: ${parsed.host}:${parsed.port}\r\n") }
+                        }
+                        if !has_ua_hdr && vm.std_state.cfg.user_agent.len > 0u64 {
+                            wire.push_str("User-Agent: ${vm.std_state.cfg.user_agent}\r\n")
+                        }
+                        if cur_has_body && !has_cl_hdr {
+                            wire.push_str("Content-Length: ${cur_body.len()}\r\n")
+                        }
+                        wire.push_str("Connection: close\r\n\r\n")
+                        if cur_has_body {
+                            for k in 0..cur_body.len() { wire.push_byte(cur_body[k]) }
+                        }
+                        let max_r: u64 = if seal_opt is .Some(_) { STD_MAX_SEALED + 65536u64 } else { 16_777_216u64 }
+                        let rbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(1_048_576u64)
+                        let rsl: [u8] = rbuf.slice_mut(0u64, 1_048_576u64)
+                        let ipb: [u8] = chosen_ip
+                        let is_v6: i32 = if chosen_ip.contains(":") { 1i32 } else { 0i32 }
+                        let hrc: i64 = OsAbi.sys_http_exchange(ipb, conn_port, is_v6, wire.view_of(), vm.std_state.cfg.fetch_timeout_ms, max_r, mut rsl)
+                        if hrc == -3i64 {
+                            StdHttpResp { ok: false, err_kind: "TimeoutError", err_msg: "the request timed out", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
+                        } else if hrc == -2i64 {
+                            StdHttpResp { ok: false, err_kind: "TypeError", err_msg: seal_unseal_message(UNSEAL_TOO_LARGE, "the response"), status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
+                        } else if hrc < 0i64 {
+                            StdHttpResp { ok: false, err_kind: "TypeError", err_msg: "fetch failed: connection error", status: 0u32, status_text: "", header_keys: [], header_vals: [], body: [] }
+                        } else {
+                            let rtake: u64 = if hrc.to_u64() < 1_048_576u64 { hrc.to_u64() } else { 1_048_576u64 }
+                            std_parse_http1_response(rbuf.view_of()[0u64..rtake])
+                        }
+                    }
+                }
+            }
+        }
+
+        if !resp.ok {
+            let red_e: Vec<u8> = std_redact_bytes(resp.err_msg, needles, [])
+            return std_reject_coded(mut vm, resp.err_kind, std.text.from_utf8_lossy(red_e.view_of()), "")
+        }
+
+        let is_redir: bool = resp.status == 301u32 || resp.status == 302u32 || resp.status == 303u32 || resp.status == 307u32 || resp.status == 308u32
+        if is_redir && redirect_mode != "manual" {
+            if redirect_mode == "error" {
+                return std_reject_coded(mut vm, "TypeError", "fetch failed: the server redirected with ${resp.status}, and the request says a redirect is an error", "")
+            }
+            let loc: str = ""
+            for i in 0..resp.header_keys.len() {
+                if resp.header_keys[i] == "location" { loc = resp.header_vals[i].clone(); break }
+            }
+            if loc.len > 0u64 {
+                hops += 1u64
+                if hops > STD_FETCH_MAX_REDIRECTS {
+                    return std_reject_coded(mut vm, "TypeError", "fetch failed: too many redirects", "")
+                }
+                let next_url: str = std_resolve_redirect_url(parsed, loc)
+                let next_parsed: StdParsedUrl = std_parse_http_url(next_url)
+                if !next_parsed.ok {
+                    return std_reject_coded(mut vm, "TypeError", "fetch failed: the server redirected to a URL fetch does not reach", "")
+                }
+                if resp.status == 303u32 || ((resp.status == 301u32 || resp.status == 302u32) && cur_method == "POST") {
+                    if cur_method != "GET" && cur_method != "HEAD" {
+                        cur_method = "GET"
+                        cur_has_body = false
+                        cur_body = []
+                        let nk: Vec<str> = []
+                        let nv: Vec<str> = []
+                        for i in 0..cur_hkeys.len() {
+                            let lk: str = std_ascii_lower(cur_hkeys[i])
+                            if lk != "content-length" && lk != "content-type" && lk != "transfer-encoding" && lk != "content-encoding" {
+                                nk.push(cur_hkeys[i].clone()); nv.push(cur_hvals[i].clone())
+                            }
+                        }
+                        cur_hkeys = move nk
+                        cur_hvals = move nv
+                    }
+                }
+                if next_parsed.origin != parsed.origin {
+                    let nk: Vec<str> = []
+                    let nv: Vec<str> = []
+                    for i in 0..cur_hkeys.len() {
+                        let lk: str = std_ascii_lower(cur_hkeys[i])
+                        if lk != "authorization" && lk != "cookie" && lk != "proxy-authorization" && lk != "host" {
+                            nk.push(cur_hkeys[i].clone()); nv.push(cur_hvals[i].clone())
+                        }
+                    }
+                    cur_hkeys = move nk
+                    cur_hvals = move nv
+                }
+                cur_url = move next_url
+                redirected = true
+                continue
+            }
+        }
+
+        let red_url_b: Vec<u8> = std_redact_bytes(cur_url, needles, [])
+        let final_url: str = std.text.from_utf8_lossy(red_url_b.view_of())
+
+        let out_hkeys: Vec<str> = resp.header_keys
+        let out_hvals: Vec<str> = resp.header_vals
+        let out_body: Vec<u8> = resp.body
+        if seal_opt is .Some(spec) {
+            let sealed: SealedResult = seal_apply(spec, out_body.view_of(), mut vm.std_state.secrets)
+            if sealed.unseal_err != UNSEAL_NONE {
+                return std_reject_coded(mut vm, "TypeError", seal_unseal_message(sealed.unseal_err, "the response"), "")
+            }
+            let sb: [u8] = sealed.text
+            let new_body: Vec<u8> = []
+            for i in 0..sb.len { new_body.push(sb[i]) }
+            out_body = move new_body
+            let fk: Vec<str> = []
+            let fv: Vec<str> = []
+            for i in 0..out_hkeys.len() {
+                if out_hkeys[i] != "content-length" && out_hkeys[i] != "content-encoding" {
+                    fk.push(out_hkeys[i].clone()); fv.push(out_hvals[i].clone())
+                }
+            }
+            out_hkeys = move fk
+            out_hvals = move fv
+        }
+
+        let resp_obj: Slot = std_make_response_obj(
+            mut vm, resp.status, resp.status_text, final_url, redirected, out_hkeys, out_hvals, move out_body,
+        )
+        return std_resolve_promise(mut vm, resp_obj)
+    }
+}

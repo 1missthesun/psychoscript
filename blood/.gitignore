@@ -1,0 +1,10 @@
+.blood/
+bin/
+crates/psychoscript-blood/target/
+crates/psychoscript-blood/Cargo.lock
+*.dylib
+*.so
+*.a
+*.o
+/pkg/regex/
+/pkg/.regex.*/
