@@ -461,9 +461,14 @@ pub fn entry_read(
     at: usize,
 ) -> Result<Result<(Value, Value), Flow>, Value> {
     if entry_getter(vm, fr, at) == Some(0) {
+        #[cfg(feature = "labels")]
+        let r = vm.relabel_from(&fr.get(vm, at), r);
         return read_entry_value(vm, fr, r, at);
     }
-    Ok(Ok((fr.get(vm, at + 2), r)))
+    let k = fr.get(vm, at + 2);
+    #[cfg(feature = "labels")]
+    let r = vm.relabel_from(&fr.get(vm, at), r);
+    Ok(Ok((k, r)))
 }
 
 fn read_entry_value(
@@ -608,6 +613,8 @@ pub fn enter_for_of_record_sub(
 }
 
 /// The step of a `ForOf` frame.
+/// The step of a `ForOf` frame.
+#[cfg(feature = "labels")]
 pub fn for_of_step<C: ForOf>(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     let mut phase = fr.index(vm, LOOP_PHASE);
     if phase == AFTER {
@@ -791,6 +798,273 @@ pub fn for_of_step<C: ForOf>(vm: &mut Vm, fr: Frame, input: Input) -> Result<Ste
     }
 }
 
+/// The step of a `ForOf` frame.
+#[cfg(not(feature = "labels"))]
+pub fn for_of_step<C: ForOf>(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
+    for_of_step_labeled::<C>(vm, fr, input)
+}
+/// The step of a `ForOf` frame, or the label-aware step once the run holds a labeled value.
+#[cfg_attr(feature = "labels", inline(never))]
+#[cfg_attr(not(feature = "labels"), inline(always))]
+fn for_of_step_labeled<C: ForOf>(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
+    let mut phase = fr.index(vm, LOOP_PHASE);
+    if phase == AFTER {
+        return C::after(vm, fr, input);
+    }
+    let mut flow = None;
+    match input {
+        Input::Start => {}
+        Input::Returned(r) => match phase {
+            OPENING | READ_OPENED => {
+                let (it, next) = if phase == READ_OPENED {
+                    let it = fr.get(vm, LOOP_IT);
+                    (it, vm.relabel_from(&it, r.get()))
+                } else {
+                    let it = r.get();
+                    let Some(id) = vm.obj_through(it) else {
+                        return Err(vm.type_error("Iterator method result must be an object."));
+                    };
+                    let nk = vm.names.next;
+                    match vm.get_stepping_any(&it, id, nk)? {
+                        Got::Value(next) => (it, next),
+                        Got::Call(step) => {
+                            fr.set(vm, LOOP_IT, it);
+                            fr.set_index(vm, LOOP_PHASE, READ_OPENED);
+                            return Ok(step);
+                        }
+                    }
+                };
+                if !vm.callable_through(&next) {
+                    return Err(vm.type_error("Iterator next must be a function."));
+                }
+                let open = fr.index(vm, LOOP_STASH) as i32;
+                vm.fuel(open);
+                let source = fr.get(vm, LOOP_SOURCE);
+                let next = vm.record_next_read(&source, &it, next)?;
+                fr.set(vm, LOOP_IT, it);
+                fr.set(vm, LOOP_NEXT, next);
+                phase = STEP;
+            }
+            STEPPING | READ_RESULT => {
+                let got = if phase == READ_RESULT {
+                    crate::iteration::item_of(r)
+                } else {
+                    let r = crate::value::Slot::pack(
+                        vm.relabel_from(&fr.slot(vm, LOOP_IT).get(), r.get()),
+                    );
+                    match crate::iteration::read_result(vm, r, None)? {
+                        Ok(got) => got,
+                        Err(step) => {
+                            fr.set_index(vm, LOOP_PHASE, READ_RESULT);
+                            return Ok(step);
+                        }
+                    }
+                };
+                let Some(v) = got else {
+                    return loop_done::<C>(vm, fr);
+                };
+                flow = Some(body::<C>(vm, fr, |vm, fr| C::item(vm, fr, v)));
+            }
+            READ_METHOD => {
+                let open = fr.index(vm, LOOP_STASH) as i32;
+                if let Some(step) = open_with::<C>(vm, fr, r.get(), open)? {
+                    return Ok(step);
+                }
+            }
+            READ_NEXT => {
+                let it = fr.slot(vm, LOOP_IT);
+                let r =
+                    crate::value::Slot::pack(vm.relabel_from(&fr.slot(vm, LOOP_IT).get(), r.get()));
+                return call_next(vm, fr, it, r, true);
+            }
+            READ_RETURN | READ_RETURN_THROW => {
+                fr.set_index(
+                    vm,
+                    LOOP_PHASE,
+                    if phase == READ_RETURN {
+                        CLOSING
+                    } else {
+                        CLOSING_THROW
+                    },
+                );
+                let f = vm.relabel_from(&fr.slot(vm, LOOP_IT).get(), r.get());
+                return close_with::<C>(vm, fr, f);
+            }
+            // A generator yielded.
+            STEP => {
+                #[cfg(feature = "labels")]
+                let x = vm.relabel_from(&fr.slot(vm, LOOP_IT).get(), r.get());
+                #[cfg(not(feature = "labels"))]
+                let x = r.get();
+                flow = Some(body::<C>(vm, fr, |vm, fr| C::item(vm, fr, x)));
+            }
+            BODY => flow = Some(body::<C>(vm, fr, |vm, fr| C::returned(vm, fr, r))),
+            CLOSING => return close_done::<C>(vm, fr, Some(r)),
+            _ => return close_done::<C>(vm, fr, None),
+        },
+        Input::Finished(_) => match phase {
+            STEP => return loop_done::<C>(vm, fr),
+            _ => return close_done::<C>(vm, fr, None),
+        },
+        Input::Threw(e) => match phase {
+            BODY => return close::<C>(vm, fr, Err(e)),
+            // A close after the loop stopped throws what closing threw, before its fuel.
+            CLOSING => return Err(e),
+            // A failing close of a loop that threw keeps the loop's error.
+            _ => return close_done::<C>(vm, fr, None),
+        },
+    }
+    if phase == START_LOOP {
+        let source = fr.get(vm, LOOP_SOURCE);
+        let open = vm.open_fuel(&source, crate::bytecode::ITER_FOR_OF);
+        let method = match source {
+            Value::Obj(id) if !vm.walks(&source) && !is_builtin_iterator(vm, id) => {
+                match vm.get_stepping(id, crate::object::SYM_ITERATOR)? {
+                    Got::Value(m) => m,
+                    Got::Call(step) => {
+                        fr.set_index(vm, LOOP_STASH, open as usize);
+                        fr.set_index(vm, LOOP_PHASE, READ_METHOD);
+                        return Ok(step);
+                    }
+                }
+            }
+            _ => Value::Undef,
+        };
+        if let Some(step) = open_with::<C>(vm, fr, method, open)? {
+            return Ok(step);
+        }
+    }
+    loop {
+        match flow.take() {
+            None => {}
+            Some(Err(e)) => return close::<C>(vm, fr, Err(e)),
+            Some(Ok(Flow::Next)) => crate::builtins::fuel::step(vm),
+            Some(Ok(Flow::Stop(v))) => return close::<C>(vm, fr, Ok(v)),
+            Some(Ok(Flow::Call(step))) => {
+                fr.set_index(vm, LOOP_PHASE, BODY);
+                return Ok(step);
+            }
+        }
+        // The next value.
+        let (it, next) = (fr.get(vm, LOOP_IT), fr.get(vm, LOOP_NEXT));
+        let Some(id) = vm.obj_through(it) else {
+            return loop_done::<C>(vm, fr);
+        };
+        let direct = vm.nullish_through(&next);
+        let kind = &vm.heap[id as usize].kind;
+        use crate::object::Kind;
+        let stepped = match kind {
+            Kind::ArrayIter { .. }
+            | Kind::MapIter { .. }
+            | Kind::StrIter { .. }
+            | Kind::ListIter { .. }
+                if direct =>
+            {
+                None
+            }
+            Kind::Generator(_) => {
+                if_labels! {
+                    if it.is_lbl() {
+                        vm.decide(
+                            crate::labels::DecisionKind::Callee,
+                            vm.set_of(&it),
+                            None,
+                        )?;
+                    }
+                }
+                fr.set_index(vm, LOOP_PHASE, STEP);
+                match vm.native_resume(id, 0, Value::Undef)? {
+                    None => return Ok(Step::Pushed),
+                    Some((_, true)) => return loop_done::<C>(vm, fr),
+                    Some((v, false)) => Some(v),
+                }
+            }
+            _ => {
+                let uncounted = match kind {
+                    Kind::IterHelper(_) => true,
+                    Kind::ExoticIter { .. } => direct,
+                    _ => false,
+                };
+                let f = if direct {
+                    let nk = vm.names.next;
+                    match vm.get_stepping_any(&it, id, nk)? {
+                        Got::Value(f) => f,
+                        Got::Call(step) => {
+                            fr.set_index(vm, LOOP_PHASE, READ_NEXT);
+                            return Ok(step);
+                        }
+                    }
+                } else {
+                    next
+                };
+                return call_next(vm, fr, Slot::pack(it), Slot::pack(f), uncounted);
+            }
+        };
+        let x = match stepped {
+            Some(v) => vm.relabel_from(&it, v),
+            None => match vm.iter_step_with(&it, next)? {
+                Some(v) => v,
+                None => return loop_done::<C>(vm, fr),
+            },
+        };
+        flow = Some(body::<C>(vm, fr, |vm, fr| C::item(vm, fr, x)));
+    }
+}
+
+/// The concrete loop body a label-mode `ForOf` frame runs, if its op and sub-op name one.
+#[cfg(feature = "labels")]
+pub(crate) fn for_of_labeled_tag(op: NativeOp, sub: u16) -> Option<u16> {
+    match op {
+        NativeOp::ArrayFromIterable => Some(0),
+        NativeOp::FillCollection => Some(1),
+        NativeOp::GroupBy => Some(2),
+        NativeOp::IterConsume => Some(3),
+        NativeOp::Callbacks => match sub {
+            crate::builtins::object::SUB_FROM_ENTRIES => Some(4),
+            crate::builtins::object::SUB_AGGREGATE => Some(5),
+            crate::builtins::object::SUB_SUM_PRECISE => Some(6),
+            crate::builtins::object::SUB_PAIRS => Some(7),
+            crate::builtins::object::SUB_PAIR => Some(8),
+            _ => None,
+        },
+        NativeOp::Collections => match sub {
+            crate::builtins::sets::WEAK_FILL => Some(9),
+            crate::builtins::sets::COLLECT => Some(10),
+            _ => None,
+        },
+        NativeOp::Arrays => match sub {
+            crate::builtins::bytes::COLLECT => Some(11),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The label-aware step of a `ForOf` frame, by its tag (`for_of_labeled_tag`).
+#[cfg(feature = "labels")]
+pub(crate) fn for_of_labeled_step(
+    vm: &mut Vm,
+    tag: u16,
+    fr: Frame,
+    input: Input,
+) -> Result<Step, Value> {
+    match tag {
+        0 => for_of_step_labeled::<crate::builtins::array::ArrayFromIterable>(vm, fr, input),
+        1 => for_of_step_labeled::<crate::builtins::collections::FillCollection>(vm, fr, input),
+        2 => for_of_step_labeled::<crate::builtins::sets::GroupBy>(vm, fr, input),
+        3 => for_of_step_labeled::<crate::builtins::iterator::Consume>(vm, fr, input),
+        4 => for_of_step_labeled::<crate::builtins::object::FromEntries>(vm, fr, input),
+        5 => for_of_step_labeled::<crate::builtins::object::Aggregate>(vm, fr, input),
+        6 => for_of_step_labeled::<crate::builtins::string::SumPrecise>(vm, fr, input),
+        7 => for_of_step_labeled::<crate::builtins::web::Pairs>(vm, fr, input),
+        8 => for_of_step_labeled::<crate::builtins::web::Pair>(vm, fr, input),
+        9 => for_of_step_labeled::<crate::builtins::sets::WeakFill>(vm, fr, input),
+        10 => for_of_step_labeled::<crate::builtins::collections::Collect>(vm, fr, input),
+        11 => for_of_step_labeled::<crate::builtins::bytes::Collect>(vm, fr, input),
+        _ => Ok(Step::Done(Value::Undef)),
+    }
+}
+
 /// Opens the loop's source with its `[Symbol.iterator]` method once read: a method of the program's is called from
 /// the frame (`Some` step), none opens the source as the VM does.
 fn open_with<C: ForOf>(
@@ -800,7 +1074,7 @@ fn open_with<C: ForOf>(
     open: i32,
 ) -> Result<Option<Step>, Value> {
     let source = fr.get(vm, LOOP_SOURCE);
-    if method.is_nullish() {
+    if vm.nullish_through(&method) {
         let it = vm.get_iterator(&source)?;
         vm.fuel(open);
         let next = vm.record_next_of(&source, &it)?;
@@ -809,7 +1083,7 @@ fn open_with<C: ForOf>(
         fr.set_index(vm, LOOP_PHASE, START_LOOP);
         return Ok(None);
     }
-    if !vm.is_callable(&method) {
+    if !vm.callable_through(&method) {
         return Err(vm.type_error("Iterator method must be a function."));
     }
     fr.set_index(vm, LOOP_STASH, open as usize);
@@ -882,12 +1156,22 @@ fn close<C: ForOf>(vm: &mut Vm, fr: Frame, outcome: Result<Value, Value>) -> Res
         if throwing { CLOSING_THROW } else { CLOSING },
     );
     let it = fr.get(vm, LOOP_IT);
-    let Value::Obj(id) = it else {
+    let Some(id) = vm.obj_through(it) else {
         return close_done::<C>(vm, fr, None);
     };
     use crate::object::{GenState, Kind};
     match &vm.heap[id as usize].kind {
         Kind::Generator(GenState::Suspended(_)) => {
+            #[cfg(feature = "labels")]
+            if it.is_lbl()
+                && let Err(e) = vm.decide(crate::labels::DecisionKind::Callee, vm.set_of(&it), None)
+            {
+                return if throwing {
+                    close_done::<C>(vm, fr, None)
+                } else {
+                    Err(e)
+                };
+            }
             // What closing throws comes back to the frame (see `Vm::native_resume`).
             let sp = (vm.stack.len() - fr.0) as u32;
             vm.handlers_mut().push(crate::vm::Handler {
@@ -908,7 +1192,7 @@ fn close<C: ForOf>(vm: &mut Vm, fr: Frame, outcome: Result<Value, Value>) -> Res
         | Kind::ListIter { .. } => close_done::<C>(vm, fr, None),
         _ => {
             let rk = vm.names.return_;
-            match vm.get_stepping(id, rk)? {
+            match vm.get_stepping_any(&it, id, rk)? {
                 Got::Value(f) => close_with::<C>(vm, fr, f),
                 Got::Call(step) => {
                     let reading = if throwing {
@@ -928,10 +1212,10 @@ fn close<C: ForOf>(vm: &mut Vm, fr: Frame, outcome: Result<Value, Value>) -> Res
 fn close_with<C: ForOf>(vm: &mut Vm, fr: Frame, f: Value) -> Result<Step, Value> {
     let throwing = fr.index(vm, LOOP_PHASE) == CLOSING_THROW;
     let it = fr.get(vm, LOOP_IT);
-    if f.is_nullish() {
+    if vm.nullish_through(&f) {
         return close_done::<C>(vm, fr, None);
     }
-    if !vm.is_callable(&f) {
+    if !vm.callable_through(&f) {
         if throwing {
             return close_done::<C>(vm, fr, None);
         }
@@ -953,7 +1237,7 @@ fn close_done<C: ForOf>(vm: &mut Vm, fr: Frame, result: Option<Slot>) -> Result<
     let throwing = fr.index(vm, LOOP_PHASE) == CLOSING_THROW;
     if !throwing
         && let Some(r) = result
-        && r.obj().is_none()
+        && vm.obj_through(r.get()).is_none()
     {
         return Err(vm.type_error("Iterator return() result must be an object."));
     }

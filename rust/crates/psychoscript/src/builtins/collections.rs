@@ -184,11 +184,11 @@ impl ForOf for FillCollection {
             return Ok(Flow::Next);
         }
         fuel::native(vm);
-        if !matches!(x, Value::Obj(_)) {
+        if vm.obj_through(x).is_none() {
             return Err(vm.type_error("new Map(...) expects [key, value] pairs as entry objects."));
         }
         match crate::native::read_entry(vm, fr, x, FOR_OF_SLOTS + 1)? {
-            Ok((k, v)) => Ok(map_entry(vm, id, k, v)),
+            Ok((k, v)) => map_entry(vm, id, k, v),
             Err(flow) => Ok(flow),
         }
     }
@@ -196,7 +196,7 @@ impl ForOf for FillCollection {
     fn returned(vm: &mut Vm, fr: Frame, r: crate::value::Slot) -> Result<Flow, Value> {
         let id = fr.slot(vm, FOR_OF_SLOTS).obj().unwrap_or(0);
         match crate::native::entry_read(vm, fr, r.get(), FOR_OF_SLOTS + 1)? {
-            Ok((k, v)) => Ok(map_entry(vm, id, k, v)),
+            Ok((k, v)) => map_entry(vm, id, k, v),
             Err(flow) => Ok(flow),
         }
     }
@@ -207,12 +207,13 @@ impl ForOf for FillCollection {
 }
 
 /// One entry of `new Map(iterable)`, read.
-fn map_entry(vm: &mut Vm, id: Id, k: Value, v: Value) -> Flow {
+fn map_entry(vm: &mut Vm, id: Id, k: Value, v: Value) -> Result<Flow, Value> {
+    vm.ask_map_key_if_labeled(&k)?;
     let key = vm.map_key(&k);
     let entry_key = vm.map_entry_key(key, k);
     map_table(vm, id).set(key, entry_key, v);
     fuel::native(vm);
-    Flow::Next
+    Ok(Flow::Next)
 }
 
 fn map_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
@@ -470,6 +471,8 @@ fn promise_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {
         return Err(vm.type_error("Promise constructor cannot be invoked without 'new'"));
     }
     let executor = arg(args, 0);
+    #[cfg(feature = "labels")]
+    let executor = vm.labeled_callable(executor)?;
     if !super::supported_callback(vm, &executor) {
         if vm.type_of(&executor) == "function" {
             return Err(vm.type_error(
@@ -518,6 +521,25 @@ const COMBINATOR_NAMES: [&str; 4] = ["all", "allSettled", "any", "race"];
 /// `Promise.all`, `allSettled`, `any` and `race`: an input that fails to iterate gives a rejected promise, not a
 /// throw. An array is walked here; any other input is iterated in a frame (`combine_step`).
 fn promise_combinator<const K: u8>(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
+    #[cfg(feature = "labels")]
+    let (items, iter_set) = {
+        let items = arg(args, 0);
+        if items.is_lbl() {
+            let (inner, set) = vm.unlabel(&items);
+            if vm.is_iterable(&inner) {
+                match vm.decide(crate::labels::DecisionKind::Iterate, set, None) {
+                    Ok(_) => (inner, set),
+                    Err(e) if vm.fatal.is_some() => return Err(e),
+                    Err(e) => return Ok(rejected(vm, e)),
+                }
+            } else {
+                (inner, 0)
+            }
+        } else {
+            (items, 0)
+        }
+    };
+    #[cfg(not(feature = "labels"))]
     let items = arg(args, 0);
     if !vm.is_iterable(&items) {
         let d = vm.describe_data(&items);
@@ -529,11 +551,24 @@ fn promise_combinator<const K: u8>(vm: &mut Vm, _this: Value, args: &[Value], ca
     }
     // The reference adds the items in its internal `$vmCombine`, a back-edge each, after its own call.
     fuel::native(vm);
+    #[cfg(feature = "labels")]
+    if iter_set != 0 {
+        // The label wrapper around this call or its `COMBINE` frame relabels the returned promise, and `await`,
+        // `then`, `catch` and `finally` on a labeled promise relabel what it settles to.
+        vm.label_seen(iter_set);
+    }
     if matches!(items, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Array(_))) {
         return match fuel::for_of(vm, &items) {
             Ok(list) => {
+                // Potential thenables keep the input's labels; native promises and primitives stay as they are so
+                // items settle in the same microtask order as unlabeled `Promise.`.
+                #[cfg(feature = "labels")]
+                let list = relabel_potential_thenables(vm, list, iter_set);
+                let p = combine(vm, K, list);
                 vm.bytecode_builtin();
-                Ok(combine(vm, K, list))
+                #[cfg(feature = "labels")]
+                let p = vm.relabel(p, iter_set);
+                Ok(p)
             }
             Err(e) if vm.fatal.is_some() => Err(e),
             Err(e) => Ok(rejected(vm, e)),
@@ -541,7 +576,9 @@ fn promise_combinator<const K: u8>(vm: &mut Vm, _this: Value, args: &[Value], ca
     }
     let collect = vm.native_data(callee);
     let op = crate::native::NativeOp::Collections;
-    let slots = [collect, items, Value::Num(K as f64)];
+    // The kind is plain data; `iter_set` is carried by the label wrapper around `COMBINE`.
+    let code = Value::Num(K as f64);
+    let slots = [collect, items, code];
     vm.enter_native_sub(op, super::sets::COMBINE, callee, Value::Undef, &slots)
 }
 
@@ -554,18 +591,74 @@ pub(crate) fn combine_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step,
             Ok(fr.catching_list(vm, collect, Slot::UNDEF, &[items], Step::CallUncounted))
         }
         Input::Returned(r) => {
-            let list = match r.obj().map(|id| &mut vm.heap[id as usize].kind) {
+            let list: Vec<Value> = match r.obj().map(|id| &mut vm.heap[id as usize].kind) {
                 Some(Kind::Array(items)) => {
                     std::mem::take(items).into_iter().map(Slot::get).collect()
                 }
                 _ => Vec::new(),
             };
-            vm.bytecode_builtin();
+            #[cfg(feature = "labels")]
+            let list = relabel_potential_thenables(vm, list, vm.label_mode_labels());
             let kind = fr.index(vm, 2) as u8;
+            vm.bytecode_builtin();
             Ok(Step::Done(combine(vm, kind, list)))
         }
         Input::Threw(e) if vm.fatal.is_some() => Err(e),
         Input::Threw(e) => Ok(Step::Done(rejected(vm, e))),
+        Input::Finished(_) => Ok(Step::Done(Value::Undef)),
+    }
+}
+
+/// Items a labeled combinator resolves: a non-promise object may be a thenable, so it takes the input's labels;
+/// native promises and primitives stay unwrapped to keep their microtask order.
+#[cfg(feature = "labels")]
+fn relabel_potential_thenables(vm: &mut Vm, items: Vec<Value>, set: u32) -> Vec<Value> {
+    if set == 0 {
+        return items;
+    }
+    items
+        .into_iter()
+        .map(|item| {
+            let raw = vm.see_through(item);
+            if matches!(raw, Value::Obj(_)) && vm.as_promise(&raw).is_none() {
+                vm.relabel(item, set)
+            } else {
+                item
+            }
+        })
+        .collect()
+}
+
+/// The step of `Array.fromAsync` over the prelude function it builds: calls the function with its (unlabeled)
+/// arguments and settles the promise it returns, relabeled as the source was.
+#[cfg(feature = "labels")]
+pub(crate) fn from_async_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
+    match input {
+        Input::Start => {
+            let (f, this, argc) = (fr.slot(vm, 0), fr.slot(vm, 1), fr.index(vm, 3));
+            let at = fr.base() + 4;
+            let Some(slice) = vm.stack.get(at..at + argc) else {
+                return Err(vm.type_error("Invalid Array.fromAsync frame."));
+            };
+            let args: Vec<_> = slice.to_vec();
+            vm.stack.extend_from_slice(&[f, this]);
+            vm.stack.extend_from_slice(&args);
+            vm.native_call(argc)
+        }
+        Input::Returned(r) => {
+            let set = fr.index(vm, 2) as u32;
+            let v = r.get();
+            if set == 0 {
+                return Ok(Step::Done(v));
+            }
+            if let Some(q) = vm.as_promise(&v) {
+                let p = vm.new_promise();
+                vm.perform_then(q, Reaction::Relabel { target: p, set });
+                return Ok(Step::Done(Value::Obj(p)));
+            }
+            Ok(Step::Done(vm.relabel(v, set)))
+        }
+        Input::Threw(e) => Err(e),
         Input::Finished(_) => Ok(Step::Done(Value::Undef)),
     }
 }
@@ -705,6 +798,24 @@ fn promise_with_resolvers(vm: &mut Vm, _this: Value, _args: &[Value], _: Id) -> 
 fn promise_try(vm: &mut Vm, _this: Value, args: &[Value], callee: Id) -> Res {
     let f = arg(args, 0);
     let p = vm.new_promise();
+    #[cfg(feature = "labels")]
+    let f = if f.is_lbl() {
+        let (inner, set) = vm.unlabel(&f);
+        if vm.is_callable(&inner) {
+            match vm.decide(crate::labels::DecisionKind::Callee, set, None) {
+                Ok(_) => {}
+                Err(e) if vm.fatal.is_some() => return Err(e),
+                Err(e) => {
+                    vm.locate_native(&e, vm.frames.len());
+                    vm.reject(p, e);
+                    return Ok(Value::Obj(p));
+                }
+            }
+        }
+        inner
+    } else {
+        f
+    };
     if !vm.is_callable(&f) {
         let d = vm.describe_data(&f);
         let e = vm.type_error(&format!("Promise.try expects a function, received {d}."));
@@ -747,10 +858,11 @@ fn this_promise(vm: &mut Vm, this: &Value, method: &str) -> Result<Id, Value> {
 
 fn promise_then(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = this_promise(vm, &this, "then")?;
-    #[cfg(feature = "labels")]
-    let p = vm.reacting_promise(p);
     let on_ful = reaction_handler(vm, arg(args, 0), "then")?;
     let on_rej = reaction_handler(vm, arg(args, 1), "then")?;
+    // Validate the handlers before relabeling the promise: a refusal here leaves no orphan rejection behind.
+    #[cfg(feature = "labels")]
+    let p = vm.reacting_promise(p);
     let derived = vm.new_promise();
     vm.perform_then(
         p,
@@ -765,9 +877,9 @@ fn promise_then(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 
 fn promise_catch(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = this_promise(vm, &this, "catch")?;
+    let on_rej = reaction_handler(vm, arg(args, 0), "catch")?;
     #[cfg(feature = "labels")]
     let p = vm.reacting_promise(p);
-    let on_rej = reaction_handler(vm, arg(args, 0), "catch")?;
     let derived = vm.new_promise();
     vm.perform_then(
         p,
@@ -783,6 +895,8 @@ fn promise_catch(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
 /// A reaction's handler as the reference's `reactionHandler` takes it: a function a callback site admits, nothing
 /// for anything that isn't a function, and a TypeError for a function it doesn't admit.
 fn reaction_handler(vm: &mut Vm, f: Value, method: &str) -> Res {
+    #[cfg(feature = "labels")]
+    let f = vm.labeled_callable(f)?;
     if super::supported_callback(vm, &f) {
         return Ok(f);
     }
@@ -800,9 +914,9 @@ fn reaction_handler(vm: &mut Vm, f: Value, method: &str) -> Res {
 
 fn promise_finally(vm: &mut Vm, this: Value, args: &[Value], _: Id) -> Res {
     let p = this_promise(vm, &this, "finally")?;
+    let cleanup = reaction_handler(vm, arg(args, 0), "finally")?;
     #[cfg(feature = "labels")]
     let p = vm.reacting_promise(p);
-    let cleanup = reaction_handler(vm, arg(args, 0), "finally")?;
     let derived = vm.new_promise();
     if vm.is_callable(&cleanup) {
         vm.perform_then(

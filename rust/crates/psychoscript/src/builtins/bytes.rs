@@ -1343,7 +1343,7 @@ fn collected_bytes(vm: &mut Vm, bytes: Vec<u8>, count: usize, into: Sink) -> Res
 }
 
 // The native frames of this family, by sub-op (see `family_step`).
-const COLLECT: u16 = 0;
+pub(crate) const COLLECT: u16 = 0;
 const WALK: u16 = 1;
 const REDUCE: u16 = 2;
 
@@ -1358,7 +1358,7 @@ const COL_K: usize = FOR_OF_SLOTS + 5;
 
 /// The reference's `collectBytes` over an iterable: every value is read first, then each is mapped, with a back-edge
 /// after each call.
-struct Collect;
+pub(crate) struct Collect;
 
 impl ForOf for Collect {
     fn item(vm: &mut Vm, fr: Frame, x: Value) -> Result<Flow, Value> {

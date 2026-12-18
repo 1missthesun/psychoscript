@@ -2191,6 +2191,36 @@ impl Vm {
         Ok((it, next))
     }
 
+    /// `open_record` for a labeled source whose `[Symbol.iterator]` getter gets the source's labels on `this`.
+    #[cfg(feature = "labels")]
+    pub(crate) fn open_record_labeled(
+        &mut self,
+        v: &Value,
+        ctx: u8,
+        set: u32,
+    ) -> Result<(Value, Value), Value> {
+        let it = self.get_iterator_in_labeled(v, ctx, set)?;
+        let cost = self.open_fuel(v, ctx);
+        self.spend(cost);
+        let next = self.record_next_of(v, &it)?;
+        Ok((it, next))
+    }
+
+    /// `open_record` with an iterator method already read from `v` (with a labeled receiver when needed).
+    #[cfg(feature = "labels")]
+    pub(crate) fn open_record_with_method(
+        &mut self,
+        v: &Value,
+        ctx: u8,
+        method: &Value,
+    ) -> Result<(Value, Value), Value> {
+        let it = self.open_with(method, v)?;
+        let cost = self.open_fuel(v, ctx);
+        self.spend(cost);
+        let next = self.record_next_of(v, &it)?;
+        Ok((it, next))
+    }
+
     /// Starts a native `JSON.stringify` walk that stamps the objects it visits, unless one runs already: its stamp.
     pub(crate) fn start_json_walk(&mut self) -> Option<u32> {
         if self.json_walk != 0 {
@@ -2244,8 +2274,8 @@ impl Vm {
     /// returned has its `next` read and called each step, as bytecode calls it.
     /// `record_next_of` once the caller read the iterator's `next` as `read`: a getter is not called again.
     pub(crate) fn record_next_read(&mut self, source: &Value, it: &Value, read: Value) -> Res {
-        let reads = match it {
-            Value::Obj(id) => match self.heap[*id as usize].kind {
+        let reads = match self.obj_through(*it) {
+            Some(id) => match self.heap[id as usize].kind {
                 Kind::ArrayIter { .. }
                 | Kind::MapIter { .. }
                 | Kind::StrIter { .. }
@@ -2254,7 +2284,7 @@ impl Vm {
                 Kind::ListIter { .. } | Kind::Generator(_) | Kind::AsyncFromSync { .. } => false,
                 _ => true,
             },
-            _ => false,
+            None => false,
         };
         if reads {
             Ok(read)
@@ -2263,15 +2293,33 @@ impl Vm {
         }
     }
 
+    /// `record_next` for a possibly labeled iterator: a labeled custom iterator's `next` is read through its
+    /// labels.
+    #[inline]
+    pub fn record_next_any(&mut self, it: &Value) -> Res {
+        #[cfg(feature = "labels")]
+        if it.is_lbl() {
+            return self.record_next_labeled(it);
+        }
+        self.record_next(it)
+    }
+
     pub(crate) fn record_next_of(&mut self, source: &Value, it: &Value) -> Res {
-        if let (Some((opened, next)), Value::Obj(id)) = (self.opened_next.take(), it)
-            && opened == *id
+        let opened = self.opened_next.take();
+        let obj = match it {
+            Value::Obj(id) => Some(*id),
+            #[cfg(feature = "labels")]
+            Value::Lbl(_) => return self.record_next_of_labeled(source, it, opened),
+            _ => None,
+        };
+        if let (Some((oid, next)), Some(id)) = (opened, obj)
+            && oid == id
         {
             return self.record_next_read(source, it, next);
         }
-        if let Value::Obj(id) = it
+        if let Some(id) = obj
             && matches!(
-                self.heap[*id as usize].kind,
+                self.heap[id as usize].kind,
                 Kind::ArrayIter { .. }
                     | Kind::MapIter { .. }
                     | Kind::StrIter { .. }
@@ -2283,6 +2331,37 @@ impl Vm {
             return self.get_calling_value(it, nk);
         }
         self.record_next(it)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn record_next_of_labeled(
+        &mut self,
+        source: &Value,
+        it: &Value,
+        opened: Option<(crate::value::Id, Value)>,
+    ) -> Res {
+        let obj = self.obj_through(*it);
+        if let (Some((oid, next)), Some(id)) = (opened, obj)
+            && oid == id
+        {
+            return self.record_next_read(source, it, next);
+        }
+        if let Some(id) = obj
+            && matches!(
+                self.heap[id as usize].kind,
+                Kind::ArrayIter { .. }
+                    | Kind::MapIter { .. }
+                    | Kind::StrIter { .. }
+                    | Kind::ExoticIter { .. }
+            )
+            && !self.walks(source)
+        {
+            let nk = self.names.next;
+            return self.calling_member(it, nk);
+        }
+        self.record_next_any(it)
     }
 
     /// What closing `it` early costs the reference: the call of a generator's or custom iterator's native `return`.
@@ -8169,7 +8248,7 @@ impl Vm {
                         if std::mem::take(&mut self.entered) {
                             continue 'outer;
                         }
-                        let next = tri!(self.record_next(&it));
+                        let next = tri!(self.record_next_any(&it));
                         self.stack[base + slot as usize] = Slot::pack(it);
                         self.stack[base + slot as usize + 1] = Slot::pack(next);
                     }
@@ -8188,7 +8267,12 @@ impl Vm {
                     Op::CheckObject => {
                         let v = self.top();
                         if !matches!(v, Value::Obj(_)) {
-                            throw!(self.type_error("Iterator return() result must be an object."));
+                            let seen = lbl!(v.is_lbl() => { self.obj_through(v).is_some() } else { false });
+                            if !seen {
+                                throw!(
+                                    self.type_error("Iterator return() result must be an object.")
+                                );
+                            }
                         }
                     }
                     Op::IterStep(slot) => {

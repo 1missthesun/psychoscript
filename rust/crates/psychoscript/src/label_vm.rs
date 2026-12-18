@@ -577,6 +577,24 @@ impl Vm {
         }
     }
 
+    /// The labels a built-in running in label mode has met so far (none outside one).
+    pub(crate) fn label_met(&self) -> u32 {
+        match &self.labels {
+            Some(l) if l.depth.get() > 0 => l.mode.get().acc,
+            _ => 0,
+        }
+    }
+
+    /// The labels of `after` that are not in `before`, interned (0 when none were added).
+    pub(crate) fn label_added(&self, before: u32, after: u32) -> u32 {
+        if after == 0 || after == before {
+            return 0;
+        }
+        let prev = self.labels_of(before);
+        let added = self.labels_of(after).retain(|l| !prev.contains(l.as_str()));
+        self.intern_labels(&added)
+    }
+
     /// The set of `labels`, interned.
     pub(crate) fn intern_labels(&self, labels: &Labels) -> u32 {
         match &self.labels {
@@ -2073,10 +2091,43 @@ impl Vm {
         q
     }
 
+    /// The labels a built-in running in label mode carries and has met so far (`Mode::carry` with `Mode::acc`), or 0
+    /// outside it.
+    pub(crate) fn label_mode_labels(&self) -> u32 {
+        match self.labels.as_deref() {
+            Some(l) if l.depth.get() > 0 => {
+                let m = l.mode.get();
+                l.union(m.carry, m.acc)
+            }
+            _ => 0,
+        }
+    }
+
     /// An iterator of `inner`'s values, each with the labels of `set` (`HelperOp::Label`).
-    fn label_iterator(&mut self, inner: &Value, set: u32) -> Result<Value, Value> {
+    pub(crate) fn label_iterator(&mut self, inner: &Value, set: u32) -> Result<Value, Value> {
         use crate::bytecode::ITER_FOR_OF;
-        let (it, next) = self.open_record(inner, ITER_FOR_OF)?;
+        let (it, next) = self.open_record_labeled(inner, ITER_FOR_OF, set)?;
+        self.label_helper_from_record(it, next, set)
+    }
+
+    /// `label_iterator` when `[Symbol.iterator]` was already read as `method` with the labeled receiver.
+    pub(crate) fn label_iterator_from_method(
+        &mut self,
+        inner: &Value,
+        method: Value,
+        set: u32,
+    ) -> Result<Value, Value> {
+        use crate::bytecode::ITER_FOR_OF;
+        let (it, next) = self.open_record_with_method(inner, ITER_FOR_OF, &method)?;
+        self.label_helper_from_record(it, next, set)
+    }
+
+    fn label_helper_from_record(
+        &mut self,
+        it: Value,
+        next: Value,
+        set: u32,
+    ) -> Result<Value, Value> {
         // A built-in iterator's record keeps no `next` (`Vm::record_next`): the helper calls the one it has.
         let next = match next {
             Value::Undef => {
@@ -2086,6 +2137,33 @@ impl Vm {
             next => next,
         };
         Ok(crate::builtins::iterator::label_helper(self, it, next, set))
+    }
+
+    /// An iterator of `inner`'s values from `inner.next` directly (`GetIteratorDirect`: no `[Symbol.iterator]`
+    /// lookup), each with the labels of `set` (`HelperOp::Label`), for the `Iterator.prototype` methods that take a
+    /// receiver's iterator directly (`map`, `filter`, `flatMap`).
+    pub(crate) fn label_iterator_direct(
+        &mut self,
+        inner: &Value,
+        set: u32,
+    ) -> Result<Value, Value> {
+        let Value::Obj(id) = *inner else {
+            return Err(self.type_error("An iterator must be an object."));
+        };
+        let nk = self.names.next;
+        let receiver = self.relabel(*inner, set);
+        let next = if self.convert_ok {
+            self.reading(|vm| Ok(vm.get_obj_with_receiver(id, nk, receiver)))?
+        } else {
+            self.get_calling_with(id, nk, receiver)?
+        };
+        let next_set = self.set_of(&next);
+        let next = self.labeled_callable(next)?;
+        let set = self.union(set, next_set);
+        crate::builtins::fuel::native(self);
+        Ok(crate::builtins::iterator::label_helper(
+            self, *inner, next, set,
+        ))
     }
 
     /// `for await` or an async generator's `yield*` over a labeled value, once the hook allows it (`Iterate`): a
@@ -2119,8 +2197,62 @@ impl Vm {
         next: Value,
     ) -> Result<Option<Value>, Value> {
         let (inner, set) = self.unlabel(it);
+        let builtin = matches!(
+            inner,
+            Value::Obj(id)
+                if matches!(
+                    self.heap[id as usize].kind,
+                    Kind::ArrayIter { .. }
+                        | Kind::MapIter { .. }
+                        | Kind::StrIter { .. }
+                        | Kind::ListIter { .. }
+                        | Kind::Generator(_)
+                        | Kind::AsyncFromSync { .. }
+                        | Kind::IterHelper(_)
+                        | Kind::ExoticIter { .. }
+                )
+        );
+        if !builtin {
+            let direct = self.nullish_through(&next);
+            let f = if direct {
+                let next = self.names.next;
+                self.calling_member(it, next)?
+            } else {
+                next
+            };
+            let r = self.call_counted_through(&f, *it, &[])?;
+            let r = self.relabel_from(it, r);
+            return self.iter_step_result_labeled(r);
+        }
+        // A labeled `next` read from a labeled iterator is called through `Callee`, never silently stripped.
+        if next.is_lbl() {
+            self.decide(DecisionKind::Callee, self.set_of(&next), None)?;
+        }
         let next = self.unlabel(&next).0;
-        match self.iter_step_with(&inner, next)? {
+        let generator = matches!(
+            inner,
+            Value::Obj(id) if matches!(self.heap[id as usize].kind, Kind::Generator(_))
+        );
+        if generator
+            && (next.is_nullish()
+                || matches!(
+                    next,
+                    Value::Obj(f) if matches!(self.heap[f as usize].kind, Kind::Native { .. })
+                ))
+        {
+            // Advancing a labeled generator resumes program code: the hook decides on its labels.
+            self.decide(DecisionKind::Callee, set, None)?;
+        }
+        let id = inner.as_obj().unwrap_or(0);
+        let v = if next.is_nullish()
+            || matches!(next, Value::Obj(f) if matches!(self.heap[f as usize].kind, Kind::Native { .. }))
+        {
+            self.iter_step_with(&inner, next)?
+        } else {
+            // An overridden `next` on a labeled built-in iterator is called with the labeled iterator as `this`.
+            self.iter_step_call(id, *it, next, false)?
+        };
+        match v {
             Some(v) => self.labeled_item(&inner, v, set).map(Some),
             None => Ok(None),
         }
@@ -2537,6 +2669,11 @@ enum Holder {
     PromiseCtor,
     MapProto,
     SetProto,
+    MapCtor,
+    IteratorProto,
+    IteratorHelper,
+    TypedArrayProto,
+    TypedArrayCtor,
     GeneratorProto,
     Math,
     Json,
@@ -2607,6 +2744,8 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
             | "decodeURI" | "decodeURIComponent" | "escape" | "unescape" | "atob" | "btoa"
             | "String" | "Number" | "Boolean" | "Array" | "Object",
         ) => LabelPure,
+        // `new Promise(executor)`: a labeled executor asks `Callee` (`promise_ctor`).
+        (Global, "Promise") => LabelStore,
         (Json, "parse" | "stringify") => LabelPureNoCallback,
         (
             ObjectCtor,
@@ -2625,6 +2764,7 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
             | "isExtensible",
         ) => LabelPure,
         (ObjectCtor, "assign") => LabelAssign,
+        (ObjectCtor, "groupBy") => LabelIterateArgs,
         (
             ObjectProto,
             "hasOwnProperty"
@@ -2636,6 +2776,9 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
         ) => LabelPure,
         (ArrayCtor, "isArray") => LabelPure,
         (ArrayCtor, "of") => LabelStore,
+        (ArrayCtor, "from") => LabelIterateArgs,
+        // `Array.fromAsync` handles its iterable and mapper in its native (`array_from_async`).
+        (ArrayCtor, "fromAsync") => LabelStore,
         (
             ArrayProto,
             "indexOf" | "lastIndexOf" | "includes" | "at" | "slice" | "concat" | "toString"
@@ -2649,6 +2792,18 @@ fn class_of(holder: Holder, name: &str) -> FastMath {
             | "findIndex" | "findLast" | "findLastIndex" | "flatMap",
         ) => LabelIterate,
         (ArrayProto, "sort" | "toSorted") => LabelSort,
+        (MapCtor, "groupBy") => LabelIterateArgs,
+        (IteratorProto, "map" | "filter" | "flatMap") => LabelIterateLazy,
+        (IteratorProto, "toArray") => LabelIterateReceiver,
+        (IteratorProto, "forEach" | "reduce" | "some" | "every" | "find") => LabelIterate,
+        (IteratorProto, "next") | (IteratorHelper, "next" | "return") => LabelStore,
+        (TypedArrayCtor, "from") => LabelIterateArgs,
+        (
+            TypedArrayProto,
+            "forEach" | "map" | "filter" | "reduce" | "reduceRight" | "some" | "every" | "find"
+            | "findIndex" | "findLast" | "findLastIndex",
+        ) => LabelIterate,
+        (TypedArrayProto, "sort" | "toSorted") => LabelSort,
         (
             MapProto | SetProto,
             "get" | "set" | "has" | "delete" | "add" | "getOrInsert" | "getOrInsertComputed",
@@ -2696,6 +2851,68 @@ impl Vm {
                 Holder::GeneratorProto,
                 "Generator.prototype",
             ),
+            (r.iter_proto, Holder::IteratorProto, "Iterator.prototype"),
+            (
+                r.std.iterator_helper,
+                Holder::IteratorHelper,
+                "Iterator helper",
+            ),
+            (r.std.uint8, Holder::TypedArrayProto, "Uint8Array.prototype"),
+            (
+                r.std.typed[0],
+                Holder::TypedArrayProto,
+                "Uint16Array.prototype",
+            ),
+            (
+                r.std.typed[1],
+                Holder::TypedArrayProto,
+                "Uint32Array.prototype",
+            ),
+            (
+                r.std.typed[2],
+                Holder::TypedArrayProto,
+                "Int32Array.prototype",
+            ),
+            (
+                r.std.typed[3],
+                Holder::TypedArrayProto,
+                "Float32Array.prototype",
+            ),
+            (
+                r.std.typed[4],
+                Holder::TypedArrayProto,
+                "Float64Array.prototype",
+            ),
+            (
+                r.std.typed[5],
+                Holder::TypedArrayProto,
+                "Int8Array.prototype",
+            ),
+            (
+                r.std.typed[6],
+                Holder::TypedArrayProto,
+                "Uint8ClampedArray.prototype",
+            ),
+            (
+                r.std.typed[7],
+                Holder::TypedArrayProto,
+                "Int16Array.prototype",
+            ),
+            (
+                r.std.typed[8],
+                Holder::TypedArrayProto,
+                "Float16Array.prototype",
+            ),
+            (
+                r.std.typed[9],
+                Holder::TypedArrayProto,
+                "BigInt64Array.prototype",
+            ),
+            (
+                r.std.typed[10],
+                Holder::TypedArrayProto,
+                "BigUint64Array.prototype",
+            ),
             (r.std.weak_map, Holder::MapProto, "WeakMap.prototype"),
             (r.std.weak_set, Holder::SetProto, "WeakSet.prototype"),
             (r.std.date, Holder::DateProto, "Date.prototype"),
@@ -2708,6 +2925,19 @@ impl Vm {
             ("Array", Holder::ArrayCtor),
             ("Object", Holder::ObjectCtor),
             ("Promise", Holder::PromiseCtor),
+            ("Map", Holder::MapCtor),
+            ("Uint8Array", Holder::TypedArrayCtor),
+            ("Uint16Array", Holder::TypedArrayCtor),
+            ("Uint32Array", Holder::TypedArrayCtor),
+            ("Int32Array", Holder::TypedArrayCtor),
+            ("Float32Array", Holder::TypedArrayCtor),
+            ("Float64Array", Holder::TypedArrayCtor),
+            ("Int8Array", Holder::TypedArrayCtor),
+            ("Uint8ClampedArray", Holder::TypedArrayCtor),
+            ("Int16Array", Holder::TypedArrayCtor),
+            ("Float16Array", Holder::TypedArrayCtor),
+            ("BigInt64Array", Holder::TypedArrayCtor),
+            ("BigUint64Array", Holder::TypedArrayCtor),
             ("Math", Holder::Math),
             ("JSON", Holder::Json),
             ("console", Holder::Console),
@@ -2958,30 +3188,73 @@ impl Vm {
                 vals[0] = inner;
                 (0, false)
             }
+            FastMath::LabelIterateArgs => {
+                // A static built-in over an iterable at argument 0 and an optional callback at argument 1.
+                // A labeled source asks `Iterate` whether or not it is iterable: an array-like iterates its
+                // indexes and a primitive's length decides how many values it gives.
+                let mut set = unwrap_all(self, &mut vals[..1]);
+                if let Some(src) = vals.get_mut(1)
+                    && src.is_lbl()
+                {
+                    let (inner, ss) = self.unlabel(src);
+                    self.decide(DecisionKind::Iterate, ss, None)?;
+                    set = self.union(set, ss);
+                    *src = inner;
+                }
+                self.labeled_callback(vals, 2)?;
+                (set, false)
+            }
+            FastMath::LabelIterateReceiver => {
+                // `Iterator.prototype.toArray`: the receiver is iterated; any other argument is unused.
+                let (inner, set) = self.unlabel(&vals[0]);
+                if set != 0 {
+                    self.decide(DecisionKind::Iterate, set, None)?;
+                    vals[0] = inner;
+                }
+                (set, false)
+            }
+            FastMath::LabelIterateLazy => {
+                // `Iterator.prototype.{map,filter,flatMap}`: the receiver is iterated later, when the helper is
+                // consumed, so it is wrapped in an iterator that labels each value it yields. The receiver's
+                // iterator is taken directly, as these methods take it (`GetIteratorDirect`).
+                let (inner, set) = self.unlabel(&vals[0]);
+                if set != 0 {
+                    self.decide(DecisionKind::Iterate, set, None)?;
+                    vals[0] = self.label_iterator_direct(&inner, set)?;
+                }
+                self.labeled_callback(vals, 1)?;
+                (set, false)
+            }
             FastMath::LabelMapKey => {
                 let set = unwrap_all(self, &mut vals[..1]);
                 let weak = matches!(vals[0], Value::Obj(c)
                     if matches!(self.heap[c as usize].kind, Kind::WeakMap(_) | Kind::WeakSet(_)));
-                match vals.get(1).copied() {
-                    Some(k) if k.is_lbl() => {
-                        let (inner, sk) = self.unlabel(&k);
-                        self.decide(DecisionKind::MapKey, sk, None)?;
-                        // Which entry is reached depends on the key: what a read gives carries its labels. A key
-                        // stored keeps them, so iterating the Map or Set gives it labeled.
-                        let name = self.builtin_own_name(id);
-                        let stores = matches!(
-                            name.as_str(),
-                            "set" | "add" | "getOrInsert" | "getOrInsertComputed"
-                        );
-                        if stores && !weak {
-                            (set, false)
-                        } else {
-                            vals[1] = inner;
-                            (self.union(set, sk), false)
-                        }
+                let key_lbl = vals.get(1).copied().is_some_and(|v| v.is_lbl());
+                let cb_lbl = vals.get(2).copied().is_some_and(|v| v.is_lbl());
+                let name = if key_lbl || cb_lbl {
+                    self.builtin_own_name(id)
+                } else {
+                    String::new()
+                };
+                let mut carry = set;
+                if key_lbl {
+                    let (inner, sk) = self.unlabel(&vals[1]);
+                    self.decide(DecisionKind::MapKey, sk, None)?;
+                    let stores = matches!(
+                        name.as_str(),
+                        "set" | "add" | "getOrInsert" | "getOrInsertComputed"
+                    );
+                    // Which entry is reached depends on the key: what a read gives carries its labels. A key
+                    // stored keeps them, so iterating the Map or Set gives it labeled.
+                    if !(stores && !weak) {
+                        vals[1] = inner;
+                        carry = self.union(carry, sk);
                     }
-                    _ => (set, false),
                 }
+                if name == "getOrInsertComputed" {
+                    self.labeled_callback(vals, 2)?;
+                }
+                (carry, false)
             }
             FastMath::LabelIterate => {
                 let (inner, set) = self.unlabel(&vals[0]);
@@ -2989,13 +3262,24 @@ impl Vm {
                     self.decide(DecisionKind::Iterate, set, None)?;
                     vals[0] = inner;
                 }
-                self.labeled_callback(vals)?;
+                self.labeled_callback(vals, 1)?;
                 (set, false)
             }
             FastMath::LabelSort => {
-                self.labeled_callback(vals)?;
+                // A labeled `undefined` comparator is no comparator: default sort, carrying its labels.
+                let mut undef_cmp = 0;
+                if let Some(cb) = vals.get(1).copied()
+                    && cb.is_lbl()
+                    && matches!(self.see_through(cb), Value::Undef)
+                {
+                    let (inner, s) = self.unlabel(&cb);
+                    undef_cmp = s;
+                    vals[1] = inner;
+                }
+                self.labeled_callback(vals, 1)?;
                 let (inner, set) = self.unlabel(&vals[0]);
-                let mut all = set;
+                let carry = self.union(set, undef_cmp);
+                let mut all = carry;
                 if let Value::Obj(a) = inner
                     && let Kind::Array(items) = &self.heap[a as usize].kind
                 {
@@ -3006,7 +3290,7 @@ impl Vm {
                 }
                 self.decide(DecisionKind::Sort, all, None)?;
                 vals[0] = inner;
-                (set, false)
+                (carry, false)
             }
             // `console`: what it writes is checked as it is formatted (`Vm::log_check`). Whether `assert` writes at all
             // is a branch on its condition.
@@ -3028,19 +3312,33 @@ impl Vm {
         })
     }
 
-    /// A built-in's labeled callback, its first argument: which function it calls is a decision (`DecisionKind::Callee`),
-    /// as a call of a labeled function is.
-    fn labeled_callback(&mut self, vals: &mut [Value]) -> Result<(), Value> {
-        if let Some(cb) = vals.get(1).copied()
+    /// A built-in's labeled callback at `vals[i]`: which function it calls is a decision (`DecisionKind::Callee`),
+    /// as a call of a labeled function is. Either way the value is taken as its value: one that is not callable is
+    /// not a callback at all.
+    fn labeled_callback(&mut self, vals: &mut [Value], i: usize) -> Result<(), Value> {
+        if let Some(cb) = vals.get(i).copied()
             && cb.is_lbl()
         {
             let (f, set) = self.unlabel(&cb);
             if self.is_callable(&f) {
                 self.decide(DecisionKind::Callee, set, None)?;
-                vals[1] = f;
             }
+            vals[i] = f;
         }
         Ok(())
+    }
+
+    /// A value a built-in takes as a callback: a labeled callable asks `Callee`, then either is its value.
+    #[cfg(feature = "labels")]
+    pub(crate) fn labeled_callable(&mut self, v: Value) -> Result<Value, Value> {
+        if !v.is_lbl() {
+            return Ok(v);
+        }
+        let (inner, set) = self.unlabel(&v);
+        if self.is_callable(&inner) {
+            self.decide(DecisionKind::Callee, set, None)?;
+        }
+        Ok(inner)
     }
 
     /// Whether a RegExp's `exec` moves its `lastIndex`: it is global or sticky.
@@ -3401,7 +3699,13 @@ impl Vm {
         });
         w.active = true;
         self.set_wrapped(sub, Some(w));
-        Ok((w.op, w.sub))
+        match crate::native::for_of_labeled_tag(w.op, w.sub) {
+            Some(tag) => Ok((
+                crate::native::NativeOp::Iteration,
+                crate::iteration::FOR_OF_LABELED + tag,
+            )),
+            None => Ok((w.op, w.sub)),
+        }
     }
 
     /// After a native frame's step, with labels on: a labeled frame's result carries the labels its built-in met
@@ -3520,5 +3824,75 @@ fn op_name(code: u8, extra: u32, extra2: u32) -> &'static str {
         TO_STR => "String",
         IN => "in",
         _ => "operation",
+    }
+}
+
+impl Vm {
+    /// A method read through a labeled value: own properties are labeled, a method found on the prototype is not,
+    /// and a program getter is called with the labeled receiver (as `Op::GetMethod` does).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn get_stepping_method(
+        &mut self,
+        v: &Value,
+        key: crate::object::Atom,
+    ) -> Result<crate::accessors::Got, Value> {
+        if !v.is_lbl() {
+            return self.get_stepping_value(v, key);
+        }
+        let (inner, set) = self.unlabel(v);
+        let outer = self.op_access;
+        self.op_access = true;
+        let r = self.get(&inner, key);
+        self.op_access = outer;
+        let r = r?;
+        match self.getter_hit.take() {
+            Some(g) => {
+                self.stack.push(Slot::pack(g));
+                self.stack.push(Slot::pack(*v));
+                Ok(crate::accessors::Got::Call(
+                    crate::native::Step::CallUncounted(0),
+                ))
+            }
+            None => {
+                let own = matches!(inner, Value::Obj(id) if self.has_own(id, key));
+                let r = if own { self.relabel(r, set) } else { r };
+                Ok(crate::accessors::Got::Value(r))
+            }
+        }
+    }
+
+    /// Calls `f` as `next` with `receiver`, then reads its result object: the reference steps its own iterators and
+    /// helpers without a call; any other `next` is called as bytecode calls it.
+    pub(crate) fn iter_step_call(
+        &mut self,
+        id: Id,
+        receiver: Value,
+        f: Value,
+        direct: bool,
+    ) -> Result<Option<Value>, Value> {
+        let r = if match self.heap[id as usize].kind {
+            Kind::IterHelper(_) => true,
+            Kind::ExoticIter { .. } => direct,
+            _ => false,
+        } {
+            self.call_through(&f, receiver, &[])?
+        } else {
+            self.call_counted_through(&f, receiver, &[])?
+        };
+        let Value::Obj(rid) = r else {
+            if r.is_lbl() {
+                return self.iter_step_result_labeled(r);
+            }
+            return Err(self.type_error("Iterator next() result must be an object."));
+        };
+        let done = self.names.done;
+        let d = self.get_calling(rid, done)?;
+        let d = self.done_labeled(d)?;
+        if self.truthy(&d) {
+            return Ok(None);
+        }
+        let value = self.names.value;
+        Ok(Some(self.get_calling(rid, value)?))
     }
 }

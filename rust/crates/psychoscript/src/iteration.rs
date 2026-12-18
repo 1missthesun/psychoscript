@@ -14,6 +14,10 @@ use crate::object::*;
 use crate::value::{Id, Slot, Value};
 use crate::vm::{REQ_RETURN, Reaction, Res, Vm};
 
+/// A label-mode `ForOf` frame routed here (`for_of_labeled_step`), plus its tag.
+#[cfg(feature = "labels")]
+pub(crate) const FOR_OF_LABELED: u16 = 0x4000;
+
 /// The steps, by the frame's sub-op.
 const OPEN: u16 = 0;
 const NEXT: u16 = 1;
@@ -120,16 +124,37 @@ const READING_PARTS: usize = 4;
 impl Vm {
     /// Whether `it`, kept with `next` in an iterator record, is stepped through a call the VM makes for it: anything
     /// but a built-in iterator stepped directly and a generator.
+    #[inline(always)]
     pub(crate) fn steps_by_call(&self, it: Slot, next: Slot) -> bool {
-        let Some(id) = it.obj() else { return false };
-        match self.heap[id as usize].kind {
-            Kind::ArrayIter { .. }
-            | Kind::MapIter { .. }
-            | Kind::StrIter { .. }
-            | Kind::ListIter { .. } => !next.get().is_nullish(),
-            Kind::Generator(_) => false,
-            _ => true,
+        if let Some(id) = it.obj() {
+            return match self.heap[id as usize].kind {
+                Kind::ArrayIter { .. }
+                | Kind::MapIter { .. }
+                | Kind::StrIter { .. }
+                | Kind::ListIter { .. } => !next.is_nullish(),
+                Kind::Generator(_) => false,
+                _ => true,
+            };
         }
+        #[cfg(feature = "labels")]
+        if it.is_lbl() {
+            let Some(id) = self.obj_through(it.get()) else {
+                return false;
+            };
+            // A labeled custom iterator is stepped by call (its next can suspend); a labeled built-in,
+            // generator or helper is stepped through its labeled record directly.
+            return !matches!(
+                self.heap[id as usize].kind,
+                Kind::ArrayIter { .. }
+                    | Kind::MapIter { .. }
+                    | Kind::StrIter { .. }
+                    | Kind::ListIter { .. }
+                    | Kind::ExoticIter { .. }
+                    | Kind::IterHelper(_)
+                    | Kind::Generator(_)
+            );
+        }
+        false
     }
 
     /// `GetIter` over a value whose `[Symbol.iterator]` the program wrote: checks it as `get_iterator_in` does, then
@@ -164,7 +189,7 @@ impl Vm {
         if !self.is_iterable(v) {
             return Some(Err(self.not_iterable(v, ctx)));
         }
-        if !self.is_callable(&method) {
+        if !self.callable_through(&method) {
             return Some(Err(self.type_error("Iterator method must be a function.")));
         }
         let cost = self.open_fuel(v, ctx);
@@ -205,7 +230,8 @@ impl Vm {
             return Some(self.get_calling(*id, SYM_ITERATOR));
         }
         let f = self.get_obj(*id, SYM_ITERATOR);
-        (!f.is_nullish() && !matches!(&f, Value::Obj(m) if matches!(self.heap[*m as usize].kind, Kind::Native { .. })))
+        (!self.nullish_through(&f)
+            && !matches!(&f, Value::Obj(m) if matches!(self.heap[*m as usize].kind, Kind::Native { .. })))
             .then_some(Ok(f))
     }
 
@@ -276,8 +302,8 @@ impl Vm {
     /// `IterClose` or `IterCloseQuiet` of an iterator closed by a call (a generator suspended at a `yield`, or one with
     /// a `return` method that is not the VM's): pushes the frame that closes it. `None` when closing makes no call.
     pub(crate) fn close_by_call(&mut self, it: &Value, quiet: bool) -> Option<Res> {
-        let Value::Obj(id) = it else { return None };
-        let call = match &self.heap[*id as usize].kind {
+        let id = self.obj_through(*it)?;
+        let call = match &self.heap[id as usize].kind {
             Kind::Generator(GenState::Suspended(_)) => true,
             Kind::Generator(_)
             | Kind::ArrayIter { .. }
@@ -286,9 +312,9 @@ impl Vm {
             | Kind::ListIter { .. } => false,
             _ => {
                 let rk = self.names.return_;
-                let f = self.get_obj(*id, rk);
+                let f = self.get_obj(id, rk);
                 // A getter is called from the frame, which closes as `iter_close` would with what it gives.
-                self.is_callable(&f) || self.has_program_getter(*id, rk)
+                self.callable_through(&f) || self.has_program_getter(id, rk)
             }
         };
         if !call {
@@ -315,8 +341,19 @@ impl Vm {
     /// Whether calling `f` runs code of the program's (or a bound function or namespace path over it), which a frame
     /// calls; a native is called at once.
     pub(crate) fn calls_program(&self, f: &Value) -> bool {
+        #[cfg(feature = "labels")]
+        if f.is_lbl() {
+            return self.calls_program_labeled(f);
+        }
         matches!(f, Value::Obj(id) if self.heap[*id as usize].is_callable()
             && !matches!(self.heap[*id as usize].kind, Kind::Native { .. }))
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn calls_program_labeled(&self, f: &Value) -> bool {
+        self.calls_program(&self.see_through(*f))
     }
 
     /// `DelegateCall` or `AsyncClose` calling the iterator's method `m` (see `calls_program`) on `it`, with `arg` if
@@ -429,6 +466,10 @@ impl Vm {
 
 /// The step of an iteration frame.
 pub(crate) fn step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Value> {
+    #[cfg(feature = "labels")]
+    if sub >= FOR_OF_LABELED {
+        return crate::native::for_of_labeled_step(vm, sub - FOR_OF_LABELED, fr, input);
+    }
     match sub {
         OPEN => open_step(vm, fr, input),
         NEXT | STEP | REST => next_step(vm, sub, fr, input),
@@ -474,14 +515,15 @@ fn open_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         Input::Returned(m) if fr.index(vm, FLAG) == READING_ITER => open_method(vm, fr, m.get()),
         Input::Returned(r) => {
             let (it, next) = if fr.index(vm, FLAG) == READING_METHOD {
-                (fr.get(vm, IT), r.get())
+                let it = fr.get(vm, IT);
+                (it, vm.relabel_from(&it, r.get()))
             } else {
                 let it = r.get();
-                let Value::Obj(id) = it else {
+                let Some(id) = vm.obj_through(it) else {
                     return Err(vm.type_error("Iterator method result must be an object."));
                 };
                 let nk = vm.names.next;
-                match vm.get_stepping(id, nk)? {
+                match vm.get_stepping_any(&it, id, nk)? {
                     Got::Value(next) => (it, next),
                     Got::Call(step) => {
                         fr.set(vm, IT, it);
@@ -490,7 +532,7 @@ fn open_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
                     }
                 }
             };
-            if !vm.is_callable(&next) {
+            if !vm.callable_through(&next) {
                 return Err(vm.type_error("Iterator next must be a function."));
             }
             vm.fuel(fr.index(vm, EXTRA) as i32);
@@ -508,7 +550,7 @@ fn open_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
 /// An open's `[Symbol.iterator]` method, read through a getter: called as the open calls one it read itself.
 fn open_method(vm: &mut Vm, fr: Frame, method: Value) -> Result<Step, Value> {
     fr.set_index(vm, FLAG, 0);
-    if !vm.is_callable(&method) {
+    if !vm.callable_through(&method) {
         return Err(vm.type_error("Iterator method must be a function."));
     }
     let src = fr.slot(vm, OUT);
@@ -518,11 +560,12 @@ fn open_method(vm: &mut Vm, fr: Frame, method: Value) -> Result<Step, Value> {
 /// Calls the iterator's `next` as `Vm::iter_step_with` does: the VM's own iterators and helpers without a native's
 /// fifty, any other as bytecode calls it. A throw comes back to the frame, which forgets the iterator.
 fn call_next(vm: &mut Vm, fr: Frame, it: Slot, next: Slot) -> Result<Step, Value> {
-    let id = it.obj().unwrap_or(0);
+    let itv = it.get();
+    let id = vm.obj_through(itv).unwrap_or(0);
     let direct = next.get().is_nullish();
     let f = if direct {
         let nk = vm.names.next;
-        match vm.get_stepping(id, nk)? {
+        match vm.get_stepping_any(&itv, id, nk)? {
             Got::Value(f) => Slot::pack(f),
             Got::Call(step) => {
                 fr.set_index(vm, FLAG, READING_NEXT);
@@ -537,7 +580,7 @@ fn call_next(vm: &mut Vm, fr: Frame, it: Slot, next: Slot) -> Result<Step, Value
 
 /// `call_next` once `next` is read.
 fn call_next_with(vm: &mut Vm, fr: Frame, it: Slot, f: Slot, direct: bool) -> Result<Step, Value> {
-    let id = it.obj().unwrap_or(0);
+    let id = vm.obj_through(it.get()).unwrap_or(0);
     let uncounted = match vm.heap[id as usize].kind {
         Kind::IterHelper(_) => true,
         Kind::ExoticIter { .. } => direct,
@@ -566,6 +609,11 @@ pub(crate) fn read_result(
     catching: Option<Frame>,
 ) -> Result<Result<Option<Value>, Step>, Value> {
     let Some(rid) = r.obj() else {
+        if_labels! {
+            if r.is_lbl() {
+                return read_result_labeled(vm, r, catching);
+            }
+        }
         return Err(vm.type_error("Iterator next() result must be an object."));
     };
     let (dk, vk) = (vm.names.done, vm.names.value);
@@ -601,6 +649,54 @@ pub(crate) fn read_result(
         return Ok(Ok(None));
     }
     Ok(Ok(Some(vm.get_obj(rid, vk))))
+}
+
+/// `read_result` of a result object that is labeled: both fields carry its labels.
+#[cfg(feature = "labels")]
+#[cold]
+#[inline(never)]
+fn read_result_labeled(
+    vm: &mut Vm,
+    r: Slot,
+    catching: Option<Frame>,
+) -> Result<Result<Option<Value>, Step>, Value> {
+    let rv = r.get();
+    let Some(rid) = vm.obj_through(rv) else {
+        return Err(vm.type_error("Iterator next() result must be an object."));
+    };
+    let (dk, vk) = (vm.names.done, vm.names.value);
+    if vm.has_program_getter(rid, dk) || vm.has_program_getter(rid, vk) {
+        if let Some(fr) = catching {
+            let sp = (vm.stack.len() - fr.base()) as u32;
+            vm.handlers_mut().push(crate::vm::Handler {
+                pc: crate::native::THREW as u32,
+                sp,
+            });
+        }
+        vm.enter_native_with(
+            NativeOp::Iteration,
+            RESULT,
+            Value::Undef,
+            Value::Undef,
+            &[
+                rv,
+                Value::Num(FOR_ITEM as f64),
+                Value::Num(0.0),
+                Value::Undef,
+            ],
+        )?;
+        vm.entered = false;
+        return Ok(Err(Step::Pushed));
+    }
+    let d = vm.get_obj(rid, dk);
+    let d = vm.relabel(d, vm.set_of(&rv));
+    let d = vm.done_labeled(d)?;
+    if vm.truthy(&d) {
+        return Ok(Ok(None));
+    }
+    let v = vm.get_obj(rid, vk);
+    let v = vm.relabel(v, vm.set_of(&rv));
+    Ok(Ok(Some(v)))
 }
 
 /// What a `RESULT` frame gave: the value, or `None` when done.
@@ -655,14 +751,14 @@ fn method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
             }
         }
         Input::Returned(r) if fr.index(vm, M_CALLED) == 1 => return Ok(Step::Done(r.get())),
-        Input::Returned(m) => m.get(),
+        Input::Returned(m) => vm.relabel_from(&it, m.get()),
         Input::Threw(e) => return Err(e),
         Input::Finished(r) => return Ok(Step::Done(r.get())),
     };
     let close = matches!(fr.get(vm, M_CLOSE), Value::Bool(true));
     let kind = fr.index(vm, M_KIND) as u8;
     let arg = matches!(fr.get(vm, M_HAS_ARG), Value::Bool(true)).then(|| fr.get(vm, M_ARG));
-    if m.is_nullish() {
+    if vm.nullish_through(&m) {
         // As the instruction does with no method: on to where it goes then, a delegation with what it received.
         let missing = fr.index(vm, M_MISSING);
         let c = caller(vm);
@@ -673,7 +769,7 @@ fn method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
             Step::Done(arg.unwrap_or_default())
         });
     }
-    if !vm.is_callable(&m) {
+    if !vm.callable_through(&m) {
         let name = vm.request_name(kind);
         let name = vm.atoms.text(name).to_owned();
         return Err(vm.type_error(&format!("Iterator {name} must be a function.")));
@@ -700,12 +796,12 @@ fn method_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     };
     // A native: `AsyncClose` calls it as bytecode does, a delegation for fifty first.
     let r = if close {
-        vm.call_counted(&m, it, args)?
+        vm.call_counted_through(&m, it, args)?
     } else {
         vm.fuel(crate::vm::NATIVE_FUEL);
-        vm.call(&m, it, args)?
+        vm.call_through(&m, it, args)?
     };
-    Ok(Step::Done(r))
+    Ok(Step::Done(vm.relabel_from(&it, r)))
 }
 
 impl Vm {
@@ -720,7 +816,7 @@ impl Vm {
         close: bool,
         missing: u32,
     ) -> Option<Res> {
-        let Value::Obj(id) = it else { return None };
+        let id = self.obj_through(it)?;
         if !self.has_program_getter(id, key) {
             return None;
         }
@@ -746,7 +842,9 @@ impl Vm {
 
 /// Whether reading a result's `done` and `value` calls a program getter.
 fn reads_by_call(vm: &Vm, r: &Value) -> bool {
-    let Value::Obj(rid) = *r else { return false };
+    let Some(rid) = vm.obj_through(*r) else {
+        return false;
+    };
     let (dk, vk) = (vm.names.done, vm.names.value);
     vm.has_program_getter(rid, dk) || vm.has_program_getter(rid, vk)
 }
@@ -785,19 +883,24 @@ pub(crate) fn parts_of(vm: &Vm, r: Slot) -> (Value, bool) {
 
 /// A `RESULT` frame: `done`, then `value` (not when done, unless it reads both), each getter called from a frame.
 fn result_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
-    let rid = fr.slot(vm, RESULT_OF).obj().unwrap_or(0);
+    let rv = fr.slot(vm, RESULT_OF).get();
+    let rid = vm.obj_through(rv).unwrap_or(0);
     let both = fr.index(vm, RESULT_FOR) != FOR_ITEM;
     let (dk, vk) = (vm.names.done, vm.names.value);
     let d = match input {
-        Input::Start => match vm.get_stepping(rid, dk)? {
+        Input::Start => match vm.get_stepping_any(&rv, rid, dk)? {
             Got::Value(d) => d,
             Got::Call(step) => return Ok(step),
         },
         Input::Returned(d) if fr.index(vm, RESULT_AT) == 0 => d.get(),
-        Input::Returned(v) => return Ok(Step::Done(result_done(vm, fr, v.get(), both))),
+        Input::Returned(v) => {
+            let v = vm.relabel_from(&rv, v.get());
+            return Ok(Step::Done(result_done(vm, fr, v, both)));
+        }
         Input::Threw(e) => return Err(e),
         Input::Finished(_) => Value::Undef,
     };
+    let d = vm.relabel_from(&rv, d);
     if_labels! {
         let d = vm.done_labeled(d)?;
     }
@@ -807,8 +910,11 @@ fn result_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     }
     // The done flag is kept where the step looks for which getter runs: 1 not done, 2 done.
     fr.set_index(vm, RESULT_AT, 1 + usize::from(done));
-    match vm.get_stepping(rid, vk)? {
-        Got::Value(v) => Ok(Step::Done(result_done(vm, fr, v, both))),
+    match vm.get_stepping_any(&rv, rid, vk)? {
+        Got::Value(v) => {
+            let v = vm.relabel_from(&rv, v);
+            Ok(Step::Done(result_done(vm, fr, v, both)))
+        }
         Got::Call(step) => Ok(step),
     }
 }
@@ -838,18 +944,22 @@ fn next_step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Val
     let got = match input {
         Input::Start => return call_next(vm, fr, it, next),
         Input::Returned(f) if reading == READING_NEXT => {
+            let f = Slot::pack(vm.relabel_from(&it.get(), f.get()));
             return call_next_with(vm, fr, it, f, next.get().is_nullish());
         }
         Input::Returned(r) if reading == READING_RESULT => Ok(item_of(r)),
         // What a failing read throws comes back here, as a failing `next` does.
-        Input::Returned(r) => match read_result(vm, r, Some(fr)) {
-            Ok(Ok(got)) => Ok(got),
-            Ok(Err(step)) => {
-                fr.set_index(vm, FLAG, READING_RESULT);
-                return Ok(step);
+        Input::Returned(r) => {
+            let r = Slot::pack(vm.relabel_from(&it.get(), r.get()));
+            match read_result(vm, r, Some(fr)) {
+                Ok(Ok(got)) => Ok(got),
+                Ok(Err(step)) => {
+                    fr.set_index(vm, FLAG, READING_RESULT);
+                    return Ok(step);
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
-        },
+        }
         Input::Threw(e) => Err(e),
         Input::Finished(_) => Ok(None),
     };
@@ -907,7 +1017,7 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
             }
             if let Some(method) = vm.program_iterator_method(&src) {
                 let method = method?;
-                if !vm.is_callable(&method) {
+                if !vm.callable_through(&method) {
                     return Err(vm.type_error("Iterator method must be a function."));
                 }
                 fr.set_index(vm, FLAG, 1);
@@ -929,14 +1039,15 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         Input::Returned(r) if matches!(fr.index(vm, FLAG), 1 | READING_METHOD) => {
             // The opening call returned the iterator, then its `next` was read.
             let (it, next) = if fr.index(vm, FLAG) == READING_METHOD {
-                (fr.get(vm, IT), r.get())
+                let it = fr.get(vm, IT);
+                (it, vm.relabel_from(&it, r.get()))
             } else {
                 let it = r.get();
-                let Value::Obj(id) = it else {
+                let Some(id) = vm.obj_through(it) else {
                     return Err(vm.type_error("Iterator method result must be an object."));
                 };
                 let nk = vm.names.next;
-                match vm.get_stepping(id, nk)? {
+                match vm.get_stepping_any(&it, id, nk)? {
                     Got::Value(next) => (it, next),
                     Got::Call(step) => {
                         fr.set(vm, IT, it);
@@ -945,7 +1056,7 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
                     }
                 }
             };
-            if !vm.is_callable(&next) {
+            if !vm.callable_through(&next) {
                 return Err(vm.type_error("Iterator next must be a function."));
             }
             let src = fr.get(vm, OUT);
@@ -959,6 +1070,7 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         Input::Returned(f) if fr.index(vm, FLAG) == READING_NEXT => {
             fr.set_index(vm, FLAG, 0);
             let (it, next) = (fr.slot(vm, IT), fr.get(vm, NEXT_FN));
+            let f = Slot::pack(vm.relabel_from(&it.get(), f.get()));
             return spread_call(vm, fr, it, f, next.is_nullish());
         }
         Input::Returned(r) => match spread_result(vm, fr, r)? {
@@ -994,11 +1106,12 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         }
         return spread_done(vm, fr);
     }
-    let id = it.obj().unwrap_or(0);
+    let itv = it.get();
+    let id = vm.obj_through(itv).unwrap_or(0);
     let direct = next.get().is_nullish();
     let f = if direct {
         let nk = vm.names.next;
-        match vm.get_stepping(id, nk)? {
+        match vm.get_stepping_any(&itv, id, nk)? {
             Got::Value(f) => Slot::pack(f),
             Got::Call(step) => {
                 fr.set_index(vm, FLAG, READING_NEXT);
@@ -1013,7 +1126,7 @@ fn spread_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
 
 /// A spread's `[Symbol.iterator]` method, read through a getter: called as one read without.
 fn spread_open(vm: &mut Vm, fr: Frame, method: Value) -> Result<Step, Value> {
-    if !vm.is_callable(&method) {
+    if !vm.callable_through(&method) {
         return Err(vm.type_error("Iterator method must be a function."));
     }
     fr.set_index(vm, FLAG, 1);
@@ -1023,7 +1136,7 @@ fn spread_open(vm: &mut Vm, fr: Frame, method: Value) -> Result<Step, Value> {
 
 /// A spread's call of its iterator's `next`, once read.
 fn spread_call(vm: &mut Vm, fr: Frame, it: Slot, f: Slot, direct: bool) -> Result<Step, Value> {
-    let id = it.obj().unwrap_or(0);
+    let id = vm.obj_through(it.get()).unwrap_or(0);
     let uncounted = match vm.heap[id as usize].kind {
         Kind::IterHelper(_) => true,
         Kind::ExoticIter { .. } => direct,
@@ -1043,6 +1156,7 @@ fn spread_result(vm: &mut Vm, fr: Frame, r: Slot) -> Result<Result<Option<Value>
         fr.set_index(vm, FLAG, 0);
         return Ok(Ok(item_of(r)));
     }
+    let r = Slot::pack(vm.relabel_from(&fr.slot(vm, IT).get(), r.get()));
     let got = read_result(vm, r, None)?;
     if got.is_err() {
         fr.set_index(vm, FLAG, READING_RESULT);
@@ -1074,10 +1188,21 @@ fn close_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
     let quiet = matches!(fr.get(vm, OUT), Value::Bool(true));
     let outcome = match input {
         Input::Start => {
-            let Value::Obj(id) = it else {
+            let Some(id) = vm.obj_through(it) else {
                 return Ok(Step::DoneEmpty);
             };
             if matches!(vm.heap[id as usize].kind, Kind::Generator(_)) {
+                #[cfg(feature = "labels")]
+                if it.is_lbl()
+                    && matches!(
+                        vm.heap[id as usize].kind,
+                        Kind::Generator(GenState::Suspended(_))
+                    )
+                    && let Err(e) =
+                        vm.decide(crate::labels::DecisionKind::Callee, vm.set_of(&it), None)
+                {
+                    return close_done(vm, fr, Err(e), quiet);
+                }
                 let sp = (vm.stack.len() - fr.base()) as u32;
                 vm.handlers_mut().push(crate::vm::Handler {
                     pc: crate::native::THREW as u32,
@@ -1091,7 +1216,7 @@ fn close_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
             }
             let rk = vm.names.return_;
             let sp = (vm.stack.len() - fr.base()) as u32;
-            let f = match vm.get_stepping(id, rk)? {
+            let f = match vm.get_stepping_any(&it, id, rk)? {
                 Got::Value(f) => f,
                 Got::Call(step) => {
                     // What the getter throws closes as a failing `return` does: quietly, or thrown after the fuel.
@@ -1107,11 +1232,14 @@ fn close_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         }
         Input::Returned(f) if fr.index(vm, FLAG) == READING_METHOD => {
             fr.set_index(vm, FLAG, 0);
-            return close_call(vm, fr, it, f.get(), quiet);
+            let f = vm.relabel_from(&it, f.get());
+            return close_call(vm, fr, it, f, quiet);
         }
         Input::Returned(r) => {
-            let generator = matches!(it, Value::Obj(id) if matches!(vm.heap[id as usize].kind, Kind::Generator(_)));
-            if !generator && r.obj().is_none() {
+            let generator = vm
+                .obj_through(it)
+                .is_some_and(|id| matches!(vm.heap[id as usize].kind, Kind::Generator(_)));
+            if !generator && vm.obj_through(r.get()).is_none() {
                 Err(vm.type_error("Iterator return() result must be an object."))
             } else {
                 Ok(())
@@ -1125,10 +1253,10 @@ fn close_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
 
 /// A close's call of the iterator's `return`, once read: none to call closes it as `Vm::iter_close` does.
 fn close_call(vm: &mut Vm, fr: Frame, it: Value, f: Value, quiet: bool) -> Result<Step, Value> {
-    if f.is_nullish() {
+    if vm.nullish_through(&f) {
         return close_done(vm, fr, Ok(()), quiet);
     }
-    if !vm.is_callable(&f) {
+    if !vm.callable_through(&f) {
         let e = vm.type_error("Iterator return must be a function.");
         return close_done(vm, fr, Err(e), quiet);
     }
@@ -1185,7 +1313,10 @@ fn call_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
             let this = fr.this_slot(vm);
             call_with_arg(vm, fr, this, arg, Step::CallUncounted)
         }
-        Input::Returned(r) | Input::Finished(r) => Ok(Step::Done(r.get())),
+        Input::Returned(r) | Input::Finished(r) => {
+            let this = fr.this_slot(vm).get();
+            Ok(Step::Done(vm.relabel_from(&this, r.get())))
+        }
         Input::Threw(e) => Err(e),
     }
 }
@@ -1250,7 +1381,7 @@ fn adapt_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         Input::Returned(r) if how == READING_PARTS => Ok(parts_of(vm, r)),
         Input::Returned(r) => match how {
             BY_RESUME => Ok((r.get(), false)),
-            BY_CLOSE if r.obj().is_none() => {
+            BY_CLOSE if vm.obj_through(r.get()).is_none() => {
                 Err(vm.type_error("Iterator return() result must be an object."))
             }
             BY_CLOSE => {
@@ -1311,9 +1442,43 @@ fn async_open_with(vm: &mut Vm, fr: Frame, src: Value, f: Value) -> Result<Step,
 
 /// The iterator an async open made without a call: its record written for the instruction.
 fn async_opened(vm: &mut Vm, fr: Frame, it: Value) -> Result<Step, Value> {
-    let next = vm.record_next(&it)?;
+    let next = vm.record_next_any(&it)?;
     set_caller_slot(vm, fr, 0, Slot::pack(it));
     set_caller_slot(vm, fr, 1, Slot::pack(next));
+    Ok(Step::DoneEmpty)
+}
+
+/// An async open of a labeled sync iterator: its values carry its labels through a lazy helper, adapted to an
+/// async-from-sync iterator; its `next` is read once.
+#[cfg(feature = "labels")]
+#[cold]
+#[inline(never)]
+fn async_open_labeled_sync(vm: &mut Vm, fr: Frame, itv: Value, next: Value) -> Result<Step, Value> {
+    vm.fuel(fr.index(vm, EXTRA) as i32);
+    if !vm.is_closure(&fr.callee(vm).get()) {
+        vm.fuel(crate::vm::NATIVE_FUEL);
+    }
+    let src = fr.get(vm, OUT);
+    let next = match vm.record_next_read(&src, &itv, next)? {
+        Value::Undef => {
+            let nk = vm.names.next;
+            vm.calling_member(&itv, nk)?
+        }
+        next => next,
+    };
+    let set = vm.set_of(&itv);
+    let helper = crate::builtins::iterator::label_helper(vm, itv, next, set);
+    let sync = helper.as_obj().unwrap_or(0);
+    let proto = vm.realm.async_from_sync_proto;
+    let it = Value::Obj(vm.alloc(Obj::new(
+        Some(proto),
+        Kind::AsyncFromSync {
+            sync,
+            next: Slot::pack(Value::Undef),
+        },
+    )));
+    set_caller_slot(vm, fr, 0, Slot::pack(it));
+    set_caller_slot(vm, fr, 1, Slot::pack(Value::Undef));
     Ok(Step::DoneEmpty)
 }
 
@@ -1334,24 +1499,27 @@ fn async_open_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
         fr.set(vm, ASYNC_GETTER, Value::Bool(false));
         return async_open_with(vm, fr, src, f);
     }
-    let (id, next) = match input {
+    let (itv, id, next) = match input {
         Input::Start => {
             let (f, src) = (fr.callee(vm), fr.slot(vm, OUT));
             return fr.call_slots_as(vm, f, src, [], Step::CallUncounted);
         }
         // The iterator is kept once its `next` is a program getter, which returned this.
-        Input::Returned(next) if fr.slot(vm, IT).obj().is_some() => {
-            (fr.slot(vm, IT).obj().unwrap_or(0), next.get())
+        Input::Returned(next) if vm.obj_through(fr.slot(vm, IT).get()).is_some() => {
+            let itv = fr.slot(vm, IT).get();
+            let id = vm.obj_through(itv).unwrap_or(0);
+            (itv, id, vm.relabel_from(&itv, next.get()))
         }
         Input::Returned(r) => {
-            let Value::Obj(id) = r.get() else {
+            let itv = r.get();
+            let Some(id) = vm.obj_through(itv) else {
                 return Err(vm.type_error("Iterator method result must be an object."));
             };
             let nk = vm.names.next;
-            match vm.get_stepping(id, nk)? {
-                Got::Value(next) => (id, next),
+            match vm.get_stepping_any(&itv, id, nk)? {
+                Got::Value(next) => (itv, id, next),
                 Got::Call(step) => {
-                    fr.set(vm, IT, Value::Obj(id));
+                    fr.set(vm, IT, itv);
                     return Ok(step);
                 }
             }
@@ -1359,10 +1527,15 @@ fn async_open_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
         Input::Threw(e) => return Err(e),
         Input::Finished(_) => return Ok(Step::DoneEmpty),
     };
-    if !vm.is_callable(&next) {
+    if !vm.callable_through(&next) {
         return Err(vm.type_error("Iterator next must be a function."));
     }
-    let it = if matches!(fr.get(vm, FLAG), Value::Bool(true)) {
+    let sync = matches!(fr.get(vm, FLAG), Value::Bool(true));
+    #[cfg(feature = "labels")]
+    if sync && itv.is_lbl() {
+        return async_open_labeled_sync(vm, fr, itv, next);
+    }
+    let it = if sync {
         vm.fuel(fr.index(vm, EXTRA) as i32);
         let src = fr.get(vm, OUT);
         let next = vm.record_next_read(&src, &Value::Obj(id), next)?;
@@ -1379,11 +1552,11 @@ fn async_open_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
         if !vm.is_closure(&fr.callee(vm).get()) {
             vm.fuel(crate::vm::NATIVE_FUEL);
         }
-        Value::Obj(id)
+        itv
     };
-    // The `next` read above, unless the record keeps none.
-    let next = match it {
-        Value::Obj(i) if i == id => match vm.heap[id as usize].kind {
+    // The `next` read above, unless the record keeps none. A labeled iterator is its inner object's kind.
+    let next = match vm.obj_through(it) {
+        Some(i) if i == id => match vm.heap[id as usize].kind {
             Kind::ArrayIter { .. }
             | Kind::MapIter { .. }
             | Kind::StrIter { .. }
@@ -1393,7 +1566,7 @@ fn async_open_step(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> 
             | Kind::AsyncFromSync { .. } => Value::Undef,
             _ => next,
         },
-        _ => vm.record_next(&it)?,
+        _ => vm.record_next_any(&it)?,
     };
     set_caller_slot(vm, fr, 0, Slot::pack(it));
     set_caller_slot(vm, fr, 1, Slot::pack(next));
