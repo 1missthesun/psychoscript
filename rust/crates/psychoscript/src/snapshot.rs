@@ -2758,7 +2758,15 @@ struct Dec<'p> {
     /// The objects that are labeled values: only `"l"` refers to one, and `"l"` to nothing else.
     #[cfg(feature = "labels")]
     labeled: rustc_hash::FxHashSet<u32>,
+    /// Restored Map and Set key values, indexed after every heap object is decoded.
+    pending_keys: std::cell::RefCell<Vec<PendingKeys>>,
     _p: std::marker::PhantomData<&'p ()>,
+}
+
+/// A restored Map's or Set's key values, indexed once every labeled wrapper is decoded too.
+enum PendingKeys {
+    Map { id: Id, keys: Vec<Value> },
+    Set { id: Id, keys: Vec<Value> },
 }
 
 impl Dec<'_> {
@@ -3139,10 +3147,9 @@ impl Dec<'_> {
         })
     }
 
-    fn map(&self, vm: &mut Vm, j: &J, weak: bool) -> R<Box<OrderedMap>> {
+    fn map(&self, j: &J, weak: bool, id: Id) -> R<Box<OrderedMap>> {
         let mut entries = Vec::new();
         let mut keys = Vec::new();
-        let mut seen = weak.then(rustc_hash::FxHashSet::default);
         for e in at(j, 1)?
             .as_array()
             .ok_or_else(|| invalid("a map is not a list."))?
@@ -3152,24 +3159,20 @@ impl Dec<'_> {
                 return Err(invalid("a weak collection key is not an object."));
             }
             let v = self.val(at(e, 2)?)?;
-            let key = vm.map_key(&k);
-            if let Some(seen) = &mut seen
-                && !seen.insert(key)
-            {
-                return Err(invalid("a weak collection contains a duplicate key."));
-            }
-            keys.push(key);
-            entries.push((uint(at(e, 0)?)?, vm.map_entry_key(key, k), v));
+            keys.push(k);
+            entries.push((uint(at(e, 0)?)?, k, v));
         }
-        OrderedMap::restore(uint(at(j, 0)?)?, entries, keys)
+        self.pending_keys
+            .borrow_mut()
+            .push(PendingKeys::Map { id, keys });
+        OrderedMap::restore(uint(at(j, 0)?)?, entries, Vec::new())
             .map(Box::new)
             .ok_or_else(|| invalid("a map's positions are out of order."))
     }
 
-    fn set(&self, vm: &mut Vm, j: &J, weak: bool) -> R<Box<OrderedSet>> {
+    fn set(&self, j: &J, weak: bool, id: Id) -> R<Box<OrderedSet>> {
         let mut entries = Vec::new();
         let mut keys = Vec::new();
-        let mut seen = weak.then(rustc_hash::FxHashSet::default);
         for e in at(j, 1)?
             .as_array()
             .ok_or_else(|| invalid("a set is not a list."))?
@@ -3182,16 +3185,13 @@ impl Dec<'_> {
             if weak && !matches!(v, Value::Undef) {
                 return Err(invalid("a weak set entry value is not undefined."));
             }
-            let key = vm.map_key(&k);
-            if let Some(seen) = &mut seen
-                && !seen.insert(key)
-            {
-                return Err(invalid("a weak collection contains a duplicate key."));
-            }
-            keys.push(key);
-            entries.push((uint(at(e, 0)?)?, vm.map_entry_key(key, k)));
+            keys.push(k);
+            entries.push((uint(at(e, 0)?)?, k));
         }
-        OrderedSet::restore(uint(at(j, 0)?)?, entries, keys)
+        self.pending_keys
+            .borrow_mut()
+            .push(PendingKeys::Set { id, keys });
+        OrderedSet::restore(uint(at(j, 0)?)?, entries, Vec::new())
             .map(Box::new)
             .ok_or_else(|| invalid("a set's positions are out of order."))
     }
@@ -3205,7 +3205,7 @@ impl Dec<'_> {
         })
     }
 
-    fn obj(&self, vm: &mut Vm, j: &J) -> R<Obj> {
+    fn obj(&self, vm: &mut Vm, j: &J, id: Id) -> R<Obj> {
         let proto = self.opt_id(at(j, 0)?)?;
         let flags = u32_(at(j, 1)?)? as u8;
         let mut items = Vec::new();
@@ -3219,7 +3219,7 @@ impl Dec<'_> {
                 u32_(at(p, 2)?)? as u8,
             ));
         }
-        let kind = self.kind(vm, at(j, 3)?)?;
+        let kind = self.kind(vm, at(j, 3)?, id)?;
         Ok(Obj::from_snapshot(
             proto,
             Props::from_items(items, &mut vm.shapes),
@@ -3280,7 +3280,7 @@ impl Dec<'_> {
         })))
     }
 
-    fn kind(&self, vm: &mut Vm, j: &J) -> R<Kind> {
+    fn kind(&self, vm: &mut Vm, j: &J, id: Id) -> R<Kind> {
         if j.as_str() == Some("o") {
             return Ok(Kind::Ordinary);
         }
@@ -3385,15 +3385,15 @@ impl Dec<'_> {
                     thrown,
                 }))
             }
-            "m" => Kind::Map(self.map(vm, f(1)?, false)?),
-            "s" => Kind::Set(self.set(vm, f(1)?, false)?),
+            "m" => Kind::Map(self.map(f(1)?, false, id)?),
+            "s" => Kind::Set(self.set(f(1)?, false, id)?),
             "wm" => {
                 vm.heap.weak = true;
-                Kind::WeakMap(self.map(vm, f(1)?, true)?)
+                Kind::WeakMap(self.map(f(1)?, true, id)?)
             }
             "ws" => {
                 vm.heap.weak = true;
-                Kind::WeakSet(self.set(vm, f(1)?, true)?)
+                Kind::WeakSet(self.set(f(1)?, true, id)?)
             }
             "gen" => Kind::Generator(self.gen_state(vm, f(1)?)?),
             "ai" | "mi" | "xi" => {
@@ -4335,6 +4335,59 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     })
 }
 
+/// The keys of a restored collection, read-only (never `label_seen`), rejecting duplicate keys after labels
+/// are read through, for strong and weak collections alike. Also gives each entry's canonical stored key, so a
+/// string entry always holds its atom's own string and keeps that string alive across GC.
+fn restore_collection_keys(vm: &mut Vm, keys: Vec<Value>) -> R<(Vec<MapKey>, Vec<Value>)> {
+    let mut out = Vec::with_capacity(keys.len());
+    let mut entry_keys = Vec::with_capacity(keys.len());
+    let mut seen = rustc_hash::FxHashSet::default();
+    for k in keys {
+        let mk = restore_map_key(vm, &k);
+        if !seen.insert(mk) {
+            return Err(invalid("a collection contains a duplicate key."));
+        }
+        out.push(mk);
+        entry_keys.push(canonical_entry_key(vm, mk, k));
+    }
+    Ok((out, entry_keys))
+}
+
+/// A restored collection entry's stored key: a string as its atom's own string, keeping the key's labels when it
+/// had them, as `Vm::map_entry_key` stores a key.
+fn canonical_entry_key(vm: &mut Vm, key: MapKey, k: Value) -> Value {
+    match key {
+        MapKey::Str(a) => {
+            let canon = vm.atom_val(a);
+            #[cfg(feature = "labels")]
+            if k.is_lbl() {
+                if matches!(
+                    (vm.see_through(k), canon),
+                    (Value::Str(s1), Value::Str(s2)) if s1 == s2
+                ) {
+                    return k;
+                }
+                return vm.relabel(canon, vm.set_of(&k));
+            }
+            canon
+        }
+        _ => k,
+    }
+}
+
+/// A key of a restored Map or Set: a labeled key's value, read without touching the label state.
+fn restore_map_key(vm: &mut Vm, k: &Value) -> MapKey {
+    #[cfg(feature = "labels")]
+    if let Value::Lbl(id) = *k {
+        let inner = vm.lbl(id).0;
+        if inner.is_lbl() {
+            return MapKey::Undef;
+        }
+        return vm.map_key(&inner);
+    }
+    vm.map_key(k)
+}
+
 /// Fills `vm`, made fresh for the saved program (compiled, set up and loaded with no bindings), with the state.
 pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     let s = &snapshot.0;
@@ -4527,6 +4580,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         sources: restored_sources,
         #[cfg(feature = "labels")]
         labeled,
+        pending_keys: std::cell::RefCell::new(Vec::new()),
         _p: std::marker::PhantomData,
     };
     if vm.heap.len() != base.heap {
@@ -4538,7 +4592,6 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     for _ in 0..rest.len() {
         vm.heap.push(Obj::new(None, Kind::Ordinary));
     }
-    #[cfg(feature = "labels")]
     let mut decoded = rustc_hash::FxHashSet::default();
     for c in changed {
         let id = usize_(at(c, 0)?)?;
@@ -4546,14 +4599,14 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
             return Err(invalid("a changed built-in is out of range."));
         }
         // Each once: a second one would replace what the first said, a labeled value included.
-        #[cfg(feature = "labels")]
         if !decoded.insert(id) {
             return Err(invalid("a changed built-in is saved twice."));
         }
-        vm.heap[id] = dec.obj(vm, at(c, 1)?)?;
+        vm.heap[id] = dec.obj(vm, at(c, 1)?, id as Id)?;
     }
     for (i, o) in rest.iter().enumerate() {
-        vm.heap[base.heap + i] = dec.obj(vm, o)?;
+        let id = base.heap + i;
+        vm.heap[id] = dec.obj(vm, o, id as Id)?;
     }
     // What `l<id>` references name is a labeled value, as decoded.
     #[cfg(feature = "labels")]
@@ -4564,6 +4617,26 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         )
     }) {
         return Err(invalid("a labeled value reference names no labeled value."));
+    }
+    // Map and Set indexes wait until every heap object, including every labeled wrapper, is decoded: a key may be
+    // labeled by a wrapper that comes after the collection itself.
+    for pending in dec.pending_keys.borrow_mut().drain(..) {
+        match pending {
+            PendingKeys::Map { id, keys } => {
+                let (keys, entry_keys) = restore_collection_keys(vm, keys)?;
+                match &mut vm.heap[id as usize].kind {
+                    Kind::Map(m) | Kind::WeakMap(m) => m.restore_keys(keys, entry_keys),
+                    _ => return Err(invalid("a restored map is not a map.")),
+                }
+            }
+            PendingKeys::Set { id, keys } => {
+                let (keys, entry_keys) = restore_collection_keys(vm, keys)?;
+                match &mut vm.heap[id as usize].kind {
+                    Kind::Set(s) | Kind::WeakSet(s) => s.restore_keys(keys, entry_keys),
+                    _ => return Err(invalid("a restored set is not a set.")),
+                }
+            }
+        }
     }
     // Every heap object is decoded; prototype, namespace and bound-function chains must end.
     validate_heap_cycles(vm)?;
@@ -4856,7 +4929,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     vm.arrays_walked = field(st, "arraysWalked")?
         .as_bool()
         .ok_or_else(|| invalid("the array-iteration protector is malformed."))?;
-    let heap_len = vm.heap.len();
+    let heap_len = dec.heap_len;
     vm.lazy_builtins = match st.get("lazyBuiltins") {
         Some(ids) => ids
             .as_array()
@@ -5257,6 +5330,164 @@ mod tests {
                 .expect("namespace key must be rejected");
             assert!(
                 err.message.contains("cannot be a namespace"),
+                "{tag}: unexpected error: {}",
+                err.message
+            );
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn duplicate_collection_keys_are_refused_on_restore() {
+        use std::sync::mpsc;
+
+        use crate::{HostFunction, HostValue, ProgramOptions, RunOutcome, Runtime};
+
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let rt = Runtime::make().globals(move |_| {
+            let tx = tx.clone();
+            [(
+                "pause",
+                HostValue::Function(
+                    HostFunction::new_async(move |_, _| {
+                        let tx = tx.clone();
+                        async move {
+                            let _ = tx.send(());
+                            std::future::pending::<()>().await;
+                            Ok(HostValue::Undefined)
+                        }
+                    })
+                    .idempotent(),
+                ),
+            )]
+        });
+        let code = r#"
+            const m = new Map([["a", 1], ["b", 2]])
+            const s = new Set(["a", "b"])
+            await pause()
+            return [m.size, s.size]
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let outcome = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                suspender.suspend(None).unwrap();
+            });
+            let out = program.run_resumable().unwrap();
+            h.join().unwrap();
+            out
+        });
+        let RunOutcome::Suspended(saved) = outcome else {
+            panic!("expected suspend");
+        };
+        for tag in ["m", "s"] {
+            let mut tampered = saved.state.clone();
+            let heap = tampered.0["state"]["heap"].as_array_mut().unwrap();
+            let obj = heap
+                .iter_mut()
+                .find(|o| o[3][0].as_str() == Some(tag))
+                .expect("collection in snapshot");
+            let entries = obj[3][1][1].as_array_mut().unwrap();
+            let key = entries[0][1].clone();
+            entries[1][1] = key;
+            tampered.0["header"]["state"] = json!(state_hash(&tampered.0["state"]));
+            let err = rt
+                .resume(&tampered)
+                .err()
+                .unwrap_or_else(|| panic!("{tag}: duplicate keys must be rejected"));
+            assert!(
+                err.message.contains("contains a duplicate key"),
+                "{tag}: unexpected error: {}",
+                err.message
+            );
+        }
+    }
+
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    #[test]
+    fn labeled_duplicate_unwrapped_collection_keys_are_refused_on_restore() {
+        use std::sync::mpsc;
+
+        use crate::{
+            HostFunction, HostValue, Labels, ProgramOptions, RunOutcome, Runtime, Verdict,
+        };
+
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let rt = Runtime::make()
+            .labels(|_| Ok(Verdict::Allow))
+            .globals(move |_| {
+                let tx = tx.clone();
+                [
+                    (
+                        "lab",
+                        HostValue::from(HostFunction::new(|args, _| {
+                            args.first()
+                                .cloned()
+                                .unwrap_or_default()
+                                .labeled(Labels::new(["k"]))
+                        })),
+                    ),
+                    (
+                        "pause",
+                        HostValue::Function(
+                            HostFunction::new_async(move |_, _| {
+                                let tx = tx.clone();
+                                async move {
+                                    let _ = tx.send(());
+                                    std::future::pending::<()>().await;
+                                    Ok(HostValue::Undefined)
+                                }
+                            })
+                            .idempotent(),
+                        ),
+                    ),
+                ]
+            });
+        let code = r#"
+            const a = lab("a")
+            const m = new Map([["a", 1], ["b", 2]])
+            const s = new Set(["a", "b"])
+            await pause()
+            return [a, m.size, s.size]
+        "#;
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let outcome = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                suspender.suspend(None).unwrap();
+            });
+            let out = program.run_resumable().unwrap();
+            h.join().unwrap();
+            out
+        });
+        let RunOutcome::Suspended(saved) = outcome else {
+            panic!("expected suspend");
+        };
+        let base_heap = saved.state.0["header"]["base"][0].as_u64().unwrap();
+        let heap = saved.state.0["state"]["heap"].as_array().unwrap();
+        let lb_id = heap
+            .iter()
+            .enumerate()
+            .find_map(|(i, o)| (o[3][0].as_str() == Some("lb")).then_some(base_heap + i as u64))
+            .expect("labeled value in snapshot");
+        for tag in ["m", "s"] {
+            let mut tampered = saved.state.clone();
+            let heap = tampered.0["state"]["heap"].as_array_mut().unwrap();
+            let obj = heap
+                .iter_mut()
+                .find(|o| o[3][0].as_str() == Some(tag))
+                .expect("collection in snapshot");
+            let entries = obj[3][1][1].as_array_mut().unwrap();
+            entries[1][1] = json!(format!("l{lb_id}"));
+            tampered.0["header"]["state"] = json!(state_hash(&tampered.0["state"]));
+            let err = rt
+                .resume(&tampered)
+                .err()
+                .unwrap_or_else(|| panic!("{tag}: duplicate unwrapped keys must be rejected"));
+            assert!(
+                err.message.contains("contains a duplicate key"),
                 "{tag}: unexpected error: {}",
                 err.message
             );

@@ -253,6 +253,96 @@ fn lab_sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
     (sunk, seen, result)
 }
 
+/// Like `lab_sinks`, with `tag(name, value)` labeling any value (functions and generators included) `from:name`.
+fn tag_runtime(refuse: &'static [&'static str]) -> (Runtime, Seen, Sunk) {
+    let seen: Seen = Arc::default();
+    let sunk: Sunk = Arc::default();
+    let (s, k) = (seen.clone(), sunk.clone());
+    let rt = Runtime::make()
+        .labels(move |d: &Decision<'_>| {
+            let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+            s.lock().unwrap().push((d.kind, names.clone(), d.location));
+            if names
+                .iter()
+                .any(|n| refuse.iter().any(|r| n.starts_with(r)))
+            {
+                return Err(Failure::new(
+                    "LabelCut",
+                    format!("{:?} on {}", d.kind, names.join(",")),
+                ));
+            }
+            Ok(Verdict::Allow)
+        })
+        .globals(move |_| {
+            let k = k.clone();
+            [
+                (
+                    "tag",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        let name = ctx
+                            .text(args.get(0))
+                            .map(|t| t.into_owned())
+                            .unwrap_or_default();
+                        let text = format!("from:{name}");
+                        let v = args.get(1);
+                        Ok(ctx.label(v, &labels(&[text.as_str()])))
+                    })),
+                ),
+                (
+                    "sink",
+                    HostValue::from(HostFunction::new(move |args, _| {
+                        k.lock()
+                            .unwrap()
+                            .push(args.into_iter().next().unwrap_or_default());
+                        HostValue::Undefined
+                    })),
+                ),
+            ]
+        });
+    (rt, seen, sunk)
+}
+
+fn tag_sinks(refuse: &'static [&'static str], code: &str) -> Sinks {
+    let (rt, seen, sunk) = tag_runtime(refuse);
+    let out = rt.execute(code);
+    let result = out
+        .json()
+        .map_err(|d| format!("{:?}: {}", d.kind, d.message));
+    let sunk = sunk
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let labels = v
+                .all_labels()
+                .iter()
+                .map(|l| l.as_str().to_owned())
+                .collect();
+            let plain = v.clone().declassify(|_| true);
+            (plain.to_json().unwrap_or(serde_json::Value::Null), labels)
+        })
+        .collect();
+    let seen = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, l, _)| (*k, l.clone()))
+        .collect();
+    (sunk, seen, result)
+}
+
+fn lab_callees(seen: &[(DecisionKind, Vec<String>)]) -> usize {
+    seen.iter()
+        .filter(|(k, l)| *k == DecisionKind::Callee && l.len() == 1 && l[0] == "from:lab")
+        .count()
+}
+
+fn lab_decisions(seen: &[(DecisionKind, Vec<String>)], kind: DecisionKind) -> usize {
+    seen.iter()
+        .filter(|(k, l)| *k == kind && l.len() == 1 && l[0] == "from:lab")
+        .count()
+}
+
 fn one(code: &str) -> (serde_json::Value, Vec<String>) {
     let (sunk, seen, result) = sinks(&[], code);
     assert!(result.is_ok(), "{result:?}");
@@ -3740,6 +3830,440 @@ fn host_type_of_reads_a_labeled_value_without_poisoning_a_later_built_in() {
     assert_eq!(out.json().unwrap(), json!(["number", "AFTER"]));
 }
 
+/// A labeled iterator result object (next() returning a labeled { done, value }) works in every consumer:
+/// both fields carry the result's labels and a labeled done asks Iterate.
+#[test]
+fn labeled_iterator_results_work_across_consumers() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        function make() {
+          let n = 0;
+          return {
+            [Symbol.iterator]() { return this },
+            next() {
+              n++;
+              return n <= 2
+                ? known("r", { done: false, value: "v" + n })
+                : known("r", { done: true, value: "end" });
+            },
+          };
+        }
+        let out = [];
+        for (const v of make()) out.push(v);
+        sink(out[0]);
+        sink(out[1]);
+        sink([...make()][0]);
+        const [a, b] = make();
+        sink(a);
+        sink(b);
+        sink(Array.from(make())[0]);
+        function* g() { yield* make() }
+        sink([...g()][0]);
+        async function run() { for await (const v of make()) sink(v) }
+        await run();
+        const s = new Set(make());
+        let first;
+        for (const x of s) { first = x; break }
+        sink(first);
+        function makePairs() {
+          let n = 0;
+          return {
+            [Symbol.iterator]() { return this },
+            next() {
+              n++;
+              return n <= 1
+                ? known("r", { done: false, value: ["k", "v"] })
+                : known("r", { done: true });
+            },
+          };
+        }
+        const m = new Map(makePairs());
+        sink(m.get("k"));
+        const h = Iterator.from(make()).map((v) => v).toArray();
+        sink(h[0]);
+        let gi = 0;
+        const getterIt = {
+          [Symbol.iterator]() { return this },
+          next() {
+            gi++;
+            return lab({
+              get done() { return gi > 1 },
+              get value() { return "gv" },
+            });
+          },
+        };
+        let got = [];
+        for (const v of getterIt) got.push(v);
+        sink(got[0]);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_r = vec!["from:r".to_owned()];
+    for (i, want) in [
+        json!("v1"),
+        json!("v2"),
+        json!("v1"),
+        json!("v1"),
+        json!("v2"),
+        json!("v1"),
+        json!("v1"),
+        json!("v1"),
+        json!("v2"),
+        json!("v1"),
+        json!("v"),
+        json!("v1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(sunk[i], (want, from_r.clone()), "sink {i}");
+    }
+    assert_eq!(
+        sunk[12],
+        (json!("gv"), vec!["from:lab".to_owned()]),
+        "getter result object sink"
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Iterate && l.contains(&"from:r".to_owned())),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::MapKey && l.contains(&"from:r".to_owned())),
+        "{seen:?}"
+    );
+}
+
+/// A labeled done the hook refuses stops iteration with Iterate.
+#[test]
+fn labeled_iterator_result_done_refusal_stops_iteration() {
+    let (sunk, seen, result) = sinks(
+        &["from:r"],
+        r#"
+        const it = {
+          [Symbol.iterator]() { return this },
+          next() { return known("r", { done: false, value: 1 }) },
+        };
+        let n = 0;
+        try {
+          for (const x of it) n++;
+        } catch (e) {
+          sink(String(e.message));
+        }
+        sink(n);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Iterate on from:r"), vec![]));
+    assert_eq!(sunk[1], (json!(0), vec![]));
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Iterate && l.contains(&"from:r".to_owned())),
+        "{seen:?}"
+    );
+}
+
+/// A custom iterable whose [Symbol.iterator] returns a labeled iterator object keeps its labels on every value,
+/// and each consumer asks Callee for exactly the calls it makes.
+#[test]
+fn labeled_iterator_objects_from_symbol_iterator_carry_labels_and_ask_callee() {
+    const MAKE: &str = r#"
+        function make() {
+          let n = 0;
+          return {
+            [Symbol.iterator]() {
+              return lab({
+                next() {
+                  n++;
+                  return n <= 2 ? { done: false, value: "v" + n } : { done: true };
+                },
+                return() { return { done: true } },
+              });
+            },
+          };
+        }
+    "#;
+    let cases: [(&str, &str, usize); 9] = [
+        (
+            "for-of",
+            "let out = []; for (const v of make()) out.push(v); sink(out[0]); sink(out[1]);",
+            3,
+        ),
+        ("spread", "sink([...make()][0]);", 3),
+        ("destructure", "const [a, b] = make(); sink(a); sink(b);", 3),
+        (
+            "Array.from",
+            "const a = Array.from(make()); sink(a[0]); sink(a[1]);",
+            3,
+        ),
+        (
+            "yield*",
+            "function* g() { yield* make() } const a = [...g()]; sink(a[0]); sink(a[1]);",
+            3,
+        ),
+        (
+            "for await",
+            "async function run() { for await (const v of make()) sink(v) } await run();",
+            3,
+        ),
+        (
+            "new Set",
+            "const s = new Set(make()); let first; for (const x of s) { first = x; break } sink(first);",
+            3,
+        ),
+        (
+            "Iterator helper",
+            "const h = Iterator.from(make()).map((v) => v).toArray(); sink(h[0]);",
+            3,
+        ),
+        (
+            "helper.return",
+            "const h = Iterator.from(make()); h.next(); h.return(); sink(\"closed\");",
+            2,
+        ),
+    ];
+    for (name, body, callees) in cases {
+        let code = format!("{MAKE}{body}");
+        let (sunk, seen, result) = lab_sinks(&[], &code);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert!(!sunk.is_empty(), "{name}: {sunk:?}");
+        for (i, (value, labels)) in sunk.iter().enumerate() {
+            if value == "closed" {
+                assert!(labels.is_empty(), "{name} sink {i}: {sunk:?}");
+            } else {
+                assert_eq!(
+                    labels,
+                    &vec!["from:lab".to_owned()],
+                    "{name} sink {i}: {sunk:?}"
+                );
+            }
+        }
+        assert_eq!(lab_callees(&seen), callees, "{name}: {seen:?}");
+    }
+}
+/// A labeled iterator object the hook refuses to call stops with Callee.
+#[test]
+fn labeled_iterator_callee_refusal_stops_iteration() {
+    let (sunk, _, result) = lab_sinks(
+        &["from:lab"],
+        r#"
+        const o = {
+          [Symbol.iterator]() {
+            return lab({ next() { return { done: false, value: 1 } } });
+          },
+        };
+        try {
+          for (const v of o) {}
+        } catch (e) {
+          sink(String(e.message));
+        }
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Callee on from:lab"), vec![]));
+}
+
+/// return() returning a labeled object is accepted wherever early break checks the result, and a labeled
+/// primitive still fails the object check.
+#[test]
+fn labeled_iterator_return_results_see_through_labels() {
+    let (sunk, _, result) = sinks(
+        &[],
+        r#"
+        function make(ret) {
+          let n = 0;
+          return {
+            [Symbol.iterator]() { return this },
+            next() { return { done: false, value: ++n } },
+            return() { return ret },
+          };
+        }
+        let out = [];
+        for (const x of make(known("r", { done: true }))) { out.push(x); break }
+        sink(out[0]);
+        const [a] = make(known("r", { done: true }));
+        sink(a);
+        const h = Iterator.from(make(known("r", { done: true })));
+        h.next();
+        h.return();
+        sink("helper");
+        async function run() {
+          for await (const x of make(known("r", { done: true }))) break
+        }
+        await run();
+        sink("async");
+        try {
+          for (const x of make(known("p", 1))) { break }
+        } catch (e) {
+          sink(String(e.message));
+        }
+        const h2 = Iterator.from(make(known("p", 1)));
+        h2.next();
+        try {
+          h2.return();
+          sink("no-throw");
+        } catch (e) {
+          sink(String(e.message));
+        }
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(1), vec![]));
+    assert_eq!(sunk[1], (json!(1), vec![]));
+    assert_eq!(sunk[2], (json!("helper"), vec![]));
+    assert_eq!(sunk[3], (json!("async"), vec![]));
+    assert_eq!(
+        sunk[4],
+        (json!("Iterator return() result must be an object."), vec![])
+    );
+    assert_eq!(
+        sunk[5],
+        (json!("Iterator return() result must be an object."), vec![])
+    );
+}
+
+/// Labeled entry pairs fill Map, WeakMap, WeakSet and Object.fromEntries: both key and value carry the pair's
+/// labels, new Map asks MapKey for a labeled key, and Object.fromEntries asks Key.
+#[test]
+fn labeled_entry_pairs_fill_collections_and_from_entries() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const m = new Map([known("e", ["k", "v"])]);
+        sink(m.get("k"));
+        sink([...m.keys()][0]);
+        sink([...m.values()][0]);
+        const o = Object.fromEntries([known("e", ["a", "b"])]);
+        sink(o.a);
+        const kobj = {};
+        const w = new WeakMap([lab([kobj, "wv"])]);
+        sink(w.get(kobj));
+        const ws = new WeakSet([lab(kobj)]);
+        sink(ws.has(kobj));
+        function pairIt() {
+          let n = 0;
+          return {
+            [Symbol.iterator]() { return this },
+            next() {
+              n++;
+              return n <= 1
+                ? known("r", { done: false, value: ["pk", "pv"] })
+                : known("r", { done: true });
+            },
+          };
+        }
+        const m2 = new Map(pairIt());
+        sink(m2.get("pk"));
+        const o2 = Object.fromEntries(pairIt());
+        sink(o2.pk);
+        new WeakMap([known("e", [{}, "wv2"])]);
+        sink("weak-known");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_e = vec!["from:e".to_owned()];
+    let from_r = vec!["from:r".to_owned()];
+    assert_eq!(sunk[0], (json!("v"), from_e.clone()));
+    assert_eq!(sunk[1], (json!("k"), from_e.clone()));
+    assert_eq!(sunk[2], (json!("v"), from_e.clone()));
+    assert_eq!(sunk[3], (json!("b"), from_e.clone()));
+    assert_eq!(sunk[4], (json!("wv"), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[5], (json!(true), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[6], (json!("pv"), from_r.clone()));
+    assert_eq!(sunk[7], (json!("pv"), from_r));
+    assert_eq!(sunk[8], (json!("weak-known"), vec![]));
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::MapKey && l == &from_e),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Key && l.contains(&"from:r".to_owned())),
+        "{seen:?}"
+    );
+
+    let (sunk, _, result) = sinks(
+        &["from:e"],
+        r#"
+        try { new Map([known("e", ["k", "v"])]) } catch (e) { sink(String(e.message)) }
+        try { Object.fromEntries([known("e", ["k", "v"])]) } catch (e) { sink(String(e.message)) }
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("MapKey on from:e"), vec![]));
+    assert_eq!(sunk[1], (json!("Key on from:e"), vec![]));
+}
+
+/// A labeled [Symbol.iterator] or [Symbol.asyncIterator] method is called through Callee, and a labeled
+/// getter or setter given to defineProperty, defineProperties or Object.create is kept labeled: calling
+/// it asks Callee and reading it back from a property descriptor keeps its labels.
+#[test]
+fn labeled_iterator_method_and_accessor_paths_ask_callee() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const o = { [Symbol.iterator]: lab(function* () { yield 1; yield 2 }) };
+        sink([...o][0]);
+        const ao = { [Symbol.asyncIterator]: lab(async function* () { yield 3 }) };
+        for await (const v of ao) sink(v);
+        const t = {};
+        Object.defineProperty(t, "x", { get: lab(function () { return 7 }) });
+        sink(t.x);
+        const u = {};
+        Object.defineProperty(u, "y", { set: lab(function (v) { sink(v) }) });
+        u.y = 5;
+        const proto = {};
+        const c = Object.create(proto, { z: { get: lab(function () { return 9 }) } });
+        sink(c.z);
+        const d = Object.getOwnPropertyDescriptor(t, "x");
+        sink(d.get());
+        const dv = {};
+        Object.defineProperties(dv, {
+          q: { get: lab(function () { return 11 }) },
+          r: { set: lab(function (v) { sink(v + 1) }) },
+        });
+        sink(dv.q);
+        dv.r = 20;
+        sink("done");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk,
+        [
+            (json!(1), vec![]),
+            (json!(3), vec![]),
+            (json!(7), vec![]),
+            (json!(5), vec![]),
+            (json!(9), vec![]),
+            (json!(7), vec![]),
+            (json!(11), vec![]),
+            (json!(21), vec![]),
+            (json!("done"), vec![]),
+        ]
+    );
+    let expected: Vec<(DecisionKind, Vec<String>)> = (0..8)
+        .map(|_| (DecisionKind::Callee, vec!["from:lab".to_owned()]))
+        .collect();
+    assert_eq!(seen, expected);
+
+    let (sunk, _, result) = lab_sinks(
+        &["from:lab"],
+        r#"
+        const t = {};
+        Object.defineProperty(t, "x", { get: lab(function () { return 7 }) });
+        try { sink(t.x) } catch (e) { sink(String(e.message)) }
+        sink("after");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Callee on from:lab"), vec![]));
+    assert_eq!(sunk[1], (json!("after"), vec![]));
+}
+
 /// A class's labeled static `name` makes `quiet_string` fail closed without leaving a label signal behind: the thrown
 /// error and the next built-in go on as before.
 #[test]
@@ -3765,4 +4289,1424 @@ fn a_labeled_static_class_name_is_quiet_string_without_a_stale_signal() {
     assert_eq!(sunk[1], (json!("AFTER"), vec![]));
     assert_eq!(sunk[2], (json!(2), vec!["from:m".to_owned()]));
     assert!(seen.is_empty(), "{seen:?}");
+}
+
+/// WeakMap and WeakSet never store a labeled wrapper as a weak key, and survive GC and save/restore.
+#[test]
+fn weak_collections_keep_weak_keys_through_gc_and_restore() {
+    let code = r#"
+        const key = {};
+        const wm = new WeakMap([lab([key, "wv"])]);
+        const ws = new WeakSet([lab(key)]);
+        return {
+          churn() {
+            let junk = [];
+            for (let i = 0; i < 500; i++) junk.push({ i, text: "x" + i });
+            return junk.length;
+          },
+          check() {
+            sink(wm.get(key));
+            sink(ws.has(key));
+            sink("checked");
+          },
+          addMore() {
+            const k2 = {};
+            wm.set(lab(k2), lab("wv2"));
+            ws.add(lab(k2));
+            sink(wm.get(k2));
+            sink(ws.has(k2));
+            sink("added");
+          },
+        };
+    "#;
+    let (rt, _, _) = lab_runtime(&[]);
+    let (mut session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(top.result.is_ok(), "{:?}", top.result);
+    assert_eq!(session.call("churn", &[]).json().unwrap(), json!(500));
+    let bytes = psychoscript::to_bytes(&session.save().unwrap());
+    let (rt, _, sunk) = lab_runtime(&[]);
+    let mut restored = rt
+        .restore_session(&psychoscript::from_bytes(&bytes).unwrap())
+        .unwrap();
+    assert!(restored.call("check", &[]).result.is_ok());
+    assert!(restored.call("addMore", &[]).result.is_ok());
+    let sunk: Vec<(serde_json::Value, Vec<String>)> = sunk
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let labels = v
+                .all_labels()
+                .iter()
+                .map(|l| l.as_str().to_owned())
+                .collect();
+            let plain = v.clone().declassify(|_| true);
+            (plain.to_json().unwrap_or(serde_json::Value::Null), labels)
+        })
+        .collect();
+    let from_lab = vec!["from:lab".to_owned()];
+    assert_eq!(
+        sunk,
+        vec![
+            (json!("wv"), from_lab.clone()),
+            (json!(true), from_lab.clone()),
+            (json!("checked"), vec![]),
+            (json!("wv2"), from_lab.clone()),
+            (json!(true), from_lab.clone()),
+            (json!("added"), vec![]),
+        ]
+    );
+}
+
+/// Map and Set restore their hash index after labeled key wrappers, which may have higher heap ids, are decoded.
+#[test]
+fn map_and_set_labeled_keys_survive_save_and_restore() {
+    let code = r#"
+        const m = new Map([lab(["k", "v"])]);
+        const s = new Set([lab("k")]);
+        return {
+          check() {
+            sink(m.get("k"));
+            sink([...m.keys()][0]);
+            sink(m.has("k"));
+            sink(s.has("k"));
+            sink([...s][0]);
+            sink("checked");
+          },
+          add() {
+            const t = new Map();
+            t.set(lab("k2"), "v2");
+            const u = new Set();
+            u.add(lab("k2"));
+            sink(t.get("k2"));
+            sink(u.has("k2"));
+          },
+        };
+    "#;
+    let (rt, _, _) = lab_runtime(&[]);
+    let (session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
+    assert!(top.result.is_ok(), "{:?}", top.result);
+    let bytes = psychoscript::to_bytes(&session.save().unwrap());
+    let (rt, _, sunk) = lab_runtime(&[]);
+    let mut restored = rt
+        .restore_session(&psychoscript::from_bytes(&bytes).unwrap())
+        .unwrap();
+    assert!(restored.call("check", &[]).result.is_ok());
+    assert!(restored.call("add", &[]).result.is_ok());
+    let sunk: Vec<(serde_json::Value, Vec<String>)> = sunk
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let labels = v
+                .all_labels()
+                .iter()
+                .map(|l| l.as_str().to_owned())
+                .collect();
+            let plain = v.clone().declassify(|_| true);
+            (plain.to_json().unwrap_or(serde_json::Value::Null), labels)
+        })
+        .collect();
+    let from_lab = vec!["from:lab".to_owned()];
+    assert_eq!(
+        sunk,
+        vec![
+            (json!("v"), from_lab.clone()),
+            (json!("k"), from_lab.clone()),
+            (json!(true), from_lab.clone()),
+            (json!(true), from_lab.clone()),
+            (json!("k"), from_lab.clone()),
+            (json!("checked"), vec![]),
+            (json!("v2"), vec![]),
+            (json!(true), vec![]),
+        ]
+    );
+}
+
+/// Entry getters of labeled entry pairs keep the pair's labels on both key and value, and ask MapKey or Key.
+#[test]
+fn labeled_entry_getters_keep_labels_and_ask_mapkey_or_key() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const key = {};
+        const m = new Map([lab({ get 0() { return "mk" }, get 1() { return "mv" } })]);
+        sink(m.get("mk"));
+        sink([...m.keys()][0]);
+        sink([...m.values()][0]);
+        const w = new WeakMap([lab({ get 0() { return key }, get 1() { return "wv" } })]);
+        sink(w.get(key));
+        const o = Object.fromEntries([lab({ get 0() { return "ok" }, get 1() { return "ov" } })]);
+        sink(o.ok);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_lab = vec!["from:lab".to_owned()];
+    assert_eq!(
+        sunk,
+        vec![
+            (json!("mv"), from_lab.clone()),
+            (json!("mk"), from_lab.clone()),
+            (json!("mv"), from_lab.clone()),
+            (json!("wv"), from_lab.clone()),
+            (json!("ov"), from_lab.clone()),
+        ]
+    );
+    assert_eq!(lab_decisions(&seen, DecisionKind::MapKey), 2, "{seen:?}");
+    assert_eq!(lab_decisions(&seen, DecisionKind::Key), 1, "{seen:?}");
+}
+
+/// Labeled iterator results of a generator carry their labels through the native consumers that iterate it.
+#[test]
+fn labeled_generators_carry_labels_through_native_consumers() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        function* nums() { yield 10; yield 20 }
+        function* pairs() { yield ["pk", "pv"] }
+        const numbers = () => ({ [Symbol.iterator]() { return lab(nums()) } });
+        const entries = () => ({ [Symbol.iterator]() { return lab(pairs()) } });
+        const arr = Array.from(numbers());
+        sink(arr[0]);
+        sink(arr[1]);
+        const set = new Set(numbers());
+        let first;
+        for (const v of set) { first = v; break }
+        sink(first);
+        const map = new Map(entries());
+        sink(map.get("pk"));
+        const from = Object.fromEntries(entries());
+        sink(from.pk);
+        async function run() {
+          const all = await Promise.all(numbers());
+          sink(all[0]);
+          sink(all[1]);
+        }
+        await run();
+        const grouped = Object.groupBy(numbers(), (v) => (v > 15 ? "big" : "small"));
+        sink(grouped.small[0]);
+        sink(grouped.big[0]);
+        const bytes = new Uint8Array(numbers());
+        sink(bytes[0]);
+        sink(bytes[1]);
+        sink("done");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_lab = vec!["from:lab".to_owned()];
+    let wants = [
+        json!(10),
+        json!(20),
+        json!(10),
+        json!("pv"),
+        json!("pv"),
+        json!(10),
+        json!(20),
+        json!(10),
+        json!(20),
+        json!(10),
+        json!(20),
+    ];
+    for (i, want) in wants.into_iter().enumerate() {
+        assert_eq!(sunk[i], (want, from_lab.clone()), "sink {i}: {sunk:?}");
+    }
+    assert_eq!(sunk[11], (json!("done"), vec![]));
+}
+
+/// A labeled built-in iterator gives labeled values in for-of, spread and destructuring, and a labeled next read
+/// from an iterator returned by [Symbol.iterator] is called through Callee, never silently stripped.
+#[test]
+fn labeled_builtin_iterators_carry_labels_and_ask_callee() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const arr = [10, 20];
+        const direct = lab(arr[Symbol.iterator]());
+        const out = [];
+        for (const v of direct) out.push(v);
+        sink(out[0]);
+        sink(out[1]);
+        sink([...lab(arr[Symbol.iterator]())][1]);
+        const [a, b] = lab(arr[Symbol.iterator]());
+        sink(a);
+        sink(b);
+        function make() {
+          return { [Symbol.iterator]() { return lab(arr[Symbol.iterator]()) } };
+        }
+        let first;
+        for (const v of make()) { first = v; break }
+        sink(first);
+        sink([...make()][0]);
+        const [c] = make();
+        sink(c);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_lab = vec!["from:lab".to_owned()];
+    for (i, want) in [
+        json!(10),
+        json!(20),
+        json!(20),
+        json!(10),
+        json!(20),
+        json!(10),
+        json!(10),
+        json!(10),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(sunk[i], (want, from_lab.clone()), "sink {i}: {sunk:?}");
+    }
+    assert_eq!(lab_decisions(&seen, DecisionKind::Iterate), 2, "{seen:?}");
+    assert_eq!(lab_decisions(&seen, DecisionKind::Callee), 5, "{seen:?}");
+}
+
+/// flatMap over a labeled inner iterable carries its labels: an own [Symbol.iterator] on a labeled object asks
+/// Callee, while a prototype [Symbol.iterator] like on lab([1]) does not.
+#[test]
+fn flatmap_over_labeled_iterables_carries_labels_without_spurious_callee() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const a = Iterator.from([1]).flatMap(() => lab({
+          [Symbol.iterator]() { return ["x"][Symbol.iterator]() },
+        })).toArray();
+        sink(a[0]);
+        const b = Iterator.from([1]).flatMap(() => lab(["y"])).toArray();
+        sink(b[0]);
+        const c = Iterator.from([1]).flatMap(() => ({
+          [Symbol.iterator]() { return ["z"][Symbol.iterator]() },
+        })).toArray();
+        sink(c[0]);
+        sink("done");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!("x"), from_lab.clone()));
+    assert_eq!(sunk[1], (json!("y"), from_lab.clone()));
+    assert_eq!(sunk[2], (json!("z"), vec![]));
+    assert_eq!(sunk[3], (json!("done"), vec![]));
+    assert_eq!(lab_decisions(&seen, DecisionKind::Iterate), 2, "{seen:?}");
+    assert_eq!(lab_decisions(&seen, DecisionKind::Callee), 1, "{seen:?}");
+}
+
+/// An overridden next on a labeled built-in iterator is called with the labeled iterator as this.
+#[test]
+fn labeled_builtin_iterator_overridden_next_gets_labeled_receiver() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const arr = [10, 20];
+        const make = () => ({
+          [Symbol.iterator]() {
+            const it = arr[Symbol.iterator]();
+            it.marker = "m";
+            it.next = function () {
+              sink(this.marker);
+              return { done: false, value: 7 };
+            };
+            return lab(it);
+          },
+        });
+        let first;
+        for (const v of make()) { first = v; break }
+        sink(first);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!("m"), from_lab.clone()), "{sunk:?} {seen:?}");
+    assert_eq!(sunk[1], (json!(7), from_lab), "{sunk:?} {seen:?}");
+    assert_eq!(lab_callees(&seen), 1, "{seen:?}");
+}
+
+/// Async iteration handles labeled iterator records: for-await, async yield* and Array.fromAsync over a labeled
+/// generator; a labeled async iterator's next getter is read once; early close with a return getter of undefined
+/// keeps the close instruction's skip target.
+#[test]
+fn async_iteration_on_labeled_records_is_safe() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        function* g() { yield 1; yield 2 }
+        const make = () => ({ [Symbol.iterator]() { return lab(g()) } });
+        async function run() {
+          for await (const v of make()) sink(v);
+          async function* ag() { yield* make() }
+          for await (const v of ag()) sink(v);
+          const arr = await Array.fromAsync(make());
+          sink(arr[0]);
+          sink(arr[1]);
+          for await (const v of lab(g())) sink(v);
+          sink("sync-done");
+        }
+        await run();
+        let reads = 0;
+        const ao = {
+          [Symbol.asyncIterator]() {
+            return lab({
+              get next() {
+                reads++;
+                let n = 0;
+                return function () {
+                  n++;
+                  return Promise.resolve(n <= 1 ? { done: false, value: "a" + n } : { done: true });
+                };
+              },
+              get return() {
+                sink("return-getter");
+                return function () { sink("async-closed"); return { done: true } };
+              },
+            });
+          },
+        };
+        for await (const v of ao) { sink(v); break }
+        sink(reads);
+        let skipped = 0;
+        const ao2 = {
+          [Symbol.asyncIterator]() {
+            return lab({
+              next() { return Promise.resolve({ done: false, value: 1 }) },
+              get return() { return undefined },
+            });
+          },
+        };
+        for await (const v of ao2) { skipped++; break }
+        sink(skipped);
+        sink("after-skip");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_lab = vec!["from:lab".to_owned()];
+    let wants = [
+        json!(1),
+        json!(2),
+        json!(1),
+        json!(2),
+        json!(1),
+        json!(2),
+        json!(1),
+        json!(2),
+    ];
+    for (i, want) in wants.into_iter().enumerate() {
+        assert_eq!(sunk[i], (want, from_lab.clone()), "sink {i}: {sunk:?}");
+    }
+    assert_eq!(sunk[8], (json!("sync-done"), vec![]));
+    assert_eq!(sunk[9], (json!("a1"), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[10], (json!("return-getter"), vec![]));
+    assert_eq!(sunk[11], (json!("async-closed"), vec![]));
+    assert_eq!(sunk[12], (json!(1), vec![]), "next getter read count");
+    assert_eq!(sunk[13], (json!(1), vec![]));
+    assert_eq!(sunk[14], (json!("after-skip"), vec![]));
+}
+
+/// A return getter's labeled function asks Callee across take, some, find, every, helper.return(), flatMap close,
+/// for-await break and isSupersetOf.
+#[test]
+fn return_getters_ask_callee_across_consumers() {
+    const MAKE: &str = r#"
+        function make() {
+          let n = 0;
+          return {
+            [Symbol.iterator]() {
+              return lab({
+                next() { n++; return n <= 3 ? { done: false, value: n } : { done: true } },
+                get return() {
+                  sink("return-read");
+                  return function () { sink("closed"); return { done: true } };
+                },
+              });
+            },
+          };
+        }
+    "#;
+    let cases: [(&str, &str, usize); 8] = [
+        (
+            "for-of break",
+            "for (const x of make()) { sink(x); break } sink(\"end\");",
+            2,
+        ),
+        (
+            "take",
+            "const a = Iterator.from(make()).take(1).toArray(); sink(a[0]); sink(\"end\");",
+            2,
+        ),
+        (
+            "some",
+            "const r = Iterator.from(make()).some((x) => x === 1); sink(r); sink(\"end\");",
+            2,
+        ),
+        (
+            "find",
+            "const r = Iterator.from(make()).find((x) => x === 1); sink(r); sink(\"end\");",
+            2,
+        ),
+        (
+            "every",
+            "const r = Iterator.from(make()).every((x) => x === 2); sink(r); sink(\"end\");",
+            2,
+        ),
+        (
+            "helper.return",
+            "const h = Iterator.from(make()); h.next(); h.return(); sink(\"end\");",
+            2,
+        ),
+        (
+            "flatMap close",
+            "const a = Iterator.from([0]).flatMap(() => make()).take(1).toArray(); sink(a[0]); sink(\"end\");",
+            2,
+        ),
+        (
+            "for await break",
+            "async function run() { for await (const x of make()) { sink(x); break } sink(\"end\"); } await run();",
+            2,
+        ),
+    ];
+    for (name, body, callees) in cases {
+        let code = format!("{MAKE}{body}");
+        let (sunk, seen, result) = lab_sinks(&[], &code);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert!(
+            sunk.iter().any(|(v, _)| v == "return-read"),
+            "{name}: return getter not read: {sunk:?}"
+        );
+        assert!(
+            sunk.iter().any(|(v, _)| v == "closed"),
+            "{name}: return not called: {sunk:?}"
+        );
+        assert_eq!(lab_callees(&seen), callees, "{name}: {seen:?}");
+    }
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const target = new Set([1]);
+        const other = {
+          size: 1,
+          has() { return false },
+          keys() {
+            let n = 0;
+            return lab({
+              next() { n++; return n <= 1 ? { done: false, value: 99 } : { done: true } },
+              get return() {
+                sink("return-read");
+                return function () { sink("closed"); return { done: true } };
+              },
+            });
+          },
+        };
+        sink(target.isSupersetOf(other));
+        sink("end");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(sunk.iter().any(|(v, _)| v == "return-read"), "{sunk:?}");
+    assert!(sunk.iter().any(|(v, _)| v == "closed"), "{sunk:?}");
+    assert_eq!(lab_callees(&seen), 2, "{seen:?}");
+}
+
+/// A labeled undefined in a descriptor's getter or setter is treated as undefined; a labeled getter read by a
+/// built-in asks Callee through call_through instead of failing as not a function.
+#[test]
+fn labeled_descriptor_undefined_and_builtin_getter_calls() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const o = {};
+        Object.defineProperty(o, "x", { get: lab(undefined) });
+        sink(o.x);
+        const p = {};
+        Object.defineProperty(p, "y", { set: lab(undefined) });
+        sink(p.y);
+        const o2 = {};
+        Object.defineProperty(o2, "a", { enumerable: true, get: lab(function () { return 7 }) });
+        const spread = { ...o2 };
+        sink(spread.a);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(null), vec![]));
+    assert_eq!(sunk[1], (json!(null), vec![]));
+    assert_eq!(sunk[2], (json!(7), vec![]));
+    assert_eq!(lab_callees(&seen), 1, "{seen:?}");
+}
+
+/// flatMap asks Iterate before reading or calling a labeled callback result's [Symbol.iterator], so a refusal
+/// stops before the method's side effects.
+#[test]
+fn flatmap_iterate_refusal_prevents_symbol_iterator_side_effects() {
+    let (sunk, seen, result) = lab_sinks(
+        &["from:lab"],
+        r#"
+        let side = 0;
+        const inner = lab({
+          [Symbol.iterator]() { side++; return [1][Symbol.iterator]() },
+        });
+        try {
+          Iterator.from([1]).flatMap(() => inner).toArray();
+        } catch (e) { sink(String(e.message)) }
+        sink(side);
+        sink("after");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Iterate on from:lab"), vec![]));
+    assert_eq!(sunk[1], (json!(0), vec![]));
+    assert_eq!(sunk[2], (json!("after"), vec![]));
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Iterate && l == &vec!["from:lab".to_owned()]),
+        "{seen:?}"
+    );
+    assert_eq!(lab_callees(&seen), 0, "{seen:?}");
+}
+
+/// Advancing a labeled generator returned by [Symbol.iterator] asks Callee, and a refusal stops cleanly across
+/// for-of, spread, destructuring, Array.from, new Set and Promise.all.
+#[test]
+fn labeled_generator_iterators_ask_callee_across_consumers() {
+    const MAKE: &str = r#"
+        function* g() { yield "x"; yield "y" }
+        const make = () => ({ [Symbol.iterator]() { return lab(g()) } });
+    "#;
+    let cases = [
+        (
+            "for-of",
+            r#"try { let out = []; for (const v of make()) out.push(v); sink(out[0]) } catch (e) { sink(String(e.message)) } sink("after");"#,
+        ),
+        (
+            "spread",
+            r#"try { sink([...make()]) } catch (e) { sink(String(e.message)) } sink("after");"#,
+        ),
+        (
+            "destructure",
+            r#"try { const [a] = make(); sink(a) } catch (e) { sink(String(e.message)) } sink("after");"#,
+        ),
+        (
+            "Array.from",
+            r#"try { sink(Array.from(make())) } catch (e) { sink(String(e.message)) } sink("after");"#,
+        ),
+        (
+            "new Set",
+            r#"try { sink(new Set(make())) } catch (e) { sink(String(e.message)) } sink("after");"#,
+        ),
+        (
+            "Promise.all",
+            r#"async function run() { try { await Promise.all(make()) } catch (e) { sink(String(e.message)) } } await run(); sink("after");"#,
+        ),
+    ];
+    for (name, body) in cases {
+        let code = format!("{MAKE}{body}");
+        let (sunk, seen, result) = lab_sinks(&["from:lab"], &code);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert_eq!(
+            sunk[0],
+            (json!("Callee on from:lab"), vec![]),
+            "{name}: {sunk:?}"
+        );
+        assert_eq!(sunk[1], (json!("after"), vec![]), "{name}: {sunk:?}");
+        assert_eq!(lab_callees(&seen), 1, "{name}: {seen:?}");
+    }
+}
+
+/// Labeled program accessor halves and labeled built-in accessor companions ask Callee, work on the right
+/// receiver, and refuse cleanly when Callee is refused.
+#[test]
+fn labeled_builtin_and_program_accessor_halves_ask_callee() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const map = new Map([["a", 1], ["b", 2]]);
+        Object.defineProperty(map, "mySize", { get: lab(function () { return 9 }) });
+        sink(map.mySize);
+        const u = {};
+        Object.defineProperty(u, "href", {
+          get() { return this._href },
+          set: lab(function (v) { this._href = v }),
+        });
+        u.href = "https://example.com/";
+        sink(u.href);
+        const sizeDesc = Object.getOwnPropertyDescriptor(Map.prototype, "size");
+        Object.defineProperty(map, "builtinSize", { get: lab(sizeDesc.get) });
+        sink(map.builtinSize);
+        const url = new URL("https://example.org/a");
+        const hrefDesc = Object.getOwnPropertyDescriptor(URL.prototype, "href");
+        Object.defineProperty(url, "builtinHref", { set: lab(hrefDesc.set) });
+        url.builtinHref = "https://example.com/";
+        sink(url.href);
+        sink("done");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk,
+        [
+            (json!(9), vec![]),
+            (json!("https://example.com/"), vec![]),
+            (json!(2), vec![]),
+            (json!("https://example.com/"), vec![]),
+            (json!("done"), vec![]),
+        ]
+    );
+    assert_eq!(lab_callees(&seen), 4, "{seen:?}");
+
+    let (sunk, seen, result) = lab_sinks(
+        &["from:lab"],
+        r#"
+        const map = new Map([["a", 1]]);
+        Object.defineProperty(map, "mySize", { get: lab(function () { return 9 }) });
+        try { sink(map.mySize) } catch (e) { sink(String(e.message)) }
+        const sizeDesc = Object.getOwnPropertyDescriptor(Map.prototype, "size");
+        Object.defineProperty(map, "builtinSize", { get: lab(sizeDesc.get) });
+        try { sink(map.builtinSize) } catch (e) { sink(String(e.message)) }
+        const url = new URL("https://example.org/a");
+        const hrefDesc = Object.getOwnPropertyDescriptor(URL.prototype, "href");
+        Object.defineProperty(url, "builtinHref", { set: lab(hrefDesc.set) });
+        try { url.builtinHref = "https://example.com/" } catch (e) { sink(String(e.message)) }
+        sink(url.href);
+        sink("after");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Callee on from:lab"), vec![]));
+    assert_eq!(sunk[1], (json!("Callee on from:lab"), vec![]));
+    assert_eq!(sunk[2], (json!("Callee on from:lab"), vec![]));
+    assert_eq!(sunk[3], (json!("https://example.org/a"), vec![]));
+    assert_eq!(sunk[4], (json!("after"), vec![]));
+    assert_eq!(lab_callees(&seen), 3, "{seen:?}");
+}
+
+/// A labeled custom iterator can suspend inside next() or a labeled result object's getter during for-of, spread
+/// and destructuring, and resumes from bytes.
+#[test]
+fn suspending_inside_a_labeled_iterator_or_result_getter_resumes() {
+    fn suspend_and_resume(
+        code: &str,
+    ) -> (Vec<(serde_json::Value, Vec<String>)>, serde_json::Value) {
+        let ready = Arc::new(Mutex::new((false, 0usize)));
+        let make = |ready: Arc<Mutex<(bool, usize)>>, sunk: Sunk| {
+            let seen: Seen = Arc::default();
+            Runtime::make()
+                .labels(move |d: &Decision<'_>| {
+                    seen.lock().unwrap().push((d.kind, Vec::new(), d.location));
+                    Ok(Verdict::Allow)
+                })
+                .globals(move |_| {
+                    let (ready, sunk) = (ready.clone(), sunk.clone());
+                    [
+                        (
+                            "lab",
+                            HostValue::from(HostFunction::direct(|ctx, args| {
+                                let v = args.get(0);
+                                Ok(ctx.label(v, &labels(&["from:lab"])))
+                            })),
+                        ),
+                        (
+                            "ready",
+                            HostValue::from(HostFunction::new(move |_, _| {
+                                let mut r = ready.lock().unwrap();
+                                r.1 += 1;
+                                HostValue::Bool(r.0 || r.1 > 1_000_000)
+                            })),
+                        ),
+                        (
+                            "sink",
+                            HostValue::from(HostFunction::new(move |args, _| {
+                                sunk.lock()
+                                    .unwrap()
+                                    .push(args.into_iter().next().unwrap_or_default());
+                                HostValue::Undefined
+                            })),
+                        ),
+                    ]
+                })
+        };
+        let sunk: Sunk = Arc::default();
+        let rt = make(ready.clone(), sunk.clone());
+        let program = rt.program(code, &psychoscript::ProgramOptions::new());
+        let suspender = program.suspender();
+        let outcome = std::thread::scope(|scope| {
+            let r = ready.clone();
+            let h = scope.spawn(move || {
+                while r.lock().unwrap().1 == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                loop {
+                    match suspender.suspend(None) {
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1))
+                        }
+                        r => return r,
+                    }
+                }
+            });
+            let outcome = program.run_resumable().unwrap();
+            h.join().unwrap().unwrap();
+            outcome
+        });
+        let psychoscript::RunOutcome::Suspended(s) = outcome else {
+            panic!("expected a suspended run");
+        };
+        assert!(sunk.lock().unwrap().is_empty());
+        let bytes = psychoscript::to_bytes(&s.state);
+        ready.lock().unwrap().0 = true;
+        let fresh = make(ready.clone(), sunk.clone());
+        let out = match fresh.resume_bytes(&bytes).unwrap().run_resumable().unwrap() {
+            psychoscript::RunOutcome::Done(o) => o,
+            psychoscript::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+        };
+        let result = out.json().unwrap();
+        let sunk = sunk
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                let labels = v
+                    .all_labels()
+                    .iter()
+                    .map(|l| l.as_str().to_owned())
+                    .collect();
+                let plain = v.clone().declassify(|_| true);
+                (plain.to_json().unwrap_or(serde_json::Value::Null), labels)
+            })
+            .collect();
+        (sunk, result)
+    }
+
+    let next_suspends = |body: &str| {
+        format!(
+            r#"
+            function make() {{
+              let n = 0;
+              return {{
+                [Symbol.iterator]() {{
+                  return lab({{
+                    next() {{
+                      while (!ready()) {{}}
+                      n++;
+                      return {{ done: n > 1, value: "v" }};
+                    }},
+                  }});
+                }},
+              }};
+            }}
+            {body}
+            return 1;
+            "#
+        )
+    };
+    let getter_suspends = |body: &str| {
+        format!(
+            r#"
+            function make() {{
+              let n = 0;
+              return {{
+                [Symbol.iterator]() {{
+                  return {{
+                    next() {{
+                      n++;
+                      return lab({{
+                        get done() {{ while (!ready()) {{}} return n > 1 }},
+                        get value() {{ return "g" + n }},
+                      }});
+                    }},
+                    return() {{ return {{ done: true }} }},
+                  }};
+                }},
+              }};
+            }}
+            {body}
+            return 1;
+            "#
+        )
+    };
+
+    let from_lab = vec!["from:lab".to_owned()];
+    for (name, code, want) in [
+        (
+            "for-of next",
+            next_suspends(r#"let out; for (const v of make()) { out = v; break } sink(out);"#),
+            json!("v"),
+        ),
+        (
+            "spread next",
+            next_suspends(r#"sink([...make()][0]);"#),
+            json!("v"),
+        ),
+        (
+            "destructure next",
+            next_suspends(r#"const [a] = make(); sink(a);"#),
+            json!("v"),
+        ),
+        (
+            "for-of getter",
+            getter_suspends(r#"let out; for (const v of make()) { out = v; break } sink(out);"#),
+            json!("g1"),
+        ),
+        (
+            "spread getter",
+            getter_suspends(r#"sink([...make()][0]);"#),
+            json!("g1"),
+        ),
+        (
+            "destructure getter",
+            getter_suspends(r#"const [a] = make(); sink(a);"#),
+            json!("g1"),
+        ),
+    ] {
+        let (sunk, result) = suspend_and_resume(&code);
+        assert_eq!(result, json!(1), "{name}");
+        assert_eq!(sunk[0], (want, from_lab.clone()), "{name}: {sunk:?}");
+    }
+}
+
+/// Closing a labeled suspended generator asks Callee before resuming it for the close, so a refusal runs no
+/// `finally` across Iterator helpers, for-of, destructuring, new Map and Set composition methods.
+#[test]
+fn closing_labeled_suspended_generators_asks_callee_and_runs_no_finally() {
+    let run = |allow: usize, code: &str| {
+        let seen: Seen = Arc::default();
+        let sunk: Sunk = Arc::default();
+        let (s, k) = (seen.clone(), sunk.clone());
+        let allowed = Arc::new(Mutex::new(0usize));
+        let a = allowed.clone();
+        let rt = Runtime::make()
+            .labels(move |d: &Decision<'_>| {
+                let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+                s.lock().unwrap().push((d.kind, names.clone(), d.location));
+                if d.kind == DecisionKind::Callee && names.iter().any(|n| n == "from:g") {
+                    let mut n = a.lock().unwrap();
+                    *n += 1;
+                    if *n > allow {
+                        return Err(Failure::new(
+                            "LabelCut",
+                            format!("{:?} on {}", d.kind, names.join(",")),
+                        ));
+                    }
+                }
+                Ok(Verdict::Allow)
+            })
+            .globals(move |_| {
+                let k = k.clone();
+                [
+                    (
+                        "tag",
+                        HostValue::from(HostFunction::direct(|ctx, args| {
+                            let name = ctx
+                                .text(args.get(0))
+                                .map(|t| t.into_owned())
+                                .unwrap_or_default();
+                            let text = format!("from:{name}");
+                            let v = args.get(1);
+                            Ok(ctx.label(v, &labels(&[text.as_str()])))
+                        })),
+                    ),
+                    (
+                        "sink",
+                        HostValue::from(HostFunction::new(move |args, _| {
+                            k.lock()
+                                .unwrap()
+                                .push(args.into_iter().next().unwrap_or_default());
+                            HostValue::Undefined
+                        })),
+                    ),
+                ]
+            });
+        let out = rt.execute(code);
+        assert!(out.result.is_ok(), "{:?}", out.result);
+        let sunk: Vec<serde_json::Value> = sunk
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                v.clone()
+                    .declassify(|_| true)
+                    .to_json()
+                    .unwrap_or(serde_json::Value::Null)
+            })
+            .collect();
+        let callees = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, l, _)| *k == DecisionKind::Callee && l.iter().any(|n| n == "from:g"))
+            .count();
+        (sunk, callees)
+    };
+    let cases: [(&str, usize, &str); 5] = [
+        (
+            "Iterator.from take(0)",
+            0,
+            r#"
+            const raw = (function* () { try { yield 1; } finally { sink("BYPASSED_FINALLY"); } })();
+            raw.next();
+            const g = tag("g", raw);
+            try {
+              Iterator.from({ [Symbol.iterator]() { return g; } }).take(0).toArray();
+            } catch (e) { sink("caught"); }
+            sink("after");
+            "#,
+        ),
+        (
+            "for-of break",
+            1,
+            r#"
+            const raw = (function* () { try { yield 0; yield 1; } finally { sink("BYPASSED_FINALLY"); } })();
+            raw.next();
+            const g = tag("g", raw);
+            try {
+              for (const x of { [Symbol.iterator]() { return g; } }) { sink("body"); break; }
+            } catch (e) { sink("caught"); }
+            sink("after");
+            "#,
+        ),
+        (
+            "destructuring",
+            1,
+            r#"
+            const raw = (function* () { try { yield 0; yield 1; } finally { sink("BYPASSED_FINALLY"); } })();
+            raw.next();
+            const g = tag("g", raw);
+            try {
+              const [a] = { [Symbol.iterator]() { return g; } };
+              sink(a);
+            } catch (e) { sink("caught"); }
+            sink("after");
+            "#,
+        ),
+        (
+            "new Map throw-close",
+            1,
+            r#"
+            const raw = (function* () { try { yield 0; yield "bad"; } finally { sink("BYPASSED_FINALLY"); } })();
+            raw.next();
+            const g = tag("g", raw);
+            try {
+              new Map({ [Symbol.iterator]() { return g; } });
+            } catch (e) { sink("caught"); }
+            sink("after");
+            "#,
+        ),
+        (
+            "Set.prototype.isDisjointFrom",
+            1,
+            r#"
+            const raw = (function* () { try { yield 0; yield 1; } finally { sink("BYPASSED_FINALLY"); } })();
+            raw.next();
+            const g = tag("g", raw);
+            const other = { size: 1, has() { return false }, keys() { return g; } };
+            try {
+              sink(new Set([1, 2]).isDisjointFrom(other));
+            } catch (e) { sink("caught"); }
+            sink("after");
+            "#,
+        ),
+    ];
+    for (name, allow, code) in cases {
+        let (sunk, callees) = run(allow, code);
+        assert!(
+            !sunk.iter().any(|v| v == "BYPASSED_FINALLY"),
+            "{name}: finally ran: {sunk:?}"
+        );
+        assert!(sunk.iter().any(|v| v == "caught"), "{name}: {sunk:?}");
+        assert_eq!(callees, allow + 1, "{name}: {sunk:?}");
+    }
+}
+
+/// An Iterator helper over a labeled built-in iterator carries its labels on every value it gives.
+#[test]
+fn labeled_iterator_helpers_carry_labels_and_ask_callee_for_labeled_next() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        function* g() { yield 30; yield 40; }
+        const a = Iterator.from({ [Symbol.iterator]() { return lab([10, 20].values()); } }).toArray();
+        sink(a[0]);
+        sink(a[1]);
+        const b = Iterator.from({ [Symbol.iterator]() { return lab(g()); } }).toArray();
+        sink(b[0]);
+        sink(b[1]);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!(10), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[1], (json!(20), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[2], (json!(30), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[3], (json!(40), from_lab.clone()), "{sunk:?}");
+    assert!(lab_decisions(&seen, DecisionKind::Callee) >= 2, "{seen:?}");
+
+    let (sunk, seen, result) = tag_sinks(
+        &["from:nx"],
+        r#"
+        function tryIt(makeIt) {
+          try {
+            const a = makeIt().toArray();
+            sink(a[0]);
+          } catch (e) { sink(String(e.message)); }
+        }
+        function arr() {
+          const it = [10, 20].values();
+          it.next = tag("nx", it.next);
+          return Iterator.from({ [Symbol.iterator]() { return tag("it", it); } });
+        }
+        tryIt(arr);
+        function gen() {
+          function* g() { yield 30; yield 40; }
+          const it = g();
+          it.next = tag("nx", it.next);
+          return Iterator.from({ [Symbol.iterator]() { return tag("it", it); } });
+        }
+        tryIt(gen);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk.len(), 2, "{sunk:?}");
+    for (value, _) in &sunk {
+        assert!(
+            value
+                .as_str()
+                .is_some_and(|s| s.starts_with("Callee on from:")),
+            "{sunk:?}"
+        );
+    }
+    assert_eq!(
+        seen.iter()
+            .filter(|(k, l)| *k == DecisionKind::Callee && l.contains(&"from:nx".to_owned()))
+            .count(),
+        2,
+        "{seen:?}"
+    );
+}
+
+/// A Set-like object's keys() may return a labeled Array: it is opened as its values iterator with its labels kept.
+#[test]
+fn set_like_keys_returning_a_labeled_array_is_iterated() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        const other = { size: 1, has() { return false }, keys() { return lab([1]); } };
+        sink(new Set([1, 2]).isDisjointFrom(other));
+        const other2 = { size: 1, has() { return false }, keys() { return lab([3]); } };
+        sink(new Set([1, 2]).isDisjointFrom(other2));
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!(false));
+    assert_eq!(sunk[1].0, json!(true));
+}
+
+/// Redefining a non-configurable slot with its same value keeps the union of the old and new labels.
+#[test]
+fn redefining_non_configurable_slots_keeps_labels() {
+    let (sunk, seen, result) = tag_sinks(
+        &[],
+        r#"
+        const fn = () => 999;
+        const o = {};
+        Object.defineProperty(o, "g", { get: tag("secret", fn), configurable: false });
+        Object.defineProperty(o, "g", { get: fn });
+        sink(o.g);
+
+        const sf = function (v) { sink(v); };
+        const u = {};
+        Object.defineProperty(u, "s", { set: tag("secret", sf), configurable: false });
+        Object.defineProperty(u, "s", { set: sf });
+        u.s = 5;
+
+        const o2 = {};
+        Object.defineProperty(o2, "d", { value: tag("secret", 12), writable: false, configurable: false });
+        Object.defineProperty(o2, "d", { value: 12 });
+        sink(o2.d);
+
+        const o3 = {};
+        Object.defineProperty(o3, "d", { value: tag("secret", 3), writable: false, configurable: false });
+        Object.defineProperty(o3, "d", { value: tag("extra", 3) });
+        sink(o3.d);
+        sink("done");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk,
+        [
+            (json!(999), vec![]),
+            (json!(5), vec![]),
+            (json!(12), vec!["from:secret".to_owned()]),
+            (
+                json!(3),
+                vec!["from:extra".to_owned(), "from:secret".to_owned()]
+            ),
+            (json!("done"), vec![]),
+        ]
+    );
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:secret".to_owned()]),
+            (DecisionKind::Callee, vec!["from:secret".to_owned()]),
+        ]
+    );
+
+    let (sunk, seen, result) = tag_sinks(
+        &["from:secret"],
+        r#"
+        const fn = () => 999;
+        const o = {};
+        Object.defineProperty(o, "g", { get: tag("secret", fn), configurable: false });
+        Object.defineProperty(o, "g", { get: fn });
+        try { sink(o.g) } catch (e) { sink(String(e.message)) }
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("Callee on from:secret"), vec![]));
+    assert_eq!(
+        seen,
+        [(DecisionKind::Callee, vec!["from:secret".to_owned()])]
+    );
+}
+
+/// A labeled descriptor object works in Object.defineProperties, Object.create and Object.defineProperty, its
+/// values and accessors carrying its labels.
+#[test]
+fn labeled_descriptor_objects_work_in_define_and_create() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const p = {};
+        Object.defineProperties(p, { a: lab({ value: 1 }) });
+        sink(p.a);
+        const c = Object.create(null, {
+          a: lab({ value: 2 }),
+          b: lab({ get: function () { return 3 } }),
+        });
+        sink(c.a);
+        sink(c.b);
+        const d = {};
+        Object.defineProperty(d, "a", lab({ value: 4 }));
+        sink(d.a);
+        sink("done");
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from_lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!(1), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[1], (json!(2), from_lab.clone()), "{sunk:?}");
+    assert_eq!(sunk[2], (json!(3), vec![]), "{sunk:?}");
+    assert_eq!(sunk[3], (json!(4), vec![]), "{sunk:?}");
+    assert_eq!(sunk[4], (json!("done"), vec![]), "{sunk:?}");
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, from_lab.clone()),
+            (DecisionKind::Builtin, from_lab),
+        ],
+        "{seen:?}"
+    );
+}
+
+/// A restored Map whose tampered entry key has a duplicate StrId for the same text keeps its atom's own string
+/// alive across GC, so neither the text nor a later key can take over its entry.
+#[test]
+fn restored_string_map_keys_survive_gc_stress() {
+    let code = r#"
+        function makeMap() {
+          const key = ["dyn", "key", "xyz"].join("_");
+          return new Map([[key, 12345]]);
+        }
+        const m = makeMap();
+        await tick();
+        const junk = [];
+        for (let i = 0; i < 4000; i++) junk.push(["hijack", String(i)].join("_"));
+        const h = ["hijack", "2"].join("_");
+        sink(m.get(h));
+        const k = ["dyn", "key", "xyz"].join("_");
+        sink(m.get(k));
+        sink(m.get(h));
+        return 1;
+    "#;
+    let tick = Tick::default();
+    let (sunk, seen): (Sunk, Seen) = Default::default();
+    let rt = suspending_runtime(&tick, &sunk, &seen);
+    let program = rt.program(code, &psychoscript::ProgramOptions::new());
+    let suspender = program.suspender();
+    let outcome = std::thread::scope(|scope| {
+        let t = tick.clone();
+        let h = scope.spawn(move || {
+            while t.calls() == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            loop {
+                match suspender.suspend(None) {
+                    Err(e) if !e.running.is_empty() => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    r => return r,
+                }
+            }
+        });
+        let outcome = program.run_resumable().unwrap();
+        h.join().unwrap().unwrap();
+        outcome
+    });
+    let psychoscript::RunOutcome::Suspended(s) = outcome else {
+        panic!("expected a suspended run");
+    };
+    let mut state = s.state.clone();
+    let base_bufs = state.0["header"]["base"][1].as_u64().unwrap();
+    let heap = state.0["state"]["heap"].as_array().unwrap();
+    let map_index = heap
+        .iter()
+        .position(|o| {
+            o[3][0].as_str() == Some("m")
+                && o[3][1][1]
+                    .as_array()
+                    .is_some_and(|entries| entries.iter().any(|e| e[2].as_f64() == Some(12345.0)))
+        })
+        .expect("the Map in the snapshot");
+    let key_ref = heap[map_index][3][1][1][0][1]
+        .as_str()
+        .expect("a string key")
+        .to_owned();
+    let orig_id: u64 = key_ref[1..].parse().unwrap();
+    assert!(orig_id >= base_bufs, "{key_ref} {base_bufs}");
+    let strings = state.0["state"]["strings"].as_array_mut().unwrap();
+    let orig_entry = strings[(orig_id - base_bufs) as usize].clone();
+    assert_eq!(orig_entry[0].as_str(), Some("dyn_key_xyz"));
+    let new_id = base_bufs + strings.len() as u64;
+    strings.push(orig_entry);
+    let heap = state.0["state"]["heap"].as_array_mut().unwrap();
+    heap[map_index][3][1][1][0][1] = json!(format!("s{new_id}"));
+    state.0["header"]["state"] = json!(state_hash(&state.0["state"]));
+    tick.open();
+    let fresh = suspending_runtime(&tick, &sunk, &seen);
+    let out = match fresh
+        .resume_bytes(&psychoscript::to_bytes(&state))
+        .unwrap()
+        .run_resumable()
+        .unwrap()
+    {
+        psychoscript::RunOutcome::Done(o) => o,
+        psychoscript::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+    };
+    assert_eq!(out.json().unwrap(), json!(1));
+    let sunk = sunk.lock().unwrap();
+    let values: Vec<serde_json::Value> = sunk
+        .iter()
+        .map(|v| {
+            v.clone()
+                .declassify(|_| true)
+                .to_json()
+                .unwrap_or(serde_json::Value::Null)
+        })
+        .collect();
+    assert_eq!(
+        values,
+        [
+            serde_json::Value::Null,
+            json!(12345),
+            serde_json::Value::Null
+        ]
+    );
+}
+
+#[test]
+fn labeled_descriptor_getter_receives_labeled_this() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        let captured;
+        Object.defineProperty(Object.prototype, "value", {
+          configurable: true,
+          get() { captured = this; return 1; },
+        });
+        try {
+          Object.defineProperties({}, { a: lab({ secret: "x" }) });
+        } finally {
+          delete Object.prototype.value;
+        }
+        sink(captured.secret);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("x"), vec!["from:lab".to_owned()]));
+}
+
+#[test]
+fn set_like_keys_labeled_array_passes_labeled_this_to_patched_symbol_iterator() {
+    let (sunk, _, result) = lab_sinks(
+        &[],
+        r#"
+        const orig = Array.prototype[Symbol.iterator];
+        let captured;
+        Array.prototype[Symbol.iterator] = function () {
+          captured = this;
+          return orig.call(this);
+        };
+        try {
+          const other = { size: 2, has() { return false }, keys() { return lab([7, 8]); } };
+          sink([...new Set([1]).union(other)]);
+        } finally {
+          Array.prototype[Symbol.iterator] = orig;
+        }
+        sink(captured[0]);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[1], (json!(7), vec!["from:lab".to_owned()]));
+}
+
+#[test]
+fn frozen_array_same_value_redefine_keeps_labels_and_null_next_throws() {
+    let (sunk, _, result) = tag_sinks(
+        &[],
+        r#"
+        const a = [tag("a", 1)];
+        Object.freeze(a);
+        Object.defineProperty(a, 0, { value: 1 });
+        sink(a[0]);
+
+        const it = [10, 20].values();
+        it.next = tag("n", undefined);
+        let msg = "";
+        try {
+          Iterator.from({ [Symbol.iterator]() { return tag("it", it); } }).toArray();
+        } catch (e) { msg = e.name; }
+        sink(msg);
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(1), vec!["from:a".to_owned()]));
+    assert_eq!(sunk[1], (json!("TypeError"), vec![]));
+}
+
+#[test]
+fn repeated_save_restore_of_labeled_map_keys_does_not_grow_snapshot() {
+    let (rt, _, _) = tag_runtime(&[]);
+    let (session, init) = rt.session(
+        r#"
+        const m = new Map();
+        const s = new Set();
+        for (let i = 0; i < 20; i++) {
+          const k = tag("k", "key_" + i);
+          m.set(k, i);
+          s.add(k);
+        }
+        "#,
+        &psychoscript::ProgramOptions::new(),
+    );
+    assert!(init.result.is_ok(), "{:?}", init.result);
+    let first = session.save().unwrap();
+    let first_bytes = psychoscript::to_bytes(&first).len();
+    let mut cur = first;
+    for _ in 0..4 {
+        let restored = rt.restore_session(&cur).unwrap();
+        cur = restored.save().unwrap();
+    }
+    let final_bytes = psychoscript::to_bytes(&cur).len();
+    assert_eq!(
+        final_bytes, first_bytes,
+        "snapshot size must not grow across restores"
+    );
 }

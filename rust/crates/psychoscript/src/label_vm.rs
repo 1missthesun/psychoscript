@@ -2119,8 +2119,62 @@ impl Vm {
         next: Value,
     ) -> Result<Option<Value>, Value> {
         let (inner, set) = self.unlabel(it);
+        let builtin = matches!(
+            inner,
+            Value::Obj(id)
+                if matches!(
+                    self.heap[id as usize].kind,
+                    Kind::ArrayIter { .. }
+                        | Kind::MapIter { .. }
+                        | Kind::StrIter { .. }
+                        | Kind::ListIter { .. }
+                        | Kind::Generator(_)
+                        | Kind::AsyncFromSync { .. }
+                        | Kind::IterHelper(_)
+                        | Kind::ExoticIter { .. }
+                )
+        );
+        if !builtin {
+            let direct = self.nullish_through(&next);
+            let f = if direct {
+                let next = self.names.next;
+                self.calling_member(it, next)?
+            } else {
+                next
+            };
+            let r = self.call_counted_through(&f, *it, &[])?;
+            let r = self.relabel_from(it, r);
+            return self.iter_step_result_labeled(r);
+        }
+        // A labeled `next` read from a labeled iterator is called through `Callee`, never silently stripped.
+        if next.is_lbl() {
+            self.decide(DecisionKind::Callee, self.set_of(&next), None)?;
+        }
         let next = self.unlabel(&next).0;
-        match self.iter_step_with(&inner, next)? {
+        let generator = matches!(
+            inner,
+            Value::Obj(id) if matches!(self.heap[id as usize].kind, Kind::Generator(_))
+        );
+        if generator
+            && (next.is_nullish()
+                || matches!(
+                    next,
+                    Value::Obj(f) if matches!(self.heap[f as usize].kind, Kind::Native { .. })
+                ))
+        {
+            // Advancing a labeled generator resumes program code: the hook decides on its labels.
+            self.decide(DecisionKind::Callee, set, None)?;
+        }
+        let id = inner.as_obj().unwrap_or(0);
+        let v = if next.is_nullish()
+            || matches!(next, Value::Obj(f) if matches!(self.heap[f as usize].kind, Kind::Native { .. }))
+        {
+            self.iter_step_with(&inner, next)?
+        } else {
+            // An overridden `next` on a labeled built-in iterator is called with the labeled iterator as `this`.
+            self.iter_step_call(id, *it, next, false)?
+        };
+        match v {
             Some(v) => self.labeled_item(&inner, v, set).map(Some),
             None => Ok(None),
         }
@@ -3401,7 +3455,13 @@ impl Vm {
         });
         w.active = true;
         self.set_wrapped(sub, Some(w));
-        Ok((w.op, w.sub))
+        match crate::native::for_of_labeled_tag(w.op, w.sub) {
+            Some(tag) => Ok((
+                crate::native::NativeOp::Iteration,
+                crate::iteration::FOR_OF_LABELED + tag,
+            )),
+            None => Ok((w.op, w.sub)),
+        }
     }
 
     /// After a native frame's step, with labels on: a labeled frame's result carries the labels its built-in met
@@ -3520,5 +3580,75 @@ fn op_name(code: u8, extra: u32, extra2: u32) -> &'static str {
         TO_STR => "String",
         IN => "in",
         _ => "operation",
+    }
+}
+
+impl Vm {
+    /// A method read through a labeled value: own properties are labeled, a method found on the prototype is not,
+    /// and a program getter is called with the labeled receiver (as `Op::GetMethod` does).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn get_stepping_method(
+        &mut self,
+        v: &Value,
+        key: crate::object::Atom,
+    ) -> Result<crate::accessors::Got, Value> {
+        if !v.is_lbl() {
+            return self.get_stepping_value(v, key);
+        }
+        let (inner, set) = self.unlabel(v);
+        let outer = self.op_access;
+        self.op_access = true;
+        let r = self.get(&inner, key);
+        self.op_access = outer;
+        let r = r?;
+        match self.getter_hit.take() {
+            Some(g) => {
+                self.stack.push(Slot::pack(g));
+                self.stack.push(Slot::pack(*v));
+                Ok(crate::accessors::Got::Call(
+                    crate::native::Step::CallUncounted(0),
+                ))
+            }
+            None => {
+                let own = matches!(inner, Value::Obj(id) if self.has_own(id, key));
+                let r = if own { self.relabel(r, set) } else { r };
+                Ok(crate::accessors::Got::Value(r))
+            }
+        }
+    }
+
+    /// Calls `f` as `next` with `receiver`, then reads its result object: the reference steps its own iterators and
+    /// helpers without a call; any other `next` is called as bytecode calls it.
+    pub(crate) fn iter_step_call(
+        &mut self,
+        id: Id,
+        receiver: Value,
+        f: Value,
+        direct: bool,
+    ) -> Result<Option<Value>, Value> {
+        let r = if match self.heap[id as usize].kind {
+            Kind::IterHelper(_) => true,
+            Kind::ExoticIter { .. } => direct,
+            _ => false,
+        } {
+            self.call_through(&f, receiver, &[])?
+        } else {
+            self.call_counted_through(&f, receiver, &[])?
+        };
+        let Value::Obj(rid) = r else {
+            if r.is_lbl() {
+                return self.iter_step_result_labeled(r);
+            }
+            return Err(self.type_error("Iterator next() result must be an object."));
+        };
+        let done = self.names.done;
+        let d = self.get_calling(rid, done)?;
+        let d = self.done_labeled(d)?;
+        if self.truthy(&d) {
+            return Ok(None);
+        }
+        let value = self.names.value;
+        Ok(Some(self.get_calling(rid, value)?))
     }
 }

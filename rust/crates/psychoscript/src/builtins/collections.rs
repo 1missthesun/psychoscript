@@ -184,11 +184,11 @@ impl ForOf for FillCollection {
             return Ok(Flow::Next);
         }
         fuel::native(vm);
-        if !matches!(x, Value::Obj(_)) {
+        if vm.obj_through(x).is_none() {
             return Err(vm.type_error("new Map(...) expects [key, value] pairs as entry objects."));
         }
         match crate::native::read_entry(vm, fr, x, FOR_OF_SLOTS + 1)? {
-            Ok((k, v)) => Ok(map_entry(vm, id, k, v)),
+            Ok((k, v)) => map_entry(vm, id, k, v),
             Err(flow) => Ok(flow),
         }
     }
@@ -196,7 +196,7 @@ impl ForOf for FillCollection {
     fn returned(vm: &mut Vm, fr: Frame, r: crate::value::Slot) -> Result<Flow, Value> {
         let id = fr.slot(vm, FOR_OF_SLOTS).obj().unwrap_or(0);
         match crate::native::entry_read(vm, fr, r.get(), FOR_OF_SLOTS + 1)? {
-            Ok((k, v)) => Ok(map_entry(vm, id, k, v)),
+            Ok((k, v)) => map_entry(vm, id, k, v),
             Err(flow) => Ok(flow),
         }
     }
@@ -207,12 +207,13 @@ impl ForOf for FillCollection {
 }
 
 /// One entry of `new Map(iterable)`, read.
-fn map_entry(vm: &mut Vm, id: Id, k: Value, v: Value) -> Flow {
+fn map_entry(vm: &mut Vm, id: Id, k: Value, v: Value) -> Result<Flow, Value> {
+    vm.ask_map_key_if_labeled(&k)?;
     let key = vm.map_key(&k);
     let entry_key = vm.map_entry_key(key, k);
     map_table(vm, id).set(key, entry_key, v);
     fuel::native(vm);
-    Flow::Next
+    Ok(Flow::Next)
 }
 
 fn map_ctor(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res {

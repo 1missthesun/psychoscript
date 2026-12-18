@@ -222,6 +222,11 @@ impl Vm {
 
     #[inline(never)]
     pub fn get_obj(&mut self, id: Id, key: Atom) -> Value {
+        self.get_obj_with_receiver(id, key, Value::Obj(id))
+    }
+
+    #[inline(never)]
+    pub(crate) fn get_obj_with_receiver(&mut self, id: Id, key: Atom, receiver: Value) -> Value {
         let mut cur = id;
         loop {
             let o = &self.heap[cur as usize];
@@ -295,7 +300,12 @@ impl Vm {
                     return p.value();
                 }
                 let pair = p.value();
-                return self.accessor_read(pair, Value::Obj(id), key);
+                let recv = if self.is_program_accessor(pair) {
+                    receiver
+                } else {
+                    Value::Obj(id)
+                };
+                return self.accessor_read(pair, recv, key);
             }
             match o.proto() {
                 Some(p) => cur = p,
@@ -2427,6 +2437,142 @@ impl Vm {
         }
     }
 
+    /// Whether `v` is an object, seeing through a labeled value.
+    #[inline(always)]
+    pub(crate) fn obj_through(&self, v: Value) -> Option<Id> {
+        #[cfg(feature = "labels")]
+        if v.is_lbl() {
+            return self.obj_through_labeled(v);
+        }
+        v.as_obj()
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn obj_through_labeled(&self, v: Value) -> Option<Id> {
+        self.see_through(v).as_obj()
+    }
+
+    /// Whether `v` is null or undefined, seeing through a labeled value.
+    #[inline(always)]
+    pub(crate) fn nullish_through(&self, v: &Value) -> bool {
+        #[cfg(feature = "labels")]
+        if v.is_lbl() {
+            return self.nullish_through_labeled(v);
+        }
+        v.is_nullish()
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn nullish_through_labeled(&self, v: &Value) -> bool {
+        self.see_through(*v).is_nullish()
+    }
+
+    /// `v` with the labels of `from` added.
+    #[inline(always)]
+    pub(crate) fn relabel_from(&mut self, from: &Value, v: Value) -> Value {
+        #[cfg(feature = "labels")]
+        if from.is_lbl() {
+            return self.relabel_from_labeled(from, v);
+        }
+        let _ = from;
+        v
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn relabel_from_labeled(&mut self, from: &Value, v: Value) -> Value {
+        self.relabel(v, self.set_of(from))
+    }
+
+    /// Reads property `key` of `v` calling a program getter inline, with the labels of a labeled `v`.
+    #[inline(always)]
+    pub(crate) fn calling_member(&mut self, v: &Value, key: Atom) -> Res {
+        let r = self.get_calling_value(v, key)?;
+        Ok(self.relabel_from(v, r))
+    }
+
+    /// `get_calling` of object `v` (object id `id`), seeing through a labeled value.
+    #[inline(always)]
+    pub(crate) fn calling_member_obj(&mut self, v: &Value, id: Id, key: Atom) -> Res {
+        #[cfg(feature = "labels")]
+        if v.is_lbl() {
+            return self.calling_member_obj_labeled(v, key);
+        }
+        let _ = v;
+        self.get_calling(id, key)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn calling_member_obj_labeled(&mut self, v: &Value, key: Atom) -> Res {
+        let r = self.get_calling_value(v, key)?;
+        Ok(self.relabel(r, self.set_of(v)))
+    }
+
+    /// `get_stepping` of object `v` (object id `id`), seeing through a labeled value.
+    #[inline(always)]
+    pub(crate) fn get_stepping_any(
+        &mut self,
+        v: &Value,
+        id: Id,
+        key: Atom,
+    ) -> Result<crate::accessors::Got, Value> {
+        #[cfg(feature = "labels")]
+        if v.is_lbl() {
+            return self.get_stepping_any_labeled(v, key);
+        }
+        let _ = v;
+        self.get_stepping(id, key)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn get_stepping_any_labeled(
+        &mut self,
+        v: &Value,
+        key: Atom,
+    ) -> Result<crate::accessors::Got, Value> {
+        self.get_stepping_value(v, key)
+    }
+
+    /// `call_counted` of a possibly labeled function: the hook decides `Callee` first.
+    #[inline(always)]
+    pub(crate) fn call_counted_through(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
+        #[cfg(feature = "labels")]
+        if f.is_lbl() {
+            return self.call_counted_through_labeled(f, this, args);
+        }
+        self.call_counted(f, this, args)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn call_counted_through_labeled(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
+        let (inner, set) = self.unlabel(f);
+        self.decide(crate::labels::DecisionKind::Callee, set, None)?;
+        self.call_counted(&inner, this, args)
+    }
+
+    /// Asks `MapKey` for a labeled key of a collection constructor's entry.
+    #[inline(always)]
+    pub(crate) fn ask_map_key_if_labeled(&mut self, k: &Value) -> Result<(), Value> {
+        #[cfg(feature = "labels")]
+        if k.is_lbl() {
+            let set = self.set_of(k);
+            self.decide(crate::labels::DecisionKind::MapKey, set, None)?;
+        }
+        let _ = k;
+        Ok(())
+    }
+
     // Inlined in the dispatch loop (see `Vm::new_object`).
     #[inline]
     pub fn type_of(&self, v: &Value) -> &'static str {
@@ -2582,9 +2728,16 @@ impl Vm {
     pub(crate) fn callable_through(&self, f: &Value) -> bool {
         #[cfg(feature = "labels")]
         if f.is_lbl() {
-            return self.is_callable(&self.see_through(*f));
+            return self.callable_through_labeled(f);
         }
         self.is_callable(f)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn callable_through_labeled(&self, f: &Value) -> bool {
+        self.is_callable(&self.see_through(*f))
     }
 
     /// `call` of what `callable_through` said can be called: a labeled function once the hook allows it.
@@ -2592,11 +2745,18 @@ impl Vm {
     pub(crate) fn call_through(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
         #[cfg(feature = "labels")]
         if f.is_lbl() {
-            let (inner, set) = self.unlabel(f);
-            self.decide(crate::labels::DecisionKind::Callee, set, None)?;
-            return self.call(&inner, this, args);
+            return self.call_through_labeled(f, this, args);
         }
         self.call(f, this, args)
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn call_through_labeled(&mut self, f: &Value, this: Value, args: &[Value]) -> Res {
+        let (inner, set) = self.unlabel(f);
+        self.decide(crate::labels::DecisionKind::Callee, set, None)?;
+        self.call(&inner, this, args)
     }
 
     /// `truthy` of a flag a built-in keeps (a property descriptor's, a decoder's option): with labels, a labeled one
@@ -2992,17 +3152,17 @@ impl Vm {
 
     /// Calls an iterator method that is present, which must be a function returning an object with a `next`
     /// method.
-    fn open_with(&mut self, f: &Value, v: &Value) -> Res {
-        if !self.is_callable(f) {
+    pub(crate) fn open_with(&mut self, f: &Value, v: &Value) -> Res {
+        if !self.callable_through(f) {
             return Err(self.type_error("Iterator method must be a function."));
         }
-        let it = self.call(f, *v, &[])?;
-        let Value::Obj(id) = it else {
+        let it = self.call_through(f, *v, &[])?;
+        let Some(id) = self.obj_through(it) else {
             return Err(self.type_error("Iterator method result must be an object."));
         };
         let nk = self.names.next;
-        let next = self.get_calling(id, nk)?;
-        if !self.is_callable(&next) {
+        let next = self.calling_member_obj(&it, id, nk)?;
+        if !self.callable_through(&next) {
             return Err(self.type_error("Iterator next must be a function."));
         }
         // The `next` read, for the record its caller keeps (`Vm::record_next_of`): a getter is called once.
@@ -3033,8 +3193,12 @@ impl Vm {
                 | Kind::StrIter { .. }
                 | Kind::ListIter { .. } => true,
                 _ => {
-                    self.has_program_getter(*id, SYM_ITERATOR)
-                        || !self.get_obj(*id, SYM_ITERATOR).is_nullish()
+                    if self.has_program_getter(*id, SYM_ITERATOR) {
+                        true
+                    } else {
+                        let f = self.get_obj(*id, SYM_ITERATOR);
+                        !self.nullish_through(&f)
+                    }
                 }
             },
             _ => false,
@@ -3107,7 +3271,7 @@ impl Vm {
                     return Ok(Value::Obj(self.alloc(Obj::new(Some(proto), k))));
                 }
                 let f = self.get_calling(*id, SYM_ITERATOR)?;
-                if !f.is_nullish() {
+                if !self.nullish_through(&f) {
                     return self.open_with(&f, v);
                 }
             }
@@ -3189,7 +3353,7 @@ impl Vm {
         cached_next: Value,
         missing: u32,
     ) -> Result<Option<Value>, Value> {
-        if let Value::Obj(id) = it
+        if let Some(id) = self.obj_through(it)
             && let Kind::AsyncFromSync { sync, next } = self.heap[id as usize].kind
         {
             // The adapter's `throw` and `return` are natives, each called for fifty (`next` was charged by the caller).
@@ -3209,12 +3373,12 @@ impl Vm {
                 entered?;
                 return Ok(Some(Value::Undef));
             }
-            self.get_calling_value(&it, name)?
+            self.calling_member(&it, name)?
         };
-        if kind != REQ_NEXT && m.is_nullish() {
+        if kind != REQ_NEXT && self.nullish_through(&m) {
             return Ok(None);
         }
-        if kind != REQ_NEXT && !self.is_callable(&m) {
+        if kind != REQ_NEXT && !self.callable_through(&m) {
             let name = self.request_name(kind);
             let name = self.atoms.text(name).to_owned();
             return Err(self.type_error(&format!("Iterator {name} must be a function.")));
@@ -3231,7 +3395,8 @@ impl Vm {
             Some(a) => std::slice::from_ref(a),
             None => &[],
         };
-        self.call(&m, it, args).map(Some)
+        let r = self.call_through(&m, it, args)?;
+        Ok(Some(self.relabel_from(&it, r)))
     }
 
     /// Whether a call of `f` as bytecode makes it runs a closure (through any bound functions), which costs one
@@ -3261,6 +3426,11 @@ impl Vm {
     /// an object.
     pub fn iter_result_parts(&mut self, r: &Value, kind: u8) -> Result<(Value, bool), Value> {
         let Value::Obj(rid) = r else {
+            if_labels! {
+                if r.is_lbl() {
+                    return self.iter_result_parts_labeled(r, kind);
+                }
+            }
             let name = self.request_name(kind);
             let name = self.atoms.text(name).to_owned();
             return Err(self.type_error(&format!("Iterator {name}() result must be an object.")));
@@ -3273,6 +3443,24 @@ impl Vm {
         }
         let done = self.truthy(&d);
         Ok((self.get_calling(*rid, vk)?, done))
+    }
+
+    /// `iter_result_parts` of a result object that is labeled: both fields carry its labels.
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn iter_result_parts_labeled(&mut self, r: &Value, kind: u8) -> Result<(Value, bool), Value> {
+        let Some(_rid) = self.obj_through(*r) else {
+            let name = self.request_name(kind);
+            let name = self.atoms.text(name).to_owned();
+            return Err(self.type_error(&format!("Iterator {name}() result must be an object.")));
+        };
+        let (dk, vk) = (self.names.done, self.names.value);
+        let d = self.calling_member(r, dk)?;
+        let d = self.done_labeled(d)?;
+        let done = self.truthy(&d);
+        let v = self.calling_member(r, vk)?;
+        Ok((v, done))
     }
 
     /// GetIterator for `for await` (`ITER_FOR_AWAIT`) or an async generator's `yield*` (`ITER_DELEGATE`), with the
@@ -3291,7 +3479,7 @@ impl Vm {
                 return self.open_async_by_getter(*v, slot, ctx);
             }
             let f = self.get_obj(*id, SYM_ASYNC_ITERATOR);
-            if !f.is_nullish() {
+            if !self.nullish_through(&f) {
                 if self.calls_program(&f) {
                     return self.open_async_by_call(f, *v, slot, None);
                 }
@@ -3334,10 +3522,32 @@ impl Vm {
                 return Ok(Err((method, open)));
             }
         }
-        let Value::Obj(sync) = self.get_iterator_in(v, ctx)? else {
+        let it = self.get_iterator_in(v, ctx)?;
+        let Some(sync) = self.obj_through(it) else {
             return Err(self.type_error("Iterator method result must be an object."));
         };
         self.fuel(open);
+        #[cfg(feature = "labels")]
+        if it.is_lbl() {
+            let next = match self.record_next_of(v, &it)? {
+                Value::Undef => {
+                    let nk = self.names.next;
+                    self.calling_member(&it, nk)?
+                }
+                next => next,
+            };
+            let set = self.set_of(&it);
+            let helper = crate::builtins::iterator::label_helper(self, it, next, set);
+            let sync = helper.as_obj().unwrap_or(0);
+            let proto = self.realm.async_from_sync_proto;
+            return Ok(Ok(Value::Obj(self.alloc(Obj::new(
+                Some(proto),
+                Kind::AsyncFromSync {
+                    sync,
+                    next: Slot::pack(Value::Undef),
+                },
+            )))));
+        }
         let next = self.record_next_of(v, &Value::Obj(sync))?;
         let proto = self.realm.async_from_sync_proto;
         Ok(Ok(Value::Obj(self.alloc(Obj::new(
@@ -3359,8 +3569,8 @@ impl Vm {
             REQ_NEXT => self.sync_step(made, sync, arg, next),
             _ => {
                 let name = self.request_name(kind);
-                let m = self.get_calling(sync, name)?;
-                if m.is_nullish() {
+                let m = self.calling_member_obj(&sv, sync, name)?;
+                if self.nullish_through(&m) {
                     if kind == REQ_RETURN {
                         let r = self.iter_result(arg.unwrap_or_default(), true);
                         self.resolve_promise(made, r);
@@ -3414,7 +3624,7 @@ impl Vm {
                         None => &[],
                     };
                     // `$vmAsyncFromSync` calls it as bytecode calls it.
-                    self.call_counted(&m, sv, args)
+                    self.call_counted_through(&m, sv, args)
                         .and_then(|r| self.iter_result_parts(&r, kind))
                         .map(Some)
                 }
@@ -3462,7 +3672,7 @@ impl Vm {
         }
         let m = if next.is_nullish() {
             let nk = self.names.next;
-            self.get_calling_value(&it, nk)?
+            self.calling_member_obj(&it, sync, nk)?
         } else {
             next
         };
@@ -3476,9 +3686,9 @@ impl Vm {
             None => &[],
         };
         let r = if generator {
-            self.call(&m, it, args)?
+            self.call_through(&m, it, args)?
         } else {
-            self.call_counted(&m, it, args)?
+            self.call_counted_through(&m, it, args)?
         };
         self.iter_result_parts(&r, REQ_NEXT).map(Some)
     }
@@ -3488,32 +3698,33 @@ impl Vm {
     /// `Vm::entered`.
     #[inline(never)]
     pub fn async_close(&mut self, it: Value, skip: u32) -> Result<Option<Value>, Value> {
-        match it {
-            Value::Undef | Value::Null => Ok(None),
-            Value::Obj(id)
-                if !matches!(self.heap[id as usize].kind, Kind::AsyncFromSync { .. }) =>
-            {
-                let rk = self.names.return_;
-                if let Some(entered) = self.method_by_call(it, rk, REQ_RETURN, None, true, skip) {
-                    entered?;
-                    return Ok(Some(Value::Undef));
-                }
-                let m = self.get_calling_value(&it, rk)?;
-                if m.is_nullish() {
-                    return Ok(None);
-                }
-                if !self.is_callable(&m) {
-                    return Err(self.type_error("Iterator return must be a function."));
-                }
-                if self.calls_program(&m) {
-                    self.delegate_by_call(m, it, None)?;
-                    return Ok(Some(Value::Undef));
-                }
-                // The reference calls it as bytecode calls it.
-                self.call_counted(&m, it, &[]).map(Some)
-            }
-            _ => self.delegate_call(it, REQ_RETURN, None, Value::Undef, 0),
+        if matches!(it, Value::Undef | Value::Null) {
+            return Ok(None);
         }
+        if let Some(id) = self.obj_through(it)
+            && !matches!(self.heap[id as usize].kind, Kind::AsyncFromSync { .. })
+        {
+            let rk = self.names.return_;
+            if let Some(entered) = self.method_by_call(it, rk, REQ_RETURN, None, true, skip) {
+                entered?;
+                return Ok(Some(Value::Undef));
+            }
+            let m = self.calling_member(&it, rk)?;
+            if self.nullish_through(&m) {
+                return Ok(None);
+            }
+            if !self.callable_through(&m) {
+                return Err(self.type_error("Iterator return must be a function."));
+            }
+            if self.calls_program(&m) {
+                self.delegate_by_call(m, it, None)?;
+                return Ok(Some(Value::Undef));
+            }
+            // The reference calls it as bytecode calls it.
+            let r = self.call_counted_through(&m, it, &[])?;
+            return Ok(Some(self.relabel_from(&it, r)));
+        }
+        self.delegate_call(it, REQ_RETURN, None, Value::Undef, skip)
     }
 
     #[inline(never)]
@@ -3538,6 +3749,28 @@ impl Vm {
             _ => {
                 let next = self.names.next;
                 self.get_calling_value(it, next)
+            }
+        }
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_next_labeled(&mut self, it: &Value) -> Res {
+        let Some(id) = self.obj_through(*it) else {
+            return Ok(Value::Undef);
+        };
+        match self.heap[id as usize].kind {
+            Kind::ArrayIter { .. }
+            | Kind::MapIter { .. }
+            | Kind::StrIter { .. }
+            | Kind::ListIter { .. }
+            | Kind::ExoticIter { .. }
+            | Kind::Generator(_)
+            | Kind::AsyncFromSync { .. } => Ok(Value::Undef),
+            _ => {
+                let next = self.names.next;
+                self.calling_member(it, next)
             }
         }
     }
@@ -3650,11 +3883,16 @@ impl Vm {
                     Kind::ExoticIter { .. } => direct,
                     _ => false,
                 } {
-                    self.call(&f, *it, &[])?
+                    self.call_through(&f, *it, &[])?
                 } else {
-                    self.call_counted(&f, *it, &[])?
+                    self.call_counted_through(&f, *it, &[])?
                 };
                 let Value::Obj(rid) = r else {
+                    if_labels! {
+                        if r.is_lbl() {
+                            return self.iter_step_result_labeled(r);
+                        }
+                    }
                     return Err(self.type_error("Iterator next() result must be an object."));
                 };
                 let done = self.names.done;
@@ -3671,14 +3909,29 @@ impl Vm {
         }
     }
 
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn iter_step_result_labeled(&mut self, r: Value) -> Result<Option<Value>, Value> {
+        if self.obj_through(r).is_none() {
+            return Err(self.type_error("Iterator next() result must be an object."));
+        }
+        let done = self.names.done;
+        let d = self.calling_member(&r, done)?;
+        let d = self.done_labeled(d)?;
+        if self.truthy(&d) {
+            return Ok(None);
+        }
+        let value = self.names.value;
+        Ok(Some(self.calling_member(&r, value)?))
+    }
+
     #[inline(never)]
     pub fn iter_close(&mut self, it: &Value) -> Result<(), Value> {
         let Value::Obj(id) = it else {
-            if_labels! {
-                if let Value::Lbl(_) = it {
-                    let inner = self.unlabel(it).0;
-                    return self.iter_close(&inner);
-                }
+            #[cfg(feature = "labels")]
+            if it.is_lbl() {
+                return self.iter_close_labeled(it);
             }
             return Ok(());
         };
@@ -3696,14 +3949,50 @@ impl Vm {
             _ => {
                 let ret = self.names.return_;
                 let f = self.get_calling(id, ret)?;
-                if f.is_nullish() {
+                if self.nullish_through(&f) {
                     return Ok(());
                 }
-                if !self.is_callable(&f) {
+                if !self.callable_through(&f) {
                     return Err(self.type_error("Iterator return must be a function."));
                 }
-                let r = self.call(&f, *it, &[])?;
-                if !matches!(r, Value::Obj(_)) {
+                let r = self.call_through(&f, *it, &[])?;
+                if self.obj_through(r).is_none() {
+                    return Err(self.type_error("Iterator return() result must be an object."));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(feature = "labels")]
+    #[cold]
+    #[inline(never)]
+    fn iter_close_labeled(&mut self, it: &Value) -> Result<(), Value> {
+        let Some(id) = self.obj_through(*it) else {
+            return Ok(());
+        };
+        match &self.heap[id as usize].kind {
+            Kind::Generator(GenState::Suspended(_)) => {
+                self.decide(crate::labels::DecisionKind::Callee, self.set_of(it), None)?;
+                self.resume_generator(id, 1, Value::Undef)?;
+                Ok(())
+            }
+            Kind::Generator(_)
+            | Kind::ArrayIter { .. }
+            | Kind::MapIter { .. }
+            | Kind::StrIter { .. }
+            | Kind::ListIter { .. } => Ok(()),
+            _ => {
+                let ret = self.names.return_;
+                let f = self.calling_member_obj(it, id, ret)?;
+                if self.nullish_through(&f) {
+                    return Ok(());
+                }
+                if !self.callable_through(&f) {
+                    return Err(self.type_error("Iterator return must be a function."));
+                }
+                let r = self.call_through(&f, *it, &[])?;
+                if self.obj_through(r).is_none() {
                     return Err(self.type_error("Iterator return() result must be an object."));
                 }
                 Ok(())

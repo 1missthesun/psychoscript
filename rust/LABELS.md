@@ -177,6 +177,10 @@ the operands.
 | A constructor's `return` | a labeled object is returned with its labels; a labeled `undefined` or non-object falling back to `this` carries both sets |
 | Writing through a labeled object (`o.k = v`) | the write reaches the object; what is stored keeps its own labels |
 | Storing a labeled value (in an object, an array, a Map or Set, as a key too, a closure) | kept with its labels |
+| An iterator result object that is labeled | its `done` and `value` carry its labels, and reading `done` asks `Iterate` |
+| A labeled iterator object returned by `[Symbol.iterator]()` or `[Symbol.asyncIterator]()` | reading its `next` and `return` asks `Callee`, and each value it gives carries its labels |
+| Labeled entry pairs in `new Map`, `new WeakMap` and `Object.fromEntries` | the key and value read from the pair carry its labels |
+| A labeled `[Symbol.iterator]` or `[Symbol.asyncIterator]` method, or a labeled getter or setter in a property descriptor | called through `Callee`; the descriptor keeps the accessor labeled |
 | `delete o.k` through a labeled object, `delete o[k]` with `k` labeled | labeled boolean |
 | Destructuring (`const { a } = o`, `const [x, y] = arr`) | each binding labeled |
 | Object spread and rest (`{ ...o }`, `{ ...s }` of a labeled string, `const { a, ...rest } = o`) | the object it makes and each copied value labeled, also when nothing is copied |
@@ -206,8 +210,8 @@ itself; refused, the failure is thrown there.
 | `&&`, `\|\|` | `Logical` |
 | `??`, `?.`, a default value (`(a = 1) => a`, `const { a = 1 } = o`) | `Nullish` |
 | `for-of`, `for-in`, `for await`, `yield*`, a spread (`[...arr]`, `f(...arr)`), a rest element, a callback built-in (`map`, `forEach`, `reduce`, ...) on a labeled array, an iterator result's labeled `done`, `apply` with a labeled argument list or `length` | `Iterate` |
-| `o[k]`, `o[k] = v`, `delete o[k]`, `k in o`, `super[k]`, a computed key in a literal or class, with `k` labeled | `Key` |
-| `Map`/`Set`/`WeakMap`/`WeakSet` `get`, `set`, `has`, `delete`, `add`, `getOrInsert` with a labeled key | `MapKey` |
+| `o[k]`, `o[k] = v`, `delete o[k]`, `k in o`, `super[k]`, a computed key in a literal or class, an `Object.fromEntries` entry's key, with `k` labeled | `Key` |
+| `Map`/`Set`/`WeakMap`/`WeakSet` `get`, `set`, `has`, `delete`, `add`, `getOrInsert` with a labeled key, and a `new Map`/`new WeakMap` entry's labeled key | `MapKey` |
 | Calling or `new`-ing a labeled function, `class D extends C` with `C` labeled, `call`/`apply`/`bind` of one, a labeled callback given to a built-in, a labeled thenable's `then`, a labeled `then` or `toJSON` function | `Callee` |
 | `throw` of a labeled value | `Throw` |
 | `sort` of labeled values, or with a comparator that returns one | `Sort` |
@@ -310,3 +314,7 @@ Instructions retired (callgrind) on the 9 standard programs, against `dev`:
   run past 16 million of them ends as out of memory.
 - A built-in the hook allowed to keep a labeled value where its labels can't follow (`Builtin`) keeps it without them:
   allowing it is the host's declassification.
+- An async generator's `yield*` over a labeled iterator carries no labels and asks no `Callee` for it.
+- The `Map` and `Set` constructors do not ask `MapKey` for every key they store: `new Map` asks when an entry's read
+  key is labeled (as the weak constructors do), but `new Set(iterable)` stores a labeled entry without a `MapKey`
+  decision.
