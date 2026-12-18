@@ -83,6 +83,10 @@ pub enum HelperOp {
     /// no labeled one (`yield*`, `for await`, see `label_vm.rs`).
     #[cfg(feature = "labels")]
     Label(u32),
+    /// A lazy iterator over the indexes of a labeled array-like object, each value relabeled with this set. `iter`
+    /// is the object and `next` holds its length as a number.
+    #[cfg(feature = "labels")]
+    ArrayLike(u32),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -266,6 +270,12 @@ fn primed(vm: &mut Vm, iter: Value, next: Value, op: HelperOp) -> Value {
 #[cfg(feature = "labels")]
 pub(crate) fn label_helper(vm: &mut Vm, iter: Value, next: Value, set: u32) -> Value {
     new_helper(vm, iter, next, HelperOp::Label(set))
+}
+
+/// A lazy iterator over the indexes of a labeled array-like object, yielding each value relabeled with `set`.
+#[cfg(feature = "labels")]
+pub(crate) fn array_like_helper(vm: &mut Vm, target: Value, length: f64, set: u32) -> Value {
+    new_helper(vm, target, Value::Num(length), HelperOp::ArrayLike(set))
 }
 
 fn new_helper(vm: &mut Vm, iter: Value, next: Value, op: HelperOp) -> Value {
@@ -526,6 +536,11 @@ fn helper_return(vm: &mut Vm, this: Value, _args: &[Value], callee: Id) -> Res {
     // its loops close their iterator records, the inner one of `flatMap` first.
     let started = h.state == HelperState::Suspended;
     h.state = HelperState::Done;
+    // An array-like helper has no iterator record to close.
+    #[cfg(feature = "labels")]
+    if matches!(h.op, HelperOp::ArrayLike(_)) {
+        return Ok(vm.iter_result(Value::Undef, true));
+    }
     let inner = match &mut h.op {
         HelperOp::FlatMap(_, slot) => slot.take(),
         _ => None,
@@ -573,6 +588,9 @@ const READ_FLAT: usize = 3;
 /// The `return` of the iterator being closed: `closeIterator`'s first read, or the close's.
 const READ_SOURCE_RETURN: usize = 4;
 const READ_RETURN: usize = 5;
+/// An array-like helper's element read.
+#[cfg(feature = "labels")]
+const READ_LIKE: usize = 6;
 
 // Where a helper's frame is: what the call it waits on, if any, is for. A generator's phase follows its call's.
 const START: usize = 0;
@@ -584,6 +602,9 @@ const CALLBACK: usize = 5;
 const FLAT_OPEN: usize = 6;
 /// Closing the source after a failure, which it throws once closed whatever the close does.
 const CLOSE_THROW: usize = 7;
+/// An array-like helper waiting on a getter for its next element.
+#[cfg(feature = "labels")]
+const LIKE_ITEM: usize = 11;
 /// The prelude's `closeIterator(source)`, before the first value.
 const CLOSE_SOURCE: usize = 8;
 /// `return()` closing `flatMap`'s inner record, then the source.
@@ -656,6 +677,8 @@ fn helper_input(vm: &mut Vm, fr: Frame, input: Input) -> Result<Step, Value> {
         },
         Input::Threw(e) => match phase {
             OUTER_CALL | OUTER_GEN => Err(e),
+            #[cfg(feature = "labels")]
+            LIKE_ITEM => Err(e),
             INNER_CALL | INNER_GEN | CALLBACK | FLAT_OPEN => close_throw(vm, fr, e),
             _ => closed(vm, fr, Err(e)),
         },
@@ -758,6 +781,15 @@ fn read_returned(vm: &mut Vm, fr: Frame, reading: usize, v: Value) -> Result<Ste
         READ_FLAT => {
             let r = fr.get(vm, ITEM);
             flat_method(vm, fr, r, v)
+        }
+        #[cfg(feature = "labels")]
+        READ_LIKE => {
+            let set = match helper_mut(vm, helper_of(vm, fr)).op {
+                HelperOp::ArrayLike(set) => set,
+                _ => 0,
+            };
+            let v = vm.relabel(v, set);
+            out(vm, fr, Some(v))
         }
         READ_SOURCE_RETURN => {
             #[cfg(feature = "labels")]
@@ -880,6 +912,42 @@ enum Stepped {
 fn next_loop(vm: &mut Vm, fr: Frame) -> Result<Step, Value> {
     let id = helper_of(vm, fr);
     loop {
+        #[cfg(feature = "labels")]
+        let like = {
+            let h = helper_mut(vm, id);
+            match h.op {
+                HelperOp::ArrayLike(set) => Some((
+                    h.iter,
+                    h.counter,
+                    match h.next {
+                        Value::Num(n) => n,
+                        _ => 0.0,
+                    },
+                    set,
+                )),
+                _ => None,
+            }
+        };
+        #[cfg(feature = "labels")]
+        if let Some((iter, index, length, set)) = like {
+            back_edge(vm, fr);
+            if index >= length {
+                return out(vm, fr, None);
+            }
+            let key = vm.intern_key(&(index as u64).to_string())?;
+            helper_mut(vm, id).counter = index + 1.0;
+            return match vm.get_stepping_value_relabeled(&iter, key, set)? {
+                Got::Value(v) => {
+                    let v = vm.relabel(v, set);
+                    out(vm, fr, Some(v))
+                }
+                Got::Call(step) => {
+                    fr.set_index(vm, PHASE, LIKE_ITEM);
+                    fr.set_index(vm, READING, READ_LIKE);
+                    Ok(step)
+                }
+            };
+        }
         let h = helper_mut(vm, id);
         let (iter, next, site) = (h.iter, h.next, h.site);
         if let HelperOp::FlatMap(_, Some((inner, inext))) = h.op {
@@ -967,6 +1035,8 @@ fn apply(vm: &mut Vm, fr: Frame, id: Id, item: Value) -> Result<Option<Step>, Va
             fr.set_index(vm, BACK, 1);
             f
         }
+        #[cfg(feature = "labels")]
+        HelperOp::ArrayLike(_) => return Err(vm.type_error("Invalid array-like helper state")),
     };
     helper_mut(vm, id).counter += 1.0;
     fr.set(vm, ITEM, item);

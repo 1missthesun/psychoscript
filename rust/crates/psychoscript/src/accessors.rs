@@ -796,6 +796,8 @@ impl Vm {
         self.get_calling_with(id, key, Value::Obj(id))
     }
 
+    /// `get_calling` with `receiver` as the `this` a program getter is called with (labeled when the read came
+    /// through a labeled value).
     pub(crate) fn get_calling_with(&mut self, id: Id, key: Atom, receiver: Value) -> Res {
         // Restored after, for the instruction whose read this is part of (a key's conversion).
         let outer = self.op_access;
@@ -865,6 +867,31 @@ impl Vm {
         let r = self.get(v, key);
         self.op_access = outer;
         Ok(self.got(r?, *v))
+    }
+
+    /// `get_stepping_value` for a labeled array-like element: a program getter is called with `v` relabeled with
+    /// `set` as its receiver (`this`), so what it reads from `this` carries the labels.
+    #[cfg(feature = "labels")]
+    pub(crate) fn get_stepping_value_relabeled(
+        &mut self,
+        v: &Value,
+        key: Atom,
+        set: u32,
+    ) -> Result<Got, Value> {
+        let outer = self.op_access;
+        self.op_access = true;
+        let r = self.get(v, key);
+        self.op_access = outer;
+        let r = r?;
+        match self.getter_hit.take() {
+            Some(g) => {
+                self.stack.push(Slot::pack(g));
+                let receiver = self.relabel(*v, set);
+                self.stack.push(Slot::pack(receiver));
+                Ok(Got::Call(Step::CallUncounted(0)))
+            }
+            None => Ok(Got::Value(r)),
+        }
     }
 
     fn got(&mut self, v: Value, receiver: Value) -> Got {

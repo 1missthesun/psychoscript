@@ -459,14 +459,206 @@ fn array_from_async(vm: &mut Vm, this: Value, args: &[Value], callee: Id) -> Res
             fields: origin,
         })),
     ));
-    let mut slots = vec![Value::Obj(f), this, Value::Num(args.len() as f64)];
-    slots.extend_from_slice(args);
-    vm.enter_native(
-        crate::native::NativeOp::Invoke,
-        callee,
-        Value::Undef,
-        &slots,
-    )
+    #[cfg(feature = "labels")]
+    {
+        let (items, mapper, this_arg, source_set, touched) = match from_async_args(vm, args)? {
+            Ok(args) => args,
+            Err(rejected) => return Ok(rejected),
+        };
+        // With no labels touched, keep the plain frame the unlabeled build uses (its saved state resumes in it).
+        if !touched {
+            let mut slots = vec![Value::Obj(f), this, Value::Num(args.len() as f64)];
+            slots.extend_from_slice(args);
+            return vm.enter_native(
+                crate::native::NativeOp::Invoke,
+                callee,
+                Value::Undef,
+                &slots,
+            );
+        }
+        if source_set == 0 {
+            let argc = args.len().min(3);
+            let mut slots = vec![Value::Obj(f), this, Value::Num(argc as f64)];
+            slots.extend_from_slice(&[items, mapper, this_arg][..argc]);
+            return vm.enter_native(
+                crate::native::NativeOp::Invoke,
+                callee,
+                Value::Undef,
+                &slots,
+            );
+        }
+        let mut slots = vec![
+            Value::Obj(f),
+            this,
+            Value::Num(source_set as f64),
+            Value::Num(args.len().min(3) as f64),
+        ];
+        slots.extend_from_slice(&[items, mapper, this_arg]);
+        vm.enter_native_sub(
+            crate::native::NativeOp::Collections,
+            super::sets::FROM_ASYNC,
+            callee,
+            Value::Undef,
+            &slots,
+        )
+    }
+    #[cfg(not(feature = "labels"))]
+    {
+        let mut slots = vec![Value::Obj(f), this, Value::Num(args.len() as f64)];
+        slots.extend_from_slice(args);
+        vm.enter_native(
+            crate::native::NativeOp::Invoke,
+            callee,
+            Value::Undef,
+            &slots,
+        )
+    }
+}
+
+#[cfg(feature = "labels")]
+type FromAsyncArgs = Result<(Value, Value, Value, u32, bool), Value>;
+
+/// The promise a hook refusal of `Array.fromAsync` rejects with (or the failure the run aborts with).
+#[cfg(feature = "labels")]
+fn from_async_failure(vm: &mut Vm, e: Value, source_set: u32) -> Result<FromAsyncArgs, Value> {
+    if vm.fatal.is_some() {
+        return Err(e);
+    }
+    let p = vm.new_promise();
+    vm.locate_native(&e, vm.frames.len());
+    vm.reject(p, e);
+    let p = Value::Obj(p);
+    Ok(Err(if source_set != 0 {
+        vm.relabel(p, source_set)
+    } else {
+        p
+    }))
+}
+
+/// The length the prelude reads from a labeled array-like: `Math.min(Math.max(Math.trunc(+length) || 0, 0), MAX_SAFE_INTEGER)`, with `new Array(length)`'s range check. The `length` getter gets the labeled source as `this`; a labeled `length` asks `Iterate` and joins the source's labels.
+#[cfg(feature = "labels")]
+fn from_async_array_like_length(
+    vm: &mut Vm,
+    id: Id,
+    receiver: Value,
+    source_set: &mut u32,
+) -> Result<f64, Value> {
+    let lk = vm.names.length;
+    let lv = vm.get_calling_with(id, lk, receiver)?;
+    let (lv_inner, len_set) = vm.unlabel(&lv);
+    if len_set != 0 {
+        *source_set = vm.union(*source_set, len_set);
+        vm.decide(crate::labels::DecisionKind::Iterate, len_set, None)?;
+    }
+    let prim = if matches!(lv_inner, Value::Obj(_)) && !vm.is_opaque_operand(&lv_inner) {
+        let outer = std::mem::replace(&mut vm.convert_ok, false);
+        let lv_recv = vm.relabel(lv, *source_set);
+        let res = vm.primitive_of_with(&lv_inner, lv_recv, crate::ops::Hint::Number);
+        vm.convert_ok = outer;
+        let p = res?;
+        let (p_inner, p_set) = vm.unlabel(&p);
+        if p_set != 0 {
+            *source_set = vm.union(*source_set, p_set);
+            vm.decide(crate::labels::DecisionKind::Iterate, p_set, None)?;
+        }
+        p_inner
+    } else {
+        lv_inner
+    };
+    let n = vm.number_of(&prim)?;
+    let t = if n.is_nan() {
+        0.0
+    } else if n.is_infinite() {
+        n
+    } else {
+        n.trunc()
+    };
+    let t = if t == 0.0 { 0.0 } else { t };
+    let length = t.clamp(0.0, 9007199254740991.0);
+    if length > vm.gc.max_array_len as f64 {
+        return Err(vm.range_error("Invalid array length."));
+    }
+    Ok(length)
+}
+
+/// Unwraps `Array.fromAsync`'s labeled source and mapper, asking the hook for each. The source's labels are carried
+/// to its result; a sync iterable is wrapped lazily so the mapper sees its live values labeled, and an array-like
+/// object is wrapped lazily by index. A refusal rejects the returned promise (or aborts the run).
+#[cfg(feature = "labels")]
+fn from_async_args(vm: &mut Vm, args: &[Value]) -> Result<FromAsyncArgs, Value> {
+    let mut items = arg(args, 0);
+    let mut mapper = arg(args, 1);
+    let this_arg = arg(args, 2);
+    let (items_inner, items_set) = vm.unlabel(&items);
+    let items_labeled = items.is_lbl();
+    let mut set = if items_labeled { items_set } else { 0 };
+    let mut touched = items_labeled;
+    // The mapper is validated before the source is touched (`Symbol.asyncIterator`, `Symbol.iterator`, `length`).
+    if mapper.is_lbl() {
+        touched = true;
+        let (inner, ss) = vm.unlabel(&mapper);
+        if vm.is_callable(&inner)
+            && let Err(e) = vm.decide(crate::labels::DecisionKind::Callee, ss, None)
+        {
+            return from_async_failure(vm, e, set);
+        }
+        mapper = inner;
+    }
+    if !matches!(mapper, Value::Undef)
+        && let Err(e) = super::require_callback(vm, &mapper, "Array.fromAsync")
+    {
+        return from_async_failure(vm, e, set);
+    }
+    if items_labeled {
+        let inner = items_inner;
+        // A labeled source asks `Iterate`, whether it is iterable, array-like or a primitive.
+        if let Err(e) = vm.decide(crate::labels::DecisionKind::Iterate, set, None) {
+            return from_async_failure(vm, e, set);
+        }
+        let receiver = items;
+        if let Value::Obj(id) = inner {
+            // `for await` over a labeled async iterable fails closed (`rust/LABELS.md`).
+            let async_iter =
+                match vm.get_calling_with(id, crate::strings::SYM_ASYNC_ITERATOR, receiver) {
+                    Ok(v) => !vm.see_through(v).is_nullish(),
+                    Err(e) => return from_async_failure(vm, e, set),
+                };
+            if async_iter {
+                let e = vm.label_unsupported("An async iterator");
+                return from_async_failure(vm, e, set);
+            }
+            // A nullish `[Symbol.iterator]` (undefined or null, getter included) falls through to the array-like
+            // path; the getter gets the labeled source as `this`.
+            let method = match vm.get_calling_with(id, crate::strings::SYM_ITERATOR, receiver) {
+                Ok(v) => v,
+                Err(e) => return from_async_failure(vm, e, set),
+            };
+            if !vm.see_through(method).is_nullish() {
+                // The same lazy labeled iterator `for await` uses over a labeled sync iterable: live mutation and
+                // sparse elements are kept, and every yielded value carries the source's labels.
+                match vm.label_iterator_from_method(&inner, method, set) {
+                    Ok(labeled) => items = labeled,
+                    Err(e) => return from_async_failure(vm, e, set),
+                }
+            } else if !vm.is_namespace(id) {
+                let length = match from_async_array_like_length(vm, id, receiver, &mut set) {
+                    Ok(n) => n,
+                    Err(e) => return from_async_failure(vm, e, set),
+                };
+                items = crate::builtins::iterator::array_like_helper(vm, inner, length, set);
+            } else {
+                items = inner;
+            }
+        } else if matches!(inner, Value::Str(_)) {
+            match vm.label_iterator(&inner, set) {
+                Ok(labeled) => items = labeled,
+                Err(e) => return from_async_failure(vm, e, set),
+            }
+        } else {
+            items = inner;
+        }
+    }
+    Ok(Ok((items, mapper, this_arg, set, touched)))
 }
 
 /// `Array.fromAsync`, made when a program names `Array` (see `LAZY`).

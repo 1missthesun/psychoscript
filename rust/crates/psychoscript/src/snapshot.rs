@@ -37,9 +37,10 @@ pub const FORMAT: u64 = 4;
 
 /// The format of a state saved by a run with labels on (`label_vm.rs`): only a build with the `labels` feature reads it.
 /// A run with labels off saves `FORMAT` whatever the build. 6 since labeled text keeps where its labeled parts are, 7
-/// since a derived value keeps what made it (`lf`).
+/// since a derived value keeps what made it (`lf`), 8 since the labeled classes, `["arraylike", set]` helpers and
+/// `Array.fromAsync` frames.
 #[cfg(feature = "labels")]
-pub const LABELED_FORMAT: u64 = 7;
+pub const LABELED_FORMAT: u64 = 8;
 
 /// A run's saved state: plain JSON, with a `header` that says where it can resume. A state changed since it was saved
 /// is refused, by a hash of it in the header; the hash guards against damage, not forgery, so resume only states your
@@ -144,8 +145,13 @@ fn image() -> (Vm, usize) {
 fn holds_labels(vm: &Vm) -> bool {
     use crate::builtins::iterator::HelperOp;
     let relabels = |r: &Reaction| matches!(r, Reaction::Relabel { .. });
-    let labeled_frame =
-        |k: &FrameKind| matches!(k, FrameKind::Native(crate::native::NativeOp::Labeled, _));
+    let labeled_frame = |k: &FrameKind| match k {
+        FrameKind::Native(crate::native::NativeOp::Labeled, _) => true,
+        FrameKind::Native(crate::native::NativeOp::Collections, sub) => {
+            *sub == crate::builtins::sets::FROM_ASYNC
+        }
+        _ => false,
+    };
     let saved_labeled = |s: &SavedFrame| {
         s.frame
             .iter()
@@ -154,7 +160,9 @@ fn holds_labels(vm: &Vm) -> bool {
     };
     vm.heap.iter().any(|o| match &o.kind {
         Kind::Labeled { .. } | Kind::LabeledText(_) | Kind::LabeledFrom(_) => true,
-        Kind::IterHelper(h) => matches!(h.op, HelperOp::Label(_)),
+        Kind::IterHelper(h) => {
+            matches!(h.op, HelperOp::Label(_) | HelperOp::ArrayLike(_))
+        }
         Kind::Promise(p) => p.reactions.iter().any(relabels),
         Kind::Generator(
             crate::object::GenState::Suspended(s) | crate::object::GenState::Running(s),
@@ -1537,6 +1545,8 @@ impl Enc<'_> {
                     ]),
                     #[cfg(feature = "labels")]
                     HelperOp::Label(set) => json!(["label", set]),
+                    #[cfg(feature = "labels")]
+                    HelperOp::ArrayLike(set) => json!(["arraylike", set]),
                 };
                 let state = match h.state {
                     HelperState::Start => 0,
@@ -2755,6 +2765,9 @@ struct Dec<'p> {
     coros_len: usize,
     protos: usize,
     sources: Vec<Arc<crate::bytecode::ModuleSource>>,
+    /// The label sets restored for this state.
+    #[cfg(feature = "labels")]
+    label_sets: usize,
     /// The objects that are labeled values: only `"l"` refers to one, and `"l"` to nothing else.
     #[cfg(feature = "labels")]
     labeled: rustc_hash::FxHashSet<u32>,
@@ -3055,6 +3068,12 @@ impl Dec<'_> {
                         .map_err(|_| invalid("a native frame's step is unknown."))?,
                     None => 0,
                 };
+                #[cfg(not(feature = "labels"))]
+                if op == crate::native::NativeOp::Collections
+                    && sub == crate::builtins::sets::FROM_ASYNC
+                {
+                    return Err(invalid("a fromAsync frame requires labels."));
+                }
                 FrameKind::Native(op, sub)
             }
             Some("a") => FrameKind::Async(self.coro_id(at(kind, 1)?)?),
@@ -3592,8 +3611,32 @@ impl Dec<'_> {
                     ),
                     #[cfg(feature = "labels")]
                     Some("label") => HelperOp::Label(u32_(at(op, 1)?)?),
+                    #[cfg(feature = "labels")]
+                    Some("arraylike") => HelperOp::ArrayLike(u32_(at(op, 1)?)?),
                     _ => return Err(invalid("an iterator helper is unknown.")),
                 };
+                let iter = self.val(f(1)?)?;
+                let next = self.val(f(2)?)?;
+                let counter = unnum(f(4)?)?;
+                #[cfg(feature = "labels")]
+                if let HelperOp::ArrayLike(set) = &op {
+                    let length_ok = matches!(
+                        next,
+                        Value::Num(n)
+                            if n.is_finite()
+                                && n >= 0.0
+                                && n.fract() == 0.0
+                                && n <= 9_007_199_254_740_991.0
+                    );
+                    if *set == 0
+                        || *set as usize >= self.label_sets
+                        || !matches!(iter, Value::Obj(_))
+                        || !length_ok
+                        || !(counter.is_finite() && counter >= 0.0 && counter.fract() == 0.0)
+                    {
+                        return Err(invalid("an array-like iterator helper is malformed."));
+                    }
+                }
                 let state = match uint(f(5)?)? {
                     0 => HelperState::Start,
                     1 => HelperState::Suspended,
@@ -3601,10 +3644,10 @@ impl Dec<'_> {
                     _ => HelperState::Done,
                 };
                 Kind::IterHelper(Box::new(Helper {
-                    iter: self.val(f(1)?)?,
-                    next: self.val(f(2)?)?,
+                    iter,
+                    next,
                     op,
-                    counter: unnum(f(4)?)?,
+                    counter,
                     state,
                     site: self.val(f(6)?)?,
                 }))
@@ -3686,7 +3729,10 @@ impl Dec<'_> {
     }
 }
 
-fn frame_slots(frame: &Frame) -> usize {
+fn frame_slots(vm: &Vm, frame: &Frame) -> usize {
+    if is_from_async_frame(vm, frame) {
+        return 7;
+    }
     match frame.kind {
         FrameKind::Native(..) => 0,
         _ => frame.func.nlocals as usize,
@@ -3875,7 +3921,13 @@ fn validate_handlers(
 
 /// Checks a saved frame's stack segment, its parked frames and its handlers fit the slots they carry, with the
 /// first frame's base at `first_base` slots into the segment.
-fn validate_saved_at(vm: &Vm, saved: &SavedFrame, first_base: usize, sort: SortCheck<'_>) -> R<()> {
+fn validate_saved_at(
+    vm: &Vm,
+    saved: &SavedFrame,
+    first_base: usize,
+    sort: SortCheck<'_>,
+    label_sets: usize,
+) -> R<()> {
     let Some(first) = saved.frame.as_deref() else {
         if !saved.handlers.is_empty() || !saved.above.is_empty() || !saved.splits.is_empty() {
             return Err(invalid(
@@ -3916,10 +3968,17 @@ fn validate_saved_at(vm: &Vm, saved: &SavedFrame, first_base: usize, sort: SortC
         Vec::with_capacity(saved.above.len() + 1);
     let mut region_len = split.first().map_or(stack_len, |s| s.1 as usize);
     validate_frame_base(first, first_base, region_len)?;
+    validate_from_async_frame(
+        vm,
+        first,
+        &saved.stack[..region_len],
+        first_base,
+        label_sets,
+    )?;
     layout.push((first, first_base, region_len, 0, 0));
     let mut region = 0usize;
     let mut region_start = 0usize;
-    let mut prev: Option<(usize, usize)> = Some((first_base, frame_slots(first)));
+    let mut prev: Option<(usize, usize)> = Some((first_base, frame_slots(vm, first)));
     for (i, frame) in saved.above.iter().enumerate() {
         if region < split.len() && split[region].0 as usize == i {
             region += 1;
@@ -3938,12 +3997,19 @@ fn validate_saved_at(vm: &Vm, saved: &SavedFrame, first_base: usize, sort: SortC
         }
         .ok_or_else(|| invalid("a frame's stack slot is out of range."))?;
         validate_frame_base(frame, base_off, region_len)?;
+        validate_from_async_frame(
+            vm,
+            frame,
+            &saved.stack[region_start..region_start + region_len],
+            base_off,
+            label_sets,
+        )?;
         if let Some((prev_base, prev_slots)) = prev
             && base_off < prev_base.saturating_add(prev_slots).saturating_add(2)
         {
             return Err(invalid("a frame's stack slot is out of range."));
         }
-        prev = Some((base_off, frame_slots(frame)));
+        prev = Some((base_off, frame_slots(vm, frame)));
         layout.push((frame, base_off, region_len, region_start, region));
     }
     for (i, &(frame, base_off, region_len, region_start, region_id)) in layout.iter().enumerate() {
@@ -4022,8 +4088,9 @@ fn validate_saved_coroutine(
     running: &mut rustc_hash::FxHashSet<Id>,
     active_coros: &rustc_hash::FxHashSet<u32>,
     sort: SortCheck<'_>,
+    label_sets: usize,
 ) -> R<()> {
-    validate_saved_at(vm, saved, 2, sort)?;
+    validate_saved_at(vm, saved, 2, sort, label_sets)?;
     let Some(first) = saved.frame.as_deref() else {
         if !saved.stack.is_empty() {
             return Err(invalid("a saved frame without a frame holds a stack."));
@@ -4074,8 +4141,13 @@ fn validate_saved_coroutine(
 
 /// Checks a running generator's kept resumer state: it has no frame of its own and holds nothing a resume would
 /// install on another frame.
-fn validate_running_generator(vm: &Vm, saved: &SavedFrame, sort: SortCheck<'_>) -> R<()> {
-    validate_saved_at(vm, saved, 2, sort)?;
+fn validate_running_generator(
+    vm: &Vm,
+    saved: &SavedFrame,
+    sort: SortCheck<'_>,
+    label_sets: usize,
+) -> R<()> {
+    validate_saved_at(vm, saved, 2, sort, label_sets)?;
     if saved.frame.is_some() {
         return Err(invalid("a running generator holds a frame."));
     }
@@ -4084,18 +4156,22 @@ fn validate_running_generator(vm: &Vm, saved: &SavedFrame, sort: SortCheck<'_>) 
 
 /// Checks every generator's and async generator's saved frame once the heap is decoded, so a sort frame can check
 /// its receiver's kind.
-fn validate_generators(vm: &Vm, sort: SortCheck<'_>) -> R<()> {
+fn validate_generators(vm: &Vm, sort: SortCheck<'_>, label_sets: usize) -> R<()> {
     for o in vm.heap.iter() {
         match &o.kind {
             Kind::Generator(GenState::Suspended(saved)) => {
-                validate_suspended_generator(vm, saved, sort)?;
+                validate_suspended_generator(vm, saved, sort, label_sets)?;
             }
             Kind::Generator(GenState::Running(saved)) => {
-                validate_running_generator(vm, saved, sort)?;
+                validate_running_generator(vm, saved, sort, label_sets)?;
             }
             Kind::AsyncGenerator(a) => match &a.state {
-                GenState::Suspended(saved) => validate_suspended_generator(vm, saved, sort)?,
-                GenState::Running(saved) => validate_running_generator(vm, saved, sort)?,
+                GenState::Suspended(saved) => {
+                    validate_suspended_generator(vm, saved, sort, label_sets)?
+                }
+                GenState::Running(saved) => {
+                    validate_running_generator(vm, saved, sort, label_sets)?
+                }
                 GenState::Done => {}
             },
             _ => {}
@@ -4106,9 +4182,14 @@ fn validate_generators(vm: &Vm, sort: SortCheck<'_>) -> R<()> {
 
 /// Checks a suspended generator's saved frame: resuming keeps its stored base in its own stack, with no parked
 /// frames of its own.
-fn validate_suspended_generator(vm: &Vm, saved: &SavedFrame, sort: SortCheck<'_>) -> R<()> {
+fn validate_suspended_generator(
+    vm: &Vm,
+    saved: &SavedFrame,
+    sort: SortCheck<'_>,
+    label_sets: usize,
+) -> R<()> {
     let first_base = saved.frame.as_deref().map_or(2, |frame| frame.base);
-    validate_saved_at(vm, saved, first_base, sort)?;
+    validate_saved_at(vm, saved, first_base, sort, label_sets)?;
     if saved.frame.is_none() {
         return Err(invalid("a suspended generator has no frame."));
     }
@@ -4125,6 +4206,7 @@ fn validate_active_frames(
     running: &mut rustc_hash::FxHashSet<Id>,
     active_coros: &mut rustc_hash::FxHashSet<u32>,
     sort: SortCheck<'_>,
+    label_sets: usize,
 ) -> R<()> {
     let frames = &vm.frames;
     let handlers = vm.handlers_ref();
@@ -4164,12 +4246,13 @@ fn validate_active_frames(
         let mut prev: Option<(usize, usize)> = None;
         for (offset, frame) in frames[start..end].iter().enumerate() {
             validate_frame_base(frame, frame.base, seg_len)?;
+            validate_from_async_frame(vm, frame, region_stack, frame.base, label_sets)?;
             if let Some((prev_base, prev_slots)) = prev
                 && frame.base < prev_base.saturating_add(prev_slots).saturating_add(2)
             {
                 return Err(invalid("a frame's stack slot is out of range."));
             }
-            prev = Some((frame.base, frame_slots(frame)));
+            prev = Some((frame.base, frame_slots(vm, frame)));
             segment_lens[start + offset] = seg_len;
             let i = start + offset;
             let frame_end = if i + 1 < end {
@@ -4339,6 +4422,70 @@ fn validate_heap_cycles(vm: &Vm) -> R<()> {
     Ok(())
 }
 
+/// Whether `frame` runs `Array.fromAsync` (`NativeOp::Collections`, `FROM_ASYNC`), directly or through the
+/// label wrapper its call made.
+fn is_from_async_frame(vm: &Vm, frame: &Frame) -> bool {
+    let _ = vm;
+    match frame.kind {
+        FrameKind::Native(crate::native::NativeOp::Collections, sub) => {
+            sub == crate::builtins::sets::FROM_ASYNC
+        }
+        #[cfg(feature = "labels")]
+        FrameKind::Native(crate::native::NativeOp::Labeled, sub) => vm
+            .labels
+            .as_deref()
+            .and_then(|l| l.frames.borrow().get(sub as usize).copied().flatten())
+            .is_some_and(|w| {
+                w.op == crate::native::NativeOp::Collections
+                    && w.sub == crate::builtins::sets::FROM_ASYNC
+            }),
+        _ => false,
+    }
+}
+
+/// Checks an `Array.fromAsync` frame's slots in its stack segment: a nonzero source label set in the restored
+/// table, an argument count of 1..=3, and the three argument slots it keeps.
+fn validate_from_async_frame(
+    vm: &Vm,
+    frame: &Frame,
+    stack: &[Slot],
+    base: usize,
+    label_sets: usize,
+) -> R<()> {
+    if !is_from_async_frame(vm, frame) {
+        return Ok(());
+    }
+    if label_sets == 0 {
+        return Err(invalid(
+            "a state without labels cannot hold a fromAsync frame.",
+        ));
+    }
+    let Some(slots) = stack.get(base..base.saturating_add(7)) else {
+        return Err(invalid("a fromAsync frame's stack slot is out of range."));
+    };
+    match slots[2].get() {
+        Value::Num(n)
+            if n.is_finite() && n >= 1.0 && n.fract() == 0.0 && (n as usize) < label_sets => {}
+        _ => return Err(invalid("a fromAsync frame's label set is out of range.")),
+    }
+    let argc = match slots[3].get() {
+        Value::Num(n) if n.is_finite() && n.fract() == 0.0 && (1.0..=3.0).contains(&n) => {
+            n as usize
+        }
+        _ => {
+            return Err(invalid(
+                "a fromAsync frame's argument count is out of range.",
+            ));
+        }
+    };
+    if 4 + argc > stack.len().saturating_sub(base) {
+        return Err(invalid(
+            "a fromAsync frame's argument count is out of range.",
+        ));
+    }
+    Ok(())
+}
+
 /// Checks that every restored promise-combinator reaction names an existing combinator and an index and outstanding
 /// count that fit its result list.
 fn validate_comb_reactions(vm: &Vm) -> R<()> {
@@ -4431,12 +4578,23 @@ pub fn header(snapshot: &Snapshot) -> R<Restored> {
     let s = &snapshot.0;
     let format = s.get("format").and_then(J::as_u64);
     #[cfg(feature = "labels")]
-    let format = format
-        .filter(|f| *f == LABELED_FORMAT)
-        .map(|_| FORMAT)
-        .or(format);
+    let labeled = format == Some(LABELED_FORMAT);
+    #[cfg(not(feature = "labels"))]
+    let labeled = false;
+    #[cfg(feature = "labels")]
+    let format = format.map(|f| if f == LABELED_FORMAT { FORMAT } else { f });
     if format != Some(FORMAT) {
         return Err(invalid("its format is unknown."));
+    }
+    let has_labels = s.get("state").and_then(|st| st.get("labels")).is_some();
+    if !labeled && has_labels {
+        return Err(invalid(
+            "a state without the labels format cannot hold labels.",
+        ));
+    }
+    #[cfg(feature = "labels")]
+    if labeled && !has_labels {
+        return Err(invalid("a labeled state has no labels."));
     }
     let header = field(s, "header")?;
     let build = field(header, "build")?.as_str().unwrap_or("");
@@ -4603,6 +4761,84 @@ fn restore_map_key(vm: &mut Vm, k: &Value) -> MapKey {
     vm.map_key(k)
 }
 
+/// Restores the label sets, running frames and crossed labels a state's `labels` block carries, before its frames
+/// and objects are validated, and gives how many label sets it has. A state without the block, or a runtime without
+/// labels, leaves the label state as it was and gives 0.
+#[cfg(feature = "labels")]
+fn restore_label_table(vm: &mut Vm, st: &J) -> R<usize> {
+    let Some(j) = st.get("labels") else {
+        return Ok(0);
+    };
+    let Some(l) = vm.labels.as_deref() else {
+        return Ok(0);
+    };
+    // A set is its labels, or (two numbers) the union of two sets before it.
+    let mut sets = Vec::new();
+    for s in field_list(j, "sets")? {
+        let pair = s
+            .as_array()
+            .filter(|p| p.len() == 2 && p.iter().all(J::is_number));
+        sets.push(match pair {
+            Some(p) => Err((u32_(&p[0])?, u32_(&p[1])?)),
+            None => Ok(labels_from(s)?),
+        });
+    }
+    if !matches!(sets.first(), Some(Ok(s)) if s.is_empty()) {
+        return Err(invalid("the label sets don't start with the empty one."));
+    }
+    let count = sets.len();
+    if !l.restore_sets(sets) {
+        return Err(invalid("a label set is out of range."));
+    }
+    let mut frames = Vec::new();
+    for f in field_list(j, "frames")? {
+        frames.push(match f {
+            J::Null => None,
+            f => {
+                let op = u16::try_from(uint(at(f, 0)?)?)
+                    .ok()
+                    .and_then(crate::native::NativeOp::from_code)
+                    .ok_or_else(|| invalid("a labeled frame's step is unknown."))?;
+                let sub = u16::try_from(uint(at(f, 1)?)?)
+                    .map_err(|_| invalid("a labeled frame's step is unknown."))?;
+                let set = u32_(at(f, 2)?)?;
+                let carry = u32_(at(f, 3)?)?;
+                let native = u32_(at(f, 4)?)?;
+                let store = at(f, 5)?
+                    .as_bool()
+                    .ok_or_else(|| invalid("a labeled frame is malformed."))?;
+                let allowed = u32_(at(f, 6)?)?;
+                let constructed = match f.get(7) {
+                    None => false,
+                    Some(c) => c
+                        .as_bool()
+                        .ok_or_else(|| invalid("a labeled frame is malformed."))?,
+                };
+                if [set, carry, allowed].iter().any(|s| *s as usize >= count) {
+                    return Err(invalid("a label set is out of range."));
+                }
+                Some(crate::label_vm::Wrapped::restored(
+                    op,
+                    sub,
+                    set,
+                    carry,
+                    native,
+                    store,
+                    allowed,
+                    constructed,
+                ))
+            }
+        });
+    }
+    *l.frames.borrow_mut() = frames;
+    let crossed = u32_(field(j, "crossed")?)?;
+    if crossed as usize >= count {
+        return Err(invalid("a label set is out of range."));
+    }
+    l.crossed.set(crossed);
+    Ok(count)
+}
+
 /// Fills `vm`, made fresh for the saved program (compiled, set up and loaded with no bindings), with the state.
 pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     let s = &snapshot.0;
@@ -4627,6 +4863,11 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         ));
     }
     let st = field(s, "state")?;
+    // The label sets and running frames are restored before the frames and objects that may name them.
+    #[cfg(feature = "labels")]
+    let label_sets = restore_label_table(vm, st)?;
+    #[cfg(not(feature = "labels"))]
+    let label_sets = 0usize;
 
     // Strings first: values refer to them.
     let mut texts = Vec::new();
@@ -4814,6 +5055,8 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
         protos: vm.protos.len(),
         sources: restored_sources,
         #[cfg(feature = "labels")]
+        label_sets,
+        #[cfg(feature = "labels")]
         labeled,
         pending_keys: std::cell::RefCell::new(Vec::new()),
         has_labels,
@@ -4947,8 +5190,14 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     let mut running_generators = rustc_hash::FxHashSet::default();
     let mut active_coros = rustc_hash::FxHashSet::default();
     let sort = dec.sort_check();
-    validate_generators(vm, sort)?;
-    validate_active_frames(vm, &mut running_generators, &mut active_coros, sort)?;
+    validate_generators(vm, sort, label_sets)?;
+    validate_active_frames(
+        vm,
+        &mut running_generators,
+        &mut active_coros,
+        sort,
+        label_sets,
+    )?;
     vm.globals = dec.vals(field(st, "globals")?)?;
     if vm.globals.len() != vm.global_names.len() {
         return Err(invalid("the program's globals do not match."));
@@ -4980,6 +5229,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                 &mut running_generators,
                 &active_coros,
                 sort,
+                label_sets,
             )?;
         }
     }
@@ -5017,70 +5267,7 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
     match (st.get("labels"), labeled) {
         #[cfg(feature = "labels")]
         (Some(j), Some(l)) => {
-            // A set is its labels, or (two numbers) the union of two sets before it.
-            let mut sets = Vec::new();
-            for s in field_list(j, "sets")? {
-                let pair = s
-                    .as_array()
-                    .filter(|p| p.len() == 2 && p.iter().all(J::is_number));
-                sets.push(match pair {
-                    Some(p) => Err((u32_(&p[0])?, u32_(&p[1])?)),
-                    None => Ok(labels_from(s)?),
-                });
-            }
-            if !matches!(sets.first(), Some(Ok(s)) if s.is_empty()) {
-                return Err(invalid("the label sets don't start with the empty one."));
-            }
-            let count = sets.len();
-            if !l.restore_sets(sets) {
-                return Err(invalid("a label set is out of range."));
-            }
-            let mut frames = Vec::new();
-            for f in field_list(j, "frames")? {
-                frames.push(match f {
-                    J::Null => None,
-                    f => {
-                        let op = u16::try_from(uint(at(f, 0)?)?)
-                            .ok()
-                            .and_then(crate::native::NativeOp::from_code)
-                            .ok_or_else(|| invalid("a labeled frame's step is unknown."))?;
-                        let sub = u16::try_from(uint(at(f, 1)?)?)
-                            .map_err(|_| invalid("a labeled frame's step is unknown."))?;
-                        let set = u32_(at(f, 2)?)?;
-                        let carry = u32_(at(f, 3)?)?;
-                        let native = u32_(at(f, 4)?)?;
-                        let store = at(f, 5)?
-                            .as_bool()
-                            .ok_or_else(|| invalid("a labeled frame is malformed."))?;
-                        let allowed = u32_(at(f, 6)?)?;
-                        let constructed = match f.get(7) {
-                            None => false,
-                            Some(c) => c
-                                .as_bool()
-                                .ok_or_else(|| invalid("a labeled frame is malformed."))?,
-                        };
-                        if [set, carry, allowed].iter().any(|s| *s as usize >= count) {
-                            return Err(invalid("a label set is out of range."));
-                        }
-                        Some(crate::label_vm::Wrapped::restored(
-                            op,
-                            sub,
-                            set,
-                            carry,
-                            native,
-                            store,
-                            allowed,
-                            constructed,
-                        ))
-                    }
-                });
-            }
-            *l.frames.borrow_mut() = frames;
-            let crossed = u32_(field(j, "crossed")?)?;
-            if crossed as usize >= count {
-                return Err(invalid("a label set is out of range."));
-            }
-            l.crossed.set(crossed);
+            let count = label_sets;
             let relabels = |r: &Reaction| match r {
                 Reaction::Relabel { set, .. } => *set,
                 _ => 0,
@@ -5091,7 +5278,8 @@ pub fn restore(vm: &mut Vm, snapshot: &Snapshot, program_hash: &str) -> R<()> {
                     Kind::LabeledText(t) => t.parts.iter().map(|p| p.set).fold(t.set, u32::max),
                     Kind::LabeledFrom(f) => f.inputs.iter().map(|i| i.1).fold(f.set, u32::max),
                     Kind::IterHelper(h) => match h.op {
-                        crate::builtins::iterator::HelperOp::Label(set) => set,
+                        crate::builtins::iterator::HelperOp::Label(set)
+                        | crate::builtins::iterator::HelperOp::ArrayLike(set) => set,
                         _ => 0,
                     },
                     Kind::Promise(p) => p.reactions.iter().map(relabels).max().unwrap_or(0),
@@ -7431,6 +7619,233 @@ mod tests {
             });
             let resumed = resume_rt.resume(&tampered).unwrap();
             assert!(resumed.run_resumable().is_ok());
+        }
+    }
+
+    /// The state of a run suspended while `Array.fromAsync` maps its labeled source.
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    fn suspended_from_async_state() -> (crate::Runtime, Snapshot) {
+        suspended_from_async_code(
+            r#"
+            Array.fromAsync(known("src", [1, 2]), (x) => {
+                let n = 0
+                while (true) { n++; ready() }
+            })
+        "#,
+        )
+    }
+
+    /// The state of a run suspended while `Array.fromAsync` maps `code`'s labeled source.
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    fn suspended_from_async_code(code: &str) -> (crate::Runtime, Snapshot) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        use crate::{Decision, ProgramOptions, RunOutcome, Runtime, Verdict};
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let sent = Arc::new(AtomicBool::new(false));
+        let rt = Runtime::make()
+            .labels(|_: &Decision<'_>| Ok(Verdict::Allow))
+            .globals(move |_| {
+                let tx = tx.clone();
+                let sent = sent.clone();
+                [
+                    (
+                        "known",
+                        HostValue::from(HostFunction::new(|args, _| {
+                            let v = args.get(1).cloned().unwrap_or_default();
+                            v.labeled(crate::Labels::new(["from:src"]))
+                        })),
+                    ),
+                    (
+                        "ready",
+                        HostValue::from(HostFunction::new(move |_, _| {
+                            if !sent.swap(true, Ordering::Relaxed) {
+                                let _ = tx.send(());
+                            }
+                            HostValue::Bool(true)
+                        })),
+                    ),
+                ]
+            });
+        let program = rt.program(code, &ProgramOptions::new());
+        let suspender = program.suspender();
+        let state = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                rx.recv().unwrap();
+                loop {
+                    match suspender.suspend(None) {
+                        Ok(RunOutcome::Suspended(s)) => return s.state,
+                        Ok(other) => panic!("expected a suspended run, got {other:?}"),
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("suspend failed: {}", e.message),
+                    }
+                }
+            });
+            let out = program.run_resumable().expect("not interrupted");
+            let state = h.join().unwrap();
+            assert!(matches!(out, RunOutcome::Suspended(_)));
+            state
+        });
+        (rt, state)
+    }
+
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    #[test]
+    fn forged_from_async_frame_label_set_and_argc_are_refused() {
+        let (rt, base_state) = suspended_from_async_state();
+        assert!(base_state.0["state"].get("labels").is_some());
+        for wrapped in [false, true] {
+            let mut base = 0;
+            let state = tamper_state(&base_state, |st| {
+                let handlers = st["handlers"].as_array().unwrap().len();
+                let stack = st["stack"].as_array_mut().unwrap();
+                base = stack.len() + 2;
+                stack.extend((0..9).map(|_| json!("u")));
+                stack[base + 2] = json!(1);
+                stack[base + 3] = json!(1);
+                let kind = if wrapped {
+                    let sub = st["labels"]["frames"].as_array().unwrap().len();
+                    st["labels"]["frames"].as_array_mut().unwrap().push(json!([
+                        crate::native::NativeOp::Collections.code(),
+                        crate::builtins::sets::FROM_ASYNC,
+                        0,
+                        0,
+                        0,
+                        false,
+                        0
+                    ]));
+                    json!(["x", crate::native::NativeOp::Labeled.code(), sub])
+                } else {
+                    json!([
+                        "x",
+                        crate::native::NativeOp::Collections.code(),
+                        crate::builtins::sets::FROM_ASYNC
+                    ])
+                };
+                st["frames"].as_array_mut().unwrap().push(json!([
+                    0,
+                    2,
+                    base,
+                    [],
+                    handlers,
+                    [],
+                    0,
+                    kind,
+                    false,
+                    u32::MAX
+                ]));
+            });
+            // A well-formed frame passes validation.
+            if let Err(e) = rt.resume(&state) {
+                panic!("wrapped={wrapped}: {}", e.message);
+            }
+            let source_set = base + 2;
+            let argc_slot = base + 3;
+            let tampered = tamper_state(&state, |st| {
+                st["stack"][source_set] = json!(999_999);
+            });
+            expect_restore_rejected(&rt, tampered, "fromAsync frame's label set");
+            for argc in [0, 4, 999_999] {
+                let tampered = tamper_state(&state, |st| {
+                    st["stack"][argc_slot] = json!(argc);
+                });
+                expect_restore_rejected(&rt, tampered, "fromAsync frame's argument count");
+            }
+        }
+    }
+
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    #[test]
+    fn a_state_without_labels_cannot_hold_a_from_async_frame() {
+        let (rt, state) = suspended_from_async_state();
+        let mut tampered = state.clone();
+        tampered.0["format"] = json!(FORMAT);
+        tampered.0["state"]
+            .as_object_mut()
+            .unwrap()
+            .remove("labels");
+        tampered.0["header"]["state"] = json!(state_hash(&tampered.0["state"]));
+        let e = rt.resume(&tampered).err().unwrap();
+        assert!(e.message.contains("labels"), "{}", e.message);
+
+        // A direct (unwrapped) FROM_ASYNC frame in a state without labels is refused too.
+        let (rt, state) =
+            suspended_state("Array.from([1], (x) => { let n = 0; while (true) { n++; tick() } })");
+        assert!(state.0["state"].get("labels").is_none());
+        let frame = state.0["state"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|f| f[7][0].as_str() == Some("x"))
+            .expect("a native frame");
+        let tampered = tamper_state(&state, |st| {
+            st["frames"][frame][7] = json!([
+                "x",
+                crate::native::NativeOp::Collections.code(),
+                crate::builtins::sets::FROM_ASYNC
+            ]);
+        });
+        let e = rt.resume(&tampered).err().unwrap();
+        assert!(e.message.contains("labels"), "{}", e.message);
+    }
+
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    #[test]
+    fn a_state_with_retained_labels_must_keep_the_labeled_format() {
+        let (rt, state) = suspended_from_async_state();
+        let mut tampered = state;
+        tampered.0["format"] = json!(FORMAT);
+        let e = rt.resume(&tampered).err().unwrap();
+        assert!(e.message.contains("labels"), "{}", e.message);
+    }
+
+    #[cfg(all(feature = "compiler", feature = "labels"))]
+    #[test]
+    fn forged_array_like_helper_state_is_refused() {
+        let (rt, state) = suspended_from_async_code(
+            r#"
+            Array.fromAsync(known("src", { length: 2, 0: 1, 1: 2 }), (x) => {
+                let n = 0
+                while (true) { n++; ready() }
+            })
+        "#,
+        );
+        let helper = state.0["state"]["heap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|o| {
+                o[3][0].as_str() == Some("ih") && o[3][3][0].as_str() == Some("arraylike")
+            })
+            .expect("an array-like iterator helper");
+        assert!(rt.resume(&state).is_ok());
+        let tampered = tamper_state(&state, |st| {
+            st["heap"][helper][3][3][1] = json!(0);
+        });
+        expect_restore_rejected(&rt, tampered, "array-like iterator helper");
+        let tampered = tamper_state(&state, |st| {
+            st["heap"][helper][3][3][1] = json!(999_999);
+        });
+        expect_restore_rejected(&rt, tampered, "array-like iterator helper");
+        let tampered = tamper_state(&state, |st| {
+            st["heap"][helper][3][1] = json!("u");
+        });
+        expect_restore_rejected(&rt, tampered, "array-like iterator helper");
+        for length in [json!(-1), json!(0.5), json!(9_007_199_254_740_992.0)] {
+            let tampered = tamper_state(&state, |st| {
+                st["heap"][helper][3][2] = length.clone();
+            });
+            expect_restore_rejected(&rt, tampered, "array-like iterator helper");
+        }
+        for counter in [json!(-1), json!(0.5)] {
+            let tampered = tamper_state(&state, |st| {
+                st["heap"][helper][3][4] = counter.clone();
+            });
+            expect_restore_rejected(&rt, tampered, "array-like iterator helper");
         }
     }
 }

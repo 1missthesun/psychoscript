@@ -2139,6 +2139,36 @@ impl Vm {
         Ok((it, next))
     }
 
+    /// `open_record` for a labeled source whose `[Symbol.iterator]` getter gets the source's labels on `this`.
+    #[cfg(feature = "labels")]
+    pub(crate) fn open_record_labeled(
+        &mut self,
+        v: &Value,
+        ctx: u8,
+        set: u32,
+    ) -> Result<(Value, Value), Value> {
+        let it = self.get_iterator_in_labeled(v, ctx, set)?;
+        let cost = self.open_fuel(v, ctx);
+        self.spend(cost);
+        let next = self.record_next_of(v, &it)?;
+        Ok((it, next))
+    }
+
+    /// `open_record` with an iterator method already read from `v` (with a labeled receiver when needed).
+    #[cfg(feature = "labels")]
+    pub(crate) fn open_record_with_method(
+        &mut self,
+        v: &Value,
+        ctx: u8,
+        method: &Value,
+    ) -> Result<(Value, Value), Value> {
+        let it = self.open_with(method, v)?;
+        let cost = self.open_fuel(v, ctx);
+        self.spend(cost);
+        let next = self.record_next_of(v, &it)?;
+        Ok((it, next))
+    }
+
     /// Starts a native `JSON.stringify` walk that stamps the objects it visits, unless one runs already: its stamp.
     pub(crate) fn start_json_walk(&mut self) -> Option<u32> {
         if self.json_walk != 0 {

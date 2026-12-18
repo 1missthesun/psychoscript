@@ -211,6 +211,14 @@ fn lab_runtime(refuse: &'static [&'static str]) -> (Runtime, Seen, Sunk) {
                     })),
                 ),
                 (
+                    "tag",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        let name = ctx.text(args.get(0)).unwrap_or_default().into_owned();
+                        let v = args.get(1);
+                        Ok(ctx.label(v, &labels(&[&format!("from:{name}")])))
+                    })),
+                ),
+                (
                     "sink",
                     HostValue::from(HostFunction::new(move |args, _| {
                         k.lock()
@@ -755,6 +763,50 @@ fn suspending_runtime(tick: &Tick, sunk: &Sunk, seen: &Seen) -> Runtime {
                     HostValue::from(HostFunction::new(|args, _| {
                         let name = args[0].as_str().unwrap_or("").to_owned();
                         HostValue::from(name.clone()).labeled(labels(&[&format!("secret:{name}")]))
+                    })),
+                ),
+                (
+                    "sink",
+                    HostValue::from(HostFunction::new(move |args, _| {
+                        k.lock()
+                            .unwrap()
+                            .push(args.into_iter().next().unwrap_or_default());
+                        HostValue::Undefined
+                    })),
+                ),
+                ("tick", tick.function()),
+            ]
+        })
+}
+
+/// `suspending_runtime` with the value helpers `known` and `lab`, for suspending inside `Array.fromAsync` and
+/// `Promise.all`.
+fn suspending_value_runtime(tick: &Tick, sunk: &Sunk, seen: &Seen) -> Runtime {
+    let (s, k, tick) = (seen.clone(), sunk.clone(), tick.clone());
+    Runtime::make()
+        .labels(move |d: &Decision<'_>| {
+            let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+            s.lock().unwrap().push((d.kind, names, d.location));
+            Ok(Verdict::Allow)
+        })
+        .globals(move |_| {
+            let k = k.clone();
+            [
+                (
+                    "known",
+                    HostValue::from(HostFunction::new(|args, _| {
+                        let name = args[0].as_str().unwrap_or("").to_owned();
+                        args.get(1)
+                            .cloned()
+                            .unwrap_or_default()
+                            .labeled(labels(&[&format!("from:{name}")]))
+                    })),
+                ),
+                (
+                    "lab",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        let v = args.get(0);
+                        Ok(ctx.label(v, &labels(&["from:lab"])))
                     })),
                 ),
                 (
@@ -2771,7 +2823,7 @@ fn a_state_s_labeled_text_is_checked_where_its_parts_are() {
     let state = suspended(
         r#"const url = `a-${secret("s")}-b`; const n = await tick(); sink(url); return n"#,
     );
-    assert_eq!(state.0["format"], json!(7));
+    assert_eq!(state.0["format"], json!(8));
     let tick = Tick::default();
     let (sunk, seen): (Sunk, Seen) = Default::default();
     let rt = suspending_runtime(&tick, &sunk, &seen);
@@ -3208,7 +3260,7 @@ fn a_state_s_derived_value_has_labels() {
     let (session, top) = rt.session(code, &psychoscript::ProgramOptions::new());
     assert!(top.result.is_ok(), "{:?}", top.result);
     let state = session.save().unwrap();
-    assert_eq!(state.0["format"], json!(7));
+    assert_eq!(state.0["format"], json!(8));
     let is_from =
         |j: &serde_json::Value| j.get(0).and_then(serde_json::Value::as_str) == Some("lf");
     let mut forged = state.clone();
@@ -6720,6 +6772,1775 @@ fn sort_and_to_sorted_treat_a_labeled_undefined_comparator_as_absent() {
     assert!(
         seen.iter()
             .all(|(k, l)| *k == DecisionKind::Sort && l == &vec!["from:cmp".to_owned()]),
+        "{seen:?}"
+    );
+}
+
+// ---------- Promise combinators, Promise/Map callbacks and callback built-ins (labels) ----------
+
+#[test]
+fn promise_combinators_iterate_labeled_iterables() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const all = await Promise.all(lab([Promise.resolve(1), 2]))
+        sink(all)
+        sink(all.length)
+        sink(await Promise.allSettled(known("s", [3])))
+        sink(await Promise.race(known("t", [4])))
+        sink(await Promise.any(known("u", [5])))
+        try { await Promise.any(lab([Promise.reject(new Error("x"))])) } catch (e) { sink(e) }
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!([1, 2]), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[1], (json!(2), vec!["from:lab".to_owned()]));
+    assert_eq!(
+        sunk[2],
+        (
+            json!([{ "status": "fulfilled", "value": 3 }]),
+            vec!["from:s".to_owned()]
+        )
+    );
+    assert_eq!(sunk[3], (json!(4), vec!["from:t".to_owned()]));
+    assert_eq!(sunk[4], (json!(5), vec!["from:u".to_owned()]));
+    assert_eq!(sunk[5].1, vec!["from:lab".to_owned()]);
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Iterate, vec!["from:lab".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:s".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:t".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:u".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:lab".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn refusing_iterate_rejects_each_promise_combinator() {
+    for (name, setup) in [
+        ("all", r#"Promise.all(lab([Promise.resolve(1)]))"#),
+        ("allSettled", r#"Promise.allSettled(lab([1]))"#),
+        ("any", r#"Promise.any(lab([1]))"#),
+        ("race", r#"Promise.race(lab([1]))"#),
+    ] {
+        let code = format!(
+            r#"
+            const p = {setup}
+            const out = await p.then(() => "ok", (e) => "caught:" + e.message)
+            return out
+            "#
+        );
+        let (sunk, seen, result) = lab_sinks(&["from:"], &code);
+        assert_eq!(result, Ok(json!("caught:Iterate on from:lab")), "{name}");
+        assert!(sunk.is_empty(), "{name}: {sunk:?}");
+        assert_eq!(
+            seen,
+            [(DecisionKind::Iterate, vec!["from:lab".to_owned()])],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn aborting_iterate_ends_a_promise_combinator() {
+    let rt = Runtime::make()
+        .labels(|d: &Decision<'_>| {
+            Ok(if d.kind == DecisionKind::Iterate {
+                Verdict::Abort(Failure::new("PlanCut", "cut here"))
+            } else {
+                Verdict::Allow
+            })
+        })
+        .globals(|_| {
+            [(
+                "known",
+                HostValue::from(HostFunction::new(|args, _| {
+                    let name = args[0].as_str().unwrap_or("").to_owned();
+                    args.get(1)
+                        .cloned()
+                        .unwrap_or_default()
+                        .labeled(labels(&[&format!("from:{name}")]))
+                })),
+            )]
+        });
+    let out = rt.execute(r#"Promise.all(known("r", [1])); return 1"#);
+    assert_eq!(out.result.unwrap_err().kind.name(), "PlanCut");
+}
+
+#[test]
+fn promise_combinators_describe_a_labeled_non_iterable_without_a_decision() {
+    let (sunk, seen, result) = sinks(
+        &[],
+        r#"
+        try { await Promise.all(known("r", 1)) } catch (e) { sink(e.message) }
+        sink("after".toUpperCase())
+        return "ok"
+        "#,
+    );
+    assert_eq!(result, Ok(json!("ok")));
+    assert_eq!(
+        sunk[0],
+        (
+            json!("Promise.all expects a synchronous iterable, received a number."),
+            vec![]
+        )
+    );
+    assert_eq!(sunk[1], (json!("AFTER"), vec![]));
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+#[test]
+fn promise_try_then_catch_finally_and_map_callbacks_ask_callee() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const a = await Promise.resolve(1).then(lab((x) => known("n", x + 1)))
+        sink(a)
+        const b = await Promise.reject(known("e", "x")).catch(lab((e) => e + "!"))
+        sink(b)
+        let cleaned = 0
+        const c = await Promise.resolve(known("r", 2)).finally(lab(() => { cleaned = 1; return known("f", 9) }))
+        sink(c)
+        sink(cleaned)
+        sink(await Promise.try(lab(() => known("t", 42))))
+        sink(await Promise.try(lab((x) => known("u", x + 1)), 4))
+        const m = new Map()
+        sink(m.getOrInsertComputed("a", lab(() => known("v", 1))))
+        sink(m.get("a"))
+        const wm = new WeakMap()
+        const k = {}
+        sink(wm.getOrInsertComputed(k, lab(() => known("w", 2))))
+        sink(wm.get(k))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(2), vec!["from:n".to_owned()]));
+    assert_eq!(sunk[1], (json!("x!"), vec!["from:e".to_owned()]));
+    assert_eq!(sunk[2], (json!(2), vec!["from:r".to_owned()]));
+    assert_eq!(sunk[3], (json!(1), vec![]));
+    assert_eq!(sunk[4], (json!(42), vec!["from:t".to_owned()]));
+    assert_eq!(sunk[5], (json!(5), vec!["from:u".to_owned()]));
+    assert_eq!(sunk[6], (json!(1), vec!["from:v".to_owned()]));
+    assert_eq!(sunk[7], (json!(1), vec!["from:v".to_owned()]));
+    assert_eq!(sunk[8], (json!(2), vec!["from:w".to_owned()]));
+    assert_eq!(sunk[9], (json!(2), vec!["from:w".to_owned()]));
+    assert_eq!(seen.len(), 7, "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|(kind, labels)| *kind == DecisionKind::Callee
+                && labels == &["from:lab".to_owned()]),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn refusing_callee_stops_promise_and_map_callbacks() {
+    for (name, code) in [
+        (
+            "then",
+            r#"
+            let ran = 0
+            try { Promise.resolve(1).then(lab((x) => { ran = 1; return x })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+        ),
+        (
+            "catch",
+            r#"
+            let ran = 0
+            try { Promise.reject(1).catch(lab((e) => { ran = 1; return e })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+        ),
+        (
+            "finally",
+            r#"
+            let ran = 0
+            try { Promise.resolve(1).finally(lab(() => { ran = 1 })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+        ),
+        (
+            "Map.getOrInsertComputed",
+            r#"
+            let ran = 0
+            try { new Map().getOrInsertComputed("a", lab(() => { ran = 1; return 1 })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+        ),
+        (
+            "WeakMap.getOrInsertComputed",
+            r#"
+            let ran = 0
+            const k = {}
+            try { new WeakMap().getOrInsertComputed(k, lab(() => { ran = 1; return 1 })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+        ),
+    ] {
+        let (sunk, seen, result) = lab_sinks(&["from:"], code);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        assert_eq!(sunk[0], (json!("Callee on from:lab"), vec![]), "{name}");
+        assert_eq!(sunk[1], (json!(0), vec![]), "{name}");
+        assert_eq!(
+            seen,
+            [(DecisionKind::Callee, vec!["from:lab".to_owned()])],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn refusing_callee_rejects_promise_try() {
+    let (sunk, seen, result) = lab_sinks(
+        &["from:"],
+        r#"
+        let ran = 0
+        const p = Promise.try(lab(() => { ran = 1; return 1 }))
+        const msg = await p.then(() => "ok", (e) => "caught:" + e.message)
+        sink(msg)
+        sink(ran)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!("caught:Callee on from:lab"), vec![]));
+    assert_eq!(sunk[1], (json!(0), vec![]));
+    assert_eq!(seen, [(DecisionKind::Callee, vec!["from:lab".to_owned()])]);
+}
+
+#[test]
+fn map_callbacks_with_labeled_receiver_and_key_decide_each() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const m = known("m", new Map())
+        sink(m.getOrInsertComputed(known("k", "a"), lab(() => known("v", 1))))
+        const p = lab(Promise.resolve(known("r", 1)))
+        const x = await p.then(lab((v) => v + 1))
+        sink(x)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0],
+        (
+            json!(1),
+            vec![
+                "from:k".to_owned(),
+                "from:m".to_owned(),
+                "from:v".to_owned()
+            ]
+        )
+    );
+    assert_eq!(
+        sunk[1],
+        (json!(2), vec!["from:lab".to_owned(), "from:r".to_owned()])
+    );
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::MapKey, vec!["from:k".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn callback_builtins_ask_callee_and_iterate() {
+    for (code, value) in [
+        (
+            r#"sink(Array.from([1, 2], lab((x) => x + 1)))"#,
+            json!([2, 3]),
+        ),
+        (
+            r#"sink(Object.groupBy([1, 2], lab((x) => x % 2)))"#,
+            json!({ "0": [2], "1": [1] }),
+        ),
+        (
+            r#"sink([...Map.groupBy([1, 2], lab((x) => x % 2)).keys()])"#,
+            json!([1, 0]),
+        ),
+        (
+            r#"sink(await Array.fromAsync([1, 2], lab((x) => x + 1)))"#,
+            json!([2, 3]),
+        ),
+    ] {
+        let (sunk, seen, result) = lab_sinks(&[], code);
+        assert!(result.is_ok(), "{code}: {result:?}");
+        assert_eq!(sunk[0].0, value, "{code}");
+        assert_eq!(
+            seen,
+            [(DecisionKind::Callee, vec!["from:lab".to_owned()])],
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn callback_builtins_iterate_labeled_sources_and_keep_labels() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink(Array.from(known("r", [1, 2])))
+        sink(Array.from(known("s", [1, 2]), lab((x) => x + 1)))
+        sink(Array.from([1], lab((x) => known("n", x + 1))))
+        sink(await Array.fromAsync(known("r", [1, 2])))
+        sink(await Array.fromAsync([1], lab((x) => known("n", x + 1))))
+        sink(await Array.fromAsync(known("s", [1]), lab((x) => { sink(x); return x + 1 })))
+        sink(Object.groupBy(known("g", [1, 2]), lab((x) => x % 2)))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let r = vec!["from:r".to_owned()];
+    let s = vec!["from:s".to_owned()];
+    let n = vec!["from:n".to_owned()];
+    let g = vec!["from:g".to_owned()];
+    assert_eq!(sunk[0], (json!([1, 2]), r.clone()));
+    assert_eq!(sunk[1], (json!([2, 3]), s.clone()));
+    assert_eq!(sunk[2], (json!([2]), n.clone()));
+    // Array.fromAsync with labeled source, then the inner sink from the labeled-source mapper, then its result.
+    assert_eq!(sunk[3], (json!([1, 2]), r));
+    assert_eq!(sunk[4], (json!([2]), n));
+    assert_eq!(sunk[5], (json!(1), s.clone()));
+    assert_eq!(sunk[6], (json!([2]), s));
+    assert_eq!(sunk[7], (json!({ "0": [2], "1": [1] }), g));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Iterate, vec!["from:r".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:s".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:r".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:s".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:g".to_owned()]),
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Key, vec!["from:g".to_owned()]),
+            (DecisionKind::Key, vec!["from:g".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn typed_array_and_iterator_callbacks_ask_callee() {
+    let typed = [
+        (
+            "map",
+            r#"sink([...new Uint8Array([1, 2]).map(lab((x) => x + 1))])"#,
+            json!([2, 3]),
+        ),
+        (
+            "forEach",
+            r#"let n = 0; new Uint8Array([1, 2]).forEach(lab((x) => { n += x })); sink(n)"#,
+            json!(3),
+        ),
+        (
+            "filter",
+            r#"sink([...new Uint8Array([1, 2, 3]).filter(lab((x) => x > 1))])"#,
+            json!([2, 3]),
+        ),
+        (
+            "find",
+            r#"sink(new Uint8Array([1, 2, 3]).find(lab((x) => x > 1)))"#,
+            json!(2),
+        ),
+        (
+            "findIndex",
+            r#"sink(new Uint8Array([1, 2, 3]).findIndex(lab((x) => x === 2)))"#,
+            json!(1),
+        ),
+        (
+            "findLast",
+            r#"sink(new Uint8Array([1, 2, 3]).findLast(lab((x) => x < 3)))"#,
+            json!(2),
+        ),
+        (
+            "findLastIndex",
+            r#"sink(new Uint8Array([1, 2, 3]).findLastIndex(lab((x) => x < 3)))"#,
+            json!(1),
+        ),
+        (
+            "some",
+            r#"sink(new Uint8Array([1, 2]).some(lab((x) => x === 2)))"#,
+            json!(true),
+        ),
+        (
+            "every",
+            r#"sink(new Uint8Array([1, 2]).every(lab((x) => x > 0)))"#,
+            json!(true),
+        ),
+        (
+            "reduce",
+            r#"sink(new Uint8Array([1, 2, 3]).reduce(lab((a, x) => a + x), 0))"#,
+            json!(6),
+        ),
+        (
+            "reduceRight",
+            r#"sink(new Uint8Array([1, 2, 3]).reduceRight(lab((a, x) => a + x), 0))"#,
+            json!(6),
+        ),
+        (
+            "sort",
+            r#"const t = new Uint8Array([3, 1, 2]); t.sort(lab((a, b) => a - b)); sink([...t])"#,
+            json!([1, 2, 3]),
+        ),
+        (
+            "toSorted",
+            r#"sink([...new Uint8Array([3, 1, 2]).toSorted(lab((a, b) => a - b))])"#,
+            json!([1, 2, 3]),
+        ),
+    ];
+    for (name, code, value) in typed {
+        let (sunk, seen, result) = lab_sinks(&[], code);
+        assert!(result.is_ok(), "TypedArray.{name}: {result:?}");
+        assert_eq!(sunk[0].0, value, "TypedArray.{name}");
+        assert_eq!(
+            seen,
+            [(DecisionKind::Callee, vec!["from:lab".to_owned()])],
+            "TypedArray.{name}"
+        );
+    }
+    // The shared typed-array prototype's methods, and a labeled typed-array receiver asking Iterate.
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink([...new Int16Array([1, 2]).map(lab((x) => x + 1))])
+        const r = known("t", new Uint8Array([1, 2])).map((x) => x + 1)
+        sink(r[0])
+        sink(r.length)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!([2, 3]));
+    assert_eq!(sunk[1], (json!(2), vec!["from:t".to_owned()]));
+    assert_eq!(sunk[2], (json!(2), vec!["from:t".to_owned()]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:t".to_owned()]),
+        ]
+    );
+
+    let iter = [
+        (
+            "map",
+            r#"sink([1, 2].values().map(lab((x) => x + 1)).toArray())"#,
+            json!([2, 3]),
+        ),
+        (
+            "filter",
+            r#"sink([1, 2, 3].values().filter(lab((x) => x > 1)).toArray())"#,
+            json!([2, 3]),
+        ),
+        (
+            "flatMap",
+            r#"sink([1, 2].values().flatMap(lab((x) => [x, x])).toArray())"#,
+            json!([1, 1, 2, 2]),
+        ),
+        (
+            "forEach",
+            r#"let n = 0; [1, 2].values().forEach(lab((x) => { n += x })); sink(n)"#,
+            json!(3),
+        ),
+        (
+            "reduce",
+            r#"sink([1, 2, 3].values().reduce(lab((a, x) => a + x), 0))"#,
+            json!(6),
+        ),
+        (
+            "some",
+            r#"sink([1, 2].values().some(lab((x) => x === 2)))"#,
+            json!(true),
+        ),
+        (
+            "every",
+            r#"sink([1, 2].values().every(lab((x) => x > 0)))"#,
+            json!(true),
+        ),
+        (
+            "find",
+            r#"sink([1, 2].values().find(lab((x) => x > 1)))"#,
+            json!(2),
+        ),
+    ];
+    for (name, code, value) in iter {
+        let (sunk, seen, result) = lab_sinks(&[], code);
+        assert!(result.is_ok(), "Iterator.{name}: {result:?}");
+        assert_eq!(sunk[0].0, value, "Iterator.{name}");
+        assert_eq!(
+            seen,
+            [(DecisionKind::Callee, vec!["from:lab".to_owned()])],
+            "Iterator.{name}"
+        );
+    }
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink([1].values().map(lab((x) => known("m", x + 1))).toArray())
+        sink(lab([1, 2].values()).toArray())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!([2]), vec!["from:m".to_owned()]));
+    assert_eq!(sunk[1], (json!([1, 2]), vec!["from:lab".to_owned()]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:lab".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn static_typed_array_from_asks_callee_and_iterate() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink(Uint8Array.from([1], lab((x) => x + 1))[0])
+        const t = Int16Array.from(known("r", [2, 3]))
+        sink(t[0])
+        sink(t.length)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(2), vec![]));
+    assert_eq!(sunk[1], (json!(2), vec!["from:r".to_owned()]));
+    assert_eq!(sunk[2], (json!(2), vec!["from:r".to_owned()]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:r".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn refusing_iterate_and_callee_stops_callback_builtins() {
+    let cases = [
+        (
+            "Array.from iterable",
+            r#"
+            let ran = 0
+            try { Array.from(lab([1])) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+            "Iterate on from:lab",
+            DecisionKind::Iterate,
+        ),
+        (
+            "Array.from callback",
+            r#"
+            let ran = 0
+            try { Array.from([1], lab((x) => { ran = 1; return x })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+            "Callee on from:lab",
+            DecisionKind::Callee,
+        ),
+        (
+            "Array.fromAsync iterable",
+            r#"
+            let ran = 0
+            const p = Array.fromAsync(lab([1]), (x) => { ran = 1; return x })
+            const msg = await p.then(() => "ok", (e) => "caught:" + e.message)
+            sink(msg)
+            sink(ran)
+            "#,
+            "caught:Iterate on from:lab",
+            DecisionKind::Iterate,
+        ),
+        (
+            "Array.fromAsync callback",
+            r#"
+            let ran = 0
+            const p = Array.fromAsync([1], lab((x) => { ran = 1; return x }))
+            const msg = await p.then(() => "ok", (e) => "caught:" + e.message)
+            sink(msg)
+            sink(ran)
+            "#,
+            "caught:Callee on from:lab",
+            DecisionKind::Callee,
+        ),
+        (
+            "Object.groupBy callback",
+            r#"
+            let ran = 0
+            try { Object.groupBy([1], lab((x) => { ran = 1; return x })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+            "Callee on from:lab",
+            DecisionKind::Callee,
+        ),
+        (
+            "Map.groupBy callback",
+            r#"
+            let ran = 0
+            try { Map.groupBy([1], lab((x) => { ran = 1; return x })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+            "Callee on from:lab",
+            DecisionKind::Callee,
+        ),
+        (
+            "TypedArray.map callback",
+            r#"
+            let ran = 0
+            try { new Uint8Array([1]).map(lab((x) => { ran = 1; return x })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+            "Callee on from:lab",
+            DecisionKind::Callee,
+        ),
+        (
+            "Iterator.map callback",
+            r#"
+            let ran = 0
+            try { [1].values().map(lab((x) => { ran = 1; return x })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+            "Callee on from:lab",
+            DecisionKind::Callee,
+        ),
+        (
+            "Promise executor",
+            r#"
+            let ran = 0
+            try { new Promise(lab((resolve) => { ran = 1; resolve(1) })) } catch (e) { sink(e.message) }
+            sink(ran)
+            "#,
+            "Callee on from:lab",
+            DecisionKind::Callee,
+        ),
+    ];
+    for (name, code, message, kind) in cases {
+        let (sunk, seen, result) = lab_sinks(&["from:"], code);
+        assert!(result.is_ok(), "{name}: {result:?}");
+        let message_labels = if name == "Array.fromAsync iterable" {
+            vec!["from:lab".to_owned()]
+        } else {
+            vec![]
+        };
+        assert_eq!(sunk[0], (json!(message), message_labels), "{name}");
+        assert_eq!(sunk[1], (json!(0), vec![]), "{name}");
+        assert_eq!(seen, [(kind, vec!["from:lab".to_owned()])], "{name}");
+    }
+}
+
+#[test]
+fn new_promise_executor_and_custom_iterable_ask_the_right_decision() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const p = await new Promise(lab((resolve) => resolve(known("v", 7))))
+        sink(p)
+        const it = {
+          *[Symbol.iterator]() { yield 1; yield 2 },
+        }
+        sink(await Promise.all(lab(it)))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(7), vec!["from:v".to_owned()]));
+    assert_eq!(sunk[1], (json!([1, 2]), vec!["from:lab".to_owned()]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Callee, vec!["from:lab".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:lab".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn promise_combinators_keep_microtask_winner_order() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink(await Promise.race(lab([Promise.resolve(1), 2])))
+        sink(await Promise.any(lab([Promise.resolve(1), 2])))
+        sink(await Promise.race(lab([2, Promise.resolve(1)])))
+        sink(await Promise.any(lab([Promise.resolve(1), Promise.resolve(2)])))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!(1), lab.clone()));
+    assert_eq!(sunk[1], (json!(1), lab.clone()));
+    assert_eq!(sunk[2], (json!(2), lab.clone()));
+    assert_eq!(sunk[3], (json!(1), lab.clone()));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Iterate, lab.clone()),
+            (DecisionKind::Iterate, lab.clone()),
+            (DecisionKind::Iterate, lab.clone()),
+            (DecisionKind::Iterate, lab),
+        ]
+    );
+}
+
+#[test]
+fn array_from_async_iterates_every_labeled_source_lazily() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink(await Array.fromAsync(known("m", new Map([["a", 1]]))))
+        sink(await Array.fromAsync(known("u", new Uint8Array([1, 2]))))
+        function* gen() { yield 1; yield 2 }
+        sink(await Array.fromAsync(lab(gen())))
+        const custom = { *[Symbol.iterator]() { yield 1; yield 2 } }
+        sink(await Array.fromAsync(lab(custom), (x) => { sink(x); return x * 2 }))
+        const like = { length: 2, 0: "a", 1: "b" }
+        sink(await Array.fromAsync(known("o", like), (x) => { sink(x); return x.toUpperCase() }))
+        sink(await Array.fromAsync(known("s", 5)))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let from = |name: &str| vec![format!("from:{name}")];
+    let lab = from("lab");
+    assert_eq!(sunk[0], (json!([["a", 1]]), from("m")));
+    assert_eq!(sunk[1], (json!([1, 2]), from("u")));
+    assert_eq!(sunk[2], (json!([1, 2]), lab.clone()));
+    assert_eq!(sunk[3], (json!(1), lab.clone()));
+    assert_eq!(sunk[4], (json!(2), lab.clone()));
+    assert_eq!(sunk[5], (json!([2, 4]), lab.clone()));
+    assert_eq!(sunk[6], (json!("a"), from("o")));
+    assert_eq!(sunk[7], (json!("b"), from("o")));
+    assert_eq!(sunk[8], (json!(["A", "B"]), from("o")));
+    assert_eq!(sunk[9], (json!([]), from("s")));
+    let kinds: Vec<(DecisionKind, Vec<String>)> = seen
+        .iter()
+        .filter(|(k, _)| *k == DecisionKind::Iterate)
+        .cloned()
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (DecisionKind::Iterate, from("m")),
+            (DecisionKind::Iterate, from("u")),
+            (DecisionKind::Iterate, lab.clone()),
+            (DecisionKind::Iterate, lab.clone()),
+            (DecisionKind::Iterate, from("o")),
+            (DecisionKind::Iterate, from("s")),
+        ]
+    );
+}
+
+#[test]
+fn array_from_async_keeps_live_mutation_and_sparse_elements() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const a = [1, , 3]
+        sink(await Array.fromAsync(lab(a), (x) => { sink(x); a[2] = 9; return x }))
+        const st = new Set([1, 2])
+        let first = true
+        sink(await Array.fromAsync(lab(st), (x) => { if (first) { first = false; st.add(3) } return x }))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = vec!["from:lab".to_owned()];
+    // The hole is undefined; the second read sees the mutation the first callback made.
+    assert_eq!(sunk[0], (json!(1), lab.clone()));
+    assert_eq!(sunk[1], (serde_json::Value::Null, lab.clone()));
+    assert_eq!(sunk[2], (json!(9), lab.clone()));
+    assert_eq!(sunk[3], (json!([1, null, 9]), lab.clone()));
+    assert_eq!(sunk[4], (json!([1, 2, 3]), lab.clone()));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Iterate, lab.clone()),
+            (DecisionKind::Iterate, lab),
+        ]
+    );
+}
+
+#[test]
+fn array_and_typed_array_from_ask_iterate_for_labeled_array_likes() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink(Array.from(known("o", { length: 2, 0: 5, 1: 6 }), (x) => x))
+        const t = Uint8Array.from(known("t", { length: 2, 0: 3, 1: 4 }), (x) => x + 1)
+        sink(t.length)
+        sink(t[0])
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!([5, 6]), vec!["from:o".to_owned()]));
+    assert_eq!(sunk[1], (json!(2), vec!["from:t".to_owned()]));
+    assert_eq!(sunk[2], (json!(4), vec!["from:t".to_owned()]));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Iterate, vec!["from:o".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:t".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn iterator_lazy_helpers_label_every_value_their_callbacks_receive() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink(lab([1, 2].values()).map((x) => { sink(x); return x * 2 }).toArray())
+        sink(lab([1, 2, 3].values()).filter((x) => { sink(x); return x > 1 }).toArray())
+        sink(lab([1, 2].values()).flatMap((x) => { sink(x); return [x, x] }).toArray())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!(1), lab.clone()));
+    assert_eq!(sunk[1], (json!(2), lab.clone()));
+    assert_eq!(sunk[2], (json!([2, 4]), lab.clone()));
+    assert_eq!(sunk[3], (json!(1), lab.clone()));
+    assert_eq!(sunk[4], (json!(2), lab.clone()));
+    assert_eq!(sunk[5], (json!(3), lab.clone()));
+    assert_eq!(sunk[6], (json!([2, 3]), lab.clone()));
+    assert_eq!(sunk[7], (json!(1), lab.clone()));
+    assert_eq!(sunk[8], (json!(2), lab.clone()));
+    assert_eq!(sunk[9], (json!([1, 1, 2, 2]), lab.clone()));
+    assert!(
+        seen.iter()
+            .all(|(k, _)| matches!(k, DecisionKind::Iterate | DecisionKind::Branch)),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .filter(|(k, _)| *k == DecisionKind::Branch)
+            .count()
+            == 3,
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn iterator_flat_map_accepts_a_labeled_iterable_and_labels_its_values() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink([1].values().flatMap((x) => lab([x])).toArray())
+        sink([1].values().flatMap((x) => lab([x, x])).toArray())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!([1]), vec!["from:lab".to_owned()]));
+    assert_eq!(sunk[1], (json!([1, 1]), vec!["from:lab".to_owned()]));
+    assert!(
+        seen.iter()
+            .all(|(k, l)| *k == DecisionKind::Iterate && l == &["from:lab"]),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn iterator_from_and_to_array_ignore_unused_labeled_arguments() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const it = [1, 2].values()
+        const a = Iterator.from(it, lab(() => 0))
+        sink(a.toArray())
+        const b = [3, 4].values()
+        sink(b.toArray(lab(() => 0)))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!([1, 2]));
+    assert_eq!(sunk[1].0, json!([3, 4]));
+    assert!(
+        !seen.iter().any(|(k, _)| *k == DecisionKind::Callee),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn refusing_a_promise_handler_on_a_labeled_rejection_leaves_no_unhandled_rejection() {
+    let (rt, seen, sunk) = lab_runtime(&["from:lab"]);
+    let out = rt.execute(
+        r#"
+        const p = lab(Promise.reject("boom"))
+        let msg = ""
+        try { p.then(lab(() => 1)) } catch (e) { msg = e.message }
+        sink(msg)
+        sink(await p.catch((e) => e))
+        return 1
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(out.json().unwrap(), json!(1));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(sunk[0].as_str(), Some("Callee on from:lab"));
+    assert_eq!(sunk[1].unlabeled().as_str(), Some("boom"));
+    assert!(names(&sunk[1].all_labels()).contains(&"from:lab"));
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(k, l, _)| *k == DecisionKind::Callee && l == &["from:lab".to_owned()])
+    );
+}
+
+#[test]
+fn array_from_async_and_promise_all_survive_suspend_and_resume() {
+    let suspend_and_resume = |code: &str| -> (Sunk, Seen, serde_json::Value) {
+        let tick = Tick::default();
+        let (sunk, seen): (Sunk, Seen) = Default::default();
+        let rt = suspending_value_runtime(&tick, &sunk, &seen);
+        let program = rt.program(code, &psychoscript::ProgramOptions::new());
+        let suspender = program.suspender();
+        let outcome = std::thread::scope(|scope| {
+            let t = tick.clone();
+            let h = scope.spawn(move || {
+                while t.calls() == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                loop {
+                    match suspender.suspend(None) {
+                        Err(e) if !e.running.is_empty() => {
+                            std::thread::sleep(std::time::Duration::from_millis(1))
+                        }
+                        r => return r,
+                    }
+                }
+            });
+            let outcome = program.run_resumable().unwrap();
+            h.join().unwrap().unwrap();
+            outcome
+        });
+        let psychoscript::RunOutcome::Suspended(s) = outcome else {
+            panic!("expected a suspended run");
+        };
+        assert!(sunk.lock().unwrap().is_empty());
+        let bytes = psychoscript::to_bytes(&s.state);
+        tick.open();
+        let fresh = suspending_value_runtime(&tick, &sunk, &seen);
+        let out = match fresh.resume_bytes(&bytes).unwrap().run_resumable().unwrap() {
+            psychoscript::RunOutcome::Done(o) => o,
+            psychoscript::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+        };
+        (sunk.clone(), seen.clone(), out.json().unwrap())
+    };
+    let (sunk, _, value) = suspend_and_resume(
+        r#"
+        const out = await Array.fromAsync(known("items", [1, 2]), async (x) => {
+            const n = await tick()
+            sink(x)
+            return x + n
+        })
+        sink(out)
+        return 1
+        "#,
+    );
+    assert_eq!(value, json!(1));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(
+        sunk[0].clone().declassify(|_| true).to_json(),
+        Some(json!(1))
+    );
+    assert_eq!(names(&sunk[0].all_labels()), ["from:items"]);
+    assert_eq!(
+        sunk[1].clone().declassify(|_| true).to_json(),
+        Some(json!(2))
+    );
+    assert_eq!(names(&sunk[1].all_labels()), ["from:items"]);
+    assert_eq!(
+        sunk[2].clone().declassify(|_| true).to_json(),
+        Some(json!([2, 3]))
+    );
+    assert_eq!(names(&sunk[2].all_labels()), ["from:items"]);
+
+    let (sunk, _, value) = suspend_and_resume(
+        r#"
+        const it = { *[Symbol.iterator]() { yield tick(); yield 1 } }
+        const out = await Promise.all(lab(it))
+        sink(out)
+        return 2
+        "#,
+    );
+    assert_eq!(value, json!(2));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(
+        sunk[0].clone().declassify(|_| true).to_json(),
+        Some(json!([1, 1]))
+    );
+    assert_eq!(names(&sunk[0].all_labels()), ["from:lab"]);
+}
+
+#[test]
+fn labeled_non_callable_callbacks_fail_cleanly_without_a_decision() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        try { await Promise.try(lab(42)) } catch (e) { sink(e.message) }
+        try { new Map().getOrInsertComputed("a", lab(42)) } catch (e) { sink(e.message) }
+        try { Array.from([1], lab(42)) } catch (e) { sink(e.message) }
+        sink(await Promise.resolve(1).then(lab(42)))
+        sink("after".toUpperCase())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0].0,
+        json!("Promise.try expects a function, received a number.")
+    );
+    assert_eq!(
+        sunk[1].0,
+        json!("Map.getOrInsertComputed expects a function callback.")
+    );
+    assert_eq!(sunk[2].0, json!("Array.from expects a function callback."));
+    assert_eq!(sunk[3], (json!(1), vec![]));
+    assert_eq!(sunk[4], (json!("AFTER"), vec![]));
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+#[test]
+fn promise_combinators_label_thenable_items_without_changing_winner_order() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const lab_source = known("s", [{ ssn: "secret" }])
+        let leaked
+        Object.prototype.then = function(res) {
+            delete Object.prototype.then
+            leaked = this.ssn
+            res(1)
+        }
+        sink(await Promise.all(lab_source))
+        sink(leaked)
+        const race_source = known("r", [{ ssn: "race" }])
+        leaked = undefined
+        Object.prototype.then = function(res) {
+            delete Object.prototype.then
+            leaked = this.ssn
+            res(2)
+        }
+        sink(await Promise.race(race_source))
+        sink(leaked)
+        const set_source = known("t", new Set([{ ssn: "set" }]))
+        leaked = undefined
+        Object.prototype.then = function(res) {
+            delete Object.prototype.then
+            leaked = this.ssn
+            res(3)
+        }
+        sink(await Promise.all(set_source))
+        sink(leaked)
+        delete Object.prototype.then
+        sink(await Promise.race(lab([Promise.resolve(1), 2])))
+        sink(await Promise.any(lab([Promise.resolve(1), 2])))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let s = vec!["from:s".to_owned()];
+    let r = vec!["from:r".to_owned()];
+    let t = vec!["from:t".to_owned()];
+    let lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!([1]), s.clone()));
+    assert_eq!(sunk[1], (json!("secret"), s.clone()));
+    assert_eq!(sunk[2], (json!(2), r.clone()));
+    assert_eq!(sunk[3], (json!("race"), r.clone()));
+    assert_eq!(sunk[4], (json!([3]), t.clone()));
+    assert_eq!(sunk[5], (json!("set"), t.clone()));
+    assert_eq!(sunk[6], (json!(1), lab.clone()));
+    assert_eq!(sunk[7], (json!(1), lab.clone()));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Iterate, s.clone()),
+            (DecisionKind::Callee, s),
+            (DecisionKind::Iterate, r.clone()),
+            (DecisionKind::Callee, r),
+            (DecisionKind::Iterate, t.clone()),
+            (DecisionKind::Callee, t),
+            (DecisionKind::Iterate, lab.clone()),
+            (DecisionKind::Iterate, lab),
+        ]
+    );
+}
+
+#[test]
+fn array_from_async_survives_suspend_under_a_generator_the_async_iterator_getter_entered() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    let build =
+        |allow: Arc<AtomicBool>, tx: Option<mpsc::Sender<()>>, sunk: Sunk, seen: Seen| -> Runtime {
+            Runtime::make()
+                .labels(move |d: &Decision<'_>| {
+                    let names: Vec<String> =
+                        d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+                    seen.lock().unwrap().push((d.kind, names, d.location));
+                    Ok(Verdict::Allow)
+                })
+                .globals(move |_| {
+                    let allow = allow.clone();
+                    let tx = tx.clone();
+                    let k = sunk.clone();
+                    [
+                        (
+                            "lab",
+                            HostValue::from(HostFunction::direct(|ctx, args| {
+                                let v = args.get(0);
+                                Ok(ctx.label(v, &labels(&["from:lab"])))
+                            })),
+                        ),
+                        (
+                            "sink",
+                            HostValue::from(HostFunction::new(move |args, _| {
+                                k.lock()
+                                    .unwrap()
+                                    .push(args.into_iter().next().unwrap_or_default());
+                                HostValue::Undefined
+                            })),
+                        ),
+                        (
+                            "ready",
+                            HostValue::from(HostFunction::new(move |_, _| {
+                                if let Some(tx) = &tx {
+                                    let _ = tx.send(());
+                                }
+                                HostValue::Bool(allow.load(Ordering::Relaxed))
+                            })),
+                        ),
+                    ]
+                })
+        };
+    let (tx, rx) = mpsc::channel::<()>();
+    let allow = Arc::new(AtomicBool::new(false));
+    let sunk: Sunk = Default::default();
+    let seen: Seen = Default::default();
+    let rt = build(allow.clone(), Some(tx), sunk.clone(), seen.clone());
+    let program = rt.program(
+        r#"
+        let done = false
+        function* blocker() {
+            let n = 0
+            while (!done) { n++; done = ready() }
+        }
+        Object.defineProperty(Iterator.prototype, Symbol.asyncIterator, {
+            configurable: true,
+            get() {
+                blocker().next()
+                return undefined
+            }
+        })
+        const out = await Array.fromAsync(lab([1, 2]))
+        sink(out)
+        return 1
+        "#,
+        &psychoscript::ProgramOptions::new(),
+    );
+    let suspender = program.suspender();
+    let state = std::thread::scope(|scope| {
+        let h = scope.spawn(move || {
+            rx.recv().unwrap();
+            loop {
+                match suspender.suspend(None) {
+                    Ok(psychoscript::RunOutcome::Suspended(s)) => return s.state,
+                    Ok(other) => panic!("expected a suspended run, got {other:?}"),
+                    Err(e) if !e.running.is_empty() => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    Err(e) => panic!("suspend failed: {}", e.message),
+                }
+            }
+        });
+        let out = program.run_resumable().expect("not interrupted");
+        let state = h.join().unwrap();
+        assert!(matches!(out, psychoscript::RunOutcome::Suspended(_)));
+        state
+    });
+    assert!(sunk.lock().unwrap().is_empty());
+    let bytes = psychoscript::to_bytes(&state);
+    allow.store(true, Ordering::Relaxed);
+    let fresh = build(allow.clone(), None, sunk.clone(), seen.clone());
+    let out = match fresh.resume_bytes(&bytes).unwrap().run_resumable().unwrap() {
+        psychoscript::RunOutcome::Done(o) => o,
+        psychoscript::RunOutcome::Suspended(_) => panic!("expected an ended run"),
+    };
+    assert_eq!(out.json().unwrap(), json!(1));
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(sunk.len(), 1);
+    assert_eq!(
+        sunk[0].clone().declassify(|_| true).to_json(),
+        Some(json!([1, 2]))
+    );
+    assert_eq!(names(&sunk[0].all_labels()), ["from:lab"]);
+}
+
+#[test]
+fn iterator_lazy_methods_take_a_labeled_iterator_directly() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const it = lab({
+            i: 0,
+            next() {
+                if (this.i >= 2) return { done: true }
+                this.i++
+                return { value: this.i, done: false }
+            }
+        })
+        sink(Iterator.prototype.map.call(it, (x) => { sink(x); return x * 2 }).toArray())
+        const filtered = Iterator.prototype.filter.call(lab({
+            i: 0,
+            next() {
+                if (this.i >= 3) return { done: true }
+                this.i++
+                return { value: this.i, done: false }
+            }
+        }), (x) => x > 1).toArray()
+        sink(filtered)
+        const unlabeled = (() => {
+            try { Iterator.prototype.map.call([1, 2], (x) => x).next(); return "no throw" }
+            catch (e) { return e.message }
+        })()
+        const labeled = (() => {
+            try { Iterator.prototype.map.call(lab([1, 2]), (x) => x).next(); return "no throw" }
+            catch (e) { return e.message }
+        })()
+        sink(unlabeled)
+        sink(labeled)
+        sink(unlabeled === labeled)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!(1), lab.clone()));
+    assert_eq!(sunk[1], (json!(2), lab.clone()));
+    assert_eq!(sunk[2], (json!([2, 4]), lab.clone()));
+    assert_eq!(sunk[3], (json!([2, 3]), lab));
+    assert_ne!(sunk[4].0, json!("no throw"));
+    assert_eq!(sunk[4], sunk[5]);
+    assert_eq!(sunk[6], (json!(true), vec![]));
+    assert!(
+        seen.iter().all(|(k, l)| matches!(
+            k,
+            DecisionKind::Iterate | DecisionKind::Branch | DecisionKind::Builtin
+        ) && l == &["from:lab".to_owned()]),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn iterator_flat_map_labels_a_next_only_inner_iterator() {
+    let (sunk, _seen, result) = lab_sinks(
+        &[],
+        r#"
+        const make = () => lab({
+            i: 0,
+            next() {
+                if (this.i >= 2) return { done: true }
+                this.i++
+                return { value: this.i, done: false }
+            }
+        })
+        sink([1].values().flatMap(() => make()).toArray())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!([1, 2]), lab));
+}
+
+#[test]
+fn array_from_async_array_like_getter_receives_labeled_this() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const src = {
+            length: 1,
+            get 0() { sink(this.secret); return this.secret },
+            secret: "hidden",
+        }
+        sink(await Array.fromAsync(lab(src)))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!("hidden"), lab.clone()));
+    assert_eq!(sunk[1], (json!(["hidden"]), lab.clone()));
+    assert_eq!(seen, [(DecisionKind::Iterate, lab)]);
+}
+
+#[test]
+fn array_from_async_checks_mapper_before_touching_the_source() {
+    let (sunk, seen, result) = lab_sinks(
+        &["from:lab"],
+        r#"
+        let touched = ""
+        const source = lab({
+            get [Symbol.asyncIterator]() { touched += "a"; return undefined },
+            get [Symbol.iterator]() { touched += "i"; return undefined },
+            get length() { touched += "l"; return 1 },
+            0: 1,
+        })
+        const p = Array.fromAsync(source, lab((x) => { touched += "m"; return x }))
+        const msg = await p.then(() => "ok", (e) => "caught:" + e.message)
+        sink(msg)
+        sink(touched)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!("caught:Callee on from:lab"));
+    assert_eq!(sunk[1].0, json!(""));
+    assert_eq!(seen, [(DecisionKind::Callee, vec!["from:lab".to_owned()])]);
+}
+
+#[test]
+fn array_from_async_over_a_labeled_array_with_no_iterator_is_array_like() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const a = [1, 2]
+        a[Symbol.iterator] = undefined
+        sink(await Array.fromAsync(lab(a), (x) => { sink(x); return x * 2 }))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!(1), lab.clone()));
+    assert_eq!(sunk[1], (json!(2), lab.clone()));
+    assert_eq!(sunk[2], (json!([2, 4]), lab.clone()));
+    assert_eq!(seen, [(DecisionKind::Iterate, lab)]);
+}
+
+#[test]
+fn promise_combinators_relabel_already_labeled_thenables() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const first = tag("inner", { ssn: "secret", then(res) { sink(this.ssn); res(1) } })
+        sink(await Promise.all(tag("outer", [first])))
+        const second = tag("inner", { ssn: "secret", then(res) { sink(this.ssn); res(2) } })
+        sink(await Promise.race(tag("outer", new Set([second]))))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let both = vec!["from:inner".to_owned(), "from:outer".to_owned()];
+    assert_eq!(sunk[0], (json!("secret"), both.clone()));
+    assert_eq!(sunk[1].0, json!([1]));
+    assert!(sunk[1].1.iter().any(|l| l == "from:outer"));
+    assert_eq!(sunk[2], (json!("secret"), both.clone()));
+    assert_eq!(sunk[3].0, json!(2));
+    assert!(sunk[3].1.iter().any(|l| l == "from:outer"));
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Callee && l == &both),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn promise_combinators_refuse_a_callee_carrying_the_outer_iterable_label() {
+    let seen: Seen = Arc::default();
+    let sunk: Sunk = Arc::default();
+    let (s, k) = (seen.clone(), sunk.clone());
+    let rt = Runtime::make()
+        .labels(move |d: &Decision<'_>| {
+            let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+            s.lock().unwrap().push((d.kind, names.clone(), d.location));
+            if d.kind == DecisionKind::Callee && names.iter().any(|n| n == "from:outer") {
+                return Err(Failure::new(
+                    "LabelCut",
+                    format!("Callee on {}", names.join(",")),
+                ));
+            }
+            Ok(Verdict::Allow)
+        })
+        .globals(move |_| {
+            let k = k.clone();
+            [
+                (
+                    "tag",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        let name = ctx.text(args.get(0)).unwrap_or_default().into_owned();
+                        let v = args.get(1);
+                        Ok(ctx.label(v, &labels(&[&format!("from:{name}")])))
+                    })),
+                ),
+                (
+                    "sink",
+                    HostValue::from(HostFunction::new(move |args, _| {
+                        k.lock()
+                            .unwrap()
+                            .push(args.into_iter().next().unwrap_or_default());
+                        HostValue::Undefined
+                    })),
+                ),
+            ]
+        });
+    let out = rt.execute(
+        r#"
+        const first = tag("inner", { ssn: "secret", then(res) { sink(this.ssn); res(1) } })
+        sink(await Promise.all(tag("outer", [first])).then(() => "resolved", (e) => e.message))
+        const second = tag("inner", { ssn: "secret", then(res) { sink(this.ssn); res(2) } })
+        sink(await Promise.race(tag("outer", new Set([second]))).then(() => "resolved", (e) => e.message))
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(sunk.len(), 2, "{sunk:?}");
+    assert_eq!(
+        sunk[0].unlabeled().as_str(),
+        Some("Callee on from:inner,from:outer")
+    );
+    assert_eq!(
+        sunk[1].unlabeled().as_str(),
+        Some("Callee on from:inner,from:outer")
+    );
+    let both = vec!["from:inner".to_owned(), "from:outer".to_owned()];
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|(k, l, _)| *k == DecisionKind::Callee && l == &both),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn array_from_async_length_getter_receives_labeled_this() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const src = {
+            secret: "hidden",
+            get length() { sink(this.secret); return 1 },
+            0: 5,
+        }
+        sink(await Array.fromAsync(tag("src", src)))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let src = vec!["from:src".to_owned()];
+    assert_eq!(sunk[0], (json!("hidden"), src.clone()));
+    assert_eq!(sunk[1], (json!([5]), src.clone()));
+    assert_eq!(seen, [(DecisionKind::Iterate, src)]);
+}
+
+#[test]
+fn array_from_async_early_rejections_carry_source_labels() {
+    let (sunk, _seen, result) = lab_sinks(
+        &[],
+        r#"
+        const throwing = { get length() { throw new Error("boom") }, 0: 1 }
+        sink(await Array.fromAsync(tag("src", throwing)).then(() => "ok", (e) => e.message))
+        sink(await Array.fromAsync(tag("src", { length: 1e20, 0: 1 })).then(() => "ok", (e) => e.message))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let src = vec!["from:src".to_owned()];
+    assert_eq!(sunk[0], (json!("boom"), src.clone()));
+    assert_eq!(sunk[1], (json!("Invalid array length."), src));
+}
+
+#[test]
+fn array_from_async_accepts_a_labeled_length() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink(await Array.fromAsync(tag("src", { length: tag("len", 2), 0: 10, 1: 20 }), (x) => x + 1))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0],
+        (
+            json!([11, 21]),
+            vec!["from:len".to_owned(), "from:src".to_owned()]
+        )
+    );
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Iterate, vec!["from:src".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:len".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn array_from_async_refuses_iterate_for_a_labeled_length() {
+    let (sunk, seen, result) = lab_sinks(
+        &["from:len"],
+        r#"
+        sink(await Array.fromAsync(
+            tag("src", { length: tag("len", 2), 0: 10, 1: 20 }), (x) => x + 1
+        ).then(() => "ok", (e) => "caught:" + e.message))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0].0, json!("caught:Iterate on from:len"));
+    assert_eq!(
+        seen,
+        [
+            (DecisionKind::Iterate, vec!["from:src".to_owned()]),
+            (DecisionKind::Iterate, vec!["from:len".to_owned()]),
+        ]
+    );
+}
+
+#[test]
+fn array_from_async_validates_a_non_callable_mapper_before_the_source() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        let touched = ""
+        const source = tag("src", {
+            get [Symbol.asyncIterator]() { touched += "a"; return undefined },
+            get [Symbol.iterator]() { touched += "i"; return undefined },
+            get length() { touched += "l"; return 1 },
+            0: 1,
+        })
+        sink(await Array.fromAsync(source, 123).then(() => "ok", (e) => e.message))
+        sink(touched)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0].0,
+        json!("Array.fromAsync expects a function callback.")
+    );
+    assert_eq!(sunk[1].0, json!(""));
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+#[test]
+fn array_from_async_falls_back_when_a_labeled_iterator_getter_is_nullish() {
+    for ret in ["undefined", "null"] {
+        let code = format!(
+            r#"
+            const src = {{
+                secret: "hidden",
+                get [Symbol.iterator]() {{ sink(this.secret); return {ret} }},
+                length: 2,
+                0: 10,
+                1: 20,
+            }}
+            sink(await Array.fromAsync(tag("src", src), (x) => x + 1))
+            "#
+        );
+        let (sunk, seen, result) = lab_sinks(&[], &code);
+        assert!(result.is_ok(), "{ret}: {result:?}");
+        let src = vec!["from:src".to_owned()];
+        assert_eq!(sunk[0], (json!("hidden"), src.clone()), "{ret}");
+        assert_eq!(sunk[1], (json!([11, 21]), src.clone()), "{ret}");
+        assert_eq!(seen, [(DecisionKind::Iterate, src)], "{ret}");
+    }
+}
+
+#[test]
+fn iterator_map_reads_a_next_getter_with_the_labeled_receiver() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const it = tag("lab", {
+            secret: "hidden",
+            i: 0,
+            get next() {
+                sink(this.secret);
+                return function() {
+                    if (this.i >= 2) return { done: true }
+                    this.i++
+                    return { value: this.i, done: false }
+                }
+            }
+        })
+        sink(Iterator.prototype.map.call(it, (x) => x * 2).toArray())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let lab = vec!["from:lab".to_owned()];
+    assert_eq!(sunk[0], (json!("hidden"), lab.clone()));
+    assert_eq!(sunk[1], (json!([2, 4]), lab));
+    assert!(
+        seen.iter()
+            .all(|(k, l)| *k == DecisionKind::Iterate && l == &["from:lab".to_owned()]),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn label_iterator_reads_a_symbol_iterator_getter_with_the_labeled_receiver() {
+    let (sunk, _seen, result) = lab_sinks(
+        &[],
+        r#"
+        const src = tag("src", {
+            secret: "hidden",
+            get [Symbol.iterator]() {
+                sink(this.secret);
+                return function*() { yield 1; yield 2 }
+            }
+        })
+        for await (const x of src) sink(x)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let src = vec!["from:src".to_owned()];
+    assert_eq!(sunk[0], (json!("hidden"), src.clone()));
+    assert_eq!(sunk[1], (json!(1), src.clone()));
+    assert_eq!(sunk[2], (json!(2), src));
+}
+
+#[test]
+fn iterator_helper_next_and_return_on_a_labeled_helper_ask_no_builtin() {
+    let seen: Seen = Arc::default();
+    let sunk: Sunk = Arc::default();
+    let (s, k) = (seen.clone(), sunk.clone());
+    let rt = Runtime::make()
+        .labels(move |d: &Decision<'_>| {
+            let names: Vec<String> = d.labels.iter().map(|l| l.as_str().to_owned()).collect();
+            s.lock().unwrap().push((d.kind, names.clone(), d.location));
+            if d.kind == DecisionKind::Builtin {
+                return Err(Failure::new(
+                    "BuiltinCut",
+                    format!("Builtin on {}", names.join(",")),
+                ));
+            }
+            Ok(Verdict::Allow)
+        })
+        .globals(move |_| {
+            let k = k.clone();
+            [
+                (
+                    "lab",
+                    HostValue::from(HostFunction::direct(|ctx, args| {
+                        let v = args.get(0);
+                        Ok(ctx.label(v, &labels(&["from:lab"])))
+                    })),
+                ),
+                (
+                    "sink",
+                    HostValue::from(HostFunction::new(move |args, _| {
+                        k.lock()
+                            .unwrap()
+                            .push(args.into_iter().next().unwrap_or_default());
+                        HostValue::Undefined
+                    })),
+                ),
+            ]
+        });
+    let out = rt.execute(
+        r#"
+        const h = Iterator.prototype.map.call(lab([1, 2].values()), (x) => x * 2)
+        const a = h.next()
+        sink(a.value)
+        const r = h.return()
+        sink(r.done)
+        "#,
+    );
+    assert!(out.result.is_ok(), "{:?}", out.result);
+    let sunk = sunk.lock().unwrap();
+    assert_eq!(sunk.len(), 2);
+    assert_eq!(sunk[0].unlabeled().to_json(), Some(json!(2)));
+    assert_eq!(names(&sunk[0].all_labels()), ["from:lab"]);
+    assert_eq!(sunk[1].unlabeled().to_json(), Some(json!(true)));
+    assert_eq!(names(&sunk[1].all_labels()), ["from:lab"]);
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.iter().all(|(k, _, _)| *k != DecisionKind::Builtin),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn array_from_async_labeled_length_value_of_receives_labeled_this() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const out = await Array.fromAsync(tag("s", {
+            length: tag("len", {
+                secret: 33,
+                valueOf() { sink(this.secret); return tag("v", 2) },
+            }),
+            0: 1,
+            1: 2,
+        }))
+        sink(out)
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sunk[0],
+        (json!(33), vec!["from:len".to_owned(), "from:s".to_owned()])
+    );
+    assert_eq!(
+        sunk[1],
+        (
+            json!([1, 2]),
+            vec![
+                "from:len".to_owned(),
+                "from:s".to_owned(),
+                "from:v".to_owned(),
+            ]
+        )
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Iterate && l == &["from:v".to_owned()]),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn array_from_async_source_length_value_of_receives_labeled_source_this() {
+    let (sunk, _seen, result) = lab_sinks(
+        &[],
+        r#"
+        sink(await Array.fromAsync(tag("src", {
+            length: { secret: 99, valueOf() { sink(this.secret); return 1 } },
+            0: "a",
+        })))
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!(99), vec!["from:src".to_owned()]));
+    assert_eq!(sunk[1], (json!(["a"]), vec!["from:src".to_owned()]));
+}
+
+#[test]
+fn iterator_and_next_getters_returning_labeled_members_work_and_ask_callee() {
+    let (sunk, seen, result) = lab_sinks(
+        &[],
+        r#"
+        const src = tag("s", {
+            get [Symbol.iterator]() { return this.iter },
+            iter() { return [42].values() },
+        })
+        sink(await Array.fromAsync(src))
+        for await (const x of src) sink(x)
+
+        let i = 0
+        const it = tag("n", {
+            get next() { return this.step },
+            step() { return { value: 4, done: i++ > 0 } },
+        })
+        sink(Iterator.prototype.map.call(it, (x) => x).toArray())
+        "#,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(sunk[0], (json!([42]), vec!["from:s".to_owned()]));
+    assert_eq!(sunk[1], (json!(42), vec!["from:s".to_owned()]));
+    assert_eq!(sunk[2], (json!([4]), vec!["from:n".to_owned()]));
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Callee && l == &["from:s".to_owned()]),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|(k, l)| *k == DecisionKind::Callee && l == &["from:n".to_owned()]),
         "{seen:?}"
     );
 }

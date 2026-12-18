@@ -705,7 +705,7 @@ impl<F: FnMut(Ref)> Tracer<'_, F> {
                     }
                     HelperOp::Wrap | HelperOp::Take(_) | HelperOp::Drop(_) => {}
                     #[cfg(feature = "labels")]
-                    HelperOp::Label(_) => {}
+                    HelperOp::Label(_) | HelperOp::ArrayLike(_) => {}
                 }
             }
             Kind::Url(u) => self.id(u.params),

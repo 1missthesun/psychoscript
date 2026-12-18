@@ -225,6 +225,8 @@ impl Vm {
         self.get_obj_with_receiver(id, key, Value::Obj(id))
     }
 
+    /// `get_obj` with `receiver` as the `this` of a program getter it meets on `id`'s chain, so a read
+    /// through a labeled receiver records or calls the getter with its labels.
     #[inline(never)]
     pub(crate) fn get_obj_with_receiver(&mut self, id: Id, key: Atom, receiver: Value) -> Value {
         let mut cur = id;
@@ -2812,6 +2814,12 @@ impl Vm {
     /// ToPrimitive. The reference runs it in its internal bytecode (`$vmToPrimitive`), entered for one unit, and
     /// calls `toString` and `valueOf` as bytecode calls them (see `builtins/fuel.rs`).
     pub fn primitive_of(&mut self, v: &Value, hint: Hint) -> Res {
+        self.primitive_of_with(v, *v, hint)
+    }
+
+    /// `primitive_of` with `receiver` as the `this` passed to `Symbol.toPrimitive` / `valueOf` / `toString`
+    /// (labeled when converting a labeled object directly).
+    pub(crate) fn primitive_of_with(&mut self, v: &Value, receiver: Value, hint: Hint) -> Res {
         let Value::Obj(id) = v else {
             if_labels! {
                 if let Value::Lbl(_) = v {
@@ -2839,13 +2847,19 @@ impl Vm {
             return Ok(*v);
         }
         // `Symbol.toPrimitive`, called with the hint, before `valueOf` and `toString`.
-        let f = self.get_calling(*id, SYM_TO_PRIMITIVE)?;
+        let f = self.get_calling_with(*id, SYM_TO_PRIMITIVE, receiver)?;
+        #[cfg(feature = "labels")]
+        let f = if f.is_lbl() {
+            self.labeled_callable(f)?
+        } else {
+            f
+        };
         if !matches!(f, Value::Undef | Value::Null | Value::Uninit) {
             if !self.is_callable(&f) {
                 return Err(self.type_error("Symbol.toPrimitive must be a function."));
             }
             let h = self.static_str(hint.name());
-            let r = self.call_counted(&f, *v, &[h])?;
+            let r = self.call_counted(&f, receiver, &[h])?;
             if matches!(plain(self, r), Value::Obj(_) | Value::Token(_)) {
                 return Err(self.type_error("Cannot convert object to primitive value."));
             }
@@ -2862,9 +2876,15 @@ impl Vm {
             [self.names.value_of, self.names.to_string]
         };
         for name in order {
-            let f = self.get_calling(*id, name)?;
+            let f = self.get_calling_with(*id, name, receiver)?;
+            #[cfg(feature = "labels")]
+            let f = if f.is_lbl() {
+                self.labeled_callable(f)?
+            } else {
+                f
+            };
             if self.is_callable(&f) {
-                let r = self.call_counted(&f, *v, &[])?;
+                let r = self.call_counted(&f, receiver, &[])?;
                 if !matches!(plain(self, r), Value::Obj(_) | Value::Token(_)) {
                     return Ok(r);
                 }
@@ -3178,6 +3198,16 @@ impl Vm {
         self.get_iterator(v)
     }
 
+    /// `get_iterator_in` for a labeled source: its `[Symbol.iterator]` getter is read with the source's labels
+    /// on `this`.
+    #[cfg(feature = "labels")]
+    pub(crate) fn get_iterator_in_labeled(&mut self, v: &Value, ctx: u8, set: u32) -> Res {
+        if !self.is_iterable(v) {
+            return Err(self.not_iterable(v, ctx));
+        }
+        self.get_iterator_for(v, Some(set))
+    }
+
     /// Whether `v` has a sync iterator to get.
     pub fn is_iterable(&mut self, v: &Value) -> bool {
         match v {
@@ -3232,6 +3262,13 @@ impl Vm {
 
     #[inline(never)]
     pub fn get_iterator(&mut self, v: &Value) -> Res {
+        self.get_iterator_for(v, None)
+    }
+
+    #[inline(never)]
+    fn get_iterator_for(&mut self, v: &Value, set: Option<u32>) -> Res {
+        #[cfg(not(feature = "labels"))]
+        let _ = set;
         let proto = self.realm.iter_proto;
         match v {
             Value::Obj(id) => {
@@ -3270,6 +3307,15 @@ impl Vm {
                 if let Some(k) = kind {
                     return Ok(Value::Obj(self.alloc(Obj::new(Some(proto), k))));
                 }
+                #[cfg(feature = "labels")]
+                let f = match set {
+                    Some(set) if set != 0 => {
+                        let receiver = self.relabel(*v, set);
+                        self.get_calling_with(*id, SYM_ITERATOR, receiver)?
+                    }
+                    _ => self.get_calling(*id, SYM_ITERATOR)?,
+                };
+                #[cfg(not(feature = "labels"))]
                 let f = self.get_calling(*id, SYM_ITERATOR)?;
                 if !self.nullish_through(&f) {
                     return self.open_with(&f, v);

@@ -195,6 +195,7 @@ the operands.
 | `Number(x)`, `parseInt`, `Math.*`, the `String.prototype` and `Number.prototype` methods, `encodeURIComponent`, `Object.keys/values/entries`, `Array.isArray` | labeled |
 | `arr.join`, `includes`, `indexOf`, `slice`, `concat`, `flat`, `flatMap`, `at` on a labeled array or one holding labeled values (labeled arrays inside are flattened) | labeled |
 | `push`, `unshift`, `fill`, `splice`, `Array.of`, `Promise.resolve` and the other promise functions | store their arguments with their labels |
+| `Promise.all`, `allSettled`, `any` and `race` over a labeled iterable | the returned promise is labeled with the input's labels, so `await`, `then`, `catch`, `finally` and the resolved array, value, reason or `AggregateError` carry them; items settle in the same order as unlabeled `Promise` |
 | A host function's argument | crosses as `HostValue::Labeled` |
 | The program's result | crosses as data without labels once the hook allows it (`DecisionKind::Result`) |
 
@@ -207,12 +208,14 @@ itself; refused, the failure is thrown there.
 |---|---|
 | `if`, `?:`, a loop test (`while`, `for`, `do`), a `switch` case, a fused comparison and jump | `Branch` |
 | A callback's labeled result that decides what `filter` keeps or where `some`, `every` and the `find` methods stop (of an array, a typed array or an iterator), a set-like's labeled `has` answer to a `Set` method, `console.assert`'s condition | `Branch` (`detail` names the built-in) |
+| `Iterator.prototype.map`, `filter` and `flatMap` on a labeled iterator | `Iterate` on the receiver; its lazy helper wraps the receiver so every value its callback receives and yields carries the labels |
 | `&&`, `\|\|` | `Logical` |
 | `??`, `?.`, a default value (`(a = 1) => a`, `const { a = 1 } = o`) | `Nullish` |
-| `for-of`, `for-in`, `for await`, `yield*`, a spread (`[...arr]`, `f(...arr)`), a rest element, a callback built-in (`map`, `forEach`, `reduce`, ...) on a labeled array, an iterator result's labeled `done`, `apply` with a labeled argument list or `length` | `Iterate` |
+| `for-of`, `for-in`, `for await`, `yield*`, a spread (`[...arr]`, `f(...arr)`), a rest element, a callback built-in (`map`, `forEach`, `reduce`, ...) on a labeled array, a typed-array or iterator callback method on a labeled receiver, an iterator result's labeled `done`, `apply` with a labeled argument list or `length` | `Iterate` |
+| `Promise.all`/`allSettled`/`any`/`race` given a labeled iterable, `Array.from`/`Array.fromAsync` given any labeled source (iterable, array-like object or primitive), `Map.groupBy` and `Object.groupBy` given a labeled source, a typed array's `from` given a labeled source, `Iterator.prototype.flatMap`'s callback returning a labeled iterable | `Iterate` (a refusal rejects a promise combinator's or `Array.fromAsync`'s promise, or ends the run on `Abort`; the others throw) |
 | `o[k]`, `o[k] = v`, `delete o[k]`, `k in o`, `super[k]`, a computed key in a literal or class, an `Object.fromEntries` entry's key, with `k` labeled | `Key` |
 | `Map`/`Set`/`WeakMap`/`WeakSet` `get`, `set`, `has`, `delete`, `add`, `getOrInsert` with a labeled key, and a `new Map`/`new WeakMap` entry's labeled key | `MapKey` |
-| Calling or `new`-ing a labeled function, `class D extends C` with `C` labeled, `call`/`apply`/`bind` of one, a labeled callback given to a built-in, a labeled thenable's `then`, a labeled `then` or `toJSON` function | `Callee` |
+| Calling or `new`-ing a labeled function, `class D extends C` with `C` labeled, `call`/`apply`/`bind` of one, a labeled callback given to a built-in (`map`, `forEach`, `Promise.prototype.then`/`catch`/`finally`, `Promise.try`, `Map`/`WeakMap` `getOrInsertComputed`, `Array.from`/`Array.fromAsync`, `Object`/`Map.groupBy`, typed-array and iterator callback methods, ...), `new Promise`'s labeled executor, a labeled thenable's `then`, a labeled `then` or `toJSON` function | `Callee` |
 | `throw` of a labeled value | `Throw` |
 | `sort` of labeled values, with a comparator that returns one, or when a sorted object converts to labeled text | `Sort` |
 | A built-in with no label semantics given a labeled value, `console.*` with one anywhere in what it writes or in a counter's or timer's label, a labeled callback given to `replace`, `replaceAll`, `JSON.stringify` or `JSON.parse` | `Builtin` (`detail` names it) |
@@ -242,6 +245,10 @@ under an allowed branch is not labeled by it. A host that wants no implicit flow
   object that would call the program (getters in a spread), which would see the value without its labels, and a
   conversion a direct host function asks for through `HostCtx`.
 - `for await` and an async generator's `yield*` iterate a labeled sync iterable; a labeled async iterable fails.
+  `Array.fromAsync` over a labeled sync iterable wraps it lazily (the same labeled iterator `for await` uses) so the
+  mapper sees live values labeled; over a labeled array-like object it wraps the indexes lazily, and a labeled
+  primitive gives its empty or length-based result labeled. An iterable's `[Symbol.iterator]` is called with its
+  value without the value's labels, as `for-of` does, and each yielded value carries the labels.
 - An error's labeled object `name` or `message` calls no program code outside a built-in: its text there is empty. A
   host-items object's `delete` hook that answers a labeled value fails.
 
@@ -250,13 +257,13 @@ under an allowed branch is not labeled by it. A host that wants no implicit flow
 Labeled values, where labeled text's parts are, what made a derived value, the run's label sets, its built-ins'
 classes and the native frames running in label mode are part of its saved state: they survive `program.suspend()`,
 `Session::save`, `to_bytes`/`from_bytes` and resume, and the hooks (host configuration) are the resuming runtime's. A
-state saved with labels on (format 7) refuses to resume in a runtime without them. A state saved with labels off has
+state saved with labels on (format 8) refuses to resume in a runtime without them. A state saved with labels off has
 the format of a build without the feature (4), and the build id (`build_id`) is the same with and without it, so such
 a state resumes in either build. Restoring checks what a state says about labels: a labeled value holds no labeled
 value and has labels, only a labeled reference names one, labeled text's parts (and a saved host value's) are in order,
 apart and inside it, carry its labels and no others, and are no more than a run makes, what made a derived value took
 no labeled value, every label set it names exists, a state without labels holds nothing only labels make (a labeled
-value, a relabeling reaction or iterator, a frame running in label mode), and no changed built-in is saved twice.
+value, a relabeling reaction or iterator, a frame running in label mode or an `Array.fromAsync` frame), an `Array.fromAsync` frame's stack slots and argument count fit, and no changed built-in is saved twice.
 
 ## Rust only
 

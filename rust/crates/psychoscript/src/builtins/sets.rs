@@ -1134,6 +1134,9 @@ pub(crate) const GEN_RESUME: u16 = 3;
 pub(crate) const COMBINE: u16 = 4;
 /// The loop that collects a combinator's input.
 pub(crate) const COLLECT: u16 = 5;
+/// `Array.fromAsync` calling its prelude and relabeling what it settles. Kept in every build so a snapshot with
+/// one is refused when labels are off.
+pub(crate) const FROM_ASYNC: u16 = 6;
 
 /// The steps of this family's native frames (`native::NativeOp::Collections`), by sub-op; see `native.rs`.
 pub(crate) fn family_step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Result<Step, Value> {
@@ -1145,6 +1148,8 @@ pub(crate) fn family_step(vm: &mut Vm, sub: u16, fr: Frame, input: Input) -> Res
         GEN_RESUME => collections::gen_resume_step(vm, fr, input),
         COMBINE => collections::combine_step(vm, fr, input),
         COLLECT => for_of_step::<collections::Collect>(vm, fr, input),
+        #[cfg(feature = "labels")]
+        FROM_ASYNC => collections::from_async_step(vm, fr, input),
         _ => Ok(Step::Done(Value::Undef)),
     }
 }
