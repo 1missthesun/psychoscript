@@ -1375,7 +1375,7 @@ fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: str, so
 }
 
 /// Evaluates merged module entry prototype `entry_proto` synchronously and returns its completion value.
-fn vm_exec_module_sync(mut vm: Vm, entry_proto: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_exec_module_sync(mut vm: Vm, entry_proto: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
         vm_throw_range(mut vm, "Maximum call stack size exceeded")
         return .None
@@ -1813,7 +1813,7 @@ fn vm_push_hot_frame(mut vm: Vm, callee: Slot, this_val: Slot, base: u32, argc: 
 /// The shape a callback takes most of the time: one argument, a plain synchronous closure. It is
 /// pushed exactly as `OP_CALL` pushes it, so the call allocates neither an argument vector nor a
 /// temporary for the argument, and only a callee that needs the general path builds one.
-fn vm_call1(mut vm: Vm, callee: Slot, this_val: Slot, arg0: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_call1(mut vm: Vm, callee: Slot, this_val: Slot, arg0: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let mark: u64 = vm.stack.len()
     let fmark: u64 = vm.frames.len()
     if !vm.has_exception && !vm.has_fatal {
@@ -1944,7 +1944,7 @@ fn vm_prepare_fast_cb(vm: Vm, callee: Slot, this_val: Slot) -> VmFastCb {
 /// call builds neither an argument vector nor a locals vector: it is one frame push, one run of
 /// the frame and one slot of answer. `.None` on an exception, which leaves the frame for the
 /// dispatch loop that owns this native call to unwind exactly as a `vm_call` would.
-priv fn vm_call_fast_argc(mut vm: Vm, cb: VmFastCb, argc: u64, a0: Slot, a1: Slot, a2: Slot, a3: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn vm_call_fast_argc(mut vm: Vm, cb: VmFastCb, argc: u64, a0: Slot, a1: Slot, a2: Slot, a3: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !cb.valid {
         return .None
     }
@@ -2046,17 +2046,17 @@ priv fn vm_call_fast_argc(mut vm: Vm, cb: VmFastCb, argc: u64, a0: Slot, a1: Slo
 /// Calls `cb` with the two arguments `for..of`-adjacent built-in walks pass: `(element, index)`
 /// for `forEach`/`map`/`filter`, `(value, key)` for a reducer's first turn. `.None` when the
 /// callback raised, or when it needs the general call path.
-fn vm_call_fast2(mut vm: Vm, cb: VmFastCb, a0: Slot, a1: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_call_fast2(mut vm: Vm, cb: VmFastCb, a0: Slot, a1: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     vm_call_fast_argc(mut vm, cb, 2u64, a0, a1, SLOT_UNDEF, SLOT_UNDEF)
 }
 
 /// Calls `cb` with `(value, index, array)`, the shape every array walk's callback takes.
-fn vm_call_fast3(mut vm: Vm, cb: VmFastCb, a0: Slot, a1: Slot, a2: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_call_fast3(mut vm: Vm, cb: VmFastCb, a0: Slot, a1: Slot, a2: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     vm_call_fast_argc(mut vm, cb, 3u64, a0, a1, a2, SLOT_UNDEF)
 }
 
 /// Calls `cb` with `(accumulator, value, index, array)`, the shape `reduce` calls.
-fn vm_call_fast4(mut vm: Vm, cb: VmFastCb, a0: Slot, a1: Slot, a2: Slot, a3: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_call_fast4(mut vm: Vm, cb: VmFastCb, a0: Slot, a1: Slot, a2: Slot, a3: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     vm_call_fast_argc(mut vm, cb, 4u64, a0, a1, a2, a3)
 }
 
@@ -2602,7 +2602,7 @@ priv fn vm_exec_fast_cb(mut vm: Vm, stop: u64, at: u64, base: u64) -> bool {
 /// `1` when a frame was pushed and the caller must reload its registers, and `2` when the call
 /// raised, so the caller's tail must unwind. The two `u32`s are the caller's `fuel_batch` and
 /// `fuel`: a path that runs program code settles the batch first, and the caller adopts the pair.
-fn vm_op_call1_slow(mut vm: Vm, op: u8, a: u32, b: u32, fi: u64, base: u64, fuel_batch: u32, fuel: u32) -> (u8, u32, u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_op_call1_slow(mut vm: Vm, op: u8, a: u32, b: u32, fi: u64, base: u64, fuel_batch: u32, fuel: u32) -> (u8, u32, u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let callee: Slot = SLOT_UNDEF
     if op == OP_CALL_UPVAL_1 {
         let cid: u32 = vm_frame_upval(vm, fi, a)
@@ -2699,7 +2699,7 @@ fn vm_finish_generator(mut vm: Vm, gen_id: u32) {
 
 /// Returns `value` from the running frame: async frames settle their promise, a generator frame
 /// records completion, the program body records its result, and a normal frame hands the value back.
-fn vm_do_return(mut vm: Vm, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_do_return(mut vm: Vm, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = vm.frames.len()
     if n == 0u64 {
         return
@@ -2836,7 +2836,7 @@ fn vm_unwind_to(mut vm: Vm, floor: u64) {
 // ---------------------------------------------------------------------------
 
 /// Runs a normal (non-async, non-generator) closure to its return; `.None` on an exception.
-fn vm_invoke_closure(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>, is_ctor: bool, ctor_obj: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_invoke_closure(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>, is_ctor: bool, ctor_obj: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let mark: u64 = vm.stack.len()
     let frame_index: u64 = vm.frames.len()
     if !vm_push_closure_frame(mut vm, callee, this_val, args, FRAME_NORMAL, 0u32, is_ctor, ctor_obj) {
@@ -2863,7 +2863,7 @@ fn vm_invoke_closure(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>, 
 /// An async closure's call: a fresh promise, a coroutine holding the suspended frame, and a first
 /// synchronous run up to the first `await`. Always returns the promise. The first run is a host
 /// call, so it counts against the native re-entry budget.
-fn vm_call_async(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_call_async(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
         vm_throw_range(mut vm, "Maximum call stack size exceeded")
         return .None
@@ -2875,7 +2875,7 @@ fn vm_call_async(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> O
 }
 
 /// The body of `vm_call_async`, run with its native re-entry charged.
-fn vm_call_async_inner(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_call_async_inner(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let pid: u32 = prom_new(mut vm)
     if pid == VM_NO_PROMISE {
         return .None
@@ -2944,7 +2944,7 @@ fn vm_call_async_inner(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>
 ///
 /// Always answers the promise the call created, or `SLOT_UNDEF` when no promise could be made (or
 /// the call depth is exhausted, which raises the same RangeError the general path does).
-priv fn vm_call_async_1(mut vm: Vm, callee: Slot, payload: u64, proto_id: u32, this_val: Slot, arg0: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn vm_call_async_1(mut vm: Vm, callee: Slot, payload: u64, proto_id: u32, this_val: Slot, arg0: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.frames.len() > VM_MAX_CALL_DEPTH {
         vm_throw_range(mut vm, "Maximum call stack size exceeded")
         return SLOT_UNDEF
@@ -3055,7 +3055,7 @@ priv fn vm_call_async_1(mut vm: Vm, callee: Slot, payload: u64, proto_id: u32, t
 /// A `KIND_BOUND` wrapper is unwrapped iteratively, never by recursing back into `vm_call`: a chain
 /// of `f.bind().bind()...` costs one loop turn per link, so even a crafted chain is a catchable
 /// RangeError instead of a native stack overflow.
-fn vm_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.has_exception || vm.has_fatal {
         return .None
     }
@@ -3136,7 +3136,7 @@ fn vm_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<
 
 /// The dispatch half of `vm_call`: `target` is already unwrapped and `call_args` is the effective
 /// argument list.
-fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let id: u32 = val_as_id(target)
     let kind: u8 = vm.heap.objs[id.to_u64()].kind
     if kind == KIND_CLOSURE {
@@ -3251,7 +3251,7 @@ fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Slot>) 
 }
 
 /// A fresh ordinary object whose prototype is `ctor`'s own `prototype` when that is an object.
-fn vm_new_instance(mut vm: Vm, ctor: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_new_instance(mut vm: Vm, ctor: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let pt: i32 = vm.protos.object_proto.to_i32()
     let plain_ctor: Slot = lbl_see_through(vm, ctor)
     if val_is_obj(plain_ctor) {
@@ -3283,7 +3283,7 @@ fn vm_new_instance(mut vm: Vm, ctor: Slot) -> Slot needs { ps.Host, ps.Secrets, 
 ///
 /// A bound constructor's chain is unwrapped iteratively for the same reason `vm_call` does it:
 /// `new (C.bind().bind()...)` must never recurse once per link.
-fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.has_exception || vm.has_fatal {
         return .None
     }
@@ -3513,8 +3513,8 @@ fn vm_push_log(mut vm: Vm, line: str) {
 }
 
 /// Wall-clock milliseconds since the epoch.
-fn vm_now_ms() -> i64 needs { std.sys.Time } {
-    std.sys.Time.now().ns / 1_000_000i64
+fn vm_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
 }
 
 /// The monotonic clock in nanoseconds.
@@ -4077,7 +4077,7 @@ fn vm_fuel_settle(mut vm: Vm, fuel_batch: u32, fuel: u32) -> (u32, u32) {
 // ---------------------------------------------------------------------------
 
 /// Routes a built-in call to the module that owns its native-id range.
-fn vm_dispatch_native(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_dispatch_native(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id >= 800u32 {
         return std_host_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
     }
@@ -4288,7 +4288,7 @@ fn vm_save_frame_into(mut vm: Vm, fi: u64, ci: u64) {
 
 /// Suspends the running frame at an `await`: the coroutine's saved frame is stored and the reaction
 /// is attached to the awaited value (a plain value is wrapped in a settled promise).
-fn vm_suspend_await(mut vm: Vm, awaited: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_suspend_await(mut vm: Vm, awaited: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = vm.frames.len()
     if n == 0u64 {
         return
@@ -4398,7 +4398,7 @@ fn vm_op_yield(mut vm: Vm, fi: u64) {
 
 /// A generator object for a call to a generator function: evaluates the parameter prologue
 /// immediately up to `OP_GEN_START`, which allocates and returns the suspended generator object.
-fn vm_gen_new(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_gen_new(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     vm_invoke_closure(mut vm, callee, this_val, args, false, SLOT_UNDEF)
 }
 
@@ -4450,7 +4450,7 @@ fn vm_template_object(mut vm: Vm, idx: u32) -> Slot {
 // ---------------------------------------------------------------------------
 
 /// Runs the loaded program body as an async frame and then drains every microtask it queued.
-fn vm_run_program(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_run_program(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.program.protos.len() == 0u64 {
         vm.program_done = true
         return
@@ -4558,7 +4558,7 @@ fn vm_program_promises_pid(vm: Vm) -> u32 {
 
 /// Runs queued microtasks (which resume `await`s) until none are left, then reports unhandled
 /// rejections and re-checks the heap budget.
-fn vm_drain_program(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_drain_program(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let rounds: u64 = 0u64
     while rounds < VM_MAX_DRAIN_ROUNDS {
         rounds += 1u64
@@ -4593,7 +4593,7 @@ fn vm_drain_program(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeSt
 }
 
 /// Resumes the top frame and runs until it returns, suspends, or an exception escapes it.
-fn vm_resume_loop(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_resume_loop(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     vm.suspended = false
     let stop: u64 = 0u64
     let n: u64 = vm.frames.len()
@@ -4888,7 +4888,7 @@ fn vm_typed_elem_set(mut vm: Vm, tid: u64, idx: u64, val: Slot) -> bool {
 /// with `continue`, jumping straight back to the fetch: only a slow-path fallback, a cold
 /// instruction, or a call that ran program code reaches the exception/fatal/frame-dirty tail.
 @overflow(wrap)
-fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let fi: u64 = 0u64
     let at: u64 = 0u64
     let cbase: u64 = 0u64
@@ -8175,7 +8175,7 @@ fn vm_arith_op(kind: u32) -> u8 {
 /// lhs cmp rhs for a BC_CMP_* kind, through the operators: the fallback the comparison
 /// superinstructions take when an operand is not a number. false when the operator threw, which
 /// leaves the exception pending for the loop to unwind.
-fn vm_cmp_slots(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_cmp_slots(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if cmp == BC_CMP_LE {
         let out: Option<bool> = ops_le(mut vm, lhs, rhs)
         if out is .Some(r) {
@@ -8230,7 +8230,7 @@ fn vm_cmp_slots(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs { ps.H
 
 /// `OP_ADD`/`OP_SUB`/`OP_MUL`/`OP_DIV`/`OP_MOD` over two operand slots: the coercing operator
 /// written back over slots `n - 2` and `n - 1`, or both dropped when it raised.
-fn vm_slow_bin_arith(mut vm: Vm, op: u8, n: u64, lhs: Slot, rhs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_slow_bin_arith(mut vm: Vm, op: u8, n: u64, lhs: Slot, rhs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Option<Slot> = if op == OP_SUB {
         ops_sub(mut vm, lhs, rhs)
     } else if op == OP_MUL {
@@ -8251,7 +8251,7 @@ fn vm_slow_bin_arith(mut vm: Vm, op: u8, n: u64, lhs: Slot, rhs: Slot) needs { p
 
 /// `OP_LT`/`OP_LE`/`OP_GT`/`OP_GE` over two operand slots, through the coercing comparisons that
 /// implement abstract relational comparison (`OP_GT` is `OP_LT` with the operands swapped).
-fn vm_slow_bin_cmp(mut vm: Vm, op: u8, n: u64, lhs: Slot, rhs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_slow_bin_cmp(mut vm: Vm, op: u8, n: u64, lhs: Slot, rhs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Option<bool> = if op == OP_LE {
         ops_le(mut vm, lhs, rhs)
     } else if op == OP_GT {
@@ -8281,7 +8281,7 @@ fn vm_slow_bin_cmp(mut vm: Vm, op: u8, n: u64, lhs: Slot, rhs: Slot) needs { ps.
 
 /// `TOS = TOS op rhs` through the coercing operator: the shape `OP_ADD_I`, `OP_MUL_I`, `OP_MOD_I`,
 /// `OP_SUB_I`, `OP_DIV_I` and `OP_MUL_CONST` share when the top of the stack is not a number.
-fn vm_slow_top_arith(mut vm: Vm, op: u8, n: u64, lhs: Slot, rhs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_slow_top_arith(mut vm: Vm, op: u8, n: u64, lhs: Slot, rhs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Option<Slot> = if op == OP_SUB {
         ops_sub(mut vm, lhs, rhs)
     } else if op == OP_MUL {
@@ -8304,7 +8304,7 @@ fn vm_slow_top_arith(mut vm: Vm, op: u8, n: u64, lhs: Slot, rhs: Slot) needs { p
 
 /// `local[slot] = local[slot] op rhs` through the coercing operator: the fallback of
 /// `OP_INC_LOCAL`, `OP_DEC_LOCAL`, `OP_ADD_LOCAL_I`, `OP_SUB_LOCAL_I` and `OP_ADD_LOCAL`.
-fn vm_slow_local_arith(mut vm: Vm, op: u8, slot: u64, cur: Slot, rhs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_slow_local_arith(mut vm: Vm, op: u8, slot: u64, cur: Slot, rhs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Option<Slot> = if op == OP_SUB {
         ops_sub(mut vm, cur, rhs)
     } else {
@@ -8317,7 +8317,7 @@ fn vm_slow_local_arith(mut vm: Vm, op: u8, slot: u64, cur: Slot, rhs: Slot) need
     }
 }
 
-fn vm_slow_local_update(mut vm: Vm, inc: bool, slot: u64, cur: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_slow_local_update(mut vm: Vm, inc: bool, slot: u64, cur: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Option<Slot> = ops_update(mut vm, cur, inc)
     if out is .Some(r) {
         if slot < vm.stack.len() {
@@ -8328,7 +8328,7 @@ fn vm_slow_local_update(mut vm: Vm, inc: bool, slot: u64, cur: Slot) needs { ps.
 
 /// `lhs op rhs` for a `BC_ARITH_*` kind: the arithmetic half the fused opcodes hand to `ops_arith`,
 /// except that `+` keeps `ops_add` (and with it the `default` primitive hint).
-fn vm_slow_arith_value(mut vm: Vm, kind: u32, lhs: Slot, rhs: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_slow_arith_value(mut vm: Vm, kind: u32, lhs: Slot, rhs: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if kind == BC_ARITH_ADD {
         return ops_add(mut vm, lhs, rhs)
     }
@@ -8336,12 +8336,12 @@ fn vm_slow_arith_value(mut vm: Vm, kind: u32, lhs: Slot, rhs: Slot) -> Option<Sl
 }
 
 /// `TOS = lhs op rhs` for a `BC_ARITH_*` kind (`OP_ARITH_LOCAL_R`/`OP_ARITH_LOCAL_L`).
-fn vm_slow_arith_top(mut vm: Vm, kind: u32, n: u64, lhs: Slot, rhs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_slow_arith_top(mut vm: Vm, kind: u32, n: u64, lhs: Slot, rhs: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     vm_slow_top_arith(mut vm, vm_arith_op(kind), n, lhs, rhs)
 }
 
 /// One `BC_CMP_*` comparison of two values, `.false` when the comparison raised.
-fn vm_slow_cmp(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_slow_cmp(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let raw: bool = vm_cmp_slots(mut vm, cmp, lhs, rhs)
     if vm.has_exception || vm.has_fatal { return false }
     if val_is_lbl(lhs) || val_is_lbl(rhs) {
@@ -8356,7 +8356,7 @@ fn vm_slow_cmp(mut vm: Vm, cmp: u32, lhs: Slot, rhs: Slot) -> bool needs { ps.Ho
 
 /// `obj[key]` through the general property path, pushing the receiver first when the site asked for
 /// it (`OP_GET_ELEM` with `b == 1`).
-fn vm_slow_elem_get(mut vm: Vm, obj: Slot, key: Slot, keep: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_slow_elem_get(mut vm: Vm, obj: Slot, key: Slot, keep: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Option<Slot> = ops_get_elem(mut vm, obj, key)
     if out is .Some(r) {
         if keep {
@@ -8367,7 +8367,7 @@ fn vm_slow_elem_get(mut vm: Vm, obj: Slot, key: Slot, keep: bool) needs { ps.Hos
 }
 
 /// `obj[key] = value` through the general property path.
-fn vm_slow_elem_set(mut vm: Vm, obj: Slot, key: Slot, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_slow_elem_set(mut vm: Vm, obj: Slot, key: Slot, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let _: bool = ops_set_elem(mut vm, obj, key, value)
 }
 
@@ -8779,7 +8779,7 @@ fn vm_fast_set_elem_other(mut vm: Vm, arr: Slot, idx: u64, val: Slot) -> bool {
 
 /// The key local[i] + off of a fused element access, computed the way the + operator leaves it: a
 /// number inline, and anything else through ops_add, so a string index still concatenates.
-fn vm_elem_key_add(mut vm: Vm, i: Slot, off: f64) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_elem_key_add(mut vm: Vm, i: Slot, off: f64) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm_val_is_num(i) {
         return .Some(vm_val_num(vm_val_as_num(i) + off))
     }
@@ -8787,7 +8787,7 @@ fn vm_elem_key_add(mut vm: Vm, i: Slot, off: f64) -> Option<Slot> needs { ps.Hos
 }
 
 /// The key local[i] * scale + off, computed the way * and + leave it.
-fn vm_elem_key_scale(mut vm: Vm, i: Slot, scale: f64, off: f64) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_elem_key_scale(mut vm: Vm, i: Slot, scale: f64, off: f64) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let prod: Slot = SLOT_UNDEF
     if vm_val_is_num(i) {
         prod = vm_val_num(vm_val_as_num(i) * scale)
@@ -8808,7 +8808,7 @@ fn vm_elem_key_scale(mut vm: Vm, i: Slot, scale: f64, off: f64) -> Option<Slot> 
 }
 
 /// The key local[i] * stride + local[j] of a row-major access, computed the way * and + leave it.
-fn vm_elem_key_stride(mut vm: Vm, i: Slot, stride: f64, j: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_elem_key_stride(mut vm: Vm, i: Slot, stride: f64, j: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let prod: Slot = SLOT_UNDEF
     if vm_val_is_num(i) {
         prod = vm_val_num(vm_val_as_num(i) * stride)
@@ -8835,7 +8835,7 @@ fn vm_elem_key_stride(mut vm: Vm, i: Slot, stride: f64, j: Slot) -> Option<Slot>
 /// prototype and its code length), and 2 when the loop must stop. The caller's tail still owns
 /// unwinding, the fatal check and the frame-count reload, so an opcode here only has to leave vm
 /// in the state its inline body always left it in.
-fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let a: u32 = ins.a
     let b: u32 = ins.b
     let op: u8 = ins.op
@@ -10306,7 +10306,7 @@ fn vm_stack_note_home(mut vm: Vm, value: Slot, holder: Slot) {
 
 /// Records the class member's home object so `super.x` inside a method resolves on the class
 /// prototype (or the labeled constructor itself for a static member).
-fn vm_note_method_home(mut vm: Vm, target: Slot, fn_slot: Slot, flags: u8) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_note_method_home(mut vm: Vm, target: Slot, fn_slot: Slot, flags: u8) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let target_inner: Slot = lbl_see_through(vm, target)
     let fn_inner: Slot = lbl_see_through(vm, fn_slot)
     if !val_is_obj(target_inner) || !val_is_obj(fn_inner) {
@@ -10333,7 +10333,7 @@ fn vm_note_method_home(mut vm: Vm, target: Slot, fn_slot: Slot, flags: u8) needs
 }
 
 /// Runs a parent constructor over an already-created instance (`super(...)`).
-fn vm_call_ctor(mut vm: Vm, ctor: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_call_ctor(mut vm: Vm, ctor: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(ctor) {
         return vm_construct(mut vm, ctor, args)
     }
@@ -10345,7 +10345,7 @@ fn vm_call_ctor(mut vm: Vm, ctor: Slot, this_val: Slot, args: Vec<Slot>) -> Opti
 
 /// `yield*`: delegates to the iterator in `GenObj.delegate_iter`, re-entering this instruction on
 /// each resume; the finished iterator's value becomes the expression value.
-fn vm_op_yield_star(mut vm: Vm, fi: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_op_yield_star(mut vm: Vm, fi: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let gen_id: u32 = vm.frames[fi].aux_id
     if !vm_obj_alive(vm, gen_id) {
         vm_throw_type(mut vm, "'yield*' outside a generator")
@@ -10629,7 +10629,7 @@ fn vm_op_yield_star(mut vm: Vm, fi: u64) needs { ps.Host, ps.Secrets, ps.OsAbi, 
 
 /// `import`: resolves a built-in/host module namespace, throwing on static import failure and
 /// rejecting the returned promise on dynamic `import()` failure.
-fn vm_op_import(mut vm: Vm, a: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn vm_op_import(mut vm: Vm, a: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if a == 0xffff_ffffu32 {
         let arg: Slot = vm_pop(mut vm)
         let pid: u32 = prom_new(mut vm)

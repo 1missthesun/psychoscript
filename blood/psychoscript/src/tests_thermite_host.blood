@@ -1086,8 +1086,8 @@ test "thermite: shareable PsHostAbi runs ps.run and rt_eval concurrently on OS w
                 let o2: OutcomeData = rt_eval(mut rt, "return 6 * 7;")
                 if o2.ok { std.num.parse_u64(o2.value_json) ?? 0u64 } else { 0u64 }
             }
-            sum_a = t1.join_ok() ?? 0u64
-            sum_b = t2.join_ok() ?? 0u64
+            sum_a = t1.join_ok()
+            sum_b = t2.join_ok()
         }
         assert sum_a == 5050u64
         assert sum_b == 42u64
@@ -2501,21 +2501,7 @@ priv layer TthWorkerProcess: std.sys.Process {
 }
 
 test "thermite PR386: ps.run_direct runs process.exec in true parallel across fork workers on stock Blood 0.0.2" {
-    provide {
-        std.tasks.BlockingTasks,
-        ps.NoHost,
-        TthSecretsCtrlMem,
-        TthMockSecrets,
-        std.sys.SystemFs,
-        TthWorkerEnv,
-        std.sys.SystemRandom,
-        TthWorkerProcess,
-        std.sys.SystemNet,
-        std.sys.SystemDns,
-        std.sys.SystemClock,
-        std.sys.SystemTime,
-        std.sys.ProcSys,
-    } {
+    provide { std.tasks.BlockingTasks, ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.SystemFs, TthWorkerEnv, std.sys.SystemRandom, TthWorkerProcess, std.sys.SystemNet, std.sys.SystemDns, std.sys.SystemClock, std.sys.ProcSys } {
         let tok: str = ps.Secrets.seal(std.bytes.of_str("worker_pipe_secret"))
         let t0: u64 = std.sys.Clock.now()
         let ok_sleep1: bool = false
@@ -2563,10 +2549,10 @@ return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
                 })
                 match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
             }
-            ok_sleep1 = w1.join_ok() ?? false
-            ok_sleep2 = w2.join_ok() ?? false
-            ok_pipe = w3.join_ok() ?? false
-            ok_run = w4.join_ok() ?? false
+            ok_sleep1 = w1.join_ok()
+            ok_sleep2 = w2.join_ok()
+            ok_pipe = w3.join_ok()
+            ok_run = w4.join_ok()
         }
         let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
         assert ok_sleep1 && ok_sleep2 && ok_pipe && ok_run

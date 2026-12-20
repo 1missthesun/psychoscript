@@ -928,48 +928,48 @@ priv fn api_install_global_item(mut vm: Vm, g: ps.Global) {
 
 /// Runs `script` under `spec` in-process over `ps.Host`, `ps.Secrets`, and Blood's standard
 /// `std.sys.*` services (no C-ABI `PsHostAbi` required!).
-fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
 }
 
 /// Runs `script` under `spec` in-process without OS filesystem/process/network services
 /// (for `Program`, `Plan`, `Fake`, or `Check` runs with `spec.std: .None`).
-fn ps.run_pure(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock, std.sys.Time } {
+fn ps.run_pure(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock } {
     provide { ps.NoOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
 }
 
 /// Like `ps.run`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
-fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     provide { ps.StdSysOs } { api_run_inner(spec, script, .None, true) }
 }
 
 /// Like `ps.run_pure`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
-fn ps.run_pure_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ps.run_pure_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock } {
     provide { ps.NoOs } { api_run_inner(spec, script, .None, true) }
 }
 
 /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (full std OS services).
-fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
 }
 
 /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (pure, no OS std services).
-fn ps.run_pure_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock, std.sys.Time } {
+fn ps.run_pure_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.NoOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
 }
 
 /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM while caching `__ps_module`
 /// imports in `ps.CodeStore`.
-fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time } {
+fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.StdSysOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
 }
 
 /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh pure VM while caching `__ps_module`
 /// imports in `ps.CodeStore`.
-fn ps.run_pure_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ps.run_pure_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.NoOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
 }
@@ -978,23 +978,23 @@ fn ps.run_pure_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Ou
 /// `std.sys.ProcSys` directly instead of `std.sys.Process`). Compiles cleanly inside `fork` workers
 /// on stock Blood 0.0.2 with zero `WinEnvRawSys`, zero `WorkerProcess` serialization, zero `/tmp`,
 /// and zero `/bin/sh`.
-fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
 }
 
 /// Like `ps.run_direct`, reusing compiled scripts and `__ps_module` imports through `ps.CodeStore`.
-fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     provide { ps.DirectOs } { api_run_inner(spec, script, .None, true) }
 }
 
 /// Like `ps.run_direct`, running a pre-compiled immutable `ps.Compiled` script on a fresh VM.
-fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
 }
 
 /// Like `ps.run_direct_compiled`, also caching `__ps_module` imports through `ps.CodeStore`.
-fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Time, std.sys.ProcSys } {
+fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.DirectOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
 }
@@ -1009,7 +1009,7 @@ priv fn api_source_too_large_outcome(src: str, name: str, max_bytes: u64, logs: 
     }
 }
 
-priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<ps.Compiled>, use_code_store: bool) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<ps.Compiled>, use_code_store: bool) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let lim: VmLimits = api_vm_limits_from_ps(spec.limits)
     if diag_limits_validate(lim) is .Some(msg) {
         return ps.Outcome {
@@ -1207,7 +1207,7 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
     api_finish_outcome(mut vm, lim)
 }
 
-priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.labels.has_aborted {
         return ps.Outcome {
             result: ps.RunResult.Failed { error: api_run_error_from_diag(vm.labels.aborted) },

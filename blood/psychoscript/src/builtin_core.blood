@@ -592,7 +592,7 @@ priv fn bi_core_setup_globals(mut vm: Vm) {
 // ---------------------------------------------------------------------------
 
 /// Runs native id `native_id` from the 200..=299 range; `data` selects the operation.
-fn bi_core_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_core_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id == BI_OBJECT_CTOR {
         return bi_core_object_construct(mut vm, args)
     }
@@ -677,7 +677,7 @@ fn bi_core_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args:
 
 /// `__ps_module(name)`: loads, compiles and evaluates module `name` once per run, caching its
 /// completion value (top-level `return` allowed) and attributing stack frames to `name:line:col`.
-priv fn bi_core_ps_module(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_ps_module(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let raw_arg: Slot = bi_core_arg(args, 0u64)
     if val_is_lbl(raw_arg) {
         vm_throw_type(mut vm, "__ps_module module name cannot be a labeled value.")
@@ -978,7 +978,7 @@ priv fn bi_core_array_store(vm: Vm, oid: u32) -> u64 {
 
 /// Reads one own key of `src`, routing primitive string indexes and array elements through
 /// their element storage so a key read never depends on the property table.
-priv fn bi_core_read_key(mut vm: Vm, src: Slot, k: PropKey) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_read_key(mut vm: Vm, src: Slot, k: PropKey) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !k.is_sym && val_is_str(src) {
         let sid: u32 = val_as_id(src);
         let n: u64 = str_len_utf16(vm.strs, sid);
@@ -1009,14 +1009,14 @@ priv fn bi_core_read_key(mut vm: Vm, src: Slot, k: PropKey) -> Option<Slot> need
 }
 
 /// ToString of `s`, or `None` when conversion threw.
-priv fn bi_core_to_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_to_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let id: Option<u32> = ops_to_string(mut vm, s);
     if id is .Some(v) { return .Some(str_get_utf8(vm.strs, v)) }
     .None
 }
 
 /// ToPropertyKey of `s`, or `None` when conversion threw.
-priv fn bi_core_to_key(mut vm: Vm, s: Slot) -> Option<PropKey> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_to_key(mut vm: Vm, s: Slot) -> Option<PropKey> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     ops_to_prop_key(mut vm, s)
 }
 
@@ -1057,7 +1057,7 @@ priv fn bi_core_proto_slot(vm: Vm, oid: u32) -> Slot {
 }
 
 /// The own keys of a value, `None` when a nullish value was passed.
-priv fn bi_core_own_keys_vec(mut vm: Vm, s: Slot, include_non_enum: bool, include_syms: bool) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_own_keys_vec(mut vm: Vm, s: Slot, include_non_enum: bool, include_syms: bool) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<PropKey> = Vec.new<PropKey>();
     if val_is_nullish(s) {
         vm_throw_type(mut vm, "Cannot convert undefined or null to object.");
@@ -1244,7 +1244,7 @@ priv fn bi_core_primitive_proto(mut vm: Vm, s: Slot) -> Option<Slot> {
 }
 
 /// An iterable's values, `None` when getting or stepping an iterator threw.
-priv fn bi_core_list_from_iterable(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_list_from_iterable(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let got: Option<Slot> = iter_get(mut vm, s);
     if got is .None { return .None }
     let cur: Slot = if got is .Some(inner) { inner } else { SLOT_UNDEF };
@@ -1294,7 +1294,7 @@ priv fn bi_core_charge_elem(mut vm: Vm, held: u64) -> bool {
 }
 
 /// An array-like's elements: a real array is copied, anything else is read through `length`.
-priv fn bi_core_array_like(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_array_like(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<Slot> = Vec.new<Slot>();
     if val_is_nullish(s) { return .Some(out) }
     if !val_is_obj(s) || ops_obj_kind(vm, val_as_id(s)) == KIND_NAMESPACE {
@@ -1523,7 +1523,7 @@ priv fn bi_core_entries_plain(mut vm: Vm, src: Slot) -> Option<Slot> {
 /// means the source no longer offers `k` as an enumerable own property, so the copy skips it; a
 /// getter that throws also answers `None`, with the throw already set, which is why the caller
 /// checks `vm.has_exception`.
-priv fn bi_core_assign_value(mut vm: Vm, src: Slot, sid: u32, at: u64, k: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_assign_value(mut vm: Vm, src: Slot, sid: u32, at: u64, k: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if at < vm.heap.objs[sid.to_u64()].props.len() {
         let p: Prop = vm.heap.objs[sid.to_u64()].props[at];
         if p.key == k && p.is_sym == false && (p.flags & PROP_ENUM) != 0u8 && (p.flags & PROP_ACCESSOR) == 0u8 {
@@ -1550,7 +1550,7 @@ priv fn bi_core_assign_value(mut vm: Vm, src: Slot, sid: u32, at: u64, k: u32) -
 /// frozen target and a non-writable property behave exactly as the general path makes them.
 /// `None` means the source is not plain; a `false` answer means the write was refused and the
 /// throw is set.
-priv fn bi_core_assign_plain(mut vm: Vm, target: Slot, src: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_assign_plain(mut vm: Vm, target: Slot, src: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let hit: Option<u32> = bi_core_plain_oid(vm, src, true);
     if !(hit is .Some(_)) { return .None }
     let sid: u32 = if hit is .Some(v) { v } else { 0u32 };
@@ -1583,7 +1583,7 @@ priv fn bi_core_assign_plain(mut vm: Vm, target: Slot, src: Slot) -> Option<bool
 }
 
 /// One `Object.*` static.
-priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if op == BI_OS_KEYS {
         let src: Slot = bi_core_arg(args, 0u64);
         let fast: Option<Slot> = bi_core_keys_plain(mut vm, src);
@@ -1796,7 +1796,7 @@ priv fn bi_core_keys_array(mut vm: Vm, list: Option<Vec<PropKey>>) -> Slot {
 }
 
 /// `Object.assign(target, ...sources)`: own enumerable string and symbol keys, get then set.
-priv fn bi_core_object_assign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_object_assign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let target: Slot = bi_core_arg(args, 0u64);
     if !val_is_obj(target) || ops_obj_kind(vm, val_as_id(target)) == KIND_NAMESPACE {
         let desc: str = ops_describe(vm, target);
@@ -1976,7 +1976,7 @@ priv fn bi_core_proto_would_cycle(vm: Vm, target: u32, proto: i32) -> bool {
 }
 
 /// `Object.create(proto, props?)`.
-priv fn bi_core_object_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_object_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let proto: Slot = bi_core_arg(args, 0u64);
     let proto_id: i32 = -1i32;
     if val_is_obj(proto) && ops_obj_kind(vm, val_as_id(proto)) != KIND_NAMESPACE {
@@ -1992,7 +1992,7 @@ priv fn bi_core_object_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Ho
 }
 
 /// Defines every own enumerable property of `props` as a descriptor on `target`.
-priv fn bi_core_define_properties(mut vm: Vm, target: Slot, props: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_define_properties(mut vm: Vm, target: Slot, props: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, props, false, true);
     if list is .None { return SLOT_UNDEF }
     let keys: Vec<PropKey> = if list is .Some(k) { k } else { Vec.new<PropKey>() };
@@ -2012,7 +2012,7 @@ priv fn bi_core_define_properties(mut vm: Vm, target: Slot, props: Slot) -> Slot
 }
 
 /// `Object.defineProperty(target, key, descriptor)`.
-priv fn bi_core_define_property(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_define_property(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let target: Slot = bi_core_arg(args, 0u64);
     if !val_is_obj(target) {
         vm_throw_type(mut vm, "Object.defineProperty called on non-object");
@@ -2026,7 +2026,7 @@ priv fn bi_core_define_property(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.
 }
 
 /// Reads a descriptor object and defines (or redefines) the property it describes.
-priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: bool, desc: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: bool, desc: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(desc) {
         vm_throw_type(mut vm, "Property description must be an object.");
         return false
@@ -2157,7 +2157,7 @@ priv fn bi_core_desc_own_only(vm: Vm, desc: Slot) -> bool {
 /// Reads descriptor attribute `key`. With `own_only` an own data property comes straight from
 /// the table; an own accessor still runs through `[[Get]]`, and every other descriptor stays
 /// on the general read, so a getter on the chain is called exactly once as before.
-priv fn bi_core_desc_attr(mut vm: Vm, desc: Slot, key: u32, own_only: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_desc_attr(mut vm: Vm, desc: Slot, key: u32, own_only: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if own_only {
         let p: Option<Prop> = obj_get_own(vm.heap, val_as_id(desc), key, false);
         if p is .Some(pr) {
@@ -2168,7 +2168,7 @@ priv fn bi_core_desc_attr(mut vm: Vm, desc: Slot, key: u32, own_only: bool) -> S
 }
 
 /// `bi_core_read_bool` with the same plain-descriptor shortcut as `bi_core_desc_attr`.
-priv fn bi_core_desc_bool(mut vm: Vm, desc: Slot, key: u32, own_only: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_desc_bool(mut vm: Vm, desc: Slot, key: u32, own_only: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if own_only {
         let p: Option<Prop> = obj_get_own(vm.heap, val_as_id(desc), key, false);
         if p is .Some(pr) {
@@ -2179,7 +2179,7 @@ priv fn bi_core_desc_bool(mut vm: Vm, desc: Slot, key: u32, own_only: bool) -> b
 }
 
 /// Stores one property, routing array indexes and `length` into the element list.
-priv fn bi_core_store_prop(mut vm: Vm, target: Slot, key: u32, is_sym: bool, value: Slot, flags: u8) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_store_prop(mut vm: Vm, target: Slot, key: u32, is_sym: bool, value: Slot, flags: u8) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let oid: u32 = val_as_id(target);
     let oi: u64 = oid.to_u64();
     if oi >= vm.heap.objs.len() { return false }
@@ -2262,7 +2262,7 @@ priv fn bi_core_store_prop(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val
 }
 
 /// Sets an array's `length`, truncating or padding with `undefined`.
-priv fn bi_core_set_array_length(mut vm: Vm, oid: u32, value: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_set_array_length(mut vm: Vm, oid: u32, value: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: Option<f64> = ops_to_number(mut vm, value);
     if n is .None { return false }
     let raw: f64 = if n is .Some(v) { v } else { 0.0 };
@@ -2301,21 +2301,21 @@ priv fn bi_core_set_array_length(mut vm: Vm, oid: u32, value: Slot) -> bool need
 }
 
 /// Whether `obj` has property `key` anywhere on its chain.
-priv fn bi_core_has_prop(mut vm: Vm, obj: Slot, key: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_has_prop(mut vm: Vm, obj: Slot, key: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let r: Option<bool> = ops_in(mut vm, val_str(key), obj);
     if r is .Some(b) { return b }
     false
 }
 
 /// Reads `key` from `obj`; a missing read is `undefined`.
-priv fn bi_core_read_prop(mut vm: Vm, obj: Slot, key: u32) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_read_prop(mut vm: Vm, obj: Slot, key: u32) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let r: Option<Slot> = ops_get_prop(mut vm, obj, key, false);
     if r is .Some(v) { return v }
     SLOT_UNDEF
 }
 
 /// Reads a boolean field of `obj`, defaulting when absent.
-priv fn bi_core_read_bool(mut vm: Vm, obj: Slot, key: u32, fallback: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_read_bool(mut vm: Vm, obj: Slot, key: u32, fallback: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_core_has_own(vm, obj, key, false) == false { return fallback }
     ops_truthy(vm, bi_core_read_prop(mut vm, obj, key))
 }
@@ -2405,7 +2405,7 @@ priv fn bi_core_own_desc(mut vm: Vm, value: Slot, key: u32, is_sym: bool) -> Opt
 }
 
 /// `Object.getOwnPropertyDescriptors`.
-priv fn bi_core_get_descriptors(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_get_descriptors(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, value, true, true);
     if list is .None { return SLOT_UNDEF }
     let keys: Vec<PropKey> = if list is .Some(k) { k } else { Vec.new<PropKey>() };
@@ -2433,7 +2433,7 @@ priv fn bi_core_get_descriptors(mut vm: Vm, value: Slot) -> Slot needs { ps.Host
 
 /// `Object.fromEntries(iterable)`: every entry is read and checked as it arrives, and a bad
 /// entry throws at that point with the iterator closed, as ECMA-262 requires.
-priv fn bi_core_from_entries(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_from_entries(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let got: Option<Slot> = iter_get(mut vm, bi_core_arg(args, 0u64));
     if got is .None { return SLOT_UNDEF }
     let cur: Slot = if got is .Some(inner) { inner } else { SLOT_UNDEF };
@@ -2482,7 +2482,7 @@ priv fn bi_core_from_entries(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Hos
 }
 
 /// Defines one `[key, value]` entry, throwing the TypeError a non-object entry gets.
-priv fn bi_core_entry_into(mut vm: Vm, out: u32, item: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_entry_into(mut vm: Vm, out: u32, item: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let raw_item: Slot = lbl_see_through(vm, item);
     if !val_is_obj(raw_item) || ops_obj_kind(vm, val_as_id(raw_item)) == KIND_NAMESPACE {
         vm_throw_type(mut vm, "Object.fromEntries expects [key, value] entry objects.");
@@ -2502,7 +2502,7 @@ priv fn bi_core_entry_into(mut vm: Vm, out: u32, item: Slot) -> bool needs { ps.
 }
 
 /// Closes `it` while an exception is already on the way, so the original error survives.
-priv fn bi_core_close_quiet(mut vm: Vm, it: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_close_quiet(mut vm: Vm, it: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let saved: Slot = vm.exception;
     let had: bool = vm.has_exception;
     vm.has_exception = false;
@@ -2531,7 +2531,7 @@ priv fn bi_core_drop(mut vm: Vm, s: Slot, old: u8) {
 }
 
 /// `Object.groupBy(items, callback)`: a null-prototype object of arrays.
-priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let arg0: Slot = bi_core_arg(args, 0u64);
     if val_is_nullish(arg0) {
         vm_throw_type(mut vm, "Object.groupBy expects an iterable collection.");
@@ -2635,7 +2635,7 @@ priv fn bi_core_find_group(keys: Vec<PropKey>, k: PropKey) -> i64 {
 }
 
 /// One `Object.prototype.*`.
-priv fn bi_core_object_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_object_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if op == BI_OP_HAS_OWN {
         let k: Option<PropKey> = bi_core_to_key(mut vm, bi_core_arg(args, 0u64));
         if k is .None { return SLOT_UNDEF }
@@ -2727,7 +2727,7 @@ priv fn bi_core_is_prototype_of(mut vm: Vm, this_val: Slot, value: Slot) -> Slot
 }
 
 /// The `[object Tag]` name of a value, honouring `Symbol.toStringTag`.
-priv fn bi_core_class_tag(mut vm: Vm, s: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_class_tag(mut vm: Vm, s: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_null(s) { return "Null" }
     if val_is_undef(s) { return "Undefined" }
     if val_is_bool(s) { return "Boolean" }
@@ -2813,7 +2813,7 @@ priv fn bi_core_kind_tag(vm: Vm, oid: u32) -> str {
 // ---------------------------------------------------------------------------
 
 /// One `Function.prototype.*`.
-priv fn bi_core_function_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_function_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if op == BI_FP_TO_STRING {
         return bi_core_function_to_string(mut vm, this_val)
     }
@@ -2938,7 +2938,7 @@ priv fn bi_core_boolean_proto(mut vm: Vm, op: u64, this_val: Slot) -> Slot {
 // ---------------------------------------------------------------------------
 
 /// `Number(x)` / `new Number(x)`.
-priv fn bi_core_number_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_number_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if is_ctor {
         vm_throw_type(mut vm, "new Number(...) is not supported; call Number(...) without new instead.");
         return SLOT_UNDEF
@@ -2965,7 +2965,7 @@ priv fn bi_core_number_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> 
 }
 
 /// One `Number.*` static.
-priv fn bi_core_number_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_number_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let v: Slot = bi_core_arg(args, 0u64);
     if op == BI_NS_IS_INTEGER {
         return val_bool(val_is_num(v) && std.f64.is_finite(val_as_num(v)) && val_as_num(v).trunc() == val_as_num(v))
@@ -2992,7 +2992,7 @@ priv fn bi_core_number_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
 }
 
 /// One `Number.prototype.*`.
-priv fn bi_core_number_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_number_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let xo: Option<f64> = bi_core_this_num(mut vm, this_val, bi_core_number_name(op));
     if xo is .None { return SLOT_UNDEF }
     let x: f64 = if xo is .Some(v) { v } else { std.f64.NAN };
@@ -3110,14 +3110,14 @@ priv fn bi_core_number_name(op: u64) -> str {
 }
 
 /// ToNumber of a value, falling back to `NaN` when the conversion threw.
-priv fn bi_core_opt_num(mut vm: Vm, s: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_opt_num(mut vm: Vm, s: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let r: Option<f64> = ops_to_number(mut vm, s);
     if r is .Some(v) { return v }
     std.f64.NAN
 }
 
 /// ToNumber of an optional argument, `None` when the argument is `undefined`.
-priv fn bi_core_opt_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_opt_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_undef(s) { return .None }
     ops_to_number(mut vm, s)
 }
@@ -3127,7 +3127,7 @@ priv fn bi_core_opt_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, 
 // ---------------------------------------------------------------------------
 
 /// One `Math.*`.
-priv fn bi_core_math(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_math(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if op == BI_M_ATAN2 {
         let y: f64 = bi_core_opt_num(mut vm, bi_core_arg(args, 0u64));
         let x: f64 = bi_core_opt_num(mut vm, bi_core_arg(args, 1u64));
@@ -3233,7 +3233,7 @@ priv fn bi_core_clz32(x: f64) -> f64 {
 /// `Math.hypot`: the square root of the sum of squares, scaled by the largest magnitude so a
 /// value near the top of the range squares without overflowing. An infinite argument wins over a
 /// NaN one, as in ECMA-262.
-priv fn bi_core_math_hypot(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_math_hypot(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let vals: Vec<f64> = Vec.new<f64>();
     let max: f64 = 0.0;
     let any_nan: bool = false;
@@ -3263,7 +3263,7 @@ priv fn bi_core_math_hypot(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
 }
 
 /// `Math.max` / `Math.min`: no arguments answers the opposite infinity, any NaN wins.
-priv fn bi_core_math_extreme(mut vm: Vm, args: Vec<Slot>, maximum: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_math_extreme(mut vm: Vm, args: Vec<Slot>, maximum: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 {
         return val_num(if maximum { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
     }
@@ -3506,7 +3506,7 @@ priv fn bi_xsum_compute(mut s: BiXsum) -> f64 {
 }
 
 /// `Math.sumPrecise`: exact xsum summation over an iterable of numbers.
-priv fn bi_core_math_sum_precise(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_math_sum_precise(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, bi_core_arg(args, 0u64));
     if list is .None { return SLOT_UNDEF }
     let items: Vec<Slot> = if list is .Some(v) { v } else { Vec.new<Slot>() };
@@ -3829,7 +3829,7 @@ priv fn bi_core_symbol_proto(mut vm: Vm, op: u64, this_val: Slot) -> Slot {
 // ---------------------------------------------------------------------------
 
 /// `Error(...)`, `TypeError(...)`, ..., `AggregateError(errors, message, options)`.
-priv fn bi_core_take_error_proto(mut vm: Vm, fallback: u32) -> u32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_take_error_proto(mut vm: Vm, fallback: u32) -> u32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let nt: Slot = vm.pending_new_target;
     vm.pending_new_target = SLOT_UNDEF;
     if val_is_obj(nt) {
@@ -3841,7 +3841,7 @@ priv fn bi_core_take_error_proto(mut vm: Vm, fallback: u32) -> u32 needs { ps.Ho
     fallback
 }
 
-priv fn bi_core_error_construct(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_error_construct(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let def_proto: u32 = bi_core_error_proto_for(vm, kind);
     let proto: u32 = bi_core_take_error_proto(mut vm, def_proto);
     if vm.has_exception { return SLOT_UNDEF }
@@ -3877,7 +3877,7 @@ priv fn bi_core_error_proto_for(vm: Vm, kind: u64) -> u32 {
 }
 
 /// Allocates one error: its message, its capture, and its `{ cause }` option.
-priv fn bi_core_make_error(mut vm: Vm, name: str, proto: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_make_error(mut vm: Vm, name: str, proto: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let m: Slot = bi_core_arg(args, 0u64);
     let msg: u32 = ATOM_EMPTY;
     let has_msg: bool = !val_is_undef(m);
@@ -3897,7 +3897,7 @@ priv fn bi_core_make_error(mut vm: Vm, name: str, proto: u32, args: Vec<Slot>) -
 }
 
 /// Copies an `options.cause` onto an error when the option object has one.
-priv fn bi_core_apply_cause(mut vm: Vm, oid: u32, options: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_apply_cause(mut vm: Vm, oid: u32, options: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(options) { return }
     if bi_core_has_prop(mut vm, options, ATOM_CAUSE) == false { return }
     let c: Option<Slot> = ops_get_prop(mut vm, options, ATOM_CAUSE, false);
@@ -3907,7 +3907,7 @@ priv fn bi_core_apply_cause(mut vm: Vm, oid: u32, options: Slot) needs { ps.Host
 }
 
 /// `AggregateError(errors, message, options)`: an Error carrying a `.errors` array.
-priv fn bi_core_aggregate_error_with_proto(mut vm: Vm, proto: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_aggregate_error_with_proto(mut vm: Vm, proto: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, bi_core_arg(args, 0u64));
     if list is .None { return SLOT_UNDEF }
     let items: Vec<Slot> = if list is .Some(v) { v } else { Vec.new<Slot>() };
@@ -3938,7 +3938,7 @@ priv fn bi_core_aggregate_error_with_proto(mut vm: Vm, proto: u32, args: Vec<Slo
 }
 
 /// `Error.prototype.toString`: `name: message`, or just one of them when the other is empty.
-priv fn bi_core_error_proto_to_string(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_error_proto_to_string(mut vm: Vm, this_val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(this_val) {
         vm_throw_type(mut vm, "Error.prototype.toString called on a non-object.");
         return SLOT_UNDEF
@@ -3969,7 +3969,7 @@ priv fn bi_core_error_proto_to_string(mut vm: Vm, this_val: Slot) -> Slot needs 
 // ---------------------------------------------------------------------------
 
 /// One `Reflect.*`.
-priv fn bi_core_reflect(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_reflect(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if op == BI_R_GET {
         let target: Slot = bi_core_arg(args, 0u64);
         let k: Option<PropKey> = bi_core_to_key(mut vm, bi_core_arg(args, 1u64));
@@ -4087,7 +4087,7 @@ priv fn bi_core_reflect(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps
 // ---------------------------------------------------------------------------
 
 /// One `console.*`.
-priv fn bi_core_console(mut vm: Vm, op: u64, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_console(mut vm: Vm, op: u64, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if op == BI_C_LOG || op == BI_C_INFO {
         bi_core_console_emit(mut vm, "", args)
     } else if op == BI_C_DEBUG {
@@ -4171,7 +4171,7 @@ priv fn bi_core_log_line(mut vm: Vm, prefix: str, body: str) {
 }
 
 /// Formats `args` as one space-separated line with `prefix`.
-priv fn bi_core_console_emit(mut vm: Vm, prefix: str, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_console_emit(mut vm: Vm, prefix: str, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let body: str = std.text.with_capacity(128u64);
     let i: u64 = 0u64;
     while i < args.len() {
@@ -4200,7 +4200,7 @@ priv fn bi_core_seen_has(seen: Vec<u32>, oid: u32) -> bool {
 }
 
 /// Recursive console value formatter matching Rust's `convert::format_inner`.
-priv fn bi_core_format_inner(mut vm: Vm, s: Slot, mut seen: Vec<u32>) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_format_inner(mut vm: Vm, s: Slot, mut seen: Vec<u32>) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_undef(s) { return "undefined" }
     if val_is_null(s) || val_is_uninit(s) { return "null" }
     if val_is_bool(s) { return if val_as_bool(s) { "true" } else { "false" } }
@@ -4467,7 +4467,7 @@ priv fn bi_core_format_inner(mut vm: Vm, s: Slot, mut seen: Vec<u32>) -> str nee
 }
 
 /// One console argument: top-level strings unquoted, everything else readable.
-priv fn bi_core_format_arg(mut vm: Vm, s: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_format_arg(mut vm: Vm, s: Slot) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_undef(s) || val_is_uninit(s) { return "undefined" }
     if val_is_str(s) { return str_get_utf8(vm.strs, val_as_id(s)) }
     let seen: Vec<u32> = Vec.new<u32>()
@@ -4500,7 +4500,7 @@ priv fn bi_core_table_col_name(vm: Vm, s: Slot) -> str {
 }
 
 /// Own enumerable cells of one table row item, or [("Value", item)] for primitives/arrays.
-priv fn bi_core_table_row(mut vm: Vm, item: Slot, has_cols: bool, cols: Vec<str>) -> Vec<(str, Slot)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_table_row(mut vm: Vm, item: Slot, has_cols: bool, cols: Vec<str>) -> Vec<(str, Slot)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cells: Vec<(str, Slot)> = []
     if val_is_obj(item) && ops_obj_kind(vm, val_as_id(item)) != KIND_ARRAY {
         let oid: u32 = val_as_id(item)
@@ -4554,7 +4554,7 @@ priv fn bi_core_table_row(mut vm: Vm, item: Slot, has_cols: bool, cols: Vec<str>
 }
 
 /// `console.table`: tab-separated table with `(index)` header matching Rust `console_table`.
-priv fn bi_core_console_table(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_console_table(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let data: Slot = bi_core_arg(args, 0u64);
     if val_is_undef(data) {
         bi_core_log_line(mut vm, "", "undefined");
@@ -4685,7 +4685,7 @@ priv fn bi_core_console_table(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.S
 }
 
 /// `console.assert`: logs only when the first argument is falsy.
-priv fn bi_core_console_assert(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_console_assert(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if ops_truthy(vm, bi_core_arg(args, 0u64)) { return }
     let body: str = std.text.with_capacity(64u64);
     body.push("Assertion failed");
@@ -4703,7 +4703,7 @@ priv fn bi_core_console_assert(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.
 
 /// `console.count`: increments and logs one named counter.
 @overflow(wrap)
-priv fn bi_core_console_count(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_console_count(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let label: str = bi_core_console_label(mut vm, args, "default");
     let prev: u64 = vm.console.counts.lookup(label) ?? 0u64;
     let next: u64 = prev + 1u64;
@@ -4712,7 +4712,7 @@ priv fn bi_core_console_count(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.S
 }
 
 /// The label argument of the counting and timing methods.
-priv fn bi_core_console_label(mut vm: Vm, args: Vec<Slot>, fallback: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_console_label(mut vm: Vm, args: Vec<Slot>, fallback: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let v: Slot = bi_core_arg(args, 0u64);
     if val_is_undef(v) { return fallback.clone() }
     if val_is_obj(v) { return ops_key_message_inner(mut vm, v, 0u32) }
@@ -4723,7 +4723,7 @@ priv fn bi_core_console_label(mut vm: Vm, args: Vec<Slot>, fallback: str) -> str
 
 /// `console.group` / `console.groupCollapsed`.
 @overflow(wrap)
-priv fn bi_core_console_group(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_console_group(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() > 0u64 {
         bi_core_console_emit(mut vm, "", args)
     }
@@ -4733,7 +4733,7 @@ priv fn bi_core_console_group(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.S
 }
 
 /// `console.trace`: logs `[error] Trace` or `[error] Trace: <args>`.
-priv fn bi_core_console_trace(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_console_trace(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 {
         bi_core_log_line(mut vm, "[error] ", "Trace");
         return
@@ -4750,7 +4750,7 @@ priv fn bi_core_console_trace(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.S
 }
 
 /// `console.time`: records a start timestamp or warns if the label already exists.
-priv fn bi_core_console_time(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_console_time(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !vm_check_clock(mut vm) { return }
     let label: str = bi_core_console_label(mut vm, args, "default");
     if vm.console.timers.lookup_str(label) is .Some(_) {
@@ -4764,7 +4764,7 @@ priv fn bi_core_console_time(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Se
 
 /// `console.timeLog` / `console.timeEnd`: reports elapsed duration or warns if missing.
 @overflow(wrap)
-priv fn bi_core_console_time_log(mut vm: Vm, args: Vec<Slot>, end: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_console_time_log(mut vm: Vm, args: Vec<Slot>, end: bool) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !vm_check_clock(mut vm) { return }
     let label: str = bi_core_console_label(mut vm, args, "default");
     let start: Option<i64> = vm.console.timers.lookup_str(label);
@@ -4800,7 +4800,7 @@ priv fn bi_core_console_time_log(mut vm: Vm, args: Vec<Slot>, end: bool) needs {
 // ---------------------------------------------------------------------------
 
 /// One `parseInt` / `parseFloat` / `isNaN` / `isFinite` / `require`.
-priv fn bi_core_global_fn(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_global_fn(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if op == BI_G_PARSE_INT {
         return bi_core_parse_int_call(mut vm, args)
     }
@@ -4830,7 +4830,7 @@ priv fn bi_core_global_fn(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { 
 }
 
 /// `parseInt(string, radix)`.
-priv fn bi_core_parse_int_call(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_parse_int_call(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let t: Option<str> = bi_core_to_text(mut vm, bi_core_arg(args, 0u64));
     if t is .None { return SLOT_UNDEF }
     let text: str = if t is .Some(v) { v } else { "" };
@@ -4874,7 +4874,7 @@ priv fn bi_core_parse_int_text(text: str, radix_in: Option<f64>) -> Slot {
 }
 
 /// `parseFloat(string)`.
-priv fn bi_core_parse_float_call(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_parse_float_call(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let t: Option<str> = bi_core_to_text(mut vm, bi_core_arg(args, 0u64));
     if t is .None { return SLOT_UNDEF }
     let text: str = if t is .Some(v) { v } else { "" };
@@ -4937,14 +4937,14 @@ priv fn bi_core_is_digit(b: u8) -> bool {
 }
 
 /// `require(spec)`: resolves a built-in/host module or throws the reference cannotImport Error.
-priv fn bi_core_require(mut vm: Vm, spec: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_require(mut vm: Vm, spec: str) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let got: Option<Slot> = host_module(mut vm, spec);
     if got is .Some(v) { return v }
     SLOT_UNDEF
 }
 
 /// `%import(spec, kind, name)`: the module namespace, default, or named export of it.
-priv fn bi_core_import_call(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_core_import_call(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let ts: Option<str> = bi_core_to_text(mut vm, bi_core_arg(args, 0u64));
     if ts is .None { return SLOT_UNDEF }
     let spec: str = if ts is .Some(v) { v } else { "" };

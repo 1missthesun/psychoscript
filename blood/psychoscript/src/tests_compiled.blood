@@ -147,7 +147,7 @@ layer TccModHost: ps.Host needs { TccModCtrl } {
 // ---------------------------------------------------------------------------
 
 test "compiled: 100 cached runs hit CodeStore 297/300 times with complete VM isolation" {
-    provide { TccStoreCtrlMem, TccCountingStore, TccModCtrlMem, TccModHost, ps.InternalSecrets, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { TccStoreCtrlMem, TccCountingStore, TccModCtrlMem, TccModHost, ps.InternalSecrets, std.sys.SystemClock } {
         TccStoreCtrl.reset()
         TccModCtrl.set(
             "lib/counter.js",
@@ -247,7 +247,7 @@ return {
 // ---------------------------------------------------------------------------
 
 test "compiled: respects source, module name, mode, labels, limits, and script vs module separation" {
-    provide { ps.CodeStoreMem, TccModCtrlMem, TccModHost, ps.InternalSecrets, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.CodeStoreMem, TccModCtrlMem, TccModHost, ps.InternalSecrets, std.sys.SystemClock } {
         // 1. Source change under same name compiles & runs new code (both script and __ps_module)
         TccModCtrl.set("helper.js", "return 10;", "other.js", "return 0;")
         let o1: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "app.js", code: "return __ps_module('mod_a') + 1;" })
@@ -346,7 +346,7 @@ test "compiled: respects source, module name, mode, labels, limits, and script v
 // ---------------------------------------------------------------------------
 
 test "compiled: labels false vs true preserve exact decision/derivation places with zero cross-contamination" {
-    provide { TthMockCtrlMem, TthMockHost, ps.CodeStoreMem, ps.InternalSecrets, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { TthMockCtrlMem, TthMockHost, ps.CodeStoreMem, ps.InternalSecrets, std.sys.SystemClock } {
         let wrap_src: str = "function wrap(value) {\n  if (value === null || typeof value !== \"object\") return value\n  return 1\n}\nreturn wrap(__h_pending_num())"
         let script: ps.Script = ps.Script { name: "wrap.js", code: wrap_src.clone() }
 
@@ -392,7 +392,7 @@ test "compiled: labels false vs true preserve exact decision/derivation places w
 // ---------------------------------------------------------------------------
 
 test "compiled: StrId remapping preserves all string-bearing bytecode constructs across runs" {
-    provide { ps.CodeStoreMem, TccModCtrlMem, TccModHost, ps.InternalSecrets, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.CodeStoreMem, TccModCtrlMem, TccModHost, ps.InternalSecrets, std.sys.SystemClock } {
         let rich_mod: str = """
 class Base {
   constructor(v) { this.baseVal = v; }

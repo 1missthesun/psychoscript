@@ -2,7 +2,7 @@
 # Blood 0.0.2 resolves Git dependencies at the repository root, not a subpackage.
 # Run from the workspace containing psychoscript/; pkg/regex is generated.
 set -euo pipefail
-pin=8fa77ba34a6cc500cb5905f9ccae40c7bd6123f9
+pin=fa3b06aaa70883de78210261f31c79247f118a2d
 repo=${BLOOD_REPO:-../blood-private}
 if ! git -C "$repo" cat-file -e "$pin^{commit}" 2>/dev/null; then
     repo=${XDG_CACHE_HOME:-$HOME/.cache}/psychoscript/blood-private.git

@@ -22,7 +22,7 @@ priv fn tstd_hex_to_bytes(hex: str) -> Vec<u8> {
     out
 }
 
-priv fn tstd_eval(cfg: StdConfig, code: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn tstd_eval(cfg: StdConfig, code: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let rt: PsRuntime = rt_new()
     rt_set_std_config(mut rt, cfg)
     rt_eval(mut rt, code)
@@ -201,7 +201,7 @@ test "std seal: JSON-tree redaction keeps valid JSON for punctuation/backslashes
 // ---------------------------------------------------------------------------
 
 test "std JS crypto: digest contentType, HMAC seal:true/false, randomUUID, randomSecret, sealedBox" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
         let code: str = "
             const tok = env.get('TOKEN', { secret: true });
             const isHandle = tok.startsWith('__secret_');
@@ -269,7 +269,7 @@ test "std JS crypto: digest contentType, HMAC seal:true/false, randomUUID, rando
 // ---------------------------------------------------------------------------
 
 test "std JS fs: write, stat, list, read with { seal } paths & regex, fail-closed options, and FsScope" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
         let cfg: StdConfig = tstd_cfg_basic()
         cfg.fs_restricted = true
         cfg.fs_roots = ["/tmp/ps_std_test_dir"]
@@ -327,7 +327,7 @@ test "std JS fs: write, stat, list, read with { seal } paths & regex, fail-close
 // ---------------------------------------------------------------------------
 
 test "std JS process.exec: clean env, secret reveal & redaction, seal-first JSON paths, non-zero exit, timeout" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
         let code: str = "
             const tok = env.get('TOKEN', { secret: true });
             const secWord = env.get('S_SECRET', { secret: true });
@@ -376,7 +376,7 @@ test "std JS process.exec: clean env, secret reveal & redaction, seal-first JSON
 // ---------------------------------------------------------------------------
 
 test "std JS fetch: HttpScope blocks private IPs, metadata IP, disallowed hosts, and redacts secrets in errors" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
         let cfg: StdConfig = tstd_cfg_basic()
         cfg.http_restricted = true
         cfg.http_deny_private_ips = true

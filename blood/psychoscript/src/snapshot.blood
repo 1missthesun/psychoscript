@@ -76,7 +76,7 @@ fn snap_to_bytes(vm: Vm) -> Result<Vec<u8>, str> {
 
 /// Restores a VM from bytes `snap_to_bytes` wrote: header and checksum first, then built-ins,
 /// the string tail, the recompiled program and every arena, in that order.
-fn snap_from_bytes(bytes: [u8], limits: VmLimits, translate: TranslateCfg) -> Result<Vm, str> needs { std.sys.Clock, std.sys.Time } {
+fn snap_from_bytes(bytes: [u8], limits: VmLimits, translate: TranslateCfg) -> Result<Vm, str> needs { std.sys.Clock } {
     if bytes.len < SNAP_HEADER_BYTES {
         return .Err("Snapshot bytes are too short.")
     }

@@ -10,7 +10,7 @@ fn main() -> u8 {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { cli_dispatch() }
 }
 
-priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let first: Option<str> = std.sys.Env.arg(0u64)
     match first {
         .None => cli_eval("return 1"),
@@ -18,7 +18,7 @@ priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore
     }
 }
 
-priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if mode == "--eval" {
         let source: str = match std.sys.Env.arg(1u64) {
             .Some(value) => value,
@@ -93,7 +93,7 @@ priv layer CliLabelBenchHost: ps.Host {
     fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
 }
 
-priv fn cli_bench_label_plan_one(sc: ps.Script) -> f64 needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn cli_bench_label_plan_one(sc: ps.Script) -> f64 needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock } {
     let spec: ps.RunSpec = ps.run_spec_default()
     spec.purpose = ps.Purpose.Plan
     spec.mode = ps.Mode.Plan { no_clock: "no clock", no_random: "no random" }
@@ -141,7 +141,7 @@ return rows.length;
 
 /// Benchmarks `creates` (default 1000) resource creates with 1 vs 3 vs 6 pending outputs each,
 /// exercising native `ps.Host.derive` and `ps.Host.decide` with `record_events == false`.
-priv fn cli_bench_label_plan(creates: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio, std.sys.Time } {
+priv fn cli_bench_label_plan(creates: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     let n: u64 = if creates == 0u64 { 1000u64 } else { creates }
     let s1: ps.Script = ps.Script { name: "plan1.js", code: cli_bench_label_plan_code(n, 1u64) }
     let s3: ps.Script = ps.Script { name: "plan3.js", code: cli_bench_label_plan_code(n, 3u64) }
@@ -246,7 +246,7 @@ return { planBucket };
 
 /// Benchmarks `runs` (default 100) distinct bucket plan inputs across uncached `ps.run_pure`,
 /// `ps.run_pure_cached` (`ps.CodeStoreMem`), `ps.run_pure_compiled_cached`, and raw `vm_init_builtins`.
-priv fn cli_bench_plan_cache(runs: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio, std.sys.Time } {
+priv fn cli_bench_plan_cache(runs: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     let n: u64 = if runs == 0u64 { 100u64 } else { runs }
     let harness: ps.Script = ps.Script {
         name: "thermite:plan-harness",
@@ -413,7 +413,7 @@ fn ps_fuzz_gen_hostile_js(seed: u64) -> str {
 
 /// Runs `count` randomized/mutated hostile JS programs in-process via `ps.run` to verify 0 traps.
 @overflow(wrap)
-priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
+priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Stdio } {
     let ok_done: u64 = 0u64
     let ok_fail: u64 = 0u64
     let i: u64 = 0u64
@@ -512,7 +512,7 @@ priv fn cli_fixed3(x: f64) -> str {
 }
 
 /// Runs `source` on a fresh runtime and prints the outcome envelope.
-priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
+priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Stdio } {
     let rt: PsRuntime = rt_new()
     let outcome: OutcomeData = rt_eval(mut rt, source)
     cli_write_envelope(rt)
@@ -520,7 +520,7 @@ priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Co
 }
 
 /// Runs the program at `path` with the benchmark `tools` installed and prints its outcome.
-priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let source: str = match cli_read(path) {
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),
@@ -535,7 +535,7 @@ priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Code
 /// One untimed warm-up (which also pins the result value), then `iterations` timed runs, reported
 /// as one JSON line. `iterations == 0` measures the warm-up alone, for a peak-RSS reading.
 /// `compiled` compiles the program once up front instead of on every run.
-priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Time } {
+priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let source: str = match cli_read(path) {
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),

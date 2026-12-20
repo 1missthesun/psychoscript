@@ -178,7 +178,7 @@ const HOST_FAST_WRITE_PROPS: u64 = 16u64
 /// successful answer becomes a value (or a resolved Promise for an async function); a rejection
 /// becomes a thrown error (or a rejected Promise); `PS_CB_SUSPEND` becomes a pending Promise and a
 /// [[PendingHostCall]] the runtime can resume.
-fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.has_fatal { return SLOT_UNDEF }
     if host_fn_idx.to_u64() >= vm.host_fns.len() {
         vm_throw_type(mut vm, "Host function is not registered.")
@@ -385,7 +385,7 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
 /// Extends host namespace `ns_obj_id` lazily by `name`: every string property read yields a child
 /// namespace reference, without consulting the host's `keys` callback. `then` is a path like any
 /// other (namespaces are excluded from thenable adoption in `prom_is_thenable`).
-fn host_ns_get(mut vm: Vm, ns_obj_id: u32, name: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_ns_get(mut vm: Vm, ns_obj_id: u32, name: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let payload_opt: Option<u64> = host_ns_payload(vm, ns_obj_id)
     if payload_opt is .None { return .None }
     let payload: u64 = if payload_opt is .Some(x) { x } else { return .None }
@@ -396,7 +396,7 @@ fn host_ns_get(mut vm: Vm, ns_obj_id: u32, name: str) -> Option<Slot> needs { ps
 
 /// Calls a host namespace reference `ns_obj_id`: calling a root namespace throws `<root> is not a
 /// function.`; calling any child path resolves and invokes that dotted path through the host.
-fn host_ns_call(mut vm: Vm, ns_obj_id: u32, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_ns_call(mut vm: Vm, ns_obj_id: u32, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let payload_opt: Option<u64> = host_ns_payload(vm, ns_obj_id)
     if payload_opt is .None {
         vm_throw_not_fn(mut vm, val_obj(ns_obj_id))
@@ -448,7 +448,7 @@ fn host_ns_call(mut vm: Vm, ns_obj_id: u32, args: Vec<Slot>) -> Option<Slot> nee
 
 /// The member names of host namespace `ns_obj_id`, asked of the host's `ns_keys` callback (or the
 /// native bench tool tree). `.None` means the object is no host namespace, or the host refused.
-fn host_ns_keys(mut vm: Vm, ns_obj_id: u32) -> Option<Vec<str>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_ns_keys(mut vm: Vm, ns_obj_id: u32) -> Option<Vec<str>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let payload_opt: Option<u64> = host_ns_payload(vm, ns_obj_id)
     if payload_opt is .None { return .None }
     let payload: u64 = if payload_opt is .Some(x) { x } else { return .None }
@@ -497,7 +497,7 @@ fn host_ns_keys(mut vm: Vm, ns_obj_id: u32) -> Option<Vec<str>> needs { ps.Host,
 
 /// Installs the bindings a runtime was given, then every registered host function and namespace.
 /// Host globals are installed last, so a binding of the same name is shadowed as in the reference.
-fn host_install_all(mut vm: Vm, fns: Vec<HostFnEntry>, nss: Vec<HostNsEntry>, bindings_json: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_install_all(mut vm: Vm, fns: Vec<HostFnEntry>, nss: Vec<HostNsEntry>, bindings_json: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let bound: Option<str> = host_install_bindings(mut vm, bindings_json)
     if bound is .Some(msg) { return .Some(msg) }
     let n: u64 = fns.len()
@@ -522,7 +522,7 @@ fn host_install_all(mut vm: Vm, fns: Vec<HostFnEntry>, nss: Vec<HostNsEntry>, bi
 
 /// Settles the durable call `call_id` with a JSON value (or a host failure named `err_kind`),
 /// clears the VM's suspension and drains the microtask queue the settlement produced.
-fn host_resume_call(mut vm: Vm, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_resume_call(mut vm: Vm, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let at: i64 = host_find_pending(vm, call_id)
     if at < 0i64 { return .Some("No pending host call has that id.") }
     let parsed: Option<Slot> = if is_err || val_json.len == 0u64 { .None } else { bi_json_parse_str(mut vm, val_json) }
@@ -695,7 +695,7 @@ priv fn host_defer_promise(mut vm: Vm, value: Slot, is_reject: bool) -> Slot {
 }
 
 /// A successful answer: the JSON value, wrapped in a Promise when the function is async.
-fn host_finish_value(mut vm: Vm, text: str, code: i64, is_async: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_finish_value(mut vm: Vm, text: str, code: i64, is_async: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let parsed: Option<Slot> = if code == 0i64 { .Some(SLOT_UNDEF) } else { bi_json_parse_str(mut vm, text) }
     if parsed is .None {
         let bad: Slot = vm_make_error(mut vm, "TypeError", "Host function returned invalid JSON.")
@@ -793,7 +793,7 @@ priv fn host_bytes_has_lbl_marker(b: [u8]) -> bool {
     false
 }
 
-priv fn host_finish_out(mut vm: Vm, nbytes: u64, is_async: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn host_finish_out(mut vm: Vm, nbytes: u64, is_async: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let slice: [u8] = vm.host_out.view_of()[0u64..nbytes]
     let maybe_lbl: bool = host_bytes_has_lbl_marker(slice)
     if !maybe_lbl {
@@ -1002,7 +1002,7 @@ priv fn host_json_trim(b: [u8]) -> u64 {
 
 /// A failure: thrown for a synchronous function and rejected for an async one, never the other way
 /// round, so `await tool()` always settles instead of raising at the call site.
-fn host_finish_error(mut vm: Vm, err: Slot, is_async: bool) -> Slot needs { std.sys.Clock, std.sys.Time } {
+fn host_finish_error(mut vm: Vm, err: Slot, is_async: bool) -> Slot needs { std.sys.Clock } {
     if !is_async {
         vm_throw(mut vm, err)
         return SLOT_UNDEF
@@ -1011,7 +1011,7 @@ fn host_finish_error(mut vm: Vm, err: Slot, is_async: bool) -> Slot needs { std.
 }
 
 /// A pending durable call: the Promise the program awaits, and the record a resume settles.
-fn host_suspend(mut vm: Vm, call_id: u64, path: str, args_json: str, flags: u32) -> Slot needs { std.sys.Clock, std.sys.Time } {
+fn host_suspend(mut vm: Vm, call_id: u64, path: str, args_json: str, flags: u32) -> Slot needs { std.sys.Clock } {
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return SLOT_UNDEF }
     vm.pending_calls.push(PendingHostCall {
@@ -1027,7 +1027,7 @@ fn host_suspend(mut vm: Vm, call_id: u64, path: str, args_json: str, flags: u32)
 }
 
 /// A native bench tool: answered entirely in Blood, as `(value, failed)`.
-fn host_finish_native(mut vm: Vm, tool: u64, at: u64, flags: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_finish_native(mut vm: Vm, tool: u64, at: u64, flags: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let (value, failed): (Slot, bool) = host_native_call(mut vm, tool, at, args)
     if vm.has_fatal { return SLOT_UNDEF }
     let is_async: bool = (flags & HOST_FLAG_ASYNC) != 0u32
@@ -1105,7 +1105,7 @@ priv fn host_arg_may_nest(vm: Vm, s: Slot) -> bool {
 /// the reference throws. Only reached for an argument list [[host_args_need_scan]] flagged, so the
 /// common call never allocates a visited list or a copy of its arguments, and the function's name
 /// (needed by the refusal alone) is read here rather than on the call path.
-priv fn host_prepare_args(mut vm: Vm, at: u64, args: Vec<Slot>) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn host_prepare_args(mut vm: Vm, at: u64, args: Vec<Slot>) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let await_promises: bool = vm.translate.promises_mode == 1u32
     let n: u64 = args.len()
     let holds_promise: bool = false
@@ -1151,7 +1151,7 @@ priv fn host_prepare_args(mut vm: Vm, at: u64, args: Vec<Slot>) -> Option<Vec<Sl
 /// The failure a host call reports when its arguments could not be translated: a rejected Promise
 /// for an async function, so `await tool()` always settles, and the exception itself for a
 /// synchronous one.
-priv fn host_arg_failed(mut vm: Vm, is_async: bool) -> Slot needs { std.sys.Clock, std.sys.Time } {
+priv fn host_arg_failed(mut vm: Vm, is_async: bool) -> Slot needs { std.sys.Clock } {
     if is_async && vm.has_exception {
         let refused: Slot = vm.exception
         vm.has_exception = false
@@ -1170,7 +1170,7 @@ priv fn host_arg_failed(mut vm: Vm, is_async: bool) -> Slot needs { std.sys.Cloc
 /// else is truncated off and written by [[ops_value_to_json]], byte for byte what it wrote before,
 /// the run's value depth limit included: a record at or past `vm.limits.max_value_depth` is never
 /// taken by the fast writer, so the serializer reports that limit exactly as it always has.
-priv fn host_args_json_to_vm_scratch(mut vm: Vm, args: Vec<Slot>, at: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn host_args_json_to_vm_scratch(mut vm: Vm, args: Vec<Slot>, at: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let max_depth: u32 = vm.limits.max_value_depth
     let n: u64 = args.len()
     if vm.host_args.cap() < 64u64 {
@@ -1207,7 +1207,7 @@ priv fn host_args_json_to_vm_scratch(mut vm: Vm, args: Vec<Slot>, at: u64) -> bo
     true
 }
 
-priv fn host_args_json_into(mut vm: Vm, args: Vec<Slot>, at: u64, mut out: std.bytes.Bytes) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn host_args_json_into(mut vm: Vm, args: Vec<Slot>, at: u64, mut out: std.bytes.Bytes) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let max_depth: u32 = vm.limits.max_value_depth
     let n: u64 = args.len()
     out.push_byte(0x5bu8)
@@ -1247,7 +1247,7 @@ priv fn host_args_json_into(mut vm: Vm, args: Vec<Slot>, at: u64, mut out: std.b
     true
 }
 
-fn host_args_json(mut vm: Vm, args: Vec<Slot>, at: u64) -> Option<std.bytes.Bytes> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_args_json(mut vm: Vm, args: Vec<Slot>, at: u64) -> Option<std.bytes.Bytes> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
     if !host_args_json_into(mut vm, args, at, mut out) { return .None }
     .Some(out)
@@ -1353,7 +1353,7 @@ priv fn host_json_has_to_json(heap: Heap, id: u32) -> bool {
 /// its arguments. A rejected promise throws its reason instead, and a promise that is still
 /// pending (a durable host call inside it) is the un-awaited-Promise TypeError, because a call's
 /// arguments cannot suspend it. A cycle keeps the original slot so the serializer reports it.
-priv fn host_arg_resolve(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn host_arg_resolve(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if depth > vm.limits.max_value_depth { return .Some(s) }
     if !val_is_obj(s) { return .Some(s) }
     let id: u32 = val_as_id(s)
@@ -1413,7 +1413,7 @@ priv fn host_arg_elem(vm: Vm, id: u32, idx: u64) -> Slot {
 }
 
 /// A promise argument's value: its result once fulfilled, or the reason it was rejected with.
-priv fn host_arg_settle(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn host_arg_settle(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let payload: u64 = prom_payload(vm, val_as_id(s))
     if payload >= vm.heap.promises.len() { return .Some(s) }
     if vm.heap.promises[payload].state == PROM_PENDING {
@@ -1432,7 +1432,7 @@ priv fn host_arg_settle(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> 
 }
 
 /// The value of the settled promise at payload `at`, or its rejection reason as a throw.
-priv fn host_arg_settle_result(mut vm: Vm, at: u64, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn host_arg_settle_result(mut vm: Vm, at: u64, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let state: u8 = vm.heap.promises[at].state
     let result: Slot = vm.heap.promises[at].result
     if state == PROM_REJECTED {
@@ -1621,7 +1621,7 @@ fn host_ns_is_blood_obj(vm: Vm, oid: u32) -> bool {
 }
 
 /// Calls a native Blood-host function registered via `ps.Global.HostFn` through `ps.Host.call`.
-priv fn host_invoke_blood(mut vm: Vm, at: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn host_invoke_blood(mut vm: Vm, at: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = vm.host_fns[at].name.clone()
     let val_args: Vec<ps.Value> = []
     for i in 0..args.len() {
@@ -1658,7 +1658,7 @@ priv fn host_invoke_blood(mut vm: Vm, at: u64, args: Vec<Slot>) -> Slot needs { 
 /// Invokes a Blood-host namespace path (e.g. `ns["fake~1a2b"].s3.Bucket(id, props)`) by resolving
 /// the path once per run through `ps.Host.resolve` and either binding `globalThis[global][member]`
 /// with `leading` prepended to the untouched JS arguments or throwing `Resolved.Missing`.
-fn host_blood_ns_call(mut vm: Vm, ns_oid: u32, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_blood_ns_call(mut vm: Vm, ns_oid: u32, args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let payload: u64 = vm.heap.objs[ns_oid.to_u64()].payload.to_u64()
     if payload >= vm.heap.namespaces.len() {
         vm_throw_type(mut vm, "Invalid namespace reference.")
@@ -2131,7 +2131,7 @@ fn host_install_ns_entry(mut vm: Vm, entry: HostNsEntry) {
 }
 
 /// Installs a `{...}` bindings object's members as globals, before any host global can shadow one.
-fn host_install_bindings(mut vm: Vm, json: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_install_bindings(mut vm: Vm, json: str) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if json.len == 0u64 { return .None }
     let text: str = std.text.trim(json)
     if text.len == 0u64 { return .None }
@@ -2256,7 +2256,7 @@ priv fn host_pick_module(mut vm: Vm, names: Vec<str>) -> Option<Slot> {
     .Some(val_obj(oid))
 }
 
-priv fn host_module_alias(mut vm: Vm, name: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn host_module_alias(mut vm: Vm, name: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if name == "fs/promises" {
         let fs_opt: Option<Slot> = host_global_value(mut vm, "fs")
         if fs_opt is .Some(fs) {
@@ -2292,7 +2292,7 @@ priv fn host_module_alias(mut vm: Vm, name: str) -> Option<Slot> needs { ps.Host
     .None
 }
 
-fn host_module(mut vm: Vm, spec: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_module(mut vm: Vm, spec: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = host_module_name(spec)
     let cached: Option<Slot> = vm.modules_loaded.lookup_str(name)
     if cached is .Some(v) { return .Some(v) }
@@ -2310,7 +2310,7 @@ fn host_module(mut vm: Vm, spec: str) -> Option<Slot> needs { ps.Host, ps.Secret
     .None
 }
 
-fn host_module_namespace(mut vm: Vm, spec: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn host_module_namespace(mut vm: Vm, spec: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let mod_opt: Option<Slot> = host_module(mut vm, spec)
     if mod_opt is .None { return .None }
     let mod_val: Slot = if mod_opt is .Some(v) { v } else { return .None }

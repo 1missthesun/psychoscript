@@ -143,6 +143,7 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
         std.sys.IoKind.TimedOut => 110i64,
         std.sys.IoKind.BrokenPipe => 32i64,
         std.sys.IoKind.UnexpectedEof => 5i64,
+        std.sys.IoKind.WouldBlock => 11i64,
         std.sys.IoKind.Other { code } => if code > 0i32 { code.to_i64() } else { 5i64 },
     }
 }

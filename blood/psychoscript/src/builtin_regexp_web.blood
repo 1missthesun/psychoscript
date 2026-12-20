@@ -106,7 +106,7 @@ fn bi_web_str_slot(mut vm: Vm, text: str) -> Slot {
 }
 
 // ToString of s into owned text; None when the conversion threw.
-fn bi_web_to_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_to_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let id: Option<u32> = ops_to_string(mut vm, s)
     if id is .Some(v) { return .Some(str_get_utf8(vm.strs, v)) }
     .None
@@ -1016,7 +1016,7 @@ fn bi_re_receiver(mut vm: Vm, this_val: Slot, name: str) -> Option<u32> {
 }
 
 // lastIndex of the receiver converted to a length; None when ToNumber threw.
-fn bi_re_last_index(mut vm: Vm, re_slot: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_re_last_index(mut vm: Vm, re_slot: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let raw: Option<Slot> = ops_get_prop(mut vm, re_slot, ATOM_LAST_INDEX, false)
     if raw is .None { return .None }
     let s: Slot = if raw is .Some(v) { v } else { SLOT_ZERO }
@@ -1030,12 +1030,12 @@ fn bi_re_last_index(mut vm: Vm, re_slot: Slot) -> Option<u64> needs { ps.Host, p
 }
 
 // Write lastIndex.
-fn bi_re_set_last(mut vm: Vm, re_slot: Slot, value: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_re_set_last(mut vm: Vm, re_slot: Slot, value: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let _ = ops_set_prop(mut vm, re_slot, ATOM_LAST_INDEX, false, val_num(value))
 }
 
 // RegExp.prototype.exec and test.
-fn bi_re_proto_exec(mut vm: Vm, this_val: Slot, args: Vec<Slot>, want_test: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_re_proto_exec(mut vm: Vm, this_val: Slot, args: Vec<Slot>, want_test: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = if want_test { "test" } else { "exec" }
     let rid: Option<u32> = bi_re_receiver(mut vm, this_val, name)
     if rid is .None { return SLOT_UNDEF }
@@ -1184,7 +1184,7 @@ fn bi_re_escape(mut vm: Vm, args: Vec<Slot>) -> Slot {
 }
 
 // RegExp(pattern) answers the pattern itself when no flags are given and its constructor is RegExp.
-fn bi_re_same_ctor(mut vm: Vm, first: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_re_same_ctor(mut vm: Vm, first: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let key: u32 = str_intern(mut vm.strs, "constructor")
     let got: Option<Slot> = ops_get_prop(mut vm, first, key, false)
     if got is .None { return false }
@@ -1197,7 +1197,7 @@ fn bi_re_same_ctor(mut vm: Vm, first: Slot) -> bool needs { ps.Host, ps.Secrets,
 }
 
 // RegExp constructor and RegExp(pattern, flags).
-fn bi_re_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_re_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let first: Slot = bi_web_arg(args, 0u64)
     let farg: Slot = bi_web_arg(args, 1u64)
     if !is_ctor && bi_re_is_obj(vm, first) && val_is_undef(farg) {
@@ -1357,7 +1357,7 @@ fn bi_web_uri_decode(mut vm: Vm, text: str, preserve: bool) -> Option<str> {
 }
 
 // The encodeURI and decodeURI entries.
-fn bi_web_uri_fn(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_uri_fn(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = if kind == 0u64 { "encodeURI" } else if kind == 1u64 { "encodeURIComponent" } else if kind == 2u64 { "decodeURI" } else { "decodeURIComponent" }
     let raw_arg: Slot = bi_web_arg(args, 0u64)
     let id: u32 = if val_is_str(raw_arg) {
@@ -1825,7 +1825,7 @@ fn bi_web_headers_of(vm: Vm, s: Slot) -> Option<u32> {
 }
 
 // The URL argument converted to text: a URL reads its href, else ToString.
-fn bi_web_url_arg_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_url_arg_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let maybe: Option<u32> = bi_web_url_of(vm, s)
     if maybe is .Some(id) {
         let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
@@ -1835,7 +1835,7 @@ fn bi_web_url_arg_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.S
 }
 
 // The base parts from an optional base argument.
-fn bi_web_base_parts(mut vm: Vm, args: Vec<Slot>) -> Option<Option<BiWebUrlParts>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_base_parts(mut vm: Vm, args: Vec<Slot>) -> Option<Option<BiWebUrlParts>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let b: Slot = bi_web_arg(args, 1u64)
     if val_is_undef(b) { return .Some(.None) }
     let text_opt: Option<str> = bi_web_url_arg_text(mut vm, b)
@@ -1848,7 +1848,7 @@ fn bi_web_base_parts(mut vm: Vm, args: Vec<Slot>) -> Option<Option<BiWebUrlParts
 }
 
 // new URL(input, base).
-fn bi_web_url_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_url_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "Constructor URL requires 'new'.")
         return SLOT_UNDEF
@@ -1882,7 +1882,7 @@ fn bi_web_url_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { p
 }
 
 // URL.canParse and URL.parse.
-fn bi_web_url_static(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_url_static(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let want_parse: bool = kind == 1u64
     if args.len() == 0u64 {
         if want_parse { return SLOT_NULL }
@@ -1994,7 +1994,7 @@ fn bi_web_params_reload(mut vm: Vm, p: u64) {
 }
 
 // Set one URL component.
-fn bi_web_url_set(mut vm: Vm, comp: u64, this_val: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_url_set(mut vm: Vm, comp: u64, this_val: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let oid_opt: Option<u32> = bi_web_url_of(vm, this_val)
     if oid_opt is .None {
         vm_throw_type(mut vm, "URL setter called on an incompatible receiver")
@@ -2214,7 +2214,7 @@ fn bi_web_new_array(mut vm: Vm) -> u32 {
 }
 
 // Whether v has a non-null Symbol.iterator.
-fn bi_web_has_iter(mut vm: Vm, v: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_has_iter(mut vm: Vm, v: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_str(v) { return true }
     if !val_is_obj(v) { return false }
     let m: Option<Slot> = ops_get_prop(mut vm, v, SYM_ITERATOR, true)
@@ -2223,7 +2223,7 @@ fn bi_web_has_iter(mut vm: Vm, v: Slot) -> bool needs { ps.Host, ps.Secrets, ps.
 }
 
 // Read iterable [name, value] pairs, converting both sides to text.
-fn bi_web_read_pairs(mut vm: Vm, iterable: Slot) -> Option<Vec<KeyValPair>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_read_pairs(mut vm: Vm, iterable: Slot) -> Option<Vec<KeyValPair>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let it_opt: Option<Slot> = iter_get(mut vm, iterable)
     if it_opt is .None { return .None }
     let it: Slot = if it_opt is .Some(v) { v } else { return .None }
@@ -2282,7 +2282,7 @@ fn bi_web_read_pairs(mut vm: Vm, iterable: Slot) -> Option<Vec<KeyValPair>> need
 }
 
 // Read a record of names and values into pairs.
-fn bi_web_read_record(mut vm: Vm, obj: Slot) -> Option<Vec<KeyValPair>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_read_record(mut vm: Vm, obj: Slot) -> Option<Vec<KeyValPair>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<KeyValPair> = Vec.new<KeyValPair>()
     if !val_is_obj(obj) { return .Some(out) }
     let oid: u32 = val_as_id(obj)
@@ -2305,7 +2305,7 @@ fn bi_web_read_record(mut vm: Vm, obj: Slot) -> Option<Vec<KeyValPair>> needs { 
 }
 
 // new URLSearchParams(init).
-fn bi_web_params_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_params_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "URLSearchParams is not callable without new")
         return SLOT_UNDEF
@@ -2467,7 +2467,7 @@ fn bi_web_stable_sort(mut entries: Vec<KeyValPair>) {
 }
 
 // URLSearchParams.append, delete, get, getAll, has, set and sort.
-fn bi_web_params_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_params_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = if native_id == BI_WEB_PARAMS_APPEND { "append" } else if native_id == BI_WEB_PARAMS_DELETE { "delete" } else if native_id == BI_WEB_PARAMS_GET { "get" } else if native_id == BI_WEB_PARAMS_GET_ALL { "getAll" } else if native_id == BI_WEB_PARAMS_HAS { "has" } else if native_id == BI_WEB_PARAMS_SET { "set" } else { "sort" }
     if native_id == BI_WEB_PARAMS_APPEND || native_id == BI_WEB_PARAMS_SET {
         if args.len() < 2u64 {
@@ -2585,7 +2585,7 @@ fn bi_web_params_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Sl
 }
 
 // URLSearchParams.forEach.
-fn bi_web_params_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_params_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_web_arg(args, 0u64)
     if !vm_require_callback(mut vm, cb, "URLSearchParams.forEach") { return SLOT_UNDEF }
     let this_arg: Slot = bi_web_arg(args, 1u64)
@@ -2758,7 +2758,7 @@ fn bi_web_headers_append(mut entries: Vec<KeyValPair>, pair: KeyValPair) {
 }
 
 // new Headers(init).
-fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "Headers is not callable without new")
         return SLOT_UNDEF
@@ -2941,7 +2941,7 @@ fn bi_web_headers_order(entries: Vec<KeyValPair>) -> Vec<u32> {
 }
 
 // Headers.append, delete, get, has and set.
-fn bi_web_headers_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_headers_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = if native_id == BI_WEB_HEADERS_APPEND { "append" } else if native_id == BI_WEB_HEADERS_DELETE { "delete" } else if native_id == BI_WEB_HEADERS_GET { "get" } else if native_id == BI_WEB_HEADERS_HAS { "has" } else { "set" }
     if native_id == BI_WEB_HEADERS_APPEND || native_id == BI_WEB_HEADERS_SET {
         if args.len() < 2u64 {
@@ -3063,7 +3063,7 @@ fn bi_web_headers_iter(mut vm: Vm, this_val: Slot, kind: u64) -> Slot {
 }
 
 // Headers.forEach.
-fn bi_web_headers_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_web_headers_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_web_arg(args, 0u64)
     if !vm_require_callback(mut vm, cb, "Headers.forEach") { return SLOT_UNDEF }
     let this_arg: Slot = bi_web_arg(args, 1u64)
@@ -3583,7 +3583,7 @@ fn bi_re_web_setup(mut vm: Vm) {
 // =======================================================================================
 
 // Run one native of the 700..=799 range.
-fn bi_re_web_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_re_web_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id == BI_RE_CTOR { return bi_re_ctor(mut vm, args, is_ctor) }
     if native_id == BI_RE_PROTO_EXEC { return bi_re_proto_exec(mut vm, this_val, args, false) }
     if native_id == BI_RE_PROTO_TEST { return bi_re_proto_exec(mut vm, this_val, args, true) }

@@ -177,7 +177,7 @@ priv fn bi_arr_method_name(native_id: u32) -> str {
     "method"
 }
 
-fn bi_arr_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, args: Vec<Slot>, _is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_arr_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, args: Vec<Slot>, _is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id == BI_ARR_FROM { return bi_arr_static_from(mut vm, args) }
     if native_id == BI_ARR_IS_ARRAY { return bi_arr_static_is_array(mut vm, args) }
     if native_id == BI_ARR_OF { return bi_arr_static_of(mut vm, args) }
@@ -419,7 +419,7 @@ priv fn bi_arr_unpin_elems(mut vm: Vm, ids: Vec<u32>, olds: Vec<u8>) {
 }
 
 /// The element `i`, `SLOT_UNINIT` past the end of a dense array (a hole reads the same way).
-priv fn bi_arr_get(mut vm: Vm, s: Slot, i: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_get(mut vm: Vm, s: Slot, i: u64) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_is_dense(vm, s) {
         let p: u64 = bi_arr_payload(vm, s)
         if i >= vm.heap.arrays[p].len() { return SLOT_UNINIT }
@@ -437,7 +437,7 @@ priv fn bi_arr_get(mut vm: Vm, s: Slot, i: u64) -> Slot needs { ps.Host, ps.Secr
 
 /// Writes `v` at `i`, filling a dense array with holes up to that index. `false` when the
 /// array-like cannot take the index.
-priv fn bi_arr_put(mut vm: Vm, s: Slot, i: u64, v: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_put(mut vm: Vm, s: Slot, i: u64, v: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_is_dense(vm, s) {
         let p: u64 = bi_arr_payload(vm, s)
         let cur: u64 = vm.heap.arrays[p].len()
@@ -460,7 +460,7 @@ priv fn bi_arr_put(mut vm: Vm, s: Slot, i: u64, v: Slot) -> bool needs { ps.Host
 }
 
 /// Removes the element at `i`, leaving a hole in a dense array.
-priv fn bi_arr_del(mut vm: Vm, s: Slot, i: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_del(mut vm: Vm, s: Slot, i: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_is_dense(vm, s) {
         let p: u64 = bi_arr_payload(vm, s)
         if i < vm.heap.arrays[p].len() { vm.heap.arrays[p][i] = SLOT_UNINIT }
@@ -472,7 +472,7 @@ priv fn bi_arr_del(mut vm: Vm, s: Slot, i: u64) -> bool needs { ps.Host, ps.Secr
 }
 
 /// Grows or shrinks a dense array to `n`, filling the new tail with holes.
-priv fn bi_arr_set_len(mut vm: Vm, s: Slot, n: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_set_len(mut vm: Vm, s: Slot, n: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_is_dense(vm, s) {
         let p: u64 = bi_arr_payload(vm, s)
         let cur: u64 = vm.heap.arrays[p].len()
@@ -521,7 +521,7 @@ priv fn bi_arr_new_len(mut vm: Vm, n: u64) -> Option<u32> {
 }
 
 /// Copies `n` elements of `src` (holes included) onto the end of the array at `op`.
-priv fn bi_arr_push_from(mut vm: Vm, src: Slot, n: u64, op: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_push_from(mut vm: Vm, src: Slot, n: u64, op: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !bi_arr_charge(mut vm, bi_arr_bytes(n)) { return false }
     if n == 0u64 { return true }
     if bi_arr_is_dense(vm, src) {
@@ -557,13 +557,13 @@ priv fn bi_arr_arg(args: Vec<Slot>, i: u64) -> Slot {
 priv fn bi_arr_no_args() -> Vec<Slot> { Vec.new<Slot>() }
 
 /// JavaScript ToIntegerOrInfinity of `s`; a failed conversion is 0 and leaves the exception set.
-priv fn bi_arr_to_int(mut vm: Vm, s: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_to_int(mut vm: Vm, s: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_undef(s) { return 0.0 }
     let n: f64 = if ops_builtin_number(mut vm, s) is .Some(x) { x } else { std.f64.NAN }
     val_to_integer_or_inf(n)
 }
 
-priv fn bi_arr_to_int_full(mut vm: Vm, s: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_to_int_full(mut vm: Vm, s: Slot) -> f64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_undef(s) { return 0.0 }
     let n: f64 = if ops_to_number(mut vm, s) is .Some(x) { x } else { std.f64.NAN }
     val_to_integer_or_inf(n)
@@ -595,7 +595,7 @@ priv fn bi_arr_at_index(x: f64, len: u64) -> Option<u64> {
 }
 
 /// The length of a receiver, or 0 with a TypeError set when it is `null`/`undefined`.
-priv fn bi_arr_len(mut vm: Vm, s: Slot) -> u64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_len(mut vm: Vm, s: Slot) -> u64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_is_dense(vm, s) { return vm.heap.arrays[bi_arr_payload(vm, s)].len() }
     if val_is_nullish(s) {
         vm_throw_type(mut vm, "Array.prototype method called on null or undefined.")
@@ -608,7 +608,7 @@ priv fn bi_arr_len(mut vm: Vm, s: Slot) -> u64 needs { ps.Host, ps.Secrets, ps.O
 }
 
 /// `bi_arr_len`, refusing a length no dense array could hold.
-priv fn bi_arr_len_ok(mut vm: Vm, s: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_len_ok(mut vm: Vm, s: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = bi_arr_len(mut vm, s)
     if n > vm.limits.max_array_length {
         vm_throw_range(mut vm, "Invalid array length")
@@ -623,7 +623,7 @@ priv fn bi_arr_check_fn(mut vm: Vm, cb: Slot, label: str) -> bool {
 }
 
 /// Calls `cb(value, index, array)`.
-priv fn bi_arr_invoke3(mut vm: Vm, cb: Slot, this_arg: Slot, value: Slot, index: u64, array: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_invoke3(mut vm: Vm, cb: Slot, this_arg: Slot, value: Slot, index: u64, array: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let keep_array: u8 = bi_arr_hold(mut vm, array)
     let keep_cb: u8 = bi_arr_hold(mut vm, cb)
     let keep_this: u8 = bi_arr_hold(mut vm, this_arg)
@@ -642,7 +642,7 @@ priv fn bi_arr_invoke3(mut vm: Vm, cb: Slot, this_arg: Slot, value: Slot, index:
 
 /// Calls `cb(value, index, array)`, reusing the caller's three-slot buffer so a loop allocates
 /// one argument list, not one per element. Only the element is pinned, and only around the call.
-priv fn bi_arr_call3(mut vm: Vm, cb: Slot, this_arg: Slot, value: Slot, index: u64, array: Slot, mut call_args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_call3(mut vm: Vm, cb: Slot, this_arg: Slot, value: Slot, index: u64, array: Slot, mut call_args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     call_args[0u64] = value
     call_args[1u64] = val_u32(index.to_u32())
     call_args[2u64] = array
@@ -654,7 +654,7 @@ priv fn bi_arr_call3(mut vm: Vm, cb: Slot, this_arg: Slot, value: Slot, index: u
 
 /// Calls `cb(accumulator, value, index, array)` over the caller's four-slot buffer, pinning the
 /// accumulator and the element only while the callback runs.
-priv fn bi_arr_call4(mut vm: Vm, cb: Slot, acc: Slot, value: Slot, index: u64, array: Slot, mut call_args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_call4(mut vm: Vm, cb: Slot, acc: Slot, value: Slot, index: u64, array: Slot, mut call_args: Vec<Slot>) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     call_args[0u64] = acc
     call_args[1u64] = value
     call_args[2u64] = val_u32(index.to_u32())
@@ -745,7 +745,7 @@ priv fn bi_arr_static_of(mut vm: Vm, args: Vec<Slot>) -> Slot {
 }
 
 /// `Array.from(items, mapFn, thisArg)` over an iterable, an array or an array-like.
-priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let items: Slot = bi_arr_arg(args, 0u64)
     let mapper: Slot = bi_arr_arg(args, 1u64)
     let this_arg: Slot = bi_arr_arg(args, 2u64)
@@ -838,7 +838,7 @@ priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
 ///
 /// ECMA-262 23.1.2.1 calls the map function with exactly two arguments, `(value, index)`; the
 /// receiver is the only thing the third one would add, and the receiver is not part of the API.
-priv fn bi_arr_from_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_map: bool, this_arg: Slot, _array: Slot, op: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_from_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_map: bool, this_arg: Slot, _array: Slot, op: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !has_map {
         vm.heap.arrays[op].push(value)
         return true
@@ -862,7 +862,7 @@ priv fn bi_arr_from_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_
 }
 
 /// `Array.from` over `items[Symbol.iterator]()`.
-priv fn bi_arr_from_iterable(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, this_arg: Slot, op: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_from_iterable(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, this_arg: Slot, op: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let got: Option<Slot> = iter_get(mut vm, items)
     if !(got is .Some(_)) { return false }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
@@ -907,7 +907,7 @@ priv fn bi_arr_from_iterable(mut vm: Vm, items: Slot, mapper: Slot, has_map: boo
 }
 
 /// `Array.from` over an array-like: every index `0..length` is read, holes included.
-priv fn bi_arr_from_like(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, this_arg: Slot, op: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_from_like(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, this_arg: Slot, op: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, items)
     if !(len_opt is .Some(_)) { return false }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -949,7 +949,7 @@ priv fn bi_arr_from_like(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, t
 }
 
 /// `Array.fromAsync(items, mapFn, thisArg)`: the promise `bi_arr_from_async_into` settles.
-priv fn bi_arr_static_from_async(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_static_from_async(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let pid: u32 = prom_new(mut vm)
     let promise: Slot = val_obj(pid)
     let items: Slot = bi_arr_arg(args, 0u64)
@@ -978,7 +978,7 @@ priv fn bi_arr_static_from_async(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
 
 /// Collects every value of `items` into the array at `op`, awaiting each one and each mapped
 /// value, then resolves `pid` (or rejects it, when it returns `false`).
-priv fn bi_arr_from_async_into(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, this_arg: Slot, op: u64, pid: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_from_async_into(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, this_arg: Slot, op: u64, pid: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let ai: Slot = if ops_get_prop(mut vm, items, SYM_ASYNC_ITERATOR, true) is .Some(v) { v } else { SLOT_UNDEF }
     let si: Slot = if ops_get_prop(mut vm, items, SYM_ITERATOR, true) is .Some(v) { v } else { SLOT_UNDEF }
     let idx: u64 = 0
@@ -1041,7 +1041,7 @@ priv fn bi_arr_from_async_into(mut vm: Vm, items: Slot, mapper: Slot, has_map: b
 
 /// Awaits `value`, maps it, awaits the mapped value and appends it. `false` when the promise was
 /// rejected (the promise `pid` is then already rejected).
-priv fn bi_arr_async_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_map: bool, this_arg: Slot, array: Slot, op: u64, pid: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_async_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_map: bool, this_arg: Slot, array: Slot, op: u64, pid: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let (awaited, kind): (Slot, u8) = bi_arr_settle(mut vm, value)
     if kind == 1u8 {
         prom_reject(mut vm, pid, awaited)
@@ -1075,7 +1075,7 @@ priv fn bi_arr_async_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has
 
 /// Drains microtasks until `s` (a promise) settles. Kind 0 is a value, 1 a rejection reason and
 /// 2 a promise that is still pending.
-priv fn bi_arr_settle(mut vm: Vm, s: Slot) -> (Slot, u8) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_settle(mut vm: Vm, s: Slot) -> (Slot, u8) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(s) { return (s, 0u8) }
     let at: u64 = val_as_id(s).to_u64()
     if vm.heap.objs[at].kind != KIND_PROMISE { return (s, 0u8) }
@@ -1138,7 +1138,7 @@ fn bi_arr_push_one_direct(mut vm: Vm, this_val: Slot, v: Slot) -> Option<Slot> {
 }
 
 /// `push(...items)`: appends to the end and answers the new length.
-priv fn bi_arr_push(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_push(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_check_writable(mut vm, this_val, true, args.len().to_i64()) { return SLOT_UNDEF }
     let n: u64 = args.len()
     if bi_arr_is_dense(vm, this_val) {
@@ -1184,7 +1184,7 @@ priv fn bi_arr_push(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
 }
 
 /// `pop()`: removes and answers the last element.
-priv fn bi_arr_pop(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_pop(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_check_writable(mut vm, this_val, true, -1i64) { return SLOT_UNDEF }
     if bi_arr_is_dense(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
@@ -1210,7 +1210,7 @@ priv fn bi_arr_pop(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { 
 }
 
 /// `shift()`: removes and answers the first element.
-priv fn bi_arr_shift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_shift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_check_writable(mut vm, this_val, true, -1i64) { return SLOT_UNDEF }
     // An array-like receiver's length, element reads and writes run user code, which collects while
     // the receiver is only a Rust local: pin it for the whole call and drop it at every exit.
@@ -1278,7 +1278,7 @@ priv fn bi_arr_shift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
 }
 
 /// `unshift(...items)`: prepends and answers the new length.
-priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_check_writable(mut vm, this_val, true, args.len().to_i64()) { return SLOT_UNDEF }
     // An array-like receiver's length, element reads and writes run user code, which collects while
     // the receiver is only a Rust local: pin it for the whole call and drop it at every exit.
@@ -1377,7 +1377,7 @@ priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
 }
 
 /// `splice(start, deleteCount, ...items)`: the removed elements, with the array rewritten.
-priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     // An array-like receiver's length, conversions, reads and writes run user code, which collects
     // while the receiver is only a Rust local: pin it for the whole call and drop it at every exit.
     let keep_recv: u8 = bi_arr_hold(mut vm, this_val)
@@ -1481,7 +1481,7 @@ priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
 }
 
 /// The delete count of a `splice`/`toSpliced` call over `avail` elements after the start.
-priv fn bi_arr_delete_count(mut vm: Vm, args: Vec<Slot>, avail: u64) -> u64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_delete_count(mut vm: Vm, args: Vec<Slot>, avail: u64) -> u64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 { return 0u64 }
     if args.len() == 1u64 { return avail }
     let dx: f64 = bi_arr_to_int(mut vm, args[1u64])
@@ -1491,7 +1491,7 @@ priv fn bi_arr_delete_count(mut vm: Vm, args: Vec<Slot>, avail: u64) -> u64 need
 }
 
 /// Replaces the whole content of a receiver with `content` (holes included) and length `new_len`.
-priv fn bi_arr_store(mut vm: Vm, this_val: Slot, mut content: Vec<Slot>, new_len: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_store(mut vm: Vm, this_val: Slot, mut content: Vec<Slot>, new_len: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = content.len()
     if bi_arr_is_dense(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
@@ -1522,7 +1522,7 @@ priv fn bi_arr_store(mut vm: Vm, this_val: Slot, mut content: Vec<Slot>, new_len
 }
 
 /// `reverse()`: in place, answering the receiver.
-priv fn bi_arr_reverse(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_reverse(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let keep_recv: u8 = bi_arr_hold(mut vm, this_val)
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) {
@@ -1604,7 +1604,7 @@ priv fn bi_arr_reverse(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
 }
 
 /// `fill(value, start, end)`.
-priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_check_writable(mut vm, this_val, false, 0i64) { return SLOT_UNDEF }
     // An array-like receiver's length, conversions and writes run user code, which collects while
     // the receiver is only a Rust local: pin it for the whole call and drop it at every exit.
@@ -1678,7 +1678,7 @@ priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
 }
 
 /// `copyWithin(target, start, end)`.
-priv fn bi_arr_copy_within(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_copy_within(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if bi_arr_check_writable(mut vm, this_val, false, 0i64) { return SLOT_UNDEF }
     // An array-like receiver's length, conversions and writes run user code, which collects while
     // the receiver is only a Rust local: pin it for the whole call and drop it at every exit.
@@ -1802,7 +1802,7 @@ priv fn bi_arr_copy_within(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
 // -- non-mutating methods ------------------------------------------------------------------
 
 /// `slice(start, end)`: a new array, holes included.
-priv fn bi_arr_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -1858,7 +1858,7 @@ priv fn bi_arr_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
 }
 
 /// Appends `src` to the array at `op`: its elements when it is spread, the value itself otherwise.
-priv fn bi_arr_concat_into(mut vm: Vm, src: Slot, spread: bool, op: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_concat_into(mut vm: Vm, src: Slot, spread: bool, op: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !spread {
         vm.heap.arrays[op].push(src)
         return true
@@ -1870,7 +1870,7 @@ priv fn bi_arr_concat_into(mut vm: Vm, src: Slot, spread: bool, op: u64) -> bool
 }
 
 /// `concat(...items)`: spreads arrays (and only arrays), appending everything else as one value.
-priv fn bi_arr_concat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_concat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: u32 = bi_arr_new(mut vm)
     bi_arr_pin(mut vm, out)
     let op: u64 = bi_arr_payload(vm, val_obj(out))
@@ -1940,7 +1940,7 @@ priv fn bi_arr_concat_len(vm: Vm, this_val: Slot, self_spread: bool, args: Vec<S
 }
 
 /// `flat(depth)`: a new array with nested arrays flattened up to `depth`, holes removed.
-priv fn bi_arr_flat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_flat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let depth: f64 = if args.len() == 0u64 { 1.0 } else { bi_arr_to_int(mut vm, args[0u64]) }
     let out: u32 = bi_arr_new(mut vm)
     bi_arr_pin(mut vm, out)
@@ -1953,7 +1953,7 @@ priv fn bi_arr_flat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
 
 /// Flattens `src` into the array at `op`. `level` bounds nesting, so a self-referential array
 /// terminates instead of recursing forever.
-priv fn bi_arr_flat_into(mut vm: Vm, src: Slot, depth: f64, op: u64, level: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_flat_into(mut vm: Vm, src: Slot, depth: f64, op: u64, level: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, src)
     if !(len_opt is .Some(_)) { return false }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -1979,7 +1979,7 @@ priv fn bi_arr_flat_into(mut vm: Vm, src: Slot, depth: f64, op: u64, level: u32)
 }
 
 /// `flatMap(fn, thisArg)`: maps every element, then flattens one level.
-priv fn bi_arr_flat_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_flat_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_arr_arg(args, 0u64)
     let this_arg: Slot = bi_arr_arg(args, 1u64)
     if !bi_arr_check_fn(mut vm, cb, "Array.flatMap") { return SLOT_UNDEF }
@@ -2065,7 +2065,7 @@ priv fn bi_arr_flat_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
 }
 
 /// `toReversed()`: a new array in reverse order.
-priv fn bi_arr_to_reversed(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_to_reversed(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -2102,7 +2102,7 @@ priv fn bi_arr_to_reversed(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
 }
 
 /// `toSpliced(start, deleteCount, ...items)`: a new array with the splice applied.
-priv fn bi_arr_to_spliced(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_to_spliced(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -2173,7 +2173,7 @@ priv fn bi_arr_to_spliced(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
 }
 
 /// `with(index, value)`: a copy with one element replaced.
-priv fn bi_arr_with(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_with(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -2221,7 +2221,7 @@ priv fn bi_arr_with(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
 // -- search and text -----------------------------------------------------------------------
 
 /// `at(index)`: the element at a signed index, or `undefined`.
-priv fn bi_arr_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -2235,7 +2235,7 @@ priv fn bi_arr_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { p
 }
 
 /// `includes(value, fromIndex)` by SameValueZero, which finds `NaN`.
-priv fn bi_arr_includes(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_includes(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -2256,7 +2256,7 @@ priv fn bi_arr_includes(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
 }
 
 /// `indexOf(value, fromIndex)` by StrictEq, skipping holes.
-priv fn bi_arr_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -2278,7 +2278,7 @@ priv fn bi_arr_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
 }
 
 /// `lastIndexOf(value, fromIndex)`, searching backwards and skipping holes.
-priv fn bi_arr_last_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_last_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -2312,7 +2312,7 @@ priv fn bi_arr_last_index_of(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slo
 }
 
 /// `join(separator)`: elements as text between separators, holes and nullish as `""`.
-priv fn bi_arr_join(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_join(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !bi_arr_is_array(vm, this_val) {
         let desc: str = ops_describe(vm, this_val)
         vm_throw_type(mut vm, "Array.prototype.join called on incompatible receiver ${desc}.")
@@ -2472,7 +2472,7 @@ priv fn bi_arr_join(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
 /// Appends elements `from..len` of `target`, separated by `sep`, to the code-unit buffer `out`.
 /// Nested arrays join with a comma and nesting stops at the limit, so a self-referential array
 /// terminates instead of recursing forever.
-priv fn bi_arr_join_units_from(mut vm: Vm, target: Slot, sep: u32, has_sep: bool, level: u32, mut out: Vec<u16>, from: u64, len: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_join_units_from(mut vm: Vm, target: Slot, sep: u32, has_sep: bool, level: u32, mut out: Vec<u16>, from: u64, len: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let last_big_id: u32 = 0xffff_ffffu32
     let last_big_str: u32 = ATOM_EMPTY
     let i: u64 = from
@@ -2529,7 +2529,7 @@ priv fn bi_arr_join_int_ok(x: f64) -> bool {
 }
 
 /// `toString()`: `join()` for an array, the receiver's own `join` for anything else.
-priv fn bi_arr_to_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_to_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_nullish(this_val) || (val_is_obj(this_val) && ops_obj_kind(vm, val_as_id(this_val)) == KIND_NAMESPACE) {
         vm_throw_type(mut vm, "Array.prototype.toString called on null or undefined.")
         return SLOT_UNDEF
@@ -2550,7 +2550,7 @@ priv fn bi_arr_to_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot ne
 }
 
 /// `toLocaleString(locales, options)`: every element's own `toLocaleString`, comma separated.
-priv fn bi_arr_to_locale_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_to_locale_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     // Every element's own toLocaleString runs user code, which collects while the receiver is only
     // a Rust local: pin it for the whole walk and drop it at every exit.
     let keep_recv: u8 = bi_arr_hold(mut vm, this_val)
@@ -2603,7 +2603,7 @@ priv fn bi_arr_to_locale_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> 
 }
 
 /// One element's `toLocaleString(locales, options)` text, falling back to `String(value)`.
-priv fn bi_arr_locale_text(mut vm: Vm, v: Slot, lname: u32, locales: Slot, options: Slot) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_locale_text(mut vm: Vm, v: Slot, lname: u32, locales: Slot, options: Slot) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let found_opt: Option<Slot> = ops_get_prop(mut vm, v, lname, false)
     if found_opt is .None { return Option.None }
     let found: Slot = if found_opt is .Some(x) { x } else { SLOT_UNDEF }
@@ -2622,7 +2622,7 @@ priv fn bi_arr_locale_text(mut vm: Vm, v: Slot, lname: u32, locales: Slot, optio
 // -- callback methods ----------------------------------------------------------------------
 
 /// `forEach(fn, thisArg)`: visits every present element.
-priv fn bi_arr_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_arr_arg(args, 0u64)
     let this_arg: Slot = bi_arr_arg(args, 1u64)
     if !bi_arr_check_fn(mut vm, cb, "Array.forEach") { return SLOT_UNDEF }
@@ -2677,7 +2677,7 @@ priv fn bi_arr_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
 }
 
 /// `map(fn, thisArg)`: a new array with every present element replaced by the callback's result.
-priv fn bi_arr_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_arr_arg(args, 0u64)
     let this_arg: Slot = bi_arr_arg(args, 1u64)
     if !bi_arr_check_fn(mut vm, cb, "Array.map") { return SLOT_UNDEF }
@@ -2738,7 +2738,7 @@ priv fn bi_arr_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { 
 }
 
 /// `filter(fn, thisArg)`: a dense array of the elements the callback keeps.
-priv fn bi_arr_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_arr_arg(args, 0u64)
     let this_arg: Slot = bi_arr_arg(args, 1u64)
     if !bi_arr_check_fn(mut vm, cb, "Array.filter") { return SLOT_UNDEF }
@@ -2811,7 +2811,7 @@ priv fn bi_arr_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
 }
 
 /// `reduce(fn, initial)` and `reduceRight`, which differ only in direction.
-priv fn bi_arr_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>, right: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>, right: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_arr_arg(args, 0u64)
     let label: str = if right { "Array.reduceRight" } else { "Array.reduce" }
     if !bi_arr_check_fn(mut vm, cb, label) { return SLOT_UNDEF }
@@ -2888,7 +2888,7 @@ priv fn bi_arr_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>, right: bool) 
 }
 
 /// `some(fn, thisArg)`: true at the first truthy callback result.
-priv fn bi_arr_some(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_some(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_arr_arg(args, 0u64)
     let this_arg: Slot = bi_arr_arg(args, 1u64)
     if !bi_arr_check_fn(mut vm, cb, "Array.some") { return SLOT_UNDEF }
@@ -2934,7 +2934,7 @@ priv fn bi_arr_some(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
 }
 
 /// `every(fn, thisArg)`: false at the first falsy callback result.
-priv fn bi_arr_every(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_every(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_arr_arg(args, 0u64)
     let this_arg: Slot = bi_arr_arg(args, 1u64)
     if !bi_arr_check_fn(mut vm, cb, "Array.every") { return SLOT_UNDEF }
@@ -2981,7 +2981,7 @@ priv fn bi_arr_every(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
 
 /// `find`, `findIndex`, `findLast` and `findLastIndex`: the first match, forwards or backwards.
 /// Unlike the other callbacks these visit holes, which read as `undefined`.
-priv fn bi_arr_find(mut vm: Vm, this_val: Slot, args: Vec<Slot>, last: bool, want_index: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_find(mut vm: Vm, this_val: Slot, args: Vec<Slot>, last: bool, want_index: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_arr_arg(args, 0u64)
     let this_arg: Slot = bi_arr_arg(args, 1u64)
     let label: str = if last {
@@ -3049,7 +3049,7 @@ priv fn bi_arr_find(mut vm: Vm, this_val: Slot, args: Vec<Slot>, last: bool, wan
 /// `sort(cmp)` and `toSorted(cmp)`: a stable merge sort that puts `undefined` first at the end
 /// and holes after it. Without a comparator the order is numeric when every defined element is a
 /// number or a BigInt, and UTF-16 lexicographic otherwise.
-priv fn bi_arr_sort(mut vm: Vm, this_val: Slot, args: Vec<Slot>, copy: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_sort(mut vm: Vm, this_val: Slot, args: Vec<Slot>, copy: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !copy { if bi_arr_check_writable(mut vm, this_val, false, 0i64) { return SLOT_UNDEF } }
     let cmp: Slot = bi_arr_arg(args, 0u64)
     let cb_label: str = if copy { "Array.toSorted" } else { "Array.sort" }
@@ -3124,7 +3124,7 @@ priv fn bi_arr_sort(mut vm: Vm, this_val: Slot, args: Vec<Slot>, copy: bool) -> 
 }
 
 /// Writes the sorted values back over `len` slots, then `undefined`s, then holes.
-priv fn bi_arr_sort_write(mut vm: Vm, target: Slot, vals: Vec<Slot>, undefs: u64, len: u64, defined: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_sort_write(mut vm: Vm, target: Slot, vals: Vec<Slot>, undefs: u64, len: u64, defined: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     // A dense target is written slot by slot, with no get or set hook per element.
     if bi_arr_is_dense(vm, target) {
         let p: u64 = bi_arr_payload(vm, target)
@@ -3184,7 +3184,7 @@ priv fn bi_arr_unsortable(vm: Vm, v: Slot) -> bool {
     true
 }
 
-priv fn bi_arr_sort_vec(mut vm: Vm, mut vals: Vec<Slot>, cmp: Slot, sort_name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_sort_vec(mut vm: Vm, mut vals: Vec<Slot>, cmp: Slot, sort_name: str) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = vals.len()
     let use_cmp: bool = !val_is_undef(cmp)
     if use_cmp {
@@ -3298,7 +3298,7 @@ priv fn bi_arr_sort_vec(mut vm: Vm, mut vals: Vec<Slot>, cmp: Slot, sort_name: s
 /// with no boundary pre-check, so a merge of two runs costs exactly the comparisons it must. A
 /// run with no partner is copied across with none at all, and on a tie the left run wins, so the
 /// merge is stable.
-priv fn bi_arr_sort_merge(mut vm: Vm, src: Vec<Slot>, mut dst: Vec<Slot>, src_keys: Vec<u32>, mut dst_keys: Vec<u32>, has_keys: bool, cmp: Slot, numeric: bool, width: u64, n: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_sort_merge(mut vm: Vm, src: Vec<Slot>, mut dst: Vec<Slot>, src_keys: Vec<u32>, mut dst_keys: Vec<u32>, has_keys: bool, cmp: Slot, numeric: bool, width: u64, n: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let lo: u64 = 0
     let steps: u64 = 0
     while lo < n {
@@ -3369,7 +3369,7 @@ priv fn bi_arr_sort_merge(mut vm: Vm, src: Vec<Slot>, mut dst: Vec<Slot>, src_ke
 /// compare of the precomputed keys. The comparator's two-slot buffer belongs to the caller.
 /// Inlined into both sort passes, where it is the innermost call of the whole sort.
 @inline
-priv fn bi_arr_sort_leq(mut vm: Vm, a: Slot, b: Slot, cmp: Slot, numeric: bool, ka: u32, kb: u32, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_sort_leq(mut vm: Vm, a: Slot, b: Slot, cmp: Slot, numeric: bool, ka: u32, kb: u32, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_undef(cmp) {
         let res: Option<Slot> = Option.None
         if fast_cb.valid {
