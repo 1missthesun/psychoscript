@@ -444,6 +444,83 @@ for (const ns of ["github", "a.github", "a", ""]) {
   })
 })
 
+describe("template literal tags", () => {
+  const templateMsg =
+    "A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick)."
+  const chainedMsg =
+    "The result of a tagged template is not a function (an unescaped backtick may have closed the template; write \\` for a literal backtick)."
+
+  test("explains doubled backticks and adjacent templates, pointing at the second backtick", async () => {
+    const doubled = await error("return `a ``b`` c`")
+    expect(doubled.kind).toBe("ExecutionFailure")
+    expect(doubled.location).toEqual({ line: 1, column: 12 })
+    expect(doubled.message).toBe(`TypeError: ${templateMsg}\n    at <program>:1:12`)
+
+    const adjacent = await error("return `a``b`")
+    expect(adjacent.location).toEqual({ line: 1, column: 11 })
+    expect(adjacent.message).toBe(`TypeError: ${templateMsg}\n    at <program>:1:11`)
+
+    const multiline = await error("const s = `line 1\nline 2 ``x`` line 3`\nreturn s")
+    expect(multiline.location).toEqual({ line: 2, column: 9 })
+    expect(multiline.message).toBe(`TypeError: ${templateMsg}\n    at <program>:2:9`)
+
+    const fenced = await error("return `hello\n```\nfoo\n```\nend`")
+    expect(fenced.location).toEqual({ line: 2, column: 2 })
+    expect(fenced.message).toBe(`TypeError: ${templateMsg}\n    at <program>:2:2`)
+
+    const parenthesized = await error("return (`a`)`b`")
+    expect(parenthesized.location).toEqual({ line: 1, column: 13 })
+    expect(parenthesized.message).toBe(`TypeError: ${templateMsg}\n    at <program>:1:13`)
+  })
+
+  test("explains chained tagged templates whose result is not a function, while allowing curried tags", async () => {
+    const raw = await error("return String.raw`a ``b`` c`")
+    expect(raw.location).toEqual({ line: 1, column: 22 })
+    expect(raw.message).toBe(`TypeError: ${chainedMsg}\n    at <program>:1:22`)
+
+    expect(
+      await value("const curry = (a) => (b) => a[0] + b[0]; return curry`hello ``world`"),
+    ).toBe("hello world")
+  })
+
+  test("keeps ECMA-262 runtime TypeError semantics for dead branches, catch, and >254 substitutions", async () => {
+    expect(await value("if (false) { `a``b` } return 42")).toBe(42)
+    expect(
+      await value("try { `a``b` } catch (e) { return [e instanceof TypeError, e.name, e.message] }"),
+    ).toEqual([true, "TypeError", templateMsg])
+
+    const wide = "return `a``" + Array.from({ length: 256 }, (_, i) => `\${${i}}`).join("") + "`"
+    const wideFailure = await error(wide)
+    expect(wideFailure.location).toEqual({ line: 1, column: 11 })
+    expect(wideFailure.message).toBe(`TypeError: ${templateMsg}\n    at <program>:1:11`)
+  })
+
+  test("leaves non-template tags and normal calls unchanged", async () => {
+    const cases = [
+      'return "a"`b`',
+      'return ("a" + `b`)`c`',
+      "const f = 1; return f`a`",
+      "const o = { f: 1 }; return o.f`a`",
+      "const f = () => `a`; return f()`b`",
+      "return (`a`)()",
+    ]
+    for (const code of cases) {
+      expect((await error(code)).message).toStartWith("TypeError: The called value is not a function.\n")
+    }
+    expect((await error("const s = `a`; return s()")).message).toStartWith("TypeError: s is not a function.\n")
+    expect((await error("return new (`a`)()")).message).toStartWith("TypeError: The called value is not a constructor.\n")
+  })
+
+  test("works identically with typescript stripping enabled", async () => {
+    const result = await execute("return (`a` as any)`b`", undefined, { typescript: true })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.error.location).toEqual({ line: 1, column: 20 })
+      expect(result.error.message).toBe(`TypeError: ${templateMsg}\n    at <program>:1:20`)
+    }
+  })
+})
+
 describe("host errors escaping built-ins", () => {
   test("become the same-named program error", async () => {
     expect(
