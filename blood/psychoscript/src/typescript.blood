@@ -1274,7 +1274,11 @@ priv fn ts_strip_block(mut st: TsStripper) {
     if !ts_enter_depth(mut st) { return }
     let _ = ts_advance(mut st) // `{`
     while st.lex.cur.kind != TOK_RBRACE && st.lex.cur.kind != TOK_EOF && !st.failed {
+        let before: u32 = st.lex.cur.start
         ts_strip_stmt(mut st, false)
+        if !st.failed && st.lex.cur.start == before && st.lex.cur.kind != TOK_EOF && st.lex.cur.kind != TOK_RBRACE {
+            let _ = ts_advance(mut st)
+        }
     }
     if st.lex.cur.kind == TOK_RBRACE { let _ = ts_advance(mut st) }
     ts_leave_depth(mut st)
@@ -1368,6 +1372,9 @@ priv fn ts_strip_named_specifiers(mut st: TsStripper) -> bool {
             comma_e = ct.end
             had_comma = true
         }
+        if st.lex.cur.start == spec_s {
+            return false
+        }
         if is_type_spec {
             erased = erased + 1u32
             if had_comma {
@@ -1430,6 +1437,15 @@ priv fn ts_strip_import(mut st: TsStripper, stmt_start: u32) {
                 }
                 let _ = ts_advance(mut st)
             }
+            if st.lex.cur.kind == TOK_KW_WITH || ts_is_ctx(st, "assert") {
+                let sv_attr: TsSave = ts_save(st)
+                let _ = ts_advance(mut st)
+                if st.lex.cur.kind == TOK_LBRACE {
+                    let _ = ts_skip_balanced(mut st, TOK_LBRACE)
+                } else {
+                    ts_restore(mut st, sv_attr)
+                }
+            }
             ts_eat_semi_opt(mut st)
             ts_erase(mut st, stmt_start, st.prev_end)
             return
@@ -1469,6 +1485,15 @@ priv fn ts_strip_import(mut st: TsStripper, stmt_start: u32) {
     }
     if ts_is_ctx(st, "from") { let _ = ts_advance(mut st) }
     if st.lex.cur.kind == TOK_STR { let _ = ts_advance(mut st) }
+    if st.lex.cur.kind == TOK_KW_WITH || ts_is_ctx(st, "assert") {
+        let sv_attr: TsSave = ts_save(st)
+        let _ = ts_advance(mut st)
+        if st.lex.cur.kind == TOK_LBRACE {
+            let _ = ts_skip_balanced(mut st, TOK_LBRACE)
+        } else {
+            ts_restore(mut st, sv_attr)
+        }
+    }
     ts_eat_semi_opt(mut st)
     if all_type_named {
         if has_default {
@@ -1604,6 +1629,15 @@ priv fn ts_strip_export(mut st: TsStripper, stmt_start: u32, top_level: bool) {
                 let _ = ts_advance(mut st)
                 if st.lex.cur.kind == TOK_STR { let _ = ts_advance(mut st) }
             }
+            if st.lex.cur.kind == TOK_KW_WITH || ts_is_ctx(st, "assert") {
+                let sv_attr: TsSave = ts_save(st)
+                let _ = ts_advance(mut st)
+                if st.lex.cur.kind == TOK_LBRACE {
+                    let _ = ts_skip_balanced(mut st, TOK_LBRACE)
+                } else {
+                    ts_restore(mut st, sv_attr)
+                }
+            }
             ts_eat_semi_opt(mut st)
             ts_erase(mut st, stmt_start, st.prev_end)
             return
@@ -1638,6 +1672,15 @@ priv fn ts_strip_export(mut st: TsStripper, stmt_start: u32, top_level: bool) {
             let _ = ts_advance(mut st)
             if st.lex.cur.kind == TOK_STR { let _ = ts_advance(mut st) }
         }
+        if st.lex.cur.kind == TOK_KW_WITH || ts_is_ctx(st, "assert") {
+            let sv_attr: TsSave = ts_save(st)
+            let _ = ts_advance(mut st)
+            if st.lex.cur.kind == TOK_LBRACE {
+                let _ = ts_skip_balanced(mut st, TOK_LBRACE)
+            } else {
+                ts_restore(mut st, sv_attr)
+            }
+        }
         ts_eat_semi_opt(mut st)
         if all_type {
             ts_erase(mut st, stmt_start, st.prev_end)
@@ -1666,6 +1709,15 @@ priv fn ts_strip_export(mut st: TsStripper, stmt_start: u32, top_level: bool) {
     }
     // `export * [as ns] from "..."`
     while st.lex.cur.kind != TOK_EOF && st.lex.cur.kind != TOK_SEMI && !ts_can_insert_semi(st) {
+        if st.lex.cur.kind == TOK_KW_WITH || ts_is_ctx(st, "assert") {
+            let sv_attr: TsSave = ts_save(st)
+            let _ = ts_advance(mut st)
+            if st.lex.cur.kind == TOK_LBRACE {
+                let _ = ts_skip_balanced(mut st, TOK_LBRACE)
+                continue
+            }
+            ts_restore(mut st, sv_attr)
+        }
         let _ = ts_advance(mut st)
     }
     ts_eat_semi_opt(mut st)

@@ -330,7 +330,7 @@ priv fn lex_is_ident_part(b: u8) -> bool { lex_is_ident_start(b) || lex_is_digit
 
 /// A total UTF-8 decode: an ill-formed byte decodes to U+FFFD with width 1, never a trap.
 @overflow(wrap)
-priv fn lex_decode_at(s: str, at: u64) -> (u32, u64) {
+fn lex_decode_at(s: str, at: u64) -> (u32, u64) {
     let n: u64 = s.len
     let b0: u8 = s.byte(at)
     if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
@@ -601,7 +601,9 @@ priv fn lex_ident_escape(src: str, at: u64, n: u64) -> (u64, u32, bool) {
             i = i + 1u64
         }
         if i >= n { return (n, 0u32, false) }
-        if count == 0u64 || v > LEX_MAX_SCALAR { return (i + 1u64, 0u32, false) }
+        if count == 0u64 || v > LEX_MAX_SCALAR || (v >= 0xD800u32 && v <= 0xDFFFu32) {
+            return (i + 1u64, 0u32, false)
+        }
         return (i + 1u64, v, true)
     }
     if next + 5u64 > n { return (n, 0u32, false) }
@@ -614,6 +616,7 @@ priv fn lex_ident_escape(src: str, at: u64, n: u64) -> (u64, u32, bool) {
         v = v * 16u32 + d.to_u32()
         k = k + 1u64
     }
+    if v >= 0xD800u32 && v <= 0xDFFFu32 { return (stop, 0u32, false) }
     (stop, v, true)
 }
 
@@ -784,6 +787,108 @@ priv fn lex_keyword_kind(t: str) -> u8 {
     TOK_IDENT
 }
 
+/// Unicode 16.0.0 `ID_Start` (DerivedCoreProperties.txt, 677 sorted inclusive ranges,
+/// surrogates excluded), encoded as 5-bit base-64 delta-varints.
+priv const LEX_UCD_ID_START: str = "b2P6Pp10A0405M1U1jE4BE47010b441123106012101J1s21k48f51f1206i1h2Q43n1k1d111c310F171A220G01TTy2B0Oa191405L409030NO7A5N15Hj1W1v130I079FF47212L16103330G0D112E1A085412L16111111V310J2G8121L16111430I0F1N0B7212L16111430U112F0H015321331101131323BM0u17121M1F30Q22021U047121M191430V111F1H8121i120G05282O55H3N181026W1p111C6W1110141N101911902410L3a10/171d1R4t3k1K0G5433031724CC0Hf110502k11mA132610132i1132a1132610132E1y1132c2f1FGv2253lJ2G1P5k23A7HDIEHEC12Ft1d1040d2y27i1105f2AUr1T24Bl14Pw1M9u1s20Z2o1H7w1TD1Al1Qd1j12Ad12A5k122j131511305/5a2v8252f125271010101U2u11610321633254C5216u30D0GCf30402910256010101F235440Hi1xt2e76331Cf110502x170GM9616161616161616gH2P874244v2441z2135k11Z2HVq1FaG/n6a2muLd2n12m83FA1Ko1GU2p2h182g32c2211017LF12131MTt1Er1+153011BRAMPS7o1S0G419A41i1N217KM303r11031242010O22A72C5252596161k11D6s3TdZACM4q1ei8nB2j3g16C450191C141011111l3b1kBI/12v1i1Bu341g4e1P6PBy235252522d1B1P1I111E2Dc1W3f2u1l8S3q1p1VDT5f1AT2d14714k1Z4Id14d14h18t1CA1E16111A1E16113t1Cw99LA7O51j118f25201l111302MAM9Ub2I11ALAPg2x161a20F3121Sk1S3Sd171RRv1ALAIDHo3i2x1s1Ds1Dd1g1R9MW7j161G2X1SA08Lk1Ho1KRMCu1z1120Dm1a1OQd1T0208c130Cp1E3L010d1H1OJ1/1610131E197o1g17212L16111430I0C4U910201f110P010m1u1I3K2Up1K110y5o1j13e1p1K0X1k1D0h2Qf16z5l1u3/1V72027111NF010+272g1G010S0Ah170L0Bn1J0Ii2h6a1V81e1H0r1Tq36111f1L0P5111VE0hAIF01C1b1Y30p2zSg3o3Hd6ms2a3Fpb1H5PWY35gIzv6Tcx1yH7UHo2HTIp1G3VK5IqDm1t6/1a4k250c2Ca2110Sx/58vg1j19hx8316111c9F0T220E38lCei2k35C3879gX5u21g2112021231B10161a21327161R131410361tA2O1O1U1O1U1O1U1O1U1O17uz1U65f8Z1s4m1A6G0bATIl1eFRe7T20pF613111E1e6X1d270uf131Q1110201913101060401010121110201010101011102316131310191G52141Gek4/wj1a1zb46Z62bu5Eqj7FnJcn2ZGcp1kW45/c4"
+
+/// Unicode 16.0.0 `ID_Continue` (DerivedCoreProperties.txt, 793 sorted inclusive ranges,
+/// surrogates excluded), encoded as 5-bit base-64 delta-varints.
+priv const LEX_UCD_ID_CONTINUE: str = "q197P401Pp10A010205M1U1jE4BE47010Hu311231064101J1s21k4142f51f1206i18m1101111108Q43TA5j24f317291I20GW12e3Ev140202n1IR4A5N158k21a4291I17212L1610332821238041142BA0102215412L16111111201441223073107FB218121L16111429121220F329961217212L1611142821227241142910G115321331101131323B4432132060E9GC121M1F2812137112202329G317121M19142812137161132912CC121s11214537429A5121H3N181026304510176921Dz15E19h1110141N101M2410161923a10N169B01010491d14J1H1d190z1j26n22f110502k11mA132610132i1132a1132610132E1y1132c22298EFGv2253lJ2G1P5k23A7L9LBJCC1211Ct2304129b121A6y27k15f2AU1B4BAh124Bl14P6Af1R4+11S2A69D08D1Fr1m239H8Ct3Cx1893q12A5k122G21g15vG252f125271010101U2u11610321633254C5216F1r11J0S0D0GCt1C403BH0402910256010101F235440Hi1xt2e768Cf110502x170FN96161616161616161VfG2PE14244v2261+25k11Z2HVq1FaG/n6a2muLd2n12m83RKp1491s3f182g32c2211017Lv140Jt1Cf2A96N301q12d1CS3a2EA6U1w19D296M3i2O22F24A5252596161k11D6W311296dZACM4q1ei8nB2j3g16C45B1C141011111l3b1kBI/12v1i1B4FGF31O2a141g4J97P401PAz235252522d1B1P1I111E2Dc1W3f2u1i40c4S3q1F0VVDT5k15T2d14714k1Z4296d14d14h18t1CA1E16111A1E16113t1Cw99LA7O51j118f25201l111302MAM9Ub2I11ALAPg2x161a231157121S2240a1S3Sd171TPv1ALAIDHo3i2x1s1Ds1Dh1896f1341MW7j11131G2x1a1A08a1VLk1KRM9g2VF9X170DO796u119438d1209e2431C10d1H1e163+1610131E197W1596317212L1611141921222060562634B910201f11910201317D1Tk25943Uf21089g5v128N5c1a230B9g1y1796JSQ2E4966z5W1f3j2L72027111T1128C9g272n12711R+1808j230Ii2h6a1F9681m118F9OT2L1Dj26111l13011188965111e1111579w9M9G1i134DAv20p2zSg3o3Hd6ms2a3Fpb1GLAWY35gIzv6z1gw1yH7U196o2196T24Bw193C99K5IqDm139g6/1a4k24y17Ga2111B1Ex/58vg1j19hx8316111c9F0T220E38lCei2k35C387931rc49gGn12M+G4358726U3u42XDu21g2112021231B10161a21327161R131410361tA2O1O1U1O1U1O1U1O1U1O172r1aGw14r180E0M41Eqc1U65v661G2611145Z1b10q3m13D2940bAUHz1wEj1w6k1fF613111E1e6B6j1l249gf131Q1110201913101060401010121110201010101011102316131310191G52141Guj39ga1/wj1a1zb46Z62bu5Eqj7FnJcn2ZGcp1kW45/c4qkxLp7"
+
+@inline
+priv fn lex_ucd_vdigit(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 {
+        (b.to_u64() - 48u64) << 1u64
+    } else if b >= 65u8 && b <= 86u8 {
+        (b.to_u64() - 55u64) << 1u64
+    } else if b >= 97u8 && b <= 122u8 {
+        ((b.to_u64() - 97u64) << 1u64) | 1u64
+    } else if b >= 87u8 && b <= 90u8 {
+        ((b.to_u64() - 61u64) << 1u64) | 1u64
+    } else if b == 43u8 {
+        (30u64 << 1u64) | 1u64
+    } else {
+        (31u64 << 1u64) | 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn lex_ucd_var_u(s: str, mut at: u64) -> u64 {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    while at < s.len {
+        let raw: u64 = lex_ucd_vdigit(s.byte(at))
+        at = at + 1u64
+        val = val | ((raw >> 1u64) << shift)
+        if (raw & 1u64) == 0u64 { return val }
+        shift = shift + 5u64
+    }
+    val
+}
+
+@overflow(wrap)
+priv fn lex_ucd_contains(table: str, cp: u32) -> bool {
+    let target: u64 = cp.to_u64()
+    let at: u64 = 0u64
+    let prev: u64 = 0u64
+    let n: u64 = table.len
+    while at < n {
+        let gap: u64 = lex_ucd_var_u(table, mut at)
+        let span: u64 = lex_ucd_var_u(table, mut at)
+        let lo: u64 = prev + gap
+        if target < lo { return false }
+        let hi: u64 = lo + span
+        if target <= hi { return true }
+        prev = hi + 1u64
+    }
+    false
+}
+
+/// Whether `cp` is a valid ECMAScript `IdentifierStartChar` (`$`, `_`, or Unicode `ID_Start`).
+fn lex_is_ident_start_scalar(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        let b: u8 = cp.to_u8()
+        if b >= 'a' && b <= 'z' { return true }
+        if b >= 'A' && b <= 'Z' { return true }
+        return b == '_' || b == '$'
+    }
+    if cp > 0x323AFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return false }
+    lex_ucd_contains(LEX_UCD_ID_START, cp)
+}
+
+/// Whether `cp` is a valid ECMAScript `IdentifierPartChar` (`$`, ZWNJ/ZWJ, or Unicode `ID_Continue`).
+fn lex_is_ident_part_scalar(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        let b: u8 = cp.to_u8()
+        if b >= 'a' && b <= 'z' { return true }
+        if b >= 'A' && b <= 'Z' { return true }
+        if b >= '0' && b <= '9' { return true }
+        return b == '_' || b == '$'
+    }
+    if cp == 0x200Cu32 || cp == 0x200Du32 { return true }
+    if cp > 0xE01EFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return false }
+    lex_ucd_contains(LEX_UCD_ID_CONTINUE, cp)
+}
+
+/// Whether `t` is an unconditional ECMAScript reserved word (excluding `let`, `await`, and
+/// `yield`, which remain contextual binding names outside strict/module/async contexts).
+fn lex_is_reserved_word(t: str) -> bool {
+    let k: u8 = lex_keyword_kind(t)
+    if k != TOK_IDENT && k != TOK_KW_LET && k != TOK_KW_AWAIT && k != TOK_KW_YIELD {
+        return true
+    }
+    t == "enum"
+}
+
+/// Whether `t` is forbidden as a binding identifier in strict mode and ES modules.
+fn lex_is_strict_binding_reserved(t: str) -> bool {
+    if lex_keyword_kind(t) != TOK_IDENT { return true }
+    if t == "enum" || t == "implements" || t == "interface" || t == "package" { return true }
+    if t == "private" || t == "protected" || t == "public" || t == "static" { return true }
+    t == "eval" || t == "arguments"
+}
+
 /// Rebuild an identifier that contains `\u` escapes into its resolved UTF-8 text.
 @overflow(wrap)
 priv fn lex_ident_text(src: str, start: u64, end: u64) -> str {
@@ -817,8 +922,14 @@ priv fn lex_scan_ident(mut lex: Lexer, start: u64) -> Token {
     while i < n {
         let b: u8 = lex.src.byte(i)
         if b == LEX_BACKSLASH {
-            let (ni, _, ok) = lex_ident_escape(lex.src, i, n)
-            if !ok { bad = true }
+            let (ni, v, ok) = lex_ident_escape(lex.src, i, n)
+            if !ok {
+                bad = true
+            } else if first {
+                if !lex_is_ident_start_scalar(v) { bad = true }
+            } else if !lex_is_ident_part_scalar(v) {
+                bad = true
+            }
             escaped = true
             first = false
             i = ni
@@ -833,9 +944,13 @@ priv fn lex_scan_ident(mut lex: Lexer, start: u64) -> Token {
             i = i + 1u64
         } else {
             let (cp, w) = lex_decode_at(lex.src, i)
-            // A non-ASCII scalar may continue an identifier, but Unicode whitespace and line
-            // terminators end it (so an NBSP between two names splits them).
-            if lex_is_unicode_space(cp) || cp == 0x2028u32 || cp == 0x2029u32 { break }
+            if first {
+                if !lex_is_ident_start_scalar(cp) {
+                    return lex_err_at(mut lex, start, start + w, "unexpected character")
+                }
+            } else if !lex_is_ident_part_scalar(cp) {
+                break
+            }
             i = i + w
         }
         first = false
