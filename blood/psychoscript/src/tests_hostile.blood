@@ -9,6 +9,16 @@ priv fn thost_run(lim: VmLimits, code: str) -> OutcomeData needs { ps.Host, ps.S
     rt_eval(mut rt, code)
 }
 
+priv fn thost_session(lim: VmLimits, code: str) -> PsRuntime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rt: PsRuntime = rt_new()
+    let _ = rt_set_limits(mut rt, lim)
+    let out: OutcomeData = rt_session_start(mut rt, code)
+    if !out.ok {
+        assert "thost_session:kind=${diag_kind_name(out.error)}:${out.error.message}" == ""
+    }
+    rt
+}
+
 test "hostile: deep recursion, mutual recursion, and parser AST depth bombs never trap" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
         let lim: VmLimits = diag_limits_default()
@@ -188,5 +198,253 @@ test "hostile: catastrophic RegExp, malformed JSON seal, 65 paths, 129 steps, ov
             catch (e) { return e.name; }
         ")
         assert o2.ok && o2.value_json == "\"QuotaExceededError\""
+    }
+}
+
+test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastIndex setter GC" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+        // Per-VM PcreMatcher cache stays strictly bounded (<= 32 entries and <= cache_cap) and
+        // skips caching oversized / {,n} / (?|...) / wide-class patterns without false OOM.
+        let lim_mem: VmLimits = diag_limits_default()
+        lim_mem.has_max_heap_bytes = true
+        lim_mem.max_heap_bytes = 2_097_152u64
+        lim_mem.has_max_steps = true
+        lim_mem.max_steps = 1_000_000u64
+        let rt_quant: PsRuntime = thost_session(lim_mem, "const keep = []; const p = '(?:a{1000}){32}'; for (let i = 0; i < 5; i++) keep.push(new RegExp(p)); return { n: keep.length };")
+        assert rt_quant.active_vm.re_cache.len() == 0u64 && rt_quant.active_vm.re_cache_bytes == 0u64
+        let rt_alt: PsRuntime = thost_session(lim_mem, "const keep = []; for (let i = 0; i < 5; i++) keep.push(new RegExp('(?:a|b){2000}')); return { n: keep.length };")
+        assert rt_alt.active_vm.re_cache.len() == 0u64 && rt_alt.active_vm.re_cache_bytes == 0u64
+        let rt_brace: PsRuntime = thost_session(lim_mem, "const keep = []; for (let i = 0; i < 5; i++) keep.push(new RegExp('(a){,8000}')); if (!keep[0].test('aaa')) throw Error('miss'); return {};")
+        assert rt_brace.active_vm.re_cache.len() == 0u64 && rt_brace.active_vm.re_cache_bytes == 0u64
+        let rt_branch: PsRuntime = thost_session(lim_mem, "const keep = []; const sp = '(?|(?<a>x)|(?<' + 'b'.repeat(500) + '>y))'; const lp = '(?|(?<a>x)|(?<' + 'b'.repeat(10000) + '>y))'; for (let i = 0; i < 10; i++) { keep.push(new RegExp(sp)); keep.push(new RegExp(lp)); } return {};")
+        assert rt_branch.active_vm.re_cache.len() == 0u64 && rt_branch.active_vm.re_cache_bytes == 0u64
+
+        // Wide-scalar classes charge conservatively per byte; valid uncached repeats like /x{1,30000}/
+        // compile transiently without falsely tripping max_heap_bytes.
+        let lim_small: VmLimits = diag_limits_default()
+        lim_small.has_max_heap_bytes = true
+        lim_small.max_heap_bytes = 262_144u64
+        lim_small.has_max_steps = true
+        lim_small.max_steps = 1_000_000u64
+        let rt_wide_big: PsRuntime = thost_session(lim_small, "let b = ''; for (let i = 0; i < 400; i++) b += String.fromCodePoint(0x10000 + i * 2); const p = '[' + b + ']'; for (let i = 0; i < 10; i++) new RegExp(p); return {};")
+        assert rt_wide_big.active_vm.re_cache.len() == 0u64 && rt_wide_big.active_vm.re_cache_bytes == 0u64
+        let rt_wide_fit: PsRuntime = thost_session(lim_small, "let b = ''; for (let i = 0; i < 100; i++) b += String.fromCodePoint(0x10000 + i * 2); const r = new RegExp('[' + b + ']'); if (!r.test(String.fromCodePoint(0x10000))) throw Error('miss'); return {};")
+        assert rt_wide_fit.active_vm.re_cache.len() == 1u64 && rt_wide_fit.active_vm.re_cache_bytes >= 12_800u64 && rt_wide_fit.active_vm.re_cache_bytes <= 65_536u64
+        let rt_bare_rep: PsRuntime = thost_session(lim_small, "const r = /x{1,30000}/; if (!r.test('xxx') || r.test('yyy')) throw Error('bad'); return {};")
+        assert rt_bare_rep.active_vm.re_cache.len() == 0u64 && rt_bare_rep.active_vm.re_cache_bytes == 0u64
+
+        // Word boundaries, case-insensitive backreferences, and distinct-pattern churn stay under
+        // cache_cap and the 32-entry LRU bound, and GC clears the cache completely.
+        let lim_folds: VmLimits = diag_limits_default()
+        lim_folds.has_max_heap_bytes = true
+        lim_folds.max_heap_bytes = 512_000u64
+        lim_folds.has_max_steps = true
+        lim_folds.max_steps = 1_000_000u64
+        let rt_wb1: PsRuntime = thost_session(lim_folds, "const r = /\\b/; if (!r.test('a')) throw Error('miss'); return {};")
+        assert rt_wb1.active_vm.re_cache.len() == 1u64 && rt_wb1.active_vm.re_cache_bytes >= BI_RE_PROP_SET_BYTES
+        let rt_wb: PsRuntime = thost_session(lim_folds, "for (let i = 0; i < 60; i++) { const r = new RegExp('\\\\b' + i); if (!r.test('' + i)) throw Error('miss'); } return {};")
+        assert rt_wb.active_vm.re_cache.len() <= 3u64 && rt_wb.active_vm.re_cache_bytes <= 128_000u64
+        let rt_lru: PsRuntime = thost_session(lim_folds, "for (let i = 0; i < 80; i++) new RegExp('pat_' + i); return {};")
+        assert rt_lru.active_vm.re_cache.len() == BI_RE_CACHE_MAX_ENTRIES && rt_lru.active_vm.re_cache_bytes <= 128_000u64
+        let _ = rt_gc_collect(mut rt_lru)
+        assert rt_lru.active_vm.re_cache.len() == 0u64 && rt_lru.active_vm.re_cache_bytes == 0u64
+        let rt_folds: PsRuntime = thost_session(lim_folds, "const keep = []; for (let i = 0; i < 200; i++) keep.push(/(a)\\1/i); return {};")
+        assert rt_folds.active_vm.re_cache.len() <= 1u64 && rt_folds.active_vm.re_cache_bytes <= 128_000u64
+        let rt_inline_i: PsRuntime = thost_session(lim_folds, "const keep = []; for (let i = 0; i < 200; i++) keep.push(new RegExp('(?i)(a)\\\\1')); return {};")
+        assert rt_inline_i.active_vm.re_cache.len() <= 1u64 && rt_inline_i.active_vm.re_cache_bytes <= 128_000u64
+        let rt_lazy: PsRuntime = thost_session(lim_folds, "const base = /(a)\\1/i; const keep = []; for (let i = 0; i < 200; i++) { const c = structuredClone(base); if (!c.test('aa')) throw Error('miss'); keep.push(c); } return {};")
+        assert rt_lazy.active_vm.re_cache.len() <= 1u64 && rt_lazy.active_vm.re_cache_bytes <= 128_000u64
+        let o_churn: OutcomeData = thost_run(lim_folds, "let n = 0; for (let i = 0; i < 200; i++) { if (/(a)\\1/i.test('aa')) n++; } return n;")
+        assert o_churn.ok && o_churn.value_json == "200"
+
+        // Tiny sandboxes (cache_cap < 16 KiB) retain zero cached matchers.
+        let lim_tiny: VmLimits = diag_limits_default()
+        lim_tiny.has_max_heap_bytes = true
+        lim_tiny.max_heap_bytes = 32_768u64
+        let tiny_vm: Vm = vm_new(lim_tiny, diag_translate_default())
+        vm_init_builtins(mut tiny_vm)
+        let tiny_pat: u32 = str_alloc(mut tiny_vm.strs, "abc")
+        assert bi_re_new(mut tiny_vm, tiny_pat, 0u8) is .Some(_)
+        assert tiny_vm.re_cache.len() == 0u64 && tiny_vm.re_cache_bytes == 0u64
+
+        // RegExp allocation enforces max_objects for both constructor and literal forms.
+        let base_vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut base_vm)
+        let lim_obj: VmLimits = diag_limits_default()
+        lim_obj.has_max_objects = true
+        lim_obj.max_objects = vm_live_objs(base_vm) + 120u64
+        lim_obj.has_max_steps = true
+        lim_obj.max_steps = 500_000u64
+        let o_obj_ctor: OutcomeData = thost_run(lim_obj, "const keep = []; for (let i = 0; i < 500; i++) keep.push(new RegExp('a')); return keep.length;")
+        assert !o_obj_ctor.ok && o_obj_ctor.error.kind == DIAG_OBJECT_LIMIT_EXCEEDED
+        let o_obj_lit: OutcomeData = thost_run(lim_obj, "const keep = []; for (let i = 0; i < 500; i++) keep.push(/a/); return keep.length;")
+        assert !o_obj_lit.ok && o_obj_lit.error.kind == DIAG_OBJECT_LIMIT_EXCEEDED
+
+        // Inline (?-u) raw-byte mode is rejected across constructor, literal, and obfuscated forms.
+        assert bi_re_translate_pattern("(?-u)a", 0u8) == "(?@)"
+        assert bi_re_translate_pattern("(?-\\u)a", 0u8) == "(?@)"
+        assert bi_re_translate_pattern("[(?-u)]", 0u8) == "[(?-u)]"
+        assert bi_re_translate_pattern("(?|(?-u)a)", 0u8) == "(?@)"
+        assert bi_re_translate_pattern("a{,1}(?-u)b", 0u8) == "(?@)"
+        assert bi_re_translate_pattern("a{99999999999999999999999}(?-u)b", 0u8) == "(?@)"
+        let lim_step: VmLimits = diag_limits_default()
+        lim_step.has_max_steps = true
+        lim_step.max_steps = 200_000u64
+        let o_flags: OutcomeData = thost_run(lim_step, "
+            function isSyn(fn) { try { fn(); return false; } catch (e) { return e instanceof SyntaxError; } }
+            const nl = String.fromCharCode(10);
+            return isSyn(() => new RegExp('(?-u)\\\\xa9', 'g'))
+                && isSyn(() => new RegExp('(?-u)[^a]', 'g'))
+                && isSyn(() => new RegExp('(?-u:a)'))
+                && isSyn(() => new RegExp('(?i-u)a'))
+                && isSyn(() => new RegExp('(?i-mu:a)'))
+                && isSyn(() => new RegExp('(?-\\\\u)'))
+                && isSyn(() => new RegExp('(?x)#[' + nl + '(?-u)]'))
+                && isSyn(() => new RegExp('[[:alpha](?-u)]', 'v'))
+                && isSyn(() => new RegExp('[\\\\Q[:a\\\\E:](?-u)]', 'v'))
+                && new RegExp('[(?-u)]').test('(')
+                && new RegExp('(?-i:a)').test('a')
+                && !new RegExp('(?-i:a)').test('A')
+                && new RegExp('(?u:a)').test('a');
+        ")
+        assert o_flags.ok && o_flags.value_json == "true"
+        let o_lit_raw: OutcomeData = thost_run(lim_step, "return /(?-u)a/;")
+        assert !o_lit_raw.ok
+
+        // Non-interned coerced receiver and replacement strings stay rooted when a lastIndex setter
+        // or replacer toString() triggers GC and recycles StrId slots during replace/match.
+        // Churn strings stay >= STR_GROW_MIN (64) bytes so they use dedicated reclaimable grow
+        // buffers instead of inflating the shared 512 KiB short-string arena (which stays pinned
+        // above max_heap_bytes by the live short coerced/result strings).
+        let lim_gc: VmLimits = diag_limits_default()
+        lim_gc.has_max_heap_bytes = true
+        lim_gc.max_heap_bytes = 262_144u64
+        lim_gc.has_max_steps = true
+        lim_gc.max_steps = 5_000_000u64
+        let o_gc: OutcomeData = thost_run(lim_gc, "
+            let calls = 0;
+            const pad = 'POISON_POISON_POISON_POISON_POISON_POISON_POISON_POISON_POISON_POISON_';
+            function churn() {
+                for (let i = 0; i < 1500; i++) {
+                    const s = pad + i + '_' + (i + 1);
+                    if (s.length === 0) break;
+                }
+                const spray = [];
+                for (let i = 0; i < 800; i++) {
+                    spray.push(pad + i);
+                }
+                if (spray.length === 0) throw Error('unreachable');
+            }
+            function mkRe(src) {
+                const r = new RegExp(src, 'g');
+                Object.defineProperty(r, 'lastIndex', {
+                    get() { return 0; },
+                    set() {
+                        calls++;
+                        churn();
+                    }
+                });
+                return r;
+            }
+            const r1 = String.prototype.replace.call(123456, mkRe('234'), 789012);
+            const r2 = String.prototype.replace.call(123456, mkRe('999'), 789012);
+            const r3 = String.prototype.replace.call(123456, mkRe('\\\\r\\\\n'), 789012);
+            const r4 = String.prototype.replace.call(123456, mkRe('23'), { toString() { churn(); return '[' + String.fromCharCode(36) + '&]'; } });
+            const m1 = String.prototype.match.call(123456, mkRe('[246]'));
+            return [calls, r1, r2, r3, r4, m1 ? m1.join(',') : 'null'].join('|');
+        ")
+        if !o_gc.ok || o_gc.value_json != "\"5|178901256|123456|123456|1[23]456|2,4,6\"" {
+            assert "o_gc:ok=${o_gc.ok}:val=${o_gc.value_json}:kind=${diag_kind_name(o_gc.error)}:${o_gc.error.message}" == ""
+        }
+
+        // GC rooting across lastIndex getter/setter/valueOf, split limit valueOf, and RegExp ctor
+        // flags toString() for exec, test, matchAll, split, and new RegExp.
+        let lim_gc2: VmLimits = diag_limits_default()
+        lim_gc2.has_max_heap_bytes = true
+        lim_gc2.max_heap_bytes = 262_144u64
+        lim_gc2.has_max_steps = true
+        lim_gc2.max_steps = 10_000_000u64
+        let o_gc2: OutcomeData = thost_run(lim_gc2, "
+            let calls = 0;
+            const pad = 'POISON_POISON_POISON_POISON_POISON_POISON_POISON_POISON_POISON_POISON_';
+            function churn() {
+                for (let i = 0; i < 1500; i++) {
+                    const s = pad + i + '_' + (i + 1);
+                    if (s.length === 0) break;
+                }
+                const spray = [];
+                for (let i = 0; i < 800; i++) {
+                    spray.push(pad + i);
+                }
+                if (spray.length === 0) throw Error('unreachable');
+            }
+            function mkReGS(src) {
+                const r = new RegExp(src, 'g');
+                Object.defineProperty(r, 'lastIndex', {
+                    get() { calls++; churn(); return 0; },
+                    set() { calls++; churn(); }
+                });
+                return r;
+            }
+            const e1 = mkReGS('234').exec(123456);
+            const t1 = mkReGS('234').test(123456);
+            const t2 = mkReGS('999').test(123456);
+            const rma = new RegExp('[246]', 'g');
+            Object.defineProperty(rma, 'lastIndex', {
+                get() { calls++; churn(); return { valueOf() { calls++; churn(); return 0; } }; },
+                set() { calls++; churn(); }
+            });
+            const ma1 = [...String.prototype.matchAll.call(123456, rma)];
+            const sp1 = String.prototype.split.call(123456, /[24]/, { valueOf() { calls++; churn(); return 2; } });
+            const sp2 = String.prototype.split.call(123456, '3', { valueOf() { calls++; churn(); return 2; } });
+            const rc = new RegExp({ toString() { return String(123456); } }, { toString() { calls++; churn(); return 'g'; } });
+            const okE = !!e1 && e1[0] === '234' && e1.input === '123456' && e1.index === 1;
+            const okM = ma1.length === 3 && ma1.map(x => x[0]).join(',') === '2,4,6' && ma1[0].input === '123456';
+            const okC = rc.source === '123456' && rc.flags === 'g' && rc.test('x123456y');
+            return [calls, okE, t1, t2, okM, sp1.join(','), sp2.join(','), okC].join('|');
+        ")
+        if !o_gc2.ok || o_gc2.value_json != "\"11|true|true|false|true|1,3|12,456|true\"" {
+            assert "o_gc2:ok=${o_gc2.ok}:val=${o_gc2.value_json}:kind=${diag_kind_name(o_gc2.error)}:${o_gc2.error.message}" == ""
+        }
+
+        // No-callback GC at periodic budget checks during matchAll (>300 iters, non-RegExp arg) and
+        // sticky split over a coerced lone-surrogate receiver, plus capture rooting under max_strings.
+        let o_gc3: OutcomeData = thost_run(lim_gc2, "
+            const ma2 = [...('a'.repeat(320)).matchAll('a')];
+            const okMa = ma2.length === 320 && ma2[319][0] === 'a' && ma2[319].index === 319;
+            const ls = String.fromCharCode(0xD800);
+            const sp3 = String.prototype.split.call({
+                toString() {
+                    const pad = 'POISON_POISON_POISON_POISON_POISON_POISON_POISON_POISON_POISON_POISON_';
+                    for (let i = 0; i < 600; i++) {
+                        const s = pad + i;
+                        if (s.length === 0) break;
+                    }
+                    return 'a'.repeat(300) + ls + 'b';
+                }
+            }, /z/y);
+            const okSp = sp3.length === 1 && sp3[0].length === 302 && sp3[0].charCodeAt(300) === 0xD800 && sp3[0].charCodeAt(301) === 98;
+            return okMa && okSp;
+        ")
+        if !o_gc3.ok || o_gc3.value_json != "true" {
+            assert "o_gc3:ok=${o_gc3.ok}:val=${o_gc3.value_json}:kind=${diag_kind_name(o_gc3.error)}:${o_gc3.error.message}" == ""
+        }
+        let lim_str: VmLimits = diag_limits_default()
+        lim_str.has_max_strings = true
+        lim_str.max_strings = vm_live_strs(base_vm) + 500u64
+        lim_str.has_max_steps = true
+        lim_str.max_steps = 2_000_000u64
+        let o_gc4: OutcomeData = thost_run(lim_str, "
+            const ls = String.fromCharCode(0xD800);
+            for (let k = 0; k < 200; k++) {
+                const s = 'p' + k + ls + ',q';
+                const p = s.split(/(,.)/);
+                if (p.length !== 3 || p[0] !== 'p' + k + ls || p[1] !== ',q' || p[2] !== '') throw Error('bad');
+            }
+            return 200;
+        ")
+        if !o_gc4.ok || o_gc4.value_json != "200" {
+            assert "o_gc4:ok=${o_gc4.ok}:val=${o_gc4.value_json}:kind=${diag_kind_name(o_gc4.error)}:${o_gc4.error.message}" == ""
+        }
     }
 }

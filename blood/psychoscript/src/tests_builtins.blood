@@ -534,3 +534,147 @@ test "builtins: errors aggregate and console" {
         assert tbi_logs(mut rt, "console.count('k'); console.countReset('k'); console.count('k')") == "k: 1\nk: 1"
     }
 }
+test "builtins: regexp split fast path and edge cases" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "JSON.stringify('a,b,c'.split(/,/,0))") == "[]"
+        assert tbi_text(mut rt, "JSON.stringify('a,b,c'.split(/,/,undefined))") == "[\"a\",\"b\",\"c\"]"
+        assert tbi_text(mut rt, "JSON.stringify('a,b,c'.split(/,/,NaN))") == "[]"
+        assert tbi_text(mut rt, "JSON.stringify(''.split(/(?:)/))") == "[]"
+        assert tbi_text(mut rt, "JSON.stringify(''.split(/a/))") == "[\"\"]"
+        assert tbi_text(mut rt, "JSON.stringify(''.split(/a/y))") == "[\"\"]"
+        assert tbi_text(mut rt, "JSON.stringify(''.split(/(?:)/y))") == "[]"
+        assert tbi_text(mut rt, "JSON.stringify('a\\nb\\n'.split(/\\n/))") == "[\"a\",\"b\",\"\"]"
+        assert tbi_text(mut rt, "JSON.stringify('a\\r\\nb\\nc\\r'.split(/\\r?\\n/))") == "[\"a\",\"b\",\"c\\r\"]"
+        assert tbi_text(mut rt, "JSON.stringify('\\r\\r\\n'.split(/\\r?\\n/))") == "[\"\\r\",\"\"]"
+        assert tbi_text(mut rt, "JSON.stringify('a\\r\\nb'.split(/\\r?\\n/,1))") == "[\"a\"]"
+        assert tbi_text(mut rt, "JSON.stringify('a'.split(/$/))") == "[\"a\"]"
+        assert tbi_text(mut rt, "JSON.stringify('a\\nb'.split(/$/m))") == "[\"a\",\"\\nb\"]"
+        assert tbi_text(mut rt, "JSON.stringify('a'.split(/($)/))") == "[\"a\"]"
+        assert tbi_text(mut rt, "JSON.stringify('a'.split(/^/))") == "[\"a\"]"
+        assert tbi_text(mut rt, "JSON.stringify('ab'.split(/(?:)/))") == "[\"a\",\"b\"]"
+        assert tbi_text(mut rt, "JSON.stringify('ab'.split(/()/))") == "[\"a\",\"\",\"b\"]"
+        assert tbi_text(mut rt, "'ab'.split(/(x)?/).map(v=>v===undefined?'U':v).join('|')") == "a|U|b"
+        assert tbi_text(mut rt, "'a,b;c'.split(/(,)(;)?/,3).map(v=>v===undefined?'U':v).join('|')") == "a|,|U"
+        assert tbi_text(mut rt, "JSON.stringify('a,b;c'.split(/(,)(;)?/,2))") == "[\"a\",\",\"]"
+        assert tbi_text(mut rt, "(()=>{const r=/a/y; r.lastIndex=2; return JSON.stringify('banana'.split(r))+'|'+r.lastIndex})()") == "[\"b\",\"n\",\"n\",\"\"]|2"
+        assert tbi_text(mut rt, "(()=>{const r=/,/g; r.lastIndex=5; return JSON.stringify('a,b,c'.split(r))+'|'+r.lastIndex})()") == "[\"a\",\"b\",\"c\"]|5"
+        assert tbi_text(mut rt, "(()=>{const s='caf\\u00e9,'+String.fromCodePoint(0x1F600)+',\\u2603'; const p=s.split(/,/); return p.length===3 && p[0]==='caf\\u00e9' && p[1]===String.fromCodePoint(0x1F600) && p[2]==='\\u2603'})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const e=String.fromCodePoint(0x1F600); const p=('a'+e+'b').split(/(?:)/u); return p.length===3 && p[0]==='a' && p[1]===e && p[2]==='b'})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const e=String.fromCodePoint(0x1F600); const p=('a'+e+'b').split(new RegExp('('+e+')','u')); return p.length===3 && p[1]===e})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const s='a'+String.fromCharCode(0xD800)+'b,c'; const p=s.split(/,/); const q=s.split(/,/y); return p.length===2 && p[0].charCodeAt(1)===0xD800 && p[1]==='c' && q.length===2 && q[0].charCodeAt(1)===0xD800})()") == "true"
+    }
+}
+
+test "builtins: regexp replace and match fast paths and edge cases" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "'a\\r\\nb\\nc\\r\\nd'.replace(/\\r\\n/g,'|')") == "a|b\nc|d"
+        assert tbi_text(mut rt, "'\\r\\r\\n'.replace(/\\r\\n/g,'X')") == "\rX"
+        assert tbi_text(mut rt, "'abc'.replace(/\\r\\n/g,'X')") == "abc"
+        assert tbi_text(mut rt, "'\\r\\n'.replace(/\\r\\n/g,'')") == ""
+        assert tbi_text(mut rt, "'a\\r\\nb'.replace(/\\r\\n/g,'\\u00e9')==='a\\u00e9b'") == "true"
+        assert tbi_text(mut rt, "'a\\r\\nb\\r\\nc'.replace(/\\r\\n/,'|')") == "a|b\r\nc"
+        assert tbi_text(mut rt, "'a1b2'.replace(/(\\d)/g,'[N]')") == "a[N]b[N]"
+        assert tbi_text(mut rt, "'aaabaa'.replace(/(a)\\1/g,'X')") == "XabX"
+        assert tbi_text(mut rt, "'a'.replace(/a/g,String.fromCharCode(36)+String.fromCharCode(36))") == "$$"
+        assert tbi_text(mut rt, "'a1b2'.replace(/\\d/g,'[$$&]')") == "a[1]b[2]"
+        assert tbi_text(mut rt, "'axb'.replace(/x/g,'['+String.fromCharCode(36,96)+'|'+String.fromCharCode(36,39)+']')") == "a[a|b]b"
+        assert tbi_text(mut rt, "'a1b2'.replace(/(\\d)/g,'($$1)')") == "a(1)b(2)"
+        assert tbi_text(mut rt, "'a1b2'.replace(/(?<d>\\d)/g,'<$$<d>>')") == "a<1>b<2>"
+        assert tbi_text(mut rt, "'a\\r\\nb'.replace(/\\r\\n/g,'[$$&]')==='a[\\r\\n]b'") == "true"
+        assert tbi_text(mut rt, "'a1b2'.replace(/\\d/g,(m,off)=>m+'@'+off)") == "a1@1b2@3"
+        assert tbi_text(mut rt, "'a'.replace(/(a)/,(...a)=>String(a.length))+'|'+'a'.replace(/(?<x>a)/,(...a)=>String(a.length))") == "4|5"
+        assert tbi_text(mut rt, "(()=>{const r=/z/g; r.lastIndex=5; 'abc'.replace(r,'x'); return r.lastIndex})()") == "0"
+        assert tbi_text(mut rt, "(()=>{const r=/\\r\\n/g; r.lastIndex=5; 'abc'.replace(r,'x'); return r.lastIndex})()") == "0"
+        assert tbi_text(mut rt, "(()=>{const r=/a/g; r.lastIndex=2; const s='aaa'.replaceAll(r,'b'); return s+'|'+r.lastIndex})()") == "bbb|0"
+        assert tbi_text(mut rt, "(()=>{const r=/a/; r.lastIndex=5; const s='aaa'.replace(r,'b'); return s+'|'+r.lastIndex})()") == "baa|5"
+        assert tbi_text(mut rt, "(()=>{const r=/a/gy; r.lastIndex=5; const s='aba'.replace(r,'X'); return s+'|'+r.lastIndex})()") == "Xba|0"
+        assert tbi_text(mut rt, "'ab'.replace(/(?=b)/g,'-')") == "a-b"
+        assert tbi_text(mut rt, "'abc'.replace(/$/g,'!')") == "abc!"
+        assert tbi_text(mut rt, "'bab'.replace(/a*/g,'-')") == "-b--b-"
+        assert tbi_text(mut rt, "'a\\nb'.replace(/^/gm,'>')") == ">a\n>b"
+        assert tbi_text(mut rt, "''.replace(/(?:)/g,'X')") == "X"
+        assert tbi_text(mut rt, "(()=>{const e=String.fromCodePoint(0x1F600); return ('a'+e+'b').replace(/(?:)/gu,'-')==='-a-'+e+'-b-' && ('a'+e+'b').replace(/a/g,'Z')==='Z'+e+'b'})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const s='a'+String.fromCharCode(0xD800)+'b'; const r=s.replace(/a/g,'x'); const t='ab'.replace(/a/g,String.fromCharCode(0xD800)); return r.charCodeAt(1)===0xD800 && t.charCodeAt(0)===0xD800})()") == "true"
+        assert tbi_text(mut rt, "JSON.stringify('ab'.match(/(?=b)/g))") == "[\"\"]"
+        assert tbi_text(mut rt, "JSON.stringify('abc'.match(/$/g))") == "[\"\"]"
+        assert tbi_text(mut rt, "JSON.stringify(''.match(/(?:)/g))") == "[\"\"]"
+        assert tbi_text(mut rt, "JSON.stringify('aaabaa'.match(/(a)\\1/g))") == "[\"aa\",\"aa\"]"
+        assert tbi_text(mut rt, "(()=>{const e=String.fromCodePoint(0x1F600); return ('a'+e+'b').match(/(?:)/gu).length})()") == "4"
+        assert tbi_text(mut rt, "(()=>{const r=/z/g; r.lastIndex=5; const m='abc'.match(r); return (m===null)+'|'+r.lastIndex})()") == "true|0"
+        assert tbi_text(mut rt, "(()=>{const r=/a/g; r.exec('aaa'); const m='aaa'.match(r); return m.length+'|'+r.lastIndex})()") == "3|0"
+        assert tbi_text(mut rt, "(()=>{const r=/a/gy; r.lastIndex=5; const m='aba'.match(r); return JSON.stringify(m)+'|'+r.lastIndex})()") == "[\"a\"]|0"
+        assert tbi_text(mut rt, "(()=>{const r=/a/; r.lastIndex=5; const m='aaa'.match(r); return m.index+'|'+r.lastIndex})()") == "0|5"
+        assert tbi_text(mut rt, "(()=>{const s='caf\\u00e9 '+String.fromCodePoint(0x1F600)+' end'; const m=s.match(/\\u00e9|end/g); return m.length===2 && m[0]==='\\u00e9' && m[1]==='end'})()") == "true"
+    }
+}
+
+test "builtins: regexp cached matcher test exec and snapshot roundtrip" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+        let rt: PsRuntime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const r=/foo/g; const big='x'.repeat(100)+'foo'+'y'.repeat(100)+'foo'; return r.test(big)+'|'+r.lastIndex+'|'+r.test(big)+'|'+r.lastIndex+'|'+r.test(big)+'|'+r.lastIndex})()") == "true|103|true|206|false|0"
+        assert tbi_text(mut rt, "(()=>{const r=/foo/; r.lastIndex=7; return r.test('foo')+'|'+r.lastIndex+'|'+r.test('bar')+'|'+r.lastIndex})()") == "true|7|false|7"
+        assert tbi_text(mut rt, "(()=>{const r=/(?:)/g; return r.test('a')+'|'+r.lastIndex})()") == "true|0"
+        assert tbi_text(mut rt, "(()=>{const r=/b/y; r.lastIndex=0; const a=r.test('ab'); const li1=r.lastIndex; r.lastIndex=1; const b=r.test('ab'); const li2=r.lastIndex; return a+'|'+li1+'|'+b+'|'+li2})()") == "false|0|true|2"
+        assert tbi_text(mut rt, "(()=>{const r=/a/g; r.lastIndex=99; return r.test('a')+'|'+r.lastIndex})()") == "false|0"
+        assert tbi_text(mut rt, "(()=>{const e=String.fromCodePoint(0x1F600); const r=/a/g; const t=r.test(e+'a'); return t+'|'+r.lastIndex})()") == "true|3"
+        assert tbi_text(mut rt, "(()=>{const e=String.fromCodePoint(0x1F600); const r=/a/y; r.lastIndex=2; return r.test(e+'a')+'|'+r.lastIndex})()") == "true|3"
+        assert tbi_text(mut rt, "(()=>{const e=String.fromCodePoint(0x1F600); const m=/(a)/d.exec(e+'a'); return m.index+'|'+m.indices[0][0]+','+m.indices[0][1]+'|'+(m.groups===undefined)+'|'+(m.indices.groups===undefined)})()") == "2|2,3|true|true"
+        assert tbi_text(mut rt, "(()=>{const m=/a/.exec('a'); const u=/(a)(b)/.exec('ab'); return (m.groups===undefined)+'|'+(u.groups===undefined)})()") == "true|true"
+        assert tbi_text(mut rt, "(()=>{const m=/(a)(?<x>b)(?<y>c)?/d.exec('ab'); return m[1]+'|'+m.groups.x+'|'+(m.groups.y===undefined)+'|'+m.indices.groups.x.join(',')+'|'+(m.indices.groups.y===undefined)})()") == "a|b|true|1,2|true"
+        assert tbi_text(mut rt, "(()=>{const e=String.fromCodePoint(0x1F600); const ru=new RegExp(e,'gu'); ru.lastIndex=1; const a=ru.test(e); const la=ru.lastIndex; const rn=new RegExp(e,'g'); rn.lastIndex=1; const b=rn.test(e); const lb=rn.lastIndex; rn.lastIndex=1; const m=rn.exec(e+e); return a+'|'+la+'|'+b+'|'+lb+'|'+m.index+'|'+rn.lastIndex})()") == "true|2|false|0|2|4"
+        assert tbi_text(mut rt, "(()=>{const e=String.fromCodePoint(0x1F600); const ryu=new RegExp(e,'yu'); ryu.lastIndex=1; const a=ryu.test(e); const la=ryu.lastIndex; const ryn=new RegExp(e,'y'); ryn.lastIndex=1; const b=ryn.test(e); const ra=/a/y; ra.lastIndex=1; const c=ra.test(e+'a'); return a+'|'+la+'|'+b+'|'+c+'|'+ra.lastIndex})()") == "true|2|false|false|0"
+        assert tbi_text(mut rt, "(()=>{const r=/a/g; const c=structuredClone(r); return c.test('a')+'|'+c.lastIndex+'|'+r.lastIndex})()") == "true|1|0"
+        assert tbi_text(mut rt, "(()=>{try{new RegExp('a','uv');return false}catch(e){return e instanceof SyntaxError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{new RegExp('(');return false}catch(e){return e instanceof SyntaxError}})()") == "true"
+
+        // Snapshot omits the per-VM PcreMatcher cache and repopulates it lazily after restore;
+        // GC clears the cache completely.
+        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm)
+        let comp: CompileResult = comp_compile("return 1;", "<re-snap>", 65536u64, mut vm.strs)
+        assert comp.ok
+        vm_load_program(mut vm, move comp.program)
+        let pat_id: u32 = str_alloc(mut vm.strs, "foo")
+        let re_slot: Slot = match bi_re_new(mut vm, pat_id, BI_RE_FLAG_G) {
+            .Some(v) => v,
+            .None => SLOT_UNDEF,
+        }
+        assert val_is_obj(re_slot)
+        assert vm.re_cache.len() == 1u64
+        assert vm.re_cache_bytes >= BI_RE_BASE_BYTES
+        assert vm.re_cache_bytes <= BI_RE_CACHE_MAX_BYTES
+        let re_pidx: u64 = bi_re_payload(vm, val_as_id(re_slot))
+        vm.heap.regexps[re_pidx].last_index = val_num(2.0f64)
+        vm.program_result = re_slot
+        let snap_bytes: Vec<u8> = match snap_to_bytes(vm) {
+            .Ok(b) => b,
+            .Err(_) => [],
+        }
+        assert snap_bytes.len() > 0u64
+        let snap_ok_res: Result<Vm, str> = snap_from_bytes(snap_bytes.view_of(), diag_limits_default(), diag_translate_default())
+        assert snap_ok_res is .Ok(_)
+        let restored: Vm = match snap_ok_res {
+            .Ok(v) => v,
+            .Err(_) => vm_new(diag_limits_default(), diag_translate_default()),
+        }
+        let r_slot: Slot = restored.program_result
+        assert bi_re_is_obj(restored, r_slot)
+        let r_oid: u32 = val_as_id(r_slot)
+        let r_pidx: u64 = bi_re_payload(restored, r_oid)
+        assert restored.re_cache.len() == 0u64
+        assert restored.re_cache_bytes == 0u64
+        assert restored.heap.regexps[r_pidx].last_index.raw == val_num(2.0f64).raw
+        let hay_id: u32 = str_alloc(mut restored.strs, "xxfoo")
+        let hit: Option<Slot> = bi_re_exec_at(mut restored, r_oid, hay_id, 2u64)
+        assert hit is .Some(_)
+        assert !val_is_null(hit ?? SLOT_NULL)
+        assert restored.re_cache.len() == 1u64
+        assert restored.re_cache_bytes >= BI_RE_BASE_BYTES
+        vm_gc_force(mut restored)
+        assert restored.re_cache.len() == 0u64
+        assert restored.re_cache_bytes == 0u64
+    }
+}
+

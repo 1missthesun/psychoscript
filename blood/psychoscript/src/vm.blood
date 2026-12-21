@@ -331,6 +331,9 @@ struct Vm {
     blood_ns_cache: Map<str, Resolved>
     /// Object ID of `globalThis` (0xFFFFFFFF before init).
     global_obj: u32
+    /// Bounded LRU cache of compiled PCRE matchers (transient; never serialized, cleared on GC).
+    re_cache: Vec<ReCacheEntry>
+    re_cache_bytes: u64
 }
 
 // ---------------------------------------------------------------------------
@@ -591,6 +594,8 @@ fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.Clock
         module_cache: Map.new<str, Slot>()
         blood_ns_cache: Map.new<str, Resolved>()
         global_obj: 0xffff_ffffu32
+        re_cache: []
+        re_cache_bytes: 0u64
     }
 }
 
@@ -3715,6 +3720,7 @@ fn vm_gc_force(mut vm: Vm) {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
     vm.ns_last_oid = 0xffff_ffffu32
+    bi_re_cache_clear(mut vm)
     let recount: u64 = prom_pending_recount(vm)
     vm.pending_promises = recount
 }
@@ -3903,6 +3909,7 @@ fn vm_gc_if_needed(mut vm: Vm) {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
     vm.ns_last_oid = 0xffff_ffffu32
+    bi_re_cache_clear(mut vm)
     // A pending promise the collector just freed would otherwise leave the incremental counter
     // high forever; the walk here is already linear, so recalibrating costs nothing extra.
     let recount: u64 = prom_pending_recount(vm)

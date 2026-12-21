@@ -792,6 +792,7 @@ priv fn rt_gc_vm(mut vm: Vm) -> u64 {
     let roots: Vec<Slot> = vm_collect_roots(vm)
     gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
     vm.ns_last_oid = 0xffff_ffffu32
+    bi_re_cache_clear(mut vm)
     let again: Vec<Slot> = vm_collect_roots(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
     gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + lbytes)
