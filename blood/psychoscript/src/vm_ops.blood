@@ -297,7 +297,7 @@ fn ops_dense_delete(mut vm: Vm, id: u32, idx: u64) -> bool {
 }
 
 /// Appends one element to a dense array.
-fn ops_dense_push(mut vm: Vm, id: u32, val: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_dense_push(mut vm: Vm, id: u32, val: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if ops_arr_sparse(vm, id) {
         let len: u64 = ops_arr_len(vm, id)
         let _ = ops_sparse_index_write(mut vm, id, val_obj(id), len, val)
@@ -431,7 +431,7 @@ fn ops_str_index_slot(mut vm: Vm, sid: u32, idx: u64) -> Option<Slot> {
 // -- property reads ------------------------------------------------------------------------
 
 /// Runs a read through a Prop: an accessor calls its getter with `recv` as `this`.
-fn ops_prop_read(mut vm: Vm, prop: Prop, recv: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_prop_read(mut vm: Vm, prop: Prop, recv: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if (prop.flags & PROP_ACCESSOR) != 0u8 {
         let aid: u64 = val_as_id(prop.val).to_u64()
         if aid >= vm.heap.accessors.len() { return .Some(SLOT_UNDEF) }
@@ -498,7 +498,7 @@ fn ops_exotic_get(mut vm: Vm, id: u32, kind: u8, key: u32, is_sym: bool) -> Opti
 
 /// Reads a property starting at object `start` with `recv` as the receiver. Every layer's own
 /// properties are tried before its prototype, and a namespace resolves a name through the host.
-fn ops_get_from(mut vm: Vm, start: i32, recv: Slot, key: u32, is_sym: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_get_from(mut vm: Vm, start: i32, recv: Slot, key: u32, is_sym: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let host_items_oid: i32 = -1i32
     let cur: i32 = start
     while cur >= 0i32 {
@@ -556,7 +556,7 @@ fn ops_get_from(mut vm: Vm, start: i32, recv: Slot, key: u32, is_sym: bool) -> O
 
 /// [[Get]] for a property key. Reading a property of null or undefined is a TypeError that names
 /// the key, and a promise refuses a name it does not have so a forgotten await cannot hide.
-fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(obj) {
         let pair: (Slot, u32) = lbl_unlabel(vm, obj)
         let inner: Slot = pair.0
@@ -611,7 +611,7 @@ fn ops_get_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<Slot> n
 
 /// [[Get]] for a computed key: the key converts to a property key, and a canonical index reaches
 /// the exotic element storage of arrays, arguments objects, typed arrays and strings.
-fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(obj) || val_is_lbl(key) {
         let op: (Slot, u32) = lbl_unlabel(vm, obj)
         let kp: (Slot, u32) = lbl_unlabel(vm, key)
@@ -695,7 +695,7 @@ fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { ps.Hos
 /// The ordinary-object check comes first, before the `length` test: most sites read a named
 /// property of a plain object, and an ordinary object keeps `length` in its own property table
 /// like any other key, so the key compare and the symbol test are dead work for it.
-fn ops_get_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, site: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_get_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, site: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(target) { return ops_get_prop(mut vm, target, key, is_sym) }
     let id: u32 = val_as_id(target)
     let at: u64 = id.to_u64()
@@ -895,7 +895,7 @@ copy struct OpsCall {
 
 /// Calls the conversion method `key` of `recv` with no arguments, reporting a missing method
 /// instead of treating it as a value.
-fn ops_call_conv(mut vm: Vm, recv: Slot, key: u32) -> Option<OpsCall> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_call_conv(mut vm: Vm, recv: Slot, key: u32) -> Option<OpsCall> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let m: Option<Slot> = ops_get_prop(mut vm, recv, key, false)
     if m is .None { return .None }
     let f: Slot = if m is .Some(x) { x } else { SLOT_UNDEF }
@@ -909,7 +909,7 @@ fn ops_call_conv(mut vm: Vm, recv: Slot, key: u32) -> Option<OpsCall> needs { ps
 /// ToPrimitive: a program's Symbol.toPrimitive first, then toString / valueOf in the order the
 /// hint names. An opaque value converts to itself; a data object that fails both methods is a
 /// TypeError, as is a Symbol.toPrimitive that returns an object.
-fn ops_to_primitive(mut vm: Vm, s: Slot, hint: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_to_primitive(mut vm: Vm, s: Slot, hint: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(s) { return .Some(s) }
     let id: u32 = val_as_id(s)
     if !ops_obj_live(vm, id) { return .Some(s) }
@@ -1025,7 +1025,7 @@ fn ops_fn_text(vm: Vm, s: Slot) -> str {
 }
 
 /// ToString. A symbol shows its description, as `String(sym)` does; a function shows its source.
-fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(s) { return ops_to_string(mut vm, lbl_see_through(vm, s)) }
     if val_is_str(s) { return .Some(val_as_id(s)) }
     if val_is_num(s) {
@@ -1077,7 +1077,7 @@ fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { ps.Host, ps.Secrets
 }
 
 /// ToNumber. Symbol and BigInt refuse with the reference's messages; an opaque value is NaN.
-fn ops_to_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_to_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(s) { return ops_to_number(mut vm, lbl_see_through(vm, s)) }
     if val_is_num(s) { return .Some(val_as_num(s)) }
     if val_is_undef(s) { return .Some(std.f64.NAN) }
@@ -1104,7 +1104,7 @@ fn ops_to_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets
 
 /// ToNumeric: a BigInt stays one, everything else becomes a number. An opaque value refuses, so a
 /// unary operator on a promise cannot silently produce NaN.
-fn ops_to_numeric(mut vm: Vm, s: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_to_numeric(mut vm: Vm, s: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(s) { return ops_to_numeric(mut vm, lbl_see_through(vm, s)) }
     if val_is_big(s) { return .Some(s) }
     let prim: Option<Slot> = ops_to_primitive(mut vm, s, HINT_NUMBER)
@@ -1121,7 +1121,7 @@ fn ops_to_numeric(mut vm: Vm, s: Slot) -> Option<Slot> needs { ps.Host, ps.Secre
 }
 
 /// ToPropertyKey: a symbol stays a symbol, everything else becomes a string.
-fn ops_to_prop_key(mut vm: Vm, s: Slot) -> Option<PropKey> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_to_prop_key(mut vm: Vm, s: Slot) -> Option<PropKey> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(s) {
         let kp: (Slot, u32) = lbl_unlabel(vm, s)
         let _ = lbl_decide(mut vm, DEC_KEY, kp.1, "")
@@ -1241,7 +1241,7 @@ fn ops_big_zero(b: BigIntVal) -> bool {
 }
 
 /// `a op b` for `-`, `*`, `/`, `%` and `**`, on numbers or on a matching pair of BigInts.
-fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(a) || val_is_lbl(b) {
         let ap: (Slot, u32) = lbl_unlabel(vm, a)
         let bp: (Slot, u32) = lbl_unlabel(vm, b)
@@ -1369,7 +1369,7 @@ fn ops_js_pow(x: f64, y: f64) -> f64 {
 }
 
 /// `v ± 1` preserving BigInt vs Number numeric type (ECMA-262 UpdateExpression).
-fn ops_update(mut vm: Vm, v: Slot, inc: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_update(mut vm: Vm, v: Slot, inc: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_num(v) {
         let x: f64 = val_as_num(v)
         return .Some(val_num(if inc { x + 1.0 } else { x - 1.0 }))
@@ -1395,7 +1395,7 @@ fn ops_update(mut vm: Vm, v: Slot, inc: bool) -> Option<Slot> needs { ps.Host, p
 }
 
 /// The `+` operator: string concatenation when either primitive is a string, otherwise addition.
-fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(a) || val_is_lbl(b) {
         let ap: (Slot, u32) = lbl_unlabel(vm, a)
         let bp: (Slot, u32) = lbl_unlabel(vm, b)
@@ -1517,16 +1517,16 @@ fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Sec
 }
 
 /// `-`, `*`, `/`, `%` and `**`.
-fn ops_sub(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } { ops_arith(mut vm, a, b, OP_SUB) }
-fn ops_mul(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } { ops_arith(mut vm, a, b, OP_MUL) }
-fn ops_div(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } { ops_arith(mut vm, a, b, OP_DIV) }
-fn ops_mod(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } { ops_arith(mut vm, a, b, OP_MOD) }
-fn ops_pow(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } { ops_arith(mut vm, a, b, OP_POW) }
+fn ops_sub(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } { ops_arith(mut vm, a, b, OP_SUB) }
+fn ops_mul(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } { ops_arith(mut vm, a, b, OP_MUL) }
+fn ops_div(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } { ops_arith(mut vm, a, b, OP_DIV) }
+fn ops_mod(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } { ops_arith(mut vm, a, b, OP_MOD) }
+fn ops_pow(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } { ops_arith(mut vm, a, b, OP_POW) }
 
 /// The bitwise and shift operators. Numbers wrap through ToInt32/ToUint32; BigInts use their own
 /// operators, and `>>>` has no BigInt form.
 @overflow(wrap)
-fn ops_bitop(mut vm: Vm, op: u8, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_bitop(mut vm: Vm, op: u8, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(a) || val_is_lbl(b) {
         let ap: (Slot, u32) = lbl_unlabel(vm, a)
         let bp: (Slot, u32) = lbl_unlabel(vm, b)
@@ -1704,7 +1704,7 @@ fn ops_throw_getter_only(mut vm: Vm, key: u32, is_sym: bool, recv: Slot) {
 }
 
 /// Runs a property's setter with `recv` as `this`, or reports a getter-only accessor.
-fn ops_run_setter(mut vm: Vm, prop: Prop, recv: Slot, val: Slot, key: u32, is_sym: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_run_setter(mut vm: Vm, prop: Prop, recv: Slot, val: Slot, key: u32, is_sym: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let aid: u64 = val_as_id(prop.val).to_u64()
     if aid >= vm.heap.accessors.len() {
         ops_throw_getter_only(mut vm, key, is_sym, recv)
@@ -1721,7 +1721,7 @@ fn ops_run_setter(mut vm: Vm, prop: Prop, recv: Slot, val: Slot, key: u32, is_sy
 
 /// Writes a numeric index of a sparse array: an own decimal-string property, with the length
 /// property raised when the index is past the end.
-fn ops_sparse_index_write(mut vm: Vm, id: u32, recv: Slot, idx: u64, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_sparse_index_write(mut vm: Vm, id: u32, recv: Slot, idx: u64, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let k_opt: Option<u32> = vm_intern_u32_key(mut vm, idx.to_u32())
     if k_opt is .None { return false }
     let k: u32 = if k_opt is .Some(v) { v } else { ATOM_EMPTY }
@@ -1779,7 +1779,7 @@ fn ops_sparse_set_len(mut vm: Vm, id: u32, want: u64) -> bool {
 /// The array-length check shared by `length` writes on arrays and arguments objects: ToNumber,
 /// then ToUint32, and a RangeError unless both agree.
 /// Method-free number coercion matching Rust's `builtins::builtin_number`.
-fn ops_builtin_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_builtin_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(s) { return ops_builtin_number(mut vm, lbl_see_through(vm, s)) }
     if val_is_num(s) { return .Some(val_as_num(s)) }
     if val_is_undef(s) { return .Some(std.f64.NAN) }
@@ -1811,7 +1811,7 @@ fn ops_builtin_number(mut vm: Vm, s: Slot) -> Option<f64> needs { ps.Host, ps.Se
     .Some(std.f64.NAN)
 }
 
-fn ops_array_len_value(mut vm: Vm, val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_array_len_value(mut vm: Vm, val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n_opt: Option<f64> = ops_builtin_number(mut vm, val)
     if n_opt is .None { return .None }
     let n: f64 = if n_opt is .Some(x) { x } else { 0.0 }
@@ -1825,7 +1825,7 @@ fn ops_array_len_value(mut vm: Vm, val: Slot) -> Option<u64> needs { ps.Host, ps
 
 /// Writes one exotic own property of an object: an array's length or element, an arguments
 /// object's length or element, a typed array's element, or a read-only boxed-string index.
-fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: bool, val: Slot) -> i32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: bool, val: Slot) -> i32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if kind == KIND_ARRAY {
         let sparse: bool = ops_arr_sparse(vm, id)
         if !is_sym && key == ATOM_LENGTH {
@@ -1947,7 +1947,7 @@ fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: b
 }
 
 /// Sets an existing or new own property of `id`, honouring accessors and freeze flags.
-fn ops_set_own(mut vm: Vm, id: u32, recv: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_set_own(mut vm: Vm, id: u32, recv: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !ops_obj_live(vm, id) { return false }
     if (vm.heap.objs[id.to_u64()].flags & OBJ_FROZEN) != 0u8 {
         ops_throw_readonly(mut vm, key, is_sym)
@@ -1991,7 +1991,7 @@ fn ops_set_own(mut vm: Vm, id: u32, recv: Slot, key: u32, is_sym: bool, val: Slo
 }
 
 /// [[Set]] with the receiver already validated as an object.
-fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !ops_obj_live(vm, id) { return false }
     if !is_sym && ops_is_callable_kind(kind) && (key == ATOM_NAME || key == ATOM_LENGTH) {
         ops_throw_readonly(mut vm, key, false)
@@ -2051,7 +2051,7 @@ fn ops_set_on(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: bool,
 
 /// A write whose receiver is a primitive: only an inherited accessor with a setter can take it,
 /// with the primitive as `this`; anything else is the reference's "Cannot create property" error.
-fn ops_prim_set(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_prim_set(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let mut_at: i32 = ops_prim_proto(vm, obj)
     while mut_at >= 0i32 {
         let cid: u32 = mut_at.to_u32()
@@ -2079,7 +2079,7 @@ fn ops_prim_set(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> boo
 /// [[Set]] for a property key. A primitive receiver cannot hold a property, so the write is a
 /// TypeError unless an inherited setter takes it; a namespace is never data; a promise refuses a
 /// name it does not have.
-fn ops_set_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_set_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(obj) { return ops_set_prop(mut vm, lbl_see_through(vm, obj), key, is_sym, val) }
     if val_is_nullish(obj) {
         let what: str = if val_is_null(obj) { "null" } else { "undefined" }
@@ -2124,7 +2124,7 @@ fn ops_set_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> boo
 ///
 /// `strict` is the site's strictness: a refused write is a TypeError on every path this VM has,
 /// so `ops_set_prop` reports it and the flag needs no branch of its own.
-fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: Slot, strict: bool, site: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: Slot, strict: bool, site: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let _ = strict
     if !val_is_obj(target) { return ops_set_prop(mut vm, target, key, is_sym, val) }
     let id: u32 = val_as_id(target)
@@ -2183,7 +2183,7 @@ fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: Slot, 
 }
 
 /// [[Set]] for a computed key.
-fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(obj) { return ops_set_elem(mut vm, lbl_see_through(vm, obj), key, val) }
     if val_is_nullish(obj) {
         ops_throw_nullish_read(mut vm, obj, key)
@@ -2304,7 +2304,7 @@ fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bool> {
 }
 
 /// [[Delete]] for a computed key.
-fn ops_del_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_del_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(obj) { return ops_del_elem(mut vm, lbl_see_through(vm, obj), key) }
     if val_is_nullish(obj) {
         ops_throw_nullish_read(mut vm, obj, key)
@@ -2331,7 +2331,7 @@ fn ops_del_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<bool> needs { ps.Hos
 /// - Data properties and prototype methods carry `union(home_set, key_set)` (not `recv_set`).
 /// - Program getters run with the labeled `recv` as `this` and return their result directly.
 /// - Built-in companion accessors run on unlabeled `recv` and carry `union(recv_set, home_set, key_set)`.
-fn ops_get_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_get_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let kset: u32 = lbl_set_of(vm, key)
     let hp: (Slot, u32) = lbl_unlabel(vm, home)
     let home_inner: Slot = hp.0
@@ -2400,7 +2400,7 @@ fn ops_get_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot) -> Option<Slot> 
 
 /// `super.key = value` in a method: an accessor on the home object's chain runs with `recv` as
 /// `this`, and a writable data property becomes an own property of `recv`.
-fn ops_set_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_set_super(mut vm: Vm, home: Slot, recv: Slot, key: Slot, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
     if pk is .None { return false }
     let k: PropKey = if pk is .Some(x) { x } else { return false }
@@ -2632,7 +2632,7 @@ fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, include_sy
 /// Separate from `ops_own_keys_full` because listing host names needs `PsHostAbi`: the ordinary key
 /// walk declares no capability, so a caller that already holds the host (for example the Object.keys
 /// built-in) asks for these keys here when the value is a namespace.
-fn ops_ns_keys(mut vm: Vm, obj_id: u32) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_ns_keys(mut vm: Vm, obj_id: u32) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<PropKey> = Vec.new<PropKey>()
     let names: Option<Vec<str>> = host_ns_keys(mut vm, obj_id)
     if names is .Some(list) {
@@ -2770,7 +2770,7 @@ fn ops_string_to_big(s: str) -> Option<BigIntVal> {
 
 /// IsLooselyEqual, complete: null == undefined, string/number/BigInt mixing, and ToPrimitive for
 /// an object facing a primitive. An opaque value facing a primitive is a TypeError.
-fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(a) || val_is_lbl(b) {
         return ops_loose_eq(mut vm, lbl_see_through(vm, a), lbl_see_through(vm, b))
     }
@@ -2842,7 +2842,7 @@ fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, p
 
 /// The result of one Abstract Relational Comparison: -1/0/1, or -2 for "undefined" (a NaN
 /// operand). The enclosing Option is None on a thrown failure.
-fn ops_relational(mut vm: Vm, a: Slot, b: Slot) -> Option<i32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_relational(mut vm: Vm, a: Slot, b: Slot) -> Option<i32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
     if pa is .None { return .None }
     let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
@@ -2896,7 +2896,7 @@ fn ops_relational(mut vm: Vm, a: Slot, b: Slot) -> Option<i32> needs { ps.Host, 
 }
 
 /// `a < b`.
-fn ops_lt(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_lt(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let c: Option<i32> = ops_relational(mut vm, lbl_see_through(vm, a), lbl_see_through(vm, b))
     if c is .None { return .None }
     let r: i32 = if c is .Some(v) { v } else { -2i32 }
@@ -2904,7 +2904,7 @@ fn ops_lt(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secr
 }
 
 /// `a <= b`, which is `!(b < a)` and false when the comparison is undefined.
-fn ops_le(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_le(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let c: Option<i32> = ops_relational(mut vm, lbl_see_through(vm, b), lbl_see_through(vm, a))
     if c is .None { return .None }
     let r: i32 = if c is .Some(v) { v } else { -2i32 }
@@ -2913,7 +2913,7 @@ fn ops_le(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secr
 
 /// The `in` operator: the right side must be an object, the left side becomes a property key, and
 /// the key is looked up on the object and its prototypes.
-fn ops_in(mut vm: Vm, key: Slot, obj: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_in(mut vm: Vm, key: Slot, obj: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(obj) { return ops_in(mut vm, key, lbl_see_through(vm, obj)) }
     if !val_is_obj(obj) {
         vm_throw_type(mut vm, "The 'in' operator requires a data object on the right-hand side.")
@@ -2954,7 +2954,7 @@ fn ops_unwrap_bound(vm: Vm, s: Slot) -> Slot {
 }
 
 /// OrdinaryHasInstance: walk the left value's prototype chain looking for `rhs.prototype`.
-fn ops_instanceof(mut vm: Vm, lhs: Slot, rhs: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_instanceof(mut vm: Vm, lhs: Slot, rhs: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_lbl(lhs) || val_is_lbl(rhs) {
         return ops_instanceof(mut vm, lbl_see_through(vm, lhs), lbl_see_through(vm, rhs))
     }
@@ -3011,7 +3011,7 @@ fn ops_name_function_mode(mut vm: Vm, fn_slot: Slot, key: PropKey, mode: u8) {
 /// off the stack, so order the two by what they carry: a heritage value already has its own
 /// `prototype` object, while the constructor being defined does not have one until this call
 /// makes it. That keeps the class protocol right whichever one arrives first.
-fn ops_define_class(mut vm: Vm, ctor: Slot, parent: Slot, has_parent: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_define_class(mut vm: Vm, ctor: Slot, parent: Slot, has_parent: bool) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let mut_ctor: Slot = ctor
     let mut_parent: Slot = parent
     if has_parent && !ops_has_proto_object(vm, parent) && ops_has_proto_object(vm, ctor) {
@@ -3063,7 +3063,7 @@ priv fn ops_has_proto_object(vm: Vm, s: Slot) -> bool {
 
 /// `OP_CLASS`'s heritage step, separated so a null parent is a null prototype.
 /// Unlabels a labeled parent, asks `DEC_CALLEE` when valid, and formats diagnostics without fault poisoning.
-fn ops_class_heritage(mut vm: Vm, cid: u32, parent: Slot) -> i32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_class_heritage(mut vm: Vm, cid: u32, parent: Slot) -> i32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let pp: (Slot, u32) = lbl_unlabel(vm, parent)
     let parent_inner: Slot = pp.0
     let parent_set: u32 = pp.1
@@ -3118,7 +3118,7 @@ fn ops_class_heritage(mut vm: Vm, cid: u32, parent: Slot) -> i32 needs { ps.Host
 
 /// Defines a class method, accessor, or static member. `flags` carries METHOD_STATIC, METHOD_GET
 /// and METHOD_SET; a method is writable and non-enumerable, as a class body defines them.
-fn ops_define_method(mut vm: Vm, target: Slot, key: PropKey, fn_slot: Slot, flags: u8) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_define_method(mut vm: Vm, target: Slot, key: PropKey, fn_slot: Slot, flags: u8) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let target_inner: Slot = lbl_see_through(vm, target)
     if !val_is_obj(target_inner) { return false }
     let on_static: bool = (flags & METHOD_STATIC) != 0u8
@@ -3221,7 +3221,7 @@ fn ops_throw_ns_key(mut vm: Vm, id: u32) {
 }
 
 /// The keys an object-rest pattern must skip: each element of `list` converted to a key.
-fn ops_key_list(mut vm: Vm, list: Slot) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_key_list(mut vm: Vm, list: Slot) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<PropKey> = Vec.new<PropKey>()
     if !val_is_obj(list) { return .Some(out) }
     let id: u32 = val_as_id(list)
@@ -3269,7 +3269,7 @@ fn ops_spread_keys(mut vm: Vm, src: Slot) -> Option<Vec<PropKey>> {
 
 /// Object rest in a destructuring pattern: a fresh object with every own enumerable property of
 /// `src` except the names the pattern bound explicitly.
-fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let excluded: Option<Vec<PropKey>> = ops_key_list(mut vm, excluded_arr)
     if excluded is .None { return .None }
     let skip: Vec<PropKey> = if excluded is .Some(x) { x } else { Vec.new<PropKey>() }
@@ -3336,7 +3336,7 @@ fn ops_obj_rest(mut vm: Vm, src: Slot, excluded_arr: Slot) -> Option<Slot> needs
 }
 
 /// Object spread `{ ...src }`: copies each own enumerable property, running getters, into `target`.
-fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let plain_target: Slot = lbl_see_through(vm, target)
     if !val_is_obj(plain_target) { return false }
     if val_is_lbl(src) {
@@ -3409,7 +3409,7 @@ fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { ps.Hos
 }
 
 /// Array spread `[...iterable]`: appends every value the iterable yields, then closes the iterator.
-fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(arr) { return false }
     let aid: u32 = val_as_id(arr)
     let is_it: Option<bool> = iter_is_iterable(mut vm, iterable)
@@ -3574,7 +3574,7 @@ fn ops_json_push_key(mut out: std.bytes.Bytes, key: u32, is_sym: bool, vm: Vm) {
 /// One value's JSON, appended to `out`. `.Ok(false)` means the value is omitted (undefined, a
 /// dropped function, or an accessor with no value), which the caller turns into a dropped key or a
 /// null array item.
-fn ops_json_walk(mut vm: Vm, s: Slot, key: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_json_walk(mut vm: Vm, s: Slot, key: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if depth > max_depth {
         return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Value exceeds the maximum depth of ${max_depth}."))
     }
@@ -3683,7 +3683,7 @@ fn ops_json_function(mut vm: Vm, s: Slot, depth: u32, mut out: std.bytes.Bytes) 
 
 /// Element `i` of an array for the JSON walk: a sparse array keeps its indices as properties, so
 /// both layouts are read through the same key.
-fn ops_json_item(mut vm: Vm, id: u32, i: u64) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_json_item(mut vm: Vm, id: u32, i: u64) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if ops_arr_sparse(vm, id) {
         let k: u32 = str_from_u32(mut vm.strs, i.to_u32())
         let got: Option<Slot> = ops_get_prop(mut vm, val_obj(id), k, false)
@@ -3698,7 +3698,7 @@ fn ops_json_item(mut vm: Vm, id: u32, i: u64) -> Option<Slot> needs { ps.Host, p
 }
 
 /// The JSON of an object body: an array, set, error, typed array, Buffer, or plain object.
-fn ops_json_container(mut vm: Vm, id: u32, kind: u8, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_json_container(mut vm: Vm, id: u32, kind: u8, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if kind == KIND_ARRAY {
         let n: u64 = ops_arr_len(vm, id)
         out.push_byte('[')
@@ -3739,7 +3739,7 @@ fn ops_json_container(mut vm: Vm, id: u32, kind: u8, depth: u32, max_depth: u32,
 }
 
 /// A plain object as JSON: each own enumerable string key in [[OwnPropertyKeys]] order.
-fn ops_json_plain(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_json_plain(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let keys: Vec<PropKey> = ops_own_keys_full(mut vm, id, false, false)
     out.push_byte('{')
     let first: bool = true
@@ -3769,7 +3769,7 @@ fn ops_json_plain(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec
 }
 
 /// A Set as a JSON array of its values.
-fn ops_json_set(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_json_set(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
     if p >= vm.heap.maps.len() {
         out.push_str("[]")
@@ -3798,7 +3798,7 @@ fn ops_json_set(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u
 }
 
 /// An Error as `{"name":..,"message":..,<own enumerable fields>}`.
-fn ops_json_error(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_json_error(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     out.push_byte('{')
     let ep: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
     let has_err: bool = ep < vm.heap.errors.len()
@@ -3850,7 +3850,7 @@ fn ops_json_error(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec
 }
 
 /// A TypedArray as an index-keyed object, and a Buffer as `{"type":"Buffer","data":[..]}`.
-fn ops_json_typed(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_json_typed(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: Vec<u32>, mut out: std.bytes.Bytes) -> Result<bool, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let view_opt: Option<TypedViewObj> = ops_typed_view(vm, id)
     if view_opt is .None {
         out.push_str("{}")
@@ -3967,7 +3967,7 @@ fn ops_json_headers(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut path: V
 /// The result boundary: a value as the JSON text a host receives. undefined, a missing value and a
 /// non-finite number become null; BigInt and a top-level function (functions_mode 0) are
 /// InvalidDataValue; nesting deeper than `max_depth` is a RangeError-shaped failure.
-fn ops_value_to_json(mut vm: Vm, s: Slot, max_depth: u32) -> Result<str, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn ops_value_to_json(mut vm: Vm, s: Slot, max_depth: u32) -> Result<str, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
     let path: Vec<u32> = Vec.new<u32>()
     let r: Result<bool, Diagnostic> = ops_json_walk(mut vm, s, ATOM_EMPTY, 0u32, max_depth, mut path, mut out)

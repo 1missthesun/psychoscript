@@ -86,7 +86,7 @@ fn prom_setup(mut vm: Vm) {
 
 /// Runs one of the native ids 1..=99: the constructor, a prototype method, a static, or one side of
 /// a resolve/reject pair.
-fn prom_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id == PROM_NATIVE_CTOR { return prom_ctor_call(mut vm, this_val, args, is_ctor) }
     if native_id == PROM_NATIVE_THEN { return prom_then_call(mut vm, this_val, args, false) }
     if native_id == PROM_NATIVE_CATCH { return prom_then_call(mut vm, this_val, args, true) }
@@ -107,7 +107,7 @@ fn prom_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Ve
 
 /// new Promise(executor): a synchronous throw from the executor rejects the promise, and an
 /// executor that already resolved it with a thenable is not rejected afterwards.
-fn prom_ctor_call(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_ctor_call(mut vm: Vm, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "Constructor Promise requires 'new'.")
         return SLOT_UNDEF
@@ -224,7 +224,7 @@ fn prom_receiver(mut vm: Vm, this_val: Slot, method: str) -> u32 {
 // -- statics ------------------------------------------------------------------------------
 
 /// Promise.resolve(value): a promise is returned as it is, anything else is adopted by a new one.
-fn prom_static_resolve(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_static_resolve(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let value: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
     if prom_is_promise(vm, value) { return value }
     let pid: u32 = prom_new(mut vm)
@@ -244,7 +244,7 @@ fn prom_static_reject(mut vm: Vm, args: Vec<Slot>) -> Slot {
 
 /// Promise.all, allSettled, race and any. Each element becomes a promise whose settlement feeds
 /// combinator aux; an empty input settles at once (except race, which stays pending).
-fn prom_combinator(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_combinator(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let iterable: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
     let out: u32 = prom_new(mut vm)
     if out == PROM_BAD { return SLOT_UNDEF }
@@ -272,7 +272,7 @@ fn prom_comb_reaction(kind: u8) -> u8 {
 }
 
 /// Settles a combinator whose input held no elements.
-fn prom_comb_empty(mut vm: Vm, kind: u8, aux: u32, out: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_comb_empty(mut vm: Vm, kind: u8, aux: u32, out: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     vm.heap.combinators[aux.to_u64()].done = true
     if kind == PROM_COMB_ANY {
         let agg: Slot = prom_aggregate_error(mut vm, aux)
@@ -299,7 +299,7 @@ fn prom_comb_name(kind: u8) -> str {
 /// The combinator input's @@iterator method, looked up exactly once (a getter is observable, so the
 /// caller must not consult it again). `.None` covers a nullish input, an input without one and a
 /// getter that threw, which the caller tells apart through `vm.has_exception`.
-fn prom_iterable_method(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_iterable_method(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_nullish(iterable) { return .None }
     if val_is_obj(iterable) {
         let k: u8 = ops_obj_kind(vm, val_as_id(iterable))
@@ -333,7 +333,7 @@ fn prom_builtin_native(vm: Vm, s: Slot) -> bool {
 
 /// Iterates iterable, resolving each element and attaching its combinator reaction. A failure while
 /// iterating closes the iterator and rejects the result.
-fn prom_collect_elements(mut vm: Vm, kind: u8, aux: u32, iterable: Slot, out: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_collect_elements(mut vm: Vm, kind: u8, aux: u32, iterable: Slot, out: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let found: Option<Slot> = prom_iterable_method(mut vm, iterable)
     if found is .None {
         // A throwing Symbol.iterator getter rejects with its own error, exactly as iteration does.
@@ -457,7 +457,7 @@ fn prom_heap_room(mut vm: Vm) -> bool {
 /// general path would allocate adds only an object and a dispatch per element. The length is read
 /// again on every step, so an element's `then` getter that grows or shrinks the array is seen
 /// exactly as the cursor would see it.
-fn prom_collect_dense(mut vm: Vm, kind: u8, aux: u32, id: u32, out: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_collect_dense(mut vm: Vm, kind: u8, aux: u32, id: u32, out: u32) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let at: u64 = aux.to_u64()
     let store: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
     // One block for the whole walk: the element list is as long as the array, so the results list
@@ -566,7 +566,7 @@ fn prom_reject_not_iterable(mut vm: Vm, kind: u8, iterable: Slot, out: u32) {
 
 /// Promise.resolve(item) as the combinators need it: the promise itself, or a fresh one adopting a
 /// thenable element.
-fn prom_element(mut vm: Vm, item: Slot) -> u32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_element(mut vm: Vm, item: Slot) -> u32 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if prom_is_promise(vm, item) { return val_as_id(item) }
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return PROM_BAD }
@@ -614,7 +614,7 @@ fn prom_with_resolvers(mut vm: Vm) -> Slot {
 
 /// Promise.try(callback, ...args): a new promise settled with what the callback returns, or with the
 /// error it throws. A non-callable callback rejects the returned promise.
-fn prom_static_try(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_static_try(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let callback: Slot = if args.len() > 0u64 { args[0u64] } else { SLOT_UNDEF }
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return SLOT_UNDEF }
@@ -715,7 +715,7 @@ fn prom_make_resolver_pair(mut vm: Vm, pid: u32) -> (Slot, Slot) {
 /// A resolve or reject call: the first call claims the promise, every later one is ignored. The
 /// reject side is recognised by the token it carries, bound both as its first argument and as its
 /// receiver so either half of the bind implementation alone is enough.
-fn prom_resolver_call(mut vm: Vm, data: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_resolver_call(mut vm: Vm, data: i64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if (data & 1i64) != 0i64 { return SLOT_UNDEF }
     let flag_in_args: bool = args.len() > 0u64 && val_is_token(args[0u64]) && val_as_token(args[0u64]) == PROM_REJECT_TAG
     let flag_in_this: bool = val_is_token(this_val) && val_as_token(this_val) == PROM_REJECT_TAG
@@ -832,7 +832,7 @@ fn prom_is_promise(vm: Vm, s: Slot) -> bool {
 }
 
 /// Settles pid with val, adopting a promise, a thenable or a plain value as ECMAScript does.
-fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let payload: u64 = prom_payload(vm, pid)
     if payload >= vm.heap.promises.len() { return }
     if vm.heap.promises[payload].state != PROM_PENDING { return }
@@ -1165,7 +1165,7 @@ fn prom_is_thenable(vm: Vm, val: Slot) -> bool {
 
 /// Reads the then method of an object. A getter that throws is reported through vm.has_exception and
 /// vm.exception for the caller to reject with.
-fn prom_read_then(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_read_then(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let found: Option<Slot> = ops_get_prop(mut vm, val, ATOM_THEN, false)
     let then_fn: Slot = SLOT_UNDEF
     if found is .Some(fn_slot) { then_fn = fn_slot }
@@ -1181,7 +1181,7 @@ fn prom_read_then(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps
 /// promise at all: the reaction goes straight onto the job queue, which is the same single turn
 /// (and the same `REACT_AWAIT` shape) a settled wrapper would have produced, minus one promise
 /// allocation and one settlement.
-fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(awaited) {
         // The job is written straight into the queue (and paid for where it is written) instead of
         // being built in a local and handed to prom_enqueue_job, which is one 88-byte job passed by
@@ -1229,7 +1229,7 @@ fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) needs { ps.Host, 
 /// Runs queued jobs until the queue is empty, the run is fatal or suspended, or a limit is hit.
 /// Jobs enqueued by other jobs run in the same drain, which is what lets a chain of then calls
 /// complete without ever running inside the call that settled the previous promise.
-fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let budget: u64 = 0u64
     while vm.jobs_head < vm.jobs.len() {
         if vm.has_fatal || vm.suspended || vm.has_exception { break }
@@ -1349,7 +1349,7 @@ fn prom_compact_jobs(mut vm: Vm) {
 /// Calls a thenable's then with a resolve/reject pair; a synchronous throw rejects the promise being
 /// adopted unless the pair was already used. The job's fields arrive as arguments (the drain read
 /// them out of the queue before publishing the job for the collector).
-fn prom_run_thenable(mut vm: Vm, pid: u32, thenable: Slot, then_fn: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_run_thenable(mut vm: Vm, pid: u32, thenable: Slot, then_fn: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let (resolve_fn, reject_fn): (Slot, Slot) = prom_make_resolver_pair(mut vm, pid)
     let call_args: Vec<Slot> = []
     call_args.push(resolve_fn)
@@ -1368,7 +1368,7 @@ fn prom_run_thenable(mut vm: Vm, pid: u32, thenable: Slot, then_fn: Slot) needs 
 /// them out of the queue into registers before it published the job, so nothing here reads them back
 /// out of `vm.running_job` (a load behind the store that published the job stalls on store-to-load
 /// forwarding), and a job the reaction enqueues cannot disturb a value that never lived in the queue.
-fn prom_run_reaction(mut vm: Vm, kind: u8, on_f: Slot, on_r: Slot, child: i32, aux_id: u32, aux_idx: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_run_reaction(mut vm: Vm, kind: u8, on_f: Slot, on_r: Slot, child: i32, aux_id: u32, aux_idx: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if kind == REACT_AWAIT {
         prom_run_await(mut vm, aux_id, is_reject, value)
         return
@@ -1403,7 +1403,7 @@ fn prom_run_reaction(mut vm: Vm, kind: u8, on_f: Slot, on_r: Slot, child: i32, a
 
 /// REACT_THEN: call the matching handler and adopt its result, or pass the outcome through when the
 /// handler is not callable.
-fn prom_run_then(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_run_then(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let handler: Slot = if is_reject { on_r } else { on_f }
     if !ops_is_callable(vm, handler) {
         prom_forward(mut vm, child, is_reject, value)
@@ -1427,7 +1427,7 @@ fn prom_run_then(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, is_reject: bool
 }
 
 /// Settles the derived promise child with an outcome; a reaction without one is a no-op.
-fn prom_forward(mut vm: Vm, child: i32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_forward(mut vm: Vm, child: i32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if child < 0i32 { return }
     if is_reject {
         prom_reject(mut vm, child.to_u32(), value)
@@ -1438,7 +1438,7 @@ fn prom_forward(mut vm: Vm, child: i32, is_reject: bool, value: Slot) needs { ps
 
 /// REACT_FINALLY: phase one calls the cleanup and waits for its own result, phase two passes the
 /// original outcome on (a rejected cleanup wins, as the spec's then chain does).
-fn prom_run_finally(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, phase: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_run_finally(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, phase: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if phase == PROM_FINALLY_DONE {
         if is_reject {
             prom_forward(mut vm, child, true, value)
@@ -1528,7 +1528,7 @@ fn prom_comb_all_step(mut vm: Vm, aux: u32, index: u32, value: Slot) -> bool {
 
 /// REACT_COMB_*: records one element's settlement and settles the result promise when the
 /// combinator is decided.
-fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let at: u64 = aux.to_u64()
     if at >= vm.heap.combinators.len() { return }
     if vm.heap.combinators[at].done { return }
@@ -1583,7 +1583,7 @@ fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: bool, va
 }
 
 /// Counts one fulfilled all/allSettled element and resolves the result when none is left.
-fn prom_comb_done_one(mut vm: Vm, aux: u32, out: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_comb_done_one(mut vm: Vm, aux: u32, out: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let at: u64 = aux.to_u64()
     if at >= vm.heap.combinators.len() { return }
     let left: u32 = vm.heap.combinators[at].remaining
@@ -1695,7 +1695,7 @@ fn prom_release_saved(mut vm: Vm, ci: u64) {
 ///
 /// A Handler sp is taken to be relative to the frame base, because a suspended frame has no base of
 /// its own; restoring re-adds the base the frame lands at.
-fn prom_run_await(mut vm: Vm, coro_id: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn prom_run_await(mut vm: Vm, coro_id: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let ci: u64 = coro_id.to_u64()
     if ci >= vm.coroutines.len() { return }
     if vm.coroutines[ci].done { return }

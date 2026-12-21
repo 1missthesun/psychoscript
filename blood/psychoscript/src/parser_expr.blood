@@ -96,6 +96,7 @@ const EXPR_SUPER: u8           = 30u8
 const EXPR_IMPORT_CALL: u8     = 31u8
 const EXPR_UNSUPPORTED: u8     = 32u8
 const EXPR_HOLE: u8            = 33u8
+const EXPR_IMPORT_META: u8     = 34u8
 
 // Stmt kinds
 const STMT_BLOCK: u8       = 0u8
@@ -119,6 +120,21 @@ const STMT_CONTINUE: u8    = 17u8
 const STMT_LABELED: u8     = 18u8
 const STMT_IMPORT: u8      = 19u8
 const STMT_UNSUPPORTED: u8 = 20u8
+const STMT_EXPORT: u8      = 21u8
+// STMT_EXPORT sub_kinds (matches parser_stmt.blood and esm.blood):
+//   0: export [async] function/class/const/let/var   a = inner_stmt_id
+//   1: export default ...                            a = inner_stmt_or_expr_id,
+//                                                    b = after_default_pos,
+//                                                    e = name_insert_pos if anon fn/class else 0,
+//                                                    flag_a = is_expr
+//   2: export { a, b as c } local list               c = import_specs start, d = count,
+//                                                    imported = local binding, local = exported name
+//   3: export { a, b as c } from "src"               c = start, d = count, str_val = src, flag_a = is_json
+//   4: export * from "src"                           str_val = src, flag_a = is_json
+//   5: export * as ns from "src"                     str_val = src, c = start, d = 1 with local = ns,
+//                                                    flag_a = is_json
+// STMT_IMPORT: flag_a = is_json (with { type: "json" } or assert { type: "json" });
+//   end_pos = exact byte end after optional ';' (never swallowing the next line's token).
 
 // Pat kinds
 const PAT_IDENT: u8  = 0u8
@@ -246,6 +262,7 @@ struct Parser {
     in_loop: u32
     in_switch: u32
     allow_in: bool
+    allow_esm: bool = false
 }
 
 struct ParseResult {
@@ -1624,6 +1641,12 @@ fn pe_parse_import(mut p: Parser) -> u32 {
     let _ = pe_take(mut p)
     if p.lex.cur.kind == TOK_DOT {
         let _ = pe_take(mut p)
+        if p.allow_esm && p.lex.cur.kind == TOK_IDENT && p.lex.cur.str_val == "meta" && p.lex.cur.end - p.lex.cur.start == 4u32 {
+            let mt: Token = pe_take(mut p)
+            let n: ExprNode = pe_expr_shell(EXPR_IMPORT_META, pos)
+            n.end_pos = mt.end
+            return ast_push_expr(mut p.arena, move n)
+        }
         if lex_tok_is_ident_like(p.lex.cur.kind) {
             let _ = pe_take(mut p)
         }
@@ -1734,6 +1757,12 @@ fn pe_parse_tagged(mut p: Parser, tag: u32) -> u32 {
 // Binding patterns
 // ---------------------------------------------------------------------------
 
+/// Whether `name` is forbidden as a binding identifier in the parser's current goal
+/// (unconditional reserved words everywhere, plus strict-mode/module reserved words in ESM).
+fn pe_is_forbidden_binding(p: Parser, name: str) -> bool {
+    return lex_is_reserved_word(name) || (p.allow_esm && lex_is_strict_binding_reserved(name))
+}
+
 fn pe_parse_pat(mut p: Parser, defaults: bool) -> u32 {
     let pos: u32 = p.lex.cur.start
     if p.has_err { return pe_bad_pat(mut p, pos) }
@@ -1762,8 +1791,14 @@ fn pe_parse_pat(mut p: Parser, defaults: bool) -> u32 {
     if k == TOK_IDENT || k == TOK_KW_AWAIT || k == TOK_KW_YIELD || k == TOK_KW_LET {
         // `await`, `yield`, and sloppy-mode `let` are ordinary names wherever allowed.
         let t: Token = pe_take(mut p)
+        let name: str = pe_ident_text(move t)
+        if pe_is_forbidden_binding(p, name) {
+            pe_error(mut p, "expected a valid binding identifier", pos)
+            pe_leave(mut p)
+            return pe_bad_pat(mut p, pos)
+        }
         let n: PatNode = pe_pat_shell(PAT_IDENT, pos)
-        n.str_val = pe_ident_text(move t)
+        n.str_val = name
         let base: u32 = ast_push_pat(mut p.arena, move n)
         let out: u32 = base
         if defaults { out = pe_pat_default(mut p, base, pos) }
@@ -1835,6 +1870,7 @@ fn pe_parse_object_pat(mut p: Parser, defaults: bool) -> u32 {
             props.push(pr)
         } else {
             let computed: bool = false
+            let shorthand_ok: bool = false
             let key_str: str = ""
             let key_expr: u32 = AST_NONE
             if p.lex.cur.kind == TOK_LBRACKET {
@@ -1852,8 +1888,10 @@ fn pe_parse_object_pat(mut p: Parser, defaults: bool) -> u32 {
                 let t: Token = pe_take(mut p)
                 key_str = pe_bigint_key(t.str_val)
             } else if lex_tok_is_ident_like(p.lex.cur.kind) {
+                let k: u8 = p.lex.cur.kind
                 let t: Token = pe_take(mut p)
                 key_str = pe_ident_text(move t)
+                shorthand_ok = k == TOK_IDENT || k == TOK_KW_AWAIT || k == TOK_KW_YIELD || k == TOK_KW_LET
             } else {
                 pe_error(mut p, "expected a property name in the pattern", ppos)
                 break
@@ -1866,6 +1904,14 @@ fn pe_parse_object_pat(mut p: Parser, defaults: bool) -> u32 {
                 let _ = pe_take(mut p)
                 pr.val_expr = pe_parse_pat(mut p, true)
             } else {
+                if !shorthand_ok {
+                    pe_error(mut p, "expected ':' after property name in pattern", p.lex.cur.start)
+                    break
+                }
+                if pe_is_forbidden_binding(p, key_str) {
+                    pe_error(mut p, "expected a valid binding identifier", ppos)
+                    break
+                }
                 pr.shorthand = true
                 let n: PatNode = pe_pat_shell(PAT_IDENT, ppos)
                 n.str_val = key_str.clone()

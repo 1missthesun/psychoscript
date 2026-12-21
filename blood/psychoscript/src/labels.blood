@@ -2306,7 +2306,7 @@ fn lbl_dispatch_native(
     this_val: Slot,
     args: Vec<Slot>,
     is_ctor: bool,
-) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let info: (u8, str) = lbl_native_info(vm, callee_oid, native_id, is_ctor)
     let cls: u8 = info.0
     let op_name: str = info.1

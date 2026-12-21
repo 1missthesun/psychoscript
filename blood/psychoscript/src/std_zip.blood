@@ -655,7 +655,7 @@ fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
 // JS bindings: `zip.create(entries)` and `zip.read(data)`
 // ---------------------------------------------------------------------------
 
-fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let entries: Vec<ZipEntry> = []
     if args.len() > 0u64 && !val_is_nullish(args[0u64]) {
         let it_opt: Option<Slot> = iter_get_ctx(mut vm, args[0u64], 0u32)
@@ -718,7 +718,7 @@ fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
     }
 }
 
-fn std_op_zip_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn std_op_zip_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 {
         return std_reject_coded(mut vm, "TypeError", "zip.read takes the archive's bytes", "")
     }
