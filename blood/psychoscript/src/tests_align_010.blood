@@ -1,7 +1,7 @@
 /// Comprehensive Rust 0.10.0 parity & security alignment tests (#397, #379, #383, #385, #399, #404, #405).
 namespace ps;
 
-priv fn ta010_rt_eval(lim: VmLimits, src: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn ta010_rt_eval(lim: VmLimits, src: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let rt: PsRuntime = rt_new()
     let err: Option<str> = rt_set_limits(mut rt, lim)
     assert err is .None
@@ -13,7 +13,7 @@ priv fn ta010_rt_eval(lim: VmLimits, src: str) -> OutcomeData needs { ps.Host, p
 // ---------------------------------------------------------------------------
 
 test "align010 #397: default max_value_depth is 256 across rt_eval and ps.run_pure" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
         let rt: PsRuntime = rt_new()
         assert rt.limits.max_value_depth == 256u32
         let ok256: OutcomeData = rt_eval(mut rt, "let o = 1; for (let i = 0; i < 256; i++) o = { o }; return JSON.stringify(o).length;")
@@ -48,7 +48,7 @@ test "align010 #397: default max_value_depth is 256 across rt_eval and ps.run_pu
 // ---------------------------------------------------------------------------
 
 test "align010 #379 #383: OBJECT_BYTES, STRING_BYTES, max_result_bytes, and max_output_bytes separation" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
         assert OBJECT_BYTES == 64u64
         assert STRING_BYTES == 16u64
 
@@ -136,7 +136,7 @@ test "align010 #379 #383: OBJECT_BYTES, STRING_BYTES, max_result_bytes, and max_
 }
 
 test "align010 #379 #399 #404: located ObjectLimitExceeded, StringLimitExceeded, and unlocated MemoryLimitExceeded" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
         // ObjectLimitExceeded is located on inline {}, [], closure, arguments, ...rest, for..in
         let base_rt: PsRuntime = rt_new()
         let base_vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
@@ -275,7 +275,7 @@ test "align010 #385: sc_keystore_lookup rejects non-canonical numeric suffixes" 
 // ---------------------------------------------------------------------------
 
 test "align010 #405: snapshot validation rejects forged bounds, cycles, combinators, generators, weakmap ns, and labeled refs" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
         let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
         vm_init_builtins(mut vm)
         let comp: CompileResult = comp_compile("return 1;", "<test>", 65536u64, mut vm.strs)
@@ -351,7 +351,7 @@ test "align010 #405: snapshot validation rejects forged bounds, cycles, combinat
 }
 
 test "align010 #383: snapshot persists maxResultBytes, maxObjects, maxStrings and omits LimitNames" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock, std.sys.SystemTime } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
         let lim: VmLimits = diag_limits_default()
         lim.has_max_result_bytes = true
         lim.max_result_bytes = 77u64

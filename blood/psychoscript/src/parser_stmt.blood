@@ -26,7 +26,13 @@ namespace ps;
 //   CONTINUE     str_val=label ("" when absent)
 //   LABELED      str_val=label  a=body
 //   IMPORT       sub_kind=import_kind (0=default,1=ns,2=named,3=bare)
-//                str_val=source  c=specs_start  d=specs_len      (arena.import_specs slice)
+//                str_val=source  c=specs_start  d=specs_len  flag_a=is_json
+//   EXPORT       sub_kind (0=declaration,1=default,2=named,3=named-from,4=star,5=star-as)
+//                declaration: a=decl_stmt
+//                default: a=decl_stmt or expr  b=after_default_pos  flag_a=is_expr  e=name_insert_pos
+//                named/named-from: str_val=source  c=specs_start  d=specs_len  flag_a=is_json
+//                star: str_val=source  flag_a=is_json
+//                star-as: str_val=source  c=specs_start  d=specs_len  flag_a=is_json
 //   UNSUPPORTED  str_val=name (a=with object, b=with body; AST_NONE otherwise)
 //
 // EXPR_FUNC built here for class methods (stored in ObjPropNode.val_expr):
@@ -175,7 +181,7 @@ priv fn ps_peek_kind(mut p: Parser) -> u8 {
 
 /// Is the current token the contextual word `async`, `using`, `of`, `from`, `get`, ...?
 priv fn ps_word_is(p: Parser, word: str) -> bool {
-    p.lex.cur.kind == TOK_IDENT && p.lex.cur.str_val.eq(word)
+    p.lex.cur.kind == TOK_IDENT && p.lex.cur.str_val.eq(word) && (p.lex.cur.end - p.lex.cur.start).to_u64() == word.len
 }
 
 /// Can a token kind begin a class element key? (Used to tell modifiers from member names.)
@@ -202,6 +208,11 @@ priv fn ps_eat_semi(mut p: Parser) {
     if k == TOK_RBRACE || k == TOK_EOF { return }
     if p.lex.cur.had_newline { return }
     pe_error(mut p, "Expected ';'.", p.lex.cur.start)
+}
+
+/// End offset available before the statement's optional semicolon is consumed.
+priv fn ps_end_before_semi(p: Parser) -> u32 {
+    p.lex.cur.start
 }
 
 /// Report the error the lexer is carrying (unknown character, unterminated literal, ...).
@@ -244,11 +255,11 @@ priv fn ps_pool_push(mut p: Parser, move ids: Vec<u32>) -> (u32, u32) {
 // ---------------------------------------------------------------------------
 
 /// Parse statements until `stop` (or end of input) and return a contiguous id_pool slice.
-priv fn ps_parse_stmt_list(mut p: Parser, stop: u8) -> (u32, u32) {
+priv fn ps_parse_stmt_list(mut p: Parser, stop: u8, top_level: bool) -> (u32, u32) {
     let ids: Vec<u32> = []
     while p.lex.cur.kind != stop && p.lex.cur.kind != TOK_EOF && !p.has_err {
         let before: u32 = p.lex.cur.start
-        let id: u32 = ps_parse_stmt(mut p)
+        let id: u32 = ps_parse_stmt_at(mut p, top_level)
         if p.has_err { break }
         if p.lex.cur.start == before && p.lex.cur.kind != stop && p.lex.cur.kind != TOK_EOF {
             pe_error(mut p, "Unexpected token.", before)
@@ -266,7 +277,7 @@ fn ps_parse_block_stmts(mut p: Parser) -> (u32, u32) {
         return (0, 0)
     }
     ps_skip(mut p)
-    let (start, len) = ps_parse_stmt_list(mut p, TOK_RBRACE)
+    let (start, len) = ps_parse_stmt_list(mut p, TOK_RBRACE, false)
     if p.has_err { return (start, len) }
     if !ps_at(p, TOK_RBRACE) {
         pe_error(mut p, "Expected '}'.", ps_pos(p))
@@ -315,18 +326,22 @@ priv fn ps_loop_body(mut p: Parser) -> u32 {
 
 /// Parse one statement and return its StmtNode index (AST_NONE when parsing failed).
 fn ps_parse_stmt(mut p: Parser) -> u32 {
+    ps_parse_stmt_at(mut p, false)
+}
+
+priv fn ps_parse_stmt_at(mut p: Parser, top_level: bool) -> u32 {
     if p.has_err { return AST_NONE }
     if p.depth >= MAX_PARSE_DEPTH {
         pe_error(mut p, "Maximum parse depth exceeded.", p.lex.cur.start)
         return AST_NONE
     }
     p.depth += 1
-    let id: u32 = ps_parse_stmt_inner(mut p)
+    let id: u32 = ps_parse_stmt_inner(mut p, top_level)
     p.depth -= 1
     id
 }
 
-priv fn ps_parse_stmt_inner(mut p: Parser) -> u32 {
+priv fn ps_parse_stmt_inner(mut p: Parser, top_level: bool) -> u32 {
     let k: u8 = p.lex.cur.kind
     if k == TOK_ERROR {
         ps_lex_error(mut p)
@@ -359,12 +374,23 @@ priv fn ps_parse_stmt_inner(mut p: Parser) -> u32 {
     if k == TOK_KW_WITH { return ps_parse_with(mut p) }
     if k == TOK_KW_DEBUGGER { return ps_parse_debugger(mut p) }
     if k == TOK_KW_EXPORT {
-        pe_error(mut p, "Exports aren't available. Return the result instead.", p.lex.cur.start)
-        return AST_NONE
+        if !p.allow_esm {
+            pe_error(mut p, "Exports aren't available. Return the result instead.", p.lex.cur.start)
+            return AST_NONE
+        }
+        if !top_level {
+            pe_error(mut p, "'import' and 'export' may only appear at the top level", p.lex.cur.start)
+            return AST_NONE
+        }
+        return ps_parse_export(mut p)
     }
     if k == TOK_KW_IMPORT {
         let nk: u8 = ps_peek_kind(mut p)
         if nk != TOK_LPAREN && nk != TOK_DOT {
+            if p.allow_esm && !top_level {
+                pe_error(mut p, "'import' and 'export' may only appear at the top level", p.lex.cur.start)
+                return AST_NONE
+            }
             return ps_parse_import(mut p)
         }
         return ps_parse_expr_stmt(mut p)
@@ -486,7 +512,12 @@ priv fn ps_parse_func_rest(mut p: Parser, pos: u32, is_async: bool) -> u32 {
         return AST_NONE
     }
     let name_tok: Token = ps_take(mut p)
+    let name_pos: u32 = name_tok.start
     let name: str = name_tok.str_val
+    if pe_is_forbidden_binding(p, name) {
+        pe_error(mut p, "Expected a valid function name.", name_pos)
+        return AST_NONE
+    }
     if !ps_at(p, TOK_LPAREN) {
         pe_error(mut p, "Expected '('.", ps_pos(p))
         return AST_NONE
@@ -537,6 +568,10 @@ priv fn ps_parse_class_decl(mut p: Parser) -> u32 {
     let name: str = ""
     if ps_at(p, TOK_IDENT) {
         let name_tok: Token = ps_take(mut p)
+        if pe_is_forbidden_binding(p, name_tok.str_val) {
+            pe_error(mut p, "Expected a valid class name.", name_tok.start)
+            return AST_NONE
+        }
         name = name_tok.str_val
     }
     let heritage: u32 = AST_NONE
@@ -1129,59 +1164,88 @@ priv fn ps_parse_import(mut p: Parser) -> u32 {
         let t: Token = ps_take(mut p)
         source = t.str_val
     } else {
+        let want_more: bool = false
         if ps_at(p, TOK_IDENT) {
             let t: Token = ps_take(mut p)
+            if pe_is_forbidden_binding(p, t.str_val) {
+                pe_error(mut p, "Expected a valid local binding identifier.", t.start)
+                return AST_NONE
+            }
             specs.push(ImportSpecNode { imported: "default", local: t.str_val, kind: 0 })
             has_default = true
-            if ps_at(p, TOK_COMMA) { ps_skip(mut p) }
+            if ps_at(p, TOK_COMMA) {
+                ps_skip(mut p)
+                want_more = true
+            }
         }
-        if ps_at(p, TOK_STAR) {
-            ps_skip(mut p)
-            if !ps_word_is(p, "as") {
-                pe_error(mut p, "Expected 'as'.", ps_pos(p))
-                return AST_NONE
-            }
-            ps_skip(mut p)
-            if !ps_at(p, TOK_IDENT) {
-                pe_error(mut p, "Expected a name after 'as'.", ps_pos(p))
-                return AST_NONE
-            }
-            let t: Token = ps_take(mut p)
-            specs.push(ImportSpecNode { imported: "*", local: t.str_val, kind: 1 })
-            has_ns = true
-        } else if ps_at(p, TOK_LBRACE) {
-            ps_skip(mut p)
-            while !ps_at(p, TOK_RBRACE) && !ps_at(p, TOK_EOF) && !p.has_err {
-                if !lex_tok_is_ident_like(p.lex.cur.kind) && !ps_at(p, TOK_STR) {
-                    pe_error(mut p, "Expected an imported name.", ps_pos(p))
+        if !has_default || want_more {
+            if ps_at(p, TOK_STAR) {
+                ps_skip(mut p)
+                if !ps_word_is(p, "as") {
+                    pe_error(mut p, "Expected 'as'.", ps_pos(p))
                     return AST_NONE
                 }
-                let it: Token = ps_take(mut p)
-                let imported: str = it.str_val
-                let local: str = imported.clone()
-                if ps_word_is(p, "as") {
-                    ps_skip(mut p)
-                    if !ps_at(p, TOK_IDENT) {
-                        pe_error(mut p, "Expected a local name after 'as'.", ps_pos(p))
+                ps_skip(mut p)
+                if !ps_at(p, TOK_IDENT) {
+                    pe_error(mut p, "Expected a name after 'as'.", ps_pos(p))
+                    return AST_NONE
+                }
+                let t: Token = ps_take(mut p)
+                if pe_is_forbidden_binding(p, t.str_val) {
+                    pe_error(mut p, "Expected a valid local binding identifier.", t.start)
+                    return AST_NONE
+                }
+                specs.push(ImportSpecNode { imported: "*", local: t.str_val, kind: 1 })
+                has_ns = true
+            } else if ps_at(p, TOK_LBRACE) {
+                ps_skip(mut p)
+                while !ps_at(p, TOK_RBRACE) && !ps_at(p, TOK_EOF) && !p.has_err {
+                    if !lex_tok_is_ident_like(p.lex.cur.kind) && !ps_at(p, TOK_STR) {
+                        pe_error(mut p, "Expected an imported name.", ps_pos(p))
                         return AST_NONE
                     }
-                    let lt: Token = ps_take(mut p)
-                    local = lt.str_val
+                    let it: Token = ps_take(mut p)
+                    let it_kind: u8 = it.kind
+                    let it_start: u32 = it.start
+                    let imported: str = it.str_val
+                    let local: str = imported.clone()
+                    if ps_word_is(p, "as") {
+                        ps_skip(mut p)
+                        if !ps_at(p, TOK_IDENT) {
+                            pe_error(mut p, "Expected a local name after 'as'.", ps_pos(p))
+                            return AST_NONE
+                        }
+                        let lt: Token = ps_take(mut p)
+                        if pe_is_forbidden_binding(p, lt.str_val) {
+                            pe_error(mut p, "Expected a valid local binding identifier.", lt.start)
+                            return AST_NONE
+                        }
+                        local = lt.str_val
+                    } else if it_kind != TOK_IDENT {
+                        pe_error(mut p, "Expected 'as' after a non-identifier import name.", it_start)
+                        return AST_NONE
+                    } else if pe_is_forbidden_binding(p, imported) {
+                        pe_error(mut p, "Expected a valid local binding identifier.", it_start)
+                        return AST_NONE
+                    }
+                    specs.push(ImportSpecNode { imported: imported, local: local, kind: 2 })
+                    if ps_at(p, TOK_COMMA) {
+                        ps_skip(mut p)
+                    } else {
+                        break
+                    }
                 }
-                specs.push(ImportSpecNode { imported: imported, local: local, kind: 2 })
-                if ps_at(p, TOK_COMMA) {
-                    ps_skip(mut p)
-                } else {
-                    break
+                if p.has_err { return AST_NONE }
+                if !ps_at(p, TOK_RBRACE) {
+                    pe_error(mut p, "Expected '}'.", ps_pos(p))
+                    return AST_NONE
                 }
-            }
-            if p.has_err { return AST_NONE }
-            if !ps_at(p, TOK_RBRACE) {
-                pe_error(mut p, "Expected '}'.", ps_pos(p))
+                ps_skip(mut p)
+                has_named = true
+            } else if want_more {
+                pe_error(mut p, "Expected '*' or '{' after ','.", ps_pos(p))
                 return AST_NONE
             }
-            ps_skip(mut p)
-            has_named = true
         }
         if !ps_word_is(p, "from") {
             pe_error(mut p, "Expected 'from'.", ps_pos(p))
@@ -1196,7 +1260,12 @@ priv fn ps_parse_import(mut p: Parser) -> u32 {
         source = st.str_val
     }
 
-    let end_pos: u32 = ps_pos(p)
+    let is_json: bool = false
+    if p.allow_esm {
+        is_json = ps_parse_import_attrs(mut p)
+        if p.has_err { return AST_NONE }
+    }
+    let end_pos: u32 = ps_end_before_semi(p)
     ps_eat_semi(mut p)
     if p.has_err { return AST_NONE }
     let start: u32 = p.arena.import_specs.len().to_u32()
@@ -1209,7 +1278,52 @@ priv fn ps_parse_import(mut p: Parser) -> u32 {
     s.str_val = source
     s.c = start
     s.d = n
+    s.flag_a = is_json
     ps_add_stmt(mut p, move s)
+}
+
+/// Parse optional `with { ... }` / `assert { ... }` import attributes; true when `type: "json"`.
+priv fn ps_parse_import_attrs(mut p: Parser) -> bool {
+    let is_with: bool = ps_at(p, TOK_KW_WITH)
+    let is_assert: bool = ps_word_is(p, "assert")
+    if !is_with && !is_assert { return false }
+    if ps_peek_kind(mut p) != TOK_LBRACE { return false }
+    ps_skip(mut p)
+    ps_skip(mut p)
+    let is_json: bool = false
+    while !ps_at(p, TOK_RBRACE) && !ps_at(p, TOK_EOF) && !p.has_err {
+        if !lex_tok_is_ident_like(p.lex.cur.kind) && !ps_at(p, TOK_STR) {
+            pe_error(mut p, "Expected an attribute name.", ps_pos(p))
+            break
+        }
+        let key_tok: Token = ps_take(mut p)
+        let key: str = key_tok.str_val
+        if !ps_at(p, TOK_COLON) {
+            pe_error(mut p, "Expected ':'.", ps_pos(p))
+            break
+        }
+        ps_skip(mut p)
+        if !ps_at(p, TOK_STR) {
+            pe_error(mut p, "Expected a string value.", ps_pos(p))
+            break
+        }
+        let val_tok: Token = ps_take(mut p)
+        if key.eq("type") && val_tok.str_val.eq("json") {
+            is_json = true
+        }
+        if ps_at(p, TOK_COMMA) {
+            ps_skip(mut p)
+        } else {
+            break
+        }
+    }
+    if p.has_err { return is_json }
+    if !ps_at(p, TOK_RBRACE) {
+        pe_error(mut p, "Expected '}'.", ps_pos(p))
+        return is_json
+    }
+    ps_skip(mut p)
+    is_json
 }
 
 priv fn ps_import_kind(has_default: bool, has_ns: bool, has_named: bool) -> u8 {
@@ -1217,6 +1331,298 @@ priv fn ps_import_kind(has_default: bool, has_ns: bool, has_named: bool) -> u8 {
     if has_ns { return 1 }
     if has_named { return 2 }
     3
+}
+
+// ---------------------------------------------------------------------------
+// Export declarations
+// ---------------------------------------------------------------------------
+
+/// Parse an export declaration (`sub_kind` 0=declaration, 1=default, 2=named,
+/// 3=named-from, 4=star, 5=star-as).
+priv fn ps_parse_export(mut p: Parser) -> u32 {
+    let pos: u32 = ps_pos(p)
+    ps_skip(mut p)
+    if p.has_err { return AST_NONE }
+    if ps_at(p, TOK_KW_DEFAULT) { return ps_parse_export_default(mut p, pos) }
+    if ps_at(p, TOK_LBRACE) { return ps_parse_export_named(mut p, pos) }
+    if ps_at(p, TOK_STAR) { return ps_parse_export_all(mut p, pos) }
+    ps_parse_export_decl(mut p, pos)
+}
+
+/// Parse `export default ...`. `flag_a` is true whenever `a` indexes `arena.exprs` (false for
+/// named `STMT_FUNC`/`STMT_CLASS` declarations), `b` records the byte offset of the first token
+/// after `default`, and `e` records the synthetic-name insertion offset for anonymous
+/// function/class defaults.
+priv fn ps_parse_export_default(mut p: Parser, pos: u32) -> u32 {
+    ps_skip(mut p)
+    if p.has_err { return AST_NONE }
+    let after_default: u32 = ps_pos(p)
+    let a: u32 = AST_NONE
+    let is_expr: bool = false
+    let needs_semi: bool = false
+    let ins_pos: u32 = 0u32
+    if ps_at(p, TOK_KW_FUNCTION) {
+        let (id, anon, ins) = ps_parse_default_func(mut p, after_default, false)
+        a = id
+        is_expr = anon
+        ins_pos = ins
+    } else if ps_word_is(p, "async") {
+        let pt: Token = ps_peek(mut p)
+        if pt.kind == TOK_KW_FUNCTION && !pt.had_newline {
+            ps_skip(mut p)
+            let (id, anon, ins) = ps_parse_default_func(mut p, after_default, true)
+            a = id
+            is_expr = anon
+            ins_pos = ins
+        } else {
+            is_expr = true
+            needs_semi = true
+            a = pe_parse_assign(mut p)
+        }
+    } else if ps_at(p, TOK_KW_CLASS) {
+        let nt: Token = ps_peek(mut p)
+        if nt.kind == TOK_IDENT {
+            a = ps_parse_class_decl(mut p)
+        } else {
+            ins_pos = nt.start
+            is_expr = true
+            a = pe_parse_class_expr(mut p)
+        }
+    } else {
+        is_expr = true
+        needs_semi = true
+        a = pe_parse_assign(mut p)
+    }
+    if p.has_err { return AST_NONE }
+    let end_pos: u32 = ps_end_before_semi(p)
+    if needs_semi {
+        ps_eat_semi(mut p)
+        if p.has_err { return AST_NONE }
+    }
+    let s: StmtNode = ps_stmt(STMT_EXPORT, pos, end_pos)
+    s.sub_kind = 1u8
+    s.flag_a = is_expr
+    s.a = a
+    s.b = after_default
+    s.e = ins_pos
+    ps_add_stmt(mut p, move s)
+}
+
+/// Parse a default-export function at `function` (after `async` when present).
+/// Returns `(node_id, is_anonymous, insertion_pos)`; named functions produce STMT_FUNC ids,
+/// anonymous ones produce EXPR_FUNC ids.
+priv fn ps_parse_default_func(mut p: Parser, func_pos: u32, is_async: bool) -> (u32, bool, u32) {
+    ps_skip(mut p)
+    let is_gen: bool = false
+    let star_pos: u32 = 0u32
+    if ps_at(p, TOK_STAR) {
+        star_pos = ps_pos(p)
+        ps_skip(mut p)
+        is_gen = true
+    }
+    if ps_at(p, TOK_IDENT) {
+        let name_tok: Token = ps_take(mut p)
+        let name_pos: u32 = name_tok.start
+        let name: str = name_tok.str_val
+        if pe_is_forbidden_binding(p, name) {
+            pe_error(mut p, "Expected a valid function name.", name_pos)
+            return (AST_NONE, false, 0u32)
+        }
+        if !ps_at(p, TOK_LPAREN) {
+            pe_error(mut p, "Expected '('.", ps_pos(p))
+            return (AST_NONE, false, 0u32)
+        }
+        let (params_start, params_len) = pe_parse_func_params(mut p)
+        if p.has_err { return (AST_NONE, false, 0u32) }
+        if !ps_at(p, TOK_LBRACE) {
+            pe_error(mut p, "Expected '{'.", ps_pos(p))
+            return (AST_NONE, false, 0u32)
+        }
+        let (body_start, body_len) = ps_parse_func_body(mut p, is_async, is_gen)
+        let s: StmtNode = ps_stmt(STMT_FUNC, func_pos, ps_pos(p))
+        s.flag_a = is_async
+        s.flag_b = is_gen
+        s.str_val = name
+        s.a = params_start
+        s.b = params_len
+        s.c = body_start
+        s.d = body_len
+        let id: u32 = ps_add_stmt(mut p, move s)
+        return (id, false, 0u32)
+    }
+    let ins_pos: u32 = if is_gen { star_pos } else { ps_pos(p) }
+    if !ps_at(p, TOK_LPAREN) {
+        pe_error(mut p, "Expected '('.", ps_pos(p))
+        return (AST_NONE, false, 0u32)
+    }
+    let (params_start, params_len) = pe_parse_func_params(mut p)
+    if p.has_err { return (AST_NONE, false, 0u32) }
+    if !ps_at(p, TOK_LBRACE) {
+        pe_error(mut p, "Expected '{'.", ps_pos(p))
+        return (AST_NONE, false, 0u32)
+    }
+    let (body_start, body_len) = ps_parse_func_body(mut p, is_async, is_gen)
+    let e: ExprNode = ps_expr_node(EXPR_FUNC, func_pos)
+    e.end_pos = ps_pos(p)
+    e.flag_a = is_async
+    e.flag_b = is_gen
+    e.a = body_len
+    e.b = params_start
+    e.c = body_start
+    e.d = params_len
+    let id: u32 = ps_add_expr(mut p, move e)
+    (id, true, ins_pos)
+}
+
+/// Parse `export { ... }` / `export { ... } from "..."`.
+priv fn ps_parse_export_named(mut p: Parser, pos: u32) -> u32 {
+    let specs: Vec<ImportSpecNode> = []
+    let has_bad_local: bool = false
+    let bad_local_pos: u32 = 0u32
+    ps_skip(mut p)
+    while !ps_at(p, TOK_RBRACE) && !ps_at(p, TOK_EOF) && !p.has_err {
+        if !lex_tok_is_ident_like(p.lex.cur.kind) && !ps_at(p, TOK_STR) {
+            pe_error(mut p, "Expected an exported name.", ps_pos(p))
+            return AST_NONE
+        }
+        let it: Token = ps_take(mut p)
+        let it_kind: u8 = it.kind
+        let it_start: u32 = it.start
+        if (it_kind != TOK_IDENT || pe_is_forbidden_binding(p, it.str_val)) && !has_bad_local {
+            has_bad_local = true
+            bad_local_pos = it_start
+        }
+        let imported: str = it.str_val
+        let local: str = imported.clone()
+        if ps_word_is(p, "as") {
+            ps_skip(mut p)
+            if !lex_tok_is_ident_like(p.lex.cur.kind) && !ps_at(p, TOK_STR) {
+                pe_error(mut p, "Expected an exported name after 'as'.", ps_pos(p))
+                return AST_NONE
+            }
+            let lt: Token = ps_take(mut p)
+            local = lt.str_val
+        }
+        specs.push(ImportSpecNode { imported: imported, local: local, kind: 2 })
+        if ps_at(p, TOK_COMMA) {
+            ps_skip(mut p)
+        } else {
+            break
+        }
+    }
+    if p.has_err { return AST_NONE }
+    if !ps_at(p, TOK_RBRACE) {
+        pe_error(mut p, "Expected '}'.", ps_pos(p))
+        return AST_NONE
+    }
+    ps_skip(mut p)
+    let source: str = ""
+    let has_from: bool = false
+    let is_json: bool = false
+    if ps_word_is(p, "from") {
+        has_from = true
+        ps_skip(mut p)
+        if !ps_at(p, TOK_STR) {
+            pe_error(mut p, "Expected a module name.", ps_pos(p))
+            return AST_NONE
+        }
+        let st: Token = ps_take(mut p)
+        source = st.str_val
+        is_json = ps_parse_import_attrs(mut p)
+        if p.has_err { return AST_NONE }
+    } else if has_bad_local {
+        pe_error(mut p, "Expected a local identifier in export list.", bad_local_pos)
+        return AST_NONE
+    }
+    let end_pos: u32 = ps_end_before_semi(p)
+    ps_eat_semi(mut p)
+    if p.has_err { return AST_NONE }
+    let start: u32 = p.arena.import_specs.len().to_u32()
+    let n: u32 = specs.len().to_u32()
+    for sp in move specs {
+        p.arena.import_specs.push(sp)
+    }
+    let s: StmtNode = ps_stmt(STMT_EXPORT, pos, end_pos)
+    s.sub_kind = if has_from { 3u8 } else { 2u8 }
+    s.str_val = source
+    s.c = start
+    s.d = n
+    s.flag_a = is_json
+    ps_add_stmt(mut p, move s)
+}
+
+/// Parse `export * from "..."` and `export * as ns from "..."`.
+priv fn ps_parse_export_all(mut p: Parser, pos: u32) -> u32 {
+    let specs: Vec<ImportSpecNode> = []
+    let has_ns: bool = false
+    ps_skip(mut p)
+    if ps_word_is(p, "as") {
+        has_ns = true
+        ps_skip(mut p)
+        if !ps_at(p, TOK_IDENT) {
+            pe_error(mut p, "Expected a namespace name.", ps_pos(p))
+            return AST_NONE
+        }
+        let nt: Token = ps_take(mut p)
+        specs.push(ImportSpecNode { imported: "*", local: nt.str_val, kind: 1 })
+    }
+    if !ps_word_is(p, "from") {
+        pe_error(mut p, "Expected 'from'.", ps_pos(p))
+        return AST_NONE
+    }
+    ps_skip(mut p)
+    if !ps_at(p, TOK_STR) {
+        pe_error(mut p, "Expected a module name.", ps_pos(p))
+        return AST_NONE
+    }
+    let st: Token = ps_take(mut p)
+    let source: str = st.str_val
+    let is_json: bool = ps_parse_import_attrs(mut p)
+    if p.has_err { return AST_NONE }
+    let end_pos: u32 = ps_end_before_semi(p)
+    ps_eat_semi(mut p)
+    if p.has_err { return AST_NONE }
+    let start: u32 = p.arena.import_specs.len().to_u32()
+    let n: u32 = specs.len().to_u32()
+    for sp in move specs {
+        p.arena.import_specs.push(sp)
+    }
+    let s: StmtNode = ps_stmt(STMT_EXPORT, pos, end_pos)
+    s.sub_kind = if has_ns { 5u8 } else { 4u8 }
+    s.str_val = source
+    s.c = start
+    s.d = n
+    s.flag_a = is_json
+    ps_add_stmt(mut p, move s)
+}
+
+/// Parse `export <declaration>`.
+priv fn ps_parse_export_decl(mut p: Parser, pos: u32) -> u32 {
+    let k: u8 = p.lex.cur.kind
+    let is_let_decl: bool = false
+    if k == TOK_KW_LET {
+        let nk: u8 = ps_peek_kind(mut p)
+        is_let_decl = nk == TOK_IDENT || nk == TOK_KW_AWAIT || nk == TOK_KW_YIELD || nk == TOK_KW_LET || nk == TOK_LBRACKET || nk == TOK_LBRACE
+    }
+    let is_async_fn: bool = false
+    if ps_word_is(p, "async") {
+        let nt: Token = ps_peek(mut p)
+        if nt.kind == TOK_KW_FUNCTION && !nt.had_newline {
+            is_async_fn = true
+        }
+    }
+    let is_decl: bool = k == TOK_KW_VAR || k == TOK_KW_CONST || is_let_decl || k == TOK_KW_FUNCTION || k == TOK_KW_CLASS || is_async_fn
+    if !is_decl {
+        pe_error(mut p, "Expected a declaration after 'export'.", ps_pos(p))
+        return AST_NONE
+    }
+    let decl: u32 = ps_parse_stmt(mut p)
+    if p.has_err { return AST_NONE }
+    let end_pos: u32 = p.arena.stmts[decl].end_pos
+    let s: StmtNode = ps_stmt(STMT_EXPORT, pos, end_pos)
+    s.sub_kind = 0u8
+    s.a = decl
+    ps_add_stmt(mut p, move s)
 }
 
 // ---------------------------------------------------------------------------
@@ -1257,8 +1663,55 @@ fn ps_parse_program(src: str, max_source_bytes: u64) -> ParseResult {
         in_loop: 0,
         in_switch: 0,
         allow_in: true,
+        allow_esm: false,
     }
-    let (body_start, body_len) = ps_parse_stmt_list(mut p, TOK_EOF)
+    let (body_start, body_len) = ps_parse_stmt_list(mut p, TOK_EOF, true)
+    let failed: bool = p.has_err
+    let error: Diagnostic = p.err
+    let arena: AstArena = p.arena
+    if failed {
+        return ParseResult { ok: false, arena: arena, body_start: 0, body_len: 0, error: error }
+    }
+    ParseResult { ok: true, arena: arena, body_start: body_start, body_len: body_len, error: error }
+}
+
+/// Parse an ESM module: like `ps_parse_program`, but allows imports/exports and accepts an
+/// empty source as an empty module.
+fn ps_parse_module(src: str, max_source_bytes: u64) -> ParseResult {
+    if src.len > max_source_bytes {
+        let msg: str = "Program is larger than ${max_source_bytes} bytes."
+        return ParseResult {
+            ok: false,
+            arena: ast_arena_new(),
+            body_start: 0,
+            body_len: 0,
+            error: ps_diag(msg, src, 0),
+        }
+    }
+    let lex: Lexer = lex_new(src)
+    if lex.cur.kind == TOK_EOF {
+        return ParseResult {
+            ok: true,
+            arena: ast_arena_new(),
+            body_start: 0,
+            body_len: 0,
+            error: ps_diag("", src, 0),
+        }
+    }
+    let p: Parser = Parser {
+        lex: lex,
+        arena: ast_arena_new(),
+        depth: 0,
+        has_err: false,
+        err: ps_diag("", src, 0),
+        in_async: true,
+        in_gen: false,
+        in_loop: 0,
+        in_switch: 0,
+        allow_in: true,
+        allow_esm: true,
+    }
+    let (body_start, body_len) = ps_parse_stmt_list(mut p, TOK_EOF, true)
     let failed: bool = p.has_err
     let error: Diagnostic = p.err
     let arena: AstArena = p.arena

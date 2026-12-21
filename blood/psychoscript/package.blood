@@ -4,8 +4,8 @@ Package {
     src: "src"
     entry: "ps.main"
     deps: [Dep { name: "regex", caps: [] }]
-    caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
-    test_caps: [.Fs, .Env, .Stdio, .Clock, .Time, .Random, .Net, .Process]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process, .Scheduler]
     ffi: .Some { value: Ffi {
         symbols: ["ps_*"]
         common: Link { c_sources: ["c/host_trampoline.c"] }

@@ -937,12 +937,23 @@ int64_t ps_sys_http_exchange(
 // --cdylib Trap Isolation Boundary (thread-local __blood_export_jmp guard)
 // ---------------------------------------------------------------------------
 // In `--cdylib` (`RtMode.Library`), Blood's LLVM runtime emits strong hidden TLS
-// `@__blood_export_jmp` and `@__blood_export_err[1024]`, which override these weak
-// definitions at link time. In CLI / `blood test` (`RtMode.Program`), these weak
-// definitions satisfy the linker cleanly.
+// `@__blood_export_jmp`, `@__blood_export_err[1024]`, and `@__blood_trap_code`,
+// which override these weak definitions at link time. In CLI / `blood test`
+// (`RtMode.Program`), these weak definitions satisfy the linker cleanly.
+//
+// In Blood 0.0.14+, every `@export` wrapper carries its own `_setjmp` firewall.
+// Depending on whether the wrapper reuses an outer `__blood_export_jmp` or arms
+// its own nested frame, a trap inside `ps__inner_*` either `_longjmp`s straight
+// to `_jb` or is caught by `ps__inner_*`'s wrapper, which restores
+// `__blood_export_jmp`, leaves `__blood_trap_code` non-zero and
+// `__blood_export_err` populated, and returns the zero sentinel `0` (before the
+// outer `@export` wrapper clears both on normal return). Check both paths so
+// the outer `ps_*` entry always reports `PS_ERR_TRAP` (`-6`) and preserves the
+// diagnostic in `g_ps_last_trap`.
 
 __attribute__((weak, visibility("hidden"))) _Thread_local void *__blood_export_jmp = NULL;
 __attribute__((weak, visibility("hidden"))) _Thread_local char __blood_export_err[1024] = {0};
+__attribute__((weak, visibility("hidden"))) _Thread_local int32_t __blood_trap_code = 0;
 
 static _Thread_local char g_ps_last_trap[1024];
 static _Thread_local size_t g_ps_last_trap_len = 0;
@@ -972,21 +983,32 @@ __attribute__((weak)) int64_t ps__inner_trap_self_test(uint32_t kind) { (void)ki
     g_ps_last_trap_len = _n; \
 } while (0)
 
-#define PS_GUARD_I64(call_expr) do { \
+#define PS_GUARD(ret_ty, call_expr) do { \
     jmp_buf _jb; \
-    void *_prev = __blood_export_jmp; \
+    void *volatile _prev = __blood_export_jmp; \
     __blood_export_err[0] = '\0'; \
+    __blood_trap_code = 0; \
     if (_setjmp(_jb) == 0) { \
         __blood_export_jmp = (void *)&_jb; \
-        int64_t _r = (call_expr); \
+        ret_ty _r = (call_expr); \
         __blood_export_jmp = _prev; \
+        if (_r == 0 && (__blood_trap_code != 0 || __blood_export_err[0] != '\0')) { \
+            PS_GUARD_RECORD_TRAP(); \
+            __blood_trap_code = 0; \
+            __blood_export_err[0] = '\0'; \
+            return (ret_ty)-6; \
+        } \
         return _r; \
     } else { \
         __blood_export_jmp = _prev; \
         PS_GUARD_RECORD_TRAP(); \
-        return -6; \
+        __blood_trap_code = 0; \
+        __blood_export_err[0] = '\0'; \
+        return (ret_ty)-6; \
     } \
 } while (0)
+
+#define PS_GUARD_I64(call_expr) PS_GUARD(int64_t, call_expr)
 
 __attribute__((visibility("hidden")))
 int64_t ps_c_read_last_trap(uint8_t *out_ptr, size_t out_len) {
@@ -1030,19 +1052,7 @@ int64_t ps_c_guard_snapshot_to_bytes(uint64_t rt, uint8_t *out, size_t out_len) 
 
 __attribute__((visibility("hidden")))
 int32_t ps_c_guard_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t snap_len) {
-    jmp_buf _jb;
-    void *_prev = __blood_export_jmp;
-    __blood_export_err[0] = '\0';
-    if (_setjmp(_jb) == 0) {
-        __blood_export_jmp = (void *)&_jb;
-        int32_t _r = ps__inner_snapshot_from_bytes(rt, snap, snap_len);
-        __blood_export_jmp = _prev;
-        return _r;
-    } else {
-        __blood_export_jmp = _prev;
-        PS_GUARD_RECORD_TRAP();
-        return -6;
-    }
+    PS_GUARD(int32_t, ps__inner_snapshot_from_bytes(rt, snap, snap_len));
 }
 
 __attribute__((visibility("hidden")))

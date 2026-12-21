@@ -279,7 +279,7 @@ priv fn bi_typed_release(mut vm: Vm, id: u32, old: u8) {
 // -- argument helpers --------------------------------------------------------
 
 /// Argument `i` as a number and whether it was supplied. `.None` when ToNumber failed.
-fn bi_typed_arg_number(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<(bool, f64)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_arg_number(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<(bool, f64)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if i >= args.len() { return .Some((false, 0.0f64)) }
     if val_is_undef(args[i]) { return .Some((false, 0.0f64)) }
     if ops_to_number(mut vm, args[i]) is .Some(x) { return .Some((true, x)) }
@@ -287,7 +287,7 @@ fn bi_typed_arg_number(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<(bool, f64
 }
 
 /// Argument `i` as an integer and whether it was supplied; `.None` when ToNumber failed.
-fn bi_typed_arg_integer(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<(bool, f64)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_arg_integer(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<(bool, f64)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let a: Option<(bool, f64)> = bi_typed_arg_number(mut vm, args, i)
     if a is .Some(p) { return .Some((p.0, val_to_integer_or_inf(p.1))) }
     .None
@@ -316,7 +316,7 @@ fn bi_typed_relative(has: bool, value: f64, len: u64, fallback: u64) -> u64 {
 }
 
 /// The clamped `(start, end)` of a relative range read from arguments `base` and `base + 1`.
-fn bi_typed_range2(mut vm: Vm, args: Vec<Slot>, base: u64, len: u64) -> Option<(u64, u64)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_range2(mut vm: Vm, args: Vec<Slot>, base: u64, len: u64) -> Option<(u64, u64)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let a: Option<(bool, f64)> = bi_typed_arg_number(mut vm, args, base)
     if a is .Some(sp) {
         let b: Option<(bool, f64)> = bi_typed_arg_number(mut vm, args, base + 1u64)
@@ -328,7 +328,7 @@ fn bi_typed_range2(mut vm: Vm, args: Vec<Slot>, base: u64, len: u64) -> Option<(
 }
 
 /// The clamped `(target, start, end)` of a `copyWithin` call over `len` elements.
-fn bi_typed_range3_start(mut vm: Vm, args: Vec<Slot>, len: u64) -> Option<(u64, u64, u64)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_range3_start(mut vm: Vm, args: Vec<Slot>, len: u64) -> Option<(u64, u64, u64)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let first: Option<(bool, f64)> = bi_typed_arg_number(mut vm, args, 0u64)
     if first is .Some(fp) {
         let target: u64 = bi_typed_relative(fp.0, fp.1, len, 0u64)
@@ -600,7 +600,7 @@ fn bi_typed_bits_to_slot(mut vm: Vm, kind: u8, bits: u64) -> Slot {
 
 /// ToNumber (or, for BigInt kinds, ToBigInt) then the element's raw bits. `.None` means
 /// the conversion threw, so the caller must stop and keep the pending exception.
-fn bi_typed_slot_to_bits(mut vm: Vm, kind: u8, val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_slot_to_bits(mut vm: Vm, kind: u8, val: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if kind == ELEM_BIG_I64 || kind == ELEM_BIG_U64 {
         let p: Slot = if val_is_obj(val) {
             match ops_to_primitive(mut vm, val, HINT_NUMBER) {
@@ -670,7 +670,7 @@ fn bi_typed_get_elem_mut(mut vm: Vm, obj_id: u32, idx: u64) -> Option<Slot> {
 }
 
 /// Write `val` into element `idx` of `obj_id`. `.false` on a bad index or a conversion throw.
-fn bi_typed_set_elem(mut vm: Vm, obj_id: u32, idx: u64, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_set_elem(mut vm: Vm, obj_id: u32, idx: u64, val: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let found: Option<TypedViewObj> = bi_typed_view_of(vm, obj_id)
     if found is .Some(view) {
         if idx >= view.elem_len { return false }
@@ -889,7 +889,7 @@ priv fn bi_typed_dv_method_name(t: u32, is_set: bool) -> str {
 }
 
 /// One `DataView.prototype.get*`.
-fn bi_typed_dv_get(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_dv_get(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let id: Option<u32> = bi_typed_dv_of(vm, this_val)
     if id is .Some(view_id) {
         let iv: Option<(bool, f64)> = bi_typed_arg_number(mut vm, args, 0u64)
@@ -920,7 +920,7 @@ fn bi_typed_dv_get(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> Slot 
 }
 
 /// One `DataView.prototype.set*`. Answers `undefined`.
-fn bi_typed_dv_set(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_dv_set(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let id: Option<u32> = bi_typed_dv_of(vm, this_val)
     if id is .Some(view_id) {
         let iv: Option<(bool, f64)> = bi_typed_arg_number(mut vm, args, 0u64)
@@ -955,7 +955,7 @@ fn bi_typed_dv_set(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> Slot 
 }
 
 /// `new DataView(buffer, byteOffset, byteLength)`.
-fn bi_typed_dv_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_dv_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "Constructor DataView requires 'new'.")
         return SLOT_UNDEF
@@ -1001,7 +1001,7 @@ fn bi_typed_dv_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot nee
 // -- ArrayBuffer -------------------------------------------------------------
 
 /// `new ArrayBuffer(byteLength)`.
-fn bi_typed_ab_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_ab_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "Constructor ArrayBuffer requires 'new'.")
         return SLOT_UNDEF
@@ -1042,7 +1042,7 @@ fn bi_typed_ab_byte_length(mut vm: Vm, this_val: Slot) -> Slot {
 }
 
 /// `ArrayBuffer.prototype.slice(start, end)`.
-fn bi_typed_ab_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_ab_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let bo: Option<u32> = bi_typed_array_buffer_of(vm, this_val)
     if bo is .Some(bobj) {
         let sid: u32 = vm.heap.objs[bobj.to_u64()].payload
@@ -1086,7 +1086,7 @@ fn bi_typed_ta_of_bytes(mut vm: Vm, kind: u8, proto: u32, move bytes: Vec<u8>) -
 
 /// Every value an object describes, in iteration order when it is iterable and by index
 /// otherwise. `.None` means the walk threw.
-fn bi_typed_collect(mut vm: Vm, src: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_collect(mut vm: Vm, src: Slot) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<Slot> = []
     let itfn: Option<Slot> = ops_get_prop(mut vm, src, SYM_ITERATOR, true)
     if itfn is .Some(f) {
@@ -1142,7 +1142,7 @@ fn bi_typed_collect(mut vm: Vm, src: Slot) -> Option<Vec<Slot>> needs { ps.Host,
 }
 
 /// Write `items` into `dest` from element 0. `.false` on a conversion throw.
-fn bi_typed_store_items(mut vm: Vm, dest: u32, items: Vec<Slot>) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_store_items(mut vm: Vm, dest: u32, items: Vec<Slot>) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let i: u64 = 0
     let n: u64 = items.len()
     while i < n {
@@ -1160,7 +1160,7 @@ fn bi_typed_throw_not_fn(mut vm: Vm, what: str) {
 
 /// `new TA(length | buffer, offset, length | typedArray | iterable)`.
 @overflow(wrap)
-fn bi_typed_ta_construct(mut vm: Vm, kind: u8, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_ta_construct(mut vm: Vm, kind: u8, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = bi_typed_kind_name(kind)
     if !is_ctor {
         let bad: str = "Constructor $name requires 'new'."
@@ -1228,7 +1228,7 @@ fn bi_typed_ta_construct(mut vm: Vm, kind: u8, args: Vec<Slot>, is_ctor: bool) -
 
 /// The `new TA(buffer, byteOffset, length)` overload.
 @overflow(wrap)
-fn bi_typed_ta_over_buffer(mut vm: Vm, kind: u8, proto: u32, bobj: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_ta_over_buffer(mut vm: Vm, kind: u8, proto: u32, bobj: u32, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let sid: u32 = vm.heap.objs[bobj.to_u64()].payload
     let avail_bytes: u64 = vm.heap.storages[sid.to_u64()].data.len()
     let esz: u64 = obj_elem_size(kind)
@@ -1285,7 +1285,7 @@ fn bi_typed_ta_over_buffer(mut vm: Vm, kind: u8, proto: u32, bobj: u32, args: Ve
 }
 
 /// `TA.from(source, mapFn, thisArg)`.
-fn bi_typed_ta_from(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_ta_from(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = bi_typed_kind_name(kind)
     let proto: u32 = bi_typed_proto_of(vm, kind)
     let src_from: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
@@ -1333,7 +1333,7 @@ fn bi_typed_ta_from(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { ps.Ho
 }
 
 /// `TA.of(...items)`.
-fn bi_typed_ta_of_static(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_ta_of_static(mut vm: Vm, kind: u8, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let proto: u32 = bi_typed_proto_of(vm, kind)
     let made: Option<u32> = bi_typed_new_ta(mut vm, kind, args.len(), proto)
     if made is .Some(dest) {
@@ -1507,7 +1507,7 @@ fn bi_typed_default_le(vm: Vm, kind: u8, a: Slot, b: Slot) -> bool {
 }
 
 /// The comparator a `sort` call should put `a` before `b`; `.None` means the comparator threw.
-fn bi_typed_sort_le(mut vm: Vm, kind: u8, cmp: Slot, has_cmp: bool, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_sort_le(mut vm: Vm, kind: u8, cmp: Slot, has_cmp: bool, a: Slot, b: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !has_cmp { return .Some(bi_typed_default_le(vm, kind, a, b)) }
     let argv: Vec<Slot> = [a, b]
     let res: Option<Slot> = vm_call(mut vm, cmp, SLOT_UNDEF, argv)
@@ -1522,7 +1522,7 @@ fn bi_typed_sort_le(mut vm: Vm, kind: u8, cmp: Slot, has_cmp: bool, a: Slot, b: 
 }
 
 /// A bottom-up stable merge sort of `items`.
-priv fn bi_typed_ms_rec(mut vm: Vm, mut items: Vec<Slot>, mut scratch: Vec<Slot>, lo: u64, hi: u64, kind: u8, cmp: Slot, has_cmp: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_typed_ms_rec(mut vm: Vm, mut items: Vec<Slot>, mut scratch: Vec<Slot>, lo: u64, hi: u64, kind: u8, cmp: Slot, has_cmp: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if hi - lo < 2u64 { return true }
     let mid: u64 = lo + (hi - lo) / 2u64
     if !bi_typed_ms_rec(mut vm, mut items, mut scratch, lo, mid, kind, cmp, has_cmp) { return false }
@@ -1552,7 +1552,7 @@ priv fn bi_typed_ms_rec(mut vm: Vm, mut items: Vec<Slot>, mut scratch: Vec<Slot>
     true
 }
 
-fn bi_typed_merge_sort(mut vm: Vm, mut items: Vec<Slot>, kind: u8, cmp: Slot, has_cmp: bool) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_merge_sort(mut vm: Vm, mut items: Vec<Slot>, kind: u8, cmp: Slot, has_cmp: bool) -> Option<Vec<Slot>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = items.len()
     if n < 2u64 { return .Some(items.clone()) }
     let scratch: Vec<Slot> = Vec.filled(n, SLOT_UNDEF)
@@ -1708,7 +1708,7 @@ fn bi_typed_reverse_view(mut vm: Vm, view: TypedViewObj) {
 }
 
 /// `sort`/`toSorted` on a typed array in place. `.false` when the comparator threw.
-fn bi_typed_sort_view(mut vm: Vm, id: u32, view: TypedViewObj, cmp: Slot, has_cmp: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_sort_view(mut vm: Vm, id: u32, view: TypedViewObj, cmp: Slot, has_cmp: bool) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let items: Vec<Slot> = bi_typed_read_all(mut vm, id)
     let sorted: Option<Vec<Slot>> = bi_typed_merge_sort(mut vm, mut items, view.elem_kind, cmp, has_cmp)
     if sorted is .Some(got) { return bi_typed_store_items(mut vm, id, got) }
@@ -1716,7 +1716,7 @@ fn bi_typed_sort_view(mut vm: Vm, id: u32, view: TypedViewObj, cmp: Slot, has_cm
 }
 
 /// One `%TypedArray%.prototype` value method.
-fn bi_typed_ta_method(mut vm: Vm, op: u32, kind: u8, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_ta_method(mut vm: Vm, op: u32, kind: u8, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let found: Option<u32> = bi_typed_ta_of(vm, this_val)
     if found is .Some(id) {
         let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -1732,7 +1732,7 @@ fn bi_typed_ta_method(mut vm: Vm, op: u32, kind: u8, this_val: Slot, args: Vec<S
 
 /// The body of one `%TypedArray%.prototype` value method.
 @overflow(wrap)
-fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, view: TypedViewObj, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, view: TypedViewObj, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = view.elem_len
     let kind: u8 = view.elem_kind
     let esz: u64 = obj_elem_size(kind)
@@ -2019,7 +2019,7 @@ fn bi_typed_callback_name(op: u32) -> str {
 }
 
 /// One `%TypedArray%.prototype` callback method.
-fn bi_typed_ta_callback(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_ta_callback(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let found: Option<u32> = bi_typed_ta_of(vm, this_val)
     if found is .Some(id) {
         let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -2031,7 +2031,7 @@ fn bi_typed_ta_callback(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>) ->
 }
 
 /// `reduce`/`reduceRight` over the elements of `id`.
-fn bi_typed_reduce(mut vm: Vm, id: u32, this_val: Slot, args: Vec<Slot>, right: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_reduce(mut vm: Vm, id: u32, this_val: Slot, args: Vec<Slot>, right: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = bi_typed_ta_len(vm, id)
     let cb: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
     let rkind: u8 = if bi_typed_view_of(vm, id) is .Some(rv) { rv.elem_kind } else { ELEM_U8 }
@@ -2095,7 +2095,7 @@ fn bi_typed_get_elem_default(mut vm: Vm, id: u32, i: u64) -> Slot {
 }
 
 /// The body of one `%TypedArray%.prototype` callback method.
-fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, view: TypedViewObj, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_ta_callback_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, view: TypedViewObj, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let kind: u8 = view.elem_kind
     let n: u64 = view.elem_len
     let cb: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
@@ -2499,7 +2499,7 @@ fn bi_typed_latin1_str(mut vm: Vm, bytes: Vec<u8>) -> u32 {
 }
 
 /// `btoa(str)`.
-fn bi_typed_btoa(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_btoa(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 {
         vm_throw_type(mut vm, "btoa requires 1 argument (a string)")
         return SLOT_UNDEF
@@ -2518,7 +2518,7 @@ fn bi_typed_btoa(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secret
 }
 
 /// `atob(str)`.
-fn bi_typed_atob(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_atob(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 {
         vm_throw_type(mut vm, "atob requires 1 argument (a string)")
         return SLOT_UNDEF
@@ -2550,7 +2550,7 @@ fn bi_typed_options_object(mut vm: Vm, opt: Slot, label: str) -> bool {
 }
 
 /// The `omitPadding` option: `.true` only when the program set it truthy.
-fn bi_typed_omit_padding(mut vm: Vm, opt: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_omit_padding(mut vm: Vm, opt: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(opt) { return false }
     let key: u32 = str_intern(mut vm.strs, "omitPadding")
     let av: Option<Slot> = ops_get_prop(mut vm, opt, key, false)
@@ -2559,7 +2559,7 @@ fn bi_typed_omit_padding(mut vm: Vm, opt: Slot) -> bool needs { ps.Host, ps.Secr
 }
 
 /// The `alphabet` option of a base64 method: `.Some(true)` for the URL-safe alphabet.
-fn bi_typed_alphabet_slot(mut vm: Vm, opt: Slot, label: str) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_alphabet_slot(mut vm: Vm, opt: Slot, label: str) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(opt) { return .Some(false) }
     let key: u32 = str_intern(mut vm.strs, "alphabet")
     let av: Option<Slot> = ops_get_prop(mut vm, opt, key, false)
@@ -2579,7 +2579,7 @@ fn bi_typed_alphabet_slot(mut vm: Vm, opt: Slot, label: str) -> Option<bool> nee
 }
 
 /// The `lastChunkHandling` option: 0 loose, 1 strict, 2 stop-before-partial.
-fn bi_typed_chunk_slot(mut vm: Vm, opt: Slot, label: str) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_chunk_slot(mut vm: Vm, opt: Slot, label: str) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(opt) { return .Some(0u32) }
     let key: u32 = str_intern(mut vm.strs, "lastChunkHandling")
     let av: Option<Slot> = ops_get_prop(mut vm, opt, key, false)
@@ -2752,7 +2752,7 @@ priv fn bi_typed_u8_set_from_b64_stream(mut vm: Vm, view: TypedViewObj, s: str, 
 }
 
 /// One of `Uint8Array.prototype.{toBase64, toHex, setFromBase64, setFromHex}`.
-fn bi_typed_u8_method(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_u8_method(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let found: Option<u32> = bi_typed_ta_of(vm, this_val)
     if found is .Some(id) {
         let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -2812,7 +2812,7 @@ priv fn bi_typed_is_buffer_ctor(mut vm: Vm, this_val: Slot) -> bool {
 }
 
 /// `Uint8Array.fromBase64(str, options)`.
-fn bi_typed_u8_from_base64(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_u8_from_base64(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 || !val_is_str(args[0]) {
         vm_throw_type(mut vm, "Uint8Array.fromBase64 expects a string.")
         return SLOT_UNDEF
@@ -2845,7 +2845,7 @@ fn bi_typed_u8_from_base64(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
 }
 
 /// `Uint8Array.fromHex(str)`.
-fn bi_typed_u8_from_hex(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_u8_from_hex(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 || !val_is_str(args[0]) {
         vm_throw_type(mut vm, "Uint8Array.fromHex expects a string.")
         return SLOT_UNDEF
@@ -3120,7 +3120,7 @@ fn bi_typed_buf_view(mut vm: Vm, store_id: u32, buf_obj: i32, offset: u64, len: 
 }
 
 /// The encoding label of argument `i`: 0 utf8, 255 unknown. `.None` when ToString threw.
-fn bi_typed_enc_arg(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<u8> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_enc_arg(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<u8> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if i >= args.len() { return .Some(0u8) }
     if val_is_undef(args[i]) { return .Some(0u8) }
     let sid: Option<u32> = ops_to_string(mut vm, args[i])
@@ -3268,7 +3268,7 @@ fn bi_typed_throw_size(mut vm: Vm, want: f64) {
     vm_throw(mut vm, err)
 }
 
-fn bi_typed_buf_alloc(mut vm: Vm, args: Vec<Slot>, mode: u32) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_alloc(mut vm: Vm, args: Vec<Slot>, mode: u32) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let a: Option<(bool, f64)> = bi_typed_arg_integer(mut vm, args, 0u64)
     if a is .Some(ap) {
         let want: f64 = if ap.0 { ap.1 } else { 0.0f64 }
@@ -3300,7 +3300,7 @@ fn bi_typed_buf_alloc(mut vm: Vm, args: Vec<Slot>, mode: u32) -> Slot needs { ps
 
 /// `Buffer.from(value, encodingOrOffset, length)`.
 @overflow(wrap)
-fn bi_typed_buf_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 {
         vm_throw_type(mut vm, "The first argument must be a string, a Buffer, an ArrayBuffer or an array")
         return SLOT_UNDEF
@@ -3385,7 +3385,7 @@ fn bi_typed_buf_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
 }
 
 /// `{ type: "Buffer", data: [...] }` reads as the array it wraps, as Node's `Buffer.from` does.
-fn bi_typed_buffer_payload(mut vm: Vm, src: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buffer_payload(mut vm: Vm, src: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let tk: u32 = str_intern(mut vm.strs, "type")
     let tv: Option<Slot> = ops_get_prop(mut vm, src, tk, false)
     if tv is .None { return src }
@@ -3403,7 +3403,7 @@ fn bi_typed_buffer_payload(mut vm: Vm, src: Slot) -> Slot needs { ps.Host, ps.Se
 
 /// `Buffer.fromHex(text)` and `Buffer.fromBase64(text)`: the bytes of the Uint8Array statics,
 /// as a Buffer.
-fn bi_typed_buf_from_codec(mut vm: Vm, args: Vec<Slot>, base64: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_from_codec(mut vm: Vm, args: Vec<Slot>, base64: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let label: str = if base64 { "Buffer.fromBase64" } else { "Buffer.fromHex" }
     if args.len() == 0u64 || !val_is_str(args[0]) {
         vm_throw_type(mut vm, "$label expects a string.")
@@ -3427,7 +3427,7 @@ fn bi_typed_buf_from_codec(mut vm: Vm, args: Vec<Slot>, base64: bool) -> Slot ne
 }
 
 /// `Buffer.of(...bytes)`.
-fn bi_typed_buf_of(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_of(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let bytes: Vec<u8> = std.Vec.with_capacity<u8>(args.len())
     let i: u64 = 0
     while i < args.len() {
@@ -3491,7 +3491,7 @@ fn bi_typed_append_bytes(mut vm: Vm, s: Slot, mut out: Vec<u8>, take: u64) -> bo
 }
 
 /// `Buffer.concat(list, totalLength)`.
-fn bi_typed_buf_concat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_concat(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let empty: Vec<u8> = []
     if args.len() == 0u64 {
         let none: Option<u32> = bi_typed_new_buf(mut vm, move empty)
@@ -3554,7 +3554,7 @@ fn bi_typed_buf_is_buffer(vm: Vm, args: Vec<Slot>) -> Slot {
 }
 
 /// `Buffer.isEncoding(label)`.
-fn bi_typed_buf_is_encoding(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_is_encoding(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 { return val_bool(false) }
     let sid: Option<u32> = ops_to_string(mut vm, args[0])
     if sid is .Some(s) {
@@ -3631,7 +3631,7 @@ fn bi_typed_buf_compare(mut vm: Vm, args: Vec<Slot>) -> Slot {
 
 /// `Buffer.copyBytesFrom(view, offset, length)`.
 @overflow(wrap)
-fn bi_typed_buf_copy_bytes_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_copy_bytes_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 {
         vm_throw_type(mut vm, "Buffer.copyBytesFrom needs a view")
         return SLOT_UNDEF
@@ -3683,7 +3683,7 @@ fn bi_typed_buf_self(mut vm: Vm, this_val: Slot) -> Option<u32> {
 }
 
 /// `Buffer.prototype.toString(encoding, start, end)`.
-fn bi_typed_buf_to_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_to_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let self_opt: Option<u32> = bi_typed_buf_self(mut vm, this_val)
     if self_opt is .Some(id) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -3739,7 +3739,7 @@ fn bi_typed_buf_to_json(mut vm: Vm, this_val: Slot) -> Slot {
 }
 
 /// `Buffer.prototype.slice` / `subarray`: another Buffer over the same bytes.
-fn bi_typed_buf_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let self_opt: Option<u32> = bi_typed_buf_self(mut vm, this_val)
     if self_opt is .Some(id) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -3825,7 +3825,7 @@ fn bi_typed_buf_eq_cmp(vm: Vm, op: u32, id: u32, hv: TypedViewObj, needle: Vec<u
 /// The receiver is searched where it lives: its store window is borrowed as a byte slice and handed
 /// to [[std.bytes.find]] / [[std.bytes.eq]], so no haystack is copied. When the needle is itself a
 /// Buffer or Uint8Array, `equals` and `compare` compare the two windows directly.
-fn bi_typed_buf_search(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_search(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let self_opt: Option<u32> = bi_typed_buf_self(mut vm, this_val)
     if self_opt is .Some(id) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -3887,7 +3887,7 @@ fn bi_typed_buf_search(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>) -> 
 
 /// `Buffer.prototype.write(string, offset, length, encoding)`.
 @overflow(wrap)
-fn bi_typed_buf_write(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_write(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let self_opt: Option<u32> = bi_typed_buf_self(mut vm, this_val)
     if self_opt is .Some(id) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -3947,7 +3947,7 @@ fn bi_typed_buf_write(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
 }
 
 /// `Buffer.prototype.fill(value, offset, end, encoding)`.
-fn bi_typed_buf_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let self_opt: Option<u32> = bi_typed_buf_self(mut vm, this_val)
     if self_opt is .Some(id) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -3982,7 +3982,7 @@ fn bi_typed_buf_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
 
 /// `Buffer.prototype.copy(target, targetStart, sourceStart, sourceEnd)`.
 @overflow(wrap)
-fn bi_typed_buf_copy(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_copy(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let self_opt: Option<u32> = bi_typed_buf_self(mut vm, this_val)
     if self_opt is .Some(id) {
         let target: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
@@ -4218,7 +4218,7 @@ priv fn bi_typed_buf_blen_arg(mut vm: Vm, s: Slot) -> Option<u64> {
     .Some(n.to_u64())
 }
 
-priv fn bi_typed_buf_big_bits(mut vm: Vm, val: Slot, signed: bool) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+priv fn bi_typed_buf_big_bits(mut vm: Vm, val: Slot, signed: bool) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_big(val) {
         let shown_v: Slot = if val_is_obj(val) {
             let n_opt: Option<f64> = ops_to_number(mut vm, val)
@@ -4251,7 +4251,7 @@ priv fn bi_typed_buf_big_bits(mut vm: Vm, val: Slot, signed: bool) -> Option<u64
 }
 
 /// One `Buffer.prototype.read*` (codes 0..17 fixed-width, 18..21 variable-width 1..6 bytes).
-fn bi_typed_buf_read(mut vm: Vm, code: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_read(mut vm: Vm, code: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let self_opt: Option<u32> = bi_typed_buf_self(mut vm, this_val)
     if self_opt is .Some(id) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -4290,7 +4290,7 @@ fn bi_typed_buf_read(mut vm: Vm, code: u32, this_val: Slot, args: Vec<Slot>) -> 
 }
 
 /// One `Buffer.prototype.write*`; answers the offset after the value.
-fn bi_typed_buf_write_num(mut vm: Vm, code: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_write_num(mut vm: Vm, code: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let self_opt: Option<u32> = bi_typed_buf_self(mut vm, this_val)
     if self_opt is .Some(id) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
@@ -4388,7 +4388,7 @@ fn bi_typed_te_construct(mut vm: Vm, is_ctor: bool) -> Slot {
 }
 
 /// `TextEncoder.prototype.encode(str)`.
-fn bi_typed_te_encode(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_te_encode(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let sid: Option<u32> = if args.len() > 0u64 { ops_to_string(mut vm, args[0]) } else { .Some(ATOM_EMPTY) }
     if sid is .Some(s) {
         let units: Vec<u16> = str_to_utf16(vm.strs, s)
@@ -4433,7 +4433,7 @@ fn bi_typed_store_scalar(mut vm: Vm, store_id: u64, at: u64, cp: u32) {
 
 /// `TextEncoder.prototype.encodeInto(str, dest)` -> `{ read, written }`.
 @overflow(wrap)
-fn bi_typed_te_encode_into(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_te_encode_into(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let sid: Option<u32> = if args.len() > 0u64 { ops_to_string(mut vm, args[0]) } else { .Some(ATOM_EMPTY) }
     if sid is .Some(s) {
         let dest: Slot = if args.len() > 1u64 { args[1] } else { SLOT_UNDEF }
@@ -4499,7 +4499,7 @@ fn bi_typed_label_ok(s: str) -> bool {
 }
 
 /// `new TextDecoder(label, options)`.
-fn bi_typed_td_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_td_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "Constructor TextDecoder requires 'new'.")
         return SLOT_UNDEF
@@ -4574,7 +4574,7 @@ fn bi_typed_input_bytes(vm: Vm, s: Slot) -> Option<Vec<u8>> {
 
 /// `TextDecoder.prototype.decode(input, options)`.
 @overflow(wrap)
-fn bi_typed_td_decode(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_td_decode(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let found: Option<u32> = bi_typed_text_decoder_of(vm, this_val)
     if found is .Some(tid) {
         let ti: u64 = vm.heap.objs[tid.to_u64()].payload.to_u64()
@@ -5013,7 +5013,7 @@ fn bi_typed_setup(mut vm: Vm) {
 // -- dispatch ----------------------------------------------------------------
 
 /// `new Buffer(...)` / `Buffer(...)`: a length allocates, anything else is `Buffer.from`.
-fn bi_typed_buf_construct(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_buf_construct(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() > 0u64 && val_is_num(args[0]) { return bi_typed_buf_alloc(mut vm, args, 0u32) }
     bi_typed_buf_from(mut vm, args)
 }
@@ -5024,7 +5024,7 @@ fn bi_typed_buf_construct(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
 /// 630-633 TypedArray prototype, 640 Uint8Array, 650-669 Buffer, 670-673 TextEncoder, 680-682
 /// TextDecoder, 690-693 the base64/hex globals): the hottest families reach their branch in one
 /// range test, not by walking every id from the top of a fifty-link chain.
-fn bi_typed_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Time } {
+fn bi_typed_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id >= 600u32 && native_id <= 604u32 {
         if native_id == BI_TYPED_AB_CTOR {
             return bi_typed_ab_construct(mut vm, args, is_ctor)

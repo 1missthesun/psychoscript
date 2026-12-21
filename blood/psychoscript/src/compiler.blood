@@ -1428,17 +1428,12 @@ priv fn comp_declare_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32,
         let nm: u32 = str_intern(mut strs, a.pats[pid].str_val)
         if lexical {
             let scope_from: u32 = comp_scope_start(c)
-            let di: u32 = scope_from
-            let dn: u32 = c.fns[f].locals.len().to_u32()
-            while di < dn {
-                if c.fns[f].locals[di].name == nm {
-                    let lk: u8 = c.fns[f].locals[di].kind
-                    if lk == COMP_LK_LET || lk == COMP_LK_CONST || lk == COMP_LK_CLASS || lk == COMP_LK_FUNC {
-                        comp_set_err(mut c, "Identifier '${a.pats[pid].str_val}' has already been declared", a.pats[pid].pos)
-                        break
-                    }
+            let di: u32 = comp_find_scope(c, scope_from, nm)
+            if di != COMP_NONE {
+                let lk: u8 = c.fns[f].locals[di].kind
+                if lk == COMP_LK_LET || lk == COMP_LK_CONST || lk == COMP_LK_CLASS || lk == COMP_LK_FUNC {
+                    comp_set_err(mut c, "Identifier '${a.pats[pid].str_val}' has already been declared", a.pats[pid].pos)
                 }
-                di = di + 1u32
             }
         }
         let cell: bool = comp_is_captured(c, key, nm)
