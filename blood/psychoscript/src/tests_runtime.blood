@@ -575,6 +575,110 @@ test "runtime: a resumable run that needs no host call finishes with no pending 
     }
 }
 
+/// `ps.OsAbi` layer that suspends every durable host invocation without crossing into C.
+priv layer TrtSuspendOs: ps.OsAbi {
+    fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { PS_CB_SUSPEND }
+    fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn label_derive(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn fetch_hook(_fp: u64, _ud: u64, _r: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn module_hook(_fp: u64, _ud: u64, _n: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn reply_len() -> i64 { 0i64 }
+    fn take_reply(mut _out: [u8]) -> i64 { 0i64 }
+    fn sys_random(mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_env_get(_name: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_fs_read_bounded(_path: [u8], _max: u64, mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_write_atomic(_path: [u8], _data: [u8], _mode: i32) -> i64 { 13i64 }
+    fn sys_fs_stat(_path: [u8], mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_list(_path: [u8], mut _out: [u8]) -> i64 { -1013i64 }
+    fn sys_fs_remove(_path: [u8], _rec: i32) -> i64 { -1013i64 }
+    fn sys_proc_exec(_ab: [u8], _ac: u32, _eb: [u8], _ec: u32, _c: [u8], _sb: [u8], _hs: i32, _tm: u64, _cb: u64, _lb: u64, mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_dns_resolve(_host: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn sys_http_exchange(_ip: [u8], _port: u32, _v6: i32, _req: [u8], _tm: u32, _mr: u64, mut _out: [u8]) -> i64 { -1i64 }
+}
+
+test "host: host_pending_calls_json handles empty lists, settled calls, and escaping" {
+    provide { std.sys.SystemClock } {
+        let idle: PsRuntime = rt_new()
+        assert rt_pending_calls_json(idle) == "[]"
+
+        let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
+        vm_init_builtins(mut vm)
+        assert host_pending_calls_json(vm) == "[]"
+
+        let flags: u32 = HOST_FLAG_ASYNC | HOST_FLAG_DURABLE
+        vm.resumable = true
+        let _ = host_suspend(mut vm, 1u64, "done.first", "[1]", flags)
+        assert vm.suspended
+        vm.pending_calls[0u64].settled = true
+        assert host_pending_calls_json(vm) == "[]"
+
+        vm.suspended = false
+        vm.batch_calls = true
+        let path_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        path_b.push_str("a\"b\\c\nd\te")
+        path_b.push_byte(1u8)
+        let tricky: str = std.text.from_utf8_lossy(path_b.view_of())
+        let _ = host_suspend(mut vm, 2u64, tricky, "[\"x\\\"y\"]", flags)
+        assert !vm.suspended
+        let _ = host_suspend(mut vm, 3u64, "done.mid", "[3]", flags)
+        vm.pending_calls[2u64].settled = true
+        let _ = host_suspend(mut vm, 4u64, "plain", "", flags)
+        let want: str = "[{\"call_id\":2,\"path\":\"a\\\"b\\\\c\\nd\\te\\u0001\",\"args\":[\"x\\\"y\"]},{\"call_id\":4,\"path\":\"plain\",\"args\":[]}]"
+        assert host_pending_calls_json(vm) == want
+    }
+}
+
+test "runtime: rt_eval_resumable_batch queues concurrent Promise.all calls and survives snapshot" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.SystemClock } {
+        let flags: u32 = HOST_FLAG_ASYNC | HOST_FLAG_DURABLE
+        let src: str = """
+async function run(x) { await null; return await job(x); }
+const first = await Promise.all([run("a"), run("b")]);
+const second = await Promise.all([run("c"), run("d")]);
+return first.concat(second);
+"""
+        let rt: PsRuntime = rt_new()
+        rt_register_host_fn(mut rt, "job", 1u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
+        let s1: OutcomeData = rt_eval_resumable_batch(mut rt, src)
+        assert s1.ok
+        assert rt.has_active_vm && rt.active_vm.batch_calls
+        assert rt_pending_calls_json(rt) == "[{\"call_id\":1,\"path\":\"job\",\"args\":[\"a\"]},{\"call_id\":2,\"path\":\"job\",\"args\":[\"b\"]}]"
+
+        let s2: OutcomeData = rt_resume_call(mut rt, 1u64, false, "", "1")
+        assert s2.ok
+        assert rt_pending_calls_json(rt) == "[{\"call_id\":2,\"path\":\"job\",\"args\":[\"b\"]}]"
+
+        let snap: Vec<u8> = trt_snapshot(rt)
+        let restored: PsRuntime = rt_new()
+        rt_register_host_fn(mut restored, "job", 1u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
+        trt_restore(mut restored, snap)
+        assert restored.active_vm.batch_calls
+        assert rt_pending_calls_json(restored) == "[{\"call_id\":2,\"path\":\"job\",\"args\":[\"b\"]}]"
+
+        let s3: OutcomeData = rt_resume_call(mut restored, 2u64, false, "", "2")
+        assert s3.ok
+        assert rt_pending_calls_json(restored) == "[{\"call_id\":3,\"path\":\"job\",\"args\":[\"c\"]},{\"call_id\":4,\"path\":\"job\",\"args\":[\"d\"]}]"
+
+        let s4: OutcomeData = rt_resume_call(mut restored, 3u64, false, "", "3")
+        assert s4.ok
+        let done: OutcomeData = rt_resume_call(mut restored, 4u64, false, "", "4")
+        assert done.ok
+        assert done.value_json == "[1,2,3,4]"
+        assert rt_pending_calls_json(restored) == "[]"
+
+        let plain: PsRuntime = rt_new()
+        rt_register_host_fn(mut plain, "job", 1u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
+        let p1: OutcomeData = rt_eval_resumable(mut plain, "return await job(\"x\")")
+        assert p1.ok && !plain.active_vm.batch_calls
+        let psnap: Vec<u8> = trt_snapshot(plain)
+        let pfresh: PsRuntime = rt_new()
+        rt_register_host_fn(mut pfresh, "job", 1u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
+        trt_restore(mut pfresh, psnap)
+        assert !pfresh.active_vm.batch_calls
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native bench tools
 // ---------------------------------------------------------------------------

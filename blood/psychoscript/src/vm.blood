@@ -215,6 +215,7 @@ struct Vm {
     fatal: Diagnostic
     suspended: bool
     resumable: bool
+    batch_calls: bool
     steps: u64
     /// `steps` at the last budget check. A nested `vm_exec_loop` that never runs a whole batch of
     /// its own compares its exit against this, so a global step, clock or heap limit still catches
@@ -513,6 +514,7 @@ fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.Clock
         fatal: diag_new(DIAG_EXECUTION_FAILURE, "")
         suspended: false
         resumable: false
+        batch_calls: false
         steps: 0u64
         last_limit_steps: 0u64
         start_ns: 0u64

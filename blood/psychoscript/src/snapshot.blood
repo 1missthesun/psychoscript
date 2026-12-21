@@ -974,6 +974,10 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
     snap_w_accessors(mut b, vm)
     b.push_str(",\"user_objs\":")
     snap_w_objs(mut b, vm)
+    if vm.heap.combinators.len() > 0u64 {
+        b.push_str(",\"combinators\":")
+        snap_w_combinators(mut b, vm)
+    }
     b.push_str(",\"cells\":")
     snap_w_slots(mut b, vm.cells)
     b.push_str(",\"globals\":")
@@ -998,6 +1002,9 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
     snap_w_bool(mut b, vm.suspended)
     b.push_str(",\"resumable\":")
     snap_w_bool(mut b, vm.resumable)
+    if vm.batch_calls {
+        b.push_str(",\"batch_calls\":true")
+    }
     // The budgets already spent travel with the state, so a suspend/resume cycle cannot hand the
     // program a fresh `timeout_ms` or `slice_ms`. The runtime folds each run's elapsed time into
     // these two counters right before it suspends, which is why reading them here needs no clock.
@@ -1162,6 +1169,41 @@ priv fn snap_w_accessors(mut b: std.bytes.Bytes, vm: Vm) {
         b.push_byte(0x2cu8)
         b.push_u64(a.set.raw)
         b.push_byte(0x5du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_combinator(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
+    b.push_byte(0x7bu8)
+    b.push_str("\"kind\":")
+    b.push_u64(vm.heap.combinators[at].kind.to_u64())
+    if vm.heap.combinators[at].done {
+        b.push_str(",\"promise\":0,\"results\":[],\"rem\":0,\"done\":true")
+    } else {
+        b.push_str(",\"promise\":")
+        b.push_u64(vm.heap.combinators[at].promise_id.to_u64())
+        b.push_str(",\"results\":")
+        snap_w_slots(mut b, vm.heap.combinators[at].results)
+        b.push_str(",\"rem\":")
+        b.push_u64(vm.heap.combinators[at].remaining.to_u64())
+        b.push_str(",\"done\":false")
+    }
+    b.push_byte(0x7du8)
+}
+
+/// Writes `vm.heap.combinators` in arena order. `heap_alloc_combinator` stores combinators outside
+/// `vm.heap.objs`, so `snap_w_objs` never visits them; finished slots are emitted blank because the
+/// collector stops rooting them once `done` is set.
+priv fn snap_w_combinators(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let n: u64 = vm.heap.combinators.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        snap_w_combinator(mut b, vm, i)
         i += 1u64
     }
     b.push_byte(0x5du8)
@@ -1594,18 +1636,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
             return
         }
         b.push_str(",\"comb\":")
-        b.push_byte(0x7bu8)
-        b.push_str("\"kind\":")
-        b.push_u64(vm.heap.combinators[at].kind.to_u64())
-        b.push_str(",\"promise\":")
-        b.push_u64(vm.heap.combinators[at].promise_id.to_u64())
-        b.push_str(",\"results\":")
-        snap_w_slots(mut b, vm.heap.combinators[at].results)
-        b.push_str(",\"rem\":")
-        b.push_u64(vm.heap.combinators[at].remaining.to_u64())
-        b.push_str(",\"done\":")
-        snap_w_bool(mut b, vm.heap.combinators[at].done)
-        b.push_byte(0x7du8)
+        snap_w_combinator(mut b, vm, at)
         return
     }
 }
@@ -1871,6 +1902,13 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
     if !r.ok {
         return .Some(snap_bad_payload())
     }
+    // Optional so a payload written before `combinators` was serialized (or with none) restores.
+    if snap_r_key_opt(mut r, "combinators") {
+        snap_restore_combinators(mut vm, mut r, cap)
+        if !r.ok {
+            return .Some(snap_bad_payload())
+        }
+    }
     if !snap_r_key(mut r, "cells") {
         return .Some(snap_bad_payload())
     }
@@ -1919,6 +1957,11 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
         return .Some(snap_bad_payload())
     }
     let resumable: bool = snap_r_bool(mut r)
+    // Optional so a payload written before `batch_calls` existed still restores.
+    let batch_calls: bool = false
+    if snap_r_key_opt(mut r, "batch_calls") {
+        batch_calls = snap_r_bool(mut r)
+    }
     // Optional so a payload written before these two counters existed still restores.
     let active_us: u64 = 0u64
     let slice_us: u64 = 0u64
@@ -1975,6 +2018,7 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
     vm.console = console
     vm.suspended = suspended
     vm.resumable = resumable
+    vm.batch_calls = batch_calls
     vm.program_done = program_done
     vm.program_rejected = program_rejected
     vm.program_result = program_result
@@ -2378,6 +2422,64 @@ priv fn snap_restore_accessors(mut vm: Vm, mut r: SnapReader, cap: u64) {
         })
         if !placed {
             r.ok = false
+            return
+        }
+        idx += 1u64
+    }
+}
+
+priv fn snap_r_combinator(mut vm: Vm, mut r: SnapReader, at: u64, cap: u64) {
+    if !snap_r_obj_open(mut r) {
+        return
+    }
+    if !snap_r_key(mut r, "kind") {
+        return
+    }
+    let ck: u8 = snap_r_uint(mut r).to_u8()
+    if !snap_r_key(mut r, "promise") {
+        return
+    }
+    let promise_id: u32 = snap_r_uint(mut r).to_u32()
+    if !snap_r_key(mut r, "results") {
+        return
+    }
+    let results: Vec<Slot> = snap_r_slots(mut r)
+    if !snap_r_key(mut r, "rem") {
+        return
+    }
+    let remaining: u32 = snap_r_uint(mut r).to_u32()
+    if !snap_r_key(mut r, "done") {
+        return
+    }
+    let done: bool = snap_r_bool(mut r)
+    if !snap_r_obj_close(mut r) {
+        return
+    }
+    if done {
+        promise_id = 0u32
+        results = Vec.new<Slot>()
+        remaining = 0u32
+    }
+    let placed: bool = snap_place_combinator(mut vm.heap, at, cap, CombinatorObj {
+        kind: ck
+        promise_id: promise_id
+        results: results
+        remaining: remaining
+        done: done
+    })
+    if !placed {
+        r.ok = false
+    }
+}
+
+priv fn snap_restore_combinators(mut vm: Vm, mut r: SnapReader, cap: u64) {
+    let idx: u64 = 0u64
+    if !snap_r_arr_open(mut r) {
+        return
+    }
+    while snap_r_arr_more(mut r) {
+        snap_r_combinator(mut vm, mut r, idx, cap)
+        if !r.ok {
             return
         }
         idx += 1u64
@@ -3254,43 +3356,7 @@ priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payloa
         if !snap_r_key(mut r, "comb") {
             return
         }
-        if !snap_r_obj_open(mut r) {
-            return
-        }
-        if !snap_r_key(mut r, "kind") {
-            return
-        }
-        let ck: u8 = snap_r_uint(mut r).to_u8()
-        if !snap_r_key(mut r, "promise") {
-            return
-        }
-        let promise_id: u32 = snap_r_uint(mut r).to_u32()
-        if !snap_r_key(mut r, "results") {
-            return
-        }
-        let results: Vec<Slot> = snap_r_slots(mut r)
-        if !snap_r_key(mut r, "rem") {
-            return
-        }
-        let remaining: u32 = snap_r_uint(mut r).to_u32()
-        if !snap_r_key(mut r, "done") {
-            return
-        }
-        let done: bool = snap_r_bool(mut r)
-        if !snap_r_obj_close(mut r) {
-            return
-        }
-        let placed: bool = snap_place_combinator(mut vm.heap, at, cap, CombinatorObj {
-            kind: ck
-            promise_id: promise_id
-            results: results
-            remaining: remaining
-            done: done
-        })
-        if !placed {
-            r.ok = false
-            return
-        }
+        snap_r_combinator(mut vm, mut r, at, cap)
         return
     }
 }
@@ -4029,6 +4095,9 @@ priv fn snap_reaction_ok(vm: Vm, rx: Reaction) -> bool {
         if cid >= vm.heap.combinators.len() {
             return false
         }
+        if vm.heap.combinators[cid].done {
+            return true
+        }
         if !snap_obj_is_kind(vm, vm.heap.combinators[cid].promise_id, KIND_PROMISE) {
             return false
         }
@@ -4040,7 +4109,7 @@ priv fn snap_reaction_ok(vm: Vm, rx: Reaction) -> bool {
             if vm.heap.combinators[cid].remaining.to_u64() > rlen {
                 return false
             }
-            if !vm.heap.combinators[cid].done && vm.heap.combinators[cid].remaining == 0u32 {
+            if vm.heap.combinators[cid].remaining == 0u32 {
                 return false
             }
         }
@@ -4184,6 +4253,14 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
             }
         }
         ji += 1u64
+    }
+    let cbn: u64 = vm.heap.combinators.len()
+    let cbi: u64 = 0u64
+    while cbi < cbn {
+        if !vm.heap.combinators[cbi].done && !snap_obj_payload_ok(vm, KIND_COMBINATOR, cbi) {
+            return .Some(snap_bad_slot())
+        }
+        cbi += 1u64
     }
     let n: u64 = vm.heap.objs.len()
     let oid: u64 = vm.heap.builtin_watermark.to_u64()

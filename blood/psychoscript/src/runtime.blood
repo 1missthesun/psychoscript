@@ -230,6 +230,16 @@ fn rt_eval_compiled(mut rt: PsRuntime, prog_id: u32) -> OutcomeData needs { ps.H
 /// on an unsettled host call, the VM stays in `rt.active_vm` and the envelope names the call, so
 /// the host can answer it with `rt_resume_call`.
 fn rt_eval_resumable(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    rt_eval_resumable_mode(mut rt, source, false)
+}
+
+/// Runs `source` like `rt_eval_resumable`, but lets `Promise.all` enqueue multiple unsettled
+/// durable host calls before returning instead of stopping on the very first call.
+fn rt_eval_resumable_batch(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    rt_eval_resumable_mode(mut rt, source, true)
+}
+
+priv fn rt_eval_resumable_mode(mut rt: PsRuntime, source: str, batch_calls: bool) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     rt_drop_run(mut rt)
     let vm: Vm = rt_boot_vm(mut rt)
     if vm.has_fatal {
@@ -241,6 +251,7 @@ fn rt_eval_resumable(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.H
     }
     vm_load_program(mut vm, move comp.program)
     vm.resumable = true
+    vm.batch_calls = batch_calls
     vm_run_program(mut vm)
     if vm.has_fatal || vm.has_exception || vm.program_rejected {
         return rt_finish_vm(mut rt, mut vm)
@@ -254,6 +265,14 @@ fn rt_eval_resumable(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.H
         return rt_finish_error(mut rt, diag_new(DIAG_EXECUTION_FAILURE, "The program stopped with an unresolved promise and no pending host call."))
     }
     rt_finish_vm(mut rt, mut vm)
+}
+
+/// All unsettled host calls of the active run as a JSON array (`"[]"` when none).
+fn rt_pending_calls_json(rt: PsRuntime) -> str {
+    if !rt.has_active_vm {
+        return "[]"
+    }
+    host_pending_calls_json(rt.active_vm)
 }
 
 /// The unsettled host call of the active run as `{"call_id":N,"path":"...","args":[...]}`, or

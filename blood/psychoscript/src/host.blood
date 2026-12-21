@@ -547,25 +547,52 @@ fn host_resume_call(mut vm: Vm, call_id: u64, is_err: bool, err_kind: str, val_j
     .None
 }
 
+/// Appends pending call `i` as `{"call_id":N,"path":"...","args":[...]}` to `out`.
+priv fn host_push_pending_call_json(mut out: std.bytes.Bytes, vm: Vm, i: u64) {
+    out.push_str("{\"call_id\":")
+    out.push_u64(vm.pending_calls[i].call_id)
+    out.push_str(",\"path\":")
+    diag_push_json_str(mut out, vm.pending_calls[i].path)
+    out.push_str(",\"args\":")
+    if vm.pending_calls[i].args_json.len == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str(vm.pending_calls[i].args_json)
+    }
+    out.push_byte(0x7du8)
+}
+
 /// The first unsettled durable call as the C ABI's pending-call envelope, or `""` when there is
 /// none: `{"call_id":N,"path":"tools.echo","args":[...]}`.
 fn host_pending_call_json(vm: Vm) -> str {
     let i: u64 = 0u64
     while i < vm.pending_calls.len() {
         if !vm.pending_calls[i].settled {
-            let id: u64 = vm.pending_calls[i].call_id
-            let head: str = "{\"call_id\":${id},\"path\":"
             let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
-            out.push_str(head)
-            diag_push_json_str(mut out, vm.pending_calls[i].path)
-            out.push_str(",\"args\":")
-            out.push_str(vm.pending_calls[i].args_json)
-            out.push_str("}")
+            host_push_pending_call_json(mut out, vm, i)
             return std.text.from_utf8_lossy(out.view_of())
         }
         i += 1u64
     }
     ""
+}
+
+/// All unsettled durable calls as a JSON array of pending-call envelopes (`"[]"` when none).
+fn host_pending_calls_json(vm: Vm) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(0x5bu8)
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < vm.pending_calls.len() {
+        if !vm.pending_calls[i].settled {
+            if !first { out.push_byte(0x2cu8) }
+            first = false
+            host_push_pending_call_json(mut out, vm, i)
+        }
+        i += 1u64
+    }
+    out.push_byte(0x5du8)
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Installs the pure-Blood `tools` namespace: async `echo`, `fail` and `git.status`, and the
@@ -1022,7 +1049,7 @@ fn host_suspend(mut vm: Vm, call_id: u64, path: str, args_json: str, flags: u32)
         flags: flags,
         settled: false,
     })
-    if vm.resumable { vm.suspended = true }
+    if vm.resumable && !vm.batch_calls { vm.suspended = true }
     val_obj(pid)
 }
 
