@@ -149,7 +149,8 @@ struct VmLimits {
 
 /// How a host call receives a program function or promise: `functions_mode` is 0 error, 1 drop,
 /// 2 mark, 3 source, and `promises_mode` is 0 error, 1 await.
-copy struct TranslateCfg {
+@derive(Copy)
+struct TranslateCfg {
     functions_mode: u32
     promises_mode: u32
 }
@@ -390,7 +391,8 @@ fn diag_build_line_starts(source: str) -> Vec<u32> {
 // ---------------------------------------------------------------------------
 
 /// A lowered-source replacement that changed a line's UTF-16 length.
-copy struct PosShift {
+@derive(Copy)
+struct PosShift {
     start: u32
     end: u32
     end_line: u32
@@ -398,7 +400,8 @@ copy struct PosShift {
 }
 
 /// Added code in a lowered source reported at byte offset `to` of the lowered text.
-copy struct PosAnchor {
+@derive(Copy)
+struct PosAnchor {
     start: u32
     end: u32
     to: u32

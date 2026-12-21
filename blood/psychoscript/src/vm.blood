@@ -106,7 +106,8 @@ const FRAME_NO_CLOSURE: u32 = 0xFFFFFFFFu32
 /// and `callee` an `OP_CALL` site left under the arguments (2), or nothing at all (0) for every
 /// other way a frame is pushed, whose caller keeps its slot at or above `base`. `OP_RETURN` writes
 /// the value there and cuts the stack, so a call and its return cost no temporary at all.
-copy struct Frame {
+@derive(Copy)
+struct Frame {
     proto_id: u32
     pc: u32
     base: u32
@@ -1866,7 +1867,8 @@ fn vm_call1(mut vm: Vm, callee: Slot, this_val: Slot, arg0: Slot) -> Option<Slot
 /// Everything a call needs is fixed for as long as the closure is alive - its prototype, its
 /// local and parameter counts, its closure arena index and (for an arrow function) the `this` it
 /// captured - so one preparation answers a whole walk.
-copy struct VmFastCb {
+@derive(Copy)
+struct VmFastCb {
     callee: Slot
     this_val: Slot
     proto_id: u32
@@ -8405,7 +8407,8 @@ const TV_NO_OID: u32 = 0xffff_ffffu32
 /// that may run a getter, a builtin or host code, and every unwind). Pure arithmetic, pure local
 /// traffic and a plain closure call cannot detach a buffer or run a collector, which is what keeps
 /// the entries hot across a numeric kernel's `multiply(out, a, b)`-shaped inner calls.
-copy struct TvCache {
+@derive(Copy)
+struct TvCache {
     oid0: u32
     len0: u64
     off0: u64

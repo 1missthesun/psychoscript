@@ -124,7 +124,8 @@ const LBL_KIND_FROM: u8 = 2u8
 // -- structs ------------------------------------------------------------------------------
 
 /// One own property. `val` holds either the value or, with `PROP_ACCESSOR`, `Slot { raw: accessor_id.to_u64() }`.
-copy struct Prop {
+@derive(Copy)
+struct Prop {
     key: u32,
     is_sym: bool,
     flags: u8,
@@ -132,7 +133,8 @@ copy struct Prop {
 }
 
 /// A key as `Object.keys` reports it: a string id or a symbol id.
-copy struct PropKey {
+@derive(Copy)
+struct PropKey {
     key: u32,
     is_sym: bool,
 }
@@ -184,7 +186,8 @@ struct BoundObj {
 }
 
 /// A getter/setter pair, named by `Slot { raw: accessor_id.to_u64() }` in a `PROP_ACCESSOR` property.
-copy struct AccessorObj {
+@derive(Copy)
+struct AccessorObj {
     get: Slot,
     set: Slot,
 }
@@ -195,7 +198,8 @@ copy struct AccessorObj {
 /// `seq` is a monotonic insertion sequence number handed out by `OrderedMapObj.next_seq`. Entries
 /// are strictly ascending by it (compaction copies survivors intact), which lets a live iterator
 /// find the next entry after the last one it visited even once compaction has shifted indices.
-copy struct MapEntry {
+@derive(Copy)
+struct MapEntry {
     key: Slot,
     val: Slot,
     key_hash: u64,
@@ -286,7 +290,8 @@ struct BytesStorage {
 }
 
 /// A TypedArray / DataView view over `BytesStorage` `store_id`.
-copy struct TypedViewObj {
+@derive(Copy)
+struct TypedViewObj {
     store_id: u32,
     byte_offset: u64,
     byte_len: u64,
@@ -368,14 +373,16 @@ struct TextDecoderObj {
 }
 
 /// One labeled span inside a LBL_KIND_TEXT value, measured in UTF-16 code units.
-copy struct TextPart {
+@derive(Copy)
+struct TextPart {
     start: u32,
     end: u32,
     set: u32,
 }
 
 /// One input recorded on a LBL_KIND_FROM derivation origin: unlabeled value + its label set.
-copy struct OriginInput {
+@derive(Copy)
+struct OriginInput {
     val: Slot,
     set: u32,
 }

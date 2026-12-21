@@ -52,7 +52,8 @@ const SYM_COUNT: u32 = 4u32
 /// The largest magnitude a BigIntVal may hold, in bits.
 const BIG_MAX_BITS: u64 = (1u64 << 20u64) - 64u64
 
-copy struct Slot { raw: u64 }
+@derive(Copy)
+struct Slot { raw: u64 }
 
 /// A number slot. Every NaN (of any payload or sign) becomes the one canonical SLOT_NAN.
 @inline

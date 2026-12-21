@@ -55,7 +55,8 @@ struct SecretRevealed {
     secrets: Vec<Vec<u8>>
 }
 
-copy struct ByteRange {
+@derive(Copy)
+struct ByteRange {
     start: u64
     end: u64
 }

@@ -632,10 +632,10 @@ priv fn os_exec_posix_pipe(
             }
             let reg_ok: bool = try {
                 if in_w >= 0i32 {
-                    std.sys.Poll.register(mut poller, in_w, std.sys.Token { raw: 0u64 }, std.sys.interest(std.sys.WRITABLE))?
+                    std.sys.Poll.register(mut poller, in_w, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Writable))?
                 }
-                std.sys.Poll.register(mut poller, out_r, std.sys.Token { raw: 1u64 }, std.sys.interest(std.sys.READABLE))?
-                std.sys.Poll.register(mut poller, err_r, std.sys.Token { raw: 2u64 }, std.sys.interest(std.sys.READABLE))?
+                std.sys.Poll.register(mut poller, out_r, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                std.sys.Poll.register(mut poller, err_r, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
@@ -989,7 +989,7 @@ priv fn os_sys_http_exchange_impl(
         .None
     }
     let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
-        .Ok(std.sys.Net.connect(addr, port.to_u16(), to_opt)?)
+        .Ok(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port.to_u16()), to_opt)?)
     } catch {
         e => .Err(e),
     }

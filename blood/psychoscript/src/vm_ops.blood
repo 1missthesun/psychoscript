@@ -888,7 +888,8 @@ fn ops_is_opaque(vm: Vm, s: Slot) -> bool {
 
 /// One conversion method call: `ok` is false when the property was missing or not callable, and
 /// the enclosing Option is None when the call threw.
-copy struct OpsCall {
+@derive(Copy)
+struct OpsCall {
     ok: bool,
     val: Slot,
 }

@@ -1852,13 +1852,15 @@ priv fn bi_big_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Sl
 // Date: proleptic Gregorian calendar arithmetic (Howard Hinnant), all UTC
 // ---------------------------------------------------------------------------
 
-copy struct BiDateCivil {
+@derive(Copy)
+struct BiDateCivil {
     year: i64,
     month: i64,
     date: i64,
 }
 
-copy struct BiDateFields {
+@derive(Copy)
+struct BiDateFields {
     year: i64,
     month: i64,
     date: i64,

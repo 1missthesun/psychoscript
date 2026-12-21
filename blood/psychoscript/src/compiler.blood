@@ -275,7 +275,8 @@ const COMP_PATCH_B: u32 = 0x8000_0000u32
 // ---------------------------------------------------------------------------
 
 /// One recognised `arr[key]` index shape.
-copy struct ElemKey {
+@derive(Copy)
+struct ElemKey {
     /// `COMP_ELEM_*`, or `COMP_ELEM_NONE` when the expression takes the general path.
     kind: u8
     /// The constant index, or the index local.
@@ -289,7 +290,8 @@ copy struct ElemKey {
 }
 
 /// One local binding of the frame being compiled.
-copy struct LocalVar {
+@derive(Copy)
+struct LocalVar {
     name: u32
     slot: u32
     kind: u8
@@ -309,7 +311,8 @@ copy struct LocalVar {
 }
 
 /// One open block scope: the `locals` length at entry.
-copy struct BlockScope {
+@derive(Copy)
+struct BlockScope {
     start: u32
     kind: u8
 }
@@ -328,7 +331,8 @@ struct LoopCtx {
 }
 
 /// One open `try` region.
-copy struct TryCtx {
+@derive(Copy)
+struct TryCtx {
     handlers: u32
     has_finally: bool
     fin_block: u32
@@ -361,13 +365,15 @@ struct FnState {
 
 /// One capture-table row: `name` (used by a nested function of `key`, or merely
 /// used somewhere inside `key` for the `uses` table).
-copy struct CapName {
+@derive(Copy)
+struct CapName {
     key: u64
     name: u32
 }
 
 /// A resolved identifier: a local of frame `level` (an index into `Comp.fns`).
-copy struct RefHit {
+@derive(Copy)
+struct RefHit {
     found: bool
     level: u32
     li: u32

@@ -11,15 +11,18 @@ namespace ps;
 // ---------------------------------------------------------------- frame and prototype data
 
 /// One decoded instruction. `a` and `b` are opcode-defined operands, never pointers.
-copy struct Inst { op: u8, a: u32, b: u32 }
+@derive(Copy)
+struct Inst { op: u8, a: u32, b: u32 }
 
 /// How one upvalue of a closure is made: the parent frame's local slot `idx` (`is_local`), or
 /// the parent closure's upvalue `idx`.
-copy struct Capture { is_local: bool, idx: u32 }
+@derive(Copy)
+struct Capture { is_local: bool, idx: u32 }
 
 /// One active try region on a frame: control resumes at `pc` (a catch or finally body), the
 /// operand stack is cut back to `sp`, and `frame_idx` names the frame that owns the region.
-copy struct Handler { pc: u32, sp: u32, is_finally: bool, frame_idx: u32 }
+@derive(Copy)
+struct Handler { pc: u32, sp: u32, is_finally: bool, frame_idx: u32 }
 
 /// A template literal's tag site: one `StrId` per cooked chunk (`-1` when an escape made the
 /// cooked text invalid, which reads as `undefined`) and one per raw chunk.

@@ -2482,6 +2482,8 @@ test "thermite PR386: diag_line_col_indexed matches diag_line_col byte-for-byte 
 /// Mock worker-shareable `std.sys.Env` layer (mirrors Thermite's `WorkerEnv` in `apply_worker_host.blood`).
 priv layer TthWorkerEnv: std.sys.Env {
     fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
     fn arg(_i: u64) -> Option<str> { .None }
     fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
@@ -2501,7 +2503,7 @@ priv layer TthWorkerProcess: std.sys.Process {
 }
 
 test "thermite PR386: ps.run_direct runs process.exec in true parallel across fork workers on stock Blood 0.0.2" {
-    provide { std.tasks.BlockingTasks, ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.SystemFs, TthWorkerEnv, std.sys.SystemRandom, TthWorkerProcess, std.sys.SystemNet, std.sys.SystemDns, std.sys.SystemClock, std.sys.ProcSys } {
+    provide { std.tasks.BlockingTasks, ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.SystemFs, TthWorkerEnv, std.sys.Random.Live, TthWorkerProcess, std.sys.SystemNet, std.sys.Dns.Live, std.sys.SystemClock, std.sys.ProcSys } {
         let tok: str = ps.Secrets.seal(std.bytes.of_str("worker_pipe_secret"))
         let t0: u64 = std.sys.Clock.now()
         let ok_sleep1: bool = false

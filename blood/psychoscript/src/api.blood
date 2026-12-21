@@ -109,7 +109,8 @@ fn ps.Value.text(v: ps.Value) -> Option<str> {
 // Hooks & Diagnostics (matching thermite's runtime/hooks.blood)
 // ---------------------------------------------------------------------------
 
-copy enum ps.DecisionKind {
+@derive(Copy)
+enum ps.DecisionKind {
     Branch,
     Logical,
     Nullish,
@@ -270,7 +271,8 @@ layer ps.InternalSecrets: ps.Secrets {
 // RunSpec, Script, Outcome (matching thermite's runtime/run.blood)
 // ---------------------------------------------------------------------------
 
-copy enum ps.Purpose { Program, Plan, Driver, Fake, Check }
+@derive(Copy)
+enum ps.Purpose { Program, Plan, Driver, Fake, Check }
 
 enum ps.Mode {
     Plan { no_clock: str, no_random: str },
