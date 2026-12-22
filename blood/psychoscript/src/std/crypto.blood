@@ -1,9 +1,11 @@
-/// `ps.std_crypto`: pure-Blood cryptographic primitives for `psychoscript-std`:
-/// - SHA-1 (RFC 3174) + SHA-256 / SHA-384 / SHA-512 (`std.crypto`)
-/// - RFC 2104 HMAC over SHA-1/256/384/512 + constant-time verification
-/// - Per-run `CryptoKeyStore` (`MAX_KEYS = 4096`, random 16-byte hex run prefix)
-/// - Libsodium-compatible `crypto_box_seal` (`sealedBox`): X25519 + HSalsa20 + BLAKE2b-24 + XSalsa20-Poly1305
-/// - RFC 9562 UUID v4 & unbiased rejection-sampling `randomSecret`
+/// `ps.std_crypto`: pure-Blood cryptographic primitives for `psychoscript-std`.
+///
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change. The SHA-1/256/384/512, HMAC, X25519, BLAKE2b, Poly1305, and
+/// constant-time comparison primitives delegate directly to `std.crypto` (itself
+/// pre-alpha and unaudited). HSalsa20, Salsa20, and the XSalsa20-Poly1305 glue
+/// used for libsodium-compatible `crypto_box_seal` (`sealedBox`) live here because
+/// `std.crypto` provides ChaCha20 rather than Salsa20.
 namespace ps;
 
 priv const STD_HASH_SHA1: u8 = 1u8
@@ -18,7 +20,7 @@ priv const STD_MAX_SEALED_BOX_BYTES: u64 = 1_048_576u64 // 1 MiB
 priv const STD_SEALED_BOX_OVERHEAD: u64 = 48u64         // 32 sender_pub + 16 Poly1305 tag
 
 // ---------------------------------------------------------------------------
-// Little-endian / big-endian load/store helpers + constant-time eq
+// Byte helpers & std.crypto delegation
 // ---------------------------------------------------------------------------
 
 @overflow(wrap)
@@ -27,38 +29,8 @@ priv fn sc_rotl32(x: u32, n: u32) -> u32 {
     if s == 0u32 { x } else { (x << s) | (x >> (32u32 - s)) }
 }
 
-@overflow(wrap)
-priv fn sc_rotr64(x: u64, n: u64) -> u64 {
-    let s: u64 = n & 63u64
-    if s == 0u64 { x } else { (x >> s) | (x << (64u64 - s)) }
-}
-
-@overflow(wrap)
 priv fn sc_load_u32_le(b: [u8], off: u64) -> u32 {
-    b[off].to_u32()
-        | (b[off + 1u64].to_u32() << 8u32)
-        | (b[off + 2u64].to_u32() << 16u32)
-        | (b[off + 3u64].to_u32() << 24u32)
-}
-
-@overflow(wrap)
-priv fn sc_load_u32_be(b: [u8], off: u64) -> u32 {
-    (b[off].to_u32() << 24u32)
-        | (b[off + 1u64].to_u32() << 16u32)
-        | (b[off + 2u64].to_u32() << 8u32)
-        | b[off + 3u64].to_u32()
-}
-
-@overflow(wrap)
-priv fn sc_load_u64_le(b: [u8], off: u64) -> u64 {
-    b[off].to_u64()
-        | (b[off + 1u64].to_u64() << 8u64)
-        | (b[off + 2u64].to_u64() << 16u64)
-        | (b[off + 3u64].to_u64() << 24u64)
-        | (b[off + 4u64].to_u64() << 32u64)
-        | (b[off + 5u64].to_u64() << 40u64)
-        | (b[off + 6u64].to_u64() << 48u64)
-        | (b[off + 7u64].to_u64() << 56u64)
+    std.bytes.load_u32_le(b, off)
 }
 
 @overflow(wrap)
@@ -69,105 +41,28 @@ priv fn sc_store_u32_le(mut out: Vec<u8>, off: u64, v: u32) {
     out[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
 }
 
-@overflow(wrap)
-priv fn sc_store_u32_be(mut out: Vec<u8>, off: u64, v: u32) {
-    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
-    out[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
-    out[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
-    out[off + 3u64] = (v & 0xFFu32).to_u8()
-}
-
-@overflow(wrap)
-priv fn sc_store_u64_le(mut out: Vec<u8>, off: u64, v: u64) {
-    for i in 0..8u64 {
-        out[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
-    }
-}
-
-priv fn sc_ct_eq(a: [u8], b: [u8]) -> bool {
-    if a.len != b.len { return false }
-    let diff: u8 = 0u8
-    for i in 0..a.len {
-        diff = diff | (a[i] ^ b[i])
-    }
-    diff == 0u8
-}
-
-// ---------------------------------------------------------------------------
-// SHA-1 (RFC 3174) + SHA-256 / SHA-384 / SHA-512 + HMAC
-// ---------------------------------------------------------------------------
-
-@overflow(wrap)
-priv fn sc_sha1(data: [u8]) -> Vec<u8> {
-    let h0: u32 = 0x67452301u32
-    let h1: u32 = 0xEFCDAB89u32
-    let h2: u32 = 0x98BADCFEu32
-    let h3: u32 = 0x10325476u32
-    let h4: u32 = 0xC3D2E1F0u32
-
-    let msg: Vec<u8> = []
-    for i in 0..data.len { msg.push(data[i]) }
-    let bit_len: u64 = data.len * 8u64
-    msg.push(0x80u8)
-    while (msg.len() % 64u64) != 56u64 { msg.push(0u8) }
-    for i in 0..8u64 {
-        let shift: u64 = (7u64 - i) * 8u64
-        msg.push(((bit_len >> shift) & 0xFFu64).to_u8())
-    }
-
-    let w: Vec<u32> = Vec.filled(80u64, 0u32)
-    let blocks: u64 = msg.len() / 64u64
-    let sl: [u8] = msg.view_of()
-    for bi in 0..blocks {
-        let base: u64 = bi * 64u64
-        for t in 0..16u64 {
-            w[t] = sc_load_u32_be(sl, base + t * 4u64)
-        }
-        for t in 16u64..80u64 {
-            w[t] = sc_rotl32(w[t - 3u64] ^ w[t - 8u64] ^ w[t - 14u64] ^ w[t - 16u64], 1u32)
-        }
-        let a: u32 = h0
-        let b: u32 = h1
-        let c: u32 = h2
-        let d: u32 = h3
-        let e: u32 = h4
-        for t in 0..80u64 {
-            let f: u32 = 0u32
-            let k: u32 = 0u32
-            if t < 20u64 {
-                f = (b & c) | ((~b) & d)
-                k = 0x5A827999u32
-            } else if t < 40u64 {
-                f = b ^ c ^ d
-                k = 0x6ED9EBA1u32
-            } else if t < 60u64 {
-                f = (b & c) | (b & d) | (c & d)
-                k = 0x8F1BBCDCu32
-            } else {
-                f = b ^ c ^ d
-                k = 0xCA62C1D6u32
-            }
-            let tmp: u32 = sc_rotl32(a, 5u32) + f + e + k + w[t]
-            e = d
-            d = c
-            c = sc_rotl32(b, 30u32)
-            b = a
-            a = tmp
-        }
-        h0 = h0 + a
-        h1 = h1 + b
-        h2 = h2 + c
-        h3 = h3 + d
-        h4 = h4 + e
-    }
-
-    let out: Vec<u8> = Vec.filled(20u64, 0u8)
-    sc_store_u32_be(mut out, 0u64, h0)
-    sc_store_u32_be(mut out, 4u64, h1)
-    sc_store_u32_be(mut out, 8u64, h2)
-    sc_store_u32_be(mut out, 12u64, h3)
-    sc_store_u32_be(mut out, 16u64, h4)
+priv fn sc_copy_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len)
+    for i in 0..src.len { out.push(src[i]) }
     out
+}
+
+priv fn sc_to_arr32(src: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let n: u64 = if src.len < 32u64 { src.len } else { 32u64 }
+    for i in 0..n { out[i] = src[i] }
+    out
+}
+
+/// Constant-time byte-slice comparison via `std.crypto.ct_eq`.
+priv fn sc_ct_eq(a: [u8], b: [u8]) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn sc_is_all_zero(bs: [u8]) -> bool {
+    let acc: u8 = 0u8
+    for i in 0..bs.len { acc = acc | bs[i] }
+    acc == 0u8
 }
 
 priv fn sc_hash_parse(name: str) -> Option<u8> {
@@ -179,48 +74,79 @@ priv fn sc_hash_parse(name: str) -> Option<u8> {
     .None
 }
 
-priv fn sc_hash_block_len(alg: u8) -> u64 {
-    if alg == STD_HASH_SHA384 || alg == STD_HASH_SHA512 { 128u64 } else { 64u64 }
-}
-
+/// Computes SHA-1 (legacy compatibility only), SHA-256, SHA-384, or SHA-512 via `std.crypto`.
+/// Unaudited pre-alpha implementation.
 priv fn sc_digest(alg: u8, data: [u8]) -> Vec<u8> {
-    if alg == STD_HASH_SHA1 { return sc_sha1(data) }
+    if alg == STD_HASH_SHA1 {
+        if data.len >= (1u64 << 61u64) { return [] }
+        let d: [u8; 20] = std.crypto.sha1(data)
+        return sc_copy_vec(d)
+    }
     if alg == STD_HASH_SHA256 {
         let d: [u8; 32] = std.crypto.sha256(data)
-        let out: Vec<u8> = []
-        for i in 0..32u64 { out.push(d[i]) }
-        return out
+        return sc_copy_vec(d)
     }
     if alg == STD_HASH_SHA384 {
         let d: [u8; 48] = std.crypto.sha384(data)
-        let out: Vec<u8> = []
-        for i in 0..48u64 { out.push(d[i]) }
-        return out
+        return sc_copy_vec(d)
     }
     let d: [u8; 64] = std.crypto.sha512(data)
-    let out: Vec<u8> = []
-    for i in 0..64u64 { out.push(d[i]) }
-    out
+    sc_copy_vec(d)
 }
 
+/// Computes RFC 2104 HMAC over SHA-1/256/384/512 via `std.crypto`.
+/// Unaudited pre-alpha implementation.
 priv fn sc_hmac(alg: u8, key: [u8], data: [u8]) -> Vec<u8> {
-    let bsz: u64 = sc_hash_block_len(alg)
-    let kblock: Vec<u8> = Vec.filled(bsz, 0u8)
-    if key.len > bsz {
-        let hk: Vec<u8> = sc_digest(alg, key)
-        for i in 0..hk.len() { kblock[i] = hk[i] }
-    } else {
-        for i in 0..key.len { kblock[i] = key[i] }
+    if alg == STD_HASH_SHA1 {
+        let d: [u8; 20] = std.crypto.hmac_sha1(key, data)
+        return sc_copy_vec(d)
     }
-    let inner: Vec<u8> = []
-    for i in 0..bsz { inner.push(kblock[i] ^ 0x36u8) }
-    for i in 0..data.len { inner.push(data[i]) }
-    let ih: Vec<u8> = sc_digest(alg, inner.view_of())
+    if alg == STD_HASH_SHA256 {
+        let d: [u8; 32] = std.crypto.hmac_sha256(key, data)
+        return sc_copy_vec(d)
+    }
+    if alg == STD_HASH_SHA384 {
+        let d: [u8; 48] = std.crypto.hmac_sha384(key, data)
+        return sc_copy_vec(d)
+    }
+    let d: [u8; 64] = std.crypto.hmac_sha512(key, data)
+    sc_copy_vec(d)
+}
 
-    let outer: Vec<u8> = []
-    for i in 0..bsz { outer.push(kblock[i] ^ 0x5cu8) }
-    for i in 0..ih.len() { outer.push(ih[i]) }
-    sc_digest(alg, outer.view_of())
+/// X25519 (RFC 7748) scalar multiplication via `std.crypto.x25519`.
+/// Unaudited pre-alpha implementation.
+priv fn sc_x25519(scalar: [u8], u_coord: [u8]) -> Vec<u8> {
+    let out: [u8; 32] = std.crypto.x25519(sc_to_arr32(scalar), sc_to_arr32(u_coord))
+    sc_copy_vec(out)
+}
+
+/// X25519 public key derivation via `std.crypto.x25519_public`.
+/// Unaudited pre-alpha implementation.
+priv fn sc_x25519_public(scalar: [u8]) -> Vec<u8> {
+    let out: [u8; 32] = std.crypto.x25519_public(sc_to_arr32(scalar))
+    sc_copy_vec(out)
+}
+
+/// Poly1305 (RFC 8439) 16-byte MAC via `std.crypto.poly1305_mac`.
+/// Unaudited pre-alpha implementation.
+priv fn sc_poly1305(key32: [u8], msg: [u8]) -> Vec<u8> {
+    let tag: [u8; 16] = [0u8; 16]
+    std.crypto.poly1305_mac(sc_to_arr32(key32), msg, mut tag)
+    sc_copy_vec(tag)
+}
+
+/// Unkeyed BLAKE2b (`1 <= out_len <= 64`) via `std.crypto.blake2b`.
+/// Unaudited pre-alpha implementation.
+priv fn sc_blake2b(out_len: u64, data: [u8]) -> Vec<u8> {
+    let res: Result<Vec<u8>, std.crypto.Blake2bError> = try {
+        .Ok(std.crypto.blake2b(data, out_len)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -266,192 +192,8 @@ priv fn sc_keystore_lookup(ks: CryptoKeyStore, id_str: str) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Blood X25519 (RFC 7748, GF(2^255 - 19), 16x i64 limbs, constant-time)
-// ---------------------------------------------------------------------------
-
-@overflow(wrap)
-priv fn sc_fe_zero() -> Vec<i64> { Vec.filled(16u64, 0i64) }
-
-@overflow(wrap)
-priv fn sc_fe_one() -> Vec<i64> {
-    let f: Vec<i64> = Vec.filled(16u64, 0i64)
-    f[0u64] = 1i64
-    f
-}
-
-@overflow(wrap)
-priv fn sc_fe_unpack(b: [u8]) -> Vec<i64> {
-    let o: Vec<i64> = Vec.filled(16u64, 0i64)
-    for i in 0..16u64 {
-        o[i] = b[2u64 * i].to_i64() + (b[2u64 * i + 1u64].to_i64() << 8i64)
-    }
-    o[15u64] = o[15u64] & 0x7FFFi64
-    o
-}
-
-@overflow(wrap)
-priv fn sc_fe_carry(mut o: Vec<i64>) {
-    for i in 0..16u64 {
-        o[i] = o[i] + 65536i64
-        let c: i64 = o[i] >> 16i64
-        if i < 15u64 {
-            o[i + 1u64] = o[i + 1u64] + c - 1i64
-        } else {
-            o[0u64] = o[0u64] + 38i64 * (c - 1i64)
-        }
-        o[i] = o[i] - (c << 16i64)
-    }
-}
-
-@overflow(wrap)
-priv fn sc_fe_cswap(mut p: Vec<i64>, mut q: Vec<i64>, b: i64) {
-    let c: i64 = ~(b - 1i64)
-    for i in 0..16u64 {
-        let t: i64 = c & (p[i] ^ q[i])
-        p[i] = p[i] ^ t
-        q[i] = q[i] ^ t
-    }
-}
-
-@overflow(wrap)
-priv fn sc_fe_add(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
-    let o: Vec<i64> = Vec.filled(16u64, 0i64)
-    for i in 0..16u64 { o[i] = a[i] + b[i] }
-    o
-}
-
-@overflow(wrap)
-priv fn sc_fe_sub(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
-    let o: Vec<i64> = Vec.filled(16u64, 0i64)
-    for i in 0..16u64 { o[i] = a[i] - b[i] }
-    o
-}
-
-@overflow(wrap)
-priv fn sc_fe_mul(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
-    let t: Vec<i64> = Vec.filled(31u64, 0i64)
-    for i in 0..16u64 {
-        for j in 0..16u64 {
-            t[i + j] = t[i + j] + a[i] * b[j]
-        }
-    }
-    let o: Vec<i64> = Vec.filled(16u64, 0i64)
-    for i in 0..15u64 {
-        o[i] = t[i] + 38i64 * t[i + 16u64]
-    }
-    o[15u64] = t[15u64]
-    sc_fe_carry(mut o)
-    sc_fe_carry(mut o)
-    o
-}
-
-@overflow(wrap)
-priv fn sc_fe_sq(a: Vec<i64>) -> Vec<i64> { sc_fe_mul(a, a) }
-
-@overflow(wrap)
-priv fn sc_fe_inv(i_in: Vec<i64>) -> Vec<i64> {
-    let c: Vec<i64> = i_in.clone()
-    let a: i64 = 253i64
-    while a >= 0i64 {
-        c = sc_fe_sq(c)
-        if a != 2i64 && a != 4i64 {
-            c = sc_fe_mul(c, i_in)
-        }
-        a -= 1i64
-    }
-    c
-}
-
-@overflow(wrap)
-priv fn sc_fe_pack(n: Vec<i64>) -> Vec<u8> {
-    let t: Vec<i64> = n.clone()
-    sc_fe_carry(mut t)
-    sc_fe_carry(mut t)
-    sc_fe_carry(mut t)
-    let m: Vec<i64> = Vec.filled(16u64, 0i64)
-    for _ in 0..2u64 {
-        m[0u64] = t[0u64] - 0xFFEDi64
-        for i in 1u64..15u64 {
-            m[i] = t[i] - 0xFFFFi64 - ((m[i - 1u64] >> 16i64) & 1i64)
-            m[i - 1u64] = m[i - 1u64] & 0xFFFFi64
-        }
-        m[15u64] = t[15u64] - 0x7FFFi64 - ((m[14u64] >> 16i64) & 1i64)
-        let b: i64 = (m[15u64] >> 16i64) & 1i64
-        m[14u64] = m[14u64] & 0xFFFFi64
-        sc_fe_cswap(mut t, mut m, 1i64 - b)
-    }
-    let out: Vec<u8> = Vec.filled(32u64, 0u8)
-    for i in 0..16u64 {
-        out[2u64 * i] = (t[i] & 0xFFi64).to_u8()
-        out[2u64 * i + 1u64] = ((t[i] >> 8i64) & 0xFFi64).to_u8()
-    }
-    out
-}
-
-@overflow(wrap)
-priv fn sc_x25519(scalar: [u8], u_coord: [u8]) -> Vec<u8> {
-    let z: Vec<u8> = Vec.filled(32u64, 0u8)
-    for i in 0..32u64 { z[i] = scalar[i] }
-    z[0u64] = z[0u64] & 248u8
-    z[31u64] = (z[31u64] & 127u8) | 64u8
-
-    let x: Vec<i64> = sc_fe_unpack(u_coord)
-    let a: Vec<i64> = sc_fe_one()
-    let b: Vec<i64> = x.clone()
-    let c: Vec<i64> = sc_fe_zero()
-    let d: Vec<i64> = sc_fe_one()
-    let a24: Vec<i64> = sc_fe_zero()
-    a24[0u64] = 0xDB41i64
-    a24[1u64] = 1i64
-
-    let bit: i64 = 254i64
-    while bit >= 0i64 {
-        let byte_idx: u64 = (bit >> 3i64).to_u64()
-        let bit_idx: u8 = (bit & 7i64).to_u8()
-        let r: i64 = ((z[byte_idx] >> bit_idx) & 1u8).to_i64()
-        sc_fe_cswap(mut a, mut b, r)
-        sc_fe_cswap(mut c, mut d, r)
-        let e: Vec<i64> = sc_fe_add(a, c)
-        a = sc_fe_sub(a, c)
-        c = sc_fe_add(b, d)
-        b = sc_fe_sub(b, d)
-        d = sc_fe_sq(e)
-        let f: Vec<i64> = sc_fe_sq(a)
-        a = sc_fe_mul(c, a)
-        c = sc_fe_mul(b, e)
-        e = sc_fe_add(a, c)
-        a = sc_fe_sub(a, c)
-        b = sc_fe_sq(a)
-        c = sc_fe_sub(d, f)
-        a = sc_fe_mul(c, a24)
-        a = sc_fe_add(a, d)
-        c = sc_fe_mul(c, a)
-        a = sc_fe_mul(d, f)
-        d = sc_fe_mul(b, x)
-        b = sc_fe_sq(e)
-        sc_fe_cswap(mut a, mut b, r)
-        sc_fe_cswap(mut c, mut d, r)
-        bit -= 1i64
-    }
-    let inv_c: Vec<i64> = sc_fe_inv(c)
-    let res: Vec<i64> = sc_fe_mul(a, inv_c)
-    sc_fe_pack(res)
-}
-
-priv fn sc_x25519_public(scalar: [u8]) -> Vec<u8> {
-    let base: Vec<u8> = Vec.filled(32u64, 0u8)
-    base[0u64] = 9u8
-    sc_x25519(scalar, base.view_of())
-}
-
-priv fn sc_is_all_zero(bs: [u8]) -> bool {
-    let acc: u8 = 0u8
-    for i in 0..bs.len { acc = acc | bs[i] }
-    acc == 0u8
-}
-
-// ---------------------------------------------------------------------------
 // Salsa20 / HSalsa20 (20 rounds, "expand 32-byte k")
+// Unaudited pre-alpha; retained because `std.crypto` ships ChaCha20, not Salsa20.
 // ---------------------------------------------------------------------------
 
 @overflow(wrap)
@@ -537,237 +279,53 @@ priv fn sc_salsa20_block(key: [u8], nonce8: [u8], counter: u64) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Poly1305 (RFC 8439, 26-bit limbs, constant-time)
+// XSalsa20-Poly1305 & libsodium-compatible crypto_box_seal (UNAUDITED)
 // ---------------------------------------------------------------------------
 
-@overflow(wrap)
-priv fn sc_poly1305(key32: [u8], msg: [u8]) -> Vec<u8> {
-    let t0: u32 = sc_load_u32_le(key32, 0u64)
-    let t1: u32 = sc_load_u32_le(key32, 4u64)
-    let t2: u32 = sc_load_u32_le(key32, 8u64)
-    let t3: u32 = sc_load_u32_le(key32, 12u64)
-
-    let r0: u64 = (t0 & 0x03FF_FFFFu32).to_u64()
-    let r1: u64 = (((t0 >> 26u32) | (t1 << 6u32)) & 0x03FF_FF03u32).to_u64()
-    let r2: u64 = (((t1 >> 20u32) | (t2 << 12u32)) & 0x03FF_C0FFu32).to_u64()
-    let r3: u64 = (((t2 >> 14u32) | (t3 << 18u32)) & 0x03F0_3FFFu32).to_u64()
-    let r4: u64 = ((t3 >> 8u32) & 0x000F_FFFFu32).to_u64()
-
-    let s1: u64 = r1 * 5u64
-    let s2: u64 = r2 * 5u64
-    let s3: u64 = r3 * 5u64
-    let s4: u64 = r4 * 5u64
-
-    let h0: u64 = 0u64
-    let h1: u64 = 0u64
-    let h2: u64 = 0u64
-    let h3: u64 = 0u64
-    let h4: u64 = 0u64
-
-    let pos: u64 = 0u64
-    let blk: Vec<u8> = Vec.filled(16u64, 0u8)
-    while pos < msg.len {
-        let rem: u64 = msg.len - pos
-        let take: u64 = if rem >= 16u64 { 16u64 } else { rem }
-        for i in 0..16u64 { blk[i] = 0u8 }
-        for i in 0..take { blk[i] = msg[pos + i] }
-        let hibit: u64 = if take == 16u64 { 1u64 << 24u64 } else {
-            blk[take] = 1u8
-            0u64
-        }
-        let bsl: [u8] = blk.view_of()
-        let b0: u32 = sc_load_u32_le(bsl, 0u64)
-        let b1: u32 = sc_load_u32_le(bsl, 4u64)
-        let b2: u32 = sc_load_u32_le(bsl, 8u64)
-        let b3: u32 = sc_load_u32_le(bsl, 12u64)
-
-        h0 += (b0 & 0x03FF_FFFFu32).to_u64()
-        h1 += (((b0 >> 26u32) | (b1 << 6u32)) & 0x03FF_FFFFu32).to_u64()
-        h2 += (((b1 >> 20u32) | (b2 << 12u32)) & 0x03FF_FFFFu32).to_u64()
-        h3 += (((b2 >> 14u32) | (b3 << 18u32)) & 0x03FF_FFFFu32).to_u64()
-        h4 += (b3 >> 8u32).to_u64() | hibit
-
-        let d0: u64 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
-        let d1: u64 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
-        let d2: u64 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
-        let d3: u64 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
-        let d4: u64 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
-
-        let c: u64 = d0 >> 26u64; h0 = d0 & 0x03FF_FFFFu64
-        d1 += c; c = d1 >> 26u64; h1 = d1 & 0x03FF_FFFFu64
-        d2 += c; c = d2 >> 26u64; h2 = d2 & 0x03FF_FFFFu64
-        d3 += c; c = d3 >> 26u64; h3 = d3 & 0x03FF_FFFFu64
-        d4 += c; c = d4 >> 26u64; h4 = d4 & 0x03FF_FFFFu64
-        h0 += c * 5u64; c = h0 >> 26u64; h0 = h0 & 0x03FF_FFFFu64
-        h1 += c
+priv fn sc_xor_salsa_stream(subkey: [u8], nonce8: [u8], blk0: [u8], input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(input.len, 0u8)
+    let first: u64 = if input.len < 32u64 { input.len } else { 32u64 }
+    for i in 0..first { out[i] = input[i] ^ blk0[32u64 + i] }
+    let pos: u64 = first
+    let ctr: u64 = 1u64
+    while pos < input.len {
+        let blk: Vec<u8> = sc_salsa20_block(subkey, nonce8, ctr)
+        let rem: u64 = input.len - pos
+        let take: u64 = if rem < 64u64 { rem } else { 64u64 }
+        for i in 0..take { out[pos + i] = input[pos + i] ^ blk[i] }
         pos += take
+        ctr += 1u64
     }
-
-    // Final carry & conditional reduction mod 2^130 - 5
-    let c: u64 = h1 >> 26u64; h1 = h1 & 0x03FF_FFFFu64
-    h2 += c; c = h2 >> 26u64; h2 = h2 & 0x03FF_FFFFu64
-    h3 += c; c = h3 >> 26u64; h3 = h3 & 0x03FF_FFFFu64
-    h4 += c; c = h4 >> 26u64; h4 = h4 & 0x03FF_FFFFu64
-    h0 += c * 5u64; c = h0 >> 26u64; h0 = h0 & 0x03FF_FFFFu64
-    h1 += c
-
-    let g0: u64 = h0 + 5u64; c = g0 >> 26u64; g0 = g0 & 0x03FF_FFFFu64
-    let g1: u64 = h1 + c;    c = g1 >> 26u64; g1 = g1 & 0x03FF_FFFFu64
-    let g2: u64 = h2 + c;    c = g2 >> 26u64; g2 = g2 & 0x03FF_FFFFu64
-    let g3: u64 = h3 + c;    c = g3 >> 26u64; g3 = g3 & 0x03FF_FFFFu64
-    let g4: u64 = h4 + c - (1u64 << 26u64)
-
-    let mask: u64 = (g4 >> 63u64) - 1u64 // all 1s if h >= p, else 0
-    g0 = g0 & mask; g1 = g1 & mask; g2 = g2 & mask; g3 = g3 & mask; g4 = g4 & mask
-    let nmask: u64 = ~mask
-    h0 = (h0 & nmask) | g0
-    h1 = (h1 & nmask) | g1
-    h2 = (h2 & nmask) | g2
-    h3 = (h3 & nmask) | g3
-    h4 = (h4 & nmask) | g4
-
-    let f0: u64 = ((h0 | (h1 << 26u64)) & 0xFFFF_FFFFu64) + sc_load_u32_le(key32, 16u64).to_u64()
-    let f1: u64 = (((h1 >> 6u64) | (h2 << 20u64)) & 0xFFFF_FFFFu64) + sc_load_u32_le(key32, 20u64).to_u64() + (f0 >> 32u64)
-    let f2: u64 = (((h2 >> 12u64) | (h3 << 14u64)) & 0xFFFF_FFFFu64) + sc_load_u32_le(key32, 24u64).to_u64() + (f1 >> 32u64)
-    let f3: u64 = (((h3 >> 18u64) | (h4 << 8u64)) & 0xFFFF_FFFFu64) + sc_load_u32_le(key32, 28u64).to_u64() + (f2 >> 32u64)
-
-    let tag: Vec<u8> = Vec.filled(16u64, 0u8)
-    sc_store_u32_le(mut tag, 0u64, f0.to_u32())
-    sc_store_u32_le(mut tag, 4u64, f1.to_u32())
-    sc_store_u32_le(mut tag, 8u64, f2.to_u32())
-    sc_store_u32_le(mut tag, 12u64, f3.to_u32())
-    tag
-}
-
-// ---------------------------------------------------------------------------
-// BLAKE2b (RFC 7693, unkeyed, 1..=64 bytes output)
-// ---------------------------------------------------------------------------
-
-@overflow(wrap)
-priv fn sc_blake2b_g(mut v: Vec<u64>, a: u64, b: u64, c: u64, d: u64, x: u64, y: u64) {
-    v[a] = v[a] + v[b] + x
-    v[d] = sc_rotr64(v[d] ^ v[a], 32u64)
-    v[c] = v[c] + v[d]
-    v[b] = sc_rotr64(v[b] ^ v[c], 24u64)
-    v[a] = v[a] + v[b] + y
-    v[d] = sc_rotr64(v[d] ^ v[a], 16u64)
-    v[c] = v[c] + v[d]
-    v[b] = sc_rotr64(v[b] ^ v[c], 63u64)
-}
-
-@overflow(wrap)
-priv fn sc_blake2b_compress(mut h: Vec<u64>, blk: [u8], t: u64, last: bool) {
-    let iv: [u64; 8] = [
-        0x6a09e667f3bcc908u64, 0xbb67ae8584caa73bu64,
-        0x3c6ef372fe94f82bu64, 0xa54ff53a5f1d36f1u64,
-        0x510e527fade682d1u64, 0x9b05688c2b3e6c1fu64,
-        0x1f83d9abfb41bd6bu64, 0x5be0cd19137e2179u64,
-    ]
-    let sig: [u64; 160] = [
-        0u64,1u64,2u64,3u64,4u64,5u64,6u64,7u64,8u64,9u64,10u64,11u64,12u64,13u64,14u64,15u64,
-        14u64,10u64,4u64,8u64,9u64,15u64,13u64,6u64,1u64,12u64,0u64,2u64,11u64,7u64,5u64,3u64,
-        11u64,8u64,12u64,0u64,5u64,2u64,15u64,13u64,10u64,14u64,3u64,6u64,7u64,1u64,9u64,4u64,
-        7u64,9u64,3u64,1u64,13u64,12u64,11u64,14u64,2u64,6u64,5u64,10u64,4u64,0u64,15u64,8u64,
-        9u64,0u64,5u64,7u64,2u64,4u64,10u64,15u64,14u64,1u64,11u64,12u64,6u64,8u64,3u64,13u64,
-        2u64,12u64,6u64,10u64,0u64,11u64,8u64,3u64,4u64,13u64,7u64,5u64,15u64,14u64,1u64,9u64,
-        12u64,5u64,1u64,15u64,14u64,13u64,4u64,10u64,0u64,7u64,6u64,3u64,9u64,2u64,8u64,11u64,
-        13u64,11u64,7u64,14u64,12u64,1u64,3u64,9u64,5u64,0u64,15u64,4u64,8u64,6u64,2u64,10u64,
-        6u64,15u64,14u64,9u64,11u64,3u64,0u64,8u64,12u64,2u64,13u64,7u64,1u64,4u64,10u64,5u64,
-        10u64,2u64,8u64,4u64,7u64,6u64,1u64,5u64,15u64,11u64,9u64,14u64,3u64,12u64,13u64,0u64,
-    ]
-    let m: Vec<u64> = Vec.filled(16u64, 0u64)
-    for i in 0..16u64 { m[i] = sc_load_u64_le(blk, i * 8u64) }
-    let v: Vec<u64> = Vec.filled(16u64, 0u64)
-    for i in 0..8u64 { v[i] = h[i]; v[i + 8u64] = iv[i] }
-    v[12u64] = v[12u64] ^ t
-    if last { v[14u64] = ~v[14u64] }
-    for r in 0..12u64 {
-        let sbase: u64 = (r % 10u64) * 16u64
-        sc_blake2b_g(mut v, 0u64, 4u64, 8u64, 12u64, m[sig[sbase + 0u64]], m[sig[sbase + 1u64]])
-        sc_blake2b_g(mut v, 1u64, 5u64, 9u64, 13u64, m[sig[sbase + 2u64]], m[sig[sbase + 3u64]])
-        sc_blake2b_g(mut v, 2u64, 6u64, 10u64, 14u64, m[sig[sbase + 4u64]], m[sig[sbase + 5u64]])
-        sc_blake2b_g(mut v, 3u64, 7u64, 11u64, 15u64, m[sig[sbase + 6u64]], m[sig[sbase + 7u64]])
-        sc_blake2b_g(mut v, 0u64, 5u64, 10u64, 15u64, m[sig[sbase + 8u64]], m[sig[sbase + 9u64]])
-        sc_blake2b_g(mut v, 1u64, 6u64, 11u64, 12u64, m[sig[sbase + 10u64]], m[sig[sbase + 11u64]])
-        sc_blake2b_g(mut v, 2u64, 7u64, 8u64, 13u64, m[sig[sbase + 12u64]], m[sig[sbase + 13u64]])
-        sc_blake2b_g(mut v, 3u64, 4u64, 9u64, 14u64, m[sig[sbase + 14u64]], m[sig[sbase + 15u64]])
-    }
-    for i in 0..8u64 { h[i] = h[i] ^ v[i] ^ v[i + 8u64] }
-}
-
-@overflow(wrap)
-priv fn sc_blake2b(out_len: u64, data: [u8]) -> Vec<u8> {
-    let h: Vec<u64> = [
-        0x6a09e667f3bcc908u64, 0xbb67ae8584caa73bu64,
-        0x3c6ef372fe94f82bu64, 0xa54ff53a5f1d36f1u64,
-        0x510e527fade682d1u64, 0x9b05688c2b3e6c1fu64,
-        0x1f83d9abfb41bd6bu64, 0x5be0cd19137e2179u64,
-    ]
-    h[0u64] = h[0u64] ^ (0x01010000u64 ^ out_len)
-    let blk: Vec<u8> = Vec.filled(128u64, 0u8)
-    let pos: u64 = 0u64
-    if data.len == 0u64 {
-        sc_blake2b_compress(mut h, blk.view_of(), 0u64, true)
-    } else {
-        while pos + 128u64 < data.len {
-            for i in 0..128u64 { blk[i] = data[pos + i] }
-            pos += 128u64
-            sc_blake2b_compress(mut h, blk.view_of(), pos, false)
-        }
-        let rem: u64 = data.len - pos
-        for i in 0..128u64 { blk[i] = 0u8 }
-        for i in 0..rem { blk[i] = data[pos + i] }
-        sc_blake2b_compress(mut h, blk.view_of(), data.len, true)
-    }
-    let full: Vec<u8> = Vec.filled(64u64, 0u8)
-    for i in 0..8u64 { sc_store_u64_le(mut full, i * 8u64, h[i]) }
-    let out: Vec<u8> = []
-    for i in 0..out_len { out.push(full[i]) }
     out
 }
-
-// ---------------------------------------------------------------------------
-// XSalsa20-Poly1305 secretbox & libsodium crypto_box_seal (`sealedBox`)
-// ---------------------------------------------------------------------------
 
 priv fn sc_secretbox(key32: [u8], nonce24: [u8], msg: [u8]) -> Vec<u8> {
     let subkey: Vec<u8> = sc_hsalsa20(key32, nonce24[0u64..16u64])
     let rest: [u8] = nonce24[16u64..24u64]
     let blk0: Vec<u8> = sc_salsa20_block(subkey.view_of(), rest, 0u64)
-    let poly_key: [u8] = blk0.view_of()[0u64..32u64]
-
-    let ct: Vec<u8> = Vec.filled(msg.len, 0u8)
-    let pos: u64 = 0u64
-    // First 32 bytes of msg XOR with blk0[32..64]
-    let first: u64 = if msg.len < 32u64 { msg.len } else { 32u64 }
-    for i in 0..first { ct[i] = msg[i] ^ blk0[32u64 + i] }
-    pos = first
-    let ctr: u64 = 1u64
-    while pos < msg.len {
-        let blk: Vec<u8> = sc_salsa20_block(subkey.view_of(), rest, ctr)
-        let rem: u64 = msg.len - pos
-        let take: u64 = if rem < 64u64 { rem } else { 64u64 }
-        for i in 0..take { ct[pos + i] = msg[pos + i] ^ blk[i] }
-        pos += take
-        ctr += 1u64
-    }
-    let tag: Vec<u8> = sc_poly1305(poly_key, ct.view_of())
-    let out: Vec<u8> = []
+    let ct: Vec<u8> = sc_xor_salsa_stream(subkey.view_of(), rest, blk0.view_of(), msg)
+    let tag: Vec<u8> = sc_poly1305(blk0.view_of()[0u64..32u64], ct.view_of())
+    let out: Vec<u8> = Vec.with_capacity<u8>(16u64 + ct.len())
     for i in 0..16u64 { out.push(tag[i]) }
     for i in 0..ct.len() { out.push(ct[i]) }
     out
 }
 
-/// Deterministic core of `crypto_box_seal` given sender_pub(32), recipient_pub(32), shared(32), msg.
+priv fn sc_sealed_box_nonce(sender_pub: [u8], recipient_pub: [u8]) -> Vec<u8> {
+    let n_in: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 { n_in[i] = sender_pub[i] }
+    for i in 0..32u64 { n_in[32u64 + i] = recipient_pub[i] }
+    sc_blake2b(24u64, n_in)
+}
+
+/// Deterministic core of `crypto_box_seal` given `sender_pub`, `recipient_pub`, `shared` (32 B each), and `msg`.
+/// Unaudited pre-alpha implementation.
 priv fn sc_sealed_box_from_shared(sender_pub: [u8], recipient_pub: [u8], shared: [u8], msg: [u8]) -> Vec<u8> {
-    let zeros16: Vec<u8> = Vec.filled(16u64, 0u8)
-    let key: Vec<u8> = sc_hsalsa20(shared, zeros16.view_of())
-    let n_in: Vec<u8> = []
-    for i in 0..32u64 { n_in.push(sender_pub[i]) }
-    for i in 0..32u64 { n_in.push(recipient_pub[i]) }
-    let nonce: Vec<u8> = sc_blake2b(24u64, n_in.view_of())
+    let zeros16: [u8; 16] = [0u8; 16]
+    let key: Vec<u8> = sc_hsalsa20(shared, zeros16)
+    let nonce: Vec<u8> = sc_sealed_box_nonce(sender_pub, recipient_pub)
     let sb: Vec<u8> = sc_secretbox(key.view_of(), nonce.view_of(), msg)
-    let out: Vec<u8> = []
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64 + sb.len())
     for i in 0..32u64 { out.push(sender_pub[i]) }
     for i in 0..sb.len() { out.push(sb[i]) }
     out
@@ -775,6 +333,7 @@ priv fn sc_sealed_box_from_shared(sender_pub: [u8], recipient_pub: [u8], shared:
 
 /// Seals `msg` to `recipient_pub` (32 bytes) using `ephemeral_priv` (32 random bytes).
 /// Returns `.None` if `recipient_pub` is a point of small order (all-zero X25519 shared secret).
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 priv fn sc_sealed_box_seal_with_ephemeral(ephemeral_priv: [u8], recipient_pub: [u8], msg: [u8]) -> Option<Vec<u8>> {
     if ephemeral_priv.len != 32u64 || recipient_pub.len != 32u64 { return .None }
     let shared: Vec<u8> = sc_x25519(ephemeral_priv, recipient_pub)
@@ -784,6 +343,7 @@ priv fn sc_sealed_box_seal_with_ephemeral(ephemeral_priv: [u8], recipient_pub: [
 }
 
 /// Opens a sealed box with `recipient_priv` (32 bytes) — used to verify round-trip and tamper detection.
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 priv fn sc_sealed_box_open(recipient_priv: [u8], sealed: [u8]) -> Option<Vec<u8>> {
     if recipient_priv.len != 32u64 || sealed.len < STD_SEALED_BOX_OVERHEAD { return .None }
     let sender_pub: [u8] = sealed[0u64..32u64]
@@ -792,37 +352,19 @@ priv fn sc_sealed_box_open(recipient_priv: [u8], sealed: [u8]) -> Option<Vec<u8>
     let recipient_pub: Vec<u8> = sc_x25519_public(recipient_priv)
     let shared: Vec<u8> = sc_x25519(recipient_priv, sender_pub)
     if sc_is_all_zero(shared.view_of()) { return .None }
-    let zeros16: Vec<u8> = Vec.filled(16u64, 0u8)
-    let key: Vec<u8> = sc_hsalsa20(shared.view_of(), zeros16.view_of())
-    let n_in: Vec<u8> = []
-    for i in 0..32u64 { n_in.push(sender_pub[i]) }
-    for i in 0..32u64 { n_in.push(recipient_pub[i]) }
-    let nonce: Vec<u8> = sc_blake2b(24u64, n_in.view_of())
+    let zeros16: [u8; 16] = [0u8; 16]
+    let key: Vec<u8> = sc_hsalsa20(shared.view_of(), zeros16)
+    let nonce: Vec<u8> = sc_sealed_box_nonce(sender_pub, recipient_pub.view_of())
     let subkey: Vec<u8> = sc_hsalsa20(key.view_of(), nonce.view_of()[0u64..16u64])
     let rest: [u8] = nonce.view_of()[16u64..24u64]
     let blk0: Vec<u8> = sc_salsa20_block(subkey.view_of(), rest, 0u64)
-    let poly_key: [u8] = blk0.view_of()[0u64..32u64]
-    let expect_tag: Vec<u8> = sc_poly1305(poly_key, ct)
+    let expect_tag: Vec<u8> = sc_poly1305(blk0.view_of()[0u64..32u64], ct)
     if !sc_ct_eq(expect_tag.view_of(), given_tag) { return .None }
-
-    let plain: Vec<u8> = Vec.filled(ct.len, 0u8)
-    let first: u64 = if ct.len < 32u64 { ct.len } else { 32u64 }
-    for i in 0..first { plain[i] = ct[i] ^ blk0[32u64 + i] }
-    let pos: u64 = first
-    let ctr: u64 = 1u64
-    while pos < ct.len {
-        let blk: Vec<u8> = sc_salsa20_block(subkey.view_of(), rest, ctr)
-        let rem: u64 = ct.len - pos
-        let take: u64 = if rem < 64u64 { rem } else { 64u64 }
-        for i in 0..take { plain[pos + i] = ct[pos + i] ^ blk[i] }
-        pos += take
-        ctr += 1u64
-    }
-    .Some(plain)
+    .Some(sc_xor_salsa_stream(subkey.view_of(), rest, blk0.view_of(), ct))
 }
 
 // ---------------------------------------------------------------------------
-// UUID v4 & rejection-sampling randomSecret helpers
+// UUID v4 formatting
 // ---------------------------------------------------------------------------
 
 priv fn sc_format_uuid_v4(raw16: [u8]) -> str {
