@@ -5765,7 +5765,23 @@ impl<'a, 's> Compiler<'a, 's> {
             self.expr(e)?;
         }
         self.pos = t.span.start;
-        self.emit(Op::Call(1 + t.quasi.expressions.len() as u32));
+        let at = self.emit(Op::Call(1 + t.quasi.expressions.len() as u32));
+        let unwrapped_tag = if self.typescript {
+            unwrap_ts_expr(&t.tag)
+        } else {
+            t.tag.without_parentheses()
+        };
+        if let Some(marker) = match unwrapped_tag {
+            Expression::TemplateLiteral(_) => Some(crate::vm::TEMPLATE_TAG_CALLEE),
+            Expression::TaggedTemplateExpression(_) => Some(crate::vm::TAGGED_TEMPLATE_TAG_CALLEE),
+            _ => None,
+        } {
+            self.f().callees.push((at as u32, marker.into()));
+            let quasi = t.quasi.span.start;
+            if quasi != self.pos {
+                self.f().sites.push((at as u32, [quasi, quasi]));
+            }
+        }
         Ok(())
     }
 

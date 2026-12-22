@@ -1,0 +1,271 @@
+/// C-ABI host callback bridge (`ps.PsHostAbi`, `ps.CAbiOs`) and piped-stdin subprocess runner
+/// (`ps.DirectOs`, `ps.run_direct*` via `std.sys.spawn_io`).
+namespace ps.ffi
+
+/// Anchor entry point for `blood build ps.ffi.entry --cdylib`.
+pub fn entry() {}
+/// The C/Rust side of a host call: one indirect entry point for a function, one for a namespace's
+/// keys. `path` is the dotted path (`tools.git.status`) and `lent_bytes` a non-owned view of a
+/// typed array's storage that the host may read in place for the duration of the call.
+pub shareable extern service ps.PsHostAbi {
+    fn invoke(
+        fp: u64,
+        user_data: u64,
+        call_id: u64,
+        path: [u8],
+        args_json: [u8],
+        lent_bytes: [u8],
+        lent_elem_kind: u32,
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_host"
+    fn ns_keys(
+        fp: u64,
+        user_data: u64,
+        path: [u8],
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_ns_keys"
+    fn label_decide(
+        fp: u64,
+        user_data: u64,
+        decision_json: [u8],
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_label_decide"
+    fn label_derive(
+        fp: u64,
+        user_data: u64,
+        derivation_json: [u8],
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_label_derive"
+    fn fetch_hook(
+        fp: u64,
+        user_data: u64,
+        req_json: [u8],
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_fetch"
+    fn module_hook(
+        fp: u64,
+        user_data: u64,
+        name: [u8],
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_module"
+    fn write_reply(src: [u8]) -> i64 = "ps_c_write_reply"
+    fn reply_len() -> i64 = "ps_c_reply_len"
+    fn take_reply(mut out_buf: [u8]) -> i64 = "ps_c_take_reply"
+    fn read_last_trap(mut out_buf: [u8]) -> i64 = "ps_c_read_last_trap"
+    fn guard_eval(rt: u64, src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_eval"
+    fn guard_compile(rt: u64, src: [u8]) -> i64 = "ps_c_guard_compile"
+    fn guard_eval_compiled(rt: u64, prog_id: u32, mut out_buf: [u8]) -> i64 = "ps_c_guard_eval_compiled"
+    fn guard_eval_resumable(rt: u64, src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_eval_resumable"
+    fn guard_resume_call(rt: u64, call_id: u64, is_err: u32, ek: [u8], vj: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_resume_call"
+    fn guard_snapshot_to_bytes(rt: u64, mut out_buf: [u8]) -> i64 = "ps_c_guard_snapshot_to_bytes"
+    fn guard_snapshot_from_bytes(rt: u64, snap: [u8]) -> i32 = "ps_c_guard_snapshot_from_bytes"
+    fn guard_session_start(rt: u64, src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_session_start"
+    fn guard_session_call(rt: u64, nm: [u8], aj: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_session_call"
+    fn guard_session_eval_module(rt: u64, nm: [u8], src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_session_eval_module"
+    fn guard_trap_self_test(kind: u32) -> i64 = "ps_c_guard_trap_self_test"
+}
+
+/// Runs a child process via `std.sys.spawn_io` (OS-pipe stdin, deadlock-free interleaved draining,
+/// separate raw-byte stdout/stderr capture, own process group, scoped `SIGPIPE` handling, and
+/// `timeout_ns`), falling back to `os_exec_run_status_impl` when a mock `Process` layer disables
+/// native spawn. Zero `std.os.Libc` or `std.sys.ProcSys` calls.
+priv fn os_exec_std_impl(
+    argv_buf: [u8], argv_count: u32,
+    env_buf: [u8], env_count: u32,
+    cwd: [u8],
+    stdin_buf: [u8], has_stdin: i32,
+    timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+    mut out_buf: [u8],
+) -> i64 needs { std.sys.Process } {
+    if !std.sys.allows_native_spawn() {
+        return ps.host.os_exec_run_status_impl(argv_buf, argv_count, env_buf, env_count, cwd, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+    }
+    if out_buf.len() < 24u64 || argv_count == 0u32 { return -1i64 }
+    for i in 0..24u64 { out_buf[i] = 0u8 }
+    let cmd: std.sys.Command = match ps.host.os_exec_build_cmd(argv_buf, argv_count, env_buf, env_count, cwd, timeout_ms) {
+        .Some(c) => move c,
+        .None => return -1i64,
+    }
+    let keep_limit: u64 = cap_bytes + lookahead_bytes
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: if has_stdin != 0i32 { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch { e => .Err(e) }
+    let child: std.sys.IoChild = match move spawned {
+        .Err(e) => return ps.host.os_pack_exec_err(e, mut out_buf),
+        .Ok(c) => move c,
+    }
+    if has_stdin != 0i32 && stdin_buf.len() > 0u64 {
+        let wres: Result<bool, std.sys.IoError> = try {
+            child.write_all(stdin_buf)?
+            .Ok(true)
+        } catch {
+            e => .Err(e),
+        }
+        if wres is .Err(e) {
+            if !(e.kind is std.sys.IoKind.BrokenPipe) {
+                std.sys.IoChild.abort(move child)
+                return ps.host.os_pack_exec_err(e, mut out_buf)
+            }
+        }
+    }
+    if has_stdin != 0i32 { child.close_stdin() }
+
+    let store_cap: u64 = keep_limit + 1u64
+    let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_total: u64 = 0u64
+    let err_total: u64 = 0u64
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    loop {
+        scratch.clear()
+        let rres: Result<u64, std.sys.IoError> = try { .Ok(child.read_stdout_some(mut scratch)?) } catch { e => .Err(e) }
+        match rres {
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                return ps.host.os_pack_exec_err(e, mut out_buf)
+            }
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let sv: [u8] = scratch.view_of()
+                out_total += sv.len()
+                ps.host.os_append_bounded(mut out_b, sv, store_cap)
+            }
+        }
+    }
+    loop {
+        scratch.clear()
+        let rres: Result<u64, std.sys.IoError> = try { .Ok(child.read_stderr_some(mut scratch)?) } catch { e => .Err(e) }
+        match rres {
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                return ps.host.os_pack_exec_err(e, mut out_buf)
+            }
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let sv: [u8] = scratch.view_of()
+                err_total += sv.len()
+                ps.host.os_append_bounded(mut err_b, sv, store_cap)
+            }
+        }
+    }
+    let exit_res: Result<std.sys.Exit, std.sys.IoError> = try { .Ok(std.sys.IoChild.close_exit(move child)?) } catch { e => .Err(e) }
+    match exit_res {
+        .Err(e) => ps.host.os_pack_exec_err(e, mut out_buf),
+        .Ok(status) => ps.host.os_pack_exec_ok(status, out_b.view_of(), out_total, err_b.view_of(), err_total, cap_bytes, keep_limit, mut out_buf),
+    }
+}
+
+pub layer ps.CAbiOs: ps.OsAbi needs { ps.PsHostAbi, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
+    fn invoke(fp: u64, user_data: u64, call_id: u64, path: [u8], args_json: [u8], lent_bytes: [u8], lent_elem_kind: u32, mut out_buf: [u8]) -> i64 {
+        ps.PsHostAbi.invoke(fp, user_data, call_id, path, args_json, lent_bytes, lent_elem_kind, mut out_buf)
+    }
+    fn ns_keys(fp: u64, user_data: u64, path: [u8], mut out_buf: [u8]) -> i64 {
+        ps.PsHostAbi.ns_keys(fp, user_data, path, mut out_buf)
+    }
+    fn label_decide(fp: u64, user_data: u64, decision_json: [u8], mut out_buf: [u8]) -> i64 {
+        ps.PsHostAbi.label_decide(fp, user_data, decision_json, mut out_buf)
+    }
+    fn label_derive(fp: u64, user_data: u64, derivation_json: [u8], mut out_buf: [u8]) -> i64 {
+        ps.PsHostAbi.label_derive(fp, user_data, derivation_json, mut out_buf)
+    }
+    fn fetch_hook(fp: u64, user_data: u64, req_json: [u8], mut out_buf: [u8]) -> i64 {
+        ps.PsHostAbi.fetch_hook(fp, user_data, req_json, mut out_buf)
+    }
+    fn module_hook(fp: u64, user_data: u64, name: [u8], mut out_buf: [u8]) -> i64 {
+        ps.PsHostAbi.module_hook(fp, user_data, name, mut out_buf)
+    }
+    fn reply_len() -> i64 { ps.PsHostAbi.reply_len() }
+    fn take_reply(mut out_buf: [u8]) -> i64 { ps.PsHostAbi.take_reply(mut out_buf) }
+    fn sys_random(mut out_buf: [u8]) -> i64 { ps.host.os_sys_random_impl(mut out_buf) }
+    fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64 { ps.host.os_sys_env_get_impl(name, mut out_buf) }
+    fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64 { ps.host.os_sys_fs_read_impl(path, max_bytes, mut out_buf) }
+    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 { ps.host.os_write_atomic_mode(std.text.from_utf8_lossy(path), data, mode) }
+    fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64 { ps.host.os_sys_fs_stat_impl(path, mut out_buf) }
+    fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64 { ps.host.os_sys_fs_list_impl(path, mut out_buf) }
+    fn sys_fs_remove(path: [u8], recursive: i32) -> i64 { ps.host.os_sys_fs_remove_impl(path, recursive) }
+    fn sys_proc_exec(
+        argv_buf: [u8], argv_count: u32,
+        env_buf: [u8], env_count: u32,
+        cwd: [u8],
+        stdin_buf: [u8], has_stdin: i32,
+        timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+        mut out_buf: [u8],
+    ) -> i64 {
+        os_exec_std_impl(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+    }
+    fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 { ps.host.os_sys_dns_resolve_impl(host, mut out_buf) }
+    fn sys_http_exchange(ip: [u8], port: u32, is_ipv6: i32, req: [u8], timeout_ms: u32, max_resp: u64, mut out_buf: [u8]) -> i64 {
+        ps.host.os_sys_http_exchange_impl(ip, port, is_ipv6, req, timeout_ms, max_resp, mut out_buf)
+    }
+}
+
+/// Like `ps.StdSysOs`, but enables piped `stdin` and raw-byte capture in `process.exec` via
+/// `std.sys.spawn_io` (worker-shareable, zero `std.os.Libc`, zero `std.sys.ProcSys` calls).
+/// Kept separate from `ps.StdSysOs` on Blood 0.0.18 because `std.sys.spawn_io` / `std.sys.IoChild`
+/// are not yet listed in the compiler's `std_cap_host_reach_boundary`, so any downstream layer
+/// wrapping them inherits `.Ffi` in `FactsSig.host_reach`.
+pub layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
+    fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
+    fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn label_derive(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn fetch_hook(_fp: u64, _ud: u64, _r: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn module_hook(_fp: u64, _ud: u64, _n: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn reply_len() -> i64 { 0i64 }
+    fn take_reply(mut _out: [u8]) -> i64 { 0i64 }
+    fn sys_random(mut out_buf: [u8]) -> i64 { ps.host.os_sys_random_impl(mut out_buf) }
+    fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64 { ps.host.os_sys_env_get_impl(name, mut out_buf) }
+    fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64 { ps.host.os_sys_fs_read_impl(path, max_bytes, mut out_buf) }
+    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 { ps.host.os_write_atomic_mode(std.text.from_utf8_lossy(path), data, mode) }
+    fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64 { ps.host.os_sys_fs_stat_impl(path, mut out_buf) }
+    fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64 { ps.host.os_sys_fs_list_impl(path, mut out_buf) }
+    fn sys_fs_remove(path: [u8], recursive: i32) -> i64 { ps.host.os_sys_fs_remove_impl(path, recursive) }
+    fn sys_proc_exec(
+        argv_buf: [u8], argv_count: u32,
+        env_buf: [u8], env_count: u32,
+        cwd: [u8],
+        stdin_buf: [u8], has_stdin: i32,
+        timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+        mut out_buf: [u8],
+    ) -> i64 {
+        os_exec_std_impl(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+    }
+    fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 { ps.host.os_sys_dns_resolve_impl(host, mut out_buf) }
+    fn sys_http_exchange(ip: [u8], port: u32, is_ipv6: i32, req: [u8], timeout_ms: u32, max_resp: u64, mut out_buf: [u8]) -> i64 {
+        ps.host.os_sys_http_exchange_impl(ip, port, is_ipv6, req, timeout_ms, max_resp, mut out_buf)
+    }
+}
+
+/// Runs `script` with worker-shareable OS-pipe `process.exec` (`ps.DirectOs`, backed by
+/// `std.sys.spawn_io` with zero `std.os.Libc` or raw `ProcSys` calls, zero `/tmp`, and zero
+/// `/bin/sh`).
+///
+/// `std.sys.ProcSys` remains in the `needs` clause only as the shareable `.Ffi` witness required by
+/// Blood 0.0.18 when a non-entry function provides a layer calling `std.sys.spawn_io` (until Blood
+/// updates `std.sys.Process` / `std_cap_host_reach_boundary`).
+pub fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+    provide { ps.DirectOs, ps.NoCodeStore } { ps.run_with_os(spec, script, .None, false) }
+}
+
+/// Like `ps.run_direct`, reusing compiled scripts and `__ps_module` imports through `ps.CodeStore`.
+pub fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+    provide { ps.DirectOs } { ps.run_with_os(spec, script, .None, true) }
+}
+
+/// Like `ps.run_direct`, running a pre-compiled immutable `ps.Compiled` script on a fresh VM.
+pub fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+    let stub: ps.Script = ps.Script { name: compiled.module_name(), code: "" }
+    provide { ps.DirectOs, ps.NoCodeStore } { ps.run_with_os(spec, stub, .Some(compiled.clone()), false) }
+}
+
+/// Like `ps.run_direct_compiled`, also caching `__ps_module` imports through `ps.CodeStore`.
+pub fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+    let stub: ps.Script = ps.Script { name: compiled.module_name(), code: "" }
+    provide { ps.DirectOs } { ps.run_with_os(spec, stub, .Some(compiled.clone()), true) }
+}

@@ -46,6 +46,13 @@ pub(crate) const NATIVE_FUEL: i32 = 50;
 const PROTO_HINT_BIT: u32 = 0x8000_0000;
 const HINT_MASK: u32 = 0x7fff_ffff;
 
+/// Internal `ProtoMeta::callees` markers for tagged templates whose tag is a template literal or another
+/// tagged template. They start with `` ` ``, which can never start a JavaScript callee name.
+pub(crate) const TEMPLATE_TAG_CALLEE: &str = "`";
+pub(crate) const TAGGED_TEMPLATE_TAG_CALLEE: &str = "``";
+const TEMPLATE_TAG_ERROR: &str = r"A template literal is not a function (an unescaped backtick closed the template; write \` for a literal backtick).";
+const TAGGED_TEMPLATE_TAG_ERROR: &str = r"The result of a tagged template is not a function (an unescaped backtick may have closed the template; write \` for a literal backtick).";
+
 enum ElemOffRead {
     Value(Value),
     Getter(Value, Value),
@@ -3617,7 +3624,12 @@ impl Vm {
                 self.stack.truncate(fpos);
                 let message = format!("{} is not a function.", self.atoms.text(ns.name));
                 let e = self.type_error(&message);
-                Err(self.at_site(e, crate::bytecode::Site::Object))
+                let e = if self.raw_call_site().is_some_and(|s| s.starts_with('`')) {
+                    e
+                } else {
+                    self.at_site(e, crate::bytecode::Site::Object)
+                };
+                Err(e)
             }
             Kind::Namespace(_) => {
                 let callee = self.stack[fpos].get();
@@ -3658,14 +3670,20 @@ impl Vm {
         self.call_site().unwrap_or("The called value").to_owned()
     }
 
-    /// The name of the callee of the call or `new` the running code is in, natives included, when it has one. A
-    /// native frame makes its calls for the bytecode below it, as a built-in that called from Rust did.
-    pub(crate) fn call_site(&self) -> Option<&str> {
+    /// The raw `callees` entry of the innermost non-native call or `new` instruction, including internal
+    /// template-tag markers (which start with `` ` ``, never a JS identifier).
+    fn raw_call_site(&self) -> Option<&str> {
         self.frames
             .iter()
             .rev()
             .find(|f| !matches!(f.kind, FrameKind::Native(..)))
             .and_then(|f| f.func.callee(f.pc.wrapping_sub(1)))
+    }
+
+    /// The name of the callee of the call or `new` the running code is in, natives included, when it has one. A
+    /// native frame makes its calls for the bytecode below it, as a built-in that called from Rust did.
+    pub(crate) fn call_site(&self) -> Option<&str> {
+        self.raw_call_site().filter(|s| !s.starts_with('`'))
     }
 
     /// The source offset of that call, where an error about what it returns points.
@@ -3722,8 +3740,14 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub(crate) fn not_a_function(&mut self) -> Value {
-        let name = self.callee_name();
-        let e = self.type_error(&format!("{name} is not a function."));
+        let e = match self.raw_call_site() {
+            Some(TEMPLATE_TAG_CALLEE) => self.type_error(TEMPLATE_TAG_ERROR),
+            Some(TAGGED_TEMPLATE_TAG_CALLEE) => self.type_error(TAGGED_TEMPLATE_TAG_ERROR),
+            name => {
+                let name = name.unwrap_or("The called value");
+                self.type_error(&format!("{name} is not a function."))
+            }
+        };
         self.at_site(e, crate::bytecode::Site::Object)
     }
 

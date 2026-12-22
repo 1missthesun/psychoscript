@@ -1,6 +1,6 @@
 //! A Rust embedder for the PsychoScript runtime the Blood side of this repository builds:
 //! `blood/bin/libpsychoscript_blood.dylib`, through the C11 ABI in
-//! `blood/psychoscript/src/abi.blood` (see `blood/ARCHITECTURE.md`, Wave 4).
+//! `blood/psychoscript/ffi/src/abi.blood` (see `blood/ARCHITECTURE.md`).
 //!
 //! Nothing here depends on the `psychoscript` crate: every program this crate runs, every value it
 //! hands a host function and every snapshot it saves crosses the `ps_*` C ABI, and nothing else.
@@ -1048,7 +1048,7 @@ struct NamespaceBinding {
     cache: AnswerCache,
 }
 
-/// One handle to a `PsRuntime`, and the boxed Rust callbacks its registrations point at. The
+/// One handle to a `Runtime`, and the boxed Rust callbacks its registrations point at. The
 /// callbacks' boxes must outlive the runtime, and are dropped after it is freed.
 /// Decision returned by a control-flow label hook.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1293,7 +1293,7 @@ impl Runtime {
         })
     }
 
-    /// The `PsRuntime` handle the ABI names.
+    /// The `Runtime` handle the ABI names.
     pub fn raw(&self) -> u64 {
         self.handle.rt
     }

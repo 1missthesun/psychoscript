@@ -19,12 +19,12 @@ use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use psychoscript::thread_clock::ThreadClock;
 use psychoscript::{
     Compiled, Data, HostFunction, HostResult, HostString, HostValue, Limits, ProgramOptions, Run,
     RunOutcome, Runtime, Snapshot, Suspender, Translate, TranslateFunctions, from_bytes, to_bytes,
 };
 
-use crate::cpu::ThreadClock;
 use crate::encoder::{EncodePosts, Reject, Thrown, ValueEncoder, marked};
 use crate::error::PsychoScriptError;
 use crate::fetch::{self, FetchTransport, Rejection, Request};
@@ -1031,7 +1031,7 @@ impl Control {
     fn enter_host(&self) {
         let mut slice = lock(&self.slice);
         if slice.host_depth == 0 {
-            slice.host_since = ThreadClock::current().now();
+            slice.host_since = ThreadClock::current_now().unwrap_or_default();
         }
         slice.host_depth += 1;
     }
@@ -1040,8 +1040,8 @@ impl Control {
         let mut slice = lock(&self.slice);
         slice.host_depth = slice.host_depth.saturating_sub(1);
         if slice.host_depth == 0 {
-            let spent = ThreadClock::current()
-                .now()
+            let spent = ThreadClock::current_now()
+                .unwrap_or_default()
                 .saturating_sub(slice.host_since);
             slice.host_time += spent;
             // A probe that went out meanwhile couldn't be answered: the next check sends another.

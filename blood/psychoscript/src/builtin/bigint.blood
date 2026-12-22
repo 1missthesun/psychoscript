@@ -1,0 +1,233 @@
+/// `BigInt` constructor, static methods, and prototype (native ids 511..=513).
+namespace ps
+
+// BigInt statics and prototype operations.
+priv const BI_BIG_AS_INT_N: u64 = 0u64
+priv const BI_BIG_AS_UINT_N: u64 = 1u64
+
+priv const BI_BP_TO_STRING: u64 = 0u64
+priv const BI_BP_VALUE_OF: u64 = 1u64
+priv const BI_BP_TO_LOCALE: u64 = 2u64
+
+/// `BigInt`: callable only, with `asIntN` / `asUintN` and the conversion prototype methods.
+priv fn bi_col_setup_bigint(mut vm: Vm) {
+    let proto: u32 = bi_col_proto(mut vm, vm.protos.bigint_proto)
+    vm.protos.bigint_proto = proto
+    let ctor: Slot = bi_col_new_native(mut vm, "BigInt", BI_BIGINT_CALL, 0i64, 1u8, true)
+    let cid: u32 = val_as_id(ctor)
+    bi_col_def(mut vm, cid, "length", val_int(1i32), 0u8)
+    bi_col_def_name(mut vm, cid, "BigInt", 0u8)
+    bi_col_link(mut vm, cid, proto)
+    vm_define_global(mut vm, "BigInt", ctor)
+    vm_define_native_method(mut vm, cid, "asIntN", BI_BIGINT_STATIC, BI_BIG_AS_INT_N.to_i64(), 2u8)
+    vm_define_native_method(mut vm, cid, "asUintN", BI_BIGINT_STATIC, BI_BIG_AS_UINT_N.to_i64(), 2u8)
+    vm_define_native_method(mut vm, proto, "toLocaleString", BI_BIGINT_PROTO, BI_BP_TO_LOCALE.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "toString", BI_BIGINT_PROTO, BI_BP_TO_STRING.to_i64(), 0u8)
+    vm_define_native_method(mut vm, proto, "valueOf", BI_BIGINT_PROTO, BI_BP_VALUE_OF.to_i64(), 0u8)
+}
+
+// ---------------------------------------------------------------------------
+// BigInt
+// ---------------------------------------------------------------------------
+
+/// Allocates a BigInt value and returns its slot.
+priv fn bi_big_alloc(mut vm: Vm, move b: BigIntVal) -> Slot {
+    val_big(heap_alloc_bigint(mut vm.heap, b))
+}
+
+/// `true` when the trimmed text is a BigInt literal's body (an empty text is the zero literal).
+priv fn bi_big_text_valid(t: str) -> bool {
+    if t.len() == 0u64 { return true }
+    let i: u64 = 0u64
+    let b0: u8 = t.byte(0u64)
+    if b0 == '+' || b0 == '-' { i = 1u64 }
+    if i >= t.len() { return false }
+    if i == 0u64 && t.len() > 2u64 && t.byte(0u64) == '0' {
+        let c: u8 = t.byte(1u64) | 32u8
+        if c == 'x' || c == 'o' || c == 'b' {
+            let radix: u32 = if c == 'x' { 16u32 } else if c == 'o' { 8u32 } else { 2u32 }
+            let j: u64 = 2u64
+            while j < t.len() {
+                if val_digit_value(t.byte(j), radix) < 0i32 { return false }
+                j += 1u64
+            }
+            return true
+        }
+    }
+    let j: u64 = i
+    while j < t.len() {
+        if val_digit_value(t.byte(j), 10u32) < 0i32 { return false }
+        j += 1u64
+    }
+    true
+}
+
+/// ToBigInt from a string: the value, or `.None` after recording a `SyntaxError` or `RangeError`.
+priv fn bi_big_parse_value(mut vm: Vm, text: str) -> Option<BigIntVal> {
+    let t: str = val_trim_js_ws(text)
+    if !bi_big_text_valid(t) {
+        let shown: str = if t.len() > 64u64 {
+            let cut: u64 = 64u64
+            while cut > 0u64 && (t.byte(cut) & 0xc0u8) == 0x80u8 { cut -= 1u64 }
+            let buf: Vec<u8> = []
+            let bi: u64 = 0u64
+            while bi < cut { buf.push(t.byte(bi)); bi += 1u64 }
+            std.text.from_utf8_lossy(buf.view_of())
+        } else {
+            t.clone()
+        }
+        vm_throw_syntax(mut vm, "Cannot convert \"${shown}\" to a BigInt.")
+        return .None
+    }
+    if t.len() == 0u64 { return .Some(big_zero()) }
+    if t.len().to_f64() > BIG_MAX_BITS.to_f64() + 2.0 {
+        vm_throw_range(mut vm, "Maximum BigInt size exceeded")
+        return .None
+    }
+    let parsed: Option<BigIntVal> = big_from_str(t)
+    if parsed is .None {
+        vm_throw_range(mut vm, "Maximum BigInt size exceeded")
+        return .None
+    }
+    parsed
+}
+
+/// ToBigInt on any value, number included (the `BigInt()` conversion and `asIntN`/`asUintN`).
+priv fn bi_big_to_big(mut vm: Vm, v: Slot) -> Option<BigIntVal> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if val_is_big(v) { return .Some(vm.heap.bigints[val_as_id(v).to_u64()].clone()) }
+    if val_is_bool(v) { return .Some(big_from_u64(if val_as_bool(v) { 1u64 } else { 0u64 })) }
+    if val_is_str(v) { return bi_big_parse_value(mut vm, str_get_utf8(vm.strs, val_as_id(v))) }
+    if val_is_obj(v) {
+        let prim_raw: Option<Slot> = ops_to_primitive(mut vm, v, HINT_NUMBER)
+        if prim_raw is .None { return .None }
+        let prim: Slot = if prim_raw is .Some(x) { x } else { SLOT_UNDEF }
+        if val_is_big(prim) { return .Some(vm.heap.bigints[val_as_id(prim).to_u64()].clone()) }
+        if val_is_bool(prim) { return .Some(big_from_u64(if val_as_bool(prim) { 1u64 } else { 0u64 })) }
+        if val_is_str(prim) { return bi_big_parse_value(mut vm, str_get_utf8(vm.strs, val_as_id(prim))) }
+        vm_throw_type(mut vm, "Cannot convert ${bi_big_describe(prim)} to a BigInt.")
+        return .None
+    }
+    vm_throw_type(mut vm, "Cannot convert ${bi_big_describe(v)} to a BigInt.")
+    return .None
+}
+
+/// The BigInt `this` of a prototype method: a primitive BigInt or the one a wrapper boxes.
+priv fn bi_big_this(vm: Vm, v: Slot) -> Slot {
+    if val_is_big(v) { return v }
+    if val_is_obj(v) {
+        let id: u32 = val_as_id(v)
+        let at: u64 = id.to_u64()
+        if at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == KIND_BOXED_PRIM {
+            let p: u64 = vm.heap.objs[at].payload.to_u64()
+            if p < vm.heap.boxed_prims.len() {
+                let inner: Slot = vm.heap.boxed_prims[p]
+                if val_is_big(inner) { return inner }
+            }
+        }
+    }
+    v
+}
+
+/// A short description for a BigInt conversion error.
+priv fn bi_big_describe(v: Slot) -> str {
+    if val_is_undef(v) { return "undefined" }
+    if val_is_null(v) { return "null" }
+    if val_is_num(v) { return "a number" }
+    if val_is_str(v) { return "a string" }
+    if val_is_sym(v) { return "a symbol" }
+    if val_is_obj(v) { return "an object" }
+    "a value"
+}
+
+/// The `BigInt(value)` call; `new BigInt(...)` is refused by the constructor flag.
+priv fn bi_big_call(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if is_ctor {
+        vm_throw_type(mut vm, "BigInt is not a constructor")
+        return SLOT_UNDEF
+    }
+    let prim_raw: Option<Slot> = ops_to_primitive(mut vm, bi_col_arg(args, 0u64), HINT_NUMBER)
+    if prim_raw is .None { return SLOT_UNDEF }
+    let prim: Slot = if prim_raw is .Some(v) { v } else { SLOT_UNDEF }
+    if val_is_num(prim) {
+        let x: f64 = val_as_num(prim)
+        if !std.f64.is_finite(x) || x.trunc() != x {
+            vm_throw_range(mut vm, "The number ${val_f64_to_str(x)} cannot be converted to a BigInt because it is not an integer.")
+            return SLOT_UNDEF
+        }
+        let got: Option<BigIntVal> = big_from_f64(x)
+        if got is .None {
+            vm_throw_range(mut vm, "The number ${val_f64_to_str(x)} cannot be converted to a BigInt because it is not an integer.")
+            return SLOT_UNDEF
+        }
+        let bv: BigIntVal = if got is .Some(v) { v.clone() } else { big_zero() }
+        return bi_big_alloc(mut vm, move bv)
+    }
+    if val_is_big(prim) { return prim }
+    let conv: Option<BigIntVal> = bi_big_to_big(mut vm, prim)
+    if conv is .None { return SLOT_UNDEF }
+    let bv2: BigIntVal = if conv is .Some(v) { v.clone() } else { big_zero() }
+    bi_big_alloc(mut vm, move bv2)
+}
+
+/// `BigInt.asIntN(bits, value)` and `BigInt.asUintN(bits, value)`.
+priv fn bi_big_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let bits_slot: Slot = bi_col_arg(args, 0u64)
+    let width: f64 = 0.0
+    if !val_is_undef(bits_slot) {
+        let n_raw: Option<f64> = ops_to_number(mut vm, bits_slot)
+        if n_raw is .None { return SLOT_UNDEF }
+        let n: f64 = val_to_integer_or_inf(if n_raw is .Some(v) { v } else { std.f64.NAN })
+        if n < 0.0 || n > 9007199254740991.0 {
+            vm_throw_range(mut vm, "Invalid value: not (convertible to) a safe integer.")
+            return SLOT_UNDEF
+        }
+        width = n
+    }
+    let big_raw: Option<BigIntVal> = bi_big_to_big(mut vm, bi_col_arg(args, 1u64))
+    if big_raw is .None { return SLOT_UNDEF }
+    let n: BigIntVal = if big_raw is .Some(v) { v } else { big_zero() }
+    if width > BIG_MAX_BITS.to_f64() {
+        if op == BI_BIG_AS_UINT_N && n.neg {
+            vm_throw_range(mut vm, "Maximum BigInt size exceeded")
+            return SLOT_UNDEF
+        }
+        return bi_big_alloc(mut vm, n)
+    }
+    let bits: u64 = width.to_u64()
+    let r: BigIntVal = if op == BI_BIG_AS_INT_N { big_as_int_n(bits, n) } else { big_as_uint_n(bits, n) }
+    bi_big_alloc(mut vm, r)
+}
+
+/// `BigInt.prototype.toString` / `valueOf` / `toLocaleString`.
+priv fn bi_big_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let name: str = if op == BI_BP_TO_STRING { "toString" } else if op == BI_BP_VALUE_OF { "valueOf" } else { "toLocaleString" }
+    let self_val: Slot = bi_big_this(vm, this_val)
+    if !val_is_big(self_val) {
+        vm_throw_type(mut vm, "BigInt.prototype.${name} requires that 'this' be a BigInt.")
+        return SLOT_UNDEF
+    }
+    if op == BI_BP_VALUE_OF { return self_val }
+    let b: BigIntVal = vm.heap.bigints[val_as_id(self_val).to_u64()].clone()
+    if op == BI_BP_TO_LOCALE {
+        let loc_arg: Slot = bi_col_arg(args, 0u64)
+        let opt_arg: Slot = bi_col_arg(args, 1u64)
+        if val_is_null(loc_arg) || val_is_null(opt_arg) {
+            vm_throw_type(mut vm, "Cannot convert undefined or null to object.")
+            return SLOT_UNDEF
+        }
+        return val_str(str_alloc(mut vm.strs, bi_core_group_decimal(big_to_str(b, 10u32))))
+    }
+    let radix_slot: Slot = bi_col_arg(args, 0u64)
+    let radix: f64 = 10.0
+    if !val_is_undef(radix_slot) {
+        let r_raw: Option<f64> = ops_to_number(mut vm, radix_slot)
+        if r_raw is .None { return SLOT_UNDEF }
+        radix = val_to_integer_or_inf(if r_raw is .Some(v) { v } else { std.f64.NAN })
+    }
+    if radix < 2.0 || radix > 36.0 {
+        vm_throw_range(mut vm, "toString() radix must be between 2 and 36.")
+        return SLOT_UNDEF
+    }
+    val_str(str_alloc(mut vm.strs, big_to_str(b, radix.to_u32())))
+}
+

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Mobile live runs: `sliceBudgetMs` counts the run thread's CPU time on Windows too. It counted wall-clock time there,
+  so on a busy machine a run that was waiting, or hadn't been scheduled, could be stopped as computing too long. The
+  live runner now uses `psychoscript::thread_clock` instead of a clock of its own.
+- Calling a template literal or another tagged template as a template tag (for example ``` `a ``b`` c` ``` or
+  ``` String.raw`a ``b`` c` ```, usually caused by an unescaped backtick inside a template literal) now raises the same
+  catchable `TypeError` pointing at the second template's opening backtick with a message explaining what happened and
+  how to write `` \` `` for a literal backtick, in both the TypeScript and Rust engines. Dead branches and non-template
+  tags are unchanged.
+
 - Rust (std modules): every error location and `stack` line in a module or entry that imports is a line and column of
   the source as written. The lowering rewrites references to imports (`b()` to `(0,ns.b)()`, a read to `ns.b`,
   `import()` to a call on the module runtime, declarations blanked or erased), and every column after such a rewrite

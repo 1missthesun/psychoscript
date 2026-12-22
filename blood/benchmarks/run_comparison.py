@@ -204,7 +204,7 @@ def main():
     rust_target = du_size(RUST_DIR / "target")
 
     rss_cmd = "/usr/bin/time -l" if sys.platform == "darwin" else "/usr/bin/time -v"
-    host_desc = f"{platform.node()} ({platform.system()} {platform.machine()})"
+    host_desc = f"{platform.system()} {platform.machine()}"
 
     lines = []
     lines.append("# Rust `psychoscript` vs Blood `psychoscript` (`--cdylib`) Benchmark Comparison\n")

@@ -1,4 +1,4 @@
-import type { Expression, MemberExpression, NewExpression, Super } from "acorn"
+import type { Expression, MemberExpression, NewExpression, Super, TaggedTemplateExpression } from "acorn"
 import { type AstNode, invalidData, rangeError, typeError } from "./model.js"
 import { UnaryOp } from "../opcodes.js"
 import { bigIntLimitError, checkBigIntSize, checkStringLength, MAX_BIGINT_BITS } from "./limits.js"
@@ -89,8 +89,24 @@ const calleeDescription = (node: Expression | Super | undefined): string | undef
 }
 
 /** The TypeError for calling a value that is not a function. */
-export const notAFunction = (callee: Expression | Super | undefined, node: AstNode | undefined) =>
-  typeError(`${calleeDescription(callee) ?? "The called value"} is not a function.`, callee ?? node)
+export const notAFunction = (callee: Expression | Super | undefined, node: AstNode | undefined, direct = false) => {
+  if (direct && node?.type === "TaggedTemplateExpression") {
+    const tagged = node as TaggedTemplateExpression
+    if (tagged.tag.type === "TemplateLiteral") {
+      return typeError(
+        "A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).",
+        tagged.quasi,
+      )
+    }
+    if (tagged.tag.type === "TaggedTemplateExpression") {
+      return typeError(
+        "The result of a tagged template is not a function (an unescaped backtick may have closed the template; write \\` for a literal backtick).",
+        tagged.quasi,
+      )
+    }
+  }
+  return typeError(`${calleeDescription(callee) ?? "The called value"} is not a function.`, callee ?? node)
+}
 
 /** The TypeError for `new` on a callee that cannot be constructed. */
 export const notConstructible = (callee: Value, node: NewExpression) => {

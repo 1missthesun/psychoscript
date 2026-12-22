@@ -1,3 +1,3 @@
 Workspace {
-    members: ["psychoscript", "pkg/*"]
+    members: ["psychoscript", "psychoscript/host", "psychoscript/ffi", "psychoscript-cli", "pkg/*"]
 }

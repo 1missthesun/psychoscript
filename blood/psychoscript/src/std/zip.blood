@@ -1,0 +1,362 @@
+/// `std_zip`: Deterministic ZIP archive creation (`zip.create`) and reading (`zip.read`) matching
+/// `rust/crates/psychoscript-std/src/zip.rs` container framing and determinism.
+///
+/// - Entries keep their input order; timestamps are fixed at DOS zero (1980-01-01, `0x0021`),
+///   version made by Unix 2.0 (`(3 << 8) | 20`), UTF-8 filename flag (`0x0800`).
+/// - RFC 1951 raw deflate/inflate via `std.compress.deflate` with automatic stored fallback when
+///   deflating is not strictly smaller, CRC-32 (`std.hash.crc32`), and 1 GiB zip-bomb protection.
+///   The thin container framing stays here (instead of pulling in external `pkg/zip`) to keep
+///   `psychoscript`'s exact `psychoscript-std` error strings, 1 GiB total budget, and zero-dep zip.
+namespace ps
+
+priv const ZIP_LOCAL_HEADER: u32 = 0x0403_4b50u32
+priv const ZIP_CENTRAL_HEADER: u32 = 0x0201_4b50u32
+priv const ZIP_END_OF_DIR: u32 = 0x0605_4b50u32
+priv const ZIP_VERSION_NEEDED: u16 = 20u16
+priv const ZIP_VERSION_MADE_BY: u16 = 788u16        // (3 << 8) | 20 (Unix, 2.0)
+priv const ZIP_FLAG_UTF8: u16 = 0x0800u16
+priv const ZIP_METHOD_STORED: u16 = 0u16
+priv const ZIP_METHOD_DEFLATED: u16 = 8u16
+priv const ZIP_DOS_DATE: u16 = 0x0021u16            // 1980-01-01
+priv const ZIP_DEFAULT_FILE_MODE: u32 = 33188u32    // 0o100644
+priv const ZIP_DEFAULT_DIR_MODE: u32 = 16877u32     // 0o040755
+priv const ZIP_MAX_ARCHIVE_BYTES: u64 = 1_073_741_824u64 // 1 GiB
+
+priv struct ZipEntry {
+    name: str
+    data: Vec<u8>
+    mode: u32
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian helpers
+// ---------------------------------------------------------------------------
+
+priv fn zip_push_u16(mut b: std.bytes.Bytes, v: u16) {
+    b.push_byte((v & 0xffu16).to_u8())
+    b.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn zip_push_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte((v & 0xffu32).to_u8())
+    b.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn zip_read_u16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn zip_read_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32)
+        | (data[at + 3u64].to_u32() << 24u32)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1951 raw deflate / inflate via `std.compress.deflate`
+// ---------------------------------------------------------------------------
+
+/// Compresses `data` as raw deterministic RFC 1951 deflate; returns empty `Vec<u8>` for empty input.
+priv fn zip_deflate_raw(data: [u8]) -> Vec<u8> {
+    if data.len() == 0u64 { return [] }
+    std.compress.deflate.deflate(data)
+}
+
+/// Decompresses raw RFC 1951 deflate bytes, rejecting output strictly above `max_out` bytes.
+priv fn zip_inflate_raw(data: [u8], max_out: u64) -> Result<Vec<u8>, str> {
+    try {
+        .Ok(std.compress.deflate.inflate_raw(data, max_out)?)
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => .Err("an entry's size doesn't match its header"),
+        std.compress.deflate.Error.Truncated => .Err("truncated deflate stream"),
+        _ => .Err("invalid deflate stream"),
+    }
+}
+// ---------------------------------------------------------------------------
+// ZIP create / read matching `rust/crates/psychoscript-std/src/zip.rs`
+// ---------------------------------------------------------------------------
+
+priv fn zip_write_shared(mut out: std.bytes.Bytes, method: u16, crc: u32, csize: u32, usize_: u32, nlen: u16) {
+    zip_push_u16(mut out, ZIP_VERSION_NEEDED)
+    zip_push_u16(mut out, ZIP_FLAG_UTF8)
+    zip_push_u16(mut out, method)
+    zip_push_u16(mut out, 0u16)
+    zip_push_u16(mut out, ZIP_DOS_DATE)
+    zip_push_u32(mut out, crc)
+    zip_push_u32(mut out, csize)
+    zip_push_u32(mut out, usize_)
+    zip_push_u16(mut out, nlen)
+    zip_push_u16(mut out, 0u16) // no extra field
+}
+
+priv fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
+    if entries.len() > 65535u64 {
+        return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let dir: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+
+    for i in 0..entries.len() {
+        let raw: [u8] = entries[i].data.view_of()
+        let crc: u32 = std.hash.crc32(raw)
+        let packed: Vec<u8> = zip_deflate_raw(raw)
+        let use_deflate: bool = packed.len() > 0u64 && packed.len() < raw.len()
+        let method: u16 = if use_deflate { ZIP_METHOD_DEFLATED } else { ZIP_METHOD_STORED }
+        let body_len: u64 = if use_deflate { packed.len() } else { raw.len() }
+        let off64: u64 = out.len()
+        if off64 > 0xffff_ffffu64 || body_len > 0xffff_ffffu64 || raw.len() > 0xffff_ffffu64 {
+            return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+        }
+        let name_b: [u8] = entries[i].name
+        if name_b.len() > 65535u64 {
+            return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+        }
+        let csize: u32 = body_len.to_u32()
+        let usize_: u32 = raw.len().to_u32()
+        let nlen: u16 = name_b.len().to_u16()
+        let offset: u32 = off64.to_u32()
+
+        // Local file header + name + body
+        zip_push_u32(mut out, ZIP_LOCAL_HEADER)
+        zip_write_shared(mut out, method, crc, csize, usize_, nlen)
+        for k in 0..name_b.len() { out.push_byte(name_b[k]) }
+        if use_deflate {
+            for k in 0..packed.len() { out.push_byte(packed[k]) }
+        } else {
+            for k in 0..raw.len() { out.push_byte(raw[k]) }
+        }
+
+        // Central directory header
+        zip_push_u32(mut dir, ZIP_CENTRAL_HEADER)
+        zip_push_u16(mut dir, ZIP_VERSION_MADE_BY)
+        zip_write_shared(mut dir, method, crc, csize, usize_, nlen)
+        // comment len (2) + disk start (2) + internal attrs (2) = 6 zero bytes
+        for _z in 0..6u64 { dir.push_byte(0u8) }
+        zip_push_u32(mut dir, entries[i].mode << 16u32)
+        zip_push_u32(mut dir, offset)
+        for k in 0..name_b.len() { dir.push_byte(name_b[k]) }
+    }
+
+    let dir_off64: u64 = out.len()
+    let dir_sz64: u64 = dir.len()
+    if dir_off64 > 0xffff_ffffu64 || dir_sz64 > 0xffff_ffffu64 {
+        return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+    }
+    let dir_v: [u8] = dir.view_of()
+    for k in 0..dir_v.len() { out.push_byte(dir_v[k]) }
+
+    // End of central directory record
+    zip_push_u32(mut out, ZIP_END_OF_DIR)
+    for _z in 0..4u64 { out.push_byte(0u8) }
+    let count: u16 = entries.len().to_u16()
+    zip_push_u16(mut out, count)
+    zip_push_u16(mut out, count)
+    zip_push_u32(mut out, dir_sz64.to_u32())
+    zip_push_u32(mut out, dir_off64.to_u32())
+    zip_push_u16(mut out, 0u16)
+
+    let ov: [u8] = out.view_of()
+    let res: Vec<u8> = Vec.with_capacity<u8>(ov.len())
+    for k in 0..ov.len() { res.push(ov[k]) }
+    .Ok(res)
+}
+
+priv fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
+    if data.len() < 22u64 {
+        return .Err("the data is not a zip archive: it has no end-of-directory record")
+    }
+    let eocd_at: Option<u64> = .None
+    let scan: u64 = data.len() - 4u64
+    loop {
+        if zip_read_u32(data, scan) == ZIP_END_OF_DIR {
+            eocd_at = .Some(scan)
+            break
+        }
+        if scan == 0u64 { break }
+        scan -= 1u64
+    }
+    let end: u64 = match eocd_at {
+        .Some(p) => p,
+        .None => return .Err("the data is not a zip archive: it has no end-of-directory record"),
+    }
+    if end + 22u64 > data.len() {
+        return .Err("the data is not a zip archive: it ends in the middle of a record")
+    }
+    let count: u64 = zip_read_u16(data, end + 10u64).to_u64()
+    let dir_off: u64 = zip_read_u32(data, end + 16u64).to_u64()
+
+    let entries: Vec<ZipEntry> = []
+    let remaining: u64 = ZIP_MAX_ARCHIVE_BYTES
+    let at: u64 = dir_off
+    for _i in 0..count {
+        if at + 46u64 > data.len() {
+            return .Err("the data is not a zip archive: it ends in the middle of a record")
+        }
+        if zip_read_u32(data, at) != ZIP_CENTRAL_HEADER {
+            return .Err("the data is not a zip archive: a directory record is missing")
+        }
+        let method: u16 = zip_read_u16(data, at + 10u64)
+        let crc: u32 = zip_read_u32(data, at + 16u64)
+        let packed_sz: u64 = zip_read_u32(data, at + 20u64).to_u64()
+        let uncomp_sz: u64 = zip_read_u32(data, at + 24u64).to_u64()
+        let name_len: u64 = zip_read_u16(data, at + 28u64).to_u64()
+        let extra_len: u64 = zip_read_u16(data, at + 30u64).to_u64()
+        let comment_len: u64 = zip_read_u16(data, at + 32u64).to_u64()
+        let ext_attrs: u32 = zip_read_u32(data, at + 38u64)
+        let local_off: u64 = zip_read_u32(data, at + 42u64).to_u64()
+        let rec_end: u64 = at + 46u64 + name_len + extra_len + comment_len
+        if rec_end > data.len() {
+            return .Err("the data is not a zip archive: it ends in the middle of a record")
+        }
+        let name: str = std.text.from_utf8_lossy(data[(at + 46u64)..(at + 46u64 + name_len)])
+        at = rec_end
+
+        if local_off + 30u64 > data.len() {
+            return .Err("the data is not a zip archive: it ends in the middle of a record")
+        }
+        if zip_read_u32(data, local_off) != ZIP_LOCAL_HEADER {
+            return .Err("the data is not a zip archive: an entry is missing")
+        }
+        let l_nlen: u64 = zip_read_u16(data, local_off + 26u64).to_u64()
+        let l_elen: u64 = zip_read_u16(data, local_off + 28u64).to_u64()
+        let body_start: u64 = local_off + 30u64 + l_nlen + l_elen
+        let body_end: u64 = body_start + packed_sz
+        if body_end > data.len() {
+            return .Err("the data is not a zip archive: it ends in the middle of a record")
+        }
+        if uncomp_sz > remaining {
+            return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
+        }
+        let body: [u8] = data[body_start..body_end]
+        let content: Vec<u8> = if method == ZIP_METHOD_STORED {
+            if packed_sz != uncomp_sz {
+                return .Err("the data is not a zip archive: an entry's size doesn't match its header")
+            }
+            let v: Vec<u8> = Vec.with_capacity<u8>(packed_sz)
+            for k in 0..packed_sz { v.push(body[k]) }
+            v
+        } else if method == ZIP_METHOD_DEFLATED {
+            match zip_inflate_raw(body, uncomp_sz) {
+                .Ok(v) => {
+                    if v.len() != uncomp_sz {
+                        return .Err("the data is not a zip archive: an entry's size doesn't match its header")
+                    }
+                    v
+                }
+                .Err(msg) => return .Err("the data is not a zip archive: ${msg}"),
+            }
+        } else {
+            return .Err("the entry ${name} uses a compression method other than deflate")
+        }
+        if std.hash.crc32(content.view_of()) != crc {
+            return .Err("the entry ${name} doesn't match its checksum")
+        }
+        remaining -= content.len()
+        let raw_mode: u32 = ext_attrs >> 16u32
+        let mode: u32 = if raw_mode == 0u32 {
+            if name.ends_with("/") { ZIP_DEFAULT_DIR_MODE } else { ZIP_DEFAULT_FILE_MODE }
+        } else {
+            raw_mode
+        }
+        entries.push(ZipEntry { name: move name, data: move content, mode })
+    }
+    .Ok(entries)
+}
+
+// ---------------------------------------------------------------------------
+// JS bindings: `zip.create(entries)` and `zip.read(data)`
+// ---------------------------------------------------------------------------
+
+priv fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let entries: Vec<ZipEntry> = []
+    if args.len() > 0u64 && !val_is_nullish(args[0u64]) {
+        let it_opt: Option<Slot> = iter_get_ctx(mut vm, args[0u64], 0u32)
+        let it: Slot = match it_opt {
+            .Some(v) => v,
+            .None => return std_reject_coded(mut vm, "TypeError", "zip.create takes an array of entries", ""),
+        }
+        loop {
+            let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+            let pair: (Slot, bool) = match stepped {
+                .Some(p) => p,
+                .None => return std_reject_coded(mut vm, "TypeError", "zip.create failed reading entries", ""),
+            }
+            if pair.1 { break }
+            let item: Slot = pair.0
+            if !val_is_obj(item) {
+                return std_reject_coded(mut vm, "TypeError", "a zip entry has a name", "")
+            }
+            let ns: Slot = std_opt_field(mut vm, item, "name")
+            if !val_is_str(ns) {
+                return std_reject_coded(mut vm, "TypeError", "a zip entry has a name", "")
+            }
+            let name: str = str_get_utf8(vm.strs, val_as_id(ns))
+            if name.len() == 0u64 {
+                return std_reject_coded(mut vm, "TypeError", "a zip entry has a name", "")
+            }
+            let ds: Slot = std_opt_field(mut vm, item, "data")
+            let data: Vec<u8> = if val_is_nullish(ds) {
+                []
+            } else {
+                match std_extract_bytes(vm, ds) {
+                    .Some(raw) => {
+                        let rev: SecretRevealed = secret_reveal_vm(vm.std_state.secrets, raw.view_of(), SYNTAX_RAW, "")
+                        if !rev.ok {
+                            return std_reject_coded(mut vm, "TypeError", rev.err_msg, "")
+                        }
+                        rev.bytes
+                    }
+                    .None => return std_reject_coded(mut vm, "TypeError", "the data of zip entry ${name} is a string or bytes", ""),
+                }
+            }
+            let def_mode: u32 = if name.ends_with("/") { ZIP_DEFAULT_DIR_MODE } else { ZIP_DEFAULT_FILE_MODE }
+            let ms: Slot = std_opt_field(mut vm, item, "mode")
+            let mode: u32 = if val_is_num(ms) {
+                let mf: f64 = val_as_num(ms)
+                let mv: u32 = if mf >= 0.0f64 { mf.to_u32() } else { 0u32 }
+                if (mv & 0xf000u32) == 0u32 { mv | (def_mode & 0xf000u32) } else { mv }
+            } else {
+                def_mode
+            }
+            entries.push(ZipEntry { name: move name, data: move data, mode })
+        }
+    }
+    match zip_create_bytes(entries) {
+        .Ok(bytes) => {
+            let u: Slot = std_make_uint8_array(mut vm, move bytes)
+            std_resolve_promise(mut vm, u)
+        }
+        .Err(msg) => std_reject_coded(mut vm, "TypeError", msg, ""),
+    }
+}
+
+priv fn std_op_zip_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if args.len() == 0u64 {
+        return std_reject_coded(mut vm, "TypeError", "zip.read takes the archive's bytes", "")
+    }
+    let raw: Vec<u8> = match std_extract_bytes(vm, args[0u64]) {
+        .Some(b) => b,
+        .None => return std_reject_coded(mut vm, "TypeError", "zip.read takes the archive's bytes", ""),
+    }
+    match zip_read_bytes(raw.view_of()) {
+        .Err(msg) => std_reject_coded(mut vm, "TypeError", msg, ""),
+        .Ok(entries) => {
+            let arr_id: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
+            let ap: u64 = vm.heap.objs[arr_id.to_u64()].payload.to_u64()
+            for i in 0..entries.len() {
+                let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+                let ns: u32 = str_alloc(mut vm.strs, entries[i].name)
+                std_set_own_prop(mut vm, oid, "name", val_str(ns), PROP_DEFAULT)
+                let dv: Vec<u8> = entries[i].data.clone()
+                let u: Slot = std_make_uint8_array(mut vm, move dv)
+                std_set_own_prop(mut vm, oid, "data", u, PROP_DEFAULT)
+                std_set_own_prop(mut vm, oid, "mode", val_num(entries[i].mode.to_f64()), PROP_DEFAULT)
+                vm.heap.arrays[ap].push(val_obj(oid))
+            }
+            std_resolve_promise(mut vm, val_obj(arr_id))
+        }
+    }
+}

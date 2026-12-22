@@ -4191,3 +4191,79 @@ fn logical_keep_jumps_preserve_exact_values_and_short_circuit() {
     "#;
     assert_eq!(run(&rt, code).result.unwrap(), json!([]));
 }
+
+#[test]
+fn template_literal_tag_errors_preserve_hint_and_location_across_modes() {
+    use psychoscript::CompiledModule;
+
+    let expected = r"A template literal is not a function (an unescaped backtick closed the template; write \` for a literal backtick).";
+    let expected_chained = r"The result of a tagged template is not a function (an unescaped backtick may have closed the template; write \` for a literal backtick).";
+
+    let rt = Runtime::make();
+
+    // Direct run: multiline points at the second backtick's line & column.
+    let multiline = "const s = `line 1\nline 2 ``x`` line 3`\nreturn s";
+    let err = run(&rt, multiline).result.unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::ExecutionFailure);
+    assert_eq!(err.location, Some((2, 9)));
+    assert_eq!(
+        err.message.to_string_lossy(),
+        format!("TypeError: {expected}\n    at <program>:2:9")
+    );
+
+    // Chained tagged template (e.g. String.raw with doubled backticks).
+    let raw = "return String.raw`a ``b`` c`";
+    let err = run(&rt, raw).result.unwrap_err();
+    assert_eq!(err.location, Some((1, 22)));
+    assert_eq!(
+        err.message.to_string_lossy(),
+        format!("TypeError: {expected_chained}\n    at <program>:1:22")
+    );
+
+    // TypeScript mode unwraps type assertions on the tag.
+    let err = rt
+        .execute_with(
+            "return (`a` as any)`b`",
+            &ProgramOptions::new().typescript(true),
+        )
+        .result
+        .unwrap_err();
+    assert_eq!(err.location, Some((1, 20)));
+    assert_eq!(
+        err.message.to_string_lossy(),
+        format!("TypeError: {expected}\n    at <program>:1:20")
+    );
+
+    // CompiledModule bytes round-trip preserves both marker and quasi site.
+    let mod_bytes = rt
+        .compile_module(multiline, "tpl_err.js")
+        .expect("compile_module")
+        .to_bytes();
+    let restored = CompiledModule::from_bytes(&mod_bytes).expect("from_bytes");
+    let mod_rt = Runtime::make().globals(move |_| {
+        let m = restored.clone();
+        vec![(
+            "runMod",
+            HostValue::Function(HostFunction::direct(move |ctx, _| ctx.eval_compiled(&m))),
+        )]
+    });
+    let err = run(&mod_rt, "return runMod()").result.unwrap_err();
+    assert_eq!(err.location, Some((2, 9)));
+    let msg = err.message.to_string_lossy();
+    assert!(msg.starts_with(&format!("TypeError: {expected}\n")));
+    assert!(msg.contains("tpl_err.js:2:9"));
+
+    // Session save/restore preserves the marker and quasi site across serialization.
+    let session_code = "return { bad() {\nconst s = `line 1\nline 2 ``x`` line 3`\nreturn s\n} }";
+    let (sess, _) = rt.session(session_code, &ProgramOptions::new());
+    let saved = to_bytes(&sess.save().expect("save"));
+    let mut restored_sess = rt
+        .restore_session(&from_bytes(&saved).expect("from_bytes"))
+        .expect("restore_session");
+    let err = restored_sess.call("bad", &[]).result.unwrap_err();
+    assert_eq!(err.location, Some((3, 9)));
+    assert_eq!(
+        err.message.to_string_lossy(),
+        format!("TypeError: {expected}\n    at bad (<program>:3:9)")
+    );
+}
