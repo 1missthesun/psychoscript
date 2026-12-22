@@ -70,7 +70,7 @@ pub fn rt_new() -> Runtime needs { std.sys.Clock } {
 }
 
 /// Enables or disables opt-in erasable TypeScript stripping for subsequent compilations.
-priv fn rt_set_typescript(mut rt: Runtime, enabled: bool) {
+pub fn rt_set_typescript(mut rt: Runtime, enabled: bool) {
     rt.typescript = enabled
 }
 
@@ -126,7 +126,7 @@ priv fn rt_label_derivations(rt: Runtime) -> Vec<DerivationRecord> {
 
 /// Replaces the budgets of every later run. `.Some(msg)` means `lim` was refused and nothing
 /// changed; `.None` means it was validated and installed.
-priv fn rt_set_limits(mut rt: Runtime, lim: VmLimits) -> Option<str> {
+pub fn rt_set_limits(mut rt: Runtime, lim: VmLimits) -> Option<str> {
     let bad: Option<str> = diag_limits_validate(lim)
     if bad is .Some(msg) {
         return .Some(msg.clone())
@@ -142,7 +142,7 @@ priv fn rt_set_translate(mut rt: Runtime, t: TranslateCfg) {
 
 /// Registers a host function that the next VM installs. Registrations append; a repeated name would
 /// be installed twice, which is the host's own choice to make.
-priv fn rt_register_host_fn(mut rt: Runtime, name: str, arity: u32, flags: u32, cb_fn: u64, user_data: u64) {
+pub fn rt_register_host_fn(mut rt: Runtime, name: str, arity: u32, flags: u32, cb_fn: u64, user_data: u64) {
     rt.host_fns.push(HostFnEntry {
         name: name.clone()
         arity: arity
@@ -164,7 +164,7 @@ priv fn rt_register_namespace(mut rt: Runtime, name: str, keys_cb: u64, resolve_
 }
 
 /// Replaces the static bindings a fresh VM installs for this runtime.
-priv fn rt_set_bindings_json(mut rt: Runtime, json: str) {
+pub fn rt_set_bindings_json(mut rt: Runtime, json: str) {
     rt.bindings_json = json.clone()
 }
 
@@ -229,13 +229,13 @@ pub fn rt_eval_compiled(mut rt: Runtime, prog_id: u32) -> OutcomeData needs { ps
 /// Runs `source` once, allowing host calls flagged durable to suspend the run. When the run stops
 /// on an unsettled host call, the VM stays in `rt.active_vm` and the envelope names the call, so
 /// the host can answer it with `rt_resume_call`.
-priv fn rt_eval_resumable(mut rt: Runtime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn rt_eval_resumable(mut rt: Runtime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     rt_eval_resumable_mode(mut rt, source, false)
 }
 
 /// Runs `source` like `rt_eval_resumable`, but lets `Promise.all` enqueue multiple unsettled
 /// durable host calls before returning instead of stopping on the very first call.
-priv fn rt_eval_resumable_batch(mut rt: Runtime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn rt_eval_resumable_batch(mut rt: Runtime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     rt_eval_resumable_mode(mut rt, source, true)
 }
 
@@ -268,7 +268,7 @@ priv fn rt_eval_resumable_mode(mut rt: Runtime, source: str, batch_calls: bool) 
 }
 
 /// All unsettled host calls of the active run as a JSON array (`"[]"` when none).
-priv fn rt_pending_calls_json(rt: Runtime) -> str {
+pub fn rt_pending_calls_json(rt: Runtime) -> str {
     if !rt.has_active_vm {
         return "[]"
     }
@@ -277,7 +277,7 @@ priv fn rt_pending_calls_json(rt: Runtime) -> str {
 
 /// The unsettled host call of the active run as `{"call_id":N,"path":"...","args":[...]}`, or
 /// `""` when nothing is waiting.
-priv fn rt_pending_call_json(rt: Runtime) -> str {
+pub fn rt_pending_call_json(rt: Runtime) -> str {
     if !rt.has_active_vm {
         return ""
     }
@@ -286,7 +286,7 @@ priv fn rt_pending_call_json(rt: Runtime) -> str {
 
 /// Settles the active run's pending host call and continues it: another suspension keeps the VM,
 /// otherwise the run finishes and its outcome is returned and recorded.
-priv fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !rt.has_active_vm {
         return rt_fail(mut rt, "No run is suspended on a host call.")
     }
@@ -316,7 +316,7 @@ priv fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: st
 ///
 /// A session a fatal limit already killed is refused: the bytes would describe a VM that can never
 /// run again, and restoring them would resurrect it with its budgets spent.
-priv fn rt_snapshot_to_bytes(rt: Runtime) -> Result<Vec<u8>, str> {
+pub fn rt_snapshot_to_bytes(rt: Runtime) -> Result<Vec<u8>, str> {
     if rt.session_failed {
         return .Err("This session was stopped by a fatal limit and can no longer be snapshotted.")
     }
@@ -329,7 +329,7 @@ priv fn rt_snapshot_to_bytes(rt: Runtime) -> Result<Vec<u8>, str> {
 /// Restores a run from `snap_to_bytes` bytes, re-attaching the host functions and namespaces this
 /// runtime registered. `.Some(msg)` means the bytes were refused. A restored run carrying session
 /// exports marks the runtime as a session again.
-priv fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
+pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let restored: Result<Vm, str> = snap_from_bytes(bytes, lim, rt.translate)
     let vm: Vm = match restored {

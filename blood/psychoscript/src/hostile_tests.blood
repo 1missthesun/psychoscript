@@ -20,7 +20,7 @@ priv fn thost_session(lim: VmLimits, code: str) -> Runtime needs { ps.Host, ps.S
 }
 
 test "hostile: deep recursion, mutual recursion, and parser AST depth bombs never trap" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let lim: VmLimits = diag_limits_default()
         lim.has_max_steps = true
         lim.max_steps = 200_000u64
@@ -53,7 +53,7 @@ test "hostile: deep recursion, mutual recursion, and parser AST depth bombs neve
 }
 
 test "hostile: i64::MIN / -1, 2^64, BigInt div-by-zero & shift bombs never trap" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let lim: VmLimits = diag_limits_default()
         lim.has_max_steps = true
         lim.max_steps = 100_000u64
@@ -82,7 +82,7 @@ test "hostile: i64::MIN / -1, 2^64, BigInt div-by-zero & shift bombs never trap"
 }
 
 test "hostile: lone surrogates, URI errors, and malformed UTF-8 at C-ABI never trap" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let lim: VmLimits = diag_limits_default()
         let code: str = "
             const s = '\\uD800\\uDC00\\uD800';
@@ -104,7 +104,7 @@ test "hostile: lone surrogates, URI errors, and malformed UTF-8 at C-ABI never t
 }
 
 test "hostile: OOM/heap bombs, step-limit infinite loops, and async microtask loops terminate cleanly" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         // String doubling OOM bomb
         let lim_mem: VmLimits = diag_limits_default()
         lim_mem.has_max_heap_bytes = true
@@ -134,7 +134,7 @@ test "hostile: OOM/heap bombs, step-limit infinite loops, and async microtask lo
 }
 
 test "hostile: corrupt and forged snapshots (incl. forged label tables) are cleanly rejected" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = rt_new()
         let cfg: LabelConfig = lbl_config_default()
         cfg.enabled = true
@@ -162,7 +162,7 @@ test "hostile: corrupt and forged snapshots (incl. forged label tables) are clea
 }
 
 test "hostile: catastrophic RegExp, malformed JSON seal, 65 paths, 129 steps, oversized sealedBox" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let lim: VmLimits = diag_limits_default()
         lim.has_max_steps = true
         lim.max_steps = 100_000u64
@@ -202,7 +202,7 @@ test "hostile: catastrophic RegExp, malformed JSON seal, 65 paths, 129 steps, ov
 }
 
 test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastIndex setter GC" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         // Per-VM PcreMatcher cache stays strictly bounded (<= 32 entries and <= cache_cap) and
         // skips caching oversized / {,n} / (?|...) / wide-class patterns without false OOM.
         let lim_mem: VmLimits = diag_limits_default()

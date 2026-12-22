@@ -129,6 +129,7 @@ priv struct Frame {
 priv const JOB_REACTION: u8 = 0u8
 priv const JOB_THENABLE: u8 = 1u8
 
+@derive(Copy)
 priv struct Job {
     kind: u8
     reaction: Reaction
@@ -146,12 +147,12 @@ priv struct Coroutine {
     is_program: bool
 }
 
-priv const HOST_FLAG_SYNC: u32 = 0u32
-priv const HOST_FLAG_ASYNC: u32 = 1u32
-priv const HOST_FLAG_DURABLE: u32 = 2u32
+pub const HOST_FLAG_SYNC: u32 = 0u32
+pub const HOST_FLAG_ASYNC: u32 = 1u32
+pub const HOST_FLAG_DURABLE: u32 = 2u32
 priv const HOST_FLAG_IDEMPOTENT: u32 = 4u32
 priv const HOST_FLAG_CONSTRUCTIBLE: u32 = 8u32
-priv const HOST_FLAG_BLOOD: u32 = 16u32
+pub const HOST_FLAG_BLOOD: u32 = 16u32
 
 priv struct HostFnEntry {
     name: str

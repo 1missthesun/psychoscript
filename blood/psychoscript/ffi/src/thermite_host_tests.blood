@@ -1009,7 +1009,7 @@ return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, 
         let drv_spec: ps.RunSpec = ps.run_spec_default()
         drv_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/test" })
         drv_spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok) }]
-        let drv_out: ps.Outcome = provide { std.sys.ProcSys } { ps.run_direct(drv_spec, ps.Script {
+        let drv_out: ps.Outcome = ps.run(drv_spec, ps.Script {
             name: "driver_sys.js",
             code: """
 await fs.write("/tmp/ps-stdsysos-test.txt", "hello-stdsys:" + __tok);
@@ -1018,7 +1018,7 @@ await fs.remove("/tmp/ps-stdsysos-test.txt");
 const ex1 = await process.exec(["/bin/sh", "-c", "cat"], { stdin: "piped:" + __tok });
 return { rawBack, code: ex1.code, stdout: ex1.stdout };
 """,
-        }) }
+        })
         match drv_out.result {
             ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
                 assert (ps.Value.text(values[0u64]) ?? "") == "hello-stdsys:my\"secret\\val"
@@ -1045,7 +1045,7 @@ return { rawBack, code: ex1.code, stdout: ex1.stdout };
 // ---------------------------------------------------------------------------
 
 test "thermite: shareable ps.PsHostAbi runs ps.run and ps.rt_eval concurrently on OS worker threads" {
-    provide { std.tasks.PoolTasks, ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.PsHostAbi, ps.CAbiOs, std.sys.SystemFs, std.sys.Env.Empty, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.SystemClock } {
+    provide { std.tasks.PoolTasks, ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.PsHostAbi, ps.CAbiOs, std.sys.SystemFs, std.sys.Env.Empty, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live } {
         let sum_a: u64 = 0u64
         let sum_b: u64 = 0u64
         scope {
@@ -2089,13 +2089,13 @@ return st.mode;
 }
 
 test "thermite PR386: process.exec OS-pipe stdin (no /tmp, no /bin/sh, >256KiB, EPIPE, NUL, VM timeout cap)" {
-    provide { ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host, std.sys.ProcSys } {
+    provide { ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host } {
         let tok: str = ps.Secrets.seal(std.bytes.of_str("pipe_secret_val_987"))
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
         spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok) }]
 
-        let out: ps.Outcome = ps.run_direct(spec, ps.Script {
+        let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "proc_pipe.js",
             code: """
 // 1. Secret piped over OS pipe: reaches child (exact 19 bytes via wc -c), redacted in stdout, 0 /tmp/ps-stdin-* files
@@ -2185,7 +2185,7 @@ return {
         let vm_to_spec: ps.RunSpec = ps.run_spec_default()
         vm_to_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
         vm_to_spec.limits.timeout_ms = .Some(150u64)
-        let vm_to_out: ps.Outcome = ps.run_direct(vm_to_spec, ps.Script {
+        let vm_to_out: ps.Outcome = ps.run(vm_to_spec, ps.Script {
             name: "proc_vm_timeout.js",
             code: "await process.exec(['/bin/sleep', '10'], { timeoutMs: 30000 }); return 1;",
         })
@@ -2460,8 +2460,8 @@ priv layer TthWorkerProcess: std.sys.Process {
     fn exit(_code: u8) { () }
 }
 
-test "thermite PR386: ps.run_direct runs process.exec in true parallel across fork workers" {
-    provide { std.tasks.PoolTasks, ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.SystemFs, TthWorkerEnv, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.SystemClock, std.sys.ProcSys } {
+test "thermite PR386: ps.run runs process.exec in true parallel across fork workers" {
+    provide { std.tasks.PoolTasks, ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.SystemFs, TthWorkerEnv, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live } {
         let tok: str = ps.Secrets.seal(std.bytes.of_str("worker_pipe_secret"))
         let t0: u64 = std.sys.Clock.now()
         let ok_sleep1: bool = false
@@ -2472,7 +2472,7 @@ test "thermite PR386: ps.run_direct runs process.exec in true parallel across fo
             let w1 = fork {
                 let spec: ps.RunSpec = ps.run_spec_default()
                 spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-                let out: ps.Outcome = ps.run_direct(spec, ps.Script {
+                let out: ps.Outcome = ps.run(spec, ps.Script {
                     name: "w1.js",
                     code: "const r = await process.exec(['/bin/sleep', '0.2']); return r.code === 0;",
                 })
@@ -2481,7 +2481,7 @@ test "thermite PR386: ps.run_direct runs process.exec in true parallel across fo
             let w2 = fork {
                 let spec: ps.RunSpec = ps.run_spec_default()
                 spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-                let out: ps.Outcome = ps.run_direct(spec, ps.Script {
+                let out: ps.Outcome = ps.run(spec, ps.Script {
                     name: "w2.js",
                     code: "const r = await process.exec(['/bin/sleep', '0.2']); return r.code === 0;",
                 })
@@ -2491,7 +2491,7 @@ test "thermite PR386: ps.run_direct runs process.exec in true parallel across fo
                 let spec: ps.RunSpec = ps.run_spec_default()
                 spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
                 spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
-                let out: ps.Outcome = ps.run_direct(spec, ps.Script {
+                let out: ps.Outcome = ps.run(spec, ps.Script {
                     name: "w3.js",
                     code: """
 const wc = await process.exec(['/usr/bin/wc', '-c'], { stdin: __tok });
@@ -2561,7 +2561,7 @@ return 2;
 }
 
 test "compiled: labels false vs true preserve exact decision/derivation places with zero cross-contamination" {
-    provide { TthMockCtrlMem, TthMockHost, ps.CodeStoreMem, ps.InternalSecrets, std.sys.SystemClock } {
+    provide { TthMockCtrlMem, TthMockHost, ps.CodeStoreMem, ps.InternalSecrets, std.sys.Clock.Live } {
         let wrap_src: str = "function wrap(value) {\n  if (value === null || typeof value !== \"object\") return value\n  return 1\n}\nreturn wrap(__h_pending_num())"
         let script: ps.Script = ps.Script { name: "wrap.js", code: wrap_src.clone() }
 
