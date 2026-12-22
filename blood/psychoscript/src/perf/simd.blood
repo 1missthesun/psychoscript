@@ -1,3 +1,6 @@
+// Kernel: perf_simd_b64_encode (with fill/hex/widen/swap) uses portable std.simd lane shuffles and word loads.
+// Reference: blood/psychoscript/src/perf/simd.blood#perf_simd_test_b64_ref
+// Test: blood/psychoscript/src/perf/simd.blood#perf_simd: b64_encode matches RFC 4648 vectors and a scalar encoder for 0..=67
 /// `perf_data_simd`: portable-SIMD byte kernels for `builtin_typed.blood`'s fill, hex,
 /// base64, ASCII-widening and byte-swap hot loops.
 ///

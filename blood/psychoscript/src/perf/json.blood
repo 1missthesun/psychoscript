@@ -1,3 +1,6 @@
+// Kernel: perf_json_scan_key_hash (with escape/ws/int scans) uses 64-byte std.simd masks and SWAR word checks.
+// Reference: blood/psychoscript/src/strings.blood#str_hash_ascii
+// Test: blood/psychoscript/src/perf/json.blood#perf_json: scan_key_hash matches str_hash_ascii and refuses anything not plain
 /// perf_data_json: byte-level scanners that keep `JSON.parse` and `JSON.stringify` out of
 /// per-byte loops, in one place so both directions share one escape alphabet.
 ///
