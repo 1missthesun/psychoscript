@@ -1,0 +1,64 @@
+namespace ps.ffi
+
+priv fn tstdp_eval(cfg: ps.StdConfig, code: str) -> ps.OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rt: ps.PsRuntime = ps.rt_new()
+    ps.rt_set_std_config(mut rt, cfg)
+    ps.rt_eval(mut rt, code)
+}
+
+priv fn tstdp_cfg_basic() -> ps.StdConfig {
+    let c: ps.StdConfig = ps.std_config_default()
+    c.enabled = true
+    c.env_vars.insert("TOKEN", "hunter2")
+    c.env_vars.insert("API_KEY", "sk_live_abc123")
+    c.env_vars.insert("PUNCT", "p\"a\\ss:1,}")
+    c.env_vars.insert("S_SECRET", "secret")
+    c.env_vars.insert("S_UNDER", "__")
+    c
+}
+
+// ---------------------------------------------------------------------------
+test "std JS process.exec: clean env, secret reveal & redaction, seal-first JSON paths, non-zero exit, timeout" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.CAbiOs, ps.PsHostAbi, std.sys.Host } {
+        let code: str = "
+            const tok = env.get('TOKEN', { secret: true });
+            const secWord = env.get('S_SECRET', { secret: true });
+            // 1. Secret reaches child via env/stdin, gets redacted in stdout!
+            const r1 = await process.exec(['/bin/sh', '-c', 'printf \"%s|%s\" \"$$MY_TOK\" \"$$(cat)\"'], {
+                env: { MY_TOK: tok },
+                stdin: tok,
+            });
+            // 2. Seal-first JSON paths: sealed field stays handle, unsealed field redacted, handle never mangled by 'secret'!
+            const fmt2 = '{\"SessionToken\":\"%s\",\"Leak\":\"%s\",\"Word\":\"%s\"}';
+            const r2 = await process.exec(['/bin/sh', '-c', 'printf \"$$1\" \"$$T\" \"$$T\" \"$$W\"', '_', fmt2], {
+                env: { T: tok, W: secWord },
+                seal: ['$$.SessionToken'],
+            });
+            const p2 = JSON.parse(r2.stdout);
+            // 3. Non-zero exit code is NOT an error
+            const r3 = await process.exec(['/bin/sh', '-c', 'exit 3']);
+            // 4. Timeout kills child and throws TimeoutError
+            let timeoutName = '';
+            try { await process.exec(['/bin/sleep', '5'], { timeoutMs: 80 }); } catch (e) { timeoutName = e.name; }
+            return {
+                r1Code: r1.code,
+                r1Out: r1.stdout,
+                r2TokHandle: p2.SessionToken.startsWith('__secret_'),
+                r2Leak: p2.Leak,
+                r2Word: p2.Word,
+                r3Code: r3.code,
+                timeoutName,
+            };
+        "
+        let out: ps.OutcomeData = tstdp_eval(tstdp_cfg_basic(), code)
+        assert out.ok
+        assert out.value_json.contains("\"r1Code\":0")
+        assert out.value_json.contains("\"r1Out\":\"[secret]|[secret]\"")
+        assert out.value_json.contains("\"r2TokHandle\":true")
+        assert out.value_json.contains("\"r2Leak\":\"[secret]\"")
+        assert out.value_json.contains("\"r2Word\":\"[secret]\"")
+        assert out.value_json.contains("\"r3Code\":3")
+        assert out.value_json.contains("\"timeoutName\":\"TimeoutError\"")
+        assert !out.value_json.contains("hunter2")
+    }
+}

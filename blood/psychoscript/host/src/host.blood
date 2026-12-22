@@ -1,0 +1,555 @@
+/// Pure-Blood `std.sys.*` OS leaves and `ps.run*` entry points (zero FFI).
+namespace ps.host
+priv fn os_io_errno(e: std.sys.IoError) -> i64 {
+    match e.kind {
+        std.sys.IoKind.NotFound => 2i64,
+        std.sys.IoKind.Denied => 13i64,
+        std.sys.IoKind.Exists => 17i64,
+        std.sys.IoKind.NotDir => 20i64,
+        std.sys.IoKind.IsDir => 21i64,
+        std.sys.IoKind.Invalid => 22i64,
+        std.sys.IoKind.NotEmpty => 39i64,
+        std.sys.IoKind.TimedOut => 110i64,
+        std.sys.IoKind.BrokenPipe => 32i64,
+        std.sys.IoKind.UnexpectedEof => 5i64,
+        std.sys.IoKind.WouldBlock => 11i64,
+        std.sys.IoKind.Other { code } => if code > 0i32 { code.to_i64() } else { 5i64 },
+    }
+}
+
+priv fn os_copy_into(src: [u8], mut dst: [u8]) -> u64 {
+    let n: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
+    for i in 0..n { dst[i] = src[i] }
+    n
+}
+
+priv fn os_store_u32_le(mut dst: [u8], off: u64, v: u32) {
+    if off + 4u64 > dst.len() { return }
+    dst[off] = (v & 0xffu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+/// Atomically writes `data` to `p` via a sibling exclusive temp file, matching Rust
+/// `psychoscript-std`'s exact `mode` semantics:
+/// - When `mode >= 0`: creates the temp file with `mode & 0o777` (so restricted modes like `0o600`
+///   or `0o400` are never transiently world-readable and special bits are deferred until after the
+///   write), writes all bytes, applies exact `fchmod(fd, mode & 0o7777)` before `rename` so process
+///   umask cannot alter the requested mode, then atomically renames over `p`.
+/// - When `mode < 0` (omitted): creates the temp file with `0o666` masked by umask (matching Rust
+///   `OpenOptions::new().write(true).create_new(true)`), writes all bytes, and renames atomically.
+/// - On virtual/simulated `std.sys.Fs` layers (`temp_seed == (0, 0)`) or WASM, delegates to
+///   `std.sys.Fs.write`.
+pub fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sys.Fs } {
+    if p.len() == 0u64 { return 2i64 }
+    if std.text.find_byte_in(p, 0u64, p.len(), 0u8) < p.len() { return 22i64 }
+    os_mkdir_parents(p)
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.path.is_sep_in(flavor, p.byte(p.len() - 1u64)) {
+        return 21i64
+    }
+    let leaf: str = try {
+        std.path.file_name_in(flavor, p)?
+    } catch {
+        std.NotFound { .. } => return 22i64,
+    }
+    let dir: str = try {
+        std.path.parent_in(flavor, p)?
+    } catch {
+        std.NotFound { .. } => ".",
+    }
+    let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
+    for attempt: u64 in 0..64u64 {
+        let tmp: str = std.os.temp_name(dir, leaf, seed.0, std.u64.wrapping_add(seed.1, attempt))
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            if mode >= 0i32 {
+                .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, (mode & 4095i32).to_u32())?)
+            } else {
+                .Ok(std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?)
+            }
+        } catch {
+            e => .Err(e),
+        }
+        match opened {
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.Exists) {
+                    return os_io_errno(e)
+                }
+            }
+            .Ok(fd) => {
+                // Creating the temp file via `open_mode_os` applies `mode` atomically on open
+                // (never transiently world-readable for 0o600/0o400, and needs only `std.sys.Fs`).
+                let write_err: i64 = try {
+                    std.sys.Fs.write_all(fd, data)?
+                    0i64
+                } catch {
+                    e => os_io_errno(e),
+                }
+                let close_err: i64 = try {
+                    std.sys.Fs.close(move fd)?
+                    0i64
+                } catch {
+                    e => os_io_errno(e),
+                }
+                if write_err != 0i64 {
+                    let _ = try std.sys.Fs.remove(tmp)
+                    return write_err
+                }
+                if close_err != 0i64 {
+                    let _ = try std.sys.Fs.remove(tmp)
+                    return close_err
+                }
+                let ren_err: i64 = try {
+                    std.sys.Fs.rename(tmp, p)?
+                    0i64
+                } catch {
+                    e => os_io_errno(e),
+                }
+                if ren_err != 0i64 {
+                    let _ = try std.sys.Fs.remove(tmp)
+                    return ren_err
+                }
+                return 0i64
+            }
+        }
+    }
+    17i64
+}
+
+priv fn os_mkdir_parents(path: str) needs { std.sys.Fs } {
+    let bs: [u8] = path
+    let last_slash: i64 = -1i64
+    for i in 0..bs.len() {
+        if bs[i] == 47u8 { last_slash = i.to_i64() }
+    }
+    if last_slash <= 0i64 { return }
+    let lim: u64 = last_slash.to_u64()
+    for i in 1u64..(lim + 1u64) {
+        if i == lim || bs[i] == 47u8 {
+            let dir: str = std.text.from_utf8_lossy(bs[0u64..i])
+            if dir.len() > 0u64 {
+                let _: Result<bool, std.sys.IoError> = try { std.sys.Fs.create_dir(dir)?; .Ok(true) } catch { e => .Err(e) }
+            }
+        }
+    }
+}
+
+priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return 0i64,
+        e => return -(1000i64 + os_io_errno(e)),
+    }
+    let st: std.sys.Stat = match st_opt { .Some(s) => s, .None => return 0i64 }
+    if st.kind is std.sys.FileKind.Dir {
+        let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(path)?) } catch { e => .Err(e) }
+        match entries_res {
+            .Err(e) => return -(1000i64 + os_io_errno(e)),
+            .Ok(entries) => {
+                for i in 0..entries.len() {
+                    let child: str = "${path}/${entries[i].name}"
+                    let r: i64 = os_rm_recursive(child)
+                    if r < 0i64 { return r }
+                }
+            }
+        }
+    }
+    try { std.sys.Fs.remove(path)? } catch { e => return -(1000i64 + os_io_errno(e)) }
+    1i64
+}
+
+pub fn os_sys_random_impl(mut out_buf: [u8]) -> i64 needs { std.sys.Random } {
+    let want: u64 = out_buf.len()
+    if want == 0u64 { return 0i64 }
+    let bs_res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(want)?) } catch { e => .Err(e) }
+    match bs_res {
+        .Err(_) => -1i64,
+        .Ok(bs) => {
+            if bs.len() < want { return -1i64 }
+            for i in 0..want { out_buf[i] = bs[i] }
+            0i64
+        }
+    }
+}
+
+pub fn os_sys_env_get_impl(name: [u8], mut out_buf: [u8]) -> i64 needs { std.sys.Env } {
+    let key: str = std.text.from_utf8_lossy(name)
+    match std.sys.Env.var(key) {
+        .None => -1i64,
+        .Some(v) => {
+            let vb: [u8] = v
+            let _ = os_copy_into(vb, mut out_buf)
+            vb.len().to_i64()
+        }
+    }
+}
+
+pub fn os_sys_fs_read_impl(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64 needs { std.sys.Fs } {
+    let p: str = std.text.from_utf8_lossy(path)
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(p)?) } catch { e => .Err(e) }
+    match st_res {
+        .Err(e) => return -(1000i64 + os_io_errno(e)),
+        .Ok(st) => {
+            if st.kind is std.sys.FileKind.Dir { return -1021i64 }
+            if max_bytes > 0u64 && st.len > max_bytes { return -2i64 }
+        }
+    }
+    let data_res: Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(p)?) } catch { e => .Err(e) }
+    match data_res {
+        .Err(e) => -(1000i64 + os_io_errno(e)),
+        .Ok(data) => {
+            if max_bytes > 0u64 && data.len() > max_bytes { return -2i64 }
+            let _ = os_copy_into(data.view_of(), mut out_buf)
+            data.len().to_i64()
+        }
+    }
+}
+
+pub fn os_sys_fs_stat_impl(path: [u8], mut out_buf: [u8]) -> i64 needs { std.sys.Fs } {
+    let p: str = std.text.from_utf8_lossy(path)
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(p)?) } catch { e => .Err(e) }
+    match st_res {
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.NotFound { return -2i64 }
+            -(1000i64 + os_io_errno(e))
+        }
+        .Ok(st) => {
+            let kind: str = match st.kind {
+                std.sys.FileKind.File => "file",
+                std.sys.FileKind.Dir => "directory",
+                std.sys.FileKind.Symlink => "symlink",
+                std.sys.FileKind.Other => "other",
+            }
+            let mtime_ms: i64 = st.modified.ns / 1_000_000i64
+            let perm: u16 = st.mode & 4095u16
+            let row: str = "${kind}\t${st.len}\t${mtime_ms}\t${perm}"
+            let rb: [u8] = row
+            let _ = os_copy_into(rb, mut out_buf)
+            rb.len().to_i64()
+        }
+    }
+}
+
+pub fn os_sys_fs_list_impl(path: [u8], mut out_buf: [u8]) -> i64 needs { std.sys.Fs } {
+    let p: str = std.text.from_utf8_lossy(path)
+    let res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(p)?) } catch { e => .Err(e) }
+    match res {
+        .Err(e) => -(1000i64 + os_io_errno(e)),
+        .Ok(entries) => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0..entries.len() {
+                let kind: str = match entries[i].kind {
+                    std.sys.FileKind.File => "file",
+                    std.sys.FileKind.Dir => "directory",
+                    std.sys.FileKind.Symlink => "symlink",
+                    std.sys.FileKind.Other => "other",
+                }
+                b.push_str("${kind}\t${entries[i].name}\n")
+            }
+            let bv: [u8] = b.view_of()
+            let _ = os_copy_into(bv, mut out_buf)
+            bv.len().to_i64()
+        }
+    }
+}
+
+pub fn os_sys_fs_remove_impl(path: [u8], recursive: i32) -> i64 needs { std.sys.Fs } {
+    let p: str = std.text.from_utf8_lossy(path)
+    if recursive != 0i32 {
+        return os_rm_recursive(p)
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(p)?) } catch { e => .Err(e) }
+    match st_res {
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.NotFound { return 0i64 }
+            return -(1000i64 + os_io_errno(e))
+        }
+        .Ok(_) => ()
+    }
+    try { std.sys.Fs.remove(p)? } catch { e => return -(1000i64 + os_io_errno(e)) }
+    1i64
+}
+
+pub fn os_sys_dns_resolve_impl(host: [u8], mut out_buf: [u8]) -> i64 needs { std.sys.Dns } {
+    let h: str = std.text.from_utf8_lossy(host)
+    let res: Result<Vec<str>, std.sys.DnsError> = try { .Ok(std.sys.Dns.resolve(h)?) } catch { e => .Err(e) }
+    match res {
+        .Err(_) => -1i64,
+        .Ok(ips) => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0..ips.len() {
+                b.push_str(ips[i])
+                b.push_byte(10u8)
+            }
+            let bv: [u8] = b.view_of()
+            let _ = os_copy_into(bv, mut out_buf)
+            bv.len().to_i64()
+        }
+    }
+}
+
+priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    let i: u32 = 0u32
+    while i < count && pos <= buf.len() {
+        let end: u64 = pos
+        while end < buf.len() && buf[end] != 0u8 { end += 1u64 }
+        out.push(std.text.from_utf8_lossy(buf[pos..end]))
+        pos = end + 1u64
+        i += 1u32
+    }
+    out
+}
+
+pub fn os_sys_http_exchange_impl(
+    ip: [u8], port: u32, is_ipv6: i32,
+    req: [u8], timeout_ms: u32, max_resp: u64,
+    mut out_buf: [u8],
+) -> i64 needs { std.sys.Net } {
+    if port == 0u32 || port > 65535u32 { return -1i64 }
+    let ip_s: str = std.text.from_utf8_lossy(ip)
+    let sock_addr: std.sys.SocketAddr = if is_ipv6 != 0i32 {
+        let v6_res: Result<std.sys.Ipv6Addr, std.Malformed> = try {
+            .Ok(std.sys.Ipv6Addr.parse(ip_s)?)
+        } catch {
+            e => .Err(e),
+        }
+        match v6_res {
+            .Ok(v6) => std.sys.SocketAddr.v6(v6, port.to_u16()),
+            .Err(_) => return -1i64,
+        }
+    } else {
+        let octs: [u8; 4] = match ps.std_parse_ipv4(ip_s) {
+            .Some(v) => v,
+            .None => return -1i64,
+        }
+        let addr: u32 = (octs[0u64].to_u32() << 24u32)
+            | (octs[1u64].to_u32() << 16u32)
+            | (octs[2u64].to_u32() << 8u32)
+            | octs[3u64].to_u32()
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port.to_u16())
+    }
+    let to_opt: Option<std.os.Timespec> = if timeout_ms > 0u32 {
+        .Some(std.os.Timespec {
+            sec: (timeout_ms / 1000u32).to_i64(),
+            nsec: ((timeout_ms % 1000u32).to_i64()) * 1_000_000i64,
+        })
+    } else {
+        .None
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(sock_addr, to_opt)?)
+    } catch {
+        e => .Err(e),
+    }
+    let fd: std.os.Fd = match fd_res {
+        .Ok(f) => f,
+        .Err(e) => return if e.kind is std.sys.IoKind.TimedOut { -3i64 } else { -1i64 },
+    }
+    let send_ok: bool = try { std.sys.Net.send(fd, req)?; true } catch { std.sys.IoError { .. } => false }
+    if !send_ok {
+        let _ = try std.sys.Net.close(move fd)
+        return -1i64
+    }
+    let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let failed: i64 = 0i64
+    loop {
+        let chunk_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut resp, 32768u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk_res {
+            .Err(e) => {
+                failed = if e.kind is std.sys.IoKind.TimedOut { -3i64 } else { -1i64 }
+                break
+            }
+            .Ok(n) => {
+                if n == 0u64 { break }
+                if max_resp > 0u64 && resp.len() > max_resp {
+                    failed = -2i64
+                    break
+                }
+            }
+        }
+    }
+    let _ = try std.sys.Net.close(move fd)
+    if failed != 0i64 { return failed }
+    let rv: [u8] = resp.view_of()
+    let _ = os_copy_into(rv, mut out_buf)
+    rv.len().to_i64()
+}
+
+pub fn os_pack_exec_err(e: std.sys.IoError, mut out_buf: [u8]) -> i64 {
+    if e.kind is std.sys.IoKind.TimedOut {
+        out_buf[0u64] = 1u8
+    } else {
+        out_buf[0u64] = 2u8
+        os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
+    }
+    24i64
+}
+
+pub fn os_pack_exec_ok(
+    status: std.sys.Exit,
+    so: [u8], out_total: u64,
+    se: [u8], err_total: u64,
+    cap_bytes: u64, keep_limit: u64,
+    mut out_buf: [u8],
+) -> i64 {
+    out_buf[0u64] = 0u8
+    out_buf[1u64] = if out_total <= cap_bytes { 0u8 } else if out_total <= keep_limit { 1u8 } else { 2u8 }
+    out_buf[2u64] = if err_total <= cap_bytes { 0u8 } else if err_total <= keep_limit { 1u8 } else { 2u8 }
+    match status {
+        std.sys.Exit.Code { code } => {
+            out_buf[3u64] = 1u8
+            os_store_u32_le(mut out_buf, 4u64, code.to_u32())
+        }
+        std.sys.Exit.Signal { number } => {
+            out_buf[3u64] = 2u8
+            os_store_u32_le(mut out_buf, 8u64, number.to_u32())
+        }
+        std.sys.Exit.Unknown => {
+            out_buf[3u64] = 0u8
+        }
+    }
+    let max_payload: u64 = out_buf.len() - 24u64
+    let so_take: u64 = if so.len() < keep_limit { so.len() } else { keep_limit }
+    if so_take > max_payload { so_take = max_payload }
+    let se_take: u64 = if se.len() < keep_limit { se.len() } else { keep_limit }
+    if so_take + se_take > max_payload { se_take = max_payload - so_take }
+    os_store_u32_le(mut out_buf, 16u64, so_take.to_u32())
+    os_store_u32_le(mut out_buf, 20u64, se_take.to_u32())
+    for i in 0..so_take { out_buf[24u64 + i] = so[i] }
+    for i in 0..se_take { out_buf[24u64 + so_take + i] = se[i] }
+    (24u64 + so_take + se_take).to_i64()
+}
+
+pub fn os_append_bounded(mut dst: std.bytes.Bytes, src: [u8], store_cap: u64) {
+    if dst.len() >= store_cap { return }
+    let room: u64 = store_cap - dst.len()
+    let take: u64 = if src.len() < room { src.len() } else { room }
+    dst.push_bytes(src[0u64..take])
+}
+
+pub fn os_exec_build_cmd(
+    argv_buf: [u8], argv_count: u32,
+    env_buf: [u8], env_count: u32,
+    cwd: [u8], timeout_ms: u64,
+) -> Option<std.sys.Command> {
+    let argv: Vec<str> = os_split_nul(argv_buf, argv_count)
+    if argv.len() == 0u64 { return .None }
+    let env_opt: Option<Vec<str>> = if env_count > 0u32 { .Some(os_split_nul(env_buf, env_count)) } else { .None }
+    let cwd_s: str = std.text.from_utf8_lossy(cwd)
+    let timeout_ns: u64 = if timeout_ms > 0u64 && timeout_ms <= 10_000_000_000u64 {
+        timeout_ms * 1_000_000u64
+    } else {
+        0u64
+    }
+    let prog: str = argv[0u64].clone()
+    let cmd_args: Vec<str> = []
+    for i in 1u64..argv.len() { cmd_args.push(argv[i].clone()) }
+    .Some(std.sys.Command {
+        program: move prog,
+        args: move cmd_args,
+        cwd: move cwd_s,
+        env: move env_opt,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ns,
+    })
+}
+
+/// Runs a child process purely through the `std.sys.Process.run_status` service op (zero `.Ffi`
+/// `host_reach`). Rejects piped stdin with `ENOSYS`; callers needing OS-pipe stdin use
+/// `os_exec_std_impl` via `ps.DirectOs` or `ps.CAbiOs`.
+pub fn os_exec_run_status_impl(
+    argv_buf: [u8], argv_count: u32,
+    env_buf: [u8], env_count: u32,
+    cwd: [u8],
+    has_stdin: i32,
+    timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+    mut out_buf: [u8],
+) -> i64 needs { std.sys.Process } {
+    if out_buf.len() < 24u64 || argv_count == 0u32 { return -1i64 }
+    for i in 0..24u64 { out_buf[i] = 0u8 }
+    if has_stdin != 0i32 {
+        out_buf[0u64] = 2u8
+        os_store_u32_le(mut out_buf, 12u64, std.os.ENOSYS.to_u32())
+        return 24i64
+    }
+    let cmd: std.sys.Command = match os_exec_build_cmd(argv_buf, argv_count, env_buf, env_count, cwd, timeout_ms) {
+        .Some(c) => move c,
+        .None => return -1i64,
+    }
+    let keep_limit: u64 = cap_bytes + lookahead_bytes
+    let ran_res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err(e) }
+    match ran_res {
+        .Err(e) => os_pack_exec_err(e, mut out_buf),
+        .Ok(out) => if out.timed_out {
+            out_buf[0u64] = 1u8
+            24i64
+        } else {
+            let so: [u8] = out.stdout
+            let se: [u8] = out.stderr
+            os_pack_exec_ok(out.status, so, so.len(), se, se.len(), cap_bytes, keep_limit, mut out_buf)
+        },
+    }
+}
+
+pub layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
+    fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
+    fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn label_derive(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
+    fn fetch_hook(_fp: u64, _ud: u64, _r: [u8], mut _out: [u8]) -> i64 { -1i64 }
+    fn module_hook(_fp: u64, _ud: u64, _n: [u8], mut _out: [u8]) -> i64 { -3i64 }
+    fn reply_len() -> i64 { 0i64 }
+    fn take_reply(mut _out: [u8]) -> i64 { 0i64 }
+    fn sys_random(mut out_buf: [u8]) -> i64 { os_sys_random_impl(mut out_buf) }
+    fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64 { os_sys_env_get_impl(name, mut out_buf) }
+    fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64 { os_sys_fs_read_impl(path, max_bytes, mut out_buf) }
+    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 { os_write_atomic_mode(std.text.from_utf8_lossy(path), data, mode) }
+    fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64 { os_sys_fs_stat_impl(path, mut out_buf) }
+    fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64 { os_sys_fs_list_impl(path, mut out_buf) }
+    fn sys_fs_remove(path: [u8], recursive: i32) -> i64 { os_sys_fs_remove_impl(path, recursive) }
+    fn sys_proc_exec(
+        argv_buf: [u8], argv_count: u32,
+        env_buf: [u8], env_count: u32,
+        cwd: [u8],
+        _stdin_buf: [u8], has_stdin: i32,
+        timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+        mut out_buf: [u8],
+    ) -> i64 {
+        os_exec_run_status_impl(argv_buf, argv_count, env_buf, env_count, cwd, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+    }
+    fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 { os_sys_dns_resolve_impl(host, mut out_buf) }
+    fn sys_http_exchange(ip: [u8], port: u32, is_ipv6: i32, req: [u8], timeout_ms: u32, max_resp: u64, mut out_buf: [u8]) -> i64 {
+        os_sys_http_exchange_impl(ip, port, is_ipv6, req, timeout_ms, max_resp, mut out_buf)
+    }
+}
+
+/// Runs `script` under `spec` in-process over `ps.Host`, `ps.Secrets`, and Blood's standard
+/// `std.sys.*` services (zero C-ABI `PsHostAbi` or FFI required).
+pub fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    provide { ps.StdSysOs, ps.NoCodeStore } { ps.run_with_os(spec, script, .None, false) }
+}
+
+/// Like `ps.run`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
+pub fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    provide { ps.StdSysOs } { ps.run_with_os(spec, script, .None, true) }
+}
+
+/// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (full std OS services).
+pub fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let stub: ps.Script = ps.Script { name: compiled.module_name(), code: "" }
+    provide { ps.StdSysOs, ps.NoCodeStore } { ps.run_with_os(spec, stub, .Some(compiled.clone()), false) }
+}
+
+/// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM while caching `__ps_module`
+/// imports in `ps.CodeStore`.
+pub fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let stub: ps.Script = ps.Script { name: compiled.module_name(), code: "" }
+    provide { ps.StdSysOs } { ps.run_with_os(spec, stub, .Some(compiled.clone()), true) }
+}

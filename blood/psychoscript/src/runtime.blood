@@ -14,34 +14,34 @@ priv const RT_PROM_REJECTED: u8 = 3u8
 /// One host-facing runtime: its budgets and translation rules, the host functions and namespaces a
 /// host registered, the programs it compiled, the last outcome handed out, and at most one live VM
 /// (a suspended run or a session).
-priv struct PsRuntime {
-    limits: VmLimits
-    translate: TranslateCfg
-    host_fns: Vec<HostFnEntry>
-    host_nss: Vec<HostNsEntry>
-    bindings_json: str
-    compiled: Vec<ProgramData>
-    last_outcome: OutcomeData
-    last_outcome_json: str
-    has_active_vm: bool
-    active_vm: Vm
-    is_session: bool
-    last_heap_bytes: u64
-    closed: bool
-    session_failed: bool
-    session_fatal: Diagnostic
-    label_cfg: LabelConfig
-    std_cfg: StdConfig
-    plan_mode: bool
-    no_clock_msg: str
-    no_random_msg: str
-    module_cb: u64
-    module_user_data: u64
-    typescript: bool
+pub struct PsRuntime {
+    priv limits: VmLimits
+    priv translate: TranslateCfg
+    priv host_fns: Vec<HostFnEntry>
+    priv host_nss: Vec<HostNsEntry>
+    priv bindings_json: str
+    priv compiled: Vec<ProgramData>
+    priv last_outcome: OutcomeData
+    priv last_outcome_json: str
+    priv has_active_vm: bool
+    priv active_vm: Vm
+    priv is_session: bool
+    priv last_heap_bytes: u64
+    priv closed: bool
+    priv session_failed: bool
+    priv session_fatal: Diagnostic
+    priv label_cfg: LabelConfig
+    priv std_cfg: StdConfig
+    priv plan_mode: bool
+    priv no_clock_msg: str
+    priv no_random_msg: str
+    priv module_cb: u64
+    priv module_user_data: u64
+    priv typescript: bool
 }
 
 /// A runtime with default budgets, no host registrations, no compiled programs and an idle VM.
-priv fn rt_new() -> PsRuntime needs { std.sys.Clock } {
+pub fn rt_new() -> PsRuntime needs { std.sys.Clock } {
     PsRuntime {
         limits: diag_limits_default()
         translate: diag_translate_default()
@@ -75,7 +75,7 @@ priv fn rt_set_typescript(mut rt: PsRuntime, enabled: bool) {
 }
 
 /// Configures plan mode (disabled clock and random numbers) for subsequent runs.
-priv fn rt_set_plan_mode(mut rt: PsRuntime, enabled: bool, no_clock: str, no_random: str) {
+pub fn rt_set_plan_mode(mut rt: PsRuntime, enabled: bool, no_clock: str, no_random: str) {
     rt.plan_mode = enabled
     rt.no_clock_msg = no_clock.clone()
     rt.no_random_msg = no_random.clone()
@@ -88,7 +88,7 @@ priv fn rt_set_module_hook(mut rt: PsRuntime, cb: u64, user_data: u64) {
 }
 
 /// Replaces the psychoscript-std configuration for every later run.
-priv fn rt_set_std_config(mut rt: PsRuntime, cfg: StdConfig) {
+pub fn rt_set_std_config(mut rt: PsRuntime, cfg: StdConfig) {
     rt.std_cfg = std_config_clone(cfg)
     if rt.has_active_vm {
         rt.active_vm.std_state.cfg = std_config_clone(cfg)
@@ -170,7 +170,7 @@ priv fn rt_set_bindings_json(mut rt: PsRuntime, json: str) {
 
 /// Compiles `source` into a program image and returns its id. A compile failure is stored as the
 /// runtime's last outcome as well, so a host that only reads the envelope still sees it.
-priv fn rt_compile(mut rt: PsRuntime, source: str) -> Result<u32, Diagnostic> {
+pub fn rt_compile(mut rt: PsRuntime, source: str) -> Result<u32, Diagnostic> {
     let strs: StrTable = str_table_new()
     let comp: CompileResult = comp_compile_opts(source, "<program>", rt.limits.max_source_bytes, rt.label_cfg.enabled, false, rt.typescript, mut strs)
     if !comp.ok {
@@ -185,7 +185,7 @@ priv fn rt_compile(mut rt: PsRuntime, source: str) -> Result<u32, Diagnostic> {
 }
 
 /// Runs `source` once on a fresh VM and reports its outcome as JSON-ready `OutcomeData`.
-priv fn rt_eval(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn rt_eval(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     rt_drop_run(mut rt)
     let vm: Vm = rt_boot_vm(mut rt)
     if vm.has_fatal {
@@ -206,7 +206,7 @@ priv fn rt_eval(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, 
 /// the stored source on the fresh VM produces the same ids, because compilation is deterministic and
 /// built-ins are interned first every time; the stored image supplies the exact source and module
 /// name the caller compiled.
-priv fn rt_eval_compiled(mut rt: PsRuntime, prog_id: u32) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn rt_eval_compiled(mut rt: PsRuntime, prog_id: u32) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if prog_id.to_u64() >= rt.compiled.len() {
         return rt_fail(mut rt, "Unknown compiled program id.")
     }
@@ -358,7 +358,7 @@ priv fn rt_snapshot_from_bytes(mut rt: PsRuntime, bytes: [u8]) -> Option<str> ne
 /// Starts a session: runs `source` on a fresh VM and keeps that VM, whose completion value becomes
 /// the exports later session calls look functions up on. The envelope reports `null` because a
 /// session's result is callable state, not JSON data.
-priv fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     rt_drop_run(mut rt)
     let vm: Vm = rt_boot_vm(mut rt)
     if vm.has_fatal {
@@ -393,7 +393,7 @@ priv fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { 
 /// Calls the exported function `name` of the active session with the JSON array `args_json`.
 /// A returned promise is awaited by draining microtasks. The session survives a throwing call, so a
 /// host can keep working in it.
-priv fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if rt.session_failed {
         return rt_fail_session(mut rt)
     }

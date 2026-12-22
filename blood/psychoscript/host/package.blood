@@ -1,0 +1,8 @@
+/// `psychoscript.host`: `std.sys.*`-backed `ps.StdSysOs` layer and `ps.run*` entry points (zero FFI).
+Package {
+    name: "psychoscript.host"
+    src: "src"
+    deps: [Dep { name: "psychoscript", caps: [] }]
+    caps: [.Fs, .Env, .Random, .Process, .Net]
+    test_caps: [.Fs, .Env, .Random, .Process, .Net, .Clock]
+}

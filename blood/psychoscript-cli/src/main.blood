@@ -4,10 +4,10 @@
 /// the benchmark `tools` installed, `--bench <path> <iterations>` warms up once then reports the
 /// median and fastest wall-clock milliseconds of `iterations` more runs as one JSON line, and
 /// `--bench-compiled <path> <iterations>` measures the same program compiled once.
-namespace ps
+namespace ps_cli
 
 pub fn main() -> u8 {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { cli_dispatch() }
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.StdSysOs, std.sys.Host } { cli_dispatch() }
 }
 
 priv fn cli_dispatch() -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -309,11 +309,8 @@ return planBucket(__prev, __next);
 
         // 4. Pure vm_new + vm_init_builtins vs template.clone() baseline
         let t3: u64 = std.sys.Clock.now()
-        let lim: VmLimits = diag_limits_default()
         for _i in 0..n {
-            let vm: Vm = vm_new(lim, diag_translate_default())
-            vm_init_builtins(mut vm)
-            let _ = vm.heap.objs.len()
+            let _ = ps.bench_vm_init_once()
         }
         let dt_vm_init: f64 = (std.sys.Clock.now() - t3).to_f64() / 1_000_000.0f64
 
@@ -369,47 +366,7 @@ return r;
 }
 
 @overflow(wrap)
-priv fn ps_fuzz_rng(mut s: u64) -> u64 {
-    if s == 0u64 { s = 0x9e37_79b9_7f4a_7c15u64 }
-    s ^= s << 13u64
-    s ^= s >> 7u64
-    s ^= s << 17u64
-    s
-}
 
-/// Generates a randomized/mutated hostile JavaScript program from `seed` for fuzzing.
-priv fn ps_fuzz_gen_hostile_js(seed: u64) -> str {
-    let toks: Vec<str> = [
-        "0", "-0", "1", "2147483647", "-2147483648", "9007199254740991", "1e308", "NaN", "Infinity",
-        "null", "undefined", "true", "false", "\"\"", "\"a\\uD800b\"", "\"🔥\"", "0n", "1n", "(1n<<100n)",
-        "[]", "[, ,]", "{}", "({a:1,__proto__:null})", "new Date(NaN)", "new Date(8.64e15)",
-        "new Uint8Array(4)", "new Float64Array(2)", "new Map()", "new Set()", "/a+/g",
-        "+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^", "==", "===", "!=", "<", "<=",
-        "&&", "||", "??", "?.", "!", "~", "typeof ", "void ", "delete ",
-        "function f(x){return x}", "(()=>1)", "(async()=>await 1)", "function*g(){yield 1}",
-        "try{", "}catch(e){}", "finally{}", "if(", "){", "}else{", "for(let i=0;i<3;i++){",
-        "JSON.stringify(", "JSON.parse(", "Object.keys(", "Array.from(", "Math.pow(", "Date.parse(",
-        "String.fromCharCode(", "encodeURIComponent(", "decodeURI(", "new RegExp(", "new URL(",
-        "__ps_label(", "__ps_items(Object.prototype, (k)=>k)", "__ps_module(\"x\")",
-        "(", ")", "[", "]", "{", "}", ";", ",", ".", ":", "?", "=", "return ", "throw ", "let x=",
-    ]
-    let st: u64 = seed ^ 0xa5a5_5a5a_1234_5678u64
-    let count: u64 = 1u64 + (ps_fuzz_rng(mut st) % 24u64)
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
-    for _i in 0..count {
-        let pick: u64 = ps_fuzz_rng(mut st) % toks.len()
-        out.push_str(toks[pick])
-        if (ps_fuzz_rng(mut st) & 3u64) == 0u64 { out.push_byte(32u8) }
-    }
-    if (seed & 7u64) == 0u64 {
-        let nraw: u64 = ps_fuzz_rng(mut st) % 16u64
-        for _j in 0..nraw {
-            let b: u8 = (32u64 + (ps_fuzz_rng(mut st) % 95u64)).to_u8()
-            out.push_byte(b)
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
 
 /// Runs `count` randomized/mutated hostile JS programs in-process via `ps.run` to verify 0 traps.
 @overflow(wrap)
@@ -428,7 +385,7 @@ priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, std.
         spec.limits.max_source_bytes = .Some(65536u64)
         spec.limits.max_value_depth = .Some(256u64)
         spec.limits.max_array_length = .Some(4096u64)
-        let code: str = ps_fuzz_gen_hostile_js(seed)
+        let code: str = ps.fuzz_gen_hostile_js(seed)
         let out: ps.Outcome = ps.run_pure(spec, ps.Script { name: "<fuzz>", code: code })
         match out.result {
             ps.RunResult.Done { .. } => { ok_done += 1u64 }
@@ -483,11 +440,11 @@ priv fn cli_write_line(line: str) needs { std.sys.Stdio } {
 /// envelope (megabytes for a large result) only to write it once. `abi_outcome_out` takes the same
 /// path for the C11 ABI. Only the blank outcome that precedes the first run has no JSON text banked
 /// yet, and only that path builds it.
-priv fn cli_write_envelope(rt: PsRuntime) needs { std.sys.Stdio } {
-    if rt.last_outcome_json.len() > 0u64 {
-        cli_write_line(rt.last_outcome_json)
-    } else {
-        cli_write_line(rt_outcome_envelope(rt))
+priv fn cli_write_envelope(rt: ps.PsRuntime) needs { std.sys.Stdio } {
+    try {
+        ps.rt_write_outcome_line(rt)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("psychoscript: cannot write to stdout"),
     }
 }
 
@@ -513,8 +470,8 @@ priv fn cli_fixed3(x: f64) -> str {
 
 /// Runs `source` on a fresh runtime and prints the outcome envelope.
 priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Stdio } {
-    let rt: PsRuntime = rt_new()
-    let outcome: OutcomeData = rt_eval(mut rt, source)
+    let rt: ps.PsRuntime = ps.rt_new()
+    let outcome: ps.OutcomeData = ps.rt_eval(mut rt, source)
     cli_write_envelope(rt)
     if outcome.ok { 0u8 } else { 1u8 }
 }
@@ -525,9 +482,9 @@ priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Code
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),
     }
-    let rt: PsRuntime = rt_new()
-    rt_register_namespace(mut rt, "tools", 0u64, 0u64, 0u64, HOST_NATIVE_NS_TAG)
-    let outcome: OutcomeData = rt_eval(mut rt, source)
+    let rt: ps.PsRuntime = ps.rt_new()
+    ps.rt_register_bench_tools(mut rt)
+    let outcome: ps.OutcomeData = ps.rt_eval(mut rt, source)
     cli_write_envelope(rt)
     if outcome.ok { 0u8 } else { 1u8 }
 }
@@ -540,11 +497,11 @@ priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.H
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),
     }
-    let rt: PsRuntime = rt_new()
-    rt_register_namespace(mut rt, "tools", 0u64, 0u64, 0u64, HOST_NATIVE_NS_TAG)
+    let rt: ps.PsRuntime = ps.rt_new()
+    ps.rt_register_bench_tools(mut rt)
     let prog_id: u32 = 0u32
     if compiled {
-        match rt_compile(mut rt, source) {
+        match ps.rt_compile(mut rt, source) {
             .Ok(id) => prog_id = id,
             .Err(_) => {
                 cli_write_envelope(rt)
@@ -552,7 +509,7 @@ priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.H
             },
         }
     }
-    let warm: OutcomeData = if compiled { rt_eval_compiled(mut rt, prog_id) } else { rt_eval(mut rt, source) }
+    let warm: ps.OutcomeData = if compiled { ps.rt_eval_compiled(mut rt, prog_id) } else { ps.rt_eval(mut rt, source) }
     if !warm.ok {
         cli_write_envelope(rt)
         return 1u8
@@ -562,7 +519,7 @@ priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.H
     let broke: bool = false
     while i < iterations {
         let before: u64 = std.sys.Clock.now()
-        let outcome: OutcomeData = if compiled { rt_eval_compiled(mut rt, prog_id) } else { rt_eval(mut rt, source) }
+        let outcome: ps.OutcomeData = if compiled { ps.rt_eval_compiled(mut rt, prog_id) } else { ps.rt_eval(mut rt, source) }
         let after: u64 = std.sys.Clock.now()
         if !outcome.ok {
             broke = true

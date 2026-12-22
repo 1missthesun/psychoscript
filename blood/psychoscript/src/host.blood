@@ -23,67 +23,6 @@ priv const PS_CB_SUSPEND: i64       = -100i64
 priv const PS_CB_INTERRUPT: i64     = -101i64
 priv const PS_CB_TLS_REPLY: i64     = -102i64
 
-/// The C/Rust side of a host call: one indirect entry point for a function, one for a namespace's
-/// keys. `path` is the dotted path (`tools.git.status`) and `lent_bytes` a non-owned view of a
-/// typed array's storage that the host may read in place for the duration of the call.
-pub shareable extern service PsHostAbi {
-    fn invoke(
-        fp: u64,
-        user_data: u64,
-        call_id: u64,
-        path: [u8],
-        args_json: [u8],
-        lent_bytes: [u8],
-        lent_elem_kind: u32,
-        mut out_buf: [u8],
-    ) -> i64 = "ps_c_invoke_host"
-    fn ns_keys(
-        fp: u64,
-        user_data: u64,
-        path: [u8],
-        mut out_buf: [u8],
-    ) -> i64 = "ps_c_invoke_ns_keys"
-    fn label_decide(
-        fp: u64,
-        user_data: u64,
-        decision_json: [u8],
-        mut out_buf: [u8],
-    ) -> i64 = "ps_c_invoke_label_decide"
-    fn label_derive(
-        fp: u64,
-        user_data: u64,
-        derivation_json: [u8],
-        mut out_buf: [u8],
-    ) -> i64 = "ps_c_invoke_label_derive"
-    fn fetch_hook(
-        fp: u64,
-        user_data: u64,
-        req_json: [u8],
-        mut out_buf: [u8],
-    ) -> i64 = "ps_c_invoke_fetch"
-    fn module_hook(
-        fp: u64,
-        user_data: u64,
-        name: [u8],
-        mut out_buf: [u8],
-    ) -> i64 = "ps_c_invoke_module"
-    fn write_reply(src: [u8]) -> i64 = "ps_c_write_reply"
-    fn reply_len() -> i64 = "ps_c_reply_len"
-    fn take_reply(mut out_buf: [u8]) -> i64 = "ps_c_take_reply"
-    fn read_last_trap(mut out_buf: [u8]) -> i64 = "ps_c_read_last_trap"
-    fn guard_eval(rt: u64, src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_eval"
-    fn guard_compile(rt: u64, src: [u8]) -> i64 = "ps_c_guard_compile"
-    fn guard_eval_compiled(rt: u64, prog_id: u32, mut out_buf: [u8]) -> i64 = "ps_c_guard_eval_compiled"
-    fn guard_eval_resumable(rt: u64, src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_eval_resumable"
-    fn guard_resume_call(rt: u64, call_id: u64, is_err: u32, ek: [u8], vj: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_resume_call"
-    fn guard_snapshot_to_bytes(rt: u64, mut out_buf: [u8]) -> i64 = "ps_c_guard_snapshot_to_bytes"
-    fn guard_snapshot_from_bytes(rt: u64, snap: [u8]) -> i32 = "ps_c_guard_snapshot_from_bytes"
-    fn guard_session_start(rt: u64, src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_session_start"
-    fn guard_session_call(rt: u64, nm: [u8], aj: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_session_call"
-    fn guard_session_eval_module(rt: u64, nm: [u8], src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_session_eval_module"
-    fn guard_trap_self_test(kind: u32) -> i64 = "ps_c_guard_trap_self_test"
-}
-
 // -- native bench tools -------------------------------------------------------------------
 //
 // The `tools` namespace main.blood installs for benchmarks is pure Blood: its functions carry

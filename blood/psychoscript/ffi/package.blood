@@ -1,0 +1,17 @@
+/// `psychoscript.ffi`: C11 shared library (`ps_*`), callback trampolines (`PsHostAbi`),
+/// `ps.CAbiOs`, and `ps.DirectOs` / `ps.run_direct*`.
+Package {
+    name: "psychoscript.ffi"
+    src: "src"
+    deps: [
+        Dep { name: "psychoscript", caps: [] }
+        Dep { name: "psychoscript.host", caps: [.Fs, .Env, .Random, .Process, .Net] }
+    ]
+    caps: [.Fs, .Env, .Random, .Net, .Process, .Clock]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process, .Scheduler]
+    ffi: .Some { value: Ffi {
+        symbols: ["ps_*"]
+        linux: Link { c_sources: ["c/host_trampoline.c"] }
+        macos: Link { c_sources: ["c/host_trampoline.c"] }
+    } }
+}

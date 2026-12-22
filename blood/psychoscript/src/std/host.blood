@@ -63,20 +63,20 @@ priv const STD_FETCH_MAX_REDIRECTS: u64 = 20u64
 // Configuration & per-VM state
 // ---------------------------------------------------------------------------
 
-priv struct StdConfig {
-    enabled: bool
-    cwd: str
-    fs_restricted: bool
-    fs_roots: Vec<str>
-    env_vars: Map<str, str>
-    inherit_env: bool
-    http_restricted: bool
-    http_allowed_hosts: Vec<str>
-    http_deny_private_ips: bool
-    fetch_cb: u64
-    fetch_user_data: u64
-    user_agent: str
-    fetch_timeout_ms: u32
+pub struct StdConfig {
+    pub enabled: bool
+    pub cwd: str
+    pub fs_restricted: bool
+    pub fs_roots: Vec<str>
+    pub env_vars: Map<str, str>
+    pub inherit_env: bool
+    pub http_restricted: bool
+    pub http_allowed_hosts: Vec<str>
+    pub http_deny_private_ips: bool
+    pub fetch_cb: u64
+    pub fetch_user_data: u64
+    pub user_agent: str
+    pub fetch_timeout_ms: u32
 }
 
 priv struct StdState {
@@ -89,7 +89,7 @@ priv struct StdState {
     form_data_proto: u32
 }
 
-priv fn std_config_default() -> StdConfig {
+pub fn std_config_default() -> StdConfig {
     StdConfig {
         enabled: false
         cwd: ""
@@ -388,7 +388,7 @@ priv fn std_norm_host(raw: str) -> str {
     s
 }
 
-priv fn std_parse_ipv4(s: str) -> Option<[u8; 4]> {
+pub fn std_parse_ipv4(s: str) -> Option<[u8; 4]> {
     let bs: [u8] = s
     let octs: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     let part: u64 = 0u64

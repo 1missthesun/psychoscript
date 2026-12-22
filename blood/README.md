@@ -2,7 +2,7 @@
 
 Pure-Blood implementation of the PsychoScript ECMAScript bytecode compiler, VM, garbage collector, durable snapshot engine, native CLI, and C11 shared library (`libpsychoscript_blood`), plus a standalone Rust FFI embedder (`crates/psychoscript-blood`).
 
-See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design, runtime invariants, native Blood API, and C11 ABI contract.
+See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design, workspace package split (`psychoscript` core with `caps: []` and zero FFI, `psychoscript.host`, `psychoscript.ffi`, and `psychoscript-cli`), runtime invariants, native Blood API, and C11 ABI contract.
 
 ## Prerequisites
 
@@ -42,20 +42,20 @@ From `blood/`:
 ```sh
 BLOOD_REPO=${BLOOD_REPO:-../../blood-private} ./psychoscript/deps.sh
 blood load --stage-only .
-blood check --all-errors psychoscript/src/
-blood test psychoscript/src/
+blood check --all-errors psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
+blood test psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/
 ```
 
 To run the linter:
 
 ```sh
-blood lint psychoscript/src/
+blood lint psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
 ```
 
 With runtime memory scrubbing and allocator cache disabled:
 
 ```sh
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test psychoscript/src/
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/
 ```
 
 ### C11 smoke test

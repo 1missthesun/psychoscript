@@ -54,14 +54,14 @@ pub const STRING_BYTES: u64 = 16u64
 
 /// One failure or warning. `host_kind` is read only for `DIAG_HOST`. `line`/`col` are only
 /// meaningful when `has_loc` is true; an unlocated diagnostic reports the program's start, 1:1.
-priv struct Diagnostic {
-    kind: u8
-    host_kind: str
-    message: str
-    has_loc: bool
-    line: u32
-    col: u32
-    suggestions: Vec<str>
+pub struct Diagnostic {
+    pub kind: u8
+    pub host_kind: str
+    pub message: str
+    pub has_loc: bool
+    pub line: u32
+    pub col: u32
+    pub suggestions: Vec<str>
 }
 
 /// Default and ceiling for `VmLimits.max_array_length`, and ceiling for `max_objects`/`max_strings`.
@@ -165,14 +165,14 @@ priv struct ConsoleState {
 
 /// One run's result as data: `value_json` and `metadata_json` are JSON text spliced into the
 /// envelope, and `error` is read only when `ok` is false.
-priv struct OutcomeData {
-    ok: bool
-    value_json: str
-    error: Diagnostic
-    warnings: Vec<Diagnostic>
-    logs: Vec<str>
-    truncated: bool
-    metadata_json: str
+pub struct OutcomeData {
+    pub ok: bool
+    pub value_json: str
+    pub error: Diagnostic
+    pub warnings: Vec<Diagnostic>
+    pub logs: Vec<str>
+    pub truncated: bool
+    pub metadata_json: str
 }
 
 /// A failure or warning of a language kind, with no location: it reports 1:1.
@@ -708,7 +708,7 @@ priv fn diag_utf8_truncate(v: str, max: u64) -> str {
 /// `s` with JSON escaping and no surrounding quotes: the text an ABI caller embeds itself.
 /// Only a double quote, a backslash and control characters are escaped; other UTF-8 passes
 /// through unchanged.
-priv fn diag_json_escape(s: str) -> str {
+pub fn diag_json_escape(s: str) -> str {
     let quoted: str = diag_quoted(s)
     if quoted.len() < 2u64 { return "" }
     quoted[1..quoted.len() - 1u64].clone()

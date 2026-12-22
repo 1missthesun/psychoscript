@@ -20,6 +20,11 @@ pub struct ps.Compiled {
     priv source_hash: u64
 }
 
+/// Returns the compiled script or module's declared name.
+pub fn ps.Compiled.module_name(c: ps.Compiled) -> str {
+    c.program.module_name.clone()
+}
+
 /// Thread-safe store for reusing immutable `ps.Compiled` scripts and `__ps_module` bytecode across
 /// fresh VMs. Keys are exact on `(is_module, labels, module_name, source)`.
 pub service ps.CodeStore {

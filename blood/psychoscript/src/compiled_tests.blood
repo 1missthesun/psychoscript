@@ -345,45 +345,6 @@ test "compiled: respects source, module name, mode, labels, limits, and script v
 //         AND mismatched compiled.labels transparently recompiles!
 // ---------------------------------------------------------------------------
 
-test "compiled: labels false vs true preserve exact decision/derivation places with zero cross-contamination" {
-    provide { TthMockCtrlMem, TthMockHost, ps.CodeStoreMem, ps.InternalSecrets, std.sys.SystemClock } {
-        let wrap_src: str = "function wrap(value) {\n  if (value === null || typeof value !== \"object\") return value\n  return 1\n}\nreturn wrap(__h_pending_num())"
-        let script: ps.Script = ps.Script { name: "wrap.js", code: wrap_src.clone() }
-
-        // First run with labels: false (caches labels=false version)
-        TthMockCtrl.reset()
-        let spec_off: ps.RunSpec = ps.run_spec_default()
-        spec_off.labels = false
-        spec_off.globals = [ps.Global.HostFn { name: "__h_echo" }]
-        let _ = ps.run_pure_cached(spec_off, ps.Script { name: "wrap.js", code: wrap_src.clone() })
-
-        // Now run EXACT same script with labels: true -> must hit/compile labels=true version with exact places!
-        TthMockCtrl.reset()
-        let spec_on: ps.RunSpec = ps.run_spec_default()
-        spec_on.labels = true
-        spec_on.derive_prefixes = ["pending:"]
-        spec_on.globals = [ps.Global.HostFn { name: "__h_pending_num" }]
-        let out_on: ps.Outcome = ps.run_pure_cached(spec_on, script)
-        assert out_on.result is ps.RunResult.Done { .. }
-        let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
-        let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
-        assert drvs.len() == 3u64
-        assert drvs[0u64].op == "===" && drvs[0u64].at.line == 2u32 && drvs[0u64].at.column == 7u32
-        assert drvs[1u64].op == "typeof" && drvs[1u64].at.line == 2u32 && drvs[1u64].at.column == 25u32
-        assert drvs[2u64].op == "!==" && drvs[2u64].at.line == 2u32 && drvs[2u64].at.column == 25u32
-        assert decs.len() >= 2u64
-        assert (decs[0u64].kind is ps.DecisionKind.Logical) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 7u32
-        assert (decs[1u64].kind is ps.DecisionKind.Branch) && decs[1u64].at.line == 2u32 && decs[1u64].at.column == 3u32
-
-        // Also test ps.run_pure_compiled when compiled with labels:false and run with spec.labels:true!
-        TthMockCtrl.reset()
-        let pre_off: ps.Compiled = match ps.compile_script(script, false, .None) { .Ok(c) => c, .Err(_) => { assert false; return } }
-        let out_mismatch: ps.Outcome = ps.run_pure_compiled(spec_on, pre_off)
-        assert out_mismatch.result is ps.RunResult.Done { .. }
-        let drvs2: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
-        assert drvs2.len() == 3u64 && drvs2[0u64].at.line == 2u32 && drvs2[0u64].at.column == 7u32
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Test 4: Exhaustive StrId remapping across all string-bearing bytecode

@@ -226,7 +226,7 @@ priv fn secret_reveal_vm(store: SecretStore, data: [u8], syntax: u8, boundary: s
 // Content-Type syntax classification & positional JSON string detector
 // ---------------------------------------------------------------------------
 
-priv fn std_ascii_lower(s: str) -> str {
+pub fn std_ascii_lower(s: str) -> str {
     let bs: [u8] = s
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
     for i in 0..bs.len() {
@@ -407,7 +407,7 @@ priv fn std_bytes_eq(a: [u8], b: [u8]) -> bool {
     true
 }
 
-priv fn std_find_subslice(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+pub fn std_find_subslice(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
     if needle.len() == 0u64 { return .Some(from) }
     if from + needle.len() > hay.len() { return .None }
     let lim: u64 = hay.len() - needle.len()
@@ -495,7 +495,7 @@ priv fn secret_encoding_at(syntax: u8, boundary: str, seen: [u8]) -> u8 {
     SYNTAX_RAW
 }
 
-priv fn std_parse_u64_strict(bs: [u8]) -> Option<u64> {
+pub fn std_parse_u64_strict(bs: [u8]) -> Option<u64> {
     if bs.len() == 0u64 || bs.len() > 20u64 { return .None }
     let acc: u64 = 0u64
     for i in 0..bs.len() {

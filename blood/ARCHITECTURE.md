@@ -1,21 +1,32 @@
 # PsychoScript (Blood) Architecture & Contracts
 
-All files in `blood/psychoscript/src/` currently share the flat `namespace ps`. Use `blood map` and `blood show` to inspect live declarations and field layouts rather than copying full struct inventories here.
+The `blood/` workspace is split along real capability and FFI boundaries. Use `blood map` and `blood show` to inspect live declarations and field layouts rather than copying full struct inventories here.
+
+## Workspace Packages (`workspace.blood`)
+
+| Package | Path | Namespace | Capabilities | FFI | Role |
+| --- | --- | --- | --- | --- | --- |
+| `psychoscript` | `psychoscript/` | `ps` | `[]` (`test_caps: [.Clock]`) | none | Pure-Blood VM, compiler, parser, GC, snapshots, `ps.run_pure*`, `ps.compile_*`, `ps.OsAbi`, `ps.NoOs`, and internal `ps.abi_*` helpers (`PsRuntime` stays opaque). |
+| `psychoscript.host` | `psychoscript/host/` | `ps.host` | `[.Fs, .Env, .Random, .Process, .Net]` | none | Pure-Blood `std.sys.*` OS leaves, `ps.StdSysOs`, and `ps.run*` entry points. |
+| `psychoscript.ffi` | `psychoscript/ffi/` | `ps.ffi` | `[.Fs, .Env, .Random, .Net, .Process, .Clock]` | `ps_*` (`c/host_trampoline.c`, Linux/macOS) | C11 shared library (`ps_*`), `ps.PsHostAbi`, `ps.CAbiOs`, and `ps.DirectOs` / `ps.run_direct*` (via `std.sys.spawn_io`). |
+| `psychoscript-cli` | `psychoscript-cli/` | `ps_cli` | `[.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process]` | none | Native CLI (`ps_cli.main`) wired to `ps.StdSysOs`. |
+
+Internal splits inside `psychoscript/src/` are plain subfolders sharing the flat `namespace ps` (no nested `package.blood` for internal organization).
 
 ## Blood `0.0.18` Conventions
 
 1. **Zero `unsafe`**, **zero `.copy()`** (use `.clone()` for heap owners; use `@derive(Copy)` for bitwise-copy value types), and **zero `let mut`** (locals are mutable by default until borrowed).
-2. **Explicit visibility (pre-Option 1B):** write `pub` on exported items and exported `pub struct` fields, and `priv` on hidden items and fields. Do not leave new internal helpers bare. Note that `priv` top-level functions are visible across sibling files in the same package/namespace (and each qualified name must be unique per package), whereas a `priv` companion method (`priv fn Type.helper`) is visible only in its declaring file.
-3. **Syntax:** omit trailing `;` (including `namespace ps`), omit redundant types and numeric suffixes where context fixes them, write leading-dot variants (`.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)`), use `//` / `///` comments only (no `/* */`), and use `.len()` rather than the legacy `.len` field form.
-4. **Numeric casts & overflow:** no `as` casts (use `.to_u8()`, `.to_u32()`, `.to_u64()`, `.to_i32()`, `.to_i64()`, `.to_f64()`). Integer arithmetic traps on overflow by default; annotate intentional wrapping/bit-level routines with `@overflow(wrap)` and mask shift counts. `f64.to_i32()` / `to_i64()` saturate (`NaN -> 0`), and `f64.min` / `f64.max` skip `NaN`, so JS bitwise and `Math.min` / `Math.max` semantics go through the helpers in `value.blood`.
+2. **Explicit visibility (pre-Option 1B):** write `pub` on exported items and exported `pub struct` fields, and `priv` on hidden items and fields. Do not leave new internal helpers bare. `priv` top-level functions are visible across sibling files in the same package/namespace (each qualified name is unique per package), whereas a `priv` companion method (`priv fn Type.helper`) is visible only in its declaring file.
+3. **Syntax:** omit trailing `;` (including `namespace` headers), omit redundant types and numeric suffixes where context fixes them, write leading-dot variants (`.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)`), use `//` / `///` comments only (no `/* */`), and use `.len()` rather than the legacy `.len` field form.
+4. **Numeric casts & overflow:** no `as` casts (use `.to_u8()`, `.to_u32()`, `.to_u64()`, `.to_i32()`, `.to_i64()`, `.to_f64()`). Integer arithmetic traps on overflow by default; annotate intentional wrapping/bit-level routines with `@overflow(wrap)` and mask shift counts. `f64.to_i32()` / `to_i64()` saturate (`NaN -> 0`), and `f64.min` / `f64.max` skip `NaN`, so JS bitwise and `Math.min` / `Math.max` semantics go through `vm/value.blood`.
 5. **Strings & collections:** no `+` on `str` (use `s.push(t)`, `std.bytes.Bytes`, or interpolation `"$a$b"`). Indexing `v[i]` yields a view (`v[i].field = x` edits in place); `for x in xs` borrows, `for x in mut xs` mutates in place, and `for x in move xs` consumes a `Vec`.
 6. **Effects & portability:** runtime state consists of plain owned values (`Vec`, `Map`, `Bytes`, `str`, scalars — no host pointers, no user globals, no stored closures, no `linear` handles inside VM state) so snapshots stay portable. Keep I/O behind services (`ps.Host`, `ps.Secrets`, `ps.OsAbi`, `ps.CodeStore`, `std.sys.*`) wired at the entry point.
 
-## High-Level Pipeline
+## High-Level Pipeline (`psychoscript/src/`)
 
-1. **Frontend:** `typescript.blood` (type stripping), `lexer.blood`, `parser_expr.blood`, `parser_stmt.blood`, `esm.blood` (ESM-to-CJS lowering), `compiler.blood`, `bytecode.blood`, `compiled.blood` (immutable `ps.Compiled` images and `ps.CodeStore`).
+1. **Frontend:** `parser/typescript.blood` (type stripping), `parser/lexer.blood`, `parser/expr.blood`, `parser/stmt.blood`, `compiler/esm.blood` (ESM-to-CJS lowering), `compiler.blood`, `compiler/bytecode.blood`, `compiler/compiled.blood` (immutable `ps.Compiled` images and `ps.CodeStore`).
    - Each instruction (`Inst`) is three fixed words (`op: u8`, `a: u32`, `b: u32`) with parallel source byte offsets (`FuncProto.pos`) for diagnostics and stack traces.
-2. **Value & Heap Representation:** `value.blood`, `strings.blood`, `heap.blood`, `gc.blood`, `labels.blood`.
+2. **Value & Heap Representation:** `vm/value.blood`, `strings.blood`, `vm/heap.blood`, `vm/gc.blood`, `labels.blood`.
    - `Slot` (`@derive(Copy)`) is a 64-bit NaN-boxed value. Raw bits below `TAG_BASE` (`0xfff6_0000_0000_0000`) are IEEE-754 `f64` numbers; every `NaN` is canonicalized to `SLOT_NAN` (`0x7ff8_0000_0000_0000`) on entry so negative `NaN` payloads cannot spoof a tag.
    - High 16-bit tags (`TAG_SHIFT = 48`):
      - `0xfff6` `TAG_LBL` (labeled value)
@@ -28,28 +39,28 @@ All files in `blood/psychoscript/src/` currently share the flat `namespace ps`. 
      - `0xfffd` `TAG_OBJ`
      - `0xfffe` `TAG_SYM`
      - `0xffff` `TAG_UNINIT` (TDZ)
-   - Heap objects, strings, BigInts, symbols, and labels live in flat `Vec` arenas indexed by `u32` IDs and are traced/swept by `gc.blood`.
-3. **VM & Built-ins:** `vm.blood`, `vm_ops.blood`, `vm_iter.blood`, `promise.blood`, `builtin_*.blood`, `perf_data_simd.blood`, `perf_data_json.blood`.
+   - Heap objects, strings, BigInts, symbols, and labels live in flat `Vec` arenas indexed by `u32` IDs and are traced/swept by `vm/gc.blood`.
+3. **VM & Built-ins:** `vm.blood`, `vm/ops.blood`, `vm/iter.blood`, `vm/promise.blood`, `builtin/*.blood`, `perf/simd.blood`, `perf/json.blood`.
    - Native built-in ID ranges:
-     - `1..=99`: `promise.blood` (`Promise` and microtask jobs)
-     - `100..=199`: `vm_iter.blood` (iterators and generators)
-     - `200..=299`: `builtin_core.blood`
-     - `300..=399`: `builtin_array.blood`
-     - `400..=499`: `builtin_string_json.blood`
-     - `500..=599`: `builtin_collections_date.blood`
-     - `600..=699`: `builtin_typed.blood`
-     - `700..=799`: `builtin_regexp_web.blood`
-4. **Standard Library Host Modules (`psychoscript-std`):** `std_host.blood`, `std_seal.blood`, `std_crypto.blood`, `std_zip.blood`.
-5. **Runtime, Snapshots & Entry Points:** `runtime.blood`, `snapshot.blood`, `diagnostic.blood`, `host.blood`, `os_abi.blood`, `api.blood`, `abi.blood`, `main.blood`.
+     - `1..=99`: `vm/promise.blood` (`Promise` and microtask jobs)
+     - `100..=199`: `vm/iter.blood` (iterators and generators)
+     - `200..=299`: `builtin/core.blood`
+     - `300..=399`: `builtin/array.blood`
+     - `400..=499`: `builtin/string_json.blood`
+     - `500..=599`: `builtin/collections_date.blood`
+     - `600..=699`: `builtin/typed.blood`
+     - `700..=799`: `builtin/regexp_web.blood`
+4. **Standard Library Host Modules (`psychoscript-std`):** `std/host.blood`, `std/seal.blood`, `std/crypto.blood` (delegating to `std.crypto.*` with only Salsa20/XSalsa20-Poly1305 glue retained), `std/zip.blood` (delegating RFC 1951 deflate/inflate to `std.compress.deflate.*`).
+5. **Runtime, Snapshots & Entry Points:** `runtime.blood`, `snapshot.blood`, `diagnostic.blood`, `host.blood`, `os_abi.blood`, `api.blood`, `abi_support.blood`, plus `psychoscript/host/src/host.blood`, `psychoscript/ffi/src/{c_abi_os,abi}.blood`, and `psychoscript-cli/src/main.blood`.
 
 ## Native Blood API & OS Service Split
 
-- **`api.blood` & `compiled.blood`:** expose the in-process Blood API under `ps.*` (`ps.Value`, `ps.Labels`, `ps.Host`, `ps.Secrets`, `ps.CodeStore`, `ps.Limits`, `ps.RunSpec`, `ps.Script`, `ps.Compiled`, `ps.Outcome`, `ps.run*`, `ps.compile_script`, `ps.compile_module`), with default/no-op layers (`ps.NoHost`, `ps.InternalSecrets`, `ps.NoCodeStore`) and an in-memory code cache (`ps.CodeStoreMem`).
-- **`os_abi.blood` (`service ps.OsAbi`):** decouples VM execution and `psychoscript-std` from `extern service PsHostAbi`:
-  - `ps.NoOs`: zero OS capabilities (used by `ps.run_pure*`).
-  - `ps.StdSysOs`: pure Blood over `std.sys.{Fs, Env, Random, Process, Net, Dns}` (used by `ps.run*`).
-  - `ps.DirectOs`: direct POSIX pipe execution over `std.sys.{Fs, Env, Random, Net, Dns, Clock, ProcSys}` (used by `ps.run_direct*`).
-  - `ps.CAbiOs`: forwards C-ABI host callbacks and OS leaves through `PsHostAbi` (used by `abi.blood` and `main.blood`).
+- **`api.blood` & `compiler/compiled.blood`:** expose the in-process Blood API under `ps.*` (`ps.Value`, `ps.Labels`, `ps.Host`, `ps.Secrets`, `ps.CodeStore`, `ps.Limits`, `ps.RunSpec`, `ps.Script`, `ps.Compiled`, `ps.Outcome`, `ps.run_pure*`, `ps.compile_script`, `ps.compile_module`), with default/no-op layers (`ps.NoHost`, `ps.InternalSecrets`, `ps.NoCodeStore`) and an in-memory code cache (`ps.CodeStoreMem`).
+- **`os_abi.blood` (`service ps.OsAbi`):** decouples VM execution and `psychoscript-std` from OS layers and `extern service ps.PsHostAbi`:
+  - `ps.NoOs` (`psychoscript`): zero OS capabilities (used by `ps.run_pure*`).
+  - `ps.StdSysOs` (`psychoscript.host`): pure Blood over `std.sys.{Fs, Env, Random, Process, Net, Dns}` using `std.sys.Process.run_status` (zero FFI; used by `ps.run*` and `psychoscript-cli`).
+  - `ps.DirectOs` (`psychoscript.ffi`): shares `psychoscript.host`'s OS leaves and enables piped `stdin` and raw-byte capture via `std.sys.spawn_io` (used by `ps.run_direct*`; kept separate while Blood `0.0.18` leaves `std.sys.spawn_io` outside `std_cap_host_reach_boundary`).
+  - `ps.CAbiOs` (`psychoscript.ffi`): forwards C-ABI host callbacks and `>64 KiB` replies through `ps.PsHostAbi` while sharing `psychoscript.host`'s `std.sys.*` OS leaves and `std.sys.spawn_io` (used by `psychoscript/ffi/src/abi.blood`).
 
 ## Portable Snapshots (`snapshot.blood`)
 
@@ -74,9 +85,9 @@ Compiled bytecode never crosses the wire. The payload stores source text, module
 - `-101` (`PS_CB_INTERRUPT`): interrupt execution.
 - `-102` (`PS_CB_TLS_REPLY`): read a `>64 KiB` answer staged via `ps_host_write_reply`.
 
-## C11 ABI (`abi.blood` -> `psychoscript_blood.h`)
+## C11 ABI (`psychoscript/ffi/src/abi.blood` -> `psychoscript_blood.h`)
 
-ABI version is `1` (`ps_abi_version`). Each runtime handle is a `std.hot` shared box around `PsRuntime`, claimed exclusively for the duration of a call. Negative status codes:
+ABI version is `1` (`ps_abi_version`). Each runtime handle is a `std.hot` shared box around the opaque `ps.PsRuntime`, claimed exclusively for the duration of a call. `psychoscript/ffi/c/host_trampoline.c` (260 lines, standard C11 headers only) contains only the 6 indirect callback trampolines, the 3 thread-local `>64 KiB` reply helpers, and the 11 `PS_GUARD` wrappers translating Blood `0.0.18`'s public `--cdylib` trap API (`blood_cdylib_last_trap()` / `blood_last_trap_msg()`) to `PS_ERR_TRAP` (`-6`). Negative status codes:
 
 - `-1` (`PS_ERR_HANDLE`): invalid, zero, or closed handle.
 - `-2` (`PS_ERR_BUSY`): handle is currently borrowed on another thread.
@@ -96,4 +107,4 @@ Functions that write variable-length output copy `min(total, out_buf.len)` bytes
 - **Sessions:** `ps_session_start`, `ps_session_call`, `ps_session_eval_module`.
 - **Trap diagnostics:** `ps_last_trap_error`, `ps_runtime_trap_self_test`.
 
-Eleven internal `ps__inner_*` symbols are also exported solely for the `c/host_trampoline.c` trap-guard wrapper (`PS_GUARD`) and are not part of the public embedder contract. See the generated `psychoscript_blood.h` and `blood/crates/psychoscript-blood/src/ffi.rs` for exact C/Rust signatures.
+Eleven private `ps__inner_*` symbols stay hidden for the `c/host_trampoline.c` trap-guard wrapper (`PS_GUARD`) and are not part of the public embedder contract. See the generated `psychoscript_blood.h` and `blood/crates/psychoscript-blood/src/ffi.rs` for exact C/Rust signatures.

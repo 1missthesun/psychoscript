@@ -1,7 +1,7 @@
 /// Comprehensive in-process Blood host tests covering all 9 of Dax's PR #386 asks (A1–A17),
-/// `shareable extern service PsHostAbi` worker-thread concurrency, single-call >64 KiB host
+/// `shareable extern service ps.PsHostAbi` worker-thread concurrency, single-call >64 KiB host
 /// answers, and a real `blood fuzz` in-process trap-freedom target.
-namespace ps
+namespace ps.ffi
 
 // ---------------------------------------------------------------------------
 // Thread-safe mock ps.Host and ps.Secrets layers for testing
@@ -346,14 +346,14 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
         if req.url.starts_with("https://api.example.test/") {
             let auth: str = ""
             for i in 0..req.headers.len() {
-                if std_ascii_lower(req.headers[i].name) == "authorization" {
+                if ps.std_ascii_lower(req.headers[i].name) == "authorization" {
                     auth = req.headers[i].value.clone()
                 }
             }
             let body_s: str = std.text.from_utf8_lossy(req.body.view_of())
             let gb: str = if body_s.len() > 0u64 { body_s } else { "null" }
-            let auth_esc: str = diag_json_escape(auth)
-            let url_esc: str = diag_json_escape(req.url)
+            let auth_esc: str = ps.diag_json_escape(auth)
+            let url_esc: str = ps.diag_json_escape(req.url)
             let resp_json: str = "{\"url\":\"${url_esc}\",\"auth\":\"${auth_esc}\",\"gotBody\":${gb},\"newSecret\":\"fresh-top-secret-42\"}"
             let rb: [u8] = resp_json
             let out: Vec<u8> = []
@@ -433,7 +433,7 @@ layer TthSecretsCtrlMem: TthSecretsCtrl {
             let pieces: Vec<ps.Piece> = []
             let pos: u64 = 0u64
             while pos < d.len() {
-                match std_find_subslice(d, open, pos) {
+                match ps.std_find_subslice(d, open, pos) {
                     .None => {
                         let tail: Vec<u8> = []
                         for k in pos..d.len() { tail.push(d[k]) }
@@ -455,7 +455,7 @@ layer TthSecretsCtrlMem: TthSecretsCtrl {
                             pos = after
                             continue
                         }
-                        let idx: u64 = match std_parse_u64_strict(d[after..(after + digits)]) {
+                        let idx: u64 = match ps.std_parse_u64_strict(d[after..(after + digits)]) {
                             .Some(v) => v,
                             .None => return .None,
                         }
@@ -1004,28 +1004,8 @@ return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, 
             _ => assert false,
         }
 
-        // Verify NO_PROXY / loopback bypass + HTTP_PROXY selection logic
-        assert std_proxy_bypassed("127.0.0.1", "")
-        assert std_proxy_bypassed("localhost", "")
-        assert std_proxy_bypassed("::1", "")
-        assert !std_proxy_bypassed("api.example.com", "")
-        assert std_proxy_bypassed("api.internal", "*.internal,skip.test")
-        assert std_proxy_bypassed("skip.test", "*.internal,skip.test")
-        assert std_proxy_bypassed("sub.skip.test", ".skip.test")
-        assert !std_proxy_bypassed("other.com", "*.internal,skip.test")
-        let cfg: StdConfig = std_config_default()
-        cfg.env_vars.insert("HTTP_PROXY", "http://127.0.0.1:8888")
-        cfg.env_vars.insert("NO_PROXY", "bypass.local")
-        provide { ps.StdSysOs, ps.NoCodeStore } {
-            assert std_select_http_proxy(cfg, "127.0.0.1") is .None
-            assert std_select_http_proxy(cfg, "bypass.local") is .None
-            match std_select_http_proxy(cfg, "example.com") {
-                .Some(prx) => assert prx.host == "127.0.0.1" && prx.port == 8888u32,
-                .None => assert false,
-            }
-        }
 
-        // Also exercise pure-Blood StdSysOs fs.write/read + process.exec (with stdin & secret redaction) — ZERO PsHostAbi!
+        // Also exercise pure-Blood StdSysOs fs.write/read + process.exec (with stdin & secret redaction) — ZERO ps.PsHostAbi!
         let drv_spec: ps.RunSpec = ps.run_spec_default()
         drv_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/test" })
         drv_spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok) }]
@@ -1048,7 +1028,7 @@ return { rawBack, code: ex1.code, stdout: ex1.stdout };
             _ => assert false,
         }
 
-        // Verify ps.run_pure works with ONLY { ps.Host, ps.Secrets, Clock, Time } (no Fs/Process/Net/PsHostAbi!)
+        // Verify ps.run_pure works with ONLY { ps.Host, ps.Secrets, Clock, Time } (no Fs/Process/Net/ps.PsHostAbi!)
         let pure_out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
             name: "pure.js",
             code: "return 6 * 7;",
@@ -1061,11 +1041,11 @@ return { rawBack, code: ex1.code, stdout: ex1.stdout };
 }
 
 // ---------------------------------------------------------------------------
-// Test 7: Dax follow-up #1 — shareable extern service PsHostAbi on worker threads
+// Test 7: Dax follow-up #1 — shareable extern service ps.PsHostAbi on worker threads
 // ---------------------------------------------------------------------------
 
-test "thermite: shareable PsHostAbi runs ps.run and rt_eval concurrently on OS worker threads" {
-    provide { std.tasks.PoolTasks, ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemFs, std.sys.Env.Empty, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.SystemClock } {
+test "thermite: shareable ps.PsHostAbi runs ps.run and ps.rt_eval concurrently on OS worker threads" {
+    provide { std.tasks.PoolTasks, ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.PsHostAbi, ps.CAbiOs, std.sys.SystemFs, std.sys.Env.Empty, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.SystemClock } {
         let sum_a: u64 = 0u64
         let sum_b: u64 = 0u64
         scope {
@@ -1082,8 +1062,8 @@ test "thermite: shareable PsHostAbi runs ps.run and rt_eval concurrently on OS w
                 }
             }
             let t2 = fork {
-                let rt: PsRuntime = rt_new()
-                let o2: OutcomeData = rt_eval(mut rt, "return 6 * 7;")
+                let rt: ps.PsRuntime = ps.rt_new()
+                let o2: ps.OutcomeData = ps.rt_eval(mut rt, "return 6 * 7;")
                 if o2.ok { std.num.parse_u64(o2.value_json) ?? 0u64 } else { 0u64 }
             }
             sum_a = t1.join_ok()
@@ -1201,7 +1181,7 @@ test "fuzz: ps.run hostile JS never traps in-process" (seed: u64) {
         spec.limits.max_source_bytes = .Some(65536u64)
         spec.limits.max_value_depth = .Some(32u64)
         spec.limits.max_array_length = .Some(4096u64)
-        let code: str = ps_fuzz_gen_hostile_js(seed)
+        let code: str = ps.fuzz_gen_hostile_js(seed)
         let out: ps.Outcome = ps.run(spec, ps.Script { name: "<fuzz>", code: code })
         // Any valid Done or clean Failed diagnostic proves 0 traps!
         match out.result {
@@ -1391,7 +1371,7 @@ return {
         assert reqs.len() == 2u64
         let ua0: str = ""
         for i in 0..reqs[0u64].headers.len() {
-            if std_ascii_lower(reqs[0u64].headers[i].name) == "user-agent" {
+            if ps.std_ascii_lower(reqs[0u64].headers[i].name) == "user-agent" {
                 ua0 = reqs[0u64].headers[i].value.clone()
             }
         }
@@ -1399,7 +1379,7 @@ return {
         let ua1: str = ""
         let ua1_count: u64 = 0u64
         for i in 0..reqs[1u64].headers.len() {
-            if std_ascii_lower(reqs[1u64].headers[i].name) == "user-agent" {
+            if ps.std_ascii_lower(reqs[1u64].headers[i].name) == "user-agent" {
                 ua1 = reqs[1u64].headers[i].value.clone()
                 ua1_count += 1u64
             }
@@ -2001,11 +1981,11 @@ return {
 
         // Also test Dax's exact handle(req, state) repro via session API in plan mode
         provide { ps.NoOs, ps.NoCodeStore } {
-            let rt: PsRuntime = rt_new()
-            rt.plan_mode = true
-            let s0: OutcomeData = rt_session_start(mut rt, "function handle(req, state) { const [x, y] = []; return { status: 200, body: [x, y], state } } return { handle }")
+            let rt: ps.PsRuntime = ps.rt_new()
+            ps.rt_set_plan_mode(mut rt, true, "", "")
+            let s0: ps.OutcomeData = ps.rt_session_start(mut rt, "function handle(req, state) { const [x, y] = []; return { status: 200, body: [x, y], state } } return { handle }")
             assert s0.ok
-            let s1: OutcomeData = rt_session_call(mut rt, "handle", "[{},{\"n\":1}]")
+            let s1: ps.OutcomeData = ps.rt_session_call(mut rt, "handle", "[{},{\"n\":1}]")
             assert s1.ok
             assert s1.value_json == "{\"status\":200,\"body\":[null,null],\"state\":{\"n\":1}}"
         }
@@ -2089,14 +2069,14 @@ return {
         let rdir: str = "/tmp/ps-mode-restricted-${pid}"
         let _ = try std.sys.Fs.make_dir_all(rdir)
         provide { ps.StdSysOs, ps.NoCodeStore } {
-            let rt: PsRuntime = rt_new()
-            let cfg: StdConfig = std_config_default()
+            let rt: ps.PsRuntime = ps.rt_new()
+            let cfg: ps.StdConfig = ps.std_config_default()
             cfg.enabled = true
             cfg.cwd = rdir.clone()
             cfg.fs_restricted = true
             cfg.fs_roots = [rdir.clone()]
-            rt.std_cfg = cfg
-            let rout: OutcomeData = rt_eval(mut rt, """
+            ps.rt_set_std_config(mut rt, cfg)
+            let rout: ps.OutcomeData = ps.rt_eval(mut rt, """
 await fs.write("suid.bin", "payload", { mode: 0o4755 });
 const st = await fs.stat("suid.bin");
 await fs.remove("suid.bin");
@@ -2296,7 +2276,7 @@ return {
         assert reqs[0u64].method == "PUT"
         let ct: str = ""
         for i in 0..reqs[0u64].headers.len() {
-            if std_ascii_lower(reqs[0u64].headers[i].name) == "content-type" {
+            if ps.std_ascii_lower(reqs[0u64].headers[i].name) == "content-type" {
                 ct = reqs[0u64].headers[i].value.clone()
             }
         }
@@ -2457,27 +2437,6 @@ return {
     }
 }
 
-test "thermite PR386: diag_line_col_indexed matches diag_line_col byte-for-byte on UTF-8, emoji, LF, CRLF, CR" {
-    let sample: str = "abc\n\r\ncafé 日本語 🚀!\rstill-same-line\nlast\n"
-    let starts: Vec<u32> = diag_build_line_starts(sample)
-    assert starts.len() == 5u64
-    let i: u64 = 0u64
-    while i <= sample.len() {
-        let off: u32 = i.to_u32()
-        let a: (u32, u32) = diag_line_col(sample, off)
-        let b: (u32, u32) = diag_line_col_indexed(sample, starts, off)
-        assert a.0 == b.0 && a.1 == b.1
-        i += 1u64
-    }
-    // Also verify empty source & past-end offset
-    let empty_starts: Vec<u32> = diag_build_line_starts("")
-    let ea: (u32, u32) = diag_line_col("", 10u32)
-    let eb: (u32, u32) = diag_line_col_indexed("", empty_starts, 10u32)
-    assert ea.0 == eb.0 && ea.1 == eb.1
-    let oa: (u32, u32) = diag_line_col(sample, 9999u32)
-    let ob: (u32, u32) = diag_line_col_indexed(sample, starts, 9999u32)
-    assert oa.0 == ob.0 && oa.1 == ob.1
-}
 
 /// Mock worker-shareable `std.sys.Env` layer (mirrors Thermite's `WorkerEnv` in `apply_worker_host.blood`).
 priv layer TthWorkerEnv: std.sys.Env {
@@ -2600,25 +2559,44 @@ return 2;
         }
     }
 
-    // 2. Non-native rt_eval with record_events == true: JSON DecisionRecord & DerivationRecord remain intact
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Host } {
-        let rt: PsRuntime = rt_new()
-        rt.label_cfg.enabled = true
-        rt.label_cfg.record_events = true
-        rt.label_cfg.pick_prefixes = ["pending:"]
-        let o: OutcomeData = rt_session_start(mut rt, """
-const p = __ps_label("val", "pending:a");
-const d = p + "/x";
-if (d === "nope") { return { v: 1 }; }
-return { v: 2 };
-""")
-        assert o.ok
-        let rec_drvs: Vec<DerivationRecord> = rt_label_derivations(rt)
-        let rec_decs: Vec<DecisionRecord> = rt_label_decisions(rt)
-        assert rec_drvs.len() == 2u64
-        assert rec_drvs[0u64].op == "+" && rec_drvs[0u64].inputs_json.contains("pending:a")
-        assert rec_decs.len() == 1u64
-        assert rec_decs[0u64].has_origin && rec_decs[0u64].origin_op == "==="
-        assert rec_decs[0u64].origin_inputs_json.contains("nope")
+}
+
+test "compiled: labels false vs true preserve exact decision/derivation places with zero cross-contamination" {
+    provide { TthMockCtrlMem, TthMockHost, ps.CodeStoreMem, ps.InternalSecrets, std.sys.SystemClock } {
+        let wrap_src: str = "function wrap(value) {\n  if (value === null || typeof value !== \"object\") return value\n  return 1\n}\nreturn wrap(__h_pending_num())"
+        let script: ps.Script = ps.Script { name: "wrap.js", code: wrap_src.clone() }
+
+        // First run with labels: false (caches labels=false version)
+        TthMockCtrl.reset()
+        let spec_off: ps.RunSpec = ps.run_spec_default()
+        spec_off.labels = false
+        spec_off.globals = [ps.Global.HostFn { name: "__h_echo" }]
+        let _ = ps.run_pure_cached(spec_off, ps.Script { name: "wrap.js", code: wrap_src.clone() })
+
+        // Now run EXACT same script with labels: true -> must hit/compile labels=true version with exact places!
+        TthMockCtrl.reset()
+        let spec_on: ps.RunSpec = ps.run_spec_default()
+        spec_on.labels = true
+        spec_on.derive_prefixes = ["pending:"]
+        spec_on.globals = [ps.Global.HostFn { name: "__h_pending_num" }]
+        let out_on: ps.Outcome = ps.run_pure_cached(spec_on, script)
+        assert out_on.result is ps.RunResult.Done { .. }
+        let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()
+        assert drvs.len() == 3u64
+        assert drvs[0u64].op == "===" && drvs[0u64].at.line == 2u32 && drvs[0u64].at.column == 7u32
+        assert drvs[1u64].op == "typeof" && drvs[1u64].at.line == 2u32 && drvs[1u64].at.column == 25u32
+        assert drvs[2u64].op == "!==" && drvs[2u64].at.line == 2u32 && drvs[2u64].at.column == 25u32
+        assert decs.len() >= 2u64
+        assert (decs[0u64].kind is ps.DecisionKind.Logical) && decs[0u64].at.line == 2u32 && decs[0u64].at.column == 7u32
+        assert (decs[1u64].kind is ps.DecisionKind.Branch) && decs[1u64].at.line == 2u32 && decs[1u64].at.column == 3u32
+
+        // Also test ps.run_pure_compiled when compiled with labels:false and run with spec.labels:true!
+        TthMockCtrl.reset()
+        let pre_off: ps.Compiled = match ps.compile_script(script, false, .None) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        let out_mismatch: ps.Outcome = ps.run_pure_compiled(spec_on, pre_off)
+        assert out_mismatch.result is ps.RunResult.Done { .. }
+        let drvs2: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
+        assert drvs2.len() == 3u64 && drvs2[0u64].at.line == 2u32 && drvs2[0u64].at.column == 7u32
     }
 }

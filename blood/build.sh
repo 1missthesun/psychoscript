@@ -59,11 +59,11 @@ BLOOD_REPO=${BLOOD_REPO:-../../blood-private} ./psychoscript/deps.sh
 echo "==> blood load --stage-only ."
 blood load --stage-only .
 
-echo "==> blood build ps.main --cdylib -> ${LIB_OUT} (+ ${HEADER_OUT})"
-blood build ps.main --cdylib --emit-header "$HEADER_OUT" -o "$LIB_OUT"
+echo "==> blood build ps.ffi.entry --cdylib -> ${LIB_OUT} (+ ${HEADER_OUT})"
+blood build ps.ffi.entry --cdylib --emit-header "$HEADER_OUT" -o "$LIB_OUT"
 
-echo "==> blood build ps.main -> ${CLI_OUT}"
-blood build ps.main -o "$CLI_OUT"
+echo "==> blood build ps_cli.main -> ${CLI_OUT}"
+blood build ps_cli.main -o "$CLI_OUT"
 
 if [ "$RUN_SMOKE" -eq 1 ]; then
     CC="${CC:-cc}"

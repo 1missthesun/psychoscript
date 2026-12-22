@@ -97,7 +97,7 @@ priv fn tlbl_std_bindings() -> str {
 }
 
 test "labels: concat, templates, arithmetic, and members carry labels to Result" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
     let cfg: LabelConfig = tlbl_cfg_allow()
     let (out, decs, _) = tlbl_run_with(
         cfg,
@@ -116,7 +116,7 @@ test "labels: concat, templates, arithmetic, and members carry labels to Result"
 }
 
 test "labels: control-flow decisions fire with exact kinds and catchable Err" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
     let cfg: LabelConfig = tlbl_cfg_refuse(["secret:", "from:", "pending:"])
     // Branch (if)
     let (o1, d1, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "try { if (sec) return 1; } catch (e) { return e.message; }")
@@ -166,7 +166,7 @@ test "labels: control-flow decisions fire with exact kinds and catchable Err" {
 }
 
 test "labels: Take(true) overrides falsy branch and is ignored on non-branch decisions" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
     let cfg: LabelConfig = tlbl_cfg_allow()
     cfg.take_prefixes = ["pending:"]
     cfg.take_answer = true
@@ -189,7 +189,7 @@ test "labels: Take(true) overrides falsy branch and is ignored on non-branch dec
 }
 
 test "labels: Abort ends run uncatchably (skips catch & finally) with ReadSite location and suggestions" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
     let cfg: LabelConfig = tlbl_cfg_allow()
     cfg.abort_prefixes = ["pending:"]
     cfg.abort_kind = "PlanCut"
@@ -208,7 +208,7 @@ test "labels: Abort ends run uncatchably (skips catch & finally) with ReadSite l
 }
 
 test "labels: derivation hook fires for picked labels, supports Give declassification, Err, and Abort" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
     let cfg: LabelConfig = tlbl_cfg_allow()
     cfg.pick_prefixes = ["pending:"]
     // Give rule: typeof pending -> plain "number", and pnum < 10 -> plain true
@@ -243,7 +243,7 @@ test "labels: derivation hook fires for picked labels, supports Give declassific
 }
 
 test "labels: 1-step decision origins record op and unlabeled inputs" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
     let cfg: LabelConfig = tlbl_cfg_allow()
     cfg.pick_prefixes = ["pending:"]
     let (out, decs, _) = tlbl_run_with(
@@ -262,7 +262,7 @@ test "labels: 1-step decision origins record op and unlabeled inputs" {
 }
 
 test "labels: ReadSite captures line, col, and enclosing JS function name" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
     let cfg: LabelConfig = tlbl_cfg_allow()
     let code: str = "function checkGate(x) {\n  if (x) return 1;\n  return 0;\n}\nreturn checkGate(sec);"
     let (out, decs, _) = tlbl_run_with(cfg, tlbl_std_bindings(), code)
@@ -275,7 +275,7 @@ test "labels: ReadSite captures line, col, and enclosing JS function name" {
 }
 
 test "labels: UTF-16 string parts tracked across +, template, concat, join and dropped by non-join ops" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
     let cfg: LabelConfig = tlbl_cfg_allow()
     // Branch on joined template text so DecisionRecord captures value_json with `parts`!
     let code: str = "const url = `pre-$${sec}-é😀-$${pend}`; const up = url.toUpperCase(); if (url && up) return 1; return 0;"
@@ -295,7 +295,7 @@ test "labels: UTF-16 string parts tracked across +, template, concat, join and d
 }
 
 test "labels: spread and rest labels preserve labels across object, array, and call spreads" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
     let cfg: LabelConfig = tlbl_cfg_allow()
     let code: str = "const o1 = { ...kobj, extra: 1 }; const { a, ...rest } = kobj; const arr = [0, ...karr]; const m = Math.max(...karr); return { o1, rest, arr, m };"
     let (out, decs, _) = tlbl_run_with(cfg, tlbl_std_bindings(), code)
@@ -322,7 +322,7 @@ test "labels: spread and rest labels preserve labels across object, array, and c
 }
 
 test "labels: runtime without labels refuses labeled ingress" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
     let cfg: LabelConfig = lbl_config_default() // enabled = false
     let (out, _, _) = tlbl_run_with(cfg, tlbl_std_bindings(), "return sec;")
     assert !out.ok
@@ -331,7 +331,7 @@ test "labels: runtime without labels refuses labeled ingress" {
 }
 
 test "labels: labels, text parts, and origins survive session snapshot save/restore and reject label-off resume" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
         let rt1: PsRuntime = rt_new()
         let cfg1: LabelConfig = tlbl_cfg_allow()
         cfg1.pick_prefixes = ["pending:"]
@@ -385,5 +385,28 @@ test "labels: labels, text parts, and origins survive session snapshot save/rest
         assert ok_clean is .None
         let cf: OutcomeData = rt_session_call(mut rt_clean2, "f", "[]")
         assert cf.ok && cf.value_json == "42"
+    }
+}
+test "labels: rt_session_start with record_events records JSON DecisionRecord and DerivationRecord" {
+    // 2. Non-native rt_eval with record_events == true: JSON DecisionRecord & DerivationRecord remain intact
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.SystemClock } {
+        let rt: PsRuntime = rt_new()
+        rt.label_cfg.enabled = true
+        rt.label_cfg.record_events = true
+        rt.label_cfg.pick_prefixes = ["pending:"]
+        let o: OutcomeData = rt_session_start(mut rt, """
+const p = __ps_label("val", "pending:a");
+const d = p + "/x";
+if (d === "nope") { return { v: 1 }; }
+return { v: 2 };
+""")
+        assert o.ok
+        let rec_drvs: Vec<DerivationRecord> = rt_label_derivations(rt)
+        let rec_decs: Vec<DecisionRecord> = rt_label_decisions(rt)
+        assert rec_drvs.len() == 2u64
+        assert rec_drvs[0u64].op == "+" && rec_drvs[0u64].inputs_json.contains("pending:a")
+        assert rec_decs.len() == 1u64
+        assert rec_decs[0u64].has_origin && rec_decs[0u64].origin_op == "==="
+        assert rec_decs[0u64].origin_inputs_json.contains("nope")
     }
 }
