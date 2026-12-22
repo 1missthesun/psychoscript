@@ -1,4 +1,4 @@
-namespace ps;
+namespace ps
 
 // Flat AST arena, arena helpers, and the complete Pratt expression parser for
 // PsychoScript-in-Blood. Every AST node lives in one of the AstArena vectors and is
@@ -436,7 +436,7 @@ priv fn pe_error(mut p: Parser, msg: str, pos: u32) {
     let col: u32 = 1u32
     let i: u64 = 0u64
     let stop: u64 = pos.to_u64()
-    while i < stop && i < p.lex.src.len {
+    while i < stop && i < p.lex.src.len() {
         let b: u8 = p.lex.src.byte(i)
         if b == '\n' {
             line = line + 1u32
@@ -480,7 +480,7 @@ priv fn pe_take(mut p: Parser) -> Token {
     let t: Token = lex_next(mut p.lex)
     if t.kind == TOK_ERROR {
         let lex_msg: str = p.lex.error.clone()
-        if lex_msg.len > 0u64 {
+        if lex_msg.len() > 0u64 {
             pe_error(mut p, lex_msg, t.start)
         } else {
             pe_error(mut p, "invalid token", t.start)
@@ -576,7 +576,7 @@ priv fn pe_bigint_key(digits: str) -> str {
 /// The text of an identifier-like token: the lexer's str_val when it carries the
 /// spelling, otherwise the keyword table.
 priv fn pe_ident_text(move t: Token) -> str {
-    if t.str_val.len > 0u64 {
+    if t.str_val.len() > 0u64 {
         return t.str_val
     }
     return pe_kw_name(t.kind)

@@ -1,6 +1,6 @@
 /// `ps.esm`: AST-based ESM-to-CJS lowerer and dependency extractor built on
 /// `ts_strip` + `ps_parse_module`. Zero regexes, zero string scanners.
-namespace ps;
+namespace ps
 
 priv struct EsmDep {
     specifier: str

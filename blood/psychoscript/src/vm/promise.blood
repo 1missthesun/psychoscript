@@ -10,7 +10,7 @@
 /// prepends an unforgeable token argument) so the already-resolved flag lives in exactly one data
 /// field. That field packs (self_object_id << 33) | (promise_id << 1) | claimed, which lets the
 /// resolver find and claim itself without a second allocation the collector would not trace.
-namespace ps;
+namespace ps
 
 // -- native ids ---------------------------------------------------------------------------
 //

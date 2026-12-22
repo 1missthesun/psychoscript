@@ -1,5 +1,5 @@
 /// Regression tests for Rust `dev` sync (#407, #409, #406, #404, #392).
-namespace ps;
+namespace ps
 
 priv fn tsd_eval_ts(code: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let rt: PsRuntime = rt_new()

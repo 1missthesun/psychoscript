@@ -1,7 +1,7 @@
 /// Comprehensive in-process Blood host tests covering all 9 of Dax's PR #386 asks (A1–A17),
 /// `shareable extern service PsHostAbi` worker-thread concurrency, single-call >64 KiB host
 /// answers, and a real `blood fuzz` in-process trap-freedom target.
-namespace ps;
+namespace ps
 
 // ---------------------------------------------------------------------------
 // Thread-safe mock ps.Host and ps.Secrets layers for testing
@@ -32,28 +32,28 @@ priv fn tth_log_new() -> TthHostLog {
 }
 
 service TthMockCtrl {
-    fn reset();
-    fn set_decide_mode(mode: u8);
-    fn set_derive_mode(mode: u8);
-    fn record_call(name: str);
-    fn record_decision(d: ps.Decision);
-    fn record_derivation(d: ps.Derivation);
-    fn record_resolve(key: str);
-    fn record_module(name: str);
-    fn record_fetch(req: ps.FetchRequest);
-    fn get_decide_mode() -> u8;
-    fn get_derive_mode() -> u8;
-    fn calls_count() -> u64;
-    fn resolves_count() -> u64;
-    fn modules_count() -> u64;
-    fn decisions_snapshot() -> Vec<ps.Decision>;
-    fn derivations_snapshot() -> Vec<ps.Derivation>;
-    fn fetches_snapshot() -> Vec<ps.FetchRequest>;
+    fn reset()
+    fn set_decide_mode(mode: u8)
+    fn set_derive_mode(mode: u8)
+    fn record_call(name: str)
+    fn record_decision(d: ps.Decision)
+    fn record_derivation(d: ps.Derivation)
+    fn record_resolve(key: str)
+    fn record_module(name: str)
+    fn record_fetch(req: ps.FetchRequest)
+    fn get_decide_mode() -> u8
+    fn get_derive_mode() -> u8
+    fn calls_count() -> u64
+    fn resolves_count() -> u64
+    fn modules_count() -> u64
+    fn decisions_snapshot() -> Vec<ps.Decision>
+    fn derivations_snapshot() -> Vec<ps.Derivation>
+    fn fetches_snapshot() -> Vec<ps.FetchRequest>
 }
 
 layer TthMockCtrlMem: TthMockCtrl {
     let state: std.sync.Shared<std.sync.Mutex<TthHostLog>> =
-        std.sync.Shared.new_mutex<TthHostLog>(tth_log_new());
+        std.sync.Shared.new_mutex<TthHostLog>(tth_log_new())
 
     fn reset() {
         std.sync.Shared.with_mutex<TthHostLog, ()>(state, |mut st: TthHostLog| {
@@ -323,7 +323,7 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
             let body_s: str = "--cfBnd42\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"main_module\":\"worker.js\"}\r\n--cfBnd42\r\nContent-Disposition: form-data; name=\"worker.js\"; filename=\"worker.js\"\r\nContent-Type: application/javascript+module\r\n\r\nexport default { fetch() { return 1 } }\r\n--cfBnd42--\r\n"
             let rb: [u8] = body_s
             let out: Vec<u8> = []
-            for i in 0..rb.len { out.push(rb[i]) }
+            for i in 0..rb.len() { out.push(rb[i]) }
             return ps.FetchResponse.Ok {
                 status: 200u32,
                 status_text: "OK",
@@ -335,7 +335,7 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
             let body_s: str = "a=hello+world&b=2"
             let rb: [u8] = body_s
             let out: Vec<u8> = []
-            for i in 0..rb.len { out.push(rb[i]) }
+            for i in 0..rb.len() { out.push(rb[i]) }
             return ps.FetchResponse.Ok {
                 status: 200u32,
                 status_text: "OK",
@@ -351,13 +351,13 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
                 }
             }
             let body_s: str = std.text.from_utf8_lossy(req.body.view_of())
-            let gb: str = if body_s.len > 0u64 { body_s } else { "null" }
+            let gb: str = if body_s.len() > 0u64 { body_s } else { "null" }
             let auth_esc: str = diag_json_escape(auth)
             let url_esc: str = diag_json_escape(req.url)
             let resp_json: str = "{\"url\":\"${url_esc}\",\"auth\":\"${auth_esc}\",\"gotBody\":${gb},\"newSecret\":\"fresh-top-secret-42\"}"
             let rb: [u8] = resp_json
             let out: Vec<u8> = []
-            for i in 0..rb.len { out.push(rb[i]) }
+            for i in 0..rb.len() { out.push(rb[i]) }
             return ps.FetchResponse.Ok {
                 status: 200u32,
                 status_text: "OK",
@@ -380,18 +380,18 @@ struct TthSecretsState {
 }
 
 service TthSecretsCtrl {
-    fn reset();
-    fn preseed(bytes: Vec<u8>) -> str;
-    fn split_count() -> u64;
-    fn seal_count() -> u64;
-    fn value_at(idx: u64) -> Option<Vec<u8>>;
-    fn split_impl(data: Vec<u8>) -> Option<Vec<ps.Piece>>;
-    fn seal_impl(bytes: Vec<u8>) -> str;
+    fn reset()
+    fn preseed(bytes: Vec<u8>) -> str
+    fn split_count() -> u64
+    fn seal_count() -> u64
+    fn value_at(idx: u64) -> Option<Vec<u8>>
+    fn split_impl(data: Vec<u8>) -> Option<Vec<ps.Piece>>
+    fn seal_impl(bytes: Vec<u8>) -> str
 }
 
 layer TthSecretsCtrlMem: TthSecretsCtrl {
     let st: std.sync.Shared<std.sync.Mutex<TthSecretsState>> =
-        std.sync.Shared.new_mutex<TthSecretsState>(TthSecretsState { values: [], split_calls: 0u64, seal_calls: 0u64 });
+        std.sync.Shared.new_mutex<TthSecretsState>(TthSecretsState { values: [], split_calls: 0u64, seal_calls: 0u64 })
 
     fn reset() {
         std.sync.Shared.with_mutex<TthSecretsState, ()>(st, |mut s: TthSecretsState| {
@@ -432,22 +432,22 @@ layer TthSecretsCtrlMem: TthSecretsCtrl {
             let d: [u8] = data.view_of()
             let pieces: Vec<ps.Piece> = []
             let pos: u64 = 0u64
-            while pos < d.len {
+            while pos < d.len() {
                 match std_find_subslice(d, open, pos) {
                     .None => {
                         let tail: Vec<u8> = []
-                        for k in pos..d.len { tail.push(d[k]) }
+                        for k in pos..d.len() { tail.push(d[k]) }
                         pieces.push(ps.Piece.Text { bytes: move tail })
                         break
                     }
                     .Some(at) => {
-                        let after: u64 = at + open.len
+                        let after: u64 = at + open.len()
                         let digits: u64 = 0u64
-                        while after + digits < d.len && d[after + digits] >= 48u8 && d[after + digits] <= 57u8 { digits += 1u64 }
+                        while after + digits < d.len() && d[after + digits] >= 48u8 && d[after + digits] <= 57u8 { digits += 1u64 }
                         let layers: u64 = 0u64
-                        while after + digits + layers < d.len && d[after + digits + layers] == 106u8 { layers += 1u64 } // 'j'
+                        while after + digits + layers < d.len() && d[after + digits + layers] == 106u8 { layers += 1u64 } // 'j'
                         let close_at: u64 = after + digits + layers
-                        let closed: bool = close_at + close.len <= d.len && d[close_at] == 95u8 && d[close_at + 1u64] == 95u8
+                        let closed: bool = close_at + close.len() <= d.len() && d[close_at] == 95u8 && d[close_at + 1u64] == 95u8
                         if digits == 0u64 || !closed {
                             let seg: Vec<u8> = []
                             for k in pos..after { seg.push(d[k]) }
@@ -466,7 +466,7 @@ layer TthSecretsCtrlMem: TthSecretsCtrl {
                             pieces.push(ps.Piece.Text { bytes: move pre })
                         }
                         pieces.push(ps.Piece.Secret { bytes: s.values[idx].clone(), json: layers })
-                        pos = close_at + close.len
+                        pos = close_at + close.len()
                     }
                 }
             }
@@ -950,7 +950,7 @@ test "thermite: host-owned ps.Secrets (split with json layers + seal) and HTTPS 
         TthSecretsCtrl.reset()
         let raw_sec: Vec<u8> = []
         let sbytes: [u8] = "my\"secret\\val"
-        for i in 0..sbytes.len { raw_sec.push(sbytes[i]) }
+        for i in 0..sbytes.len() { raw_sec.push(sbytes[i]) }
         let tok: str = TthSecretsCtrl.preseed(raw_sec)
 
         let spec: ps.RunSpec = ps.run_spec_default()
@@ -1206,7 +1206,7 @@ test "fuzz: ps.run hostile JS never traps in-process" (seed: u64) {
         // Any valid Done or clean Failed diagnostic proves 0 traps!
         match out.result {
             ps.RunResult.Done { .. } => assert true,
-            ps.RunResult.Failed { error } => assert error.kind.len > 0u64,
+            ps.RunResult.Failed { error } => assert error.kind.len() > 0u64,
         }
     }
 }
@@ -2462,7 +2462,7 @@ test "thermite PR386: diag_line_col_indexed matches diag_line_col byte-for-byte 
     let starts: Vec<u32> = diag_build_line_starts(sample)
     assert starts.len() == 5u64
     let i: u64 = 0u64
-    while i <= sample.len {
+    while i <= sample.len() {
         let off: u32 = i.to_u32()
         let a: (u32, u32) = diag_line_col(sample, off)
         let b: (u32, u32) = diag_line_col_indexed(sample, starts, off)

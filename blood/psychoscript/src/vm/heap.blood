@@ -6,7 +6,7 @@
 /// directly: `heap_alloc_accessor` (a `Prop.val` payload while `PROP_ACCESSOR` is set),
 /// `heap_alloc_bigint` (`TAG_BIG` plus the index into `heap.bigints`), and
 /// `heap_alloc_combinator` (a `Reaction.aux_id`).
-namespace ps;
+namespace ps
 
 // -- object kinds -------------------------------------------------------------------------
 

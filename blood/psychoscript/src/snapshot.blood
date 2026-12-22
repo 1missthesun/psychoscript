@@ -1,4 +1,4 @@
-namespace ps;
+namespace ps
 
 // snapshot.blood: portable snapshots of a suspended (or finished) run.
 //
@@ -77,7 +77,7 @@ priv fn snap_to_bytes(vm: Vm) -> Result<Vec<u8>, str> {
 /// Restores a VM from bytes `snap_to_bytes` wrote: header and checksum first, then built-ins,
 /// the string tail, the recompiled program and every arena, in that order.
 priv fn snap_from_bytes(bytes: [u8], limits: VmLimits, translate: TranslateCfg) -> Result<Vm, str> needs { std.sys.Clock } {
-    if bytes.len < SNAP_HEADER_BYTES {
+    if bytes.len() < SNAP_HEADER_BYTES {
         return .Err("Snapshot bytes are too short.")
     }
     if bytes[0u64] != SNAP_MAGIC_0 || bytes[1u64] != SNAP_MAGIC_1 || bytes[2u64] != SNAP_MAGIC_2 || bytes[3u64] != SNAP_MAGIC_3 {
@@ -88,7 +88,7 @@ priv fn snap_from_bytes(bytes: [u8], limits: VmLimits, translate: TranslateCfg) 
         return .Err("Unsupported snapshot version.")
     }
     let want: u64 = snap_u64_le(bytes, 8u64)
-    let payload: str = std.text.from_utf8_lossy(bytes[SNAP_HEADER_BYTES..bytes.len])
+    let payload: str = std.text.from_utf8_lossy(bytes[SNAP_HEADER_BYTES..bytes.len()])
     if snap_fnv_str(payload) != want {
         return .Err("Corrupted snapshot checksum.")
     }
@@ -128,7 +128,7 @@ priv fn snap_fnv_str(s: str) -> u64 {
     let h: u64 = SNAP_FNV_OFFSET
     let d: [u8] = s
     let i: u64 = 0u64
-    while i < d.len {
+    while i < d.len() {
         h = snap_fnv_step(h, d[i])
         i += 1u64
     }
@@ -179,7 +179,7 @@ priv fn snap_w_escaped(mut b: std.bytes.Bytes, s: str) {
     b.push_byte(0x22u8)
     let start: u64 = 0u64
     let i: u64 = 0u64
-    while i < s.len {
+    while i < s.len() {
         let c: u8 = s.byte(i)
         if c == 0x22u8 || c == 0x5cu8 || c < 0x20u8 {
             if i > start {
@@ -198,8 +198,8 @@ priv fn snap_w_escaped(mut b: std.bytes.Bytes, s: str) {
             i += 1u64
         }
     }
-    if s.len > start {
-        b.push_str_range(s, start, s.len - start)
+    if s.len() > start {
+        b.push_str_range(s, start, s.len() - start)
     }
     b.push_byte(0x22u8)
 }
@@ -381,7 +381,7 @@ priv struct SnapReader {
 /// before an arena grows, so a few bytes can no longer ask for gigabytes.
 @overflow(wrap)
 priv fn snap_arena_cap(s: str) -> u64 {
-    let by_bytes: u64 = s.len * 4u64 + 65536u64
+    let by_bytes: u64 = s.len() * 4u64 + 65536u64
     if by_bytes < SNAP_MAX_ARENA_IDX { by_bytes } else { SNAP_MAX_ARENA_IDX }
 }
 
@@ -398,7 +398,7 @@ priv fn snap_r_new(s: str) -> SnapReader {
 }
 
 priv fn snap_r_ws(mut r: SnapReader) {
-    while r.i < r.s.len {
+    while r.i < r.s.len() {
         let c: u8 = r.s.byte(r.i)
         if c == 0x20u8 || c == 0x09u8 || c == 0x0au8 || c == 0x0du8 {
             r.i += 1u64
@@ -409,7 +409,7 @@ priv fn snap_r_ws(mut r: SnapReader) {
 }
 
 priv fn snap_r_take(mut r: SnapReader) -> u8 {
-    if r.i >= r.s.len {
+    if r.i >= r.s.len() {
         r.ok = false
         return 0u8
     }
@@ -420,7 +420,7 @@ priv fn snap_r_take(mut r: SnapReader) -> u8 {
 
 priv fn snap_r_expect(mut r: SnapReader, c: u8) -> bool {
     snap_r_ws(mut r)
-    if r.i >= r.s.len {
+    if r.i >= r.s.len() {
         r.ok = false
         return false
     }
@@ -459,7 +459,7 @@ priv fn snap_r_comma(mut r: SnapReader) {
 /// the value.
 priv fn snap_r_key(mut r: SnapReader, key: str) -> bool {
     snap_r_ws(mut r)
-    if r.i < r.s.len && r.s.byte(r.i) == 0x2cu8 {
+    if r.i < r.s.len() && r.s.byte(r.i) == 0x2cu8 {
         r.i += 1u64
         snap_r_ws(mut r)
     }
@@ -467,8 +467,8 @@ priv fn snap_r_key(mut r: SnapReader, key: str) -> bool {
         return false
     }
     let k: u64 = 0u64
-    while k < key.len {
-        if r.i >= r.s.len || r.s.byte(r.i) != key.byte(k) {
+    while k < key.len() {
+        if r.i >= r.s.len() || r.s.byte(r.i) != key.byte(k) {
             r.ok = false
             return false
         }
@@ -501,11 +501,11 @@ priv fn snap_r_key_opt(mut r: SnapReader, key: str) -> bool {
 /// whether it is the closing bracket (which it consumes).
 priv fn snap_r_arr_more(mut r: SnapReader) -> bool {
     snap_r_ws(mut r)
-    if r.i < r.s.len && r.s.byte(r.i) == 0x5du8 {
+    if r.i < r.s.len() && r.s.byte(r.i) == 0x5du8 {
         r.i += 1u64
         return false
     }
-    if r.i < r.s.len && r.s.byte(r.i) == 0x2cu8 {
+    if r.i < r.s.len() && r.s.byte(r.i) == 0x2cu8 {
         r.i += 1u64
     }
     r.ok
@@ -516,7 +516,7 @@ priv fn snap_r_uint(mut r: SnapReader) -> u64 {
     snap_r_ws(mut r)
     let v: u64 = 0u64
     let any: bool = false
-    while r.i < r.s.len {
+    while r.i < r.s.len() {
         let c: u8 = r.s.byte(r.i)
         if c < 0x30u8 || c > 0x39u8 {
             break
@@ -535,7 +535,7 @@ priv fn snap_r_uint(mut r: SnapReader) -> u64 {
 priv fn snap_r_int(mut r: SnapReader) -> i64 {
     snap_r_ws(mut r)
     let neg: bool = false
-    if r.i < r.s.len && r.s.byte(r.i) == 0x2du8 {
+    if r.i < r.s.len() && r.s.byte(r.i) == 0x2du8 {
         neg = true
         r.i += 1u64
     }
@@ -548,17 +548,17 @@ priv fn snap_r_int(mut r: SnapReader) -> i64 {
 }
 
 priv fn snap_r_lit(mut r: SnapReader, lit: str) -> bool {
-    if r.i + lit.len > r.s.len {
+    if r.i + lit.len() > r.s.len() {
         return false
     }
     let k: u64 = 0u64
-    while k < lit.len {
+    while k < lit.len() {
         if r.s.byte(r.i + k) != lit.byte(k) {
             return false
         }
         k += 1u64
     }
-    r.i += lit.len
+    r.i += lit.len()
     true
 }
 
@@ -606,7 +606,7 @@ priv fn snap_r_hex4(mut r: SnapReader) -> u16 {
 
 /// Whether the cursor stands on the two bytes `\u` that begin a second UTF-16 escape.
 priv fn snap_r_at_uesc(r: SnapReader) -> bool {
-    if r.i + 1u64 >= r.s.len {
+    if r.i + 1u64 >= r.s.len() {
         return false
     }
     r.s.byte(r.i) == 0x5cu8 && r.s.byte(r.i + 1u64) == 0x75u8
@@ -621,7 +621,7 @@ priv fn snap_r_str(mut r: SnapReader) -> str {
     }
     let out: str = ""
     let start: u64 = r.i
-    while r.i < r.s.len {
+    while r.i < r.s.len() {
         let c: u8 = r.s.byte(r.i)
         if c == 0x22u8 {
             if r.i > start {
@@ -750,12 +750,12 @@ priv fn snap_r_strs(mut r: SnapReader) -> Vec<str> {
 priv fn snap_r_hex(mut r: SnapReader) -> Vec<u8> {
     let s: str = snap_r_str(mut r)
     let out: Vec<u8> = []
-    if s.len / 2u64 > r.cap {
+    if s.len() / 2u64 > r.cap {
         r.ok = false
         return out
     }
     let i: u64 = 0u64
-    while i + 1u64 < s.len {
+    while i + 1u64 < s.len() {
         let hi: u8 = snap_hex_val(s.byte(i))
         let lo: u8 = snap_hex_val(s.byte(i + 1u64))
         if hi == 0xffu8 || lo == 0xffu8 {
@@ -2167,7 +2167,7 @@ priv fn snap_log_bytes(logs: Vec<str>) -> u64 {
     let n: u64 = logs.len()
     let i: u64 = 0u64
     while i < n {
-        total = total + logs[i].len
+        total = total + logs[i].len()
         i += 1u64
     }
     total
@@ -2311,7 +2311,7 @@ priv fn snap_restore_one_str(mut tbl: StrTable, id: u64, cap: u64, alive: bool, 
 /// Interns `text` at `id` unless live text already owns that key, so a duplicate spelling never
 /// steals interning from the id built-ins and the program already use.
 priv fn snap_intern_add(mut tbl: StrTable, text: str, id: u32) {
-    if text.len == 0u64 { return }
+    if text.len() == 0u64 { return }
     match tbl.intern.lookup_str(text) {
         .Some(hit) => {
             let at: u64 = hit.to_u64()

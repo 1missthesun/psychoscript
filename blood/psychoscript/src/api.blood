@@ -2,7 +2,7 @@
 ///
 /// Exposes structured `ps.Value`, `ps.Host`, `ps.Secrets`, `ps.RunSpec`, `ps.Script`, `ps.Outcome`,
 /// and `ps.run` matching Thermite's `rt.*` shapes field-for-field with zero C shims required.
-namespace ps;
+namespace ps
 
 // ---------------------------------------------------------------------------
 // Value & Labels (matching thermite's runtime/value.blood)
@@ -227,12 +227,12 @@ pub enum ps.FetchResponse {
 }
 
 pub service ps.Host {
-    fn call(name: str, args: Vec<ps.Value>) -> ps.Return;
-    fn decide(d: ps.Decision) -> ps.Verdict;
-    fn derive(d: ps.Derivation) -> ps.Derived;
-    fn resolve(ns: str, path: Vec<str>) -> ps.Resolved;
-    fn module(name: str) -> ps.ModuleSource;
-    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse;
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return
+    fn decide(d: ps.Decision) -> ps.Verdict
+    fn derive(d: ps.Derivation) -> ps.Derived
+    fn resolve(ns: str, path: Vec<str>) -> ps.Resolved
+    fn module(name: str) -> ps.ModuleSource
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse
 }
 
 pub enum ps.Piece {
@@ -241,8 +241,8 @@ pub enum ps.Piece {
 }
 
 pub service ps.Secrets {
-    fn split(data: Vec<u8>) -> Option<Vec<ps.Piece>>;
-    fn seal(bytes: Vec<u8>) -> str;
+    fn split(data: Vec<u8>) -> Option<Vec<ps.Piece>>
+    fn seal(bytes: Vec<u8>) -> str
 }
 
 pub layer ps.NoHost: ps.Host {
@@ -383,7 +383,7 @@ priv fn api_decision_kind_from_u8(kind: u8) -> ps.DecisionKind {
 }
 
 priv fn api_place_from_site(site: ReadSite) -> ps.Place {
-    let mod_opt: Option<str> = if site.module.len > 0u64 && site.module != "<program>" {
+    let mod_opt: Option<str> = if site.module.len() > 0u64 && site.module != "<program>" {
         .Some(site.module.clone())
     } else {
         .None
@@ -407,7 +407,7 @@ priv fn api_label_failure_from_ps(f: ps.Failure) -> LabelFailure {
 }
 
 priv fn api_make_failure_error(mut vm: Vm, f: ps.Failure) -> Slot {
-    let kname: str = if f.kind.len > 0u64 { f.kind.clone() } else { "HostFailure" }
+    let kname: str = if f.kind.len() > 0u64 { f.kind.clone() } else { "HostFailure" }
     let err: Slot = vm_make_error(mut vm, "Error", f.message)
     if val_is_obj(err) {
         let oid_u32: u32 = val_as_id(err)
@@ -511,12 +511,12 @@ priv fn api_slot_to_value_rec(
     if val_is_str(s) {
         let sid: u32 = val_as_id(s)
         let text: str = str_get_utf8(vm.strs, sid)
-        if text.len > budget {
+        if text.len() > budget {
             budget = 0u64
             if strict { return .Err("Value exceeds maximum copy-out byte budget.") }
             return .Ok(ps.Value.Undefined)
         }
-        budget -= text.len
+        budget -= text.len()
         let units: Vec<u16> = if str_is_well_formed(vm.strs, sid) { [] } else { str_to_utf16(vm.strs, sid) }
         return .Ok(ps.Value.Str { value: move text, utf16: move units })
     }
@@ -548,14 +548,14 @@ priv fn api_slot_to_value_rec(
         let p: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
         if p < vm.heap.storages.len() && !vm.heap.storages[p].detached {
             let d: [u8] = vm.heap.storages[p].data.view_of()
-            if d.len > budget {
+            if d.len() > budget {
                 budget = 0u64
                 if strict { return .Err("Bytes value exceeds copy-out budget.") }
                 return .Ok(ps.Value.Undefined)
             }
-            budget -= d.len
+            budget -= d.len()
             let out: Vec<u8> = []
-            for i in 0..d.len { out.push(d[i]) }
+            for i in 0..d.len() { out.push(d[i]) }
             return .Ok(ps.Value.Bytes { data: move out })
         }
         return .Ok(ps.Value.Bytes { data: [] })
@@ -568,7 +568,7 @@ priv fn api_slot_to_value_rec(
             if sid < vm.heap.storages.len() && !vm.heap.storages[sid].detached {
                 let d: [u8] = vm.heap.storages[sid].data.view_of()
                 let end: u64 = tv.byte_offset + tv.byte_len
-                if end <= d.len {
+                if end <= d.len() {
                     if tv.byte_len > budget {
                         budget = 0u64
                         if strict { return .Err("Bytes value exceeds copy-out budget.") }
@@ -686,8 +686,8 @@ priv fn api_slot_to_value_rec(
                 continue
             }
             let ktxt: str = str_get_utf8(vm.strs, pr.key)
-            if ktxt.len > budget { budget = 0u64; break }
-            budget -= ktxt.len
+            if ktxt.len() > budget { budget = 0u64; break }
+            budget -= ktxt.len()
             let vv: ps.Value = match api_slot_to_value_rec(vm, pr.val, depth + 1u32, max_depth, strict, mut budget, mut visited) {
                 .Ok(v) => v,
                 .Err(err) => { let _ = visited.pop() ?? 0u32; return .Err(err) },
@@ -825,9 +825,9 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             lbl_make_with_labels(mut vm, inner, ls)
         }
         ps.Value.Error { name, message, stack } => {
-            let kname: str = if name.len > 0u64 { name.clone() } else { "Error" }
+            let kname: str = if name.len() > 0u64 { name.clone() } else { "Error" }
             let err: Slot = vm_make_error(mut vm, kname, message)
-            if stack.len > 0u64 && val_is_obj(err) {
+            if stack.len() > 0u64 && val_is_obj(err) {
                 let oid: u32 = val_as_id(err)
                 let ep: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
                 if ep < vm.heap.errors.len() {
@@ -1031,7 +1031,7 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
             logs: [],
         }
     }
-    let script_name: str = if script.name.len > 0u64 { script.name.clone() } else { "<program>" }
+    let script_name: str = if script.name.len() > 0u64 { script.name.clone() } else { "<program>" }
 
     // Reject a compiled module passed as a top-level script.
     if precompiled is .Some(pc) {
@@ -1051,10 +1051,10 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
             }
         }
         if pc.source_bytes > lim.max_source_bytes {
-            let eff_n: str = if pc.program.module_name.len > 0u64 { pc.program.module_name.clone() } else { "<program>" }
+            let eff_n: str = if pc.program.module_name.len() > 0u64 { pc.program.module_name.clone() } else { "<program>" }
             return api_source_too_large_outcome(pc.program.source, eff_n, lim.max_source_bytes, [])
         }
-    } else if script.code.len > lim.max_source_bytes {
+    } else if script.code.len() > lim.max_source_bytes {
         return api_source_too_large_outcome(script.code, script_name, lim.max_source_bytes, [])
     }
 
@@ -1065,7 +1065,7 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
             .None => script.code.clone(),
         }
         let check_name: str = match precompiled {
-            .Some(pc) => if pc.program.module_name.len > 0u64 { pc.program.module_name.clone() } else { "<program>" },
+            .Some(pc) => if pc.program.module_name.len() > 0u64 { pc.program.module_name.clone() } else { "<program>" },
             .None => script_name.clone(),
         }
         if use_code_store {
@@ -1123,7 +1123,7 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
     if spec.std is .Some(std_spec) {
         vm.std_state.cfg.enabled = true
         vm.std_state.cfg.cwd = std_spec.cwd.clone()
-        vm.std_state.cfg.user_agent = if std_spec.user_agent.len > 0u64 { std_spec.user_agent.clone() } else { "psychoscript-blood/1.0" }
+        vm.std_state.cfg.user_agent = if std_spec.user_agent.len() > 0u64 { std_spec.user_agent.clone() } else { "psychoscript-blood/1.0" }
         vm.std_state.cfg.fs_restricted = false
         vm.std_state.cfg.http_restricted = false
         vm.std_state.cfg.http_deny_private_ips = false
@@ -1161,7 +1161,7 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
             } else {
                 // Transparently recompile when caller's spec.labels differs from compiled.labels
                 // so labeled comparison/branch locations are always exact.
-                let eff_n: str = if pc.program.module_name.len > 0u64 { pc.program.module_name.clone() } else { "<program>" }
+                let eff_n: str = if pc.program.module_name.len() > 0u64 { pc.program.module_name.clone() } else { "<program>" }
                 let comp: CompileResult = comp_compile_with(pc.program.source, eff_n, lim.max_source_bytes, vm.labels.cfg.enabled, mut vm.strs)
                 if !comp.ok {
                     let formatted: Diagnostic = diag_format_parse_error(comp.error, pc.program.source, eff_n)
@@ -1293,9 +1293,9 @@ priv fn api_finish_outcome(mut vm: Vm, lim: VmLimits) -> ps.Outcome needs { ps.H
     if lim.has_max_result_bytes {
         match ops_value_to_json(mut vm, result_slot, lim.max_value_depth) {
             .Ok(jtext) => {
-                if jtext.len > lim.max_result_bytes {
+                if jtext.len() > lim.max_result_bytes {
                     let setting: str = diag_limit_name_or(lim.names.max_result_bytes, "Limits::max_result_bytes")
-                    let msg: str = "The result is ${jtext.len} bytes of JSON, over its limit of ${lim.max_result_bytes} bytes; raise ${setting}."
+                    let msg: str = "The result is ${jtext.len()} bytes of JSON, over its limit of ${lim.max_result_bytes} bytes; raise ${setting}."
                     return ps.Outcome {
                         result: ps.RunResult.Failed {
                             error: api_run_error_from_diag(diag_new(DIAG_RESULT_LIMIT_EXCEEDED, msg)),

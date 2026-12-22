@@ -1,7 +1,7 @@
 /// `ps.compiled`: Immutable, VM-independent compiled scripts and modules (`ps.Compiled`),
 /// plus `service ps.CodeStore` (`ps.CodeStoreMem` / `ps.NoCodeStore`) for reusing compiled
 /// bytecode across fresh VMs with zero shared mutable state.
-namespace ps;
+namespace ps
 
 /// Maximum cached entries in `ps.CodeStoreMem` before resetting (bounds memory for dynamic code).
 priv const CODE_STORE_MAX_ENTRIES: u64 = 512u64
@@ -23,8 +23,8 @@ pub struct ps.Compiled {
 /// Thread-safe store for reusing immutable `ps.Compiled` scripts and `__ps_module` bytecode across
 /// fresh VMs. Keys are exact on `(is_module, labels, module_name, source)`.
 pub service ps.CodeStore {
-    fn get(is_module: bool, labels: bool, name: str, code: str) -> Option<ps.Compiled>;
-    fn put(compiled: ps.Compiled);
+    fn get(is_module: bool, labels: bool, name: str, code: str) -> Option<ps.Compiled>
+    fn put(compiled: ps.Compiled)
 }
 
 /// No-op cache layer used by `ps.run` / `ps.run_pure` / `ps.run_compiled` / `ps.run_pure_compiled`.
@@ -52,29 +52,29 @@ priv fn compiled_key_hash(is_module: bool, labels: bool, name: str, code: str) -
     let h: u64 = 14695981039346656037u64
     let tag: u64 = (if is_module { 1u64 } else { 0u64 }) | (if labels { 2u64 } else { 0u64 })
     h = (h ^ tag) * 1099511628211u64
-    h = (h ^ name.len) * 1099511628211u64
+    h = (h ^ name.len()) * 1099511628211u64
     let nb: [u8] = name
-    for i in 0..nb.len {
+    for i in 0..nb.len() {
         h = (h ^ nb[i].to_u64()) * 1099511628211u64
     }
     h = (h ^ 0xffu64) * 1099511628211u64
-    h = (h ^ code.len) * 1099511628211u64
+    h = (h ^ code.len()) * 1099511628211u64
     let cb: [u8] = code
     // Hash prefix, middle, and suffix for huge sources (> 4 KiB) + full length, then verify exact eq.
-    if cb.len <= 4096u64 {
-        for i in 0..cb.len {
+    if cb.len() <= 4096u64 {
+        for i in 0..cb.len() {
             h = (h ^ cb[i].to_u64()) * 1099511628211u64
         }
     } else {
         for i in 0..1024u64 {
             h = (h ^ cb[i].to_u64()) * 1099511628211u64
         }
-        let mid: u64 = cb.len / 2u64 - 512u64
+        let mid: u64 = cb.len() / 2u64 - 512u64
         for i in mid..(mid + 1024u64) {
             h = (h ^ cb[i].to_u64()) * 1099511628211u64
         }
-        let tail: u64 = cb.len - 1024u64
-        for i in tail..cb.len {
+        let tail: u64 = cb.len() - 1024u64
+        for i in tail..cb.len() {
             h = (h ^ cb[i].to_u64()) * 1099511628211u64
         }
     }
@@ -85,7 +85,7 @@ priv fn compiled_key_hash(is_module: bool, labels: bool, name: str, code: str) -
 /// (`provide { ps.CodeStoreMem } { ... }`) to reuse compiled scripts and `__ps_module` bytecode.
 pub layer ps.CodeStoreMem(): ps.CodeStore {
     let state: std.sync.Shared<std.sync.Mutex<CodeStoreState>> =
-        std.sync.Shared.new_mutex<CodeStoreState>(code_store_state_new());
+        std.sync.Shared.new_mutex<CodeStoreState>(code_store_state_new())
 
     fn get(is_module: bool, labels: bool, name: str, code: str) -> Option<ps.Compiled> {
         let h: u64 = compiled_key_hash(is_module, labels, name, code)
@@ -98,7 +98,7 @@ pub layer ps.CodeStoreMem(): ps.CodeStore {
                         if at < st.entries.len() {
                             if st.entries[at].is_module == is_module
                                 && st.entries[at].labels == labels
-                                && st.entries[at].source_bytes == code.len
+                                && st.entries[at].source_bytes == code.len()
                                 && st.entries[at].program.module_name == name
                                 && st.entries[at].program.source == code
                             {
@@ -160,7 +160,7 @@ priv fn compiled_build(
     labels: bool,
     max_source_bytes: u64,
 ) -> Result<ps.Compiled, Diagnostic> {
-    let eff_name: str = if name.len > 0u64 { name.clone() } else { "<program>" }
+    let eff_name: str = if name.len() > 0u64 { name.clone() } else { "<program>" }
     let strs: StrTable = str_table_new()
     let comp: CompileResult = if is_module {
         comp_compile_module_with(code, eff_name, max_source_bytes, labels, mut strs)
@@ -182,7 +182,7 @@ priv fn compiled_build(
     }
     let h: u64 = compiled_key_hash(is_module, labels, eff_name, code)
     let prog: ProgramData = move comp.program
-    if prog.source.len > 0u64 {
+    if prog.source.len() > 0u64 {
         prog.line_starts = diag_build_line_starts(prog.source)
     }
     .Ok(ps.Compiled {
@@ -190,7 +190,7 @@ priv fn compiled_build(
         strings: move tail_strings,
         is_module: is_module,
         labels: labels,
-        source_bytes: code.len,
+        source_bytes: code.len(),
         source_hash: h,
     })
 }
@@ -198,7 +198,7 @@ priv fn compiled_build(
 /// Compiles a script (`script.name`, `script.code`) into an immutable `ps.Compiled` reusable
 /// across fresh VMs.
 pub fn ps.compile_script(script: ps.Script, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
-    let eff_name: str = if script.name.len > 0u64 { script.name.clone() } else { "<program>" }
+    let eff_name: str = if script.name.len() > 0u64 { script.name.clone() } else { "<program>" }
     let lim_bytes: u64 = max_source_bytes ?? 262_144u64
     if lim_bytes < 1u64 {
         return .Err(ps.RunError {
@@ -222,7 +222,7 @@ pub fn ps.compile_script(script: ps.Script, labels: bool, max_source_bytes: Opti
 /// Compiles a synchronous module (`name`, `code` — top-level `await` refused, top-level `return`
 /// allowed) into an immutable `ps.Compiled` reusable across fresh VMs.
 pub fn ps.compile_module(name: str, code: str, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
-    let eff_name: str = if name.len > 0u64 { name.clone() } else { "<module>" }
+    let eff_name: str = if name.len() > 0u64 { name.clone() } else { "<module>" }
     let lim_bytes: u64 = max_source_bytes ?? 262_144u64
     if lim_bytes < 1u64 {
         return .Err(ps.RunError {

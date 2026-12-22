@@ -6,7 +6,7 @@
 /// whatever the opcode says (`a` is a slot, a const index or a jump target; `b` is a slot, a
 /// count or a flag), and `FuncProto.pos` carries the source byte offset of each instruction so a
 /// trap or a stack frame can name the expression that stopped.
-namespace ps;
+namespace ps
 
 // ---------------------------------------------------------------- frame and prototype data
 

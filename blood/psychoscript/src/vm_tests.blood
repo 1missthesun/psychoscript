@@ -3,16 +3,16 @@
 /// generators, promises and async, the GC's ephemerons, and the hard limits that stop a runaway
 /// program. Every case compiles and runs source through the runtime, so each asserts what the
 /// bytecode VM actually did rather than what the helpers were told.
-namespace ps;
+namespace ps
 
 /// `s` with one layer of JSON string quoting removed, its escapes decoded. Any other JSON text
 /// (a number, a boolean, an array, an object) comes back unchanged, so both kinds of expectation
 /// compare as written.
 priv fn tvm_unquote(s: str) -> str {
-    if s.len < 2u64 { return s.clone() }
-    if s.byte(0u64) != 34u8 || s.byte(s.len - 1u64) != 34u8 { return s.clone() }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
-    let last: u64 = s.len - 1u64
+    if s.len() < 2u64 { return s.clone() }
+    if s.byte(0u64) != 34u8 || s.byte(s.len() - 1u64) != 34u8 { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let last: u64 = s.len() - 1u64
     let i: u64 = 1u64
     while i < last {
         let c: u8 = s.byte(i)

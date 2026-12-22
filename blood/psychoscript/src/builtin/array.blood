@@ -6,7 +6,7 @@
 /// `Array.prototype.map.call({ length: 2, 0: 1, 1: 2 }, fn)` works as it does in JavaScript. A
 /// sparse array (`OBJ_SPARSE`) is still an array, but its indices are own properties and its
 /// element list is empty, so it takes that same path: only a dense array may touch `heap.arrays`.
-namespace ps;
+namespace ps
 
 // -- native ids (300..=399) ---------------------------------------------------------------
 
@@ -128,7 +128,7 @@ priv fn bi_arr_setup(mut vm: Vm) {
     let values_name: u32 = str_intern(mut vm.strs, "values")
     if obj_get_own(vm.heap, arr_proto, values_name, false) is .Some(entry) {
         obj_define_prop(mut vm.heap, arr_proto, SYM_ITERATOR, true, entry.val, PROP_WRIT)
-    };
+    }
     vm_define_global(mut vm, "Array", ctor)
 }
 

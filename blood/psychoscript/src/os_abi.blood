@@ -6,7 +6,7 @@
 /// - `ps.CAbiOs`: forwards C-ABI host callbacks and `>64 KiB` replies through `PsHostAbi` while
 ///   sharing the exact same pure-Blood `std.sys.*` OS leaves as `ps.StdSysOs` (used by `abi.blood`
 ///   and `main.blood`).
-namespace ps;
+namespace ps
 
 /// Unified internal bridge for C-ABI host callbacks and OS leaves.
 pub service ps.OsAbi {
@@ -19,21 +19,21 @@ pub service ps.OsAbi {
         lent_bytes: [u8],
         lent_elem_kind: u32,
         mut out_buf: [u8],
-    ) -> i64;
-    fn ns_keys(fp: u64, user_data: u64, path: [u8], mut out_buf: [u8]) -> i64;
-    fn label_decide(fp: u64, user_data: u64, decision_json: [u8], mut out_buf: [u8]) -> i64;
-    fn label_derive(fp: u64, user_data: u64, derivation_json: [u8], mut out_buf: [u8]) -> i64;
-    fn fetch_hook(fp: u64, user_data: u64, req_json: [u8], mut out_buf: [u8]) -> i64;
-    fn module_hook(fp: u64, user_data: u64, name: [u8], mut out_buf: [u8]) -> i64;
-    fn reply_len() -> i64;
-    fn take_reply(mut out_buf: [u8]) -> i64;
-    fn sys_random(mut out_buf: [u8]) -> i64;
-    fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64;
-    fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64;
-    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64;
-    fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64;
-    fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64;
-    fn sys_fs_remove(path: [u8], recursive: i32) -> i64;
+    ) -> i64
+    fn ns_keys(fp: u64, user_data: u64, path: [u8], mut out_buf: [u8]) -> i64
+    fn label_decide(fp: u64, user_data: u64, decision_json: [u8], mut out_buf: [u8]) -> i64
+    fn label_derive(fp: u64, user_data: u64, derivation_json: [u8], mut out_buf: [u8]) -> i64
+    fn fetch_hook(fp: u64, user_data: u64, req_json: [u8], mut out_buf: [u8]) -> i64
+    fn module_hook(fp: u64, user_data: u64, name: [u8], mut out_buf: [u8]) -> i64
+    fn reply_len() -> i64
+    fn take_reply(mut out_buf: [u8]) -> i64
+    fn sys_random(mut out_buf: [u8]) -> i64
+    fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64
+    fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64
+    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64
+    fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64
+    fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64
+    fn sys_fs_remove(path: [u8], recursive: i32) -> i64
     fn sys_proc_exec(
         argv_buf: [u8], argv_count: u32,
         env_buf: [u8], env_count: u32,
@@ -41,13 +41,13 @@ pub service ps.OsAbi {
         stdin_buf: [u8], has_stdin: i32,
         timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
         mut out_buf: [u8],
-    ) -> i64;
-    fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64;
+    ) -> i64
+    fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64
     fn sys_http_exchange(
         ip: [u8], port: u32, is_ipv6: i32,
         req: [u8], timeout_ms: u32, max_resp: u64,
         mut out_buf: [u8],
-    ) -> i64;
+    ) -> i64
 }
 
 // ---------------------------------------------------------------------------
@@ -144,13 +144,13 @@ priv fn os_io_errno(e: std.sys.IoError) -> i64 {
 }
 
 priv fn os_copy_into(src: [u8], mut dst: [u8]) -> u64 {
-    let n: u64 = if src.len < dst.len { src.len } else { dst.len }
+    let n: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
     for i in 0..n { dst[i] = src[i] }
     n
 }
 
 priv fn os_store_u32_le(mut dst: [u8], off: u64, v: u32) {
-    if off + 4u64 > dst.len { return }
+    if off + 4u64 > dst.len() { return }
     dst[off] = (v & 0xffu32).to_u8()
     dst[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
     dst[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
@@ -168,11 +168,11 @@ priv fn os_store_u32_le(mut dst: [u8], off: u64, v: u32) {
 /// - On virtual/simulated `std.sys.Fs` layers (`temp_seed == (0, 0)`) or WASM, delegates to
 ///   `std.sys.Fs.write`.
 priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sys.Fs } {
-    if p.len == 0u64 { return 2i64 }
-    if std.text.find_byte_in(p, 0u64, p.len, 0u8) < p.len { return 22i64 }
+    if p.len() == 0u64 { return 2i64 }
+    if std.text.find_byte_in(p, 0u64, p.len(), 0u8) < p.len() { return 22i64 }
     os_mkdir_parents(p)
     let flavor: std.path.PathFlavor = std.path.host_flavor()
-    if std.path.is_sep_in(flavor, p.byte(p.len - 1u64)) {
+    if std.path.is_sep_in(flavor, p.byte(p.len() - 1u64)) {
         return 21i64
     }
     let leaf: str = try {
@@ -246,7 +246,7 @@ priv fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.s
 priv fn os_mkdir_parents(path: str) needs { std.sys.Fs } {
     let bs: [u8] = path
     let last_slash: i64 = -1i64
-    for i in 0..bs.len {
+    for i in 0..bs.len() {
         if bs[i] == 47u8 { last_slash = i.to_i64() }
     }
     if last_slash <= 0i64 { return }
@@ -254,7 +254,7 @@ priv fn os_mkdir_parents(path: str) needs { std.sys.Fs } {
     for i in 1u64..(lim + 1u64) {
         if i == lim || bs[i] == 47u8 {
             let dir: str = std.text.from_utf8_lossy(bs[0u64..i])
-            if dir.len > 0u64 {
+            if dir.len() > 0u64 {
                 let _: Result<bool, std.sys.IoError> = try { std.sys.Fs.create_dir(dir)?; .Ok(true) } catch { e => .Err(e) }
             }
         }
@@ -285,7 +285,7 @@ priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
 }
 
 priv fn os_sys_random_impl(mut out_buf: [u8]) -> i64 needs { std.sys.Random } {
-    let want: u64 = out_buf.len
+    let want: u64 = out_buf.len()
     if want == 0u64 { return 0i64 }
     let bs_res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(want)?) } catch { e => .Err(e) }
     match bs_res {
@@ -305,7 +305,7 @@ priv fn os_sys_env_get_impl(name: [u8], mut out_buf: [u8]) -> i64 needs { std.sy
         .Some(v) => {
             let vb: [u8] = v
             let _ = os_copy_into(vb, mut out_buf)
-            vb.len.to_i64()
+            vb.len().to_i64()
         }
     }
 }
@@ -351,7 +351,7 @@ priv fn os_sys_fs_stat_impl(path: [u8], mut out_buf: [u8]) -> i64 needs { std.sy
             let row: str = "${kind}\t${st.len}\t${mtime_ms}\t${perm}"
             let rb: [u8] = row
             let _ = os_copy_into(rb, mut out_buf)
-            rb.len.to_i64()
+            rb.len().to_i64()
         }
     }
 }
@@ -374,7 +374,7 @@ priv fn os_sys_fs_list_impl(path: [u8], mut out_buf: [u8]) -> i64 needs { std.sy
             }
             let bv: [u8] = b.view_of()
             let _ = os_copy_into(bv, mut out_buf)
-            bv.len.to_i64()
+            bv.len().to_i64()
         }
     }
 }
@@ -409,7 +409,7 @@ priv fn os_sys_dns_resolve_impl(host: [u8], mut out_buf: [u8]) -> i64 needs { st
             }
             let bv: [u8] = b.view_of()
             let _ = os_copy_into(bv, mut out_buf)
-            bv.len.to_i64()
+            bv.len().to_i64()
         }
     }
 }
@@ -418,9 +418,9 @@ priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
     let out: Vec<str> = []
     let pos: u64 = 0u64
     let i: u32 = 0u32
-    while i < count && pos <= buf.len {
+    while i < count && pos <= buf.len() {
         let end: u64 = pos
-        while end < buf.len && buf[end] != 0u8 { end += 1u64 }
+        while end < buf.len() && buf[end] != 0u8 { end += 1u64 }
         out.push(std.text.from_utf8_lossy(buf[pos..end]))
         pos = end + 1u64
         i += 1u32
@@ -504,7 +504,7 @@ priv fn os_sys_http_exchange_impl(
     if failed != 0i64 { return failed }
     let rv: [u8] = resp.view_of()
     let _ = os_copy_into(rv, mut out_buf)
-    rv.len.to_i64()
+    rv.len().to_i64()
 }
 
 priv fn os_pack_exec_err(e: std.sys.IoError, mut out_buf: [u8]) -> i64 {
@@ -540,10 +540,10 @@ priv fn os_pack_exec_ok(
             out_buf[3u64] = 0u8
         }
     }
-    let max_payload: u64 = out_buf.len - 24u64
-    let so_take: u64 = if so.len < keep_limit { so.len } else { keep_limit }
+    let max_payload: u64 = out_buf.len() - 24u64
+    let so_take: u64 = if so.len() < keep_limit { so.len() } else { keep_limit }
     if so_take > max_payload { so_take = max_payload }
-    let se_take: u64 = if se.len < keep_limit { se.len } else { keep_limit }
+    let se_take: u64 = if se.len() < keep_limit { se.len() } else { keep_limit }
     if so_take + se_take > max_payload { se_take = max_payload - so_take }
     os_store_u32_le(mut out_buf, 16u64, so_take.to_u32())
     os_store_u32_le(mut out_buf, 20u64, se_take.to_u32())
@@ -555,7 +555,7 @@ priv fn os_pack_exec_ok(
 priv fn os_append_bounded(mut dst: std.bytes.Bytes, src: [u8], store_cap: u64) {
     if dst.len() >= store_cap { return }
     let room: u64 = store_cap - dst.len()
-    let take: u64 = if src.len < room { src.len } else { room }
+    let take: u64 = if src.len() < room { src.len() } else { room }
     dst.push_bytes(src[0u64..take])
 }
 
@@ -598,7 +598,7 @@ priv fn os_exec_run_status_impl(
     timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
     mut out_buf: [u8],
 ) -> i64 needs { std.sys.Process } {
-    if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
+    if out_buf.len() < 24u64 || argv_count == 0u32 { return -1i64 }
     for i in 0..24u64 { out_buf[i] = 0u8 }
     if has_stdin != 0i32 {
         out_buf[0u64] = 2u8
@@ -619,7 +619,7 @@ priv fn os_exec_run_status_impl(
         } else {
             let so: [u8] = out.stdout
             let se: [u8] = out.stderr
-            os_pack_exec_ok(out.status, so, so.len, se, se.len, cap_bytes, keep_limit, mut out_buf)
+            os_pack_exec_ok(out.status, so, so.len(), se, se.len(), cap_bytes, keep_limit, mut out_buf)
         },
     }
 }
@@ -639,7 +639,7 @@ priv fn os_exec_std_impl(
     if !std.sys.allows_native_spawn() {
         return os_exec_run_status_impl(argv_buf, argv_count, env_buf, env_count, cwd, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
     }
-    if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
+    if out_buf.len() < 24u64 || argv_count == 0u32 { return -1i64 }
     for i in 0..24u64 { out_buf[i] = 0u8 }
     let cmd: std.sys.Command = match os_exec_build_cmd(argv_buf, argv_count, env_buf, env_count, cwd, timeout_ms) {
         .Some(c) => move c,
@@ -658,7 +658,7 @@ priv fn os_exec_std_impl(
         .Err(e) => return os_pack_exec_err(e, mut out_buf),
         .Ok(c) => move c,
     }
-    if has_stdin != 0i32 && stdin_buf.len > 0u64 {
+    if has_stdin != 0i32 && stdin_buf.len() > 0u64 {
         let wres: Result<bool, std.sys.IoError> = try {
             child.write_all(stdin_buf)?
             .Ok(true)
@@ -692,7 +692,7 @@ priv fn os_exec_std_impl(
             .Ok(n) => {
                 if n == 0u64 { break }
                 let sv: [u8] = scratch.view_of()
-                out_total += sv.len
+                out_total += sv.len()
                 os_append_bounded(mut out_b, sv, store_cap)
             }
         }
@@ -708,7 +708,7 @@ priv fn os_exec_std_impl(
             .Ok(n) => {
                 if n == 0u64 { break }
                 let sv: [u8] = scratch.view_of()
-                err_total += sv.len
+                err_total += sv.len()
                 os_append_bounded(mut err_b, sv, store_cap)
             }
         }

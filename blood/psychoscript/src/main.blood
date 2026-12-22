@@ -4,7 +4,7 @@
 /// the benchmark `tools` installed, `--bench <path> <iterations>` warms up once then reports the
 /// median and fastest wall-clock milliseconds of `iterations` more runs as one JSON line, and
 /// `--bench-compiled <path> <iterations>` measures the same program compiled once.
-namespace ps;
+namespace ps
 
 pub fn main() -> u8 {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { cli_dispatch() }
@@ -23,21 +23,21 @@ priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Code
         let source: str = match std.sys.Env.arg(1u64) {
             .Some(value) => value,
             .None => "return 1",
-        };
+        }
         return cli_eval(source)
     }
     if mode == "--file" {
         let path: str = match std.sys.Env.arg(1u64) {
             .Some(value) => value,
             .None => return cli_usage(),
-        };
+        }
         return cli_file(path)
     }
     if mode == "--bench" {
         let path: str = match std.sys.Env.arg(1u64) {
             .Some(value) => value,
             .None => return cli_usage(),
-        };
+        }
         let iterations: u64 = cli_iterations(2u64)
         return cli_bench(path, iterations, false)
     }
@@ -45,7 +45,7 @@ priv fn cli_mode(mode: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Code
         let path: str = match std.sys.Env.arg(1u64) {
             .Some(value) => value,
             .None => return cli_usage(),
-        };
+        }
         let iterations: u64 = cli_iterations(2u64)
         return cli_bench(path, iterations, true)
     }
@@ -484,7 +484,7 @@ priv fn cli_write_line(line: str) needs { std.sys.Stdio } {
 /// path for the C11 ABI. Only the blank outcome that precedes the first run has no JSON text banked
 /// yet, and only that path builds it.
 priv fn cli_write_envelope(rt: PsRuntime) needs { std.sys.Stdio } {
-    if rt.last_outcome_json.len > 0u64 {
+    if rt.last_outcome_json.len() > 0u64 {
         cli_write_line(rt.last_outcome_json)
     } else {
         cli_write_line(rt_outcome_envelope(rt))
@@ -507,7 +507,7 @@ priv fn cli_fixed3(x: f64) -> str {
         "0${frac}"
     } else {
         "${frac}"
-    };
+    }
     "${whole}.${digits}"
 }
 
@@ -524,7 +524,7 @@ priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Code
     let source: str = match cli_read(path) {
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),
-    };
+    }
     let rt: PsRuntime = rt_new()
     rt_register_namespace(mut rt, "tools", 0u64, 0u64, 0u64, HOST_NATIVE_NS_TAG)
     let outcome: OutcomeData = rt_eval(mut rt, source)
@@ -539,7 +539,7 @@ priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.H
     let source: str = match cli_read(path) {
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),
-    };
+    }
     let rt: PsRuntime = rt_new()
     rt_register_namespace(mut rt, "tools", 0u64, 0u64, 0u64, HOST_NATIVE_NS_TAG)
     let prog_id: u32 = 0u32

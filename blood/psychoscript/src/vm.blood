@@ -1,4 +1,4 @@
-namespace ps;
+namespace ps
 
 // vm.blood: the PsychoScript virtual machine.
 //
@@ -1234,7 +1234,7 @@ priv fn vm_proto_module_info(vm: Vm, pid: u32) -> (str, str, u32) {
             }
         }
     }
-    let name: str = if vm.program.module_name.len > 0u64 { vm.program.module_name.clone() } else { "<program>" }
+    let name: str = if vm.program.module_name.len() > 0u64 { vm.program.module_name.clone() } else { "<program>" }
     (move name, vm.program.source.clone(), 0u32)
 }
 
@@ -1251,15 +1251,15 @@ priv fn vm_proto_line_col(mut vm: Vm, pid: u32, offset: u32) -> (u32, u32, str, 
                 while vm.extra_mod_line_starts.len() <= ei {
                     vm.extra_mod_line_starts.push([])
                 }
-                if vm.extra_mod_line_starts[ei].len() == 0u64 && vm.extra_mod_sources[ei].len > 0u64 {
+                if vm.extra_mod_line_starts[ei].len() == 0u64 && vm.extra_mod_sources[ei].len() > 0u64 {
                     vm.extra_mod_line_starts[ei] = diag_build_line_starts(vm.extra_mod_sources[ei])
                 }
                 let lc: (u32, u32) = diag_line_col_indexed(vm.extra_mod_sources[ei], vm.extra_mod_line_starts[ei], offset)
-                return (lc.0, lc.1, vm.extra_mod_names[ei].clone(), mid, vm.extra_mod_sources[ei].len > 0u64)
+                return (lc.0, lc.1, vm.extra_mod_names[ei].clone(), mid, vm.extra_mod_sources[ei].len() > 0u64)
             }
         }
     }
-    if vm.program.line_starts.len() == 0u64 && vm.program.source.len > 0u64 {
+    if vm.program.line_starts.len() == 0u64 && vm.program.source.len() > 0u64 {
         vm.program.line_starts = diag_build_line_starts(vm.program.source)
     }
     let raw_lc: (u32, u32) = match vm.program.positions {
@@ -1268,8 +1268,8 @@ priv fn vm_proto_line_col(mut vm: Vm, pid: u32, offset: u32) -> (u32, u32, str, 
     }
     let off_l: u32 = if raw_lc.0 > vm.program.line_offset { raw_lc.0 - vm.program.line_offset } else { 1u32 }
     let lc: (u32, u32) = (off_l, raw_lc.1)
-    let name: str = if vm.program.module_name.len > 0u64 { vm.program.module_name.clone() } else { "<program>" }
-    (lc.0, lc.1, move name, 0u32, vm.program.source.len > 0u64)
+    let name: str = if vm.program.module_name.len() > 0u64 { vm.program.module_name.clone() } else { "<program>" }
+    (lc.0, lc.1, move name, 0u32, vm.program.source.len() > 0u64)
 }
 
 /// Returns the source text for `module_id` (`0` = main script, `1+` = loaded module).
@@ -1294,7 +1294,7 @@ priv fn vm_interrupt(mut vm: Vm) {
 /// Plan mode guard for clock reads (`Date.now`, `new Date()`, `Date()`, `console.time`, `time.now`).
 priv fn vm_check_clock(mut vm: Vm) -> bool {
     if !vm.plan_mode { return true }
-    let msg: str = if vm.no_clock_msg.len > 0u64 { vm.no_clock_msg.clone() } else { "clock is disabled in plan mode" }
+    let msg: str = if vm.no_clock_msg.len() > 0u64 { vm.no_clock_msg.clone() } else { "clock is disabled in plan mode" }
     vm_throw_err(mut vm, "Error", msg)
     false
 }
@@ -1302,7 +1302,7 @@ priv fn vm_check_clock(mut vm: Vm) -> bool {
 /// Plan mode guard for random draws (`Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`, etc.).
 priv fn vm_check_random(mut vm: Vm) -> bool {
     if !vm.plan_mode { return true }
-    let msg: str = if vm.no_random_msg.len > 0u64 { vm.no_random_msg.clone() } else { "random numbers are disabled in plan mode" }
+    let msg: str = if vm.no_random_msg.len() > 0u64 { vm.no_random_msg.clone() } else { "random numbers are disabled in plan mode" }
     vm_throw_err(mut vm, "Error", msg)
     false
 }
@@ -1450,9 +1450,9 @@ priv fn vm_fix_stack(mut vm: Vm, err_id: u32) {
         .Some(v) => vm_quiet_header_part(vm, v, ""),
         .None => "",
     }
-    let header: str = if name_str.len == 0u64 {
+    let header: str = if name_str.len() == 0u64 {
         msg_str
-    } else if msg_str.len == 0u64 {
+    } else if msg_str.len() == 0u64 {
         name_str
     } else {
         "${name_str}: ${msg_str}"
@@ -1516,10 +1516,10 @@ priv fn vm_capture_stack(mut vm: Vm, err_id: u32) {
                     }
                 }
             }
-            if fname.len == 0u64 {
+            if fname.len() == 0u64 {
                 fname = str_get_utf8(vm.strs, vm.program.protos[pid.to_u64()].name)
             }
-            if fname.len == 0u64 {
+            if fname.len() == 0u64 {
                 fname = "<anonymous>"
             }
             text.push("\n    at ${fname} (${mod_name}:${line}:${col})")
@@ -1596,7 +1596,7 @@ priv fn vm_throw_tdz(mut vm: Vm, name_sid: u32) {
         vm_throw_ref(mut vm, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
         return
     }
-    if name.len > 0u64 {
+    if name.len() > 0u64 {
         vm_throw_ref(mut vm, "Cannot access '${name}' before initialization.")
     } else {
         vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization.")
@@ -1634,7 +1634,7 @@ priv fn vm_callee_site_name(vm: Vm) -> str {
 /// Throws "<callee-site> is not a function." (matching Rust's `not_a_function`).
 priv fn vm_throw_not_fn(mut vm: Vm, callee: Slot) {
     let label: str = vm_callee_site_name(vm)
-    let what: str = if label.len > 0u64 { label } else { "The called value" }
+    let what: str = if label.len() > 0u64 { label } else { "The called value" }
     vm_throw_type(mut vm, "${what} is not a function.")
 }
 
@@ -3181,7 +3181,7 @@ priv fn vm_call_dispatch(mut vm: Vm, target: Slot, recv: Slot, call_args: Vec<Sl
             } else {
                 cname = ops_fn_name(vm, target)
             }
-            if has_own_name || cname.len > 0u64 {
+            if has_own_name || cname.len() > 0u64 {
                 vm_throw_type(mut vm, "Class constructor ${cname} cannot be invoked without 'new'")
             } else {
                 vm_throw_type(mut vm, "Class constructor cannot be invoked without 'new'")
@@ -3311,14 +3311,14 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
     while unwrapping {
         if !val_is_obj(target) {
             let lbl: str = vm_callee_site_name(vm)
-            let what: str = if lbl.len > 0u64 { lbl } else { "The called value" }
+            let what: str = if lbl.len() > 0u64 { lbl } else { "The called value" }
             vm_throw_type(mut vm, "${what} is not a constructor.")
             return .None
         }
         let tid: u32 = val_as_id(target)
         if !vm_obj_alive(vm, tid) {
             let lbl: str = vm_callee_site_name(vm)
-            let what: str = if lbl.len > 0u64 { lbl } else { "The called value" }
+            let what: str = if lbl.len() > 0u64 { lbl } else { "The called value" }
             vm_throw_type(mut vm, "${what} is not a constructor.")
             return .None
         }
@@ -3366,8 +3366,8 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
         let is_ctor: bool = vm.heap.natives[payload].is_ctor
         if !is_ctor {
             let lbl: str = vm_callee_site_name(vm)
-            let what: str = if lbl.len > 0u64 { lbl } else { ops_fn_name(vm, target) }
-            if what.len > 0u64 {
+            let what: str = if lbl.len() > 0u64 { lbl } else { ops_fn_name(vm, target) }
+            if what.len() > 0u64 {
                 vm_throw_type(mut vm, "new ${what}(...) is not supported; call ${what}(...) without new instead.")
             } else {
                 vm_throw_type(mut vm, "The called value is not a constructor.")
@@ -3395,7 +3395,7 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
     }
     if kind != KIND_CLOSURE {
         let lbl: str = vm_callee_site_name(vm)
-        let what: str = if lbl.len > 0u64 { lbl } else { "The called value" }
+        let what: str = if lbl.len() > 0u64 { lbl } else { "The called value" }
         vm_throw_type(mut vm, "${what} is not a constructor.")
         return .None
     }
@@ -3408,7 +3408,7 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
     let class_kind: u8 = vm.program.protos[proto_id.to_u64()].class_kind
     if class_kind == CLASS_NONE {
         let cname: str = ops_fn_name(vm, target)
-        let prefix: str = if cname.len > 0u64 { cname } else { "The called value" }
+        let prefix: str = if cname.len() > 0u64 { cname } else { "The called value" }
         vm_throw_type(mut vm, "${prefix} is not a constructor: only classes can be constructed with new. Use a class, or call it as a function that returns an object.")
         return .None
     }
@@ -3510,7 +3510,7 @@ priv fn vm_define_global(mut vm: Vm, name: str, val: Slot) {
 /// Appends one console line unless it would exceed `max_output_bytes`; counted when dropped.
 priv fn vm_push_log(mut vm: Vm, line: str) {
     if vm.limits.has_max_output_bytes {
-        let next: u64 = vm.log_bytes + line.len
+        let next: u64 = vm.log_bytes + line.len()
         if next > vm.limits.max_output_bytes {
             vm.dropped_logs += 1u64
             return
@@ -3519,7 +3519,7 @@ priv fn vm_push_log(mut vm: Vm, line: str) {
         vm.logs.push(line.clone())
         return
     }
-    vm.log_bytes = vm.log_bytes + line.len
+    vm.log_bytes = vm.log_bytes + line.len()
     vm.logs.push(line.clone())
 }
 
@@ -3817,7 +3817,7 @@ priv fn vm_check_str_limit_slow(mut vm: Vm) -> bool {
 /// Interns property key `text`, returning an existing live atom without charging or hitting
 /// `max_strings`, and checking `max_strings` + `max_heap_bytes` when a brand-new key is interned.
 priv fn vm_intern_key(mut vm: Vm, text: str) -> Option<u32> {
-    if text.len == 0u64 { return .Some(ATOM_EMPTY) }
+    if text.len() == 0u64 { return .Some(ATOM_EMPTY) }
     let existing_opt: Option<u32> = try { .Some(vm.strs.intern.get(text)?) } catch { std.NotFound { .. } => .None }
     if existing_opt is .Some(existing) {
         if existing.to_u64() < vm.strs.entries.len() && vm.strs.entries[existing.to_u64()].alive {
@@ -3826,17 +3826,17 @@ priv fn vm_intern_key(mut vm: Vm, text: str) -> Option<u32> {
     }
     if !vm_check_str_limit(mut vm) { return .None }
     if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + text.len)
+        gc_meter_charge(mut vm.meter, STRING_BYTES + text.len())
     }
     .Some(str_intern(mut vm.strs, text))
 }
 
 /// Allocates UTF-8 string `text` with `max_strings` and `max_heap_bytes` checks.
 priv fn vm_str_alloc_checked(mut vm: Vm, text: str) -> Option<u32> {
-    if text.len == 0u64 { return .Some(ATOM_EMPTY) }
+    if text.len() == 0u64 { return .Some(ATOM_EMPTY) }
     if !vm_check_str_limit(mut vm) { return .None }
     if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + text.len)
+        gc_meter_charge(mut vm.meter, STRING_BYTES + text.len())
     }
     .Some(str_alloc(mut vm.strs, text))
 }
@@ -6229,7 +6229,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                                 // `i < c.len0` with a typed view's element count caps `i << 2` at
                                 // 2^32, and `c.off0` is a byte offset inside the storage, so
                                 // `at + 4` cannot wrap: one compare proves all four bytes are there.
-                                if at + 4u64 <= data.len {
+                                if at + 4u64 <= data.len() {
                                     let v: Slot = vm_val_num(std.f32.from_bits(heap_load_u32_le(data, at)).to_f64())
                                     vm.stack.push(v)
                                     continue
@@ -6688,7 +6688,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                             if val_is_obj(arr) && val_as_id(arr) == c.oid0 && i < c.len0 {
                                 let data: [u8] = vm.heap.storages[c.st0].data.view_of()
                                 let at: u64 = c.off0 + (i << 2u64)
-                                if at + 4u64 <= data.len {
+                                if at + 4u64 <= data.len() {
                                     let ev: f64 = std.f32.from_bits(heap_load_u32_le(data, at)).to_f64()
                                     vm.stack[dslot] = vm_val_num(vm_val_as_num(cur) + ev)
                                     continue
@@ -8492,10 +8492,10 @@ priv fn vm_tv_load(vm: Vm, st: u64, off: u64, len: u64, idx: u64) -> Slot {
     }
     let data: [u8] = vm.heap.storages[st].data.view_of()
     let at: u64 = off + (idx << 2u64)
-    if at > data.len {
+    if at > data.len() {
         return SLOT_UNDEF
     }
-    if 4u64 > data.len - at {
+    if 4u64 > data.len() - at {
         return SLOT_UNDEF
     }
     val_num(std.f32.from_bits(heap_load_u32_le(data, at)).to_f64())

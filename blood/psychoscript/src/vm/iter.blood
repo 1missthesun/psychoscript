@@ -26,7 +26,7 @@
 /// slot count and the frame base is added, so `Handler.sp` always lands inside the resumed stack
 /// (and inside a `u32`) no matter what a restored frame recorded. `Handler.frame_idx` is rewritten
 /// here to the resumed frame's index.
-namespace ps;
+namespace ps
 
 // -- native ids (100..=199) ---------------------------------------------------------------
 //

@@ -6,7 +6,7 @@
 /// and deduplicated into interned sets (`u32`, where `0` is the empty set). When labeling is off
 /// (`!vm.labels.cfg.enabled`) or no labeled value has entered the run (`!vm.labels.live`), hot VM
 /// paths pay a single boolean check and zero allocations.
-namespace ps;
+namespace ps
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -332,18 +332,18 @@ priv fn lbl_read_site_empty() -> ReadSite {
 priv fn lbl_str_lt(a: str, b: str) -> bool {
     let ab: [u8] = a
     let bb: [u8] = b
-    let n: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
     for i in 0..n {
         if ab[i] != bb[i] { return ab[i] < bb[i] }
     }
-    ab.len < bb.len
+    ab.len() < bb.len()
 }
 
 priv fn lbl_str_starts_with(s: str, prefix: str) -> bool {
     let sb: [u8] = s
     let pb: [u8] = prefix
-    if pb.len > sb.len { return false }
-    for i in 0..pb.len {
+    if pb.len() > sb.len() { return false }
+    for i in 0..pb.len() {
         if sb[i] != pb[i] { return false }
     }
     true
@@ -691,7 +691,7 @@ priv fn lbl_alloc_wrapper(mut vm: Vm, move lv: LabeledVal) -> Slot {
     let charge: u64 = HEAP_OBJECT_BYTES
         + lv.parts.len() * HEAP_ELEMENT_BYTES
         + lv.inputs.len() * HEAP_ELEMENT_BYTES
-        + lv.op.len
+        + lv.op.len()
     let pid: u32 = vm.heap.labeled.len().to_u32()
     vm.heap.labeled.push(move lv)
     let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_LABELED, -1i32, pid)
@@ -783,7 +783,7 @@ priv fn lbl_piece_utf16_len(mut vm: Vm, inner: Slot) -> Option<u64> {
     }
     if val_is_num(inner) {
         let s: str = val_f64_to_str(val_as_num(inner))
-        return .Some(s.len)
+        return .Some(s.len())
     }
     if val_is_bool(inner) {
         return .Some(if val_as_bool(inner) { 4u64 } else { 5u64 })
@@ -935,10 +935,10 @@ priv fn lbl_read_site_fast(mut vm: Vm, need_func: bool) -> ReadSite {
         if mod_id > 0u32 && (mod_id - 1u32).to_u64() < vm.extra_mod_names.len() {
             let ei: u64 = (mod_id - 1u32).to_u64()
             mod_name = vm.extra_mod_names[ei].clone()
-            has_loc = ei < vm.extra_mod_sources.len() && vm.extra_mod_sources[ei].len > 0u64
+            has_loc = ei < vm.extra_mod_sources.len() && vm.extra_mod_sources[ei].len() > 0u64
         } else {
-            mod_name = if vm.program.module_name.len > 0u64 { vm.program.module_name.clone() } else { "<program>" }
-            has_loc = vm.program.source.len > 0u64
+            mod_name = if vm.program.module_name.len() > 0u64 { vm.program.module_name.clone() } else { "<program>" }
+            has_loc = vm.program.source.len() > 0u64
         }
     } else {
         let (l, c, mn, _m, hl): (u32, u32, str, u32, bool) = vm_proto_line_col(mut vm, fr.proto_id, off)
@@ -1030,12 +1030,12 @@ priv fn lbl_copy_slot_json_rec(vm: Vm, s: Slot, depth: u32, max_depth: u32, mut 
     }
     if val_is_str(s) {
         let text: str = str_get_utf8(vm.strs, val_as_id(s))
-        if text.len > budget {
+        if text.len() > budget {
             budget = 0u64
             out.push_str("null")
             return
         }
-        budget -= text.len
+        budget -= text.len()
         diag_push_json_str(mut out, text)
         return
     }
@@ -1082,8 +1082,8 @@ priv fn lbl_copy_slot_json_rec(vm: Vm, s: Slot, depth: u32, max_depth: u32, mut 
                 continue
             }
             let ktxt: str = str_get_utf8(vm.strs, pr.key)
-            if ktxt.len + 24u64 > budget { budget = 0u64; break }
-            budget -= ktxt.len
+            if ktxt.len() + 24u64 > budget { budget = 0u64; break }
+            budget -= ktxt.len()
             if !first { out.push_byte(44u8) }
             first = false
             diag_push_json_str(mut out, ktxt)
@@ -1438,7 +1438,7 @@ priv fn lbl_strip_and_collect(mut vm: Vm, s: Slot, depth: u32) -> Slot {
 
 priv fn lbl_read_cstr_from_bytes(buf: std.bytes.Bytes, max_len: u64) -> str {
     let sl: [u8] = buf.view_of()
-    let cap: u64 = if max_len < sl.len { max_len } else { sl.len }
+    let cap: u64 = if max_len < sl.len() { max_len } else { sl.len() }
     let end: u64 = 0u64
     while end < cap && sl[end] != 0u8 { end += 1u64 }
     let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1447,7 +1447,7 @@ priv fn lbl_read_cstr_from_bytes(buf: std.bytes.Bytes, max_len: u64) -> str {
 }
 
 priv fn lbl_parse_failure_text(mut vm: Vm, raw: str, default_kind: str) -> LabelFailure {
-    if raw.len == 0u64 {
+    if raw.len() == 0u64 {
         return LabelFailure { kind: default_kind.clone(), message: "refused by label hook", suggestions: [] }
     }
     let bs: [u8] = raw
@@ -1489,7 +1489,7 @@ priv fn lbl_parse_failure_text(mut vm: Vm, raw: str, default_kind: str) -> Label
     }
     // Check Kind\nMessage format
     let nl: i64 = -1i64
-    for i in 0..bs.len {
+    for i in 0..bs.len() {
         if bs[i] == 10u8 { nl = i.to_i64(); break }
     }
     if nl > 0i64 {
@@ -1497,7 +1497,7 @@ priv fn lbl_parse_failure_text(mut vm: Vm, raw: str, default_kind: str) -> Label
         let kb: std.bytes.Bytes = std.bytes.Bytes.new()
         for i in 0..nu { kb.push_byte(bs[i]) }
         let mb: std.bytes.Bytes = std.bytes.Bytes.new()
-        for i in (nu + 1u64)..bs.len { mb.push_byte(bs[i]) }
+        for i in (nu + 1u64)..bs.len() { mb.push_byte(bs[i]) }
         return LabelFailure {
             kind: std.text.from_utf8_lossy(kb.view_of())
             message: std.text.from_utf8_lossy(mb.view_of())
@@ -1508,7 +1508,7 @@ priv fn lbl_parse_failure_text(mut vm: Vm, raw: str, default_kind: str) -> Label
 }
 
 priv fn lbl_throw_failure(mut vm: Vm, f: LabelFailure, site: ReadSite) {
-    let kname: str = if f.kind.len > 0u64 { f.kind.clone() } else { "LabelCut" }
+    let kname: str = if f.kind.len() > 0u64 { f.kind.clone() } else { "LabelCut" }
     let err: Slot = vm_make_error(mut vm, kname, f.message)
     if val_is_obj(err) {
         let oid: u64 = val_as_id(err).to_u64()
@@ -1532,9 +1532,9 @@ priv fn lbl_throw_failure(mut vm: Vm, f: LabelFailure, site: ReadSite) {
 }
 
 priv fn lbl_abort_failure(mut vm: Vm, f: LabelFailure, site: ReadSite) {
-    let kname: str = if f.kind.len > 0u64 { f.kind.clone() } else { "LabelAbort" }
+    let kname: str = if f.kind.len() > 0u64 { f.kind.clone() } else { "LabelAbort" }
     let msg: str = f.message.clone()
-    let loc_label: str = if site.module.len > 0u64 { site.module.clone() } else { "<program>" }
+    let loc_label: str = if site.module.len() > 0u64 { site.module.clone() } else { "<program>" }
     let full_msg: str = if site.has_loc {
         "${msg}\n    at ${loc_label}:${site.line}:${site.col}"
     } else {
@@ -1598,19 +1598,19 @@ priv fn lbl_build_decision_json(
     } else {
         out.push_str(",\"location\":null")
     }
-    if site.module.len > 0u64 {
+    if site.module.len() > 0u64 {
         out.push_str(",\"module\":")
         diag_push_json_str(mut out, site.module)
     } else {
         out.push_str(",\"module\":null")
     }
-    if site.func_name.len > 0u64 {
+    if site.func_name.len() > 0u64 {
         out.push_str(",\"function\":")
         diag_push_json_str(mut out, site.func_name)
     } else {
         out.push_str(",\"function\":null")
     }
-    if detail.len > 0u64 {
+    if detail.len() > 0u64 {
         out.push_str(",\"detail\":")
         diag_push_json_str(mut out, detail)
     } else {
@@ -1687,7 +1687,7 @@ priv fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool
     let site: ReadSite = lbl_read_site_fast(mut vm, !native_fast)
 
     let verdict: LabelVerdict = if native_fast {
-        let det_opt: Option<str> = if detail.len > 0u64 { .Some(detail.clone()) } else { .None }
+        let det_opt: Option<str> = if detail.len() > 0u64 { .Some(detail.clone()) } else { .None }
         let cap_d: u32 = vm.limits.max_value_depth
         let val_opt: Option<ps.Value> = if has_val {
             match api_slot_to_value(vm, val, cap_d, false) {
@@ -1751,7 +1751,7 @@ priv fn lbl_decide_on(mut vm: Vm, kind: u8, set: u32, detail: str, has_val: bool
         }
 
         if vm.use_blood_host {
-            let det_opt: Option<str> = if detail.len > 0u64 { .Some(detail.clone()) } else { .None }
+            let det_opt: Option<str> = if detail.len() > 0u64 { .Some(detail.clone()) } else { .None }
             let cap_d: u32 = vm.limits.max_value_depth
             let val_opt: Option<ps.Value> = if has_val {
                 match api_slot_to_value(vm, val, cap_d, false) {
@@ -1889,13 +1889,13 @@ priv fn lbl_build_derivation_json(
     } else {
         out.push_str(",\"location\":null")
     }
-    if site.module.len > 0u64 {
+    if site.module.len() > 0u64 {
         out.push_str(",\"module\":")
         diag_push_json_str(mut out, site.module)
     } else {
         out.push_str(",\"module\":null")
     }
-    if site.func_name.len > 0u64 {
+    if site.func_name.len() > 0u64 {
         out.push_str(",\"function\":")
         diag_push_json_str(mut out, site.func_name)
     } else {
@@ -1913,8 +1913,8 @@ priv fn lbl_eval_builtin_derived(cfg: LabelConfig, op: str, labels: Vec<str>) ->
     for i in 0..cfg.derive_rules.len() {
         let r_op: str = cfg.derive_rules[i].op.clone()
         let r_pref: str = cfg.derive_rules[i].label_prefix.clone()
-        let op_ok: bool = r_op.len == 0u64 || r_op == "*" || r_op == op
-        let pref_ok: bool = r_pref.len == 0u64 || r_pref == "*" || lbl_any_prefixed(labels, r_pref)
+        let op_ok: bool = r_op.len() == 0u64 || r_op == "*" || r_op == op
+        let pref_ok: bool = r_pref.len() == 0u64 || r_pref == "*" || lbl_any_prefixed(labels, r_pref)
         if op_ok && pref_ok {
             let sugs: Vec<str> = []
             for j in 0..cfg.derive_rules[i].suggestions.len() {
@@ -2068,7 +2068,7 @@ priv fn lbl_ask_derivation(mut vm: Vm, op: str, inputs: Vec<Slot>, res: Slot, se
         if rc > 0i64 {
             let n: u64 = rc.to_u64()
             let sl: [u8] = vm.labels.hook_out.view_of()
-            let take: u64 = if n < sl.len { n } else { sl.len }
+            let take: u64 = if n < sl.len() { n } else { sl.len() }
             let gb: std.bytes.Bytes = std.bytes.Bytes.new()
             for i in 0..take { gb.push_byte(sl[i]) }
             LabelDerived { tag: DERIVED_GIVE, give_json: std.text.from_utf8_lossy(gb.view_of()), failure: lbl_failure_empty() }
@@ -2155,9 +2155,9 @@ priv fn lbl_native_info(vm: Vm, oid: u32, native_id: u32, is_ctor: bool) -> (u8,
             raw_name = str_get_utf8(vm.strs, vm.heap.natives[p].name)
         }
     }
-    let display: str = if is_ctor && raw_name.len > 0u64 {
+    let display: str = if is_ctor && raw_name.len() > 0u64 {
         "new ${raw_name}"
-    } else if raw_name.len > 0u64 {
+    } else if raw_name.len() > 0u64 {
         raw_name.clone()
     } else {
         "builtin#${native_id}"

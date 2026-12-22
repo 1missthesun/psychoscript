@@ -7,7 +7,7 @@
 ///   deflating is not strictly smaller, CRC-32 (`std.hash.crc32`), and 1 GiB zip-bomb protection.
 ///   The thin container framing stays here (instead of pulling in external `pkg/zip`) to keep
 ///   `psychoscript`'s exact `psychoscript-std` error strings, 1 GiB total budget, and zero-dep zip.
-namespace ps;
+namespace ps
 
 priv const ZIP_LOCAL_HEADER: u32 = 0x0403_4b50u32
 priv const ZIP_CENTRAL_HEADER: u32 = 0x0201_4b50u32
@@ -61,7 +61,7 @@ priv fn zip_read_u32(data: [u8], at: u64) -> u32 {
 
 /// Compresses `data` as raw deterministic RFC 1951 deflate; returns empty `Vec<u8>` for empty input.
 priv fn zip_deflate_raw(data: [u8]) -> Vec<u8> {
-    if data.len == 0u64 { return [] }
+    if data.len() == 0u64 { return [] }
     std.compress.deflate.deflate(data)
 }
 
@@ -103,30 +103,30 @@ priv fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
         let raw: [u8] = entries[i].data.view_of()
         let crc: u32 = std.hash.crc32(raw)
         let packed: Vec<u8> = zip_deflate_raw(raw)
-        let use_deflate: bool = packed.len() > 0u64 && packed.len() < raw.len
+        let use_deflate: bool = packed.len() > 0u64 && packed.len() < raw.len()
         let method: u16 = if use_deflate { ZIP_METHOD_DEFLATED } else { ZIP_METHOD_STORED }
-        let body_len: u64 = if use_deflate { packed.len() } else { raw.len }
+        let body_len: u64 = if use_deflate { packed.len() } else { raw.len() }
         let off64: u64 = out.len()
-        if off64 > 0xffff_ffffu64 || body_len > 0xffff_ffffu64 || raw.len > 0xffff_ffffu64 {
+        if off64 > 0xffff_ffffu64 || body_len > 0xffff_ffffu64 || raw.len() > 0xffff_ffffu64 {
             return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
         }
         let name_b: [u8] = entries[i].name
-        if name_b.len > 65535u64 {
+        if name_b.len() > 65535u64 {
             return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
         }
         let csize: u32 = body_len.to_u32()
-        let usize_: u32 = raw.len.to_u32()
-        let nlen: u16 = name_b.len.to_u16()
+        let usize_: u32 = raw.len().to_u32()
+        let nlen: u16 = name_b.len().to_u16()
         let offset: u32 = off64.to_u32()
 
         // Local file header + name + body
         zip_push_u32(mut out, ZIP_LOCAL_HEADER)
         zip_write_shared(mut out, method, crc, csize, usize_, nlen)
-        for k in 0..name_b.len { out.push_byte(name_b[k]) }
+        for k in 0..name_b.len() { out.push_byte(name_b[k]) }
         if use_deflate {
             for k in 0..packed.len() { out.push_byte(packed[k]) }
         } else {
-            for k in 0..raw.len { out.push_byte(raw[k]) }
+            for k in 0..raw.len() { out.push_byte(raw[k]) }
         }
 
         // Central directory header
@@ -137,7 +137,7 @@ priv fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
         for _z in 0..6u64 { dir.push_byte(0u8) }
         zip_push_u32(mut dir, entries[i].mode << 16u32)
         zip_push_u32(mut dir, offset)
-        for k in 0..name_b.len { dir.push_byte(name_b[k]) }
+        for k in 0..name_b.len() { dir.push_byte(name_b[k]) }
     }
 
     let dir_off64: u64 = out.len()
@@ -146,7 +146,7 @@ priv fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
         return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
     }
     let dir_v: [u8] = dir.view_of()
-    for k in 0..dir_v.len { out.push_byte(dir_v[k]) }
+    for k in 0..dir_v.len() { out.push_byte(dir_v[k]) }
 
     // End of central directory record
     zip_push_u32(mut out, ZIP_END_OF_DIR)
@@ -159,17 +159,17 @@ priv fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
     zip_push_u16(mut out, 0u16)
 
     let ov: [u8] = out.view_of()
-    let res: Vec<u8> = Vec.with_capacity<u8>(ov.len)
-    for k in 0..ov.len { res.push(ov[k]) }
+    let res: Vec<u8> = Vec.with_capacity<u8>(ov.len())
+    for k in 0..ov.len() { res.push(ov[k]) }
     .Ok(res)
 }
 
 priv fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
-    if data.len < 22u64 {
+    if data.len() < 22u64 {
         return .Err("the data is not a zip archive: it has no end-of-directory record")
     }
     let eocd_at: Option<u64> = .None
-    let scan: u64 = data.len - 4u64
+    let scan: u64 = data.len() - 4u64
     loop {
         if zip_read_u32(data, scan) == ZIP_END_OF_DIR {
             eocd_at = .Some(scan)
@@ -182,7 +182,7 @@ priv fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
         .Some(p) => p,
         .None => return .Err("the data is not a zip archive: it has no end-of-directory record"),
     }
-    if end + 22u64 > data.len {
+    if end + 22u64 > data.len() {
         return .Err("the data is not a zip archive: it ends in the middle of a record")
     }
     let count: u64 = zip_read_u16(data, end + 10u64).to_u64()
@@ -192,7 +192,7 @@ priv fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
     let remaining: u64 = ZIP_MAX_ARCHIVE_BYTES
     let at: u64 = dir_off
     for _i in 0..count {
-        if at + 46u64 > data.len {
+        if at + 46u64 > data.len() {
             return .Err("the data is not a zip archive: it ends in the middle of a record")
         }
         if zip_read_u32(data, at) != ZIP_CENTRAL_HEADER {
@@ -208,13 +208,13 @@ priv fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
         let ext_attrs: u32 = zip_read_u32(data, at + 38u64)
         let local_off: u64 = zip_read_u32(data, at + 42u64).to_u64()
         let rec_end: u64 = at + 46u64 + name_len + extra_len + comment_len
-        if rec_end > data.len {
+        if rec_end > data.len() {
             return .Err("the data is not a zip archive: it ends in the middle of a record")
         }
         let name: str = std.text.from_utf8_lossy(data[(at + 46u64)..(at + 46u64 + name_len)])
         at = rec_end
 
-        if local_off + 30u64 > data.len {
+        if local_off + 30u64 > data.len() {
             return .Err("the data is not a zip archive: it ends in the middle of a record")
         }
         if zip_read_u32(data, local_off) != ZIP_LOCAL_HEADER {
@@ -224,7 +224,7 @@ priv fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
         let l_elen: u64 = zip_read_u16(data, local_off + 28u64).to_u64()
         let body_start: u64 = local_off + 30u64 + l_nlen + l_elen
         let body_end: u64 = body_start + packed_sz
-        if body_end > data.len {
+        if body_end > data.len() {
             return .Err("the data is not a zip archive: it ends in the middle of a record")
         }
         if uncomp_sz > remaining {
@@ -294,7 +294,7 @@ priv fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
                 return std_reject_coded(mut vm, "TypeError", "a zip entry has a name", "")
             }
             let name: str = str_get_utf8(vm.strs, val_as_id(ns))
-            if name.len == 0u64 {
+            if name.len() == 0u64 {
                 return std_reject_coded(mut vm, "TypeError", "a zip entry has a name", "")
             }
             let ds: Slot = std_opt_field(mut vm, item, "data")

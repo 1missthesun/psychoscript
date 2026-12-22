@@ -17,7 +17,7 @@
 ///   conversion: arithmetic on one is an InvalidDataValue failure, while String(x) still shows it.
 /// * ops_value_to_json is the host boundary. A BigInt, and a function when functions_mode is 0 at
 ///   the top level, cannot cross and fail with an InvalidDataValue diagnostic.
-namespace ps;
+namespace ps
 
 // -- constants ----------------------------------------------------------------------------
 
@@ -813,7 +813,7 @@ priv fn ops_try_prop_ic(mut vm: Vm, target: Slot, key: u32, site: u32) -> Option
             let key_ok: bool = false
             if ki < vm.strs.entries.len() && vm.strs.entries[ki].alive && vm.strs.entries[ki].is_ascii {
                 let d: [u8] = vm.strs.entries[ki].utf8
-                if d.len > 0u64 {
+                if d.len() > 0u64 {
                     let b0: u8 = d[0]
                     key_ok = b0 < 0x30u8 || b0 > 0x39u8
                 } else {
@@ -1012,7 +1012,7 @@ priv fn ops_fn_text(vm: Vm, s: Slot) -> str {
         if pid >= vm.program.protos.len() { return "function () {}" }
         let start: u64 = vm.program.protos[pid].source_start.to_u64()
         let stop: u64 = vm.program.protos[pid].source_end.to_u64()
-        if start < stop && stop <= vm.program.source.len {
+        if start < stop && stop <= vm.program.source.len() {
             let end: u64 = stop
             while end > start {
                 let ch: u8 = vm.program.source.byte(end - 1u64)
@@ -2764,7 +2764,7 @@ priv fn ops_big_num_cmp(vm: Vm, big: BigIntVal, x: f64) -> i32 {
 /// StringToBigInt, as `==` and `<` use it: empty or whitespace-only text is 0n.
 priv fn ops_string_to_big(s: str) -> Option<BigIntVal> {
     let t: str = val_trim_js_ws(s)
-    if t.len == 0u64 { return .Some(big_zero()) }
+    if t.len() == 0u64 { return .Some(big_zero()) }
     big_from_str(t)
 }
 
@@ -3017,7 +3017,7 @@ priv fn ops_define_class(mut vm: Vm, ctor: Slot, parent: Slot, has_parent: bool)
     if has_parent && !ops_has_proto_object(vm, parent) && ops_has_proto_object(vm, ctor) {
         mut_ctor = parent
         mut_parent = ctor
-    };
+    }
     if !val_is_obj(mut_ctor) || !ops_is_callable(vm, mut_ctor) {
         vm_throw_type(mut vm, "Class constructor is not a function.")
         return .None

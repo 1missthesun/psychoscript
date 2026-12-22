@@ -1,4 +1,4 @@
-namespace ps;
+namespace ps
 
 /// NaN-boxed 64-bit value slot.
 ///
@@ -220,8 +220,8 @@ priv fn val_same_value_zero_num(a: f64, b: f64) -> bool {
 /// `to_f32` loses the sign of a zero, so -0 is restored explicitly: `Math.fround(-0)` is -0, and
 /// `1 / Math.fround(-0)` is -Infinity.
 priv fn val_fround(x: f64) -> f64 {
-    let y: f64 = x.to_f32().to_f64();
-    if y == 0.0 && val_is_neg_zero(x) { return -0.0 };
+    let y: f64 = x.to_f32().to_f64()
+    if y == 0.0 && val_is_neg_zero(x) { return -0.0 }
     y
 }
 
@@ -285,7 +285,7 @@ priv fn val_f16round(x: f64) -> f64 {
                 let top: u64 = q + (if up { 1u64 } else { 0u64 })
                 let e: i64 = ((bits >> 52u64) & 0x7ffu64).to_i64() - 1023i64
                 top.to_f64() * val_pow2(e - 10i64)
-            };
+            }
             if bits >> 63u64 == 1u64 { -r } else { r }
         }
     }
@@ -340,7 +340,7 @@ priv fn val_digit_value(b: u8, radix: u32) -> i32 {
         (b - 65u8).to_u32() + 10u32
     } else {
         64u32
-    };
+    }
     if v < radix { v.to_i32() } else { -1i32 }
 }
 
@@ -365,13 +365,13 @@ priv fn val_is_js_space(c: u32) -> bool {
 priv fn val_trim_js_ws(s: str) -> str {
     let start: u64 = 0u64
     let scanning: bool = true
-    while scanning && start < s.len {
+    while scanning && start < s.len() {
         let d: std.text.Decoded = std.text.decode_char(s, start)
         if val_is_js_space(d.c) { start = start + d.len } else { scanning = false }
     }
     let keep_end: u64 = start
     let i: u64 = start
-    while i < s.len {
+    while i < s.len() {
         let d: std.text.Decoded = std.text.decode_char(s, i)
         if val_is_js_space(d.c) == false { keep_end = i + d.len }
         i = i + d.len
@@ -381,10 +381,10 @@ priv fn val_trim_js_ws(s: str) -> str {
 
 /// A signed decimal integer, as push_i64 writes it (a - sign only).
 priv fn val_parse_i64(s: str) -> i64 {
-    let neg: bool = s.len > 0u64 && s.byte(0u64) == 45u8
+    let neg: bool = s.len() > 0u64 && s.byte(0u64) == 45u8
     let i: u64 = if neg { 1u64 } else { 0u64 }
     let v: i64 = 0i64
-    while i < s.len {
+    while i < s.len() {
         let b: u8 = s.byte(i)
         if b >= 48u8 && b <= 57u8 { v = v * 10i64 + (b - 48u8).to_i64() }
         i = i + 1u64
@@ -396,14 +396,14 @@ priv fn val_parse_i64(s: str) -> i64 {
 /// significant digits and ECMA-262's n: the value is digits * 10^(n - len(digits)).
 @overflow(wrap)
 priv fn val_shortest_parts(raw: str) -> (Vec<u8>, i64) {
-    let epos: u64 = raw.len
+    let epos: u64 = raw.len()
     let i: u64 = 0u64
-    while i < raw.len {
+    while i < raw.len() {
         if raw.byte(i) == 101u8 { epos = i }
         i = i + 1u64
     }
-    let mlen: u64 = if epos < raw.len { epos } else { raw.len }
-    let exp: i64 = if epos < raw.len { val_parse_i64(raw[epos + 1u64..raw.len]) } else { 0i64 }
+    let mlen: u64 = if epos < raw.len() { epos } else { raw.len() }
+    let exp: i64 = if epos < raw.len() { val_parse_i64(raw[epos + 1u64..raw.len()]) } else { 0i64 }
     let dpos: u64 = mlen
     let i2: u64 = 0u64
     while i2 < mlen {
@@ -631,40 +631,40 @@ priv fn val_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
 /// Whether s is exactly a StrDecimalLiteral (no Infinity, no radix prefix).
 priv fn val_dec_ok(s: str) -> bool {
     let i: u64 = 0u64
-    if i < s.len && (s.byte(i) == 45u8 || s.byte(i) == 43u8) { i = i + 1u64 }
+    if i < s.len() && (s.byte(i) == 45u8 || s.byte(i) == 43u8) { i = i + 1u64 }
     let ds: u64 = i
-    while i < s.len && val_is_digit(s.byte(i)) { i = i + 1u64 }
+    while i < s.len() && val_is_digit(s.byte(i)) { i = i + 1u64 }
     let int_digits: u64 = i - ds
     let frac_digits: u64 = 0u64
-    if i < s.len && s.byte(i) == 46u8 {
+    if i < s.len() && s.byte(i) == 46u8 {
         i = i + 1u64
         let fs: u64 = i
-        while i < s.len && val_is_digit(s.byte(i)) { i = i + 1u64 }
+        while i < s.len() && val_is_digit(s.byte(i)) { i = i + 1u64 }
         frac_digits = i - fs
     }
     if int_digits == 0u64 && frac_digits == 0u64 { return false }
-    if i < s.len && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
+    if i < s.len() && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
         i = i + 1u64
-        if i < s.len && (s.byte(i) == 45u8 || s.byte(i) == 43u8) { i = i + 1u64 }
+        if i < s.len() && (s.byte(i) == 45u8 || s.byte(i) == 43u8) { i = i + 1u64 }
         let es: u64 = i
-        while i < s.len && val_is_digit(s.byte(i)) { i = i + 1u64 }
+        while i < s.len() && val_is_digit(s.byte(i)) { i = i + 1u64 }
         if i == es { return false }
     }
-    i == s.len
+    i == s.len()
 }
 
 /// s rewritten as [-]digits.digits[e[+-]digits] so std.num.parse_f64 sees no edge case.
 priv fn val_dec_normalize(s: str) -> str {
-    let out: str = std.text.with_capacity(s.len + 4u64)
+    let out: str = std.text.with_capacity(s.len() + 4u64)
     let i: u64 = 0u64
-    if s.len > 0u64 && s.byte(0u64) == 45u8 {
+    if s.len() > 0u64 && s.byte(0u64) == 45u8 {
         out.push_byte(45u8)
         i = 1u64
-    } else if s.len > 0u64 && s.byte(0u64) == 43u8 {
+    } else if s.len() > 0u64 && s.byte(0u64) == 43u8 {
         i = 1u64
     }
     let ds: u64 = i
-    while i < s.len && val_is_digit(s.byte(i)) { i = i + 1u64 }
+    while i < s.len() && val_is_digit(s.byte(i)) { i = i + 1u64 }
     let zs: u64 = ds
     while zs + 1u64 < i && s.byte(zs) == 48u8 { zs = zs + 1u64 }
     if i == ds {
@@ -673,31 +673,31 @@ priv fn val_dec_normalize(s: str) -> str {
         for j in zs..i { let sb: u8 = s.byte(j); if sb < 128u8 { out.push_byte(sb) } }
     }
     out.push_byte(46u8)
-    if i < s.len && s.byte(i) == 46u8 { i = i + 1u64 }
+    if i < s.len() && s.byte(i) == 46u8 { i = i + 1u64 }
     let fs: u64 = i
-    while i < s.len && val_is_digit(s.byte(i)) { i = i + 1u64 }
+    while i < s.len() && val_is_digit(s.byte(i)) { i = i + 1u64 }
     if i == fs {
         out.push_byte(48u8)
     } else {
         for j in fs..i { let sb: u8 = s.byte(j); if sb < 128u8 { out.push_byte(sb) } }
     }
-    if i < s.len && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
+    if i < s.len() && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
         out.push_byte(101u8)
         i = i + 1u64
-        if i < s.len && (s.byte(i) == 45u8 || s.byte(i) == 43u8) {
+        if i < s.len() && (s.byte(i) == 45u8 || s.byte(i) == 43u8) {
             if s.byte(i) == 45u8 { out.push_byte(45u8) }
             i = i + 1u64
         }
-        for j in i..s.len { let sb: u8 = s.byte(j); if sb < 128u8 { out.push_byte(sb) } }
+        for j in i..s.len() { let sb: u8 = s.byte(j); if sb < 128u8 { out.push_byte(sb) } }
     }
     out
 }
 
 /// Whether every byte of s is a digit of radix, with at least one digit.
 priv fn val_radix_ok(s: str, radix: u32) -> bool {
-    if s.len == 0u64 { return false }
+    if s.len() == 0u64 { return false }
     let i: u64 = 0u64
-    while i < s.len {
+    while i < s.len() {
         if val_digit_value(s.byte(i), radix) < 0i32 { return false }
         i = i + 1u64
     }
@@ -707,14 +707,14 @@ priv fn val_radix_ok(s: str, radix: u32) -> bool {
 /// ECMA-262 StringToNumber.
 priv fn val_str_to_f64(s: str) -> f64 {
     let t: str = val_trim_js_ws(s)
-    if t.len == 0u64 { return 0.0 }
+    if t.len() == 0u64 { return 0.0 }
     if t == "Infinity" || t == "+Infinity" { return std.f64.INFINITY }
     if t == "-Infinity" { return std.f64.NEG_INFINITY }
-    if t.len > 2u64 && t.byte(0u64) == 48u8 {
+    if t.len() > 2u64 && t.byte(0u64) == 48u8 {
         let c: u8 = t.byte(1u64) | 32u8
         if c == 120u8 || c == 111u8 || c == 98u8 {
             let radix: u32 = if c == 120u8 { 16u32 } else if c == 111u8 { 8u32 } else { 2u32 }
-            let body: str = t[2u64..t.len].clone()
+            let body: str = t[2u64..t.len()].clone()
             if val_radix_ok(body, radix) == false { return std.f64.NAN }
             let b: Option<BigIntVal> = big_from_str(t)
             return if b is .Some(v) { big_to_f64(v) } else { std.f64.INFINITY }
@@ -813,7 +813,7 @@ priv fn big_from_f64(x: f64) -> Option<BigIntVal> {
     } else {
         let sh: u64 = (0i64 - k).to_u64()
         if sh >= 64u64 { big_zero() } else { big_make_u64(mant >> (sh & 63u64), false) }
-    };
+    }
     let res: Option<BigIntVal> = .Some(big_with_neg(mag, neg))
     res
 }
@@ -831,33 +831,33 @@ priv fn big_with_neg(a: BigIntVal, neg: bool) -> BigIntVal {
 /// None when the text is not a BigInt literal or the magnitude exceeds BIG_MAX_BITS.
 priv fn big_from_str(s: str) -> Option<BigIntVal> {
     let t: str = val_trim_js_ws(s)
-    if t.len == 0u64 { return .None }
-    if t.len > 2u64 && t.byte(0u64) == 48u8 {
+    if t.len() == 0u64 { return .None }
+    if t.len() > 2u64 && t.byte(0u64) == 48u8 {
         let c: u8 = t.byte(1u64) | 32u8
         if c == 120u8 || c == 111u8 || c == 98u8 {
             let radix: u32 = if c == 120u8 { 16u32 } else if c == 111u8 { 8u32 } else { 2u32 }
-            return big_parse_digits(t[2u64..t.len], radix, false)
+            return big_parse_digits(t[2u64..t.len()], radix, false)
         }
     }
     let b0: u8 = t.byte(0u64)
     let neg: bool = b0 == 45u8
     let start: u64 = if b0 == 45u8 || b0 == 43u8 { 1u64 } else { 0u64 }
-    if start >= t.len { return .None }
-    big_parse_digits(t[start..t.len], 10u32, neg)
+    if start >= t.len() { return .None }
+    big_parse_digits(t[start..t.len()], 10u32, neg)
 }
 
 /// Parses digits of radix, folding radix^k digits per multiply-add.
 @overflow(wrap)
 priv fn big_parse_digits(s: str, radix: u32, neg: bool) -> Option<BigIntVal> {
-    if s.len == 0u64 { return .None }
+    if s.len() == 0u64 { return .None }
     let kd: u32 = big_chunk_count(radix)
     let acc: BigIntVal = big_zero()
     let i: u64 = 0u64
     let ok: bool = true
-    while ok && i < s.len {
+    while ok && i < s.len() {
         let chunk: u32 = 0u32
         let cnt: u32 = 0u32
-        while cnt < kd && i < s.len {
+        while cnt < kd && i < s.len() {
             let d: i32 = val_digit_value(s.byte(i), radix)
             if d < 0i32 { return .None }
             chunk = chunk * radix + d.to_u32()
@@ -1046,7 +1046,7 @@ priv fn big_to_f64(a: BigIntVal) -> f64 {
         let up: bool = guard && (sticky || (mant & 1u64) == 1u64)
         let m2: u64 = mant + (if up { 1u64 } else { 0u64 })
         m2.to_f64() * val_pow2(shift.to_i64())
-    };
+    }
     if a.neg { -mag } else { mag }
 }
 
@@ -1096,7 +1096,7 @@ priv fn big_add(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
         } else {
             big_pack(big_abs_sub(b, a), b.neg)
         }
-    };
+    }
     if big_bit_len(r) > BIG_MAX_BITS { .None } else { .Some(r) }
 }
 

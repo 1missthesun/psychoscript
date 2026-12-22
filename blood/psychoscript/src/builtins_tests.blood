@@ -1,7 +1,7 @@
 /// `tests_builtins.blood`: end-to-end checks of the ECMAScript built-in library. Each test drives
 /// real JavaScript through `rt_new` / `rt_eval` and asserts on the completion value's JSON text,
 /// the captured console lines, or the diagnostic of a rejected run.
-namespace ps;
+namespace ps
 
 /// Runs `src` on a fresh VM and returns its completion value as JSON text. A failed run answers
 /// `E:<message>`, so a comparison that fails shows the diagnostic instead of a bare mismatch.
@@ -19,10 +19,10 @@ priv fn tbi_json(mut rt: PsRuntime, src: str) -> str needs { ps.Host, ps.Secrets
 /// quotes, backslash escapes and the short control escapes restored), any other value is returned as its JSON text.
 priv fn tbi_text(mut rt: PsRuntime, src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let quoted: str = tbi_json(mut rt, src)
-    if quoted.len < 2u64 { return quoted }
-    if quoted.byte(0u64) != 34u8 || quoted.byte(quoted.len - 1u64) != 34u8 { return quoted }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(quoted.len)
-    let last: u64 = quoted.len - 1u64
+    if quoted.len() < 2u64 { return quoted }
+    if quoted.byte(0u64) != 34u8 || quoted.byte(quoted.len() - 1u64) != 34u8 { return quoted }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(quoted.len())
+    let last: u64 = quoted.len() - 1u64
     let i: u64 = 1u64
     while i < last {
         let c: u8 = quoted.byte(i)

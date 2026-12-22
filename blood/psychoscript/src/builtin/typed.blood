@@ -1,4 +1,4 @@
-namespace ps;
+namespace ps
 
 // ---------------------------------------------------------------------------
 // `builtin_typed.blood`: `ArrayBuffer`, `DataView`, the twelve TypedArrays, the
@@ -145,7 +145,7 @@ priv fn bi_typed_set_proto(mut vm: Vm, kind: u8, id: u32) {
     if kind == ELEM_F64 { vm.protos.float64_proto = id; return }
     if kind == ELEM_BIG_I64 { vm.protos.bigint64_proto = id; return }
     if kind == ELEM_BIG_U64 { vm.protos.biguint64_proto = id; return }
-    vm.protos.uint8_proto = id;
+    vm.protos.uint8_proto = id
 }
 
 /// Mark `id` as a built-in root, so a collection keeps it no matter what the program does.
@@ -553,7 +553,7 @@ priv fn bi_typed_store_bits(mut vm: Vm, store_id: u64, at: u64, kind: u8, bits: 
         std.bytes.store_u16_le(mut vm.heap.storages[store_id].data.items, at, bits.to_u16())
         return
     }
-    vm.heap.storages[store_id].data[at] = (bits & 0xffu64).to_u8();
+    vm.heap.storages[store_id].data[at] = (bits & 0xffu64).to_u8()
 }
 
 /// The Uint8ClampedArray conversion: NaN and anything at or below zero is 0, anything at
@@ -2323,7 +2323,7 @@ priv fn bi_typed_is_ascii_space(c: u8) -> bool {
 /// two-byte tail on the alphabet table, so the caller only sizes the buffer and takes the text.
 @overflow(wrap)
 priv fn bi_typed_b64_encode(data: [u8], url: bool, pad: bool) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len * 2u64 + 4u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64 + 4u64)
     perf_simd_b64_encode(data, url, !pad, mut out)
     std.text.from_utf8_lossy(out.into_vec())
 }
@@ -2331,7 +2331,7 @@ priv fn bi_typed_b64_encode(data: [u8], url: bool, pad: bool) -> str {
 /// Throw a decode failure: `atob`'s `Error` when `label` is empty, else the `SyntaxError` a
 /// `Uint8Array` method names itself in.
 priv fn bi_typed_throw_decode(mut vm: Vm, label: str, what: str) {
-    if label.len == 0u64 {
+    if label.len() == 0u64 {
         vm_throw_err(mut vm, "Error", "The string to be decoded is not correctly encoded.")
         return
     }
@@ -2342,7 +2342,7 @@ priv fn bi_typed_throw_decode(mut vm: Vm, label: str, what: str) {
 @overflow(wrap)
 priv fn bi_typed_b64_parse(mut vm: Vm, s: str, url: bool, mode: u32, label: str) -> Option<Vec<u8>> {
     let d: [u8] = s
-    let n: u64 = d.len
+    let n: u64 = d.len()
     let vals: Vec<u8> = std.Vec.with_capacity<u8>(n + 4u64)
     let pads: u64 = 0u64
     let bad: bool = false
@@ -2445,7 +2445,7 @@ priv fn bi_typed_hex_value(c: u8) -> u8 {
 /// encoder stays a single allocation and no digit goes through a per-byte push.
 @overflow(wrap)
 priv fn bi_typed_hex_encode(data: [u8]) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len * 2u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
     perf_simd_hex_encode(data, mut out)
     std.text.from_utf8_lossy(out.into_vec())
 }
@@ -2453,7 +2453,7 @@ priv fn bi_typed_hex_encode(data: [u8]) -> str {
 /// Decode hex text. `.None` after a throw on an odd length or a non-hex digit.
 priv fn bi_typed_hex_parse(mut vm: Vm, s: str, label: str) -> Option<Vec<u8>> {
     let d: [u8] = s
-    let n: u64 = d.len
+    let n: u64 = d.len()
     if n % 2u64 != 0u64 {
         bi_typed_throw_decode(mut vm, label, "hex")
         return .None
@@ -2627,7 +2627,7 @@ priv fn bi_typed_number_object(mut vm: Vm, k1: str, v1: u64, k2: str, v2: u64) -
 /// Streaming `Uint8Array.prototype.setFromHex`: writes valid pairs in place up to `view.elem_len`.
 priv fn bi_typed_u8_set_from_hex_stream(mut vm: Vm, view: TypedViewObj, s: str, label: str) -> Slot {
     let d: [u8] = s
-    let n: u64 = d.len
+    let n: u64 = d.len()
     if n % 2u64 != 0u64 {
         bi_typed_throw_decode(mut vm, label, "hex")
         return SLOT_UNDEF
@@ -2653,7 +2653,7 @@ priv fn bi_typed_u8_set_from_hex_stream(mut vm: Vm, view: TypedViewObj, s: str, 
 /// Streaming `Uint8Array.prototype.setFromBase64`: writes complete chunks directly into `view`.
 priv fn bi_typed_u8_set_from_b64_stream(mut vm: Vm, view: TypedViewObj, s: str, url: bool, mode: u32, label: str) -> Slot {
     let d: [u8] = s
-    let n: u64 = d.len
+    let n: u64 = d.len()
     let sid: u64 = view.store_id.to_u64()
     let cap: u64 = view.elem_len
     let written: u64 = 0u64
@@ -2874,7 +2874,7 @@ priv fn bi_typed_u8_from_hex(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slo
 /// valid. A width of zero means the bytes end in a truncated but so-far-valid sequence.
 @overflow(wrap)
 priv fn bi_typed_utf8_seq(d: [u8], i: u64) -> (u32, u64, bool) {
-    let n: u64 = d.len
+    let n: u64 = d.len()
     let b0: u8 = d[i]
     if b0 < 0x80u8 { return (b0.to_u32(), 1u64, true) }
     if b0 < 0xc2u8 { return (0xfffdu32, 1u64, false) }
@@ -2940,13 +2940,13 @@ priv fn bi_typed_utf8_units(d: [u8]) -> Vec<u16> {
     // ASCII first, in one vector scan: every byte is then its own code unit, so no UTF-8 state
     // machine and no surrogate arithmetic runs on ordinary text.
     if std.bytes.is_ascii(d) {
-        let wide: Vec<u16> = std.Vec.with_capacity<u16>(d.len)
+        let wide: Vec<u16> = std.Vec.with_capacity<u16>(d.len())
         perf_simd_ascii_to_u16(d, mut wide)
         return wide
     }
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(d.len)
+    let units: Vec<u16> = std.Vec.with_capacity<u16>(d.len())
     let i: u64 = 0
-    while i < d.len {
+    while i < d.len() {
         let b: u8 = d[i]
         if b < 0x80u8 {
             units.push(b.to_u16())
@@ -3227,7 +3227,7 @@ priv fn bi_typed_fill_with(mut vm: Vm, id: u32, pat: Vec<u8>, from: u64, to: u64
 /// shorter window is less. Eight bytes a compare, so a long common prefix costs one word each.
 @overflow(wrap)
 priv fn bi_typed_slice_cmp(a: [u8], b: [u8]) -> i32 {
-    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
     let i: u64 = 0
     while i + 8u64 <= n {
         let x: u64 = std.bytes.load_u64_le(a, i) ^ std.bytes.load_u64_le(b, i)
@@ -3244,8 +3244,8 @@ priv fn bi_typed_slice_cmp(a: [u8], b: [u8]) -> i32 {
         if a[i] > b[i] { return 1i32 }
         i += 1u64
     }
-    if a.len < b.len { return -1i32 }
-    if a.len > b.len { return 1i32 }
+    if a.len() < b.len() { return -1i32 }
+    if a.len() > b.len() { return 1i32 }
     0i32
 }
 
@@ -3765,8 +3765,8 @@ priv fn bi_typed_buf_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
 /// and neither side is copied first.
 @overflow(wrap)
 priv fn bi_typed_find_bytes(hay: [u8], needle: [u8], from: u64) -> i64 {
-    let n: u64 = hay.len
-    let m: u64 = needle.len
+    let n: u64 = hay.len()
+    let m: u64 = needle.len()
     if m == 0u64 { return from.to_i64() }
     if m > n { return -1i64 }
     let last: u64 = n - m
@@ -3778,8 +3778,8 @@ priv fn bi_typed_find_bytes(hay: [u8], needle: [u8], from: u64) -> i64 {
 
 /// The last index at or before `from` where `needle` occurs in `hay`, or `-1`.
 priv fn bi_typed_rfind_bytes(hay: [u8], needle: [u8], from: u64) -> i64 {
-    let n: u64 = hay.len
-    let m: u64 = needle.len
+    let n: u64 = hay.len()
+    let m: u64 = needle.len()
     if m == 0u64 {
         if from > n { return n.to_i64() }
         return from.to_i64()
@@ -3861,16 +3861,16 @@ priv fn bi_typed_buf_search(mut vm: Vm, op: u32, this_val: Slot, args: Vec<Slot>
                     let hay: [u8] = vm.heap.storages[store].data.items.slice_u8(lo, hi)
                     let np: [u8] = needle.view_of()
                     if op == 1u32 {
-                        let from_raw: f64 = if ip.0 { ip.1 } else { hay.len.to_f64() }
+                        let from_raw: f64 = if ip.0 { ip.1 } else { hay.len().to_f64() }
                         if from_raw < 0.0f64 {
-                            let back: f64 = hay.len.to_f64() + from_raw
+                            let back: f64 = hay.len().to_f64() + from_raw
                             if back < 0.0f64 { return val_num(-1.0f64) }
                             return val_num(bi_typed_rfind_bytes(hay, np, back.to_u64()).to_f64())
                         }
                         return val_num(bi_typed_rfind_bytes(hay, np, from_raw.to_u64()).to_f64())
                     }
                     let from_raw: f64 = if ip.0 { ip.1 } else { 0.0f64 }
-                    let from_adj: f64 = if from_raw < 0.0f64 { hay.len.to_f64() + from_raw } else { from_raw }
+                    let from_adj: f64 = if from_raw < 0.0f64 { hay.len().to_f64() + from_raw } else { from_raw }
                     let from: u64 = if from_adj <= 0.0f64 { 0u64 } else { from_adj.to_u64() }
                     let hit: i64 = bi_typed_find_bytes(hay, np, from)
                     if op == 2u32 { return val_bool(hit >= 0i64) }
@@ -4141,7 +4141,7 @@ priv fn bi_typed_buf_received(vm: Vm, s: Slot) -> str {
     if val_is_num(s) { return "type number (${val_f64_to_str(val_as_num(s))})" }
     if val_is_str(s) {
         let t: str = str_get_utf8(vm.strs, val_as_id(s))
-        if t.len > 28u64 { return "type string ('${t[0u64..25u64]}...')" }
+        if t.len() > 28u64 { return "type string ('${t[0u64..25u64]}...')" }
         return "type string ('${t}')"
     }
     if val_is_big(s) { return "type bigint (${big_to_str(vm.heap.bigints[val_as_id(s).to_u64()], 10u32)}n)" }
@@ -4150,9 +4150,9 @@ priv fn bi_typed_buf_received(vm: Vm, s: Slot) -> str {
 }
 
 priv fn bi_typed_buf_group_big(digits: str) -> str {
-    let neg: bool = digits.len > 0u64 && digits.byte(0u64) == 45u8
+    let neg: bool = digits.len() > 0u64 && digits.byte(0u64) == 45u8
     let start: u64 = if neg { 1u64 } else { 0u64 }
-    let mag_len: u64 = digits.len - start
+    let mag_len: u64 = digits.len() - start
     if mag_len <= 10u64 { return "${digits}n" }
     let out: str = if neg { "-" } else { "" }
     let first: u64 = mag_len % 3u64
@@ -4160,12 +4160,12 @@ priv fn bi_typed_buf_group_big(digits: str) -> str {
     if first > 0u64 {
         out.push(digits[i..(i + first)])
         i += first
-        if i < digits.len { out.push("_") }
+        if i < digits.len() { out.push("_") }
     }
-    while i < digits.len {
+    while i < digits.len() {
         out.push(digits[i..(i + 3u64)])
         i += 3u64
-        if i < digits.len { out.push("_") }
+        if i < digits.len() { out.push("_") }
     }
     "${out}n"
 }
@@ -4511,7 +4511,7 @@ priv fn bi_typed_td_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slo
         "utf-8"
     }
     let lo: u64 = 0u64
-    let hi: u64 = raw_label.len
+    let hi: u64 = raw_label.len()
     while lo < hi && bi_typed_is_ascii_space(raw_label.byte(lo)) { lo += 1u64 }
     while hi > lo && bi_typed_is_ascii_space(raw_label.byte(hi - 1u64)) { hi -= 1u64 }
     let label: str = bi_web_lower_ascii(raw_label[lo..hi])

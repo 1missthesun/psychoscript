@@ -1,4 +1,4 @@
-namespace ps;
+namespace ps
 
 // compiler.blood: the AST-to-bytecode compiler.
 //
@@ -1787,10 +1787,10 @@ priv fn comp_class(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, name_
             if fid != AST_NONE {
                 let key_sid: u32 = if a.props[idx].computed { ATOM_EMPTY } else { str_intern(mut strs, a.props[idx].key_str) }
                 let mstart: u32 = a.props[idx].pos
-                if a.props[idx].is_static && mstart.to_u64() + 6u64 <= c.prog.source.len {
+                if a.props[idx].is_static && mstart.to_u64() + 6u64 <= c.prog.source.len() {
                     if c.prog.source[mstart.to_u64()..(mstart.to_u64() + 6u64)] == "static" {
                         let s2: u64 = mstart.to_u64() + 6u64
-                        while s2 < c.prog.source.len {
+                        while s2 < c.prog.source.len() {
                             let ch: u8 = c.prog.source.byte(s2)
                             if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 { s2 += 1u64 } else { break }
                         }
@@ -2036,7 +2036,7 @@ priv fn comp_callee_label(a: AstArena, eid: u32, depth: u32) -> str {
         let obj: u32 = a.exprs[eid].a
         if obj == AST_NONE || a.exprs[obj].kind == EXPR_SUPER { return "" }
         let lhs: str = comp_callee_label(a, obj, depth + 1u32)
-        if lhs.len == 0u64 { return "" }
+        if lhs.len() == 0u64 { return "" }
         if a.exprs[eid].flag_a {
             let prop: u32 = a.exprs[eid].b
             if prop != AST_NONE && a.exprs[prop].kind == EXPR_STR {
@@ -2048,7 +2048,7 @@ priv fn comp_callee_label(a: AstArena, eid: u32, depth: u32) -> str {
     }
     if k == EXPR_CALL || k == EXPR_OPT_CALL {
         let lhs: str = comp_callee_label(a, a.exprs[eid].a, depth + 1u32)
-        if lhs.len == 0u64 { return "" }
+        if lhs.len() == 0u64 { return "" }
         return "${lhs}(...)"
     }
     ""
@@ -2056,7 +2056,7 @@ priv fn comp_callee_label(a: AstArena, eid: u32, depth: u32) -> str {
 
 priv fn comp_record_callee(mut c: Comp, a: AstArena, mut strs: StrTable, callee: u32, call_pc: u32) {
     let label: str = comp_callee_label(a, callee, 0u32)
-    if label.len > 0u64 {
+    if label.len() > 0u64 {
         let sid: u32 = str_intern(mut strs, label)
         c.prog.protos[c.cur_proto].callees.push((call_pc, sid))
     }
@@ -3620,7 +3620,7 @@ priv fn comp_bigint(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, pos:
 priv fn comp_regex_flags(text: str) -> u8 {
     let bits: u8 = 0u8
     let i: u64 = 0u64
-    while i < text.len {
+    while i < text.len() {
         let ch: u8 = text.byte(i)
         if ch == 'g' { bits = bits | 1u8 }
         else if ch == 'i' { bits = bits | 2u8 }
@@ -3676,7 +3676,7 @@ priv fn comp_template(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
         comp_emit(mut c, OP_CONCAT, 0u32, 0u32, pos)
         let nqi: u32 = qs + i + 1u32
         // An empty cooked-valid quasi after an OP_CONCAT is a provable identity on the string TOS.
-        if a.quasis[nqi].cooked_invalid || a.quasis[nqi].has_utf16 || a.quasis[nqi].cooked.len > 0u64 {
+        if a.quasis[nqi].cooked_invalid || a.quasis[nqi].has_utf16 || a.quasis[nqi].cooked.len() > 0u64 {
             comp_quasi(mut c, a, mut strs, nqi, pos)
             comp_emit(mut c, OP_CONCAT, 0u32, 0u32, pos)
         }
@@ -3897,7 +3897,7 @@ priv fn comp_expr_inner(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) 
 
 /// NamedEvaluation: compiles an anonymous function, arrow or class with inferred name `hint`.
 priv fn comp_expr_named(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, hint: str) {
-    if eid == AST_NONE || hint.len == 0u64 {
+    if eid == AST_NONE || hint.len() == 0u64 {
         comp_expr(mut c, a, mut strs, eid)
         return
     }
@@ -3907,12 +3907,12 @@ priv fn comp_expr_named(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, 
         comp_arrow_named(mut c, a, mut strs, eid, hsid)
         return
     }
-    if k == EXPR_FUNC && a.exprs[eid].str_val.len == 0u64 {
+    if k == EXPR_FUNC && a.exprs[eid].str_val.len() == 0u64 {
         let hsid: u32 = str_intern(mut strs, hint)
         comp_func_expr_named(mut c, a, mut strs, eid, hsid)
         return
     }
-    if k == EXPR_CLASS && a.exprs[eid].str_val.len == 0u64 {
+    if k == EXPR_CLASS && a.exprs[eid].str_val.len() == 0u64 {
         let pos: u32 = a.exprs[eid].pos
         let end_pos: u32 = a.exprs[eid].end_pos
         let hsid: u32 = str_intern(mut strs, hint)
@@ -3925,7 +3925,7 @@ priv fn comp_expr_named(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, 
 /// A function expression.
 priv fn comp_func_expr(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let name: str = a.exprs[eid].str_val.clone()
-    let name_sid: u32 = if name.len > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
+    let name_sid: u32 = if name.len() > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
     comp_func_expr_named(mut c, a, mut strs, eid, name_sid)
 }
 
@@ -3933,7 +3933,7 @@ priv fn comp_func_expr_named(mut c: Comp, a: AstArena, mut strs: StrTable, eid: 
     let pos: u32 = a.exprs[eid].pos
     let end_pos: u32 = a.exprs[eid].end_pos
     let own_name: str = a.exprs[eid].str_val.clone()
-    let self_sid: u32 = if a.exprs[eid].op == 0u8 && own_name.len > 0u64 { str_intern(mut strs, own_name) } else { ATOM_EMPTY }
+    let self_sid: u32 = if a.exprs[eid].op == 0u8 && own_name.len() > 0u64 { str_intern(mut strs, own_name) } else { ATOM_EMPTY }
     let proto: u32 = comp_fn_begin(mut c, comp_key_expr(eid), name_sid, a.exprs[eid].flag_a, a.exprs[eid].flag_b, false, CLASS_NONE, false, pos, end_pos)
     comp_fn_body(mut c, a, mut strs, a.exprs[eid].b, comp_func_plen(a, eid), a.exprs[eid].c, comp_func_blen(a, eid), AST_NONE, a.exprs[eid].flag_b, false, CLASS_NONE, false, self_sid, pos)
     comp_fn_end(mut c)
@@ -3963,7 +3963,7 @@ priv fn comp_class_expr(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) 
     let pos: u32 = a.exprs[eid].pos
     let end_pos: u32 = a.exprs[eid].end_pos
     let name: str = a.exprs[eid].str_val.clone()
-    let name_sid: u32 = if name.len > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
+    let name_sid: u32 = if name.len() > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
     comp_class(mut c, a, mut strs, comp_key_expr(eid), name_sid, a.exprs[eid].b, a.exprs[eid].c, a.exprs[eid].d, pos, end_pos)
 }
 
@@ -4780,7 +4780,7 @@ priv fn comp_hoist_funcs(mut c: Comp, a: AstArena, mut strs: StrTable, start: u3
 /// Compiles a `function` declaration and stores its closure in the binding.
 priv fn comp_func_declare(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     let name: str = a.stmts[sid].str_val.clone()
-    if name.len == 0u64 { return }
+    if name.len() == 0u64 { return }
     let f: u32 = c.cur_fn
     let key: u64 = c.fns[f].key
     let nm: u32 = str_intern(mut strs, name)
@@ -4799,12 +4799,12 @@ priv fn comp_func_decl(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     c.hoisted.push(sid)
     comp_func_declare(mut c, a, mut strs, sid)
     let name: str = a.stmts[sid].str_val.clone()
-    let name_sid: u32 = if name.len > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
+    let name_sid: u32 = if name.len() > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
     let proto: u32 = comp_fn_begin(mut c, comp_key_stmt(sid), name_sid, a.stmts[sid].flag_a, a.stmts[sid].flag_b, false, CLASS_NONE, false, a.stmts[sid].pos, a.stmts[sid].end_pos)
     comp_fn_body(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b, a.stmts[sid].c, a.stmts[sid].d, AST_NONE, a.stmts[sid].flag_b, false, CLASS_NONE, false, ATOM_EMPTY, a.stmts[sid].pos)
     comp_fn_end(mut c)
     comp_emit(mut c, OP_CLOSURE, proto, 0u32, a.stmts[sid].pos)
-    if name.len > 0u64 {
+    if name.len() > 0u64 {
         comp_bind_name(mut c, mut strs, name, COMP_BIND_DECL, false, a.stmts[sid].pos)
     } else {
         comp_emit(mut c, OP_POP, 0u32, 0u32, a.stmts[sid].pos)
@@ -4842,7 +4842,7 @@ priv fn comp_block_enter(mut c: Comp, a: AstArena, mut strs: StrTable, start: u3
         let sid: u32 = a.id_pool[start + j]
         if a.stmts[sid].kind == STMT_CLASS {
             let nm: str = a.stmts[sid].str_val.clone()
-            if nm.len > 0u64 {
+            if nm.len() > 0u64 {
                 let id: u32 = str_intern(mut strs, nm)
                 let cell: bool = comp_is_captured(c, key, id)
                 let slot: u32 = comp_declare(mut c, id, COMP_LK_CLASS, true, false, cell)
@@ -4911,7 +4911,7 @@ priv fn comp_body_has_use_strict(c: Comp, a: AstArena, start: u32, len: u32) -> 
         let sp: u32 = a.stmts[sid].pos
         if comp_is_no_directive(c, sp) { return false }
         let sp_u64: u64 = sp.to_u64()
-        if sp_u64 >= c.prog.source.len { return false }
+        if sp_u64 >= c.prog.source.len() { return false }
         let b: u8 = c.prog.source.byte(sp_u64)
         if b != 34u8 && b != 39u8 { return false }
         if a.exprs[eid].str_val == "use strict" { return true }
@@ -5906,7 +5906,7 @@ priv fn comp_break_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, 
     let pos: u32 = a.stmts[sid].pos
     let label: str = a.stmts[sid].str_val.clone()
     let lid: u32 = 0u32
-    if label.len > 0u64 { lid = str_intern(mut strs, label) }
+    if label.len() > 0u64 { lid = str_intern(mut strs, label) }
     let idx: u32 = comp_find_loop(c, want_break, lid)
     if idx == COMP_NONE {
         if want_break {
@@ -5937,7 +5937,7 @@ priv fn comp_labelled_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u3
     let pos: u32 = a.stmts[sid].pos
     let label: str = a.stmts[sid].str_val.clone()
     let body: u32 = a.stmts[sid].a
-    if label.len == 0u64 {
+    if label.len() == 0u64 {
         comp_stmt(mut c, a, mut strs, body)
         return
     }
@@ -6037,9 +6037,9 @@ priv fn comp_init_close(mut c: Comp) {
 priv fn comp_class_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     let pos: u32 = a.stmts[sid].pos
     let name: str = a.stmts[sid].str_val.clone()
-    let name_sid: u32 = if name.len > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
+    let name_sid: u32 = if name.len() > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
     comp_class(mut c, a, mut strs, comp_key_stmt(sid), name_sid, a.stmts[sid].a, a.stmts[sid].b, a.stmts[sid].c, pos, a.stmts[sid].end_pos)
-    if name.len > 0u64 {
+    if name.len() > 0u64 {
         comp_emit(mut c, OP_DUP, 0u32, 0u32, pos)
         comp_bind_name(mut c, mut strs, name, COMP_BIND_DECL, false, pos)
     }
@@ -6231,7 +6231,7 @@ priv fn comp_compile_ast_full(arena: AstArena, body_start: u32, body_len: u32, s
     let program: ProgramData = bc_program_new(src, module_name)
     // A program may emit 64 instructions per source byte plus a base, never more than
     // the absolute ceiling: nested `try/finally` multiplies bytecode per source byte.
-    let budget: u64 = src.len * COMP_INSTS_PER_BYTE + COMP_INSTS_BASE
+    let budget: u64 = src.len() * COMP_INSTS_PER_BYTE + COMP_INSTS_BASE
     let max_insts: u64 = if budget > COMP_MAX_INSTS { COMP_MAX_INSTS } else { budget }
     let max_locals: u32 = if sync_module { MAX_LOCALS } else { 0xffff_ffffu32 }
     let c: Comp = Comp {
@@ -6267,7 +6267,7 @@ priv fn comp_compile_ast_full(arena: AstArena, body_start: u32, body_len: u32, s
         return comp_fail(move c.prog, move err)
     }
     let name_id: u32 = str_intern(mut strs, module_name)
-    comp_fn_begin(mut c, 0u64, name_id, !sync_module, false, false, CLASS_NONE, true, 0u32, src.len.to_u32())
+    comp_fn_begin(mut c, 0u64, name_id, !sync_module, false, false, CLASS_NONE, true, 0u32, src.len().to_u32())
     comp_program_body(mut c, arena, mut strs, body_start, body_len)
     comp_fn_end(mut c)
     if c.has_err {
@@ -6308,7 +6308,7 @@ priv fn comp_compile_opts(src: str, module_name: str, max_source_bytes: u64, lab
     let effective_src: str = src.clone()
     let no_dirs: Vec<u32> = []
     if typescript {
-        if max_source_bytes > 0u64 && src.len > max_source_bytes {
+        if max_source_bytes > 0u64 && src.len() > max_source_bytes {
             let program: ProgramData = bc_program_new(src, module_name)
             return comp_fail(move program, diag_new(DIAG_PARSE_ERROR, "Source size exceeds max_source_bytes limit."))
         }

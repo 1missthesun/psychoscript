@@ -5,7 +5,7 @@
 /// `PsRuntime` or a `ps_*` entry point, so each asserts what a host would actually observe:
 /// the JSON envelope, the diagnostic kind, the measured heap, the snapshot bytes, and the
 /// negative codes that keep a C caller from trapping.
-namespace ps;
+namespace ps
 
 // ---------------------------------------------------------------------------
 // Helpers (all prefixed `trt_`: `priv` is package-wide in Blood)
@@ -237,7 +237,7 @@ test "runtime: a compile failure is Err and becomes the last outcome" {
             .Ok(_) => assert false,
             .Err(diag) => {
                 assert diag.kind == DIAG_PARSE_ERROR
-                assert diag.message.len > 0u64
+                assert diag.message.len() > 0u64
             },
         }
         let envelope: str = rt_outcome_envelope(rt)
@@ -786,7 +786,7 @@ test "abi: a short buffer reports the full length and last_outcome retrieves it"
         let got: i64 = ps_runtime_last_outcome(h, mut full.slice_mut(0u64, total))
         assert got == need
         let text: str = trt_abi_text(full, got)
-        assert text.len == total
+        assert text.len() == total
         assert text.contains("\"value\":2")
         assert text.contains("\"truncated\":false")
         ps_runtime_free(h)

@@ -7,13 +7,13 @@
 /// - `fs.{read, write, stat, list, remove}` with `{ secret }`, `{ seal }`, `FsScope`, own-property checks
 /// - `process.exec` with `{ seal }`, clean env, stdin, timeout, JSON-tree redaction, handle preservation
 /// - `fetch` SSRF `HttpScope` private-IP & host-wildcard blocking + URL/header/body secret rules
-namespace ps;
+namespace ps
 
 priv fn tstd_hex_to_bytes(hex: str) -> Vec<u8> {
     let bs: [u8] = hex
     let out: Vec<u8> = []
     let i: u64 = 0u64
-    while i + 1u64 < bs.len {
+    while i + 1u64 < bs.len() {
         let hi: u32 = sjson_hex_digit(bs[i]) ?? 0u32
         let lo: u32 = sjson_hex_digit(bs[i + 1u64]) ?? 0u32
         out.push(((hi << 4u32) | lo).to_u8())
@@ -177,10 +177,10 @@ test "std seal: JSON-tree redaction keeps valid JSON for punctuation/backslashes
     let spec: SealSpec = SealSpec { kind: SEAL_KIND_PATHS, paths: [p], pattern: "", flags: "" }
     // Input secrets include punctuation, backslash, number "1", key name "sk_key", AND handle substrings "secret", "__"
     let in_secrets: Vec<Vec<u8>> = []
-    let s1: [u8] = "foo\\"; let v1: Vec<u8> = []; for i in 0..s1.len { v1.push(s1[i]) }; in_secrets.push(move v1)
-    let s2: [u8] = "sk_key"; let v2: Vec<u8> = []; for i in 0..s2.len { v2.push(s2[i]) }; in_secrets.push(move v2)
-    let s3: [u8] = "secret"; let v3: Vec<u8> = []; for i in 0..s3.len { v3.push(s3[i]) }; in_secrets.push(move v3)
-    let s4: [u8] = "__"; let v4: Vec<u8> = []; for i in 0..s4.len { v4.push(s4[i]) }; in_secrets.push(move v4)
+    let s1: [u8] = "foo\\"; let v1: Vec<u8> = []; for i in 0..s1.len() { v1.push(s1[i]) }; in_secrets.push(move v1)
+    let s2: [u8] = "sk_key"; let v2: Vec<u8> = []; for i in 0..s2.len() { v2.push(s2[i]) }; in_secrets.push(move v2)
+    let s3: [u8] = "secret"; let v3: Vec<u8> = []; for i in 0..s3.len() { v3.push(s3[i]) }; in_secrets.push(move v3)
+    let s4: [u8] = "__"; let v4: Vec<u8> = []; for i in 0..s4.len() { v4.push(s4[i]) }; in_secrets.push(move v4)
     let needles: Vec<Vec<u8>> = std_redact_needles(in_secrets)
 
     let doc_raw: [u8] = "{\"token\":\"my-tok\",\"note\":\"has foo\\\\ and secret\",\"sk_key\":42}"

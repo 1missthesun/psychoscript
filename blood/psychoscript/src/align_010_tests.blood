@@ -1,5 +1,5 @@
 /// Comprehensive Rust 0.10.0 parity & security alignment tests (#397, #379, #383, #385, #399, #404, #405).
-namespace ps;
+namespace ps
 
 priv fn ta010_rt_eval(lim: VmLimits, src: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let rt: PsRuntime = rt_new()
@@ -219,7 +219,7 @@ test "align010 #385: KMP redact_capped handles periodic fallback, repetitive 64K
     let p_raw: [u8] = "xxxABABABAB"
     let p_nd: Vec<u8> = []
     let p_ns: [u8] = "ABABACDEF"
-    for i in 0..p_ns.len { p_nd.push(p_ns[i]) }
+    for i in 0..p_ns.len() { p_nd.push(p_ns[i]) }
     let p_out: Vec<u8> = std_redact_capped(p_raw, 10u64, true, [p_nd])
     assert std.text.from_utf8_lossy(p_out.view_of()) == "xxxABAB[secret]"
 
@@ -238,7 +238,7 @@ test "align010 #385: KMP redact_capped handles periodic fallback, repetitive 64K
     let big_len: u64 = lookahead + 16384u64
     let big_sec: Vec<u8> = Vec.filled(big_len, 83u8)
     let pfx: [u8] = "SECRET_PREFIX_"
-    for i in 0..pfx.len { big_sec[i] = pfx[i] }
+    for i in 0..pfx.len() { big_sec[i] = pfx[i] }
     let vis_pfx: u64 = 1024u64
     let split_raw: Vec<u8> = Vec.with_capacity(cap + lookahead)
     for _ in 0..(cap - vis_pfx) { split_raw.push(120u8) }

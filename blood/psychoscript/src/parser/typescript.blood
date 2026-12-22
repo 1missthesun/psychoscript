@@ -6,7 +6,7 @@
 /// the original TypeScript source. Expressions unwrapped from `as`, `satisfies`, or `!` record
 /// their start offset in `no_directive_offsets` so `"use strict" as string` never enables strict
 /// mode, while `"use strict"` immediately after erased declarations naturally promotes to strict.
-namespace ps;
+namespace ps
 
 priv const TS_MAX_DEPTH: u32 = 128u32
 
@@ -118,7 +118,7 @@ priv fn ts_tok_has_esc(st: TsStripper) -> bool {
     let lo: u64 = st.lex.cur.start.to_u64()
     let hi: u64 = st.lex.cur.end.to_u64()
     let i: u64 = lo
-    while i < hi && i < st.src.len {
+    while i < hi && i < st.src.len() {
         if st.src.byte(i) == 92u8 { return true }
         i = i + 1u64
     }
@@ -130,7 +130,7 @@ priv fn ts_is_ctx(st: TsStripper, word: str) -> bool {
 }
 
 priv fn ts_is_at_decorator(st: TsStripper) -> bool {
-    st.lex.cur.kind == TOK_ERROR && st.lex.cur.start.to_u64() < st.src.len && st.src.byte(st.lex.cur.start.to_u64()) == 64u8
+    st.lex.cur.kind == TOK_ERROR && st.lex.cur.start.to_u64() < st.src.len() && st.src.byte(st.lex.cur.start.to_u64()) == 64u8
 }
 
 priv fn ts_has_lb(st: TsStripper) -> bool {
@@ -2542,8 +2542,8 @@ priv fn ts_strip(src: str) -> TsStripResult {
         }
     }
     let raw: [u8] = src
-    let buf: Vec<u8> = Vec.with_capacity<u8>(raw.len)
-    for i in 0..raw.len { buf.push(raw[i]) }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    for i in 0..raw.len() { buf.push(raw[i]) }
     for ei in 0..st.erasures.len() {
         let (lo32, hi32) = st.erasures[ei]
         let lo: u64 = lo32.to_u64()

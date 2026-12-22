@@ -1,7 +1,7 @@
 /// Comprehensive tests for value labels, control-flow hooks (`Allow`/`Take`/`Abort`/`Err`),
 /// derivation hooks (`Allow`/`Give`/`Abort`/`Err`), UTF-16 string parts, 1-step decision origins,
 /// spread/rest labels, `ReadSite` metadata, and label snapshot survival + forgery validation.
-namespace ps;
+namespace ps
 
 priv fn tlbl_cfg_allow() -> LabelConfig {
     let c: LabelConfig = lbl_config_default()

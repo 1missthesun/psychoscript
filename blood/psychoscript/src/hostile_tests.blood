@@ -1,7 +1,7 @@
 /// Hostile-plugin torture suite: proves untrusted JS programs, adversarial snapshots,
 /// arithmetic/BigInt/UTF-8 edge cases, heap/step/stack bombs, and hostile std inputs
 /// NEVER trigger a Blood trap and always terminate cleanly with an error or result.
-namespace ps;
+namespace ps
 
 priv fn thost_run(lim: VmLimits, code: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let rt: PsRuntime = rt_new()

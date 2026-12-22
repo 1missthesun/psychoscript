@@ -1,4 +1,4 @@
-namespace ps;
+namespace ps
 
 // parser_stmt.blood: PsychoScript statements, declarations and program entry (`ps_` helpers).
 //
@@ -131,7 +131,7 @@ priv fn ps_diag(msg: str, src: str, pos: u32) -> Diagnostic {
 /// 1-based line/column of a byte offset, clamped to the end of `src`.
 priv fn ps_line_col(src: str, pos: u32) -> (u32, u32) {
     let limit: u64 = pos.to_u64()
-    if limit > src.len { limit = src.len }
+    if limit > src.len() { limit = src.len() }
     let i: u64 = 0
     let line: u32 = 1
     let col: u32 = 1
@@ -181,7 +181,7 @@ priv fn ps_peek_kind(mut p: Parser) -> u8 {
 
 /// Is the current token the contextual word `async`, `using`, `of`, `from`, `get`, ...?
 priv fn ps_word_is(p: Parser, word: str) -> bool {
-    p.lex.cur.kind == TOK_IDENT && p.lex.cur.str_val.eq(word) && (p.lex.cur.end - p.lex.cur.start).to_u64() == word.len
+    p.lex.cur.kind == TOK_IDENT && p.lex.cur.str_val.eq(word) && (p.lex.cur.end - p.lex.cur.start).to_u64() == word.len()
 }
 
 /// Can a token kind begin a class element key? (Used to tell modifiers from member names.)
@@ -218,7 +218,7 @@ priv fn ps_end_before_semi(p: Parser) -> u32 {
 /// Report the error the lexer is carrying (unknown character, unterminated literal, ...).
 priv fn ps_lex_error(mut p: Parser) {
     let pos: u32 = p.lex.cur.start
-    let msg: str = if p.lex.error.len > 0 { p.lex.error.clone() } else { "Unexpected character." }
+    let msg: str = if p.lex.error.len() > 0 { p.lex.error.clone() } else { "Unexpected character." }
     pe_error(mut p, msg, pos)
     ps_skip(mut p)
 }
@@ -1632,7 +1632,7 @@ priv fn ps_parse_export_decl(mut p: Parser, pos: u32) -> u32 {
 /// Parse a whole program: size guard, empty guard, then the top-level statement list.
 /// Top-level code is async so both `await` and `return` are allowed there.
 priv fn ps_parse_program(src: str, max_source_bytes: u64) -> ParseResult {
-    if src.len > max_source_bytes {
+    if src.len() > max_source_bytes {
         let msg: str = "Program is larger than ${max_source_bytes} bytes."
         return ParseResult {
             ok: false,
@@ -1678,7 +1678,7 @@ priv fn ps_parse_program(src: str, max_source_bytes: u64) -> ParseResult {
 /// Parse an ESM module: like `ps_parse_program`, but allows imports/exports and accepts an
 /// empty source as an empty module.
 priv fn ps_parse_module(src: str, max_source_bytes: u64) -> ParseResult {
-    if src.len > max_source_bytes {
+    if src.len() > max_source_bytes {
         let msg: str = "Program is larger than ${max_source_bytes} bytes."
         return ParseResult {
             ok: false,

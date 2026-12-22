@@ -5,7 +5,7 @@
 /// location is 1-based and its column counts UTF-16 code units, so a 4-byte UTF-8 character is two
 /// columns wide and a host that prints `line:col` places its caret where JavaScript would for the
 /// same byte offset.
-namespace ps;
+namespace ps
 
 /// The program's text could not be parsed.
 priv const DIAG_PARSE_ERROR: u8 = 0u8
@@ -98,7 +98,7 @@ priv fn diag_limit_names_clone(n: ps.LimitNames) -> ps.LimitNames {
 
 priv fn diag_is_blank_str(s: str) -> bool {
     let i: u64 = 0u64
-    while i < s.len {
+    while i < s.len() {
         let b: u8 = s.byte(i)
         if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
             return false
@@ -343,7 +343,7 @@ priv fn diag_outcome_err(err: Diagnostic, logs: Vec<str>, warnings: Vec<Diagnost
 /// character wider than one UTF-16 code unit (any 4-byte UTF-8 character) advances the column by
 /// two. An offset past the end is read as the end.
 priv fn diag_line_col(source: str, offset: u32) -> (u32, u32) {
-    let end: u64 = if offset.to_u64() < source.len { offset.to_u64() } else { source.len }
+    let end: u64 = if offset.to_u64() < source.len() { offset.to_u64() } else { source.len() }
     let line: u64 = 1
     let col: u64 = 1
     let i: u64 = 0
@@ -377,9 +377,9 @@ priv fn diag_build_line_starts(source: str) -> Vec<u32> {
     let starts: Vec<u32> = [0u32]
     let bs: [u8] = source
     let pos: u64 = 0u64
-    while pos < bs.len {
-        let nl: u64 = std.bytes.find_byte(bs, pos, bs.len, 10u8)
-        if nl >= bs.len { break }
+    while pos < bs.len() {
+        let nl: u64 = std.bytes.find_byte(bs, pos, bs.len(), 10u8)
+        if nl >= bs.len() { break }
         starts.push((nl + 1u64).to_u32())
         pos = nl + 1u64
     }
@@ -430,7 +430,7 @@ priv fn pos_in_any_anchor(anchors: Vec<PosAnchor>, offset: u32) -> bool {
 
 /// UTF-16 code unit length of the tail after the last `\n` in `text`.
 priv fn pos_tail_utf16(text: str) -> i64 {
-    let n: u64 = text.len
+    let n: u64 = text.len()
     let last: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
@@ -467,7 +467,7 @@ priv fn pos_map_new(lowered: str, edits: Vec<(u32, u32, str)>, anchors_in: Vec<(
     let shifts: Vec<PosShift> = []
     let line: u32 = 1u32
     let scanned: u64 = 0u64
-    let n: u64 = lowered.len
+    let n: u64 = lowered.len()
     for ei in 0..edits.len() {
         let (st32, en32, orig) = edits[ei]
         let st: u64 = st32.to_u64()
@@ -585,7 +585,7 @@ priv fn pos_map_line_col(pm: PositionMap, source: str, line_starts: Vec<u32>, of
 priv fn diag_line_col_indexed(source: str, line_starts: Vec<u32>, offset: u32) -> (u32, u32) {
     let n: u64 = line_starts.len()
     if n == 0u64 { return diag_line_col(source, offset) }
-    let end: u64 = if offset.to_u64() < source.len { offset.to_u64() } else { source.len }
+    let end: u64 = if offset.to_u64() < source.len() { offset.to_u64() } else { source.len() }
     let end32: u32 = end.to_u32()
     let lo: u64 = 0u64
     let hi: u64 = n
@@ -625,7 +625,7 @@ priv fn diag_line_col_indexed(source: str, line_starts: Vec<u32>, offset: u32) -
 /// with `[logs truncated: showing K of T lines]` where `T` counts `dropped_logs` too. Nothing
 /// changes when everything fits.
 priv fn diag_bound_output(mut out: OutcomeData, max_bytes: u64, separate_result: bool, dropped_logs: u64) {
-    let value_bytes: u64 = if !separate_result && out.ok { out.value_json.len } else { 0u64 }
+    let value_bytes: u64 = if !separate_result && out.ok { out.value_json.len() } else { 0u64 }
     let value_cut: bool = !separate_result && value_bytes > max_bytes
     let kept_warnings: Vec<Diagnostic> = []
     let warnings_kept: u64 = out.warnings.len()
@@ -663,7 +663,7 @@ priv fn diag_bound_output(mut out: OutcomeData, max_bytes: u64, separate_result:
 priv fn diag_fit_warnings(warnings: Vec<Diagnostic>, budget: u64, mut kept: Vec<Diagnostic>) -> u64 {
     let used: u64 = 0
     for w in warnings {
-        used += diag_diag_json(w).len + 1u64
+        used += diag_diag_json(w).len() + 1u64
         if used > budget { break }
         kept.push(w.clone())
     }
@@ -675,7 +675,7 @@ priv fn diag_fit_warnings(warnings: Vec<Diagnostic>, budget: u64, mut kept: Vec<
 priv fn diag_fit_logs(lines: Vec<str>, budget: u64, mut kept: Vec<str>) -> u64 {
     let used: u64 = 0
     for line in lines {
-        used += line.len + 1u64
+        used += line.len() + 1u64
         if used > budget { break }
         kept.push(line.clone())
     }
@@ -684,7 +684,7 @@ priv fn diag_fit_logs(lines: Vec<str>, budget: u64, mut kept: Vec<str>) -> u64 {
 
 /// The largest byte index at or below `at` that ends a whole UTF-8 sequence in `v`.
 priv fn diag_utf8_boundary(v: str, at: u64) -> u64 {
-    if at >= v.len { return v.len }
+    if at >= v.len() { return v.len() }
     let i: u64 = at
     while i > 0 && (v.byte(i) & 0xc0u8) == 0x80u8 {
         i -= 1
@@ -695,12 +695,12 @@ priv fn diag_utf8_boundary(v: str, at: u64) -> u64 {
 /// The longest prefix of `v` at most `max` UTF-8 bytes long that does not end in a replacement
 /// character, which a decoder produces when the cut splits a sequence (the reference drops it).
 priv fn diag_utf8_truncate(v: str, max: u64) -> str {
-    if v.len <= max { return v.clone() }
+    if v.len() <= max { return v.clone() }
     let end: u64 = diag_utf8_boundary(v, max)
     let prefix: str = v[0..end].clone()
-    if prefix.len >= 3u64 && prefix.byte(prefix.len - 3u64) == 0xefu8 &&
-        prefix.byte(prefix.len - 2u64) == 0xbfu8 && prefix.byte(prefix.len - 1u64) == 0xbdu8 {
-        return prefix[0..prefix.len - 3u64].clone()
+    if prefix.len() >= 3u64 && prefix.byte(prefix.len() - 3u64) == 0xefu8 &&
+        prefix.byte(prefix.len() - 2u64) == 0xbfu8 && prefix.byte(prefix.len() - 1u64) == 0xbdu8 {
+        return prefix[0..prefix.len() - 3u64].clone()
     }
     prefix
 }
@@ -710,8 +710,8 @@ priv fn diag_utf8_truncate(v: str, max: u64) -> str {
 /// through unchanged.
 priv fn diag_json_escape(s: str) -> str {
     let quoted: str = diag_quoted(s)
-    if quoted.len < 2u64 { return "" }
-    quoted[1..quoted.len - 1u64].clone()
+    if quoted.len() < 2u64 { return "" }
+    quoted[1..quoted.len() - 1u64].clone()
 }
 
 /// `s` as a JSON string pushed onto `b`, quotes included. The escape set matches
@@ -720,7 +720,7 @@ priv fn diag_json_escape(s: str) -> str {
 priv fn diag_push_json_str(mut b: std.bytes.Bytes, s: str) {
     b.push_byte('"')
     let i: u64 = 0
-    while i < s.len {
+    while i < s.len() {
         let c: u8 = s.byte(i)
         if c == '"' {
             b.push_str("\\\"")
@@ -748,7 +748,7 @@ priv fn diag_push_json_str(mut b: std.bytes.Bytes, s: str) {
             i += 1
         } else {
             let start: u64 = i
-            while i < s.len {
+            while i < s.len() {
                 let d: u8 = s.byte(i)
                 if d < 32u8 || d == '"' || d == '\\' { break }
                 i += 1
@@ -768,14 +768,14 @@ priv fn diag_bytes_hex4(mut b: std.bytes.Bytes, x: u8) {
 
 /// `s` as a JSON string, quotes included.
 priv fn diag_quoted(s: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
     diag_push_json_str(mut b, s)
     b.to_str() ?? ""
 }
 
 /// Splice a pre-serialized JSON text in, or `null` when the caller gave none.
 priv fn diag_push_json_value(mut b: std.bytes.Bytes, json: str) {
-    if json.len == 0 { b.push_str("null") } else { b.push_str(json) }
+    if json.len() == 0 { b.push_str("null") } else { b.push_str(json) }
 }
 
 /// One warning or failure as a JSON object; `suggestions` appears only when there are any.
@@ -855,7 +855,7 @@ priv fn diag_line_text(src: str, line_1based: u32) -> str {
     let cur: u32 = 1u32
     let start: u64 = 0u64
     let i: u64 = 0u64
-    let n: u64 = src.len
+    let n: u64 = src.len()
     while i < n && cur < line_1based {
         if src.byte(i) == 10u8 {
             cur += 1u32
@@ -882,7 +882,7 @@ priv fn diag_line_text(src: str, line_1based: u32) -> str {
 
 priv fn diag_push_pad_u32(mut out: str, n: u32, width: u64) {
     let s: str = "${n}"
-    let pad: u64 = if width > s.len { width - s.len } else { 0u64 }
+    let pad: u64 = if width > s.len() { width - s.len() } else { 0u64 }
     let i: u64 = 0u64
     while i < pad {
         out.push(" ")
@@ -892,7 +892,7 @@ priv fn diag_push_pad_u32(mut out: str, n: u32, width: u64) {
 }
 
 priv fn diag_code_frame(src: str, line: u32, col: u32) -> str {
-    if line == 0u32 || col == 0u32 || src.len == 0u64 { return "" }
+    if line == 0u32 || col == 0u32 || src.len() == 0u64 { return "" }
     let text: str = diag_line_text(src, line)
     let width: u64 = "${line}".len
     let out: str = "\n\n"
@@ -919,13 +919,13 @@ priv fn diag_code_frame(src: str, line: u32, col: u32) -> str {
     let ci: u64 = 0u64
     let bi: u64 = 0u64
     while ci < caret_cols {
-        let is_tab: bool = bi < text.len && text.byte(bi) == 9u8
+        let is_tab: bool = bi < text.len() && text.byte(bi) == 9u8
         if is_tab {
             out.push("\t")
         } else {
             out.push(" ")
         }
-        if bi < text.len {
+        if bi < text.len() {
             let b: u8 = text.byte(bi)
             if b < 0x80u8 {
                 bi += 1u64
@@ -971,7 +971,7 @@ priv fn diag_format_parse_error(d: Diagnostic, src: str, file_name: str) -> Diag
         let dot: str = if msg.ends_with(".") { "" } else { "." }
         "SyntaxError: ${msg}${dot} Code must be plain JavaScript written as a program body."
     }
-    let fname: str = if file_name.len > 0u64 { file_name.clone() } else { "<program>" }
+    let fname: str = if file_name.len() > 0u64 { file_name.clone() } else { "<program>" }
     let full: str = header
     if d.has_loc && d.line > 0u32 && d.col > 0u32 {
         full.push("\n    at ")

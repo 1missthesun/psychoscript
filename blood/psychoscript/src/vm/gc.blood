@@ -1,4 +1,4 @@
-namespace ps;
+namespace ps
 
 // The runtime's collector: a tri-colour mark-sweep over `Heap` objects with the Hayes ephemeron
 // fixpoint that makes `WeakMap`/`WeakSet` weak in both directions. Nothing here owns memory beyond
@@ -1047,7 +1047,7 @@ priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
 /// bounds-checked write each, and it keeps exactly the protection the old per-string probe gave.
 priv fn gc_mark_interned(mut gc: GcState, strs: StrTable) {
     let ids: [u32] = strs.intern.values_view()
-    let n: u64 = ids.len
+    let n: u64 = ids.len()
     for i in 0..n {
         gc_mark_str(mut gc, ids[i])
     }
@@ -1117,7 +1117,7 @@ priv fn gc_kind_bytes(heap: Heap, kind: u8, p: u64, mut counted: Vec<u32>) -> u6
         if p < heap.labeled.len() {
             return heap.labeled[p].parts.len() * HEAP_ELEMENT_BYTES
                 + heap.labeled[p].inputs.len() * HEAP_ELEMENT_BYTES
-                + heap.labeled[p].op.len
+                + heap.labeled[p].op.len()
         }
         return 0u64
     }

@@ -6,7 +6,7 @@
 /// pre-alpha and unaudited). HSalsa20, Salsa20, and the XSalsa20-Poly1305 glue
 /// used for libsodium-compatible `crypto_box_seal` (`sealedBox`) live here because
 /// `std.crypto` provides ChaCha20 rather than Salsa20.
-namespace ps;
+namespace ps
 
 priv const STD_HASH_SHA1: u8 = 1u8
 priv const STD_HASH_SHA256: u8 = 2u8
@@ -42,14 +42,14 @@ priv fn sc_store_u32_le(mut out: Vec<u8>, off: u64, v: u32) {
 }
 
 priv fn sc_copy_vec(src: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity<u8>(src.len)
-    for i in 0..src.len { out.push(src[i]) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
     out
 }
 
 priv fn sc_to_arr32(src: [u8]) -> [u8; 32] {
     let out: [u8; 32] = [0u8; 32]
-    let n: u64 = if src.len < 32u64 { src.len } else { 32u64 }
+    let n: u64 = if src.len() < 32u64 { src.len() } else { 32u64 }
     for i in 0..n { out[i] = src[i] }
     out
 }
@@ -61,7 +61,7 @@ priv fn sc_ct_eq(a: [u8], b: [u8]) -> bool {
 
 priv fn sc_is_all_zero(bs: [u8]) -> bool {
     let acc: u8 = 0u8
-    for i in 0..bs.len { acc = acc | bs[i] }
+    for i in 0..bs.len() { acc = acc | bs[i] }
     acc == 0u8
 }
 
@@ -78,7 +78,7 @@ priv fn sc_hash_parse(name: str) -> Option<u8> {
 /// Unaudited pre-alpha implementation.
 priv fn sc_digest(alg: u8, data: [u8]) -> Vec<u8> {
     if alg == STD_HASH_SHA1 {
-        if data.len >= (1u64 << 61u64) { return [] }
+        if data.len() >= (1u64 << 61u64) { return [] }
         let d: [u8; 20] = std.crypto.sha1(data)
         return sc_copy_vec(d)
     }
@@ -170,7 +170,7 @@ priv fn sc_keystore_blank() -> CryptoKeyStore {
 }
 
 priv fn sc_keystore_with_prefix(rand16: [u8]) -> CryptoKeyStore {
-    let pfx: str = if rand16.len >= 16u64 {
+    let pfx: str = if rand16.len() >= 16u64 {
         "${std_bytes_to_hex_lower(rand16[0u64..16u64])}:"
     } else {
         ""
@@ -179,11 +179,11 @@ priv fn sc_keystore_with_prefix(rand16: [u8]) -> CryptoKeyStore {
 }
 
 priv fn sc_keystore_lookup(ks: CryptoKeyStore, id_str: str) -> Option<u64> {
-    if ks.prefix.len == 0u64 { return .None }
+    if ks.prefix.len() == 0u64 { return .None }
     if !lbl_str_starts_with(id_str, ks.prefix) { return .None }
     let ib: [u8] = id_str
-    let rest: [u8] = ib[ks.prefix.len..ib.len]
-    if rest.len == 0u64 || (rest.len > 1u64 && rest[0u64] == 48u8) { return .None }
+    let rest: [u8] = ib[ks.prefix.len()..ib.len()]
+    if rest.len() == 0u64 || (rest.len() > 1u64 && rest[0u64] == 48u8) { return .None }
     let idx_opt: Option<u64> = std_parse_u64_strict(rest)
     match idx_opt {
         .Some(idx) => if idx < ks.keys.len() { .Some(idx) } else { .None }
@@ -282,14 +282,14 @@ priv fn sc_salsa20_block(key: [u8], nonce8: [u8], counter: u64) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 priv fn sc_xor_salsa_stream(subkey: [u8], nonce8: [u8], blk0: [u8], input: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(input.len, 0u8)
-    let first: u64 = if input.len < 32u64 { input.len } else { 32u64 }
+    let out: Vec<u8> = Vec.filled(input.len(), 0u8)
+    let first: u64 = if input.len() < 32u64 { input.len() } else { 32u64 }
     for i in 0..first { out[i] = input[i] ^ blk0[32u64 + i] }
     let pos: u64 = first
     let ctr: u64 = 1u64
-    while pos < input.len {
+    while pos < input.len() {
         let blk: Vec<u8> = sc_salsa20_block(subkey, nonce8, ctr)
-        let rem: u64 = input.len - pos
+        let rem: u64 = input.len() - pos
         let take: u64 = if rem < 64u64 { rem } else { 64u64 }
         for i in 0..take { out[pos + i] = input[pos + i] ^ blk[i] }
         pos += take
@@ -334,7 +334,7 @@ priv fn sc_sealed_box_from_shared(sender_pub: [u8], recipient_pub: [u8], shared:
 /// Returns `.None` if `recipient_pub` is a point of small order (all-zero X25519 shared secret).
 /// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 priv fn sc_sealed_box_seal_with_ephemeral(ephemeral_priv: [u8], recipient_pub: [u8], msg: [u8]) -> Option<Vec<u8>> {
-    if ephemeral_priv.len != 32u64 || recipient_pub.len != 32u64 { return .None }
+    if ephemeral_priv.len() != 32u64 || recipient_pub.len() != 32u64 { return .None }
     let shared: Vec<u8> = sc_x25519(ephemeral_priv, recipient_pub)
     if sc_is_all_zero(shared.view_of()) { return .None }
     let sender_pub: Vec<u8> = sc_x25519_public(ephemeral_priv)
@@ -344,10 +344,10 @@ priv fn sc_sealed_box_seal_with_ephemeral(ephemeral_priv: [u8], recipient_pub: [
 /// Opens a sealed box with `recipient_priv` (32 bytes) — used to verify round-trip and tamper detection.
 /// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 priv fn sc_sealed_box_open(recipient_priv: [u8], sealed: [u8]) -> Option<Vec<u8>> {
-    if recipient_priv.len != 32u64 || sealed.len < STD_SEALED_BOX_OVERHEAD { return .None }
+    if recipient_priv.len() != 32u64 || sealed.len() < STD_SEALED_BOX_OVERHEAD { return .None }
     let sender_pub: [u8] = sealed[0u64..32u64]
     let given_tag: [u8] = sealed[32u64..48u64]
-    let ct: [u8] = sealed[48u64..sealed.len]
+    let ct: [u8] = sealed[48u64..sealed.len()]
     let recipient_pub: Vec<u8> = sc_x25519_public(recipient_priv)
     let shared: Vec<u8> = sc_x25519(recipient_priv, sender_pub)
     if sc_is_all_zero(shared.view_of()) { return .None }
@@ -369,7 +369,7 @@ priv fn sc_sealed_box_open(recipient_priv: [u8], sealed: [u8]) -> Option<Vec<u8>
 priv fn sc_format_uuid_v4(raw16: [u8]) -> str {
     let b: Vec<u8> = Vec.filled(16u64, 0u8)
     for i in 0..16u64 {
-        if i < raw16.len { b[i] = raw16[i] }
+        if i < raw16.len() { b[i] = raw16[i] }
     }
     b[6u64] = (b[6u64] & 0x0Fu8) | 0x40u8
     b[8u64] = (b[8u64] & 0x3Fu8) | 0x80u8

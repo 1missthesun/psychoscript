@@ -3,7 +3,7 @@
 /// A runtime is a pure-Blood value with no ambient handles: `rt_snapshot_to_bytes` hands the active
 /// VM to `snapshot.blood`, and `rt_snapshot_from_bytes` restores one and re-attaches the host
 /// functions the runtime had registered, so a host can park a long script and pick it up later.
-namespace ps;
+namespace ps
 
 /// The settled-state of a value that may be a promise, as seen by session calls.
 priv const RT_PROM_NONE: u8 = 0u8
@@ -508,7 +508,7 @@ priv fn rt_gc_collect(mut rt: PsRuntime) -> u64 {
 /// The envelope of the last outcome: the JSON text the C11 ABI copies out, including the
 /// `"suspended":true` form while a durable call waits.
 priv fn rt_outcome_envelope(rt: PsRuntime) -> str {
-    if rt.last_outcome_json.len > 0u64 {
+    if rt.last_outcome_json.len() > 0u64 {
         return rt.last_outcome_json.clone()
     }
     diag_outcome_to_json(rt.last_outcome)
@@ -749,7 +749,7 @@ priv fn rt_promise_value(vm: Vm, s: Slot) -> Slot {
 /// the one argument shape the session API accepts.
 priv fn rt_args_from_json(mut vm: Vm, json: str) -> Option<Vec<Slot>> {
     let empty: Vec<Slot> = []
-    if json.len == 0u64 {
+    if json.len() == 0u64 {
         return .Some(empty)
     }
     let parsed: Option<Slot> = bi_json_parse_str(mut vm, json)
@@ -858,9 +858,9 @@ priv fn rt_outcome_for(mut vm: Vm, lim: VmLimits) -> OutcomeData needs { ps.Host
             return diag_outcome_err(e, vm.logs, vm.warnings, false, vm.metadata_json)
         },
     }
-    if lim.has_max_result_bytes && text.len > lim.max_result_bytes {
+    if lim.has_max_result_bytes && text.len() > lim.max_result_bytes {
         let setting: str = diag_limit_name_or(lim.names.max_result_bytes, "Limits::max_result_bytes")
-        let msg: str = "The result is ${text.len} bytes of JSON, over its limit of ${lim.max_result_bytes} bytes; raise ${setting}."
+        let msg: str = "The result is ${text.len()} bytes of JSON, over its limit of ${lim.max_result_bytes} bytes; raise ${setting}."
         let fail_out: OutcomeData = diag_outcome_err(diag_new(DIAG_RESULT_LIMIT_EXCEEDED, msg), vm.logs, [], false, vm.metadata_json)
         if lim.has_max_output_bytes {
             diag_bound_output(mut fail_out, lim.max_output_bytes, true, vm.dropped_logs)
@@ -890,11 +890,11 @@ priv fn rt_thrown_diag(mut vm: Vm, thrown: Slot) -> Diagnostic needs { ps.Host, 
                 let has_loc: bool = vm.heap.errors[payload].has_offset
                 let offset: u32 = vm.heap.errors[payload].offset
                 let text: str = ""
-                if stack.len > 0u64 {
+                if stack.len() > 0u64 {
                     text.push(stack)
                 } else {
                     text.push(kind_name)
-                    if message.len > 0u64 {
+                    if message.len() > 0u64 {
                         text.push(": ")
                         text.push(message)
                     }
@@ -914,7 +914,7 @@ priv fn rt_thrown_diag(mut vm: Vm, thrown: Slot) -> Diagnostic needs { ps.Host, 
                 } else { (1u32, 1u32) }
                 let kind: u8 = if host_kind == "InvalidDataValue" {
                     DIAG_INVALID_DATA_VALUE
-                } else if host_kind.len > 0u64 {
+                } else if host_kind.len() > 0u64 {
                     DIAG_HOST
                 } else {
                     DIAG_EXECUTION_FAILURE
@@ -1105,7 +1105,7 @@ priv fn rt_suspended_json(vm: Vm) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
     b.push_str("{\"ok\":true,\"suspended\":true,\"pending\":")
     let pending: str = host_pending_call_json(vm)
-    if pending.len == 0u64 {
+    if pending.len() == 0u64 {
         b.push_str("null")
     } else {
         b.push_str(pending)

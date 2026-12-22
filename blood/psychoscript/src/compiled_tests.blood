@@ -1,7 +1,7 @@
 /// Comprehensive tests for immutable `ps.Compiled`, `ps.compile_script`, `ps.compile_module`,
 /// `service ps.CodeStore` (`ps.CodeStoreMem`, custom counting store), and `ps.run*_cached` /
 /// `ps.run*_compiled*` entry points.
-namespace ps;
+namespace ps
 
 // ---------------------------------------------------------------------------
 // Counting ps.CodeStore layer (verifies exact cache hits, misses, and puts)
@@ -16,15 +16,15 @@ struct TccStats {
 }
 
 service TccStoreCtrl {
-    fn reset();
-    fn stats() -> (u64, u64, u64, u64);
-    fn do_get(is_module: bool, labels: bool, name: str, code: str) -> Option<ps.Compiled>;
-    fn do_put(compiled: ps.Compiled);
+    fn reset()
+    fn stats() -> (u64, u64, u64, u64)
+    fn do_get(is_module: bool, labels: bool, name: str, code: str) -> Option<ps.Compiled>
+    fn do_put(compiled: ps.Compiled)
 }
 
 layer TccStoreCtrlMem(): TccStoreCtrl {
     let st: std.sync.Shared<std.sync.Mutex<TccStats>> =
-        std.sync.Shared.new_mutex<TccStats>(TccStats { gets: 0u64, hits: 0u64, misses: 0u64, puts: 0u64, inner: code_store_state_new() });
+        std.sync.Shared.new_mutex<TccStats>(TccStats { gets: 0u64, hits: 0u64, misses: 0u64, puts: 0u64, inner: code_store_state_new() })
 
     fn reset() {
         std.sync.Shared.with_mutex<TccStats, ()>(st, |mut s: TccStats| {
@@ -46,7 +46,7 @@ layer TccStoreCtrlMem(): TccStoreCtrl {
                     if at < s.inner.entries.len() {
                         if s.inner.entries[at].is_module == is_module
                             && s.inner.entries[at].labels == labels
-                            && s.inner.entries[at].source_bytes == code.len
+                            && s.inner.entries[at].source_bytes == code.len()
                             && s.inner.entries[at].program.module_name == name
                             && s.inner.entries[at].program.source == code
                         {
@@ -94,13 +94,13 @@ struct TccModCfg {
 }
 
 service TccModCtrl {
-    fn set(a_name: str, a_code: str, b_name: str, b_code: str);
-    fn resolve_mod(name: str) -> ps.ModuleSource;
+    fn set(a_name: str, a_code: str, b_name: str, b_code: str)
+    fn resolve_mod(name: str) -> ps.ModuleSource
 }
 
 layer TccModCtrlMem(): TccModCtrl {
     let st: std.sync.Shared<std.sync.Mutex<TccModCfg>> =
-        std.sync.Shared.new_mutex<TccModCfg>(TccModCfg { mod_a_name: "mod_a.js", mod_a_code: "", mod_b_name: "mod_b.js", mod_b_code: "" });
+        std.sync.Shared.new_mutex<TccModCfg>(TccModCfg { mod_a_name: "mod_a.js", mod_a_code: "", mod_b_name: "mod_b.js", mod_b_code: "" })
 
     fn set(a_name: str, a_code: str, b_name: str, b_code: str) {
         std.sync.Shared.with_mutex<TccModCfg, ()>(st, |mut c: TccModCfg| {

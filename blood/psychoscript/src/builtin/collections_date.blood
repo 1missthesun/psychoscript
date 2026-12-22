@@ -4,7 +4,7 @@
 /// `BuiltinProtos` entry, so each prototype here is only linked and filled. Every native method is
 /// registered with `vm_define_native_method`, and dispatch is one `native_id` switch with `data`
 /// as the per-group operation selector.
-namespace ps;
+namespace ps
 
 // ---------------------------------------------------------------------------
 // Native ids (500..=599)
@@ -1654,17 +1654,17 @@ priv fn bi_big_alloc(mut vm: Vm, move b: BigIntVal) -> Slot {
 
 /// `true` when the trimmed text is a BigInt literal's body (an empty text is the zero literal).
 priv fn bi_big_text_valid(t: str) -> bool {
-    if t.len == 0u64 { return true }
+    if t.len() == 0u64 { return true }
     let i: u64 = 0u64
     let b0: u8 = t.byte(0u64)
     if b0 == '+' || b0 == '-' { i = 1u64 }
-    if i >= t.len { return false }
-    if i == 0u64 && t.len > 2u64 && t.byte(0u64) == '0' {
+    if i >= t.len() { return false }
+    if i == 0u64 && t.len() > 2u64 && t.byte(0u64) == '0' {
         let c: u8 = t.byte(1u64) | 32u8
         if c == 'x' || c == 'o' || c == 'b' {
             let radix: u32 = if c == 'x' { 16u32 } else if c == 'o' { 8u32 } else { 2u32 }
             let j: u64 = 2u64
-            while j < t.len {
+            while j < t.len() {
                 if val_digit_value(t.byte(j), radix) < 0i32 { return false }
                 j += 1u64
             }
@@ -1672,7 +1672,7 @@ priv fn bi_big_text_valid(t: str) -> bool {
         }
     }
     let j: u64 = i
-    while j < t.len {
+    while j < t.len() {
         if val_digit_value(t.byte(j), 10u32) < 0i32 { return false }
         j += 1u64
     }
@@ -1683,7 +1683,7 @@ priv fn bi_big_text_valid(t: str) -> bool {
 priv fn bi_big_parse_value(mut vm: Vm, text: str) -> Option<BigIntVal> {
     let t: str = val_trim_js_ws(text)
     if !bi_big_text_valid(t) {
-        let shown: str = if t.len > 64u64 {
+        let shown: str = if t.len() > 64u64 {
             let cut: u64 = 64u64
             while cut > 0u64 && (t.byte(cut) & 0xc0u8) == 0x80u8 { cut -= 1u64 }
             let buf: Vec<u8> = []
@@ -1696,8 +1696,8 @@ priv fn bi_big_parse_value(mut vm: Vm, text: str) -> Option<BigIntVal> {
         vm_throw_syntax(mut vm, "Cannot convert \"${shown}\" to a BigInt.")
         return .None
     }
-    if t.len == 0u64 { return .Some(big_zero()) }
-    if t.len.to_f64() > BIG_MAX_BITS.to_f64() + 2.0 {
+    if t.len() == 0u64 { return .Some(big_zero()) }
+    if t.len().to_f64() > BIG_MAX_BITS.to_f64() + 2.0 {
         vm_throw_range(mut vm, "Maximum BigInt size exceeded")
         return .None
     }
@@ -2198,7 +2198,7 @@ priv fn bi_date_is_alpha(b: u8) -> bool {
 /// The first index at or after `at` that is neither a space nor a tab.
 priv fn bi_date_skip_spaces(s: str, at: u64) -> u64 {
     let i: u64 = at
-    while i < s.len && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
         i += 1u64
     }
     i
@@ -2209,7 +2209,7 @@ priv fn bi_date_scan_int(s: str, at: u64, maxd: u64) -> (u64, i64, u64) {
     let i: u64 = at
     let v: i64 = 0i64
     let c: u64 = 0u64
-    while c < maxd && i < s.len && bi_date_is_digit(s.byte(i)) {
+    while c < maxd && i < s.len() && bi_date_is_digit(s.byte(i)) {
         v = v * 10i64 + (s.byte(i) - 48u8).to_i64()
         i += 1u64
         c += 1u64
@@ -2219,7 +2219,7 @@ priv fn bi_date_scan_int(s: str, at: u64, maxd: u64) -> (u64, i64, u64) {
 
 /// Whether the three bytes at `at` spell `name`, ASCII case-insensitively.
 priv fn bi_date_eq3(s: str, at: u64, name: str) -> bool {
-    if at + 3u64 > s.len { return false }
+    if at + 3u64 > s.len() { return false }
     let i: u64 = 0u64
     while i < 3u64 {
         if (s.byte(at + i) | 32u8) != (name.byte(i) | 32u8) { return false }
@@ -2230,9 +2230,9 @@ priv fn bi_date_eq3(s: str, at: u64, name: str) -> bool {
 
 /// Whether `s[from..to]` spells `w`, ASCII case-insensitively.
 priv fn bi_date_eq_token(s: str, from: u64, to: u64, w: str) -> bool {
-    if to - from != w.len { return false }
+    if to - from != w.len() { return false }
     let i: u64 = 0u64
-    while i < w.len {
+    while i < w.len() {
         if (s.byte(from + i) | 32u8) != (w.byte(i) | 32u8) { return false }
         i += 1u64
     }
@@ -2269,7 +2269,7 @@ priv fn bi_date_zone_at(s: str, from: u64, to: u64) -> Option<i64> {
 /// The ECMAScript date-time string format: `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, each optionally
 /// followed by `THH:mm[:ss[.sss]][Z|±HH:mm]`.
 priv fn bi_date_parse_iso(s: str) -> Option<f64> {
-    let n: u64 = s.len
+    let n: u64 = s.len()
     if n == 0u64 { return .None }
     let at: u64 = 0u64
     let year: i64 = 0i64
@@ -2381,7 +2381,7 @@ priv fn bi_date_parse_iso(s: str) -> Option<f64> {
 
 /// RFC 2822: `[Mon, ]01 Jan 2024 00:00:00 GMT`.
 priv fn bi_date_parse_rfc(s: str) -> Option<f64> {
-    let n: u64 = s.len
+    let n: u64 = s.len()
     if n == 0u64 { return .None }
     let at: u64 = 0u64
     if bi_date_is_alpha(s.byte(0u64)) {

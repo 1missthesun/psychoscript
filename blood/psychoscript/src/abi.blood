@@ -4,7 +4,7 @@
 /// exclusively for the duration of one call. Every function here is a service root: it validates
 /// its handle, its UTF-8 text slices and its scalar arguments before touching the runtime, answers
 /// a `PS_ERR_*` code instead of trapping, and provides the clock services the runtime needs.
-namespace ps;
+namespace ps
 
 priv const PS_ABI_VERSION: u32 = 1u32
 priv const PS_ERR_HANDLE: i64 = -1i64
@@ -35,9 +35,9 @@ priv const ABI_DEFAULT_MAX_SOURCE_BYTES: u64 = 262_144u64
 /// Copies `min(src.len, out.len)` bytes of `src` into `out` and answers the whole length of `src`,
 /// so a caller passes a zero-length buffer first to learn the size it must supply.
 priv fn abi_write_out(src: [u8], mut out: [u8]) -> i64 {
-    let need: u64 = src.len
+    let need: u64 = src.len()
     if need > std.i64.MAX.to_u64() { return PS_ERR_OVERFLOW }
-    let count: u64 = if need < out.len { need } else { out.len }
+    let count: u64 = if need < out.len() { need } else { out.len() }
     abi_copy_bytes(mut out, src, count)
     need.to_i64()
 }
@@ -167,7 +167,7 @@ priv fn abi_apply_limits_ext(mut held: PsRuntime, ext_flags: u32, max_objects: u
 }
 
 priv fn abi_opt_limit_name(src: [u8]) -> Result<Option<str>, i32> {
-    if src.len == 0u64 { return .Ok(.None) }
+    if src.len() == 0u64 { return .Ok(.None) }
     match abi_text(src) {
         .Some(s) => .Ok(.Some(s)),
         .None => .Err(PS_ERR_ARG.to_i32()),
@@ -205,7 +205,7 @@ priv fn abi_register_host_fn(mut held: PsRuntime, name: [u8], arity: u32, flags:
         .Some(value) => value,
         .None => return PS_ERR_ARG.to_i32(),
     }
-    if s.len == 0u64 { return PS_ERR_ARG.to_i32() }
+    if s.len() == 0u64 { return PS_ERR_ARG.to_i32() }
     rt_register_host_fn(mut held, s, arity, flags, cb_fn, user_data)
     0i32
 }
@@ -215,7 +215,7 @@ priv fn abi_register_namespace(mut held: PsRuntime, name: [u8], keys_cb: u64, re
         .Some(value) => value,
         .None => return PS_ERR_ARG.to_i32(),
     }
-    if s.len == 0u64 { return PS_ERR_ARG.to_i32() }
+    if s.len() == 0u64 { return PS_ERR_ARG.to_i32() }
     rt_register_namespace(mut held, s, keys_cb, resolve_cb, call_cb, user_data)
     0i32
 }
@@ -236,7 +236,7 @@ priv fn abi_set_bindings(mut held: PsRuntime, json: [u8]) -> i32 {
 /// (megabytes for a large result) only for `abi_write_out` to read it once. The blank outcome that
 /// precedes the first run has no JSON text banked yet, and only that path builds it.
 priv fn abi_outcome_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 {
-    if held.last_outcome_json.len == 0u64 {
+    if held.last_outcome_json.len() == 0u64 {
         held.last_outcome_json = diag_outcome_to_json(held.last_outcome)
     }
     abi_write_out(held.last_outcome_json, mut out_buf)
@@ -318,7 +318,7 @@ priv fn abi_snapshot_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 {
 }
 
 priv fn abi_snapshot_in(mut held: PsRuntime, snap: [u8]) -> i32 needs { std.sys.Clock } {
-    if snap.len == 0u64 || snap.len > 67_108_864u64 { return PS_ERR_ARG.to_i32() }
+    if snap.len() == 0u64 || snap.len() > 67_108_864u64 { return PS_ERR_ARG.to_i32() }
     match rt_snapshot_from_bytes(mut held, snap) {
         .None => 0i32,
         .Some(_) => PS_ERR_ARG.to_i32(),
@@ -746,7 +746,7 @@ pub fn ps_runtime_set_derive_hook(rt: u64, pick_prefixes_json: [u8], derive_cb: 
         .None => return PS_ERR_HANDLE.to_i32(),
     }
     let prefixes: Vec<str> = []
-    if ptext.len > 0u64 {
+    if ptext.len() > 0u64 {
         let doc_opt: Option<SJsonDoc> = sjson_parse(ptext)
         match doc_opt {
             .Some(doc) => {
@@ -793,7 +793,7 @@ pub fn ps_runtime_enable_std(rt: u64, config_json: [u8], fetch_cb: u64, fetch_us
     cfg.enabled = true
     cfg.fetch_cb = fetch_cb
     cfg.fetch_user_data = fetch_user_data
-    if ctext.len > 0u64 {
+    if ctext.len() > 0u64 {
         let doc_opt: Option<SJsonDoc> = sjson_parse(ctext)
         match doc_opt {
             .None => { return abi_finish_i32(rt, move held, PS_ERR_ARG.to_i32()) }
