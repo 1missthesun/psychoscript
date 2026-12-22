@@ -211,16 +211,7 @@ priv fn snap_r_bool(mut r: SnapReader) -> bool {
 }
 
 priv fn snap_hex_val(c: u8) -> u8 {
-    if c >= 0x30u8 && c <= 0x39u8 {
-        return c - 0x30u8
-    }
-    if c >= 0x61u8 && c <= 0x66u8 {
-        return c - 0x57u8
-    }
-    if c >= 0x41u8 && c <= 0x46u8 {
-        return c - 0x37u8
-    }
-    0xffu8
+    std.enc.hex_nibble(c) ?? 0xffu8
 }
 
 @overflow(wrap)

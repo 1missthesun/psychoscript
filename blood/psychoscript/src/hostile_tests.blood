@@ -4,13 +4,13 @@
 namespace ps
 
 priv fn thost_run(lim: VmLimits, code: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let rt: PsRuntime = rt_new()
+    let rt: Runtime = rt_new()
     let _ = rt_set_limits(mut rt, lim)
     rt_eval(mut rt, code)
 }
 
-priv fn thost_session(lim: VmLimits, code: str) -> PsRuntime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let rt: PsRuntime = rt_new()
+priv fn thost_session(lim: VmLimits, code: str) -> Runtime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let rt: Runtime = rt_new()
     let _ = rt_set_limits(mut rt, lim)
     let out: OutcomeData = rt_session_start(mut rt, code)
     if !out.ok {
@@ -135,7 +135,7 @@ test "hostile: OOM/heap bombs, step-limit infinite loops, and async microtask lo
 
 test "hostile: corrupt and forged snapshots (incl. forged label tables) are cleanly rejected" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         let cfg: LabelConfig = lbl_config_default()
         cfg.enabled = true
         rt_set_label_config(mut rt, cfg)
@@ -149,7 +149,7 @@ test "hostile: corrupt and forged snapshots (incl. forged label tables) are clea
         assert rt_snapshot_from_bytes(mut rt, bad_magic.view_of()) is .Some(_)
 
         // Real snapshot with a single flipped payload byte -> checksum mismatch!
-        let rt_src: PsRuntime = rt_new()
+        let rt_src: Runtime = rt_new()
         rt_set_label_config(mut rt_src, cfg)
         let s: OutcomeData = rt_session_start(mut rt_src, "return { f() { return 1; } };")
         assert s.ok
@@ -190,7 +190,7 @@ test "hostile: catastrophic RegExp, malformed JSON seal, 65 paths, 129 steps, ov
         // Oversized sealedBox (> 1 MiB) cleanly rejected with QuotaExceededError
         let scfg: StdConfig = std_config_default()
         scfg.enabled = true
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         rt_set_std_config(mut rt, scfg)
         let o2: OutcomeData = rt_eval(mut rt, "
             const pub = new Uint8Array(32); pub[0] = 9;
@@ -210,13 +210,13 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
         lim_mem.max_heap_bytes = 2_097_152u64
         lim_mem.has_max_steps = true
         lim_mem.max_steps = 1_000_000u64
-        let rt_quant: PsRuntime = thost_session(lim_mem, "const keep = []; const p = '(?:a{1000}){32}'; for (let i = 0; i < 5; i++) keep.push(new RegExp(p)); return { n: keep.length };")
+        let rt_quant: Runtime = thost_session(lim_mem, "const keep = []; const p = '(?:a{1000}){32}'; for (let i = 0; i < 5; i++) keep.push(new RegExp(p)); return { n: keep.length };")
         assert rt_quant.active_vm.re_cache.len() == 0u64 && rt_quant.active_vm.re_cache_bytes == 0u64
-        let rt_alt: PsRuntime = thost_session(lim_mem, "const keep = []; for (let i = 0; i < 5; i++) keep.push(new RegExp('(?:a|b){2000}')); return { n: keep.length };")
+        let rt_alt: Runtime = thost_session(lim_mem, "const keep = []; for (let i = 0; i < 5; i++) keep.push(new RegExp('(?:a|b){2000}')); return { n: keep.length };")
         assert rt_alt.active_vm.re_cache.len() == 0u64 && rt_alt.active_vm.re_cache_bytes == 0u64
-        let rt_brace: PsRuntime = thost_session(lim_mem, "const keep = []; for (let i = 0; i < 5; i++) keep.push(new RegExp('(a){,8000}')); if (!keep[0].test('aaa')) throw Error('miss'); return {};")
+        let rt_brace: Runtime = thost_session(lim_mem, "const keep = []; for (let i = 0; i < 5; i++) keep.push(new RegExp('(a){,8000}')); if (!keep[0].test('aaa')) throw Error('miss'); return {};")
         assert rt_brace.active_vm.re_cache.len() == 0u64 && rt_brace.active_vm.re_cache_bytes == 0u64
-        let rt_branch: PsRuntime = thost_session(lim_mem, "const keep = []; const sp = '(?|(?<a>x)|(?<' + 'b'.repeat(500) + '>y))'; const lp = '(?|(?<a>x)|(?<' + 'b'.repeat(10000) + '>y))'; for (let i = 0; i < 10; i++) { keep.push(new RegExp(sp)); keep.push(new RegExp(lp)); } return {};")
+        let rt_branch: Runtime = thost_session(lim_mem, "const keep = []; const sp = '(?|(?<a>x)|(?<' + 'b'.repeat(500) + '>y))'; const lp = '(?|(?<a>x)|(?<' + 'b'.repeat(10000) + '>y))'; for (let i = 0; i < 10; i++) { keep.push(new RegExp(sp)); keep.push(new RegExp(lp)); } return {};")
         assert rt_branch.active_vm.re_cache.len() == 0u64 && rt_branch.active_vm.re_cache_bytes == 0u64
 
         // Wide-scalar classes charge conservatively per byte; valid uncached repeats like /x{1,30000}/
@@ -226,11 +226,11 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
         lim_small.max_heap_bytes = 262_144u64
         lim_small.has_max_steps = true
         lim_small.max_steps = 1_000_000u64
-        let rt_wide_big: PsRuntime = thost_session(lim_small, "let b = ''; for (let i = 0; i < 400; i++) b += String.fromCodePoint(0x10000 + i * 2); const p = '[' + b + ']'; for (let i = 0; i < 10; i++) new RegExp(p); return {};")
+        let rt_wide_big: Runtime = thost_session(lim_small, "let b = ''; for (let i = 0; i < 400; i++) b += String.fromCodePoint(0x10000 + i * 2); const p = '[' + b + ']'; for (let i = 0; i < 10; i++) new RegExp(p); return {};")
         assert rt_wide_big.active_vm.re_cache.len() == 0u64 && rt_wide_big.active_vm.re_cache_bytes == 0u64
-        let rt_wide_fit: PsRuntime = thost_session(lim_small, "let b = ''; for (let i = 0; i < 100; i++) b += String.fromCodePoint(0x10000 + i * 2); const r = new RegExp('[' + b + ']'); if (!r.test(String.fromCodePoint(0x10000))) throw Error('miss'); return {};")
+        let rt_wide_fit: Runtime = thost_session(lim_small, "let b = ''; for (let i = 0; i < 100; i++) b += String.fromCodePoint(0x10000 + i * 2); const r = new RegExp('[' + b + ']'); if (!r.test(String.fromCodePoint(0x10000))) throw Error('miss'); return {};")
         assert rt_wide_fit.active_vm.re_cache.len() == 1u64 && rt_wide_fit.active_vm.re_cache_bytes >= 12_800u64 && rt_wide_fit.active_vm.re_cache_bytes <= 65_536u64
-        let rt_bare_rep: PsRuntime = thost_session(lim_small, "const r = /x{1,30000}/; if (!r.test('xxx') || r.test('yyy')) throw Error('bad'); return {};")
+        let rt_bare_rep: Runtime = thost_session(lim_small, "const r = /x{1,30000}/; if (!r.test('xxx') || r.test('yyy')) throw Error('bad'); return {};")
         assert rt_bare_rep.active_vm.re_cache.len() == 0u64 && rt_bare_rep.active_vm.re_cache_bytes == 0u64
 
         // Word boundaries, case-insensitive backreferences, and distinct-pattern churn stay under
@@ -240,19 +240,19 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
         lim_folds.max_heap_bytes = 512_000u64
         lim_folds.has_max_steps = true
         lim_folds.max_steps = 1_000_000u64
-        let rt_wb1: PsRuntime = thost_session(lim_folds, "const r = /\\b/; if (!r.test('a')) throw Error('miss'); return {};")
+        let rt_wb1: Runtime = thost_session(lim_folds, "const r = /\\b/; if (!r.test('a')) throw Error('miss'); return {};")
         assert rt_wb1.active_vm.re_cache.len() == 1u64 && rt_wb1.active_vm.re_cache_bytes >= BI_RE_PROP_SET_BYTES
-        let rt_wb: PsRuntime = thost_session(lim_folds, "for (let i = 0; i < 60; i++) { const r = new RegExp('\\\\b' + i); if (!r.test('' + i)) throw Error('miss'); } return {};")
+        let rt_wb: Runtime = thost_session(lim_folds, "for (let i = 0; i < 60; i++) { const r = new RegExp('\\\\b' + i); if (!r.test('' + i)) throw Error('miss'); } return {};")
         assert rt_wb.active_vm.re_cache.len() <= 3u64 && rt_wb.active_vm.re_cache_bytes <= 128_000u64
-        let rt_lru: PsRuntime = thost_session(lim_folds, "for (let i = 0; i < 80; i++) new RegExp('pat_' + i); return {};")
+        let rt_lru: Runtime = thost_session(lim_folds, "for (let i = 0; i < 80; i++) new RegExp('pat_' + i); return {};")
         assert rt_lru.active_vm.re_cache.len() == BI_RE_CACHE_MAX_ENTRIES && rt_lru.active_vm.re_cache_bytes <= 128_000u64
         let _ = rt_gc_collect(mut rt_lru)
         assert rt_lru.active_vm.re_cache.len() == 0u64 && rt_lru.active_vm.re_cache_bytes == 0u64
-        let rt_folds: PsRuntime = thost_session(lim_folds, "const keep = []; for (let i = 0; i < 200; i++) keep.push(/(a)\\1/i); return {};")
+        let rt_folds: Runtime = thost_session(lim_folds, "const keep = []; for (let i = 0; i < 200; i++) keep.push(/(a)\\1/i); return {};")
         assert rt_folds.active_vm.re_cache.len() <= 1u64 && rt_folds.active_vm.re_cache_bytes <= 128_000u64
-        let rt_inline_i: PsRuntime = thost_session(lim_folds, "const keep = []; for (let i = 0; i < 200; i++) keep.push(new RegExp('(?i)(a)\\\\1')); return {};")
+        let rt_inline_i: Runtime = thost_session(lim_folds, "const keep = []; for (let i = 0; i < 200; i++) keep.push(new RegExp('(?i)(a)\\\\1')); return {};")
         assert rt_inline_i.active_vm.re_cache.len() <= 1u64 && rt_inline_i.active_vm.re_cache_bytes <= 128_000u64
-        let rt_lazy: PsRuntime = thost_session(lim_folds, "const base = /(a)\\1/i; const keep = []; for (let i = 0; i < 200; i++) { const c = structuredClone(base); if (!c.test('aa')) throw Error('miss'); keep.push(c); } return {};")
+        let rt_lazy: Runtime = thost_session(lim_folds, "const base = /(a)\\1/i; const keep = []; for (let i = 0; i < 200; i++) { const c = structuredClone(base); if (!c.test('aa')) throw Error('miss'); keep.push(c); } return {};")
         assert rt_lazy.active_vm.re_cache.len() <= 1u64 && rt_lazy.active_vm.re_cache_bytes <= 128_000u64
         let o_churn: OutcomeData = thost_run(lim_folds, "let n = 0; for (let i = 0; i < 200; i++) { if (/(a)\\1/i.test('aa')) n++; } return n;")
         assert o_churn.ok && o_churn.value_json == "200"

@@ -54,7 +54,7 @@ priv fn tvm_unquote(s: str) -> str {
 /// The value a run produced, or `!err:<kind>:<name>:<message>` when it failed. A JSON string
 /// result is unquoted, so a string expectation compares against the text itself.
 priv fn tvm_value(src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let rt: PsRuntime = rt_new()
+    let rt: Runtime = rt_new()
     let out: OutcomeData = rt_eval(mut rt, src)
     if !out.ok {
         let name: str = diag_kind_name(out.error)
@@ -66,7 +66,7 @@ priv fn tvm_value(src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
 /// `src`'s value under `lim` (a JSON string result unquoted), or
 /// `!err:<kind>:<name>:<message>` when it failed.
 priv fn tvm_value_limited(src: str, lim: VmLimits) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let rt: PsRuntime = rt_new()
+    let rt: Runtime = rt_new()
     let bad: Option<str> = rt_set_limits(mut rt, lim)
     if bad is .Some(msg) { return "!limits:${msg}" }
     let out: OutcomeData = rt_eval(mut rt, src)
@@ -80,7 +80,7 @@ priv fn tvm_value_limited(src: str, lim: VmLimits) -> str needs { ps.Host, ps.Se
 /// The diagnostic kind `src` failed with under `lim`, 255 when it succeeded, 254 when `lim` is
 /// not a usable budget at all.
 priv fn tvm_kind(src: str, lim: VmLimits) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let rt: PsRuntime = rt_new()
+    let rt: Runtime = rt_new()
     let bad: Option<str> = rt_set_limits(mut rt, lim)
     if bad is .Some(_) { return 254u8 }
     let out: OutcomeData = rt_eval(mut rt, src)
@@ -89,8 +89,8 @@ priv fn tvm_kind(src: str, lim: VmLimits) -> u8 needs { ps.Host, ps.Secrets, ps.
 }
 
 /// A session running `src`, kept alive so its heap can be measured and collected later.
-priv fn tvm_session(src: str) -> PsRuntime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
-    let rt: PsRuntime = rt_new()
+priv fn tvm_session(src: str) -> Runtime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let rt: Runtime = rt_new()
     let out: OutcomeData = rt_session_start(mut rt, src)
     assert out.ok
     rt
@@ -456,7 +456,7 @@ a + b
 
 test "vm: gc_collect reclaims twenty thousand dead objects and keeps the live one" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = tvm_session("""
+        let rt: Runtime = tvm_session("""
 let live = { tag: 7 };
 let hold = [];
 for (let i = 0; i < 20000; i++) { hold.push({ i: i }) }
@@ -478,7 +478,7 @@ for (let i = 0; i < 20000; i++) { hold.push({ i: i }) }
 
 test "vm: gc ephemerons free values whose weak keys died and keep a live chain" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = tvm_session("""
+        let rt: Runtime = tvm_session("""
 let live = { keep: true };
 let wm = new WeakMap();
 wm.set(live, "kept");

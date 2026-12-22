@@ -153,24 +153,22 @@ priv fn bi_web_find_last(s: str, b: u8) -> i64 {
     -1i64
 }
 
-// Upper-case hex digit byte for v (0..15).
-@overflow(wrap)
+/// The uppercase hex digit of `v` (0..=15).
 priv fn bi_web_hex_upper(v: u8) -> u8 {
-    if v < 10u8 { 48u8 + v } else { 55u8 + v }
+    std.enc.hex_digit_upper(v.to_u64())
 }
 
-// Value of a hex digit byte, or -1.
-/// The lowercase hex digit of v (0..=15).
+/// The lowercase hex digit of `v` (0..=15).
 priv fn bi_web_hex_lower(v: u8) -> u8 {
-    if v < 10u8 { return 48u8 + v }
-    87u8 + v
+    std.enc.hex_digit_lower(v.to_u64())
 }
 
+/// Value of a hex digit byte, or -1.
 priv fn bi_web_hex_val(b: u8) -> i32 {
-    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
-    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
-    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
-    -1i32
+    match std.enc.hex_nibble(b) {
+        .Some(v) => v.to_i32(),
+        .None => -1i32,
+    }
 }
 
 // Split s on separator byte sep, keeping empty pieces.
@@ -527,16 +525,7 @@ priv struct BiWebUrlParts {
 
 // A copy of the parts.
 priv fn bi_web_parts_clone(p: BiWebUrlParts) -> BiWebUrlParts {
-    BiWebUrlParts {
-        protocol: p.protocol.clone(),
-        username: p.username.clone(),
-        password: p.password.clone(),
-        hostname: p.hostname.clone(),
-        port: p.port.clone(),
-        pathname: p.pathname.clone(),
-        search: p.search.clone(),
-        hash: p.hash.clone(),
-    }
+    p.clone()
 }
 
 // Whether a scheme is one of the special schemes.

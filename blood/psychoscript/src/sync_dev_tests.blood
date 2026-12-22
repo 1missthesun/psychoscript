@@ -2,13 +2,13 @@
 namespace ps
 
 priv fn tsd_eval_ts(code: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let rt: PsRuntime = rt_new()
+    let rt: Runtime = rt_new()
     rt_set_typescript(mut rt, true)
     rt_eval(mut rt, code)
 }
 
 priv fn tsd_compile_ts(code: str) -> Result<u32, Diagnostic> needs { std.sys.Clock } {
-    let rt: PsRuntime = rt_new()
+    let rt: Runtime = rt_new()
     rt_set_typescript(mut rt, true)
     rt_compile(mut rt, code)
 }
@@ -20,7 +20,7 @@ priv fn tsd_compile_ts(code: str) -> Result<u32, Diagnostic> needs { std.sys.Clo
 test "sync_dev #407: core erasable TypeScript & export default interface" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
         // Default mode rejects TypeScript
-        let rt_js: PsRuntime = rt_new()
+        let rt_js: Runtime = rt_new()
         let js_out: OutcomeData = rt_eval(mut rt_js, "const x: number = 42; return x;")
         assert !js_out.ok && js_out.error.kind == DIAG_PARSE_ERROR
 

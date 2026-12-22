@@ -894,7 +894,7 @@ priv fn diag_push_pad_u32(mut out: str, n: u32, width: u64) {
 priv fn diag_code_frame(src: str, line: u32, col: u32) -> str {
     if line == 0u32 || col == 0u32 || src.len() == 0u64 { return "" }
     let text: str = diag_line_text(src, line)
-    let width: u64 = "${line}".len
+    let width: u64 = "${line}".len()
     let out: str = "\n\n"
     if line > 1u32 {
         let prev: str = diag_line_text(src, line - 1u32)

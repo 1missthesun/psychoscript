@@ -1061,7 +1061,7 @@ test "thermite: shareable ps.PsHostAbi runs ps.run and ps.rt_eval concurrently o
                 }
             }
             let t2 = fork {
-                let rt: ps.PsRuntime = ps.rt_new()
+                let rt: ps.Runtime = ps.rt_new()
                 let o2: ps.OutcomeData = ps.rt_eval(mut rt, "return 6 * 7;")
                 if o2.ok { std.num.parse_u64(o2.value_json) ?? 0u64 } else { 0u64 }
             }
@@ -1980,7 +1980,7 @@ return {
 
         // Also test Dax's exact handle(req, state) repro via session API in plan mode
         provide { ps.NoOs, ps.NoCodeStore } {
-            let rt: ps.PsRuntime = ps.rt_new()
+            let rt: ps.Runtime = ps.rt_new()
             ps.rt_set_plan_mode(mut rt, true, "", "")
             let s0: ps.OutcomeData = ps.rt_session_start(mut rt, "function handle(req, state) { const [x, y] = []; return { status: 200, body: [x, y], state } } return { handle }")
             assert s0.ok
@@ -2068,7 +2068,7 @@ return {
         let rdir: str = "/tmp/ps-mode-restricted-${pid}"
         let _ = try std.sys.Fs.make_dir_all(rdir)
         provide { ps.StdSysOs, ps.NoCodeStore } {
-            let rt: ps.PsRuntime = ps.rt_new()
+            let rt: ps.Runtime = ps.rt_new()
             let cfg: ps.StdConfig = ps.std_config_default()
             cfg.enabled = true
             cfg.cwd = rdir.clone()

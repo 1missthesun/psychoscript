@@ -332,7 +332,7 @@ test "labels: runtime without labels refuses labeled ingress" {
 
 test "labels: labels, text parts, and origins survive session snapshot save/restore and reject label-off resume" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt1: PsRuntime = rt_new()
+        let rt1: Runtime = rt_new()
         let cfg1: LabelConfig = tlbl_cfg_allow()
         cfg1.pick_prefixes = ["pending:"]
         rt_set_label_config(mut rt1, cfg1)
@@ -347,12 +347,12 @@ test "labels: labels, text parts, and origins survive session snapshot save/rest
         let bytes: Vec<u8> = match snap_res { .Ok(b) => b, .Err(_) => [] }
 
         // 1. A runtime WITHOUT labels MUST refuse the labeled snapshot!
-        let rt_plain: PsRuntime = rt_new()
+        let rt_plain: Runtime = rt_new()
         let bad_plain: Option<str> = rt_snapshot_from_bytes(mut rt_plain, bytes.view_of())
         assert bad_plain is .Some(_)
 
         // 2. A fresh runtime WITH labels resumes cleanly and preserves labels, parts, and origin!
-        let rt2: PsRuntime = rt_new()
+        let rt2: Runtime = rt_new()
         let cfg2: LabelConfig = tlbl_cfg_allow()
         cfg2.pick_prefixes = ["from:"]
         rt_set_label_config(mut rt2, cfg2)
@@ -374,13 +374,13 @@ test "labels: labels, text parts, and origins survive session snapshot save/rest
         assert decs[1u64].has_origin && decs[1u64].origin_op == ">"
 
         // 3. Label-free snapshot stays backward-compatible (plain runtime can restore it!)
-        let rt_clean1: PsRuntime = rt_new()
+        let rt_clean1: Runtime = rt_new()
         let cfg_clean: LabelConfig = tlbl_cfg_allow()
         rt_set_label_config(mut rt_clean1, cfg_clean)
         let sc: OutcomeData = rt_session_start(mut rt_clean1, "return { f() { return 42; } };")
         assert sc.ok
         let clean_bytes: Vec<u8> = match rt_snapshot_to_bytes(rt_clean1) { .Ok(b) => b, .Err(_) => [] }
-        let rt_clean2: PsRuntime = rt_new() // labels OFF!
+        let rt_clean2: Runtime = rt_new() // labels OFF!
         let ok_clean: Option<str> = rt_snapshot_from_bytes(mut rt_clean2, clean_bytes.view_of())
         assert ok_clean is .None
         let cf: OutcomeData = rt_session_call(mut rt_clean2, "f", "[]")
@@ -390,7 +390,7 @@ test "labels: labels, text parts, and origins survive session snapshot save/rest
 test "labels: rt_session_start with record_events records JSON DecisionRecord and DerivationRecord" {
     // 2. Non-native rt_eval with record_events == true: JSON DecisionRecord & DerivationRecord remain intact
     provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         rt.label_cfg.enabled = true
         rt.label_cfg.record_events = true
         rt.label_cfg.pick_prefixes = ["pending:"]

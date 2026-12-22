@@ -1,7 +1,7 @@
 namespace ps.host
 
 priv fn tstd_eval(cfg: ps.StdConfig, code: str) -> ps.OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let rt: ps.PsRuntime = ps.rt_new()
+    let rt: ps.Runtime = ps.rt_new()
     ps.rt_set_std_config(mut rt, cfg)
     ps.rt_eval(mut rt, code)
 }

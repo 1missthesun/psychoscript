@@ -310,10 +310,7 @@ priv fn lex_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 
 @inline
 priv fn lex_hex_digit(b: u8) -> u8 {
-    if b >= '0' && b <= '9' { b - '0' }
-    else if b >= 'a' && b <= 'f' { (b - 'a') + 10u8 }
-    else if b >= 'A' && b <= 'F' { (b - 'A') + 10u8 }
-    else { 255u8 }
+    std.enc.hex_nibble(b) ?? 255u8
 }
 
 @inline

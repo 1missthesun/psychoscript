@@ -1426,8 +1426,7 @@ priv fn str_json_push_escape(mut out: std.bytes.Bytes, b: u8) {
 /// One lowercase hex digit.
 @inline
 priv fn str_hex_nibble(d: u8) -> u8 {
-    if d < 10u8 { return 48u8 + d }
-    87u8 + d
+    std.enc.hex_digit_lower(d.to_u64())
 }
 
 /// A fresh id for the ASCII `xs`, without dedup: a long run takes a grow buffer so the next

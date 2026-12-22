@@ -2,7 +2,7 @@
 /// `tools` namespace, and the C11 ABI entry points, all exercised as Blood values.
 ///
 /// The VM's own semantics are covered by `vm_tests.blood`; every case here runs through
-/// `PsRuntime` or a `ps_*` entry point, so each asserts what a host would actually observe:
+/// `Runtime` or a `ps_*` entry point, so each asserts what a host would actually observe:
 /// the JSON envelope, the diagnostic kind, the measured heap, the snapshot bytes, and the
 /// negative codes that keep a C caller from trapping.
 namespace ps
@@ -57,22 +57,22 @@ let n = 0;
 }
 
 /// A started session running `src`, asserted to succeed.
-priv fn trt_session(src: str) -> PsRuntime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
-    let rt: PsRuntime = rt_new()
+priv fn trt_session(src: str) -> Runtime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let rt: Runtime = rt_new()
     let out: OutcomeData = rt_session_start(mut rt, src)
     assert out.ok
     rt
 }
 
 /// One session call's JSON value, asserted to succeed.
-priv fn trt_result(mut rt: PsRuntime, name: str, args: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+priv fn trt_result(mut rt: Runtime, name: str, args: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
     let out: OutcomeData = rt_session_call(mut rt, name, args)
     assert out.ok
     out.value_json.clone()
 }
 
 /// The snapshot bytes of `rt`'s active run, asserted to be produced.
-priv fn trt_snapshot(rt: PsRuntime) -> Vec<u8> needs { std.r#test.Asserts } {
+priv fn trt_snapshot(rt: Runtime) -> Vec<u8> needs { std.r#test.Asserts } {
     match rt_snapshot_to_bytes(rt) {
         .Ok(bytes) => bytes,
         .Err(msg) => {
@@ -85,7 +85,7 @@ priv fn trt_snapshot(rt: PsRuntime) -> Vec<u8> needs { std.r#test.Asserts } {
 }
 
 /// Restores `bytes` into `rt`, asserted to be accepted.
-priv fn trt_restore(mut rt: PsRuntime, bytes: [u8]) needs { std.r#test.Asserts, std.sys.Clock } {
+priv fn trt_restore(mut rt: Runtime, bytes: [u8]) needs { std.r#test.Asserts, std.sys.Clock } {
     let got: Option<str> = rt_snapshot_from_bytes(mut rt, bytes)
     if got is .Some(msg) {
         let _ = msg
@@ -136,12 +136,12 @@ priv fn trt_abi_text(b: std.bytes.Bytes, n: i64) -> str {
 }
 
 // ---------------------------------------------------------------------------
-// PsRuntime lifecycle
+// Runtime lifecycle
 // ---------------------------------------------------------------------------
 
 test "runtime: rt_new starts idle with default budgets and a blank envelope" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         assert !rt.has_active_vm
         assert !rt.is_session
         assert !rt.closed
@@ -163,7 +163,7 @@ test "runtime: rt_new starts idle with default budgets and a blank envelope" {
 
 test "runtime: rt_eval reports values and failures with the run's envelope" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         let six: OutcomeData = rt_eval(mut rt, "return 6 * 7")
         assert six.ok
         assert six.value_json == "42"
@@ -193,7 +193,7 @@ test "runtime: rt_eval reports values and failures with the run's envelope" {
 
 test "runtime: rt_compile then rt_eval_compiled runs one image twice identically" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         let compiled: Result<u32, Diagnostic> = rt_compile(mut rt, """
 let total = 0;
 for (let i = 1; i <= 10; i++) { total += i }
@@ -231,7 +231,7 @@ return total
 
 test "runtime: a compile failure is Err and becomes the last outcome" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         let compiled: Result<u32, Diagnostic> = rt_compile(mut rt, "return (")
         match compiled {
             .Ok(_) => assert false,
@@ -255,7 +255,7 @@ test "runtime: a compile failure is Err and becomes the last outcome" {
 
 test "runtime: rt_set_bindings_json installs globals a program can read" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         rt_set_bindings_json(mut rt, "{\"x\": 40, \"y\": 2}")
         let sum: OutcomeData = rt_eval(mut rt, "return x + y")
         assert sum.ok
@@ -278,7 +278,7 @@ test "runtime: rt_set_bindings_json installs globals a program can read" {
 
 test "runtime: unusable bindings JSON refuses the run instead of trapping" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         rt_set_bindings_json(mut rt, "[1, 2]")
         let array_bind: OutcomeData = rt_eval(mut rt, "return 1")
         assert !array_bind.ok
@@ -301,7 +301,7 @@ test "runtime: unusable bindings JSON refuses the run instead of trapping" {
 
 test "runtime: rt_set_limits accepts usable budgets and records them" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         assert rt_set_limits(mut rt, diag_limits_default()) is .None
 
         let fast: VmLimits = diag_limits_default()
@@ -344,7 +344,7 @@ test "runtime: rt_set_limits accepts usable budgets and records them" {
 
 test "runtime: rt_set_limits rejects zero budgets and out-of-range depth" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
 
         let no_time: VmLimits = diag_limits_default()
         no_time.has_timeout_ms = true
@@ -393,7 +393,7 @@ test "runtime: rt_set_limits rejects zero budgets and out-of-range depth" {
 
 test "runtime: max_steps stops a runaway loop with StepExceeded" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         assert rt_set_limits(mut rt, trt_steps(200000u64)) is .None
         let out: OutcomeData = rt_eval(mut rt, """
 while (true) { }
@@ -409,7 +409,7 @@ while (true) { }
 
 test "runtime: max_source_bytes refuses oversized source with a parse error" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         assert rt_set_limits(mut rt, trt_source(32u64)) is .None
         let out: OutcomeData = rt_eval(mut rt, "return 1 // padding padding padding")
         assert !out.ok
@@ -423,7 +423,7 @@ test "runtime: max_source_bytes refuses oversized source with a parse error" {
 
 test "runtime: max_output_bytes truncates the value and flags the outcome" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         assert rt_set_limits(mut rt, trt_output(16u64)) is .None
         let big: OutcomeData = rt_eval(mut rt, "return \"0123456789\".repeat(20)")
         assert big.ok
@@ -438,7 +438,7 @@ test "runtime: max_output_bytes truncates the value and flags the outcome" {
 
 test "runtime: max_heap_bytes stops a growing array with MemoryLimitExceeded" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         assert rt_set_limits(mut rt, trt_heap(1000000u64)) is .None
         let out: OutcomeData = rt_eval(mut rt, """
 let a = [];
@@ -457,7 +457,7 @@ a.length
 
 test "runtime: a session keeps closure state across calls and survives failures" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = trt_session(trt_counter_source())
+        let rt: Runtime = trt_session(trt_counter_source())
         assert rt.is_session
         assert rt.has_active_vm
         assert trt_result(mut rt, "step", "[]") == "1"
@@ -480,7 +480,7 @@ test "runtime: a session keeps closure state across calls and survives failures"
 
 test "runtime: rt_session_eval_module runs a module inside the live session" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = trt_session(trt_counter_source())
+        let rt: Runtime = trt_session(trt_counter_source())
         assert trt_result(mut rt, "step", "[]") == "1"
         // A module that does not compile is reported and never touches the live VM.
         let bad: OutcomeData = rt_session_eval_module(mut rt, "bad-module", "return (")
@@ -510,7 +510,7 @@ test "runtime: rt_session_eval_module runs a module inside the live session" {
 
 test "runtime: a session snapshot round-trips into a fresh runtime and continues" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = trt_session(trt_counter_source())
+        let rt: Runtime = trt_session(trt_counter_source())
         assert trt_result(mut rt, "step", "[]") == "1"
         assert trt_result(mut rt, "step", "[]") == "2"
         let bytes: Vec<u8> = trt_snapshot(rt)
@@ -521,11 +521,11 @@ test "runtime: a session snapshot round-trips into a fresh runtime and continues
         assert bytes[3u64] == 0x31u8
         let version: u32 = bytes[4u64].to_u32() | (bytes[5u64].to_u32() << 8u32) | (bytes[6u64].to_u32() << 16u32) | (bytes[7u64].to_u32() << 24u32)
         assert version == 1u32
-        let fresh: PsRuntime = rt_new()
+        let fresh: Runtime = rt_new()
         trt_restore(mut fresh, bytes)
         assert trt_result(mut fresh, "step", "[]") == "3"
         assert trt_result(mut fresh, "get", "[]") == "3"
-        let idle: PsRuntime = rt_new()
+        let idle: Runtime = rt_new()
         let refused: Result<Vec<u8>, str> = rt_snapshot_to_bytes(idle)
         assert refused is .Err(_)
     }
@@ -533,11 +533,11 @@ test "runtime: a session snapshot round-trips into a fresh runtime and continues
 
 test "runtime: a tampered or truncated snapshot is refused and a clean one restores" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = trt_session(trt_counter_source())
+        let rt: Runtime = trt_session(trt_counter_source())
         assert trt_result(mut rt, "step", "[]") == "1"
         assert trt_result(mut rt, "step", "[]") == "2"
         let bytes: Vec<u8> = trt_snapshot(rt)
-        let target: PsRuntime = rt_new()
+        let target: Runtime = rt_new()
 
         let payload: Vec<u8> = bytes.clone()
         let old: u8 = payload[20u64]
@@ -562,7 +562,7 @@ test "runtime: a tampered or truncated snapshot is refused and a clean one resto
 
 test "runtime: a resumable run that needs no host call finishes with no pending call" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         let out: OutcomeData = rt_eval_resumable(mut rt, "return 7")
         assert out.ok
         assert out.value_json == "7"
@@ -599,7 +599,7 @@ priv layer TrtSuspendOs: ps.OsAbi {
 
 test "host: host_pending_calls_json handles empty lists, settled calls, and escaping" {
     provide { std.sys.SystemClock } {
-        let idle: PsRuntime = rt_new()
+        let idle: Runtime = rt_new()
         assert rt_pending_calls_json(idle) == "[]"
 
         let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
@@ -638,7 +638,7 @@ const first = await Promise.all([run("a"), run("b")]);
 const second = await Promise.all([run("c"), run("d")]);
 return first.concat(second);
 """
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         rt_register_host_fn(mut rt, "job", 1u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
         let s1: OutcomeData = rt_eval_resumable_batch(mut rt, src)
         assert s1.ok
@@ -650,7 +650,7 @@ return first.concat(second);
         assert rt_pending_calls_json(rt) == "[{\"call_id\":2,\"path\":\"job\",\"args\":[\"b\"]}]"
 
         let snap: Vec<u8> = trt_snapshot(rt)
-        let restored: PsRuntime = rt_new()
+        let restored: Runtime = rt_new()
         rt_register_host_fn(mut restored, "job", 1u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
         trt_restore(mut restored, snap)
         assert restored.active_vm.batch_calls
@@ -667,12 +667,12 @@ return first.concat(second);
         assert done.value_json == "[1,2,3,4]"
         assert rt_pending_calls_json(restored) == "[]"
 
-        let plain: PsRuntime = rt_new()
+        let plain: Runtime = rt_new()
         rt_register_host_fn(mut plain, "job", 1u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
         let p1: OutcomeData = rt_eval_resumable(mut plain, "return await job(\"x\")")
         assert p1.ok && !plain.active_vm.batch_calls
         let psnap: Vec<u8> = trt_snapshot(plain)
-        let pfresh: PsRuntime = rt_new()
+        let pfresh: Runtime = rt_new()
         rt_register_host_fn(mut pfresh, "job", 1u32, flags, HOST_MIN_INDIRECT_FP, 0u64)
         trt_restore(mut pfresh, psnap)
         assert !pfresh.active_vm.batch_calls

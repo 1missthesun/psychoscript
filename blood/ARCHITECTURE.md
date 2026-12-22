@@ -6,7 +6,7 @@ The `blood/` workspace is split along real capability and FFI boundaries. Use `b
 
 | Package | Path | Namespace | Capabilities | FFI | Role |
 | --- | --- | --- | --- | --- | --- |
-| `psychoscript` | `psychoscript/` | `ps` | `[]` (`test_caps: [.Clock]`) | none | Pure-Blood VM, compiler, parser, GC, snapshots, `ps.run_pure*`, `ps.compile_*`, `ps.OsAbi`, `ps.NoOs`, and internal `ps.abi_*` helpers (`PsRuntime` stays opaque). |
+| `psychoscript` | `psychoscript/` | `ps` | `[]` (`test_caps: [.Clock]`) | none | Pure-Blood VM, compiler, parser, GC, snapshots, `ps.run_pure*`, `ps.compile_*`, `ps.OsAbi`, `ps.NoOs`, and internal `ps.abi_*` helpers (`Runtime` stays opaque). |
 | `psychoscript.host` | `psychoscript/host/` | `ps.host` | `[.Fs, .Env, .Random, .Process, .Net]` | none | Pure-Blood `std.sys.*` OS leaves, `ps.StdSysOs`, and `ps.run*` entry points. |
 | `psychoscript.ffi` | `psychoscript/ffi/` | `ps.ffi` | `[.Fs, .Env, .Random, .Net, .Process, .Clock]` | `ps_*` (`c/host_trampoline.c`, Linux/macOS) | C11 shared library (`ps_*`), `ps.PsHostAbi`, `ps.CAbiOs`, and `ps.DirectOs` / `ps.run_direct*` (via `std.sys.spawn_io`). |
 | `psychoscript-cli` | `psychoscript-cli/` | `ps_cli` | `[.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process]` | none | Native CLI (`ps_cli.main`) wired to `ps.StdSysOs`. |
@@ -87,7 +87,7 @@ Compiled bytecode never crosses the wire. The payload stores source text, module
 
 ## C11 ABI (`psychoscript/ffi/src/abi.blood` -> `psychoscript_blood.h`)
 
-ABI version is `1` (`ps_abi_version`). Each runtime handle is a `std.hot` shared box around the opaque `ps.PsRuntime`, claimed exclusively for the duration of a call. `psychoscript/ffi/c/host_trampoline.c` (260 lines, standard C11 headers only) contains only the 6 indirect callback trampolines, the 3 thread-local `>64 KiB` reply helpers, and the 11 `PS_GUARD` wrappers translating Blood `0.0.18`'s public `--cdylib` trap API (`blood_cdylib_last_trap()` / `blood_last_trap_msg()`) to `PS_ERR_TRAP` (`-6`). Negative status codes:
+ABI version is `1` (`ps_abi_version`). Each runtime handle is a `std.hot` shared box around the opaque `ps.Runtime`, claimed exclusively for the duration of a call. `psychoscript/ffi/c/host_trampoline.c` (260 lines, standard C11 headers only) contains only the 6 indirect callback trampolines, the 3 thread-local `>64 KiB` reply helpers, and the 11 `PS_GUARD` wrappers translating Blood `0.0.18`'s public `--cdylib` trap API (`blood_cdylib_last_trap()` / `blood_last_trap_msg()`) to `PS_ERR_TRAP` (`-6`). Negative status codes:
 
 - `-1` (`PS_ERR_HANDLE`): invalid, zero, or closed handle.
 - `-2` (`PS_ERR_BUSY`): handle is currently borrowed on another thread.

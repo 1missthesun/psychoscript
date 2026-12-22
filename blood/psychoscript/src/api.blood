@@ -65,9 +65,9 @@ pub fn ps.Labels.any_prefixed(l: ps.Labels, prefix: str) -> bool {
 }
 
 pub fn ps.Labels.union(a: ps.Labels, b: ps.Labels) -> ps.Labels {
-    let all: Vec<str> = []
-    for i in 0..a.items.len() { all.push(a.items[i].clone()) }
-    for i in 0..b.items.len() { all.push(b.items[i].clone()) }
+    let all: Vec<str> = Vec.with_capacity<str>(a.items.len() + b.items.len())
+    for item in a.items { all.push(item.clone()) }
+    for item in b.items { all.push(item.clone()) }
     ps.labels(all)
 }
 

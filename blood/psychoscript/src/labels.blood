@@ -213,50 +213,7 @@ priv fn lbl_config_default() -> LabelConfig {
 }
 
 priv fn lbl_config_clone(c: LabelConfig) -> LabelConfig {
-    let pick: Vec<str> = []
-    for i in 0..c.pick_prefixes.len() { pick.push(c.pick_prefixes[i].clone()) }
-    let refp: Vec<str> = []
-    for i in 0..c.refuse_prefixes.len() { refp.push(c.refuse_prefixes[i].clone()) }
-    let abp: Vec<str> = []
-    for i in 0..c.abort_prefixes.len() { abp.push(c.abort_prefixes[i].clone()) }
-    let ab_sug: Vec<str> = []
-    for i in 0..c.abort_suggestions.len() { ab_sug.push(c.abort_suggestions[i].clone()) }
-    let tp: Vec<str> = []
-    for i in 0..c.take_prefixes.len() { tp.push(c.take_prefixes[i].clone()) }
-    let drs: Vec<DeriveRule> = []
-    for i in 0..c.derive_rules.len() {
-        let sugs: Vec<str> = []
-        for j in 0..c.derive_rules[i].suggestions.len() {
-            sugs.push(c.derive_rules[i].suggestions[j].clone())
-        }
-        drs.push(DeriveRule {
-            op: c.derive_rules[i].op.clone()
-            label_prefix: c.derive_rules[i].label_prefix.clone()
-            tag: c.derive_rules[i].tag
-            give_json: c.derive_rules[i].give_json.clone()
-            fail_kind: c.derive_rules[i].fail_kind.clone()
-            fail_msg: c.derive_rules[i].fail_msg.clone()
-            suggestions: move sugs
-        })
-    }
-    LabelConfig {
-        enabled: c.enabled
-        decide_cb: c.decide_cb
-        decide_user_data: c.decide_user_data
-        derive_cb: c.derive_cb
-        derive_user_data: c.derive_user_data
-        pick_prefixes: move pick
-        refuse_prefixes: move refp
-        refuse_kind: c.refuse_kind.clone()
-        abort_prefixes: move abp
-        abort_kind: c.abort_kind.clone()
-        abort_msg: c.abort_msg.clone()
-        abort_suggestions: move ab_sug
-        take_prefixes: move tp
-        take_answer: c.take_answer
-        derive_rules: move drs
-        record_events: c.record_events
-    }
+    c.clone()
 }
 
 priv fn lbl_table_new() -> LabelTable {

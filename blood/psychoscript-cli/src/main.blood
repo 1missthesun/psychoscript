@@ -440,7 +440,7 @@ priv fn cli_write_line(line: str) needs { std.sys.Stdio } {
 /// envelope (megabytes for a large result) only to write it once. `abi_outcome_out` takes the same
 /// path for the C11 ABI. Only the blank outcome that precedes the first run has no JSON text banked
 /// yet, and only that path builds it.
-priv fn cli_write_envelope(rt: ps.PsRuntime) needs { std.sys.Stdio } {
+priv fn cli_write_envelope(rt: ps.Runtime) needs { std.sys.Stdio } {
     try {
         ps.rt_write_outcome_line(rt)?
     } catch {
@@ -470,7 +470,7 @@ priv fn cli_fixed3(x: f64) -> str {
 
 /// Runs `source` on a fresh runtime and prints the outcome envelope.
 priv fn cli_eval(source: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Stdio } {
-    let rt: ps.PsRuntime = ps.rt_new()
+    let rt: ps.Runtime = ps.rt_new()
     let outcome: ps.OutcomeData = ps.rt_eval(mut rt, source)
     cli_write_envelope(rt)
     if outcome.ok { 0u8 } else { 1u8 }
@@ -482,7 +482,7 @@ priv fn cli_file(path: str) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Code
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),
     }
-    let rt: ps.PsRuntime = ps.rt_new()
+    let rt: ps.Runtime = ps.rt_new()
     ps.rt_register_bench_tools(mut rt)
     let outcome: ps.OutcomeData = ps.rt_eval(mut rt, source)
     cli_write_envelope(rt)
@@ -497,7 +497,7 @@ priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { ps.H
         .Some(value) => value,
         .None => return cli_fail("psychoscript: cannot read ${path}"),
     }
-    let rt: ps.PsRuntime = ps.rt_new()
+    let rt: ps.Runtime = ps.rt_new()
     ps.rt_register_bench_tools(mut rt)
     let prog_id: u32 = 0u32
     if compiled {

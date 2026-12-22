@@ -437,7 +437,7 @@ priv fn bi_jr_is_digit(c: u8) -> bool {
 }
 
 priv fn bi_jr_is_hex(c: u8) -> bool {
-    bi_jr_is_digit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8)
+    std.enc.hex_nibble(c) is .Some(_)
 }
 
 priv fn bi_jr_first_char(s: str, at: u64) -> str {

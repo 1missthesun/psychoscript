@@ -933,10 +933,10 @@ priv fn sjson_skip_ws(bs: [u8], pos: u64) -> u64 {
 }
 
 priv fn sjson_hex_digit(b: u8) -> Option<u32> {
-    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
-    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
-    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
-    .None
+    match std.enc.hex_nibble(b) {
+        .Some(v) => .Some(v.to_u32()),
+        .None => .None,
+    }
 }
 
 priv fn sjson_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {

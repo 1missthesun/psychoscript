@@ -1,6 +1,6 @@
 /// PsychoScript C11 ABI: the 22 `ps_*` entry points a C host links against.
 ///
-/// A handle is a `std.hot` shared box around one `PsRuntime`, so any thread may claim the runtime
+/// A handle is a `std.hot` shared box around one `Runtime`, so any thread may claim the runtime
 /// exclusively for the duration of one call. Every function here is a service root: it validates
 /// its handle, its UTF-8 text slices and its scalar arguments before touching the runtime, answers
 /// a `PS_ERR_*` code instead of trapping, and provides the clock services the runtime needs.
@@ -80,8 +80,8 @@ pub fn abi_text(src: [u8]) -> Option<str> {
 }
 
 /// Puts the runtime back on `handle`; `false` means the handle was closed while it was taken.
-pub fn abi_store(handle: u64, move held: PsRuntime) -> bool {
-    match std.hot.try_box_put<PsRuntime>(handle, move held) {
+pub fn abi_store(handle: u64, move held: Runtime) -> bool {
+    match std.hot.try_box_put<Runtime>(handle, move held) {
         .None => true,
         .Some(lost) => {
             lost.closed = true
@@ -91,15 +91,15 @@ pub fn abi_store(handle: u64, move held: PsRuntime) -> bool {
     }
 }
 
-pub fn abi_finish_i64(handle: u64, move held: PsRuntime, code: i64) -> i64 {
+pub fn abi_finish_i64(handle: u64, move held: Runtime, code: i64) -> i64 {
     if abi_store(handle, move held) { code } else { PS_ERR_HANDLE }
 }
 
-pub fn abi_finish_i32(handle: u64, move held: PsRuntime, code: i32) -> i32 {
+pub fn abi_finish_i32(handle: u64, move held: Runtime, code: i32) -> i32 {
     if abi_store(handle, move held) { code } else { PS_ERR_HANDLE.to_i32() }
 }
 
-pub fn abi_finish_u64(handle: u64, move held: PsRuntime, code: u64) -> u64 {
+pub fn abi_finish_u64(handle: u64, move held: Runtime, code: u64) -> u64 {
     if abi_store(handle, move held) { code } else { 0u64 }
 }
 
@@ -137,7 +137,7 @@ priv fn abi_make_limits(flags: u32, max_steps: u64, timeout_ms: u64, max_heap_by
     }
 }
 
-pub fn abi_apply_limits(mut held: PsRuntime, flags: u32, max_steps: u64, timeout_ms: u64, max_heap_bytes: u64, max_value_depth: u32, max_output_bytes: u64, max_source_bytes: u64, slice_ms: u64) -> i32 {
+pub fn abi_apply_limits(mut held: Runtime, flags: u32, max_steps: u64, timeout_ms: u64, max_heap_bytes: u64, max_value_depth: u32, max_output_bytes: u64, max_source_bytes: u64, slice_ms: u64) -> i32 {
     if (flags & ABI_LIMIT_KNOWN) != flags { return PS_ERR_ARG.to_i32() }
     let lim: VmLimits = abi_make_limits(flags, max_steps, timeout_ms, max_heap_bytes, max_value_depth, max_output_bytes, max_source_bytes, slice_ms)
     match rt_set_limits(mut held, lim) {
@@ -146,7 +146,7 @@ pub fn abi_apply_limits(mut held: PsRuntime, flags: u32, max_steps: u64, timeout
     }
 }
 
-pub fn abi_apply_limits_ext(mut held: PsRuntime, ext_flags: u32, max_objects: u64, max_strings: u64, max_result_bytes: u64, max_array_length: u64) -> i32 {
+pub fn abi_apply_limits_ext(mut held: Runtime, ext_flags: u32, max_objects: u64, max_strings: u64, max_result_bytes: u64, max_array_length: u64) -> i32 {
     if (ext_flags & ABI_EXT_LIMIT_KNOWN) != ext_flags { return PS_ERR_ARG.to_i32() }
     let lim: VmLimits = vm_limits_copy(held.limits)
     lim.has_max_objects = (ext_flags & ABI_EXT_LIMIT_MAX_OBJECTS) != 0u32
@@ -174,7 +174,7 @@ priv fn abi_opt_limit_name(src: [u8]) -> Result<Option<str>, i32> {
     }
 }
 
-pub fn abi_apply_limit_names(mut held: PsRuntime, max_objects: [u8], max_strings: [u8], max_heap_bytes: [u8], max_result_bytes: [u8]) -> i32 {
+pub fn abi_apply_limit_names(mut held: Runtime, max_objects: [u8], max_strings: [u8], max_heap_bytes: [u8], max_result_bytes: [u8]) -> i32 {
     let mo: Option<str> = match abi_opt_limit_name(max_objects) { .Ok(v) => v, .Err(c) => return c }
     let ms: Option<str> = match abi_opt_limit_name(max_strings) { .Ok(v) => v, .Err(c) => return c }
     let mh: Option<str> = match abi_opt_limit_name(max_heap_bytes) { .Ok(v) => v, .Err(c) => return c }
@@ -192,7 +192,7 @@ pub fn abi_apply_limit_names(mut held: PsRuntime, max_objects: [u8], max_strings
     }
 }
 
-pub fn abi_apply_translate(mut held: PsRuntime, functions_mode: u32, promises_mode: u32) -> i32 {
+pub fn abi_apply_translate(mut held: Runtime, functions_mode: u32, promises_mode: u32) -> i32 {
     if functions_mode > 3u32 { return PS_ERR_ARG.to_i32() }
     if promises_mode > 1u32 { return PS_ERR_ARG.to_i32() }
     let cfg: TranslateCfg = TranslateCfg { functions_mode: functions_mode, promises_mode: promises_mode }
@@ -200,7 +200,7 @@ pub fn abi_apply_translate(mut held: PsRuntime, functions_mode: u32, promises_mo
     0i32
 }
 
-pub fn abi_register_host_fn(mut held: PsRuntime, name: [u8], arity: u32, flags: u32, cb_fn: u64, user_data: u64) -> i32 {
+pub fn abi_register_host_fn(mut held: Runtime, name: [u8], arity: u32, flags: u32, cb_fn: u64, user_data: u64) -> i32 {
     let s: str = match abi_text(name) {
         .Some(value) => value,
         .None => return PS_ERR_ARG.to_i32(),
@@ -210,7 +210,7 @@ pub fn abi_register_host_fn(mut held: PsRuntime, name: [u8], arity: u32, flags: 
     0i32
 }
 
-pub fn abi_register_namespace(mut held: PsRuntime, name: [u8], keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) -> i32 {
+pub fn abi_register_namespace(mut held: Runtime, name: [u8], keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) -> i32 {
     let s: str = match abi_text(name) {
         .Some(value) => value,
         .None => return PS_ERR_ARG.to_i32(),
@@ -220,7 +220,7 @@ pub fn abi_register_namespace(mut held: PsRuntime, name: [u8], keys_cb: u64, res
     0i32
 }
 
-pub fn abi_set_bindings(mut held: PsRuntime, json: [u8]) -> i32 {
+pub fn abi_set_bindings(mut held: Runtime, json: [u8]) -> i32 {
     let s: str = match abi_text(json) {
         .Some(value) => value,
         .None => return PS_ERR_ARG.to_i32(),
@@ -235,14 +235,14 @@ pub fn abi_set_bindings(mut held: PsRuntime, json: [u8]) -> i32 {
 /// `rt_outcome_envelope` answers an owned `str`, so routing through it clones the whole envelope
 /// (megabytes for a large result) only for `abi_write_out` to read it once. The blank outcome that
 /// precedes the first run has no JSON text banked yet, and only that path builds it.
-pub fn abi_outcome_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 {
+pub fn abi_outcome_out(mut held: Runtime, mut out_buf: [u8]) -> i64 {
     if held.last_outcome_json.len() == 0u64 {
         held.last_outcome_json = diag_outcome_to_json(held.last_outcome)
     }
     abi_write_out(held.last_outcome_json, mut out_buf)
 }
 
-pub fn abi_eval(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn abi_eval(mut held: Runtime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let s: str = match abi_text(source) {
         .Some(value) => value,
         .None => return PS_ERR_ARG,
@@ -252,7 +252,7 @@ pub fn abi_eval(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 nee
     abi_outcome_out(mut held, mut out_buf)
 }
 
-pub fn abi_eval_compiled(mut held: PsRuntime, prog_id: u32, mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn abi_eval_compiled(mut held: Runtime, prog_id: u32, mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let count: u64 = held.compiled.len()
     if prog_id.to_u64() >= count { return PS_ERR_ARG }
     let ran: OutcomeData = rt_eval_compiled(mut held, prog_id)
@@ -260,7 +260,7 @@ pub fn abi_eval_compiled(mut held: PsRuntime, prog_id: u32, mut out_buf: [u8]) -
     abi_outcome_out(mut held, mut out_buf)
 }
 
-pub fn abi_eval_resumable(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn abi_eval_resumable(mut held: Runtime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let s: str = match abi_text(source) {
         .Some(value) => value,
         .None => return PS_ERR_ARG,
@@ -270,7 +270,7 @@ pub fn abi_eval_resumable(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) 
     abi_outcome_out(mut held, mut out_buf)
 }
 
-pub fn abi_compile(mut held: PsRuntime, source: [u8]) -> i64 {
+pub fn abi_compile(mut held: Runtime, source: [u8]) -> i64 {
     let s: str = match abi_text(source) {
         .Some(value) => value,
         .None => return PS_ERR_ARG,
@@ -282,12 +282,12 @@ pub fn abi_compile(mut held: PsRuntime, source: [u8]) -> i64 {
     }
 }
 
-pub fn abi_pending(held: PsRuntime, mut out_buf: [u8]) -> i64 {
+pub fn abi_pending(held: Runtime, mut out_buf: [u8]) -> i64 {
     let json: str = rt_pending_call_json(held)
     abi_write_out(json, mut out_buf)
 }
 
-pub fn abi_resume(mut held: PsRuntime, call_id: u64, is_err: u32, err_kind: [u8], val_json: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn abi_resume(mut held: Runtime, call_id: u64, is_err: u32, err_kind: [u8], val_json: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let kind: str = match abi_text(err_kind) {
         .Some(value) => value,
         .None => return PS_ERR_ARG,
@@ -306,7 +306,7 @@ pub fn abi_resume(mut held: PsRuntime, call_id: u64, is_err: u32, err_kind: [u8]
 /// promise whose one dependent still sits in `Heap.prom_r0` would otherwise lose that dependent,
 /// its handlers and its derived promise across a snapshot. The flush is skipped when there is no
 /// active run, because `rt_snapshot_to_bytes` refuses that runtime before reading the heap.
-pub fn abi_snapshot_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 {
+pub fn abi_snapshot_out(mut held: Runtime, mut out_buf: [u8]) -> i64 {
     if held.has_active_vm {
         heap_flush_prom_r0(mut held.active_vm.heap)
     }
@@ -317,7 +317,7 @@ pub fn abi_snapshot_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 {
     }
 }
 
-pub fn abi_snapshot_in(mut held: PsRuntime, snap: [u8]) -> i32 needs { std.sys.Clock } {
+pub fn abi_snapshot_in(mut held: Runtime, snap: [u8]) -> i32 needs { std.sys.Clock } {
     if snap.len() == 0u64 || snap.len() > 67_108_864u64 { return PS_ERR_ARG.to_i32() }
     match rt_snapshot_from_bytes(mut held, snap) {
         .None => 0i32,
@@ -325,7 +325,7 @@ pub fn abi_snapshot_in(mut held: PsRuntime, snap: [u8]) -> i32 needs { std.sys.C
     }
 }
 
-pub fn abi_session_start(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn abi_session_start(mut held: Runtime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let s: str = match abi_text(source) {
         .Some(value) => value,
         .None => return PS_ERR_ARG,
@@ -335,7 +335,7 @@ pub fn abi_session_start(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -
     abi_outcome_out(mut held, mut out_buf)
 }
 
-pub fn abi_session_call(mut held: PsRuntime, name: [u8], args_json: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn abi_session_call(mut held: Runtime, name: [u8], args_json: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let fn_name: str = match abi_text(name) {
         .Some(value) => value,
         .None => return PS_ERR_ARG,
@@ -349,7 +349,7 @@ pub fn abi_session_call(mut held: PsRuntime, name: [u8], args_json: [u8], mut ou
     abi_outcome_out(mut held, mut out_buf)
 }
 
-pub fn abi_session_module(mut held: PsRuntime, name: [u8], source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+pub fn abi_session_module(mut held: Runtime, name: [u8], source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let module_name: str = match abi_text(name) {
         .Some(value) => value,
         .None => return PS_ERR_ARG,
@@ -363,9 +363,9 @@ pub fn abi_session_module(mut held: PsRuntime, name: [u8], source: [u8], mut out
     abi_outcome_out(mut held, mut out_buf)
 }
 
-/// Internal embedding helpers keeping `PsRuntime`, `LabelConfig`, `VmLimits`, `StdConfig`, and
+/// Internal embedding helpers keeping `Runtime`, `LabelConfig`, `VmLimits`, `StdConfig`, and
 /// `SJsonDoc` internals private to `psychoscript`.
-pub fn abi_set_label_hook(mut held: PsRuntime, enabled: u32, decide_cb: u64, decide_user_data: u64) -> i32 {
+pub fn abi_set_label_hook(mut held: Runtime, enabled: u32, decide_cb: u64, decide_user_data: u64) -> i32 {
     let cfg: LabelConfig = lbl_config_clone(held.label_cfg)
     cfg.enabled = enabled != 0u32
     cfg.decide_cb = decide_cb
@@ -374,7 +374,7 @@ pub fn abi_set_label_hook(mut held: PsRuntime, enabled: u32, decide_cb: u64, dec
     0i32
 }
 
-pub fn abi_set_derive_hook(mut held: PsRuntime, pick_prefixes_json: [u8], derive_cb: u64, derive_user_data: u64) -> i32 {
+pub fn abi_set_derive_hook(mut held: Runtime, pick_prefixes_json: [u8], derive_cb: u64, derive_user_data: u64) -> i32 {
     let ptext: str = match abi_text(pick_prefixes_json) {
         .Some(v) => v,
         .None => return PS_ERR_ARG.to_i32(),
@@ -408,7 +408,7 @@ pub fn abi_set_derive_hook(mut held: PsRuntime, pick_prefixes_json: [u8], derive
     0i32
 }
 
-pub fn abi_enable_std(mut held: PsRuntime, config_json: [u8], fetch_cb: u64, fetch_user_data: u64) -> i32 {
+pub fn abi_enable_std(mut held: Runtime, config_json: [u8], fetch_cb: u64, fetch_user_data: u64) -> i32 {
     let ctext: str = match abi_text(config_json) {
         .Some(v) => v,
         .None => return PS_ERR_ARG.to_i32(),
@@ -468,7 +468,7 @@ pub fn abi_enable_std(mut held: PsRuntime, config_json: [u8], fetch_cb: u64, fet
     0i32
 }
 
-pub fn abi_set_plan_mode(mut held: PsRuntime, enabled: u32, no_clock: [u8], no_random: [u8]) -> i32 {
+pub fn abi_set_plan_mode(mut held: Runtime, enabled: u32, no_clock: [u8], no_random: [u8]) -> i32 {
     let nc: str = match abi_text(no_clock) {
         .Some(v) => v,
         .None => return PS_ERR_ARG.to_i32(),
@@ -481,22 +481,22 @@ pub fn abi_set_plan_mode(mut held: PsRuntime, enabled: u32, no_clock: [u8], no_r
     0i32
 }
 
-pub fn abi_set_max_array_length(mut held: PsRuntime, max_len: u64) -> i32 {
+pub fn abi_set_max_array_length(mut held: Runtime, max_len: u64) -> i32 {
     if max_len < 1u64 || max_len > DIAG_MAX_ALLOWED_ARRAY_LENGTH { return PS_ERR_ARG.to_i32() }
     held.limits.max_array_length = max_len
     0i32
 }
 
-pub fn abi_set_module_hook(mut held: PsRuntime, module_cb: u64, user_data: u64) {
+pub fn abi_set_module_hook(mut held: Runtime, module_cb: u64, user_data: u64) {
     rt_set_module_hook(mut held, module_cb, user_data)
 }
 
-pub fn abi_set_typescript(mut held: PsRuntime, enabled: u32) {
+pub fn abi_set_typescript(mut held: Runtime, enabled: u32) {
     rt_set_typescript(mut held, enabled != 0u32)
 }
 
-pub fn abi_heap_bytes(held: PsRuntime) -> u64 { rt_heap_bytes(held) }
-pub fn abi_gc_collect(mut held: PsRuntime) -> u64 { rt_gc_collect(mut held) }
+pub fn abi_heap_bytes(held: Runtime) -> u64 { rt_heap_bytes(held) }
+pub fn abi_gc_collect(mut held: Runtime) -> u64 { rt_gc_collect(mut held) }
 
 priv fn ps_fuzz_rng(mut s: u64) -> u64 {
     if s == 0u64 { s = 0x9e37_79b9_7f4a_7c15u64 }
@@ -506,12 +506,12 @@ priv fn ps_fuzz_rng(mut s: u64) -> u64 {
     s
 }
 
-/// Internal embedding helpers for `psychoscript-cli` (keeps `Vm` and `PsRuntime` fields private).
-pub fn rt_register_bench_tools(mut rt: PsRuntime) {
+/// Internal embedding helpers for `psychoscript-cli` (keeps `Vm` and `Runtime` fields private).
+pub fn rt_register_bench_tools(mut rt: Runtime) {
     rt_register_namespace(mut rt, "tools", 0u64, 0u64, 0u64, HOST_NATIVE_NS_TAG)
 }
 
-pub fn rt_write_outcome_line(rt: PsRuntime) needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn rt_write_outcome_line(rt: Runtime) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if rt.last_outcome_json.len() > 0u64 {
         std.sys.Stdio.write_out(rt.last_outcome_json)?
     } else {

@@ -2,7 +2,7 @@
 namespace ps
 
 priv fn ta010_rt_eval(lim: VmLimits, src: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let rt: PsRuntime = rt_new()
+    let rt: Runtime = rt_new()
     let err: Option<str> = rt_set_limits(mut rt, lim)
     assert err is .None
     rt_eval(mut rt, src)
@@ -14,7 +14,7 @@ priv fn ta010_rt_eval(lim: VmLimits, src: str) -> OutcomeData needs { ps.Host, p
 
 test "align010 #397: default max_value_depth is 256 across rt_eval and ps.run_pure" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
-        let rt: PsRuntime = rt_new()
+        let rt: Runtime = rt_new()
         assert rt.limits.max_value_depth == 256u32
         let ok256: OutcomeData = rt_eval(mut rt, "let o = 1; for (let i = 0; i < 256; i++) o = { o }; return JSON.stringify(o).length;")
         assert ok256.ok
@@ -107,7 +107,7 @@ test "align010 #379 #383: OBJECT_BYTES, STRING_BYTES, max_result_bytes, and max_
         assert out_sep.truncated
 
         // Session::start skips max_result_bytes even when limit < 4; Session::call enforces it
-        let srt: PsRuntime = rt_new()
+        let srt: Runtime = rt_new()
         let slim: VmLimits = diag_limits_default()
         slim.has_max_result_bytes = true
         slim.max_result_bytes = 2u64
@@ -138,7 +138,7 @@ test "align010 #379 #383: OBJECT_BYTES, STRING_BYTES, max_result_bytes, and max_
 test "align010 #379 #399 #404: located ObjectLimitExceeded, StringLimitExceeded, and unlocated MemoryLimitExceeded" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
         // ObjectLimitExceeded is located on inline {}, [], closure, arguments, ...rest, for..in
-        let base_rt: PsRuntime = rt_new()
+        let base_rt: Runtime = rt_new()
         let base_vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
         vm_init_builtins(mut base_vm)
         let base_objs: u64 = vm_live_objs(base_vm)
