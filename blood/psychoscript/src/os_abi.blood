@@ -9,7 +9,7 @@
 namespace ps;
 
 /// Unified internal bridge for C-ABI host callbacks and OS leaves.
-service ps.OsAbi {
+pub service ps.OsAbi {
     fn invoke(
         fp: u64,
         user_data: u64,
@@ -54,7 +54,7 @@ service ps.OsAbi {
 // 1. CAbiOs: 1:1 pass-through to `extern service PsHostAbi` (C-ABI / CLI / rt_*)
 // ---------------------------------------------------------------------------
 
-layer ps.CAbiOs: ps.OsAbi needs { PsHostAbi } {
+pub layer ps.CAbiOs: ps.OsAbi needs { PsHostAbi } {
     fn invoke(fp: u64, user_data: u64, call_id: u64, path: [u8], args_json: [u8], lent_bytes: [u8], lent_elem_kind: u32, mut out_buf: [u8]) -> i64 {
         PsHostAbi.invoke(fp, user_data, call_id, path, args_json, lent_bytes, lent_elem_kind, mut out_buf)
     }
@@ -106,7 +106,7 @@ layer ps.CAbiOs: ps.OsAbi needs { PsHostAbi } {
 // 2. NoOs: zero OS needs (used by `ps.run_pure` for Plan / Program / Fake / Check)
 // ---------------------------------------------------------------------------
 
-layer ps.NoOs: ps.OsAbi {
+pub layer ps.NoOs: ps.OsAbi {
     fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
     fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
     fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
@@ -260,7 +260,7 @@ priv fn os_mkdir_parents(path: str) needs { std.sys.Fs } {
         if i == lim || bs[i] == 47u8 {
             let dir: str = std.text.from_utf8_lossy(bs[0u64..i])
             if dir.len > 0u64 {
-                try { std.sys.Fs.create_dir(dir)? } catch { std.sys.IoError { .. } => () }
+                let _: Result<bool, std.sys.IoError> = try { std.sys.Fs.create_dir(dir)?; .Ok(true) } catch { e => .Err(e) }
             }
         }
     }
@@ -548,8 +548,8 @@ priv fn os_exec_posix_pipe(
         if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.attrs_flags(mut attrs, 2i16) }
         if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32) }
         if spawn_rc == 0i32 {
-            let acts_copy: std.sys.SpawnActions = actions.clone()
-            let attrs_copy: std.sys.SpawnAttrs = attrs.clone()
+            let acts_copy: std.sys.SpawnActions = actions
+            let attrs_copy: std.sys.SpawnAttrs = attrs
             let prog: str = argv[0u64].clone()
             spawn_rc = try {
                 std.sys.ProcSys.spawn_attrs(mut pid, prog, std.Option.Some { value: acts_copy }, std.Option.Some { value: attrs_copy }, argv, envp)?
@@ -838,10 +838,10 @@ priv fn os_exec_posix_pipe(
 priv fn os_sys_random_impl(mut out_buf: [u8]) -> i64 needs { std.sys.Random } {
     let want: u64 = out_buf.len
     if want == 0u64 { return 0i64 }
-    let bs_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(want)?) } catch { _ => .None }
-    match bs_opt {
-        .None => -1i64,
-        .Some(bs) => {
+    let bs_res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(want)?) } catch { e => .Err(e) }
+    match bs_res {
+        .Err(_) => -1i64,
+        .Ok(bs) => {
             if bs.len() < want { return -1i64 }
             for i in 0..want { out_buf[i] = bs[i] }
             0i64
@@ -949,10 +949,10 @@ priv fn os_sys_fs_remove_impl(path: [u8], recursive: i32) -> i64 needs { std.sys
 
 priv fn os_sys_dns_resolve_impl(host: [u8], mut out_buf: [u8]) -> i64 needs { std.sys.Dns } {
     let h: str = std.text.from_utf8_lossy(host)
-    let res: Option<Vec<str>> = try { .Some(std.sys.Dns.resolve(h)?) } catch { _ => .None }
+    let res: Result<Vec<str>, std.sys.DnsError> = try { .Ok(std.sys.Dns.resolve(h)?) } catch { e => .Err(e) }
     match res {
-        .None => -1i64,
-        .Some(ips) => {
+        .Err(_) => -1i64,
+        .Ok(ips) => {
             let b: std.bytes.Bytes = std.bytes.Bytes.new()
             for i in 0..ips.len() {
                 b.push_str(ips[i])
@@ -1045,7 +1045,7 @@ priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
     out
 }
 
-layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
+pub layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
     fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
     fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
     fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
@@ -1172,7 +1172,7 @@ layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std
 //    zero `WorkerProcess` coordinator serialization, zero `/tmp`, and zero `/bin/sh`)
 // ---------------------------------------------------------------------------
 
-layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+pub layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
     fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
     fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }

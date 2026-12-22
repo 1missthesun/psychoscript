@@ -15,193 +15,193 @@ namespace ps;
 // Native ids (200..=299)
 // ---------------------------------------------------------------------------
 
-const BI_OBJECT_CTOR: u32 = 200u32;
-const BI_OBJECT_STATIC: u32 = 201u32;
-const BI_OBJECT_PROTO: u32 = 202u32;
-const BI_FUNCTION_PROTO: u32 = 203u32;
-const BI_BOOLEAN_CTOR: u32 = 204u32;
-const BI_BOOLEAN_PROTO: u32 = 205u32;
-const BI_NUMBER_CTOR: u32 = 206u32;
-const BI_NUMBER_STATIC: u32 = 207u32;
-const BI_NUMBER_PROTO: u32 = 208u32;
-const BI_MATH: u32 = 209u32;
-const BI_SYMBOL_CTOR: u32 = 210u32;
-const BI_SYMBOL_PROTO: u32 = 212u32;
-const BI_ERROR_CTOR: u32 = 213u32;
-const BI_ERROR_PROTO: u32 = 214u32;
-const BI_ERROR_STATIC: u32 = 215u32;
-const BI_REFLECT: u32 = 216u32;
-const BI_CONSOLE: u32 = 217u32;
-const BI_GLOBAL_FN: u32 = 218u32;
-const BI_IMPORT_FN: u32 = 219u32;
-const BI_FUNCTION_NOOP: u32 = 220u32;
-const BI_FUNCTION_CTOR: u32 = 221u32;
-const BI_PS_MODULE: u32 = 290u32;
-const BI_PS_ITEMS: u32 = 291u32;
-const BI_PS_LABEL: u32 = 292u32;
+priv const BI_OBJECT_CTOR: u32 = 200u32;
+priv const BI_OBJECT_STATIC: u32 = 201u32;
+priv const BI_OBJECT_PROTO: u32 = 202u32;
+priv const BI_FUNCTION_PROTO: u32 = 203u32;
+priv const BI_BOOLEAN_CTOR: u32 = 204u32;
+priv const BI_BOOLEAN_PROTO: u32 = 205u32;
+priv const BI_NUMBER_CTOR: u32 = 206u32;
+priv const BI_NUMBER_STATIC: u32 = 207u32;
+priv const BI_NUMBER_PROTO: u32 = 208u32;
+priv const BI_MATH: u32 = 209u32;
+priv const BI_SYMBOL_CTOR: u32 = 210u32;
+priv const BI_SYMBOL_PROTO: u32 = 212u32;
+priv const BI_ERROR_CTOR: u32 = 213u32;
+priv const BI_ERROR_PROTO: u32 = 214u32;
+priv const BI_ERROR_STATIC: u32 = 215u32;
+priv const BI_REFLECT: u32 = 216u32;
+priv const BI_CONSOLE: u32 = 217u32;
+priv const BI_GLOBAL_FN: u32 = 218u32;
+priv const BI_IMPORT_FN: u32 = 219u32;
+priv const BI_FUNCTION_NOOP: u32 = 220u32;
+priv const BI_FUNCTION_CTOR: u32 = 221u32;
+priv const BI_PS_MODULE: u32 = 290u32;
+priv const BI_PS_ITEMS: u32 = 291u32;
+priv const BI_PS_LABEL: u32 = 292u32;
 
 // Object static operations (`data`).
-const BI_OS_KEYS: u64 = 0u64;
-const BI_OS_VALUES: u64 = 1u64;
-const BI_OS_ENTRIES: u64 = 2u64;
-const BI_OS_HAS_OWN: u64 = 3u64;
-const BI_OS_IS: u64 = 4u64;
-const BI_OS_ASSIGN: u64 = 5u64;
-const BI_OS_FREEZE: u64 = 6u64;
-const BI_OS_SEAL: u64 = 7u64;
-const BI_OS_PREVENT_EXTENSIONS: u64 = 8u64;
-const BI_OS_IS_FROZEN: u64 = 9u64;
-const BI_OS_IS_SEALED: u64 = 10u64;
-const BI_OS_IS_EXTENSIBLE: u64 = 11u64;
-const BI_OS_GET_PROTO: u64 = 12u64;
-const BI_OS_SET_PROTO: u64 = 13u64;
-const BI_OS_CREATE: u64 = 14u64;
-const BI_OS_DEFINE_PROP: u64 = 15u64;
-const BI_OS_DEFINE_PROPS: u64 = 16u64;
-const BI_OS_GET_DESC: u64 = 17u64;
-const BI_OS_GET_DESCS: u64 = 18u64;
-const BI_OS_GET_NAMES: u64 = 19u64;
-const BI_OS_GET_SYMS: u64 = 20u64;
-const BI_OS_FROM_ENTRIES: u64 = 21u64;
-const BI_OS_GROUP_BY: u64 = 22u64;
+priv const BI_OS_KEYS: u64 = 0u64;
+priv const BI_OS_VALUES: u64 = 1u64;
+priv const BI_OS_ENTRIES: u64 = 2u64;
+priv const BI_OS_HAS_OWN: u64 = 3u64;
+priv const BI_OS_IS: u64 = 4u64;
+priv const BI_OS_ASSIGN: u64 = 5u64;
+priv const BI_OS_FREEZE: u64 = 6u64;
+priv const BI_OS_SEAL: u64 = 7u64;
+priv const BI_OS_PREVENT_EXTENSIONS: u64 = 8u64;
+priv const BI_OS_IS_FROZEN: u64 = 9u64;
+priv const BI_OS_IS_SEALED: u64 = 10u64;
+priv const BI_OS_IS_EXTENSIBLE: u64 = 11u64;
+priv const BI_OS_GET_PROTO: u64 = 12u64;
+priv const BI_OS_SET_PROTO: u64 = 13u64;
+priv const BI_OS_CREATE: u64 = 14u64;
+priv const BI_OS_DEFINE_PROP: u64 = 15u64;
+priv const BI_OS_DEFINE_PROPS: u64 = 16u64;
+priv const BI_OS_GET_DESC: u64 = 17u64;
+priv const BI_OS_GET_DESCS: u64 = 18u64;
+priv const BI_OS_GET_NAMES: u64 = 19u64;
+priv const BI_OS_GET_SYMS: u64 = 20u64;
+priv const BI_OS_FROM_ENTRIES: u64 = 21u64;
+priv const BI_OS_GROUP_BY: u64 = 22u64;
 
 // Object.prototype operations (`data`).
-const BI_OP_HAS_OWN: u64 = 0u64;
-const BI_OP_IS_PROTO: u64 = 1u64;
-const BI_OP_PROP_ENUM: u64 = 2u64;
-const BI_OP_TO_STRING: u64 = 3u64;
-const BI_OP_TO_LOCALE: u64 = 4u64;
-const BI_OP_VALUE_OF: u64 = 5u64;
+priv const BI_OP_HAS_OWN: u64 = 0u64;
+priv const BI_OP_IS_PROTO: u64 = 1u64;
+priv const BI_OP_PROP_ENUM: u64 = 2u64;
+priv const BI_OP_TO_STRING: u64 = 3u64;
+priv const BI_OP_TO_LOCALE: u64 = 4u64;
+priv const BI_OP_VALUE_OF: u64 = 5u64;
 
 /// Maximum prototype-chain hops any walk follows before it answers "no", so a cycle that slipped
 /// through cannot hang the interpreter.
-const BI_CORE_PROTO_HOPS: u32 = 1024u32
+priv const BI_CORE_PROTO_HOPS: u32 = 1024u32
 
 /// Maximum `console.group` nesting depth; deeper calls stop indenting instead of overflowing.
-const BI_CORE_MAX_INDENT: u32 = 64u32
+priv const BI_CORE_MAX_INDENT: u32 = 64u32
 
 // Function.prototype operations.
-const BI_FP_TO_STRING: u64 = 0u64;
-const BI_FP_CALL: u64 = 1u64;
-const BI_FP_APPLY: u64 = 2u64;
-const BI_FP_BIND: u64 = 3u64;
+priv const BI_FP_TO_STRING: u64 = 0u64;
+priv const BI_FP_CALL: u64 = 1u64;
+priv const BI_FP_APPLY: u64 = 2u64;
+priv const BI_FP_BIND: u64 = 3u64;
 
 // Number statics / prototype.
-const BI_NS_IS_INTEGER: u64 = 0u64;
-const BI_NS_IS_FINITE: u64 = 1u64;
-const BI_NS_IS_NAN: u64 = 2u64;
-const BI_NS_IS_SAFE_INTEGER: u64 = 3u64;
-const BI_NS_PARSE_INT: u64 = 4u64;
-const BI_NS_PARSE_FLOAT: u64 = 5u64;
+priv const BI_NS_IS_INTEGER: u64 = 0u64;
+priv const BI_NS_IS_FINITE: u64 = 1u64;
+priv const BI_NS_IS_NAN: u64 = 2u64;
+priv const BI_NS_IS_SAFE_INTEGER: u64 = 3u64;
+priv const BI_NS_PARSE_INT: u64 = 4u64;
+priv const BI_NS_PARSE_FLOAT: u64 = 5u64;
 
-const BI_NP_TO_FIXED: u64 = 0u64;
-const BI_NP_TO_EXP: u64 = 1u64;
-const BI_NP_TO_PRECISION: u64 = 2u64;
-const BI_NP_TO_STRING: u64 = 3u64;
-const BI_NP_TO_LOCALE: u64 = 4u64;
-const BI_NP_VALUE_OF: u64 = 5u64;
+priv const BI_NP_TO_FIXED: u64 = 0u64;
+priv const BI_NP_TO_EXP: u64 = 1u64;
+priv const BI_NP_TO_PRECISION: u64 = 2u64;
+priv const BI_NP_TO_STRING: u64 = 3u64;
+priv const BI_NP_TO_LOCALE: u64 = 4u64;
+priv const BI_NP_VALUE_OF: u64 = 5u64;
 
 // Math operations.
-const BI_M_ABS: u64 = 0u64;
-const BI_M_ACOS: u64 = 1u64;
-const BI_M_ACOSH: u64 = 2u64;
-const BI_M_ASIN: u64 = 3u64;
-const BI_M_ASINH: u64 = 4u64;
-const BI_M_ATAN: u64 = 5u64;
-const BI_M_ATAN2: u64 = 6u64;
-const BI_M_ATANH: u64 = 7u64;
-const BI_M_CBRT: u64 = 8u64;
-const BI_M_CEIL: u64 = 9u64;
-const BI_M_CLZ32: u64 = 10u64;
-const BI_M_COS: u64 = 11u64;
-const BI_M_COSH: u64 = 12u64;
-const BI_M_EXP: u64 = 13u64;
-const BI_M_EXPM1: u64 = 14u64;
-const BI_M_FLOOR: u64 = 15u64;
-const BI_M_FROUND: u64 = 16u64;
-const BI_M_F16ROUND: u64 = 17u64;
-const BI_M_HYPOT: u64 = 18u64;
-const BI_M_IMUL: u64 = 19u64;
-const BI_M_LOG: u64 = 20u64;
-const BI_M_LOG1P: u64 = 21u64;
-const BI_M_LOG10: u64 = 22u64;
-const BI_M_LOG2: u64 = 23u64;
-const BI_M_MAX: u64 = 24u64;
-const BI_M_MIN: u64 = 25u64;
-const BI_M_POW: u64 = 26u64;
-const BI_M_RANDOM: u64 = 27u64;
-const BI_M_ROUND: u64 = 28u64;
-const BI_M_SIGN: u64 = 29u64;
-const BI_M_SIN: u64 = 30u64;
-const BI_M_SINH: u64 = 31u64;
-const BI_M_SQRT: u64 = 32u64;
-const BI_M_TAN: u64 = 33u64;
-const BI_M_TANH: u64 = 34u64;
-const BI_M_TRUNC: u64 = 35u64;
-const BI_M_SUM_PRECISE: u64 = 36u64;
+priv const BI_M_ABS: u64 = 0u64;
+priv const BI_M_ACOS: u64 = 1u64;
+priv const BI_M_ACOSH: u64 = 2u64;
+priv const BI_M_ASIN: u64 = 3u64;
+priv const BI_M_ASINH: u64 = 4u64;
+priv const BI_M_ATAN: u64 = 5u64;
+priv const BI_M_ATAN2: u64 = 6u64;
+priv const BI_M_ATANH: u64 = 7u64;
+priv const BI_M_CBRT: u64 = 8u64;
+priv const BI_M_CEIL: u64 = 9u64;
+priv const BI_M_CLZ32: u64 = 10u64;
+priv const BI_M_COS: u64 = 11u64;
+priv const BI_M_COSH: u64 = 12u64;
+priv const BI_M_EXP: u64 = 13u64;
+priv const BI_M_EXPM1: u64 = 14u64;
+priv const BI_M_FLOOR: u64 = 15u64;
+priv const BI_M_FROUND: u64 = 16u64;
+priv const BI_M_F16ROUND: u64 = 17u64;
+priv const BI_M_HYPOT: u64 = 18u64;
+priv const BI_M_IMUL: u64 = 19u64;
+priv const BI_M_LOG: u64 = 20u64;
+priv const BI_M_LOG1P: u64 = 21u64;
+priv const BI_M_LOG10: u64 = 22u64;
+priv const BI_M_LOG2: u64 = 23u64;
+priv const BI_M_MAX: u64 = 24u64;
+priv const BI_M_MIN: u64 = 25u64;
+priv const BI_M_POW: u64 = 26u64;
+priv const BI_M_RANDOM: u64 = 27u64;
+priv const BI_M_ROUND: u64 = 28u64;
+priv const BI_M_SIGN: u64 = 29u64;
+priv const BI_M_SIN: u64 = 30u64;
+priv const BI_M_SINH: u64 = 31u64;
+priv const BI_M_SQRT: u64 = 32u64;
+priv const BI_M_TAN: u64 = 33u64;
+priv const BI_M_TANH: u64 = 34u64;
+priv const BI_M_TRUNC: u64 = 35u64;
+priv const BI_M_SUM_PRECISE: u64 = 36u64;
 
 // Symbol.prototype operations.
-const BI_SYM_TO_STRING: u64 = 0u64;
-const BI_SYM_VALUE_OF: u64 = 1u64;
-const BI_SYM_DESCRIPTION: u64 = 2u64;
+priv const BI_SYM_TO_STRING: u64 = 0u64;
+priv const BI_SYM_VALUE_OF: u64 = 1u64;
+priv const BI_SYM_DESCRIPTION: u64 = 2u64;
 
 // Error constructor kinds.
-const BI_EK_ERROR: u64 = 0u64;
-const BI_EK_TYPE: u64 = 1u64;
-const BI_EK_RANGE: u64 = 2u64;
-const BI_EK_SYNTAX: u64 = 3u64;
-const BI_EK_REF: u64 = 4u64;
-const BI_EK_EVAL: u64 = 5u64;
-const BI_EK_URI: u64 = 6u64;
-const BI_EK_AGGREGATE: u64 = 7u64;
+priv const BI_EK_ERROR: u64 = 0u64;
+priv const BI_EK_TYPE: u64 = 1u64;
+priv const BI_EK_RANGE: u64 = 2u64;
+priv const BI_EK_SYNTAX: u64 = 3u64;
+priv const BI_EK_REF: u64 = 4u64;
+priv const BI_EK_EVAL: u64 = 5u64;
+priv const BI_EK_URI: u64 = 6u64;
+priv const BI_EK_AGGREGATE: u64 = 7u64;
 
 // Reflect operations.
-const BI_R_GET: u64 = 0u64;
-const BI_R_SET: u64 = 1u64;
-const BI_R_HAS: u64 = 2u64;
-const BI_R_DELETE: u64 = 3u64;
-const BI_R_OWN_KEYS: u64 = 4u64;
-const BI_R_APPLY: u64 = 5u64;
-const BI_R_CONSTRUCT: u64 = 6u64;
-const BI_R_GET_PROTO: u64 = 7u64;
-const BI_R_SET_PROTO: u64 = 8u64;
-const BI_R_DEFINE_PROP: u64 = 9u64;
-const BI_R_GET_DESC: u64 = 10u64;
-const BI_R_IS_EXTENSIBLE: u64 = 11u64;
-const BI_R_PREVENT_EXTENSIONS: u64 = 12u64;
+priv const BI_R_GET: u64 = 0u64;
+priv const BI_R_SET: u64 = 1u64;
+priv const BI_R_HAS: u64 = 2u64;
+priv const BI_R_DELETE: u64 = 3u64;
+priv const BI_R_OWN_KEYS: u64 = 4u64;
+priv const BI_R_APPLY: u64 = 5u64;
+priv const BI_R_CONSTRUCT: u64 = 6u64;
+priv const BI_R_GET_PROTO: u64 = 7u64;
+priv const BI_R_SET_PROTO: u64 = 8u64;
+priv const BI_R_DEFINE_PROP: u64 = 9u64;
+priv const BI_R_GET_DESC: u64 = 10u64;
+priv const BI_R_IS_EXTENSIBLE: u64 = 11u64;
+priv const BI_R_PREVENT_EXTENSIONS: u64 = 12u64;
 
 // console operations.
-const BI_C_LOG: u64 = 0u64;
-const BI_C_INFO: u64 = 1u64;
-const BI_C_DEBUG: u64 = 2u64;
-const BI_C_WARN: u64 = 3u64;
-const BI_C_ERROR: u64 = 4u64;
-const BI_C_DIR: u64 = 5u64;
-const BI_C_TABLE: u64 = 6u64;
-const BI_C_ASSERT: u64 = 7u64;
-const BI_C_COUNT: u64 = 8u64;
-const BI_C_COUNT_RESET: u64 = 9u64;
-const BI_C_GROUP: u64 = 10u64;
-const BI_C_GROUP_COLLAPSED: u64 = 11u64;
-const BI_C_GROUP_END: u64 = 12u64;
-const BI_C_TRACE: u64 = 13u64;
-const BI_C_TIME: u64 = 14u64;
-const BI_C_TIME_LOG: u64 = 15u64;
-const BI_C_TIME_END: u64 = 16u64;
+priv const BI_C_LOG: u64 = 0u64;
+priv const BI_C_INFO: u64 = 1u64;
+priv const BI_C_DEBUG: u64 = 2u64;
+priv const BI_C_WARN: u64 = 3u64;
+priv const BI_C_ERROR: u64 = 4u64;
+priv const BI_C_DIR: u64 = 5u64;
+priv const BI_C_TABLE: u64 = 6u64;
+priv const BI_C_ASSERT: u64 = 7u64;
+priv const BI_C_COUNT: u64 = 8u64;
+priv const BI_C_COUNT_RESET: u64 = 9u64;
+priv const BI_C_GROUP: u64 = 10u64;
+priv const BI_C_GROUP_COLLAPSED: u64 = 11u64;
+priv const BI_C_GROUP_END: u64 = 12u64;
+priv const BI_C_TRACE: u64 = 13u64;
+priv const BI_C_TIME: u64 = 14u64;
+priv const BI_C_TIME_LOG: u64 = 15u64;
+priv const BI_C_TIME_END: u64 = 16u64;
 
 // Global function operations.
-const BI_G_PARSE_INT: u64 = 0u64;
-const BI_G_PARSE_FLOAT: u64 = 1u64;
-const BI_G_IS_NAN: u64 = 2u64;
-const BI_G_IS_FINITE: u64 = 3u64;
-const BI_G_REQUIRE: u64 = 4u64;
+priv const BI_G_PARSE_INT: u64 = 0u64;
+priv const BI_G_PARSE_FLOAT: u64 = 1u64;
+priv const BI_G_IS_NAN: u64 = 2u64;
+priv const BI_G_IS_FINITE: u64 = 3u64;
+priv const BI_G_REQUIRE: u64 = 4u64;
 
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
 
 /// Registers every core global on `vm`.
-fn bi_core_setup(mut vm: Vm) {
+priv fn bi_core_setup(mut vm: Vm) {
     vm_define_global(mut vm, "undefined", SLOT_UNDEF);
     vm_define_global(mut vm, "NaN", SLOT_NAN);
     vm_define_global(mut vm, "Infinity", SLOT_INF);
@@ -226,7 +226,7 @@ fn bi_core_setup(mut vm: Vm) {
 
 /// Installs `__ps_items` and `__ps_label` after `vm_init_builtins` (above `builtin_watermark`)
 /// when labels are enabled, keeping `builtin_watermark` identical for snapshots.
-fn bi_core_install_label_globals(mut vm: Vm) {
+priv fn bi_core_install_label_globals(mut vm: Vm) {
     if !vm.labels.cfg.enabled { return }
     let items_fn: Slot = bi_core_new_native(mut vm, "__ps_items", BI_PS_ITEMS, 0i64, 2u8, false);
     let label_fn: Slot = bi_core_new_native(mut vm, "__ps_label", BI_PS_LABEL, 0i64, 2u8, false);
@@ -592,7 +592,7 @@ priv fn bi_core_setup_globals(mut vm: Vm) {
 // ---------------------------------------------------------------------------
 
 /// Runs native id `native_id` from the 200..=299 range; `data` selects the operation.
-fn bi_core_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_core_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id == BI_OBJECT_CTOR {
         return bi_core_object_construct(mut vm, args)
     }
@@ -3063,7 +3063,7 @@ priv fn bi_core_number_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot
 }
 
 /// Inserts en-US thousands commas into a plain decimal string (leaves NaN/Infinity/scientific alone).
-fn bi_core_group_decimal(s: str) -> str {
+priv fn bi_core_group_decimal(s: str) -> str {
     if s.len == 0u64 { return s.clone() }
     let neg: bool = s.byte(0u64) == 45u8
     let start: u64 = if neg { 1u64 } else { 0u64 }
@@ -3278,19 +3278,19 @@ priv fn bi_core_math_extreme(mut vm: Vm, args: Vec<Slot>, maximum: bool) -> Slot
     val_num(acc)
 }
 
-const XSUM_M_BITS: i64 = 52i64
-const XSUM_E_MASK: i64 = 2047i64
-const XSUM_M_MASK: i64 = 4503599627370495i64
-const XSUM_E_BIAS: i64 = 1023i64
-const XSUM_SIGN_U: u64 = 0x8000_0000_0000_0000u64
-const XSUM_LOW_EXP_BITS: i64 = 5i64
-const XSUM_LOW_EXP_MASK: i64 = 31i64
-const XSUM_CHUNKS: u64 = 67u64
-const XSUM_LOW_M_BITS: i64 = 32i64
-const XSUM_LOW_M_MASK: i64 = 4294967295i64
-const XSUM_CARRY_TERMS: i64 = 2047i64
+priv const XSUM_M_BITS: i64 = 52i64
+priv const XSUM_E_MASK: i64 = 2047i64
+priv const XSUM_M_MASK: i64 = 4503599627370495i64
+priv const XSUM_E_BIAS: i64 = 1023i64
+priv const XSUM_SIGN_U: u64 = 0x8000_0000_0000_0000u64
+priv const XSUM_LOW_EXP_BITS: i64 = 5i64
+priv const XSUM_LOW_EXP_MASK: i64 = 31i64
+priv const XSUM_CHUNKS: u64 = 67u64
+priv const XSUM_LOW_M_BITS: i64 = 32i64
+priv const XSUM_LOW_M_MASK: i64 = 4294967295i64
+priv const XSUM_CARRY_TERMS: i64 = 2047i64
 
-struct BiXsum {
+priv struct BiXsum {
     chunk: Vec<i64>,
     adds_until_propagate: i64,
     inf: i64,

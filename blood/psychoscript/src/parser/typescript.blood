@@ -8,16 +8,16 @@
 /// mode, while `"use strict"` immediately after erased declarations naturally promotes to strict.
 namespace ps;
 
-const TS_MAX_DEPTH: u32 = 128u32
+priv const TS_MAX_DEPTH: u32 = 128u32
 
-struct TsStripResult {
+priv struct TsStripResult {
     ok: bool
     js: str
     error: Diagnostic
     no_directive_offsets: Vec<u32>
 }
 
-struct TsSave {
+priv struct TsSave {
     lex_pos: u64
     lex_cur: Token
     lex_has_peek: bool
@@ -31,7 +31,7 @@ struct TsSave {
     failed: bool
 }
 
-struct TsStripper {
+priv struct TsStripper {
     src: str
     lex: Lexer
     prev_end: u32
@@ -2514,7 +2514,7 @@ priv fn ts_strip_expr_tail(mut st: TsStripper, expr_start: u32, stop_comma: bool
 // ---------------------------------------------------------------------------
 
 /// Strips erasable TypeScript syntax from `src`, preserving all line breaks and column offsets.
-fn ts_strip(src: str) -> TsStripResult {
+priv fn ts_strip(src: str) -> TsStripResult {
     let st: TsStripper = ts_stripper_new(src.clone())
     while st.lex.cur.kind != TOK_EOF && !st.failed {
         let before: u32 = st.lex.cur.start

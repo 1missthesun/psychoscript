@@ -10,10 +10,10 @@
 namespace ps;
 
 /// The most code units a string may hold (2^24). Longer text is clamped to this, never trapped on.
-const MAX_STRING_LEN: u64 = 16_777_216u64;
+priv const MAX_STRING_LEN: u64 = 16_777_216u64;
 
 /// The `buf_id` of an entry that stores its own `utf8`/`utf16` instead of a grow buffer.
-const STR_NO_GROW: u32 = 0xFFFF_FFFFu32;
+priv const STR_NO_GROW: u32 = 0xFFFF_FFFFu32;
 
 /// The smallest concat result that takes a buffer of its own instead of appending to the arena.
 priv const STR_GROW_MIN: u64 = 64u64;
@@ -28,7 +28,7 @@ priv const STR_ARENA_MAX: u64 = 524_288u64;
 /// One entry's text inside a grow buffer: the buffer, the offset and the byte length (which is the
 /// code-unit length too, since every grow-backed string is ASCII).
 @derive(Copy)
-struct StrGrowRef {
+priv struct StrGrowRef {
     buf_id: u32,
     off: u32,
     len: u32,
@@ -41,63 +41,63 @@ priv const STR_HASH_OFFSET: u64 = 14695981039346656037u64;
 priv const STR_HASH_PRIME: u64 = 1099511628211u64;
 
 // Well-known atoms, interned as ids 0..52 by `str_table_new` in this exact order.
-const ATOM_EMPTY: u32 = 0u32;
-const ATOM_LENGTH: u32 = 1u32;
-const ATOM_PROTOTYPE: u32 = 2u32;
-const ATOM_CONSTRUCTOR: u32 = 3u32;
-const ATOM_NAME: u32 = 4u32;
-const ATOM_MESSAGE: u32 = 5u32;
-const ATOM_STACK: u32 = 6u32;
-const ATOM_VALUE: u32 = 7u32;
-const ATOM_DONE: u32 = 8u32;
-const ATOM_NEXT: u32 = 9u32;
-const ATOM_RETURN: u32 = 10u32;
-const ATOM_THROW: u32 = 11u32;
-const ATOM_THEN: u32 = 12u32;
-const ATOM_CATCH: u32 = 13u32;
-const ATOM_FINALLY: u32 = 14u32;
-const ATOM_TO_JSON: u32 = 15u32;
-const ATOM_TO_STRING: u32 = 16u32;
-const ATOM_VALUE_OF: u32 = 17u32;
-const ATOM_PROTO: u32 = 18u32;
-const ATOM_DEFAULT: u32 = 19u32;
-const ATOM_GET: u32 = 20u32;
-const ATOM_SET: u32 = 21u32;
-const ATOM_WRITABLE: u32 = 22u32;
-const ATOM_ENUMERABLE: u32 = 23u32;
-const ATOM_CONFIGURABLE: u32 = 24u32;
-const ATOM_CAUSE: u32 = 25u32;
-const ATOM_ERRORS: u32 = 26u32;
-const ATOM_CODE: u32 = 27u32;
-const ATOM_LAST_INDEX: u32 = 28u32;
-const ATOM_INDEX: u32 = 29u32;
-const ATOM_INPUT: u32 = 30u32;
-const ATOM_GROUPS: u32 = 31u32;
-const ATOM_INDICES: u32 = 32u32;
-const ATOM_BUFFER: u32 = 33u32;
-const ATOM_BYTE_LENGTH: u32 = 34u32;
-const ATOM_BYTE_OFFSET: u32 = 35u32;
-const ATOM_BYTES_PER_ELEMENT: u32 = 36u32;
-const ATOM_SIZE: u32 = 37u32;
-const ATOM_RAW: u32 = 38u32;
-const ATOM_DESCRIPTION: u32 = 39u32;
-const ATOM_ARGUMENTS: u32 = 40u32;
-const ATOM_CALLER: u32 = 41u32;
-const ATOM_CALLEE: u32 = 42u32;
-const ATOM_SOURCE: u32 = 43u32;
-const ATOM_FLAGS: u32 = 44u32;
-const ATOM_GLOBAL: u32 = 45u32;
-const ATOM_IGNORE_CASE: u32 = 46u32;
-const ATOM_MULTILINE: u32 = 47u32;
-const ATOM_DOT_ALL: u32 = 48u32;
-const ATOM_UNICODE: u32 = 49u32;
-const ATOM_STICKY: u32 = 50u32;
-const ATOM_HAS_INDICES: u32 = 51u32;
-const ATOM_UNICODE_SETS: u32 = 52u32;
-const ATOM_BASE_COUNT: u32 = 53u32;
+priv const ATOM_EMPTY: u32 = 0u32;
+priv const ATOM_LENGTH: u32 = 1u32;
+priv const ATOM_PROTOTYPE: u32 = 2u32;
+priv const ATOM_CONSTRUCTOR: u32 = 3u32;
+priv const ATOM_NAME: u32 = 4u32;
+priv const ATOM_MESSAGE: u32 = 5u32;
+priv const ATOM_STACK: u32 = 6u32;
+priv const ATOM_VALUE: u32 = 7u32;
+priv const ATOM_DONE: u32 = 8u32;
+priv const ATOM_NEXT: u32 = 9u32;
+priv const ATOM_RETURN: u32 = 10u32;
+priv const ATOM_THROW: u32 = 11u32;
+priv const ATOM_THEN: u32 = 12u32;
+priv const ATOM_CATCH: u32 = 13u32;
+priv const ATOM_FINALLY: u32 = 14u32;
+priv const ATOM_TO_JSON: u32 = 15u32;
+priv const ATOM_TO_STRING: u32 = 16u32;
+priv const ATOM_VALUE_OF: u32 = 17u32;
+priv const ATOM_PROTO: u32 = 18u32;
+priv const ATOM_DEFAULT: u32 = 19u32;
+priv const ATOM_GET: u32 = 20u32;
+priv const ATOM_SET: u32 = 21u32;
+priv const ATOM_WRITABLE: u32 = 22u32;
+priv const ATOM_ENUMERABLE: u32 = 23u32;
+priv const ATOM_CONFIGURABLE: u32 = 24u32;
+priv const ATOM_CAUSE: u32 = 25u32;
+priv const ATOM_ERRORS: u32 = 26u32;
+priv const ATOM_CODE: u32 = 27u32;
+priv const ATOM_LAST_INDEX: u32 = 28u32;
+priv const ATOM_INDEX: u32 = 29u32;
+priv const ATOM_INPUT: u32 = 30u32;
+priv const ATOM_GROUPS: u32 = 31u32;
+priv const ATOM_INDICES: u32 = 32u32;
+priv const ATOM_BUFFER: u32 = 33u32;
+priv const ATOM_BYTE_LENGTH: u32 = 34u32;
+priv const ATOM_BYTE_OFFSET: u32 = 35u32;
+priv const ATOM_BYTES_PER_ELEMENT: u32 = 36u32;
+priv const ATOM_SIZE: u32 = 37u32;
+priv const ATOM_RAW: u32 = 38u32;
+priv const ATOM_DESCRIPTION: u32 = 39u32;
+priv const ATOM_ARGUMENTS: u32 = 40u32;
+priv const ATOM_CALLER: u32 = 41u32;
+priv const ATOM_CALLEE: u32 = 42u32;
+priv const ATOM_SOURCE: u32 = 43u32;
+priv const ATOM_FLAGS: u32 = 44u32;
+priv const ATOM_GLOBAL: u32 = 45u32;
+priv const ATOM_IGNORE_CASE: u32 = 46u32;
+priv const ATOM_MULTILINE: u32 = 47u32;
+priv const ATOM_DOT_ALL: u32 = 48u32;
+priv const ATOM_UNICODE: u32 = 49u32;
+priv const ATOM_STICKY: u32 = 50u32;
+priv const ATOM_HAS_INDICES: u32 = 51u32;
+priv const ATOM_UNICODE_SETS: u32 = 52u32;
+priv const ATOM_BASE_COUNT: u32 = 53u32;
 
 /// One string. `utf16` is empty exactly when `is_ascii` is true.
-struct StrEntry {
+priv struct StrEntry {
     utf8: str,
     utf16: Vec<u16>,
     is_ascii: bool,
@@ -113,7 +113,7 @@ struct StrEntry {
 /// shares one id. A string holding a lone surrogate is never a key (its `utf8` is lossy and
 /// would shadow the well-formed string with the same spelling); `str_eq` still compares it
 /// exactly, so only dedup, never equality, depends on interning.
-struct StrTable {
+priv struct StrTable {
     entries: Vec<StrEntry>,
     intern: Map<str, u32>,
     free_ids: Vec<u32>,
@@ -146,7 +146,7 @@ struct StrTable {
 }
 
 /// The table with all `ATOM_BASE_COUNT` atoms interned as ids `0..52`.
-fn str_table_new() -> StrTable {
+priv fn str_table_new() -> StrTable {
     let tbl: StrTable = StrTable {
         entries: std.Vec.new<StrEntry>(),
         intern: std.Map.new<str, u32>(),
@@ -239,7 +239,7 @@ priv fn str_seed_atoms(mut tbl: StrTable) {
 /// must reach the same id a literal key of the same text already holds; allocating a fresh id per
 /// key would create a property no lookup by that text ever finds. A string with a lone surrogate
 /// is never a key (its UTF-8 spelling is lossy), so it keeps its own id.
-fn str_intern_id(mut tbl: StrTable, id: u32) -> u32 {
+priv fn str_intern_id(mut tbl: StrTable, id: u32) -> u32 {
     if !str_entry_ok(tbl, id) { return ATOM_EMPTY };
     if str_len_utf16(tbl, id) == 0u64 { return ATOM_EMPTY };
     if tbl.entries[id].has_lone_surrogates { return id };
@@ -267,7 +267,7 @@ fn str_intern_id(mut tbl: StrTable, id: u32) -> u32 {
 /// Only well-formed text is a key: a `str` cannot hold a lone surrogate, so the map key is
 /// the text itself and equal keys mean equal code units. Text over `MAX_STRING_LEN` is
 /// clamped first, so a key and an entry always describe the same code units.
-fn str_intern(mut tbl: StrTable, s: str) -> u32 {
+priv fn str_intern(mut tbl: StrTable, s: str) -> u32 {
     // A string of at most MAX_STRING_LEN bytes never holds more than MAX_STRING_LEN code units,
     // so only a longer one can pass the cap and need the (rare) clamp pass.
     if s.len > MAX_STRING_LEN { return str_intern_text(mut tbl, str_clamp_utf8(s)) };
@@ -293,7 +293,7 @@ priv fn str_intern_text(mut tbl: StrTable, text: str) -> u32 {
 }
 
 /// The id of the text `b` spells, decoding malformed UTF-8 lossily.
-fn str_intern_bytes(mut tbl: StrTable, b: [u8]) -> u32 {
+priv fn str_intern_bytes(mut tbl: StrTable, b: [u8]) -> u32 {
     str_intern(mut tbl, std.text.from_utf8_lossy(b))
 }
 
@@ -308,7 +308,7 @@ fn str_intern_bytes(mut tbl: StrTable, b: [u8]) -> u32 {
 /// caller, and two costs disappear: `gc.blood` hashes no bytes of a swept value string looking for
 /// an intern key it could not have, and the text arrives in a block the next concatenation can
 /// append straight onto instead of in a per-entry allocation.
-fn str_alloc(mut tbl: StrTable, s: str) -> u32 {
+priv fn str_alloc(mut tbl: StrTable, s: str) -> u32 {
     if s.len == 0u64 { return ATOM_EMPTY };
     if s.len == 1u64 {
         // A one-byte ASCII string is a cached atom, and answering it here skips the arena, the
@@ -361,7 +361,7 @@ priv fn str_alloc_flat_ascii(mut tbl: StrTable, s: str) -> u32 {
 }
 
 /// A fresh id for `units`, the exact code units, clamped to `MAX_STRING_LEN`.
-fn str_alloc_utf16(mut tbl: StrTable, move units: Vec<u16>) -> u32 {
+priv fn str_alloc_utf16(mut tbl: StrTable, move units: Vec<u16>) -> u32 {
     let keep: u64 = str_units_keep(units);
     if keep < units.len() {
         return str_pack_units(mut tbl, str_units_prefix(units, keep));
@@ -370,7 +370,7 @@ fn str_alloc_utf16(mut tbl: StrTable, move units: Vec<u16>) -> u32 {
 }
 
 /// The UTF-8 spelling of `id` (lossy, U+FFFD for a lone surrogate), or `""` for a dead id.
-fn str_get_utf8(tbl: StrTable, id: u32) -> str {
+priv fn str_get_utf8(tbl: StrTable, id: u32) -> str {
     if !str_entry_ok(tbl, id) { return "" };
     let g: u32 = str_grow_buf(tbl, id);
     if g == STR_NO_GROW { return tbl.entries[id].utf8.clone() };
@@ -381,7 +381,7 @@ fn str_get_utf8(tbl: StrTable, id: u32) -> str {
 
 /// The length in UTF-16 code units, the number JavaScript calls `length`.
 @inline
-fn str_len_utf16(tbl: StrTable, id: u32) -> u64 {
+priv fn str_len_utf16(tbl: StrTable, id: u32) -> u64 {
     if !str_entry_ok(tbl, id) { return 0u64 };
     if str_grow_buf(tbl, id) != STR_NO_GROW { return str_grow_len(tbl, id) };
     if tbl.entries[id].is_ascii { return tbl.entries[id].utf8.len };
@@ -434,7 +434,7 @@ priv fn str_is_grow(tbl: StrTable, id: u32) -> bool {
 
 /// The ASCII bytes of a live `id`, wherever they are stored: a view of the table, never a copy.
 @inline
-fn str_ascii_view(tbl: StrTable, id: u32) -> [u8] {
+priv fn str_ascii_view(tbl: StrTable, id: u32) -> [u8] {
     let g: u32 = str_grow_buf(tbl, id);
     if g != STR_NO_GROW {
         let off: u64 = str_grow_off(tbl, id);
@@ -445,14 +445,14 @@ fn str_ascii_view(tbl: StrTable, id: u32) -> [u8] {
 }
 
 /// The code unit at `idx`, or `None` past the end.
-fn str_code_unit_at(tbl: StrTable, id: u32, idx: u64) -> Option<u16> {
+priv fn str_code_unit_at(tbl: StrTable, id: u32, idx: u64) -> Option<u16> {
     if idx >= str_len_utf16(tbl, id) { return Option.None };
     Option.Some(str_unit(tbl, id, idx))
 }
 
 /// The code point starting at `idx`: a surrogate pair reads as one scalar, and a lone
 /// surrogate reads as itself, exactly `String.prototype.codePointAt`.
-fn str_code_point_at(tbl: StrTable, id: u32, idx: u64) -> Option<u32> {
+priv fn str_code_point_at(tbl: StrTable, id: u32, idx: u64) -> Option<u32> {
     let n: u64 = str_len_utf16(tbl, id);
     if idx >= n { return Option.None };
     let hi: u16 = str_unit(tbl, id, idx);
@@ -464,7 +464,7 @@ fn str_code_point_at(tbl: StrTable, id: u32, idx: u64) -> Option<u32> {
 }
 
 /// The substring over code units `start..end`, clamped to the string's length.
-fn str_slice_utf16(mut tbl: StrTable, id: u32, start: u64, end: u64) -> u32 {
+priv fn str_slice_utf16(mut tbl: StrTable, id: u32, start: u64, end: u64) -> u32 {
     let n: u64 = str_len_utf16(tbl, id);
     let from: u64 = if start > n { n } else { start };
     let to: u64 = if end > n { n } else { end };
@@ -504,7 +504,7 @@ fn str_slice_utf16(mut tbl: StrTable, id: u32, start: u64, end: u64) -> u32 {
 /// On the first call (or any non-sole string), allocates a fresh entry via `str_concat` so any
 /// pre-loop alias keeps its original immutable text, then marks the newly allocated private grow
 /// entry as `sole_grow_id`.
-fn str_concat_sole(mut tbl: StrTable, a: u32, b: u32) -> u32 {
+priv fn str_concat_sole(mut tbl: StrTable, a: u32, b: u32) -> u32 {
     if b == ATOM_EMPTY && str_entry_ok(tbl, a) { return a };
     let ai: u64 = a.to_u64();
     let bi: u64 = b.to_u64();
@@ -544,7 +544,7 @@ fn str_concat_sole(mut tbl: StrTable, a: u32, b: u32) -> u32 {
     out
 }
 
-fn str_concat(mut tbl: StrTable, a: u32, b: u32) -> u32 {
+priv fn str_concat(mut tbl: StrTable, a: u32, b: u32) -> u32 {
     if b == ATOM_EMPTY && str_entry_ok(tbl, a) { return a };
     if a == ATOM_EMPTY && str_entry_ok(tbl, b) { return b };
     // The shape a builder loop hits most: `a` is the tail of its own grow buffer and `b` is one
@@ -775,7 +775,7 @@ priv fn str_grow_retire(mut tbl: StrTable, g: u32) {
 /// A grow-backed entry is only charged its slice here because the buffer behind it outlives the
 /// slice: `str_measured_grow_buf` names that buffer, and the collector charges every live pinned
 /// buffer once at its real length however many short slices share it.
-fn str_measured_text_bytes(tbl: StrTable, id: u32) -> u64 {
+priv fn str_measured_text_bytes(tbl: StrTable, id: u32) -> u64 {
     let at: u64 = id.to_u64();
     if at >= tbl.entries.len() || !tbl.entries[at].alive { return 0u64 };
     if at < tbl.grow_refs.len() {
@@ -788,13 +788,13 @@ fn str_measured_text_bytes(tbl: StrTable, id: u32) -> u64 {
 /// The grow buffer live entry `id` reads its text from, or `STR_NO_GROW` when it stores the text
 /// itself or its ref no longer fits its buffer. Heap-limit accounting marks the buffer through
 /// this id, so a two-byte slice of a multi-megabyte builder charges the bytes the pin list keeps.
-fn str_measured_grow_buf(tbl: StrTable, id: u32) -> u32 {
+priv fn str_measured_grow_buf(tbl: StrTable, id: u32) -> u32 {
     str_grow_buf(tbl, id)
 }
 
 /// Reclaim one swept string slot during GC, clearing its flat buffers, grow reference and
 /// interned flag, and returning `true` if it was backed by a grow buffer.
-fn str_gc_sweep_release(mut tbl: StrTable, id: u32) -> bool {
+priv fn str_gc_sweep_release(mut tbl: StrTable, id: u32) -> bool {
     let at: u64 = id.to_u64();
     if at >= tbl.entries.len() { return false };
     let was_grow: bool = false;
@@ -813,12 +813,12 @@ fn str_gc_sweep_release(mut tbl: StrTable, id: u32) -> bool {
 }
 
 /// Reclaim any grow buffers left with zero live entries after a GC sweep.
-fn str_gc_after_sweep(mut tbl: StrTable) {
+priv fn str_gc_after_sweep(mut tbl: StrTable) {
     if tbl.grow_bufs.len() > 0u64 { str_grow_reclaim(mut tbl) };
 }
 
 /// Record that `id` owns a key in `intern` (used by snapshot restore after inserting into `intern`).
-fn str_mark_interned_flag(mut tbl: StrTable, id: u32) {
+priv fn str_mark_interned_flag(mut tbl: StrTable, id: u32) {
     let at: u64 = id.to_u64();
     if at < tbl.entries.len() { tbl.entries[at].interned = true };
 }
@@ -830,7 +830,7 @@ priv fn str_grow_tick(mut tbl: StrTable) {
 }
 
 /// Whether two ids are the same sequence of code units, by value and not by id.
-fn str_eq(tbl: StrTable, a: u32, b: u32) -> bool {
+priv fn str_eq(tbl: StrTable, a: u32, b: u32) -> bool {
     if a == b { return true };
     let ai: u64 = a.to_u64();
     let bi: u64 = b.to_u64();
@@ -872,7 +872,7 @@ fn str_eq(tbl: StrTable, a: u32, b: u32) -> bool {
 
 /// `-1`, `0` or `1` as `a` sorts before, with or after `b` in UTF-16
 /// code-unit order, the order `<` uses on strings in JavaScript.
-fn str_cmp(tbl: StrTable, a: u32, b: u32) -> i32 {
+priv fn str_cmp(tbl: StrTable, a: u32, b: u32) -> i32 {
     if a == b { return 0i32 };
     let la: u64 = str_len_utf16(tbl, a);
     let lb: u64 = str_len_utf16(tbl, b);
@@ -900,7 +900,7 @@ fn str_cmp(tbl: StrTable, a: u32, b: u32) -> i32 {
 /// text) leaves the hash for this call, so building a string never pays a second pass over text
 /// that only a Map or Set key ever needs.
 @overflow(wrap)
-fn str_hash(tbl: StrTable, id: u32) -> u64 {
+priv fn str_hash(tbl: StrTable, id: u32) -> u64 {
     let at: u64 = id.to_u64();
     if at >= tbl.entries.len() { return 0u64 };
     if !tbl.entries[at].alive { return 0u64 };
@@ -938,7 +938,7 @@ fn str_hash(tbl: StrTable, id: u32) -> u64 {
 /// Map/Set lookups on the same string id pay zero hashing.
 @inline
 @overflow(wrap)
-fn str_hash_cache(mut tbl: StrTable, id: u32) -> u64 {
+priv fn str_hash_cache(mut tbl: StrTable, id: u32) -> u64 {
     let at: u64 = id.to_u64();
     if at >= tbl.entries.len() { return 0u64 };
     if !tbl.entries[at].alive { return 0u64 };
@@ -950,7 +950,7 @@ fn str_hash_cache(mut tbl: StrTable, id: u32) -> u64 {
 }
 
 /// Every code unit of `id`, as a fresh `Vec`.
-fn str_to_utf16(tbl: StrTable, id: u32) -> Vec<u16> {
+priv fn str_to_utf16(tbl: StrTable, id: u32) -> Vec<u16> {
     let n: u64 = str_len_utf16(tbl, id);
     if !str_entry_ok(tbl, id) { return std.Vec.new<u16>() };
     if str_grow_buf(tbl, id) != STR_NO_GROW {
@@ -965,13 +965,13 @@ fn str_to_utf16(tbl: StrTable, id: u32) -> Vec<u16> {
 }
 
 /// Whether `id` has no unpaired surrogate, so its UTF-8 spelling loses nothing.
-fn str_is_well_formed(tbl: StrTable, id: u32) -> bool {
+priv fn str_is_well_formed(tbl: StrTable, id: u32) -> bool {
     if !str_entry_ok(tbl, id) { return true };
     !tbl.entries[id].has_lone_surrogates
 }
 
 /// The id of the well-formed string `id` spells, with U+FFFD for each lone surrogate.
-fn str_to_well_formed(mut tbl: StrTable, id: u32) -> u32 {
+priv fn str_to_well_formed(mut tbl: StrTable, id: u32) -> u32 {
     if str_is_well_formed(tbl, id) { return id };
     let text: str = str_get_utf8(tbl, id);
     str_intern(mut tbl, text)
@@ -979,7 +979,7 @@ fn str_to_well_formed(mut tbl: StrTable, id: u32) -> u32 {
 
 /// The array index `id` spells canonically, i.e. `"0"` or a digit string without a
 /// leading zero whose value is below `0xFFFF_FFFF`, or `None`.
-fn str_parse_array_index(tbl: StrTable, id: u32) -> Option<u32> {
+priv fn str_parse_array_index(tbl: StrTable, id: u32) -> Option<u32> {
     let n: u64 = str_len_utf16(tbl, id);
     if n == 0u64 || n > 10u64 { return Option.None };
     let g: u32 = str_grow_buf(tbl, id);
@@ -1019,18 +1019,18 @@ fn str_parse_array_index(tbl: StrTable, id: u32) -> Option<u32> {
 
 /// Every code unit of the UTF-8 text `s`, with a surrogate pair for each scalar above
 /// U+FFFF. Text longer than `MAX_STRING_LEN` code units is clamped.
-fn str_utf8_to_utf16(s: str) -> Vec<u16> {
+priv fn str_utf8_to_utf16(s: str) -> Vec<u16> {
     str_utf8_to_utf16_limited(s, MAX_STRING_LEN)
 }
 
 /// The lossy UTF-8 spelling of `units`: each unpaired surrogate becomes U+FFFD and each
 /// pair becomes its scalar.
-fn str_utf16_to_utf8_lossy(units: Vec<u16>) -> str {
+priv fn str_utf16_to_utf8_lossy(units: Vec<u16>) -> str {
     std.text.from_utf8_lossy(str_encode_units(units))
 }
 
 /// The decimal id for the unsigned `n`.
-fn str_from_u32(mut tbl: StrTable, n: u32) -> u32 {
+priv fn str_from_u32(mut tbl: StrTable, n: u32) -> u32 {
     if n < 10u32 { return str_from_ascii_byte(mut tbl, 0x30u8 + n.to_u8()) };
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64);
     out.push_u64(n.to_u64());
@@ -1038,7 +1038,7 @@ fn str_from_u32(mut tbl: StrTable, n: u32) -> u32 {
 }
 
 /// The decimal id for the signed `n`, `-` included.
-fn str_from_i64(mut tbl: StrTable, n: i64) -> u32 {
+priv fn str_from_i64(mut tbl: StrTable, n: i64) -> u32 {
     if n >= 0i64 && n < 10i64 { return str_from_ascii_byte(mut tbl, 0x30u8 + n.to_u8()) };
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64);
     out.push_i64(n);
@@ -1047,7 +1047,7 @@ fn str_from_i64(mut tbl: StrTable, n: i64) -> u32 {
 
 /// The decimal id for the signed `n`, written straight into the grow arena: the digits are the
 /// text, so there is no intern lookup, no UTF-8 lossy pass and no all-ASCII scan.
-fn str_alloc_i64(mut tbl: StrTable, n: i64) -> u32 {
+priv fn str_alloc_i64(mut tbl: StrTable, n: i64) -> u32 {
     if n >= 0i64 && n < 10i64 { return str_from_ascii_byte(mut tbl, 0x30u8 + n.to_u8()) };
     let g: u32 = str_arena_ensure(mut tbl);
     let start: u64 = tbl.grow_bufs[g.to_u64()].len();
@@ -1089,7 +1089,7 @@ priv fn str_ci_slot(ai: u64, nu: u64) -> u64 {
 /// `a` ++ the decimal spelling of `n`, with the digits appended where `a` already lives: a builder
 /// that adds one number per step stays linear, and `a` itself is never mutated (only the bytes
 /// after its text are written, so its `off`/`len` still read the same text).
-fn str_concat_str_i64(mut tbl: StrTable, a: u32, n: i64) -> u32 {
+priv fn str_concat_str_i64(mut tbl: StrTable, a: u32, n: i64) -> u32 {
     // The commonest builder shape: `a` is a short flat ASCII string held in its entry and `n` is a
     // small non-negative number, so the pair fits the shared arena block as it stands. Both pieces
     // go onto that block and one slot names them in a single pass with no separate decimal_len walk.
@@ -1187,7 +1187,7 @@ fn str_concat_str_i64(mut tbl: StrTable, a: u32, n: i64) -> u32 {
 }
 
 /// The code-unit index of the first `needle` inside `hay` at or after `from`, or `-1`.
-fn str_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i64 {
+priv fn str_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i64 {
     let lh: u64 = str_len_utf16(tbl, hay);
     let ln: u64 = str_len_utf16(tbl, needle);
     let at: u64 = if from > lh { lh } else { from };
@@ -1221,7 +1221,7 @@ fn str_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i64 {
 
 /// The code-unit index of the last `needle` inside `hay` starting at or before `from`,
 /// or `-1`: `String.prototype.lastIndexOf`.
-fn str_last_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i64 {
+priv fn str_last_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i64 {
     let lh: u64 = str_len_utf16(tbl, hay);
     let ln: u64 = str_len_utf16(tbl, needle);
     let at: u64 = if from > lh { lh } else { from };
@@ -1270,7 +1270,7 @@ fn str_last_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i64 {
 /// restore starts the cache empty again. A byte at or above U+0080 is not a whole UTF-8 string on
 /// its own, so it becomes the code unit of that value.
 @inline
-fn str_from_ascii_byte(mut tbl: StrTable, b: u8) -> u32 {
+priv fn str_from_ascii_byte(mut tbl: StrTable, b: u8) -> u32 {
     if b >= 0x80u8 {
         let units: Vec<u16> = std.Vec.with_capacity<u16>(1u64);
         units.push(b.to_u16());
@@ -1291,13 +1291,13 @@ fn str_from_ascii_byte(mut tbl: StrTable, b: u8) -> u32 {
 /// Whether every code unit of `id` is below U+0080, so its UTF-8 bytes are its code units: always
 /// true for a grow-backed entry, which only ever holds ASCII.
 @inline
-fn str_is_ascii_fast(tbl: StrTable, id: u32) -> bool {
+priv fn str_is_ascii_fast(tbl: StrTable, id: u32) -> bool {
     if !str_entry_ok(tbl, id) { return false };
     tbl.entries[id].is_ascii
 }
 
 /// Append the UTF-8 bytes of `id` to `out`, from a grow buffer when it has one.
-fn str_push_to_bytes(tbl: StrTable, id: u32, mut out: std.bytes.Bytes) {
+priv fn str_push_to_bytes(tbl: StrTable, id: u32, mut out: std.bytes.Bytes) {
     if !str_entry_ok(tbl, id) { return };
     let g: u32 = str_grow_buf(tbl, id);
     if g != STR_NO_GROW {
@@ -1316,7 +1316,7 @@ fn str_push_to_bytes(tbl: StrTable, id: u32, mut out: std.bytes.Bytes) {
 /// included) itself. ASCII is its own JSON spelling byte for byte, so the clean case is one scan
 /// and two copies, and a grow-backed string is read straight out of its buffer: no `str_get_utf8`
 /// copy, no length walk.
-fn str_push_json_quoted(tbl: StrTable, id: u32, mut out: std.bytes.Bytes) -> bool {
+priv fn str_push_json_quoted(tbl: StrTable, id: u32, mut out: std.bytes.Bytes) -> bool {
     if !str_is_ascii_fast(tbl, id) { return false };
     let g: u32 = str_grow_buf(tbl, id);
     if g != STR_NO_GROW {
@@ -1360,7 +1360,7 @@ fn str_push_json_quoted(tbl: StrTable, id: u32, mut out: std.bytes.Bytes) -> boo
 
 /// Whether `id` is a live ASCII string that a property table can treat as a plain string key:
 /// non-empty and not starting with an index digit, so it needs no integer-key ordering pass.
-fn str_is_plain_non_index_ascii(tbl: StrTable, id: u32) -> bool {
+priv fn str_is_plain_non_index_ascii(tbl: StrTable, id: u32) -> bool {
     let at: u64 = id.to_u64();
     if at >= tbl.entries.len() { return false };
     if !tbl.entries[at].alive || !tbl.entries[at].is_ascii { return false };
@@ -1433,7 +1433,7 @@ priv fn str_hex_nibble(d: u8) -> u8 {
 /// A fresh id for the ASCII `xs`, without dedup: a long run takes a grow buffer so the next
 /// concatenation can append to it, a short one a plain entry, and a lone byte the cached atom
 /// `str_alloc` answers for a one-character `str`. Text over the cap is cut, never trapped on.
-fn str_alloc_from_ascii_bytes(mut tbl: StrTable, xs: [u8]) -> u32 {
+priv fn str_alloc_from_ascii_bytes(mut tbl: StrTable, xs: [u8]) -> u32 {
     if xs.len == 0u64 { return ATOM_EMPTY };
     if xs.len == 1u64 {
         // One ASCII byte is already a cached atom: answering it here skips the ASCII scan, the
@@ -1470,7 +1470,7 @@ fn str_alloc_from_ascii_bytes(mut tbl: StrTable, xs: [u8]) -> u32 {
 /// inside `strings.blood` with direct access to `entries`/`grow_refs`/`grow_bufs` and zero
 /// per-element cross-module calls. Returns `.None` if any element is non-ASCII/non-string or the
 /// joined length exceeds `MAX_STRING_LEN`.
-fn str_join_dense_ascii(mut tbl: StrTable, elems: Vec<Slot>, sep: u32, has_sep: bool) -> Option<u32> {
+priv fn str_join_dense_ascii(mut tbl: StrTable, elems: Vec<Slot>, sep: u32, has_sep: bool) -> Option<u32> {
     let len: u64 = elems.len();
     if len == 0u64 { return .Some(ATOM_EMPTY) };
     let sep_len: u64 = if has_sep { str_len_utf16(tbl, sep) } else { 1u64 };
@@ -1525,7 +1525,7 @@ fn str_join_dense_ascii(mut tbl: StrTable, elems: Vec<Slot>, sep: u32, has_sep: 
     .Some(str_alloc_adopt_ascii_bytes(mut tbl, move exact))
 }
 
-fn str_alloc_adopt_ascii_bytes(mut tbl: StrTable, move buf: std.bytes.Bytes) -> u32 {
+priv fn str_alloc_adopt_ascii_bytes(mut tbl: StrTable, move buf: std.bytes.Bytes) -> u32 {
     let n: u64 = buf.len();
     if n == 0u64 { return ATOM_EMPTY };
     if n == 1u64 {
@@ -1554,19 +1554,19 @@ fn str_alloc_adopt_ascii_bytes(mut tbl: StrTable, move buf: std.bytes.Bytes) -> 
 }
 
 /// The id of the ASCII `xs`, sharing the id of equal text already in the table.
-fn str_intern_ascii_bytes(mut tbl: StrTable, xs: [u8]) -> u32 {
+priv fn str_intern_ascii_bytes(mut tbl: StrTable, xs: [u8]) -> u32 {
     if xs.len == 0u64 { return ATOM_EMPTY };
     str_intern_bytes(mut tbl, xs)
 }
 
 /// Append every code unit of `id` to `out`.
-fn str_append_units_fast(tbl: StrTable, id: u32, mut out: Vec<u16>) {
+priv fn str_append_units_fast(tbl: StrTable, id: u32, mut out: Vec<u16>) {
     str_append_entry_units(tbl, id, mut out)
 }
 
 /// Whether `hay` holds `needle` at the code-unit index `at`, `at <= str_len_utf16(tbl, hay)`
 /// required. Bytes are compared directly for ASCII, which is what a parser checking a prefix wants.
-fn str_starts_with_at(tbl: StrTable, hay: u32, needle: u32, at: u64) -> bool {
+priv fn str_starts_with_at(tbl: StrTable, hay: u32, needle: u32, at: u64) -> bool {
     let lh: u64 = str_len_utf16(tbl, hay);
     let ln: u64 = str_len_utf16(tbl, needle);
     if at > lh { return false };
@@ -1588,7 +1588,7 @@ fn str_starts_with_at(tbl: StrTable, hay: u32, needle: u32, at: u64) -> bool {
 /// Whether `cu` is a `WhiteSpace` or `LineTerminator` code unit, the set `trim`
 /// and `ToNumber` strip: TAB, LF, VT, FF, CR, SP, NBSP, U+1680, U+2000..U+200A, LS, PS,
 /// U+202F, U+205F, U+3000 and BOM.
-fn str_is_js_whitespace(cu: u16) -> bool {
+priv fn str_is_js_whitespace(cu: u16) -> bool {
     if cu == 0x09u16 || cu == 0x0au16 || cu == 0x0bu16 || cu == 0x0cu16 || cu == 0x0du16 { return true };
     if cu == 0x20u16 || cu == 0xa0u16 || cu == 0x1680u16 { return true };
     if cu == 0x2028u16 || cu == 0x2029u16 || cu == 0x202fu16 || cu == 0x205fu16 { return true };

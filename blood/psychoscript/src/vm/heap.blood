@@ -10,122 +10,122 @@ namespace ps;
 
 // -- object kinds -------------------------------------------------------------------------
 
-const KIND_ORDINARY: u8 = 0u8
-const KIND_ARRAY: u8 = 1u8
-const KIND_ARGUMENTS: u8 = 2u8
-const KIND_CLOSURE: u8 = 3u8
-const KIND_NATIVE: u8 = 4u8
-const KIND_BOUND: u8 = 5u8
-const KIND_MAP: u8 = 6u8
-const KIND_SET: u8 = 7u8
-const KIND_WEAKMAP: u8 = 8u8
-const KIND_WEAKSET: u8 = 9u8
-const KIND_PROMISE: u8 = 10u8
-const KIND_GENERATOR: u8 = 11u8
-const KIND_ASYNC_GENERATOR: u8 = 12u8
-const KIND_STORAGE: u8 = 13u8
-const KIND_TYPED_VIEW: u8 = 14u8
-const KIND_REGEXP: u8 = 15u8
-const KIND_DATE: u8 = 16u8
-const KIND_ERROR: u8 = 17u8
-const KIND_ITER: u8 = 18u8
-const KIND_URL: u8 = 19u8
-const KIND_SEARCH_PARAMS: u8 = 20u8
-const KIND_HEADERS: u8 = 21u8
-const KIND_NAMESPACE: u8 = 22u8
-const KIND_TEXT_DECODER: u8 = 23u8
-const KIND_BOXED_PRIM: u8 = 24u8
-const KIND_COMBINATOR: u8 = 25u8
-const KIND_LABELED: u8 = 26u8
-const KIND_HOST_ITEMS: u8 = 27u8
+priv const KIND_ORDINARY: u8 = 0u8
+priv const KIND_ARRAY: u8 = 1u8
+priv const KIND_ARGUMENTS: u8 = 2u8
+priv const KIND_CLOSURE: u8 = 3u8
+priv const KIND_NATIVE: u8 = 4u8
+priv const KIND_BOUND: u8 = 5u8
+priv const KIND_MAP: u8 = 6u8
+priv const KIND_SET: u8 = 7u8
+priv const KIND_WEAKMAP: u8 = 8u8
+priv const KIND_WEAKSET: u8 = 9u8
+priv const KIND_PROMISE: u8 = 10u8
+priv const KIND_GENERATOR: u8 = 11u8
+priv const KIND_ASYNC_GENERATOR: u8 = 12u8
+priv const KIND_STORAGE: u8 = 13u8
+priv const KIND_TYPED_VIEW: u8 = 14u8
+priv const KIND_REGEXP: u8 = 15u8
+priv const KIND_DATE: u8 = 16u8
+priv const KIND_ERROR: u8 = 17u8
+priv const KIND_ITER: u8 = 18u8
+priv const KIND_URL: u8 = 19u8
+priv const KIND_SEARCH_PARAMS: u8 = 20u8
+priv const KIND_HEADERS: u8 = 21u8
+priv const KIND_NAMESPACE: u8 = 22u8
+priv const KIND_TEXT_DECODER: u8 = 23u8
+priv const KIND_BOXED_PRIM: u8 = 24u8
+priv const KIND_COMBINATOR: u8 = 25u8
+priv const KIND_LABELED: u8 = 26u8
+priv const KIND_HOST_ITEMS: u8 = 27u8
 
 // -- TypedArray / Buffer / DataView element kinds -----------------------------------------
 
-const ELEM_U8: u8 = 0u8
-const ELEM_U16: u8 = 1u8
-const ELEM_U32: u8 = 2u8
-const ELEM_I32: u8 = 3u8
-const ELEM_F32: u8 = 4u8
-const ELEM_F64: u8 = 5u8
-const ELEM_ARRAY_BUFFER: u8 = 6u8
-const ELEM_DATA_VIEW: u8 = 7u8
-const ELEM_I8: u8 = 8u8
-const ELEM_U8C: u8 = 9u8
-const ELEM_I16: u8 = 10u8
-const ELEM_F16: u8 = 11u8
-const ELEM_BIG_I64: u8 = 12u8
-const ELEM_BIG_U64: u8 = 13u8
+priv const ELEM_U8: u8 = 0u8
+priv const ELEM_U16: u8 = 1u8
+priv const ELEM_U32: u8 = 2u8
+priv const ELEM_I32: u8 = 3u8
+priv const ELEM_F32: u8 = 4u8
+priv const ELEM_F64: u8 = 5u8
+priv const ELEM_ARRAY_BUFFER: u8 = 6u8
+priv const ELEM_DATA_VIEW: u8 = 7u8
+priv const ELEM_I8: u8 = 8u8
+priv const ELEM_U8C: u8 = 9u8
+priv const ELEM_I16: u8 = 10u8
+priv const ELEM_F16: u8 = 11u8
+priv const ELEM_BIG_I64: u8 = 12u8
+priv const ELEM_BIG_U64: u8 = 13u8
 
 // -- object flags -------------------------------------------------------------------------
 
-const OBJ_NON_EXTENSIBLE: u8 = 1u8
-const OBJ_FROZEN: u8 = 2u8
-const OBJ_SEALED: u8 = 4u8
-const OBJ_SPARSE: u8 = 8u8
-const OBJ_NOT_CALLBACK: u8 = 16u8
-const OBJ_IS_BUFFER: u8 = 32u8
-const OBJ_CONTAINED: u8 = 64u8
-const OBJ_BUILTIN: u8 = 128u8
+priv const OBJ_NON_EXTENSIBLE: u8 = 1u8
+priv const OBJ_FROZEN: u8 = 2u8
+priv const OBJ_SEALED: u8 = 4u8
+priv const OBJ_SPARSE: u8 = 8u8
+priv const OBJ_NOT_CALLBACK: u8 = 16u8
+priv const OBJ_IS_BUFFER: u8 = 32u8
+priv const OBJ_CONTAINED: u8 = 64u8
+priv const OBJ_BUILTIN: u8 = 128u8
 
 // -- property flags -----------------------------------------------------------------------
 
-const PROP_ENUM: u8 = 1u8
-const PROP_WRIT: u8 = 2u8
-const PROP_FIXED: u8 = 4u8
-const PROP_ACCESSOR: u8 = 8u8
-const PROP_PENDING_STACK: u8 = 16u8
-const PROP_DEFAULT: u8 = 3u8
-const PROP_HIDDEN: u8 = 2u8
+priv const PROP_ENUM: u8 = 1u8
+priv const PROP_WRIT: u8 = 2u8
+priv const PROP_FIXED: u8 = 4u8
+priv const PROP_ACCESSOR: u8 = 8u8
+priv const PROP_PENDING_STACK: u8 = 16u8
+priv const PROP_DEFAULT: u8 = 3u8
+priv const PROP_HIDDEN: u8 = 2u8
 
 /// How many own properties an object may hold before `Obj.prop_idx` is built. At or below it a
 /// linear scan is cheaper than hashing.
-const OBJ_PROP_LINEAR_MAX: u64 = 12u64
+priv const OBJ_PROP_LINEAR_MAX: u64 = 12u64
 
 // -- promises, reactions, generators, iterators -------------------------------------------
 
-const PROM_PENDING: u8 = 0u8
-const PROM_FULFILLED: u8 = 1u8
-const PROM_REJECTED: u8 = 2u8
+priv const PROM_PENDING: u8 = 0u8
+priv const PROM_FULFILLED: u8 = 1u8
+priv const PROM_REJECTED: u8 = 2u8
 
-const REACT_THEN: u8 = 0u8
-const REACT_AWAIT: u8 = 1u8
-const REACT_COMB_ALL: u8 = 2u8
-const REACT_COMB_RACE: u8 = 3u8
-const REACT_COMB_SETTLED: u8 = 4u8
-const REACT_COMB_ANY: u8 = 5u8
-const REACT_FINALLY: u8 = 6u8
-const REACT_RESOLVE: u8 = 7u8
-const REACT_RELABEL: u8 = 8u8
-const REACT_AWAIT_GEN: u8 = 9u8
-const REACT_GEN_RETURN: u8 = 10u8
+priv const REACT_THEN: u8 = 0u8
+priv const REACT_AWAIT: u8 = 1u8
+priv const REACT_COMB_ALL: u8 = 2u8
+priv const REACT_COMB_RACE: u8 = 3u8
+priv const REACT_COMB_SETTLED: u8 = 4u8
+priv const REACT_COMB_ANY: u8 = 5u8
+priv const REACT_FINALLY: u8 = 6u8
+priv const REACT_RESOLVE: u8 = 7u8
+priv const REACT_RELABEL: u8 = 8u8
+priv const REACT_AWAIT_GEN: u8 = 9u8
+priv const REACT_GEN_RETURN: u8 = 10u8
 
-const GEN_SUSPENDED_START: u8 = 0u8
-const GEN_SUSPENDED_YIELD: u8 = 1u8
-const GEN_EXECUTING: u8 = 2u8
-const GEN_COMPLETED: u8 = 3u8
-const GEN_SUSPENDED_AWAIT: u8 = 4u8
-const GEN_AWAITING_RETURN: u8 = 5u8
+priv const GEN_SUSPENDED_START: u8 = 0u8
+priv const GEN_SUSPENDED_YIELD: u8 = 1u8
+priv const GEN_EXECUTING: u8 = 2u8
+priv const GEN_COMPLETED: u8 = 3u8
+priv const GEN_SUSPENDED_AWAIT: u8 = 4u8
+priv const GEN_AWAITING_RETURN: u8 = 5u8
 
-const ITER_ARRAY: u8 = 0u8
-const ITER_STRING: u8 = 1u8
-const ITER_MAP: u8 = 2u8
-const ITER_SET: u8 = 3u8
-const ITER_TYPED: u8 = 4u8
-const ITER_HELPER: u8 = 5u8
-const ITER_ASYNC_FROM_SYNC: u8 = 6u8
-const ITER_KEYS: u8 = 7u8
-const ITER_LABEL: u8 = 8u8
-const ITER_CUSTOM: u8 = 9u8
+priv const ITER_ARRAY: u8 = 0u8
+priv const ITER_STRING: u8 = 1u8
+priv const ITER_MAP: u8 = 2u8
+priv const ITER_SET: u8 = 3u8
+priv const ITER_TYPED: u8 = 4u8
+priv const ITER_HELPER: u8 = 5u8
+priv const ITER_ASYNC_FROM_SYNC: u8 = 6u8
+priv const ITER_KEYS: u8 = 7u8
+priv const ITER_LABEL: u8 = 8u8
+priv const ITER_CUSTOM: u8 = 9u8
 
-const LBL_KIND_PLAIN: u8 = 0u8
-const LBL_KIND_TEXT: u8 = 1u8
-const LBL_KIND_FROM: u8 = 2u8
+priv const LBL_KIND_PLAIN: u8 = 0u8
+priv const LBL_KIND_TEXT: u8 = 1u8
+priv const LBL_KIND_FROM: u8 = 2u8
 
 // -- structs ------------------------------------------------------------------------------
 
 /// One own property. `val` holds either the value or, with `PROP_ACCESSOR`, `Slot { raw: accessor_id.to_u64() }`.
 @derive(Copy)
-struct Prop {
+priv struct Prop {
     key: u32,
     is_sym: bool,
     flags: u8,
@@ -134,17 +134,17 @@ struct Prop {
 
 /// A key as `Object.keys` reports it: a string id or a symbol id.
 @derive(Copy)
-struct PropKey {
+priv struct PropKey {
     key: u32,
     is_sym: bool,
 }
 
 /// Sentinel `Obj.prop_idx` value meaning the object has no out-of-line property hash index
 /// (every object with `<= OBJ_PROP_LINEAR_MAX` properties uses linear scan and pays zero Map overhead).
-const OBJ_NO_PROP_IDX: u32 = 0xffff_ffffu32
+priv const OBJ_NO_PROP_IDX: u32 = 0xffff_ffffu32
 
 /// A heap object: what every value of `TAG_OBJ` shares. `proto` is `-1` for a null prototype.
-struct Obj {
+priv struct Obj {
     proto: i32,
     flags: u8,
     kind: u8,
@@ -157,7 +157,7 @@ struct Obj {
 
 /// What a function object holds. `bound_this` is `SLOT_UNINIT` unless the function is an arrow,
 /// in which case it is the lexical `this` captured at closure creation.
-struct ClosureObj {
+priv struct ClosureObj {
     proto_id: u32,
     upvals: Vec<u32>,
     bound_this: Slot,
@@ -168,7 +168,7 @@ struct ClosureObj {
 }
 
 /// What a builtin or host function object holds; `native_id` selects the implementation.
-struct NativeObj {
+priv struct NativeObj {
     native_id: u32,
     data: i64,
     name: u32,
@@ -179,7 +179,7 @@ struct NativeObj {
 }
 
 /// `Function.prototype.bind`'s result: the callable target, the bound `this` and leading args.
-struct BoundObj {
+priv struct BoundObj {
     target: Slot,
     this_arg: Slot,
     args: Vec<Slot>,
@@ -187,7 +187,7 @@ struct BoundObj {
 
 /// A getter/setter pair, named by `Slot { raw: accessor_id.to_u64() }` in a `PROP_ACCESSOR` property.
 @derive(Copy)
-struct AccessorObj {
+priv struct AccessorObj {
     get: Slot,
     set: Slot,
 }
@@ -199,7 +199,7 @@ struct AccessorObj {
 /// are strictly ascending by it (compaction copies survivors intact), which lets a live iterator
 /// find the next entry after the last one it visited even once compaction has shifted indices.
 @derive(Copy)
-struct MapEntry {
+priv struct MapEntry {
     key: Slot,
     val: Slot,
     key_hash: u64,
@@ -217,7 +217,7 @@ struct MapEntry {
 /// of the object and is deliberately not reset by `omap_clear`, so entries added after `clear()`
 /// still sort after everything a live iterator has already visited (ES2015 `Map`/`Set`
 /// iteration semantics).
-struct OrderedMapObj {
+priv struct OrderedMapObj {
     entries: Vec<MapEntry>,
     live_count: u64,
     buckets: Vec<i32>,
@@ -225,7 +225,7 @@ struct OrderedMapObj {
 }
 
 /// One job attached to a settled (or settling) promise.
-struct Reaction {
+priv struct Reaction {
     kind: u8,
     on_fulfill: Slot,
     on_reject: Slot,
@@ -234,7 +234,7 @@ struct Reaction {
     aux_idx: u32,
 }
 
-struct PromiseObj {
+priv struct PromiseObj {
     state: u8,
     result: Slot,
     reactions: Vec<Reaction>,
@@ -243,7 +243,7 @@ struct PromiseObj {
 }
 
 /// The state of `Promise.all` / `allSettled` / `any`; `kind` is `0=all, 1=allSettled, 2=any`.
-struct CombinatorObj {
+priv struct CombinatorObj {
     kind: u8,
     promise_id: u32,
     results: Vec<Slot>,
@@ -252,7 +252,7 @@ struct CombinatorObj {
 }
 
 /// A suspended generator/async-generator frame: everything `vm_run` needs to resume it.
-struct SavedFrame {
+priv struct SavedFrame {
     proto_id: u32,
     pc: u32,
     locals: Vec<Slot>,
@@ -268,13 +268,13 @@ struct SavedFrame {
 }
 
 /// One queued `next` / `return` / `throw` on an async generator.
-struct AsyncGenReq {
+priv struct AsyncGenReq {
     req_kind: u8,
     arg: Slot,
     promise_id: u32,
 }
 
-struct GenObj {
+priv struct GenObj {
     state: u8,
     is_async: bool,
     saved: SavedFrame,
@@ -283,7 +283,7 @@ struct GenObj {
 }
 
 /// The bytes behind an ArrayBuffer (or a Buffer's own storage).
-struct BytesStorage {
+priv struct BytesStorage {
     data: Vec<u8>,
     detached: bool,
     buffer_obj: i32,
@@ -291,7 +291,7 @@ struct BytesStorage {
 
 /// A TypedArray / DataView view over `BytesStorage` `store_id`.
 @derive(Copy)
-struct TypedViewObj {
+priv struct TypedViewObj {
     store_id: u32,
     byte_offset: u64,
     byte_len: u64,
@@ -300,13 +300,13 @@ struct TypedViewObj {
     buffer_obj: i32,
 }
 
-struct RegExpObj {
+priv struct RegExpObj {
     pattern: u32,
     flags: u8,
     last_index: Slot,
 }
 
-struct ErrorObj {
+priv struct ErrorObj {
     kind_name: u32,
     message: u32,
     stack_str: u32,
@@ -318,7 +318,7 @@ struct ErrorObj {
 }
 
 /// The cursor state of array/string/map/set/typed-array iteration and of the iterator helpers.
-struct IterObj {
+priv struct IterObj {
     kind: u8,
     target: Slot,
     index: u64,
@@ -332,12 +332,12 @@ struct IterObj {
 
 /// A `URLSearchParams` / `Headers` row. Both sides are owned text, not StrIds, so a row is
 /// affine (moved or cloned, never bit-copied).
-struct KeyValPair {
+priv struct KeyValPair {
     key: str,
     val: str,
 }
 
-struct UrlObj {
+priv struct UrlObj {
     href: str,
     protocol: str,
     username: str,
@@ -350,21 +350,21 @@ struct UrlObj {
     params_obj: i32,
 }
 
-struct SearchParamsObj {
+priv struct SearchParamsObj {
     entries: Vec<KeyValPair>,
     url_obj: i32,
 }
 
-struct HeadersObj {
+priv struct HeadersObj {
     entries: Vec<KeyValPair>,
 }
 
-struct NamespaceObj {
+priv struct NamespaceObj {
     ns_idx: u32,
     path: Vec<str>,
 }
 
-struct TextDecoderObj {
+priv struct TextDecoderObj {
     encoding: str,
     fatal: bool,
     ignore_bom: bool,
@@ -374,7 +374,7 @@ struct TextDecoderObj {
 
 /// One labeled span inside a LBL_KIND_TEXT value, measured in UTF-16 code units.
 @derive(Copy)
-struct TextPart {
+priv struct TextPart {
     start: u32,
     end: u32,
     set: u32,
@@ -382,14 +382,14 @@ struct TextPart {
 
 /// One input recorded on a LBL_KIND_FROM derivation origin: unlabeled value + its label set.
 @derive(Copy)
-struct OriginInput {
+priv struct OriginInput {
     val: Slot,
     set: u32,
 }
 
 /// A heap-allocated labeled value wrapper (TAG_LBL -> KIND_LABELED -> heap.labeled).
 /// inner is never itself TAG_LBL.
-struct LabeledVal {
+priv struct LabeledVal {
     kind: u8,
     inner: Slot,
     set: u32,
@@ -400,7 +400,7 @@ struct LabeledVal {
 
 /// The runtime's whole object graph. Only `Portable` owners live here, so a heap snapshot is
 /// just this value serialized.
-struct Heap {
+priv struct Heap {
     objs: Vec<Obj>,
     free_objs: Vec<u32>,
     arrays: Vec<Vec<Slot>>,
@@ -451,7 +451,7 @@ struct Heap {
 
 // -- construction -------------------------------------------------------------------------
 
-fn heap_new() -> Heap {
+priv fn heap_new() -> Heap {
     Heap {
         objs: [],
         free_objs: [],
@@ -493,7 +493,7 @@ fn heap_new() -> Heap {
 
 /// Releases an object's out-of-line property hash index back to `free_prop_idxs`, if it has one.
 @inline
-fn heap_drop_prop_idx(mut heap: Heap, oid: u64) {
+priv fn heap_drop_prop_idx(mut heap: Heap, oid: u64) {
     let px: u32 = heap.objs[oid].prop_idx
     if px != OBJ_NO_PROP_IDX {
         heap.objs[oid].prop_idx = OBJ_NO_PROP_IDX
@@ -507,7 +507,7 @@ fn heap_drop_prop_idx(mut heap: Heap, oid: u64) {
 
 /// A blank object slot: alive, not visited, extensible, no own properties and no index.
 @inline
-fn heap_obj_new(kind: u8, proto: i32, payload: u32) -> Obj {
+priv fn heap_obj_new(kind: u8, proto: i32, payload: u32) -> Obj {
     Obj {
         proto: proto,
         flags: 0u8,
@@ -521,7 +521,7 @@ fn heap_obj_new(kind: u8, proto: i32, payload: u32) -> Obj {
 }
 
 /// A blank saved frame; `vm_run` fills it when it suspends a generator.
-fn heap_saved_frame_blank() -> SavedFrame {
+priv fn heap_saved_frame_blank() -> SavedFrame {
     SavedFrame {
         proto_id: 0u32,
         pc: 0u32,
@@ -542,7 +542,7 @@ fn heap_saved_frame_blank() -> SavedFrame {
 
 /// Places a fresh object of `kind` in the arena, reusing a freed slot when one is available and
 /// otherwise appending. `payload` is the index into the kind's arena (0 when it has none).
-fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u32 {
+priv fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u32 {
     let free_n: u64 = heap.free_objs.len()
     if free_n > 0u64 {
         let id: u32 = heap.free_objs[free_n - 1u64]
@@ -566,7 +566,7 @@ fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u32 {
 /// Marks object `id` dead and returns its slot to `free_objs` for the next allocator to reuse.
 /// The kind's arena payload is left in place: ids stay stable, and reusing the slot overwrites it.
 /// Properties are dropped here because a freed object must never be read again.
-fn heap_free_obj(mut heap: Heap, id: u32) {
+priv fn heap_free_obj(mut heap: Heap, id: u32) {
     let at: u64 = id.to_u64()
     if at >= heap.objs.len() {
         return
@@ -581,21 +581,21 @@ fn heap_free_obj(mut heap: Heap, id: u32) {
 }
 
 /// An array whose element list (in `heap.arrays`) is empty.
-fn heap_alloc_array(mut heap: Heap, proto: i32) -> u32 {
+priv fn heap_alloc_array(mut heap: Heap, proto: i32) -> u32 {
     let idx: u32 = heap.arrays.len().to_u32()
     heap.arrays.push(Vec.new<Slot>())
     heap_alloc_obj(mut heap, KIND_ARRAY, proto, idx)
 }
 
 /// An `arguments` object; it keeps its indexed elements in `heap.arrays`, like an array.
-fn heap_alloc_arguments(mut heap: Heap, proto: i32) -> u32 {
+priv fn heap_alloc_arguments(mut heap: Heap, proto: i32) -> u32 {
     let idx: u32 = heap.arrays.len().to_u32()
     heap.arrays.push(Vec.new<Slot>())
     heap_alloc_obj(mut heap, KIND_ARGUMENTS, proto, idx)
 }
 
 /// A function object for `FuncProto` `proto_id`; the caller sets `upvals` / `bound_this` after.
-fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
+priv fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
     let idx: u32 = heap.closures.len().to_u32()
     heap.closures.push(ClosureObj {
         proto_id: proto_id,
@@ -610,7 +610,7 @@ fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
 }
 
 /// A builtin (`native_id` selects it) or host (`is_host`, `host_fn_idx`) function object.
-fn heap_alloc_native(mut heap: Heap, proto: i32, native_id: u32, name: u32, length: u8, is_ctor: bool, is_host: bool, host_fn_idx: u32) -> u32 {
+priv fn heap_alloc_native(mut heap: Heap, proto: i32, native_id: u32, name: u32, length: u8, is_ctor: bool, is_host: bool, host_fn_idx: u32) -> u32 {
     let idx: u32 = heap.natives.len().to_u32()
     heap.natives.push(NativeObj {
         native_id: native_id,
@@ -625,7 +625,7 @@ fn heap_alloc_native(mut heap: Heap, proto: i32, native_id: u32, name: u32, leng
 }
 
 /// A bound function: `target.bind(this_arg, ...args)`, owning its leading argument list.
-fn heap_alloc_bound(mut heap: Heap, proto: i32, target: Slot, this_arg: Slot, move args: Vec<Slot>) -> u32 {
+priv fn heap_alloc_bound(mut heap: Heap, proto: i32, target: Slot, this_arg: Slot, move args: Vec<Slot>) -> u32 {
     let idx: u32 = heap.bounds.len().to_u32()
     heap.bounds.push(BoundObj {
         target: target,
@@ -637,7 +637,7 @@ fn heap_alloc_bound(mut heap: Heap, proto: i32, target: Slot, this_arg: Slot, mo
 
 /// A getter/setter pair. Returns the *accessor arena index* (a `Prop.val` payload), not an
 /// object id: an accessor is not an object.
-fn heap_alloc_accessor(mut heap: Heap, get: Slot, set: Slot) -> u32 {
+priv fn heap_alloc_accessor(mut heap: Heap, get: Slot, set: Slot) -> u32 {
     let idx: u32 = heap.accessors.len().to_u32()
     heap.accessors.push(AccessorObj {
         get: get,
@@ -648,7 +648,7 @@ fn heap_alloc_accessor(mut heap: Heap, get: Slot, set: Slot) -> u32 {
 
 /// A Map, Set, WeakMap or WeakSet object over a fresh `OrderedMapObj`. A weak one is recorded in
 /// `heap.weak_objs`, the collector's index of the objects whose keys do not keep their values alive.
-fn heap_alloc_omap(mut heap: Heap, kind: u8, proto: i32) -> u32 {
+priv fn heap_alloc_omap(mut heap: Heap, kind: u8, proto: i32) -> u32 {
     let idx: u32 = heap.maps.len().to_u32()
     heap.maps.push(omap_new())
     let id: u32 = heap_alloc_obj(mut heap, kind, proto, idx)
@@ -658,25 +658,25 @@ fn heap_alloc_omap(mut heap: Heap, kind: u8, proto: i32) -> u32 {
     id
 }
 
-fn heap_alloc_map(mut heap: Heap, proto: i32) -> u32 {
+priv fn heap_alloc_map(mut heap: Heap, proto: i32) -> u32 {
     heap_alloc_omap(mut heap, KIND_MAP, proto)
 }
 
-fn heap_alloc_set(mut heap: Heap, proto: i32) -> u32 {
+priv fn heap_alloc_set(mut heap: Heap, proto: i32) -> u32 {
     heap_alloc_omap(mut heap, KIND_SET, proto)
 }
 
-fn heap_alloc_weakmap(mut heap: Heap, proto: i32) -> u32 {
+priv fn heap_alloc_weakmap(mut heap: Heap, proto: i32) -> u32 {
     heap_alloc_omap(mut heap, KIND_WEAKMAP, proto)
 }
 
-fn heap_alloc_weakset(mut heap: Heap, proto: i32) -> u32 {
+priv fn heap_alloc_weakset(mut heap: Heap, proto: i32) -> u32 {
     heap_alloc_omap(mut heap, KIND_WEAKSET, proto)
 }
 
 /// A pending promise. A slot the collector published in `heap.free_promises` is reset and reused,
 /// so starting a promise never grows `promises` past its high-water mark.
-fn heap_alloc_promise(mut heap: Heap, proto: i32) -> u32 {
+priv fn heap_alloc_promise(mut heap: Heap, proto: i32) -> u32 {
     let free_n: u64 = heap.free_promises.len()
     if free_n > 0u64 {
         let idx: u32 = heap.free_promises[free_n - 1u64]
@@ -715,7 +715,7 @@ fn heap_alloc_promise(mut heap: Heap, proto: i32) -> u32 {
 // every read is bounds-checked, so a stale or short table can never be read out of range.
 
 /// A reaction that holds nothing: no handlers, no derived promise, never queued.
-fn heap_reaction_blank() -> Reaction {
+priv fn heap_reaction_blank() -> Reaction {
     Reaction {
         kind: REACT_THEN,
         on_fulfill: SLOT_UNDEF,
@@ -729,7 +729,7 @@ fn heap_reaction_blank() -> Reaction {
 /// Whether the promise at payload `p` holds its single reaction inline. Both tables are checked,
 /// so the two can never disagree about a slot: an index one of them does not reach has no reaction.
 @inline
-fn heap_prom_has_r0(heap: Heap, p: u64) -> bool {
+priv fn heap_prom_has_r0(heap: Heap, p: u64) -> bool {
     if p >= heap.prom_r0_set.len() {
         return false
     }
@@ -745,7 +745,7 @@ fn heap_prom_has_r0(heap: Heap, p: u64) -> bool {
 ///
 /// `r` is read, not consumed: a reaction is a handful of `Slot`s, so the copy is a memcpy and the
 /// caller keeps its own reaction for the job it may still have to queue.
-fn heap_prom_set_r0(mut heap: Heap, p: u64, r: Reaction) {
+priv fn heap_prom_set_r0(mut heap: Heap, p: u64, r: Reaction) {
     while heap.prom_r0.len() <= p {
         heap.prom_r0.push(heap_reaction_blank())
     }
@@ -757,7 +757,7 @@ fn heap_prom_set_r0(mut heap: Heap, p: u64, r: Reaction) {
 }
 
 /// The inline reaction of the promise at payload `p`, or `.None` when it has none.
-fn heap_prom_get_r0(heap: Heap, p: u64) -> Option<Reaction> {
+priv fn heap_prom_get_r0(heap: Heap, p: u64) -> Option<Reaction> {
     if !heap_prom_has_r0(heap, p) {
         return .None
     }
@@ -766,7 +766,7 @@ fn heap_prom_get_r0(heap: Heap, p: u64) -> Option<Reaction> {
 
 /// Removes the inline reaction of the promise at payload `p` and hands it to the caller; `.None`
 /// when there is none. The slot is left blank, so the dead promise's handlers stop being reachable.
-fn heap_prom_take_r0(mut heap: Heap, p: u64) -> Option<Reaction> {
+priv fn heap_prom_take_r0(mut heap: Heap, p: u64) -> Option<Reaction> {
     if !heap_prom_has_r0(heap, p) {
         return .None
     }
@@ -777,7 +777,7 @@ fn heap_prom_take_r0(mut heap: Heap, p: u64) -> Option<Reaction> {
 }
 
 /// Drops the inline reaction of the promise at payload `p` without returning it.
-fn heap_prom_clear_r0(mut heap: Heap, p: u64) {
+priv fn heap_prom_clear_r0(mut heap: Heap, p: u64) {
     if !heap_prom_has_r0(heap, p) {
         return
     }
@@ -797,7 +797,7 @@ fn heap_prom_clear_r0(mut heap: Heap, p: u64) {
 ///
 /// A flushed slot is cleared to a blank reaction and its bit dropped, so a second flush publishes
 /// nothing twice.
-fn heap_flush_prom_r0(mut heap: Heap) {
+priv fn heap_flush_prom_r0(mut heap: Heap) {
     let n: u64 = heap.prom_r0_set.len()
     let p: u64 = 0u64
     while p < n {
@@ -821,7 +821,7 @@ fn heap_flush_prom_r0(mut heap: Heap) {
 
 /// The accumulator of `Promise.all`/`allSettled`/`any`. Returns the *combinator arena index*
 /// (a `Reaction.aux_id`), not an object id: the visible object is `promise_id`.
-fn heap_alloc_combinator(mut heap: Heap, kind: u8, promise_id: u32) -> u32 {
+priv fn heap_alloc_combinator(mut heap: Heap, kind: u8, promise_id: u32) -> u32 {
     let idx: u32 = heap.combinators.len().to_u32()
     heap.combinators.push(CombinatorObj {
         kind: kind,
@@ -834,7 +834,7 @@ fn heap_alloc_combinator(mut heap: Heap, kind: u8, promise_id: u32) -> u32 {
 }
 
 /// A generator whose frame is still at `GEN_SUSPENDED_START`; `is_async` picks the object kind.
-fn heap_alloc_generator(mut heap: Heap, proto: i32, is_async: bool) -> u32 {
+priv fn heap_alloc_generator(mut heap: Heap, proto: i32, is_async: bool) -> u32 {
     let idx: u32 = heap.generators.len().to_u32()
     heap.generators.push(GenObj {
         state: GEN_SUSPENDED_START,
@@ -848,7 +848,7 @@ fn heap_alloc_generator(mut heap: Heap, proto: i32, is_async: bool) -> u32 {
 }
 
 /// Storage for the bytes an ArrayBuffer (or a Buffer) owns.
-fn heap_alloc_storage(mut heap: Heap, proto: i32, move data: Vec<u8>) -> u32 {
+priv fn heap_alloc_storage(mut heap: Heap, proto: i32, move data: Vec<u8>) -> u32 {
     let idx: u32 = heap.storages.len().to_u32()
     heap.storages.push(BytesStorage {
         data: data,
@@ -860,7 +860,7 @@ fn heap_alloc_storage(mut heap: Heap, proto: i32, move data: Vec<u8>) -> u32 {
 
 /// A TypedArray/Buffer/DataView object viewing
 /// `store_id[byte_offset .. byte_offset + byte_len]` as `elem_len` elements of `elem_kind`.
-fn heap_alloc_typed(mut heap: Heap, proto: i32, store_id: u32, elem_kind: u8, elem_len: u64, byte_offset: u64, byte_len: u64, buffer_obj: i32) -> u32 {
+priv fn heap_alloc_typed(mut heap: Heap, proto: i32, store_id: u32, elem_kind: u8, elem_len: u64, byte_offset: u64, byte_len: u64, buffer_obj: i32) -> u32 {
     let idx: u32 = heap.typed_views.len().to_u32()
     heap.typed_views.push(TypedViewObj {
         store_id: store_id,
@@ -893,7 +893,7 @@ fn heap_alloc_typed(mut heap: Heap, proto: i32, store_id: u32, elem_kind: u8, el
 /// The little-endian `u16` at `data[at..at + 2]`, read a byte at a time: `std.bytes` has no
 /// two-byte word load, and a `u32` load would read two bytes past the view.
 @inline
-fn heap_load_u16_le(data: [u8], at: u64) -> u16 {
+priv fn heap_load_u16_le(data: [u8], at: u64) -> u16 {
     let lo: u32 = data[at].to_u32()
     let hi: u32 = data[at + 1u64].to_u32()
     ((lo | (hi << 8u32)) & 0xffffu32).to_u16()
@@ -901,36 +901,36 @@ fn heap_load_u16_le(data: [u8], at: u64) -> u16 {
 
 /// The little-endian `u32` at `data[at..at + 4]`, in one unaligned load.
 @inline
-fn heap_load_u32_le(data: [u8], at: u64) -> u32 {
+priv fn heap_load_u32_le(data: [u8], at: u64) -> u32 {
     std.bytes.load_u32_le(data, at)
 }
 
 /// The little-endian `u64` at `data[at..at + 8]`, in one unaligned load.
 @inline
-fn heap_load_u64_le(data: [u8], at: u64) -> u64 {
+priv fn heap_load_u64_le(data: [u8], at: u64) -> u64 {
     std.bytes.load_u64_le(data, at)
 }
 
 /// Writes `v`'s two bytes over `data[at..at + 2]`, least significant first.
 @inline
-fn heap_store_u16_le(mut data: [u8], at: u64, v: u16) {
+priv fn heap_store_u16_le(mut data: [u8], at: u64, v: u16) {
     std.bytes.store_u16_le_slice(mut data, at, v)
 }
 
 /// Writes `v`'s four bytes over `data[at..at + 4]`, least significant first.
 @inline
-fn heap_store_u32_le(mut data: [u8], at: u64, v: u32) {
+priv fn heap_store_u32_le(mut data: [u8], at: u64, v: u32) {
     std.bytes.store_u32_le_slice(mut data, at, v)
 }
 
 /// Writes `v`'s eight bytes over `data[at..at + 8]`, least significant first.
 @inline
-fn heap_store_u64_le(mut data: [u8], at: u64, v: u64) {
+priv fn heap_store_u64_le(mut data: [u8], at: u64, v: u64) {
     std.bytes.store_u64_le_slice(mut data, at, v)
 }
 
 /// A BigInt value. Returns the *bigint arena index* (a `TAG_BIG` payload), not an object id.
-fn heap_alloc_bigint(mut heap: Heap, move b: BigIntVal) -> u32 {
+priv fn heap_alloc_bigint(mut heap: Heap, move b: BigIntVal) -> u32 {
     let idx: u32 = heap.bigints.len().to_u32()
     heap.bigints.push(b)
     idx
@@ -941,11 +941,11 @@ fn heap_alloc_bigint(mut heap: Heap, move b: BigIntVal) -> u32 {
 /// The heap has no bigint free list, so a bigint's limbs live until the run ends; the meter charges
 /// them here so dead-BigInt churn still counts against `max_heap_bytes`.
 @overflow(wrap)
-fn heap_bigint_bytes(b: BigIntVal) -> u64 {
+priv fn heap_bigint_bytes(b: BigIntVal) -> u64 {
     16u64 + b.limbs.len() * 4u64
 }
 
-fn heap_alloc_regexp(mut heap: Heap, proto: i32, pattern: u32, flags: u8) -> u32 {
+priv fn heap_alloc_regexp(mut heap: Heap, proto: i32, pattern: u32, flags: u8) -> u32 {
     let idx: u32 = heap.regexps.len().to_u32()
     heap.regexps.push(RegExpObj {
         pattern: pattern,
@@ -956,14 +956,14 @@ fn heap_alloc_regexp(mut heap: Heap, proto: i32, pattern: u32, flags: u8) -> u32
 }
 
 /// A Date whose time value (ms since the epoch, `NaN` when invalid) is `time`.
-fn heap_alloc_date(mut heap: Heap, proto: i32, time: f64) -> u32 {
+priv fn heap_alloc_date(mut heap: Heap, proto: i32, time: f64) -> u32 {
     let idx: u32 = heap.dates.len().to_u32()
     heap.dates.push(time)
     heap_alloc_obj(mut heap, KIND_DATE, proto, idx)
 }
 
 /// An Error with no stack yet and no host failure kind.
-fn heap_alloc_error(mut heap: Heap, proto: i32, kind_name: u32, message: u32) -> u32 {
+priv fn heap_alloc_error(mut heap: Heap, proto: i32, kind_name: u32, message: u32) -> u32 {
     let idx: u32 = heap.errors.len().to_u32()
     heap.errors.push(ErrorObj {
         kind_name: kind_name,
@@ -979,14 +979,14 @@ fn heap_alloc_error(mut heap: Heap, proto: i32, kind_name: u32, message: u32) ->
 }
 
 /// A host-items object with prototype `proto` and fallback property handler `handler`.
-fn heap_alloc_host_items(mut heap: Heap, proto: i32, handler: Slot) -> u32 {
+priv fn heap_alloc_host_items(mut heap: Heap, proto: i32, handler: Slot) -> u32 {
     let idx: u32 = heap.host_items.len().to_u32()
     heap.host_items.push(handler)
     heap_alloc_obj(mut heap, KIND_HOST_ITEMS, proto, idx)
 }
 
 /// An iterator cursor at index 0 over `target`, not yet done.
-fn heap_alloc_iter(mut heap: Heap, proto: i32, kind: u8, target: Slot) -> u32 {
+priv fn heap_alloc_iter(mut heap: Heap, proto: i32, kind: u8, target: Slot) -> u32 {
     let idx: u32 = heap.iters.len().to_u32()
     heap.iters.push(IterObj {
         kind: kind,
@@ -1005,7 +1005,7 @@ fn heap_alloc_iter(mut heap: Heap, proto: i32, kind: u8, target: Slot) -> u32 {
 /// The iteration result `{ value, done }` in one allocation: both properties are built with the
 /// object, so a `next()` makes one arena slot and no property scan instead of two
 /// `obj_define_prop` calls that each look the key up again.
-fn heap_alloc_iter_result(mut heap: Heap, proto: u32, key_value: u32, val: Slot, key_done: u32, done: bool) -> u32 {
+priv fn heap_alloc_iter_result(mut heap: Heap, proto: u32, key_value: u32, val: Slot, key_done: u32, done: bool) -> u32 {
     let props: Vec<Prop> = Vec.with_capacity<Prop>(2u64)
     props.push(Prop {
         key: key_value,
@@ -1025,7 +1025,7 @@ fn heap_alloc_iter_result(mut heap: Heap, proto: u32, key_value: u32, val: Slot,
 }
 
 /// A URL with every component empty and no coupled `URLSearchParams` object.
-fn heap_alloc_url(mut heap: Heap, proto: i32) -> u32 {
+priv fn heap_alloc_url(mut heap: Heap, proto: i32) -> u32 {
     let idx: u32 = heap.urls.len().to_u32()
     heap.urls.push(UrlObj {
         href: "",
@@ -1043,7 +1043,7 @@ fn heap_alloc_url(mut heap: Heap, proto: i32) -> u32 {
 }
 
 /// `URLSearchParams`; `url_obj` is the URL it stays in sync with, or `-1`.
-fn heap_alloc_search_params(mut heap: Heap, proto: i32, url_obj: i32) -> u32 {
+priv fn heap_alloc_search_params(mut heap: Heap, proto: i32, url_obj: i32) -> u32 {
     let idx: u32 = heap.search_params.len().to_u32()
     heap.search_params.push(SearchParamsObj {
         entries: [],
@@ -1052,7 +1052,7 @@ fn heap_alloc_search_params(mut heap: Heap, proto: i32, url_obj: i32) -> u32 {
     heap_alloc_obj(mut heap, KIND_SEARCH_PARAMS, proto, idx)
 }
 
-fn heap_alloc_headers(mut heap: Heap, proto: i32) -> u32 {
+priv fn heap_alloc_headers(mut heap: Heap, proto: i32) -> u32 {
     let idx: u32 = heap.headers.len().to_u32()
     heap.headers.push(HeadersObj {
         entries: [],
@@ -1061,7 +1061,7 @@ fn heap_alloc_headers(mut heap: Heap, proto: i32) -> u32 {
 }
 
 /// An `import` namespace object for namespace index `ns_idx` with an empty resolution path.
-fn heap_alloc_namespace(mut heap: Heap, proto: i32, ns_idx: u32) -> u32 {
+priv fn heap_alloc_namespace(mut heap: Heap, proto: i32, ns_idx: u32) -> u32 {
     let idx: u32 = heap.namespaces.len().to_u32()
     heap.namespaces.push(NamespaceObj {
         ns_idx: ns_idx,
@@ -1070,7 +1070,7 @@ fn heap_alloc_namespace(mut heap: Heap, proto: i32, ns_idx: u32) -> u32 {
     heap_alloc_obj(mut heap, KIND_NAMESPACE, proto, idx)
 }
 
-fn heap_alloc_text_decoder(mut heap: Heap, proto: i32, move encoding: str, fatal: bool, ignore_bom: bool) -> u32 {
+priv fn heap_alloc_text_decoder(mut heap: Heap, proto: i32, move encoding: str, fatal: bool, ignore_bom: bool) -> u32 {
     let idx: u32 = heap.text_decoders.len().to_u32()
     heap.text_decoders.push(TextDecoderObj {
         encoding: encoding,
@@ -1083,7 +1083,7 @@ fn heap_alloc_text_decoder(mut heap: Heap, proto: i32, move encoding: str, fatal
 }
 
 /// A `new Number(...)`-style wrapper: `val` is the primitive it boxes.
-fn heap_alloc_boxed_prim(mut heap: Heap, proto: i32, val: Slot) -> u32 {
+priv fn heap_alloc_boxed_prim(mut heap: Heap, proto: i32, val: Slot) -> u32 {
     let idx: u32 = heap.boxed_prims.len().to_u32()
     heap.boxed_prims.push(val)
     heap_alloc_obj(mut heap, KIND_BOXED_PRIM, proto, idx)
@@ -1093,7 +1093,7 @@ fn heap_alloc_boxed_prim(mut heap: Heap, proto: i32, val: Slot) -> u32 {
 
 /// The `Obj.prop_idx` key of a property: the symbol bit above the 32-bit id.
 @inline
-fn obj_prop_key_u64(key: u32, is_sym: bool) -> u64 {
+priv fn obj_prop_key_u64(key: u32, is_sym: bool) -> u64 {
     let hi: u64 = if is_sym { 1u64 } else { 0u64 }
     (hi << 32u64) | key.to_u64()
 }
@@ -1101,7 +1101,7 @@ fn obj_prop_key_u64(key: u32, is_sym: bool) -> u64 {
 /// The index of the own property `key`/`is_sym` in `obj.props`, or `-1`. Linear for a small
 /// object, through `prop_idx` once the object holds more than `OBJ_PROP_LINEAR_MAX` properties.
 @inline
-fn obj_find_prop(heap: Heap, id: u32, key: u32, is_sym: bool) -> i64 {
+priv fn obj_find_prop(heap: Heap, id: u32, key: u32, is_sym: bool) -> i64 {
     let oid: u64 = id.to_u64()
     let n: u64 = heap.objs[oid].props.len()
     if n > OBJ_PROP_LINEAR_MAX {
@@ -1129,7 +1129,7 @@ fn obj_find_prop(heap: Heap, id: u32, key: u32, is_sym: bool) -> i64 {
 /// compare, and otherwise the full lookup runs. Never returns a wrong index: the key and the
 /// symbol bit must both match.
 @inline
-fn obj_find_prop_hint(heap: Heap, id: u32, key: u32, is_sym: bool, hint: u32) -> i64 {
+priv fn obj_find_prop_hint(heap: Heap, id: u32, key: u32, is_sym: bool, hint: u32) -> i64 {
     let oid: u64 = id.to_u64()
     let at: u64 = hint.to_u64()
     if at < heap.objs[oid].props.len() {
@@ -1144,7 +1144,7 @@ fn obj_find_prop_hint(heap: Heap, id: u32, key: u32, is_sym: bool, hint: u32) ->
 /// Rebuilds `obj.prop_idx` from the object's current property list, or releases it when the object
 /// is small enough to scan linearly. Called when the list crosses the linear limit and after a
 /// delete shifts every later index.
-fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
+priv fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
     let oid: u64 = id.to_u64()
     let n: u64 = heap.objs[oid].props.len()
     if n <= OBJ_PROP_LINEAR_MAX {
@@ -1177,7 +1177,7 @@ fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
 
 /// The own property `key` of object `id`, if it has one (inherited ones are not considered).
 @inline
-fn obj_get_own(heap: Heap, id: u32, key: u32, is_sym: bool) -> Option<Prop> {
+priv fn obj_get_own(heap: Heap, id: u32, key: u32, is_sym: bool) -> Option<Prop> {
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     if idx >= 0i64 {
         return .Some(heap.objs[id.to_u64()].props[idx.to_u64()])
@@ -1187,7 +1187,7 @@ fn obj_get_own(heap: Heap, id: u32, key: u32, is_sym: bool) -> Option<Prop> {
 
 /// Defines (or redefines) the own property `key` of object `id` with value `val` and `flags`,
 /// keeping insertion order and building `prop_idx` when the object crosses the linear limit.
-fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot, flags: u8) {
+priv fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot, flags: u8) {
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     let oid: u64 = id.to_u64()
     if idx >= 0i64 {
@@ -1218,7 +1218,7 @@ fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot, f
 
 /// Writes `val` to an existing own property. `1` written, `0` no such property, `-1` read-only
 /// (`PROP_WRIT` clear), `-2` accessor (the caller must run its setter).
-fn obj_set_prop_val(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot) -> i32 {
+priv fn obj_set_prop_val(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot) -> i32 {
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     if idx < 0i64 {
         return 0i32
@@ -1243,7 +1243,7 @@ fn obj_set_prop_val(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot) 
 /// read-only. The flags are the same two `obj_set_prop_val` tests, so a `true` here writes
 /// exactly where and exactly what that function would have written.
 @inline
-fn obj_set_prop_at(mut heap: Heap, id: u32, at: u64, val: Slot) -> bool {
+priv fn obj_set_prop_at(mut heap: Heap, id: u32, at: u64, val: Slot) -> bool {
     let oid: u64 = id.to_u64()
     if oid >= heap.objs.len() {
         return false
@@ -1261,7 +1261,7 @@ fn obj_set_prop_at(mut heap: Heap, id: u32, at: u64, val: Slot) -> bool {
 
 /// Removes an own property. `1` deleted, `0` no such property, `-1` non-configurable
 /// (`PROP_FIXED` set).
-fn obj_delete_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool) -> i32 {
+priv fn obj_delete_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool) -> i32 {
     let idx: i64 = obj_find_prop(heap, id, key, is_sym)
     if idx < 0i64 {
         return 0i32
@@ -1288,7 +1288,7 @@ fn obj_delete_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool) -> i32 {
 
 /// Every own key of object `id`, in definition order. `include_non_enum` keeps properties whose
 /// `PROP_ENUM` is clear; `include_syms` keeps symbol keys.
-fn obj_own_keys(heap: Heap, id: u32, include_non_enum: bool, include_syms: bool) -> Vec<PropKey> {
+priv fn obj_own_keys(heap: Heap, id: u32, include_non_enum: bool, include_syms: bool) -> Vec<PropKey> {
     let out: Vec<PropKey> = []
     let i: u64 = 0
     let n: u64 = heap.objs[id.to_u64()].props.len()
@@ -1308,7 +1308,7 @@ fn obj_own_keys(heap: Heap, id: u32, include_non_enum: bool, include_syms: bool)
 
 /// How many bytes one element of a typed array (`elem_kind`) occupies in its storage.
 @inline
-fn obj_elem_size(elem_kind: u8) -> u64 {
+priv fn obj_elem_size(elem_kind: u8) -> u64 {
     if elem_kind == ELEM_U8 || elem_kind == ELEM_I8 || elem_kind == ELEM_U8C {
         return 1u64
     }
@@ -1327,21 +1327,21 @@ fn obj_elem_size(elem_kind: u8) -> u64 {
 // -- insertion-ordered map/set ------------------------------------------------------------
 
 /// The initial bucket count of an `OrderedMapObj`; always a power of two, doubled on growth.
-const OMAP_INITIAL_BUCKETS: u64 = 8u64
+priv const OMAP_INITIAL_BUCKETS: u64 = 8u64
 
 /// How many tombstones an `OrderedMapObj` tolerates beyond its live entries before compaction.
-const OMAP_DEAD_SLACK: u64 = 32u64
+priv const OMAP_DEAD_SLACK: u64 = 32u64
 
 /// A splitmix64 finalizer: cheap, avalanche, and stable across runs.
 @overflow(wrap)
-fn omap_mix(h: u64) -> u64 {
+priv fn omap_mix(h: u64) -> u64 {
     let z: u64 = h + 0x9e37_79b9_7f4a_7c15u64
     let z1: u64 = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
     let z2: u64 = (z1 ^ (z1 >> 27u64)) * 0x94d0_49bb_1331_11ebu64
     z2 ^ (z2 >> 31u64)
 }
 
-fn omap_new() -> OrderedMapObj {
+priv fn omap_new() -> OrderedMapObj {
     OrderedMapObj {
         entries: [],
         live_count: 0u64,
@@ -1352,13 +1352,13 @@ fn omap_new() -> OrderedMapObj {
 
 /// The hash of a Map key under SameValueZero: numbers by canonicalized bits (`-0` is `+0`, every
 /// `NaN` is one), strings by content, BigInts by value, symbols and objects by identity.
-fn omap_key_hash(strs: StrTable, heap: Heap, key: Slot) -> u64 {
+priv fn omap_key_hash(strs: StrTable, heap: Heap, key: Slot) -> u64 {
     omap_key_hash_bigints(strs, heap.bigints, key)
 }
 
 /// [`omap_key_hash`] against a bare bigint arena, so a heap borrower can hash a key without
 /// holding the whole `Heap` beside `heap.maps[i]`.
-fn omap_key_hash_bigints(strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> u64 {
+priv fn omap_key_hash_bigints(strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> u64 {
     if val_is_num(key) {
         let x: f64 = val_as_num(key)
         let bits: u64 = if x != x {
@@ -1391,12 +1391,12 @@ fn omap_key_hash_bigints(strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> 
 
 /// SameValueZero key equality: `-0` equals `+0`, `NaN` equals `NaN`, strings compare by content,
 /// BigInts by value, and objects/symbols by identity.
-fn omap_key_eq(strs: StrTable, heap: Heap, a: Slot, b: Slot) -> bool {
+priv fn omap_key_eq(strs: StrTable, heap: Heap, a: Slot, b: Slot) -> bool {
     omap_key_eq_bigints(strs, heap.bigints, a, b)
 }
 
 /// [`omap_key_eq`] against a bare bigint arena.
-fn omap_key_eq_bigints(strs: StrTable, bigints: Vec<BigIntVal>, a: Slot, b: Slot) -> bool {
+priv fn omap_key_eq_bigints(strs: StrTable, bigints: Vec<BigIntVal>, a: Slot, b: Slot) -> bool {
     if a.raw == b.raw {
         return true
     }
@@ -1419,7 +1419,7 @@ fn omap_key_eq_bigints(strs: StrTable, bigints: Vec<BigIntVal>, a: Slot, b: Slot
 
 /// Pushes `idx` onto the chain of `h`'s bucket.
 @inline
-fn omap_link(mut m: OrderedMapObj, idx: u64, h: u64) {
+priv fn omap_link(mut m: OrderedMapObj, idx: u64, h: u64) {
     let n: u64 = m.buckets.len()
     if n == 0u64 {
         return
@@ -1431,7 +1431,7 @@ fn omap_link(mut m: OrderedMapObj, idx: u64, h: u64) {
 }
 
 /// Rebuilds the bucket table at `size` (a power of two) and relinks every live entry.
-fn omap_rehash(mut m: OrderedMapObj, size: u64) {
+priv fn omap_rehash(mut m: OrderedMapObj, size: u64) {
     let n: u64 = m.entries.len()
     m.buckets = Vec.filled(size, -1i32)
     let i: u64 = 0
@@ -1447,7 +1447,7 @@ fn omap_rehash(mut m: OrderedMapObj, size: u64) {
 }
 
 /// Doubles the bucket table once the entries would pass half of it.
-fn omap_grow_if_needed(mut m: OrderedMapObj) {
+priv fn omap_grow_if_needed(mut m: OrderedMapObj) {
     let cap: u64 = m.buckets.len()
     if cap == 0u64 {
         omap_rehash(mut m, OMAP_INITIAL_BUCKETS)
@@ -1459,7 +1459,7 @@ fn omap_grow_if_needed(mut m: OrderedMapObj) {
 }
 
 /// The entry index of `key` (whose hash is `h`), or `-1`. Tombstones are stepped over.
-fn omap_find_slot(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, h: u64, key: Slot) -> i64 {
+priv fn omap_find_slot(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, h: u64, key: Slot) -> i64 {
     let n: u64 = m.buckets.len()
     if n == 0u64 {
         return -1i64
@@ -1481,7 +1481,7 @@ fn omap_find_slot(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, h: 
 
 /// Inserts `key` or overwrites its value, hashing and comparing through `bigints`
 /// (`omap_key_hash` and `omap_key_eq` are the `Heap`-taking spellings).
-fn omap_set_bigints(mut m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot, val: Slot) {
+priv fn omap_set_bigints(mut m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot, val: Slot) {
     let h: u64 = omap_key_hash_bigints(strs, bigints, key)
     let found: i64 = omap_find_slot(m, strs, bigints, h, key)
     if found >= 0i64 {
@@ -1504,11 +1504,11 @@ fn omap_set_bigints(mut m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal
     m.live_count += 1u64
 }
 
-fn omap_set(mut m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot, val: Slot) {
+priv fn omap_set(mut m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot, val: Slot) {
     omap_set_bigints(mut m, strs, heap.bigints, key, val)
 }
 
-fn omap_get_bigints(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> Option<Slot> {
+priv fn omap_get_bigints(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> Option<Slot> {
     let h: u64 = omap_key_hash_bigints(strs, bigints, key)
     let found: i64 = omap_find_slot(m, strs, bigints, h, key)
     if found >= 0i64 {
@@ -1517,20 +1517,20 @@ fn omap_get_bigints(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, k
     .None
 }
 
-fn omap_get(m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot) -> Option<Slot> {
+priv fn omap_get(m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot) -> Option<Slot> {
     omap_get_bigints(m, strs, heap.bigints, key)
 }
 
-fn omap_has_bigints(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> bool {
+priv fn omap_has_bigints(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> bool {
     let h: u64 = omap_key_hash_bigints(strs, bigints, key)
     omap_find_slot(m, strs, bigints, h, key) >= 0i64
 }
 
-fn omap_has(m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot) -> bool {
+priv fn omap_has(m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot) -> bool {
     omap_has_bigints(m, strs, heap.bigints, key)
 }
 
-fn omap_delete_bigints(mut m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> bool {
+priv fn omap_delete_bigints(mut m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> bool {
     let h: u64 = omap_key_hash_bigints(strs, bigints, key)
     let found: i64 = omap_find_slot(m, strs, bigints, h, key)
     if found < 0i64 {
@@ -1542,13 +1542,13 @@ fn omap_delete_bigints(mut m: OrderedMapObj, strs: StrTable, bigints: Vec<BigInt
     true
 }
 
-fn omap_delete(mut m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot) -> bool {
+priv fn omap_delete(mut m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot) -> bool {
     omap_delete_bigints(mut m, strs, heap.bigints, key)
 }
 
 /// Compacts once the tombstones outnumber the live entries by more than `OMAP_DEAD_SLACK`, so a
 /// churning map cannot grow without bound.
-fn omap_maybe_compact(mut m: OrderedMapObj) {
+priv fn omap_maybe_compact(mut m: OrderedMapObj) {
     let dead: u64 = m.entries.len() - m.live_count
     if dead > m.live_count + OMAP_DEAD_SLACK {
         omap_compact(mut m)
@@ -1558,7 +1558,7 @@ fn omap_maybe_compact(mut m: OrderedMapObj) {
 /// Rewrites `entries` without tombstones, preserving the order of the survivors, and rebuilds
 /// the bucket table at the same size. Each survivor is moved whole, so its `seq` is unchanged and
 /// the list stays strictly ascending by it.
-fn omap_compact(mut m: OrderedMapObj) {
+priv fn omap_compact(mut m: OrderedMapObj) {
     let dst: u64 = 0u64
     let i: u64 = 0u64
     let n: u64 = m.entries.len()
@@ -1576,7 +1576,7 @@ fn omap_compact(mut m: OrderedMapObj) {
     omap_rehash(mut m, cap)
 }
 
-fn omap_clear(mut m: OrderedMapObj) {
+priv fn omap_clear(mut m: OrderedMapObj) {
     m.entries.clear()
     m.live_count = 0u64
     m.buckets = Vec.filled(OMAP_INITIAL_BUCKETS, -1i32)
@@ -1587,7 +1587,7 @@ fn omap_clear(mut m: OrderedMapObj) {
 /// The smallest entry index whose `seq` is greater than `last_seq`, or `entries.len()` if there is
 /// none. `hint` is the index the caller expects (`last_seq`'s index plus one); it costs one compare
 /// in steady state, and a binary search covers the case where compaction shifted indices.
-fn omap_next_after_seq(m: OrderedMapObj, last_seq: u64, hint: u64) -> u64 {
+priv fn omap_next_after_seq(m: OrderedMapObj, last_seq: u64, hint: u64) -> u64 {
     let n: u64 = m.entries.len()
     if hint > 0u64 && hint <= n && m.entries[hint - 1u64].seq == last_seq {
         return hint
@@ -1606,7 +1606,7 @@ fn omap_next_after_seq(m: OrderedMapObj, last_seq: u64, hint: u64) -> u64 {
 }
 
 /// The number of live entries (a tombstone is not an entry).
-fn omap_size(m: OrderedMapObj) -> u64 {
+priv fn omap_size(m: OrderedMapObj) -> u64 {
     m.live_count
 }
 
@@ -1617,26 +1617,26 @@ fn omap_size(m: OrderedMapObj) -> u64 {
 // root. `heap.bigints` is a sibling field of `heap.maps`, so it can be lent beside that map for
 // BigInt key hashing and equality.
 
-fn omap_heap_set(mut heap: Heap, map_idx: u32, strs: StrTable, key: Slot, val: Slot) {
+priv fn omap_heap_set(mut heap: Heap, map_idx: u32, strs: StrTable, key: Slot, val: Slot) {
     omap_set_bigints(mut heap.maps[map_idx.to_u64()], strs, heap.bigints, key, val)
 }
 
-fn omap_heap_get(heap: Heap, map_idx: u32, strs: StrTable, key: Slot) -> Option<Slot> {
+priv fn omap_heap_get(heap: Heap, map_idx: u32, strs: StrTable, key: Slot) -> Option<Slot> {
     omap_get_bigints(heap.maps[map_idx.to_u64()], strs, heap.bigints, key)
 }
 
-fn omap_heap_has(heap: Heap, map_idx: u32, strs: StrTable, key: Slot) -> bool {
+priv fn omap_heap_has(heap: Heap, map_idx: u32, strs: StrTable, key: Slot) -> bool {
     omap_has_bigints(heap.maps[map_idx.to_u64()], strs, heap.bigints, key)
 }
 
-fn omap_heap_delete(mut heap: Heap, map_idx: u32, strs: StrTable, key: Slot) -> bool {
+priv fn omap_heap_delete(mut heap: Heap, map_idx: u32, strs: StrTable, key: Slot) -> bool {
     omap_delete_bigints(mut heap.maps[map_idx.to_u64()], strs, heap.bigints, key)
 }
 
-fn omap_heap_clear(mut heap: Heap, map_idx: u32) {
+priv fn omap_heap_clear(mut heap: Heap, map_idx: u32) {
     omap_clear(mut heap.maps[map_idx.to_u64()])
 }
 
-fn omap_heap_size(heap: Heap, map_idx: u32) -> u64 {
+priv fn omap_heap_size(heap: Heap, map_idx: u32) -> u64 {
     heap.maps[map_idx.to_u64()].live_count
 }

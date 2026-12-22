@@ -8,22 +8,22 @@ namespace ps;
 ///
 /// Every number MUST enter a slot through val_num (or val_int / val_u32): a negative NaN
 /// has raw bits at or above TAG_BASE and would otherwise read as a tag.
-const QNAN_BITS: u64 = 0x7ff8_0000_0000_0000u64
-const TAG_BASE: u64 = 0xfff6_0000_0000_0000u64
-const TAG_SHIFT: u64 = 48u64
-const PAYLOAD_MASK32: u64 = 0x0000_0000_ffff_ffffu64
-const PAYLOAD_MASK48: u64 = 0x0000_ffff_ffff_ffffu64
+priv const QNAN_BITS: u64 = 0x7ff8_0000_0000_0000u64
+priv const TAG_BASE: u64 = 0xfff6_0000_0000_0000u64
+priv const TAG_SHIFT: u64 = 48u64
+priv const PAYLOAD_MASK32: u64 = 0x0000_0000_ffff_ffffu64
+priv const PAYLOAD_MASK48: u64 = 0x0000_ffff_ffff_ffffu64
 
-const TAG_LBL: u64 = 0xfff6u64
-const TAG_TOKEN: u64 = 0xfff7u64
-const TAG_BIG: u64 = 0xfff8u64
-const TAG_UNDEF: u64 = 0xfff9u64
-const TAG_NULL: u64 = 0xfffau64
-const TAG_BOOL: u64 = 0xfffbu64
-const TAG_STR: u64 = 0xfffcu64
-const TAG_OBJ: u64 = 0xfffdu64
-const TAG_SYM: u64 = 0xfffeu64
-const TAG_UNINIT: u64 = 0xffffu64
+priv const TAG_LBL: u64 = 0xfff6u64
+priv const TAG_TOKEN: u64 = 0xfff7u64
+priv const TAG_BIG: u64 = 0xfff8u64
+priv const TAG_UNDEF: u64 = 0xfff9u64
+priv const TAG_NULL: u64 = 0xfffau64
+priv const TAG_BOOL: u64 = 0xfffbu64
+priv const TAG_STR: u64 = 0xfffcu64
+priv const TAG_OBJ: u64 = 0xfffdu64
+priv const TAG_SYM: u64 = 0xfffeu64
+priv const TAG_UNINIT: u64 = 0xffffu64
 
 /// Raw bits of the singleton slots, so the predicates never read a field of a const.
 priv const VAL_RAW_UNDEF: u64 = 0xfff9_0000_0000_0000u64
@@ -32,119 +32,119 @@ priv const VAL_RAW_FALSE: u64 = 0xfffb_0000_0000_0000u64
 priv const VAL_RAW_TRUE: u64 = 0xfffb_0000_0000_0001u64
 priv const VAL_RAW_UNINIT: u64 = 0xffff_0000_0000_0000u64
 
-const SLOT_UNDEF: Slot = Slot { raw: VAL_RAW_UNDEF }
-const SLOT_NULL: Slot = Slot { raw: VAL_RAW_NULL }
-const SLOT_FALSE: Slot = Slot { raw: VAL_RAW_FALSE }
-const SLOT_TRUE: Slot = Slot { raw: VAL_RAW_TRUE }
-const SLOT_UNINIT: Slot = Slot { raw: VAL_RAW_UNINIT }
-const SLOT_NAN: Slot = Slot { raw: 0x7ff8_0000_0000_0000u64 }
-const SLOT_ZERO: Slot = Slot { raw: 0x0000_0000_0000_0000u64 }
-const SLOT_NEG_ZERO: Slot = Slot { raw: 0x8000_0000_0000_0000u64 }
-const SLOT_INF: Slot = Slot { raw: 0x7ff0_0000_0000_0000u64 }
-const SLOT_NEG_INF: Slot = Slot { raw: 0xfff0_0000_0000_0000u64 }
+priv const SLOT_UNDEF: Slot = Slot { raw: VAL_RAW_UNDEF }
+priv const SLOT_NULL: Slot = Slot { raw: VAL_RAW_NULL }
+priv const SLOT_FALSE: Slot = Slot { raw: VAL_RAW_FALSE }
+priv const SLOT_TRUE: Slot = Slot { raw: VAL_RAW_TRUE }
+priv const SLOT_UNINIT: Slot = Slot { raw: VAL_RAW_UNINIT }
+priv const SLOT_NAN: Slot = Slot { raw: 0x7ff8_0000_0000_0000u64 }
+priv const SLOT_ZERO: Slot = Slot { raw: 0x0000_0000_0000_0000u64 }
+priv const SLOT_NEG_ZERO: Slot = Slot { raw: 0x8000_0000_0000_0000u64 }
+priv const SLOT_INF: Slot = Slot { raw: 0x7ff0_0000_0000_0000u64 }
+priv const SLOT_NEG_INF: Slot = Slot { raw: 0xfff0_0000_0000_0000u64 }
 
-const SYM_ITERATOR: u32 = 0u32
-const SYM_ASYNC_ITERATOR: u32 = 1u32
-const SYM_TO_PRIMITIVE: u32 = 2u32
-const SYM_TO_STRING_TAG: u32 = 3u32
-const SYM_COUNT: u32 = 4u32
+priv const SYM_ITERATOR: u32 = 0u32
+priv const SYM_ASYNC_ITERATOR: u32 = 1u32
+priv const SYM_TO_PRIMITIVE: u32 = 2u32
+priv const SYM_TO_STRING_TAG: u32 = 3u32
+priv const SYM_COUNT: u32 = 4u32
 
 /// The largest magnitude a BigIntVal may hold, in bits.
-const BIG_MAX_BITS: u64 = (1u64 << 20u64) - 64u64
+priv const BIG_MAX_BITS: u64 = (1u64 << 20u64) - 64u64
 
 @derive(Copy)
-struct Slot { raw: u64 }
+priv struct Slot { raw: u64 }
 
 /// A number slot. Every NaN (of any payload or sign) becomes the one canonical SLOT_NAN.
 @inline
-fn val_num(x: f64) -> Slot {
+priv fn val_num(x: f64) -> Slot {
     if std.f64.is_nan(x) { SLOT_NAN } else { Slot { raw: x.to_bits() } }
 }
 
 /// An i32 as a JS number slot (numbers are doubles, never small integers).
 @inline
-fn val_int(x: i32) -> Slot { val_num(x.to_f64()) }
+priv fn val_int(x: i32) -> Slot { val_num(x.to_f64()) }
 
 /// A u32 as a JS number slot.
 @inline
-fn val_u32(x: u32) -> Slot { val_num(x.to_f64()) }
+priv fn val_u32(x: u32) -> Slot { val_num(x.to_f64()) }
 
 @inline
-fn val_bool(b: bool) -> Slot { if b { SLOT_TRUE } else { SLOT_FALSE } }
+priv fn val_bool(b: bool) -> Slot { if b { SLOT_TRUE } else { SLOT_FALSE } }
 
 @inline
-fn val_str(id: u32) -> Slot { Slot { raw: (TAG_STR << TAG_SHIFT) | id.to_u64() } }
+priv fn val_str(id: u32) -> Slot { Slot { raw: (TAG_STR << TAG_SHIFT) | id.to_u64() } }
 
 @inline
-fn val_obj(id: u32) -> Slot { Slot { raw: (TAG_OBJ << TAG_SHIFT) | id.to_u64() } }
+priv fn val_obj(id: u32) -> Slot { Slot { raw: (TAG_OBJ << TAG_SHIFT) | id.to_u64() } }
 
 @inline
-fn val_sym(id: u32) -> Slot { Slot { raw: (TAG_SYM << TAG_SHIFT) | id.to_u64() } }
+priv fn val_sym(id: u32) -> Slot { Slot { raw: (TAG_SYM << TAG_SHIFT) | id.to_u64() } }
 
 @inline
-fn val_big(id: u32) -> Slot { Slot { raw: (TAG_BIG << TAG_SHIFT) | id.to_u64() } }
+priv fn val_big(id: u32) -> Slot { Slot { raw: (TAG_BIG << TAG_SHIFT) | id.to_u64() } }
 
 @inline
-fn val_lbl(id: u32) -> Slot { Slot { raw: (TAG_LBL << TAG_SHIFT) | id.to_u64() } }
+priv fn val_lbl(id: u32) -> Slot { Slot { raw: (TAG_LBL << TAG_SHIFT) | id.to_u64() } }
 
 @inline
-fn val_token(t: u64) -> Slot { Slot { raw: (TAG_TOKEN << TAG_SHIFT) | (t & PAYLOAD_MASK48) } }
+priv fn val_token(t: u64) -> Slot { Slot { raw: (TAG_TOKEN << TAG_SHIFT) | (t & PAYLOAD_MASK48) } }
 
 /// The tag of a non-number slot, or 0 for a number.
 @inline
-fn val_tag(s: Slot) -> u64 {
+priv fn val_tag(s: Slot) -> u64 {
     if s.raw >= TAG_BASE { s.raw >> TAG_SHIFT } else { 0u64 }
 }
 
 @inline
-fn val_is_num(s: Slot) -> bool { s.raw < TAG_BASE }
+priv fn val_is_num(s: Slot) -> bool { s.raw < TAG_BASE }
 
 @inline
-fn val_is_undef(s: Slot) -> bool { s.raw == VAL_RAW_UNDEF }
+priv fn val_is_undef(s: Slot) -> bool { s.raw == VAL_RAW_UNDEF }
 
 @inline
-fn val_is_null(s: Slot) -> bool { s.raw == VAL_RAW_NULL }
+priv fn val_is_null(s: Slot) -> bool { s.raw == VAL_RAW_NULL }
 
 @inline
-fn val_is_nullish(s: Slot) -> bool { val_is_undef(s) || val_is_null(s) }
+priv fn val_is_nullish(s: Slot) -> bool { val_is_undef(s) || val_is_null(s) }
 
 // Every slot's numbers arrive canonicalized (val_num turns any NaN into SLOT_NAN), so a number
 // never has top bits >= 0xfff7 and comparing the shifted high half against a TAG_* is exact.
 @inline
-fn val_is_bool(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_BOOL }
+priv fn val_is_bool(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_BOOL }
 
 @inline
-fn val_is_str(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_STR }
+priv fn val_is_str(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_STR }
 
 @inline
-fn val_is_obj(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_OBJ }
+priv fn val_is_obj(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_OBJ }
 
 @inline
-fn val_is_sym(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_SYM }
+priv fn val_is_sym(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_SYM }
 
 @inline
-fn val_is_big(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_BIG }
+priv fn val_is_big(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_BIG }
 
 @inline
-fn val_is_lbl(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_LBL }
+priv fn val_is_lbl(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_LBL }
 
 @inline
-fn val_is_token(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_TOKEN }
+priv fn val_is_token(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_TOKEN }
 
 @inline
-fn val_is_uninit(s: Slot) -> bool { s.raw == VAL_RAW_UNINIT }
+priv fn val_is_uninit(s: Slot) -> bool { s.raw == VAL_RAW_UNINIT }
 
 @inline
-fn val_as_num(s: Slot) -> f64 { std.f64.from_bits(s.raw) }
+priv fn val_as_num(s: Slot) -> f64 { std.f64.from_bits(s.raw) }
 
 @inline
-fn val_as_bool(s: Slot) -> bool { (s.raw & 1u64) != 0u64 }
+priv fn val_as_bool(s: Slot) -> bool { (s.raw & 1u64) != 0u64 }
 
 @inline
-fn val_as_id(s: Slot) -> u32 { (s.raw & PAYLOAD_MASK32).to_u32() }
+priv fn val_as_id(s: Slot) -> u32 { (s.raw & PAYLOAD_MASK32).to_u32() }
 
 @inline
-fn val_as_token(s: Slot) -> u64 { s.raw & PAYLOAD_MASK48 }
+priv fn val_as_token(s: Slot) -> u64 { s.raw & PAYLOAD_MASK48 }
 
 // ---------------------------------------------------------------------------
 // JS numeric conversions
@@ -155,7 +155,7 @@ fn val_as_token(s: Slot) -> u64 { s.raw & PAYLOAD_MASK48 }
 /// Dividing and re-multiplying by a power of two is exact, so the reduction is the exact
 /// residue even when |x| >= 2^53.
 @overflow(wrap)
-fn val_to_uint32(x: f64) -> u32 {
+priv fn val_to_uint32(x: f64) -> u32 {
     if std.f64.is_nan(x) || std.f64.is_infinite(x) {
         0u32
     } else {
@@ -168,7 +168,7 @@ fn val_to_uint32(x: f64) -> u32 {
 }
 
 /// ToInt32: ToUint32 read back as a two's complement i32.
-fn val_to_int32(x: f64) -> i32 {
+priv fn val_to_int32(x: f64) -> i32 {
     let u: u32 = val_to_uint32(x)
     if u >= 0x8000_0000u32 {
         (u.to_i64() - 4294967296i64).to_i32()
@@ -178,12 +178,12 @@ fn val_to_int32(x: f64) -> i32 {
 }
 
 /// ToIntegerOrInfinity: NaN is +0, everything else truncates toward zero.
-fn val_to_integer_or_inf(x: f64) -> f64 {
+priv fn val_to_integer_or_inf(x: f64) -> f64 {
     if std.f64.is_nan(x) { 0.0 } else { x.trunc() }
 }
 
 /// ToLength: clamp to 0 ..= 2^53 - 1.
-fn val_to_length(x: f64) -> u64 {
+priv fn val_to_length(x: f64) -> u64 {
     let n: f64 = val_to_integer_or_inf(x)
     if n <= 0.0 {
         0u64
@@ -195,12 +195,12 @@ fn val_to_length(x: f64) -> u64 {
 }
 
 /// Whether x is negative zero, which x == 0.0 cannot tell apart.
-fn val_is_neg_zero(x: f64) -> bool {
+priv fn val_is_neg_zero(x: f64) -> bool {
     x.to_bits() == 0x8000_0000_0000_0000u64
 }
 
 /// Object.is on numbers: NaN equals NaN, +0 and -0 differ.
-fn val_same_value_num(a: f64, b: f64) -> bool {
+priv fn val_same_value_num(a: f64, b: f64) -> bool {
     if std.f64.is_nan(a) {
         std.f64.is_nan(b)
     } else if a.to_bits() == b.to_bits() {
@@ -211,7 +211,7 @@ fn val_same_value_num(a: f64, b: f64) -> bool {
 }
 
 /// SameValueZero on numbers: NaN equals NaN, +0 and -0 are equal.
-fn val_same_value_zero_num(a: f64, b: f64) -> bool {
+priv fn val_same_value_zero_num(a: f64, b: f64) -> bool {
     if std.f64.is_nan(a) { std.f64.is_nan(b) } else { a == b }
 }
 
@@ -219,7 +219,7 @@ fn val_same_value_zero_num(a: f64, b: f64) -> bool {
 ///
 /// `to_f32` loses the sign of a zero, so -0 is restored explicitly: `Math.fround(-0)` is -0, and
 /// `1 / Math.fround(-0)` is -Infinity.
-fn val_fround(x: f64) -> f64 {
+priv fn val_fround(x: f64) -> f64 {
     let y: f64 = x.to_f32().to_f64();
     if y == 0.0 && val_is_neg_zero(x) { return -0.0 };
     y
@@ -259,7 +259,7 @@ priv fn val_round_even_int(v: f64) -> f64 {
 /// The normal path reads the 53-bit binary64 significand directly, so the 42 dropped bits
 /// decide the rounding exactly (no double rounding).
 @overflow(wrap)
-fn val_f16round(x: f64) -> f64 {
+priv fn val_f16round(x: f64) -> f64 {
     if std.f64.is_nan(x) {
         std.f64.NAN
     } else if std.f64.is_infinite(x) {
@@ -292,7 +292,7 @@ fn val_f16round(x: f64) -> f64 {
 }
 
 /// Math.min, which propagates NaN and keeps -0 below +0.
-fn val_math_min(a: f64, b: f64) -> f64 {
+priv fn val_math_min(a: f64, b: f64) -> f64 {
     if std.f64.is_nan(a) {
         std.f64.NAN
     } else if std.f64.is_nan(b) {
@@ -307,7 +307,7 @@ fn val_math_min(a: f64, b: f64) -> f64 {
 }
 
 /// Math.max, which propagates NaN and keeps +0 above -0.
-fn val_math_max(a: f64, b: f64) -> f64 {
+priv fn val_math_max(a: f64, b: f64) -> f64 {
     if std.f64.is_nan(a) {
         std.f64.NAN
     } else if std.f64.is_nan(b) {
@@ -326,12 +326,12 @@ fn val_math_max(a: f64, b: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// The ASCII digit (or lower-case letter) for a radix digit value 0 ..= 35.
-fn val_digit_byte(v: u8) -> u8 {
+priv fn val_digit_byte(v: u8) -> u8 {
     if v < 10u8 { 48u8 + v } else { 87u8 + v }
 }
 
 /// The value of ASCII b as a digit of radix, or -1.
-fn val_digit_value(b: u8, radix: u32) -> i32 {
+priv fn val_digit_value(b: u8, radix: u32) -> i32 {
     let v: u32 = if b >= 48u8 && b <= 57u8 {
         (b - 48u8).to_u32()
     } else if b >= 97u8 && b <= 122u8 {
@@ -347,7 +347,7 @@ fn val_digit_value(b: u8, radix: u32) -> i32 {
 /// One of ECMA-262's WhiteSpace / LineTerminator scalars.
 ///
 /// This is not Unicode White_Space: U+0085 is excluded and U+FEFF is included.
-fn val_is_js_space(c: u32) -> bool {
+priv fn val_is_js_space(c: u32) -> bool {
     if c == 0x09u32 || c == 0x0Au32 || c == 0x0Bu32 || c == 0x0Cu32 || c == 0x0Du32 {
         true
     } else if c == 0x20u32 || c == 0xA0u32 || c == 0x1680u32 {
@@ -380,7 +380,7 @@ priv fn val_trim_js_ws(s: str) -> str {
 }
 
 /// A signed decimal integer, as push_i64 writes it (a - sign only).
-fn val_parse_i64(s: str) -> i64 {
+priv fn val_parse_i64(s: str) -> i64 {
     let neg: bool = s.len > 0u64 && s.byte(0u64) == 45u8
     let i: u64 = if neg { 1u64 } else { 0u64 }
     let v: i64 = 0i64
@@ -436,25 +436,25 @@ priv fn val_radix_layout(digits: Vec<u8>, n: i64, neg: bool) -> str {
     if n > 0i64 && n <= 21i64 {
         let p: u64 = n.to_u64()
         if k <= p {
-            for i in 0..k { out.push_byte(val_digit_byte(digits[i])) }
+            for i in 0..k { out.push_byte(val_digit_byte(digits[i]) & 127u8) }
             let z: u64 = p - k
             for _i in 0..z { out.push_byte(48u8) }
         } else {
-            for i in 0..p { out.push_byte(val_digit_byte(digits[i])) }
+            for i in 0..p { out.push_byte(val_digit_byte(digits[i]) & 127u8) }
             out.push_byte(46u8)
-            for i in p..k { out.push_byte(val_digit_byte(digits[i])) }
+            for i in p..k { out.push_byte(val_digit_byte(digits[i]) & 127u8) }
         }
     } else if n <= 0i64 && n > -6i64 {
         out.push_byte(48u8)
         out.push_byte(46u8)
         let z: u64 = (0i64 - n).to_u64()
         for _i in 0..z { out.push_byte(48u8) }
-        for i in 0..k { out.push_byte(val_digit_byte(digits[i])) }
+        for i in 0..k { out.push_byte(val_digit_byte(digits[i]) & 127u8) }
     } else {
-        out.push_byte(val_digit_byte(digits[0]))
+        out.push_byte(val_digit_byte(digits[0]) & 127u8)
         if k > 1u64 {
             out.push_byte(46u8)
-            for i in 1..k { out.push_byte(val_digit_byte(digits[i])) }
+            for i in 1..k { out.push_byte(val_digit_byte(digits[i]) & 127u8) }
         }
         out.push_byte(101u8)
         let e: i64 = n - 1i64
@@ -469,7 +469,7 @@ priv fn val_radix_layout(digits: Vec<u8>, n: i64, neg: bool) -> str {
 /// The digits are the shortest round-tripping decimal std.text.push_f64_shortest produces;
 /// only the layout is redone, because JS keeps plain notation for 1e-6 <= |x| < 1e21 and
 /// always signs a positive exponent (1e+21).
-fn val_f64_to_str(x: f64) -> str {
+priv fn val_f64_to_str(x: f64) -> str {
     if std.f64.is_nan(x) { return "NaN" }
     if x == std.f64.INFINITY { return "Infinity" }
     if x == std.f64.NEG_INFINITY { return "-Infinity" }
@@ -504,7 +504,7 @@ priv fn val_half_ulp(a: f64) -> f64 {
 /// power-of-two radix and a near-shortest one otherwise (the spec leaves non-decimal
 /// radices partly implementation-defined).
 @overflow(wrap)
-fn val_f64_to_radix(x: f64, radix: u32) -> str {
+priv fn val_f64_to_radix(x: f64, radix: u32) -> str {
     let r: u32 = if radix < 2u32 || radix > 36u32 { 10u32 } else { radix }
     if r == 10u32 { return val_f64_to_str(x) }
     if std.f64.is_nan(x) { return "NaN" }
@@ -626,7 +626,7 @@ priv fn val_put8(mut v: Vec<u8>, i: u64, x: u8) { v.set(i, x) ?? () }
 // String to number
 // ---------------------------------------------------------------------------
 
-fn val_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn val_is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
 
 /// Whether s is exactly a StrDecimalLiteral (no Infinity, no radix prefix).
 priv fn val_dec_ok(s: str) -> bool {
@@ -670,7 +670,7 @@ priv fn val_dec_normalize(s: str) -> str {
     if i == ds {
         out.push_byte(48u8)
     } else {
-        for j in zs..i { out.push_byte(s.byte(j)) }
+        for j in zs..i { let sb: u8 = s.byte(j); if sb < 128u8 { out.push_byte(sb) } }
     }
     out.push_byte(46u8)
     if i < s.len && s.byte(i) == 46u8 { i = i + 1u64 }
@@ -679,7 +679,7 @@ priv fn val_dec_normalize(s: str) -> str {
     if i == fs {
         out.push_byte(48u8)
     } else {
-        for j in fs..i { out.push_byte(s.byte(j)) }
+        for j in fs..i { let sb: u8 = s.byte(j); if sb < 128u8 { out.push_byte(sb) } }
     }
     if i < s.len && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
         out.push_byte(101u8)
@@ -688,7 +688,7 @@ priv fn val_dec_normalize(s: str) -> str {
             if s.byte(i) == 45u8 { out.push_byte(45u8) }
             i = i + 1u64
         }
-        for j in i..s.len { out.push_byte(s.byte(j)) }
+        for j in i..s.len { let sb: u8 = s.byte(j); if sb < 128u8 { out.push_byte(sb) } }
     }
     out
 }
@@ -705,7 +705,7 @@ priv fn val_radix_ok(s: str, radix: u32) -> bool {
 }
 
 /// ECMA-262 StringToNumber.
-fn val_str_to_f64(s: str) -> f64 {
+priv fn val_str_to_f64(s: str) -> f64 {
     let t: str = val_trim_js_ws(s)
     if t.len == 0u64 { return 0.0 }
     if t == "Infinity" || t == "+Infinity" { return std.f64.INFINITY }
@@ -733,12 +733,12 @@ fn val_str_to_f64(s: str) -> f64 {
 ///
 /// Canonical form has no zero top limb, and zero is neg == false with no limbs. Every
 /// function here returns canonical values and assumes canonical arguments.
-struct BigIntVal {
+priv struct BigIntVal {
     neg: bool
     limbs: Vec<u32>
 }
 
-fn big_zero() -> BigIntVal { BigIntVal { neg: false, limbs: [] } }
+priv fn big_zero() -> BigIntVal { BigIntVal { neg: false, limbs: [] } }
 
 /// Builds a canonical value from limbs, dropping zero limbs and normalizing zero.
 priv fn big_pack(limbs: Vec<u32>, neg: bool) -> BigIntVal {
@@ -786,9 +786,9 @@ priv fn big_make_u64(n: u64, neg: bool) -> BigIntVal {
 @overflow(wrap)
 priv fn val_neg_u64(x: u64) -> u64 { (~x) + 1u64 }
 
-fn big_from_u64(n: u64) -> BigIntVal { big_make_u64(n, false) }
+priv fn big_from_u64(n: u64) -> BigIntVal { big_make_u64(n, false) }
 
-fn big_from_i64(n: i64) -> BigIntVal {
+priv fn big_from_i64(n: i64) -> BigIntVal {
     if n < 0i64 {
         big_make_u64(val_neg_u64(n.to_u64()), true)
     } else {
@@ -798,7 +798,7 @@ fn big_from_i64(n: i64) -> BigIntVal {
 
 /// ToBigInt from a number: None for NaN, an infinity, or a non-integer.
 @overflow(wrap)
-fn big_from_f64(x: f64) -> Option<BigIntVal> {
+priv fn big_from_f64(x: f64) -> Option<BigIntVal> {
     if std.f64.is_nan(x) || std.f64.is_infinite(x) { return .None }
     let t: f64 = x.trunc()
     if t == 0.0 { return .Some(big_zero()) }
@@ -829,7 +829,7 @@ priv fn big_with_neg(a: BigIntVal, neg: bool) -> BigIntVal {
 /// 0x / 0o / 0b prefix (JS refuses a sign together with a prefix).
 ///
 /// None when the text is not a BigInt literal or the magnitude exceeds BIG_MAX_BITS.
-fn big_from_str(s: str) -> Option<BigIntVal> {
+priv fn big_from_str(s: str) -> Option<BigIntVal> {
     let t: str = val_trim_js_ws(s)
     if t.len == 0u64 { return .None }
     if t.len > 2u64 && t.byte(0u64) == 48u8 {
@@ -923,7 +923,7 @@ priv fn big_mul_add_u32(a: BigIntVal, m: u32, add: u32) -> Option<BigIntVal> {
     if big_bit_len(packed) > BIG_MAX_BITS { .None } else { .Some(packed) }
 }
 
-fn big_is_zero(b: BigIntVal) -> bool {
+priv fn big_is_zero(b: BigIntVal) -> bool {
     let i: u64 = 0u64
     while i < b.limbs.len() {
         if b.limbs[i] != 0u32 { return false }
@@ -932,7 +932,7 @@ fn big_is_zero(b: BigIntVal) -> bool {
     true
 }
 
-fn big_bit_len(b: BigIntVal) -> u64 {
+priv fn big_bit_len(b: BigIntVal) -> u64 {
     let k: u64 = big_used_len(b.limbs)
     if k == 0u64 {
         0u64
@@ -942,7 +942,7 @@ fn big_bit_len(b: BigIntVal) -> u64 {
     }
 }
 
-fn big_eq(a: BigIntVal, b: BigIntVal) -> bool { big_cmp(a, b) == 0 }
+priv fn big_eq(a: BigIntVal, b: BigIntVal) -> bool { big_cmp(a, b) == 0 }
 
 /// The magnitude comparison: -1, 0 or 1.
 priv fn big_abs_cmp(a: BigIntVal, b: BigIntVal) -> i32 {
@@ -959,7 +959,7 @@ priv fn big_abs_cmp(a: BigIntVal, b: BigIntVal) -> i32 {
     0i32
 }
 
-fn big_cmp(a: BigIntVal, b: BigIntVal) -> i32 {
+priv fn big_cmp(a: BigIntVal, b: BigIntVal) -> i32 {
     let az: bool = big_is_zero(a)
     let bz: bool = big_is_zero(b)
     if az && bz { return 0i32 }
@@ -969,7 +969,7 @@ fn big_cmp(a: BigIntVal, b: BigIntVal) -> i32 {
     if a.neg { -c } else { c }
 }
 
-fn big_neg(a: BigIntVal) -> BigIntVal { big_with_neg(big_copy(a), !a.neg) }
+priv fn big_neg(a: BigIntVal) -> BigIntVal { big_with_neg(big_copy(a), !a.neg) }
 
 /// An owned copy of a.
 priv fn big_copy(a: BigIntVal) -> BigIntVal {
@@ -984,12 +984,12 @@ priv fn big_low_u64(a: BigIntVal) -> u64 {
     (hi << 32u64) | lo
 }
 
-fn big_to_u64_wrap(a: BigIntVal) -> u64 {
+priv fn big_to_u64_wrap(a: BigIntVal) -> u64 {
     let m: u64 = big_low_u64(a)
     if a.neg { val_neg_u64(m) } else { m }
 }
 
-fn big_to_i64_wrap(a: BigIntVal) -> i64 { big_to_u64_wrap(a).to_i64() }
+priv fn big_to_i64_wrap(a: BigIntVal) -> i64 { big_to_u64_wrap(a).to_i64() }
 
 /// Bit i of the magnitude.
 @overflow(wrap)
@@ -1033,7 +1033,7 @@ priv fn big_bits_at(a: BigIntVal, at: u64, count: u64) -> u64 {
 
 /// Rounds a magnitude to the nearest f64 (ties to even), exactly.
 @overflow(wrap)
-fn big_to_f64(a: BigIntVal) -> f64 {
+priv fn big_to_f64(a: BigIntVal) -> f64 {
     if big_is_zero(a) { return 0.0 }
     let bl: u64 = big_bit_len(a)
     let mag: f64 = if bl <= 53u64 {
@@ -1084,7 +1084,7 @@ priv fn big_abs_sub(a: BigIntVal, b: BigIntVal) -> Vec<u32> {
     out
 }
 
-fn big_add(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+priv fn big_add(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     let r: BigIntVal = if a.neg == b.neg {
         big_pack(big_abs_add(a, b), a.neg)
     } else {
@@ -1100,11 +1100,11 @@ fn big_add(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     if big_bit_len(r) > BIG_MAX_BITS { .None } else { .Some(r) }
 }
 
-fn big_sub(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> { big_add(a, big_neg(b)) }
+priv fn big_sub(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> { big_add(a, big_neg(b)) }
 
 /// a * b: schoolbook, where each 64-bit column sum fits u64 exactly.
 @overflow(wrap)
-fn big_mul(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+priv fn big_mul(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     if big_is_zero(a) || big_is_zero(b) { return .Some(big_zero()) }
     let la: u64 = big_used_len(a.limbs)
     let lb: u64 = big_used_len(b.limbs)
@@ -1292,11 +1292,11 @@ priv fn big_pow2_value(bits: u64) -> BigIntVal {
     big_pack(out, false)
 }
 
-fn big_as_uint_n(bits: u64, a: BigIntVal) -> BigIntVal {
+priv fn big_as_uint_n(bits: u64, a: BigIntVal) -> BigIntVal {
     if bits == 0u64 { big_zero() } else { big_mod_pow2(a, bits) }
 }
 
-fn big_as_int_n(bits: u64, a: BigIntVal) -> BigIntVal {
+priv fn big_as_int_n(bits: u64, a: BigIntVal) -> BigIntVal {
     if bits == 0u64 { return big_zero() }
     let u: BigIntVal = big_mod_pow2(a, bits)
     if big_test_bit(u, bits - 1u64) {
@@ -1464,7 +1464,7 @@ priv fn big_store_shr(mut out: Vec<u32>, u: Vec<u32>, n: u64, s: u32) {
     }
 }
 
-fn big_div(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+priv fn big_div(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     if big_is_zero(b) { return .None }
     if big_is_zero(a) { return .Some(big_zero()) }
     let (ql, _rl): (Vec<u32>, Vec<u32>) = big_divmod_abs(a, b)
@@ -1472,7 +1472,7 @@ fn big_div(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     out
 }
 
-fn big_rem(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+priv fn big_rem(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     if big_is_zero(b) { return .None }
     if big_is_zero(a) { return .Some(big_zero()) }
     let (_ql, rl): (Vec<u32>, Vec<u32>) = big_divmod_abs(a, b)
@@ -1480,7 +1480,7 @@ fn big_rem(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     out
 }
 
-fn big_pow(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+priv fn big_pow(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     if b.neg { return .None }
     if big_is_zero(b) { return .Some(big_from_i64(1i64)) }
     if big_is_zero(a) { return .Some(big_zero()) }
@@ -1532,13 +1532,13 @@ priv fn big_bits_op(a: BigIntVal, b: BigIntVal, kind: u8) -> BigIntVal {
     big_from_twos(out)
 }
 
-fn big_bitand(a: BigIntVal, b: BigIntVal) -> BigIntVal { big_bits_op(a, b, 0u8) }
+priv fn big_bitand(a: BigIntVal, b: BigIntVal) -> BigIntVal { big_bits_op(a, b, 0u8) }
 
-fn big_bitor(a: BigIntVal, b: BigIntVal) -> BigIntVal { big_bits_op(a, b, 1u8) }
+priv fn big_bitor(a: BigIntVal, b: BigIntVal) -> BigIntVal { big_bits_op(a, b, 1u8) }
 
-fn big_bitxor(a: BigIntVal, b: BigIntVal) -> BigIntVal { big_bits_op(a, b, 2u8) }
+priv fn big_bitxor(a: BigIntVal, b: BigIntVal) -> BigIntVal { big_bits_op(a, b, 2u8) }
 
-fn big_bitnot(a: BigIntVal) -> BigIntVal {
+priv fn big_bitnot(a: BigIntVal) -> BigIntVal {
     let w: u64 = big_used_len(a.limbs) + 1u64
     let av: Vec<u32> = big_twos(a, w)
     let out: Vec<u32> = Vec.with_capacity(w)
@@ -1594,7 +1594,7 @@ priv fn big_from_twos(limbs: Vec<u32>) -> BigIntVal {
     big_pack(ls, true)
 }
 
-fn big_shl(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+priv fn big_shl(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     if b.neg { return .None }
     if big_is_zero(b) { return .Some(big_copy(a)) }
     if big_is_zero(a) { return .Some(big_zero()) }
@@ -1602,7 +1602,7 @@ fn big_shl(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     big_shl_bits(a, big_low_u64(b))
 }
 
-fn big_shr(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
+priv fn big_shr(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
     if b.neg { return .None }
     if big_is_zero(b) { return .Some(big_copy(a)) }
     if big_is_zero(a) { return .Some(big_zero()) }
@@ -1615,7 +1615,7 @@ fn big_shr(a: BigIntVal, b: BigIntVal) -> Option<BigIntVal> {
 
 /// FNV-1a over the magnitude limbs, mixed with the sign and the limb count.
 @overflow(wrap)
-fn big_hash(a: BigIntVal) -> u64 {
+priv fn big_hash(a: BigIntVal) -> u64 {
     let h: u64 = 0xcbf2_9ce4_8422_2325u64
     let i: u64 = 0u64
     while i < a.limbs.len() {
@@ -1629,7 +1629,7 @@ fn big_hash(a: BigIntVal) -> u64 {
 
 /// BigInt::toString(radix): most significant digit first, "-" in front of a negative value.
 @overflow(wrap)
-fn big_to_str(a: BigIntVal, radix: u32) -> str {
+priv fn big_to_str(a: BigIntVal, radix: u32) -> str {
     let r: u32 = if radix < 2u32 || radix > 36u32 { 10u32 } else { radix }
     if big_is_zero(a) { return "0" }
     let kd: u32 = big_chunk_count(r)
@@ -1657,7 +1657,7 @@ fn big_to_str(a: BigIntVal, radix: u32) -> str {
     let i: u64 = keep
     while i > 0u64 {
         i = i - 1u64
-        out.push_byte(val_digit_byte(digs[i]))
+        out.push_byte(val_digit_byte(digs[i]) & 127u8)
     }
     out
 }

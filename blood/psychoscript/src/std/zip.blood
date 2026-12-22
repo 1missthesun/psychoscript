@@ -8,20 +8,20 @@
 ///   dynamic Huffman) with CRC-32 (`std.hash.crc32`) and 1 GiB zip-bomb protection.
 namespace ps;
 
-const ZIP_LOCAL_HEADER: u32 = 0x0403_4b50u32
-const ZIP_CENTRAL_HEADER: u32 = 0x0201_4b50u32
-const ZIP_END_OF_DIR: u32 = 0x0605_4b50u32
-const ZIP_VERSION_NEEDED: u16 = 20u16
-const ZIP_VERSION_MADE_BY: u16 = 788u16        // (3 << 8) | 20 (Unix, 2.0)
-const ZIP_FLAG_UTF8: u16 = 0x0800u16
-const ZIP_METHOD_STORED: u16 = 0u16
-const ZIP_METHOD_DEFLATED: u16 = 8u16
-const ZIP_DOS_DATE: u16 = 0x0021u16            // 1980-01-01
-const ZIP_DEFAULT_FILE_MODE: u32 = 33188u32    // 0o100644
-const ZIP_DEFAULT_DIR_MODE: u32 = 16877u32     // 0o040755
-const ZIP_MAX_ARCHIVE_BYTES: u64 = 1_073_741_824u64 // 1 GiB
+priv const ZIP_LOCAL_HEADER: u32 = 0x0403_4b50u32
+priv const ZIP_CENTRAL_HEADER: u32 = 0x0201_4b50u32
+priv const ZIP_END_OF_DIR: u32 = 0x0605_4b50u32
+priv const ZIP_VERSION_NEEDED: u16 = 20u16
+priv const ZIP_VERSION_MADE_BY: u16 = 788u16        // (3 << 8) | 20 (Unix, 2.0)
+priv const ZIP_FLAG_UTF8: u16 = 0x0800u16
+priv const ZIP_METHOD_STORED: u16 = 0u16
+priv const ZIP_METHOD_DEFLATED: u16 = 8u16
+priv const ZIP_DOS_DATE: u16 = 0x0021u16            // 1980-01-01
+priv const ZIP_DEFAULT_FILE_MODE: u32 = 33188u32    // 0o100644
+priv const ZIP_DEFAULT_DIR_MODE: u32 = 16877u32     // 0o040755
+priv const ZIP_MAX_ARCHIVE_BYTES: u64 = 1_073_741_824u64 // 1 GiB
 
-struct ZipEntry {
+priv struct ZipEntry {
     name: str
     data: Vec<u8>
     mode: u32
@@ -58,7 +58,7 @@ priv fn zip_read_u32(data: [u8], at: u64) -> u32 {
 // RFC 1951 Deflate (hash-chain LZ77 + fixed Huffman codes, deterministic)
 // ---------------------------------------------------------------------------
 
-struct DeflateBitWriter {
+priv struct DeflateBitWriter {
     out: std.bytes.Bytes
     bit_buf: u64
     bit_cnt: u32
@@ -245,7 +245,7 @@ priv fn zip_deflate_raw(data: [u8]) -> Vec<u8> {
 // RFC 1951 Inflate (stored + fixed Huffman + dynamic Huffman, bounded)
 // ---------------------------------------------------------------------------
 
-struct InflateReader {
+priv struct InflateReader {
     at: u64
     bit_buf: u64
     bit_cnt: u32
@@ -271,7 +271,7 @@ priv fn ifr_bits(data: [u8], mut r: InflateReader, n: u32) -> Option<u32> {
     .Some(v)
 }
 
-struct HuffTable {
+priv struct HuffTable {
     counts: Vec<u32>   // lengths 0..=15
     syms: Vec<u32>
 }
@@ -477,7 +477,7 @@ priv fn zip_write_shared(mut out: std.bytes.Bytes, method: u16, crc: u32, csize:
     zip_push_u16(mut out, 0u16) // no extra field
 }
 
-fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
+priv fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
     if entries.len() > 65535u64 {
         return .Err("an archive holds at most 65,535 entries and 4 GiB, and read unpacks at most 1 GiB")
     }
@@ -549,7 +549,7 @@ fn zip_create_bytes(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
     .Ok(res)
 }
 
-fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
+priv fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
     if data.len < 22u64 {
         return .Err("the data is not a zip archive: it has no end-of-directory record")
     }
@@ -655,7 +655,7 @@ fn zip_read_bytes(data: [u8]) -> Result<Vec<ZipEntry>, str> {
 // JS bindings: `zip.create(entries)` and `zip.read(data)`
 // ---------------------------------------------------------------------------
 
-fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let entries: Vec<ZipEntry> = []
     if args.len() > 0u64 && !val_is_nullish(args[0u64]) {
         let it_opt: Option<Slot> = iter_get_ctx(mut vm, args[0u64], 0u32)
@@ -718,7 +718,7 @@ fn std_op_zip_create(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
     }
 }
 
-fn std_op_zip_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn std_op_zip_read(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 {
         return std_reject_coded(mut vm, "TypeError", "zip.read takes the archive's bytes", "")
     }

@@ -4,36 +4,36 @@
 namespace ps;
 
 /// Maximum cached entries in `ps.CodeStoreMem` before resetting (bounds memory for dynamic code).
-const CODE_STORE_MAX_ENTRIES: u64 = 512u64
+priv const CODE_STORE_MAX_ENTRIES: u64 = 512u64
 
 /// An immutable, VM-independent compiled script or synchronous module.
 ///
 /// Compiled against a fresh `str_table_new()`, storing all non-base string entries (`ATOM_BASE_COUNT..`)
 /// alongside the `ProgramData`. Instantiating into any fresh `Vm` remaps every `StrId >= ATOM_BASE_COUNT`
 /// into `vm.strs` in one linear pass with zero lexing, parsing, or compiling.
-struct ps.Compiled {
-    program: ProgramData
-    strings: Vec<StrEntry>
-    is_module: bool
-    labels: bool
-    source_bytes: u64
-    source_hash: u64
+pub struct ps.Compiled {
+    priv program: ProgramData
+    priv strings: Vec<StrEntry>
+    priv is_module: bool
+    priv labels: bool
+    priv source_bytes: u64
+    priv source_hash: u64
 }
 
 /// Thread-safe store for reusing immutable `ps.Compiled` scripts and `__ps_module` bytecode across
 /// fresh VMs. Keys are exact on `(is_module, labels, module_name, source)`.
-service ps.CodeStore {
+pub service ps.CodeStore {
     fn get(is_module: bool, labels: bool, name: str, code: str) -> Option<ps.Compiled>;
     fn put(compiled: ps.Compiled);
 }
 
 /// No-op cache layer used by `ps.run` / `ps.run_pure` / `ps.run_compiled` / `ps.run_pure_compiled`.
-layer ps.NoCodeStore: ps.CodeStore {
+pub layer ps.NoCodeStore: ps.CodeStore {
     fn get(_is_module: bool, _labels: bool, _name: str, _code: str) -> Option<ps.Compiled> { .None }
     fn put(_compiled: ps.Compiled) { () }
 }
 
-struct CodeStoreState {
+priv struct CodeStoreState {
     entries: Vec<ps.Compiled>
     buckets: Map<u64, Vec<u64>>
 }
@@ -48,7 +48,7 @@ priv fn code_store_state_new() -> CodeStoreState {
 /// Fast FNV-1a 64-bit hash over `(is_module, labels, name, code)` for bucket indexing.
 /// Lookup ALWAYS verifies exact string equality on `name` and `code` so collisions never mismatch.
 @overflow(wrap)
-fn compiled_key_hash(is_module: bool, labels: bool, name: str, code: str) -> u64 {
+priv fn compiled_key_hash(is_module: bool, labels: bool, name: str, code: str) -> u64 {
     let h: u64 = 14695981039346656037u64
     let tag: u64 = (if is_module { 1u64 } else { 0u64 }) | (if labels { 2u64 } else { 0u64 })
     h = (h ^ tag) * 1099511628211u64
@@ -83,7 +83,7 @@ fn compiled_key_hash(is_module: bool, labels: bool, name: str, code: str) -> u64
 
 /// Thread-safe in-memory `ps.CodeStore` layer. Provide once at a process root or per worker pool
 /// (`provide { ps.CodeStoreMem } { ... }`) to reuse compiled scripts and `__ps_module` bytecode.
-layer ps.CodeStoreMem(): ps.CodeStore {
+pub layer ps.CodeStoreMem(): ps.CodeStore {
     let state: std.sync.Shared<std.sync.Mutex<CodeStoreState>> =
         std.sync.Shared.new_mutex<CodeStoreState>(code_store_state_new());
 
@@ -153,7 +153,7 @@ layer ps.CodeStoreMem(): ps.CodeStore {
 
 /// Internal helper compiling `code` as either a script (`is_module == false`) or synchronous
 /// module (`is_module == true`) against a fresh `str_table_new()`.
-fn compiled_build(
+priv fn compiled_build(
     name: str,
     code: str,
     is_module: bool,
@@ -197,7 +197,7 @@ fn compiled_build(
 
 /// Compiles a script (`script.name`, `script.code`) into an immutable `ps.Compiled` reusable
 /// across fresh VMs.
-fn ps.compile_script(script: ps.Script, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
+pub fn ps.compile_script(script: ps.Script, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
     let eff_name: str = if script.name.len > 0u64 { script.name.clone() } else { "<program>" }
     let lim_bytes: u64 = max_source_bytes ?? 262_144u64
     if lim_bytes < 1u64 {
@@ -221,7 +221,7 @@ fn ps.compile_script(script: ps.Script, labels: bool, max_source_bytes: Option<u
 
 /// Compiles a synchronous module (`name`, `code` — top-level `await` refused, top-level `return`
 /// allowed) into an immutable `ps.Compiled` reusable across fresh VMs.
-fn ps.compile_module(name: str, code: str, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
+pub fn ps.compile_module(name: str, code: str, labels: bool, max_source_bytes: Option<u64>) -> Result<ps.Compiled, ps.RunError> {
     let eff_name: str = if name.len > 0u64 { name.clone() } else { "<module>" }
     let lim_bytes: u64 = max_source_bytes ?? 262_144u64
     if lim_bytes < 1u64 {
@@ -329,7 +329,7 @@ priv fn compiled_remap_inst_strs(ins: Inst, remap: Vec<u32>) -> Inst {
 /// Instantiates a compiled main script into `vm` by remapping its strings into `vm.strs`
 /// and loading the remapped `ProgramData` directly into `vm`. Takes ownership of `compiled`
 /// to avoid cloning `ProgramData` twice on `CodeStore` hits.
-fn compiled_load_script_into_vm(mut vm: Vm, move compiled: ps.Compiled) {
+priv fn compiled_load_script_into_vm(mut vm: Vm, move compiled: ps.Compiled) {
     let ps.Compiled { program: prog, strings, .. } = compiled
     let remap: Vec<u32> = compiled_build_remap(mut vm, strings)
     let has_remap: bool = remap.len() > 0u64
@@ -378,7 +378,7 @@ fn compiled_load_script_into_vm(mut vm: Vm, move compiled: ps.Compiled) {
 
 /// Instantiates a compiled module directly into `vm.program`, `vm.code_flat`, and `vm.ic`
 /// in a single combined string-remap + pool-offset merge pass (zero double cloning!).
-fn compiled_merge_module_into_vm(mut vm: Vm, compiled: ps.Compiled, mod_name: str, source: str) -> u32 {
+priv fn compiled_merge_module_into_vm(mut vm: Vm, compiled: ps.Compiled, mod_name: str, source: str) -> u32 {
     let remap: Vec<u32> = compiled_build_remap(mut vm, compiled.strings)
     let has_remap: bool = remap.len() > 0u64
 

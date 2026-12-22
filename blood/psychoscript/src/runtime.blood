@@ -6,15 +6,15 @@
 namespace ps;
 
 /// The settled-state of a value that may be a promise, as seen by session calls.
-const RT_PROM_NONE: u8 = 0u8
-const RT_PROM_PENDING: u8 = 1u8
-const RT_PROM_SETTLED: u8 = 2u8
-const RT_PROM_REJECTED: u8 = 3u8
+priv const RT_PROM_NONE: u8 = 0u8
+priv const RT_PROM_PENDING: u8 = 1u8
+priv const RT_PROM_SETTLED: u8 = 2u8
+priv const RT_PROM_REJECTED: u8 = 3u8
 
 /// One host-facing runtime: its budgets and translation rules, the host functions and namespaces a
 /// host registered, the programs it compiled, the last outcome handed out, and at most one live VM
 /// (a suspended run or a session).
-struct PsRuntime {
+priv struct PsRuntime {
     limits: VmLimits
     translate: TranslateCfg
     host_fns: Vec<HostFnEntry>
@@ -41,7 +41,7 @@ struct PsRuntime {
 }
 
 /// A runtime with default budgets, no host registrations, no compiled programs and an idle VM.
-fn rt_new() -> PsRuntime needs { std.sys.Clock } {
+priv fn rt_new() -> PsRuntime needs { std.sys.Clock } {
     PsRuntime {
         limits: diag_limits_default()
         translate: diag_translate_default()
@@ -70,25 +70,25 @@ fn rt_new() -> PsRuntime needs { std.sys.Clock } {
 }
 
 /// Enables or disables opt-in erasable TypeScript stripping for subsequent compilations.
-fn rt_set_typescript(mut rt: PsRuntime, enabled: bool) {
+priv fn rt_set_typescript(mut rt: PsRuntime, enabled: bool) {
     rt.typescript = enabled
 }
 
 /// Configures plan mode (disabled clock and random numbers) for subsequent runs.
-fn rt_set_plan_mode(mut rt: PsRuntime, enabled: bool, no_clock: str, no_random: str) {
+priv fn rt_set_plan_mode(mut rt: PsRuntime, enabled: bool, no_clock: str, no_random: str) {
     rt.plan_mode = enabled
     rt.no_clock_msg = no_clock.clone()
     rt.no_random_msg = no_random.clone()
 }
 
 /// Configures the C-ABI on-demand module loader callback for `__ps_module(name)`.
-fn rt_set_module_hook(mut rt: PsRuntime, cb: u64, user_data: u64) {
+priv fn rt_set_module_hook(mut rt: PsRuntime, cb: u64, user_data: u64) {
     rt.module_cb = cb
     rt.module_user_data = user_data
 }
 
 /// Replaces the psychoscript-std configuration for every later run.
-fn rt_set_std_config(mut rt: PsRuntime, cfg: StdConfig) {
+priv fn rt_set_std_config(mut rt: PsRuntime, cfg: StdConfig) {
     rt.std_cfg = std_config_clone(cfg)
     if rt.has_active_vm {
         rt.active_vm.std_state.cfg = std_config_clone(cfg)
@@ -96,7 +96,7 @@ fn rt_set_std_config(mut rt: PsRuntime, cfg: StdConfig) {
 }
 
 /// Replaces the label & derivation hook configuration for every later run.
-fn rt_set_label_config(mut rt: PsRuntime, cfg: LabelConfig) {
+priv fn rt_set_label_config(mut rt: PsRuntime, cfg: LabelConfig) {
     rt.label_cfg = lbl_config_clone(cfg)
     if rt.has_active_vm {
         rt.active_vm.labels.cfg = lbl_config_clone(cfg)
@@ -105,7 +105,7 @@ fn rt_set_label_config(mut rt: PsRuntime, cfg: LabelConfig) {
 }
 
 /// Returns the label decisions recorded during the most recent active run/session.
-fn rt_label_decisions(rt: PsRuntime) -> Vec<DecisionRecord> {
+priv fn rt_label_decisions(rt: PsRuntime) -> Vec<DecisionRecord> {
     let out: Vec<DecisionRecord> = []
     for i in 0..rt.active_vm.labels.decisions.len() {
         let d: DecisionRecord = rt.active_vm.labels.decisions[i].clone()
@@ -115,7 +115,7 @@ fn rt_label_decisions(rt: PsRuntime) -> Vec<DecisionRecord> {
 }
 
 /// Returns the derivations recorded during the most recent active run/session.
-fn rt_label_derivations(rt: PsRuntime) -> Vec<DerivationRecord> {
+priv fn rt_label_derivations(rt: PsRuntime) -> Vec<DerivationRecord> {
     let out: Vec<DerivationRecord> = []
     for i in 0..rt.active_vm.labels.derivations.len() {
         let d: DerivationRecord = rt.active_vm.labels.derivations[i].clone()
@@ -126,7 +126,7 @@ fn rt_label_derivations(rt: PsRuntime) -> Vec<DerivationRecord> {
 
 /// Replaces the budgets of every later run. `.Some(msg)` means `lim` was refused and nothing
 /// changed; `.None` means it was validated and installed.
-fn rt_set_limits(mut rt: PsRuntime, lim: VmLimits) -> Option<str> {
+priv fn rt_set_limits(mut rt: PsRuntime, lim: VmLimits) -> Option<str> {
     let bad: Option<str> = diag_limits_validate(lim)
     if bad is .Some(msg) {
         return .Some(msg.clone())
@@ -136,13 +136,13 @@ fn rt_set_limits(mut rt: PsRuntime, lim: VmLimits) -> Option<str> {
 }
 
 /// Replaces how host calls translate program functions and promises, for every later run.
-fn rt_set_translate(mut rt: PsRuntime, t: TranslateCfg) {
+priv fn rt_set_translate(mut rt: PsRuntime, t: TranslateCfg) {
     rt.translate = t
 }
 
 /// Registers a host function that the next VM installs. Registrations append; a repeated name would
 /// be installed twice, which is the host's own choice to make.
-fn rt_register_host_fn(mut rt: PsRuntime, name: str, arity: u32, flags: u32, cb_fn: u64, user_data: u64) {
+priv fn rt_register_host_fn(mut rt: PsRuntime, name: str, arity: u32, flags: u32, cb_fn: u64, user_data: u64) {
     rt.host_fns.push(HostFnEntry {
         name: name.clone()
         arity: arity
@@ -153,7 +153,7 @@ fn rt_register_host_fn(mut rt: PsRuntime, name: str, arity: u32, flags: u32, cb_
 }
 
 /// Registers a lazy namespace whose keys, members and calls come back through the host's callbacks.
-fn rt_register_namespace(mut rt: PsRuntime, name: str, keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) {
+priv fn rt_register_namespace(mut rt: PsRuntime, name: str, keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) {
     rt.host_nss.push(HostNsEntry {
         name: name.clone()
         keys_cb: keys_cb
@@ -164,13 +164,13 @@ fn rt_register_namespace(mut rt: PsRuntime, name: str, keys_cb: u64, resolve_cb:
 }
 
 /// Replaces the static bindings a fresh VM installs for this runtime.
-fn rt_set_bindings_json(mut rt: PsRuntime, json: str) {
+priv fn rt_set_bindings_json(mut rt: PsRuntime, json: str) {
     rt.bindings_json = json.clone()
 }
 
 /// Compiles `source` into a program image and returns its id. A compile failure is stored as the
 /// runtime's last outcome as well, so a host that only reads the envelope still sees it.
-fn rt_compile(mut rt: PsRuntime, source: str) -> Result<u32, Diagnostic> {
+priv fn rt_compile(mut rt: PsRuntime, source: str) -> Result<u32, Diagnostic> {
     let strs: StrTable = str_table_new()
     let comp: CompileResult = comp_compile_opts(source, "<program>", rt.limits.max_source_bytes, rt.label_cfg.enabled, false, rt.typescript, mut strs)
     if !comp.ok {
@@ -185,7 +185,7 @@ fn rt_compile(mut rt: PsRuntime, source: str) -> Result<u32, Diagnostic> {
 }
 
 /// Runs `source` once on a fresh VM and reports its outcome as JSON-ready `OutcomeData`.
-fn rt_eval(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn rt_eval(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     rt_drop_run(mut rt)
     let vm: Vm = rt_boot_vm(mut rt)
     if vm.has_fatal {
@@ -206,7 +206,7 @@ fn rt_eval(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Se
 /// the stored source on the fresh VM produces the same ids, because compilation is deterministic and
 /// built-ins are interned first every time; the stored image supplies the exact source and module
 /// name the caller compiled.
-fn rt_eval_compiled(mut rt: PsRuntime, prog_id: u32) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn rt_eval_compiled(mut rt: PsRuntime, prog_id: u32) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if prog_id.to_u64() >= rt.compiled.len() {
         return rt_fail(mut rt, "Unknown compiled program id.")
     }
@@ -229,13 +229,13 @@ fn rt_eval_compiled(mut rt: PsRuntime, prog_id: u32) -> OutcomeData needs { ps.H
 /// Runs `source` once, allowing host calls flagged durable to suspend the run. When the run stops
 /// on an unsettled host call, the VM stays in `rt.active_vm` and the envelope names the call, so
 /// the host can answer it with `rt_resume_call`.
-fn rt_eval_resumable(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn rt_eval_resumable(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     rt_eval_resumable_mode(mut rt, source, false)
 }
 
 /// Runs `source` like `rt_eval_resumable`, but lets `Promise.all` enqueue multiple unsettled
 /// durable host calls before returning instead of stopping on the very first call.
-fn rt_eval_resumable_batch(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn rt_eval_resumable_batch(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     rt_eval_resumable_mode(mut rt, source, true)
 }
 
@@ -268,7 +268,7 @@ priv fn rt_eval_resumable_mode(mut rt: PsRuntime, source: str, batch_calls: bool
 }
 
 /// All unsettled host calls of the active run as a JSON array (`"[]"` when none).
-fn rt_pending_calls_json(rt: PsRuntime) -> str {
+priv fn rt_pending_calls_json(rt: PsRuntime) -> str {
     if !rt.has_active_vm {
         return "[]"
     }
@@ -277,7 +277,7 @@ fn rt_pending_calls_json(rt: PsRuntime) -> str {
 
 /// The unsettled host call of the active run as `{"call_id":N,"path":"...","args":[...]}`, or
 /// `""` when nothing is waiting.
-fn rt_pending_call_json(rt: PsRuntime) -> str {
+priv fn rt_pending_call_json(rt: PsRuntime) -> str {
     if !rt.has_active_vm {
         return ""
     }
@@ -286,7 +286,7 @@ fn rt_pending_call_json(rt: PsRuntime) -> str {
 
 /// Settles the active run's pending host call and continues it: another suspension keeps the VM,
 /// otherwise the run finishes and its outcome is returned and recorded.
-fn rt_resume_call(mut rt: PsRuntime, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn rt_resume_call(mut rt: PsRuntime, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !rt.has_active_vm {
         return rt_fail(mut rt, "No run is suspended on a host call.")
     }
@@ -316,7 +316,7 @@ fn rt_resume_call(mut rt: PsRuntime, call_id: u64, is_err: bool, err_kind: str, 
 ///
 /// A session a fatal limit already killed is refused: the bytes would describe a VM that can never
 /// run again, and restoring them would resurrect it with its budgets spent.
-fn rt_snapshot_to_bytes(rt: PsRuntime) -> Result<Vec<u8>, str> {
+priv fn rt_snapshot_to_bytes(rt: PsRuntime) -> Result<Vec<u8>, str> {
     if rt.session_failed {
         return .Err("This session was stopped by a fatal limit and can no longer be snapshotted.")
     }
@@ -329,7 +329,7 @@ fn rt_snapshot_to_bytes(rt: PsRuntime) -> Result<Vec<u8>, str> {
 /// Restores a run from `snap_to_bytes` bytes, re-attaching the host functions and namespaces this
 /// runtime registered. `.Some(msg)` means the bytes were refused. A restored run carrying session
 /// exports marks the runtime as a session again.
-fn rt_snapshot_from_bytes(mut rt: PsRuntime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
+priv fn rt_snapshot_from_bytes(mut rt: PsRuntime, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let restored: Result<Vm, str> = snap_from_bytes(bytes, lim, rt.translate)
     let vm: Vm = match restored {
@@ -358,7 +358,7 @@ fn rt_snapshot_from_bytes(mut rt: PsRuntime, bytes: [u8]) -> Option<str> needs {
 /// Starts a session: runs `source` on a fresh VM and keeps that VM, whose completion value becomes
 /// the exports later session calls look functions up on. The envelope reports `null` because a
 /// session's result is callable state, not JSON data.
-fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     rt_drop_run(mut rt)
     let vm: Vm = rt_boot_vm(mut rt)
     if vm.has_fatal {
@@ -393,7 +393,7 @@ fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Ho
 /// Calls the exported function `name` of the active session with the JSON array `args_json`.
 /// A returned promise is awaited by draining microtasks. The session survives a throwing call, so a
 /// host can keep working in it.
-fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if rt.session_failed {
         return rt_fail_session(mut rt)
     }
@@ -458,7 +458,7 @@ fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData 
 /// globals and exports stay exactly as they were, so an export called after it still resolves its
 /// captured variables and its own function prototypes. Like `rt_session_start`, the envelope
 /// reports `null` rather than the module's callable state.
-fn rt_session_eval_module(mut rt: PsRuntime, name: str, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn rt_session_eval_module(mut rt: PsRuntime, name: str, source: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if rt.session_failed {
         return rt_fail_session(mut rt)
     }
@@ -491,12 +491,12 @@ fn rt_session_eval_module(mut rt: PsRuntime, name: str, source: str) -> OutcomeD
     out
 }
 /// The bytes the active run's reachable heap occupies, as measured by its last outcome or snapshot.
-fn rt_heap_bytes(rt: PsRuntime) -> u64 {
+priv fn rt_heap_bytes(rt: PsRuntime) -> u64 {
     rt.last_heap_bytes
 }
 
 /// Collects the active run's garbage and returns the newly measured heap size.
-fn rt_gc_collect(mut rt: PsRuntime) -> u64 {
+priv fn rt_gc_collect(mut rt: PsRuntime) -> u64 {
     if !rt.has_active_vm {
         return rt.last_heap_bytes
     }
@@ -507,7 +507,7 @@ fn rt_gc_collect(mut rt: PsRuntime) -> u64 {
 
 /// The envelope of the last outcome: the JSON text the C11 ABI copies out, including the
 /// `"suspended":true` form while a durable call waits.
-fn rt_outcome_envelope(rt: PsRuntime) -> str {
+priv fn rt_outcome_envelope(rt: PsRuntime) -> str {
     if rt.last_outcome_json.len > 0u64 {
         return rt.last_outcome_json.clone()
     }
@@ -876,7 +876,7 @@ priv fn rt_outcome_for(mut vm: Vm, lim: VmLimits) -> OutcomeData needs { ps.Host
 
 /// A thrown value as a diagnostic: an error object contributes its kind, message and captured
 /// stack at the offset where it was thrown; any other value is rendered as `Uncaught <value>`.
-fn rt_thrown_diag(mut vm: Vm, thrown: Slot) -> Diagnostic needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn rt_thrown_diag(mut vm: Vm, thrown: Slot) -> Diagnostic needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_obj(thrown) {
         let id: u32 = val_as_id(thrown)
         if id.to_u64() < vm.heap.objs.len() {

@@ -846,7 +846,7 @@ return [noon.getTime() === Date.UTC(2026, 0, 1, 12), noon.getTimezoneOffset(), n
         ]
         let clock_ats: Vec<str> = ["<program>:2:8", "<program>:2:12", "<program>:2:3", "<program>:3:5"]
         for i in 0..clock_cases.len() {
-            let o: ps.Outcome = ps.run(spec.clone(), ps.Script { name: "<program>", code: clock_cases[i].clone() })
+            let o: ps.Outcome = ps.run(spec, ps.Script { name: "<program>", code: clock_cases[i].clone() })
             match o.result {
                 ps.RunResult.Failed { error } => {
                     assert error.message == "Error: ${no_clock}\n    at ${clock_ats[i]}"
@@ -863,7 +863,7 @@ return [noon.getTime() === Date.UTC(2026, 0, 1, 12), noon.getTimezoneOffset(), n
         ]
         let rand_ats: Vec<str> = ["<program>:2:8", "<program>:2:12", "<program>:2:3"]
         for i in 0..rand_cases.len() {
-            let o: ps.Outcome = ps.run(spec.clone(), ps.Script { name: "<program>", code: rand_cases[i].clone() })
+            let o: ps.Outcome = ps.run(spec, ps.Script { name: "<program>", code: rand_cases[i].clone() })
             match o.result {
                 ps.RunResult.Failed { error } => {
                     assert error.message == "Error: ${no_random}\n    at ${rand_ats[i]}"

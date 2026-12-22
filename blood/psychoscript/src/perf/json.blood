@@ -99,7 +99,7 @@ priv fn perf_json_number_continues(d: u8) -> bool {
 /// clean block costs four loads and four bitmasks for 64 bytes; the 16-byte stage catches the
 /// remainder, and the SWAR stage covers anything under 16 bytes without a vector register.
 @overflow(wrap)
-fn perf_json_find_escape_ascii(bytes: [u8], from: u64, to: u64) -> u64 {
+priv fn perf_json_find_escape_ascii(bytes: [u8], from: u64, to: u64) -> u64 {
     if from >= to || to > bytes.len { return to };
     let at: u64 = from;
     if to - at >= 16u64 {
@@ -142,7 +142,7 @@ fn perf_json_find_escape_ascii(bytes: [u8], from: u64, to: u64) -> u64 {
 /// reaches the 16-byte run skip.
 @inline
 @overflow(wrap)
-fn perf_json_skip_ws(bytes: [u8], pos: u64, len: u64) -> u64 {
+priv fn perf_json_skip_ws(bytes: [u8], pos: u64, len: u64) -> u64 {
     if pos >= len || len > bytes.len { return pos };
     if bytes[pos] > PERF_JSON_SPACE { return pos };
     let at: u64 = pos;
@@ -180,7 +180,7 @@ fn perf_json_skip_ws(bytes: [u8], pos: u64, len: u64) -> u64 {
 /// offset, so the caller's own grammar check still sees a stray `x` in `12x` and rejects the
 /// document.
 @inline
-fn perf_json_parse_int_fast(bytes: [u8], pos: u64, len: u64) -> (bool, i64, u64) {
+priv fn perf_json_parse_int_fast(bytes: [u8], pos: u64, len: u64) -> (bool, i64, u64) {
     if pos >= len || len > bytes.len { return (false, 0i64, pos) };
     let at: u64 = pos;
     let neg: bool = false;
@@ -230,7 +230,7 @@ fn perf_json_parse_int_fast(bytes: [u8], pos: u64, len: u64) -> (bool, i64, u64)
 /// for decoding when the byte test fails.
 @inline
 @overflow(wrap)
-fn perf_json_scan_key_hash(bytes: [u8], pos: u64, len: u64) -> (bool, u64, u64) {
+priv fn perf_json_scan_key_hash(bytes: [u8], pos: u64, len: u64) -> (bool, u64, u64) {
     if len > bytes.len { return (false, len, 0u64) };
     let at: u64 = pos;
     let h: u64 = PERF_JSON_FNV_OFFSET;

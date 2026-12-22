@@ -34,50 +34,50 @@ namespace ps;
 /// Tri-colour mark values. `GC_WHITE` is unvisited, `GC_GREY` is queued on the worklist, `GC_BLACK`
 /// is traced, and `GC_FREE` is memory the heap already reclaimed. The marker never resurrects
 /// `GC_FREE`: a stale `Slot` pointing at a reclaimed id must not keep the heap alive.
-const GC_WHITE: u8 = 0u8
-const GC_GREY: u8 = 1u8
-const GC_BLACK: u8 = 2u8
-const GC_FREE: u8 = 3u8
+priv const GC_WHITE: u8 = 0u8
+priv const GC_GREY: u8 = 1u8
+priv const GC_BLACK: u8 = 2u8
+priv const GC_FREE: u8 = 3u8
 
 /// The reachable-heap model, in bytes. A live user object always costs `HEAP_OBJECT_BYTES` plus
 /// `HEAP_PROPERTY_BYTES` per live property, and its kind's side arena adds `HEAP_ELEMENT_BYTES` per
 /// element, `HEAP_ENTRY_BYTES` per map/set entry, or the bytes of a shared `BytesStorage`. Strings
 /// and bigints are measured on their own lines.
-const HEAP_OBJECT_BYTES: u64 = 64u64
-const HEAP_PROPERTY_BYTES: u64 = 32u64
-const HEAP_ELEMENT_BYTES: u64 = 16u64
-const HEAP_ENTRY_BYTES: u64 = 32u64
-const HEAP_STRING_BYTES: u64 = 16u64
-const HEAP_BIGINT_BYTES: u64 = 16u64
+priv const HEAP_OBJECT_BYTES: u64 = 64u64
+priv const HEAP_PROPERTY_BYTES: u64 = 32u64
+priv const HEAP_ELEMENT_BYTES: u64 = 16u64
+priv const HEAP_ENTRY_BYTES: u64 = 32u64
+priv const HEAP_STRING_BYTES: u64 = 16u64
+priv const HEAP_BIGINT_BYTES: u64 = 16u64
 
 /// The first collection trigger and the smallest trigger a collection may leave behind, in live
 /// objects. Survivors set the next trigger to `live + max(live, GC_FLOOR)`, so a program that keeps
 /// its heap small does not collect once per allocation.
-const GC_INITIAL_TRIGGER: u64 = 8192u64
-const GC_FLOOR: u64 = 8192u64
+priv const GC_INITIAL_TRIGGER: u64 = 8192u64
+priv const GC_FLOOR: u64 = 8192u64
 
 /// A measurement is due once `objects + strings` grows by at least this many units, or by half of
 /// what the last measurement saw when that is larger. Re-measuring a heap that barely changed wastes
 /// a walk; skipping a doubling hides real growth.
-const GC_METER_MIN_GROWTH: u64 = 4096u64
+priv const GC_METER_MIN_GROWTH: u64 = 4096u64
 
 /// The same growth step for an *unbounded* heap. A program with no `max_heap_bytes` is in no danger,
 /// so collecting it every few thousand allocations only buys mark-sweep time; 128 KiB is twice the
 /// Rust collector's first trigger (`FIRST` in `collector.rs`). Bounded heaps keep the tight
 /// `GC_METER_MIN_GROWTH` so an adversarial limit is enforced as early as it is today.
-const GC_UNBOUNDED_GROWTH: u64 = 131072u64
+priv const GC_UNBOUNDED_GROWTH: u64 = 131072u64
 
 /// Charged bytes between collection rounds on an unbounded heap: 512 KiB. A burst of typed-array
 /// or host-buffer allocation must not collect the whole heap every few allocations, and with no
 /// limit configured there is nothing to enforce by walking early.
-const GC_UNBOUNDED_SLACK: u64 = 524288u64
+priv const GC_UNBOUNDED_SLACK: u64 = 524288u64
 
 /// Charged bytes are paced at an eighth of a configured limit, never below this many bytes, so a
 /// tiny limit is still checked before a program can allocate megabytes past it.
-const GC_METER_MIN_CHARGE: u64 = 1024u64
+priv const GC_METER_MIN_CHARGE: u64 = 1024u64
 
 /// Charged bytes per limit unit: one measurement round per eighth of the allowed heap.
-const GC_METER_SLACK_DIV: u64 = 8u64
+priv const GC_METER_SLACK_DIV: u64 = 8u64
 
 /// The mark sets a collection keeps between runs, plus the counters the VM reports.
 ///
@@ -85,7 +85,7 @@ const GC_METER_SLACK_DIV: u64 = 8u64
 /// `StrId` and always as long as `strs.entries`; `cell_marked` is indexed by cell id and always as
 /// long as the cell arena the caller passes. Resizing them in `gc_reset_marks` is what lets the VM
 /// allocate new ids between collections without the marker ever reading a stale byte.
-struct GcState {
+priv struct GcState {
     colors: Vec<u8>
     str_marked: Vec<u8>
     cell_marked: Vec<u8>
@@ -102,7 +102,7 @@ struct GcState {
 /// meter never measures on its own: the VM asks with `gc_meter_needs_measure`, measures with
 /// `gc_measure_bytes`, records with `gc_meter_record`, and only then learns whether the heap limit
 /// was exceeded.
-struct HeapMeter {
+priv struct HeapMeter {
     limit: u64
     has_limit: bool
     spent: u64
@@ -113,7 +113,7 @@ struct HeapMeter {
 }
 
 /// A fresh collector: empty mark sets, no collections yet, and the first trigger.
-fn gc_new() -> GcState {
+priv fn gc_new() -> GcState {
     let colors: Vec<u8> = []
     let str_marked: Vec<u8> = []
     let cell_marked: Vec<u8> = []
@@ -138,7 +138,7 @@ fn gc_new() -> GcState {
 /// through `ClosureObj.upvals`, which is exactly JavaScript's captured-variable lifetime.
 ///
 /// Returns how many objects this collection freed.
-fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>) -> u64 {
+priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>) -> u64 {
     strs.sole_grow_id = STR_NO_GROW
     gc_reset_marks(mut gc, heap, strs, cells)
     let big_marks: Vec<u8> = []
@@ -176,7 +176,7 @@ fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Sl
 /// Built-in objects (below `heap.builtin_watermark` or flagged `OBJ_BUILTIN`), built-in prototypes,
 /// and the base atoms count zero: they are the runtime's fixed cost, identical for every program.
 /// `log_bytes` is added unchanged, because the console log is heap the program caused.
-fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>, log_bytes: u64) -> u64 {
+priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slot>, log_bytes: u64) -> u64 {
     let marks: GcState = gc_marks_for(heap, strs, cells)
     let big_count: u64 = heap.bigints.len()
     let big_marks: Vec<u8> = gc_zeroes(big_count)
@@ -236,7 +236,7 @@ fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slo
 }
 
 /// A meter for `lim`. An unset `max_heap_bytes` means "no limit", not "zero bytes".
-fn gc_meter_new(lim: VmLimits) -> HeapMeter {
+priv fn gc_meter_new(lim: VmLimits) -> HeapMeter {
     let limit: u64 = if lim.has_max_heap_bytes { lim.max_heap_bytes } else { 0u64 }
     HeapMeter {
         limit
@@ -252,14 +252,14 @@ fn gc_meter_new(lim: VmLimits) -> HeapMeter {
 /// Charge `bytes` of allocation and report whether a collection is now due. The charge cumulates
 /// until `gc_meter_record` resets it, so many small allocations pace like one large one.
 @inline
-fn gc_meter_charge(mut m: HeapMeter, bytes: u64) -> bool {
+priv fn gc_meter_charge(mut m: HeapMeter, bytes: u64) -> bool {
     m.spent = gc_add_saturating(m.spent, bytes)
     m.spent >= gc_meter_slack(m)
 }
 
 /// Report whether the heap has grown enough since the last measurement to be worth walking again.
 /// `heap_len` and `str_len` are the *current* arena lengths, not the last measured ones.
-fn gc_meter_needs_measure(m: HeapMeter, heap_len: u64, str_len: u64) -> bool {
+priv fn gc_meter_needs_measure(m: HeapMeter, heap_len: u64, str_len: u64) -> bool {
     let units: u64 = gc_add_saturating(heap_len, str_len)
     let seen: u64 = gc_add_saturating(m.heap_len, m.str_len)
     let grew: u64 = if units > seen { units - seen } else { 0u64 }
@@ -272,7 +272,7 @@ fn gc_meter_needs_measure(m: HeapMeter, heap_len: u64, str_len: u64) -> bool {
 /// Store one measurement and reset the charge. Returns true when the measured heap exceeds the
 /// configured limit, which the VM turns into `DIAG_MEMORY_LIMIT_EXCEEDED`; it is never a reason to
 /// collect first, because the measurement already describes what a collection would keep.
-fn gc_meter_record(mut m: HeapMeter, measured: u64, heap_len: u64, str_len: u64) -> bool {
+priv fn gc_meter_record(mut m: HeapMeter, measured: u64, heap_len: u64, str_len: u64) -> bool {
     m.measured = measured
     m.heap_len = heap_len
     m.str_len = str_len

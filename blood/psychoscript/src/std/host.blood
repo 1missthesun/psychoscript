@@ -6,64 +6,64 @@ namespace ps;
 // Native IDs (800..839)
 // ---------------------------------------------------------------------------
 
-const BI_STD_ENV_GET: u32 = 800u32
-const BI_STD_FS_READ: u32 = 801u32
-const BI_STD_FS_WRITE: u32 = 802u32
-const BI_STD_FS_LIST: u32 = 803u32
-const BI_STD_FS_STAT: u32 = 804u32
-const BI_STD_FS_REMOVE: u32 = 805u32
-const BI_STD_PROC_EXEC: u32 = 806u32
-const BI_STD_CRYPTO_DIGEST: u32 = 807u32
-const BI_STD_CRYPTO_IMPORT_KEY: u32 = 808u32
-const BI_STD_CRYPTO_SIGN: u32 = 809u32
-const BI_STD_CRYPTO_VERIFY: u32 = 810u32
-const BI_STD_CRYPTO_RANDOM_VALUES: u32 = 811u32
-const BI_STD_CRYPTO_RANDOM_UUID: u32 = 812u32
-const BI_STD_CRYPTO_RANDOM_SECRET: u32 = 813u32
-const BI_STD_CRYPTO_SEALED_BOX: u32 = 814u32
-const BI_STD_FETCH: u32 = 815u32
-const BI_STD_RESP_TEXT: u32 = 816u32
-const BI_STD_RESP_JSON: u32 = 817u32
-const BI_STD_RESP_BYTES: u32 = 818u32
-const BI_STD_RESP_ARRAY_BUFFER: u32 = 819u32
-const BI_STD_TIME_NOW: u32 = 820u32
-const BI_STD_TIME_SLEEP: u32 = 821u32
-const BI_STD_RESP_BLOB: u32 = 822u32
-const BI_STD_RESP_FORM_DATA: u32 = 823u32
-const BI_STD_RESP_BODY_CANCEL: u32 = 824u32
-const BI_STD_RESP_BODY_GET_READER: u32 = 825u32
-const BI_STD_RESP_READER_READ: u32 = 826u32
-const BI_STD_RESP_READER_CANCEL: u32 = 827u32
-const BI_STD_RESP_READER_RELEASE: u32 = 828u32
-const BI_STD_BLOB_TEXT: u32 = 829u32
-const BI_STD_BLOB_BYTES: u32 = 830u32
-const BI_STD_BLOB_ARRAY_BUFFER: u32 = 831u32
-const BI_STD_FD_GET: u32 = 832u32
-const BI_STD_FD_GET_ALL: u32 = 833u32
-const BI_STD_FD_HAS: u32 = 834u32
-const BI_STD_FD_APPEND: u32 = 835u32
-const BI_STD_FD_SET: u32 = 836u32
-const BI_STD_FD_DELETE: u32 = 837u32
-const BI_STD_FD_FOR_EACH: u32 = 838u32
-const BI_STD_FD_ITER: u32 = 839u32
-const BI_STD_BLOB_CTOR: u32 = 840u32
-const BI_STD_FILE_CTOR: u32 = 841u32
-const BI_STD_FORM_DATA_CTOR: u32 = 842u32
-const BI_STD_BLOB_SLICE: u32 = 843u32
-const BI_STD_ZIP_CREATE: u32 = 844u32
-const BI_STD_ZIP_READ: u32 = 845u32
-const STD_TIME_MAX_SLEEP_MS: u64 = 3_600_000u64 // 1 hour
+priv const BI_STD_ENV_GET: u32 = 800u32
+priv const BI_STD_FS_READ: u32 = 801u32
+priv const BI_STD_FS_WRITE: u32 = 802u32
+priv const BI_STD_FS_LIST: u32 = 803u32
+priv const BI_STD_FS_STAT: u32 = 804u32
+priv const BI_STD_FS_REMOVE: u32 = 805u32
+priv const BI_STD_PROC_EXEC: u32 = 806u32
+priv const BI_STD_CRYPTO_DIGEST: u32 = 807u32
+priv const BI_STD_CRYPTO_IMPORT_KEY: u32 = 808u32
+priv const BI_STD_CRYPTO_SIGN: u32 = 809u32
+priv const BI_STD_CRYPTO_VERIFY: u32 = 810u32
+priv const BI_STD_CRYPTO_RANDOM_VALUES: u32 = 811u32
+priv const BI_STD_CRYPTO_RANDOM_UUID: u32 = 812u32
+priv const BI_STD_CRYPTO_RANDOM_SECRET: u32 = 813u32
+priv const BI_STD_CRYPTO_SEALED_BOX: u32 = 814u32
+priv const BI_STD_FETCH: u32 = 815u32
+priv const BI_STD_RESP_TEXT: u32 = 816u32
+priv const BI_STD_RESP_JSON: u32 = 817u32
+priv const BI_STD_RESP_BYTES: u32 = 818u32
+priv const BI_STD_RESP_ARRAY_BUFFER: u32 = 819u32
+priv const BI_STD_TIME_NOW: u32 = 820u32
+priv const BI_STD_TIME_SLEEP: u32 = 821u32
+priv const BI_STD_RESP_BLOB: u32 = 822u32
+priv const BI_STD_RESP_FORM_DATA: u32 = 823u32
+priv const BI_STD_RESP_BODY_CANCEL: u32 = 824u32
+priv const BI_STD_RESP_BODY_GET_READER: u32 = 825u32
+priv const BI_STD_RESP_READER_READ: u32 = 826u32
+priv const BI_STD_RESP_READER_CANCEL: u32 = 827u32
+priv const BI_STD_RESP_READER_RELEASE: u32 = 828u32
+priv const BI_STD_BLOB_TEXT: u32 = 829u32
+priv const BI_STD_BLOB_BYTES: u32 = 830u32
+priv const BI_STD_BLOB_ARRAY_BUFFER: u32 = 831u32
+priv const BI_STD_FD_GET: u32 = 832u32
+priv const BI_STD_FD_GET_ALL: u32 = 833u32
+priv const BI_STD_FD_HAS: u32 = 834u32
+priv const BI_STD_FD_APPEND: u32 = 835u32
+priv const BI_STD_FD_SET: u32 = 836u32
+priv const BI_STD_FD_DELETE: u32 = 837u32
+priv const BI_STD_FD_FOR_EACH: u32 = 838u32
+priv const BI_STD_FD_ITER: u32 = 839u32
+priv const BI_STD_BLOB_CTOR: u32 = 840u32
+priv const BI_STD_FILE_CTOR: u32 = 841u32
+priv const BI_STD_FORM_DATA_CTOR: u32 = 842u32
+priv const BI_STD_BLOB_SLICE: u32 = 843u32
+priv const BI_STD_ZIP_CREATE: u32 = 844u32
+priv const BI_STD_ZIP_READ: u32 = 845u32
+priv const STD_TIME_MAX_SLEEP_MS: u64 = 3_600_000u64 // 1 hour
 
-const STD_EXEC_MAX_OUT: u64 = 4_194_304u64    // 4 MiB
-const STD_EXEC_MAX_LOOKAHEAD: u64 = 65_536u64 // 64 KiB
-const STD_EXEC_DEFAULT_TIMEOUT_MS: u64 = 3_600_000u64 // 1 hour
-const STD_FETCH_MAX_REDIRECTS: u64 = 20u64
+priv const STD_EXEC_MAX_OUT: u64 = 4_194_304u64    // 4 MiB
+priv const STD_EXEC_MAX_LOOKAHEAD: u64 = 65_536u64 // 64 KiB
+priv const STD_EXEC_DEFAULT_TIMEOUT_MS: u64 = 3_600_000u64 // 1 hour
+priv const STD_FETCH_MAX_REDIRECTS: u64 = 20u64
 
 // ---------------------------------------------------------------------------
 // Configuration & per-VM state
 // ---------------------------------------------------------------------------
 
-struct StdConfig {
+priv struct StdConfig {
     enabled: bool
     cwd: str
     fs_restricted: bool
@@ -79,7 +79,7 @@ struct StdConfig {
     fetch_timeout_ms: u32
 }
 
-struct StdState {
+priv struct StdState {
     cfg: StdConfig
     secrets: SecretStore
     keys: CryptoKeyStore
@@ -89,7 +89,7 @@ struct StdState {
     form_data_proto: u32
 }
 
-fn std_config_default() -> StdConfig {
+priv fn std_config_default() -> StdConfig {
     StdConfig {
         enabled: false
         cwd: ""
@@ -107,7 +107,7 @@ fn std_config_default() -> StdConfig {
     }
 }
 
-fn std_config_clone(c: StdConfig) -> StdConfig {
+priv fn std_config_clone(c: StdConfig) -> StdConfig {
     let roots: Vec<str> = []
     for i in 0..c.fs_roots.len() { roots.push(c.fs_roots[i].clone()) }
     let hosts: Vec<str> = []
@@ -133,7 +133,7 @@ fn std_config_clone(c: StdConfig) -> StdConfig {
     }
 }
 
-fn std_state_new() -> StdState {
+priv fn std_state_new() -> StdState {
     StdState {
         cfg: std_config_default()
         secrets: secret_store_blank()
@@ -145,7 +145,7 @@ fn std_state_new() -> StdState {
     }
 }
 
-fn std_ensure_init(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+priv fn std_ensure_init(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if vm.std_state.initialized { return }
     let keep_host_sec: bool = vm.std_state.secrets.use_host_secrets
     let rand_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(24u64)
@@ -167,7 +167,7 @@ fn std_ensure_init(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeSto
 // Error & Promise helpers
 // ---------------------------------------------------------------------------
 
-fn std_make_coded_error(mut vm: Vm, kind_name: str, msg: str, code: str) -> Slot {
+priv fn std_make_coded_error(mut vm: Vm, kind_name: str, msg: str, code: str) -> Slot {
     let err: Slot = vm_make_error(mut vm, kind_name, msg)
     if val_is_obj(err) {
         let oid: u32 = val_as_id(err)
@@ -186,26 +186,26 @@ fn std_make_coded_error(mut vm: Vm, kind_name: str, msg: str, code: str) -> Slot
     err
 }
 
-fn std_reject_coded(mut vm: Vm, kind_name: str, msg: str, code: str) -> Slot {
+priv fn std_reject_coded(mut vm: Vm, kind_name: str, msg: str, code: str) -> Slot {
     let e: Slot = std_make_coded_error(mut vm, kind_name, msg, code)
     std_reject_promise(mut vm, e)
 }
 
-fn std_reject_promise(mut vm: Vm, err: Slot) -> Slot {
+priv fn std_reject_promise(mut vm: Vm, err: Slot) -> Slot {
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return SLOT_UNDEF }
     prom_reject(mut vm, pid, err)
     val_obj(pid)
 }
 
-fn std_resolve_promise(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn std_resolve_promise(mut vm: Vm, val: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let pid: u32 = prom_new(mut vm)
     if pid == PROM_BAD { return SLOT_UNDEF }
     prom_resolve(mut vm, pid, val)
     val_obj(pid)
 }
 
-fn std_errno_code(e: i64) -> str {
+priv fn std_errno_code(e: i64) -> str {
     if e == 2i64 { return "ENOENT" }
     if e == 13i64 || e == 1i64 { return "EACCES" }
     if e == 17i64 { return "EEXIST" }
@@ -220,7 +220,7 @@ fn std_errno_code(e: i64) -> str {
 // Strict own-enumerable data property check (mirrors std.js `own()`)
 // ---------------------------------------------------------------------------
 
-fn std_check_own_opts(mut vm: Vm, opts: Slot, names: Vec<str>, what: str) -> Option<str> {
+priv fn std_check_own_opts(mut vm: Vm, opts: Slot, names: Vec<str>, what: str) -> Option<str> {
     if val_is_nullish(opts) || !val_is_obj(opts) { return .None }
     let oid: u32 = val_as_id(opts)
     for i in 0..names.len() {
@@ -237,7 +237,7 @@ fn std_check_own_opts(mut vm: Vm, opts: Slot, names: Vec<str>, what: str) -> Opt
     .None
 }
 
-fn std_opt_field(mut vm: Vm, opts: Slot, name: str) -> Slot {
+priv fn std_opt_field(mut vm: Vm, opts: Slot, name: str) -> Slot {
     if !val_is_obj(opts) { return SLOT_UNDEF }
     let oid: u32 = val_as_id(opts)
     let key: u32 = str_intern(mut vm.strs, name)
@@ -248,7 +248,7 @@ fn std_opt_field(mut vm: Vm, opts: Slot, name: str) -> Slot {
 }
 
 /// Extracts raw bytes from a JS String, ArrayBuffer, or TypedArray/DataView.
-fn std_extract_bytes(vm: Vm, s: Slot) -> Option<Vec<u8>> {
+priv fn std_extract_bytes(vm: Vm, s: Slot) -> Option<Vec<u8>> {
     if val_is_lbl(s) { return .None }
     if val_is_str(s) {
         let text: str = str_get_utf8(vm.strs, val_as_id(s))
@@ -285,12 +285,12 @@ fn std_extract_bytes(vm: Vm, s: Slot) -> Option<Vec<u8>> {
 }
 
 /// Extracts raw bytes strictly from an ArrayBuffer or TypedArray/DataView (NOT String).
-fn std_extract_buffer_only(vm: Vm, s: Slot) -> Option<Vec<u8>> {
+priv fn std_extract_buffer_only(vm: Vm, s: Slot) -> Option<Vec<u8>> {
     if val_is_str(s) { return .None }
     std_extract_bytes(vm, s)
 }
 
-fn std_make_uint8_array(mut vm: Vm, move data: Vec<u8>) -> Slot {
+priv fn std_make_uint8_array(mut vm: Vm, move data: Vec<u8>) -> Slot {
     let n: u64 = data.len()
     let store_id: u32 = heap_alloc_storage(mut vm.heap, vm.protos.array_buffer_proto.to_i32(), move data)
     let buf_obj: i32 = store_id.to_i32()
@@ -300,7 +300,7 @@ fn std_make_uint8_array(mut vm: Vm, move data: Vec<u8>) -> Slot {
     val_obj(view_id)
 }
 
-fn std_make_array_buffer(mut vm: Vm, move data: Vec<u8>) -> Slot {
+priv fn std_make_array_buffer(mut vm: Vm, move data: Vec<u8>) -> Slot {
     let n: u64 = data.len()
     let store_id: u32 = heap_alloc_storage(mut vm.heap, vm.protos.array_buffer_proto.to_i32(), move data)
     let _ = gc_meter_charge(mut vm.meter, n + HEAP_OBJECT_BYTES)
@@ -311,7 +311,7 @@ fn std_make_array_buffer(mut vm: Vm, move data: Vec<u8>) -> Slot {
 // FsScope path normalization & scope enforcement
 // ---------------------------------------------------------------------------
 
-fn std_normalize_path(raw: str) -> str {
+priv fn std_normalize_path(raw: str) -> str {
     let bs: [u8] = raw
     let is_abs: bool = bs.len > 0u64 && bs[0u64] == 47u8
     let parts: Vec<str> = []
@@ -345,7 +345,7 @@ fn std_normalize_path(raw: str) -> str {
     if res.len == 0u64 { if is_abs { "/" } else { "." } } else { res }
 }
 
-fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
+priv fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
     if raw.len == 0u64 { return .Err("a path is a non-empty string") }
     let rb: [u8] = raw
     for i in 0..rb.len {
@@ -371,7 +371,7 @@ fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
 // HttpScope: SSRF IPv4/IPv6 private/reserved guard + wildcard host matching
 // ---------------------------------------------------------------------------
 
-fn std_norm_host(raw: str) -> str {
+priv fn std_norm_host(raw: str) -> str {
     let s: str = std_ascii_lower(std.text.trim(raw))
     let sb: [u8] = s
     if sb.len >= 2u64 && sb[0u64] == 91u8 && sb[sb.len - 1u64] == 93u8 {
@@ -388,7 +388,7 @@ fn std_norm_host(raw: str) -> str {
     s
 }
 
-fn std_parse_ipv4(s: str) -> Option<[u8; 4]> {
+priv fn std_parse_ipv4(s: str) -> Option<[u8; 4]> {
     let bs: [u8] = s
     let octs: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     let part: u64 = 0u64
@@ -410,7 +410,7 @@ fn std_parse_ipv4(s: str) -> Option<[u8; 4]> {
     .Some(octs)
 }
 
-fn std_is_private_ipv4(ip: [u8; 4]) -> bool {
+priv fn std_is_private_ipv4(ip: [u8; 4]) -> bool {
     let a: u8 = ip[0u64]
     let b: u8 = ip[1u64]
     let c: u8 = ip[2u64]
@@ -426,7 +426,7 @@ fn std_is_private_ipv4(ip: [u8; 4]) -> bool {
     false
 }
 
-fn std_is_private_ip_str(ip_raw: str) -> bool {
+priv fn std_is_private_ip_str(ip_raw: str) -> bool {
     let s: str = std_norm_host(ip_raw)
     if std_parse_ipv4(s) is .Some(v4) {
         return std_is_private_ipv4(v4)
@@ -452,7 +452,7 @@ fn std_is_private_ip_str(ip_raw: str) -> bool {
     false
 }
 
-fn std_host_matches_rule(host: str, rule_raw: str) -> bool {
+priv fn std_host_matches_rule(host: str, rule_raw: str) -> bool {
     let rule: str = std_norm_host(rule_raw)
     if lbl_str_starts_with(rule, "*.") {
         let rb: [u8] = rule
@@ -464,7 +464,7 @@ fn std_host_matches_rule(host: str, rule_raw: str) -> bool {
     host == rule
 }
 
-fn std_http_check_host(cfg: StdConfig, host_raw: str) -> Option<str> {
+priv fn std_http_check_host(cfg: StdConfig, host_raw: str) -> Option<str> {
     if !cfg.http_restricted { return .None }
     let host: str = std_norm_host(host_raw)
     if host.len == 0u64 { return .Some("a request to no host is not allowed") }
@@ -483,7 +483,7 @@ fn std_http_check_host(cfg: StdConfig, host_raw: str) -> Option<str> {
     .None
 }
 
-fn std_http_check_ip(cfg: StdConfig, ip: str) -> Option<str> {
+priv fn std_http_check_ip(cfg: StdConfig, ip: str) -> Option<str> {
     if !cfg.http_restricted || !cfg.http_deny_private_ips { return .None }
     if std_is_private_ip_str(ip) {
         return .Some("${ip}: a private or reserved address, which this run may not reach")
@@ -495,7 +495,7 @@ fn std_http_check_ip(cfg: StdConfig, ip: str) -> Option<str> {
 // URL parser for fetch
 // ---------------------------------------------------------------------------
 
-struct StdParsedUrl {
+priv struct StdParsedUrl {
     ok: bool
     err_msg: str
     scheme: str
@@ -505,7 +505,7 @@ struct StdParsedUrl {
     origin: str
 }
 
-fn std_parse_http_url(raw: str) -> StdParsedUrl {
+priv fn std_parse_http_url(raw: str) -> StdParsedUrl {
     let bs: [u8] = raw
     let colon: u64 = bs.len
     for i in 0..bs.len {
@@ -595,7 +595,7 @@ fn std_parse_http_url(raw: str) -> StdParsedUrl {
     }
 }
 
-fn std_resolve_redirect_url(base: StdParsedUrl, loc: str) -> str {
+priv fn std_resolve_redirect_url(base: StdParsedUrl, loc: str) -> str {
     let trimmed: str = std.text.trim(loc)
     let low: str = std_ascii_lower(trimmed)
     if lbl_str_starts_with(low, "http://") || lbl_str_starts_with(low, "https://") {
@@ -618,7 +618,7 @@ fn std_resolve_redirect_url(base: StdParsedUrl, loc: str) -> str {
 // Global installer (`env`, `fs`, `process`, `crypto`, `fetch`, `time`)
 // ---------------------------------------------------------------------------
 
-fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+priv fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     if !vm.std_state.cfg.enabled { return }
     std_ensure_init(mut vm)
     let op: i32 = vm.protos.object_proto.to_i32()
@@ -728,7 +728,7 @@ fn std_install_globals(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
 // Native dispatch (800..839)
 // ---------------------------------------------------------------------------
 
-fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn std_host_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let _ = data
     let _ = is_ctor
     std_ensure_init(mut vm)
@@ -844,7 +844,7 @@ priv fn std_read_env_raw(cfg: StdConfig, name: str) -> Option<str> needs { ps.Ho
 
 /// Whether `host` should bypass HTTP_PROXY: always bypasses loopback (`127.0.0.1`, `::1`,
 /// `localhost`) so local fake servers work out of the box, plus any entry in `NO_PROXY`/`no_proxy`.
-fn std_proxy_bypassed(host_raw: str, no_proxy_raw: str) -> bool {
+priv fn std_proxy_bypassed(host_raw: str, no_proxy_raw: str) -> bool {
     let host: str = std_norm_host(host_raw)
     if host == "127.0.0.1" || host == "::1" || host == "localhost" {
         return true
@@ -898,7 +898,7 @@ fn std_proxy_bypassed(host_raw: str, no_proxy_raw: str) -> bool {
 }
 
 /// Picks the configured HTTP proxy URL from `HTTP_PROXY` / `http_proxy` (if not bypassed).
-fn std_select_http_proxy(cfg: StdConfig, target_host: str) -> Option<StdParsedUrl> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+priv fn std_select_http_proxy(cfg: StdConfig, target_host: str) -> Option<StdParsedUrl> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
     let np: str = std_read_env_raw(cfg, "NO_PROXY") ?? (std_read_env_raw(cfg, "no_proxy") ?? "")
     if std_proxy_bypassed(target_host, np) { return .None }
     let raw: str = std_read_env_raw(cfg, "HTTP_PROXY") ?? (std_read_env_raw(cfg, "http_proxy") ?? "")
@@ -1276,7 +1276,7 @@ priv fn std_op_fs_remove(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
 // process.exec(command, options?)
 // ---------------------------------------------------------------------------
 
-fn std_bytes_has_nul(b: [u8]) -> bool {
+priv fn std_bytes_has_nul(b: [u8]) -> bool {
     for i in 0..b.len { if b[i] == 0u8 { return true } }
     false
 }
@@ -1944,7 +1944,7 @@ priv fn std_op_crypto_sealed_box(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
 // fetch(input, init?) with SSRF HttpScope, redirects, secrets, and { seal }
 // ---------------------------------------------------------------------------
 
-struct StdHttpResp {
+priv struct StdHttpResp {
     ok: bool
     err_kind: str
     err_msg: str
@@ -1955,7 +1955,7 @@ struct StdHttpResp {
     body: Vec<u8>
 }
 
-fn std_parse_http1_response(raw: [u8]) -> StdHttpResp {
+priv fn std_parse_http1_response(raw: [u8]) -> StdHttpResp {
     let sep: [u8] = "\r\n\r\n"
     let hend: u64 = match std_find_subslice(raw, sep, 0u64) {
         .Some(at) => at

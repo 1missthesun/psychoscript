@@ -271,7 +271,7 @@ priv fn ps_parse_stmt_list(mut p: Parser, stop: u8, top_level: bool) -> (u32, u3
 }
 
 /// `{` statements `}` -> contiguous id_pool slice of the block's statements.
-fn ps_parse_block_stmts(mut p: Parser) -> (u32, u32) {
+priv fn ps_parse_block_stmts(mut p: Parser) -> (u32, u32) {
     if !ps_at(p, TOK_LBRACE) {
         pe_error(mut p, "Expected '{'.", ps_pos(p))
         return (0, 0)
@@ -325,7 +325,7 @@ priv fn ps_loop_body(mut p: Parser) -> u32 {
 // ---------------------------------------------------------------------------
 
 /// Parse one statement and return its StmtNode index (AST_NONE when parsing failed).
-fn ps_parse_stmt(mut p: Parser) -> u32 {
+priv fn ps_parse_stmt(mut p: Parser) -> u32 {
     ps_parse_stmt_at(mut p, false)
 }
 
@@ -597,7 +597,7 @@ priv fn ps_parse_class_decl(mut p: Parser) -> u32 {
 ///
 /// Handles `;`, `constructor`, `static`, `async`, `*`, `get`/`set`, computed keys, methods and
 /// fields (`x = 1;`, `static x;`). Private `#x` members and `static { ... }` blocks are refused.
-fn ps_parse_class_members(mut p: Parser) -> (u32, u32) {
+priv fn ps_parse_class_members(mut p: Parser) -> (u32, u32) {
     if !ps_at(p, TOK_LBRACE) {
         pe_error(mut p, "Expected '{'.", ps_pos(p))
         return (0, 0)
@@ -1631,7 +1631,7 @@ priv fn ps_parse_export_decl(mut p: Parser, pos: u32) -> u32 {
 
 /// Parse a whole program: size guard, empty guard, then the top-level statement list.
 /// Top-level code is async so both `await` and `return` are allowed there.
-fn ps_parse_program(src: str, max_source_bytes: u64) -> ParseResult {
+priv fn ps_parse_program(src: str, max_source_bytes: u64) -> ParseResult {
     if src.len > max_source_bytes {
         let msg: str = "Program is larger than ${max_source_bytes} bytes."
         return ParseResult {
@@ -1677,7 +1677,7 @@ fn ps_parse_program(src: str, max_source_bytes: u64) -> ParseResult {
 
 /// Parse an ESM module: like `ps_parse_program`, but allows imports/exports and accepts an
 /// empty source as an empty module.
-fn ps_parse_module(src: str, max_source_bytes: u64) -> ParseResult {
+priv fn ps_parse_module(src: str, max_source_bytes: u64) -> ParseResult {
     if src.len > max_source_bytes {
         let msg: str = "Program is larger than ${max_source_bytes} bytes."
         return ParseResult {

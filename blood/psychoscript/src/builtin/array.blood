@@ -10,66 +10,66 @@ namespace ps;
 
 // -- native ids (300..=399) ---------------------------------------------------------------
 
-const BI_ARR_CTOR: u32 = 300u32
-const BI_ARR_IS_ARRAY: u32 = 301u32
-const BI_ARR_OF: u32 = 302u32
-const BI_ARR_FROM: u32 = 303u32
-const BI_ARR_FROM_ASYNC: u32 = 304u32
+priv const BI_ARR_CTOR: u32 = 300u32
+priv const BI_ARR_IS_ARRAY: u32 = 301u32
+priv const BI_ARR_OF: u32 = 302u32
+priv const BI_ARR_FROM: u32 = 303u32
+priv const BI_ARR_FROM_ASYNC: u32 = 304u32
 
-const BI_ARR_PUSH: u32 = 310u32
-const BI_ARR_POP: u32 = 311u32
-const BI_ARR_SHIFT: u32 = 312u32
-const BI_ARR_UNSHIFT: u32 = 313u32
-const BI_ARR_SPLICE: u32 = 314u32
-const BI_ARR_REVERSE: u32 = 315u32
-const BI_ARR_SORT: u32 = 316u32
-const BI_ARR_FILL: u32 = 317u32
-const BI_ARR_COPY_WITHIN: u32 = 318u32
+priv const BI_ARR_PUSH: u32 = 310u32
+priv const BI_ARR_POP: u32 = 311u32
+priv const BI_ARR_SHIFT: u32 = 312u32
+priv const BI_ARR_UNSHIFT: u32 = 313u32
+priv const BI_ARR_SPLICE: u32 = 314u32
+priv const BI_ARR_REVERSE: u32 = 315u32
+priv const BI_ARR_SORT: u32 = 316u32
+priv const BI_ARR_FILL: u32 = 317u32
+priv const BI_ARR_COPY_WITHIN: u32 = 318u32
 
-const BI_ARR_SLICE: u32 = 320u32
-const BI_ARR_CONCAT: u32 = 321u32
-const BI_ARR_FLAT: u32 = 322u32
-const BI_ARR_FLAT_MAP: u32 = 323u32
-const BI_ARR_TO_SORTED: u32 = 324u32
-const BI_ARR_TO_REVERSED: u32 = 325u32
-const BI_ARR_TO_SPLICED: u32 = 326u32
-const BI_ARR_WITH: u32 = 327u32
+priv const BI_ARR_SLICE: u32 = 320u32
+priv const BI_ARR_CONCAT: u32 = 321u32
+priv const BI_ARR_FLAT: u32 = 322u32
+priv const BI_ARR_FLAT_MAP: u32 = 323u32
+priv const BI_ARR_TO_SORTED: u32 = 324u32
+priv const BI_ARR_TO_REVERSED: u32 = 325u32
+priv const BI_ARR_TO_SPLICED: u32 = 326u32
+priv const BI_ARR_WITH: u32 = 327u32
 
-const BI_ARR_AT: u32 = 330u32
-const BI_ARR_INCLUDES: u32 = 331u32
-const BI_ARR_INDEX_OF: u32 = 332u32
-const BI_ARR_LAST_INDEX_OF: u32 = 333u32
-const BI_ARR_JOIN: u32 = 334u32
-const BI_ARR_TO_STRING: u32 = 335u32
-const BI_ARR_TO_LOCALE_STRING: u32 = 336u32
+priv const BI_ARR_AT: u32 = 330u32
+priv const BI_ARR_INCLUDES: u32 = 331u32
+priv const BI_ARR_INDEX_OF: u32 = 332u32
+priv const BI_ARR_LAST_INDEX_OF: u32 = 333u32
+priv const BI_ARR_JOIN: u32 = 334u32
+priv const BI_ARR_TO_STRING: u32 = 335u32
+priv const BI_ARR_TO_LOCALE_STRING: u32 = 336u32
 
-const BI_ARR_FOR_EACH: u32 = 340u32
-const BI_ARR_MAP: u32 = 341u32
-const BI_ARR_FILTER: u32 = 342u32
-const BI_ARR_REDUCE: u32 = 343u32
-const BI_ARR_REDUCE_RIGHT: u32 = 344u32
-const BI_ARR_SOME: u32 = 345u32
-const BI_ARR_EVERY: u32 = 346u32
-const BI_ARR_FIND: u32 = 347u32
-const BI_ARR_FIND_INDEX: u32 = 348u32
-const BI_ARR_FIND_LAST: u32 = 349u32
-const BI_ARR_FIND_LAST_INDEX: u32 = 350u32
+priv const BI_ARR_FOR_EACH: u32 = 340u32
+priv const BI_ARR_MAP: u32 = 341u32
+priv const BI_ARR_FILTER: u32 = 342u32
+priv const BI_ARR_REDUCE: u32 = 343u32
+priv const BI_ARR_REDUCE_RIGHT: u32 = 344u32
+priv const BI_ARR_SOME: u32 = 345u32
+priv const BI_ARR_EVERY: u32 = 346u32
+priv const BI_ARR_FIND: u32 = 347u32
+priv const BI_ARR_FIND_INDEX: u32 = 348u32
+priv const BI_ARR_FIND_LAST: u32 = 349u32
+priv const BI_ARR_FIND_LAST_INDEX: u32 = 350u32
 
-const BI_ARR_KEYS: u32 = 360u32
-const BI_ARR_VALUES: u32 = 361u32
-const BI_ARR_ENTRIES: u32 = 362u32
+priv const BI_ARR_KEYS: u32 = 360u32
+priv const BI_ARR_VALUES: u32 = 361u32
+priv const BI_ARR_ENTRIES: u32 = 362u32
 
 /// The largest length a method materialises or walks, shared with the VM's own array limit so a
 /// native can never build a longer array than `Array(n)` itself accepts.
-const BI_ARR_MAX_LEN: u64 = OPS_MAX_ARRAY_LEN
+priv const BI_ARR_MAX_LEN: u64 = OPS_MAX_ARRAY_LEN
 
 /// How deep `join` and `flat` follow nested arrays before they stop, so a cycle ends.
-const BI_ARR_NEST_LIMIT: u32 = 64u32
+priv const BI_ARR_NEST_LIMIT: u32 = 64u32
 
 // -- setup --------------------------------------------------------------------------------
 
 /// Installs `Array`, its statics and `Array.prototype`, and publishes the global binding.
-fn bi_arr_setup(mut vm: Vm) {
+priv fn bi_arr_setup(mut vm: Vm) {
     let arr_proto: u32 = vm.protos.array_proto
     if arr_proto == vm.protos.object_proto {
         arr_proto = heap_alloc_array(mut vm.heap, vm.protos.object_proto.to_i32())
@@ -177,7 +177,7 @@ priv fn bi_arr_method_name(native_id: u32) -> str {
     "method"
 }
 
-fn bi_arr_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, args: Vec<Slot>, _is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_arr_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, args: Vec<Slot>, _is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id == BI_ARR_FROM { return bi_arr_static_from(mut vm, args) }
     if native_id == BI_ARR_IS_ARRAY { return bi_arr_static_is_array(mut vm, args) }
     if native_id == BI_ARR_OF { return bi_arr_static_of(mut vm, args) }
@@ -1119,7 +1119,7 @@ priv fn bi_arr_reject_unsettled(mut vm: Vm, pid: u32) {
 ///
 /// A failed charge answers `.Some(undefined)` rather than `.None`: `vm.has_fatal` is already set,
 /// so the general `push` must not run and retry the same allocation.
-fn bi_arr_push_one_direct(mut vm: Vm, this_val: Slot, v: Slot) -> Option<Slot> {
+priv fn bi_arr_push_one_direct(mut vm: Vm, this_val: Slot, v: Slot) -> Option<Slot> {
     if val_is_obj(v) || !val_is_obj(this_val) { return Option.None }
     let at: u64 = val_as_id(this_val).to_u64()
     if at >= vm.heap.objs.len() || !vm.heap.objs[at].alive { return Option.None }

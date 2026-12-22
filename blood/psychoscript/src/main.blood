@@ -6,7 +6,7 @@
 /// `--bench-compiled <path> <iterations>` measures the same program compiled once.
 namespace ps;
 
-fn main() -> u8 {
+pub fn main() -> u8 {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { cli_dispatch() }
 }
 
@@ -378,7 +378,7 @@ priv fn ps_fuzz_rng(mut s: u64) -> u64 {
 }
 
 /// Generates a randomized/mutated hostile JavaScript program from `seed` for fuzzing.
-fn ps_fuzz_gen_hostile_js(seed: u64) -> str {
+priv fn ps_fuzz_gen_hostile_js(seed: u64) -> str {
     let toks: Vec<str> = [
         "0", "-0", "1", "2147483647", "-2147483648", "9007199254740991", "1e308", "NaN", "Infinity",
         "null", "undefined", "true", "false", "\"\"", "\"a\\uD800b\"", "\"🔥\"", "0n", "1n", "(1n<<100n)",

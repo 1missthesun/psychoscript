@@ -16,56 +16,56 @@ namespace ps;
 
 // -- native ids (range 400..=499) ---------------------------------------------------------
 
-const BI_STR_ID_CTOR: u32 = 400u32;
-const BI_STR_ID_FROM_CHAR_CODE: u32 = 401u32;
-const BI_STR_ID_FROM_CODE_POINT: u32 = 402u32;
-const BI_STR_ID_RAW: u32 = 403u32;
+priv const BI_STR_ID_CTOR: u32 = 400u32;
+priv const BI_STR_ID_FROM_CHAR_CODE: u32 = 401u32;
+priv const BI_STR_ID_FROM_CODE_POINT: u32 = 402u32;
+priv const BI_STR_ID_RAW: u32 = 403u32;
 
-const BI_STR_ID_TO_STRING: u32 = 410u32;
-const BI_STR_ID_VALUE_OF: u32 = 411u32;
-const BI_STR_ID_CHAR_AT: u32 = 412u32;
-const BI_STR_ID_CHAR_CODE_AT: u32 = 413u32;
-const BI_STR_ID_CODE_POINT_AT: u32 = 414u32;
-const BI_STR_ID_AT: u32 = 415u32;
-const BI_STR_ID_CONCAT: u32 = 416u32;
-const BI_STR_ID_SLICE: u32 = 417u32;
-const BI_STR_ID_SUBSTRING: u32 = 418u32;
-const BI_STR_ID_SUBSTR: u32 = 419u32;
-const BI_STR_ID_INDEX_OF: u32 = 420u32;
-const BI_STR_ID_LAST_INDEX_OF: u32 = 421u32;
-const BI_STR_ID_INCLUDES: u32 = 422u32;
-const BI_STR_ID_STARTS_WITH: u32 = 423u32;
-const BI_STR_ID_ENDS_WITH: u32 = 424u32;
-const BI_STR_ID_TRIM: u32 = 425u32;
-const BI_STR_ID_TRIM_START: u32 = 426u32;
-const BI_STR_ID_TRIM_LEFT: u32 = 427u32;
-const BI_STR_ID_TRIM_END: u32 = 428u32;
-const BI_STR_ID_TRIM_RIGHT: u32 = 429u32;
-const BI_STR_ID_TO_LOWER_CASE: u32 = 430u32;
-const BI_STR_ID_TO_UPPER_CASE: u32 = 431u32;
-const BI_STR_ID_TO_LOCALE_LOWER_CASE: u32 = 432u32;
-const BI_STR_ID_TO_LOCALE_UPPER_CASE: u32 = 433u32;
-const BI_STR_ID_LOCALE_COMPARE: u32 = 434u32;
-const BI_STR_ID_NORMALIZE: u32 = 435u32;
-const BI_STR_ID_REPEAT: u32 = 436u32;
-const BI_STR_ID_PAD_START: u32 = 437u32;
-const BI_STR_ID_PAD_END: u32 = 438u32;
-const BI_STR_ID_IS_WELL_FORMED: u32 = 439u32;
-const BI_STR_ID_TO_WELL_FORMED: u32 = 440u32;
-const BI_STR_ID_SPLIT: u32 = 441u32;
-const BI_STR_ID_REPLACE: u32 = 442u32;
-const BI_STR_ID_REPLACE_ALL: u32 = 443u32;
-const BI_STR_ID_MATCH: u32 = 444u32;
-const BI_STR_ID_MATCH_ALL: u32 = 445u32;
-const BI_STR_ID_SEARCH: u32 = 446u32;
-const BI_STR_ID_ITERATOR: u32 = 447u32;
+priv const BI_STR_ID_TO_STRING: u32 = 410u32;
+priv const BI_STR_ID_VALUE_OF: u32 = 411u32;
+priv const BI_STR_ID_CHAR_AT: u32 = 412u32;
+priv const BI_STR_ID_CHAR_CODE_AT: u32 = 413u32;
+priv const BI_STR_ID_CODE_POINT_AT: u32 = 414u32;
+priv const BI_STR_ID_AT: u32 = 415u32;
+priv const BI_STR_ID_CONCAT: u32 = 416u32;
+priv const BI_STR_ID_SLICE: u32 = 417u32;
+priv const BI_STR_ID_SUBSTRING: u32 = 418u32;
+priv const BI_STR_ID_SUBSTR: u32 = 419u32;
+priv const BI_STR_ID_INDEX_OF: u32 = 420u32;
+priv const BI_STR_ID_LAST_INDEX_OF: u32 = 421u32;
+priv const BI_STR_ID_INCLUDES: u32 = 422u32;
+priv const BI_STR_ID_STARTS_WITH: u32 = 423u32;
+priv const BI_STR_ID_ENDS_WITH: u32 = 424u32;
+priv const BI_STR_ID_TRIM: u32 = 425u32;
+priv const BI_STR_ID_TRIM_START: u32 = 426u32;
+priv const BI_STR_ID_TRIM_LEFT: u32 = 427u32;
+priv const BI_STR_ID_TRIM_END: u32 = 428u32;
+priv const BI_STR_ID_TRIM_RIGHT: u32 = 429u32;
+priv const BI_STR_ID_TO_LOWER_CASE: u32 = 430u32;
+priv const BI_STR_ID_TO_UPPER_CASE: u32 = 431u32;
+priv const BI_STR_ID_TO_LOCALE_LOWER_CASE: u32 = 432u32;
+priv const BI_STR_ID_TO_LOCALE_UPPER_CASE: u32 = 433u32;
+priv const BI_STR_ID_LOCALE_COMPARE: u32 = 434u32;
+priv const BI_STR_ID_NORMALIZE: u32 = 435u32;
+priv const BI_STR_ID_REPEAT: u32 = 436u32;
+priv const BI_STR_ID_PAD_START: u32 = 437u32;
+priv const BI_STR_ID_PAD_END: u32 = 438u32;
+priv const BI_STR_ID_IS_WELL_FORMED: u32 = 439u32;
+priv const BI_STR_ID_TO_WELL_FORMED: u32 = 440u32;
+priv const BI_STR_ID_SPLIT: u32 = 441u32;
+priv const BI_STR_ID_REPLACE: u32 = 442u32;
+priv const BI_STR_ID_REPLACE_ALL: u32 = 443u32;
+priv const BI_STR_ID_MATCH: u32 = 444u32;
+priv const BI_STR_ID_MATCH_ALL: u32 = 445u32;
+priv const BI_STR_ID_SEARCH: u32 = 446u32;
+priv const BI_STR_ID_ITERATOR: u32 = 447u32;
 
-const BI_JSON_ID_PARSE: u32 = 460u32;
-const BI_JSON_ID_STRINGIFY: u32 = 461u32;
+priv const BI_JSON_ID_PARSE: u32 = 460u32;
+priv const BI_JSON_ID_STRINGIFY: u32 = 461u32;
 
 /// The deepest object/array nesting `JSON.parse` accepts, so a malicious document cannot
 /// exhaust the native stack.
-const MAX_JSON_DEPTH: u32 = 1000u32;
+priv const MAX_JSON_DEPTH: u32 = 1000u32;
 
 // -- small shared helpers -----------------------------------------------------------------
 
@@ -1408,7 +1408,7 @@ priv fn bi_str_replace_string(mut vm: Vm, hay: u32, search: u32, repl: Slot, is_
     // The plain-string search has no captures, so every match shares one empty list.
     let empty_caps: Vec<Slot> = std.Vec.new<Slot>();
     if sep_len == 0u64 {
-        let ok0: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, 0u64, empty_caps.clone(), SLOT_UNDEF);
+        let ok0: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, 0u64, empty_caps, SLOT_UNDEF);
         if ok0 is .None { return .None };
         if !all {
             bi_str_units_append(vm.strs, hay, mut out);
@@ -1417,7 +1417,7 @@ priv fn bi_str_replace_string(mut vm: Vm, hay: u32, search: u32, repl: Slot, is_
         let i: u64 = 0;
         while i < n {
             out.push(bi_str_unit_at(vm.strs, hay, i));
-            let ok: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, i + 1u64, empty_caps.clone(), SLOT_UNDEF);
+            let ok: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, i + 1u64, empty_caps, SLOT_UNDEF);
             if ok is .None { return .None };
             if bi_str_too_long(mut vm, out) { return .None };
             i = i + 1u64;
@@ -1432,7 +1432,7 @@ priv fn bi_str_replace_string(mut vm: Vm, hay: u32, search: u32, repl: Slot, is_
         let at: i64 = str_index_of(vm.strs, hay, search, p);
         if at < 0i64 { break };
         bi_str_units_append_range(vm.strs, hay, p, at.to_u64(), mut out);
-        let ok: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, at.to_u64(), empty_caps.clone(), SLOT_UNDEF);
+        let ok: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, at.to_u64(), empty_caps, SLOT_UNDEF);
         if ok is .None { return .None };
         if bi_str_too_long(mut vm, out) { return .None };
         p = at.to_u64() + sep_len;
@@ -1979,7 +1979,7 @@ priv fn bi_str_m_to_well_formed(mut vm: Vm, this_val: Slot) -> Slot needs { ps.H
 // -- JSON.parse ---------------------------------------------------------------------------
 
 /// A cursor over the UTF-16 units of a JSON document; ok turns false on the first error.
-struct BiJsonParseState {
+priv struct BiJsonParseState {
     units: Vec<u16>,
     pos: u64,
     depth: u32,
@@ -2376,21 +2376,21 @@ priv fn bi_json_parse_array(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
 
 // -- JSON.parse reference error classifier (port of rust/src/streaming.rs::json_parse_error) --
 
-const BI_JR_EOF: u8 = 0u8;
-const BI_JR_PUNCT: u8 = 1u8;
-const BI_JR_STR: u8 = 2u8;
-const BI_JR_NUM: u8 = 3u8;
-const BI_JR_LIT: u8 = 4u8;
-const BI_JR_IDENT: u8 = 5u8;
-const BI_JR_ERR: u8 = 6u8;
+priv const BI_JR_EOF: u8 = 0u8;
+priv const BI_JR_PUNCT: u8 = 1u8;
+priv const BI_JR_STR: u8 = 2u8;
+priv const BI_JR_NUM: u8 = 3u8;
+priv const BI_JR_LIT: u8 = 4u8;
+priv const BI_JR_IDENT: u8 = 5u8;
+priv const BI_JR_ERR: u8 = 6u8;
 
-struct BiJsonRefCursor {
+priv struct BiJsonRefCursor {
     text: str,
     pos: u64,
     depth: u32,
 }
 
-struct BiJsonRefTok {
+priv struct BiJsonRefTok {
     kind: u8,
     ch: u8,
     text: str,
@@ -2633,13 +2633,13 @@ priv fn bi_json_parse_units_value(mut vm: Vm, move units: Vec<u16>, raise: bool)
 // -- JSON.parse: the ASCII byte path -------------------------------------------------------
 
 /// The slot count of the per-parse key cache: a direct-mapped table indexed by `hash & 31`.
-const BI_JSON_KEY_CACHE: u64 = 32u64;
+priv const BI_JSON_KEY_CACHE: u64 = 32u64;
 
 /// FNV-1a offset basis, the same hash strings.blood uses.
-const BI_JSON_KEY_HASH_OFFSET: u64 = 14695981039346656037u64;
+priv const BI_JSON_KEY_HASH_OFFSET: u64 = 14695981039346656037u64;
 
 /// FNV-1a prime, the same hash strings.blood uses.
-const BI_JSON_KEY_HASH_PRIME: u64 = 1099511628211u64;
+priv const BI_JSON_KEY_HASH_PRIME: u64 = 1099511628211u64;
 
 /// The ASCII parser's cursor: the document bytes, the position, and the object key cache.
 ///
@@ -2648,7 +2648,7 @@ const BI_JSON_KEY_HASH_PRIME: u64 = 1099511628211u64;
 /// keyed by their FNV-1a hash, so a repeated key costs one hash, one compare and no interning. A
 /// `\uXXXX` escape still decodes exactly, in the shared UTF-16 builder, so lone surrogates and
 /// astral pairs survive.
-struct BiJsonAsciiState {
+priv struct BiJsonAsciiState {
     bytes: std.bytes.Bytes,
     pos: u64,
     depth: u32,
@@ -2682,7 +2682,7 @@ priv fn bi_json_cache_u32() -> Vec<u32> {
 
 /// The slot count of the packed short-key table: one word per slot, indexed by the word's high
 /// bits, so a repeated key of up to eight bytes is one compare.
-const BI_JSON_KEY_WORD_CACHE: u64 = 64u64;
+priv const BI_JSON_KEY_WORD_CACHE: u64 = 64u64;
 
 /// A zeroed packed-key column.
 priv fn bi_json_word_u64() -> Vec<u64> {
@@ -3429,7 +3429,7 @@ priv fn bi_json_parse_id(mut vm: Vm, id: u32, raise: bool) -> Option<Slot> {
 }
 
 /// JSON.parse(text, reviver): the public parser, silent on invalid JSON.
-fn bi_json_parse_str(mut vm: Vm, text: str) -> Option<Slot> {
+priv fn bi_json_parse_str(mut vm: Vm, text: str) -> Option<Slot> {
     let d: [u8] = text;
     if !vm.limits.has_max_objects && !vm.limits.has_max_strings && !vm.limits.has_max_heap_bytes && !vm.limits.has_timeout_ms && !vm.limits.has_slice_ms && std.bytes.is_ascii(d) {
         let src: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len);
@@ -3548,7 +3548,7 @@ priv fn bi_json_delete(mut vm: Vm, holder: Slot, key: u32) {
 }
 
 /// Snapshot node captured during `JSON.parse(text, reviver)` to supply `context.source`.
-struct BiJsonSnap {
+priv struct BiJsonSnap {
     raw_val: Slot,
     source_sid: u32,
     is_array: bool,
@@ -3819,7 +3819,7 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
 /// `plain_arr_no_tojson` are decided once per call, by walking the two prototype chains, so the
 /// hot path never asks "is there a toJSON?" per value. `has_non_ascii` records whether any quoted
 /// string needed the exact UTF-16 encoder, which picks the byte path for the finished text.
-struct BiJsonEmitState {
+priv struct BiJsonEmitState {
     out: std.bytes.Bytes,
     gap: str,
     replacer: Slot,
@@ -3853,16 +3853,16 @@ struct BiJsonEmitState {
 }
 
 /// The slot count of the clean-key cache.
-const BI_JSON_CLEAN_KEY_SLOTS: u64 = 64u64;
+priv const BI_JSON_CLEAN_KEY_SLOTS: u64 = 64u64;
 
 /// The index mask of the clean-key cache.
-const BI_JSON_CLEAN_KEY_MASK: u32 = 63u32;
+priv const BI_JSON_CLEAN_KEY_MASK: u32 = 63u32;
 
 /// An id no cached key can hold, so a fresh cache misses every probe.
-const BI_JSON_CLEAN_KEY_EMPTY: u32 = 0xffff_ffffu32;
+priv const BI_JSON_CLEAN_KEY_EMPTY: u32 = 0xffff_ffffu32;
 
 /// The longest key whose whole `"` + key + `":` prefix fits one 8-byte word.
-const BI_JSON_CLEAN_KEY_WORD_MAX: u64 = 5u64;
+priv const BI_JSON_CLEAN_KEY_WORD_MAX: u64 = 5u64;
 
 /// Whether `toJSON` is reachable from prototype `proto`, so that reading a member may call it.
 /// One walk per JSON.stringify call covers every plain object and array.
@@ -4873,7 +4873,7 @@ priv fn bi_json_stringify_value(mut vm: Vm, val: Slot, replacer: Slot, has_repla
 }
 
 /// JSON.stringify(value, replacer, space): the public serializer with the default policy.
-fn bi_json_stringify_slot(mut vm: Vm, val: Slot, max_depth: u32) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_json_stringify_slot(mut vm: Vm, val: Slot, max_depth: u32) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let props: Vec<u32> = std.Vec.new<u32>();
     let gap: str = "";
     let made: Option<u32> = bi_json_stringify_value(mut vm, val, SLOT_UNDEF, false, props, false, gap, max_depth, false);
@@ -5032,7 +5032,7 @@ priv fn bi_json_m_stringify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
 // -- installation and dispatch ------------------------------------------------------------
 
 /// Installs String, its prototype methods, and JSON as globals.
-fn bi_str_setup(mut vm: Vm) {
+priv fn bi_str_setup(mut vm: Vm) {
     let sp: u32 = vm.protos.string_proto;
     let fp: i32 = vm.protos.function_proto.to_i32();
     let ctor_name: u32 = str_intern(mut vm.strs, "String");
@@ -5093,7 +5093,7 @@ fn bi_str_setup(mut vm: Vm) {
 }
 
 /// Dispatches one String or JSON builtin call.
-fn bi_str_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_str_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id == BI_STR_ID_CTOR { return bi_str_m_ctor(mut vm, args, is_ctor) };
     if native_id == BI_STR_ID_FROM_CHAR_CODE { return bi_str_m_from_char_code(mut vm, args) };
     if native_id == BI_STR_ID_FROM_CODE_POINT { return bi_str_m_from_code_point(mut vm, args) };

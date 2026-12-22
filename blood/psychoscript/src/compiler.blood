@@ -181,7 +181,7 @@ namespace ps;
 // Public result
 // ---------------------------------------------------------------------------
 
-struct CompileResult {
+priv struct CompileResult {
     ok: bool
     program: ProgramData
     error: Diagnostic
@@ -192,83 +192,83 @@ struct CompileResult {
 // ---------------------------------------------------------------------------
 
 /// "no index" for absent operand slots and jump-target placeholders.
-const COMP_NONE: u32 = 0xffff_ffffu32
+priv const COMP_NONE: u32 = 0xffff_ffffu32
 
 /// `OP_SUPER_CALL` operand meaning "the argument array is on the stack".
-const COMP_ARGS_ARRAY: u32 = 0xffff_ffffu32
+priv const COMP_ARGS_ARRAY: u32 = 0xffff_ffffu32
 
 /// Arguments above this count travel as one array (`OP_CALL_SPREAD`).
-const COMP_MAX_ARGS: u32 = 250u32
+priv const COMP_MAX_ARGS: u32 = 250u32
 
 /// Deepest AST recursion one compile takes. Every expression and statement level costs
 /// several native frames, so a source that nests deeper is refused instead of crashing.
-const COMP_MAX_DEPTH: u32 = 300u32
+priv const COMP_MAX_DEPTH: u32 = 300u32
 
 /// An instruction budget per source byte, plus a base, ceilings the whole program.
-const COMP_INSTS_PER_BYTE: u64 = 64u64
-const COMP_INSTS_BASE: u64 = 65_536u64
+priv const COMP_INSTS_PER_BYTE: u64 = 64u64
+priv const COMP_INSTS_BASE: u64 = 65_536u64
 
 /// The absolute ceiling on emitted instructions, whatever the source size.
-const COMP_MAX_INSTS: u64 = 2_000_000u64
+priv const COMP_MAX_INSTS: u64 = 2_000_000u64
 
 /// Local binding kinds.
-const COMP_LK_VAR: u8      = 0u8
-const COMP_LK_LET: u8      = 1u8
-const COMP_LK_CONST: u8    = 2u8
-const COMP_LK_PARAM: u8    = 3u8
-const COMP_LK_FUNC: u8     = 4u8
-const COMP_LK_CLASS: u8    = 5u8
-const COMP_LK_CATCH: u8    = 6u8
-const COMP_LK_IMPLICIT: u8 = 7u8
+priv const COMP_LK_VAR: u8      = 0u8
+priv const COMP_LK_LET: u8      = 1u8
+priv const COMP_LK_CONST: u8    = 2u8
+priv const COMP_LK_PARAM: u8    = 3u8
+priv const COMP_LK_FUNC: u8     = 4u8
+priv const COMP_LK_CLASS: u8    = 5u8
+priv const COMP_LK_CATCH: u8    = 6u8
+priv const COMP_LK_IMPLICIT: u8 = 7u8
 
 /// Pattern binding modes.
-const COMP_BIND_DECL: u8   = 0u8
-const COMP_BIND_ASSIGN: u8 = 1u8
+priv const COMP_BIND_DECL: u8   = 0u8
+priv const COMP_BIND_ASSIGN: u8 = 1u8
 
 /// Scope and loop kinds.
-const COMP_SCOPE_FN: u8    = 0u8
-const COMP_SCOPE_BLOCK: u8 = 1u8
-const COMP_SCOPE_LOOP: u8  = 2u8
+priv const COMP_SCOPE_FN: u8    = 0u8
+priv const COMP_SCOPE_BLOCK: u8 = 1u8
+priv const COMP_SCOPE_LOOP: u8  = 2u8
 
-const COMP_LOOP_LOOP: u8   = 0u8
-const COMP_LOOP_SWITCH: u8 = 1u8
-const COMP_LOOP_LABEL: u8  = 2u8
-const COMP_ITER_NONE: u8   = 0u8
-const COMP_ITER_SYNC: u8   = 1u8
+priv const COMP_LOOP_LOOP: u8   = 0u8
+priv const COMP_LOOP_SWITCH: u8 = 1u8
+priv const COMP_LOOP_LABEL: u8  = 2u8
+priv const COMP_ITER_NONE: u8   = 0u8
+priv const COMP_ITER_SYNC: u8   = 1u8
 
 /// `OP_GET_ITER` contexts.
-const COMP_ITER_CTX_FOR_OF: u32      = 0u32
-const COMP_ITER_CTX_DESTRUCTURE: u32 = 1u32
-const COMP_ITER_CTX_SPREAD: u32      = 2u32
-const COMP_ITER_CTX_FOR_AWAIT: u32   = 4u32
-const COMP_ITER_CTX_KEYS: u32        = 5u32
+priv const COMP_ITER_CTX_FOR_OF: u32      = 0u32
+priv const COMP_ITER_CTX_DESTRUCTURE: u32 = 1u32
+priv const COMP_ITER_CTX_SPREAD: u32      = 2u32
+priv const COMP_ITER_CTX_FOR_AWAIT: u32   = 4u32
+priv const COMP_ITER_CTX_KEYS: u32        = 5u32
 
 /// `OP_GET_ELEM` b operand: keep the receiver under the value.
-const COMP_GET_KEEP: u32 = 1u32
+priv const COMP_GET_KEEP: u32 = 1u32
 
 /// Node-key tags of the capture table.
-const COMP_TAG_EXPR: u64   = 1u64
-const COMP_TAG_STMT: u64   = 2u64
-const COMP_TAG_METHOD: u64 = 3u64
-const COMP_TAG_FIELD: u64  = 4u64
-const COMP_TAG_STATIC: u64 = 5u64
+priv const COMP_TAG_EXPR: u64   = 1u64
+priv const COMP_TAG_STMT: u64   = 2u64
+priv const COMP_TAG_METHOD: u64 = 3u64
+priv const COMP_TAG_FIELD: u64  = 4u64
+priv const COMP_TAG_STATIC: u64 = 5u64
 
 /// The same tags as `u32`, for synthetic binding names.
-const COMP_TAG_FIELD_32: u32  = 4u32
-const COMP_TAG_STATIC_32: u32 = 5u32
+priv const COMP_TAG_FIELD_32: u32  = 4u32
+priv const COMP_TAG_STATIC_32: u32 = 5u32
 
 /// The element-index shapes the fused element ops take (`OP_GET_ELEM_K`,
 /// `OP_GET_ELEM_LOCAL_OFF`, `OP_GET_ELEM_SCALE_OFF`, `OP_GET_ELEM_STRIDE` and their
 /// store forms). Anything else keeps the general `OP_GET_ELEM` / `OP_SET_ELEM` path.
-const COMP_ELEM_NONE: u8      = 0u8
-const COMP_ELEM_K: u8         = 1u8
-const COMP_ELEM_LOCAL_OFF: u8 = 2u8
-const COMP_ELEM_SCALE_OFF: u8 = 3u8
-const COMP_ELEM_STRIDE: u8    = 4u8
+priv const COMP_ELEM_NONE: u8      = 0u8
+priv const COMP_ELEM_K: u8         = 1u8
+priv const COMP_ELEM_LOCAL_OFF: u8 = 2u8
+priv const COMP_ELEM_SCALE_OFF: u8 = 3u8
+priv const COMP_ELEM_STRIDE: u8    = 4u8
 
 /// Marks a jump-patch handle whose target lives in operand `b`. The fused jumps keep
 /// their target there; `OP_JUMP_IF_FALSE` keeps it in `a`.
-const COMP_PATCH_B: u32 = 0x8000_0000u32
+priv const COMP_PATCH_B: u32 = 0x8000_0000u32
 
 // ---------------------------------------------------------------------------
 // Compiler state
@@ -276,7 +276,7 @@ const COMP_PATCH_B: u32 = 0x8000_0000u32
 
 /// One recognised `arr[key]` index shape.
 @derive(Copy)
-struct ElemKey {
+priv struct ElemKey {
     /// `COMP_ELEM_*`, or `COMP_ELEM_NONE` when the expression takes the general path.
     kind: u8
     /// The constant index, or the index local.
@@ -291,7 +291,7 @@ struct ElemKey {
 
 /// One local binding of the frame being compiled.
 @derive(Copy)
-struct LocalVar {
+priv struct LocalVar {
     name: u32
     slot: u32
     kind: u8
@@ -312,13 +312,13 @@ struct LocalVar {
 
 /// One open block scope: the `locals` length at entry.
 @derive(Copy)
-struct BlockScope {
+priv struct BlockScope {
     start: u32
     kind: u8
 }
 
 /// One open loop, switch or labelled block.
-struct LoopCtx {
+priv struct LoopCtx {
     kind: u8
     labels: Vec<u32>
     break_pcs: Vec<u32>
@@ -332,7 +332,7 @@ struct LoopCtx {
 
 /// One open `try` region.
 @derive(Copy)
-struct TryCtx {
+priv struct TryCtx {
     handlers: u32
     has_finally: bool
     fin_block: u32
@@ -341,7 +341,7 @@ struct TryCtx {
 }
 
 /// One function on the compile stack.
-struct FnState {
+priv struct FnState {
     key: u64
     proto: u32
     saved_fn: u32
@@ -366,21 +366,21 @@ struct FnState {
 /// One capture-table row: `name` (used by a nested function of `key`, or merely
 /// used somewhere inside `key` for the `uses` table).
 @derive(Copy)
-struct CapName {
+priv struct CapName {
     key: u64
     name: u32
 }
 
 /// A resolved identifier: a local of frame `level` (an index into `Comp.fns`).
 @derive(Copy)
-struct RefHit {
+priv struct RefHit {
     found: bool
     level: u32
     li: u32
 }
 
 /// One name set of the capture scan.
-struct NameTable {
+priv struct NameTable {
     used: Vec<u32>
     child: Vec<u32>
     used_set: Map<u32, bool>
@@ -388,7 +388,7 @@ struct NameTable {
 }
 
 /// The whole compiler.
-struct Comp {
+priv struct Comp {
     prog: ProgramData
     fns: Vec<FnState>
     cur_fn: u32
@@ -6215,11 +6215,11 @@ priv fn comp_program_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u
 }
 
 /// Compiles an already parsed program body into a fresh program image.
-fn comp_compile_ast(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, mut strs: StrTable) -> CompileResult {
+priv fn comp_compile_ast(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, mut strs: StrTable) -> CompileResult {
     comp_compile_ast_mode(arena, body_start, body_len, src, module_name, false, false, mut strs)
 }
 
-fn comp_compile_ast_with(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, labels_enabled: bool, mut strs: StrTable) -> CompileResult {
+priv fn comp_compile_ast_with(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, labels_enabled: bool, mut strs: StrTable) -> CompileResult {
     comp_compile_ast_mode(arena, body_start, body_len, src, module_name, labels_enabled, false, mut strs)
 }
 
@@ -6280,12 +6280,12 @@ priv fn comp_compile_ast_full(arena: AstArena, body_start: u32, body_len: u32, s
 }
 
 /// Parses and compiles a program.
-fn comp_compile(src: str, module_name: str, max_source_bytes: u64, mut strs: StrTable) -> CompileResult {
+priv fn comp_compile(src: str, module_name: str, max_source_bytes: u64, mut strs: StrTable) -> CompileResult {
     comp_compile_with(src, module_name, max_source_bytes, false, mut strs)
 }
 
 /// Parses and compiles a program, optionally preserving separate comparison/branch positions for labels.
-fn comp_compile_with(src: str, module_name: str, max_source_bytes: u64, labels_enabled: bool, mut strs: StrTable) -> CompileResult {
+priv fn comp_compile_with(src: str, module_name: str, max_source_bytes: u64, labels_enabled: bool, mut strs: StrTable) -> CompileResult {
     let parsed: ParseResult = ps_parse_program(src, max_source_bytes)
     if parsed.ok == false {
         let program: ProgramData = bc_program_new(src, module_name)
@@ -6299,12 +6299,12 @@ fn comp_compile_with(src: str, module_name: str, max_source_bytes: u64, labels_e
 }
 
 /// Parses and compiles a synchronous module (top-level `await` is refused at compile time).
-fn comp_compile_module_with(src: str, module_name: str, max_source_bytes: u64, labels_enabled: bool, mut strs: StrTable) -> CompileResult {
+priv fn comp_compile_module_with(src: str, module_name: str, max_source_bytes: u64, labels_enabled: bool, mut strs: StrTable) -> CompileResult {
     comp_compile_opts(src, module_name, max_source_bytes, labels_enabled, true, false, mut strs)
 }
 
 /// Parses and compiles a program or synchronous module, optionally stripping erasable TypeScript (`#356`, `#407`).
-fn comp_compile_opts(src: str, module_name: str, max_source_bytes: u64, labels_enabled: bool, sync_module: bool, typescript: bool, mut strs: StrTable) -> CompileResult {
+priv fn comp_compile_opts(src: str, module_name: str, max_source_bytes: u64, labels_enabled: bool, sync_module: bool, typescript: bool, mut strs: StrTable) -> CompileResult {
     let effective_src: str = src.clone()
     let no_dirs: Vec<u32> = []
     if typescript {

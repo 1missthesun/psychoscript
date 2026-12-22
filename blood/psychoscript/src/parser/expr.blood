@@ -58,69 +58,69 @@ namespace ps;
 // A parenthesized logical expression carries flag_a = true on its EXPR_LOGICAL node;
 // only the ?? / || / && mixing rule reads that bit.
 
-const AST_NONE: u32 = 0xffff_ffffu32
-const MAX_PARSE_DEPTH: u32 = 256u32
+priv const AST_NONE: u32 = 0xffff_ffffu32
+priv const MAX_PARSE_DEPTH: u32 = 256u32
 
 // Expr kinds
-const EXPR_NUM: u8             = 0u8
-const EXPR_BIGINT: u8          = 1u8
-const EXPR_STR: u8             = 2u8
-const EXPR_BOOL: u8            = 3u8
-const EXPR_NULL: u8            = 4u8
-const EXPR_THIS: u8            = 5u8
-const EXPR_IDENT: u8           = 6u8
-const EXPR_ARRAY: u8           = 7u8
-const EXPR_OBJECT: u8          = 8u8
-const EXPR_FUNC: u8            = 9u8
-const EXPR_ARROW: u8           = 10u8
-const EXPR_CLASS: u8           = 11u8
-const EXPR_TEMPLATE: u8        = 12u8
-const EXPR_TAGGED_TEMPLATE: u8 = 13u8
-const EXPR_REGEXP: u8          = 14u8
-const EXPR_MEMBER: u8          = 15u8
-const EXPR_OPT_MEMBER: u8      = 16u8
-const EXPR_CALL: u8            = 17u8
-const EXPR_OPT_CALL: u8        = 18u8
-const EXPR_NEW: u8             = 19u8
-const EXPR_UNARY: u8           = 20u8
-const EXPR_UPDATE: u8          = 21u8
-const EXPR_BINARY: u8          = 22u8
-const EXPR_LOGICAL: u8         = 23u8
-const EXPR_COND: u8            = 24u8
-const EXPR_ASSIGN: u8          = 25u8
-const EXPR_SEQ: u8             = 26u8
-const EXPR_AWAIT: u8           = 27u8
-const EXPR_YIELD: u8           = 28u8
-const EXPR_SPREAD: u8          = 29u8
-const EXPR_SUPER: u8           = 30u8
-const EXPR_IMPORT_CALL: u8     = 31u8
-const EXPR_UNSUPPORTED: u8     = 32u8
-const EXPR_HOLE: u8            = 33u8
-const EXPR_IMPORT_META: u8     = 34u8
+priv const EXPR_NUM: u8             = 0u8
+priv const EXPR_BIGINT: u8          = 1u8
+priv const EXPR_STR: u8             = 2u8
+priv const EXPR_BOOL: u8            = 3u8
+priv const EXPR_NULL: u8            = 4u8
+priv const EXPR_THIS: u8            = 5u8
+priv const EXPR_IDENT: u8           = 6u8
+priv const EXPR_ARRAY: u8           = 7u8
+priv const EXPR_OBJECT: u8          = 8u8
+priv const EXPR_FUNC: u8            = 9u8
+priv const EXPR_ARROW: u8           = 10u8
+priv const EXPR_CLASS: u8           = 11u8
+priv const EXPR_TEMPLATE: u8        = 12u8
+priv const EXPR_TAGGED_TEMPLATE: u8 = 13u8
+priv const EXPR_REGEXP: u8          = 14u8
+priv const EXPR_MEMBER: u8          = 15u8
+priv const EXPR_OPT_MEMBER: u8      = 16u8
+priv const EXPR_CALL: u8            = 17u8
+priv const EXPR_OPT_CALL: u8        = 18u8
+priv const EXPR_NEW: u8             = 19u8
+priv const EXPR_UNARY: u8           = 20u8
+priv const EXPR_UPDATE: u8          = 21u8
+priv const EXPR_BINARY: u8          = 22u8
+priv const EXPR_LOGICAL: u8         = 23u8
+priv const EXPR_COND: u8            = 24u8
+priv const EXPR_ASSIGN: u8          = 25u8
+priv const EXPR_SEQ: u8             = 26u8
+priv const EXPR_AWAIT: u8           = 27u8
+priv const EXPR_YIELD: u8           = 28u8
+priv const EXPR_SPREAD: u8          = 29u8
+priv const EXPR_SUPER: u8           = 30u8
+priv const EXPR_IMPORT_CALL: u8     = 31u8
+priv const EXPR_UNSUPPORTED: u8     = 32u8
+priv const EXPR_HOLE: u8            = 33u8
+priv const EXPR_IMPORT_META: u8     = 34u8
 
 // Stmt kinds
-const STMT_BLOCK: u8       = 0u8
-const STMT_EMPTY: u8       = 1u8
-const STMT_EXPR: u8        = 2u8
-const STMT_VAR: u8         = 3u8
-const STMT_FUNC: u8        = 4u8
-const STMT_CLASS: u8       = 5u8
-const STMT_IF: u8          = 6u8
-const STMT_WHILE: u8       = 7u8
-const STMT_DO_WHILE: u8    = 8u8
-const STMT_FOR: u8         = 9u8
-const STMT_FOR_IN: u8      = 10u8
-const STMT_FOR_OF: u8      = 11u8
-const STMT_SWITCH: u8      = 12u8
-const STMT_TRY: u8         = 13u8
-const STMT_THROW: u8       = 14u8
-const STMT_RETURN: u8      = 15u8
-const STMT_BREAK: u8       = 16u8
-const STMT_CONTINUE: u8    = 17u8
-const STMT_LABELED: u8     = 18u8
-const STMT_IMPORT: u8      = 19u8
-const STMT_UNSUPPORTED: u8 = 20u8
-const STMT_EXPORT: u8      = 21u8
+priv const STMT_BLOCK: u8       = 0u8
+priv const STMT_EMPTY: u8       = 1u8
+priv const STMT_EXPR: u8        = 2u8
+priv const STMT_VAR: u8         = 3u8
+priv const STMT_FUNC: u8        = 4u8
+priv const STMT_CLASS: u8       = 5u8
+priv const STMT_IF: u8          = 6u8
+priv const STMT_WHILE: u8       = 7u8
+priv const STMT_DO_WHILE: u8    = 8u8
+priv const STMT_FOR: u8         = 9u8
+priv const STMT_FOR_IN: u8      = 10u8
+priv const STMT_FOR_OF: u8      = 11u8
+priv const STMT_SWITCH: u8      = 12u8
+priv const STMT_TRY: u8         = 13u8
+priv const STMT_THROW: u8       = 14u8
+priv const STMT_RETURN: u8      = 15u8
+priv const STMT_BREAK: u8       = 16u8
+priv const STMT_CONTINUE: u8    = 17u8
+priv const STMT_LABELED: u8     = 18u8
+priv const STMT_IMPORT: u8      = 19u8
+priv const STMT_UNSUPPORTED: u8 = 20u8
+priv const STMT_EXPORT: u8      = 21u8
 // STMT_EXPORT sub_kinds (matches parser_stmt.blood and esm.blood):
 //   0: export [async] function/class/const/let/var   a = inner_stmt_id
 //   1: export default ...                            a = inner_stmt_or_expr_id,
@@ -137,31 +137,31 @@ const STMT_EXPORT: u8      = 21u8
 //   end_pos = exact byte end after optional ';' (never swallowing the next line's token).
 
 // Pat kinds
-const PAT_IDENT: u8  = 0u8
-const PAT_ARRAY: u8  = 1u8
-const PAT_OBJECT: u8 = 2u8
-const PAT_ASSIGN: u8 = 3u8
-const PAT_REST: u8   = 4u8
-const PAT_EXPR: u8   = 5u8
-const PAT_HOLE: u8   = 6u8
+priv const PAT_IDENT: u8  = 0u8
+priv const PAT_ARRAY: u8  = 1u8
+priv const PAT_OBJECT: u8 = 2u8
+priv const PAT_ASSIGN: u8 = 3u8
+priv const PAT_REST: u8   = 4u8
+priv const PAT_EXPR: u8   = 5u8
+priv const PAT_HOLE: u8   = 6u8
 
-const VAR_VAR: u8   = 0u8
-const VAR_LET: u8   = 1u8
-const VAR_CONST: u8 = 2u8
+priv const VAR_VAR: u8   = 0u8
+priv const VAR_LET: u8   = 1u8
+priv const VAR_CONST: u8 = 2u8
 
 // ObjProp / ClassMember kinds
-const PROP_KIND_INIT: u8   = 0u8
-const PROP_KIND_GET: u8    = 1u8
-const PROP_KIND_SET: u8    = 2u8
-const PROP_KIND_METHOD: u8 = 3u8
-const PROP_KIND_SPREAD: u8 = 4u8
-const PROP_KIND_FIELD: u8  = 5u8
-const PROP_KIND_CTOR: u8   = 6u8
+priv const PROP_KIND_INIT: u8   = 0u8
+priv const PROP_KIND_GET: u8    = 1u8
+priv const PROP_KIND_SET: u8    = 2u8
+priv const PROP_KIND_METHOD: u8 = 3u8
+priv const PROP_KIND_SPREAD: u8 = 4u8
+priv const PROP_KIND_FIELD: u8  = 5u8
+priv const PROP_KIND_CTOR: u8   = 6u8
 
 /// A class element the language refuses: key_str names it, and the class throws when it runs.
-const PROP_KIND_UNSUPPORTED: u8 = 7u8
+priv const PROP_KIND_UNSUPPORTED: u8 = 7u8
 
-struct ExprNode {
+priv struct ExprNode {
     kind: u8
     pos: u32
     end_pos: u32
@@ -178,7 +178,7 @@ struct ExprNode {
     d: u32
 }
 
-struct StmtNode {
+priv struct StmtNode {
     kind: u8
     pos: u32
     end_pos: u32
@@ -193,7 +193,7 @@ struct StmtNode {
     e: u32
 }
 
-struct PatNode {
+priv struct PatNode {
     kind: u8
     pos: u32
     str_val: str
@@ -201,7 +201,7 @@ struct PatNode {
     b: u32
 }
 
-struct ObjPropNode {
+priv struct ObjPropNode {
     kind: u8
     pos: u32
     computed: bool
@@ -212,20 +212,20 @@ struct ObjPropNode {
     val_expr: u32
 }
 
-struct VarDeclNode {
+priv struct VarDeclNode {
     pos: u32
     pat: u32
     init: u32
 }
 
-struct SwitchCaseNode {
+priv struct SwitchCaseNode {
     pos: u32
     test_expr: u32
     stmts_start: u32
     stmts_len: u32
 }
 
-struct TemplateQuasiNode {
+priv struct TemplateQuasiNode {
     cooked: str
     raw: str
     utf16_val: Vec<u16>
@@ -233,13 +233,13 @@ struct TemplateQuasiNode {
     cooked_invalid: bool
 }
 
-struct ImportSpecNode {
+priv struct ImportSpecNode {
     imported: str
     local: str
     kind: u8
 }
 
-struct AstArena {
+priv struct AstArena {
     exprs: Vec<ExprNode>
     stmts: Vec<StmtNode>
     pats: Vec<PatNode>
@@ -251,7 +251,7 @@ struct AstArena {
     id_pool: Vec<u32>
 }
 
-struct Parser {
+priv struct Parser {
     lex: Lexer
     arena: AstArena
     depth: u32
@@ -265,7 +265,7 @@ struct Parser {
     allow_esm: bool = false
 }
 
-struct ParseResult {
+priv struct ParseResult {
     ok: bool
     arena: AstArena
     body_start: u32
@@ -277,7 +277,7 @@ struct ParseResult {
 // Arena
 // ---------------------------------------------------------------------------
 
-fn ast_arena_new() -> AstArena {
+priv fn ast_arena_new() -> AstArena {
     return AstArena {
         exprs: [],
         stmts: [],
@@ -291,26 +291,26 @@ fn ast_arena_new() -> AstArena {
     }
 }
 
-fn ast_push_expr(mut a: AstArena, move n: ExprNode) -> u32 {
+priv fn ast_push_expr(mut a: AstArena, move n: ExprNode) -> u32 {
     let id: u32 = a.exprs.len().to_u32()
     a.exprs.push(move n)
     return id
 }
 
-fn ast_push_stmt(mut a: AstArena, move n: StmtNode) -> u32 {
+priv fn ast_push_stmt(mut a: AstArena, move n: StmtNode) -> u32 {
     let id: u32 = a.stmts.len().to_u32()
     a.stmts.push(move n)
     return id
 }
 
-fn ast_push_pat(mut a: AstArena, move n: PatNode) -> u32 {
+priv fn ast_push_pat(mut a: AstArena, move n: PatNode) -> u32 {
     let id: u32 = a.pats.len().to_u32()
     a.pats.push(move n)
     return id
 }
 
 /// Copy ids contiguously into a.id_pool and return its (start, len) slice.
-fn ast_push_ids(mut a: AstArena, ids: Vec<u32>) -> (u32, u32) {
+priv fn ast_push_ids(mut a: AstArena, ids: Vec<u32>) -> (u32, u32) {
     let start: u32 = a.id_pool.len().to_u32()
     let len: u32 = ids.len().to_u32()
     let i: u64 = 0u64
@@ -321,7 +321,7 @@ fn ast_push_ids(mut a: AstArena, ids: Vec<u32>) -> (u32, u32) {
     return (start, len)
 }
 
-fn ast_push_props(mut a: AstArena, move props: Vec<ObjPropNode>) -> (u32, u32) {
+priv fn ast_push_props(mut a: AstArena, move props: Vec<ObjPropNode>) -> (u32, u32) {
     let start: u32 = a.props.len().to_u32()
     let len: u32 = props.len().to_u32()
     for x in move props {
@@ -330,7 +330,7 @@ fn ast_push_props(mut a: AstArena, move props: Vec<ObjPropNode>) -> (u32, u32) {
     return (start, len)
 }
 
-fn ast_push_decls(mut a: AstArena, move decls: Vec<VarDeclNode>) -> (u32, u32) {
+priv fn ast_push_decls(mut a: AstArena, move decls: Vec<VarDeclNode>) -> (u32, u32) {
     let start: u32 = a.var_decls.len().to_u32()
     let len: u32 = decls.len().to_u32()
     for x in move decls {
@@ -339,7 +339,7 @@ fn ast_push_decls(mut a: AstArena, move decls: Vec<VarDeclNode>) -> (u32, u32) {
     return (start, len)
 }
 
-fn ast_push_cases(mut a: AstArena, move cases: Vec<SwitchCaseNode>) -> (u32, u32) {
+priv fn ast_push_cases(mut a: AstArena, move cases: Vec<SwitchCaseNode>) -> (u32, u32) {
     let start: u32 = a.cases.len().to_u32()
     let len: u32 = cases.len().to_u32()
     for x in move cases {
@@ -348,7 +348,7 @@ fn ast_push_cases(mut a: AstArena, move cases: Vec<SwitchCaseNode>) -> (u32, u32
     return (start, len)
 }
 
-fn ast_push_quasis(mut a: AstArena, move quasis: Vec<TemplateQuasiNode>) -> (u32, u32) {
+priv fn ast_push_quasis(mut a: AstArena, move quasis: Vec<TemplateQuasiNode>) -> (u32, u32) {
     let start: u32 = a.quasis.len().to_u32()
     let len: u32 = quasis.len().to_u32()
     for x in move quasis {
@@ -357,7 +357,7 @@ fn ast_push_quasis(mut a: AstArena, move quasis: Vec<TemplateQuasiNode>) -> (u32
     return (start, len)
 }
 
-fn ast_push_imports(mut a: AstArena, move specs: Vec<ImportSpecNode>) -> (u32, u32) {
+priv fn ast_push_imports(mut a: AstArena, move specs: Vec<ImportSpecNode>) -> (u32, u32) {
     let start: u32 = a.import_specs.len().to_u32()
     let len: u32 = specs.len().to_u32()
     for x in move specs {
@@ -370,7 +370,7 @@ fn ast_push_imports(mut a: AstArena, move specs: Vec<ImportSpecNode>) -> (u32, u
 // Node shells
 // ---------------------------------------------------------------------------
 
-fn pe_expr_shell(kind: u8, pos: u32) -> ExprNode {
+priv fn pe_expr_shell(kind: u8, pos: u32) -> ExprNode {
     return ExprNode {
         kind: kind,
         pos: pos,
@@ -389,11 +389,11 @@ fn pe_expr_shell(kind: u8, pos: u32) -> ExprNode {
     }
 }
 
-fn pe_pat_shell(kind: u8, pos: u32) -> PatNode {
+priv fn pe_pat_shell(kind: u8, pos: u32) -> PatNode {
     return PatNode { kind: kind, pos: pos, str_val: "", a: AST_NONE, b: AST_NONE }
 }
 
-fn pe_prop_shell(kind: u8, pos: u32) -> ObjPropNode {
+priv fn pe_prop_shell(kind: u8, pos: u32) -> ObjPropNode {
     return ObjPropNode {
         kind: kind,
         pos: pos,
@@ -406,7 +406,7 @@ fn pe_prop_shell(kind: u8, pos: u32) -> ObjPropNode {
     }
 }
 
-fn pe_tok_empty() -> Token {
+priv fn pe_tok_empty() -> Token {
     return Token {
         kind: TOK_EOF,
         start: 0u32,
@@ -427,7 +427,7 @@ fn pe_tok_empty() -> Token {
 // ---------------------------------------------------------------------------
 
 /// Record the first parse error only; later errors are consequences of the first.
-fn pe_error(mut p: Parser, msg: str, pos: u32) {
+priv fn pe_error(mut p: Parser, msg: str, pos: u32) {
     if p.has_err { return }
     p.has_err = true
     let line: u32 = 1u32
@@ -455,7 +455,7 @@ fn pe_error(mut p: Parser, msg: str, pos: u32) {
     }
 }
 
-fn pe_enter(mut p: Parser, pos: u32) -> bool {
+priv fn pe_enter(mut p: Parser, pos: u32) -> bool {
     if p.depth >= MAX_PARSE_DEPTH {
         pe_error(mut p, "maximum parse depth exceeded", pos)
         return false
@@ -464,7 +464,7 @@ fn pe_enter(mut p: Parser, pos: u32) -> bool {
     return true
 }
 
-fn pe_leave(mut p: Parser) {
+priv fn pe_leave(mut p: Parser) {
     if p.depth > 0u32 {
         p.depth = p.depth - 1u32
     }
@@ -474,7 +474,7 @@ fn pe_leave(mut p: Parser) {
 // Token helpers
 // ---------------------------------------------------------------------------
 
-fn pe_take(mut p: Parser) -> Token {
+priv fn pe_take(mut p: Parser) -> Token {
     let t: Token = lex_next(mut p.lex)
     if t.kind == TOK_ERROR {
         let lex_msg: str = p.lex.error.clone()
@@ -487,12 +487,12 @@ fn pe_take(mut p: Parser) -> Token {
     return t
 }
 
-fn pe_peek_kind(mut p: Parser) -> u8 {
+priv fn pe_peek_kind(mut p: Parser) -> u8 {
     let t: Token = lex_peek(mut p.lex)
     return t.kind
 }
 
-fn pe_expect(mut p: Parser, kind: u8) -> Token {
+priv fn pe_expect(mut p: Parser, kind: u8) -> Token {
     if p.lex.cur.kind == kind {
         return pe_take(mut p)
     }
@@ -501,7 +501,7 @@ fn pe_expect(mut p: Parser, kind: u8) -> Token {
     return pe_tok_empty()
 }
 
-fn pe_kind_label(kind: u8) -> str {
+priv fn pe_kind_label(kind: u8) -> str {
     if kind == TOK_LPAREN { return "'('" }
     if kind == TOK_RPAREN { return "')'" }
     if kind == TOK_LBRACE { return "'{'" }
@@ -521,7 +521,7 @@ fn pe_kind_label(kind: u8) -> str {
 }
 
 /// Keyword spelling, for member names, object keys, and import specifiers.
-fn pe_kw_name(kind: u8) -> str {
+priv fn pe_kw_name(kind: u8) -> str {
     if kind == TOK_KW_BREAK { return "break" }
     if kind == TOK_KW_CASE { return "case" }
     if kind == TOK_KW_CATCH { return "catch" }
@@ -564,7 +564,7 @@ fn pe_kw_name(kind: u8) -> str {
 }
 
 /// A BigInt literal used as a property name is its decimal text, as `ToString` gives it.
-fn pe_bigint_key(digits: str) -> str {
+priv fn pe_bigint_key(digits: str) -> str {
     match big_from_str(digits) {
         .Some(big) => big_to_str(big, 10u32),
         .None => digits.clone(),
@@ -573,37 +573,37 @@ fn pe_bigint_key(digits: str) -> str {
 
 /// The text of an identifier-like token: the lexer's str_val when it carries the
 /// spelling, otherwise the keyword table.
-fn pe_ident_text(move t: Token) -> str {
+priv fn pe_ident_text(move t: Token) -> str {
     if t.str_val.len > 0u64 {
         return t.str_val
     }
     return pe_kw_name(t.kind)
 }
 
-fn pe_is_word(p: Parser, word: str) -> bool {
+priv fn pe_is_word(p: Parser, word: str) -> bool {
     if p.lex.cur.kind != TOK_IDENT {
         return false
     }
     return p.lex.cur.str_val == word
 }
 
-fn pe_bad_expr(mut p: Parser, pos: u32) -> u32 {
+priv fn pe_bad_expr(mut p: Parser, pos: u32) -> u32 {
     let n: ExprNode = pe_expr_shell(EXPR_UNSUPPORTED, pos)
     n.str_val = "ParseError"
     return ast_push_expr(mut p.arena, move n)
 }
 
-fn pe_bad_pat(mut p: Parser, pos: u32) -> u32 {
+priv fn pe_bad_pat(mut p: Parser, pos: u32) -> u32 {
     let n: PatNode = pe_pat_shell(PAT_IDENT, pos)
     return ast_push_pat(mut p.arena, move n)
 }
 
-fn pe_expr_end(p: Parser, id: u32) -> u32 {
+priv fn pe_expr_end(p: Parser, id: u32) -> u32 {
     if id == AST_NONE { return 0u32 }
     return p.arena.exprs[id].end_pos
 }
 
-fn pe_desc(k: u8) -> str {
+priv fn pe_desc(k: u8) -> str {
     if k == TOK_EOF { return "end of input" }
     if k == TOK_ERROR { return "an invalid token" }
     if k == TOK_IDENT { return "an identifier" }
@@ -616,7 +616,7 @@ fn pe_desc(k: u8) -> str {
 // Expression entry: comma (sequence) expression
 // ---------------------------------------------------------------------------
 
-fn pe_parse_expr(mut p: Parser) -> u32 {
+priv fn pe_parse_expr(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let first: u32 = pe_parse_assign(mut p)
     if p.has_err { return first }
@@ -641,7 +641,7 @@ fn pe_parse_expr(mut p: Parser) -> u32 {
 // Assignment / arrow / conditional
 // ---------------------------------------------------------------------------
 
-fn pe_parse_assign(mut p: Parser) -> u32 {
+priv fn pe_parse_assign(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     if p.has_err { return pe_bad_expr(mut p, pos) }
     if p.lex.cur.kind == TOK_KW_YIELD && p.in_gen {
@@ -671,13 +671,13 @@ fn pe_parse_assign(mut p: Parser) -> u32 {
     return ast_push_expr(mut p.arena, move n)
 }
 
-fn pe_is_assign_op(k: u8) -> bool {
+priv fn pe_is_assign_op(k: u8) -> bool {
     if k == TOK_EQ { return true }
     if k >= TOK_PLUSEQ && k <= TOK_QQEQ { return true }
     return false
 }
 
-fn pe_parse_yield(mut p: Parser) -> u32 {
+priv fn pe_parse_yield(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let _ = pe_take(mut p)
     let delegate: bool = false
@@ -703,7 +703,7 @@ fn pe_parse_yield(mut p: Parser) -> u32 {
     return ast_push_expr(mut p.arena, move n)
 }
 
-fn pe_starts_expr(p: Parser) -> bool {
+priv fn pe_starts_expr(p: Parser) -> bool {
     let k: u8 = p.lex.cur.kind
     if k == TOK_EOF || k == TOK_ERROR { return false }
     if k == TOK_IDENT || k == TOK_NUM || k == TOK_BIGINT || k == TOK_STR { return true }
@@ -721,7 +721,7 @@ fn pe_starts_expr(p: Parser) -> bool {
     return false
 }
 
-fn pe_parse_cond(mut p: Parser) -> u32 {
+priv fn pe_parse_cond(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let test_expr: u32 = pe_parse_binary(mut p, 1u8)
     if p.has_err { return test_expr }
@@ -744,14 +744,14 @@ fn pe_parse_cond(mut p: Parser) -> u32 {
 }
 
 /// async x => ... : the only arrow form whose parameter list is not parenthesized.
-fn pe_async_ident_arrow(mut p: Parser) -> bool {
+priv fn pe_async_ident_arrow(mut p: Parser) -> bool {
     if p.lex.cur.kind != TOK_IDENT { return false }
     if p.lex.cur.str_val != "async" { return false }
     if p.lex.cur.had_newline { return false }
     return pe_peek_kind(mut p) == TOK_IDENT
 }
 
-fn pe_parse_async_ident_arrow(mut p: Parser) -> u32 {
+priv fn pe_parse_async_ident_arrow(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let _ = pe_take(mut p)
     let t: Token = pe_take(mut p)
@@ -768,7 +768,7 @@ fn pe_parse_async_ident_arrow(mut p: Parser) -> u32 {
 
 /// Whether the parsed left-hand expression is async(...), i.e. an async arrow whose
 /// parameter list was parsed as a call.
-fn pe_is_async_callee(p: Parser, id: u32) -> bool {
+priv fn pe_is_async_callee(p: Parser, id: u32) -> bool {
     if id == AST_NONE { return false }
     if p.arena.exprs[id].kind != EXPR_CALL { return false }
     let callee: u32 = p.arena.exprs[id].a
@@ -777,14 +777,14 @@ fn pe_is_async_callee(p: Parser, id: u32) -> bool {
     return p.arena.exprs[callee].str_val == "async"
 }
 
-fn pe_parse_arrow_from(mut p: Parser, params_expr: u32, pos: u32) -> u32 {
+priv fn pe_parse_arrow_from(mut p: Parser, params_expr: u32, pos: u32) -> u32 {
     let is_async: bool = pe_is_async_callee(p, params_expr)
     let params: Vec<u32> = pe_params_of_expr(mut p, params_expr, is_async)
     return pe_parse_arrow_with_params(mut p, params, is_async, pos)
 }
 
 /// Turn the already-parsed parameter source into the vector of pat ids.
-fn pe_params_of_expr(mut p: Parser, expr_id: u32, is_async: bool) -> Vec<u32> {
+priv fn pe_params_of_expr(mut p: Parser, expr_id: u32, is_async: bool) -> Vec<u32> {
     let ids: Vec<u32> = []
     let is_list: bool = is_async || (expr_id != AST_NONE && p.arena.exprs[expr_id].kind == EXPR_SEQ)
     if is_list && expr_id != AST_NONE {
@@ -804,7 +804,7 @@ fn pe_params_of_expr(mut p: Parser, expr_id: u32, is_async: bool) -> Vec<u32> {
 
 /// The parameter slice is copied into id_pool only after the body, so a function's
 /// params_start is never mistaken for the count of parameters by a slice difference.
-fn pe_parse_arrow_with_params(mut p: Parser, params: Vec<u32>, is_async: bool, pos: u32) -> u32 {
+priv fn pe_parse_arrow_with_params(mut p: Parser, params: Vec<u32>, is_async: bool, pos: u32) -> u32 {
     let _ = pe_expect(mut p, TOK_ARROW)
     let old_async: bool = p.in_async
     let old_gen: bool = p.in_gen
@@ -844,7 +844,7 @@ fn pe_parse_arrow_with_params(mut p: Parser, params: Vec<u32>, is_async: bool, p
 // Precedence climbing
 // ---------------------------------------------------------------------------
 
-fn pe_bin_prec(k: u8) -> u8 {
+priv fn pe_bin_prec(k: u8) -> u8 {
     if k == TOK_QQ { return 1u8 }
     if k == TOK_PIPEPIPE { return 2u8 }
     if k == TOK_AMPAMP { return 3u8 }
@@ -863,7 +863,7 @@ fn pe_bin_prec(k: u8) -> u8 {
 
 /// 1 for a bare ?? chain, 2 for a bare &&/|| chain, 0 for anything else (including a
 /// parenthesized logical node, which flag_a marks).
-fn pe_logical_group(p: Parser, id: u32) -> u8 {
+priv fn pe_logical_group(p: Parser, id: u32) -> u8 {
     if id == AST_NONE { return 0u8 }
     if p.arena.exprs[id].kind != EXPR_LOGICAL { return 0u8 }
     if p.arena.exprs[id].flag_a { return 0u8 }
@@ -871,7 +871,7 @@ fn pe_logical_group(p: Parser, id: u32) -> u8 {
     return 2u8
 }
 
-fn pe_parse_binary(mut p: Parser, min_prec: u8) -> u32 {
+priv fn pe_parse_binary(mut p: Parser, min_prec: u8) -> u32 {
     let left: u32 = pe_parse_unary(mut p)
     if p.has_err { return left }
     let group: u8 = pe_logical_group(p, left)
@@ -936,13 +936,13 @@ fn pe_parse_binary(mut p: Parser, min_prec: u8) -> u32 {
 // Unary / postfix
 // ---------------------------------------------------------------------------
 
-fn pe_is_prefix_op(k: u8) -> bool {
+priv fn pe_is_prefix_op(k: u8) -> bool {
     if k == TOK_BANG || k == TOK_TILDE || k == TOK_PLUS || k == TOK_MINUS { return true }
     if k == TOK_KW_TYPEOF || k == TOK_KW_VOID || k == TOK_KW_DELETE { return true }
     return false
 }
 
-fn pe_parse_unary(mut p: Parser) -> u32 {
+priv fn pe_parse_unary(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     if p.has_err { return pe_bad_expr(mut p, pos) }
     let k: u8 = p.lex.cur.kind
@@ -985,7 +985,7 @@ fn pe_parse_unary(mut p: Parser) -> u32 {
 /// A primary with its call, index, and optional-chain tail. Every nested operand of
 /// the tail (an argument, a computed key, a tagged template) re-enters here, so the
 /// level is bounded before `f(f(f(...)))` and `a[b[c[...]]]` can exhaust the stack.
-fn pe_parse_postfix(mut p: Parser) -> u32 {
+priv fn pe_parse_postfix(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     if pe_enter(mut p, pos) == false { return pe_bad_expr(mut p, pos) }
     let out: u32 = pe_parse_postfix_body(mut p)
@@ -993,7 +993,7 @@ fn pe_parse_postfix(mut p: Parser) -> u32 {
     return out
 }
 
-fn pe_parse_postfix_body(mut p: Parser) -> u32 {
+priv fn pe_parse_postfix_body(mut p: Parser) -> u32 {
     let expr: u32 = pe_parse_primary(mut p)
     loop {
         if p.has_err { break }
@@ -1077,7 +1077,7 @@ fn pe_parse_postfix_body(mut p: Parser) -> u32 {
     return expr
 }
 
-fn pe_parse_prop_name(mut p: Parser) -> str {
+priv fn pe_parse_prop_name(mut p: Parser) -> str {
     if lex_tok_is_ident_like(p.lex.cur.kind) {
         let t: Token = pe_take(mut p)
         return pe_ident_text(move t)
@@ -1088,7 +1088,7 @@ fn pe_parse_prop_name(mut p: Parser) -> str {
 }
 
 /// Argument list of a call or new expression: (start, len) of expr ids.
-fn pe_parse_args(mut p: Parser) -> (u32, u32) {
+priv fn pe_parse_args(mut p: Parser) -> (u32, u32) {
     let _ = pe_expect(mut p, TOK_LPAREN)
     let ids: Vec<u32> = []
     loop {
@@ -1117,7 +1117,7 @@ fn pe_parse_args(mut p: Parser) -> (u32, u32) {
 // Primary expressions
 // ---------------------------------------------------------------------------
 
-fn pe_parse_primary(mut p: Parser) -> u32 {
+priv fn pe_parse_primary(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     if p.has_err { return pe_bad_expr(mut p, pos) }
     if pe_enter(mut p, pos) == false { return pe_bad_expr(mut p, pos) }
@@ -1126,7 +1126,7 @@ fn pe_parse_primary(mut p: Parser) -> u32 {
     return id
 }
 
-fn pe_parse_primary_inner(mut p: Parser) -> u32 {
+priv fn pe_parse_primary_inner(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let k: u8 = p.lex.cur.kind
     if k == TOK_NUM {
@@ -1246,7 +1246,7 @@ fn pe_parse_primary_inner(mut p: Parser) -> u32 {
 }
 
 /// Parenthesized expression or arrow parameter list.
-fn pe_parse_paren(mut p: Parser) -> u32 {
+priv fn pe_parse_paren(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let _ = pe_take(mut p)
     if p.lex.cur.kind == TOK_RPAREN {
@@ -1270,7 +1270,7 @@ fn pe_parse_paren(mut p: Parser) -> u32 {
     return inner
 }
 
-fn pe_parse_array_lit(mut p: Parser) -> u32 {
+priv fn pe_parse_array_lit(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let _ = pe_take(mut p)
     let ids: Vec<u32> = []
@@ -1309,7 +1309,7 @@ fn pe_parse_array_lit(mut p: Parser) -> u32 {
     return ast_push_expr(mut p.arena, move n)
 }
 
-fn pe_parse_object_lit(mut p: Parser) -> u32 {
+priv fn pe_parse_object_lit(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let _ = pe_take(mut p)
     let props: Vec<ObjPropNode> = []
@@ -1332,21 +1332,21 @@ fn pe_parse_object_lit(mut p: Parser) -> u32 {
 }
 
 /// True when the token after async can start a method name or a star.
-fn pe_modifier_follows(mut p: Parser) -> bool {
+priv fn pe_modifier_follows(mut p: Parser) -> bool {
     let pk: u8 = pe_peek_kind(mut p)
     if pk == TOK_STAR || pk == TOK_STR || pk == TOK_NUM || pk == TOK_BIGINT || pk == TOK_LBRACKET { return true }
     return lex_tok_is_ident_like(pk)
 }
 
 /// True when the token after get / set is a property name (an accessor, not a field).
-fn pe_accessor_follows(mut p: Parser) -> bool {
+priv fn pe_accessor_follows(mut p: Parser) -> bool {
     let pk: u8 = pe_peek_kind(mut p)
     if pk == TOK_STR || pk == TOK_NUM || pk == TOK_BIGINT || pk == TOK_LBRACKET { return true }
     if pk == TOK_LPAREN || pk == TOK_COLON || pk == TOK_COMMA || pk == TOK_RBRACE { return false }
     return lex_tok_is_ident_like(pk)
 }
 
-fn pe_parse_object_prop(mut p: Parser) -> ObjPropNode {
+priv fn pe_parse_object_prop(mut p: Parser) -> ObjPropNode {
     let pos: u32 = p.lex.cur.start
     if p.lex.cur.kind == TOK_ELLIPSIS {
         let _ = pe_take(mut p)
@@ -1453,7 +1453,7 @@ fn pe_parse_object_prop(mut p: Parser) -> ObjPropNode {
 /// A method body: (params) { ... }, returned as an EXPR_FUNC node. `op = 1` marks a
 /// method definition: unlike a named function expression, a method binds no name of
 /// its own inside its body, so the compiler skips that binding for these nodes.
-fn pe_parse_method_value(mut p: Parser, pos: u32, name: str, is_async: bool, is_gen: bool) -> u32 {
+priv fn pe_parse_method_value(mut p: Parser, pos: u32, name: str, is_async: bool, is_gen: bool) -> u32 {
     let params: Vec<u32> = pe_parse_params_vec(mut p)
     let old_async: bool = p.in_async
     let old_gen: bool = p.in_gen
@@ -1479,7 +1479,7 @@ fn pe_parse_method_value(mut p: Parser, pos: u32, name: str, is_async: bool, is_
     return ast_push_expr(mut p.arena, move n)
 }
 
-fn pe_parse_func_expr(mut p: Parser, is_async: bool) -> u32 {
+priv fn pe_parse_func_expr(mut p: Parser, is_async: bool) -> u32 {
     let pos: u32 = p.lex.cur.start
     let _ = pe_take(mut p)
     let is_gen: bool = false
@@ -1516,7 +1516,7 @@ fn pe_parse_func_expr(mut p: Parser, is_async: bool) -> u32 {
     return ast_push_expr(mut p.arena, move n)
 }
 
-fn pe_parse_class_expr(mut p: Parser) -> u32 {
+priv fn pe_parse_class_expr(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let _ = pe_take(mut p)
     let name: str = ""
@@ -1550,7 +1550,7 @@ fn pe_parse_class_expr(mut p: Parser) -> u32 {
 
 /// `new a.b()`, and `new new A()` for any length of `new` prefixes. The chain is
 /// counted and then folded from the inside out, so its depth costs no native stack.
-fn pe_parse_new(mut p: Parser) -> u32 {
+priv fn pe_parse_new(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let positions: Vec<u32> = []
     loop {
@@ -1603,7 +1603,7 @@ fn pe_parse_new(mut p: Parser) -> u32 {
 }
 
 /// A member chain without a trailing call, the callee of new.
-fn pe_parse_member_no_call(mut p: Parser) -> u32 {
+priv fn pe_parse_member_no_call(mut p: Parser) -> u32 {
     let expr: u32 = pe_parse_primary(mut p)
     loop {
         if p.has_err { break }
@@ -1636,7 +1636,7 @@ fn pe_parse_member_no_call(mut p: Parser) -> u32 {
     return expr
 }
 
-fn pe_parse_import(mut p: Parser) -> u32 {
+priv fn pe_parse_import(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let _ = pe_take(mut p)
     if p.lex.cur.kind == TOK_DOT {
@@ -1670,7 +1670,7 @@ fn pe_parse_import(mut p: Parser) -> u32 {
 // Template literals
 // ---------------------------------------------------------------------------
 
-fn pe_quasi_of(move t: Token) -> TemplateQuasiNode {
+priv fn pe_quasi_of(move t: Token) -> TemplateQuasiNode {
     return TemplateQuasiNode {
         cooked: t.str_val,
         raw: t.raw_val,
@@ -1682,7 +1682,7 @@ fn pe_quasi_of(move t: Token) -> TemplateQuasiNode {
 
 /// (quasis_start, quasis_len, exprs_start, exprs_len); the current token is the template
 /// head, or a substitution-free template.
-fn pe_parse_template_parts(mut p: Parser) -> (u32, u32, u32, u32) {
+priv fn pe_parse_template_parts(mut p: Parser) -> (u32, u32, u32, u32) {
     let quasis: Vec<TemplateQuasiNode> = []
     let exprs: Vec<u32> = []
     let k: u8 = p.lex.cur.kind
@@ -1722,7 +1722,7 @@ fn pe_parse_template_parts(mut p: Parser) -> (u32, u32, u32, u32) {
     return (qs.0, qs.1, es.0, es.1)
 }
 
-fn pe_parse_template_lit(mut p: Parser) -> u32 {
+priv fn pe_parse_template_lit(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
     let parts: (u32, u32, u32, u32) = pe_parse_template_parts(mut p)
     let qs_start: u32 = parts.0
@@ -1738,7 +1738,7 @@ fn pe_parse_template_lit(mut p: Parser) -> u32 {
     return ast_push_expr(mut p.arena, move n)
 }
 
-fn pe_parse_tagged(mut p: Parser, tag: u32) -> u32 {
+priv fn pe_parse_tagged(mut p: Parser, tag: u32) -> u32 {
     let pos: u32 = pe_expr_end(p, tag)
     let parts: (u32, u32, u32, u32) = pe_parse_template_parts(mut p)
     let qs_start: u32 = parts.0
@@ -1759,11 +1759,11 @@ fn pe_parse_tagged(mut p: Parser, tag: u32) -> u32 {
 
 /// Whether `name` is forbidden as a binding identifier in the parser's current goal
 /// (unconditional reserved words everywhere, plus strict-mode/module reserved words in ESM).
-fn pe_is_forbidden_binding(p: Parser, name: str) -> bool {
+priv fn pe_is_forbidden_binding(p: Parser, name: str) -> bool {
     return lex_is_reserved_word(name) || (p.allow_esm && lex_is_strict_binding_reserved(name))
 }
 
-fn pe_parse_pat(mut p: Parser, defaults: bool) -> u32 {
+priv fn pe_parse_pat(mut p: Parser, defaults: bool) -> u32 {
     let pos: u32 = p.lex.cur.start
     if p.has_err { return pe_bad_pat(mut p, pos) }
     // `var [[[[...]]]]` and `var {{{{...}}}}` nest once per bracket, so they are
@@ -1811,7 +1811,7 @@ fn pe_parse_pat(mut p: Parser, defaults: bool) -> u32 {
 }
 
 /// pat = default tail, shared by parameter and destructuring patterns.
-fn pe_pat_default(mut p: Parser, base: u32, pos: u32) -> u32 {
+priv fn pe_pat_default(mut p: Parser, base: u32, pos: u32) -> u32 {
     if p.lex.cur.kind != TOK_EQ { return base }
     let _ = pe_take(mut p)
     let def: u32 = pe_parse_assign(mut p)
@@ -1821,7 +1821,7 @@ fn pe_pat_default(mut p: Parser, base: u32, pos: u32) -> u32 {
     return ast_push_pat(mut p.arena, move n)
 }
 
-fn pe_parse_array_pat(mut p: Parser, defaults: bool) -> u32 {
+priv fn pe_parse_array_pat(mut p: Parser, defaults: bool) -> u32 {
     let pos: u32 = p.lex.cur.start
     if pe_enter(mut p, pos) == false { return pe_bad_pat(mut p, pos) }
     let _ = pe_take(mut p)
@@ -1854,7 +1854,7 @@ fn pe_parse_array_pat(mut p: Parser, defaults: bool) -> u32 {
     return out
 }
 
-fn pe_parse_object_pat(mut p: Parser, defaults: bool) -> u32 {
+priv fn pe_parse_object_pat(mut p: Parser, defaults: bool) -> u32 {
     let pos: u32 = p.lex.cur.start
     if pe_enter(mut p, pos) == false { return pe_bad_pat(mut p, pos) }
     let _ = pe_take(mut p)
@@ -1939,7 +1939,7 @@ fn pe_parse_object_pat(mut p: Parser, defaults: bool) -> u32 {
 }
 
 /// `(a, b = 1, ...rest)` parameter patterns, collected but not yet copied to id_pool.
-fn pe_parse_params_vec(mut p: Parser) -> Vec<u32> {
+priv fn pe_parse_params_vec(mut p: Parser) -> Vec<u32> {
     let _ = pe_expect(mut p, TOK_LPAREN)
     let ids: Vec<u32> = []
     loop {
@@ -1955,7 +1955,7 @@ fn pe_parse_params_vec(mut p: Parser) -> Vec<u32> {
     return ids
 }
 
-fn pe_parse_func_params(mut p: Parser) -> (u32, u32) {
+priv fn pe_parse_func_params(mut p: Parser) -> (u32, u32) {
     let ids: Vec<u32> = pe_parse_params_vec(mut p)
     return ast_push_ids(mut p.arena, ids)
 }
@@ -1964,7 +1964,7 @@ fn pe_parse_func_params(mut p: Parser) -> (u32, u32) {
 // Expression -> pattern conversion (arrow parameters, destructuring assignment)
 // ---------------------------------------------------------------------------
 
-fn pe_expr_to_pat(mut p: Parser, expr_id: u32) -> u32 {
+priv fn pe_expr_to_pat(mut p: Parser, expr_id: u32) -> u32 {
     if expr_id == AST_NONE { return pe_bad_pat(mut p, 0u32) }
     let kind: u8 = p.arena.exprs[expr_id].kind
     let pos: u32 = p.arena.exprs[expr_id].pos

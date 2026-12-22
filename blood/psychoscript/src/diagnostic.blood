@@ -8,43 +8,43 @@
 namespace ps;
 
 /// The program's text could not be parsed.
-const DIAG_PARSE_ERROR: u8 = 0u8
+priv const DIAG_PARSE_ERROR: u8 = 0u8
 
 /// The program used syntax this engine refuses on purpose.
-const DIAG_UNSUPPORTED_SYNTAX: u8 = 1u8
+priv const DIAG_UNSUPPORTED_SYNTAX: u8 = 1u8
 
 /// A value crossing the program/host boundary was not representable data.
-const DIAG_INVALID_DATA_VALUE: u8 = 2u8
+priv const DIAG_INVALID_DATA_VALUE: u8 = 2u8
 
 /// The run used its whole `timeout_ms` budget.
-const DIAG_TIMEOUT_EXCEEDED: u8 = 3u8
+priv const DIAG_TIMEOUT_EXCEEDED: u8 = 3u8
 
 /// One session call used its whole `slice_ms` budget.
-const DIAG_SLICE_EXCEEDED: u8 = 4u8
+priv const DIAG_SLICE_EXCEEDED: u8 = 4u8
 
 /// The heap reached `max_heap_bytes`.
-const DIAG_MEMORY_LIMIT_EXCEEDED: u8 = 5u8
+priv const DIAG_MEMORY_LIMIT_EXCEEDED: u8 = 5u8
 
 /// The run executed `max_steps` instructions.
-const DIAG_STEP_EXCEEDED: u8 = 6u8
+priv const DIAG_STEP_EXCEEDED: u8 = 6u8
 
 /// The program threw, or the engine failed while running it.
-const DIAG_EXECUTION_FAILURE: u8 = 7u8
+priv const DIAG_EXECUTION_FAILURE: u8 = 7u8
 
 /// Data was omitted because it did not fit the output budget.
-const DIAG_TRUNCATED: u8 = 8u8
+priv const DIAG_TRUNCATED: u8 = 8u8
 
 /// A host function failed; `host_kind` names the host's own category.
-const DIAG_HOST: u8 = 9u8
+priv const DIAG_HOST: u8 = 9u8
 
 /// The run held `max_objects` live objects and needed another.
-const DIAG_OBJECT_LIMIT_EXCEEDED: u8 = 10u8
+priv const DIAG_OBJECT_LIMIT_EXCEEDED: u8 = 10u8
 
 /// The run held `max_strings` live strings and needed another.
-const DIAG_STRING_LIMIT_EXCEEDED: u8 = 11u8
+priv const DIAG_STRING_LIMIT_EXCEEDED: u8 = 11u8
 
 /// The run's result is more JSON than `max_result_bytes`.
-const DIAG_RESULT_LIMIT_EXCEEDED: u8 = 12u8
+priv const DIAG_RESULT_LIMIT_EXCEEDED: u8 = 12u8
 
 /// What one object counts toward `max_heap_bytes` in the size model, matching `gc.blood`.
 pub const OBJECT_BYTES: u64 = 64u64
@@ -54,7 +54,7 @@ pub const STRING_BYTES: u64 = 16u64
 
 /// One failure or warning. `host_kind` is read only for `DIAG_HOST`. `line`/`col` are only
 /// meaningful when `has_loc` is true; an unlocated diagnostic reports the program's start, 1:1.
-struct Diagnostic {
+priv struct Diagnostic {
     kind: u8
     host_kind: str
     message: str
@@ -65,20 +65,20 @@ struct Diagnostic {
 }
 
 /// Default and ceiling for `VmLimits.max_array_length`, and ceiling for `max_objects`/`max_strings`.
-const DIAG_DEFAULT_MAX_ARRAY_LENGTH: u64 = 10_000_000u64
-const DIAG_MAX_ALLOWED_ARRAY_LENGTH: u64 = 1_073_741_824u64
-const DIAG_LIMIT_CEILING: u64 = 4_294_901_759u64
+priv const DIAG_DEFAULT_MAX_ARRAY_LENGTH: u64 = 10_000_000u64
+priv const DIAG_MAX_ALLOWED_ARRAY_LENGTH: u64 = 1_073_741_824u64
+priv const DIAG_LIMIT_CEILING: u64 = 4_294_901_759u64
 
 /// What the embedder calls the settings behind `Limits`: a limit stop's message names the setting
 /// that raises it. Blank/whitespace-only names are ignored. Never saved in snapshots.
-struct ps.LimitNames {
-    max_objects: Option<str> = .None
-    max_strings: Option<str> = .None
-    max_heap_bytes: Option<str> = .None
-    max_result_bytes: Option<str> = .None
+pub struct ps.LimitNames {
+    pub max_objects: Option<str> = .None
+    pub max_strings: Option<str> = .None
+    pub max_heap_bytes: Option<str> = .None
+    pub max_result_bytes: Option<str> = .None
 }
 
-fn ps.limit_names_default() -> ps.LimitNames {
+pub fn ps.limit_names_default() -> ps.LimitNames {
     ps.LimitNames {
         max_objects: .None,
         max_strings: .None,
@@ -87,7 +87,7 @@ fn ps.limit_names_default() -> ps.LimitNames {
     }
 }
 
-fn diag_limit_names_clone(n: ps.LimitNames) -> ps.LimitNames {
+priv fn diag_limit_names_clone(n: ps.LimitNames) -> ps.LimitNames {
     ps.LimitNames {
         max_objects: match n.max_objects { .Some(s) => .Some(s.clone()), .None => .None },
         max_strings: match n.max_strings { .Some(s) => .Some(s.clone()), .None => .None },
@@ -108,14 +108,14 @@ priv fn diag_is_blank_str(s: str) -> bool {
     true
 }
 
-fn diag_limit_name_opt(opt: Option<str>) -> Option<str> {
+priv fn diag_limit_name_opt(opt: Option<str>) -> Option<str> {
     match opt {
         .Some(s) => if diag_is_blank_str(s) { .None } else { .Some(s.clone()) },
         .None => .None,
     }
 }
 
-fn diag_limit_name_or(opt: Option<str>, fallback: str) -> str {
+priv fn diag_limit_name_or(opt: Option<str>, fallback: str) -> str {
     match diag_limit_name_opt(opt) {
         .Some(s) => s,
         .None => fallback.clone(),
@@ -124,7 +124,7 @@ fn diag_limit_name_or(opt: Option<str>, fallback: str) -> str {
 
 /// The budgets one run may spend. Each `has_*` says whether its limit applies; `max_value_depth`,
 /// `max_source_bytes` and `max_array_length` always do.
-struct VmLimits {
+priv struct VmLimits {
     has_timeout_ms: bool
     timeout_ms: u64
     has_max_output_bytes: bool
@@ -150,14 +150,14 @@ struct VmLimits {
 /// How a host call receives a program function or promise: `functions_mode` is 0 error, 1 drop,
 /// 2 mark, 3 source, and `promises_mode` is 0 error, 1 await.
 @derive(Copy)
-struct TranslateCfg {
+priv struct TranslateCfg {
     functions_mode: u32
     promises_mode: u32
 }
 
 /// One run's `console` state: how often each label was counted, when each timer started (a
 /// monotonic millisecond stamp), and the current `console.group` indentation.
-struct ConsoleState {
+priv struct ConsoleState {
     counts: Map<str, u64>
     timers: Map<str, i64>
     indent: u32
@@ -165,7 +165,7 @@ struct ConsoleState {
 
 /// One run's result as data: `value_json` and `metadata_json` are JSON text spliced into the
 /// envelope, and `error` is read only when `ok` is false.
-struct OutcomeData {
+priv struct OutcomeData {
     ok: bool
     value_json: str
     error: Diagnostic
@@ -176,7 +176,7 @@ struct OutcomeData {
 }
 
 /// A failure or warning of a language kind, with no location: it reports 1:1.
-fn diag_new(kind: u8, msg: str) -> Diagnostic {
+priv fn diag_new(kind: u8, msg: str) -> Diagnostic {
     Diagnostic {
         kind,
         host_kind: "",
@@ -189,7 +189,7 @@ fn diag_new(kind: u8, msg: str) -> Diagnostic {
 }
 
 /// A failure or warning of a language kind at a 1-based `line:col`.
-fn diag_with_loc(kind: u8, msg: str, line: u32, col: u32) -> Diagnostic {
+priv fn diag_with_loc(kind: u8, msg: str, line: u32, col: u32) -> Diagnostic {
     Diagnostic {
         kind,
         host_kind: "",
@@ -203,7 +203,7 @@ fn diag_with_loc(kind: u8, msg: str, line: u32, col: u32) -> Diagnostic {
 
 /// A host function's failure; `host_kind` is the host's own category, kept verbatim for
 /// `diag_kind_name` and the envelope.
-fn diag_host(host_kind: str, msg: str) -> Diagnostic {
+priv fn diag_host(host_kind: str, msg: str) -> Diagnostic {
     Diagnostic {
         kind: DIAG_HOST,
         host_kind: host_kind.clone(),
@@ -217,13 +217,13 @@ fn diag_host(host_kind: str, msg: str) -> Diagnostic {
 
 /// A parse failure at byte `offset` of `src`, located at that byte's UTF-16 `line:col`.
 /// An offset past the end is read as the end of `src`.
-fn diag_parse(msg: str, src: str, offset: u32) -> Diagnostic {
+priv fn diag_parse(msg: str, src: str, offset: u32) -> Diagnostic {
     let (line, col) = diag_line_col(src, offset)
     diag_with_loc(DIAG_PARSE_ERROR, msg, line, col)
 }
 
 /// The diagnostic's kind as PsychoScript names it, or the host's own kind for `DIAG_HOST`.
-fn diag_kind_name(d: Diagnostic) -> str {
+priv fn diag_kind_name(d: Diagnostic) -> str {
     if d.kind == DIAG_PARSE_ERROR { return "ParseError" }
     if d.kind == DIAG_UNSUPPORTED_SYNTAX { return "UnsupportedSyntax" }
     if d.kind == DIAG_INVALID_DATA_VALUE { return "InvalidDataValue" }
@@ -241,7 +241,7 @@ fn diag_kind_name(d: Diagnostic) -> str {
 
 /// No budget: every `has_*` is false, `max_value_depth` is 256, `max_source_bytes` 256 KiB,
 /// and `max_array_length` 10,000,000.
-fn diag_limits_default() -> VmLimits {
+priv fn diag_limits_default() -> VmLimits {
     VmLimits {
         has_timeout_ms: false,
         timeout_ms: 0u64,
@@ -268,7 +268,7 @@ fn diag_limits_default() -> VmLimits {
 
 /// The first broken budget as a host-facing message, or `.None` when `lim` is usable. A budget
 /// that does not apply is never checked; `max_output_bytes` may be 0 (keep nothing).
-fn diag_limits_validate(lim: VmLimits) -> Option<str> {
+priv fn diag_limits_validate(lim: VmLimits) -> Option<str> {
     if lim.has_timeout_ms && lim.timeout_ms < 1u64 {
         return .Some("timeoutMs must be a safe integer greater than or equal to 1.")
     }
@@ -303,18 +303,18 @@ fn diag_limits_validate(lim: VmLimits) -> Option<str> {
 }
 
 /// Host calls refuse program functions and promises (both modes 0), as the reference does.
-fn diag_translate_default() -> TranslateCfg {
+priv fn diag_translate_default() -> TranslateCfg {
     TranslateCfg { functions_mode: 0u32, promises_mode: 0u32 }
 }
 
 /// An empty console: no counts, no timers, indentation 0.
-fn diag_console_new() -> ConsoleState {
+priv fn diag_console_new() -> ConsoleState {
     ConsoleState { counts: Map.new(), timers: Map.new(), indent: 0u32 }
 }
 
 /// A successful run's result; the outcome owns its own copies of `val_json`, `logs`,
 /// `warnings` and `metadata_json`. Its `error` slot is never read while `ok` is true.
-fn diag_outcome_ok(val_json: str, logs: Vec<str>, warnings: Vec<Diagnostic>, truncated: bool, metadata_json: str) -> OutcomeData {
+priv fn diag_outcome_ok(val_json: str, logs: Vec<str>, warnings: Vec<Diagnostic>, truncated: bool, metadata_json: str) -> OutcomeData {
     OutcomeData {
         ok: true,
         value_json: val_json.clone(),
@@ -327,7 +327,7 @@ fn diag_outcome_ok(val_json: str, logs: Vec<str>, warnings: Vec<Diagnostic>, tru
 }
 
 /// A failed run's result; `value_json` stays empty because a failure carries no value.
-fn diag_outcome_err(err: Diagnostic, logs: Vec<str>, warnings: Vec<Diagnostic>, truncated: bool, metadata_json: str) -> OutcomeData {
+priv fn diag_outcome_err(err: Diagnostic, logs: Vec<str>, warnings: Vec<Diagnostic>, truncated: bool, metadata_json: str) -> OutcomeData {
     OutcomeData {
         ok: false,
         value_json: "",
@@ -342,7 +342,7 @@ fn diag_outcome_err(err: Diagnostic, logs: Vec<str>, warnings: Vec<Diagnostic>, 
 /// The 1-based line and UTF-16 column of byte `offset` in `source`: lines break at `\n`, and a
 /// character wider than one UTF-16 code unit (any 4-byte UTF-8 character) advances the column by
 /// two. An offset past the end is read as the end.
-fn diag_line_col(source: str, offset: u32) -> (u32, u32) {
+priv fn diag_line_col(source: str, offset: u32) -> (u32, u32) {
     let end: u64 = if offset.to_u64() < source.len { offset.to_u64() } else { source.len }
     let line: u64 = 1
     let col: u64 = 1
@@ -373,7 +373,7 @@ fn diag_line_col(source: str, offset: u32) -> (u32, u32) {
 /// Builds the 0-based byte offset of the start of every line in `source` (starting with `0`,
 /// then `nl + 1` for every `'\n'` byte). Computed once per unique source and cached on
 /// `ProgramData` / `ps.Compiled` so stack capture and label sites never rescan from byte 0.
-fn diag_build_line_starts(source: str) -> Vec<u32> {
+priv fn diag_build_line_starts(source: str) -> Vec<u32> {
     let starts: Vec<u32> = [0u32]
     let bs: [u8] = source
     let pos: u64 = 0u64
@@ -392,7 +392,7 @@ fn diag_build_line_starts(source: str) -> Vec<u32> {
 
 /// A lowered-source replacement that changed a line's UTF-16 length.
 @derive(Copy)
-struct PosShift {
+priv struct PosShift {
     start: u32
     end: u32
     end_line: u32
@@ -401,14 +401,14 @@ struct PosShift {
 
 /// Added code in a lowered source reported at byte offset `to` of the lowered text.
 @derive(Copy)
-struct PosAnchor {
+priv struct PosAnchor {
     start: u32
     end: u32
     to: u32
 }
 
 /// Maps byte offsets in lowered module source back to 1-based written `(line, utf16_col)`.
-struct PositionMap {
+priv struct PositionMap {
     shifts: Vec<PosShift>
     anchors: Vec<PosAnchor>
 }
@@ -463,7 +463,7 @@ priv fn pos_tail_utf16(text: str) -> i64 {
 
 /// Builds a validated `PositionMap` from lowered source, replacement edits `(start, end, original)`,
 /// and anchors `(start, end, to)`. Invalid/out-of-order/overlapping entries are ignored.
-fn pos_map_new(lowered: str, edits: Vec<(u32, u32, str)>, anchors_in: Vec<(u32, u32, u32)>) -> PositionMap {
+priv fn pos_map_new(lowered: str, edits: Vec<(u32, u32, str)>, anchors_in: Vec<(u32, u32, u32)>) -> PositionMap {
     let shifts: Vec<PosShift> = []
     let line: u32 = 1u32
     let scanned: u64 = 0u64
@@ -512,7 +512,7 @@ fn pos_map_new(lowered: str, edits: Vec<(u32, u32, str)>, anchors_in: Vec<(u32, 
 }
 
 /// Validates and reconstructs a `PositionMap` from raw shifts and anchors (returns `.None` if invalid or empty).
-fn pos_map_from_parts(shifts: Vec<PosShift>, anchors: Vec<PosAnchor>) -> Option<PositionMap> {
+priv fn pos_map_from_parts(shifts: Vec<PosShift>, anchors: Vec<PosAnchor>) -> Option<PositionMap> {
     let prev_end: u32 = 0u32
     let prev_line: u32 = 1u32
     for i in 0..shifts.len() {
@@ -537,7 +537,7 @@ fn pos_map_from_parts(shifts: Vec<PosShift>, anchors: Vec<PosAnchor>) -> Option<
 }
 
 /// Maps byte `offset` of lowered `source` through `pm` back to written 1-based `(line, utf16_col)`.
-fn pos_map_line_col(pm: PositionMap, source: str, line_starts: Vec<u32>, offset: u32) -> (u32, u32) {
+priv fn pos_map_line_col(pm: PositionMap, source: str, line_starts: Vec<u32>, offset: u32) -> (u32, u32) {
     let at: u32 = offset
     let from_anchor: bool = false
     let alo: u64 = 0u64
@@ -582,7 +582,7 @@ fn pos_map_line_col(pm: PositionMap, source: str, line_starts: Vec<u32>, offset:
 
 /// Binary-searches precomputed `line_starts` for `offset` and scans ONLY that single line for
 /// UTF-16 code-unit columns. Bit-for-bit identical to `diag_line_col(source, offset)`.
-fn diag_line_col_indexed(source: str, line_starts: Vec<u32>, offset: u32) -> (u32, u32) {
+priv fn diag_line_col_indexed(source: str, line_starts: Vec<u32>, offset: u32) -> (u32, u32) {
     let n: u64 = line_starts.len()
     if n == 0u64 { return diag_line_col(source, offset) }
     let end: u64 = if offset.to_u64() < source.len { offset.to_u64() } else { source.len }
@@ -624,7 +624,7 @@ fn diag_line_col_indexed(source: str, line_starts: Vec<u32>, offset: u32) -> (u3
 /// budget and ends with a `Truncated` warning, and logs share what the value left over and end
 /// with `[logs truncated: showing K of T lines]` where `T` counts `dropped_logs` too. Nothing
 /// changes when everything fits.
-fn diag_bound_output(mut out: OutcomeData, max_bytes: u64, separate_result: bool, dropped_logs: u64) {
+priv fn diag_bound_output(mut out: OutcomeData, max_bytes: u64, separate_result: bool, dropped_logs: u64) {
     let value_bytes: u64 = if !separate_result && out.ok { out.value_json.len } else { 0u64 }
     let value_cut: bool = !separate_result && value_bytes > max_bytes
     let kept_warnings: Vec<Diagnostic> = []
@@ -708,7 +708,7 @@ priv fn diag_utf8_truncate(v: str, max: u64) -> str {
 /// `s` with JSON escaping and no surrounding quotes: the text an ABI caller embeds itself.
 /// Only a double quote, a backslash and control characters are escaped; other UTF-8 passes
 /// through unchanged.
-fn diag_json_escape(s: str) -> str {
+priv fn diag_json_escape(s: str) -> str {
     let quoted: str = diag_quoted(s)
     if quoted.len < 2u64 { return "" }
     quoted[1..quoted.len - 1u64].clone()
@@ -717,7 +717,7 @@ fn diag_json_escape(s: str) -> str {
 /// `s` as a JSON string pushed onto `b`, quotes included. The escape set matches
 /// `JSON.stringify`: a double quote, a backslash, the short forms for \b \f \n \r \t, and
 /// `\u00XX` for the other control characters.
-fn diag_push_json_str(mut b: std.bytes.Bytes, s: str) {
+priv fn diag_push_json_str(mut b: std.bytes.Bytes, s: str) {
     b.push_byte('"')
     let i: u64 = 0
     while i < s.len {
@@ -813,7 +813,7 @@ priv fn diag_push_diag_fields(mut b: std.bytes.Bytes, d: Diagnostic) {
 /// The result envelope the ABI hands its host:
 /// `{"ok":true,"value":..,"logs":[..],"warnings":[..],"truncated":false,"metadata":..}`, or with
 /// `"kind"`, `"message"`, `"line"` and `"col"` instead of `"value"` when the run failed.
-fn diag_outcome_to_json(out: OutcomeData) -> str {
+priv fn diag_outcome_to_json(out: OutcomeData) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
     b.push_str("{\"ok\":")
     b.push_str(if out.ok { "true" } else { "false" })
@@ -950,7 +950,7 @@ priv fn diag_code_frame(src: str, line: u32, col: u32) -> str {
 
 /// Formats a `DIAG_PARSE_ERROR` diagnostic to match Rust PsychoScript's `compile_diagnostic`
 /// (`SyntaxError: <reason>. Code must be plain JavaScript written as a program body.\n    at file:line:col` + source frame).
-fn diag_format_parse_error(d: Diagnostic, src: str, file_name: str) -> Diagnostic {
+priv fn diag_format_parse_error(d: Diagnostic, src: str, file_name: str) -> Diagnostic {
     if d.kind != DIAG_PARSE_ERROR { return d.clone() }
     let msg: str = d.message.clone()
     if msg == "Code cannot be empty." || msg.starts_with("Program is larger than ") {

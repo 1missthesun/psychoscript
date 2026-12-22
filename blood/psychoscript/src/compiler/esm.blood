@@ -2,13 +2,13 @@
 /// `ts_strip` + `ps_parse_module`. Zero regexes, zero string scanners.
 namespace ps;
 
-struct EsmDep {
+priv struct EsmDep {
     specifier: str
     is_require: bool
     is_json: bool
 }
 
-struct EsmLowered {
+priv struct EsmLowered {
     ok: bool
     error: str
     code: str
@@ -16,13 +16,13 @@ struct EsmLowered {
     is_esm: bool
 }
 
-struct EsmEdit {
+priv struct EsmEdit {
     start: u32
     end: u32
     text: str
 }
 
-struct EsmState {
+priv struct EsmState {
     edits: Vec<EsmEdit>
     deps: Vec<EsmDep>
     tail: Vec<str>
@@ -33,11 +33,11 @@ struct EsmState {
 }
 
 /// Lowers one module source to CommonJS and collects its static dependencies.
-fn ps_lower_esm_to_cjs(source: str, typescript: bool, max_source_bytes: u64) -> EsmLowered {
+priv fn ps_lower_esm_to_cjs(source: str, typescript: bool, max_source_bytes: u64) -> EsmLowered {
     if max_source_bytes > 0u64 && source.len() > max_source_bytes {
         return EsmLowered {
             ok: false,
-            error: "Source exceeds the maximum allowed size.".clone(),
+            error: "Source exceeds the maximum allowed size.",
             code: "",
             deps: [],
             is_esm: false,
@@ -308,7 +308,7 @@ priv fn esm_lower_export_default(arena: AstArena, sid: u32, pos: u32, end_pos: u
                 text: "",
             })
         }
-        esm_tail_export(mut state, "default".clone(), decl_name)
+        esm_tail_export(mut state, "default", decl_name)
         return
     }
     let synth: str = "__ps_def_"
@@ -348,7 +348,7 @@ priv fn esm_lower_export_default(arena: AstArena, sid: u32, pos: u32, end_pos: u
                         text: fname,
                     })
                 }
-                esm_tail_export(mut state, "default".clone(), synth)
+                esm_tail_export(mut state, "default", synth)
                 return
             }
         }
@@ -379,7 +379,7 @@ priv fn esm_lower_export_default(arena: AstArena, sid: u32, pos: u32, end_pos: u
             text: fallback,
         })
     }
-    esm_tail_export(mut state, "default".clone(), synth)
+    esm_tail_export(mut state, "default", synth)
 }
 
 priv fn esm_named_default_id(arena: AstArena, sid: u32) -> u32 {

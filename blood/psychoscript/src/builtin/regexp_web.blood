@@ -4,86 +4,86 @@ namespace ps;
 
 // -- native ids --------------------------------------------------------------------------
 
-const BI_RE_CTOR: u32 = 700u32;
-const BI_RE_PROTO_EXEC: u32 = 701u32;
-const BI_RE_PROTO_TEST: u32 = 702u32;
-const BI_RE_PROTO_STRING: u32 = 703u32;
-const BI_RE_GETTER: u32 = 704u32;
-const BI_RE_LAST_INDEX_GET: u32 = 705u32;
-const BI_RE_LAST_INDEX_SET: u32 = 706u32;
-const BI_RE_FLAG_GET: u32 = 707u32;
-const BI_RE_ESCAPE: u32 = 708u32;
-const BI_WEB_URI: u32 = 709u32;
-const BI_WEB_URL_CTOR: u32 = 710u32;
-const BI_WEB_URL_STATIC: u32 = 711u32;
-const BI_WEB_URL_GET: u32 = 712u32;
-const BI_WEB_URL_SET: u32 = 713u32;
-const BI_WEB_URL_ORIGIN: u32 = 714u32;
-const BI_WEB_URL_PARAMS: u32 = 715u32;
-const BI_WEB_URL_TO_STRING: u32 = 716u32;
-const BI_WEB_URL_TO_JSON: u32 = 717u32;
-const BI_WEB_PARAMS_CTOR: u32 = 720u32;
-const BI_WEB_PARAMS_APPEND: u32 = 721u32;
-const BI_WEB_PARAMS_DELETE: u32 = 722u32;
-const BI_WEB_PARAMS_GET: u32 = 723u32;
-const BI_WEB_PARAMS_GET_ALL: u32 = 724u32;
-const BI_WEB_PARAMS_HAS: u32 = 725u32;
-const BI_WEB_PARAMS_SET: u32 = 726u32;
-const BI_WEB_PARAMS_SORT: u32 = 727u32;
-const BI_WEB_PARAMS_KEYS: u32 = 728u32;
-const BI_WEB_PARAMS_VALUES: u32 = 729u32;
-const BI_WEB_PARAMS_ENTRIES: u32 = 730u32;
-const BI_WEB_PARAMS_TO_STRING: u32 = 731u32;
-const BI_WEB_PARAMS_FOR_EACH: u32 = 732u32;
-const BI_WEB_PARAMS_SIZE: u32 = 733u32;
-const BI_WEB_PARAMS_ITER: u32 = 734u32;
-const BI_WEB_HEADERS_CTOR: u32 = 740u32;
-const BI_WEB_HEADERS_APPEND: u32 = 741u32;
-const BI_WEB_HEADERS_DELETE: u32 = 742u32;
-const BI_WEB_HEADERS_GET: u32 = 743u32;
-const BI_WEB_HEADERS_GET_SET_COOKIE: u32 = 744u32;
-const BI_WEB_HEADERS_HAS: u32 = 745u32;
-const BI_WEB_HEADERS_SET: u32 = 746u32;
-const BI_WEB_HEADERS_KEYS: u32 = 747u32;
-const BI_WEB_HEADERS_VALUES: u32 = 748u32;
-const BI_WEB_HEADERS_ENTRIES: u32 = 749u32;
-const BI_WEB_HEADERS_FOR_EACH: u32 = 750u32;
-const BI_WEB_HEADERS_ITER: u32 = 751u32;
-const BI_WEB_CRYPTO_UUID: u32 = 755u32;
-const BI_WEB_CRYPTO_RANDOM: u32 = 756u32;
-const BI_WEB_STRUCTURED_CLONE: u32 = 757u32;
+priv const BI_RE_CTOR: u32 = 700u32;
+priv const BI_RE_PROTO_EXEC: u32 = 701u32;
+priv const BI_RE_PROTO_TEST: u32 = 702u32;
+priv const BI_RE_PROTO_STRING: u32 = 703u32;
+priv const BI_RE_GETTER: u32 = 704u32;
+priv const BI_RE_LAST_INDEX_GET: u32 = 705u32;
+priv const BI_RE_LAST_INDEX_SET: u32 = 706u32;
+priv const BI_RE_FLAG_GET: u32 = 707u32;
+priv const BI_RE_ESCAPE: u32 = 708u32;
+priv const BI_WEB_URI: u32 = 709u32;
+priv const BI_WEB_URL_CTOR: u32 = 710u32;
+priv const BI_WEB_URL_STATIC: u32 = 711u32;
+priv const BI_WEB_URL_GET: u32 = 712u32;
+priv const BI_WEB_URL_SET: u32 = 713u32;
+priv const BI_WEB_URL_ORIGIN: u32 = 714u32;
+priv const BI_WEB_URL_PARAMS: u32 = 715u32;
+priv const BI_WEB_URL_TO_STRING: u32 = 716u32;
+priv const BI_WEB_URL_TO_JSON: u32 = 717u32;
+priv const BI_WEB_PARAMS_CTOR: u32 = 720u32;
+priv const BI_WEB_PARAMS_APPEND: u32 = 721u32;
+priv const BI_WEB_PARAMS_DELETE: u32 = 722u32;
+priv const BI_WEB_PARAMS_GET: u32 = 723u32;
+priv const BI_WEB_PARAMS_GET_ALL: u32 = 724u32;
+priv const BI_WEB_PARAMS_HAS: u32 = 725u32;
+priv const BI_WEB_PARAMS_SET: u32 = 726u32;
+priv const BI_WEB_PARAMS_SORT: u32 = 727u32;
+priv const BI_WEB_PARAMS_KEYS: u32 = 728u32;
+priv const BI_WEB_PARAMS_VALUES: u32 = 729u32;
+priv const BI_WEB_PARAMS_ENTRIES: u32 = 730u32;
+priv const BI_WEB_PARAMS_TO_STRING: u32 = 731u32;
+priv const BI_WEB_PARAMS_FOR_EACH: u32 = 732u32;
+priv const BI_WEB_PARAMS_SIZE: u32 = 733u32;
+priv const BI_WEB_PARAMS_ITER: u32 = 734u32;
+priv const BI_WEB_HEADERS_CTOR: u32 = 740u32;
+priv const BI_WEB_HEADERS_APPEND: u32 = 741u32;
+priv const BI_WEB_HEADERS_DELETE: u32 = 742u32;
+priv const BI_WEB_HEADERS_GET: u32 = 743u32;
+priv const BI_WEB_HEADERS_GET_SET_COOKIE: u32 = 744u32;
+priv const BI_WEB_HEADERS_HAS: u32 = 745u32;
+priv const BI_WEB_HEADERS_SET: u32 = 746u32;
+priv const BI_WEB_HEADERS_KEYS: u32 = 747u32;
+priv const BI_WEB_HEADERS_VALUES: u32 = 748u32;
+priv const BI_WEB_HEADERS_ENTRIES: u32 = 749u32;
+priv const BI_WEB_HEADERS_FOR_EACH: u32 = 750u32;
+priv const BI_WEB_HEADERS_ITER: u32 = 751u32;
+priv const BI_WEB_CRYPTO_UUID: u32 = 755u32;
+priv const BI_WEB_CRYPTO_RANDOM: u32 = 756u32;
+priv const BI_WEB_STRUCTURED_CLONE: u32 = 757u32;
 
 // -- RegExp flag bits --------------------------------------------------------------------
 
-const BI_RE_FLAG_G: u8 = 1u8;
-const BI_RE_FLAG_I: u8 = 2u8;
-const BI_RE_FLAG_M: u8 = 4u8;
-const BI_RE_FLAG_S: u8 = 8u8;
-const BI_RE_FLAG_U: u8 = 16u8;
-const BI_RE_FLAG_Y: u8 = 32u8;
-const BI_RE_FLAG_D: u8 = 64u8;
-const BI_RE_FLAG_V: u8 = 128u8;
+priv const BI_RE_FLAG_G: u8 = 1u8;
+priv const BI_RE_FLAG_I: u8 = 2u8;
+priv const BI_RE_FLAG_M: u8 = 4u8;
+priv const BI_RE_FLAG_S: u8 = 8u8;
+priv const BI_RE_FLAG_U: u8 = 16u8;
+priv const BI_RE_FLAG_Y: u8 = 32u8;
+priv const BI_RE_FLAG_D: u8 = 64u8;
+priv const BI_RE_FLAG_V: u8 = 128u8;
 
 // -- RegExp compiled-matcher size bounds & per-VM LRU cache ------------------------------
 
-const BI_RE_BASE_BYTES: u64 = 1024u64;
-const BI_RE_MAX_OPS: u64 = 32_768u64;
-const BI_RE_OP_BYTES: u64 = 48u64;
-const BI_RE_FOLDS_BYTES: u64 = 49_152u64;
-const BI_RE_PROP_SET_BYTES: u64 = 32_768u64;
-const BI_RE_CLASS_BYTES: u64 = 64u64;
-const BI_RE_CLASS_BYTE_COST: u64 = 32u64;
-const BI_RE_CAP_NAME_BYTES: u64 = 32u64;
-const BI_RE_MAX_EXTRA_BYTES: u64 = 268_435_456u64;
-const BI_RE_CACHE_MAX_ENTRIES: u64 = 32u64;
-const BI_RE_CACHE_MAX_PAT_LEN: u64 = 2048u64;
-const BI_RE_CACHE_MAX_BYTES: u64 = 262_144u64;
-const BI_RE_CACHE_MIN_BYTES: u64 = 16_384u64;
-const BI_RE_COMPILE_FLAGS: u8 = BI_RE_FLAG_I | BI_RE_FLAG_M | BI_RE_FLAG_S | BI_RE_FLAG_U | BI_RE_FLAG_V;
-const BI_RE_MODE_FIND: u8 = 0u8;
-const BI_RE_MODE_CAP: u8 = 1u8;
+priv const BI_RE_BASE_BYTES: u64 = 1024u64;
+priv const BI_RE_MAX_OPS: u64 = 32_768u64;
+priv const BI_RE_OP_BYTES: u64 = 48u64;
+priv const BI_RE_FOLDS_BYTES: u64 = 49_152u64;
+priv const BI_RE_PROP_SET_BYTES: u64 = 32_768u64;
+priv const BI_RE_CLASS_BYTES: u64 = 64u64;
+priv const BI_RE_CLASS_BYTE_COST: u64 = 32u64;
+priv const BI_RE_CAP_NAME_BYTES: u64 = 32u64;
+priv const BI_RE_MAX_EXTRA_BYTES: u64 = 268_435_456u64;
+priv const BI_RE_CACHE_MAX_ENTRIES: u64 = 32u64;
+priv const BI_RE_CACHE_MAX_PAT_LEN: u64 = 2048u64;
+priv const BI_RE_CACHE_MAX_BYTES: u64 = 262_144u64;
+priv const BI_RE_CACHE_MIN_BYTES: u64 = 16_384u64;
+priv const BI_RE_COMPILE_FLAGS: u8 = BI_RE_FLAG_I | BI_RE_FLAG_M | BI_RE_FLAG_S | BI_RE_FLAG_U | BI_RE_FLAG_V;
+priv const BI_RE_MODE_FIND: u8 = 0u8;
+priv const BI_RE_MODE_CAP: u8 = 1u8;
 
-struct ReCacheEntry {
+priv struct ReCacheEntry {
     pattern: str,
     flags: u8,
     mode: u8,
@@ -93,39 +93,39 @@ struct ReCacheEntry {
 
 // -- URL component selectors -------------------------------------------------------------
 
-const BI_WEB_U_HREF: u64 = 0u64;
-const BI_WEB_U_PROTOCOL: u64 = 1u64;
-const BI_WEB_U_USERNAME: u64 = 2u64;
-const BI_WEB_U_PASSWORD: u64 = 3u64;
-const BI_WEB_U_HOST: u64 = 4u64;
-const BI_WEB_U_HOSTNAME: u64 = 5u64;
-const BI_WEB_U_PORT: u64 = 6u64;
-const BI_WEB_U_PATHNAME: u64 = 7u64;
-const BI_WEB_U_SEARCH: u64 = 8u64;
-const BI_WEB_U_HASH: u64 = 9u64;
+priv const BI_WEB_U_HREF: u64 = 0u64;
+priv const BI_WEB_U_PROTOCOL: u64 = 1u64;
+priv const BI_WEB_U_USERNAME: u64 = 2u64;
+priv const BI_WEB_U_PASSWORD: u64 = 3u64;
+priv const BI_WEB_U_HOST: u64 = 4u64;
+priv const BI_WEB_U_HOSTNAME: u64 = 5u64;
+priv const BI_WEB_U_PORT: u64 = 6u64;
+priv const BI_WEB_U_PATHNAME: u64 = 7u64;
+priv const BI_WEB_U_SEARCH: u64 = 8u64;
+priv const BI_WEB_U_HASH: u64 = 9u64;
 
 // -- RegExp getter selectors -------------------------------------------------------------
 
-const BI_RE_ID_SOURCE: u64 = 0u64;
-const BI_RE_ID_FLAGS: u64 = 1u64;
-const BI_RE_ID_HAS_INDICES: u64 = 0u64;
-const BI_RE_ID_GLOBAL: u64 = 1u64;
-const BI_RE_ID_IGNORE_CASE: u64 = 2u64;
-const BI_RE_ID_MULTILINE: u64 = 3u64;
-const BI_RE_ID_STICKY: u64 = 4u64;
-const BI_RE_ID_UNICODE: u64 = 5u64;
-const BI_RE_ID_UNICODE_SETS: u64 = 6u64;
-const BI_RE_ID_DOT_ALL: u64 = 7u64;
+priv const BI_RE_ID_SOURCE: u64 = 0u64;
+priv const BI_RE_ID_FLAGS: u64 = 1u64;
+priv const BI_RE_ID_HAS_INDICES: u64 = 0u64;
+priv const BI_RE_ID_GLOBAL: u64 = 1u64;
+priv const BI_RE_ID_IGNORE_CASE: u64 = 2u64;
+priv const BI_RE_ID_MULTILINE: u64 = 3u64;
+priv const BI_RE_ID_STICKY: u64 = 4u64;
+priv const BI_RE_ID_UNICODE: u64 = 5u64;
+priv const BI_RE_ID_UNICODE_SETS: u64 = 6u64;
+priv const BI_RE_ID_DOT_ALL: u64 = 7u64;
 
 // -- small value helpers -----------------------------------------------------------------
 
 // Argument i of args, or undefined past the end.
-fn bi_web_arg(args: Vec<Slot>, i: u64) -> Slot {
+priv fn bi_web_arg(args: Vec<Slot>, i: u64) -> Slot {
     if i < args.len() { args[i] } else { SLOT_UNDEF }
 }
 
 // A str slot for text.
-fn bi_web_str_slot(mut vm: Vm, text: str) -> Slot {
+priv fn bi_web_str_slot(mut vm: Vm, text: str) -> Slot {
     match vm_intern_key(mut vm, text) {
         .Some(id) => val_str(id),
         .None => SLOT_UNDEF,
@@ -133,14 +133,14 @@ fn bi_web_str_slot(mut vm: Vm, text: str) -> Slot {
 }
 
 // ToString of s into owned text; None when the conversion threw.
-fn bi_web_to_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_to_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let id: Option<u32> = ops_to_string(mut vm, s)
     if id is .Some(v) { return .Some(str_get_utf8(vm.strs, v)) }
     .None
 }
 
 // Two strings joined.
-fn bi_web_concat2(a: str, b: str) -> str {
+priv fn bi_web_concat2(a: str, b: str) -> str {
     let out: str = std.text.with_capacity(a.len + b.len)
     out.push(a)
     out.push(b)
@@ -148,7 +148,7 @@ fn bi_web_concat2(a: str, b: str) -> str {
 }
 
 // Three strings joined.
-fn bi_web_concat3(a: str, b: str, c: str) -> str {
+priv fn bi_web_concat3(a: str, b: str, c: str) -> str {
     let out: str = std.text.with_capacity(a.len + b.len + c.len)
     out.push(a)
     out.push(b)
@@ -157,18 +157,18 @@ fn bi_web_concat3(a: str, b: str, c: str) -> str {
 }
 
 // ASCII letter test.
-fn bi_web_is_alpha(b: u8) -> bool {
+priv fn bi_web_is_alpha(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
 // ASCII digit test.
-fn bi_web_is_digit(b: u8) -> bool {
+priv fn bi_web_is_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
 }
 
 // ASCII lowercase.
 @overflow(wrap)
-fn bi_web_lower_ascii(s: str) -> str {
+priv fn bi_web_lower_ascii(s: str) -> str {
     let out: str = std.text.with_capacity(s.len)
     let i: u64 = 0u64
     while i < s.len {
@@ -189,12 +189,12 @@ fn bi_web_lower_ascii(s: str) -> str {
 }
 
 // UTF-8 sequence width from its lead byte (1..4).
-fn bi_web_utf8_width(b: u8) -> u64 {
+priv fn bi_web_utf8_width(b: u8) -> u64 {
     if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
 }
 
 // Index of byte b in s at or after from, or -1.
-fn bi_web_find_byte(s: str, b: u8, from: u64) -> i64 {
+priv fn bi_web_find_byte(s: str, b: u8, from: u64) -> i64 {
     let i: u64 = from
     while i < s.len {
         if s.byte(i) == b { return i.to_i64() }
@@ -204,7 +204,7 @@ fn bi_web_find_byte(s: str, b: u8, from: u64) -> i64 {
 }
 
 // Index of the last byte b in s, or -1.
-fn bi_web_find_last(s: str, b: u8) -> i64 {
+priv fn bi_web_find_last(s: str, b: u8) -> i64 {
     let i: u64 = s.len
     while i > 0u64 {
         if s.byte(i - 1u64) == b { return (i - 1u64).to_i64() }
@@ -215,18 +215,18 @@ fn bi_web_find_last(s: str, b: u8) -> i64 {
 
 // Upper-case hex digit byte for v (0..15).
 @overflow(wrap)
-fn bi_web_hex_upper(v: u8) -> u8 {
+priv fn bi_web_hex_upper(v: u8) -> u8 {
     if v < 10u8 { 48u8 + v } else { 55u8 + v }
 }
 
 // Value of a hex digit byte, or -1.
 /// The lowercase hex digit of v (0..=15).
-fn bi_web_hex_lower(v: u8) -> u8 {
+priv fn bi_web_hex_lower(v: u8) -> u8 {
     if v < 10u8 { return 48u8 + v }
     87u8 + v
 }
 
-fn bi_web_hex_val(b: u8) -> i32 {
+priv fn bi_web_hex_val(b: u8) -> i32 {
     if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
     if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
     if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
@@ -234,7 +234,7 @@ fn bi_web_hex_val(b: u8) -> i32 {
 }
 
 // Split s on separator byte sep, keeping empty pieces.
-fn bi_web_split(s: str, sep: u8) -> Vec<str> {
+priv fn bi_web_split(s: str, sep: u8) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     let start: u64 = 0u64
     let i: u64 = 0u64
@@ -250,7 +250,7 @@ fn bi_web_split(s: str, sep: u8) -> Vec<str> {
 }
 
 // Join parts with sep.
-fn bi_web_join(parts: Vec<str>, sep: str) -> str {
+priv fn bi_web_join(parts: Vec<str>, sep: str) -> str {
     let out: str = std.text.with_capacity(16u64)
     let i: u64 = 0u64
     while i < parts.len() {
@@ -262,7 +262,7 @@ fn bi_web_join(parts: Vec<str>, sep: str) -> str {
 }
 
 // Lexicographic byte order.
-fn bi_web_str_lt(a: str, b: str) -> bool {
+priv fn bi_web_str_lt(a: str, b: str) -> bool {
     let n: u64 = if a.len < b.len { a.len } else { b.len }
     let i: u64 = 0u64
     while i < n {
@@ -277,14 +277,14 @@ fn bi_web_str_lt(a: str, b: str) -> bool {
 
 // Push a percent escape for b.
 @overflow(wrap)
-fn bi_web_push_pct(mut out: str, b: u8) {
+priv fn bi_web_push_pct(mut out: str, b: u8) {
     out.push_byte(37u8)
-    out.push_byte(bi_web_hex_upper(b >> 4u8))
-    out.push_byte(bi_web_hex_upper(b & 15u8))
+    out.push_byte(bi_web_hex_upper(b >> 4u8) & 127u8)
+    out.push_byte(bi_web_hex_upper(b & 15u8) & 127u8)
 }
 
 // Whether byte b survives encoding kind (0 userinfo, 1 path, 2 query, 3 fragment).
-fn bi_web_keep(b: u8, kind: u8) -> bool {
+priv fn bi_web_keep(b: u8, kind: u8) -> bool {
     if bi_web_is_alpha(b) || bi_web_is_digit(b) { return true }
     if b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || b == 37u8 { return true }
     if kind == 0u8 {
@@ -300,7 +300,7 @@ fn bi_web_keep(b: u8, kind: u8) -> bool {
 }
 
 // Percent-encode s for kind, keeping existing escapes.
-fn bi_web_escape(s: str, kind: u8) -> str {
+priv fn bi_web_escape(s: str, kind: u8) -> str {
     let out: str = std.text.with_capacity(s.len)
     let i: u64 = 0u64
     while i < s.len {
@@ -316,14 +316,14 @@ fn bi_web_escape(s: str, kind: u8) -> str {
 }
 
 // Escape the text after a leading question mark.
-fn bi_web_escape_query(s: str) -> str {
+priv fn bi_web_escape_query(s: str) -> str {
     if s.len == 0u64 { return "" }
     let body: str = bi_web_escape(s[1u64..s.len], 2u8)
     bi_web_concat2("?", body)
 }
 
 // Escape the text after a leading hash mark.
-fn bi_web_escape_hash(s: str) -> str {
+priv fn bi_web_escape_hash(s: str) -> str {
     if s.len == 0u64 { return "" }
     let body: str = bi_web_escape(s[1u64..s.len], 3u8)
     bi_web_concat2("#", body)
@@ -331,13 +331,13 @@ fn bi_web_escape_hash(s: str) -> str {
 
 // application/x-www-form-urlencoded encoding.
 @overflow(wrap)
-fn bi_web_form_encode(s: str) -> str {
+priv fn bi_web_form_encode(s: str) -> str {
     let out: str = std.text.with_capacity(s.len)
     let i: u64 = 0u64
     while i < s.len {
         let b: u8 = s.byte(i)
         let plain: bool = bi_web_is_alpha(b) || bi_web_is_digit(b) || b == 42u8 || b == 45u8 || b == 46u8 || b == 95u8
-        if plain {
+        if plain && b < 128u8 {
             out.push_byte(b)
         } else if b == 32u8 {
             out.push_byte(43u8)
@@ -351,7 +351,7 @@ fn bi_web_form_encode(s: str) -> str {
 
 // Forgiving form decoding: plus is a space, bad escapes stay literal, bad UTF-8 becomes U+FFFD.
 @overflow(wrap)
-fn bi_web_form_decode(s: str) -> str {
+priv fn bi_web_form_decode(s: str) -> str {
     let bytes: Vec<u8> = Vec.with_capacity<u8>(s.len)
     let i: u64 = 0u64
     while i < s.len {
@@ -388,7 +388,7 @@ fn bi_web_form_decode(s: str) -> str {
 
 // Byte offset of UTF-16 index target in text.
 @overflow(wrap)
-fn bi_web_u16_to_byte(text: str, target: u64) -> u64 {
+priv fn bi_web_u16_to_byte(text: str, target: u64) -> u64 {
     let units: u64 = 0u64
     let i: u64 = 0u64
     while i < text.len && units < target {
@@ -404,7 +404,7 @@ fn bi_web_u16_to_byte(text: str, target: u64) -> u64 {
 
 // UTF-16 index of byte offset target in text.
 @overflow(wrap)
-fn bi_web_byte_to_u16(text: str, target: u64) -> u64 {
+priv fn bi_web_byte_to_u16(text: str, target: u64) -> u64 {
     let units: u64 = 0u64
     let i: u64 = 0u64
     while i < text.len && i < target {
@@ -420,7 +420,7 @@ fn bi_web_byte_to_u16(text: str, target: u64) -> u64 {
 // =======================================================================================
 
 // The flag bit of flag character b, or 0.
-fn bi_re_flag_bit(b: u8) -> u8 {
+priv fn bi_re_flag_bit(b: u8) -> u8 {
     if b == 100u8 { return BI_RE_FLAG_D }
     if b == 103u8 { return BI_RE_FLAG_G }
     if b == 105u8 { return BI_RE_FLAG_I }
@@ -433,7 +433,7 @@ fn bi_re_flag_bit(b: u8) -> u8 {
 }
 
 // Parse a RegExp flags string; SyntaxError on an unknown or repeated flag.
-fn bi_re_flags_from_str(mut vm: Vm, text: str) -> Option<u8> {
+priv fn bi_re_flags_from_str(mut vm: Vm, text: str) -> Option<u8> {
     let flags: u8 = 0u8
     let i: u64 = 0u64
     while i < text.len {
@@ -455,7 +455,7 @@ fn bi_re_flags_from_str(mut vm: Vm, text: str) -> Option<u8> {
 }
 
 // Canonical flag text in dgimsuvy order.
-fn bi_re_flags_text(flags: u8) -> str {
+priv fn bi_re_flags_text(flags: u8) -> str {
     let out: str = std.text.with_capacity(8u64)
     if (flags & BI_RE_FLAG_D) != 0u8 { out.push_byte(100u8) }
     if (flags & BI_RE_FLAG_G) != 0u8 { out.push_byte(103u8) }
@@ -469,7 +469,7 @@ fn bi_re_flags_text(flags: u8) -> str {
 }
 
 // The source text: an empty pattern reads "(?:)", a slash and line terminators escape.
-fn bi_re_source_text(src: str) -> str {
+priv fn bi_re_source_text(src: str) -> str {
     if src.len == 0u64 { return "(?:)" }
     let out: str = std.text.with_capacity(src.len + 4u64)
     let i: u64 = 0u64
@@ -517,7 +517,7 @@ fn bi_re_source_text(src: str) -> str {
 
 // Emit one code point in PCRE escape form.
 @overflow(wrap)
-fn bi_re_emit_cp(mut out: str, cp: u32) {
+priv fn bi_re_emit_cp(mut out: str, cp: u32) {
     out.push("\\x{")
     if cp == 0u32 {
         out.push_byte(48u8)
@@ -525,13 +525,14 @@ fn bi_re_emit_cp(mut out: str, cp: u32) {
         let digits: str = std.text.with_capacity(8u64)
         let v: u32 = cp
         while v > 0u32 {
-            digits.push_byte(bi_web_hex_upper((v & 15u32).to_u8()))
+            digits.push_byte(bi_web_hex_upper((v & 15u32).to_u8()) & 127u8)
             v = v >> 4u32
         }
         let n: u64 = digits.len
         let k: u64 = 0u64
         while k < n {
-            out.push_byte(digits.byte(n - 1u64 - k))
+            let db: u8 = digits.byte(n - 1u64 - k)
+            if db < 128u8 { out.push_byte(db) }
             k = k + 1u64
         }
     }
@@ -540,7 +541,7 @@ fn bi_re_emit_cp(mut out: str, cp: u32) {
 
 // Four hex digits at at, or -1.
 @overflow(wrap)
-fn bi_re_hex4(s: str, at: u64) -> i32 {
+priv fn bi_re_hex4(s: str, at: u64) -> i32 {
     if at + 4u64 > s.len { return -1i32 }
     let v: i32 = 0i32
     let k: u64 = 0u64
@@ -555,7 +556,7 @@ fn bi_re_hex4(s: str, at: u64) -> i32 {
 
 // Variable hex digits at start up to stop, or 0x110000 when invalid.
 @overflow(wrap)
-fn bi_re_hex_var(s: str, start: u64, stop: u64) -> u32 {
+priv fn bi_re_hex_var(s: str, start: u64, stop: u64) -> u32 {
     if start >= stop { return 0x110000u32 }
     let v: u32 = 0u32
     let k: u64 = start
@@ -570,7 +571,7 @@ fn bi_re_hex_var(s: str, start: u64, stop: u64) -> u32 {
 }
 
 // Emit digit, word or space classes with JavaScript's ASCII sets.
-fn bi_re_emit_class(mut out: str, c: u8, in_class: bool) {
+priv fn bi_re_emit_class(mut out: str, c: u8, in_class: bool) {
     if c == 100u8 {
         if in_class { out.push("0-9") } else { out.push("[0-9]") }
     } else if c == 68u8 {
@@ -587,7 +588,7 @@ fn bi_re_emit_class(mut out: str, c: u8, in_class: bool) {
 }
 
 // Copy the scalar at at into out and return the next index.
-fn bi_re_copy_scalar(s: str, at: u64, mut out: str) -> u64 {
+priv fn bi_re_copy_scalar(s: str, at: u64, mut out: str) -> u64 {
     let b: u8 = s.byte(at)
     if b < 128u8 {
         out.push_byte(b)
@@ -600,7 +601,7 @@ fn bi_re_copy_scalar(s: str, at: u64, mut out: str) -> u64 {
 
 // Translate one backslash escape; returns the index after it.
 @overflow(wrap)
-fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool, mut out: str) -> u64 {
+priv fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool, mut out: str) -> u64 {
     if at + 1u64 >= pat.len {
         out.push_byte(92u8)
         return at + 1u64
@@ -698,12 +699,12 @@ fn bi_re_translate_escape(pat: str, at: u64, unicode: bool, in_class: bool, mut 
         return at + 2u64
     }
     let pass: bool = c == 102u8 || c == 110u8 || c == 114u8 || c == 116u8 || c == 118u8 || c == 107u8 || (c >= 49u8 && c <= 57u8)
-    if pass {
+    if pass && c < 128u8 {
         out.push_byte(92u8)
         out.push_byte(c)
         return at + 2u64
     }
-    if bi_web_is_alpha(c) {
+    if bi_web_is_alpha(c) && c < 128u8 {
         if !unicode {
             out.push_byte(c)
             return at + 2u64
@@ -1128,7 +1129,7 @@ priv fn bi_re_compiled_bytes(source: str, translated: str, flags: u8, m: regex.P
 }
 
 // Translate a JavaScript pattern into PCRE syntax for the vendored engine.
-fn bi_re_translate_pattern(pat: str, flags: u8) -> str {
+priv fn bi_re_translate_pattern(pat: str, flags: u8) -> str {
     if pat.len == 0u64 { return "(?:)" }
     let unicode: bool = (flags & (BI_RE_FLAG_U | BI_RE_FLAG_V)) != 0u8
     let out: str = std.text.with_capacity(pat.len + 32u64)
@@ -1187,7 +1188,7 @@ fn bi_re_translate_pattern(pat: str, flags: u8) -> str {
 }
 
 // A pattern failure message.
-fn bi_re_invalid_message(source: str, reason: str) -> str {
+priv fn bi_re_invalid_message(source: str, reason: str) -> str {
     let out: str = std.text.with_capacity(source.len + reason.len + 32u64)
     out.push("Invalid regular expression: /")
     out.push(source)
@@ -1207,7 +1208,7 @@ priv fn bi_re_cache_cap(vm: Vm) -> u64 {
 }
 
 // Drops every cached matcher and resets the accounting (called on every GC cycle).
-fn bi_re_cache_clear(mut vm: Vm) {
+priv fn bi_re_cache_clear(mut vm: Vm) {
     vm.re_cache = Vec.new<ReCacheEntry>()
     vm.re_cache_bytes = 0u64
 }
@@ -1249,7 +1250,7 @@ priv fn bi_re_cache_has(vm: Vm, pattern: str, flags: u8) -> bool {
 
 // Removes and returns the matching cached matcher (scanning from MRU tail), writing its estimated
 // retained bytes into out_est.
-fn bi_re_take_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, mut out_est: u64) -> Option<regex.PcreMatcher> {
+priv fn bi_re_take_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, mut out_est: u64) -> Option<regex.PcreMatcher> {
     if pattern.len > BI_RE_CACHE_MAX_PAT_LEN { return .None }
     let key_flags: u8 = flags & BI_RE_COMPILE_FLAGS
     let n: u64 = vm.re_cache.len()
@@ -1275,7 +1276,7 @@ fn bi_re_take_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, mut out_est:
 
 // Inserts matcher at the MRU tail if it fits the per-VM cache limits, evicting any duplicate key
 // and oldest entries (index 0) first.
-fn bi_re_put_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, est_bytes: u64, move matcher: regex.PcreMatcher) {
+priv fn bi_re_put_cached(mut vm: Vm, pattern: str, flags: u8, mode: u8, est_bytes: u64, move matcher: regex.PcreMatcher) {
     if pattern.len > BI_RE_CACHE_MAX_PAT_LEN { return }
     let cap: u64 = bi_re_cache_cap(vm)
     if cap == 0u64 { return }
@@ -1343,7 +1344,7 @@ priv fn bi_re_compile_inner(mut vm: Vm, source: str, flags: u8, need_captures: b
 
 // Checks out a cached matcher for (source, flags, need_captures) or compiles one; None after a
 // SyntaxError. Callers return it via bi_re_put_cached before running any JS callback.
-fn bi_re_acquire_src(mut vm: Vm, source: str, flags: u8, need_captures: bool, mut out_mode: u8, mut out_est: u64) -> Option<regex.PcreMatcher> {
+priv fn bi_re_acquire_src(mut vm: Vm, source: str, flags: u8, need_captures: bool, mut out_mode: u8, mut out_est: u64) -> Option<regex.PcreMatcher> {
     let eff_caps: bool = need_captures || !source.contains("(")
     let mode: u8 = if eff_caps { BI_RE_MODE_CAP } else { BI_RE_MODE_FIND }
     out_mode = mode
@@ -1363,7 +1364,7 @@ fn bi_re_acquire_src(mut vm: Vm, source: str, flags: u8, need_captures: bool, mu
 }
 
 // Validates a RegExp literal (pattern and flags) at compile time; Some(msg) on SyntaxError.
-fn bi_re_validate_literal(source: str, raw_flags: str) -> Option<str> {
+priv fn bi_re_validate_literal(source: str, raw_flags: str) -> Option<str> {
     let flags: u8 = 0u8
     let i: u64 = 0u64
     while i < raw_flags.len {
@@ -1413,7 +1414,7 @@ priv fn bi_re_literal_reason(why: str) -> str {
 }
 
 // Allocate a RegExp after validating its pattern; None after a SyntaxError or limit violation.
-fn bi_re_new(mut vm: Vm, pat_id: u32, flags: u8) -> Option<Slot> {
+priv fn bi_re_new(mut vm: Vm, pat_id: u32, flags: u8) -> Option<Slot> {
     if (flags & BI_RE_FLAG_U) != 0u8 && (flags & BI_RE_FLAG_V) != 0u8 {
         vm_throw_syntax(mut vm, "Invalid flags supplied to RegExp constructor: u and v cannot be combined")
         return .None
@@ -1450,7 +1451,7 @@ fn bi_re_new(mut vm: Vm, pat_id: u32, flags: u8) -> Option<Slot> {
 }
 
 // Whether s is a RegExp object.
-fn bi_re_is_obj(vm: Vm, s: Slot) -> bool {
+priv fn bi_re_is_obj(vm: Vm, s: Slot) -> bool {
     if !val_is_obj(s) { return false }
     let id: u64 = val_as_id(s).to_u64()
     if id >= vm.heap.objs.len() { return false }
@@ -1459,13 +1460,13 @@ fn bi_re_is_obj(vm: Vm, s: Slot) -> bool {
 }
 
 // The regexp arena index of the RegExp object id.
-fn bi_re_payload(vm: Vm, id: u32) -> u64 {
+priv fn bi_re_payload(vm: Vm, id: u32) -> u64 {
     vm.heap.objs[id.to_u64()].payload.to_u64()
 }
 
 // A match with its UTF-16 bounds.
 @derive(Copy)
-struct BiReMatch {
+priv struct BiReMatch {
     value: Slot,
     start: u64,
     end: u64,
@@ -1634,7 +1635,7 @@ priv fn bi_re_test_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -
 }
 
 // Build the JS match array for the captures at start_u16; None when there is no match.
-fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Option<BiReMatch> fails { regex.MatchLimitExceeded } {
+priv fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Option<BiReMatch> fails { regex.MatchLimitExceeded } {
     if !bi_re_is_obj(vm, val_obj(re_obj_id)) { return .None }
     let pidx: u64 = bi_re_payload(vm, re_obj_id)
     let pat_id: u32 = vm.heap.regexps[pidx].pattern
@@ -1777,7 +1778,7 @@ fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Op
 }
 
 // The RegExp match array at or after start_u16, or SLOT_NULL.
-fn bi_re_exec_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Option<Slot> {
+priv fn bi_re_exec_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Option<Slot> {
     let got: Option<BiReMatch> = try {
         bi_re_match_at(mut vm, re_obj_id, hay_id, start_u16)?
     } catch {
@@ -1794,7 +1795,7 @@ fn bi_re_exec_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Opt
 }
 
 // The receiver RegExp id, or None after a TypeError.
-fn bi_re_receiver(mut vm: Vm, this_val: Slot, name: str) -> Option<u32> {
+priv fn bi_re_receiver(mut vm: Vm, this_val: Slot, name: str) -> Option<u32> {
     if bi_re_is_obj(vm, this_val) { return .Some(val_as_id(this_val)) }
     let desc: str = ops_describe(vm, this_val)
     vm_throw_type(mut vm, "RegExp.prototype.${name} called on incompatible receiver ${desc}.")
@@ -1802,7 +1803,7 @@ fn bi_re_receiver(mut vm: Vm, this_val: Slot, name: str) -> Option<u32> {
 }
 
 // lastIndex of the receiver converted to a length; None when ToNumber threw.
-fn bi_re_last_index(mut vm: Vm, re_slot: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_re_last_index(mut vm: Vm, re_slot: Slot) -> Option<u64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let raw: Option<Slot> = ops_get_prop(mut vm, re_slot, ATOM_LAST_INDEX, false)
     if raw is .None { return .None }
     let s: Slot = if raw is .Some(v) { v } else { SLOT_ZERO }
@@ -1816,12 +1817,12 @@ fn bi_re_last_index(mut vm: Vm, re_slot: Slot) -> Option<u64> needs { ps.Host, p
 }
 
 // Write lastIndex.
-fn bi_re_set_last(mut vm: Vm, re_slot: Slot, value: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_re_set_last(mut vm: Vm, re_slot: Slot, value: f64) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let _ = ops_set_prop(mut vm, re_slot, ATOM_LAST_INDEX, false, val_num(value))
 }
 
 // RegExp.prototype.exec and test.
-fn bi_re_proto_exec(mut vm: Vm, this_val: Slot, args: Vec<Slot>, want_test: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_re_proto_exec(mut vm: Vm, this_val: Slot, args: Vec<Slot>, want_test: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let root_mark: u64 = vm.stack.len()
     let out: Slot = bi_re_proto_exec_inner(mut vm, this_val, args, want_test)
     vm.stack.truncate(root_mark)
@@ -1899,7 +1900,7 @@ priv fn bi_re_proto_exec_inner(mut vm: Vm, this_val: Slot, args: Vec<Slot>, want
 }
 
 // RegExp.prototype.toString.
-fn bi_re_proto_string(mut vm: Vm, this_val: Slot) -> Slot {
+priv fn bi_re_proto_string(mut vm: Vm, this_val: Slot) -> Slot {
     let proto_slot: Slot = val_obj(vm.protos.regexp_proto)
     if ops_strict_eq(vm, this_val, proto_slot) { return bi_web_str_slot(mut vm, "/(?:)/") }
     let rid: Option<u32> = bi_re_receiver(mut vm, this_val, "toString")
@@ -1918,7 +1919,7 @@ fn bi_re_proto_string(mut vm: Vm, this_val: Slot) -> Slot {
 }
 
 // RegExp accessor for source and flags.
-fn bi_re_getter(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
+priv fn bi_re_getter(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
     let proto_slot: Slot = val_obj(vm.protos.regexp_proto)
     if ops_strict_eq(vm, this_val, proto_slot) {
         if which == BI_RE_ID_SOURCE { return bi_web_str_slot(mut vm, "(?:)") }
@@ -1939,7 +1940,7 @@ fn bi_re_getter(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
 }
 
 // RegExp lastIndex getter.
-fn bi_re_last_get(mut vm: Vm, this_val: Slot) -> Slot {
+priv fn bi_re_last_get(mut vm: Vm, this_val: Slot) -> Slot {
     let rid: Option<u32> = bi_re_receiver(mut vm, this_val, "lastIndex")
     if rid is .None { return SLOT_UNDEF }
     let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
@@ -1947,7 +1948,7 @@ fn bi_re_last_get(mut vm: Vm, this_val: Slot) -> Slot {
 }
 
 // RegExp lastIndex setter.
-fn bi_re_last_set(mut vm: Vm, this_val: Slot, value: Slot) -> Slot {
+priv fn bi_re_last_set(mut vm: Vm, this_val: Slot, value: Slot) -> Slot {
     let rid: Option<u32> = bi_re_receiver(mut vm, this_val, "lastIndex")
     if rid is .None { return SLOT_UNDEF }
     let oid: u32 = if rid is .Some(v) { v } else { 0u32 }
@@ -1956,7 +1957,7 @@ fn bi_re_last_set(mut vm: Vm, this_val: Slot, value: Slot) -> Slot {
 }
 
 // A flag getter: undefined on the prototype itself, else the bit.
-fn bi_re_flag_get(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
+priv fn bi_re_flag_get(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
     let proto_slot: Slot = val_obj(vm.protos.regexp_proto)
     if ops_strict_eq(vm, this_val, proto_slot) { return SLOT_UNDEF }
     let fname: str = if which == BI_RE_ID_HAS_INDICES { "hasIndices" } else if which == BI_RE_ID_GLOBAL { "global" } else if which == BI_RE_ID_IGNORE_CASE { "ignoreCase" } else if which == BI_RE_ID_MULTILINE { "multiline" } else if which == BI_RE_ID_STICKY { "sticky" } else if which == BI_RE_ID_UNICODE { "unicode" } else if which == BI_RE_ID_UNICODE_SETS { "unicodeSets" } else { "dotAll" }
@@ -1969,7 +1970,7 @@ fn bi_re_flag_get(mut vm: Vm, which: u64, this_val: Slot) -> Slot {
 }
 
 // RegExp.escape.
-fn bi_re_escape(mut vm: Vm, args: Vec<Slot>) -> Slot {
+priv fn bi_re_escape(mut vm: Vm, args: Vec<Slot>) -> Slot {
     let s: Slot = bi_web_arg(args, 0u64)
     if !val_is_str(s) {
         vm_throw_type(mut vm, "RegExp.escape expects a string")
@@ -1983,15 +1984,15 @@ fn bi_re_escape(mut vm: Vm, args: Vec<Slot>) -> Slot {
         let syntax: bool = b == 94u8 || b == 36u8 || b == 92u8 || b == 46u8 || b == 42u8 || b == 43u8 || b == 63u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 124u8 || b == 47u8
         let punctuation: bool = b == 44u8 || b == 45u8 || b == 61u8 || b == 60u8 || b == 62u8 || b == 35u8 || b == 64u8 || b == 126u8 || b == 95u8 || b == 38u8 || b == 33u8 || b == 37u8 || b == 58u8 || b == 59u8 || b == 96u8 || b == 39u8 || b == 34u8
         let leading: bool = i == 0u64 && (bi_web_is_digit(b) || bi_web_is_alpha(b))
-        if syntax {
+        if syntax && b < 128u8 {
             out.push_byte(92u8)
             out.push_byte(b)
             i = i + 1u64
         } else if punctuation || leading {
             out.push_byte(92u8)
             out.push_byte(120u8)
-            out.push_byte(bi_web_hex_lower(b >> 4u8))
-            out.push_byte(bi_web_hex_lower(b & 15u8))
+            out.push_byte(bi_web_hex_lower(b >> 4u8) & 127u8)
+            out.push_byte(bi_web_hex_lower(b & 15u8) & 127u8)
             i = i + 1u64
         } else {
             i = bi_re_copy_scalar(text, i, mut out)
@@ -2001,7 +2002,7 @@ fn bi_re_escape(mut vm: Vm, args: Vec<Slot>) -> Slot {
 }
 
 // RegExp(pattern) answers the pattern itself when no flags are given and its constructor is RegExp.
-fn bi_re_same_ctor(mut vm: Vm, first: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_re_same_ctor(mut vm: Vm, first: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let key: u32 = str_intern(mut vm.strs, "constructor")
     let got: Option<Slot> = ops_get_prop(mut vm, first, key, false)
     if got is .None { return false }
@@ -2014,7 +2015,7 @@ fn bi_re_same_ctor(mut vm: Vm, first: Slot) -> bool needs { ps.Host, ps.Secrets,
 }
 
 // RegExp constructor and RegExp(pattern, flags).
-fn bi_re_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_re_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let first: Slot = bi_web_arg(args, 0u64)
     let farg: Slot = bi_web_arg(args, 1u64)
     if !is_ctor && bi_re_is_obj(vm, first) && val_is_undef(farg) {
@@ -2056,24 +2057,24 @@ fn bi_re_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Hos
 // =======================================================================================
 
 // Whether byte b is in the encodeURIComponent unescaped set.
-fn bi_web_uri_component_keep(b: u8) -> bool {
+priv fn bi_web_uri_component_keep(b: u8) -> bool {
     if bi_web_is_alpha(b) || bi_web_is_digit(b) { return true }
     b == 45u8 || b == 95u8 || b == 46u8 || b == 33u8 || b == 126u8 || b == 42u8 || b == 39u8 || b == 40u8 || b == 41u8
 }
 
 // Whether byte b is in the encodeURI unescaped set.
-fn bi_web_uri_keep(b: u8) -> bool {
+priv fn bi_web_uri_keep(b: u8) -> bool {
     if bi_web_uri_component_keep(b) { return true }
     b == 59u8 || b == 44u8 || b == 47u8 || b == 63u8 || b == 58u8 || b == 64u8 || b == 38u8 || b == 61u8 || b == 43u8 || b == 36u8 || b == 35u8
 }
 
 // Whether a decoded scalar stays escaped under decodeURI.
-fn bi_web_uri_reserved(b: u8) -> bool {
+priv fn bi_web_uri_reserved(b: u8) -> bool {
     b == 59u8 || b == 47u8 || b == 63u8 || b == 58u8 || b == 64u8 || b == 38u8 || b == 61u8 || b == 43u8 || b == 36u8 || b == 44u8 || b == 35u8
 }
 
 // encodeURI and encodeURIComponent.
-fn bi_web_uri_encode(text: str, component: bool) -> str {
+priv fn bi_web_uri_encode(text: str, component: bool) -> str {
     let out: str = std.text.with_capacity(text.len + 8u64)
     let i: u64 = 0u64
     while i < text.len {
@@ -2100,7 +2101,7 @@ fn bi_web_uri_encode(text: str, component: bool) -> str {
 }
 
 // One percent escape byte at i.
-fn bi_web_pct_byte(s: str, i: u64) -> Option<(u8, u64)> {
+priv fn bi_web_pct_byte(s: str, i: u64) -> Option<(u8, u64)> {
     if i + 2u64 >= s.len { return .None }
     let hi: i32 = bi_web_hex_val(s.byte(i + 1u64))
     let lo: i32 = bi_web_hex_val(s.byte(i + 2u64))
@@ -2109,7 +2110,7 @@ fn bi_web_pct_byte(s: str, i: u64) -> Option<(u8, u64)> {
 }
 
 // decodeURI and decodeURIComponent; None after a URIError.
-fn bi_web_uri_decode(mut vm: Vm, text: str, preserve: bool) -> Option<str> {
+priv fn bi_web_uri_decode(mut vm: Vm, text: str, preserve: bool) -> Option<str> {
     let out: str = std.text.with_capacity(text.len)
     let i: u64 = 0u64
     while i < text.len {
@@ -2177,7 +2178,7 @@ fn bi_web_uri_decode(mut vm: Vm, text: str, preserve: bool) -> Option<str> {
 }
 
 // The encodeURI and decodeURI entries.
-fn bi_web_uri_fn(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_uri_fn(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = if kind == 0u64 { "encodeURI" } else if kind == 1u64 { "encodeURIComponent" } else if kind == 2u64 { "decodeURI" } else { "decodeURIComponent" }
     let raw_arg: Slot = bi_web_arg(args, 0u64)
     let id: u32 = if val_is_str(raw_arg) {
@@ -2210,7 +2211,7 @@ fn bi_web_uri_fn(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host
 // =======================================================================================
 
 // The components of a URL.
-struct BiWebUrlParts {
+priv struct BiWebUrlParts {
     protocol: str,
     username: str,
     password: str,
@@ -2222,7 +2223,7 @@ struct BiWebUrlParts {
 }
 
 // A copy of the parts.
-fn bi_web_parts_clone(p: BiWebUrlParts) -> BiWebUrlParts {
+priv fn bi_web_parts_clone(p: BiWebUrlParts) -> BiWebUrlParts {
     BiWebUrlParts {
         protocol: p.protocol.clone(),
         username: p.username.clone(),
@@ -2236,12 +2237,12 @@ fn bi_web_parts_clone(p: BiWebUrlParts) -> BiWebUrlParts {
 }
 
 // Whether a scheme is one of the special schemes.
-fn bi_web_is_special(scheme: str) -> bool {
+priv fn bi_web_is_special(scheme: str) -> bool {
     scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp" || scheme == "file"
 }
 
 // The default port text of a scheme.
-fn bi_web_default_port(scheme: str) -> str {
+priv fn bi_web_default_port(scheme: str) -> str {
     if scheme == "http" || scheme == "ws" { return "80" }
     if scheme == "https" || scheme == "wss" { return "443" }
     if scheme == "ftp" { return "21" }
@@ -2249,7 +2250,7 @@ fn bi_web_default_port(scheme: str) -> str {
 }
 
 // Strip leading and trailing C0 controls and spaces, then all TAB/LF/CR.
-fn bi_web_clean(s: str) -> str {
+priv fn bi_web_clean(s: str) -> str {
     let start: u64 = 0u64
     while start < s.len && s.byte(start) <= 32u8 { start = start + 1u64 }
     let end: u64 = s.len
@@ -2282,7 +2283,7 @@ fn bi_web_clean(s: str) -> str {
 }
 
 // Index of a valid scheme colon, or -1.
-fn bi_web_scheme_colon(s: str) -> i64 {
+priv fn bi_web_scheme_colon(s: str) -> i64 {
     if s.len == 0u64 { return -1i64 }
     if !bi_web_is_alpha(s.byte(0u64)) { return -1i64 }
     let i: u64 = 1u64
@@ -2299,21 +2300,21 @@ fn bi_web_scheme_colon(s: str) -> i64 {
 }
 
 // Split off a trailing fragment.
-fn bi_web_take_hash(s: str) -> (str, str) {
+priv fn bi_web_take_hash(s: str) -> (str, str) {
     let at: i64 = bi_web_find_byte(s, 35u8, 0u64)
     if at < 0i64 { return (s.clone(), "") }
     (s[0u64..at.to_u64()].clone(), s[at.to_u64()..s.len].clone())
 }
 
 // Split off a trailing query.
-fn bi_web_take_query(s: str) -> (str, str) {
+priv fn bi_web_take_query(s: str) -> (str, str) {
     let at: i64 = bi_web_find_byte(s, 63u8, 0u64)
     if at < 0i64 { return (s.clone(), "") }
     (s[0u64..at.to_u64()].clone(), s[at.to_u64()..s.len].clone())
 }
 
 // Replace backslashes with slashes.
-fn bi_web_slashify(s: str) -> str {
+priv fn bi_web_slashify(s: str) -> str {
     let out: str = std.text.with_capacity(s.len)
     let i: u64 = 0u64
     while i < s.len {
@@ -2334,7 +2335,7 @@ fn bi_web_slashify(s: str) -> str {
 }
 
 // s with every leading slash removed.
-fn bi_web_strip_leading_slashes(s: str) -> str {
+priv fn bi_web_strip_leading_slashes(s: str) -> str {
     let i: u64 = 0u64
     while i < s.len && (s.byte(i) == 47u8 || s.byte(i) == 92u8) { i = i + 1u64 }
     s[i..s.len].clone()
@@ -2342,7 +2343,7 @@ fn bi_web_strip_leading_slashes(s: str) -> str {
 
 // Normalize dot segments in a path.
 @overflow(wrap)
-fn bi_web_normalize_path(path: str) -> str {
+priv fn bi_web_normalize_path(path: str) -> str {
     if path.len == 0u64 { return "" }
     let segs: Vec<str> = bi_web_split(path, 47u8)
     let out: Vec<str> = Vec.new<str>()
@@ -2368,14 +2369,14 @@ fn bi_web_normalize_path(path: str) -> str {
 }
 
 // Everything up to and including the last slash of path.
-fn bi_web_base_dir(path: str) -> str {
+priv fn bi_web_base_dir(path: str) -> str {
     let at: i64 = bi_web_find_last(path, 47u8)
     if at < 0i64 { return "" }
     path[0u64..(at.to_u64() + 1u64)].clone()
 }
 
 // Parse an authority and optional path into parts.
-fn bi_web_absolute_authority(protocol: str, scheme: str, special: bool, file: bool, rest: str, search_raw: str, hash_raw: str) -> Option<BiWebUrlParts> {
+priv fn bi_web_absolute_authority(protocol: str, scheme: str, special: bool, file: bool, rest: str, search_raw: str, hash_raw: str) -> Option<BiWebUrlParts> {
     let slash: i64 = bi_web_find_byte(rest, 47u8, 0u64)
     let auth: str = if slash < 0i64 { rest.clone() } else { rest[0u64..slash.to_u64()].clone() }
     let path_raw: str = if slash < 0i64 { "" } else { rest[slash.to_u64()..rest.len].clone() }
@@ -2404,7 +2405,7 @@ fn bi_web_absolute_authority(protocol: str, scheme: str, special: bool, file: bo
 
 // Parse userinfo, host and port.
 @overflow(wrap)
-fn bi_web_parse_authority(scheme: str, auth: str) -> Option<(str, str, str, str)> {
+priv fn bi_web_parse_authority(scheme: str, auth: str) -> Option<(str, str, str, str)> {
     let user: str = ""
     let pass: str = ""
     let hostport: str = auth.clone()
@@ -2466,7 +2467,7 @@ fn bi_web_parse_authority(scheme: str, auth: str) -> Option<(str, str, str, str)
 }
 
 // Resolve a reference against base parts.
-fn bi_web_parse_relative(base: BiWebUrlParts, r: str) -> Option<BiWebUrlParts> {
+priv fn bi_web_parse_relative(base: BiWebUrlParts, r: str) -> Option<BiWebUrlParts> {
     if r.len == 0u64 {
         let p: BiWebUrlParts = bi_web_parts_clone(base)
         p.hash = ""
@@ -2509,7 +2510,7 @@ fn bi_web_parse_relative(base: BiWebUrlParts, r: str) -> Option<BiWebUrlParts> {
 }
 
 // Parse an absolute URL whose scheme is scheme and whose text after the colon is after.
-fn bi_web_parse_absolute(scheme: str, after: str, base: Option<BiWebUrlParts>) -> Option<BiWebUrlParts> {
+priv fn bi_web_parse_absolute(scheme: str, after: str, base: Option<BiWebUrlParts>) -> Option<BiWebUrlParts> {
     let protocol: str = bi_web_concat2(scheme, ":")
     let special: bool = bi_web_is_special(scheme)
     let file: bool = scheme == "file"
@@ -2546,7 +2547,7 @@ fn bi_web_parse_absolute(scheme: str, after: str, base: Option<BiWebUrlParts>) -
 }
 
 // Parse input, resolving against base when present.
-fn bi_web_parse_url(input: str, base: Option<BiWebUrlParts>) -> Option<BiWebUrlParts> {
+priv fn bi_web_parse_url(input: str, base: Option<BiWebUrlParts>) -> Option<BiWebUrlParts> {
     let s: str = bi_web_clean(input)
     let colon: i64 = bi_web_scheme_colon(s)
     if colon >= 0i64 {
@@ -2559,7 +2560,7 @@ fn bi_web_parse_url(input: str, base: Option<BiWebUrlParts>) -> Option<BiWebUrlP
 }
 
 // Serialize the parts into an href.
-fn bi_web_url_serialize(protocol: str, username: str, password: str, hostname: str, port: str, pathname: str, search: str, hash: str) -> str {
+priv fn bi_web_url_serialize(protocol: str, username: str, password: str, hostname: str, port: str, pathname: str, search: str, hash: str) -> str {
     let out: str = std.text.with_capacity(protocol.len + username.len + password.len + hostname.len + port.len + pathname.len + search.len + hash.len + 8u64)
     out.push(protocol)
     let scheme: str = if protocol.len > 0u64 { protocol[0u64..(protocol.len - 1u64)].clone() } else { "" }
@@ -2587,7 +2588,7 @@ fn bi_web_url_serialize(protocol: str, username: str, password: str, hostname: s
 }
 
 // Recompute href for the URL at arena index p.
-fn bi_web_url_rebuild_at(mut vm: Vm, p: u64) {
+priv fn bi_web_url_rebuild_at(mut vm: Vm, p: u64) {
     let href: str = bi_web_url_serialize(
         vm.heap.urls[p].protocol,
         vm.heap.urls[p].username,
@@ -2602,7 +2603,7 @@ fn bi_web_url_rebuild_at(mut vm: Vm, p: u64) {
 }
 
 // Store parsed parts on the URL at arena index p.
-fn bi_web_url_store(mut vm: Vm, p: u64, parts: BiWebUrlParts) {
+priv fn bi_web_url_store(mut vm: Vm, p: u64, parts: BiWebUrlParts) {
     vm.heap.urls[p].protocol = parts.protocol.clone()
     vm.heap.urls[p].username = parts.username.clone()
     vm.heap.urls[p].password = parts.password.clone()
@@ -2615,7 +2616,7 @@ fn bi_web_url_store(mut vm: Vm, p: u64, parts: BiWebUrlParts) {
 }
 
 // The URL object id of s, or None.
-fn bi_web_url_of(vm: Vm, s: Slot) -> Option<u32> {
+priv fn bi_web_url_of(vm: Vm, s: Slot) -> Option<u32> {
     if !val_is_obj(s) { return .None }
     let id: u64 = val_as_id(s).to_u64()
     if id >= vm.heap.objs.len() { return .None }
@@ -2625,7 +2626,7 @@ fn bi_web_url_of(vm: Vm, s: Slot) -> Option<u32> {
 }
 
 // The URLSearchParams object id of s, or None.
-fn bi_web_params_of(vm: Vm, s: Slot) -> Option<u32> {
+priv fn bi_web_params_of(vm: Vm, s: Slot) -> Option<u32> {
     if !val_is_obj(s) { return .None }
     let id: u64 = val_as_id(s).to_u64()
     if id >= vm.heap.objs.len() { return .None }
@@ -2635,7 +2636,7 @@ fn bi_web_params_of(vm: Vm, s: Slot) -> Option<u32> {
 }
 
 // The Headers object id of s, or None.
-fn bi_web_headers_of(vm: Vm, s: Slot) -> Option<u32> {
+priv fn bi_web_headers_of(vm: Vm, s: Slot) -> Option<u32> {
     if !val_is_obj(s) { return .None }
     let id: u64 = val_as_id(s).to_u64()
     if id >= vm.heap.objs.len() { return .None }
@@ -2645,7 +2646,7 @@ fn bi_web_headers_of(vm: Vm, s: Slot) -> Option<u32> {
 }
 
 // The URL argument converted to text: a URL reads its href, else ToString.
-fn bi_web_url_arg_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_url_arg_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let maybe: Option<u32> = bi_web_url_of(vm, s)
     if maybe is .Some(id) {
         let p: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
@@ -2655,7 +2656,7 @@ fn bi_web_url_arg_text(mut vm: Vm, s: Slot) -> Option<str> needs { ps.Host, ps.S
 }
 
 // The base parts from an optional base argument.
-fn bi_web_base_parts(mut vm: Vm, args: Vec<Slot>) -> Option<Option<BiWebUrlParts>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_base_parts(mut vm: Vm, args: Vec<Slot>) -> Option<Option<BiWebUrlParts>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let b: Slot = bi_web_arg(args, 1u64)
     if val_is_undef(b) { return .Some(.None) }
     let text_opt: Option<str> = bi_web_url_arg_text(mut vm, b)
@@ -2668,7 +2669,7 @@ fn bi_web_base_parts(mut vm: Vm, args: Vec<Slot>) -> Option<Option<BiWebUrlParts
 }
 
 // new URL(input, base).
-fn bi_web_url_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_url_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "Constructor URL requires 'new'.")
         return SLOT_UNDEF
@@ -2702,7 +2703,7 @@ fn bi_web_url_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { p
 }
 
 // URL.canParse and URL.parse.
-fn bi_web_url_static(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_url_static(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let want_parse: bool = kind == 1u64
     if args.len() == 0u64 {
         if want_parse { return SLOT_NULL }
@@ -2732,7 +2733,7 @@ fn bi_web_url_static(mut vm: Vm, kind: u64, args: Vec<Slot>) -> Slot needs { ps.
 }
 
 // The origin of the URL component values.
-fn bi_web_origin_text(protocol: str, hostname: str, port: str) -> str {
+priv fn bi_web_origin_text(protocol: str, hostname: str, port: str) -> str {
     let scheme: str = if protocol.len > 0u64 { protocol[0u64..(protocol.len - 1u64)].clone() } else { "" }
     if !bi_web_is_special(scheme) || scheme == "file" { return "null" }
     let out: str = std.text.with_capacity(protocol.len + hostname.len + port.len + 4u64)
@@ -2747,7 +2748,7 @@ fn bi_web_origin_text(protocol: str, hostname: str, port: str) -> str {
 }
 
 // A URL component getter.
-fn bi_web_url_get(mut vm: Vm, comp: u64, this_val: Slot) -> Slot {
+priv fn bi_web_url_get(mut vm: Vm, comp: u64, this_val: Slot) -> Slot {
     let oid_opt: Option<u32> = bi_web_url_of(vm, this_val)
     if oid_opt is .None {
         let cname: str = if comp == BI_WEB_U_HREF { "href" } else if comp == BI_WEB_U_PROTOCOL { "protocol" } else if comp == BI_WEB_U_USERNAME { "username" } else if comp == BI_WEB_U_PASSWORD { "password" } else if comp == BI_WEB_U_HOST { "host" } else if comp == BI_WEB_U_HOSTNAME { "hostname" } else if comp == BI_WEB_U_PORT { "port" } else if comp == BI_WEB_U_PATHNAME { "pathname" } else if comp == BI_WEB_U_SEARCH { "search" } else { "hash" }
@@ -2803,7 +2804,7 @@ fn bi_web_url_get(mut vm: Vm, comp: u64, this_val: Slot) -> Slot {
 }
 
 // Reload the linked URLSearchParams entries from the URL's search.
-fn bi_web_params_reload(mut vm: Vm, p: u64) {
+priv fn bi_web_params_reload(mut vm: Vm, p: u64) {
     let pid: i32 = vm.heap.urls[p].params_obj
     let pp_opt: Option<u64> = bi_web_arena_of(vm, pid, KIND_SEARCH_PARAMS)
     if pp_opt is .None { return }
@@ -2814,7 +2815,7 @@ fn bi_web_params_reload(mut vm: Vm, p: u64) {
 }
 
 // Set one URL component.
-fn bi_web_url_set(mut vm: Vm, comp: u64, this_val: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_url_set(mut vm: Vm, comp: u64, this_val: Slot, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let oid_opt: Option<u32> = bi_web_url_of(vm, this_val)
     if oid_opt is .None {
         vm_throw_type(mut vm, "URL setter called on an incompatible receiver")
@@ -2926,7 +2927,7 @@ fn bi_web_url_set(mut vm: Vm, comp: u64, this_val: Slot, value: Slot) -> Slot ne
 }
 
 // The linked URLSearchParams object of a URL, created on first use.
-fn bi_web_url_search_params(mut vm: Vm, this_val: Slot) -> Slot {
+priv fn bi_web_url_search_params(mut vm: Vm, this_val: Slot) -> Slot {
     let oid_opt: Option<u32> = bi_web_url_of(vm, this_val)
     if oid_opt is .None {
         let desc: str = ops_describe(vm, this_val)
@@ -2948,7 +2949,7 @@ fn bi_web_url_search_params(mut vm: Vm, this_val: Slot) -> Slot {
 }
 
 // URL.prototype.toString and toJSON.
-fn bi_web_url_href_string(mut vm: Vm, this_val: Slot) -> Slot {
+priv fn bi_web_url_href_string(mut vm: Vm, this_val: Slot) -> Slot {
     let oid_opt: Option<u32> = bi_web_url_of(vm, this_val)
     if oid_opt is .None {
         vm_throw_type(mut vm, "URL method called on an incompatible receiver")
@@ -2965,7 +2966,7 @@ fn bi_web_url_href_string(mut vm: Vm, this_val: Slot) -> Slot {
 // =======================================================================================
 
 // Parse a query string into entries.
-fn bi_web_parse_query(search: str) -> Vec<KeyValPair> {
+priv fn bi_web_parse_query(search: str) -> Vec<KeyValPair> {
     let out: Vec<KeyValPair> = Vec.new<KeyValPair>()
     if search.len == 0u64 { return out }
     let body: str = if search.byte(0u64) == 63u8 { search[1u64..search.len].clone() } else { search.clone() }
@@ -2990,7 +2991,7 @@ fn bi_web_parse_query(search: str) -> Vec<KeyValPair> {
 }
 
 // Approximate serialized byte count of the entries.
-fn bi_web_entries_bytes(entries: Vec<KeyValPair>) -> u64 {
+priv fn bi_web_entries_bytes(entries: Vec<KeyValPair>) -> u64 {
     let n: u64 = 0u64
     let i: u64 = 0u64
     while i < entries.len() {
@@ -3001,7 +3002,7 @@ fn bi_web_entries_bytes(entries: Vec<KeyValPair>) -> u64 {
 }
 
 // Serialize entries into a query string.
-fn bi_web_query_text(entries: Vec<KeyValPair>) -> str {
+priv fn bi_web_query_text(entries: Vec<KeyValPair>) -> str {
     let out: str = std.text.with_capacity(bi_web_entries_bytes(entries) + 8u64)
     let i: u64 = 0u64
     while i < entries.len() {
@@ -3015,26 +3016,26 @@ fn bi_web_query_text(entries: Vec<KeyValPair>) -> str {
 }
 
 // Push a string into the array object.
-fn bi_web_array_push_str(mut vm: Vm, arr: u32, text: str) {
+priv fn bi_web_array_push_str(mut vm: Vm, arr: u32, text: str) {
     let sid: u32 = str_intern(mut vm.strs, text)
     let p: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
     vm.heap.arrays[p].push(val_str(sid))
 }
 
 // Push a Slot on the array object.
-fn bi_web_array_push(mut vm: Vm, arr: u32, value: Slot) {
+priv fn bi_web_array_push(mut vm: Vm, arr: u32, value: Slot) {
     let p: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
     vm.heap.arrays[p].push(value)
 }
 
 // A fresh array slot.
-fn bi_web_new_array(mut vm: Vm) -> u32 {
+priv fn bi_web_new_array(mut vm: Vm) -> u32 {
     let proto: i32 = vm.protos.array_proto.to_i32()
     heap_alloc_array(mut vm.heap, proto)
 }
 
 // Whether v has a non-null Symbol.iterator.
-fn bi_web_has_iter(mut vm: Vm, v: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_has_iter(mut vm: Vm, v: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if val_is_str(v) { return true }
     if !val_is_obj(v) { return false }
     let m: Option<Slot> = ops_get_prop(mut vm, v, SYM_ITERATOR, true)
@@ -3043,7 +3044,7 @@ fn bi_web_has_iter(mut vm: Vm, v: Slot) -> bool needs { ps.Host, ps.Secrets, ps.
 }
 
 // Read iterable [name, value] pairs, converting both sides to text.
-fn bi_web_read_pairs(mut vm: Vm, iterable: Slot) -> Option<Vec<KeyValPair>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_read_pairs(mut vm: Vm, iterable: Slot) -> Option<Vec<KeyValPair>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let it_opt: Option<Slot> = iter_get(mut vm, iterable)
     if it_opt is .None { return .None }
     let it: Slot = if it_opt is .Some(v) { v } else { return .None }
@@ -3102,7 +3103,7 @@ fn bi_web_read_pairs(mut vm: Vm, iterable: Slot) -> Option<Vec<KeyValPair>> need
 }
 
 // Read a record of names and values into pairs.
-fn bi_web_read_record(mut vm: Vm, obj: Slot) -> Option<Vec<KeyValPair>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_read_record(mut vm: Vm, obj: Slot) -> Option<Vec<KeyValPair>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<KeyValPair> = Vec.new<KeyValPair>()
     if !val_is_obj(obj) { return .Some(out) }
     let oid: u32 = val_as_id(obj)
@@ -3125,7 +3126,7 @@ fn bi_web_read_record(mut vm: Vm, obj: Slot) -> Option<Vec<KeyValPair>> needs { 
 }
 
 // new URLSearchParams(init).
-fn bi_web_params_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_params_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "URLSearchParams is not callable without new")
         return SLOT_UNDEF
@@ -3178,7 +3179,7 @@ fn bi_web_params_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs 
 }
 
 // The entries of a URLSearchParams receiver.
-fn bi_web_params_entries(mut vm: Vm, this_val: Slot, name: str) -> Option<Vec<KeyValPair>> {
+priv fn bi_web_params_entries(mut vm: Vm, this_val: Slot, name: str) -> Option<Vec<KeyValPair>> {
     let pid_opt: Option<u32> = bi_web_params_of(vm, this_val)
     if pid_opt is .None {
         let desc: str = ops_describe(vm, this_val)
@@ -3198,14 +3199,14 @@ fn bi_web_params_entries(mut vm: Vm, this_val: Slot, name: str) -> Option<Vec<Ke
 }
 
 // Write a URLSearchParams entry list, syncing the linked URL.
-fn bi_web_params_set_entries(mut vm: Vm, pid: u32, move entries: Vec<KeyValPair>) {
+priv fn bi_web_params_set_entries(mut vm: Vm, pid: u32, move entries: Vec<KeyValPair>) {
     let p: u64 = vm.heap.objs[pid.to_u64()].payload.to_u64()
     vm.heap.search_params[p].entries = entries
     bi_web_params_sync_url(mut vm, p)
 }
 
 /// The arena index of the object `oid` when it is a live object of `kind`, else `.None`.
-fn bi_web_arena_of(vm: Vm, oid: i32, kind: u8) -> Option<u64> {
+priv fn bi_web_arena_of(vm: Vm, oid: i32, kind: u8) -> Option<u64> {
     if oid < 0i32 { return .None }
     let idx: u64 = oid.to_u32().to_u64()
     if idx >= vm.heap.objs.len() { return .None }
@@ -3215,7 +3216,7 @@ fn bi_web_arena_of(vm: Vm, oid: i32, kind: u8) -> Option<u64> {
 }
 
 // Push the params text into the linked URL search and href.
-fn bi_web_params_sync_url(mut vm: Vm, p: u64) {
+priv fn bi_web_params_sync_url(mut vm: Vm, p: u64) {
     let u: i32 = vm.heap.search_params[p].url_obj
     let up_opt: Option<u64> = bi_web_arena_of(vm, u, KIND_URL)
     if up_opt is .None { return }
@@ -3230,7 +3231,7 @@ fn bi_web_params_sync_url(mut vm: Vm, p: u64) {
 }
 
 // URLSearchParams.entries: a snapshot array of pairs.
-fn bi_web_params_pair_array(mut vm: Vm, entries: Vec<KeyValPair>) -> u32 {
+priv fn bi_web_params_pair_array(mut vm: Vm, entries: Vec<KeyValPair>) -> u32 {
     let outer: u32 = bi_web_new_array(mut vm)
     let i: u64 = 0u64
     while i < entries.len() {
@@ -3244,7 +3245,7 @@ fn bi_web_params_pair_array(mut vm: Vm, entries: Vec<KeyValPair>) -> u32 {
 }
 
 // URLSearchParams.keys, values and entries iterators.
-fn bi_web_params_iter(mut vm: Vm, this_val: Slot, kind: u64) -> Slot {
+priv fn bi_web_params_iter(mut vm: Vm, this_val: Slot, kind: u64) -> Slot {
     let list_opt: Option<Vec<KeyValPair>> = bi_web_params_entries(mut vm, this_val, "entries")
     if list_opt is .None { return SLOT_UNDEF }
     let entries: Vec<KeyValPair> = if list_opt is .Some(v) { v } else { return SLOT_UNDEF }
@@ -3269,7 +3270,7 @@ fn bi_web_params_iter(mut vm: Vm, this_val: Slot, kind: u64) -> Slot {
 }
 
 // Stable sort of entries by key.
-fn bi_web_stable_sort(mut entries: Vec<KeyValPair>) {
+priv fn bi_web_stable_sort(mut entries: Vec<KeyValPair>) {
     let n: u64 = entries.len()
     let i: u64 = 1u64
     while i < n {
@@ -3287,7 +3288,7 @@ fn bi_web_stable_sort(mut entries: Vec<KeyValPair>) {
 }
 
 // URLSearchParams.append, delete, get, getAll, has, set and sort.
-fn bi_web_params_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_params_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = if native_id == BI_WEB_PARAMS_APPEND { "append" } else if native_id == BI_WEB_PARAMS_DELETE { "delete" } else if native_id == BI_WEB_PARAMS_GET { "get" } else if native_id == BI_WEB_PARAMS_GET_ALL { "getAll" } else if native_id == BI_WEB_PARAMS_HAS { "has" } else if native_id == BI_WEB_PARAMS_SET { "set" } else { "sort" }
     if native_id == BI_WEB_PARAMS_APPEND || native_id == BI_WEB_PARAMS_SET {
         if args.len() < 2u64 {
@@ -3405,7 +3406,7 @@ fn bi_web_params_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Sl
 }
 
 // URLSearchParams.forEach.
-fn bi_web_params_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_params_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_web_arg(args, 0u64)
     if !vm_require_callback(mut vm, cb, "URLSearchParams.forEach") { return SLOT_UNDEF }
     let this_arg: Slot = bi_web_arg(args, 1u64)
@@ -3425,7 +3426,7 @@ fn bi_web_params_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
 }
 
 // URLSearchParams.toString.
-fn bi_web_params_to_string(mut vm: Vm, this_val: Slot) -> Slot {
+priv fn bi_web_params_to_string(mut vm: Vm, this_val: Slot) -> Slot {
     let list_opt: Option<Vec<KeyValPair>> = bi_web_params_entries(mut vm, this_val, "toString")
     if list_opt is .None { return SLOT_UNDEF }
     let entries: Vec<KeyValPair> = if list_opt is .Some(v) { v } else { return SLOT_UNDEF }
@@ -3438,7 +3439,7 @@ fn bi_web_params_to_string(mut vm: Vm, this_val: Slot) -> Slot {
 // =======================================================================================
 
 // Whether s is a valid header name token.
-fn bi_web_header_name_ok(s: str) -> bool {
+priv fn bi_web_header_name_ok(s: str) -> bool {
     if s.len == 0u64 { return false }
     let i: u64 = 0u64
     while i < s.len {
@@ -3451,7 +3452,7 @@ fn bi_web_header_name_ok(s: str) -> bool {
 }
 
 // Trim leading and trailing ASCII whitespace of a header value.
-fn bi_web_header_trim(s: str) -> str {
+priv fn bi_web_header_trim(s: str) -> str {
     let start: u64 = 0u64
     while start < s.len {
         let b: u8 = s.byte(start)
@@ -3466,7 +3467,7 @@ fn bi_web_header_trim(s: str) -> str {
 }
 
 // Whether a header value has no NUL, CR, LF or non-Latin1 bytes (> 0xFF).
-fn bi_web_header_value_ok(s: str) -> bool {
+priv fn bi_web_header_value_ok(s: str) -> bool {
     let i: u64 = 0u64
     while i < s.len {
         let b: u8 = s.byte(i)
@@ -3484,7 +3485,7 @@ fn bi_web_header_value_ok(s: str) -> bool {
 }
 
 // Formats a StrId with lone surrogates escaped as \uXXXX for header error messages.
-fn bi_web_header_show_id(vm: Vm, sid: u32) -> str {
+priv fn bi_web_header_show_id(vm: Vm, sid: u32) -> str {
     let units: Vec<u16> = str_to_utf16(vm.strs, sid)
     let out: str = ""
     let hex: str = "0123456789abcdef"
@@ -3533,7 +3534,7 @@ fn bi_web_header_show_id(vm: Vm, sid: u32) -> str {
 }
 
 // Throws TypeError with message preserving raw UTF-16 units (e.g. lone surrogates) from `ksid`.
-fn bi_web_throw_bad_header_name_id(mut vm: Vm, ksid: u32) {
+priv fn bi_web_throw_bad_header_name_id(mut vm: Vm, ksid: u32) {
     let pre: Vec<u16> = str_utf8_to_utf16("Invalid header name: '")
     let mid: Vec<u16> = str_to_utf16(vm.strs, ksid)
     let i: u64 = 0u64
@@ -3549,7 +3550,7 @@ fn bi_web_throw_bad_header_name_id(mut vm: Vm, ksid: u32) {
 }
 
 // Validate and normalize one header pair; None after a TypeError.
-fn bi_web_header_pair(mut vm: Vm, key: str, val: str) -> Option<KeyValPair> {
+priv fn bi_web_header_pair(mut vm: Vm, key: str, val: str) -> Option<KeyValPair> {
     let name: str = bi_web_lower_ascii(key)
     if !bi_web_header_name_ok(name) {
         vm_throw_type(mut vm, "Invalid header name: '${key}'")
@@ -3564,7 +3565,7 @@ fn bi_web_header_pair(mut vm: Vm, key: str, val: str) -> Option<KeyValPair> {
 }
 
 // Append a validated pair to an entries list.
-fn bi_web_headers_append(mut entries: Vec<KeyValPair>, pair: KeyValPair) {
+priv fn bi_web_headers_append(mut entries: Vec<KeyValPair>, pair: KeyValPair) {
     let i: u64 = 0u64
     while i < entries.len() {
         if entries[i].key == pair.key && pair.key != "set-cookie" {
@@ -3578,7 +3579,7 @@ fn bi_web_headers_append(mut entries: Vec<KeyValPair>, pair: KeyValPair) {
 }
 
 // new Headers(init).
-fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "Headers is not callable without new")
         return SLOT_UNDEF
@@ -3682,7 +3683,7 @@ fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs
 }
 
 // The entries of a Headers receiver.
-fn bi_web_headers_entries(mut vm: Vm, this_val: Slot, name: str) -> Option<Vec<KeyValPair>> {
+priv fn bi_web_headers_entries(mut vm: Vm, this_val: Slot, name: str) -> Option<Vec<KeyValPair>> {
     let hid_opt: Option<u32> = bi_web_headers_of(vm, this_val)
     if hid_opt is .None {
         let msg: str = bi_web_concat3("Headers.prototype.", name, " called on an incompatible receiver")
@@ -3702,13 +3703,13 @@ fn bi_web_headers_entries(mut vm: Vm, this_val: Slot, name: str) -> Option<Vec<K
 }
 
 // Write a Headers entries list.
-fn bi_web_headers_set_entries(mut vm: Vm, hid: u32, move entries: Vec<KeyValPair>) {
+priv fn bi_web_headers_set_entries(mut vm: Vm, hid: u32, move entries: Vec<KeyValPair>) {
     let p: u64 = vm.heap.objs[hid.to_u64()].payload.to_u64()
     vm.heap.headers[p].entries = entries
 }
 
 // Join every value of name with a comma.
-fn bi_web_headers_join(entries: Vec<KeyValPair>, name: str) -> str {
+priv fn bi_web_headers_join(entries: Vec<KeyValPair>, name: str) -> str {
     let out: str = std.text.with_capacity(16u64)
     let first: bool = true
     let i: u64 = 0u64
@@ -3724,7 +3725,7 @@ fn bi_web_headers_join(entries: Vec<KeyValPair>, name: str) -> str {
 }
 
 // Whether name appears.
-fn bi_web_headers_has_name(entries: Vec<KeyValPair>, name: str) -> bool {
+priv fn bi_web_headers_has_name(entries: Vec<KeyValPair>, name: str) -> bool {
     let i: u64 = 0u64
     while i < entries.len() {
         if entries[i].key == name { return true }
@@ -3734,7 +3735,7 @@ fn bi_web_headers_has_name(entries: Vec<KeyValPair>, name: str) -> bool {
 }
 
 // Order indices sorted by header name.
-fn bi_web_headers_order(entries: Vec<KeyValPair>) -> Vec<u32> {
+priv fn bi_web_headers_order(entries: Vec<KeyValPair>) -> Vec<u32> {
     let order: Vec<u32> = Vec.new<u32>()
     let i: u64 = 0u64
     while i < entries.len() {
@@ -3761,7 +3762,7 @@ fn bi_web_headers_order(entries: Vec<KeyValPair>) -> Vec<u32> {
 }
 
 // Headers.append, delete, get, has and set.
-fn bi_web_headers_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_headers_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let name: str = if native_id == BI_WEB_HEADERS_APPEND { "append" } else if native_id == BI_WEB_HEADERS_DELETE { "delete" } else if native_id == BI_WEB_HEADERS_GET { "get" } else if native_id == BI_WEB_HEADERS_HAS { "has" } else { "set" }
     if native_id == BI_WEB_HEADERS_APPEND || native_id == BI_WEB_HEADERS_SET {
         if args.len() < 2u64 {
@@ -3840,7 +3841,7 @@ fn bi_web_headers_method(mut vm: Vm, native_id: u32, this_val: Slot, args: Vec<S
 }
 
 // Headers.getSetCookie: an array of every set-cookie value.
-fn bi_web_headers_set_cookie(mut vm: Vm, this_val: Slot) -> Slot {
+priv fn bi_web_headers_set_cookie(mut vm: Vm, this_val: Slot) -> Slot {
     let list_opt: Option<Vec<KeyValPair>> = bi_web_headers_entries(mut vm, this_val, "getSetCookie")
     if list_opt is .None { return SLOT_UNDEF }
     let entries: Vec<KeyValPair> = if list_opt is .Some(v) { v } else { return SLOT_UNDEF }
@@ -3856,7 +3857,7 @@ fn bi_web_headers_set_cookie(mut vm: Vm, this_val: Slot) -> Slot {
 }
 
 // Headers.keys, values and entries iterators.
-fn bi_web_headers_iter(mut vm: Vm, this_val: Slot, kind: u64) -> Slot {
+priv fn bi_web_headers_iter(mut vm: Vm, this_val: Slot, kind: u64) -> Slot {
     let list_opt: Option<Vec<KeyValPair>> = bi_web_headers_entries(mut vm, this_val, "entries")
     if list_opt is .None { return SLOT_UNDEF }
     let entries: Vec<KeyValPair> = if list_opt is .Some(v) { v } else { return SLOT_UNDEF }
@@ -3883,7 +3884,7 @@ fn bi_web_headers_iter(mut vm: Vm, this_val: Slot, kind: u64) -> Slot {
 }
 
 // Headers.forEach.
-fn bi_web_headers_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_web_headers_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let cb: Slot = bi_web_arg(args, 0u64)
     if !vm_require_callback(mut vm, cb, "Headers.forEach") { return SLOT_UNDEF }
     let this_arg: Slot = bi_web_arg(args, 1u64)
@@ -3910,7 +3911,7 @@ fn bi_web_headers_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
 
 // crypto.randomUUID.
 @overflow(wrap)
-fn bi_web_random_uuid(mut vm: Vm) -> Slot {
+priv fn bi_web_random_uuid(mut vm: Vm) -> Slot {
     if !vm_check_random(mut vm) { return SLOT_UNDEF }
     let hi: u64 = vm_next_rand_u64(mut vm)
     let lo: u64 = vm_next_rand_u64(mut vm)
@@ -3931,8 +3932,8 @@ fn bi_web_random_uuid(mut vm: Vm) -> Slot {
     i = 0u64
     while i < 16u64 {
         if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push_byte(45u8) }
-        out.push_byte(bi_web_hex_lower(bytes[i] >> 4u8))
-        out.push_byte(bi_web_hex_lower(bytes[i] & 15u8))
+        out.push_byte(bi_web_hex_lower(bytes[i] >> 4u8) & 127u8)
+        out.push_byte(bi_web_hex_lower(bytes[i] & 15u8) & 127u8)
         i = i + 1u64
     }
     bi_web_str_slot(mut vm, out)
@@ -3940,7 +3941,7 @@ fn bi_web_random_uuid(mut vm: Vm) -> Slot {
 
 // crypto.getRandomValues.
 @overflow(wrap)
-fn bi_web_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot {
+priv fn bi_web_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot {
     if !vm_check_random(mut vm) { return SLOT_UNDEF }
     let target: Slot = bi_web_arg(args, 0u64)
     if !val_is_obj(target) {
@@ -3988,7 +3989,7 @@ fn bi_web_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot {
 // =======================================================================================
 
 // The Error prototype for a stored error name.
-fn bi_web_error_proto(vm: Vm, name_id: u32) -> u32 {
+priv fn bi_web_error_proto(vm: Vm, name_id: u32) -> u32 {
     let t: str = str_get_utf8(vm.strs, name_id)
     if t == "TypeError" { return vm.protos.type_error_proto }
     if t == "RangeError" { return vm.protos.range_error_proto }
@@ -4001,12 +4002,12 @@ fn bi_web_error_proto(vm: Vm, name_id: u32) -> u32 {
 }
 
 // Throw the DataCloneError.
-fn bi_web_throw_clone(mut vm: Vm) {
+priv fn bi_web_throw_clone(mut vm: Vm) {
     vm_throw_err(mut vm, "Error", "DataCloneError: the value could not be cloned.")
 }
 
 // Deep-clone one value; None after a thrown DataCloneError.
-fn bi_web_clone_value(mut vm: Vm, v: Slot, mut seen: Map<u32, Slot>) -> Option<Slot> {
+priv fn bi_web_clone_value(mut vm: Vm, v: Slot, mut seen: Map<u32, Slot>) -> Option<Slot> {
     if val_is_sym(v) {
         bi_web_throw_clone(mut vm)
         return .None
@@ -4185,7 +4186,7 @@ fn bi_web_clone_value(mut vm: Vm, v: Slot, mut seen: Map<u32, Slot>) -> Option<S
 }
 
 // structuredClone(value).
-fn bi_web_structured_clone(mut vm: Vm, args: Vec<Slot>) -> Slot {
+priv fn bi_web_structured_clone(mut vm: Vm, args: Vec<Slot>) -> Slot {
     if args.len() == 0u64 {
         vm_throw_type(mut vm, "structuredClone requires 1 argument")
         return SLOT_UNDEF
@@ -4202,7 +4203,7 @@ fn bi_web_structured_clone(mut vm: Vm, args: Vec<Slot>) -> Slot {
 // =======================================================================================
 
 // A native function slot.
-fn bi_web_new_native(mut vm: Vm, name: str, native_id: u32, data: i64, length: u8, is_ctor: bool) -> Slot {
+priv fn bi_web_new_native(mut vm: Vm, name: str, native_id: u32, data: i64, length: u8, is_ctor: bool) -> Slot {
     let name_id: u32 = str_intern(mut vm.strs, name)
     let fp: i32 = vm.protos.function_proto.to_i32()
     let oid: u32 = heap_alloc_native(mut vm.heap, fp, native_id, name_id, length, is_ctor, false, 0u32)
@@ -4213,25 +4214,25 @@ fn bi_web_new_native(mut vm: Vm, name: str, native_id: u32, data: i64, length: u
 }
 
 // A string-keyed property.
-fn bi_web_def(mut vm: Vm, obj_id: u32, name: str, val: Slot, flags: u8) {
+priv fn bi_web_def(mut vm: Vm, obj_id: u32, name: str, val: Slot, flags: u8) {
     let k: u32 = str_intern(mut vm.strs, name)
     obj_define_prop(mut vm.heap, obj_id, k, false, val, flags)
 }
 
 // A Symbol-keyed property.
-fn bi_web_def_sym(mut vm: Vm, obj_id: u32, sym_id: u32, val: Slot, flags: u8) {
+priv fn bi_web_def_sym(mut vm: Vm, obj_id: u32, sym_id: u32, val: Slot, flags: u8) {
     obj_define_prop(mut vm.heap, obj_id, sym_id, true, val, flags)
 }
 
 // A prototype object for a constructor, allocated when the VM left it unset.
-fn bi_web_proto_for(mut vm: Vm, current: u32) -> u32 {
+priv fn bi_web_proto_for(mut vm: Vm, current: u32) -> u32 {
     if current != vm.protos.object_proto { return current }
     let object_proto: i32 = vm.protos.object_proto.to_i32()
     heap_alloc_obj(mut vm.heap, KIND_ORDINARY, object_proto, 0u32)
 }
 
 // RegExp setup.
-fn bi_re_setup(mut vm: Vm) {
+priv fn bi_re_setup(mut vm: Vm) {
     let current: u32 = vm.protos.regexp_proto
     let rp: u32 = bi_web_proto_for(mut vm, current)
     vm.protos.regexp_proto = rp
@@ -4262,7 +4263,7 @@ fn bi_re_setup(mut vm: Vm) {
 }
 
 // URI function setup.
-fn bi_web_setup_uri(mut vm: Vm) {
+priv fn bi_web_setup_uri(mut vm: Vm) {
     let encode_uri: Slot = bi_web_new_native(mut vm, "encodeURI", BI_WEB_URI, 0i64, 1u8, false)
     vm_define_global(mut vm, "encodeURI", encode_uri)
     let encode_part: Slot = bi_web_new_native(mut vm, "encodeURIComponent", BI_WEB_URI, 1i64, 1u8, false)
@@ -4274,7 +4275,7 @@ fn bi_web_setup_uri(mut vm: Vm) {
 }
 
 // URL setup.
-fn bi_web_setup_url(mut vm: Vm) {
+priv fn bi_web_setup_url(mut vm: Vm) {
     let current: u32 = vm.protos.url_proto
     let up: u32 = bi_web_proto_for(mut vm, current)
     vm.protos.url_proto = up
@@ -4308,7 +4309,7 @@ fn bi_web_setup_url(mut vm: Vm) {
 }
 
 // URLSearchParams setup.
-fn bi_web_setup_params(mut vm: Vm) {
+priv fn bi_web_setup_params(mut vm: Vm) {
     let current: u32 = vm.protos.search_params_proto
     let sp: u32 = bi_web_proto_for(mut vm, current)
     vm.protos.search_params_proto = sp
@@ -4342,7 +4343,7 @@ fn bi_web_setup_params(mut vm: Vm) {
 }
 
 // Headers setup.
-fn bi_web_setup_headers(mut vm: Vm) {
+priv fn bi_web_setup_headers(mut vm: Vm) {
     let current: u32 = vm.protos.headers_proto
     let hp: u32 = bi_web_proto_for(mut vm, current)
     vm.protos.headers_proto = hp
@@ -4373,7 +4374,7 @@ fn bi_web_setup_headers(mut vm: Vm) {
 }
 
 // crypto setup.
-fn bi_web_setup_crypto(mut vm: Vm) {
+priv fn bi_web_setup_crypto(mut vm: Vm) {
     let proto: i32 = vm.protos.object_proto.to_i32()
     let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
     vm_define_native_method(mut vm, oid, "randomUUID", BI_WEB_CRYPTO_UUID, 0i64, 0u8)
@@ -4382,13 +4383,13 @@ fn bi_web_setup_crypto(mut vm: Vm) {
 }
 
 // structuredClone setup.
-fn bi_web_setup_clone(mut vm: Vm) {
+priv fn bi_web_setup_clone(mut vm: Vm) {
     let slot: Slot = bi_web_new_native(mut vm, "structuredClone", BI_WEB_STRUCTURED_CLONE, 0i64, 1u8, false)
     vm_define_global(mut vm, "structuredClone", slot)
 }
 
 // Register every built-in of this module.
-fn bi_re_web_setup(mut vm: Vm) {
+priv fn bi_re_web_setup(mut vm: Vm) {
     bi_re_setup(mut vm)
     bi_web_setup_uri(mut vm)
     bi_web_setup_url(mut vm)
@@ -4403,7 +4404,7 @@ fn bi_re_web_setup(mut vm: Vm) {
 // =======================================================================================
 
 // Run one native of the 700..=799 range.
-fn bi_re_web_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_re_web_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if native_id == BI_RE_CTOR { return bi_re_ctor(mut vm, args, is_ctor) }
     if native_id == BI_RE_PROTO_EXEC { return bi_re_proto_exec(mut vm, this_val, args, false) }
     if native_id == BI_RE_PROTO_TEST { return bi_re_proto_exec(mut vm, this_val, args, true) }

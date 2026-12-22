@@ -103,7 +103,7 @@ priv const PERF_SIMD_REV8: [u8; 16] = [
 /// Fill `dst[at .. at + count)` with `val`: one `u8x32.store` per 32 bytes, one `u8x16.store`
 /// for the 16-byte remainder, then fewer than 16 scalar stores.
 @overflow(wrap)
-fn perf_simd_fill_u8(mut dst: [u8], at: u64, count: u64, val: u8) {
+priv fn perf_simd_fill_u8(mut dst: [u8], at: u64, count: u64, val: u8) {
     if count == 0u64 { return };
     if at > dst.len { return };
     if count > dst.len - at { return };
@@ -127,7 +127,7 @@ fn perf_simd_fill_u8(mut dst: [u8], at: u64, count: u64, val: u8) {
 /// Fill `count_elems` little-endian `u32` elements at byte `at`: one `u32x4.store` per 16 bytes,
 /// then the sub-16-byte remainder as four scalar stores per element.
 @overflow(wrap)
-fn perf_simd_fill_u32(mut dst: [u8], at: u64, count_elems: u64, val: u32) {
+priv fn perf_simd_fill_u32(mut dst: [u8], at: u64, count_elems: u64, val: u32) {
     if count_elems == 0u64 { return };
     if at > dst.len { return };
     if count_elems > (dst.len - at) / 4u64 { return };
@@ -159,7 +159,7 @@ fn perf_simd_fill_u32(mut dst: [u8], at: u64, count_elems: u64, val: u32) {
 /// Per 16 source bytes: one load, two nibble masks, two table swizzles and two interleave
 /// swizzle pairs, stored as two 16-byte digit blocks. The `n % 16` tail stays scalar.
 @overflow(wrap)
-fn perf_simd_hex_encode(src: [u8], mut out: std.bytes.Bytes) {
+priv fn perf_simd_hex_encode(src: [u8], mut out: std.bytes.Bytes) {
     let n: u64 = src.len;
     if n == 0u64 { return };
     out.reserve(n * 2u64);
@@ -217,7 +217,7 @@ priv fn perf_simd_b64_digit(v: u8, url: bool) -> u8 {
 /// them into 16 sextets, and five vector selects map the whole block to ASCII at once. Groups
 /// past the 16-byte load window, and the final 1 or 2 bytes, take the scalar path.
 @overflow(wrap)
-fn perf_simd_b64_encode(src: [u8], url_safe: bool, omit_pad: bool, mut out: std.bytes.Bytes) {
+priv fn perf_simd_b64_encode(src: [u8], url_safe: bool, omit_pad: bool, mut out: std.bytes.Bytes) {
     let n: u64 = src.len;
     if n == 0u64 { return };
     out.reserve((n / 3u64) * 4u64 + 4u64);
@@ -289,7 +289,7 @@ fn perf_simd_b64_encode(src: [u8], url_safe: bool, omit_pad: bool, mut out: std.
 /// Append one `u16` per byte of `src` (`out[k] == src[k]`, latin-1 widening), 16 elements per
 /// unrolled step from two 8-byte word loads, after one `reserve` for the whole run.
 @overflow(wrap)
-fn perf_simd_ascii_to_u16(src: [u8], mut out: Vec<u16>) {
+priv fn perf_simd_ascii_to_u16(src: [u8], mut out: Vec<u16>) {
     let n: u64 = src.len;
     if n == 0u64 { return };
     out.reserve(n);
@@ -328,7 +328,7 @@ fn perf_simd_ascii_to_u16(src: [u8], mut out: Vec<u16>) {
 /// Byte-swap 16 bytes per `u8x16` load/swizzle/store; the last whole 2-byte word and a possible
 /// trailing byte take the scalar path.
 @overflow(wrap)
-fn perf_simd_swap16(mut dst: [u8], at: u64, byte_len: u64) {
+priv fn perf_simd_swap16(mut dst: [u8], at: u64, byte_len: u64) {
     if byte_len < 2u64 { return };
     if at > dst.len { return };
     if byte_len > dst.len - at { return };
@@ -349,7 +349,7 @@ fn perf_simd_swap16(mut dst: [u8], at: u64, byte_len: u64) {
 
 /// Byte-swap whole 32-bit words in place: 16 bytes per `u8x16` swizzle, then whole words.
 @overflow(wrap)
-fn perf_simd_swap32(mut dst: [u8], at: u64, byte_len: u64) {
+priv fn perf_simd_swap32(mut dst: [u8], at: u64, byte_len: u64) {
     if byte_len < 4u64 { return };
     if at > dst.len { return };
     if byte_len > dst.len - at { return };
@@ -375,7 +375,7 @@ fn perf_simd_swap32(mut dst: [u8], at: u64, byte_len: u64) {
 
 /// Byte-swap whole 64-bit words in place: 16 bytes per `u8x16` swizzle, then whole words.
 @overflow(wrap)
-fn perf_simd_swap64(mut dst: [u8], at: u64, byte_len: u64) {
+priv fn perf_simd_swap64(mut dst: [u8], at: u64, byte_len: u64) {
     if byte_len < 8u64 { return };
     if at > dst.len { return };
     if byte_len > dst.len - at { return };

@@ -10,107 +10,107 @@ namespace ps;
 // Native ids (500..=599)
 // ---------------------------------------------------------------------------
 
-const BI_MAP_CTOR: u32 = 500u32
-const BI_MAP_STATIC: u32 = 501u32
-const BI_MAP_PROTO: u32 = 502u32
-const BI_MAP_SIZE: u32 = 503u32
-const BI_SET_CTOR: u32 = 504u32
-const BI_SET_PROTO: u32 = 505u32
-const BI_SET_SIZE: u32 = 506u32
-const BI_WEAKMAP_CTOR: u32 = 507u32
-const BI_WEAKMAP_PROTO: u32 = 508u32
-const BI_WEAKSET_CTOR: u32 = 509u32
-const BI_WEAKSET_PROTO: u32 = 510u32
-const BI_BIGINT_CALL: u32 = 511u32
-const BI_BIGINT_STATIC: u32 = 512u32
-const BI_BIGINT_PROTO: u32 = 513u32
-const BI_DATE_CTOR: u32 = 514u32
-const BI_DATE_STATIC: u32 = 515u32
-const BI_DATE_PROTO: u32 = 516u32
-const BI_DATE_GETTER: u32 = 517u32
-const BI_DATE_SETTER: u32 = 518u32
-const BI_DATE_PRIMITIVE: u32 = 519u32
+priv const BI_MAP_CTOR: u32 = 500u32
+priv const BI_MAP_STATIC: u32 = 501u32
+priv const BI_MAP_PROTO: u32 = 502u32
+priv const BI_MAP_SIZE: u32 = 503u32
+priv const BI_SET_CTOR: u32 = 504u32
+priv const BI_SET_PROTO: u32 = 505u32
+priv const BI_SET_SIZE: u32 = 506u32
+priv const BI_WEAKMAP_CTOR: u32 = 507u32
+priv const BI_WEAKMAP_PROTO: u32 = 508u32
+priv const BI_WEAKSET_CTOR: u32 = 509u32
+priv const BI_WEAKSET_PROTO: u32 = 510u32
+priv const BI_BIGINT_CALL: u32 = 511u32
+priv const BI_BIGINT_STATIC: u32 = 512u32
+priv const BI_BIGINT_PROTO: u32 = 513u32
+priv const BI_DATE_CTOR: u32 = 514u32
+priv const BI_DATE_STATIC: u32 = 515u32
+priv const BI_DATE_PROTO: u32 = 516u32
+priv const BI_DATE_GETTER: u32 = 517u32
+priv const BI_DATE_SETTER: u32 = 518u32
+priv const BI_DATE_PRIMITIVE: u32 = 519u32
 
 // Map.prototype operations (`data`).
-const BI_MP_GET: u64 = 0u64
-const BI_MP_HAS: u64 = 1u64
-const BI_MP_SET: u64 = 2u64
-const BI_MP_GET_OR_INSERT: u64 = 3u64
-const BI_MP_GET_OR_INSERT_COMPUTED: u64 = 4u64
-const BI_MP_DELETE: u64 = 5u64
-const BI_MP_CLEAR: u64 = 6u64
-const BI_MP_KEYS: u64 = 7u64
-const BI_MP_VALUES: u64 = 8u64
-const BI_MP_ENTRIES: u64 = 9u64
-const BI_MP_FOR_EACH: u64 = 10u64
+priv const BI_MP_GET: u64 = 0u64
+priv const BI_MP_HAS: u64 = 1u64
+priv const BI_MP_SET: u64 = 2u64
+priv const BI_MP_GET_OR_INSERT: u64 = 3u64
+priv const BI_MP_GET_OR_INSERT_COMPUTED: u64 = 4u64
+priv const BI_MP_DELETE: u64 = 5u64
+priv const BI_MP_CLEAR: u64 = 6u64
+priv const BI_MP_KEYS: u64 = 7u64
+priv const BI_MP_VALUES: u64 = 8u64
+priv const BI_MP_ENTRIES: u64 = 9u64
+priv const BI_MP_FOR_EACH: u64 = 10u64
 
 // Set.prototype operations (`data`).
-const BI_SP_HAS: u64 = 0u64
-const BI_SP_ADD: u64 = 1u64
-const BI_SP_DELETE: u64 = 2u64
-const BI_SP_CLEAR: u64 = 3u64
-const BI_SP_VALUES: u64 = 4u64
-const BI_SP_ENTRIES: u64 = 5u64
-const BI_SP_FOR_EACH: u64 = 6u64
-const BI_SP_UNION: u64 = 7u64
-const BI_SP_INTERSECTION: u64 = 8u64
-const BI_SP_DIFFERENCE: u64 = 9u64
-const BI_SP_SYMMETRIC_DIFFERENCE: u64 = 10u64
-const BI_SP_IS_SUBSET_OF: u64 = 11u64
-const BI_SP_IS_SUPERSET_OF: u64 = 12u64
-const BI_SP_IS_DISJOINT_FROM: u64 = 13u64
+priv const BI_SP_HAS: u64 = 0u64
+priv const BI_SP_ADD: u64 = 1u64
+priv const BI_SP_DELETE: u64 = 2u64
+priv const BI_SP_CLEAR: u64 = 3u64
+priv const BI_SP_VALUES: u64 = 4u64
+priv const BI_SP_ENTRIES: u64 = 5u64
+priv const BI_SP_FOR_EACH: u64 = 6u64
+priv const BI_SP_UNION: u64 = 7u64
+priv const BI_SP_INTERSECTION: u64 = 8u64
+priv const BI_SP_DIFFERENCE: u64 = 9u64
+priv const BI_SP_SYMMETRIC_DIFFERENCE: u64 = 10u64
+priv const BI_SP_IS_SUBSET_OF: u64 = 11u64
+priv const BI_SP_IS_SUPERSET_OF: u64 = 12u64
+priv const BI_SP_IS_DISJOINT_FROM: u64 = 13u64
 
 // WeakMap.prototype operations.
-const BI_WMP_GET: u64 = 0u64
-const BI_WMP_HAS: u64 = 1u64
-const BI_WMP_SET: u64 = 2u64
-const BI_WMP_DELETE: u64 = 3u64
-const BI_WMP_GET_OR_INSERT: u64 = 4u64
-const BI_WMP_GET_OR_INSERT_COMPUTED: u64 = 5u64
+priv const BI_WMP_GET: u64 = 0u64
+priv const BI_WMP_HAS: u64 = 1u64
+priv const BI_WMP_SET: u64 = 2u64
+priv const BI_WMP_DELETE: u64 = 3u64
+priv const BI_WMP_GET_OR_INSERT: u64 = 4u64
+priv const BI_WMP_GET_OR_INSERT_COMPUTED: u64 = 5u64
 
 // WeakSet.prototype operations.
-const BI_WSP_HAS: u64 = 0u64
-const BI_WSP_ADD: u64 = 1u64
-const BI_WSP_DELETE: u64 = 2u64
+priv const BI_WSP_HAS: u64 = 0u64
+priv const BI_WSP_ADD: u64 = 1u64
+priv const BI_WSP_DELETE: u64 = 2u64
 
 // BigInt statics and prototype operations.
-const BI_BIG_AS_INT_N: u64 = 0u64
-const BI_BIG_AS_UINT_N: u64 = 1u64
+priv const BI_BIG_AS_INT_N: u64 = 0u64
+priv const BI_BIG_AS_UINT_N: u64 = 1u64
 
-const BI_BP_TO_STRING: u64 = 0u64
-const BI_BP_VALUE_OF: u64 = 1u64
-const BI_BP_TO_LOCALE: u64 = 2u64
+priv const BI_BP_TO_STRING: u64 = 0u64
+priv const BI_BP_VALUE_OF: u64 = 1u64
+priv const BI_BP_TO_LOCALE: u64 = 2u64
 
 // Date statics and prototype operations.
-const BI_DS_NOW: u64 = 0u64
-const BI_DS_UTC: u64 = 1u64
-const BI_DS_PARSE: u64 = 2u64
+priv const BI_DS_NOW: u64 = 0u64
+priv const BI_DS_UTC: u64 = 1u64
+priv const BI_DS_PARSE: u64 = 2u64
 
-const BI_DP_GET_TIME: u64 = 0u64
-const BI_DP_VALUE_OF: u64 = 1u64
-const BI_DP_TO_ISO: u64 = 2u64
-const BI_DP_TO_JSON: u64 = 3u64
-const BI_DP_TO_STRING: u64 = 4u64
-const BI_DP_TO_DATE_STRING: u64 = 5u64
-const BI_DP_TO_TIME_STRING: u64 = 6u64
-const BI_DP_TO_UTC_STRING: u64 = 7u64
-const BI_DP_TO_GMT_STRING: u64 = 8u64
-const BI_DP_TO_LOCALE_STRING: u64 = 9u64
-const BI_DP_TO_LOCALE_DATE: u64 = 10u64
-const BI_DP_TO_LOCALE_TIME: u64 = 11u64
-const BI_DP_GET_TZ_OFFSET: u64 = 12u64
+priv const BI_DP_GET_TIME: u64 = 0u64
+priv const BI_DP_VALUE_OF: u64 = 1u64
+priv const BI_DP_TO_ISO: u64 = 2u64
+priv const BI_DP_TO_JSON: u64 = 3u64
+priv const BI_DP_TO_STRING: u64 = 4u64
+priv const BI_DP_TO_DATE_STRING: u64 = 5u64
+priv const BI_DP_TO_TIME_STRING: u64 = 6u64
+priv const BI_DP_TO_UTC_STRING: u64 = 7u64
+priv const BI_DP_TO_GMT_STRING: u64 = 8u64
+priv const BI_DP_TO_LOCALE_STRING: u64 = 9u64
+priv const BI_DP_TO_LOCALE_DATE: u64 = 10u64
+priv const BI_DP_TO_LOCALE_TIME: u64 = 11u64
+priv const BI_DP_GET_TZ_OFFSET: u64 = 12u64
 
 /// How many arguments each Date setter reads, in `bi_date_setter_name` order.
-const BI_DATE_SETTER_LENS: [u8; 15] = [1u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8]
+priv const BI_DATE_SETTER_LENS: [u8; 15] = [1u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8]
 
-const BI_MS_PER_DAY: f64 = 86400000.0
-const BI_DATE_MAX_ABS: f64 = 8.64e15
+priv const BI_MS_PER_DAY: f64 = 86400000.0
+priv const BI_DATE_MAX_ABS: f64 = 8.64e15
 
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
 
-fn bi_col_setup(mut vm: Vm) {
+priv fn bi_col_setup(mut vm: Vm) {
     bi_col_setup_map(mut vm)
     bi_col_setup_set(mut vm)
     bi_col_setup_weakmap(mut vm)
@@ -280,7 +280,7 @@ priv fn bi_col_setup_date(mut vm: Vm) {
 // Dispatch
 // ---------------------------------------------------------------------------
 
-fn bi_col_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_col_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     // `Map.prototype` and `Set.prototype` come first: `map.set`/`map.get`/`set.add` run in tight
     // loops, so they are one compare away instead of nineteen.
     if native_id == BI_MAP_PROTO {
@@ -845,7 +845,7 @@ priv fn bi_col_map_size(mut vm: Vm, this_val: Slot) -> Slot {
 /// A `Map.prototype` `get`/`has`/`set`/`delete` call answered from the receiver's omap directly:
 /// no argument vector and no method-name lookup, and `.None` when the receiver is not a live `Map`
 /// or `op` names another method, so the caller falls back to `bi_col_map_proto` for its error.
-fn bi_col_map_direct(mut vm: Vm, op: u64, this_val: Slot, argc: u64, a0: Slot, a1: Slot) -> Option<Slot> {
+priv fn bi_col_map_direct(mut vm: Vm, op: u64, this_val: Slot, argc: u64, a0: Slot, a1: Slot) -> Option<Slot> {
     let p: Option<u32> = bi_col_map_payload(this_val, vm)
     if p is .None { return .None }
     let mp: u32 = if p is .Some(v) { v } else { 0u32 }
@@ -1139,7 +1139,7 @@ priv fn bi_col_set_size(mut vm: Vm, this_val: Slot) -> Slot {
 /// A `Set.prototype` `has`/`add`/`delete` call answered from the receiver's omap directly: no
 /// argument vector and no method-name lookup, and `.None` when the receiver is not a live `Set` or
 /// `op` names another method, so the caller falls back to `bi_col_set_proto` for its error.
-fn bi_col_set_direct(mut vm: Vm, op: u64, this_val: Slot, argc: u64, a0: Slot) -> Option<Slot> {
+priv fn bi_col_set_direct(mut vm: Vm, op: u64, this_val: Slot, argc: u64, a0: Slot) -> Option<Slot> {
     let p: Option<u32> = bi_col_set_payload(this_val, vm)
     if p is .None { return .None }
     let sp: u32 = if p is .Some(v) { v } else { 0u32 }
@@ -1853,14 +1853,14 @@ priv fn bi_big_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Sl
 // ---------------------------------------------------------------------------
 
 @derive(Copy)
-struct BiDateCivil {
+priv struct BiDateCivil {
     year: i64,
     month: i64,
     date: i64,
 }
 
 @derive(Copy)
-struct BiDateFields {
+priv struct BiDateFields {
     year: i64,
     month: i64,
     date: i64,

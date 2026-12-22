@@ -9,21 +9,21 @@ namespace ps;
 // ---------------------------------------------------------------------------
 
 /// A set of labels, sorted and without duplicates. A label is opaque text to the VM.
-struct ps.Labels {
-    items: Vec<str>
+pub struct ps.Labels {
+    pub items: Vec<str>
 }
 
 /// A labeled part of text: `[start, end)` in UTF-16 code units of the text, with the labels of
 /// that part. Parts are in order and apart; the text between them is plain.
-struct ps.Part {
-    start: u64
-    end: u64
-    labels: ps.Labels
+pub struct ps.Part {
+    pub start: u64
+    pub end: u64
+    pub labels: ps.Labels
 }
 
 /// A value crossing between a VM and its Blood host. A value with labels is `Labeled`, wherever
 /// it is in a tree, and never nested in another `Labeled`.
-enum ps.Value {
+pub enum ps.Value {
     Undefined,
     Null,
     Bool { value: bool },
@@ -48,38 +48,38 @@ enum ps.Value {
     Bytes { data: Vec<u8> },
 }
 
-fn ps.labels(items: Vec<str>) -> ps.Labels {
+pub fn ps.labels(items: Vec<str>) -> ps.Labels {
     ps.Labels { items: lbl_sort_dedup(items) }
 }
 
-fn ps.no_labels() -> ps.Labels {
+pub fn ps.no_labels() -> ps.Labels {
     ps.Labels { items: [] }
 }
 
-fn ps.Labels.contains(l: ps.Labels, label: str) -> bool {
+pub fn ps.Labels.contains(l: ps.Labels, label: str) -> bool {
     lbl_contains(l.items, label)
 }
 
-fn ps.Labels.any_prefixed(l: ps.Labels, prefix: str) -> bool {
+pub fn ps.Labels.any_prefixed(l: ps.Labels, prefix: str) -> bool {
     lbl_any_prefixed(l.items, prefix)
 }
 
-fn ps.Labels.union(a: ps.Labels, b: ps.Labels) -> ps.Labels {
+pub fn ps.Labels.union(a: ps.Labels, b: ps.Labels) -> ps.Labels {
     let all: Vec<str> = []
     for i in 0..a.items.len() { all.push(a.items[i].clone()) }
     for i in 0..b.items.len() { all.push(b.items[i].clone()) }
     ps.labels(all)
 }
 
-fn ps.str(text: str) -> ps.Value {
+pub fn ps.str(text: str) -> ps.Value {
     ps.Value.Str { value: text.clone(), utf16: [] }
 }
 
-fn ps.num(value: f64) -> ps.Value {
+pub fn ps.num(value: f64) -> ps.Value {
     ps.Value.Number { value: value }
 }
 
-fn ps.labeled(move value: ps.Value, move labels: ps.Labels) -> ps.Value {
+pub fn ps.labeled(move value: ps.Value, move labels: ps.Labels) -> ps.Value {
     match value {
         ps.Value.Labeled { value: inner, labels: own, parts } => ps.Value.Labeled {
             value: inner.clone(),
@@ -90,14 +90,14 @@ fn ps.labeled(move value: ps.Value, move labels: ps.Labels) -> ps.Value {
     }
 }
 
-fn ps.Value.unlabeled(v: ps.Value) -> ps.Value {
+pub fn ps.Value.unlabeled(v: ps.Value) -> ps.Value {
     match v {
         ps.Value.Labeled { value, .. } => value.clone(),
         other => other.clone(),
     }
 }
 
-fn ps.Value.text(v: ps.Value) -> Option<str> {
+pub fn ps.Value.text(v: ps.Value) -> Option<str> {
     match v {
         ps.Value.Str { value, .. } => .Some(value.clone()),
         ps.Value.Labeled { value, .. } => ps.Value.text(value),
@@ -110,7 +110,7 @@ fn ps.Value.text(v: ps.Value) -> Option<str> {
 // ---------------------------------------------------------------------------
 
 @derive(Copy)
-enum ps.DecisionKind {
+pub enum ps.DecisionKind {
     Branch,
     Logical,
     Nullish,
@@ -124,60 +124,60 @@ enum ps.DecisionKind {
     Result,
 }
 
-struct ps.Place {
-    module: Option<str>
-    line: u32
-    column: u32
-    known: bool
+pub struct ps.Place {
+    pub module: Option<str>
+    pub line: u32
+    pub column: u32
+    pub known: bool
 }
 
-struct ps.Origin {
-    op: str
-    inputs: Vec<ps.Value>
+pub struct ps.Origin {
+    pub op: str
+    pub inputs: Vec<ps.Value>
 }
 
-struct ps.Decision {
-    kind: ps.DecisionKind
-    labels: ps.Labels
-    at: ps.Place
-    detail: Option<str>
-    value: Option<ps.Value>
-    origin: Option<ps.Origin>
+pub struct ps.Decision {
+    pub kind: ps.DecisionKind
+    pub labels: ps.Labels
+    pub at: ps.Place
+    pub detail: Option<str>
+    pub value: Option<ps.Value>
+    pub origin: Option<ps.Origin>
 }
 
-struct ps.Failure {
-    kind: str
-    message: str
-    suggestions: Vec<str>
+pub struct ps.Failure {
+    pub kind: str
+    pub message: str
+    pub suggestions: Vec<str>
 }
 
-enum ps.Verdict {
+pub enum ps.Verdict {
     Allow,
     Take { answer: bool },
     Abort { failure: ps.Failure },
     Throw { failure: ps.Failure },
 }
 
-struct ps.Derivation {
-    op: str
-    labels: ps.Labels
-    inputs: Vec<ps.Value>
-    result: ps.Value
-    at: ps.Place
+pub struct ps.Derivation {
+    pub op: str
+    pub labels: ps.Labels
+    pub inputs: Vec<ps.Value>
+    pub result: ps.Value
+    pub at: ps.Place
 }
 
-enum ps.Derived {
+pub enum ps.Derived {
     Allow,
     Give { value: ps.Value },
     Abort { failure: ps.Failure },
     Throw { failure: ps.Failure },
 }
 
-fn ps.failure(kind: str, message: str) -> ps.Failure {
+pub fn ps.failure(kind: str, message: str) -> ps.Failure {
     ps.Failure { kind: kind.clone(), message: message.clone(), suggestions: [] }
 }
 
-fn ps.Place.describe(p: ps.Place) -> str {
+pub fn ps.Place.describe(p: ps.Place) -> str {
     let module: str = p.module.clone() ?? "<program>"
     if p.known { "${module}:${p.line}" } else { module }
 }
@@ -186,36 +186,36 @@ fn ps.Place.describe(p: ps.Place) -> str {
 // Host & Secrets services (matching thermite's runtime/host.blood + fetch)
 // ---------------------------------------------------------------------------
 
-enum ps.Return {
+pub enum ps.Return {
     Value { value: ps.Value },
     Throw { value: ps.Value },
     Fail { failure: ps.Failure },
     Interrupt,
 }
 
-enum ps.Resolved {
+pub enum ps.Resolved {
     Bind { global: str, member: str, leading: Vec<ps.Value> },
     Missing { failure: ps.Failure },
 }
 
-enum ps.ModuleSource {
+pub enum ps.ModuleSource {
     Code { name: str, code: str },
     Missing { failure: ps.Failure },
 }
 
-struct ps.FetchHeader {
-    name: str
-    value: str
+pub struct ps.FetchHeader {
+    pub name: str
+    pub value: str
 }
 
-struct ps.FetchRequest {
-    method: str
-    url: str
-    headers: Vec<ps.FetchHeader>
-    body: Vec<u8>
+pub struct ps.FetchRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<ps.FetchHeader>
+    pub body: Vec<u8>
 }
 
-enum ps.FetchResponse {
+pub enum ps.FetchResponse {
     Ok {
         status: u32,
         status_text: str,
@@ -226,7 +226,7 @@ enum ps.FetchResponse {
     Unhandled,
 }
 
-service ps.Host {
+pub service ps.Host {
     fn call(name: str, args: Vec<ps.Value>) -> ps.Return;
     fn decide(d: ps.Decision) -> ps.Verdict;
     fn derive(d: ps.Derivation) -> ps.Derived;
@@ -235,17 +235,17 @@ service ps.Host {
     fn fetch(req: ps.FetchRequest) -> ps.FetchResponse;
 }
 
-enum ps.Piece {
+pub enum ps.Piece {
     Text { bytes: Vec<u8> },
     Secret { bytes: Vec<u8>, json: u64 },
 }
 
-service ps.Secrets {
+pub service ps.Secrets {
     fn split(data: Vec<u8>) -> Option<Vec<ps.Piece>>;
     fn seal(bytes: Vec<u8>) -> str;
 }
 
-layer ps.NoHost: ps.Host {
+pub layer ps.NoHost: ps.Host {
     fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
         ps.Return.Fail { failure: ps.failure("HostFailure", "no host handler registered for '${name}'") }
     }
@@ -260,7 +260,7 @@ layer ps.NoHost: ps.Host {
     fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
 }
 
-layer ps.InternalSecrets: ps.Secrets {
+pub layer ps.InternalSecrets: ps.Secrets {
     fn split(data: Vec<u8>) -> Option<Vec<ps.Piece>> {
         .Some([ps.Piece.Text { bytes: data.clone() }])
     }
@@ -272,76 +272,76 @@ layer ps.InternalSecrets: ps.Secrets {
 // ---------------------------------------------------------------------------
 
 @derive(Copy)
-enum ps.Purpose { Program, Plan, Driver, Fake, Check }
+pub enum ps.Purpose { Program, Plan, Driver, Fake, Check }
 
-enum ps.Mode {
+pub enum ps.Mode {
     Plan { no_clock: str, no_random: str },
     World,
 }
 
-enum ps.Global {
+pub enum ps.Global {
     HostFn { name: str },
     Value { name: str, value: ps.Value },
     Namespace { name: str },
 }
 
-struct ps.Limits {
-    timeout_ms: Option<u64>
-    slice_ms: Option<u64>
-    max_array_length: Option<u64>
-    max_source_bytes: Option<u64>
-    max_value_depth: Option<u64>
-    max_heap_bytes: Option<u64> = .None
-    max_output_bytes: Option<u64> = .None
-    max_steps: Option<u64> = .None
-    max_objects: Option<u64> = .None
-    max_strings: Option<u64> = .None
-    max_result_bytes: Option<u64> = .None
-    names: Option<ps.LimitNames> = .None
+pub struct ps.Limits {
+    pub timeout_ms: Option<u64>
+    pub slice_ms: Option<u64>
+    pub max_array_length: Option<u64>
+    pub max_source_bytes: Option<u64>
+    pub max_value_depth: Option<u64>
+    pub max_heap_bytes: Option<u64> = .None
+    pub max_output_bytes: Option<u64> = .None
+    pub max_steps: Option<u64> = .None
+    pub max_objects: Option<u64> = .None
+    pub max_strings: Option<u64> = .None
+    pub max_result_bytes: Option<u64> = .None
+    pub names: Option<ps.LimitNames> = .None
 }
 
-struct ps.Std {
-    cwd: str
-    user_agent: str
+pub struct ps.Std {
+    pub cwd: str
+    pub user_agent: str
 }
 
-struct ps.RunSpec {
-    purpose: ps.Purpose
-    mode: ps.Mode
-    labels: bool
-    derive_prefixes: Vec<str>
-    globals: Vec<ps.Global>
-    bindings: Vec<ps.Global>
-    limits: ps.Limits
-    std: Option<ps.Std>
-    typescript: bool = false
+pub struct ps.RunSpec {
+    pub purpose: ps.Purpose
+    pub mode: ps.Mode
+    pub labels: bool
+    pub derive_prefixes: Vec<str>
+    pub globals: Vec<ps.Global>
+    pub bindings: Vec<ps.Global>
+    pub limits: ps.Limits
+    pub std: Option<ps.Std>
+    pub typescript: bool = false
 }
 
-struct ps.Script {
-    name: str
-    code: str
+pub struct ps.Script {
+    pub name: str
+    pub code: str
 }
 
-struct ps.RunError {
-    kind: str
-    message: str
-    line: u32
-    column: u32
-    located: bool
-    suggestions: Vec<str>
+pub struct ps.RunError {
+    pub kind: str
+    pub message: str
+    pub line: u32
+    pub column: u32
+    pub located: bool
+    pub suggestions: Vec<str>
 }
 
-enum ps.RunResult {
+pub enum ps.RunResult {
     Done { value: ps.Value },
     Failed { error: ps.RunError },
 }
 
-struct ps.Outcome {
-    result: ps.RunResult
-    logs: Vec<str>
+pub struct ps.Outcome {
+    pub result: ps.RunResult
+    pub logs: Vec<str>
 }
 
-fn ps.limits_default() -> ps.Limits {
+pub fn ps.limits_default() -> ps.Limits {
     ps.Limits {
         timeout_ms: .None,
         slice_ms: .None,
@@ -351,7 +351,7 @@ fn ps.limits_default() -> ps.Limits {
     }
 }
 
-fn ps.run_spec_default() -> ps.RunSpec {
+pub fn ps.run_spec_default() -> ps.RunSpec {
     ps.RunSpec {
         purpose: ps.Purpose.Program,
         mode: ps.Mode.World,
@@ -368,7 +368,7 @@ fn ps.run_spec_default() -> ps.RunSpec {
 // Conversion helpers: Slot <-> ps.Value, ReadSite -> ps.Place, Failure -> Error
 // ---------------------------------------------------------------------------
 
-fn api_decision_kind_from_u8(kind: u8) -> ps.DecisionKind {
+priv fn api_decision_kind_from_u8(kind: u8) -> ps.DecisionKind {
     if kind == DEC_BRANCH { return ps.DecisionKind.Branch }
     if kind == DEC_LOGICAL { return ps.DecisionKind.Logical }
     if kind == DEC_NULLISH { return ps.DecisionKind.Nullish }
@@ -382,7 +382,7 @@ fn api_decision_kind_from_u8(kind: u8) -> ps.DecisionKind {
     ps.DecisionKind.Result
 }
 
-fn api_place_from_site(site: ReadSite) -> ps.Place {
+priv fn api_place_from_site(site: ReadSite) -> ps.Place {
     let mod_opt: Option<str> = if site.module.len > 0u64 && site.module != "<program>" {
         .Some(site.module.clone())
     } else {
@@ -396,7 +396,7 @@ fn api_place_from_site(site: ReadSite) -> ps.Place {
     }
 }
 
-fn api_label_failure_from_ps(f: ps.Failure) -> LabelFailure {
+priv fn api_label_failure_from_ps(f: ps.Failure) -> LabelFailure {
     let sugs: Vec<str> = []
     for i in 0..f.suggestions.len() { sugs.push(f.suggestions[i].clone()) }
     LabelFailure {
@@ -406,7 +406,7 @@ fn api_label_failure_from_ps(f: ps.Failure) -> LabelFailure {
     }
 }
 
-fn api_make_failure_error(mut vm: Vm, f: ps.Failure) -> Slot {
+priv fn api_make_failure_error(mut vm: Vm, f: ps.Failure) -> Slot {
     let kname: str = if f.kind.len > 0u64 { f.kind.clone() } else { "HostFailure" }
     let err: Slot = vm_make_error(mut vm, "Error", f.message)
     if val_is_obj(err) {
@@ -429,7 +429,7 @@ fn api_make_failure_error(mut vm: Vm, f: ps.Failure) -> Slot {
 /// and a byte budget (`budget`). When `strict` is true (host calls / return value), exceeding
 /// `max_depth` or hitting a cycle returns `.Err(msg)`. When `strict` is false (hook copy-out),
 /// overflow/cycle returns `ps.Value.Undefined`.
-fn api_slot_to_value(vm: Vm, s: Slot, max_depth: u32, strict: bool) -> Result<ps.Value, str> {
+priv fn api_slot_to_value(vm: Vm, s: Slot, max_depth: u32, strict: bool) -> Result<ps.Value, str> {
     let budget: u64 = LBL_COPY_BYTES
     let visited: Vec<u32> = []
     api_slot_to_value_rec(vm, s, 0u32, max_depth, strict, mut budget, mut visited)
@@ -701,7 +701,7 @@ priv fn api_slot_to_value_rec(
     res
 }
 
-fn api_origin_from_slot(vm: Vm, s: Slot) -> Option<ps.Origin> {
+priv fn api_origin_from_slot(vm: Vm, s: Slot) -> Option<ps.Origin> {
     if !val_is_lbl(s) { return .None }
     let oid: u64 = val_as_id(s).to_u64()
     if oid >= vm.heap.objs.len() || vm.heap.objs[oid].kind != KIND_LABELED { return .None }
@@ -731,7 +731,7 @@ fn api_origin_from_slot(vm: Vm, s: Slot) -> Option<ps.Origin> {
 
 /// Converts a host `ps.Value` into a VM `Slot`. Refuses `ps.Value.Labeled` with a `TypeError`
 /// when labels are disabled on `vm`.
-fn api_value_to_slot(mut vm: Vm, v: ps.Value, origin_label: str) -> Slot {
+priv fn api_value_to_slot(mut vm: Vm, v: ps.Value, origin_label: str) -> Slot {
     api_value_to_slot_rec(mut vm, v, origin_label, 0u32)
 }
 
@@ -895,7 +895,7 @@ priv fn api_vm_limits_from_ps(lim: ps.Limits) -> VmLimits {
     out
 }
 
-fn api_run_error_from_diag(d: Diagnostic) -> ps.RunError {
+priv fn api_run_error_from_diag(d: Diagnostic) -> ps.RunError {
     let sugs: Vec<str> = []
     for i in 0..d.suggestions.len() { sugs.push(d.suggestions[i].clone()) }
     ps.RunError {
@@ -930,48 +930,48 @@ priv fn api_install_global_item(mut vm: Vm, g: ps.Global) {
 
 /// Runs `script` under `spec` in-process over `ps.Host`, `ps.Secrets`, and Blood's standard
 /// `std.sys.*` services (no C-ABI `PsHostAbi` required!).
-fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+pub fn ps.run(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
 }
 
 /// Runs `script` under `spec` in-process without OS filesystem/process/network services
 /// (for `Program`, `Plan`, `Fake`, or `Check` runs with `spec.std: .None`).
-fn ps.run_pure(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock } {
+pub fn ps.run_pure(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock } {
     provide { ps.NoOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
 }
 
 /// Like `ps.run`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
-fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+pub fn ps.run_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     provide { ps.StdSysOs } { api_run_inner(spec, script, .None, true) }
 }
 
 /// Like `ps.run_pure`, reusing immutable compiled scripts and `__ps_module` bytecode from `ps.CodeStore`.
-fn ps.run_pure_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock } {
+pub fn ps.run_pure_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock } {
     provide { ps.NoOs } { api_run_inner(spec, script, .None, true) }
 }
 
 /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (full std OS services).
-fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+pub fn ps.run_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.StdSysOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
 }
 
 /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM (pure, no OS std services).
-fn ps.run_pure_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock } {
+pub fn ps.run_pure_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Clock } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.NoOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
 }
 
 /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh VM while caching `__ps_module`
 /// imports in `ps.CodeStore`.
-fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+pub fn ps.run_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.StdSysOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
 }
 
 /// Runs a pre-compiled immutable `ps.Compiled` script on a fresh pure VM while caching `__ps_module`
 /// imports in `ps.CodeStore`.
-fn ps.run_pure_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock } {
+pub fn ps.run_pure_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Clock } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.NoOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
 }
@@ -980,23 +980,23 @@ fn ps.run_pure_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Ou
 /// `std.sys.ProcSys` directly instead of `std.sys.Process`). Compiles cleanly inside `fork` workers
 /// on stock Blood 0.0.2 with zero `WinEnvRawSys`, zero `WorkerProcess` serialization, zero `/tmp`,
 /// and zero `/bin/sh`.
-fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+pub fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
 }
 
 /// Like `ps.run_direct`, reusing compiled scripts and `__ps_module` imports through `ps.CodeStore`.
-fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+pub fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     provide { ps.DirectOs } { api_run_inner(spec, script, .None, true) }
 }
 
 /// Like `ps.run_direct`, running a pre-compiled immutable `ps.Compiled` script on a fresh VM.
-fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+pub fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
 }
 
 /// Like `ps.run_direct_compiled`, also caching `__ps_module` imports through `ps.CodeStore`.
-fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+pub fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.DirectOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
 }

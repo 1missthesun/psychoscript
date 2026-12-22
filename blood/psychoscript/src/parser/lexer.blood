@@ -4,112 +4,112 @@ namespace ps;
 // Token kinds. 106 in total; IDENT..KW_LET are the identifier-like ones.
 // ---------------------------------------------------------------------------
 
-const TOK_EOF: u8 = 0u8
-const TOK_IDENT: u8 = 1u8
-const TOK_NUM: u8 = 2u8
-const TOK_BIGINT: u8 = 3u8
-const TOK_STR: u8 = 4u8
-const TOK_NO_SUB_TMPL: u8 = 5u8
-const TOK_TMPL_HEAD: u8 = 6u8
-const TOK_TMPL_MID: u8 = 7u8
-const TOK_TMPL_TAIL: u8 = 8u8
-const TOK_REGEX: u8 = 9u8
-const TOK_LPAREN: u8 = 10u8
-const TOK_RPAREN: u8 = 11u8
-const TOK_LBRACE: u8 = 12u8
-const TOK_RBRACE: u8 = 13u8
-const TOK_LBRACKET: u8 = 14u8
-const TOK_RBRACKET: u8 = 15u8
-const TOK_SEMI: u8 = 16u8
-const TOK_COMMA: u8 = 17u8
-const TOK_DOT: u8 = 18u8
-const TOK_ELLIPSIS: u8 = 19u8
-const TOK_COLON: u8 = 20u8
-const TOK_QUESTION: u8 = 21u8
-const TOK_QDOT: u8 = 22u8
-const TOK_QQ: u8 = 23u8
-const TOK_ARROW: u8 = 24u8
-const TOK_PLUS: u8 = 25u8
-const TOK_MINUS: u8 = 26u8
-const TOK_STAR: u8 = 27u8
-const TOK_SLASH: u8 = 28u8
-const TOK_PERCENT: u8 = 29u8
-const TOK_STARSTAR: u8 = 30u8
-const TOK_PLUSPLUS: u8 = 31u8
-const TOK_MINUSMINUS: u8 = 32u8
-const TOK_AMP: u8 = 33u8
-const TOK_PIPE: u8 = 34u8
-const TOK_CARET: u8 = 35u8
-const TOK_TILDE: u8 = 36u8
-const TOK_BANG: u8 = 37u8
-const TOK_AMPAMP: u8 = 38u8
-const TOK_PIPEPIPE: u8 = 39u8
-const TOK_LT: u8 = 40u8
-const TOK_LE: u8 = 41u8
-const TOK_GT: u8 = 42u8
-const TOK_GE: u8 = 43u8
-const TOK_SHL: u8 = 44u8
-const TOK_SHR: u8 = 45u8
-const TOK_USHR: u8 = 46u8
-const TOK_EQ: u8 = 47u8
-const TOK_EQEQ: u8 = 48u8
-const TOK_EQEQEQ: u8 = 49u8
-const TOK_BANGEQ: u8 = 50u8
-const TOK_BANGEQEQ: u8 = 51u8
-const TOK_PLUSEQ: u8 = 52u8
-const TOK_MINUSEQ: u8 = 53u8
-const TOK_STAREQ: u8 = 54u8
-const TOK_SLASHEQ: u8 = 55u8
-const TOK_PERCENTEQ: u8 = 56u8
-const TOK_STARSTAREQ: u8 = 57u8
-const TOK_SHLEQ: u8 = 58u8
-const TOK_SHREQ: u8 = 59u8
-const TOK_USHREQ: u8 = 60u8
-const TOK_AMPEQ: u8 = 61u8
-const TOK_PIPEEQ: u8 = 62u8
-const TOK_CARETEQ: u8 = 63u8
-const TOK_AMPAMPEQ: u8 = 64u8
-const TOK_PIPEPIPEEQ: u8 = 65u8
-const TOK_QQEQ: u8 = 66u8
-const TOK_KW_BREAK: u8 = 67u8
-const TOK_KW_CASE: u8 = 68u8
-const TOK_KW_CATCH: u8 = 69u8
-const TOK_KW_CLASS: u8 = 70u8
-const TOK_KW_CONST: u8 = 71u8
-const TOK_KW_CONTINUE: u8 = 72u8
-const TOK_KW_DEBUGGER: u8 = 73u8
-const TOK_KW_DEFAULT: u8 = 74u8
-const TOK_KW_DELETE: u8 = 75u8
-const TOK_KW_DO: u8 = 76u8
-const TOK_KW_ELSE: u8 = 77u8
-const TOK_KW_EXPORT: u8 = 78u8
-const TOK_KW_EXTENDS: u8 = 79u8
-const TOK_KW_FALSE: u8 = 80u8
-const TOK_KW_FINALLY: u8 = 81u8
-const TOK_KW_FOR: u8 = 82u8
-const TOK_KW_FUNCTION: u8 = 83u8
-const TOK_KW_IF: u8 = 84u8
-const TOK_KW_IMPORT: u8 = 85u8
-const TOK_KW_IN: u8 = 86u8
-const TOK_KW_INSTANCEOF: u8 = 87u8
-const TOK_KW_NEW: u8 = 88u8
-const TOK_KW_NULL: u8 = 89u8
-const TOK_KW_RETURN: u8 = 90u8
-const TOK_KW_SUPER: u8 = 91u8
-const TOK_KW_SWITCH: u8 = 92u8
-const TOK_KW_THIS: u8 = 93u8
-const TOK_KW_THROW: u8 = 94u8
-const TOK_KW_TRUE: u8 = 95u8
-const TOK_KW_TRY: u8 = 96u8
-const TOK_KW_TYPEOF: u8 = 97u8
-const TOK_KW_VAR: u8 = 98u8
-const TOK_KW_VOID: u8 = 99u8
-const TOK_KW_WHILE: u8 = 100u8
-const TOK_KW_WITH: u8 = 101u8
-const TOK_KW_YIELD: u8 = 102u8
-const TOK_KW_AWAIT: u8 = 103u8
-const TOK_KW_LET: u8 = 104u8
-const TOK_ERROR: u8 = 105u8
+priv const TOK_EOF: u8 = 0u8
+priv const TOK_IDENT: u8 = 1u8
+priv const TOK_NUM: u8 = 2u8
+priv const TOK_BIGINT: u8 = 3u8
+priv const TOK_STR: u8 = 4u8
+priv const TOK_NO_SUB_TMPL: u8 = 5u8
+priv const TOK_TMPL_HEAD: u8 = 6u8
+priv const TOK_TMPL_MID: u8 = 7u8
+priv const TOK_TMPL_TAIL: u8 = 8u8
+priv const TOK_REGEX: u8 = 9u8
+priv const TOK_LPAREN: u8 = 10u8
+priv const TOK_RPAREN: u8 = 11u8
+priv const TOK_LBRACE: u8 = 12u8
+priv const TOK_RBRACE: u8 = 13u8
+priv const TOK_LBRACKET: u8 = 14u8
+priv const TOK_RBRACKET: u8 = 15u8
+priv const TOK_SEMI: u8 = 16u8
+priv const TOK_COMMA: u8 = 17u8
+priv const TOK_DOT: u8 = 18u8
+priv const TOK_ELLIPSIS: u8 = 19u8
+priv const TOK_COLON: u8 = 20u8
+priv const TOK_QUESTION: u8 = 21u8
+priv const TOK_QDOT: u8 = 22u8
+priv const TOK_QQ: u8 = 23u8
+priv const TOK_ARROW: u8 = 24u8
+priv const TOK_PLUS: u8 = 25u8
+priv const TOK_MINUS: u8 = 26u8
+priv const TOK_STAR: u8 = 27u8
+priv const TOK_SLASH: u8 = 28u8
+priv const TOK_PERCENT: u8 = 29u8
+priv const TOK_STARSTAR: u8 = 30u8
+priv const TOK_PLUSPLUS: u8 = 31u8
+priv const TOK_MINUSMINUS: u8 = 32u8
+priv const TOK_AMP: u8 = 33u8
+priv const TOK_PIPE: u8 = 34u8
+priv const TOK_CARET: u8 = 35u8
+priv const TOK_TILDE: u8 = 36u8
+priv const TOK_BANG: u8 = 37u8
+priv const TOK_AMPAMP: u8 = 38u8
+priv const TOK_PIPEPIPE: u8 = 39u8
+priv const TOK_LT: u8 = 40u8
+priv const TOK_LE: u8 = 41u8
+priv const TOK_GT: u8 = 42u8
+priv const TOK_GE: u8 = 43u8
+priv const TOK_SHL: u8 = 44u8
+priv const TOK_SHR: u8 = 45u8
+priv const TOK_USHR: u8 = 46u8
+priv const TOK_EQ: u8 = 47u8
+priv const TOK_EQEQ: u8 = 48u8
+priv const TOK_EQEQEQ: u8 = 49u8
+priv const TOK_BANGEQ: u8 = 50u8
+priv const TOK_BANGEQEQ: u8 = 51u8
+priv const TOK_PLUSEQ: u8 = 52u8
+priv const TOK_MINUSEQ: u8 = 53u8
+priv const TOK_STAREQ: u8 = 54u8
+priv const TOK_SLASHEQ: u8 = 55u8
+priv const TOK_PERCENTEQ: u8 = 56u8
+priv const TOK_STARSTAREQ: u8 = 57u8
+priv const TOK_SHLEQ: u8 = 58u8
+priv const TOK_SHREQ: u8 = 59u8
+priv const TOK_USHREQ: u8 = 60u8
+priv const TOK_AMPEQ: u8 = 61u8
+priv const TOK_PIPEEQ: u8 = 62u8
+priv const TOK_CARETEQ: u8 = 63u8
+priv const TOK_AMPAMPEQ: u8 = 64u8
+priv const TOK_PIPEPIPEEQ: u8 = 65u8
+priv const TOK_QQEQ: u8 = 66u8
+priv const TOK_KW_BREAK: u8 = 67u8
+priv const TOK_KW_CASE: u8 = 68u8
+priv const TOK_KW_CATCH: u8 = 69u8
+priv const TOK_KW_CLASS: u8 = 70u8
+priv const TOK_KW_CONST: u8 = 71u8
+priv const TOK_KW_CONTINUE: u8 = 72u8
+priv const TOK_KW_DEBUGGER: u8 = 73u8
+priv const TOK_KW_DEFAULT: u8 = 74u8
+priv const TOK_KW_DELETE: u8 = 75u8
+priv const TOK_KW_DO: u8 = 76u8
+priv const TOK_KW_ELSE: u8 = 77u8
+priv const TOK_KW_EXPORT: u8 = 78u8
+priv const TOK_KW_EXTENDS: u8 = 79u8
+priv const TOK_KW_FALSE: u8 = 80u8
+priv const TOK_KW_FINALLY: u8 = 81u8
+priv const TOK_KW_FOR: u8 = 82u8
+priv const TOK_KW_FUNCTION: u8 = 83u8
+priv const TOK_KW_IF: u8 = 84u8
+priv const TOK_KW_IMPORT: u8 = 85u8
+priv const TOK_KW_IN: u8 = 86u8
+priv const TOK_KW_INSTANCEOF: u8 = 87u8
+priv const TOK_KW_NEW: u8 = 88u8
+priv const TOK_KW_NULL: u8 = 89u8
+priv const TOK_KW_RETURN: u8 = 90u8
+priv const TOK_KW_SUPER: u8 = 91u8
+priv const TOK_KW_SWITCH: u8 = 92u8
+priv const TOK_KW_THIS: u8 = 93u8
+priv const TOK_KW_THROW: u8 = 94u8
+priv const TOK_KW_TRUE: u8 = 95u8
+priv const TOK_KW_TRY: u8 = 96u8
+priv const TOK_KW_TYPEOF: u8 = 97u8
+priv const TOK_KW_VAR: u8 = 98u8
+priv const TOK_KW_VOID: u8 = 99u8
+priv const TOK_KW_WHILE: u8 = 100u8
+priv const TOK_KW_WITH: u8 = 101u8
+priv const TOK_KW_YIELD: u8 = 102u8
+priv const TOK_KW_AWAIT: u8 = 103u8
+priv const TOK_KW_LET: u8 = 104u8
+priv const TOK_ERROR: u8 = 105u8
 
 /// One ECMAScript lexical token.
 ///
@@ -117,7 +117,7 @@ const TOK_ERROR: u8 = 105u8
 /// (radix prefix kept, `_` separators removed) or the RegExp pattern source. `raw_val` carries the
 /// raw template text or the RegExp flags. `utf16_val` is filled only when the value is not plain
 /// ASCII, and it preserves lone surrogates exactly.
-struct Token {
+priv struct Token {
     kind: u8
     start: u32
     end: u32
@@ -133,7 +133,7 @@ struct Token {
 
 /// A pull lexer over one source string. `pos` is the byte offset the next scan starts at and
 /// `cur` is the token the parser is looking at.
-struct Lexer {
+priv struct Lexer {
     src: str
     pos: u64
     len: u64
@@ -165,7 +165,7 @@ priv const LEX_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 // ---------------------------------------------------------------------------
 
 /// Start lexing `src`: skip an optional `#!` hashbang on line 1 and scan the first token.
-fn lex_new(src: str) -> Lexer {
+priv fn lex_new(src: str) -> Lexer {
     let n: u64 = src.len
     let lex: Lexer = Lexer {
         src: src.clone(),
@@ -193,7 +193,7 @@ fn lex_new(src: str) -> Lexer {
 }
 
 /// The token the parser is looking at, then advance `lex.cur`.
-fn lex_next(mut lex: Lexer) -> Token {
+priv fn lex_next(mut lex: Lexer) -> Token {
     let out: Token = lex.cur.clone()
     if lex.has_peek {
         lex.cur = lex.peek_tok.clone()
@@ -206,7 +206,7 @@ fn lex_next(mut lex: Lexer) -> Token {
 }
 
 /// The token after `lex.cur` without consuming it.
-fn lex_peek(mut lex: Lexer) -> Token {
+priv fn lex_peek(mut lex: Lexer) -> Token {
     if lex.has_peek { return lex.peek_tok.clone() }
     let t: Token = lex_scan_next(mut lex)
     lex.peek_tok = t
@@ -216,7 +216,7 @@ fn lex_peek(mut lex: Lexer) -> Token {
 
 /// Re-scan the `/` or `/=` in `lex.cur` as a RegExp literal. The literal comes back, and
 /// `lex.cur` is left on the token that follows it, so the caller can push it as one primary.
-fn lex_scan_regex(mut lex: Lexer) -> Token {
+priv fn lex_scan_regex(mut lex: Lexer) -> Token {
     if lex.cur.kind != TOK_SLASH && lex.cur.kind != TOK_SLASHEQ {
         return lex.cur.clone()
     }
@@ -238,7 +238,7 @@ fn lex_scan_regex(mut lex: Lexer) -> Token {
 /// Re-scan the `}` in `lex.cur` as the rest of a template literal. The quasi comes back, and
 /// `lex.cur` is left on the first token of the next substitution (a `TOK_TMPL_MID`) or after the
 /// closing backtick (a `TOK_TMPL_TAIL`).
-fn lex_continue_template(mut lex: Lexer) -> Token {
+priv fn lex_continue_template(mut lex: Lexer) -> Token {
     if lex.cur.kind != TOK_RBRACE {
         return lex.cur.clone()
     }
@@ -252,7 +252,7 @@ fn lex_continue_template(mut lex: Lexer) -> Token {
 }
 
 /// Resets `lex` to byte offset `pos` and scans the next token from there (used by TS `>>` splitting).
-fn lex_rescan_at(mut lex: Lexer, pos: u64) {
+priv fn lex_rescan_at(mut lex: Lexer, pos: u64) {
     lex.pos = pos
     lex.has_peek = false
     let next: Token = lex_scan_next(mut lex)
@@ -260,7 +260,7 @@ fn lex_rescan_at(mut lex: Lexer, pos: u64) {
 }
 
 /// Whether `kind` may name a property after `.`, i.e. an identifier or any reserved word.
-fn lex_tok_is_ident_like(kind: u8) -> bool {
+priv fn lex_tok_is_ident_like(kind: u8) -> bool {
     kind == TOK_IDENT || (kind >= TOK_KW_BREAK && kind <= TOK_KW_LET)
 }
 
@@ -330,7 +330,7 @@ priv fn lex_is_ident_part(b: u8) -> bool { lex_is_ident_start(b) || lex_is_digit
 
 /// A total UTF-8 decode: an ill-formed byte decodes to U+FFFD with width 1, never a trap.
 @overflow(wrap)
-fn lex_decode_at(s: str, at: u64) -> (u32, u64) {
+priv fn lex_decode_at(s: str, at: u64) -> (u32, u64) {
     let n: u64 = s.len
     let b0: u8 = s.byte(at)
     if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
@@ -846,7 +846,7 @@ priv fn lex_ucd_contains(table: str, cp: u32) -> bool {
 }
 
 /// Whether `cp` is a valid ECMAScript `IdentifierStartChar` (`$`, `_`, or Unicode `ID_Start`).
-fn lex_is_ident_start_scalar(cp: u32) -> bool {
+priv fn lex_is_ident_start_scalar(cp: u32) -> bool {
     if cp < 0x80u32 {
         let b: u8 = cp.to_u8()
         if b >= 'a' && b <= 'z' { return true }
@@ -858,7 +858,7 @@ fn lex_is_ident_start_scalar(cp: u32) -> bool {
 }
 
 /// Whether `cp` is a valid ECMAScript `IdentifierPartChar` (`$`, ZWNJ/ZWJ, or Unicode `ID_Continue`).
-fn lex_is_ident_part_scalar(cp: u32) -> bool {
+priv fn lex_is_ident_part_scalar(cp: u32) -> bool {
     if cp < 0x80u32 {
         let b: u8 = cp.to_u8()
         if b >= 'a' && b <= 'z' { return true }
@@ -873,7 +873,7 @@ fn lex_is_ident_part_scalar(cp: u32) -> bool {
 
 /// Whether `t` is an unconditional ECMAScript reserved word (excluding `let`, `await`, and
 /// `yield`, which remain contextual binding names outside strict/module/async contexts).
-fn lex_is_reserved_word(t: str) -> bool {
+priv fn lex_is_reserved_word(t: str) -> bool {
     let k: u8 = lex_keyword_kind(t)
     if k != TOK_IDENT && k != TOK_KW_LET && k != TOK_KW_AWAIT && k != TOK_KW_YIELD {
         return true
@@ -882,7 +882,7 @@ fn lex_is_reserved_word(t: str) -> bool {
 }
 
 /// Whether `t` is forbidden as a binding identifier in strict mode and ES modules.
-fn lex_is_strict_binding_reserved(t: str) -> bool {
+priv fn lex_is_strict_binding_reserved(t: str) -> bool {
     if lex_keyword_kind(t) != TOK_IDENT { return true }
     if t == "enum" || t == "implements" || t == "interface" || t == "package" { return true }
     if t == "private" || t == "protected" || t == "public" || t == "static" { return true }
@@ -998,7 +998,7 @@ priv fn lex_strip_underscores(src: str, lo: u64, hi: u64) -> str {
     let i: u64 = lo
     while i < hi {
         let b: u8 = src.byte(i)
-        if b != '_' { out.push_byte(b) }
+        if b != '_' && b < 128u8 { out.push_byte(b) }
         i = i + 1u64
     }
     out
@@ -1037,7 +1037,7 @@ priv fn lex_numeric_text(src: str, start: u64, end: u64) -> str {
         i = 0u64
         while i < n {
             let b: u8 = raw.byte(i)
-            if !(drop_dot && b == '.') { out.push_byte(b) }
+            if !(drop_dot && b == '.') && b < 128u8 { out.push_byte(b) }
             i = i + 1u64
         }
         return out
