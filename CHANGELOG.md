@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Mobile live runs: `sliceBudgetMs` counts the run thread's CPU time on Windows too. It counted wall-clock time there,
+  so on a busy machine a run that was waiting, or hadn't been scheduled, could be stopped as computing too long. The
+  live runner now uses `psychoscript::thread_clock` instead of a clock of its own.
+
 - Rust (std modules): every error location and `stack` line in a module or entry that imports is a line and column of
   the source as written. The lowering rewrites references to imports (`b()` to `(0,ns.b)()`, a read to `ns.b`,
   `import()` to a call on the module runtime, declarations blanked or erased), and every column after such a rewrite
